@@ -157,7 +157,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         out.nodes_unlinked = ws.nodes_unlink.size();
         out.node_positions = sink_.distinct_positions();
         out.path_checks = res.path_checks;
-        out.path_bad = res.path_mismatch + res.path_bad_walk;
+        out.path_bad = res.path_walk_bad;
+        out.consumed_drift = res.path_consumed_drift;
         ws.undo = project_undo(recorder_, ws);
 
         if (cfg_.emit_witness && !recorder_.over_budget()) {

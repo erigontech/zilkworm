@@ -56,8 +56,12 @@ struct RootCheckResult {
     //! `mismatch`/`bad_walk` must be zero: they mean path_to() does not name the
     //! node being read, and every later stage keys the store off that path.
     uint64_t path_checks{0};
-    uint64_t path_mismatch{0};
-    uint64_t path_bad_walk{0};
+    //! The walk itself was wrong. Must be zero -- unit 17 keys the store off it.
+    uint64_t path_walk_bad{0};
+    //! GridLine::consumed contradicted its own parent. A pre-existing fold
+    //! bookkeeping drift, not a path fault; tracked so it cannot hide inside a
+    //! single "path failures" number.
+    uint64_t path_consumed_drift{0};
 #endif
 };
 

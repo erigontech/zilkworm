@@ -390,8 +390,8 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
             {
                 const auto& ps = storage_trie.path_stats();
                 out.path_checks += ps.checks;
-                out.path_mismatch += ps.len_mismatch;
-                out.path_bad_walk += ps.bad_walk + ps.key_len_bad;
+                out.path_walk_bad += ps.walk_bad + ps.bad_walk + ps.key_len_bad;
+                out.path_consumed_drift += ps.consumed_drift;
             }
 #endif
             // A failed walk binds none of the slots.
@@ -549,8 +549,8 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     {
         const auto& ps = acc_trie.path_stats();
         out.path_checks += ps.checks;
-        out.path_mismatch += ps.len_mismatch;
-        out.path_bad_walk += ps.bad_walk + ps.key_len_bad;
+        out.path_walk_bad += ps.walk_bad + ps.bad_walk + ps.key_len_bad;
+        out.path_consumed_drift += ps.consumed_drift;
     }
 #endif
 

@@ -500,9 +500,17 @@ class GridMPT {
     //! read, which is the one assumption unit 17 rests on.
     struct PathStats {
         uint64_t checks{0};
-        uint64_t len_mismatch{0};
+        //! The walk disagreed with `consumed` AND `consumed` is self-consistent
+        //! with its parent -- so the walk is the wrong one. Must be zero.
+        uint64_t walk_bad{0};
+        //! The walk disagreed with `consumed` and `consumed` contradicts its own
+        //! parent (consumed(d) != consumed(parent) + own(d)). The fold's counter
+        //! is the stale one, not the walk. Pre-existing; see unit 17 §17.4.
+        uint64_t consumed_drift{0};
         uint64_t bad_walk{0};
         uint64_t key_len_bad{0};
+        //! walk_bad + consumed_drift; throttles the diagnostic log only.
+        uint64_t len_mismatch{0};
     };
 
   private:

@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -79,6 +80,12 @@ class HostDb {
                                              const evmc::bytes32& slot) const;
     std::optional<ByteView> get_code(const Txn&, const evmc::bytes32& code_hash) const;
     std::optional<ByteView> get_node(const Txn&, const evmc::bytes32& node_hash) const;
+
+    //! Path-keyed node read (unit 17 §17.3). Returns the stored hash alongside
+    //! the RLP: the hash is no longer the key, so it becomes the integrity
+    //! check, and the caller compares it against the reference it followed.
+    std::optional<std::pair<evmc::bytes32, ByteView>>
+    get_node_at(const Txn&, const evmc::bytes32& owner, std::span<const uint8_t> path) const;
     std::optional<Bytes> get_header_rlp(const Txn&, uint64_t block_num) const;
     std::optional<evmc::bytes32> get_canonical(const Txn&, uint64_t block_num) const;
 
@@ -111,6 +118,12 @@ class HostDb {
                              const evmc::bytes32& value);
     Result<void> put_code(Txn&, const evmc::bytes32& code_hash, ByteView code);
     Result<void> put_node(Txn&, const evmc::bytes32& node_hash, ByteView rlp);
+
+    //! In-place write at a trie position. No refcount and no unlink: the row IS
+    //! the position, so an update overwrites rather than adding a row and
+    //! orphaning one (unit 17 §17.7).
+    Result<void> put_node_at(Txn&, const evmc::bytes32& owner, std::span<const uint8_t> path,
+                             const evmc::bytes32& node_hash, ByteView rlp);
     Result<void> put_header(Txn&, uint64_t block_num, ByteView header_rlp);
     Result<void> put_canonical(Txn&, uint64_t block_num, const evmc::bytes32&);
     Result<void> put_meta(Txn&, const Meta&);
@@ -150,6 +163,7 @@ class HostDb {
     MDBX_dbi storage_{0};
     MDBX_dbi code_{0};
     MDBX_dbi nodes_{0};
+    MDBX_dbi nodes_p_{0};  //!< path-keyed, unit 17
     MDBX_dbi headers_{0};
     MDBX_dbi canonical_{0};
     MDBX_dbi undo_{0};

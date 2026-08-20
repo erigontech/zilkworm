@@ -267,13 +267,14 @@ int main(int argc, char** argv) {
         }
 
         std::printf("block %-9llu %-8s txs=%-4zu gas=%-9llu witness=%-9zu acc=%-5zu slots=%-5zu "
-                    "hash=%-6zu pos=%-6zu pathchk=%-7llu pathbad=%llu%s\n",
+                    "hash=%-6zu pos=%-6zu pathchk=%-7llu pathbad=%llu drift=%llu%s\n",
                     static_cast<unsigned long long>(next), status, n_txs,
                     static_cast<unsigned long long>(gas), outcome.witness_bytes, st->accounts,
                     st->slots, outcome.nodes_put, outcome.node_positions,
                     static_cast<unsigned long long>(outcome.path_checks),
                     static_cast<unsigned long long>(outcome.path_bad),
-                    ok ? "" : "  <-- ROOT MISMATCH OR FAILURE");
+                    static_cast<unsigned long long>(outcome.consumed_drift),
+                    ok ? "" : """  <-- ROOT MISMATCH OR FAILURE");
         if (!ok) {
             std::printf("    expected %s\n    computed %s\n    missing_nodes=%u  %s%s\n",
                         silkworm::to_hex(expected).c_str(),

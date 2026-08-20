@@ -42,6 +42,7 @@ class BlockPipeline {
         //! Unit 17 stage 1: path-reconstruction cross-checks and failures.
         uint64_t path_checks{0};
         uint64_t path_bad{0};
+        uint64_t consumed_drift{0};
         //! Rows a path-keyed store writes (one per position) vs distinct hashes.
         size_t node_positions{0};
     };

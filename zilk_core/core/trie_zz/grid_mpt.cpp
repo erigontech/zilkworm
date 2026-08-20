@@ -689,13 +689,48 @@ void GridMPT<DeletionEnabled, StateT>::check_path_(unsigned depth) const noexcep
     else if (line.kind == kBranch) own = 1;
 
     if (line.consumed < own || p->len != line.consumed - own) {
+        // Two very different faults reach here, and conflating them would have
+        // let a stale counter masquerade as a broken walk. Discriminate using
+        // the fold's own recurrence, consumed(d) == consumed(parent) + own(d):
+        // if that fails, `consumed` contradicts its own parent and is the stale
+        // value; the walk, which is derived from the parent chain, is not.
+        const bool consumed_self_consistent =
+            depth == 0 ? (line.consumed == own)
+                       : (line.parent_depth < depth &&
+                          line.consumed == grid_[line.parent_depth].consumed + own);
+        if (!consumed_self_consistent) {
+            ++path_stats_.consumed_drift;
+        } else {
+            ++path_stats_.walk_bad;
+        }
         ++path_stats_.len_mismatch;
         if (path_stats_.len_mismatch <= 8) {
+            // Dump the whole ancestor chain, not just the failing line: the walk
+            // is a product of that chain, so the disagreement is only
+            // diagnosable with each link's kind, parent and own contribution.
+            std::string chain;
+            for (unsigned d = depth, guard = 0; guard < 70; ++guard) {
+                const GridLine& l = grid_[d];
+                unsigned lown = 0;
+                if (l.kind == kExt) lown = l.ext.path.len;
+                else if (l.kind == kBranch) lown = 1;
+                chain += std::format(
+                    "{{\"d\":{},\"kind\":{},\"pd\":{},\"ps\":{},\"cons\":{},\"own\":{}}}",
+                    d, static_cast<unsigned>(l.kind), l.parent_depth, l.parent_slot,
+                    l.consumed, lown);
+                if (d == 0) break;
+                chain += ',';
+                const unsigned np = l.parent_depth;
+                if (np >= d) { chain += "\"BAD_PARENT\""; break; }
+                d = np;
+            }
             sys_println(std::format(
                 "{{\"path_len_mismatch\":{{\"trie\":\"{}\",\"depth\":{},\"walk\":{},"
-                "\"consumed\":{},\"own\":{},\"kind\":{}}}}}",
+                "\"consumed\":{},\"own\":{},\"kind\":{},\"gridsz\":{},\"blame\":\"{}\","
+                "\"chain\":[{}]}}}}",
                 trie_label_, depth, p->len, line.consumed, own,
-                static_cast<unsigned>(line.kind)));
+                static_cast<unsigned>(line.kind), grid_.size(),
+                consumed_self_consistent ? "walk" : "consumed", chain));
         }
         return;
     }

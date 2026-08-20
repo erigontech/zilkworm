@@ -3,6 +3,8 @@
 
 #include "host_db.hpp"
 
+#include <zilk_core/node/node_key.hpp>
+
 #include <algorithm>
 #include <bit>
 #include <cstring>
@@ -251,6 +253,9 @@ Result<void> HostDb::open_dbis() {
     if (rc == MDBX_SUCCESS) rc = dbi("storage", MDBX_DUPSORT, storage_);
     if (rc == MDBX_SUCCESS) rc = dbi("code", MDBX_DB_DEFAULTS, code_);
     if (rc == MDBX_SUCCESS) rc = dbi("nodes", MDBX_DUPSORT, nodes_);
+    // Not DUPSORT: a trie position holds exactly one node, which is the whole
+    // point -- writes overwrite instead of accumulating (unit 17 §17.7).
+    if (rc == MDBX_SUCCESS) rc = dbi("nodes_p", MDBX_DB_DEFAULTS, nodes_p_);
     if (rc == MDBX_SUCCESS) rc = dbi("headers", MDBX_DB_DEFAULTS, headers_);
     if (rc == MDBX_SUCCESS) rc = dbi("canonical", MDBX_DB_DEFAULTS, canonical_);
     if (rc == MDBX_SUCCESS) rc = dbi("undo", MDBX_DB_DEFAULTS, undo_);
@@ -492,6 +497,39 @@ Result<void> HostDb::put_code(Txn& t, const evmc::bytes32& h, ByteView code) {
 
 Result<void> HostDb::put_node(Txn& t, const evmc::bytes32& h, ByteView rlp) {
     return node_link(t, h, rlp);
+}
+
+Result<void> HostDb::put_node_at(Txn& t, const evmc::bytes32& owner,
+                                std::span<const uint8_t> path, const evmc::bytes32& h,
+                                ByteView rlp) {
+    uint8_t kb[kNodeKeyMax];
+    const size_t klen = encode_node_key(owner, path, kb);
+
+    // hash(32) || rlp. The hash is no longer the key, so it rides along as the
+    // integrity check the reader compares against the reference it followed.
+    Bytes buf;
+    buf.reserve(32 + rlp.size());
+    buf.append(h.bytes, h.bytes + 32);
+    buf.append(rlp.begin(), rlp.end());
+
+    MDBX_val k = val(kb, klen), v = val(ByteView{buf.data(), buf.size()});
+    const int rc = mdbx_put(t.raw(), nodes_p_, &k, &v, MDBX_UPSERT);
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+    return {};
+}
+
+std::optional<std::pair<evmc::bytes32, ByteView>>
+HostDb::get_node_at(const Txn& t, const evmc::bytes32& owner,
+                    std::span<const uint8_t> path) const {
+    uint8_t kb[kNodeKeyMax];
+    const size_t klen = encode_node_key(owner, path, kb);
+    MDBX_val k = val(kb, klen), d{};
+    if (mdbx_get(t.raw(), nodes_p_, &k, &d) != MDBX_SUCCESS) return std::nullopt;
+    const ByteView dv = view(d);
+    if (dv.size() < 32) return std::nullopt;
+    evmc::bytes32 h;
+    std::memcpy(h.bytes, dv.data(), 32);
+    return std::make_pair(h, dv.substr(32));
 }
 
 Result<void> HostDb::put_header(Txn& t, uint64_t n, ByteView rlp) {
