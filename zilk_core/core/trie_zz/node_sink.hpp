@@ -9,6 +9,8 @@
 
 #ifdef HOST_EXEC
 
+#include <span>
+
 #include <evmc/evmc.hpp>
 #include <zilk_core/core/common/bytes.hpp>
 
@@ -26,7 +28,12 @@ struct NodeSink {
     //!
     //! Implementations MUST copy: encode_line returns a reference to a shared
     //! static buffer that the next fold overwrites (trie_zz/rlp_sw.hpp:87,166).
-    virtual void put(const evmc::bytes32& hash, ByteView rlp) = 0;
+    //! `owner` is zero for the account trie and the account's keccak(address)
+    //! for a storage trie; `path` is the node's nibble position from the root of
+    //! that trie. Together they are the row's identity under unit 17 -- the hash
+    //! stays in the value as the integrity check.
+    virtual void put(const evmc::bytes32& owner, std::span<const uint8_t> path,
+                     const evmc::bytes32& hash, ByteView rlp) = 0;
 
     //! The 32-byte child reference this write replaced. Structural rewrites
     //! (cascade delete, branch->extension absorption, extension merging) drop

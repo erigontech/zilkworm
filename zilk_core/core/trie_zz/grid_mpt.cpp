@@ -551,7 +551,9 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
     if (node_sink_ != nullptr) {
         const auto encoded = encode_line(grid_[0]);
         const bytes32 root = keccak_bytes(encoded);
-        if (encoded.size() >= 32) node_sink_->put(root, encoded);
+        if (encoded.size() >= 32) {
+            node_sink_->put(owner_, {}, root, encoded);  // the root sits at the empty path
+        }
         return root;
     }
 #endif

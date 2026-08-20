@@ -387,7 +387,15 @@ inline void GridMPT<DeletionEnabled, StateT>::fold_line(unsigned depth) {
             // Only >= 32 bytes reaches the sink: shorter nodes are embedded in the
             // parent and have no row of their own (I-9). The sink copies -- encoded
             // aliases a static buffer the next fold overwrites.
-            node_sink_->put(hash, encoded);
+            // Valid here: path_to walks parents, and this runs before any parent
+            // slot is rewritten below.
+            if (const auto pos = path_to(depth)) {
+                node_sink_->put(owner_, std::span<const uint8_t>{pos->nib.data(), pos->len},
+                                hash, encoded);
+            } else {
+                failed_ = true;
+                sys_println("{\"err\":\"fold_path_unresolved\"}");
+            }
             node_ref = ByteView{hash.bytes, 32};
         } else {
             node_ref = encoded;

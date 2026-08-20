@@ -149,10 +149,6 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     std::vector<bytes32> absent_keys;
 
     zilkworm::GridMPT<true, DirectState> storage_trie{direct_state, kEmptyRoot};
-#ifdef HOST_EXEC
-    storage_trie.set_node_sink(node_sink_);
-    storage_trie.set_trie_label("storage");
-#endif
 
     // A deleted or recreated account leaves none of its witness slots in the post-state.
     for (const auto& wiped : direct_state.wiped_storage()) {
@@ -162,6 +158,12 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
             return out;  // ok=false, prev_root_valid=false: nothing to anchor on
         }
     }
+#ifdef HOST_EXEC
+    // Attached only after the wiped-storage walks: those are read-only checks of old tries, and with no
+    // owner set the sink would file their roots under the account trie's positions.
+    storage_trie.set_node_sink(node_sink_);
+    storage_trie.set_trie_label("storage");
+#endif
 
     while (it_existing_hashes != end_it_existing || it_created_hashes != end_created_hashes) {
         // Blob and created addr sets should be disjoint.
@@ -376,6 +378,11 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
                 storage_root = kEmptyRoot;
             }
             storage_trie.reset(storage_root);
+#ifdef HOST_EXEC
+            // Namespaces this account's node positions. Without it every
+            // account's storage trie would write to the same paths (unit 17).
+            storage_trie.set_owner(std::bit_cast<bytes32>(keccak_bytes(addr.bytes)));
+#endif
             const bytes32 walked = storage_trie.calc_root_from_updates(
                 std::span<const mpt::TrieNodeFlat* const>{order.data(), order.size()});
             out.missing_nodes += storage_trie.missing_count();

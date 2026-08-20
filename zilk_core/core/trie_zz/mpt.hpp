@@ -489,6 +489,9 @@ class GridMPT {
     // is the guest and every read-only root check.
     NodeSink* node_sink_{nullptr};
     std::string_view trie_label_{"?"};
+    //! Zero for the account trie, keccak(address) for a storage trie. Namespaces
+    //! this trie's node positions so two accounts cannot collide (unit 17 §17.3).
+    bytes32 owner_{};
 
   public:
     //! Agreement between two independent computations of a node's depth: this
@@ -630,6 +633,9 @@ class GridMPT {
     //! Names the trie being folded, for diagnostics only ("account", or an
     //! account's address for its storage trie).
     void set_trie_label(std::string_view l) noexcept { trie_label_ = l; }
+
+    void set_owner(const bytes32& o) noexcept { owner_ = o; }
+    const bytes32& owner() const noexcept { return owner_; }
 
     void report_missing_(const bytes32& child_hash, unsigned slot) const;
 #endif
