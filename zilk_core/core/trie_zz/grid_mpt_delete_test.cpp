@@ -393,6 +393,79 @@ NodeOutcome forged_node_outcome(const Scenario& sc, const bytes32& h, const byte
     return WEXITSTATUS(status) == 0 ? NodeOutcome::kRejected : NodeOutcome::kAccepted;
 }
 
+// A node store missing one node must make the walk REFUSE, not carry on.
+//
+// Every node is omitted in turn, so the test does not need to know which one a
+// given batch depends on. Whatever happens, only two outcomes are acceptable:
+// the node was not needed and the root is correct, or it was needed and the
+// walk reports failure (failed()). Returning a plausible-looking
+// wrong root, or crashing, is what this pins down.
+//
+// Scope, stated honestly: this pins the OUTCOME (failed() or the right root), and it passes with or
+// without fold_line's early return, because every failure site sets failed_ (zilkworm #35). So it is a regression guard for that
+// gate, not proof that the unsafe continuation is gone -- on tries this small
+// the continuation does not corrupt anything, under ASAN either. The corruption
+// it was found through needed a real mainnet block (574 transactions, a
+// witness-derived node store); see temp/impl/STATUS.md. The early return itself
+// is a fix by inspection: the code after it unconditionally assumes
+// unfold_slot pushed a child line.
+void check_missing_node_is_safe(const Bytes32Map& pre, const std::vector<bytes32>& deleted) {
+    const auto is_deleted = [&deleted](const bytes32& k) {
+        return std::ranges::any_of(deleted, [&k](const bytes32& d) {
+            return std::memcmp(d.bytes, k.bytes, 32) == 0;
+        });
+    };
+
+    Bytes32Map all_nodes;
+    const bytes32 pre_root = hashbuilder_root(pre, &all_nodes);
+
+    Bytes32Map post;
+    for (const auto& [k, v] : pre) {
+        if (!is_deleted(k)) post[k] = v;
+    }
+    const bytes32 expected = hashbuilder_root(post, nullptr);
+
+    size_t refused = 0;
+    for (const auto& [omit, _] : all_nodes) {
+        Bytes32Map nodes = all_nodes;
+        nodes.erase(omit);
+
+        std::vector<uint8_t> prestate =
+            DirectState::build_blob_from_accounts({}, /*block_hashes=*/{}, /*code_store=*/{});
+        std::vector<uint8_t> nodestore = build_node_store(nodes);
+        DirectState direct{std::span<uint8_t>{prestate}, std::span<uint8_t>{nodestore}};
+
+        std::vector<TrieNodeFlat> updates;
+        updates.reserve(pre.size());
+        for (const auto& [k, v] : pre) {
+            auto& node = updates.emplace_back(k);
+            node.self_initial_len = static_cast<uint8_t>(v.size());
+            std::memcpy(node.buf, v.data(), v.size());
+            if (is_deleted(k)) {
+                node.buf[40] = 0x80;
+                node.current_off = 40;
+                node.current_len = 1;
+            }
+        }
+
+        GridMPT<true, DirectState> trie{direct, pre_root};
+        const bytes32 got = trie.calc_root_from_updates({updates.data(), updates.size()});
+
+        CAPTURE(silkworm::to_hex(omit), silkworm::to_hex(got), trie.failed(),
+                trie.missing_count());
+        if (trie.failed()) {
+            // Refused. Upstream's contract (zilkworm #35): a failed walk's root means nothing and every caller
+            // rejects on failed(); the z6m original also pinned a zero root here, which upstream does not promise.
+            ++refused;
+        } else {
+            CHECK(trie.missing_count() == 0);
+            CHECK(got == expected);  // this node was not on the walk
+        }
+    }
+    // The batch must depend on at least one node, or the test proves nothing.
+    CHECK(refused > 0);
+}
+
 }  // namespace
 
 // The seek before each update finds where the new key leaves the previous one from the two keys' common
@@ -699,4 +772,24 @@ TEST_CASE("GridMPT<true, DirectState> single-child branch below an extension the
         below.emplace(key_with_nibbles({0xc}, 6), slot_value_rlp(6));
         check_mixed_updates(below, /*ro=*/{}, /*del=*/{d}, post);
     }
+}
+
+// Fail-safe: an incomplete node store must not be walked past the point the
+// inconsistency is detected. Same trie and batch as the single-child fold test
+// above, which is the shape that needs to unfold a sibling during a collapse.
+TEST_CASE("GridMPT<true, DirectState> refuses a walk when the node store is incomplete",
+          "[trie][gridmpt][failsafe]") {
+    const Bytes32Map pre{{key_with_prefix({1, 0, 0}), slot_value_rlp(1)},
+                         {key_with_prefix({1, 0, 1}), slot_value_rlp(2)},
+                         {key_with_prefix({1, 1, 1}), slot_value_rlp(3)}};
+    check_missing_node_is_safe(pre, {key_with_prefix({1, 1, 1})});
+}
+
+TEST_CASE("GridMPT<true, DirectState> refuses an incomplete store on a deeper trie",
+          "[trie][gridmpt][failsafe]") {
+    const Bytes32Map pre{{key_with_prefix({0xc, 0xf, 1}), slot_value_rlp(1)},
+                         {key_with_prefix({0xc, 0xf, 7}), slot_value_rlp(2)},
+                         {key_with_prefix({0xc, 7, 3}), slot_value_rlp(3)},
+                         {key_with_prefix({1, 0, 0}), slot_value_rlp(4)}};
+    check_missing_node_is_safe(pre, {key_with_prefix({0xc, 0xf, 7})});
 }

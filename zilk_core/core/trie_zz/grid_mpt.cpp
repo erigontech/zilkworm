@@ -581,7 +581,7 @@ void GridMPT<DeletionEnabled, StateT>::init_from_root(bytes32 previous_root_hash
         if (!rlp) [[unlikely]] {
             // Counted like any other absent node ref: a root we cannot unfold is
             // a missing-data fault, not an invalid block, and callers use
-            // missing_count() to tell those apart (unit 05 §5.5).
+            // missing_count() to tell those apart.
             ++missing_count_;
             failed_ = true;
             sys_println("{\"err\":\"no_rlp\"}");
