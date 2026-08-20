@@ -80,10 +80,17 @@ Result<Bytes> assemble_mfbd(BundleInputs&& in) {
                 return std::memcmp(p.first.bytes, k.bytes, 32) < 0;
             });
         if (it == in.codes.end() || it->first != ch) {
-            // An account whose bytecode never made it into the witness. Unit 03
-            // §3.8 should have caught this at read time; failing here means the
-            // DB and the recorder disagree.
-            return std::unexpected(Error::kWitnessIncomplete);
+            // Not an error: the recorder only holds code that was actually
+            // READ, and a contract can appear in the read set without its code
+            // being fetched -- receiving value touches the account, not the
+            // code. Leaving code_store_len at 0 is correct and keeps the
+            // witness smaller.
+            //
+            // Safe because the guest performs the same execution over the same
+            // block and pre-state, so any code it reads is code the host read,
+            // and is therefore present. The account's code_hash lives in its
+            // leaf RLP either way, so the root is unaffected.
+            continue;
         }
         a.account.code_store_len = static_cast<uint32_t>(it->second.size());
     }

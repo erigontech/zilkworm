@@ -81,6 +81,10 @@ class HostDb {
     std::optional<ByteView> get_node(const Txn&, const evmc::bytes32& node_hash) const;
     std::optional<Bytes> get_header_rlp(const Txn&, uint64_t block_num) const;
     std::optional<evmc::bytes32> get_canonical(const Txn&, uint64_t block_num) const;
+
+    //! The MFBD commit_block stored for this block, while it is still inside the
+    //! retention window. This is what debug_executionWitness serves from.
+    std::optional<Bytes> get_witness(const Txn&, uint64_t block_num) const;
     Meta get_meta(const Txn&) const;
 
     //! Every storage slot of one account, ascending by slot key. Used by the

@@ -325,6 +325,9 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
                             embedded_rlp_copies_.emplace_back(grid_line.ext.child);
                             rlp = ByteView{embedded_rlp_copies_.back().bytes, grid_line.ext.child_len};
                         } else {
+#ifdef HOST_EXEC
+                            check_path_(depth_);
+#endif
                             auto rlp_opt = state_->find_node_rlp(grid_line.ext.child);
                             if (!rlp_opt) [[unlikely]] {
                                 ++missing_count_;
@@ -621,6 +624,95 @@ template <bool DeletionEnabled, class StateT>
 bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_from_updates(std::span<const TrieNodeFlat* const> updates_sorted) {
     return calc_root_impl(updates_sorted.begin(), updates_sorted.end());
 }
+
+#ifdef HOST_EXEC
+template <bool DeletionEnabled, class StateT>
+std::optional<nibbles64> GridMPT<DeletionEnabled, StateT>::path_to(unsigned depth) const noexcept {
+    // Collected bottom-up, so nibbles come out reversed and are flipped at the
+    // end. A branch parent contributes one nibble (the child's slot); an
+    // extension parent contributes its whole path, since reaching its only
+    // child consumes all of it.
+    uint8_t rev[64];
+    unsigned n = 0;
+    unsigned d = depth;
+
+    for (unsigned guard = 0; d != 0; ++guard) {
+        if (guard > 66 || d >= grid_.size()) return std::nullopt;
+        const GridLine& line = grid_[d];
+        const unsigned p = line.parent_depth;
+        // Must strictly ascend, or the walk cannot terminate.
+        if (p >= d) return std::nullopt;
+        const GridLine& parent = grid_[p];
+
+        if (parent.kind == kExt) {
+            const nibbles64& ep = parent.ext.path;
+            if (ep.len == 0 || n + ep.len > 64) return std::nullopt;
+            for (unsigned i = ep.len; i-- > 0;) rev[n++] = ep.nib[i];
+        } else if (parent.kind == kBranch) {
+            if (n + 1 > 64) return std::nullopt;
+            // parent_slot 16 is the branch's own value, not a child position.
+            if (line.parent_slot > 15) return std::nullopt;
+            rev[n++] = line.parent_slot;
+        } else {
+            return std::nullopt;  // a leaf has no children
+        }
+        d = p;
+    }
+
+    nibbles64 out;
+    out.len = static_cast<uint8_t>(n);
+    for (unsigned i = 0; i < n; ++i) out.nib[i] = rev[n - 1 - i];
+    return out;
+}
+
+template <bool DeletionEnabled, class StateT>
+void GridMPT<DeletionEnabled, StateT>::check_path_(unsigned depth) const noexcept {
+    if (depth >= grid_.size()) return;
+    const GridLine& line = grid_[depth];
+    ++path_stats_.checks;
+
+    const auto p = path_to(depth);
+    if (!p) {
+        ++path_stats_.bad_walk;
+        return;
+    }
+
+    // `consumed` is cumulative *through* a node: the parent's cumulative plus
+    // what the node itself consumes -- 1 for a branch, the whole path for an
+    // extension, 0 for a leaf (a leaf's own path lives in leaf.path and is not
+    // counted). See insert_line / transform_line, which derive it the same way.
+    // So the path *to* a node is its consumed minus its own contribution.
+    unsigned own = 0;
+    if (line.kind == kExt) own = line.ext.path.len;
+    else if (line.kind == kBranch) own = 1;
+
+    if (line.consumed < own || p->len != line.consumed - own) {
+        ++path_stats_.len_mismatch;
+        if (path_stats_.len_mismatch <= 8) {
+            sys_println(std::format(
+                "{{\"path_len_mismatch\":{{\"trie\":\"{}\",\"depth\":{},\"walk\":{},"
+                "\"consumed\":{},\"own\":{},\"kind\":{}}}}}",
+                trie_label_, depth, p->len, line.consumed, own,
+                static_cast<unsigned>(line.kind)));
+        }
+        return;
+    }
+
+    // Stronger, and external rather than self-consistent: every account and
+    // storage key is exactly 64 nibbles, so a leaf's position plus its own
+    // remaining path must total 64. This checks the nibble count end to end
+    // instead of comparing the walk against another of the fold's own counters.
+    if (line.kind == kLeaf && p->len + line.leaf.path.len != 64) {
+        ++path_stats_.key_len_bad;
+        if (path_stats_.key_len_bad <= 8) {
+            sys_println(std::format(
+                "{{\"leaf_key_len\":{{\"trie\":\"{}\",\"depth\":{},\"walk\":{},"
+                "\"leaf_path\":{}}}}}",
+                trie_label_, depth, p->len, line.leaf.path.len));
+        }
+    }
+}
+#endif
 
 // Explicit template instantiations. DirectState is named rather than left to the StateT default, so
 // these emit GridMPT<*, DirectState> whichever backend Z6M_HASH_STATE selects; a defaulted trailing

@@ -1,0 +1,60 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Minimal blocking HTTP/1.1 client, enough to talk JSON-RPC to a local
+// execution client. See temp/impl/13-el-fetch.md §13.3.
+//
+// No TLS on purpose: the intended endpoint is another EL on the same host. A
+// remote provider goes behind a local terminator rather than growing an OpenSSL
+// dependency here.
+
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+#include <zilk_core/node/host_types.hpp>
+
+namespace zilkworm::host {
+
+class HttpClient {
+  public:
+    struct Options {
+        std::string host{"127.0.0.1"};
+        uint16_t port{8545};
+        uint32_t connect_timeout_s{10};
+        //! Generous by default: a mainnet execution witness takes Erigon a
+        //! while to assemble and runs to tens of megabytes.
+        uint32_t io_timeout_s{300};
+    };
+
+    explicit HttpClient(Options o) : opts_{std::move(o)} {}
+    ~HttpClient();
+
+    HttpClient(const HttpClient&) = delete;
+    HttpClient& operator=(const HttpClient&) = delete;
+
+    //! POST `body` to "/" as application/json and return the response body.
+    //! Reconnects once on a dropped keep-alive, since an idle socket closed by
+    //! the peer is indistinguishable from a real failure until the first write.
+    Result<std::string> post_json(std::string_view body);
+
+    void close() noexcept;
+
+  private:
+    Result<void> ensure_connected();
+    Result<void> write_all(std::string_view);
+    //! Reads up to and including the header terminator, leaving anything past
+    //! it in `buf_` for the body reader.
+    Result<std::string> read_headers();
+    Result<std::string> read_body_content_length(size_t n);
+    Result<std::string> read_body_chunked();
+    Result<size_t> fill();  //!< one recv into buf_; 0 means peer closed
+
+    Options opts_;
+    int fd_{-1};
+    std::string buf_;  //!< bytes read but not yet consumed
+};
+
+}  // namespace zilkworm::host

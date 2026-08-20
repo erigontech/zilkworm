@@ -153,6 +153,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         }
 
         auto ws = collect_write_set(state, sink_, rc.computed_storage_roots(), block.header, rev);
+        out.nodes_put = ws.nodes_put.size();
+        out.nodes_unlinked = ws.nodes_unlink.size();
+        out.path_checks = res.path_checks;
+        out.path_bad = res.path_mismatch + res.path_bad_walk;
         ws.undo = project_undo(recorder_, ws);
 
         if (cfg_.emit_witness && !recorder_.over_budget()) {

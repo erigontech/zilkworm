@@ -50,6 +50,15 @@ struct RootCheckResult {
     //! invalid -- the host path must not answer a consensus client INVALID on
     //! account of its own missing data.
     unsigned missing_nodes{0};
+
+#ifdef HOST_EXEC
+    //! Summed GridMPT path-reconstruction cross-checks (unit 17 §17.5 stage 1).
+    //! `mismatch`/`bad_walk` must be zero: they mean path_to() does not name the
+    //! node being read, and every later stage keys the store off that path.
+    uint64_t path_checks{0};
+    uint64_t path_mismatch{0};
+    uint64_t path_bad_walk{0};
+#endif
 };
 
 class RootChecker {

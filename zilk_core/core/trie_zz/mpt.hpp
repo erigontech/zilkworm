@@ -489,6 +489,21 @@ class GridMPT {
     // is the guest and every read-only root check.
     NodeSink* node_sink_{nullptr};
     std::string_view trie_label_{"?"};
+
+  public:
+    //! Agreement between two independent computations of a node's depth: this
+    //! walk, and the `consumed` counter the fold algorithm maintains. Any
+    //! disagreement means path_to() does not name the node actually being
+    //! read, which is the one assumption unit 17 rests on.
+    struct PathStats {
+        uint64_t checks{0};
+        uint64_t len_mismatch{0};
+        uint64_t bad_walk{0};
+        uint64_t key_len_bad{0};
+    };
+
+  private:
+    mutable PathStats path_stats_{};
 #endif
 
     // Set by every path that cannot go on with the witness it was given (a missing or malformed node, a
@@ -547,6 +562,9 @@ class GridMPT {
         last_was_delete_ = false;
         missing_count_ = 0;
         failed_ = false;
+#ifdef HOST_EXEC
+        path_stats_ = PathStats{};
+#endif
         prev_root_ = new_prev_root;
         grid_.clear();                  
         embedded_rlp_copies_.clear();   // keeps capacity
@@ -590,6 +608,22 @@ class GridMPT {
     unsigned missing_count() const noexcept { return missing_count_; }
 
 #ifdef HOST_EXEC
+    //! Nibble path from the root to grid_[depth], reconstructed by walking up
+    //! the parent chain (unit 17 §17.4). Empty for the root. nullopt if the
+    //! chain is malformed, which is a failure, not a missing value.
+    //!
+    //! Deliberately NOT derived from search_nibbles_: seek_with_last_insert
+    //! folds lines that have diverged from the current key, so during a fold
+    //! their true path follows the previous key while search_nibbles_ holds the
+    //! new one. That is precisely the case unit 17 needs to be right about.
+    [[nodiscard]] std::optional<nibbles64> path_to(unsigned depth) const noexcept;
+
+    //! Cross-check path_to(depth) against grid_[depth].consumed. Cheap
+    //! (O(depth), ~9 steps) and called on every node read and fold.
+    void check_path_(unsigned depth) const noexcept;
+
+    const PathStats& path_stats() const noexcept { return path_stats_; }
+
     void set_node_sink(NodeSink* s) noexcept { node_sink_ = s; }
     NodeSink* node_sink() const noexcept { return node_sink_; }
 

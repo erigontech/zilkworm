@@ -34,6 +34,14 @@ class BlockPipeline {
         size_t witness_bytes{0};
         unsigned missing_nodes{0};
         std::vector<evmc::bytes32> missing_node_hashes;
+        //! Trie-node churn for this block: nodes the fold created, and 32-byte
+        //! child refs it replaced. The difference is what a hash-keyed store
+        //! grows by if every replaced ref is reclaimed.
+        size_t nodes_put{0};
+        size_t nodes_unlinked{0};
+        //! Unit 17 stage 1: path-reconstruction cross-checks and failures.
+        uint64_t path_checks{0};
+        uint64_t path_bad{0};
     };
 
     struct Config {

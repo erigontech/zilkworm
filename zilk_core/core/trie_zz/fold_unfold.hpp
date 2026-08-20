@@ -258,6 +258,12 @@ inline unsigned GridMPT<DeletionEnabled, StateT>::cascade_delete(unsigned depth)
 template <bool DeletionEnabled, class StateT>
 inline void GridMPT<DeletionEnabled, StateT>::fold_line(unsigned depth) {
     auto& grid_line = grid_[depth];
+#ifdef HOST_EXEC
+    // The load-bearing case for unit 17: a line being folded has diverged from
+    // the current search key, so its path is exactly what search_nibbles_ can
+    // no longer tell us. Checked before the fold mutates the grid.
+    if (grid_line.parent_depth != 0xFF) check_path_(depth);
+#endif
     if (grid_line.parent_depth == 0xFF) {  // Phantom line
         // Popped once it is the last line (see delete_line); one in the middle stays until then, as popping
         // here would take a live line from the end.
@@ -778,6 +784,9 @@ inline UnfoldResult GridMPT<DeletionEnabled, StateT>::unfold_slot(unsigned slot)
         copy32_to_aligned(ck, hs);
 #else
         std::memcpy(ck, hs, 32);
+#endif
+#ifdef HOST_EXEC
+        check_path_(depth_);
 #endif
         auto rlp_opt = state_->find_node_rlp(ck, [this]() noexcept {
             return kprefix::SnapRequest{snap_ && search_nib_cursor_ < 63 ? search_nibbles_[search_nib_cursor_ + 1]

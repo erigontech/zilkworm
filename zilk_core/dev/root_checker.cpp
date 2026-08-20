@@ -379,6 +379,14 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
             const bytes32 walked = storage_trie.calc_root_from_updates(
                 std::span<const mpt::TrieNodeFlat* const>{order.data(), order.size()});
             out.missing_nodes += storage_trie.missing_count();
+#ifdef HOST_EXEC
+            {
+                const auto& ps = storage_trie.path_stats();
+                out.path_checks += ps.checks;
+                out.path_mismatch += ps.len_mismatch;
+                out.path_bad_walk += ps.bad_walk + ps.key_len_bad;
+            }
+#endif
             // A failed walk binds none of the slots.
             if (storage_trie.failed()) [[unlikely]] {
                 sys_println("ERROR: storage trie walk failed");
@@ -530,6 +538,15 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
 #endif
     auto new_root = acc_trie.calc_root_from_updates({acc_updates.data(), acc_updates.size()});
     out.missing_nodes += acc_trie.missing_count();
+#ifdef HOST_EXEC
+    {
+        const auto& ps = acc_trie.path_stats();
+        out.path_checks += ps.checks;
+        out.path_mismatch += ps.len_mismatch;
+        out.path_bad_walk += ps.bad_walk + ps.key_len_bad;
+    }
+#endif
+
     out.computed_root = new_root;
     sys_println(("New Root: " + to_hex(new_root)).c_str());
     // A failed walk returns a zero root, which would match a header committing to one.

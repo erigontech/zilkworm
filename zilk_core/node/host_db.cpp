@@ -395,6 +395,15 @@ std::optional<evmc::bytes32> HostDb::get_canonical(const Txn& t, uint64_t n) con
     return h;
 }
 
+std::optional<Bytes> HostDb::get_witness(const Txn& t, uint64_t n) const {
+    uint8_t kb[8];
+    put_be64(n, kb);
+    MDBX_val k = val(kb, 8), v{};
+    if (mdbx_get(t.raw(), witness_, &k, &v) != MDBX_SUCCESS) return std::nullopt;
+    const ByteView vv = view(v);
+    return Bytes{vv.data(), vv.size()};
+}
+
 Meta HostDb::get_meta(const Txn& t) const {
     Meta m{};
     auto get = [&](const char* name, void* dst, size_t n) {

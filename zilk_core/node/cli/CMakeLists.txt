@@ -18,3 +18,8 @@ endif()
 target_link_libraries(
   z6m_replay_block PRIVATE ${ZILK_REPLAY_LIBS} nlohmann_json::nlohmann_json
 )
+
+add_executable(z6m_witness_service "service.cpp")
+target_link_libraries(
+  z6m_witness_service PRIVATE ${ZILK_REPLAY_LIBS} nlohmann_json::nlohmann_json
+)
