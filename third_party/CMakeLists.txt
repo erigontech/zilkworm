@@ -178,5 +178,48 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/evmone/lib/
   FILES_MATCHING PATTERN "*.h"
 )
 
+# ---- libmdbx (host-execution node only) -----------------------------------
+# Source: erigontech/mdbx-go, mdbxdist/ -- the amalgamated libmdbx distribution
+# Erigon and Silkworm ship in production, pinned to the same revision Silkworm
+# uses (aab789d, libmdbx 0.12.9.16). Chosen over upstream because the canonical
+# repo has moved off GitHub and the remaining GitHub redirect now points at a
+# third-party fork; this mirror is maintained inside the same ecosystem.
+#
+# Deliberately built here rather than under zilk_core/: third_party/ is added
+# before compiler_warnings.cmake, so mdbx's C sources are not subjected to the
+# project's -Werror -Wall -Wextra -pedantic set.
+#
+# Gated on ZILK_HOST_EXEC so the guest build never acquires the dependency
+# (tools/lint/check_layering.sh enforces the other half of that rule).
+if(ZILK_HOST_EXEC)
+  set(MDBX_ENABLE_TESTS OFF)
+  set(MDBX_BUILD_TOOLS OFF)
+  set(MDBX_INSTALL_STATIC ON)
+  set(MDBX_BUILD_SHARED_LIBRARY OFF)
+
+  # mdbxdist/CMakeLists.txt is chatty at STATUS level.
+  if(NOT CMAKE_MESSAGE_LOG_LEVEL)
+    set(MDBX_LOG_LEVEL_EMPTY YES)
+    set(CMAKE_MESSAGE_LOG_LEVEL NOTICE)
+  endif()
+
+  add_subdirectory(mdbx-go/mdbxdist)
+
+  if(MDBX_LOG_LEVEL_EMPTY)
+    unset(CMAKE_MESSAGE_LOG_LEVEL)
+  endif()
+
+  # Matches Silkworm's glue: mdbx's C++ header uses CONSTEXPR_ASSERT.
+  target_compile_definitions(mdbx-static PUBLIC CONSTEXPR_ASSERT=assert)
+
+  # mdbx performs deliberate unaligned loads on architectures that allow them,
+  # which UBSAN's alignment check reports on every run. Silencing it here keeps
+  # the sanitizer job actionable -- reports from mdbx would otherwise drown
+  # anything our own code does. Scoped to this target only.
+  if(CMAKE_CXX_FLAGS MATCHES "sanitize")
+    target_compile_options(mdbx-static PRIVATE -fno-sanitize=alignment)
+  endif()
+endif()
+
 # EEST MFBD fixtures root. Populated by `make eest-mfbd-build` or by CI's cache + bulk-convert step.
 set(EEST_MFBD_DIR "" CACHE PATH "EEST MFBD fixtures root")

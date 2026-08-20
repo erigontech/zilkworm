@@ -1,0 +1,590 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Unit tests for HostDb (impl unit 01 §1.8) and the node-store refcount GC
+// (impl unit 02 §2.7).
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <filesystem>
+#include <random>
+#include <thread>
+#include <string>
+
+#include <zilk_core/core/common_zz/mphf_map.hpp>
+#include <zilk_core/core/state_zz/direct_state.hpp>
+#include <zilk_core/node/host_db.hpp>
+
+using namespace zilkworm::host;
+using zilkworm::Account;
+using silkworm::ByteView;
+using silkworm::Bytes;
+
+namespace {
+
+//! Unique temp path per test, removed on scope exit.
+struct TempDb {
+    std::filesystem::path path;
+    explicit TempDb(const char* tag) {
+        static std::atomic<int> seq{0};
+        path = std::filesystem::temp_directory_path() /
+               ("z6m_hostdb_" + std::string{tag} + "_" + std::to_string(seq++) + ".mdbx");
+        cleanup();
+    }
+    ~TempDb() { cleanup(); }
+    void cleanup() const {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        std::filesystem::remove(path.string() + "-lck", ec);
+    }
+    std::unique_ptr<HostDb> open() const {
+        HostDb::Options o{};
+        o.map_size = 256ull << 20;  // tests do not need 2 TB of address space
+        o.retention = 8;
+        auto db = HostDb::open(path, o);
+        REQUIRE(db.has_value());
+        return std::move(*db);
+    }
+};
+
+evmc::address addr_of(uint8_t n) {
+    evmc::address a{};
+    a.bytes[19] = n;
+    a.bytes[0] = static_cast<uint8_t>(n * 7 + 1);
+    return a;
+}
+evmc::bytes32 h32(uint8_t n) {
+    evmc::bytes32 h{};
+    for (int i = 0; i < 32; ++i) h.bytes[i] = static_cast<uint8_t>(n + i);
+    return h;
+}
+evmc::bytes32 keccak_of(ByteView v) {
+    return std::bit_cast<evmc::bytes32>(silkworm::keccak256(v).bytes);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------- AccountRow
+
+TEST_CASE("AccountRow encoding round-trips", "[node][hostdb]") {
+    auto roundtrip = [](const AccountRow& in) {
+        uint8_t buf[kAccountRowMaxEncoded];
+        const size_t n = encode(in, buf);
+        REQUIRE(n <= kAccountRowMaxEncoded);
+        auto out = decode_account_row(ByteView{buf, n});
+        REQUIRE(out.has_value());
+        CHECK(*out == in);
+        return n;
+    };
+
+    SECTION("empty EOA costs one byte") {
+        AccountRow a{};
+        CHECK(roundtrip(a) == 1);  // bitmap only: every field at its default
+    }
+    SECTION("EOA with small balance stays tiny") {
+        AccountRow a{};
+        a.nonce = 3;
+        a.balance = intx::uint256{1000000000000000000ull};
+        // I-1: far below the 104 bytes a fixed layout would cost.
+        CHECK(roundtrip(a) <= 14);
+    }
+    SECTION("contract carries both hashes") {
+        AccountRow a{};
+        a.nonce = 1;
+        a.balance = 1;
+        a.code_hash = h32(9);
+        a.storage_root = h32(3);
+        CHECK(roundtrip(a) >= 64);
+    }
+    SECTION("zero nonce and balance are distinct from absent") {
+        AccountRow a{};
+        a.code_hash = h32(1);
+        roundtrip(a);
+    }
+    SECTION("max values") {
+        AccountRow a{};
+        a.nonce = UINT64_MAX;
+        a.balance = ~intx::uint256{0};
+        a.code_hash = h32(255);
+        a.storage_root = h32(128);
+        roundtrip(a);
+    }
+    SECTION("encoding is canonical") {
+        AccountRow a{};
+        a.nonce = 7;
+        a.balance = 42;
+        uint8_t b1[kAccountRowMaxEncoded], b2[kAccountRowMaxEncoded];
+        const size_t n1 = encode(a, b1);
+        const size_t n2 = encode(a, b2);
+        REQUIRE(n1 == n2);
+        CHECK(std::memcmp(b1, b2, n1) == 0);
+    }
+    SECTION("corrupt input is rejected, not guessed at") {
+        CHECK_FALSE(decode_account_row(ByteView{}).has_value());
+        const uint8_t reserved_bits[1]{0xF0};
+        CHECK_FALSE(decode_account_row(ByteView{reserved_bits, 1}).has_value());
+        const uint8_t truncated[2]{0x01, 0x08};  // claims 8 nonce bytes, supplies none
+        CHECK_FALSE(decode_account_row(ByteView{truncated, 2}).has_value());
+        const uint8_t trailing[3]{0x00, 0xAA, 0xBB};  // bitmap says nothing follows
+        CHECK_FALSE(decode_account_row(ByteView{trailing, 3}).has_value());
+    }
+}
+
+TEST_CASE("AccountRow::to_pod stamps the pre-block leaf RLP", "[node][hostdb][seam-a]") {
+    // Seam A (impl §15.2): unit 03 stamps acc_rlp_buf at load time and unit 05
+    // reads it as the update's initial value long after execution mutated the
+    // record. If this ever stops matching what the witness path produces, the
+    // symptom is "Pre value mismatch in existing leaf" pointing at GridMPT.
+    AccountRow row{};
+    row.nonce = 5;
+    row.balance = intx::uint256{123456789};
+    row.code_hash = h32(11);
+    row.storage_root = h32(22);
+
+    const auto a = addr_of(3);
+    const Account pod = row.to_pod(a);
+
+    CHECK(pod.nonce == 5);
+    CHECK_FALSE(pod.deleted);
+    CHECK_FALSE(pod.modified);
+    CHECK(pod.slot_count == 0);
+    CHECK(std::memcmp(pod.addr, a.bytes, 20) == 0);
+    CHECK(pod.acc_rlp_len > 0);
+
+    // The stamped buffer must equal a fresh encoding of the same account.
+    Account fresh{};
+    std::memcpy(fresh.addr, a.bytes, 20);
+    fresh.nonce = row.nonce;
+    std::memcpy(fresh.balance, &row.balance, 32);  // native-endian, see host_types.cpp
+    std::memcpy(fresh.code_hash, row.code_hash.bytes, 32);
+    std::memcpy(fresh.storage_root, row.storage_root.bytes, 32);
+    const uint8_t n = fresh.rlp_into_cache(row.storage_root);
+    REQUIRE(n == pod.acc_rlp_len);
+    CHECK(std::memcmp(fresh.acc_rlp_buf, pod.acc_rlp_buf, n) == 0);
+
+    CHECK(AccountRow::from_pod(pod) == row);
+}
+
+// ------------------------------------------------------------------ flat state
+
+TEST_CASE("accounts and storage round-trip through mdbx", "[node][hostdb]") {
+    TempDb tmp{"flat"};
+    auto db = tmp.open();
+
+    const auto a1 = addr_of(1), a2 = addr_of(2);
+    AccountRow r1{};
+    r1.nonce = 9;
+    r1.balance = intx::uint256{7};
+
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->put_account(*w, a1, r1).has_value());
+        REQUIRE(db->put_storage(*w, a1, h32(1), h32(100)).has_value());
+        REQUIRE(db->put_storage(*w, a1, h32(2), h32(200)).has_value());
+        REQUIRE(db->put_storage(*w, a2, h32(1), h32(30)).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+
+    auto r = db->begin_read();
+
+    REQUIRE(r.has_value());
+    REQUIRE(r.has_value());
+    CHECK(db->get_account(*r, a1) == r1);
+    CHECK_FALSE(db->get_account(*r, a2).has_value());
+    CHECK(db->get_storage(*r, a1, h32(1)) == h32(100));
+    CHECK(db->get_storage(*r, a1, h32(2)) == h32(200));
+    CHECK_FALSE(db->get_storage(*r, a1, h32(3)).has_value());
+
+    // DUPSORT keeps one account's slots contiguous and in slot order, which the
+    // snapshot export depends on.
+    const auto slots = db->storage_of(*r, a1);
+    REQUIRE(slots.size() == 2);
+    CHECK(slots[0].first == h32(1));
+    CHECK(slots[1].first == h32(2));
+}
+
+TEST_CASE("a zero storage write erases the row", "[node][hostdb]") {
+    TempDb tmp{"zero"};
+    auto db = tmp.open();
+    const auto a = addr_of(4);
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->put_storage(*w, a, h32(1), h32(50)).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->put_storage(*w, a, h32(1), evmc::bytes32{}).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    auto r = db->begin_read();
+    REQUIRE(r.has_value());
+    // I-2: never a row of zeros -- a zero value is an absent row.
+    CHECK_FALSE(db->get_storage(*r, a, h32(1)).has_value());
+    CHECK(db->storage_of(*r, a).empty());
+}
+
+TEST_CASE("storage values are stored trimmed but read back padded", "[node][hostdb]") {
+    TempDb tmp{"trim"};
+    auto db = tmp.open();
+    const auto a = addr_of(5);
+    evmc::bytes32 small{};
+    small.bytes[31] = 0x2a;  // 42, one significant byte
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->put_storage(*w, a, h32(1), small).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    auto r = db->begin_read();
+    REQUIRE(r.has_value());
+    CHECK(db->get_storage(*r, a, h32(1)) == small);
+}
+
+TEST_CASE("code is content-addressed and insert-only", "[node][hostdb]") {
+    TempDb tmp{"code"};
+    auto db = tmp.open();
+    const Bytes code{0x60, 0x60, 0x60, 0x40};
+    const auto ch = keccak_of(code);
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->put_code(*w, ch, code).has_value());
+        // I-4: a second put of the same hash is a no-op, never an overwrite.
+        REQUIRE(db->put_code(*w, ch, code).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    auto r = db->begin_read();
+    REQUIRE(r.has_value());
+    auto got = db->get_code(*r, ch);
+    REQUIRE(got.has_value());
+    CHECK(Bytes{got->data(), got->size()} == code);
+}
+
+// ------------------------------------------------------------------ node store
+
+TEST_CASE("node key8 matches the witness MPHF fingerprint", "[node][hostdb][gc]") {
+    // If these ever diverge, the host store and the witness node_store stop
+    // agreeing on what a node key is (impl unit 02 §2.7).
+    std::mt19937_64 rng{12345};
+    for (int i = 0; i < 64; ++i) {
+        evmc::bytes32 h{};
+        for (int b = 0; b < 32; ++b) h.bytes[b] = static_cast<uint8_t>(rng());
+        CHECK(HostDb::node_key8(h) == zilkworm::hash_key8(h));
+    }
+}
+
+TEST_CASE("node link and unlink maintain a refcount", "[node][hostdb][gc]") {
+    TempDb tmp{"nodes"};
+    auto db = tmp.open();
+    const Bytes rlp{0xf8, 0x44, 0x01, 0x02, 0x03};
+    const auto h = keccak_of(rlp);
+
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->node_link(*w, h, rlp).has_value());
+        REQUIRE(db->node_link(*w, h, rlp).has_value());  // shared subtree
+        REQUIRE(w->commit().has_value());
+    }
+    {
+        auto r = db->begin_read();
+        REQUIRE(r.has_value());
+        CHECK(db->node_refcount(*r, h) == 2u);
+        auto got = db->get_node(*r, h);
+        REQUIRE(got.has_value());
+        CHECK(Bytes{got->data(), got->size()} == rlp);
+    }
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->node_unlink(*w, 10, h).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    {
+        auto r = db->begin_read();
+        REQUIRE(r.has_value());
+        CHECK(db->node_refcount(*r, h) == 1u);
+        CHECK(db->get_node(*r, h).has_value());  // still live
+    }
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->node_unlink(*w, 11, h).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    {
+        auto r = db->begin_read();
+        REQUIRE(r.has_value());
+        CHECK(db->node_refcount(*r, h) == 0u);
+        // Refcount zero is NOT deletion: nothing inside the retention window
+        // goes away, which is what keeps unwind free and in-window witnesses
+        // servable.
+        CHECK(db->get_node(*r, h).has_value());
+    }
+}
+
+TEST_CASE("unlinking an unknown node is not an error", "[node][hostdb][gc]") {
+    // Normal: the overwritten child may be embedded, or predate a compaction.
+    TempDb tmp{"unlink-miss"};
+    auto db = tmp.open();
+    auto w = db->begin_write();
+    REQUIRE(w.has_value());
+    CHECK(db->node_unlink(*w, 1, h32(77)).has_value());
+}
+
+TEST_CASE("the sweeper deletes only nodes still at refcount zero", "[node][hostdb][gc]") {
+    TempDb tmp{"sweep"};
+    auto db = tmp.open();
+    const Bytes rlp_a{0x01, 0x02, 0x03, 0x04, 0x05};
+    const Bytes rlp_b{0x0a, 0x0b, 0x0c, 0x0d, 0x0e};
+    const auto ha = keccak_of(rlp_a), hb = keccak_of(rlp_b);
+
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->node_link(*w, ha, rlp_a).has_value());
+        REQUIRE(db->node_link(*w, hb, rlp_b).has_value());
+        REQUIRE(db->node_unlink(*w, 5, ha).has_value());  // -> 0, candidate at block 5
+        REQUIRE(db->node_unlink(*w, 5, hb).has_value());  // -> 0, candidate at block 5
+        REQUIRE(w->commit().has_value());
+    }
+    {
+        // hb comes back before the sweep: two accounts with identical storage
+        // subtries genuinely share nodes, so the candidate list is only a hint
+        // and the refcount at sweep time is the decision.
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->node_link(*w, hb, rlp_b).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        auto n = db->sweep(*w, /*horizon=*/10);
+        REQUIRE(n.has_value());
+        CHECK(*n == 1);  // only ha
+        REQUIRE(w->commit().has_value());
+    }
+    auto r = db->begin_read();
+    REQUIRE(r.has_value());
+    CHECK_FALSE(db->get_node(*r, ha).has_value());
+    CHECK(db->get_node(*r, hb).has_value());
+}
+
+TEST_CASE("the sweeper respects the horizon", "[node][hostdb][gc]") {
+    TempDb tmp{"horizon"};
+    auto db = tmp.open();
+    const Bytes rlp{0x11, 0x22, 0x33, 0x44};
+    const auto h = keccak_of(rlp);
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->node_link(*w, h, rlp).has_value());
+        REQUIRE(db->node_unlink(*w, 100, h).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        auto n = db->sweep(*w, /*horizon=*/99);  // candidate is newer than the horizon
+        REQUIRE(n.has_value());
+        CHECK(*n == 0);
+        REQUIRE(w->commit().has_value());
+    }
+    auto r = db->begin_read();
+    REQUIRE(r.has_value());
+    CHECK(db->get_node(*r, h).has_value());
+}
+
+// -------------------------------------------------------------- commit/unwind
+
+namespace {
+
+BlockWriteSet make_block(uint64_t n, const evmc::address& a, const AccountRow& row,
+                         const evmc::bytes32& slot, const evmc::bytes32& value,
+                         std::optional<AccountRow> pre_account,
+                         const evmc::bytes32& pre_value) {
+    BlockWriteSet s{};
+    s.number = n;
+    s.block_hash = h32(static_cast<uint8_t>(n));
+    s.state_root = h32(static_cast<uint8_t>(n + 100));
+    s.header.number = n;
+    s.header.state_root = s.state_root;
+    s.accounts.emplace_back(a, row);
+    s.storage.emplace_back(a, slot, value);
+    s.undo.accounts.emplace_back(a, pre_account);
+    s.undo.storage.emplace_back(a, slot, pre_value);
+    return s;
+}
+
+}  // namespace
+
+TEST_CASE("commit_block advances the head atomically", "[node][hostdb]") {
+    TempDb tmp{"commit"};
+    auto db = tmp.open();
+    const auto a = addr_of(6);
+
+    AccountRow r1{};
+    r1.nonce = 1;
+    r1.balance = 10;
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        auto s = make_block(1, a, r1, h32(1), h32(11), std::nullopt, evmc::bytes32{});
+        REQUIRE(db->commit_block(*w, s).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    auto r = db->begin_read();
+    REQUIRE(r.has_value());
+    const Meta m = db->get_meta(*r);
+    CHECK(m.head == 1);
+    CHECK(m.head_hash == h32(1));
+    CHECK(db->get_account(*r, a) == r1);
+    CHECK(db->get_storage(*r, a, h32(1)) == h32(11));
+    CHECK(db->get_canonical(*r, 1) == h32(1));
+}
+
+TEST_CASE("commit_block refuses a gap in the chain", "[node][hostdb]") {
+    TempDb tmp{"gap"};
+    auto db = tmp.open();
+    const auto a = addr_of(7);
+    AccountRow r1{};
+    r1.nonce = 1;
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        auto s = make_block(1, a, r1, h32(1), h32(11), std::nullopt, evmc::bytes32{});
+        REQUIRE(db->commit_block(*w, s).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    auto w = db->begin_write();
+    REQUIRE(w.has_value());
+    // I-3: the pipeline must unwind first; commit_block will not paper over it.
+    auto s = make_block(3, a, r1, h32(1), h32(11), r1, h32(11));
+    CHECK_FALSE(db->commit_block(*w, s).has_value());
+}
+
+TEST_CASE("unwind_to restores the pre-block state", "[node][hostdb][seam-b]") {
+    TempDb tmp{"unwind"};
+    auto db = tmp.open();
+    const auto a = addr_of(8);
+
+    AccountRow r1{};
+    r1.nonce = 1;
+    r1.balance = 100;
+    AccountRow r2{};
+    r2.nonce = 2;
+    r2.balance = 200;
+
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        auto s = make_block(1, a, r1, h32(1), h32(11), std::nullopt, evmc::bytes32{});
+        REQUIRE(db->commit_block(*w, s).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        // Block 2's undo carries block 1's values -- the recorder's pre-values.
+        auto s = make_block(2, a, r2, h32(1), h32(22), r1, h32(11));
+        REQUIRE(db->commit_block(*w, s).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    {
+        auto r = db->begin_read();
+        REQUIRE(r.has_value());
+        CHECK(db->get_account(*r, a) == r2);
+        CHECK(db->get_storage(*r, a, h32(1)) == h32(22));
+    }
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->unwind_to(*w, 1).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    auto r = db->begin_read();
+    REQUIRE(r.has_value());
+    CHECK(db->get_meta(*r).head == 1);
+    CHECK(db->get_account(*r, a) == r1);
+    CHECK(db->get_storage(*r, a, h32(1)) == h32(11));
+    CHECK_FALSE(db->get_canonical(*r, 2).has_value());
+}
+
+TEST_CASE("unwind_to refuses to go deeper than retention", "[node][hostdb]") {
+    TempDb tmp{"deep"};
+    auto db = tmp.open();  // retention = 8 in TempDb::open
+    const auto a = addr_of(9);
+    AccountRow row{};
+    for (uint64_t n = 1; n <= 20; ++n) {
+        row.nonce = n;
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        auto s = make_block(n, a, row, h32(1), h32(static_cast<uint8_t>(n)),
+                            n == 1 ? std::nullopt : std::optional<AccountRow>{row},
+                            h32(static_cast<uint8_t>(n - 1)));
+        REQUIRE(db->commit_block(*w, s).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    auto w = db->begin_write();
+    REQUIRE(w.has_value());
+    // Beyond the window the undo records are gone; resync rather than guess.
+    CHECK_FALSE(db->unwind_to(*w, 2).has_value());
+}
+
+TEST_CASE("readers see a consistent snapshot across a concurrent write",
+          "[node][hostdb]") {
+    // MDBX binds a transaction to its thread (sticky threads), so a reader and
+    // a writer must live on different threads -- which is exactly the
+    // production shape: the pipeline owns the sole writer, RPC handlers take
+    // readers. HostDb deliberately keeps that constraint rather than setting
+    // MDBX_NOSTICKYTHREADS.
+    TempDb tmp{"mvcc"};
+    auto db = tmp.open();
+    const auto a = addr_of(10);
+
+    AccountRow r1{};
+    r1.nonce = 1;
+    {
+        std::thread writer{[&] {
+            auto w = db->begin_write();
+            REQUIRE(w.has_value());
+            REQUIRE(db->put_account(*w, a, r1).has_value());
+            REQUIRE(w->commit().has_value());
+        }};
+        writer.join();
+    }
+
+    auto snapshot = db->begin_read();  // pinned before the next write lands
+    REQUIRE(snapshot.has_value());
+
+    AccountRow r2{};
+    r2.nonce = 2;
+    {
+        std::thread writer{[&] {
+            auto w = db->begin_write();
+            REQUIRE(w.has_value());
+            REQUIRE(db->put_account(*w, a, r2).has_value());
+            REQUIRE(w->commit().has_value());
+        }};
+        writer.join();
+    }
+
+    // The pinned snapshot still sees the old value: this is what lets an RPC
+    // thread serve a witness for block N while the pipeline commits N+1.
+    CHECK(db->get_account(*snapshot, a) == r1);
+
+    std::optional<AccountRow> after;
+    std::thread reader{[&] {
+        auto fresh = db->begin_read();
+        REQUIRE(fresh.has_value());
+        after = db->get_account(*fresh, a);
+    }};
+    reader.join();
+    CHECK(after == r2);
+}

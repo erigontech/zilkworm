@@ -25,9 +25,11 @@
 #include <zilk_core/core/common_zz/keccak_prefix.hpp>
 #include <zilk_core/core/common_zz/mphf_map.hpp>
 #include <zilk_core/core/state/block_state.hpp>
+#include <zilk_core/core/state_zz/host_backend.hpp>
 #include <zilk_core/core/state_zz/pre_state.hpp>
 #include <zilk_core/core/types_zz/account.hpp>
 #include <zilk_core/core/types_zz/flat_kv.hpp>
+#include <zilk_core/core/common/util.hpp>
 #include <zilk_core/print.hpp>
 
 // CMake option; default only for out-of-tree parses.
@@ -166,7 +168,14 @@ class DirectState : public BlockState {
     // which hash_maps.hpp does not promise of FlatHashMap.
     static_assert(std::is_same_v<FlatHashMap<evmc::address, Account>,
                                  std::unordered_map<evmc::address, Account>>);
+#ifdef HOST_EXEC
+    // Mutable on the host path for the same reason created_accounts_ already
+    // is: a const read that misses the overlay falls through to the DB and
+    // materializes what it found. The observation is logically const.
+    mutable FlatHashMap<evmc::address, FlatHashMap<evmc::bytes32, evmc::bytes32>> overflow_slots_;
+#else
     FlatHashMap<evmc::address, FlatHashMap<evmc::bytes32, evmc::bytes32>> overflow_slots_;
+#endif
     // Deleting an account or deploying code to it wipes its storage, so the post-state holds none of
     // the slots the witness carried for it, yet the block can have read them first: check_root still
     // binds them to the pre-state.
@@ -195,6 +204,38 @@ class DirectState : public BlockState {
     // 512 or 528). A member added here should keep the size a multiple of 16 (the static_assert after the
     // class checks it), or be measured. The two flags above take 2 of its 8 bytes.
     [[maybe_unused]] uint8_t ancestors_pad_[6]{};
+
+#ifdef HOST_EXEC
+    // Host-execution backing. Null in the guest, and null on any host path that
+    // still runs from a witness blob. See temp/impl/03-direct-state-hostexec.md.
+    const HostBackend* db_{nullptr};
+    WitnessSink* recorder_{nullptr};
+
+    // Addresses the DB confirmed exist. check_root uses this to decide whether
+    // an overlay record needs an `initial` value (unit 05 §5.3a).
+    mutable FlatHashSet<evmc::address> db_resident_;
+
+    // Addresses already looked up, hit or miss. Not redundant with
+    // db_resident_: without it a miss would re-query mdbx on every access, and
+    // re-record, because revive_if_deleted can clear the `deleted` marker that
+    // would otherwise make lookup_account_ find the record.
+    mutable FlatHashSet<evmc::address> db_probed_;
+
+    // Pre-block slot values, including zeros. Zeros matter: a read of an absent
+    // slot is still a read that must be provable, and the zero-write rule in
+    // set_storage_slot keys off "was this slot non-zero before?".
+    mutable FlatHashMap<evmc::address, FlatHashMap<evmc::bytes32, evmc::bytes32>> db_initial_slots_;
+    mutable FlatHashMap<evmc::address, FlatHashSet<evmc::bytes32>> db_probed_slots_;
+
+    // Owns code for the block: a mdbx view dies with its transaction, and
+    // evmone expects the bytes to outlive the call.
+    mutable FlatHashMap<evmc::bytes32, Bytes> host_code_cache_;
+
+    // Set while iterating created_accounts_, to stop a lazy DB load from
+    // inserting mid-iteration.
+    mutable bool host_no_load_{false};
+    mutable std::vector<evmc::bytes32> missing_node_hashes_;
+#endif
 
     bool multi_block_{false};
     // Journal only used for multi-block cases
@@ -459,6 +500,68 @@ class DirectState : public BlockState {
 
     void set_multi_block(bool v) noexcept { multi_block_ = v; }
 
+#ifdef HOST_EXEC
+    //! Attach the DB and the recorder for one block.
+    void attach_host(const HostBackend& db, WitnessSink& rec) noexcept {
+        db_ = &db;
+        recorder_ = &rec;
+        multi_block_ = true;  // the change journal IS the write set on this path
+    }
+
+    //! Clear every per-block overlay, keeping capacity. Anything added to the
+    //! HOST_EXEC member block above must be cleared here; ASAN in the
+    //! host-debug CI job is what catches a forgotten one.
+    void reset_for_block() noexcept {
+        created_accounts_.clear();
+        overflow_slots_.clear();
+        created_code_.clear();
+        created_code_collisions_.clear();
+        touched_.clear();
+        wiped_storage_.clear();
+        absent_reads_.clear();
+        db_resident_.clear();
+        db_probed_.clear();
+        db_initial_slots_.clear();
+        db_probed_slots_.clear();
+        host_code_cache_.clear();
+        missing_node_hashes_.clear();
+        clear_change_journal();
+    }
+
+    bool is_db_resident(const evmc::address& a) const noexcept {
+        return db_resident_.contains(a);
+    }
+
+    const FlatHashMap<evmc::bytes32, evmc::bytes32>*
+    db_initial_slots_for(const evmc::address& a) const noexcept {
+        const auto it = db_initial_slots_.find(a);
+        return it == db_initial_slots_.end() ? nullptr : &it->second;
+    }
+
+    bool host_backed() const noexcept { return db_ != nullptr; }
+
+    const std::vector<evmc::bytes32>& missing_node_hashes() const noexcept {
+        return missing_node_hashes_;
+    }
+
+    //! RAII guard for a created_accounts_ iteration.
+    struct NoLoadScope {
+        const DirectState& s;
+        explicit NoLoadScope(const DirectState& st) noexcept : s{st} { s.host_no_load_ = true; }
+        ~NoLoadScope() { s.host_no_load_ = false; }
+    };
+
+    //! Bytecode created during this block, keyed by code hash. The write set
+    //! needs it; nothing else does.
+    const FlatHashMap<uint64_t, CreatedCodeEntry>& created_code() const noexcept {
+        return created_code_;
+    }
+    const FlatHashMap<evmc::bytes32, std::vector<uint8_t>>&
+    created_code_collisions() const noexcept {
+        return created_code_collisions_;
+    }
+#endif
+
     void journal_address_changed(const evmc::address& a) {
         if (!multi_block_) return;
         changed_addresses_journal_.insert(a);
@@ -624,6 +727,30 @@ DirectState::find_node_rlp_impl(const uint8_t (&node_hash)[32], [[maybe_unused]]
         }
         return ByteView{b->data() + FlatKv::kPayloadOffset, b->size() - FlatKv::kPayloadOffset};
     }
+#ifdef HOST_EXEC
+    // Every hit here is a pre-block node: one created during this block is
+    // folded into its parent as a hash and never unfolded from the store again.
+    // So "every DB node read" == "every pre-block node the walk needed", with
+    // no filtering and no post-pass. That equality is what makes the witness
+    // complete by construction (design §5.2).
+    if (db_ != nullptr) {
+        const auto& nh = *reinterpret_cast<const evmc::bytes32*>(node_hash);
+        if (auto v = db_->get_node(nh)) {
+            if (recorder_ != nullptr) recorder_->note_node(nh, *v);
+            return v;
+        }
+        // A node the traversal needs that the store does not have. On a full
+        // host DB this cannot happen; when it does, the hash is the only useful
+        // diagnostic, so record it rather than only counting it.
+        if (missing_node_hashes_.size() < 32) {
+            missing_node_hashes_.push_back(nh);
+            // Printed at the point of the miss, not on return: a missing node
+            // can leave the grid in a state the release build does not survive.
+            sys_println(std::string{"{\"missing_node\":\""} +
+                        silkworm::to_hex(nh) + "\"}");
+        }
+    }
+#endif
     return std::nullopt;
 }
 
@@ -644,6 +771,32 @@ DirectState::read_code(const Account& pa) const noexcept {
 
     if (std::memcmp(pa.code_hash, kEmptyHash.bytes, 32) == 0)
         return {};
+
+#ifdef HOST_EXEC
+    // An account read from the DB carries no witness code (code_store_len 0): its body comes from the DB.
+    // The system contracts (EIP-4788/2935/7002/7251) reach an account only
+    // through its code, so a code read may be the only read an account
+    // gets -- and it still has to appear in the witness.
+    if (db_ != nullptr && pa.code_store_len == 0) {
+        const auto& ch = *reinterpret_cast<const evmc::bytes32*>(pa.code_hash);
+        if (const auto it = host_code_cache_.find(ch); it != host_code_cache_.end()) {
+            return ByteView{it->second.data(), it->second.size()};
+        }
+        const ByteView code = db_->get_code(ch);
+        if (!code.empty()) {
+            if (recorder_ != nullptr) recorder_->note_code(ch, code);
+            // Interned: the mdbx view dies with its transaction, and evmone
+            // expects the bytes to outlive the call.
+            auto [ins, _] = host_code_cache_.emplace(ch, Bytes{code.data(), code.size()});
+            return ByteView{ins->second.data(), ins->second.size()};
+        }
+        // An account whose code_hash is non-empty but whose bytecode is
+        // absent means the DB lost it. Empty code here would silently
+        // execute the wrong thing; the caller checks and reports
+        // kWitnessIncomplete (unit 03 §3.8).
+        return {};
+    }
+#endif
 
     // Code is content-addressed: the witness may omit a body that an earlier write in the
     // block already supplied (EIP-7928 code_writes satisfy the read), so look it up by hash
@@ -679,6 +832,25 @@ DirectState::lookup_account_(const evmc::address& addr) const noexcept {
 #if USE_HASH_KEY
     if (const auto* rec = recover_account_from_nodestore(addr)) [[unlikely]] return rec;
 #endif
+#ifdef HOST_EXEC
+    // On the host path the blob is empty, so a miss here is the FIRST touch of
+    // this account -- including through the deliberately NON-materializing
+    // accessors (get_nonce, get_balance, is_empty_account, is_dead), which
+    // resolve via lookup_account_ precisely so they do not insert. That design
+    // is right for the guest, where the blob already holds every account; here
+    // it means a transaction sender whose first read is get_nonce sees nonce 0
+    // and the block dies with kWrongNonce.
+    //
+    // Loading here rather than in each accessor keeps it to one place. The
+    // guard exists because check_root_new_block() and state_root_hash() call
+    // is_deleted()/is_empty_account() WHILE iterating created_accounts_, and an
+    // insert mid-iteration invalidates their iterator. Neither runs on the host
+    // path, but the flag makes that safe rather than merely true today.
+    if (db_ != nullptr && !host_no_load_ && !db_probed_.contains(addr)) {
+        const Account* loaded = materialize_absent_account_(addr);
+        return loaded->deleted ? nullptr : loaded;  // preserve "absent" semantics
+    }
+#endif
     return nullptr;
 }
 
@@ -692,6 +864,13 @@ DirectState::lookup_account_(const evmc::address& addr) noexcept {
 #if USE_HASH_KEY
     if (const auto* rec = recover_account_from_nodestore(addr)) [[unlikely]]
         return const_cast<Account*>(rec);
+#endif
+#ifdef HOST_EXEC
+    // See the const overload for why this fallback exists.
+    if (db_ != nullptr && !host_no_load_ && !db_probed_.contains(addr)) {
+        Account* loaded = materialize_absent_account_(addr);
+        return loaded->deleted ? nullptr : loaded;
+    }
 #endif
     return nullptr;
 }

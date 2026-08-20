@@ -1,0 +1,69 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ports for the host-execution path. Defined in core/ and implemented in node/.
+//
+// temp/impl/00-interfaces.md §0.7 says a core/ header may reference HostDb and
+// WitnessRecorder "only as forward-declared pointers". A forward declaration is
+// enough to *hold* a pointer but not to *call* through one, and direct_state.cpp
+// must call. Abstract interfaces are the resolution that keeps the layering rule
+// intact: core/ owns the port, node/ owns the adapter, and nothing under core/
+// ever includes mdbx.
+//
+// The virtual call sits on the DB-miss path only -- behind it is an mdbx lookup,
+// so the dispatch is free in relative terms. Nothing on the hot path (a blob
+// hit, an overlay hit) goes near it.
+
+#pragma once
+
+#ifdef HOST_EXEC
+
+#include <optional>
+
+#include <evmc/evmc.hpp>
+#include <zilk_core/core/common/bytes.hpp>
+#include <zilk_core/core/types_zz/account.hpp>
+
+namespace zilkworm {
+
+using ::silkworm::ByteView;
+
+//! Read side: serves what the witness blob would have served.
+struct HostBackend {
+    virtual ~HostBackend() = default;
+
+    //! Fills `out` with the account as of the parent block and returns true, or
+    //! returns false if the account does not exist. Implementations must stamp
+    //! out.acc_rlp_buf with the PRE-block leaf RLP (unit 03 §3.3, seam A).
+    virtual bool get_account(const evmc::address&, Account& out) const noexcept = 0;
+
+    //! Pre-block slot value; false when the slot is absent. An absent slot is
+    //! still recorded by the caller: the read has to be provable.
+    virtual bool get_storage(const evmc::address&, const evmc::bytes32& key,
+                             evmc::bytes32& out) const noexcept = 0;
+
+    //! Bytecode by hash. The returned view must stay valid for the block.
+    virtual ByteView get_code(const evmc::bytes32& code_hash) const noexcept = 0;
+
+    //! Trie node by hash. Every hit here is a pre-block node by construction --
+    //! a node created during the block is folded into its parent and never
+    //! unfolded from the store again (unit 04 §4.1).
+    virtual std::optional<ByteView> get_node(const evmc::bytes32&) const noexcept = 0;
+};
+
+//! Capture side. First-write-wins on every method: a second observation of the
+//! same key during a block is a post-write value and must not overwrite the
+//! pre-block one (unit 06 §6.2, seam B).
+struct WitnessSink {
+    virtual ~WitnessSink() = default;
+    virtual void note_account(const evmc::address&, const Account& pre) noexcept = 0;
+    virtual void note_absent_account(const evmc::address&) noexcept = 0;
+    virtual void note_storage(const evmc::address&, const evmc::bytes32& key,
+                              const evmc::bytes32& pre_value) noexcept = 0;
+    virtual void note_code(const evmc::bytes32& code_hash, ByteView) noexcept = 0;
+    virtual void note_node(const evmc::bytes32& hash, ByteView rlp) noexcept = 0;
+};
+
+}  // namespace zilkworm
+
+#endif  // HOST_EXEC

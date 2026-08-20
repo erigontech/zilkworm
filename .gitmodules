@@ -2,3 +2,6 @@
 	path = third_party/evmone
 	url = https://github.com/erigontech/zvm1.git
 	branch = main
+[submodule "third_party/mdbx-go"]
+	path = third_party/mdbx-go
+	url = https://github.com/erigontech/mdbx-go.git

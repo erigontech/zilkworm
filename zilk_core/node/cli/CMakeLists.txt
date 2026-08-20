@@ -1,0 +1,20 @@
+# Copyright 2026 The Zilkworm Authors
+# SPDX-License-Identifier: Apache-2.0
+
+add_executable(z6m_replay_block "replay_block.cpp")
+
+# silkworm_core <-> silkworm_types_zz is an archive cycle, and the ABI guard in
+# host_exec.hpp adds one more edge: flat_bundle.cpp (types_zz) references
+# BuildConfig<>::tag (silkworm_core). GNU ld is single-pass over archives, so the
+# group is required; ld64 resolves globally and does not need it. Same treatment
+# the zilkworm.tests target uses.
+if(APPLE)
+  set(ZILK_REPLAY_LIBS zilk_node silkworm_dev silkworm_core silkworm_types_zz)
+else()
+  set(ZILK_REPLAY_LIBS -Wl,--start-group zilk_node silkworm_dev silkworm_core
+                       silkworm_types_zz -Wl,--end-group)
+endif()
+
+target_link_libraries(
+  z6m_replay_block PRIVATE ${ZILK_REPLAY_LIBS} nlohmann_json::nlohmann_json
+)

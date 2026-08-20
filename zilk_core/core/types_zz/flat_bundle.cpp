@@ -1,6 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <zilk_core/core/common/host_exec.hpp>
 #include "flat_bundle.hpp"
 
 #include <algorithm>
@@ -354,3 +355,12 @@ std::optional<FlatBundle> load_flat_bundle(std::span<uint8_t> blob) {
 }
 
 }  // namespace zilkworm
+
+namespace {
+// Link-time ABI guard: ODR-uses the BuildConfig tag as seen by *this* library.
+// If this translation unit is compiled with a different HOST_EXEC setting than
+// silkworm_core (which defines the tag), the link fails with
+//   undefined reference to `zilkworm::abi::BuildConfig<...>::tag'
+// rather than silently disagreeing about the layout of DirectState.
+[[maybe_unused]] const char* const kAbiGuard = ::zilkworm::abi::build_tag();
+}  // namespace

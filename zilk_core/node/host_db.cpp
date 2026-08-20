@@ -1,0 +1,811 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "host_db.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cstring>
+
+#include <zilk_core/core/common/util.hpp>
+
+namespace zilkworm::host {
+
+namespace {
+
+    constexpr uint32_t kSchemaVersion = 1;
+
+    inline MDBX_val val(const void* p, size_t n) noexcept {
+        return MDBX_val{const_cast<void*>(p), n};
+    }
+    inline MDBX_val val(ByteView v) noexcept { return val(v.data(), v.size()); }
+    inline ByteView view(const MDBX_val& v) noexcept {
+        return ByteView{static_cast<const uint8_t*>(v.iov_base), v.iov_len};
+    }
+
+    // ethash_hash256 has no operator==; compare the bytes.
+    inline bool keccak_is(ByteView data, const evmc::bytes32& expect) noexcept {
+        const auto h = silkworm::keccak256(data);
+        return std::memcmp(h.bytes, expect.bytes, 32) == 0;
+    }
+
+    inline Error map_err(int rc) noexcept {
+        switch (rc) {
+            case MDBX_MAP_FULL:
+            case MDBX_TXN_FULL:
+                return Error::kMapFull;
+            case MDBX_NOTFOUND:
+                return Error::kNotFound;
+            case MDBX_CORRUPTED:
+            case MDBX_PANIC:
+                return Error::kDbCorrupt;
+            default:
+                return Error::kDbIo;
+        }
+    }
+
+    // [refcount:u32][rlp]. Built by append rather than a computed-bound memcpy:
+    // the latter makes GCC reason about a 4 + size() overflow it cannot rule out.
+    inline Bytes make_node_datum(uint32_t refs, ByteView rlp) {
+        Bytes out;
+        out.reserve(4 + rlp.size());
+        const auto* rp = reinterpret_cast<const uint8_t*>(&refs);
+        out.append(rp, rp + 4);
+        out.append(rlp.data(), rlp.size());
+        return out;
+    }
+
+    // Big-endian so lexicographic key order matches numeric order even without
+    // MDBX_INTEGERKEY, which keeps cursor scans and range deletes simple.
+    inline void put_be64(uint64_t v, uint8_t out[8]) noexcept {
+        for (int i = 0; i < 8; ++i) out[i] = static_cast<uint8_t>(v >> ((7 - i) * 8));
+    }
+    inline uint64_t get_be64(const uint8_t in[8]) noexcept {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) v = (v << 8) | in[i];
+        return v;
+    }
+
+    // ---- UndoRecord serialization ------------------------------------------
+    // [u32 n_acc]{ addr[20], u8 present, [u8 len, row...] }
+    // [u32 n_slot]{ addr[20], slot[32], u8 len, value... }
+    void encode_undo(const UndoRecord& u, Bytes& out) {
+        auto push32 = [&](uint32_t v) {
+            uint8_t b[4]{static_cast<uint8_t>(v >> 24), static_cast<uint8_t>(v >> 16),
+                         static_cast<uint8_t>(v >> 8), static_cast<uint8_t>(v)};
+            out.append(b, b + 4);
+        };
+        push32(static_cast<uint32_t>(u.accounts.size()));
+        for (const auto& [addr, row] : u.accounts) {
+            out.append(addr.bytes, addr.bytes + 20);
+            if (row) {
+                out.push_back(1);
+                uint8_t buf[kAccountRowMaxEncoded];
+                const size_t n = encode(*row, buf);
+                out.push_back(static_cast<uint8_t>(n));
+                out.append(buf, buf + n);
+            } else {
+                out.push_back(0);
+            }
+        }
+        push32(static_cast<uint32_t>(u.storage.size()));
+        for (const auto& [addr, slot, value] : u.storage) {
+            out.append(addr.bytes, addr.bytes + 20);
+            out.append(slot.bytes, slot.bytes + 32);
+            const ByteView t = trim_left(ByteView{value.bytes, 32});
+            out.push_back(static_cast<uint8_t>(t.size()));
+            out.append(t.data(), t.data() + t.size());
+        }
+    }
+
+    Result<UndoRecord> decode_undo(ByteView v) {
+        UndoRecord u{};
+        auto need = [&](size_t n) { return v.size() >= n; };
+        auto take = [&](size_t n) {
+            ByteView r = v.substr(0, n);
+            v = v.substr(n);
+            return r;
+        };
+        auto pop32 = [&]() -> uint32_t {
+            const ByteView b = take(4);
+            return (uint32_t{b[0]} << 24) | (uint32_t{b[1]} << 16) | (uint32_t{b[2]} << 8) | b[3];
+        };
+        if (!need(4)) return std::unexpected(Error::kDbCorrupt);
+        uint32_t n = pop32();
+        for (uint32_t i = 0; i < n; ++i) {
+            if (!need(21)) return std::unexpected(Error::kDbCorrupt);
+            evmc::address a{};
+            std::memcpy(a.bytes, take(20).data(), 20);
+            const bool present = take(1)[0] != 0;
+            if (present) {
+                if (!need(1)) return std::unexpected(Error::kDbCorrupt);
+                const size_t len = take(1)[0];
+                if (!need(len)) return std::unexpected(Error::kDbCorrupt);
+                auto row = decode_account_row(take(len));
+                if (!row) return std::unexpected(row.error());
+                u.accounts.emplace_back(a, *row);
+            } else {
+                u.accounts.emplace_back(a, std::nullopt);
+            }
+        }
+        if (!need(4)) return std::unexpected(Error::kDbCorrupt);
+        n = pop32();
+        for (uint32_t i = 0; i < n; ++i) {
+            if (!need(53)) return std::unexpected(Error::kDbCorrupt);
+            evmc::address a{};
+            evmc::bytes32 s{};
+            std::memcpy(a.bytes, take(20).data(), 20);
+            std::memcpy(s.bytes, take(32).data(), 32);
+            const size_t len = take(1)[0];
+            if (len > 32 || !need(len)) return std::unexpected(Error::kDbCorrupt);
+            u.storage.emplace_back(a, s, pad_left32(take(len)));
+        }
+        return u;
+    }
+
+}  // namespace
+
+uint64_t HostDb::node_key8(const evmc::bytes32& h) noexcept {
+    uint64_t k;
+    std::memcpy(&k, h.bytes, 8);
+    return k;  // byte-identical to zilkworm::hash_key8
+}
+
+// ---- Txn -------------------------------------------------------------------
+
+HostDb::Txn::~Txn() { abort(); }
+
+HostDb::Txn::Txn(Txn&& o) noexcept : txn_{o.txn_}, read_only_{o.read_only_} { o.txn_ = nullptr; }
+
+HostDb::Txn& HostDb::Txn::operator=(Txn&& o) noexcept {
+    if (this != &o) {
+        abort();
+        txn_ = o.txn_;
+        read_only_ = o.read_only_;
+        o.txn_ = nullptr;
+    }
+    return *this;
+}
+
+void HostDb::Txn::abort() noexcept {
+    if (txn_ != nullptr) {
+        mdbx_txn_abort(txn_);
+        txn_ = nullptr;
+    }
+}
+
+Result<void> HostDb::Txn::commit() {
+    if (txn_ == nullptr) return std::unexpected(Error::kDbIo);
+    const int rc = mdbx_txn_commit(txn_);
+    txn_ = nullptr;
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+    return {};
+}
+
+// ---- open / close ----------------------------------------------------------
+
+Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
+                                             const Options& opts) {
+    auto db = std::unique_ptr<HostDb>(new HostDb());
+    db->opts_ = opts;
+
+    int rc = mdbx_env_create(&db->env_);
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+
+    // Named sub-DBs need the limit set BEFORE open, and MDBX_CREATE is only
+    // legal on a named DBI -- passing it for the unnamed main DBI crashes.
+    rc = mdbx_env_set_option(db->env_, MDBX_opt_max_db, 16);
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+    rc = mdbx_env_set_option(db->env_, MDBX_opt_max_readers, opts.max_readers);
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+
+    rc = mdbx_env_set_geometry(db->env_,
+                               /*size_lower*/ -1,
+                               /*size_now*/ -1,
+                               /*size_upper*/ static_cast<intptr_t>(opts.map_size),
+                               /*growth_step*/ -1,
+                               /*shrink_threshold*/ -1,
+                               /*pagesize*/ -1);
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+
+    unsigned flags = MDBX_NOSUBDIR;
+    if (opts.read_only) {
+        flags |= MDBX_RDONLY;
+    } else {
+        // A crash costs re-execution of at most sync_every blocks, which the
+        // canonical head and the undo journal make recoverable.
+        flags |= MDBX_SAFE_NOSYNC;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    rc = mdbx_env_open(db->env_, path.string().c_str(), static_cast<MDBX_env_flags_t>(flags), 0664);
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+
+    if (auto r = db->open_dbis(); !r) return std::unexpected(r.error());
+    return db;
+}
+
+HostDb::~HostDb() {
+    if (env_ != nullptr) {
+        mdbx_env_sync(env_);
+        mdbx_env_close(env_);
+        env_ = nullptr;
+    }
+}
+
+Result<void> HostDb::open_dbis() {
+    MDBX_txn* t = nullptr;
+    const unsigned tflags = opts_.read_only ? MDBX_TXN_RDONLY : MDBX_TXN_READWRITE;
+    int rc = mdbx_txn_begin(env_, nullptr, static_cast<MDBX_txn_flags_t>(tflags), &t);
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+
+    const unsigned cf = opts_.read_only ? MDBX_DB_DEFAULTS : MDBX_CREATE;
+    auto dbi = [&](const char* name, unsigned extra, MDBX_dbi& out) {
+        return mdbx_dbi_open(t, name, static_cast<MDBX_db_flags_t>(cf | extra), &out);
+    };
+
+    rc = dbi("accounts", MDBX_DB_DEFAULTS, accounts_);
+    // DUPSORT: the 20-byte address is stored once per account rather than once
+    // per slot. Duplicates sort by the datum, whose 32-byte prefix is the slot
+    // key, so a cursor over one address walks its storage in slot order.
+    if (rc == MDBX_SUCCESS) rc = dbi("storage", MDBX_DUPSORT, storage_);
+    if (rc == MDBX_SUCCESS) rc = dbi("code", MDBX_DB_DEFAULTS, code_);
+    if (rc == MDBX_SUCCESS) rc = dbi("nodes", MDBX_DUPSORT, nodes_);
+    if (rc == MDBX_SUCCESS) rc = dbi("headers", MDBX_DB_DEFAULTS, headers_);
+    if (rc == MDBX_SUCCESS) rc = dbi("canonical", MDBX_DB_DEFAULTS, canonical_);
+    if (rc == MDBX_SUCCESS) rc = dbi("undo", MDBX_DB_DEFAULTS, undo_);
+    if (rc == MDBX_SUCCESS) rc = dbi("witness", MDBX_DB_DEFAULTS, witness_);
+    if (rc == MDBX_SUCCESS) rc = dbi("gc", MDBX_DUPSORT, gc_);
+    if (rc == MDBX_SUCCESS) rc = dbi("meta", MDBX_DB_DEFAULTS, meta_);
+    if (rc != MDBX_SUCCESS) {
+        mdbx_txn_abort(t);
+        return std::unexpected(map_err(rc));
+    }
+    rc = mdbx_txn_commit(t);
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+    return {};
+}
+
+Result<HostDb::Txn> HostDb::begin_read() const {
+    Txn t;
+    const int rc = mdbx_txn_begin(env_, nullptr, MDBX_TXN_RDONLY, &t.txn_);
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+    t.read_only_ = true;
+    return t;
+}
+
+Result<HostDb::Txn> HostDb::begin_write() {
+    Txn t;
+    const int rc = mdbx_txn_begin(env_, nullptr, MDBX_TXN_READWRITE, &t.txn_);
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+    t.read_only_ = false;
+    return t;
+}
+
+// ---- reads -----------------------------------------------------------------
+
+std::optional<AccountRow> HostDb::get_account(const Txn& t, const evmc::address& a) const {
+    MDBX_val k = val(a.bytes, 20), v{};
+    if (mdbx_get(t.raw(), accounts_, &k, &v) != MDBX_SUCCESS) return std::nullopt;
+    auto row = decode_account_row(view(v));
+    if (!row) return std::nullopt;
+    return *row;
+}
+
+std::optional<evmc::bytes32> HostDb::get_storage(const Txn& t, const evmc::address& a,
+                                                 const evmc::bytes32& slot) const {
+    MDBX_cursor* c = nullptr;
+    if (mdbx_cursor_open(t.raw(), storage_, &c) != MDBX_SUCCESS) return std::nullopt;
+    MDBX_val k = val(a.bytes, 20);
+    uint8_t probe[32];
+    std::memcpy(probe, slot.bytes, 32);
+    MDBX_val d = val(probe, 32);
+    // MDBX_GET_BOTH_RANGE positions at the first datum >= probe within the key.
+    std::optional<evmc::bytes32> out;
+    if (mdbx_cursor_get(c, &k, &d, MDBX_GET_BOTH_RANGE) == MDBX_SUCCESS) {
+        const ByteView dv = view(d);
+        if (dv.size() >= 32 && std::memcmp(dv.data(), slot.bytes, 32) == 0) {
+            out = pad_left32(dv.substr(32));
+        }
+    }
+    mdbx_cursor_close(c);
+    return out;
+}
+
+std::vector<std::pair<evmc::bytes32, evmc::bytes32>>
+HostDb::storage_of(const Txn& t, const evmc::address& a) const {
+    std::vector<std::pair<evmc::bytes32, evmc::bytes32>> out;
+    MDBX_cursor* c = nullptr;
+    if (mdbx_cursor_open(t.raw(), storage_, &c) != MDBX_SUCCESS) return out;
+    MDBX_val k = val(a.bytes, 20), d{};
+    int rc = mdbx_cursor_get(c, &k, &d, MDBX_SET_KEY);
+    while (rc == MDBX_SUCCESS) {
+        const ByteView dv = view(d);
+        if (dv.size() >= 32) {
+            evmc::bytes32 slot{};
+            std::memcpy(slot.bytes, dv.data(), 32);
+            out.emplace_back(slot, pad_left32(dv.substr(32)));
+        }
+        rc = mdbx_cursor_get(c, &k, &d, MDBX_NEXT_DUP);
+    }
+    mdbx_cursor_close(c);
+    return out;
+}
+
+std::optional<ByteView> HostDb::get_code(const Txn& t, const evmc::bytes32& h) const {
+    MDBX_val k = val(h.bytes, 32), v{};
+    if (mdbx_get(t.raw(), code_, &k, &v) != MDBX_SUCCESS) return std::nullopt;
+    return view(v);
+}
+
+std::optional<ByteView> HostDb::get_node(const Txn& t, const evmc::bytes32& h) const {
+    const uint64_t k8 = node_key8(h);
+    MDBX_cursor* c = nullptr;
+    if (mdbx_cursor_open(t.raw(), nodes_, &c) != MDBX_SUCCESS) return std::nullopt;
+    MDBX_val k = val(&k8, sizeof k8), d{};
+    std::optional<ByteView> out;
+    int rc = mdbx_cursor_get(c, &k, &d, MDBX_SET_KEY);
+    if (rc == MDBX_SUCCESS) {
+        size_t n = 0;
+        mdbx_cursor_count(c, &n);
+        if (n == 1) {
+            // Singleton: no rehash. The node store is our own durable state,
+            // not an untrusted witness -- a wrong node surfaces immediately as
+            // a root mismatch. Verification belongs in sanitize(), where the
+            // data is untrusted (unit 02 §2.2).
+            const ByteView dv = view(d);
+            if (dv.size() >= 4) out = dv.substr(4);
+        } else {
+            // Fingerprint collision: ~12% likely to exist somewhere in a
+            // mainnet-sized store, so this branch is cold but reachable.
+            while (rc == MDBX_SUCCESS) {
+                const ByteView dv = view(d);
+                if (dv.size() >= 4) {
+                    const ByteView rlp = dv.substr(4);
+                    if (keccak_is(rlp, h)) {
+                        out = rlp;
+                        break;
+                    }
+                }
+                rc = mdbx_cursor_get(c, &k, &d, MDBX_NEXT_DUP);
+            }
+        }
+    }
+    mdbx_cursor_close(c);
+    return out;
+}
+
+std::optional<Bytes> HostDb::get_header_rlp(const Txn& t, uint64_t n) const {
+    uint8_t kb[8];
+    put_be64(n, kb);
+    MDBX_val k = val(kb, 8), v{};
+    if (mdbx_get(t.raw(), headers_, &k, &v) != MDBX_SUCCESS) return std::nullopt;
+    const ByteView vv = view(v);
+    return Bytes{vv.data(), vv.size()};
+}
+
+std::optional<evmc::bytes32> HostDb::get_canonical(const Txn& t, uint64_t n) const {
+    uint8_t kb[8];
+    put_be64(n, kb);
+    MDBX_val k = val(kb, 8), v{};
+    if (mdbx_get(t.raw(), canonical_, &k, &v) != MDBX_SUCCESS) return std::nullopt;
+    if (v.iov_len != 32) return std::nullopt;
+    evmc::bytes32 h{};
+    std::memcpy(h.bytes, v.iov_base, 32);
+    return h;
+}
+
+Meta HostDb::get_meta(const Txn& t) const {
+    Meta m{};
+    auto get = [&](const char* name, void* dst, size_t n) {
+        MDBX_val k = val(name, std::strlen(name)), v{};
+        if (mdbx_get(t.raw(), meta_, &k, &v) == MDBX_SUCCESS && v.iov_len == n) {
+            std::memcpy(dst, v.iov_base, n);
+            return true;
+        }
+        return false;
+    };
+    uint8_t be[8];
+    if (get("head", be, 8)) m.head = get_be64(be);
+    if (get("chain_id", be, 8)) m.chain_id = get_be64(be);
+    get("head_hash", m.head_hash.bytes, 32);
+    get("state_root", m.state_root.bytes, 32);
+    get("safe_hash", m.safe_hash.bytes, 32);
+    get("finalized_hash", m.finalized_hash.bytes, 32);
+    uint8_t sv[4];
+    if (get("schema_version", sv, 4)) {
+        m.schema_version = (uint32_t{sv[0]} << 24) | (uint32_t{sv[1]} << 16) |
+                           (uint32_t{sv[2]} << 8) | sv[3];
+    }
+    return m;
+}
+
+// ---- writes ----------------------------------------------------------------
+
+Result<void> HostDb::put_account(Txn& t, const evmc::address& a, const AccountRow& row) {
+    uint8_t buf[kAccountRowMaxEncoded];
+    const size_t n = encode(row, buf);
+    MDBX_val k = val(a.bytes, 20), v = val(buf, n);
+    const int rc = mdbx_put(t.raw(), accounts_, &k, &v, MDBX_UPSERT);
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+    return {};
+}
+
+Result<void> HostDb::del_account(Txn& t, const evmc::address& a) {
+    MDBX_val k = val(a.bytes, 20);
+    const int rc = mdbx_del(t.raw(), accounts_, &k, nullptr);
+    if (rc != MDBX_SUCCESS && rc != MDBX_NOTFOUND) return std::unexpected(map_err(rc));
+    // The account's storage goes with it.
+    const int rc2 = mdbx_del(t.raw(), storage_, &k, nullptr);
+    if (rc2 != MDBX_SUCCESS && rc2 != MDBX_NOTFOUND) return std::unexpected(map_err(rc2));
+    return {};
+}
+
+Result<void> HostDb::put_storage(Txn& t, const evmc::address& a, const evmc::bytes32& slot,
+                                 const evmc::bytes32& value) {
+    // Remove any existing datum for this slot first: DUPSORT items are keyed by
+    // their bytes, so an update is a delete plus an insert.
+    {
+        MDBX_cursor* c = nullptr;
+        if (mdbx_cursor_open(t.raw(), storage_, &c) == MDBX_SUCCESS) {
+            MDBX_val k = val(a.bytes, 20);
+            uint8_t probe[32];
+            std::memcpy(probe, slot.bytes, 32);
+            MDBX_val d = val(probe, 32);
+            if (mdbx_cursor_get(c, &k, &d, MDBX_GET_BOTH_RANGE) == MDBX_SUCCESS) {
+                const ByteView dv = view(d);
+                if (dv.size() >= 32 && std::memcmp(dv.data(), slot.bytes, 32) == 0) {
+                    mdbx_cursor_del(c, MDBX_CURRENT);
+                }
+            }
+            mdbx_cursor_close(c);
+        }
+    }
+    const ByteView trimmed = trim_left(ByteView{value.bytes, 32});
+    if (trimmed.empty()) return {};  // zero is an erase, never a row of zeros
+
+    uint8_t datum[64];
+    std::memcpy(datum, slot.bytes, 32);
+    std::memcpy(datum + 32, trimmed.data(), trimmed.size());
+    MDBX_val k = val(a.bytes, 20), d = val(datum, 32 + trimmed.size());
+    const int rc = mdbx_put(t.raw(), storage_, &k, &d, MDBX_UPSERT);
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+    return {};
+}
+
+Result<void> HostDb::put_code(Txn& t, const evmc::bytes32& h, ByteView code) {
+    MDBX_val k = val(h.bytes, 32), v = val(code);
+    const int rc = mdbx_put(t.raw(), code_, &k, &v, MDBX_NOOVERWRITE);
+    if (rc == MDBX_KEYEXIST) return {};  // content-addressed: identical by construction
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+    return {};
+}
+
+Result<void> HostDb::put_node(Txn& t, const evmc::bytes32& h, ByteView rlp) {
+    return node_link(t, h, rlp);
+}
+
+Result<void> HostDb::put_header(Txn& t, uint64_t n, ByteView rlp) {
+    uint8_t kb[8];
+    put_be64(n, kb);
+    MDBX_val k = val(kb, 8), v = val(rlp);
+    const int rc = mdbx_put(t.raw(), headers_, &k, &v, MDBX_UPSERT);
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+    return {};
+}
+
+Result<void> HostDb::put_canonical(Txn& t, uint64_t n, const evmc::bytes32& h) {
+    uint8_t kb[8];
+    put_be64(n, kb);
+    MDBX_val k = val(kb, 8), v = val(h.bytes, 32);
+    const int rc = mdbx_put(t.raw(), canonical_, &k, &v, MDBX_UPSERT);
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+    return {};
+}
+
+Result<void> HostDb::put_meta(Txn& t, const Meta& m) {
+    auto put = [&](const char* name, const void* p, size_t n) {
+        MDBX_val k = val(name, std::strlen(name)), v = val(p, n);
+        return mdbx_put(t.raw(), meta_, &k, &v, MDBX_UPSERT);
+    };
+    uint8_t be[8];
+    put_be64(m.head, be);
+    int rc = put("head", be, 8);
+    if (rc == MDBX_SUCCESS) {
+        put_be64(m.chain_id, be);
+        rc = put("chain_id", be, 8);
+    }
+    if (rc == MDBX_SUCCESS) rc = put("head_hash", m.head_hash.bytes, 32);
+    if (rc == MDBX_SUCCESS) rc = put("state_root", m.state_root.bytes, 32);
+    if (rc == MDBX_SUCCESS) rc = put("safe_hash", m.safe_hash.bytes, 32);
+    if (rc == MDBX_SUCCESS) rc = put("finalized_hash", m.finalized_hash.bytes, 32);
+    if (rc == MDBX_SUCCESS) {
+        const uint32_t sv = m.schema_version != 0 ? m.schema_version : kSchemaVersion;
+        const uint8_t b[4]{static_cast<uint8_t>(sv >> 24), static_cast<uint8_t>(sv >> 16),
+                           static_cast<uint8_t>(sv >> 8), static_cast<uint8_t>(sv)};
+        rc = put("schema_version", b, 4);
+    }
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+    return {};
+}
+
+// ---- node store refcounting ------------------------------------------------
+
+namespace {
+    // Locate the exact node (full-hash match) among the duplicates of its
+    // truncated key, leaving the cursor positioned on it.
+    int find_exact_node(MDBX_cursor* c, const evmc::bytes32& h, uint64_t& k8, MDBX_val& d) {
+        k8 = HostDb::node_key8(h);
+        MDBX_val k = val(&k8, sizeof k8);
+        int rc = mdbx_cursor_get(c, &k, &d, MDBX_SET_KEY);
+        while (rc == MDBX_SUCCESS) {
+            const ByteView dv = view(d);
+            if (dv.size() >= 4 && keccak_is(dv.substr(4), h)) {
+                return MDBX_SUCCESS;
+            }
+            rc = mdbx_cursor_get(c, &k, &d, MDBX_NEXT_DUP);
+        }
+        return MDBX_NOTFOUND;
+    }
+}  // namespace
+
+Result<void> HostDb::node_link(Txn& t, const evmc::bytes32& h, ByteView rlp) {
+    MDBX_cursor* c = nullptr;
+    int rc = mdbx_cursor_open(t.raw(), nodes_, &c);
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+
+    uint64_t k8 = 0;
+    MDBX_val d{};
+    uint32_t refs = 0;
+    if (find_exact_node(c, h, k8, d) == MDBX_SUCCESS) {
+        const ByteView dv = view(d);
+        std::memcpy(&refs, dv.data(), 4);
+        mdbx_cursor_del(c, MDBX_CURRENT);  // DUPSORT items are keyed by bytes
+    }
+    mdbx_cursor_close(c);
+
+    ++refs;
+    const Bytes datum = make_node_datum(refs, rlp);
+    k8 = node_key8(h);
+    MDBX_val k = val(&k8, sizeof k8), v = val(ByteView{datum});
+    rc = mdbx_put(t.raw(), nodes_, &k, &v, MDBX_UPSERT);
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+    return {};
+}
+
+Result<void> HostDb::node_unlink(Txn& t, uint64_t block_num, const evmc::bytes32& h) {
+    MDBX_cursor* c = nullptr;
+    int rc = mdbx_cursor_open(t.raw(), nodes_, &c);
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+
+    uint64_t k8 = 0;
+    MDBX_val d{};
+    // A miss is normal: the overwritten child may be embedded, or predate the
+    // last compaction. Not an error.
+    if (find_exact_node(c, h, k8, d) != MDBX_SUCCESS) {
+        mdbx_cursor_close(c);
+        return {};
+    }
+    const ByteView dv = view(d);
+    if (dv.size() < 4) [[unlikely]] {  // find_exact_node guarantees this, but say so
+        mdbx_cursor_close(c);
+        return std::unexpected(Error::kDbCorrupt);
+    }
+    uint32_t refs = 0;
+    std::memcpy(&refs, dv.data(), 4);
+    const ByteView rlp_view = dv.substr(4);
+    Bytes rlp{rlp_view.data(), rlp_view.size()};
+    mdbx_cursor_del(c, MDBX_CURRENT);
+    mdbx_cursor_close(c);
+
+    if (refs > 0) --refs;
+    const Bytes datum = make_node_datum(refs, ByteView{rlp});
+    MDBX_val k = val(&k8, sizeof k8), v = val(ByteView{datum});
+    rc = mdbx_put(t.raw(), nodes_, &k, &v, MDBX_UPSERT);
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+
+    if (refs == 0) {
+        // Deferred: nothing inside the retention window is deleted, so unwind
+        // stays free and in-window witnesses stay servable.
+        uint8_t bk[8];
+        put_be64(block_num, bk);
+        MDBX_val gk = val(bk, 8), gv = val(h.bytes, 32);
+        rc = mdbx_put(t.raw(), gc_, &gk, &gv, MDBX_UPSERT);
+        if (rc != MDBX_SUCCESS && rc != MDBX_KEYEXIST) return std::unexpected(map_err(rc));
+    }
+    return {};
+}
+
+Result<uint32_t> HostDb::node_refcount(const Txn& t, const evmc::bytes32& h) const {
+    MDBX_cursor* c = nullptr;
+    if (mdbx_cursor_open(t.raw(), nodes_, &c) != MDBX_SUCCESS) {
+        return std::unexpected(Error::kDbIo);
+    }
+    uint64_t k8 = 0;
+    MDBX_val d{};
+    uint32_t refs = 0;
+    const int rc = find_exact_node(c, h, k8, d);
+    if (rc == MDBX_SUCCESS) std::memcpy(&refs, view(d).data(), 4);
+    mdbx_cursor_close(c);
+    if (rc != MDBX_SUCCESS) return std::unexpected(Error::kNotFound);
+    return refs;
+}
+
+namespace {
+    size_t count_rows(MDBX_txn* t, MDBX_dbi dbi) {
+        MDBX_stat st{};
+        if (mdbx_dbi_stat(t, dbi, &st, sizeof st) != MDBX_SUCCESS) return 0;
+        return static_cast<size_t>(st.ms_entries);
+    }
+}  // namespace
+
+size_t HostDb::node_row_count(const Txn& t) const { return count_rows(t.raw(), nodes_); }
+size_t HostDb::gc_candidate_count(const Txn& t) const { return count_rows(t.raw(), gc_); }
+
+Result<size_t> HostDb::sweep(Txn& t, uint64_t horizon, size_t budget) {
+    size_t deleted = 0;
+    MDBX_cursor* gc = nullptr;
+    if (mdbx_cursor_open(t.raw(), gc_, &gc) != MDBX_SUCCESS) {
+        return std::unexpected(Error::kDbIo);
+    }
+    MDBX_val gk{}, gv{};
+    int rc = mdbx_cursor_get(gc, &gk, &gv, MDBX_FIRST);
+    std::vector<uint64_t> done_blocks;
+    while (rc == MDBX_SUCCESS && deleted < budget) {
+        if (gk.iov_len != 8) break;
+        const uint64_t b = get_be64(static_cast<const uint8_t*>(gk.iov_base));
+        if (b > horizon) break;  // keys are big-endian, so ordered by block
+        if (gv.iov_len == 32) {
+            evmc::bytes32 h{};
+            std::memcpy(h.bytes, gv.iov_base, 32);
+            // The candidate list is a hint; the refcount now is the decision.
+            // A hash unlinked at block b can be re-linked at b+3 -- two
+            // accounts with identical storage subtries genuinely share nodes.
+            if (auto refs = node_refcount(t, h); refs && *refs == 0) {
+                MDBX_cursor* nc = nullptr;
+                if (mdbx_cursor_open(t.raw(), nodes_, &nc) == MDBX_SUCCESS) {
+                    uint64_t k8 = 0;
+                    MDBX_val d{};
+                    if (find_exact_node(nc, h, k8, d) == MDBX_SUCCESS) {
+                        mdbx_cursor_del(nc, MDBX_CURRENT);
+                        ++deleted;
+                    }
+                    mdbx_cursor_close(nc);
+                }
+            }
+        }
+        done_blocks.push_back(b);
+        rc = mdbx_cursor_get(gc, &gk, &gv, MDBX_NEXT);
+    }
+    mdbx_cursor_close(gc);
+
+    std::sort(done_blocks.begin(), done_blocks.end());
+    done_blocks.erase(std::unique(done_blocks.begin(), done_blocks.end()), done_blocks.end());
+    for (uint64_t b : done_blocks) {
+        uint8_t kb[8];
+        put_be64(b, kb);
+        MDBX_val k = val(kb, 8);
+        mdbx_del(t.raw(), gc_, &k, nullptr);
+    }
+    return deleted;
+}
+
+// ---- commit / unwind -------------------------------------------------------
+
+Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
+    const Meta before = get_meta(t);
+    // I-3. The pipeline unwinds first if the head moved backwards; refusing
+    // here beats papering over a gap.
+    if (before.head != 0 || before.head_hash != evmc::bytes32{}) {
+        if (s.number != before.head + 1) return std::unexpected(Error::kBadPayload);
+    }
+
+    for (const auto& [addr, row] : s.accounts) {
+        if (row) {
+            if (auto r = put_account(t, addr, *row); !r) return r;
+        } else {
+            if (auto r = del_account(t, addr); !r) return r;
+        }
+    }
+    for (const auto& [addr, slot, value] : s.storage) {
+        if (auto r = put_storage(t, addr, slot, value); !r) return r;
+    }
+    for (const auto& [h, code] : s.code) {
+        if (auto r = put_code(t, h, code); !r) return r;
+    }
+    // Puts before unlinks: a block that rewrites a node to the same value would
+    // otherwise decrement it to zero and schedule a live node for deletion.
+    for (const auto& [h, rlp] : s.nodes_put) {
+        if (auto r = node_link(t, h, rlp); !r) return r;
+    }
+    for (const auto& h : s.nodes_unlink) {
+        if (auto r = node_unlink(t, s.number, h); !r) return r;
+    }
+
+    Bytes hdr;
+    silkworm::rlp::encode(hdr, s.header);
+    if (auto r = put_header(t, s.number, hdr); !r) return r;
+    if (auto r = put_canonical(t, s.number, s.block_hash); !r) return r;
+
+    {
+        Bytes u;
+        encode_undo(s.undo, u);
+        uint8_t kb[8];
+        put_be64(s.number, kb);
+        MDBX_val k = val(kb, 8), v = val(ByteView{u});
+        if (int rc = mdbx_put(t.raw(), undo_, &k, &v, MDBX_UPSERT); rc != MDBX_SUCCESS) {
+            return std::unexpected(map_err(rc));
+        }
+    }
+    if (!s.witness.empty()) {
+        uint8_t kb[8];
+        put_be64(s.number, kb);
+        MDBX_val k = val(kb, 8), v = val(ByteView{s.witness});
+        if (int rc = mdbx_put(t.raw(), witness_, &k, &v, MDBX_UPSERT); rc != MDBX_SUCCESS) {
+            return std::unexpected(map_err(rc));
+        }
+    }
+
+    // Prune the retention windows. headers stay: BLOCKHASH reaches back 256 and
+    // the witness ancestors need them.
+    if (s.number > opts_.retention) {
+        const uint64_t drop = s.number - opts_.retention;
+        uint8_t kb[8];
+        put_be64(drop, kb);
+        MDBX_val k = val(kb, 8);
+        mdbx_del(t.raw(), undo_, &k, nullptr);
+        mdbx_del(t.raw(), witness_, &k, nullptr);
+    }
+
+    Meta m = before;
+    m.head = s.number;
+    m.head_hash = s.block_hash;
+    m.state_root = s.state_root;
+    if (m.schema_version == 0) m.schema_version = kSchemaVersion;
+    return put_meta(t, m);  // written last: a torn read sees the old head
+}
+
+Result<void> HostDb::unwind_to(Txn& t, uint64_t target) {
+    Meta m = get_meta(t);
+    if (target > m.head) return std::unexpected(Error::kBadPayload);
+    if (m.head - target > opts_.retention) return std::unexpected(Error::kNotFound);
+
+    for (uint64_t n = m.head; n > target; --n) {
+        uint8_t kb[8];
+        put_be64(n, kb);
+        MDBX_val k = val(kb, 8), v{};
+        if (mdbx_get(t.raw(), undo_, &k, &v) != MDBX_SUCCESS) {
+            return std::unexpected(Error::kNotFound);
+        }
+        auto u = decode_undo(view(v));
+        if (!u) return std::unexpected(u.error());
+
+        for (const auto& [addr, row] : u->accounts) {
+            if (row) {
+                if (auto r = put_account(t, addr, *row); !r) return r;
+            } else {
+                if (auto r = del_account(t, addr); !r) return r;
+            }
+        }
+        for (const auto& [addr, slot, value] : u->storage) {
+            if (auto r = put_storage(t, addr, slot, value); !r) return r;
+        }
+
+        mdbx_del(t.raw(), undo_, &k, nullptr);
+        mdbx_del(t.raw(), witness_, &k, nullptr);
+        mdbx_del(t.raw(), headers_, &k, nullptr);
+        mdbx_del(t.raw(), canonical_, &k, nullptr);
+        // `nodes` is deliberately untouched -- see the header comment.
+    }
+
+    m.head = target;
+    if (auto h = get_canonical(t, target)) m.head_hash = *h;
+    if (auto hr = get_header_rlp(t, target)) {
+        silkworm::BlockHeader hh;
+        ByteView vv{*hr};
+        if (silkworm::rlp::decode(vv, hh)) m.state_root = hh.state_root;
+    }
+    return put_meta(t, m);
+}
+
+}  // namespace zilkworm::host

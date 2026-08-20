@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include <evmc/evmc.hpp>
@@ -22,6 +23,7 @@
 #include <zilk_core/core/common_zz/keccak_prefix.hpp>
 #include <zilk_core/core/state_zz/active_state.hpp>
 #include <zilk_core/core/types/evmc_bytes32.hpp>
+#include <zilk_core/core/trie_zz/node_sink.hpp>
 #include <zilk_core/print.hpp>
 
 namespace zilkworm {
@@ -303,6 +305,28 @@ struct GridLine {
     GridLine(Kind k, unsigned pslot, unsigned pdepth, unsigned c) : kind{k}, parent_slot{static_cast<uint8_t>(pslot)}, parent_depth{static_cast<uint8_t>(pdepth)}, consumed{static_cast<uint8_t>(c)}, modified{false}, child_depth{} {}
 };
 
+#ifdef HOST_EXEC
+//! The 32-byte hash currently referenced at `slot` of `p`, or nullopt when the
+//! slot is empty or holds an embedded (sub-32-byte) node.
+//!
+//! Reads child_ptr when set: unfold_node_from_rlp points children at the source
+//! RLP rather than copying, so reading child[slot] alone would return stale
+//! bytes for an unfolded node. Easiest thing in the unit to get wrong.
+[[gnu::always_inline]] inline std::optional<bytes32>
+child_hash_at(const GridLine& p, unsigned slot) noexcept {
+    if (p.kind == kBranch) {
+        if (slot >= 16 || p.branch.child_len[slot] != 32) return std::nullopt;
+        const uint8_t* src = p.branch.child_ptr[slot] != nullptr ? p.branch.child_ptr[slot]
+                                                                 : p.branch.child[slot].bytes;
+        bytes32 out;
+        std::memcpy(out.bytes, src, 32);
+        return out;
+    }
+    if (p.kind == kExt && p.ext.child_len == 32) return p.ext.child;
+    return std::nullopt;
+}
+#endif
+
 struct TrieNodeFlat {
     bytes32 key;
     // self_initial_len > 0 means initial RLP lives in buf[0..]; else use ext_initial.
@@ -460,6 +484,13 @@ class GridMPT {
     // hits a 32-byte hash ref absent from the node store (witness incomplete).
     unsigned missing_count_{0};
 
+#ifdef HOST_EXEC
+    // Collects the block's node write set. Null means "not collecting", which
+    // is the guest and every read-only root check.
+    NodeSink* node_sink_{nullptr};
+    std::string_view trie_label_{"?"};
+#endif
+
     // Set by every path that cannot go on with the witness it was given (a missing or malformed node, a
     // pre-value that does not match): the root calc_root_from_updates() then returns means nothing, and
     // the caller must reject. A failed walk returns a zero root, which a root compare alone would accept
@@ -557,6 +588,17 @@ class GridMPT {
     static constexpr bool supports_deletion() noexcept { return DeletionEnabled; }
 
     unsigned missing_count() const noexcept { return missing_count_; }
+
+#ifdef HOST_EXEC
+    void set_node_sink(NodeSink* s) noexcept { node_sink_ = s; }
+    NodeSink* node_sink() const noexcept { return node_sink_; }
+
+    //! Names the trie being folded, for diagnostics only ("account", or an
+    //! account's address for its storage trie).
+    void set_trie_label(std::string_view l) noexcept { trie_label_ = l; }
+
+    void report_missing_(const bytes32& child_hash, unsigned slot) const;
+#endif
 
     // Whether anything since construction or the last reset() failed; see failed_.
     bool failed() const noexcept { return failed_; }

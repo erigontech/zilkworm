@@ -23,7 +23,75 @@ endif
         sp1-benchmark-corpus sp1-benchmark derive_vk ere-bin \
         ere-workload-checkout ere-fixtures ere-bin-link ere-validate ere-cost ere-compare \
         release-artifacts \
-        zkevm-benchmark-fixtures z6m_guest_slib z6m_prover_slib slib-benchmark
+        zkevm-benchmark-fixtures z6m_guest_slib z6m_prover_slib slib-benchmark \
+        host-build host-tests guest-build guest-tests dual-build layering host-asan \
+        replay-fixture
+
+# ---- HOST_EXEC (witness-generator node) ----------------------------------
+# Both configurations must build and test green at every commit: HOST_EXEC
+# changes the layout of DirectState, so the guest path is only safe if it is
+# continuously proven untouched. See temp/impl/14-build-and-ci.md.
+
+BUILD_GUEST ?= build
+BUILD_HOST  ?= build-host
+
+guest-build:
+	cmake -S . -B $(BUILD_GUEST) -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+	cmake --build $(BUILD_GUEST) -j$$(nproc) --target zilkworm.tests
+
+guest-tests: guest-build
+	cd $(BUILD_GUEST) && ./zilkworm.tests
+
+host-build:
+	cmake -S . -B $(BUILD_HOST) -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DZILK_HOST_EXEC=ON
+	cmake --build $(BUILD_HOST) -j$$(nproc) --target zilkworm.tests
+
+host-tests: host-build
+	cd $(BUILD_HOST) && ./zilkworm.tests
+
+# The gate for any HOST_EXEC change: layering clean, both configs green.
+dual-build: layering guest-tests host-tests
+	@echo "dual-build: guest and HOST_EXEC configurations both green"
+
+layering:
+	@./tools/lint/check_layering.sh
+
+# ASAN + UBSAN over the host path. Covers seam C (the node sink and the recorder
+# must COPY buffers that mdbx and encode_line reuse) and any container the
+# per-block reset forgets. Needs GCC 15; see temp/impl/STATUS.md.
+BUILD_ASAN ?= build-asan
+XPACK_GCC  ?= $(HOME)/.local/xPacks/xpack-gcc-15.2.0-1
+
+# Replays a stored real mainnet block (574 txs, 10 of them EIP-7702) through the
+# whole HOST_EXEC path and requires the header's state root. This is the check
+# with proven teeth for the absent-slot update-set bug: it failed before the fix
+# and passes after. Needs the fixtures under ../ethnode/fixtures.
+# Fixtures live outside the repo -- a 21 MB Erigon witness does not belong in git.
+# See $(FIXTURES)/README.md for what they are and how to regenerate them.
+FIXTURES ?= /mnt/Nodes_Nuc/z6m-fixtures
+replay-fixture:
+	@test -f $(FIXTURES)/BLOCK || { \
+	   echo "replay-fixture: no fixtures at $(FIXTURES)"; \
+	   echo "  override with: make replay-fixture FIXTURES=/path/to/them"; \
+	   echo "  regenerate per $(FIXTURES)/README.md (needs a synced Erigon with"; \
+	   echo "  --prune.include-commitment-history)"; exit 1; }
+	@N=$$(cat $(FIXTURES)/BLOCK); \
+	 rm -f /tmp/z6m_replay_fixture.mdbx*; \
+	 $(BUILD_HOST)/zilk_core/node/cli/z6m_replay_block \
+	   $(FIXTURES)/witness_$$N.json \
+	   $(FIXTURES)/block_$$N.raw.json \
+	   /tmp/z6m_replay_fixture.mdbx | grep -E '^(status|computed|expected)'; \
+	 rm -f /tmp/z6m_replay_fixture.mdbx*
+
+host-asan:
+	cmake -S . -B $(BUILD_ASAN) -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON \
+	  -DZILK_HOST_EXEC=ON \
+	  -DCMAKE_C_COMPILER=$(XPACK_GCC)/bin/gcc -DCMAKE_CXX_COMPILER=$(XPACK_GCC)/bin/g++ \
+	  -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+	  -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+	  -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+	cmake --build $(BUILD_ASAN) -j$$(nproc) --target zilkworm.tests
+	cd $(BUILD_ASAN) && ASAN_OPTIONS=detect_leaks=0 ./zilkworm.tests "[node]"
 
 clean: 
 	rm -rf prover/guest_hypercube/build/

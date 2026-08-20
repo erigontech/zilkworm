@@ -15,6 +15,9 @@
 #include <vector>
 
 #include <evmc/evmc.hpp>
+#include <format>
+#include <string>
+
 #include <evmone_precompiles/keccak.hpp>
 #include <zilk_core/core/common/bytes.hpp>
 #include <zilk_core/core/common/empty_hashes.hpp>
@@ -538,6 +541,17 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
     if (grid_.empty()) {
         return kEmptyRoot;
     }
+#ifdef HOST_EXEC
+    // Collecting the node write set: the root has no parent to fold into, so fold_line never emitted it, and
+    // the sink needs its encoding -- encoded and hashed in full here, ahead of the hash-only paths below
+    // (the same root: an unmodified root re-encodes to the node that hashed to prev_root_).
+    if (node_sink_ != nullptr) {
+        const auto encoded = encode_line(grid_[0]);
+        const bytes32 root = keccak_bytes(encoded);
+        if (encoded.size() >= 32) node_sink_->put(root, encoded);
+        return root;
+    }
+#endif
     // An unmodified root is the node verified to hash to prev_root_.
     if (root_unfolded_ && !grid_[0].modified) {
         return prev_root_;
@@ -565,6 +579,10 @@ void GridMPT<DeletionEnabled, StateT>::init_from_root(bytes32 previous_root_hash
         auto rlp = state_->find_node_rlp(previous_root_hash,
                                          [first_slot]() noexcept { return kprefix::SnapRequest{first_slot, 0}; });
         if (!rlp) [[unlikely]] {
+            // Counted like any other absent node ref: a root we cannot unfold is
+            // a missing-data fault, not an invalid block, and callers use
+            // missing_count() to tell those apart (unit 05 §5.5).
+            ++missing_count_;
             failed_ = true;
             sys_println("{\"err\":\"no_rlp\"}");
             return;
@@ -576,6 +594,23 @@ void GridMPT<DeletionEnabled, StateT>::init_from_root(bytes32 previous_root_hash
         }
     }
 }
+
+#ifdef HOST_EXEC
+template <bool DeletionEnabled, class StateT>
+void GridMPT<DeletionEnabled, StateT>::report_missing_(const bytes32& child_hash, unsigned slot) const {
+    std::string path;
+    path.reserve(64);
+    for (unsigned i = 0; i < search_nib_cursor_ && i < search_nibbles_.len; ++i) {
+        path.push_back("0123456789abcdef"[search_nibbles_.nib[i] & 0xF]);
+    }
+    sys_println(std::format(
+        "{{\"missing\":\"{}\",\"trie\":\"{}\",\"prev_root\":\"{}\",\"depth\":{},"
+        "\"slot\":{},\"consumed\":{},\"path\":\"{}\",\"key\":\"{}\"}}",
+        silkworm::to_hex(child_hash), trie_label_, silkworm::to_hex(prev_root_), depth_, slot,
+        search_nib_cursor_, path,
+        silkworm::to_hex(ByteView{search_nibbles_.nib.data(), 32})));
+}
+#endif
 
 template <bool DeletionEnabled, class StateT>
 bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_from_updates(std::span<const TrieNodeFlat> updates_sorted) {

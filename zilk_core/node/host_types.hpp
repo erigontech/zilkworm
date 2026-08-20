@@ -1,0 +1,133 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Cross-unit value types for the host-execution node. See
+// temp/impl/00-interfaces.md -- if a type is not here, it is private to its
+// unit.
+
+#pragma once
+
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <evmc/evmc.hpp>
+#include <intx/intx.hpp>
+
+#include <zilk_core/core/common/bytes.hpp>
+#include <zilk_core/core/common/empty_hashes.hpp>
+#include <zilk_core/core/types/block.hpp>
+#include <zilk_core/core/types_zz/account.hpp>
+
+namespace zilkworm::host {
+
+using ::silkworm::BlockHeader;
+using ::silkworm::ByteView;
+using ::silkworm::Bytes;
+
+enum class Error {
+    kDbIo,
+    kDbCorrupt,
+    kDbFull,
+    kMapFull,
+    kNotFound,
+    kBadSnapshot,
+    kRootMismatch,
+    kWitnessIncomplete,
+    kBadRlp,
+    kBadPayload,
+    kUnauthorized,
+    kUpstream,
+};
+
+const char* to_string(Error) noexcept;
+
+template <typename T>
+using Result = std::expected<T, Error>;
+
+//! A row in the flat accounts table.
+//!
+//! Deliberately not zilkworm::Account: that POD is 256 bytes wide and carries
+//! execution scratch (deleted, modified, acc_rlp_buf) that has no meaning at
+//! rest. AccountRow is what is stored; Account is what executes.
+struct AccountRow {
+    uint64_t nonce{0};
+    intx::uint256 balance{0};
+    evmc::bytes32 code_hash{::silkworm::kEmptyHash};
+    evmc::bytes32 storage_root{::silkworm::kEmptyRoot};
+
+    bool is_eoa() const noexcept { return code_hash == ::silkworm::kEmptyHash; }
+
+    //! DB row -> executable POD. The single place an Account is constructed
+    //! from storage, and the single place acc_rlp_buf is stamped with the
+    //! PRE-block leaf RLP -- which is what makes the initial-aware branch in
+    //! RootChecker (unit 05 §5.3a) a three-line change rather than a rewrite.
+    //! Mirrors what DirectState::sanitize() does for witness-blob accounts.
+    ::zilkworm::Account to_pod(const evmc::address&) const noexcept;
+
+    static AccountRow from_pod(const ::zilkworm::Account&) noexcept;
+
+    friend bool operator==(const AccountRow&, const AccountRow&) noexcept = default;
+};
+
+//! Worst-case encoded size. Note the two length prefixes: nonce and balance are
+//! each written as [len][bytes], so the bound is not 1+8+32+32+32. Getting this
+//! wrong overflows every caller's stack buffer.
+//!   bitmap(1) + nonce(1+8) + balance(1+32) + code_hash(32) + storage_root(32)
+inline constexpr size_t kAccountRowMaxEncoded = 1 + (1 + 8) + (1 + 32) + 32 + 32;
+static_assert(kAccountRowMaxEncoded == 107);
+
+//! Presence-bitmap encoding. An EOA with a small balance costs ~8 bytes rather
+//! than a fixed 104; empty code_hash / storage_root are implied by absence.
+//!   bit0 nonce, bit1 balance, bit2 code_hash, bit3 storage_root
+//! Zero-valued fields are omitted, so the encoding is canonical: the same
+//! logical account always produces the same bytes. Unit 01 I-1/I-2 depend on it.
+size_t encode(const AccountRow&, uint8_t* out /* >= kAccountRowMaxEncoded */) noexcept;
+Result<AccountRow> decode_account_row(ByteView) noexcept;
+
+//! Trim leading zero bytes; a stored storage value is never zero-padded, so two
+//! writes of the same value produce byte-identical rows (unit 01 I-2).
+ByteView trim_left(ByteView) noexcept;
+evmc::bytes32 pad_left32(ByteView) noexcept;
+
+//! Pre-images for one block, enough to restore the flat state on a reorg.
+//! A projection of the witness read set: writing a key requires reading it.
+struct UndoRecord {
+    std::vector<std::pair<evmc::address, std::optional<AccountRow>>> accounts;
+    std::vector<std::tuple<evmc::address, evmc::bytes32, evmc::bytes32>> storage;
+};
+
+//! Everything one block produces, handed to HostDb::commit_block in a single
+//! mdbx transaction so the flat state and the trie can never disagree by a
+//! partial write. Built once, consumed once.
+struct BlockWriteSet {
+    uint64_t number{0};
+    evmc::bytes32 block_hash{};
+    evmc::bytes32 state_root{};
+    BlockHeader header{};
+
+    std::vector<std::pair<evmc::address, std::optional<AccountRow>>> accounts;  // nullopt = delete
+    std::vector<std::tuple<evmc::address, evmc::bytes32, evmc::bytes32>> storage;  // zero = delete
+    std::vector<std::pair<evmc::bytes32, Bytes>> code;
+
+    std::vector<std::pair<evmc::bytes32, Bytes>> nodes_put;
+    std::vector<evmc::bytes32> nodes_unlink;
+
+    UndoRecord undo;
+    Bytes witness;  // assembled MFBD; empty when over budget (unit 06 §6.5)
+};
+
+//! Chain pointers, kept in the `meta` table.
+struct Meta {
+    uint64_t head{0};
+    evmc::bytes32 head_hash{};
+    evmc::bytes32 state_root{};
+    evmc::bytes32 safe_hash{};
+    evmc::bytes32 finalized_hash{};
+    uint64_t chain_id{0};
+    uint32_t schema_version{0};
+};
+
+}  // namespace zilkworm::host

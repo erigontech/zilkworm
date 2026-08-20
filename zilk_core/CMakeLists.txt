@@ -32,6 +32,10 @@ endif()
 add_subdirectory(core)
 add_subdirectory(dev)
 
+if(ZILK_HOST_EXEC)
+    add_subdirectory(node)
+endif()
+
 if(SILKWORM_WASM_API)
     add_subdirectory(wasm)
 endif()

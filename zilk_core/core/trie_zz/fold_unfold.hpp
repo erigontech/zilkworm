@@ -368,6 +368,46 @@ inline void GridMPT<DeletionEnabled, StateT>::fold_line(unsigned depth) {
 
     const unsigned slot = grid_line.parent_slot;
     auto& parent = grid_[grid_line.parent_depth];
+#ifdef HOST_EXEC
+    // Collecting the node write set: each new node of 32 bytes or more goes to the sink with its encoding,
+    // and the reference it replaces is unlinked, so the fold takes the plain path -- encode, hash, write the
+    // reference -- rather than the hash-only ones below; the hash is the same keccak of the same encoding.
+    if (node_sink_ != nullptr) {
+        const ByteView encoded = encode_line(grid_line);
+        bytes32 hash;
+        ByteView node_ref;
+        if (encoded.size() >= 32) {
+            hash = keccak_bytes(encoded);
+            // Only >= 32 bytes reaches the sink: shorter nodes are embedded in the
+            // parent and have no row of their own (I-9). The sink copies -- encoded
+            // aliases a static buffer the next fold overwrites.
+            node_sink_->put(hash, encoded);
+            node_ref = ByteView{hash.bytes, 32};
+        } else {
+            node_ref = encoded;
+        }
+        // The reference this write replaces. Emitted before the parent slot is
+        // overwritten, or the old hash is already gone.
+        if (const auto old_ref = child_hash_at(parent, slot)) {
+            if (*old_ref != hash) node_sink_->unlink(*old_ref);
+        }
+        parent.modified = true;
+        switch (parent.kind) {
+            case kBranch:
+                parent.branch.set_child(slot, node_ref);
+                parent.child_depth[slot] = 0;  // clear
+                break;
+            case kExt:
+                parent.ext.set_child(node_ref);
+                parent.child_depth[slot] = 0;  // clear
+                break;
+            default:
+                std::unreachable();
+        }
+        delete_line(depth);
+        return;
+    }
+#endif
     parent.modified = true;
     parent.child_depth[slot] = 0;  // clear
     // A full branch that differs from its witness node only in hash references is hashed from that
@@ -747,6 +787,15 @@ inline UnfoldResult GridMPT<DeletionEnabled, StateT>::unfold_slot(unsigned slot)
         if (!rlp_opt) [[unlikely]] {
             ++missing_count_;
             failed_ = true;
+#ifdef HOST_EXEC
+            // A missing node localises to a trie and a path; without those the
+            // hash alone says nothing about which subtree diverged.
+            {
+                bytes32 missing;
+                std::memcpy(missing.bytes, ck, 32);
+                report_missing_(missing, slot);
+            }
+#endif
             sys_println("{\"err\":\"node_store_get_rlp_failed\"}");
             return UnfoldResult::kMissing;
         }

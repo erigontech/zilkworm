@@ -1,0 +1,41 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Write side of the GridMPT node boundary. The read side goes through
+// DirectState::find_node_rlp, which already exists; this is its counterpart for
+// folds. See temp/impl/04-trie-node-sink.md.
+
+#pragma once
+
+#ifdef HOST_EXEC
+
+#include <evmc/evmc.hpp>
+#include <zilk_core/core/common/bytes.hpp>
+
+namespace zilkworm {
+
+using ::silkworm::ByteView;
+
+struct NodeSink {
+    virtual ~NodeSink() = default;
+
+    //! A node this fold produced. Emitted for every encoding >= 32 bytes and
+    //! only those -- shorter nodes are embedded in their parent and must never
+    //! reach the store, or the refcounts reference rows that do not exist
+    //! (unit 04 I-9).
+    //!
+    //! Implementations MUST copy: encode_line returns a reference to a shared
+    //! static buffer that the next fold overwrites (trie_zz/rlp_sw.hpp:87,166).
+    virtual void put(const evmc::bytes32& hash, ByteView rlp) = 0;
+
+    //! The 32-byte child reference this write replaced. Structural rewrites
+    //! (cascade delete, branch->extension absorption, extension merging) drop
+    //! subtrees without visiting their interiors, so those nodes are never
+    //! unlinked and leak -- an accounted space cost, never a correctness one
+    //! (unit 02 §2.4, unit 04 I-10).
+    virtual void unlink(const evmc::bytes32& old_hash) = 0;
+};
+
+}  // namespace zilkworm
+
+#endif  // HOST_EXEC

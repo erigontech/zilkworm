@@ -59,6 +59,30 @@ if(Z6M_HASH_STATE)
   add_compile_definitions(Z6M_HASH_STATE)
 endif()
 
+# Host-execution / witness-generator node. HOST_EXEC changes the layout of
+# DirectState, so it is attached PUBLIC to silkworm_core and silkworm_dev and
+# propagates to every consumer. See temp/impl/14-build-and-ci.md.
+option(ZILK_HOST_EXEC "Build the host-execution / witness-generator node path" OFF)
+option(ZILK_NODE "Build the z6m_node binary (implies ZILK_HOST_EXEC)" OFF)
+
+if(ZILK_NODE AND NOT ZILK_HOST_EXEC)
+  message(FATAL_ERROR "ZILK_NODE requires ZILK_HOST_EXEC=ON")
+endif()
+# The host path reads and records through DirectState; the HashState backend has no DB fallback.
+if(ZILK_HOST_EXEC AND Z6M_HASH_STATE)
+  message(FATAL_ERROR "ZILK_HOST_EXEC requires the DirectState backend (Z6M_HASH_STATE=OFF)")
+endif()
+if(ZILK_HOST_EXEC)
+  message(STATUS "zilkworm: HOST_EXEC path ENABLED")
+  # Directory-wide, not per-target. HOST_EXEC changes the layout of DirectState,
+  # and *every* library that sees the header must agree -- silkworm_core,
+  # silkworm_dev, silkworm_types_zz and zilk_node all do. Enumerating targets
+  # here was tried first and immediately missed silkworm_types_zz, which holds a
+  # DirectState by value inside FlatBundle; the mismatch showed up as heap
+  # corruption in ~DirectState, exactly as predicted.
+  add_compile_definitions(HOST_EXEC)
+endif()
+
 get_filename_component(SILKWORM_MAIN_DIR . ABSOLUTE)
 set(SILKWORM_MAIN_SRC_DIR "${SILKWORM_MAIN_DIR}/zilk_core")
 
@@ -226,12 +250,22 @@ if(BUILD_TESTING)
     )
     target_link_options(zilkworm.tests PRIVATE -fsanitize=alignment)
   endif()
+  # Node tests exist only in the HOST_EXEC configuration.
+  if(ZILK_HOST_EXEC)
+    target_sources(zilkworm.tests PRIVATE
+      zilk_core/node/host_db_test.cpp
+      zilk_core/node/host_differential_test.cpp
+      zilk_core/node/chain_replay_test.cpp)
+  endif()
   # addr_hash_orphan_test drives StateTransition::run (silkworm_dev). ld64 resolves the
   # silkworm_core<->types_zz archive cycle globally; --start-group is GNU-ld-only.
   if(APPLE)
     set(ZILK_TEST_LIBS silkworm_dev silkworm_core silkworm_types_zz)
   else()
     set(ZILK_TEST_LIBS -Wl,--start-group silkworm_dev silkworm_core silkworm_types_zz -Wl,--end-group)
+  endif()
+  if(ZILK_HOST_EXEC)
+    list(APPEND ZILK_TEST_LIBS zilk_node)
   endif()
   # kzg_pairing_test builds proofs and its reference pairing with blst.
   target_link_libraries(zilkworm.tests PRIVATE ${ZILK_TEST_LIBS} blst::blst Catch2::Catch2WithMain)

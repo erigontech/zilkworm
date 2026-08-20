@@ -20,6 +20,7 @@ silkworm_library(
   PRIVATE ${LIBS_PRIVATE}
 )
 
+
 # set_property(TARGET silkworm_dev APPEND PROPERTY
 #   INTERFACE_LINK_LIBRARIES nlohmann_json::nlohmann_json)
 

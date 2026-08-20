@@ -1,0 +1,159 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// The only unit that knows mdbx exists. See temp/impl/01-host-db.md.
+
+#pragma once
+
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <mdbx.h>
+
+#include <zilk_core/node/host_types.hpp>
+
+namespace zilkworm::host {
+
+class HostDb {
+  public:
+    struct Options {
+        uint64_t map_size{2ull << 40};  // 2 TB of address space, lazily backed
+        uint32_t max_readers{128};
+        uint32_t sync_every{64};   // blocks between explicit mdbx_env_sync
+        uint32_t retention{512};   // blocks of undo + witness + headers + GC delay
+        bool read_ahead{false};    // on only for unit 09's full scans
+        bool read_only{false};
+    };
+
+    //! A transaction. Reads are MVCC snapshots and never block the single
+    //! writer; the pipeline holds one writer for the duration of a block.
+    //!
+    //! mdbx binds a transaction to the thread that opened it, so a thread may
+    //! hold only one at a time -- begin_write() fails on a thread that already
+    //! holds a reader. That constraint is kept rather than switching to
+    //! MDBX_NOSTICKYTHREADS, because it matches the intended shape exactly: the
+    //! pipeline owns the sole writer, RPC handlers take readers.
+    class Txn {
+      public:
+        Txn() = default;
+        ~Txn();
+        Txn(const Txn&) = delete;
+        Txn& operator=(const Txn&) = delete;
+        Txn(Txn&&) noexcept;
+        Txn& operator=(Txn&&) noexcept;
+
+        Result<void> commit();
+        void abort() noexcept;
+
+        bool read_only() const noexcept { return read_only_; }
+        MDBX_txn* raw() const noexcept { return txn_; }
+        explicit operator bool() const noexcept { return txn_ != nullptr; }
+
+      private:
+        friend class HostDb;
+        MDBX_txn* txn_{nullptr};
+        bool read_only_{false};
+    };
+
+    static Result<std::unique_ptr<HostDb>> open(const std::filesystem::path&, const Options&);
+    static Result<std::unique_ptr<HostDb>> open(const std::filesystem::path& p) {
+        return open(p, Options{});
+    }
+    ~HostDb();
+
+    HostDb(const HostDb&) = delete;
+    HostDb& operator=(const HostDb&) = delete;
+
+    Result<Txn> begin_read() const;
+    Result<Txn> begin_write();
+
+    // ---- reads -------------------------------------------------------------
+    // Views returned by get_code / get_node point into the mmap and are valid
+    // for the transaction's lifetime only. Nothing copies them on this path;
+    // callers that outlive the txn must (unit 04 §4.3, seam C).
+    std::optional<AccountRow> get_account(const Txn&, const evmc::address&) const;
+    std::optional<evmc::bytes32> get_storage(const Txn&, const evmc::address&,
+                                             const evmc::bytes32& slot) const;
+    std::optional<ByteView> get_code(const Txn&, const evmc::bytes32& code_hash) const;
+    std::optional<ByteView> get_node(const Txn&, const evmc::bytes32& node_hash) const;
+    std::optional<Bytes> get_header_rlp(const Txn&, uint64_t block_num) const;
+    std::optional<evmc::bytes32> get_canonical(const Txn&, uint64_t block_num) const;
+    Meta get_meta(const Txn&) const;
+
+    //! Every storage slot of one account, ascending by slot key. Used by the
+    //! snapshot export and by tests.
+    std::vector<std::pair<evmc::bytes32, evmc::bytes32>>
+    storage_of(const Txn&, const evmc::address&) const;
+
+    // ---- writes ------------------------------------------------------------
+    //! One call per block; the whole write set lands in one transaction.
+    //! Refuses unless set.number == meta.head + 1 (unit 01 I-3).
+    Result<void> commit_block(Txn&, const BlockWriteSet&);
+
+    //! Restore the flat state to `target` by replaying undo records backwards.
+    //! Does not touch `nodes`: hash-keyed nodes are immutable and nothing
+    //! inside the retention window is swept, so the previous trie is still
+    //! intact -- unwind is O(changed keys), not O(trie).
+    Result<void> unwind_to(Txn&, uint64_t target);
+
+    //! Direct writes, for snapshot import and tests. commit_block is the path
+    //! the pipeline uses.
+    Result<void> put_account(Txn&, const evmc::address&, const AccountRow&);
+    Result<void> del_account(Txn&, const evmc::address&);
+    Result<void> put_storage(Txn&, const evmc::address&, const evmc::bytes32& slot,
+                             const evmc::bytes32& value);
+    Result<void> put_code(Txn&, const evmc::bytes32& code_hash, ByteView code);
+    Result<void> put_node(Txn&, const evmc::bytes32& node_hash, ByteView rlp);
+    Result<void> put_header(Txn&, uint64_t block_num, ByteView header_rlp);
+    Result<void> put_canonical(Txn&, uint64_t block_num, const evmc::bytes32&);
+    Result<void> put_meta(Txn&, const Meta&);
+
+    //! Node-store refcounting (unit 02). link inserts or increments; unlink
+    //! decrements and schedules a candidate at refcount 0. A refcount is a
+    //! LOWER bound on the true count -- never an upper one (unit 02 I-5).
+    Result<void> node_link(Txn&, const evmc::bytes32& node_hash, ByteView rlp);
+    Result<void> node_unlink(Txn&, uint64_t block_num, const evmc::bytes32& node_hash);
+    Result<uint32_t> node_refcount(const Txn&, const evmc::bytes32& node_hash) const;
+
+    //! Row counts, for the store-growth metric unit 02 §2.6 asks for from day
+    //! one: the refcount leak on structural rewrites is invisible until a disk
+    //! fills, so `nodes` growth has to be observable before it is a problem.
+    size_t node_row_count(const Txn&) const;
+    size_t gc_candidate_count(const Txn&) const;
+
+    //! Delete GC candidates from blocks at or below `horizon` whose refcount is
+    //! still zero. Returns the number of rows deleted. Bounded per call.
+    Result<size_t> sweep(Txn&, uint64_t horizon, size_t budget = 200000);
+
+    const Options& options() const noexcept { return opts_; }
+
+    //! Truncated node key: the first 8 bytes of the hash, matching
+    //! zilkworm::hash_key8 so the host store and the witness MPHF agree on what
+    //! a node key is (unit 02 §2.1).
+    static uint64_t node_key8(const evmc::bytes32&) noexcept;
+
+  private:
+    HostDb() = default;
+    Result<void> open_dbis();
+
+    MDBX_env* env_{nullptr};
+    Options opts_{};
+
+    MDBX_dbi accounts_{0};
+    MDBX_dbi storage_{0};
+    MDBX_dbi code_{0};
+    MDBX_dbi nodes_{0};
+    MDBX_dbi headers_{0};
+    MDBX_dbi canonical_{0};
+    MDBX_dbi undo_{0};
+    MDBX_dbi witness_{0};
+    MDBX_dbi gc_{0};
+    MDBX_dbi meta_{0};
+
+    uint32_t since_sync_{0};
+};
+
+}  // namespace zilkworm::host

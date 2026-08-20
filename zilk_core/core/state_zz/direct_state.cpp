@@ -471,6 +471,24 @@ evmc::bytes32 DirectState::read_storage(const Account& pa, const evmc::address& 
             return kv->second;
         }
     }
+#ifdef HOST_EXEC
+    if (db_ != nullptr) {
+        if (!pa.deleted && db_probed_slots_[addr].insert(key).second) {
+            evmc::bytes32 v{};
+            db_->get_storage(addr, key, v);  // absent leaves v zero
+            if (recorder_ != nullptr) recorder_->note_storage(addr, key, v);
+            // Recorded even when zero: the read still has to be provable, and
+            // the zero-write rule below keys off the pre-block value.
+            db_initial_slots_[addr][key] = v;
+            if (!evmc::is_zero(v)) overflow_slots_[addr][key] = v;
+            return v;
+        }
+        // The host's reads are recorded above (db_initial_slots_ holds each one's pre-block value) and
+        // proven by its own fold of the DB's trie: a slot the DB does not hold reads as zero here with no
+        // AbsentRead note, as before the guest's absence claims existed (see notes/zilkworm-port.md).
+        return {};
+    }
+#endif
 #if USE_HASH_KEY
     if (!pa.deleted) {
         if (const auto* rs = recover_slot_from_nodestore(pa, addr, key); rs != nullptr) {
@@ -497,6 +515,22 @@ evmc::bytes32 DirectState::read_storage(const Account& pa, const evmc::address& 
 // "Not in state" is a materialized record, not a null pointer: the read itself
 // must be provable (non-membership) at root-check time.
 Account* DirectState::materialize_absent_account_(const evmc::address& addr) const {
+#ifdef HOST_EXEC
+    // The one place a DB read enters the account path. Because observe_account_
+    // and find_or_create_account both route here, this single hook gives
+    // read_code / read_storage / has_storage / get_balance / get_nonce and every
+    // mutating accessor their DB backing with no call-site changes.
+    if (db_ != nullptr && db_probed_.insert(addr).second) {
+        Account rec{};
+        if (db_->get_account(addr, rec)) {
+            // rec.acc_rlp_buf now holds the PRE-block leaf RLP (seam A).
+            if (recorder_ != nullptr) recorder_->note_account(addr, rec);
+            db_resident_.insert(addr);
+            return &created_accounts_.emplace(addr, rec).first->second;
+        }
+        if (recorder_ != nullptr) recorder_->note_absent_account(addr);
+    }
+#endif
     Account fresh{};
     std::memcpy(fresh.addr, addr.bytes, 20);
     copy32(fresh.code_hash, kEmptyHash);
@@ -537,6 +571,10 @@ bool DirectState::revive_if_deleted_slow(const evmc::address& addr, Account& pa)
 #if USE_HASH_KEY
     recovered_slots_.erase(addr);
 #endif
+    // db_initial_slots_[addr] is deliberately NOT erased: those slots exist in
+    // the pre-block trie, and their deletion still has to reach check_root.
+    // Post-EIP-6780 this only fires for same-transaction creations, which are
+    // never db_resident_ -- but it is cheap to get right and easy to get wrong.
     // created_code_ is hash-keyed and possibly shared across addresses.
     pa.modified = true;
     pa.acc_rlp_sroot_off = 0;
@@ -565,6 +603,21 @@ void DirectState::set_storage_slot(const evmc::address& addr, Account& pa,
     // Zero writes must remove from overflow so storage-trie iteration never
     // sees a stale zero slot.
     if (evmc::is_zero(value)) {
+#ifdef HOST_EXEC
+        // ...except on the host path, where a slot that was non-zero in the
+        // pre-block trie has a leaf that must be DELETED, not merely forgotten.
+        // Keeping current == 0 is what makes check_root emit the 0x80 deletion.
+        // This is the one place overflow_slots_ may legitimately hold a zero.
+        if (db_ != nullptr) {
+            if (const auto it = db_initial_slots_.find(addr); it != db_initial_slots_.end()) {
+                if (const auto kt = it->second.find(key);
+                    kt != it->second.end() && !evmc::is_zero(kt->second)) {
+                    overflow_slots_[addr][key] = evmc::bytes32{};
+                    return;
+                }
+            }
+        }
+#endif
         if (auto it = overflow_slots_.find(addr); it != overflow_slots_.end()) {
             it->second.erase(key);
             if (it->second.empty()) overflow_slots_.erase(it);

@@ -1,0 +1,117 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Capture of the block's read set. See temp/impl/06-witness-recorder.md.
+
+#pragma once
+
+#include <vector>
+
+#include <zilk_core/core/common/hash_maps.hpp>
+#include <zilk_core/core/state_zz/host_backend.hpp>
+#include <zilk_core/node/host_types.hpp>
+
+namespace zilkworm::host {
+
+using ::silkworm::FlatHashMap;
+
+class WitnessRecorder final : public ::zilkworm::WitnessSink {
+  public:
+    struct AccRec {
+        ::zilkworm::Account pre{};                             // as loaded, acc_rlp stamped
+        std::vector<std::pair<evmc::bytes32, evmc::bytes32>> slots;  // key -> PRE value
+        bool present{false};                                   // false => omit from the bundle
+    };
+
+    // ---- WitnessSink ------------------------------------------------------
+    // First-write-wins throughout. That is guaranteed structurally rather than
+    // by discipline: DirectState calls these only from inside the DB-miss path,
+    // behind a probe set, so a second observation never arrives. The emplace-only
+    // form is the belt to that braces (unit 06 §6.2).
+
+    void note_account(const evmc::address& a, const ::zilkworm::Account& pre) noexcept override {
+        auto [it, inserted] = accounts_.try_emplace(a);
+        if (!inserted) return;
+        it->second.pre = pre;
+        it->second.present = true;
+    }
+
+    void note_absent_account(const evmc::address& a) noexcept override {
+        auto [it, inserted] = accounts_.try_emplace(a);
+        if (!inserted) return;
+        it->second.present = false;  // recorded for the undo journal, omitted from the bundle
+    }
+
+    void note_storage(const evmc::address& a, const evmc::bytes32& key,
+                      const evmc::bytes32& pre_value) noexcept override {
+        auto& rec = accounts_[a];
+        for (const auto& [k, _] : rec.slots) {
+            if (k == key) return;
+        }
+        rec.slots.emplace_back(key, pre_value);
+    }
+
+    void note_code(const evmc::bytes32& code_hash, ByteView code) noexcept override {
+        if (codes_.contains(code_hash)) return;
+        codes_.emplace(code_hash, Bytes{code.data(), code.size()});
+        code_bytes_ += code.size();
+    }
+
+    void note_node(const evmc::bytes32& hash, ByteView rlp) noexcept override {
+        if (nodes_.contains(hash)) return;
+        // Copies: the argument is a view into the mdbx map, valid only for the
+        // transaction (seam C).
+        nodes_.emplace(hash, Bytes{rlp.data(), rlp.size()});
+        node_bytes_ += rlp.size();
+    }
+
+    // ---- consumption ------------------------------------------------------
+    const FlatHashMap<evmc::address, AccRec>& accounts() const noexcept { return accounts_; }
+    const FlatHashMap<evmc::bytes32, Bytes>& codes() const noexcept { return codes_; }
+    const FlatHashMap<evmc::bytes32, Bytes>& nodes() const noexcept { return nodes_; }
+
+    //! Pre-block account, for the undo journal. nullopt when it did not exist.
+    std::optional<AccountRow> pre_account(const evmc::address& a) const {
+        const auto it = accounts_.find(a);
+        if (it == accounts_.end() || !it->second.present) return std::nullopt;
+        return AccountRow::from_pod(it->second.pre);
+    }
+
+    //! Pre-block slot value, zero when it was absent.
+    evmc::bytes32 pre_storage(const evmc::address& a, const evmc::bytes32& key) const {
+        const auto it = accounts_.find(a);
+        if (it == accounts_.end()) return {};
+        for (const auto& [k, v] : it->second.slots) {
+            if (k == key) return v;
+        }
+        return {};
+    }
+
+    bool has(const evmc::address& a) const noexcept { return accounts_.contains(a); }
+
+    //! A pathological block (a contract that SLOADs a million slots) must not
+    //! grow this without bound. Over budget the block still commits -- this is
+    //! a witness-emission limit, not a consensus one -- but no witness is stored.
+    static constexpr size_t kMaxWitnessBytes = 512u << 20;
+    bool over_budget() const noexcept { return node_bytes_ + code_bytes_ > kMaxWitnessBytes; }
+
+    size_t node_count() const noexcept { return nodes_.size(); }
+    size_t account_count() const noexcept { return accounts_.size(); }
+
+    void reset() noexcept {
+        accounts_.clear();
+        codes_.clear();
+        nodes_.clear();
+        node_bytes_ = 0;
+        code_bytes_ = 0;
+    }
+
+  private:
+    FlatHashMap<evmc::address, AccRec> accounts_;
+    FlatHashMap<evmc::bytes32, Bytes> codes_;
+    FlatHashMap<evmc::bytes32, Bytes> nodes_;
+    size_t node_bytes_{0};
+    size_t code_bytes_{0};
+};
+
+}  // namespace zilkworm::host

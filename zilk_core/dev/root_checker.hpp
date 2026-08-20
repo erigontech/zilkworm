@@ -1,0 +1,112 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Post-block state-root computation, lifted out of StateTransition so the
+// envelope runner (guest) and the witness-generator node (host) drive one
+// implementation.
+//
+// This matters more than ordinary code hygiene. The completeness argument for
+// a host-generated witness is: the host runs *the same function* over the same
+// update set from the same previous root, so GridMPT unfolds the same set of
+// trie nodes, so the nodes the host read from its DB are exactly the nodes the
+// guest will need. A second implementation for the host path would leave every
+// test passing while quietly producing witnesses that do not prove.
+//
+// See temp/design-host-exec-node.md §5.2 and temp/impl/05-root-checker.md.
+
+#pragma once
+
+#include <evmc/evmc.hpp>
+#include <zilk_core/core/state_zz/direct_state.hpp>
+#include <zilk_core/core/trie_zz/node_sink.hpp>
+#include <zilk_core/core/types/block.hpp>
+
+namespace silkworm::cmd::state_transition {
+
+using ::silkworm::BlockHeader;
+using ::zilkworm::DirectState;
+
+struct RootCheckResult {
+    //! Computed root equals the header's state root.
+    bool ok{false};
+
+    //! The root this check derived. Meaningful even when !ok -- that is the
+    //! value that disagreed.
+    evmc::bytes32 computed_root{};
+
+    //! Parent block's state root, the anchor the walk started from. The
+    //! envelope runner commits the first one seen as the proof's pre-state
+    //! root.
+    evmc::bytes32 prev_root{};
+
+    //! True once the walk reached the point where prev_root is read. False when
+    //! the check bailed earlier (the created/existing hash clash), which is
+    //! exactly when the caller must not anchor the proof on prev_root.
+    bool prev_root_valid{false};
+
+    //! Summed GridMPT::missing_count(): trie nodes referenced by hash that the
+    //! node source could not supply. Non-zero means the *witness or database*
+    //! is incomplete, which is a different failure from a block that is simply
+    //! invalid -- the host path must not answer a consensus client INVALID on
+    //! account of its own missing data.
+    unsigned missing_nodes{0};
+};
+
+class RootChecker {
+  public:
+    explicit RootChecker(DirectState& state) noexcept : direct_state_{state} {}
+
+#ifdef HOST_EXEC
+    //! Collect the node write set of this check. Null means "not collecting",
+    //! which is every read-only root check. Applies to the account trie and to
+    //! every per-account storage trie -- both fold through fold_line.
+    void set_node_sink(::zilkworm::NodeSink* s) noexcept { node_sink_ = s; }
+
+    //! Keep the change journal after the check instead of clearing it.
+    //!
+    //! check() ends by clearing the journal, which is right for the guest: a
+    //! multi-block bundle starts each block from a clean slate. The node,
+    //! though, *is* the journal's consumer -- collect_write_set reads
+    //! changed_addresses_journal() / changed_storage_journal() to build the
+    //! rows to commit, and it has to run after the check because the
+    //! authoritative storage roots do not exist until the check computes them.
+    //! Without this the write set comes out empty and the block commits
+    //! nothing, which shows up as "Pre value mismatch in existing leaf" one
+    //! block later.
+    void retain_journal(bool v) noexcept { retain_journal_ = v; }
+
+    //! Post-block storage root per account, as used in that account's trie leaf.
+    //!
+    //! This is the ONLY correct source for the value the flat accounts table
+    //! must store. DirectState::account_storage_root() rebuilds the trie from
+    //! overflow_slots_, which on the host path holds only the slots the block
+    //! touched -- so it silently drops untouched storage and returns a root for
+    //! a trie that does not exist. Account::storage_root is not updated by
+    //! execution at all. Both produce a wrong row that fails the NEXT block
+    //! (seam D).
+    const ::silkworm::FlatHashMap<evmc::address, evmc::bytes32>&
+    computed_storage_roots() const noexcept { return storage_roots_; }
+#endif
+
+    RootChecker(const RootChecker&) = delete;
+    RootChecker& operator=(const RootChecker&) = delete;
+
+    //! Full check: merge-walk the pre-state and created account sets, rebuild
+    //! every touched storage trie, then fold the account trie from prev_root.
+    RootCheckResult check(BlockHeader& header, evmc_revision rev);
+
+    //! Incremental check used for every block after a bundle's first, where the
+    //! whole account set is re-hashed with HashBuilder instead of folded.
+    //! The host path never calls this (one block per DirectState).
+    RootCheckResult check_incremental(BlockHeader& header);
+
+  private:
+    DirectState& direct_state_;
+#ifdef HOST_EXEC
+    ::zilkworm::NodeSink* node_sink_{nullptr};
+    bool retain_journal_{false};
+    ::silkworm::FlatHashMap<evmc::address, evmc::bytes32> storage_roots_;
+#endif
+};
+
+}  // namespace silkworm::cmd::state_transition
