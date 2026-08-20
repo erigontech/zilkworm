@@ -423,7 +423,7 @@ using Map = std::map<bytes32, Bytes, Less>;
 bytes32 hb_root(const Map& leaves, Map* sink) {
     if (leaves.empty()) return silkworm::kEmptyRoot;
     silkworm::trie::HashBuilder hb;
-    if (sink) hb.rlp_collector = [sink](ByteView n) { sink->emplace(keccak_bytes(n), Bytes{n}); };
+    if (sink) hb.rlp_collector = [sink](ByteView, ByteView n) { sink->emplace(keccak_bytes(n), Bytes{n}); };
     for (const auto& [k, v] : leaves) hb.add_leaf(silkworm::trie::unpack_nibbles(ByteView{k.bytes, 32}), v);
     return hb.root_hash();
 }

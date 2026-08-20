@@ -157,7 +157,9 @@ void HashBuilder::gen_struct_step(ByteView current, const ByteView succeeding) {
             if (const auto* leaf_value{std::get_if<ByteView>(&value_)}) {
                 const ByteView leaf_rlp{leaf_node_rlp(short_node_key, *leaf_value)};
                 if (rlp_collector && leaf_rlp.size() >= kHashLength) [[unlikely]] {
-                    rlp_collector(leaf_rlp);
+                    // A node sits at the prefix of the current key that precedes
+                    // its own remaining path.
+                    rlp_collector(current.substr(0, from), leaf_rlp);
                 }
                 stack_.push_back(node_ref(leaf_rlp));
             } else {
@@ -190,7 +192,7 @@ void HashBuilder::gen_struct_step(ByteView current, const ByteView succeeding) {
 
             const ByteView ext_rlp{extension_node_rlp(short_node_key, stack_.back())};
             if (rlp_collector && ext_rlp.size() >= kHashLength) [[unlikely]] {
-                rlp_collector(ext_rlp);
+                rlp_collector(current.substr(0, from), ext_rlp);
             }
             stack_.back() = node_ref(ext_rlp);
 
@@ -205,7 +207,8 @@ void HashBuilder::gen_struct_step(ByteView current, const ByteView succeeding) {
 
         // Close the immediately encompassing prefix group, if needed
         if (!succeeding.empty() || preceding_exists) {  // branch node
-            std::vector<Bytes> child_hashes{branch_ref(groups_[len], hash_masks_[len])};
+            std::vector<Bytes> child_hashes{
+                branch_ref(current.substr(0, len), groups_[len], hash_masks_[len])};
 
             // See node/silkworm/trie/intermediate_hashes.hpp
             if (node_collector) {
@@ -251,7 +254,8 @@ void HashBuilder::gen_struct_step(ByteView current, const ByteView succeeding) {
 }
 
 // Takes children from the stack and replaces them with branch node ref.
-std::vector<Bytes> HashBuilder::branch_ref(uint16_t state_mask, uint16_t hash_mask) {
+std::vector<Bytes> HashBuilder::branch_ref(ByteView path, uint16_t state_mask,
+                                          uint16_t hash_mask) {
     // SILKWORM_ASSERT(is_subset(hash_mask, state_mask));
     std::vector<Bytes> child_hashes;
     child_hashes.reserve(static_cast<size_t>(std::popcount(hash_mask)));
@@ -288,7 +292,7 @@ std::vector<Bytes> HashBuilder::branch_ref(uint16_t state_mask, uint16_t hash_ma
 
     stack_.resize(first_child_idx + 1);
     if (rlp_collector && rlp_buffer_.size() >= kHashLength) [[unlikely]] {
-        rlp_collector(rlp_buffer_);
+        rlp_collector(path, rlp_buffer_);
     }
     stack_.back() = node_ref(rlp_buffer_);
 

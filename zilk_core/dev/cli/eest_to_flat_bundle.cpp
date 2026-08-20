@@ -140,7 +140,7 @@ BuildResult build_trie_via_hashbuilder(
     std::vector<CapturedNode> nodes_a;
     std::vector<CapturedNode>* sink_a_ptr = &nodes_a;
     trie::HashBuilder hb_a;
-    hb_a.rlp_collector = [sink_a_ptr](ByteView node_rlp) {
+    hb_a.rlp_collector = [sink_a_ptr](ByteView, ByteView node_rlp) {
         CapturedNode cn{};
         const auto h = keccak256(node_rlp);
         std::memcpy(cn.hash.bytes, h.bytes, 32);
@@ -155,7 +155,7 @@ BuildResult build_trie_via_hashbuilder(
     std::vector<CapturedNode> nodes_b;
     std::vector<CapturedNode>* sink_b_ptr = &nodes_b;
     trie::HashBuilder hb_b;
-    hb_b.rlp_collector = [sink_b_ptr](ByteView node_rlp) {
+    hb_b.rlp_collector = [sink_b_ptr](ByteView, ByteView node_rlp) {
         CapturedNode cn{};
         const auto h = keccak256(node_rlp);
         std::memcpy(cn.hash.bytes, h.bytes, 32);

@@ -53,10 +53,16 @@ class HashBuilder {
     //! \brief Optional per-node-RLP collector.
     //! Fires once for every emitted node RLP whose length is >= 32 bytes
     //! (the ones that get keccak-hashed and become referenced by hash).
-    //! The callback receives the raw node RLP bytes; the caller is
-    //! responsible for keccak'ing if a (hash → rlp) map is needed.
+    //! The callback receives the node's nibble path from the root followed by
+    //! the raw node RLP bytes; the caller is responsible for keccak'ing if a
+    //! (hash → rlp) map is needed.
+    //!
+    //! The path makes this usable to populate a path-keyed node store directly
+    //! (unit 17 / unit 09 §9.4). It is free to supply: gen_struct_step already
+    //! knows where each node it emits sits, since a node's position is just the
+    //! part of the current key preceding the node's own remaining path.
     //! Default-nullptr — no cost for guest / non-witness-producer callers.
-    using RlpCollector = std::function<void(ByteView node_rlp)>;
+    using RlpCollector = std::function<void(ByteView path_nibbles, ByteView node_rlp)>;
     RlpCollector rlp_collector{nullptr};
 
     //! \brief Resets the builder as newly created
@@ -70,7 +76,7 @@ class HashBuilder {
     // See Erigon GenStructStep
     void gen_struct_step(ByteView current, ByteView succeeding);
 
-    std::vector<Bytes> branch_ref(uint16_t state_mask, uint16_t hash_mask);
+    std::vector<Bytes> branch_ref(ByteView path, uint16_t state_mask, uint16_t hash_mask);
 
     ByteView leaf_node_rlp(ByteView path, ByteView value);
 

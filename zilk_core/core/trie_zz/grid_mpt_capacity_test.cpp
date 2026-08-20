@@ -43,7 +43,7 @@ bytes32 hashbuilder_root(const Bytes32Map& leaves, Bytes32Map* sink) {
     if (leaves.empty()) return silkworm::kEmptyRoot;
     silkworm::trie::HashBuilder hb;
     if (sink != nullptr) {
-        hb.rlp_collector = [sink](ByteView node_rlp) { sink->emplace(keccak_bytes(node_rlp), Bytes{node_rlp}); };
+        hb.rlp_collector = [sink](ByteView, ByteView node_rlp) { sink->emplace(keccak_bytes(node_rlp), Bytes{node_rlp}); };
     }
     for (const auto& [k, v] : leaves) {
         hb.add_leaf(silkworm::trie::unpack_nibbles(ByteView{k.bytes, 32}), v);

@@ -255,7 +255,8 @@ if(BUILD_TESTING)
     target_sources(zilkworm.tests PRIVATE
       zilk_core/node/host_db_test.cpp
       zilk_core/node/host_differential_test.cpp
-      zilk_core/node/chain_replay_test.cpp)
+      zilk_core/node/chain_replay_test.cpp
+      zilk_core/node/trie_builder_test.cpp)
   endif()
   # addr_hash_orphan_test drives StateTransition::run (silkworm_dev). ld64 resolves the
   # silkworm_core<->types_zz archive cycle globally; --start-group is GNU-ld-only.

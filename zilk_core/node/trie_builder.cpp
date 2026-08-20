@@ -1,0 +1,48 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "trie_builder.hpp"
+
+#ifdef HOST_EXEC
+
+#include <bit>
+
+#include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/trie/nibbles.hpp>
+
+namespace zilkworm::host {
+
+BulkTrieBuilder::BulkTrieBuilder(HostDb& db, HostDb::Txn& txn, const evmc::bytes32& owner)
+    : db_{db}, txn_{txn}, owner_{owner} {
+    hb_.rlp_collector = [this](ByteView path, ByteView node_rlp) {
+        if (write_failed_) return;
+        const auto h = std::bit_cast<evmc::bytes32>(::silkworm::keccak256(node_rlp));
+        if (!db_.put_node_at(txn_, owner_, path, h, node_rlp)) {
+            write_failed_ = true;
+            return;
+        }
+        ++rows_;
+        if (path.empty()) root_row_ = true;
+    };
+}
+
+void BulkTrieBuilder::add_leaf(const evmc::bytes32& hashed_key, ByteView value_rlp) {
+    hb_.add_leaf(::silkworm::trie::unpack_nibbles(ByteView{hashed_key.bytes, 32}), value_rlp);
+    ++leaves_;
+}
+
+Result<evmc::bytes32> BulkTrieBuilder::finish() {
+    if (leaves_ == 0) return ::silkworm::kEmptyRoot;
+    const auto root = hb_.root_hash();
+    if (write_failed_) return std::unexpected(Error::kDbIo);
+    // Every node of a 64-nibble-keyed trie encodes to at least 32 bytes -- a full
+    // path alone HP-encodes to 33 -- so the root always has its own row. If it
+    // does not, something upstream changed and a descent would fail at step one;
+    // better to say so here than to return a root nothing can read.
+    if (!root_row_) return std::unexpected(Error::kBadSnapshot);
+    return root;
+}
+
+}  // namespace zilkworm::host
+
+#endif  // HOST_EXEC

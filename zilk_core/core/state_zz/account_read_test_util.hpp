@@ -204,7 +204,7 @@ inline bytes32 collect_trie_nodes(std::vector<std::pair<bytes32, Bytes>> leaves,
         return std::memcmp(x.first.bytes, y.first.bytes, 32) < 0;
     });
     silkworm::trie::HashBuilder hb;
-    hb.rlp_collector = [&](ByteView node_rlp) {
+    hb.rlp_collector = [&](ByteView, ByteView node_rlp) {
         captured.emplace_back(keccak_bytes(node_rlp), Bytes{node_rlp.begin(), node_rlp.end()});
     };
     for (const auto& [k, v] : leaves) {

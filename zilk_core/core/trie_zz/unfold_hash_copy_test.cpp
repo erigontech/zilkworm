@@ -196,7 +196,7 @@ struct Fixture {
             leaves.emplace(k, v);
         }
         silkworm::trie::HashBuilder hb;
-        hb.rlp_collector = [this](ByteView n) { nodes.emplace(keccak_bytes(n), Bytes{n}); };
+        hb.rlp_collector = [this](ByteView, ByteView n) { nodes.emplace(keccak_bytes(n), Bytes{n}); };
         for (const auto& [k, v] : leaves) hb.add_leaf(silkworm::trie::unpack_nibbles(ByteView{k.bytes, 32}), v);
         root = hb.root_hash();
         root_rlp = nodes.at(root);
