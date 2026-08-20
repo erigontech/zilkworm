@@ -165,6 +165,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.node_hash_fallbacks = ns.hash_fallbacks;
             out.node_path_bad = ns.path_hash_bad;
         }
+        {
+            const auto& ta = backend.trie_agreement();
+            out.acc_trie_agree = ta.agree + ta.absent_agree;
+            out.acc_trie_disagree = ta.value_disagree + ta.presence_disagree;
+            out.acc_trie_unresolved = ta.missing_node + ta.malformed;
+        }
         ws.undo = project_undo(recorder_, ws);
 
         if (cfg_.emit_witness && !recorder_.over_budget()) {

@@ -7,8 +7,14 @@
 
 #pragma once
 
+#include <bit>
+#include <string>
+#include <cstring>
+#include <optional>
 #include <zilk_core/core/state_zz/host_backend.hpp>
+#include <zilk_core/print.hpp>
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/trie_reader.hpp>
 
 namespace zilkworm::host {
 
@@ -23,10 +29,29 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
 
     bool get_account(const evmc::address& addr, ::zilkworm::Account& out) const noexcept override {
         const auto row = db_.get_account(txn_, addr);
+        verify_against_trie_(addr, row);
         if (!row) return false;
         out = row->to_pod(addr);  // stamps the pre-block leaf RLP (seam A)
         return true;
     }
+
+    //! Unit 17 stage 3a. Reads the same account out of the trie and compares.
+    //!
+    //! The flat row is still the answer; this only observes. The point is to
+    //! establish, against real chain data rather than a fixture of my own, that
+    //! the trie descent agrees with the table it is meant to replace -- and
+    //! comparing two independent sources is the only check that can catch a
+    //! systematic error in either.
+    struct TrieAgreement {
+        size_t agree{0};
+        size_t absent_agree{0};
+        size_t value_disagree{0};
+        size_t presence_disagree{0};
+        size_t missing_node{0};
+        size_t malformed{0};
+        size_t reads{0};
+    };
+    const TrieAgreement& trie_agreement() const noexcept { return agree_; }
 
     bool get_storage(const evmc::address& addr, const evmc::bytes32& key,
                      evmc::bytes32& out) const noexcept override {
@@ -54,8 +79,65 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     }
 
   private:
+    void verify_against_trie_(const evmc::address& addr,
+                              const std::optional<AccountRow>& row) const noexcept {
+        if (!root_loaded_) {
+            root_ = db_.get_meta(txn_).state_root;
+            root_loaded_ = true;
+        }
+        const auto key = std::bit_cast<evmc::bytes32>(::silkworm::keccak256(
+            ByteView{addr.bytes, sizeof addr.bytes}));
+        const auto r = lookup_trie(db_, txn_, evmc::bytes32{}, root_, key);
+        agree_.reads += r.reads;
+
+        switch (r.status) {
+            case TrieLookup::Status::kMissingNode:
+                ++agree_.missing_node;
+                log_unresolved_("missing_node", addr, row.has_value(), r);
+                return;
+            case TrieLookup::Status::kMalformed:
+                ++agree_.malformed;
+                log_unresolved_("malformed", addr, row.has_value(), r);
+                return;
+            case TrieLookup::Status::kAbsent:
+                if (row) ++agree_.presence_disagree; else ++agree_.absent_agree;
+                return;
+            case TrieLookup::Status::kFound: break;
+        }
+        if (!row) {
+            ++agree_.presence_disagree;
+            return;
+        }
+        ::zilkworm::Account acc{};
+        if (!::zilkworm::decode_trie_account(r.value, acc)) {
+            ++agree_.malformed;
+            return;
+        }
+        const auto pod = row->to_pod(addr);
+        const bool same = acc.nonce == pod.nonce &&
+                          std::memcmp(acc.balance, pod.balance, 32) == 0 &&
+                          std::memcmp(acc.code_hash, pod.code_hash, 32) == 0 &&
+                          std::memcmp(acc.storage_root, pod.storage_root, 32) == 0;
+        if (same) ++agree_.agree; else ++agree_.value_disagree;
+    }
+
+    void log_unresolved_(const char* what, const evmc::address& addr, bool had_row,
+                         const TrieLookup& r) const noexcept {
+        if (agree_.missing_node + agree_.malformed > 8) return;
+        sys_println(
+            std::string{"{\"acc_trie_unresolved\":{\"why\":\""} + what + "\",\"addr\":\"" +
+            silkworm::to_hex(ByteView{addr.bytes, sizeof addr.bytes}) + "\",\"flat_row\":" +
+            (had_row ? "true" : "false") + ",\"row_depth\":" + std::to_string(r.row_depth) +
+            ",\"reads\":" + std::to_string(r.reads) + ",\"ref\":\"" +
+            silkworm::to_hex(r.missing_ref) + "\",\"in_hash_table\":" +
+            (db_.get_node(txn_, r.missing_ref) ? "true" : "false") + "}}");
+    }
+
     const HostDb& db_;
     const HostDb::Txn& txn_;
+    mutable evmc::bytes32 root_{};
+    mutable bool root_loaded_{false};
+    mutable TrieAgreement agree_{};
 };
 
 }  // namespace zilkworm::host

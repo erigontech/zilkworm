@@ -48,6 +48,11 @@ class BlockPipeline {
         size_t node_hash_fallbacks{0};
         size_t node_path_bad{0};
         size_t nodes_imported_at{0};
+        //! Unit 17 stage 3a: flat account row vs the same account read out of the
+        //! trie. Any nonzero disagreement blocks making the leaf authoritative.
+        size_t acc_trie_agree{0};
+        size_t acc_trie_disagree{0};
+        size_t acc_trie_unresolved{0};
         //! Rows a path-keyed store writes (one per position) vs distinct hashes.
         size_t node_positions{0};
     };

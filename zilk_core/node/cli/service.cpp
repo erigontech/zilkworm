@@ -267,7 +267,7 @@ int main(int argc, char** argv) {
         }
 
         std::printf("block %-9llu %-8s txs=%-4zu gas=%-9llu witness=%-9zu acc=%-5zu slots=%-5zu "
-                    "hash=%-6zu pos=%-6zu pathchk=%-7llu pathbad=%llu drift=%llu src=%zu/%zu/%zu%s\n",
+                    "hash=%-6zu pos=%-6zu pathchk=%-7llu pathbad=%llu drift=%llu src=%zu/%zu/%zu acc_trie=%zu/%zu/%zu%s\n",
                     static_cast<unsigned long long>(next), status, n_txs,
                     static_cast<unsigned long long>(gas), outcome.witness_bytes, st->accounts,
                     st->slots, outcome.nodes_put, outcome.node_positions,
@@ -275,6 +275,7 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(outcome.path_bad),
                     static_cast<unsigned long long>(outcome.consumed_drift),
                     outcome.node_path_hits, outcome.node_hash_fallbacks, outcome.node_path_bad,
+                    outcome.acc_trie_agree, outcome.acc_trie_disagree, outcome.acc_trie_unresolved,
                     ok ? "" : """  <-- ROOT MISMATCH OR FAILURE");
         if (!ok) {
             std::printf("    expected %s\n    computed %s\n    missing_nodes=%u  %s%s\n",
