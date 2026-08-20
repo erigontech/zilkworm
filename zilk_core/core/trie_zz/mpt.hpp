@@ -629,6 +629,13 @@ class GridMPT {
     //! new one. That is precisely the case unit 17 needs to be right about.
     [[nodiscard]] std::optional<nibbles64> path_to(unsigned depth) const noexcept;
 
+    //! Fetch the node referenced from grid_[depth] by `extra` further nibbles:
+    //! one child slot for a branch, the whole path for an extension, none for
+    //! the root. Single place the read path is built, so the three call sites
+    //! cannot disagree about what a node's position is.
+    std::optional<ByteView> fetch_child_(const bytes32& child_hash, unsigned depth,
+                                         const uint8_t* extra, unsigned extra_len) const;
+
     //! Cross-check path_to(depth) against grid_[depth].consumed. Cheap
     //! (O(depth), ~9 steps) and called on every node read and fold.
     void check_path_(unsigned depth) const noexcept;

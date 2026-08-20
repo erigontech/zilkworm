@@ -48,6 +48,11 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         return db_.get_node(txn_, h);
     }
 
+    std::optional<std::pair<evmc::bytes32, ByteView>>
+    get_node_at(const evmc::bytes32& owner, std::span<const uint8_t> path) const noexcept override {
+        return db_.get_node_at(txn_, owner, path);
+    }
+
   private:
     const HostDb& db_;
     const HostDb::Txn& txn_;

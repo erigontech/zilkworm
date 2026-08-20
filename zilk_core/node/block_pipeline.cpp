@@ -159,6 +159,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         out.path_checks = res.path_checks;
         out.path_bad = res.path_walk_bad;
         out.consumed_drift = res.path_consumed_drift;
+        {
+            const auto& ns = state.node_source_stats();
+            out.node_path_hits = ns.path_hits;
+            out.node_hash_fallbacks = ns.hash_fallbacks;
+            out.node_path_bad = ns.path_hash_bad;
+        }
         ws.undo = project_undo(recorder_, ws);
 
         if (cfg_.emit_witness && !recorder_.over_budget()) {

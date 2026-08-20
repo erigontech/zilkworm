@@ -43,6 +43,11 @@ class BlockPipeline {
         uint64_t path_checks{0};
         uint64_t path_bad{0};
         uint64_t consumed_drift{0};
+        //! Where trie-node reads were served from (unit 17 stage 2).
+        size_t node_path_hits{0};
+        size_t node_hash_fallbacks{0};
+        size_t node_path_bad{0};
+        size_t nodes_imported_at{0};
         //! Rows a path-keyed store writes (one per position) vs distinct hashes.
         size_t node_positions{0};
     };

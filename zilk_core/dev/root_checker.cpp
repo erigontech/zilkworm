@@ -377,12 +377,15 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
             if (mpt::is_zero_quick(storage_root)) {  // new account
                 storage_root = kEmptyRoot;
             }
-            storage_trie.reset(storage_root);
 #ifdef HOST_EXEC
-            // Namespaces this account's node positions. Without it every
-            // account's storage trie would write to the same paths (unit 17).
+            // MUST precede the root read: init_from_root (run by the first walk
+            // after reset()) reads the trie's root node -- so an owner set
+            // afterwards leaves that one read pointing at the *previous*
+            // account's namespace. It resolved via the hash-keyed fallback, so
+            // roots stayed correct and only the path_hash_bad counter showed it.
             storage_trie.set_owner(std::bit_cast<bytes32>(keccak_bytes(addr.bytes)));
 #endif
+            storage_trie.reset(storage_root);
             const bytes32 walked = storage_trie.calc_root_from_updates(
                 std::span<const mpt::TrieNodeFlat* const>{order.data(), order.size()});
             out.missing_nodes += storage_trie.missing_count();

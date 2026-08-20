@@ -642,6 +642,36 @@ class DirectState : public BlockState {
     template <bool kSnap, class SnapRequestFn>
     [[gnu::always_inline]] inline std::optional<ByteView>
     find_node_rlp_impl(const uint8_t (&node_hash)[32], SnapRequestFn&& request) const noexcept;
+
+#ifdef HOST_EXEC
+  public:
+    //! Node lookup that knows where in the trie it is looking (unit 17).
+    //!
+    //! Order is blob -> path row -> hash row. The blob stays first so the guest
+    //! format and its fast path are untouched; the path row is the new
+    //! authority; the hash row is the migration fallback whose hit count must
+    //! reach zero before it can be deleted.
+    inline std::optional<ByteView> find_node_at(const evmc::bytes32& owner,
+                                                std::span<const uint8_t> path,
+                                                const evmc::bytes32& node_hash) const noexcept;
+
+    //! Shared by both lookups so the diagnostic cannot drift between them.
+    inline void report_missing_node_(const evmc::bytes32& node_hash) const noexcept;
+
+  public:
+    struct NodeSourceStats {
+        size_t path_hits{0};
+        //! A row exists at that position but holds a different node. Means the
+        //! path is wrong or the store is stale -- never benign.
+        size_t path_hash_bad{0};
+        //! Served by the legacy hash-keyed table because the position had no row.
+        size_t hash_fallbacks{0};
+    };
+    const NodeSourceStats& node_source_stats() const noexcept { return node_src_; }
+
+  private:
+    mutable NodeSourceStats node_src_{};
+#endif
 };
 
 #if defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32
@@ -739,20 +769,56 @@ DirectState::find_node_rlp_impl(const uint8_t (&node_hash)[32], [[maybe_unused]]
             if (recorder_ != nullptr) recorder_->note_node(nh, *v);
             return v;
         }
-        // A node the traversal needs that the store does not have. On a full
-        // host DB this cannot happen; when it does, the hash is the only useful
-        // diagnostic, so record it rather than only counting it.
-        if (missing_node_hashes_.size() < 32) {
-            missing_node_hashes_.push_back(nh);
-            // Printed at the point of the miss, not on return: a missing node
-            // can leave the grid in a state the release build does not survive.
-            sys_println(std::string{"{\"missing_node\":\""} +
-                        silkworm::to_hex(nh) + "\"}");
-        }
+        report_missing_node_(nh);
     }
 #endif
     return std::nullopt;
 }
+
+#ifdef HOST_EXEC
+inline void DirectState::report_missing_node_(const evmc::bytes32& node_hash) const noexcept {
+    // A node the traversal needs that the store does not have. On a full host DB
+    // this cannot happen; when it does, the hash is the only useful diagnostic,
+    // so record it rather than only counting it.
+    if (missing_node_hashes_.size() < 32) {
+        missing_node_hashes_.push_back(node_hash);
+        // Printed at the point of the miss, not on return: a missing node can
+        // leave the grid in a state the release build does not survive.
+        sys_println(std::string{"{\"missing_node\":\""} + silkworm::to_hex(node_hash) +
+                    "\"}");
+    }
+}
+
+inline std::optional<ByteView>
+DirectState::find_node_at(const evmc::bytes32& owner, std::span<const uint8_t> path,
+                          const evmc::bytes32& node_hash) const noexcept {
+    // A witness node goes through the guest's lookup, which uses a node only once its keccak matched the hash it
+    // was asked for (find_node_rlp_impl): a position read must not be a way around that check.
+    if (node_store_map_.find<32, 0, &hash_key8>(node_hash.bytes)) return find_node_rlp(node_hash);
+
+    if (db_ == nullptr) return std::nullopt;
+
+    if (auto row = db_->get_node_at(owner, path)) {
+        if (row->first == node_hash) {
+            ++node_src_.path_hits;
+            if (recorder_ != nullptr) recorder_->note_node(node_hash, row->second);
+            return row->second;
+        }
+        // The position holds something else. Counted, not returned: serving it
+        // would feed the fold a node it did not ask for.
+        ++node_src_.path_hash_bad;
+    }
+
+    if (auto v = db_->get_node(node_hash)) {
+        ++node_src_.hash_fallbacks;
+        if (recorder_ != nullptr) recorder_->note_node(node_hash, *v);
+        return v;
+    }
+
+    report_missing_node_(node_hash);
+    return std::nullopt;
+}
+#endif
 
 [[gnu::always_inline]] inline ByteView
 DirectState::read_code(const evmc::address& addr) const noexcept {

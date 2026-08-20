@@ -45,6 +45,9 @@ struct ImportStats {
     size_t nodes{0};
     size_t codes{0};
     size_t preimage_misses{0};
+    //! Path-keyed node rows written (unit 17). Should track `nodes` closely; a
+    //! large shortfall means the walk could not reach part of the witness.
+    size_t nodes_at{0};
 };
 
 //! Rebuild the flat pre-state from a witness and write it into `db`, leaving

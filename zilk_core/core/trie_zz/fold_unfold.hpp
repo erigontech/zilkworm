@@ -795,12 +795,17 @@ inline UnfoldResult GridMPT<DeletionEnabled, StateT>::unfold_slot(unsigned slot)
 #endif
 #ifdef HOST_EXEC
         check_path_(depth_);
-#endif
+        const uint8_t slot_nib = static_cast<uint8_t>(slot);
+        bytes32 child_hash;
+        std::memcpy(child_hash.bytes, ck, 32);
+        auto rlp_opt = fetch_child_(child_hash, depth_, &slot_nib, 1);
+#else
         auto rlp_opt = state_->find_node_rlp(ck, [this]() noexcept {
             return kprefix::SnapRequest{snap_ && search_nib_cursor_ < 63 ? search_nibbles_[search_nib_cursor_ + 1]
                                                                          : kprefix::kNoSlot,
                                         grid_.size() & (kprefix::kRows - 1)};
         });
+#endif
         if (!rlp_opt) [[unlikely]] {
             ++missing_count_;
             failed_ = true;

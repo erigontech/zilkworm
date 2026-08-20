@@ -19,6 +19,8 @@
 #ifdef HOST_EXEC
 
 #include <optional>
+#include <utility>
+#include <span>
 
 #include <evmc/evmc.hpp>
 #include <zilk_core/core/common/bytes.hpp>
@@ -49,6 +51,19 @@ struct HostBackend {
     //! a node created during the block is folded into its parent and never
     //! unfolded from the store again (unit 04 §4.1).
     virtual std::optional<ByteView> get_node(const evmc::bytes32&) const noexcept = 0;
+
+    //! Path-keyed node read (unit 17). Returns the row's stored hash with its
+    //! RLP so the caller can check it against the reference it followed -- the
+    //! hash is no longer the key, so it becomes the integrity check.
+    //!
+    //! Defaulted to "absent" rather than pure virtual: a backend with no
+    //! path-keyed table is a legitimate configuration, and every caller already
+    //! has to handle a miss.
+    virtual std::optional<std::pair<evmc::bytes32, ByteView>>
+    get_node_at(const evmc::bytes32& /*owner*/,
+                std::span<const uint8_t> /*path*/) const noexcept {
+        return std::nullopt;
+    }
 };
 
 //! Capture side. First-write-wins on every method: a second observation of the

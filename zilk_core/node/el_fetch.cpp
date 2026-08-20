@@ -155,6 +155,19 @@ Result<ImportStats> import_witness(HostDb& db, const ExecutionWitness& w,
         if (auto r = db.put_node(*txn, h, rlp); !r) return std::unexpected(r.error());
     }
     st.nodes = nodes.size();
+
+    // Path-keyed rows (unit 17). Written by walking down from the state root so
+    // each node is placed at its real trie position; the flat hash-keyed rows
+    // above stay for now as the migration fallback.
+    bool put_failed = false;
+    zilkworm::witness::for_each_node(
+        nodes, parent.state_root,
+        [&](std::span<const uint8_t> path, const evmc::bytes32& h, ByteView rlp) {
+            if (put_failed) return;
+            if (!db.put_node_at(*txn, evmc::bytes32{}, path, h, rlp)) put_failed = true;
+            else ++st.nodes_at;
+        });
+    if (put_failed) return std::unexpected(Error::kDbIo);
     for (const auto& [h, code] : codes) {
         if (auto r = db.put_code(*txn, h, code); !r) return std::unexpected(r.error());
     }
@@ -165,6 +178,30 @@ Result<ImportStats> import_witness(HostDb& db, const ExecutionWitness& w,
         nodes, parent.state_root, [&](std::span<const uint8_t> nibbles, ByteView account_rlp) {
             if (failed || nibbles.size() != 64) return;
             const auto addr_hash = nibbles_to_bytes32(nibbles);
+
+            // Storage nodes are keyed by position under this account, and that
+            // needs only the account's hash -- so it runs before the preimage
+            // lookup below, which can legitimately miss.
+            {
+                zilkworm::Account sacc{};
+                if (zilkworm::decode_trie_account(account_rlp, sacc)) {
+                    const auto& sroot = *reinterpret_cast<const evmc::bytes32*>(sacc.storage_root);
+                    if (sroot != silkworm::kEmptyRoot && !evmc::is_zero(sroot)) {
+                        zilkworm::witness::for_each_node(
+                            nodes, sroot,
+                            [&](std::span<const uint8_t> spath, const evmc::bytes32& sh,
+                                ByteView srlp) {
+                                if (failed) return;
+                                if (!db.put_node_at(*txn, addr_hash, spath, sh, srlp)) {
+                                    failed = true;
+                                } else {
+                                    ++st.nodes_at;
+                                }
+                            });
+                    }
+                }
+            }
+
             const auto pit = preimages.find(addr_hash);
             if (pit == preimages.end() || pit->second.size() != 20) {
                 // Normal: the witness trie carries whole subtries, so it holds

@@ -327,8 +327,13 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
                         } else {
 #ifdef HOST_EXEC
                             check_path_(depth_);
-#endif
+                            auto rlp_opt =
+                                fetch_child_(grid_line.ext.child, depth_,
+                                             grid_line.ext.path.nib.data(),
+                                             grid_line.ext.path.len);
+#else
                             auto rlp_opt = state_->find_node_rlp(grid_line.ext.child);
+#endif
                             if (!rlp_opt) [[unlikely]] {
                                 ++missing_count_;
                                 failed_ = true;
@@ -580,9 +585,14 @@ template <bool DeletionEnabled, class StateT>
 void GridMPT<DeletionEnabled, StateT>::init_from_root(bytes32 previous_root_hash, unsigned first_slot) {
     root_unfolded_ = false;
     if (previous_root_hash != kEmptyRoot) {
+#ifdef HOST_EXEC
+        (void)first_slot;  // no keccak-prefix snapshot on the host: its nodes come from the DB, unhashed
+        auto rlp = fetch_child_(previous_root_hash, 0, nullptr, 0);
+#else
         // Row 0: the grid is empty, and the root's line is grid_[0].
         auto rlp = state_->find_node_rlp(previous_root_hash,
                                          [first_slot]() noexcept { return kprefix::SnapRequest{first_slot, 0}; });
+#endif
         if (!rlp) [[unlikely]] {
             // Counted like any other absent node ref: a root we cannot unfold is
             // a missing-data fault, not an invalid block, and callers use
@@ -665,6 +675,33 @@ std::optional<nibbles64> GridMPT<DeletionEnabled, StateT>::path_to(unsigned dept
     out.len = static_cast<uint8_t>(n);
     for (unsigned i = 0; i < n; ++i) out.nib[i] = rev[n - 1 - i];
     return out;
+}
+
+template <bool DeletionEnabled, class StateT>
+std::optional<ByteView> GridMPT<DeletionEnabled, StateT>::fetch_child_(const bytes32& child_hash,
+                                                                       unsigned depth,
+                                                                       const uint8_t* extra,
+                                                                       unsigned extra_len) const {
+    if constexpr (!std::is_same_v<StateT, DirectState>) {
+        // Only DirectState reads a host store by position; GridMPT<*, HashState> is instantiated on every
+        // host build all the same, so it takes the hash lookup.
+        (void)depth;
+        (void)extra;
+        (void)extra_len;
+        return state_->find_node_rlp(child_hash);
+    } else {
+        const auto base = path_to(depth);
+        if (!base || base->len + extra_len > 64) {
+            // No usable position. Fall back to the hash so a path defect degrades to
+            // the old behaviour rather than failing a block outright.
+            return state_->find_node_rlp(child_hash);
+        }
+        uint8_t buf[64];
+        std::memcpy(buf, base->nib.data(), base->len);
+        if (extra_len != 0) std::memcpy(buf + base->len, extra, extra_len);
+        return state_->find_node_at(owner_, std::span<const uint8_t>{buf, base->len + extra_len},
+                                    child_hash);
+    }
 }
 
 template <bool DeletionEnabled, class StateT>
