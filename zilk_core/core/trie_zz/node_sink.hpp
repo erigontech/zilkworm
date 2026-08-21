@@ -3,7 +3,7 @@
 //
 // Write side of the GridMPT node boundary. The read side goes through
 // DirectState::find_node_rlp, which already exists; this is its counterpart for
-// folds. See temp/impl/04-trie-node-sink.md.
+// folds. See docs/host-exec/impl/04-trie-node-sink.md.
 
 #pragma once
 

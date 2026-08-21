@@ -1,7 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// The test that proves the HOST_EXEC path. See temp/impl/15-integration.md §15.5.
+// The test that proves the HOST_EXEC path. See docs/host-exec/impl/15-integration.md §15.5.
 //
 // Shape:
 //   phase 1  build a trie from scratch, capturing every node the fold produced

@@ -1,7 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Node-store row identity for the path-keyed trie. See temp/impl/17 §17.3.
+// Node-store row identity for the path-keyed trie. See docs/host-exec/impl/17 §17.3.
 
 #pragma once
 

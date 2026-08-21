@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // JSON-RPC calls against another execution client, and the witness -> HostDb
-// import. See temp/impl/13-el-fetch.md.
+// import. See docs/host-exec/impl/13-el-fetch.md.
 
 #pragma once
 

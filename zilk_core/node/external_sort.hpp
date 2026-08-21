@@ -1,7 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Disk-backed sort of fixed-width records. See temp/impl/09 §9.4.
+// Disk-backed sort of fixed-width records. See docs/host-exec/impl/09 §9.4.
 //
 // Needed because a state dump arrives in plain-key order (address, slot) but a
 // trie is built in keccak order, and ~1.3 B storage records do not fit in RAM.

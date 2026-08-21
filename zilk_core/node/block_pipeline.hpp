@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The single writer: decode -> execute -> root check -> witness -> commit.
-// See temp/impl/08-block-pipeline.md.
+// See docs/host-exec/impl/08-block-pipeline.md.
 
 #pragma once
 

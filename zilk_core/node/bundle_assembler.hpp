@@ -1,7 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Recorder -> MFBD. See temp/impl/07-bundle-assembler.md.
+// Recorder -> MFBD. See docs/host-exec/impl/07-bundle-assembler.md.
 //
 // The algorithm is not new: json_witness_to_flat_bundle.cpp:250-412 already
 // performs exactly this sequence. This is that sequence made callable.

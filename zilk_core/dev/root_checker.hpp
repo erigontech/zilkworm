@@ -12,7 +12,7 @@
 // guest will need. A second implementation for the host path would leave every
 // test passing while quietly producing witnesses that do not prove.
 //
-// See temp/design-host-exec-node.md §5.2 and temp/impl/05-root-checker.md.
+// See docs/host-exec/design-host-exec-node.md §5.2 and docs/host-exec/impl/05-root-checker.md.
 
 #pragma once
 

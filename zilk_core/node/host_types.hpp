@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Cross-unit value types for the host-execution node. See
-// temp/impl/00-interfaces.md -- if a type is not here, it is private to its
+// docs/host-exec/impl/00-interfaces.md -- if a type is not here, it is private to its
 // unit.
 
 #pragma once

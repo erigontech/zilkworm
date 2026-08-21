@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Minimal blocking HTTP/1.1 client, enough to talk JSON-RPC to a local
-// execution client. See temp/impl/13-el-fetch.md §13.3.
+// execution client. See docs/host-exec/impl/13-el-fetch.md §13.3.
 //
 // No TLS on purpose: the intended endpoint is another EL on the same host. A
 // remote provider goes behind a local terminator rather than growing an OpenSSL

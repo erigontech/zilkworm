@@ -25,7 +25,7 @@
 // That second property is the reason to keep it even after full-state sync
 // lands (unit 09): it is the only configuration in which the absent-slot class
 // of bug is observable at all. Against a complete node store the damage is
-// self-correcting and invisible. See temp/impl/STATUS.md.
+// self-correcting and invisible. See docs/host-exec/impl/STATUS.md.
 
 #include <atomic>
 #include <csignal>

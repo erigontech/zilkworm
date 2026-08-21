@@ -207,7 +207,7 @@ class DirectState : public BlockState {
 
 #ifdef HOST_EXEC
     // Host-execution backing. Null in the guest, and null on any host path that
-    // still runs from a witness blob. See temp/impl/03-direct-state-hostexec.md.
+    // still runs from a witness blob. See docs/host-exec/impl/03-direct-state-hostexec.md.
     const HostBackend* db_{nullptr};
     WitnessSink* recorder_{nullptr};
 

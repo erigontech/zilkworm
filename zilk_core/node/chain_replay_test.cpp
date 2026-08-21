@@ -1,7 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Seam D (temp/impl/15-integration.md §15.2): the flat state and the trie must
+// Seam D (docs/host-exec/impl/15-integration.md §15.2): the flat state and the trie must
 // agree about storage roots and empty accounts.
 //
 // Why a chain and not a single block: a wrong storage_root in the accounts table
@@ -317,7 +317,7 @@ TEST_CASE("a chain of blocks keeps the flat state and the trie in agreement",
     }
 }
 
-// Seam B, reverse direction (temp/impl/15-integration.md §15.5). The forward
+// Seam B, reverse direction (docs/host-exec/impl/15-integration.md §15.5). The forward
 // half -- "the witness read set is the undo journal" -- is exercised by every
 // block above. This is the half that catches an undo journal which restores
 // *plausible but wrong* values: unwind, re-apply a different chain, unwind

@@ -406,7 +406,7 @@ NodeOutcome forged_node_outcome(const Scenario& sc, const bytes32& h, const byte
 // gate, not proof that the unsafe continuation is gone -- on tries this small
 // the continuation does not corrupt anything, under ASAN either. The corruption
 // it was found through needed a real mainnet block (574 transactions, a
-// witness-derived node store); see temp/impl/STATUS.md. The early return itself
+// witness-derived node store); see docs/host-exec/impl/STATUS.md. The early return itself
 // is a fix by inspection: the code after it unconditionally assumes
 // unfold_slot pushed a child line.
 void check_missing_node_is_safe(const Bytes32Map& pre, const std::vector<bytes32>& deleted) {

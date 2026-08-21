@@ -16,7 +16,7 @@
 // CMake cannot cover -- a target that includes the headers without linking the
 // libraries, or a hand-rolled compile command.
 //
-// See zilk_core/../temp/impl/14-build-and-ci.md.
+// See zilk_core/../docs/host-exec/impl/14-build-and-ci.md.
 
 #pragma once
 

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Accumulates a block's trie node writes into a BlockWriteSet.
-// See temp/impl/04-trie-node-sink.md §4.3.
+// See docs/host-exec/impl/04-trie-node-sink.md §4.3.
 
 #pragma once
 

@@ -1,7 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// The only unit that knows mdbx exists. See temp/impl/01-host-db.md.
+// The only unit that knows mdbx exists. See docs/host-exec/impl/01-host-db.md.
 
 #pragma once
 

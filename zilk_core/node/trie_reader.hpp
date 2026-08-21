@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Resolving a key to its trie leaf by descending the path-keyed node store.
-// See temp/impl/17 §17.2: the leaf is meant to become the only copy of an
+// See docs/host-exec/impl/17 §17.2: the leaf is meant to become the only copy of an
 // account, so reading one has to work without consulting any flat table.
 
 #pragma once

@@ -3,7 +3,7 @@
 //
 // Ports for the host-execution path. Defined in core/ and implemented in node/.
 //
-// temp/impl/00-interfaces.md §0.7 says a core/ header may reference HostDb and
+// docs/host-exec/impl/00-interfaces.md §0.7 says a core/ header may reference HostDb and
 // WitnessRecorder "only as forward-declared pointers". A forward declaration is
 // enough to *hold* a pointer but not to *call* through one, and direct_state.cpp
 // must call. Abstract interfaces are the resolution that keeps the layering rule

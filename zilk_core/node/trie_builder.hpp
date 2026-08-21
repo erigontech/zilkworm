@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Bulk trie construction straight into the path-keyed node store.
-// See temp/impl/09 §9.4 and temp/impl/17 §17.3.
+// See docs/host-exec/impl/09 §9.4 and docs/host-exec/impl/17 §17.3.
 
 #pragma once
 
