@@ -1,0 +1,82 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Blocking HTTP/1.1 server, enough to host the Engine API and eth JSON-RPC.
+// See docs/host-exec/impl/10.
+
+#pragma once
+
+#ifdef HOST_EXEC
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <queue>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <zilk_core/node/host_types.hpp>
+
+namespace zilkworm::host {
+
+struct ServerConfig {
+    std::string host{"127.0.0.1"};  //!< loopback by default; there is no TLS here
+    uint16_t port{8551};
+    size_t workers{4};
+    size_t max_body{64ull << 20};  //!< a witness response is large
+    uint32_t io_timeout_s{30};
+    //! Present => every request must carry a valid bearer token. Absent => open,
+    //! which is only ever right for a non-authrpc port on loopback.
+    std::optional<Bytes> jwt_secret;
+};
+
+//! Takes a request body, returns a response body. Called on a worker thread;
+//! implementations must be thread-safe or serialise internally.
+using BodyHandler = std::function<std::string(std::string_view body)>;
+
+class HttpServer {
+  public:
+    HttpServer(ServerConfig cfg, BodyHandler handler);
+    ~HttpServer();
+
+    HttpServer(const HttpServer&) = delete;
+    HttpServer& operator=(const HttpServer&) = delete;
+
+    Result<void> start();
+    void stop() noexcept;
+
+    //! Actual bound port. Differs from cfg.port only when that was 0, which is
+    //! how tests get a free port without racing.
+    uint16_t port() const noexcept { return bound_port_; }
+
+    uint64_t requests() const noexcept { return requests_.load(); }
+    uint64_t auth_failures() const noexcept { return auth_failures_.load(); }
+
+  private:
+    void accept_loop();
+    void worker_loop();
+    void serve(int fd);
+
+    ServerConfig cfg_;
+    BodyHandler handler_;
+    int listen_fd_{-1};
+    uint16_t bound_port_{0};
+    std::atomic<bool> stopping_{false};
+    std::thread acceptor_;
+    std::vector<std::thread> workers_;
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::queue<int> pending_;
+
+    std::atomic<uint64_t> requests_{0};
+    std::atomic<uint64_t> auth_failures_{0};
+};
+
+}  // namespace zilkworm::host
+
+#endif  // HOST_EXEC

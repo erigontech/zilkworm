@@ -1,0 +1,389 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "engine_api.hpp"
+
+#ifdef HOST_EXEC
+
+#include <bit>
+#include <cstring>
+#include <optional>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/rlp/decode.hpp>
+#include <zilk_core/core/rlp/encode_vector.hpp>
+#include <zilk_core/core/trie/vector_root.hpp>
+#include <zilk_core/core/types/eip_7685_requests.hpp>
+#include <zilk_core/print.hpp>
+
+namespace zilkworm::host {
+
+using nlohmann::json;
+
+namespace {
+
+    constexpr const char* kEmptyListHashHex =
+        "1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347";
+
+    std::optional<Bytes> hex_data(const json& j) {
+        if (!j.is_string()) return std::nullopt;
+        std::string_view s = j.get_ref<const std::string&>();
+        if (s.starts_with("0x") || s.starts_with("0X")) s.remove_prefix(2);
+        if (s.empty()) return Bytes{};
+        auto v = silkworm::from_hex(s);
+        if (!v) return std::nullopt;
+        return Bytes{v->begin(), v->end()};
+    }
+
+    //! JSON-RPC QUANTITY: hex, minimal digits, no leading zeros beyond "0x0".
+    std::optional<uint64_t> hex_u64(const json& j) {
+        if (!j.is_string()) return std::nullopt;
+        std::string_view s = j.get_ref<const std::string&>();
+        if (!s.starts_with("0x") && !s.starts_with("0X")) return std::nullopt;
+        s.remove_prefix(2);
+        if (s.empty() || s.size() > 16) return std::nullopt;
+        uint64_t v = 0;
+        for (char c : s) {
+            int d;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = 10 + (c - 'a');
+            else if (c >= 'A' && c <= 'F') d = 10 + (c - 'A');
+            else return std::nullopt;
+            v = (v << 4) | static_cast<uint64_t>(d);
+        }
+        return v;
+    }
+
+    std::optional<intx::uint256> hex_u256(const json& j) {
+        auto b = hex_data(j);
+        if (!b || b->size() > 32) return std::nullopt;
+        uint8_t buf[32]{};
+        std::memcpy(buf + (32 - b->size()), b->data(), b->size());
+        return intx::be::load<intx::uint256>(buf);
+    }
+
+    std::optional<evmc::bytes32> hex_hash(const json& j) {
+        auto b = hex_data(j);
+        if (!b || b->size() != 32) return std::nullopt;
+        evmc::bytes32 h{};
+        std::memcpy(h.bytes, b->data(), 32);
+        return h;
+    }
+
+    std::optional<evmc::address> hex_addr(const json& j) {
+        auto b = hex_data(j);
+        if (!b || b->size() != 20) return std::nullopt;
+        evmc::address a{};
+        std::memcpy(a.bytes, b->data(), 20);
+        return a;
+    }
+
+    std::string hex_of(uint64_t v) {
+        char buf[24];
+        std::snprintf(buf, sizeof buf, "0x%llx", static_cast<unsigned long long>(v));
+        return buf;
+    }
+    std::string hex_of(const evmc::bytes32& h) {
+        return "0x" + silkworm::to_hex(ByteView{h.bytes, 32});
+    }
+
+    json rpc_error(const json& id, int code, std::string_view msg) {
+        return json{{"jsonrpc", "2.0"},
+                    {"id", id},
+                    {"error", {{"code", code}, {"message", std::string{msg}}}}};
+    }
+    json rpc_ok(const json& id, json result) {
+        return json{{"jsonrpc", "2.0"}, {"id", id}, {"result", std::move(result)}};
+    }
+
+    json payload_status(std::string_view status, const std::optional<evmc::bytes32>& lvh,
+                        std::string_view err = {}) {
+        json s{{"status", std::string{status}}};
+        s["latestValidHash"] = lvh ? json(hex_of(*lvh)) : json(nullptr);
+        s["validationError"] = err.empty() ? json(nullptr) : json(std::string{err});
+        return s;
+    }
+
+}  // namespace
+
+Result<Block> payload_to_block(std::string_view payload_json,
+                               const std::optional<evmc::bytes32>& parent_beacon_block_root,
+                               const std::optional<evmc::bytes32>& requests_hash,
+                               evmc::bytes32& claimed_hash_out) {
+    json p;
+    try {
+        p = json::parse(payload_json);
+    } catch (...) {
+        return std::unexpected(Error::kBadSnapshot);
+    }
+    if (!p.is_object()) return std::unexpected(Error::kBadSnapshot);
+
+    Block block{};
+    auto& h = block.header;
+
+    auto need_hash = [&](const char* k, evmc::bytes32& dst) {
+        if (!p.contains(k)) return false;
+        auto v = hex_hash(p[k]);
+        if (!v) return false;
+        dst = *v;
+        return true;
+    };
+    auto need_u64 = [&](const char* k, uint64_t& dst) {
+        if (!p.contains(k)) return false;
+        auto v = hex_u64(p[k]);
+        if (!v) return false;
+        dst = *v;
+        return true;
+    };
+
+    if (!need_hash("parentHash", h.parent_hash)) return std::unexpected(Error::kBadSnapshot);
+    if (!need_hash("stateRoot", h.state_root)) return std::unexpected(Error::kBadSnapshot);
+    if (!need_hash("receiptsRoot", h.receipts_root)) return std::unexpected(Error::kBadSnapshot);
+    if (!need_hash("prevRandao", h.prev_randao)) return std::unexpected(Error::kBadSnapshot);
+    if (!need_u64("blockNumber", h.number)) return std::unexpected(Error::kBadSnapshot);
+    if (!need_u64("gasLimit", h.gas_limit)) return std::unexpected(Error::kBadSnapshot);
+    if (!need_u64("gasUsed", h.gas_used)) return std::unexpected(Error::kBadSnapshot);
+    if (!need_u64("timestamp", h.timestamp)) return std::unexpected(Error::kBadSnapshot);
+
+    if (auto a = p.contains("feeRecipient") ? hex_addr(p["feeRecipient"]) : std::nullopt) {
+        h.beneficiary = *a;
+    } else {
+        return std::unexpected(Error::kBadSnapshot);
+    }
+    if (auto b = p.contains("logsBloom") ? hex_data(p["logsBloom"]) : std::nullopt) {
+        if (b->size() != h.logs_bloom.size()) return std::unexpected(Error::kBadSnapshot);
+        std::memcpy(h.logs_bloom.data(), b->data(), b->size());
+    } else {
+        return std::unexpected(Error::kBadSnapshot);
+    }
+    if (auto b = p.contains("extraData") ? hex_data(p["extraData"]) : std::nullopt) {
+        h.extra_data = std::move(*b);
+    } else {
+        return std::unexpected(Error::kBadSnapshot);
+    }
+    if (auto f = p.contains("baseFeePerGas") ? hex_u256(p["baseFeePerGas"]) : std::nullopt) {
+        h.base_fee_per_gas = *f;
+    } else {
+        return std::unexpected(Error::kBadSnapshot);
+    }
+    if (auto c = hex_hash(json(std::string{"0x"} + kEmptyListHashHex))) h.ommers_hash = *c;
+
+    // Post-merge constants. These are not carried in the payload because they
+    // are fixed, but they are part of the header the hash is taken over.
+    h.difficulty = 0;
+    h.nonce = {};
+
+    // Transactions. The trie value for a typed transaction is its raw
+    // type-prefixed bytes, not a re-encoding, so the payload's bytes go in
+    // verbatim -- re-encoding here would silently change the root.
+    std::vector<Bytes> raw_txs;
+    if (p.contains("transactions") && p["transactions"].is_array()) {
+        for (const auto& t : p["transactions"]) {
+            auto b = hex_data(t);
+            if (!b) return std::unexpected(Error::kBadSnapshot);
+            raw_txs.push_back(std::move(*b));
+        }
+    }
+    for (const auto& raw : raw_txs) {
+        ByteView v{raw.data(), raw.size()};
+        silkworm::Transaction tx;
+        if (!silkworm::rlp::decode_transaction(v, tx, silkworm::rlp::Eip2718Wrapping::kNone)) {
+            return std::unexpected(Error::kBadSnapshot);
+        }
+        block.transactions.push_back(std::move(tx));
+    }
+    h.transactions_root = silkworm::trie::root_hash(
+        raw_txs, [](Bytes& to, const Bytes& from) { to.assign(from.begin(), from.end()); });
+
+    // Withdrawals (Shanghai). Absent means pre-Shanghai, which is not a shape
+    // this node ever sees, but an absent field must stay absent rather than
+    // becoming an empty root.
+    if (p.contains("withdrawals") && p["withdrawals"].is_array()) {
+        std::vector<silkworm::Withdrawal> ws;
+        for (const auto& w : p["withdrawals"]) {
+            silkworm::Withdrawal out{};
+            auto idx = w.contains("index") ? hex_u64(w["index"]) : std::nullopt;
+            auto vi = w.contains("validatorIndex") ? hex_u64(w["validatorIndex"]) : std::nullopt;
+            auto ad = w.contains("address") ? hex_addr(w["address"]) : std::nullopt;
+            auto am = w.contains("amount") ? hex_u64(w["amount"]) : std::nullopt;
+            if (!idx || !vi || !ad || !am) return std::unexpected(Error::kBadSnapshot);
+            out.index = *idx;
+            out.validator_index = *vi;
+            out.address = *ad;
+            out.amount = *am;
+            ws.push_back(out);
+        }
+        h.withdrawals_root = silkworm::trie::root_hash(
+            ws, [](Bytes& to, const silkworm::Withdrawal& w) { silkworm::rlp::encode(to, w); });
+        block.withdrawals = std::move(ws);
+    }
+
+    if (p.contains("blobGasUsed")) {
+        auto v = hex_u64(p["blobGasUsed"]);
+        if (!v) return std::unexpected(Error::kBadSnapshot);
+        h.blob_gas_used = *v;
+    }
+    if (p.contains("excessBlobGas")) {
+        auto v = hex_u64(p["excessBlobGas"]);
+        if (!v) return std::unexpected(Error::kBadSnapshot);
+        h.excess_blob_gas = *v;
+    }
+    h.parent_beacon_block_root = parent_beacon_block_root;
+    h.requests_hash = requests_hash;
+
+    if (!p.contains("blockHash")) return std::unexpected(Error::kBadSnapshot);
+    auto claimed = hex_hash(p["blockHash"]);
+    if (!claimed) return std::unexpected(Error::kBadSnapshot);
+    claimed_hash_out = *claimed;
+
+    // The payload's own hash must match what its contents hash to. Skipping this
+    // would let the CL name a block whose contents we never agreed to.
+    if (h.hash() != *claimed) return std::unexpected(Error::kRootMismatch);
+    return block;
+}
+
+std::string EngineApi::handle(std::string_view body) {
+    json req;
+    try {
+        req = json::parse(body);
+    } catch (...) {
+        return rpc_error(nullptr, -32700, "parse error").dump();
+    }
+
+    auto one = [&](const json& r) -> json {
+        const json id = r.contains("id") ? r["id"] : json(nullptr);
+        if (!r.is_object() || !r.contains("method") || !r["method"].is_string()) {
+            return rpc_error(id, -32600, "invalid request");
+        }
+        const std::string m = r["method"].get<std::string>();
+        const json params = r.contains("params") ? r["params"] : json::array();
+
+        if (m == "engine_exchangeCapabilities") {
+            return rpc_ok(id, json::array({"engine_newPayloadV3", "engine_newPayloadV4",
+                                           "engine_forkchoiceUpdatedV3",
+                                           "engine_getPayloadBodiesByHashV1",
+                                           "engine_getPayloadBodiesByRangeV1"}));
+        }
+        if (m == "eth_chainId") return rpc_ok(id, hex_of(chain_.chain_id));
+        if (m == "eth_syncing") return rpc_ok(id, false);
+        if (m == "eth_blockNumber") {
+            std::lock_guard lk{mu_};
+            return rpc_ok(id, hex_of(pipe_.head().number));
+        }
+        if (m == "engine_getPayloadV3" || m == "engine_getPayloadV4") {
+            // This node validates, it does not propose. Saying so plainly is
+            // better than returning an empty payload a proposer would sign.
+            return rpc_error(id, -38004, "payload building not supported");
+        }
+
+        if (m == "engine_newPayloadV3" || m == "engine_newPayloadV4") {
+            if (!params.is_array() || params.empty()) {
+                return rpc_error(id, -32602, "invalid params");
+            }
+            std::optional<evmc::bytes32> pbbr;
+            if (params.size() >= 3 && params[2].is_string()) pbbr = hex_hash(params[2]);
+
+            std::optional<evmc::bytes32> req_hash;
+            if (m == "engine_newPayloadV4") {
+                // EIP-7685: the CL sends the flat request list and the header
+                // commits to its hash, so it must be recomputed here rather
+                // than taken on trust.
+                silkworm::FlatRequests fr{};
+                if (params.size() >= 4 && params[3].is_array()) {
+                    for (const auto& e : params[3]) {
+                        auto b = hex_data(e);
+                        if (!b || b->empty()) return rpc_error(id, -32602, "invalid params");
+                        const auto type = static_cast<silkworm::FlatRequestType>((*b)[0]);
+                        fr.add_request(type, Bytes{b->begin() + 1, b->end()});
+                    }
+                }
+                req_hash = std::bit_cast<evmc::bytes32>(fr.calculate_sha256());
+            }
+
+            evmc::bytes32 claimed{};
+            auto blk = payload_to_block(params[0].dump(), pbbr, req_hash, claimed);
+            if (!blk) {
+                std::lock_guard lk{mu_};
+                ++invalid_;
+                return rpc_ok(id, payload_status("INVALID", std::nullopt,
+                                                 blk.error() == Error::kRootMismatch
+                                                     ? "blockHash does not match payload"
+                                                     : "malformed payload"));
+            }
+
+            std::lock_guard lk{mu_};
+            const auto head = pipe_.head();
+            // Only the block that directly extends our head can be executed. A
+            // gap means the CL is ahead of us and the honest answer is SYNCING;
+            // claiming VALID for a block we did not execute is the one thing a
+            // node must never do.
+            if (blk->header.parent_hash != head.hash) {
+                ++syncing_;
+                return rpc_ok(id, payload_status("SYNCING", std::nullopt));
+            }
+
+            auto out = pipe_.execute(std::move(*blk));
+            switch (out.status) {
+                case BlockPipeline::Outcome::Status::kValid:
+                    ++valid_;
+                    sys_println("{\"newPayload\":\"VALID\",\"block\":" +
+                                std::to_string(pipe_.head().number) + "}");
+                    return rpc_ok(id, payload_status("VALID", claimed));
+                case BlockPipeline::Outcome::Status::kInvalid:
+                    ++invalid_;
+                    return rpc_ok(id, payload_status("INVALID", out.latest_valid_hash,
+                                                     out.validation_error));
+                case BlockPipeline::Outcome::Status::kSyncing:
+                    ++syncing_;
+                    return rpc_ok(id, payload_status("SYNCING", std::nullopt));
+                case BlockPipeline::Outcome::Status::kInternalError:
+                default:
+                    // Our data is incomplete, which is not the block's fault.
+                    // Reporting INVALID here would have the CL discard a block
+                    // that may well be canonical.
+                    ++syncing_;
+                    return rpc_ok(id, payload_status("SYNCING", std::nullopt));
+            }
+        }
+
+        if (m == "engine_forkchoiceUpdatedV3") {
+            if (!params.is_array() || params.empty() || !params[0].is_object()) {
+                return rpc_error(id, -32602, "invalid params");
+            }
+            const auto& fcs = params[0];
+            auto head_hash = fcs.contains("headBlockHash") ? hex_hash(fcs["headBlockHash"])
+                                                           : std::nullopt;
+            if (!head_hash) return rpc_error(id, -32602, "invalid params");
+
+            std::lock_guard lk{mu_};
+            const auto head = pipe_.head();
+            json res{{"payloadStatus", *head_hash == head.hash
+                                           ? payload_status("VALID", head.hash)
+                                           : payload_status("SYNCING", std::nullopt)},
+                     {"payloadId", nullptr}};
+            if (params.size() >= 2 && params[1].is_object()) {
+                // A payloadAttributes means "start building". We do not build,
+                // and the spec's way to say that is an error, not a null id
+                // that the CL would wait on forever.
+                return rpc_error(id, -38004, "payload building not supported");
+            }
+            return rpc_ok(id, res);
+        }
+
+        return rpc_error(id, -32601, "method not found: " + m);
+    };
+
+    if (req.is_array()) {
+        json out = json::array();
+        for (const auto& r : req) out.push_back(one(r));
+        return out.dump();
+    }
+    return one(req).dump();
+}
+
+}  // namespace zilkworm::host
+
+#endif  // HOST_EXEC

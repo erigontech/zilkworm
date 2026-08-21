@@ -1,0 +1,59 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Engine API and the minimal eth namespace a consensus client pokes.
+// See docs/host-exec/impl/11.
+
+#pragma once
+
+#ifdef HOST_EXEC
+
+#include <mutex>
+#include <string>
+#include <string_view>
+
+#include <zilk_core/core/chain/config.hpp>
+#include <zilk_core/core/types/block.hpp>
+#include <zilk_core/node/block_pipeline.hpp>
+#include <zilk_core/node/host_db.hpp>
+
+namespace zilkworm::host {
+
+//! Rebuild a block from an Engine API execution payload.
+//!
+//! `parent_beacon_block_root` and `requests_hash` arrive as separate call
+//! parameters rather than inside the payload, so they are passed in.
+//!
+//! The returned block's recomputed hash is checked against the payload's own
+//! `blockHash`: a payload whose stated hash does not match its contents is
+//! invalid, and accepting one would let the CL name a block we did not execute.
+Result<Block> payload_to_block(std::string_view payload_json,
+                               const std::optional<evmc::bytes32>& parent_beacon_block_root,
+                               const std::optional<evmc::bytes32>& requests_hash,
+                               evmc::bytes32& claimed_hash_out);
+
+class EngineApi {
+  public:
+    EngineApi(BlockPipeline& pipe, HostDb& db, const ChainConfig& chain)
+        : pipe_{pipe}, db_{db}, chain_{chain} {}
+
+    //! One JSON-RPC request body in, one response body out. Handles batches.
+    //! Serialised internally: BlockPipeline is a single writer, and a CL will
+    //! happily have a forkchoice call in flight while a payload is executing.
+    std::string handle(std::string_view body);
+
+    uint64_t payloads_valid() const noexcept { return valid_; }
+    uint64_t payloads_invalid() const noexcept { return invalid_; }
+    uint64_t payloads_syncing() const noexcept { return syncing_; }
+
+  private:
+    BlockPipeline& pipe_;
+    HostDb& db_;
+    const ChainConfig& chain_;
+    std::mutex mu_;
+    uint64_t valid_{0}, invalid_{0}, syncing_{0};
+};
+
+}  // namespace zilkworm::host
+
+#endif  // HOST_EXEC

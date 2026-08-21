@@ -23,3 +23,13 @@ add_executable(z6m_witness_service "service.cpp")
 target_link_libraries(
   z6m_witness_service PRIVATE ${ZILK_REPLAY_LIBS} nlohmann_json::nlohmann_json
 )
+
+add_executable(z6m_node "z6m_node.cpp")
+target_link_libraries(
+  z6m_node PRIVATE ${ZILK_REPLAY_LIBS} nlohmann_json::nlohmann_json
+)
+
+add_executable(z6m_import "import.cpp")
+target_link_libraries(
+  z6m_import PRIVATE ${ZILK_REPLAY_LIBS} nlohmann_json::nlohmann_json
+)
