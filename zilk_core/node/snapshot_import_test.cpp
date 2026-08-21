@@ -19,6 +19,8 @@
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/core/types_zz/account.hpp>
+#include <zilk_core/core/rlp/encode.hpp>
+#include <zilk_core/core/types/block.hpp>
 #include <zilk_core/node/snapshot_import.hpp>
 #include <zilk_core/node/trie_test_util.hpp>
 
@@ -60,6 +62,29 @@ evmc::bytes32 be32(uint64_t v) {
     evmc::bytes32 o{};
     for (int i = 0; i < 8; ++i) o.bytes[31 - static_cast<size_t>(i)] = static_cast<uint8_t>(v >> (8 * i));
     return o;
+}
+
+
+//! One canonical header, which is what anchors the dump. state_root must match
+//! what meta.json claims or the importer refuses the dump as self-inconsistent.
+std::pair<std::vector<uint8_t>, evmc::bytes32> make_hdrs(uint64_t number,
+                                                         const evmc::bytes32& state_root) {
+    silkworm::BlockHeader h{};
+    h.number = number;
+    h.state_root = state_root;
+    h.gas_limit = 30'000'000;
+    h.timestamp = 1'700'000'000;
+    h.difficulty = 0;
+    h.base_fee_per_gas = 7;
+    Bytes rlp;
+    silkworm::rlp::encode(rlp, h);
+
+    std::vector<uint8_t> out;
+    for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>(number >> (8 * i)));
+    const uint32_t len = static_cast<uint32_t>(rlp.size());
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>(len >> (8 * i)));
+    out.insert(out.end(), rlp.begin(), rlp.end());
+    return {out, h.hash()};
 }
 
 struct SynthAccount {
@@ -161,10 +186,12 @@ TEST_CASE("import_dump rebuilds state and matches an independently computed root
     write_all(t.dir / "d.acct", acct_buf);
     write_all(t.dir / "d.stor", stor_buf);
     write_all(t.dir / "d.code", code_buf);
+    const auto [hdrs, anchor_hash] = make_hdrs(1234, expected_root);
+    write_all(t.dir / "d.hdrs", hdrs);
     {
         const std::string meta =
             "{\"block_number\": 1234, \"block_hash\": \"0x" +
-            silkworm::to_hex(ByteView{be32(0xabcd).bytes, 32}) + "\", \"state_root\": \"0x" +
+            silkworm::to_hex(ByteView{anchor_hash.bytes, 32}) + "\", \"state_root\": \"0x" +
             silkworm::to_hex(ByteView{expected_root.bytes, 32}) + "\"}\n";
         write_all(t.dir / "d.meta.json",
                   std::vector<uint8_t>{meta.begin(), meta.end()});
@@ -178,7 +205,8 @@ TEST_CASE("import_dump rebuilds state and matches an independently computed root
     REQUIRE(db.has_value());
 
     ImportOptions io{};
-    io.dump = {t.dir / "d.acct", t.dir / "d.stor", t.dir / "d.code", t.dir / "d.meta.json"};
+    io.dump = {t.dir / "d.acct", t.dir / "d.stor", t.dir / "d.code", t.dir / "d.hdrs",
+               t.dir / "d.meta.json"};
     io.tmp_dir = t.dir / "tmp";
     io.sort_buffer_bytes = 16 * 1024;  // tiny, so the spill/merge path runs
     io.txn_batch_rows = 64;            // tiny, so transaction rotation runs
@@ -191,6 +219,7 @@ TEST_CASE("import_dump rebuilds state and matches an independently computed root
     CHECK(rep->block_number == 1234);
     CHECK(rep->zero_slots == 0);
     CHECK(rep->node_rows > 0);
+    CHECK(rep->headers == 1);
 
     // ---- flat state must agree with the dump ------------------------------
     auto rtxn = (*db)->begin_read();
@@ -237,10 +266,16 @@ TEST_CASE("import_dump refuses a dump whose root does not match", "[node][import
     write_all(t.dir / "d.acct", acct_buf);
     write_all(t.dir / "d.stor", {});
     write_all(t.dir / "d.code", {});
+    // The header agrees with meta about the root, so the dump is internally
+    // consistent; what fails is the rebuilt trie disagreeing with both. Those
+    // are different faults and must not be conflated.
+    const auto bogus_root = be32(0xdead);
+    const auto [hdrs, anchor_hash] = make_hdrs(9, bogus_root);
+    write_all(t.dir / "d.hdrs", hdrs);
     const std::string meta =
         "{\"block_number\": 9, \"block_hash\": \"0x" +
-        silkworm::to_hex(ByteView{be32(1).bytes, 32}) + "\", \"state_root\": \"0x" +
-        silkworm::to_hex(ByteView{be32(0xdead).bytes, 32}) + "\"}\n";
+        silkworm::to_hex(ByteView{anchor_hash.bytes, 32}) + "\", \"state_root\": \"0x" +
+        silkworm::to_hex(ByteView{bogus_root.bytes, 32}) + "\"}\n";
     write_all(t.dir / "d.meta.json", std::vector<uint8_t>{meta.begin(), meta.end()});
 
     HostDb::Options o{};
@@ -249,7 +284,8 @@ TEST_CASE("import_dump refuses a dump whose root does not match", "[node][import
     REQUIRE(db.has_value());
 
     ImportOptions io{};
-    io.dump = {t.dir / "d.acct", t.dir / "d.stor", t.dir / "d.code", t.dir / "d.meta.json"};
+    io.dump = {t.dir / "d.acct", t.dir / "d.stor", t.dir / "d.code", t.dir / "d.hdrs",
+               t.dir / "d.meta.json"};
     io.tmp_dir = t.dir / "tmp";
 
     auto rep = import_dump(**db, io);

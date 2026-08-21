@@ -58,7 +58,8 @@ int main(int argc, char** argv) {
     }
 
     ImportOptions io{};
-    io.dump = {prefix + ".acct", prefix + ".stor", prefix + ".code", prefix + ".meta.json"};
+    io.dump = {prefix + ".acct", prefix + ".stor", prefix + ".code", prefix + ".hdrs",
+               prefix + ".meta.json"};
     io.tmp_dir = tmp;
     io.sort_buffer_bytes = buf_mb << 20;
 
@@ -72,9 +73,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf(
-        "block %llu\naccounts %llu\nslots %llu\ncodes %llu (%llu bytes)\nnode rows %llu\n"
+        "block %llu\nheaders %llu\naccounts %llu\nslots %llu\ncodes %llu (%llu bytes)\nnode rows %llu\n"
         "zero slots skipped %llu\ncomputed %s\nexpected %s\nroot %s\n",
         static_cast<unsigned long long>(rep->block_number),
+        static_cast<unsigned long long>(rep->headers),
         static_cast<unsigned long long>(rep->accounts),
         static_cast<unsigned long long>(rep->slots),
         static_cast<unsigned long long>(rep->codes),

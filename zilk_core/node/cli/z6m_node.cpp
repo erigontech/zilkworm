@@ -14,8 +14,11 @@
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/engine_api.hpp>
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/el_fetch.hpp>
 #include <zilk_core/node/http_server.hpp>
 #include <zilk_core/node/jwt.hpp>
+
+#include <zilk_core/core/rlp/decode.hpp>
 
 using namespace zilkworm::host;
 
@@ -46,6 +49,7 @@ int main(int argc, char** argv) {
     uint16_t port = 8551;
     size_t workers = 4;
     bool emit_witness = true;
+    std::string catchup;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -62,6 +66,7 @@ int main(int argc, char** argv) {
         else if (a == "--authrpc-addr") addr = next("--authrpc-addr");
         else if (a == "--workers") workers = static_cast<size_t>(std::stoul(next("--workers")));
         else if (a == "--no-witness") emit_witness = false;
+        else if (a == "--catchup-el") catchup = next("--catchup-el");
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else {
             std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
@@ -122,6 +127,72 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
 
+    // Catch-up. Walks the chain forward from a peer EL, one block at a time,
+    // through the same pipeline and the same lock the Engine API uses -- so a
+    // payload arriving mid-catch-up is serialised rather than racing. Stops as
+    // soon as the head is within a block or two of the peer's, at which point
+    // the consensus client's payloads take over and this thread idles.
+    std::thread catcher;
+    if (!catchup.empty()) {
+        catcher = std::thread([&] {
+            const auto colon = catchup.find(':');
+            HttpClient::Options ho{};
+            ho.host = catchup.substr(0, colon);
+            ho.port = static_cast<uint16_t>(std::stoi(catchup.substr(colon + 1)));
+            ElFetch el{ho};
+            uint64_t reported = 0;
+            while (g_stop == 0) {
+                auto peer = el.block_number();
+                if (!peer) {
+                    std::this_thread::sleep_for(std::chrono::seconds(5));
+                    continue;
+                }
+                auto h = engine.head_locked();
+                if (h.number + 1 > *peer) {
+                    std::this_thread::sleep_for(std::chrono::seconds(4));
+                    continue;
+                }
+                const uint64_t next_n = h.number + 1;
+                auto raw = el.raw_block(next_n);
+                if (!raw) {
+                    std::this_thread::sleep_for(std::chrono::seconds(2));
+                    continue;
+                }
+                silkworm::Block blk;
+                silkworm::ByteView v{raw->data(), raw->size()};
+                if (!silkworm::rlp::decode(v, blk, silkworm::rlp::Leftover::kProhibit)) {
+                    std::fprintf(stderr, "catchup: block %llu did not decode\n",
+                                 static_cast<unsigned long long>(next_n));
+                    std::this_thread::sleep_for(std::chrono::seconds(5));
+                    continue;
+                }
+                if (blk.header.parent_hash != h.hash) {
+                    // The peer is on a different branch at our head. Stopping is
+                    // right: silently following it would reorg our state without
+                    // the consensus client having asked for it.
+                    std::fprintf(stderr,
+                                 "catchup: parent mismatch at %llu; stopping\n",
+                                 static_cast<unsigned long long>(next_n));
+                    return;
+                }
+                auto out = engine.execute_locked(std::move(blk));
+                if (out.status != BlockPipeline::Outcome::Status::kValid) {
+                    std::fprintf(stderr, "catchup: block %llu not valid (%s)\n",
+                                 static_cast<unsigned long long>(next_n),
+                                 out.validation_error.c_str());
+                    return;
+                }
+                if (next_n - reported >= 100 || *peer - next_n < 4) {
+                    reported = next_n;
+                    std::printf("catchup %llu / %llu\n",
+                                static_cast<unsigned long long>(next_n),
+                                static_cast<unsigned long long>(*peer));
+                    std::fflush(stdout);
+                }
+            }
+        });
+    }
+
     uint64_t last_valid = 0;
     while (g_stop == 0) {
         std::this_thread::sleep_for(std::chrono::seconds(5));
@@ -139,6 +210,7 @@ int main(int argc, char** argv) {
         }
     }
     server.stop();
+    if (catcher.joinable()) catcher.join();
     std::puts("stopped");
     return 0;
 }

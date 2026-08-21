@@ -206,9 +206,11 @@ Three consequences worth acting on:
   below is entirely sort, keccak and bulk-load. Effort spent on the dump format's efficiency is
   wasted; effort on the sort is not.
 - **Code must be deduplicated by hash on import.** 87.5 M addresses carry code, and the domain
-  is address-keyed, so the dump repeats a shared implementation once per proxy. 41.6 GB is the
-  pre-dedup figure; the store keys code by `keccak(code)`, so the real cost is far lower and
-  should be measured during the first import rather than guessed at here.
+  is address-keyed, so the dump repeats a shared implementation once per proxy. **Measured on the
+  first real import: 41.6 GB of dump code becomes a 19.1 GB store — 2.2x.** Worth doing, but
+  well short of the order-of-magnitude I had guessed at before measuring; mainnet's proxy
+  duplication is real without being overwhelming. (The 19.1 GB is store size including page
+  overhead, which is the operationally relevant number; distinct bytecode is somewhat less.)
 - **Owner ids are worth more than §17.3 claimed.** At 1.64 B slots and ~2.3 B storage nodes,
   going from a 32-byte owner to a 6-byte id saves ~26 bytes a row — **~60 GB**, not the 47 GB
   estimated against the lower slot count.

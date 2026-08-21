@@ -16,7 +16,9 @@
 #include <nlohmann/json.hpp>
 
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/rlp/decode.hpp>
 #include <zilk_core/core/rlp/encode.hpp>
+#include <zilk_core/core/types/block.hpp>
 #include <zilk_core/core/types_zz/account.hpp>
 #include <zilk_core/node/external_sort.hpp>
 #include <zilk_core/node/trie_builder.hpp>
@@ -169,6 +171,59 @@ Result<ImportReport> import_dump(HostDb& db, const ImportOptions& opt) {
         }
     }
     if (rep.block_number == 0) return std::unexpected(Error::kBadSnapshot);
+
+    // ---- headers ----------------------------------------------------------
+    // First, and the anchor is checked before any state is written: a store that
+    // cannot say which block its state belongs to is useless, and finding that
+    // out after hours of import is the expensive way to find out.
+    {
+        std::FILE* hf = std::fopen(opt.dump.hdrs.c_str(), "rb");
+        if (hf == nullptr) return std::unexpected(Error::kBadSnapshot);
+        BatchTxn bt{db, opt.txn_batch_rows};
+        uint8_t hdr[12];
+        Bytes rlp;
+        bool bad = false, saw_anchor = false;
+        while (std::fread(hdr, 1, sizeof hdr, hf) == sizeof hdr) {
+            uint64_t num = get_u64_le(hdr);
+            uint32_t len = 0;
+            for (int i = 3; i >= 0; --i) len = (len << 8) | hdr[8 + static_cast<size_t>(i)];
+            rlp.resize(len);
+            if (len == 0 || std::fread(rlp.data(), 1, len, hf) != len) {
+                bad = true;
+                break;
+            }
+            BlockHeader bh;
+            ByteView v{rlp.data(), rlp.size()};
+            if (!silkworm::rlp::decode(v, bh, silkworm::rlp::Leftover::kProhibit)) {
+                bad = true;
+                break;
+            }
+            if (bh.number != num) {  // the index must agree with the payload
+                bad = true;
+                break;
+            }
+            auto t = bt.get();
+            if (!t) { bad = true; break; }
+            const auto h = bh.hash();
+            if (!db.put_header(**t, num, ByteView{rlp.data(), rlp.size()}) ||
+                !db.put_canonical(**t, num, h)) {
+                bad = true;
+                break;
+            }
+            ++rep.headers;
+            if (num == rep.block_number) {
+                saw_anchor = true;
+                // The dump's own two claims about the anchor must agree, or one
+                // of them is wrong and we cannot tell which.
+                if (h != rep.block_hash || bh.state_root != rep.expected_root) bad = true;
+            }
+            if (!bt.tick()) { bad = true; break; }
+        }
+        std::fclose(hf);
+        if (bad || !saw_anchor) return std::unexpected(Error::kBadSnapshot);
+        if (auto r = bt.commit(); !r) return std::unexpected(r.error());
+        sys_println("{\"import\":\"headers done\",\"n\":" + std::to_string(rep.headers) + "}");
+    }
 
     // ---- code -------------------------------------------------------------
     // Keyed by keccak(code), so the dump's one-entry-per-address repetition

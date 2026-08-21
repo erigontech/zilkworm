@@ -19,6 +19,7 @@ struct DumpPaths {
     std::filesystem::path acct;  //!< addr[20] nonce[8 LE] balance[32 BE] code_hash[32]
     std::filesystem::path stor;  //!< addr[20] slot[32] value[32 BE]
     std::filesystem::path code;  //!< addr[20] len[4 LE] bytecode
+    std::filesystem::path hdrs;  //!< num[8 LE] len[4 LE] header RLP
     std::filesystem::path meta;  //!< JSON sidecar
 };
 
@@ -45,6 +46,7 @@ struct ImportReport {
     uint64_t codes{0};
     uint64_t code_bytes{0};
     uint64_t node_rows{0};
+    uint64_t headers{0};
 
     //! Accounts whose code_hash is non-empty but whose bytecode the dump did not
     //! supply. Non-zero means the dump is incomplete, not that the state is.

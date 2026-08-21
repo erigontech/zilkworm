@@ -245,6 +245,16 @@ Result<Block> payload_to_block(std::string_view payload_json,
     return block;
 }
 
+BlockPipeline::Outcome EngineApi::execute_locked(Block&& b) {
+    std::lock_guard lk{mu_};
+    return pipe_.execute(std::move(b));
+}
+
+BlockPipeline::HeadInfo EngineApi::head_locked() {
+    std::lock_guard lk{mu_};
+    return pipe_.head();
+}
+
 std::string EngineApi::handle(std::string_view body) {
     json req;
     try {

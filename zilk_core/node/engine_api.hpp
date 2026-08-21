@@ -42,6 +42,17 @@ class EngineApi {
     //! happily have a forkchoice call in flight while a payload is executing.
     std::string handle(std::string_view body);
 
+    //! Execute a block under the same lock newPayload takes.
+    //!
+    //! BlockPipeline is a single writer, so a catch-up path that walks the chain
+    //! forward from a peer must contend with the CL's payloads rather than run
+    //! beside them. Exposing this is what keeps the lock in one place instead of
+    //! having two owners of the same invariant.
+    BlockPipeline::Outcome execute_locked(Block&& b);
+
+    //! Head as of now, read under the lock.
+    BlockPipeline::HeadInfo head_locked();
+
     uint64_t payloads_valid() const noexcept { return valid_; }
     uint64_t payloads_invalid() const noexcept { return invalid_; }
     uint64_t payloads_syncing() const noexcept { return syncing_; }
