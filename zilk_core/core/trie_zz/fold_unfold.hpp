@@ -336,6 +336,29 @@ inline void GridMPT<DeletionEnabled, StateT>::fold_line(unsigned depth) {
 
             // ext -> ext = ext
             if (grid_line.kind == kExt && parent.kind == kExt) {
+                // nibbles64::append carries [[assume(len + other.len <= 64)]], so
+                // overflowing it is UB rather than a truncation. A trie key is 64
+                // nibbles, so this cannot exceed it -- check anyway, because the
+                // assume makes the failure mode unbounded.
+                if (parent.ext.path.len + grid_line.ext.path.len > 64) [[unlikely]] {
+                    failed_ = true;
+                    sys_println("{\"err\":\"ext_merge_overflow\"}");
+                    return;
+                }
+                // An extension's own contribution to `consumed` IS its path
+                // length, so growing the path must advance consumed by the same
+                // amount. Omitting this left the merged line claiming a position
+                // one nibble too shallow for every nibble absorbed, breaking
+                // consumed(d) == consumed(parent) + own(d). It never corrupted a
+                // root -- the stale line was always folded straight after -- but
+                // seek_with_last_insert bounds an LCP and derives
+                // search_nib_cursor_ from consumed, so a surviving stale value
+                // could mis-position a seek. Found by unit 17's path
+                // cross-check, which disagreed roughly once per 700 mainnet
+                // blocks; the leaf->ext merge below never had the bug because it
+                // routes through transform_line, which recomputes consumed.
+                parent.consumed =
+                    static_cast<uint8_t>(parent.consumed + grid_line.ext.path.len);
                 parent.ext.path.append(grid_line.ext.path);
                 parent.ext.child = grid_line.ext.child;  // Todo only copy up to child_len
                 parent.ext.child_len = grid_line.ext.child_len;
