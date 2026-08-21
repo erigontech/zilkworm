@@ -112,3 +112,40 @@ block behind a block execution.
 - **integration, the real one** — Lighthouse against this node on a devnet, then on Hoodi.
   Assert: it accepts us at startup, drives us through 100 slots, and a deliberate one-block
   reorg is followed correctly. Testing against our own reading of the spec proves nothing.
+
+## 11.7 Measured: driving it with a real mainnet payload
+
+Probed a running `z6m_node` over its actual socket with a real block's payload
+(block 25804390, 437 transactions). The whole request path is confirmed end to
+end: `eth_chainId`, `eth_blockNumber` reporting the imported head,
+`engine_exchangeCapabilities`, a missing bearer token answering 401,
+`engine_getPayloadV3` answering -38004, and `engine_newPayloadV4` accepting the
+payload — meaning the reconstructed header hashed to the claimed `blockHash`,
+with `requestsHash` recomputed from an empty `executionRequests` list to
+`sha256("")`, which is what an empty-request block commits to.
+
+Two things the probe taught, both worth keeping.
+
+**V3 is the wrong method for a Prague block, and the node says so correctly.**
+The first attempt used `engine_newPayloadV3`, which has no field for
+`requestsHash`. The header reconstructed without it, so it did not hash to the
+claimed `blockHash`, and the node answered INVALID with "blockHash does not match
+payload". That is the hash check earning its place: a payload sent under a method
+that cannot express the block is genuinely invalid, and the alternative —
+reconstructing a header that silently omits a field the real one commits to — is
+how a node ends up disagreeing with the chain while believing it agrees.
+
+**An incomplete store can produce INVALID where SYNCING is the honest answer.**
+The probe ran against a witness-derived database, which holds exactly one block's
+pre-state. Executing the *next* block reads accounts that database never had, and
+an absent account reads as an empty one — nonce zero — rather than as missing
+data. Execution failed `kWrongNonce`, a validation error, and the node reported
+INVALID: precisely the outcome §11.2 sets out to avoid, reached by a route the
+missing-node counter cannot see, because nothing was *missing*, it was *absent*.
+
+On a store built by a verified import this cannot arise: absent means absent, and
+`z6m_node` refuses to start without a head, so an unimported database is never
+served from. The witness-derived database is a test artefact, not a supported
+configuration. It is recorded because the shape generalises — any future path
+that lets the node serve partial state re-opens it, and the guard that would
+otherwise catch it is blind to this case by construction.
