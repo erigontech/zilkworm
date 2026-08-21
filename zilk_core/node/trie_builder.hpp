@@ -9,6 +9,8 @@
 #ifdef HOST_EXEC
 
 #include <cstdint>
+#include <functional>
+#include <span>
 
 #include <evmc/evmc.hpp>
 #include <zilk_core/core/trie/hash_builder.hpp>
@@ -31,6 +33,17 @@ namespace zilkworm::host {
 //! not sorted.
 class BulkTrieBuilder {
   public:
+    //! Where rows go. Indirected rather than holding a Txn&, because a mainnet
+    //! build writes billions of rows and cannot run in one mdbx transaction --
+    //! the caller has to be free to commit and reopen underneath us, which it
+    //! cannot do while we hold a reference to the transaction.
+    using RowWriter =
+        std::function<bool(const evmc::bytes32& owner, std::span<const uint8_t> path,
+                           const evmc::bytes32& hash, ByteView rlp)>;
+
+    BulkTrieBuilder(RowWriter w, const evmc::bytes32& owner);
+
+    //! Convenience for tests and small tries: writes through one transaction.
     BulkTrieBuilder(HostDb& db, HostDb::Txn& txn, const evmc::bytes32& owner);
 
     //! Keys must ascend strictly; HashBuilder requires it and does not check.
@@ -43,9 +56,14 @@ class BulkTrieBuilder {
     size_t rows_written() const noexcept { return rows_; }
     size_t leaves_added() const noexcept { return leaves_; }
 
+    //! Reuse for the next trie without reallocating. Storage tries are built
+    //! one per account, 412 M times.
+    void reset(const evmc::bytes32& owner);
+
   private:
-    HostDb& db_;
-    HostDb::Txn& txn_;
+    void install_collector_();
+
+    RowWriter write_;
     evmc::bytes32 owner_;
     ::silkworm::trie::HashBuilder hb_;
     size_t rows_{0};

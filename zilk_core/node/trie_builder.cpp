@@ -12,18 +12,40 @@
 
 namespace zilkworm::host {
 
+BulkTrieBuilder::BulkTrieBuilder(RowWriter w, const evmc::bytes32& owner)
+    : write_{std::move(w)}, owner_{owner} {
+    install_collector_();
+}
+
 BulkTrieBuilder::BulkTrieBuilder(HostDb& db, HostDb::Txn& txn, const evmc::bytes32& owner)
-    : db_{db}, txn_{txn}, owner_{owner} {
+    : write_{[&db, &txn](const evmc::bytes32& o, std::span<const uint8_t> p,
+                         const evmc::bytes32& h, ByteView rlp) {
+          return db.put_node_at(txn, o, p, h, rlp).has_value();
+      }},
+      owner_{owner} {
+    install_collector_();
+}
+
+void BulkTrieBuilder::install_collector_() {
     hb_.rlp_collector = [this](ByteView path, ByteView node_rlp) {
         if (write_failed_) return;
         const auto h = std::bit_cast<evmc::bytes32>(::silkworm::keccak256(node_rlp));
-        if (!db_.put_node_at(txn_, owner_, path, h, node_rlp)) {
+        if (!write_(owner_, path, h, node_rlp)) {
             write_failed_ = true;
             return;
         }
         ++rows_;
         if (path.empty()) root_row_ = true;
     };
+}
+
+void BulkTrieBuilder::reset(const evmc::bytes32& owner) {
+    owner_ = owner;
+    hb_.reset();
+    leaves_ = 0;
+    root_row_ = false;
+    // rows_ deliberately NOT cleared: it counts rows this builder has written,
+    // which the caller uses as a running total across every trie it builds.
 }
 
 void BulkTrieBuilder::add_leaf(const evmc::bytes32& hashed_key, ByteView value_rlp) {

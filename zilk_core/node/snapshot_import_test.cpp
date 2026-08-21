@@ -1,0 +1,265 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// End-to-end cold-start import (impl unit 09). Builds a synthetic Erigon dump,
+// imports it, and checks the rebuilt state root against a root computed by a
+// different trie engine.
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <bit>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <string>
+#include <vector>
+
+#include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/rlp/encode.hpp>
+#include <zilk_core/core/types_zz/account.hpp>
+#include <zilk_core/node/snapshot_import.hpp>
+#include <zilk_core/node/trie_test_util.hpp>
+
+using namespace zilkworm::host;
+using silkworm::ByteView;
+using silkworm::Bytes;
+using zilkworm::Account;
+
+namespace {
+
+struct Temp {
+    std::filesystem::path dir;
+    explicit Temp(const char* tag) {
+        static std::atomic<int> seq{0};
+        dir = std::filesystem::temp_directory_path() /
+              ("z6m_import_" + std::string{tag} + "_" + std::to_string(seq++));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+    }
+    ~Temp() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+void write_all(const std::filesystem::path& p, const std::vector<uint8_t>& v) {
+    std::FILE* f = std::fopen(p.c_str(), "wb");
+    REQUIRE(f != nullptr);
+    if (!v.empty()) REQUIRE(std::fwrite(v.data(), 1, v.size(), f) == v.size());
+    REQUIRE(std::fclose(f) == 0);
+}
+
+evmc::bytes32 kec(ByteView v) {
+    return std::bit_cast<evmc::bytes32>(silkworm::keccak256(v));
+}
+
+evmc::bytes32 be32(uint64_t v) {
+    evmc::bytes32 o{};
+    for (int i = 0; i < 8; ++i) o.bytes[31 - static_cast<size_t>(i)] = static_cast<uint8_t>(v >> (8 * i));
+    return o;
+}
+
+struct SynthAccount {
+    evmc::address addr{};
+    uint64_t nonce{};
+    evmc::bytes32 balance{};
+    Bytes code;                                    // empty = no code
+    std::map<evmc::bytes32, evmc::bytes32,
+             zilkworm::host::testutil::Bytes32Less> slots;  // plain slot -> value
+};
+
+}  // namespace
+
+TEST_CASE("import_dump rebuilds state and matches an independently computed root",
+          "[node][import][unit09]") {
+    Temp t{"e2e"};
+
+    // ---- synthesise a dump ------------------------------------------------
+    constexpr size_t kN = 300;
+    std::map<evmc::address, SynthAccount, std::less<>> by_addr_cmp;
+    std::vector<SynthAccount> accts;
+    accts.reserve(kN);
+    for (size_t i = 0; i < kN; ++i) {
+        SynthAccount a{};
+        const auto seed = kec(ByteView{reinterpret_cast<const uint8_t*>(&i), sizeof i});
+        std::memcpy(a.addr.bytes, seed.bytes, 20);
+        a.nonce = i;
+        a.balance = be32(1000 + i * 7);
+        if (i % 7 == 0) {
+            a.code.assign(3 + i % 11, static_cast<uint8_t>(0x60 + (i % 16)));
+        }
+        if (i % 3 == 0) {
+            const size_t n = 1 + (i % 5);
+            for (size_t s = 0; s < n; ++s) {
+                a.slots.emplace(be32(s + 1), be32((i + 1) * (s + 3)));
+            }
+        }
+        accts.push_back(std::move(a));
+    }
+    // Dump order is plain-key order, which is what the domains produce.
+    std::sort(accts.begin(), accts.end(), [](const SynthAccount& x, const SynthAccount& y) {
+        return std::memcmp(x.addr.bytes, y.addr.bytes, 20) < 0;
+    });
+
+    std::vector<uint8_t> acct_buf, stor_buf, code_buf;
+    for (const auto& a : accts) {
+        const auto ch = a.code.empty() ? silkworm::kEmptyHash
+                                       : kec(ByteView{a.code.data(), a.code.size()});
+        acct_buf.insert(acct_buf.end(), a.addr.bytes, a.addr.bytes + 20);
+        for (int i = 0; i < 8; ++i) acct_buf.push_back(static_cast<uint8_t>(a.nonce >> (8 * i)));
+        acct_buf.insert(acct_buf.end(), a.balance.bytes, a.balance.bytes + 32);
+        acct_buf.insert(acct_buf.end(), ch.bytes, ch.bytes + 32);
+
+        for (const auto& [slot, val] : a.slots) {
+            stor_buf.insert(stor_buf.end(), a.addr.bytes, a.addr.bytes + 20);
+            stor_buf.insert(stor_buf.end(), slot.bytes, slot.bytes + 32);
+            stor_buf.insert(stor_buf.end(), val.bytes, val.bytes + 32);
+        }
+        if (!a.code.empty()) {
+            code_buf.insert(code_buf.end(), a.addr.bytes, a.addr.bytes + 20);
+            const uint32_t len = static_cast<uint32_t>(a.code.size());
+            for (int i = 0; i < 4; ++i) code_buf.push_back(static_cast<uint8_t>(len >> (8 * i)));
+            code_buf.insert(code_buf.end(), a.code.begin(), a.code.end());
+        }
+    }
+
+    // ---- independent root -------------------------------------------------
+    // Storage roots and the account trie both via GridMPT. The leaf *encoding*
+    // is shared with the code under test (Account::rlp_into), so this pins the
+    // trie structure rather than the encoding; the encoding is what the mainnet
+    // import's root check covers.
+    zilkworm::host::testutil::LeafMap acct_leaves;
+    for (const auto& a : accts) {
+        zilkworm::host::testutil::LeafMap sl;
+        for (const auto& [slot, val] : a.slots) {
+            Bytes v;
+            silkworm::rlp::encode(v, silkworm::zeroless_view(ByteView{val.bytes, 32}));
+            sl.emplace(kec(ByteView{slot.bytes, 32}), v);
+        }
+        bool bad = false;
+        const auto sroot = zilkworm::host::testutil::gridmpt_root(sl, &bad);
+        REQUIRE_FALSE(bad);
+
+        Account acc{};
+        std::memcpy(acc.addr, a.addr.bytes, 20);
+        acc.nonce = a.nonce;
+        std::memcpy(acc.balance, a.balance.bytes, 32);
+        const auto ch = a.code.empty() ? silkworm::kEmptyHash
+                                       : kec(ByteView{a.code.data(), a.code.size()});
+        std::memcpy(acc.code_hash, ch.bytes, 32);
+        uint8_t buf[zilkworm::kAccRlpBufSize];
+        const uint8_t n = acc.rlp_into(buf, sroot);
+        acct_leaves.emplace(kec(ByteView{a.addr.bytes, 20}), Bytes{buf, buf + n});
+    }
+    bool bad = false;
+    const auto expected_root = zilkworm::host::testutil::gridmpt_root(acct_leaves, &bad);
+    REQUIRE_FALSE(bad);
+
+    write_all(t.dir / "d.acct", acct_buf);
+    write_all(t.dir / "d.stor", stor_buf);
+    write_all(t.dir / "d.code", code_buf);
+    {
+        const std::string meta =
+            "{\"block_number\": 1234, \"block_hash\": \"0x" +
+            silkworm::to_hex(ByteView{be32(0xabcd).bytes, 32}) + "\", \"state_root\": \"0x" +
+            silkworm::to_hex(ByteView{expected_root.bytes, 32}) + "\"}\n";
+        write_all(t.dir / "d.meta.json",
+                  std::vector<uint8_t>{meta.begin(), meta.end()});
+    }
+
+    // ---- import -----------------------------------------------------------
+    HostDb::Options o{};
+    o.map_size = 1024ull << 20;
+    o.retention = 8;
+    auto db = HostDb::open(t.dir / "state.mdbx", o);
+    REQUIRE(db.has_value());
+
+    ImportOptions io{};
+    io.dump = {t.dir / "d.acct", t.dir / "d.stor", t.dir / "d.code", t.dir / "d.meta.json"};
+    io.tmp_dir = t.dir / "tmp";
+    io.sort_buffer_bytes = 16 * 1024;  // tiny, so the spill/merge path runs
+    io.txn_batch_rows = 64;            // tiny, so transaction rotation runs
+
+    auto rep = import_dump(**db, io);
+    REQUIRE(rep.has_value());
+    CHECK(rep->accounts == kN);
+    CHECK(rep->computed_root == expected_root);
+    CHECK(rep->root_ok);
+    CHECK(rep->block_number == 1234);
+    CHECK(rep->zero_slots == 0);
+    CHECK(rep->node_rows > 0);
+
+    // ---- flat state must agree with the dump ------------------------------
+    auto rtxn = (*db)->begin_read();
+    REQUIRE(rtxn.has_value());
+    size_t checked_slots = 0;
+    for (const auto& a : accts) {
+        const auto row = (*db)->get_account(*rtxn, a.addr);
+        REQUIRE(row.has_value());
+        CHECK(row->nonce == a.nonce);
+        for (const auto& [slot, val] : a.slots) {
+            const auto got = (*db)->get_storage(*rtxn, a.addr, slot);
+            REQUIRE(got.has_value());
+            CHECK(*got == val);
+            ++checked_slots;
+        }
+        if (!a.code.empty()) {
+            const auto ch = kec(ByteView{a.code.data(), a.code.size()});
+            const auto got = (*db)->get_code(*rtxn, ch);
+            REQUIRE(got.has_value());
+            CHECK(got->size() == a.code.size());
+        }
+    }
+    CHECK(checked_slots == rep->slots);
+
+    // The head must point at the imported block, or the node would not know
+    // which block its state is.
+    const auto m = (*db)->get_meta(*rtxn);
+    CHECK(m.head == 1234);
+    CHECK(m.state_root == expected_root);
+}
+
+TEST_CASE("import_dump refuses a dump whose root does not match", "[node][import][unit09]") {
+    Temp t{"badroot"};
+    // One account, but meta claims a root that cannot be right.
+    std::vector<uint8_t> acct_buf;
+    evmc::address addr{};
+    addr.bytes[19] = 1;
+    acct_buf.insert(acct_buf.end(), addr.bytes, addr.bytes + 20);
+    for (int i = 0; i < 8; ++i) acct_buf.push_back(0);
+    const auto bal = be32(5);
+    acct_buf.insert(acct_buf.end(), bal.bytes, bal.bytes + 32);
+    acct_buf.insert(acct_buf.end(), silkworm::kEmptyHash.bytes, silkworm::kEmptyHash.bytes + 32);
+
+    write_all(t.dir / "d.acct", acct_buf);
+    write_all(t.dir / "d.stor", {});
+    write_all(t.dir / "d.code", {});
+    const std::string meta =
+        "{\"block_number\": 9, \"block_hash\": \"0x" +
+        silkworm::to_hex(ByteView{be32(1).bytes, 32}) + "\", \"state_root\": \"0x" +
+        silkworm::to_hex(ByteView{be32(0xdead).bytes, 32}) + "\"}\n";
+    write_all(t.dir / "d.meta.json", std::vector<uint8_t>{meta.begin(), meta.end()});
+
+    HostDb::Options o{};
+    o.map_size = 256ull << 20;
+    auto db = HostDb::open(t.dir / "state.mdbx", o);
+    REQUIRE(db.has_value());
+
+    ImportOptions io{};
+    io.dump = {t.dir / "d.acct", t.dir / "d.stor", t.dir / "d.code", t.dir / "d.meta.json"};
+    io.tmp_dir = t.dir / "tmp";
+
+    auto rep = import_dump(**db, io);
+    REQUIRE(rep.has_value());
+    CHECK_FALSE(rep->root_ok);
+
+    // And it must not have left a usable head behind: a store whose trie does
+    // not match its claimed root must not be reachable as a node's state.
+    auto rtxn = (*db)->begin_read();
+    REQUIRE(rtxn.has_value());
+    CHECK((*db)->get_meta(*rtxn).head == 0);
+    CHECK_FALSE((*db)->get_account(*rtxn, addr).has_value());
+}

@@ -21,6 +21,7 @@
 #include <zilk_core/core/trie_zz/mpt.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/trie_builder.hpp>
+#include <zilk_core/node/trie_test_util.hpp>
 #include <zilk_core/node/trie_reader.hpp>
 
 using namespace zilkworm::host;
@@ -71,44 +72,13 @@ Bytes value_rlp(uint64_t v) {
     return out;
 }
 
-//! Root via GridMPT, which shares no code with HashBuilder: unfold/fold over a
-//! grid rather than Erigon's GenStructStep. It is the oracle here because it is
-//! the engine already validated against mainnet block-by-block, which is far
-//! stronger evidence than a reference implementation written for this test.
-bytes32 gridmpt_root(const std::map<bytes32, Bytes, Bytes32Less>& leaves) {
-    const auto prestate =
-        DirectState::build_blob_from_accounts({}, /*block_hashes=*/{}, /*code_store=*/{});
-    std::vector<uint8_t> empty_nodes;
-    {
-        zilkworm::MphfBuilder<32> nb{zilkworm::kMphfNodeStoreMagic, zilkworm::kMphfMapVersion};
-        empty_nodes = std::move(nb).finalize();
-    }
-    auto pre = prestate;
-    DirectState direct{std::span<uint8_t>{pre}, std::span<uint8_t>{empty_nodes}};
-
-    std::vector<TrieNodeFlat> updates;
-    updates.reserve(leaves.size());
-    for (const auto& [k, v] : leaves) {
-        REQUIRE(v.size() <= 112);
-        auto& n = updates.emplace_back(k);
-        n.self_initial_len = 0;  // insert: no pre-existing leaf
-        n.ext_initial = {};
-        std::memcpy(n.buf, v.data(), v.size());
-        n.current_off = 0;
-        n.current_len = static_cast<uint8_t>(v.size());
-    }
-    zilkworm::GridMPT<true> trie{direct, silkworm::kEmptyRoot};
-    const auto root = trie.calc_root_from_updates({updates.data(), updates.size()});
-    REQUIRE_FALSE(trie.failed());
-    return root;
-}
-
 }  // namespace
+
 
 TEST_CASE("BulkTrieBuilder agrees with GridMPT and its rows are readable",
           "[node][trie][unit09]") {
     constexpr size_t kN = 4000;
-    std::map<bytes32, Bytes, Bytes32Less> leaves;
+    zilkworm::host::testutil::LeafMap leaves;
     for (size_t i = 0; i < kN; ++i) {
         bytes32 raw{};
         for (int b = 0; b < 8; ++b) raw.bytes[31 - b] = static_cast<uint8_t>(i >> (8 * b));
@@ -116,7 +86,7 @@ TEST_CASE("BulkTrieBuilder agrees with GridMPT and its rows are readable",
     }
     REQUIRE(leaves.size() == kN);
 
-    const bytes32 expected = gridmpt_root(leaves);
+    const bytes32 expected = zilkworm::host::testutil::gridmpt_root(leaves);
 
     TempDb tmp{"diff"};
     auto db = tmp.open();
