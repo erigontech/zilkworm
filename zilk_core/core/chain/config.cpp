@@ -326,6 +326,37 @@ constinit const ChainConfig kHoleskyConfig{
     .rule_set_config = protocol::NoPreMergeConfig{},
 };
 
+//! Hoodi. Taken from Erigon's execution/chain/spec/chainspecs/hoodi.json, which
+//! is the spec the node it will be paired with actually executes.
+//!
+//! No merge_netsplit_block: hoodi has terminal_total_difficulty 0 and every
+//! pre-merge fork at block 0, so it is post-merge from genesis and there is no
+//! netsplit block to name.
+//!
+//! Its blob schedule (cancun 3/6, prague and osaka 6/9, bpo1 10/15, bpo2 14/21)
+//! matches ChainConfig::blob_params exactly, so no special-casing is needed.
+constinit const ChainConfig kHoodiConfig{
+    .chain_id = 560048,
+    .homestead_block = 0,
+    .tangerine_whistle_block = 0,
+    .spurious_dragon_block = 0,
+    .byzantium_block = 0,
+    .constantinople_block = 0,
+    .petersburg_block = 0,
+    .istanbul_block = 0,
+    .muir_glacier_block = 0,
+    .berlin_block = 0,
+    .london_block = 0,
+    .terminal_total_difficulty = 0,
+    .shanghai_time = 0,
+    .cancun_time = 0,
+    .prague_time = 1742999832,
+    .osaka_time = 1761677592,
+    .bpo1_time = 1762365720,
+    .bpo2_time = 1762955544,
+    .rule_set_config = protocol::EthashConfig{},
+};
+
 constinit const ChainConfig kSepoliaConfig{
     .chain_id = 11155111,
     .homestead_block = 0,

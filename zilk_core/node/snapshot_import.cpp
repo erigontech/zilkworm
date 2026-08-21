@@ -15,6 +15,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/core/rlp/decode.hpp>
 #include <zilk_core/core/rlp/encode.hpp>
@@ -166,6 +167,18 @@ Result<ImportReport> import_dump(HostDb& db, const ImportOptions& opt) {
             }
             std::memcpy(rep.block_hash.bytes, bh->data(), 32);
             std::memcpy(rep.expected_root.bytes, sr->data(), 32);
+
+            // Resolve the chain by name through the node's own table. Trusting a
+            // numeric id from the file would let a dump place state under a
+            // chain this build has no config for, which shows up much later as
+            // wrong fork rules rather than as a bad import.
+            const auto name = doc.value("chain", std::string{});
+            const auto* id = ::silkworm::kKnownChainNameToId.find(name);
+            if (id == nullptr) return std::unexpected(Error::kBadSnapshot);
+            if (::silkworm::kKnownChainConfigs.find(*id) == nullptr) {
+                return std::unexpected(Error::kBadSnapshot);
+            }
+            rep.chain_id = *id;
         } catch (...) {
             return std::unexpected(Error::kBadSnapshot);
         }
@@ -516,7 +529,7 @@ Result<ImportReport> import_dump(HostDb& db, const ImportOptions& opt) {
         m.head = rep.block_number;
         m.head_hash = rep.block_hash;
         m.state_root = rep.computed_root;
-        if (m.chain_id == 0) m.chain_id = 1;
+        m.chain_id = rep.chain_id;
         if (auto x = db.put_meta(*txn, m); !x) return std::unexpected(x.error());
         if (auto x = txn->commit(); !x) return std::unexpected(x.error());
     }

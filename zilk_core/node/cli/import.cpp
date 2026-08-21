@@ -73,8 +73,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf(
-        "block %llu\nheaders %llu\naccounts %llu\nslots %llu\ncodes %llu (%llu bytes)\nnode rows %llu\n"
+        "chain_id %llu\nblock %llu\nheaders %llu\naccounts %llu\nslots %llu\ncodes %llu (%llu bytes)\nnode rows %llu\n"
         "zero slots skipped %llu\ncomputed %s\nexpected %s\nroot %s\n",
+        static_cast<unsigned long long>(rep->chain_id),
         static_cast<unsigned long long>(rep->block_number),
         static_cast<unsigned long long>(rep->headers),
         static_cast<unsigned long long>(rep->accounts),

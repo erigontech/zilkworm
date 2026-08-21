@@ -144,12 +144,15 @@ constinit extern const ChainConfig kMainnetConfig;
 inline constexpr evmc::bytes32 kHoleskyGenesisHash{0xb5f7f912443c940f21fd611f12828d75b534364ed9e95ca4e307729a4661bde4_bytes32};
 constinit extern const ChainConfig kHoleskyConfig;
 
+constinit extern const ChainConfig kHoodiConfig;
+
 inline constexpr evmc::bytes32 kSepoliaGenesisHash{0x25a5cc106eea7138acab33231d7160d69cb777ee0c2c553fcddf5138993e6dd9_bytes32};
 constinit extern const ChainConfig kSepoliaConfig;
 
 //! \brief Known chain names mapped to their respective chain IDs
 inline constexpr SmallMap<std::string_view, ChainId> kKnownChainNameToId{
     {"holesky", 17000},
+    {"hoodi", 560048},
     {"mainnet", 1},
     {"sepolia", 11155111},
 };
@@ -159,6 +162,7 @@ inline constexpr SmallMap<ChainId, const ChainConfig*> kKnownChainConfigs{
     {*kKnownChainNameToId.find("mainnet"), &kMainnetConfig},
     {*kKnownChainNameToId.find("holesky"), &kHoleskyConfig},
     {*kKnownChainNameToId.find("sepolia"), &kSepoliaConfig},
+    {*kKnownChainNameToId.find("hoodi"), &kHoodiConfig},
 };
 
 }  // namespace silkworm

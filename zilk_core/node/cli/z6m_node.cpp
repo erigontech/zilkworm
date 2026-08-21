@@ -92,8 +92,27 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // The chain comes from the database, not a flag. The import recorded it, and
+    // a flag that could disagree with the state it is applied to is a way to run
+    // mainnet rules over a testnet's state.
+    uint64_t chain_id = 0;
+    {
+        auto rtxn = (*db)->begin_read();
+        if (!rtxn) {
+            std::fprintf(stderr, "cannot read %s\n", db_path.c_str());
+            return 1;
+        }
+        chain_id = (*db)->get_meta(*rtxn).chain_id;
+    }
+    const auto* cfg = silkworm::kKnownChainConfigs.find(chain_id);
+    if (cfg == nullptr) {
+        std::fprintf(stderr, "database has chain id %llu, which this build has no config for\n",
+                     static_cast<unsigned long long>(chain_id));
+        return 1;
+    }
+
     BlockPipeline::Config pc{};
-    pc.chain = &silkworm::kMainnetConfig;
+    pc.chain = *cfg;
     pc.emit_witness = emit_witness;
     BlockPipeline pipe{**db, pc};
     pipe.refresh_head();
@@ -106,10 +125,12 @@ int main(int argc, char** argv) {
                      "database has no head; run the snapshot import before starting\n");
         return 1;
     }
-    std::printf("head %llu  state_root %s\n", static_cast<unsigned long long>(head.number),
+    std::printf("chain %llu  head %llu  state_root %s\n",
+                static_cast<unsigned long long>(chain_id),
+                static_cast<unsigned long long>(head.number),
                 silkworm::to_hex(silkworm::ByteView{head.state_root.bytes, 32}).c_str());
 
-    EngineApi engine{pipe, **db, silkworm::kMainnetConfig};
+    EngineApi engine{pipe, **db, **cfg};
 
     ServerConfig sc{};
     sc.host = addr;

@@ -190,7 +190,7 @@ TEST_CASE("import_dump rebuilds state and matches an independently computed root
     write_all(t.dir / "d.hdrs", hdrs);
     {
         const std::string meta =
-            "{\"block_number\": 1234, \"block_hash\": \"0x" +
+            "{\"chain\": \"mainnet\", \"block_number\": 1234, \"block_hash\": \"0x" +
             silkworm::to_hex(ByteView{anchor_hash.bytes, 32}) + "\", \"state_root\": \"0x" +
             silkworm::to_hex(ByteView{expected_root.bytes, 32}) + "\"}\n";
         write_all(t.dir / "d.meta.json",
@@ -220,6 +220,7 @@ TEST_CASE("import_dump rebuilds state and matches an independently computed root
     CHECK(rep->zero_slots == 0);
     CHECK(rep->node_rows > 0);
     CHECK(rep->headers == 1);
+    CHECK(rep->chain_id == 1);
 
     // ---- flat state must agree with the dump ------------------------------
     auto rtxn = (*db)->begin_read();
@@ -273,7 +274,7 @@ TEST_CASE("import_dump refuses a dump whose root does not match", "[node][import
     const auto [hdrs, anchor_hash] = make_hdrs(9, bogus_root);
     write_all(t.dir / "d.hdrs", hdrs);
     const std::string meta =
-        "{\"block_number\": 9, \"block_hash\": \"0x" +
+        "{\"chain\": \"mainnet\", \"block_number\": 9, \"block_hash\": \"0x" +
         silkworm::to_hex(ByteView{anchor_hash.bytes, 32}) + "\", \"state_root\": \"0x" +
         silkworm::to_hex(ByteView{bogus_root.bytes, 32}) + "\"}\n";
     write_all(t.dir / "d.meta.json", std::vector<uint8_t>{meta.begin(), meta.end()});

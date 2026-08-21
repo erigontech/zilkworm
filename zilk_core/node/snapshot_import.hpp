@@ -37,6 +37,10 @@ struct ImportOptions {
 
 struct ImportReport {
     uint64_t block_number{0};
+    //! Resolved from the dump's chain *name* through the node's own known-chain
+    //! table, rather than taken as a number from the file: an import that lands
+    //! state under the wrong chain id is a silently wrong node.
+    uint64_t chain_id{0};
     evmc::bytes32 block_hash{};
     evmc::bytes32 expected_root{};
     evmc::bytes32 computed_root{};
