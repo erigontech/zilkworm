@@ -623,3 +623,82 @@ nodes proving nothing, and the guest replaying it would repeat the same insert/d
 `make replay-fixture` catches it only because the witness-derived store is deliberately
 incomplete. That is an argument for keeping a *witness-backed* replay in the suite permanently,
 not just a full-state one.
+
+## Session 3: cold start, and the node running under a consensus client
+
+The node runs as the only execution client. On hoodi, with Erigon stopped, Lighthouse reports
+`is_optimistic: false`, `sync_distance: 0` and the execution hash `(verified)`, while z6m logs
+`newPayload VALID` per block — **215 blocks, 0 invalid, 0 auth failures, 0 path-store faults** at
+the time of writing.
+
+Path taken: export mainnet state from Erigon → import and rebuild every trie → verify the computed
+state root against the block's real one → run the node → have the CL drive it.
+
+### Hoodi was the right call, and it is worth saying why
+
+Mainnet's import takes hours; hoodi's takes 36 minutes with a tenth the state (44.6 M accounts,
+280 M slots against 412 M and 1.64 B). Every bug below was found on hoodi and would otherwise have
+cost a full mainnet cycle each. The instinct to develop against the real chain because it is the
+real chain is wrong when the loop is measured in hours.
+
+### Four bugs, three of which the existing tests could not see
+
+**1. Balance byte order in the import.** `Account::balance` holds the *native* representation of
+an `intx::uint256`; the dump carries big-endian. The import memcpy'd it in directly, reversing
+every nonzero balance and so every leaf that had one. Both chains produced a wrong state root with
+every count matching the dump exactly.
+
+The synthetic end-to-end import test could not catch this and did not: it built its expected
+leaves with the same encoder under test, so both sides agreed for the same wrong reason —
+confirmed by reinstating the bug and watching the test still pass. Its own fixture had the
+identical error. The replacement uses ground truth: a real account's fields read back from
+`eth_getProof`, its leaf RLP computed with an independent keccak and RLP encoder.
+
+*A test whose expectation is produced by the code it tests is checking self-consistency, not
+correctness.* This is the second time that exact trap has been walked into in this project (see
+seam A above), which suggests the rule needs to be applied when writing the test, not recalled
+after the failure.
+
+**2. The block write path never wrote path-keyed rows.** Unit 17 stage 2 changed the read path and
+the importer but not `apply_write_set`, which still called `node_link` alone. The witness service
+could not see it — every block gets a freshly imported database, so its path rows were always
+exactly one block old and correct. A node *following* the chain freezes its path store at whatever
+the import wrote, and 700 blocks still executed correctly because reads fell through to the
+hash-keyed fallback. Found by running the node, not by testing it. Two stores where one backs the
+other is a shape tests are bad at: the stale one degrades into correct answers by a slower route.
+
+**3. The dump was torn.** `RangeLatest` returns the current latest value for each key *as the scan
+reaches it*, so on an advancing node the result spans however many blocks the scan takes. A dump
+taken while Erigon was staged-syncing recorded the deposit contract's balance ~4000 blocks ahead
+of the block it claimed. Now pinned with `RangeAsOf` at `TxNums.Max(block)+1`. The dump that did
+verify only worked because the node happened to be quiet.
+
+`z6m_dump_verify` is what found this and is worth keeping: it samples accounts with storage,
+computes their storage roots from the dump, and checks nonce, balance, code hash and storage root
+against `eth_getProof`. Minutes against an oracle that is not ours, rather than hours of import
+yielding one bit. `--skip` matters as much as the tool — sampling only the head of the file checks
+the first seconds of a half-hour scan, which is exactly where a torn dump still looks clean.
+
+**4. The Engine API alone cannot sync a node from behind.** Not a bug, an architectural fact worth
+recording. A fresh import is behind by the time it finishes; the CL only ever offers the current
+head; `newPayload`'s parent check correctly refuses anything that does not extend ours. Stopping
+the peer EL stranded the node. Real clients close that gap over p2p.
+
+`--catchup-cl` closes it from the consensus client itself, which already holds the payloads: walk
+beacon blocks back from the head by `parent_root` until reaching the one that extends ours, then
+apply forward. By parent root rather than by slot, so empty slots are a non-issue.
+
+### Numbers
+
+| | hoodi | mainnet |
+|---|---|---|
+| accounts | 44,583,673 | 412,285,073 |
+| storage slots | 279,759,878 | 1,636,865,607 |
+| contracts with code | 6,023,437 | 87,594,027 |
+| dump size | 32.8 GB | 219 GB |
+| export time | 4 min | 27 min |
+| path-keyed node rows | 442,045,035 | ~2.79 B |
+| import time | 36 min | hours |
+
+Code deduplicates 2.2x on import (mainnet: 41.6 GB of address-keyed dump code becomes a 19.1 GB
+store) — real, but well short of the order of magnitude guessed at before measuring.
