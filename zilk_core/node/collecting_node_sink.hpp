@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstring>
 #include <span>
 #include <string>
 #include <vector>
@@ -41,15 +42,20 @@ class CollectingNodeSink final : public ::zilkworm::NodeSink {
         // MUST copy. encode_line returns a reference to a shared static buffer
         // that the next fold overwrites (trie_zz/rlp_sw.hpp:87,166); holding the
         // view would be a use-after-free that looks like trie corruption.
-        puts_.emplace_back(hash, Bytes{rlp.data(), rlp.size()});
+        auto& put = puts_.emplace_back();
+        put.owner = owner;
+        put.hash = hash;
+        put.rlp.assign(rlp.begin(), rlp.end());
+        put.path_len = static_cast<uint8_t>(path.size());
+        if (!path.empty()) std::memcpy(put.path.data(), path.data(), path.size());
     }
 
     void unlink(const evmc::bytes32& old_hash) override { unlinks_.push_back(old_hash); }
 
-    std::vector<std::pair<evmc::bytes32, Bytes>> take_puts() { return std::move(puts_); }
+    std::vector<BlockWriteSet::NodePut> take_puts() { return std::move(puts_); }
     std::vector<evmc::bytes32> take_unlinks() { return std::move(unlinks_); }
 
-    const std::vector<std::pair<evmc::bytes32, Bytes>>& puts() const noexcept { return puts_; }
+    const std::vector<BlockWriteSet::NodePut>& puts() const noexcept { return puts_; }
     const std::vector<evmc::bytes32>& unlinks() const noexcept { return unlinks_; }
 
     void reset() noexcept {
@@ -67,7 +73,7 @@ class CollectingNodeSink final : public ::zilkworm::NodeSink {
     size_t put_calls() const noexcept { return put_calls_; }
 
   private:
-    std::vector<std::pair<evmc::bytes32, Bytes>> puts_;
+    std::vector<BlockWriteSet::NodePut> puts_;
     std::vector<evmc::bytes32> unlinks_;
     FlatHashSet<evmc::bytes32> seen_;
     FlatHashSet<std::string> pos_seen_;

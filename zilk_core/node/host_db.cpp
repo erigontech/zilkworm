@@ -762,8 +762,24 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
     }
     // Puts before unlinks: a block that rewrites a node to the same value would
     // otherwise decrement it to zero and schedule a live node for deletion.
-    for (const auto& [h, rlp] : s.nodes_put) {
-        if (auto r = node_link(t, h, rlp); !r) return r;
+    for (const auto& np : s.nodes_put) {
+        const ByteView rlp{np.rlp.data(), np.rlp.size()};
+        // By position first: this is the row the trie walk actually reads. Until
+        // this existed the block write path only refreshed the hash-keyed table,
+        // so a node following the chain left its path-keyed store frozen at
+        // whatever the import wrote, and every later read fell through to the
+        // hash-keyed fallback.
+        if (auto r = put_node_at(t, np.owner,
+                                 std::span<const uint8_t>{np.path.data(), np.path_len},
+                                 np.hash, rlp);
+            !r) {
+            return r;
+        }
+        // Hash-keyed row kept for now. Unit 17 stage 2 measured zero fallbacks
+        // once positions are correct, so this becomes removable -- but removing
+        // it is a separate change with its own verification, not a side effect
+        // of this one.
+        if (auto r = node_link(t, np.hash, rlp); !r) return r;
     }
     for (const auto& h : s.nodes_unlink) {
         if (auto r = node_unlink(t, s.number, h); !r) return r;

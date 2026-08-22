@@ -190,8 +190,10 @@ TEST_CASE("a chain of blocks keeps the flat state and the trie in agreement",
     {
         auto w = db->begin_write();
         REQUIRE(w.has_value());
-        for (const auto& [h, rlp] : gsink.puts()) {
-            REQUIRE(db->put_node(*w, h, rlp).has_value());
+        for (const auto& np : gsink.puts()) {
+            REQUIRE(db->put_node(*w, np.hash,
+                                 silkworm::ByteView{np.rlp.data(), np.rlp.size()})
+                        .has_value());
         }
         for (const auto& info : initial) {
             AccountRow row{};
@@ -371,7 +373,7 @@ TEST_CASE("unwind restores byte-identical state, twice", "[node][chain][reorg][s
     {
         auto w = db->begin_write();
         REQUIRE(w.has_value());
-        for (const auto& [h, rlp] : gsink.puts()) REQUIRE(db->put_node(*w, h, rlp).has_value());
+        for (const auto& np : gsink.puts()) REQUIRE(db->put_node(*w, np.hash, silkworm::ByteView{np.rlp.data(), np.rlp.size()}).has_value());
         for (const auto& info : initial) {
             AccountRow row{};
             row.nonce = info.account.nonce;
@@ -539,7 +541,7 @@ TEST_CASE("the sweeper reclaims superseded nodes and the chain still advances",
     {
         auto w = db->begin_write();
         REQUIRE(w.has_value());
-        for (const auto& [h, rlp] : gsink.puts()) REQUIRE(db->put_node(*w, h, rlp).has_value());
+        for (const auto& np : gsink.puts()) REQUIRE(db->put_node(*w, np.hash, silkworm::ByteView{np.rlp.data(), np.rlp.size()}).has_value());
         for (const auto& info : initial) {
             AccountRow row{};
             row.nonce = info.account.nonce;

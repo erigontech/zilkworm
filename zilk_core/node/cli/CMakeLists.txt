@@ -38,3 +38,8 @@ add_executable(z6m_payload_check "payload_check.cpp")
 target_link_libraries(
   z6m_payload_check PRIVATE ${ZILK_REPLAY_LIBS} nlohmann_json::nlohmann_json
 )
+
+add_executable(z6m_dump_verify "dump_verify.cpp")
+target_link_libraries(
+  z6m_dump_verify PRIVATE ${ZILK_REPLAY_LIBS} nlohmann_json::nlohmann_json
+)

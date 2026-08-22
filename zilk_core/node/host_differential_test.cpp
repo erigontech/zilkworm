@@ -201,8 +201,10 @@ TEST_CASE("DB-backed check_root agrees with the witness-blob path, with storage"
     {
         auto w = db->begin_write();
         REQUIRE(w.has_value());
-        for (const auto& [h, rlp] : genesis_sink.puts()) {
-            REQUIRE(db->put_node(*w, h, rlp).has_value());
+        for (const auto& np : genesis_sink.puts()) {
+            REQUIRE(db->put_node(*w, np.hash,
+                                 silkworm::ByteView{np.rlp.data(), np.rlp.size()})
+                        .has_value());
         }
         for (const auto& info : pre_state) {
             AccountRow row{};
@@ -320,9 +322,8 @@ TEST_CASE("DB-backed check_root agrees for accounts without storage",
     }
     INFO("nodes captured = " << sink.puts().size());
     bool root_present = false;
-    for (const auto& [h, rlp] : sink.puts()) {
-        (void)rlp;
-        if (h == pre_root) root_present = true;
+    for (const auto& np : sink.puts()) {
+        if (np.hash == pre_root) root_present = true;
     }
     // The account-trie root has no parent to fold into, so grid_mpt.cpp emits it
     // explicitly. If this ever regresses, every DB-path check fails at
@@ -341,8 +342,10 @@ TEST_CASE("DB-backed check_root agrees for accounts without storage",
             row.balance = get_pod_balance(info.account);
             REQUIRE(db->put_account(*w, info.addr, row).has_value());
         }
-        for (const auto& [h, rlp] : sink.puts()) {
-            REQUIRE(db->put_node(*w, h, rlp).has_value());
+        for (const auto& np : sink.puts()) {
+            REQUIRE(db->put_node(*w, np.hash,
+                                 silkworm::ByteView{np.rlp.data(), np.rlp.size()})
+                        .has_value());
         }
         REQUIRE(w->commit().has_value());
     }
@@ -367,8 +370,10 @@ TEST_CASE("DB-backed check_root agrees for accounts without storage",
         {
             auto w = db2->begin_write();
             REQUIRE(w.has_value());
-            for (const auto& [h, rlp] : sink.puts()) {
-                REQUIRE(db2->put_node(*w, h, rlp).has_value());
+            for (const auto& np : sink.puts()) {
+                REQUIRE(db2->put_node(*w, np.hash,
+                                 silkworm::ByteView{np.rlp.data(), np.rlp.size()})
+                        .has_value());
             }
             REQUIRE(w->commit().has_value());
         }
@@ -489,8 +494,10 @@ TEST_CASE("a witness assembled from the recorder reproduces the root",
     {
         auto w = db->begin_write();
         REQUIRE(w.has_value());
-        for (const auto& [h, rlp] : gsink.puts()) {
-            REQUIRE(db->put_node(*w, h, rlp).has_value());
+        for (const auto& np : gsink.puts()) {
+            REQUIRE(db->put_node(*w, np.hash,
+                                 silkworm::ByteView{np.rlp.data(), np.rlp.size()})
+                        .has_value());
         }
         for (const auto& info : initial) {
             AccountRow row{};
@@ -629,7 +636,7 @@ TEST_CASE("blob and DB paths agree on absent slot reads",
     {
         auto w = db->begin_write();
         REQUIRE(w.has_value());
-        for (const auto& [h, rlp] : gsink.puts()) REQUIRE(db->put_node(*w, h, rlp).has_value());
+        for (const auto& np : gsink.puts()) REQUIRE(db->put_node(*w, np.hash, silkworm::ByteView{np.rlp.data(), np.rlp.size()}).has_value());
         for (const auto& info : pre_state) {
             AccountRow row{};
             row.nonce = info.account.nonce;
@@ -821,7 +828,7 @@ TEST_CASE("an absent slot read in a deep subtrie does not reshape it",
     {
         auto w = db->begin_write();
         REQUIRE(w.has_value());
-        for (const auto& [h, rlp] : gsink.puts()) REQUIRE(db->put_node(*w, h, rlp).has_value());
+        for (const auto& np : gsink.puts()) REQUIRE(db->put_node(*w, np.hash, silkworm::ByteView{np.rlp.data(), np.rlp.size()}).has_value());
         for (const auto& info : pre_state) {
             AccountRow row{};
             row.nonce = info.account.nonce;

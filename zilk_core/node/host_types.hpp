@@ -11,6 +11,7 @@
 #include <expected>
 #include <optional>
 #include <string>
+#include <array>
 #include <vector>
 
 #include <evmc/evmc.hpp>
@@ -112,7 +113,19 @@ struct BlockWriteSet {
     std::vector<std::tuple<evmc::address, evmc::bytes32, evmc::bytes32>> storage;  // zero = delete
     std::vector<std::pair<evmc::bytes32, Bytes>> code;
 
-    std::vector<std::pair<evmc::bytes32, Bytes>> nodes_put;
+    //! A trie node written by this block, with the position it occupies.
+    //!
+    //! The position is the row identity under unit 17. Carrying only (hash, rlp)
+    //! here was why the block write path could not place path-keyed rows: it had
+    //! no idea where the node went.
+    struct NodePut {
+        evmc::bytes32 owner{};
+        evmc::bytes32 hash{};
+        Bytes rlp;
+        uint8_t path_len{0};
+        std::array<uint8_t, 64> path{};
+    };
+    std::vector<NodePut> nodes_put;
     std::vector<evmc::bytes32> nodes_unlink;
 
     UndoRecord undo;
