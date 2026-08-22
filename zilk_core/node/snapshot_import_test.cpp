@@ -171,7 +171,14 @@ TEST_CASE("import_dump rebuilds state and matches an independently computed root
         Account acc{};
         std::memcpy(acc.addr, a.addr.bytes, 20);
         acc.nonce = a.nonce;
-        std::memcpy(acc.balance, a.balance.bytes, 32);
+        // a.balance is big-endian, like the dump's; Account::balance holds the
+        // native representation. Converting here rather than copying is the
+        // whole point -- this test previously did the copy, agreed with an
+        // import that did the same, and both were wrong together.
+        {
+            const auto b = intx::be::load<intx::uint256>(a.balance.bytes);
+            std::memcpy(acc.balance, &b, 32);
+        }
         const auto ch = a.code.empty() ? silkworm::kEmptyHash
                                        : kec(ByteView{a.code.data(), a.code.size()});
         std::memcpy(acc.code_hash, ch.bytes, 32);
@@ -299,4 +306,44 @@ TEST_CASE("import_dump refuses a dump whose root does not match", "[node][import
     REQUIRE(rtxn.has_value());
     CHECK((*db)->get_meta(*rtxn).head == 0);
     CHECK_FALSE((*db)->get_account(*rtxn, addr).has_value());
+}
+
+TEST_CASE("dump_account_leaf matches an independently computed canonical leaf",
+          "[node][import][unit09]") {
+    // Ground truth, not a fixture of my own making: hoodi account
+    // 0x00000000000a78c8727b6ae386f004e7e37a4875 at block 3465048, whose nonce,
+    // balance and codeHash were read back from Erigon's eth_getProof and whose
+    // leaf RLP was then computed with an independent keccak and RLP encoder.
+    //
+    // This exists because the synthetic end-to-end test above cannot catch a
+    // field-encoding error: it builds its expected leaves with the very function
+    // under test, so both sides agree for the same wrong reason. A balance whose
+    // byte order was reversed on the way in passed that test and produced a
+    // wrong state root on two real chains.
+    constexpr uint64_t kNonce = 3;
+    constexpr uint64_t kBalance = 324202789067770211ull;  // 0x47fccb80d934963
+
+    uint8_t rec[92]{};
+    // addr is not part of the leaf, only of the key; any value will do.
+    for (int i = 0; i < 20; ++i) rec[i] = static_cast<uint8_t>(i);
+    for (int i = 0; i < 8; ++i) rec[20 + i] = static_cast<uint8_t>(kNonce >> (8 * i));
+    // Balance big-endian, exactly as the dump writes it.
+    for (int i = 0; i < 8; ++i) {
+        rec[59 - static_cast<size_t>(i)] = static_cast<uint8_t>(kBalance >> (8 * i));
+    }
+    const auto chash = *silkworm::from_hex(
+        "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470");
+    std::memcpy(rec + 60, chash.data(), 32);
+
+    evmc::bytes32 sroot{};
+    const auto sr = *silkworm::from_hex(
+        "56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421");
+    std::memcpy(sroot.bytes, sr.data(), 32);
+
+    uint8_t out[zilkworm::kAccRlpBufSize];
+    const uint8_t n = dump_account_leaf(rec, sroot, out);
+    CHECK(silkworm::to_hex(ByteView{out, n}) ==
+          "f84c0388047fccb80d934963"
+          "a056e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
+          "a0c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470");
 }

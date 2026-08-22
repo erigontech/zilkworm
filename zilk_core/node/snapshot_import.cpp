@@ -136,6 +136,21 @@ namespace {
 
 }  // namespace
 
+uint8_t dump_account_leaf(const uint8_t* rec, const evmc::bytes32& storage_root, uint8_t* out) {
+    Account a{};
+    std::memcpy(a.addr, rec, 20);
+    a.nonce = get_u64_le(rec + 20);
+    // The dump carries the balance big-endian; Account::balance holds the NATIVE
+    // representation of an intx::uint256, which encode_account_into memcpy's
+    // straight into one. Copying the dump's bytes in directly byte-reverses
+    // every nonzero balance, and so every leaf that has one.
+    const auto bal = intx::be::load<intx::uint256>(
+        *reinterpret_cast<const uint8_t(*)[32]>(rec + 28));
+    std::memcpy(a.balance, &bal, 32);
+    std::memcpy(a.code_hash, rec + 60, 32);
+    return a.rlp_into(out, storage_root);
+}
+
 Result<ImportReport> import_dump(HostDb& db, const ImportOptions& opt) {
     ImportReport rep{};
 
@@ -458,12 +473,7 @@ Result<ImportReport> import_dump(HostDb& db, const ImportOptions& opt) {
                 sr = sroots.next();
             }
 
-            Account a{};
-            std::memcpy(a.addr, addr, 20);
-            a.nonce = nonce;
-            std::memcpy(a.balance, bal, 32);
-            std::memcpy(a.code_hash, chash, 32);
-            const uint8_t n = a.rlp_into(leaf.data(), sroot);
+            const uint8_t n = dump_account_leaf(addr, sroot, leaf.data());
 
             evmc::bytes32 hk{};
             std::memcpy(hk.bytes, h, 32);
@@ -509,7 +519,9 @@ Result<ImportReport> import_dump(HostDb& db, const ImportOptions& opt) {
             std::memcpy(addr.bytes, rec, 20);
             AccountRow row{};
             row.nonce = get_u64_le(rec + 20);
-            std::memcpy(&row.balance, rec + 28, 32);  // native-endian, see host_types.cpp
+            // Same conversion as the leaf above, for the same reason.
+            row.balance = intx::be::load<intx::uint256>(
+                *reinterpret_cast<const uint8_t(*)[32]>(rec + 28));
             std::memcpy(row.code_hash.bytes, rec + 60, 32);
             std::memcpy(row.storage_root.bytes, rec + 92, 32);
             auto t = bt.get();

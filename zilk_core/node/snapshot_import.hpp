@@ -62,6 +62,19 @@ struct ImportReport {
     bool root_ok{false};
 };
 
+//! Encode the account trie leaf for one dump record.
+//!
+//! `rec` is a dump `.acct` record: addr[20] nonce[8 LE] balance[32 BE]
+//! code_hash[32]. `out` must hold at least kAccRlpBufSize bytes; the encoded
+//! length is returned.
+//!
+//! Exposed because this is where the dump's byte order meets the node's: the
+//! balance arrives big-endian and Account::balance holds the native
+//! representation of an intx::uint256, so a straight copy silently reverses it.
+//! A test that builds its expectation with this same function cannot see that,
+//! which is why the test for it uses an independently computed leaf.
+uint8_t dump_account_leaf(const uint8_t* rec, const evmc::bytes32& storage_root, uint8_t* out);
+
 //! Rebuild flat state and the whole trie from a dump, then check the computed
 //! state root against the one the dump claims. Never trusts the dump: the root
 //! is the only thing that makes the import verifiable, which is why no trie
