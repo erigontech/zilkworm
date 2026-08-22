@@ -201,21 +201,12 @@ Result<std::string> HttpClient::read_body_chunked() {
     }
 }
 
-Result<std::string> HttpClient::post_json(std::string_view json) {
+Result<std::string> HttpClient::request(std::string_view head, std::string_view body) {
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (auto r = ensure_connected(); !r) return std::unexpected(r.error());
 
-        std::string req;
-        req.reserve(json.size() + 256);
-        req += "POST / HTTP/1.1\r\nHost: ";
-        req += opts_.host;
-        req += ':';
-        req += std::to_string(opts_.port);
-        req += "\r\nContent-Type: application/json\r\nAccept: application/json\r\n";
-        req += "Connection: keep-alive\r\nContent-Length: ";
-        req += std::to_string(json.size());
-        req += "\r\n\r\n";
-        req += json;
+        std::string req{head};
+        req += body;
 
         auto wrote = write_all(req);
         if (!wrote) {
@@ -241,18 +232,45 @@ Result<std::string> HttpClient::post_json(std::string_view json) {
             header_value(*headers, "Transfer-Encoding").find("chunked") != std::string::npos;
         const std::string cl = header_value(*headers, "Content-Length");
 
-        Result<std::string> body =
+        Result<std::string> out =
             chunked ? read_body_chunked()
                     : (cl.empty() ? Result<std::string>{std::unexpected(Error::kUpstream)}
                                   : read_body_content_length(std::stoull(cl)));
-        if (!body) {
+        if (!out) {
             close();
-            return std::unexpected(body.error());
+            return std::unexpected(out.error());
         }
         if (header_value(*headers, "Connection") == "close") close();
-        return body;
+        return out;
     }
     return std::unexpected(Error::kUpstream);
+}
+
+Result<std::string> HttpClient::post_json(std::string_view json) {
+    std::string head;
+    head.reserve(256);
+    head += "POST / HTTP/1.1\r\nHost: ";
+    head += opts_.host;
+    head += ':';
+    head += std::to_string(opts_.port);
+    head += "\r\nContent-Type: application/json\r\nAccept: application/json\r\n";
+    head += "Connection: keep-alive\r\nContent-Length: ";
+    head += std::to_string(json.size());
+    head += "\r\n\r\n";
+    return request(head, json);
+}
+
+Result<std::string> HttpClient::get(std::string_view path) {
+    std::string head;
+    head.reserve(256);
+    head += "GET ";
+    head += path;
+    head += " HTTP/1.1\r\nHost: ";
+    head += opts_.host;
+    head += ':';
+    head += std::to_string(opts_.port);
+    head += "\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n";
+    return request(head, {});
 }
 
 }  // namespace zilkworm::host

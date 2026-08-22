@@ -67,6 +67,7 @@ int main(int argc, char** argv) {
     uint16_t port = 8545;
     uint64_t block = 0;
     size_t want_samples = 100;
+    uint64_t skip = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto nx = [&] { return std::string{argv[++i]}; };
@@ -74,13 +75,50 @@ int main(int argc, char** argv) {
         else if (a == "--el") { auto v = nx(); auto c = v.find(':'); host = v.substr(0, c); port = static_cast<uint16_t>(std::stoi(v.substr(c + 1))); }
         else if (a == "--block") block = std::stoull(nx());
         else if (a == "--samples") want_samples = std::stoul(nx());
-        else { std::fprintf(stderr, "usage: z6m_dump_verify --dump P --el h:p --block N [--samples K]\n"); return 2; }
+        else if (a == "--skip") skip = std::stoull(nx());
+        else { std::fprintf(stderr, "usage: z6m_dump_verify --dump P --el h:p --block N [--samples K] [--skip N]\n"); return 2; }
     }
     if (prefix.empty() || block == 0) { std::fprintf(stderr, "--dump and --block required\n"); return 2; }
 
     Reader acc{prefix + ".acct", kAcct};
     Reader sto{prefix + ".stor", kStor};
     if (!acc.f || !sto.f) { std::fprintf(stderr, "cannot open dump\n"); return 1; }
+
+    // Sampling only the head of the file checks the first seconds of a scan that
+    // may have run for half an hour, which is exactly the window where a torn
+    // dump still looks clean. --skip moves the sample deep into it.
+    if (skip != 0) {
+        if (std::fseek(acc.f, static_cast<long>(skip * kAcct), SEEK_SET) != 0) {
+            std::fprintf(stderr, "--skip past end of accounts\n");
+            return 2;
+        }
+        const uint8_t* first = acc.next();
+        if (first == nullptr) { std::fprintf(stderr, "--skip past end\n"); return 2; }
+        uint8_t target[20];
+        std::memcpy(target, first, 20);
+        std::fseek(acc.f, static_cast<long>(skip * kAcct), SEEK_SET);
+        acc.have = acc.cur = 0;
+        acc.eof = false;
+
+        // Both files are fixed-width and address-sorted, so the storage cursor
+        // can be placed by binary search rather than by scanning 137 GB.
+        std::fseek(sto.f, 0, SEEK_END);
+        const long bytes = std::ftell(sto.f);
+        uint64_t lo = 0, hi = static_cast<uint64_t>(bytes) / kStor;
+        uint8_t rec[kStor];
+        while (lo < hi) {
+            const uint64_t mid = lo + (hi - lo) / 2;
+            std::fseek(sto.f, static_cast<long>(mid * kStor), SEEK_SET);
+            if (std::fread(rec, 1, kStor, sto.f) != kStor) break;
+            if (std::memcmp(rec, target, 20) < 0) lo = mid + 1; else hi = mid;
+        }
+        std::fseek(sto.f, static_cast<long>(lo * kStor), SEEK_SET);
+        sto.have = sto.cur = 0;
+        sto.eof = false;
+        std::printf("sampling from account #%llu (0x%s)\n",
+                    static_cast<unsigned long long>(skip),
+                    silkworm::to_hex(ByteView{target, 20}).c_str());
+    }
 
     HttpClient::Options ho{};
     ho.host = host;

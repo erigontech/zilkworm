@@ -40,11 +40,19 @@ class HttpClient {
     //! the peer is indistinguishable from a real failure until the first write.
     Result<std::string> post_json(std::string_view body);
 
+    //! GET `path` and return the response body. Same connection handling and
+    //! same one-shot reconnect as post_json.
+    Result<std::string> get(std::string_view path);
+
     void close() noexcept;
 
   private:
     Result<void> ensure_connected();
     Result<void> write_all(std::string_view);
+    //! Shared by post_json and get: everything except how the request line and
+    //! body are built is identical, and duplicating it is how the two drift on
+    //! keep-alive handling.
+    Result<std::string> request(std::string_view head, std::string_view body);
     //! Reads up to and including the header terminator, leaving anything past
     //! it in `buf_` for the body reader.
     Result<std::string> read_headers();

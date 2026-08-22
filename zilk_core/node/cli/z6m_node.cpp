@@ -14,6 +14,7 @@
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/engine_api.hpp>
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/cl_fetch.hpp>
 #include <zilk_core/node/el_fetch.hpp>
 #include <zilk_core/node/http_server.hpp>
 #include <zilk_core/node/jwt.hpp>
@@ -49,7 +50,7 @@ int main(int argc, char** argv) {
     uint16_t port = 8551;
     size_t workers = 4;
     bool emit_witness = true;
-    std::string catchup;
+    std::string catchup, catchup_cl;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -67,6 +68,7 @@ int main(int argc, char** argv) {
         else if (a == "--workers") workers = static_cast<size_t>(std::stoul(next("--workers")));
         else if (a == "--no-witness") emit_witness = false;
         else if (a == "--catchup-el") catchup = next("--catchup-el");
+        else if (a == "--catchup-cl") catchup_cl = next("--catchup-cl");
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else {
             std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
@@ -153,6 +155,64 @@ int main(int argc, char** argv) {
     // payload arriving mid-catch-up is serialised rather than racing. Stops as
     // soon as the head is within a block or two of the peer's, at which point
     // the consensus client's payloads take over and this thread idles.
+    // Backfill from the consensus client. Preferred over --catchup-el because it
+    // needs no second execution client, which is the whole point of running
+    // without one.
+    std::thread cl_catcher;
+    if (!catchup_cl.empty()) {
+        cl_catcher = std::thread([&] {
+            const auto colon = catchup_cl.find(':');
+            HttpClient::Options ho{};
+            ho.host = catchup_cl.substr(0, colon);
+            ho.port = static_cast<uint16_t>(std::stoi(catchup_cl.substr(colon + 1)));
+            ho.io_timeout_s = 60;
+            ClFetch cl{ho};
+            while (g_stop == 0) {
+                const auto h = engine.head_locked();
+                auto chain = cl.backfill_after(h.hash, 4096);
+                if (!chain) {
+                    // Either the CL is unreachable or our head is further back
+                    // than the walk budget. Both are worth retrying rather than
+                    // exiting: the CL may still be starting, and a head that is
+                    // too far back is a permanent condition an operator has to
+                    // see in the log.
+                    std::this_thread::sleep_for(std::chrono::seconds(6));
+                    continue;
+                }
+                if (chain->empty() || chain->size() == 1) {
+                    // Nothing to do but the tip itself; let newPayload have it.
+                    std::this_thread::sleep_for(std::chrono::seconds(4));
+                    continue;
+                }
+                std::printf("cl-catchup: %zu payloads from %llu\n", chain->size(),
+                            static_cast<unsigned long long>(chain->front().number));
+                std::fflush(stdout);
+                bool bad = false;
+                for (const auto& cp : *chain) {
+                    if (g_stop != 0) break;
+                    evmc::bytes32 claimed{};
+                    auto blk = payload_to_block(cp.engine_json, cp.parent_beacon_block_root,
+                                                cp.requests_hash, claimed);
+                    if (!blk) {
+                        std::fprintf(stderr, "cl-catchup: block %llu did not rebuild\n",
+                                     static_cast<unsigned long long>(cp.number));
+                        bad = true;
+                        break;
+                    }
+                    auto out = engine.execute_locked(std::move(*blk));
+                    if (out.status != BlockPipeline::Outcome::Status::kValid) {
+                        std::fprintf(stderr, "cl-catchup: block %llu not valid (%s)\n",
+                                     static_cast<unsigned long long>(cp.number),
+                                     out.validation_error.c_str());
+                        bad = true;
+                        break;
+                    }
+                }
+                if (bad) std::this_thread::sleep_for(std::chrono::seconds(10));
+            }
+        });
+    }
+
     std::thread catcher;
     if (!catchup.empty()) {
         catcher = std::thread([&] {
@@ -232,6 +292,7 @@ int main(int argc, char** argv) {
     }
     server.stop();
     if (catcher.joinable()) catcher.join();
+    if (cl_catcher.joinable()) cl_catcher.join();
     std::puts("stopped");
     return 0;
 }
