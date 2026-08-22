@@ -324,3 +324,35 @@ the dump.
   unchanged. This is unit 02 §2.6's correctness.
 - **manual, mainnet** — the real cold start. Instrument each phase; publish the timings back into
   design §7.2 so the estimate stops being an estimate.
+
+
+## 9.7 The dump must be pinned, not "latest"
+
+The first hoodi dump could not reproduce any state root, and the reason was not
+an encoding bug. `z6m_dump_verify` compared 60 accounts against `eth_getProof`
+and two disagreed -- the deposit contract and one other heavily-written contract
+-- with balances slightly *ahead* of the claimed block and different storage
+roots. Walking the deposit contract's balance across blocks placed the dumped
+value at roughly block 3469200, not the 3465048 the dump claimed, and it never
+equalled the value at the claimed block or the twenty after it.
+
+`tx.Debug().RangeLatest` returns the current latest value for each key **as the
+scan reaches it**. On a node that is advancing, the result is therefore torn
+across however many blocks the scan spans, and no importer can reproduce a state
+root from it. Erigon was still staged-syncing at roughly 60 blocks a minute when
+that dump was taken.
+
+The fix is to pin every domain scan to the resolved block's txNum with
+`RangeAsOf`, at the tip as well as behind it. `TxNums.Max(blockNumber) + 1` is
+"state as of the end of blockNumber", and does not require block N+1 to exist the
+way `TxNums.Min(blockNumber+1)` does. It costs nothing at the tip.
+
+The second hoodi dump *did* reproduce its root, but only because it was taken
+against a node that had finished syncing and was quiet. That is luck, not a
+property, and the whole point of the pin is not to depend on it.
+
+**`z6m_dump_verify` is the check that found this**, and it is worth keeping for
+that reason: it samples accounts that have storage, computes their storage roots
+from the dump, and compares nonce, balance, code hash and storage root against
+`eth_getProof` on a live node. Minutes, against an oracle that is not ours,
+instead of hours of import followed by a single bit of information.

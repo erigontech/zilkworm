@@ -20,6 +20,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/debug"
 )
@@ -44,6 +45,7 @@ import (
 //	<out>.acct   addr[20] nonce[8 LE] balance[32 BE] code_hash[32]        (92 B)
 //	<out>.stor   addr[20] slot[32] value[32 BE]                           (84 B)
 //	<out>.code   addr[20] len[4 LE] bytecode                              (variable)
+//	<out>.hdrs   num[8 LE] len[4 LE] header RLP                          (variable)
 //	<out>.meta.json
 //
 // Records arrive in domain order, which is plain-key order. The receiver still
@@ -52,6 +54,10 @@ import (
 const (
 	acctRecordLen = 20 + 8 + 32 + 32
 	storRecordLen = 20 + 32 + 32
+	// Enough for the BLOCKHASH opcode's 256-block window, plus the anchor. A
+	// receiver that starts here cannot answer BLOCKHASH for anything older, and
+	// no EVM execution can ask.
+	headerWindow = 257
 )
 
 var (
@@ -69,6 +75,7 @@ type dumpFullMeta struct {
 	Accounts    uint64 `json:"accounts"`
 	Slots       uint64 `json:"slots"`
 	Codes       uint64 `json:"codes"`
+	Headers     uint64 `json:"headers"`
 	CodeBytes   uint64 `json:"code_bytes"`
 	GeneratedAt string `json:"generated_at"`
 }
@@ -149,7 +156,7 @@ var dumpStateFull = &cobra.Command{
 		meta.BlockHash = blockHash.String()
 		meta.StateRoot = header.Root.String()
 
-		var acctF, storF, codeF *os.File
+		var acctF, storF, codeF, hdrF *os.File
 		if !dumpFullDryRun {
 			if err := os.MkdirAll(filepath.Dir(dumpFullOut), 0o755); err != nil {
 				return err
@@ -157,7 +164,7 @@ var dumpStateFull = &cobra.Command{
 			for _, f := range []struct {
 				dst **os.File
 				ext string
-			}{{&acctF, ".acct"}, {&storF, ".stor"}, {&codeF, ".code"}} {
+			}{{&acctF, ".acct"}, {&storF, ".stor"}, {&codeF, ".code"}, {&hdrF, ".hdrs"}} {
 				h, err := os.Create(dumpFullOut + f.ext)
 				if err != nil {
 					return fmt.Errorf("creating %s: %w", dumpFullOut+f.ext, err)
@@ -167,18 +174,68 @@ var dumpStateFull = &cobra.Command{
 			}
 		}
 
+		// Always as-of, never RangeLatest -- including at the tip.
+		//
+		// RangeLatest returns the current latest value for each key as the scan
+		// reaches it, so on a node that is advancing the result is torn across
+		// however many blocks the scan spans. That is not a subtle effect: a dump
+		// taken while Erigon was staged-syncing recorded the deposit contract's
+		// balance ~4000 blocks ahead of the block the dump claimed, and no
+		// importer can reproduce a state root from it. Pinning to the resolved
+		// block's txNum costs nothing at the tip and makes the dump mean what its
+		// metadata says.
+		txNum, err := rawdbv3.TxNums.Max(ctx, tx, blockNumber)
+		if err != nil {
+			return fmt.Errorf("resolving txNum for block %d: %w", blockNumber, err)
+		}
+		txNum++ // state as of the END of blockNumber
+		logger.Info("dump_state_full: pinned snapshot", "block", blockNumber, "txNum", txNum)
 		openDomain := func(d kv.Domain) (stream.KV, error) {
-			if isTip {
-				return tx.Debug().RangeLatest(d, nil, nil, kv.Unlim)
-			}
-			txNum, err := rawdbv3.TxNums.Min(ctx, tx, blockNumber+1)
-			if err != nil {
-				return nil, fmt.Errorf("resolving txNum for block %d: %w", blockNumber, err)
-			}
 			return tx.RangeAsOf(d, nil, nil, txNum, order.Asc, kv.Unlim)
 		}
 
 		started := time.Now()
+
+		// Headers first: they are tiny, and a dump that cannot anchor is useless
+		// no matter how much state follows, so fail before spending hours.
+		if !dumpFullDryRun {
+			from := uint64(0)
+			if blockNumber+1 > headerWindow {
+				from = blockNumber + 1 - headerWindow
+			}
+			hdr := make([]byte, 12)
+			for n := from; n <= blockNumber; n++ {
+				h, err := rawdb.ReadCanonicalHash(tx, n)
+				if err != nil {
+					return fmt.Errorf("reading canonical hash %d: %w", n, err)
+				}
+				bh := rawdb.ReadHeader(tx, h, n)
+				if bh == nil {
+					// Under --prune.mode=minimal older headers live in snapshot
+					// files, not the DB. Skip rather than fail: only the anchor
+					// is mandatory, and it is checked after the loop.
+					continue
+				}
+				enc, err := rlp.EncodeToBytes(bh)
+				if err != nil {
+					return fmt.Errorf("encoding header %d: %w", n, err)
+				}
+				binary.LittleEndian.PutUint64(hdr[0:8], n)
+				binary.LittleEndian.PutUint32(hdr[8:12], uint32(len(enc)))
+				if _, err := hdrF.Write(hdr); err != nil {
+					return err
+				}
+				if _, err := hdrF.Write(enc); err != nil {
+					return err
+				}
+				meta.Headers++
+			}
+			if meta.Headers == 0 {
+				return errors.New("no headers available: dump would not be anchorable")
+			}
+			logger.Info("dump_state_full: headers", "n", meta.Headers, "from", from,
+				"to", blockNumber)
+		}
 
 		// Accounts.
 		{
@@ -305,7 +362,7 @@ var dumpStateFull = &cobra.Command{
 		if dumpFullDryRun {
 			return nil
 		}
-		for _, f := range []*os.File{acctF, storF, codeF} {
+		for _, f := range []*os.File{acctF, storF, codeF, hdrF} {
 			if err := f.Sync(); err != nil {
 				return err
 			}
