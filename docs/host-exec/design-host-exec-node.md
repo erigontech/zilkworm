@@ -376,6 +376,42 @@ holding 41.6 GB of bytecode before dedup.
 derived from them is too: the node store projects to **~2.85 B nodes / ~630 GB**, not ~360 GB.
 See docs/host-exec/impl/09 for the derivation and what it changes.
 
+### 6.3.2 Measured: the storage class dominates everything else
+
+Following the chain from the imported mainnet state ran at **7 blocks per minute**. Mainnet
+produces 5, so a catch-up gains 2 a minute — an 8,000-block gap would take ~50 hours, and at the
+tip 8.5 s a block leaves almost no margin against 12 s slots.
+
+It is not compute. Measured while catching up:
+
+| | |
+|---|---|
+| z6m_node CPU | **8.8%** |
+| `/mnt/Nodes_Nuc` utilisation | **92.6%** |
+| random read IOPS | **4,216** |
+| read throughput | 16.8 MB/s |
+| RAM / database | 62 GB / 968 GB |
+
+The database lived on a **Samsung 870 QVO** — a QLC SATA SSD, which is close to the worst case
+for sustained random reads — while a Crucial P3 NVMe sat idle with 2.7 TB free. With 62 GB of RAM
+against a 968 GB store the page cache cannot absorb the working set, so essentially every trie
+read is a device read, and the device was saturated at ~4.2k IOPS.
+
+Two things follow, and the second is the more general one:
+
+- **Put the state on NVMe.** An NVMe of this class does one to two orders of magnitude more random
+  read IOPS than a QLC SATA drive. Nothing in the code changes.
+- **Path-keying helps the writes more than these reads.** A fold writes a root-to-leaf path whose
+  keys share a prefix, which is genuinely clustered (§6.3.1). The *reads* are scattered by
+  construction: the accounts and slots a block touches are spread across the keyspace by keccak,
+  and only the shallow, hot levels of the trie are shared between them. So the read amplification
+  a full-state node pays is a property of the Merkle-Patricia trie, not of the key layout, and it
+  is paid in IOPS against whatever device holds the store.
+
+Worth stating plainly because it was invisible until the node ran against real state: every
+earlier measurement in this document was taken against a witness-fed store small enough to sit in
+page cache.
+
 ### 6.3.1 Measured churn, and what it implies
 
 Eight consecutive mainnet blocks, instrumented through the fold's sink:
