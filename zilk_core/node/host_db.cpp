@@ -775,10 +775,19 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
             !r) {
             return r;
         }
-        // Hash-keyed row kept for now. Unit 17 stage 2 measured zero fallbacks
-        // once positions are correct, so this becomes removable -- but removing
-        // it is a separate change with its own verification, not a side effect
-        // of this one.
+        // The hash-keyed row is NOT redundant, despite find_node_at never
+        // falling back to it. It is what makes a reorg possible: a path-keyed
+        // row is overwritten in place, so the superseded node is gone, while the
+        // hash-keyed row keeps it retrievable until the sweeper drops it past
+        // the retention horizon. Removing this write passed every unit test that
+        // executes a chain forward and broke the one that unwinds -- the trie
+        // could not be rebuilt because its old nodes no longer existed.
+        //
+        // It is expensive: node_link is a read-modify-write per node to maintain
+        // the refcount, and a node following mainnet measured 86,669 write IOPS
+        // saturating an NVMe. Removing it needs an undo journal for node rows
+        // first, so unwind has somewhere to restore them from. Until that
+        // exists this stays.
         if (auto r = node_link(t, np.hash, rlp); !r) return r;
     }
     for (const auto& h : s.nodes_unlink) {

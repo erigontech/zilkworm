@@ -323,3 +323,39 @@ comment on it describing the permanent leak stops describing anything real.
 That is the strongest argument for the change. It is not the 47 GB or the write
 amplification — it is that an entire subsystem, whose known-incorrect corner was
 documented and accepted, stops needing to exist.
+
+
+## 17.8 The hash-keyed table is not redundant: it is the reorg history
+
+§17.7 claimed refcounts, the sweeper and block-tagged GC could all be deleted once
+positions are correct, on the reasoning that an in-place update has no garbage to
+collect. That is true and it is not sufficient.
+
+Dropping the per-block hash-keyed write was tried, on good evidence: `find_node_at`
+counts every fallback and the count is zero across hundreds of thousands of reads
+on both mainnet and hoodi. Every test that executes a chain *forward* passed. The
+test that unwinds one aborted:
+
+```
+{"missing_node":"de92b136…"}  {"err":"no_rlp"}
+Assertion `!storage_trie.failed()' failed
+```
+
+A path-keyed row is overwritten in place, so the superseded node is **gone**. The
+hash-keyed row is what keeps it retrievable, until the sweeper drops it past the
+retention horizon. Unwinding restores flat state from the undo journal and then
+rebuilds the trie — and the nodes it needs no longer exist.
+
+So the hash-keyed table has quietly been doing a second job all along. An in-place
+update has no garbage, but it also has no *history*, and a reorg needs history.
+
+The cost is real and worth removing eventually: `node_link` is a read-modify-write
+per node to maintain the refcount, and a node following mainnet measured **86,669
+write IOPS at 96% device utilisation**. But removing it requires an undo journal
+for node rows first — recording `(owner, path, old_hash, old_rlp)` for each
+superseded position, pruned on the same retention horizon — so that unwind has
+somewhere to restore from. That is a single write per superseded node instead of a
+read, a delete and a write, and it prunes by range rather than by refcount.
+
+Until that exists, the write stays. §17.7's list was wrong to include the
+refcount machinery without naming what would replace the guarantee it provides.

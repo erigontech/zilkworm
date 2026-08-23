@@ -300,8 +300,13 @@ TEST_CASE("a chain of blocks keeps the flat state and the trie in agreement",
         ref.check_against(*db, *check_txn);
         CHECK(db->get_meta(*check_txn).head == n);
         // The invariant that makes chaining work at all: this block's root node
-        // must be retrievable, because the NEXT block unfolds from it.
+        // must be retrievable, because the NEXT block unfolds from it. Checked
+        // by position, which is how the trie walk actually reads it, as well as
+        // by hash, which is what an unwind needs.
         INFO("block " << n << " nodes_put = " << ws.nodes_put.size());
+        const auto root_row = db->get_node_at(*check_txn, evmc::bytes32{}, {});
+        REQUIRE(root_row.has_value());
+        CHECK(root_row->first == res.computed_root);
         CHECK(db->get_node(*check_txn, res.computed_root).has_value());
 
         roots.push_back(res.computed_root);
