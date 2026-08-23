@@ -148,51 +148,82 @@ namespace {
 
 Result<std::string> ClFetch::get(const std::string& path) { return http_.get(path); }
 
-Result<std::vector<ClPayload>> ClFetch::backfill_after(const evmc::bytes32& have_hash,
-                                                       size_t max) {
-    std::vector<ClPayload> out;
-    std::string ref = "head";
-
-    for (size_t i = 0; i < max; ++i) {
-        auto raw = get("/eth/v2/beacon/blocks/" + ref);
-        if (!raw) return std::unexpected(raw.error());
-
-        json doc;
-        try {
-            doc = json::parse(*raw);
-        } catch (...) {
-            return std::unexpected(Error::kUpstream);
-        }
-        if (!doc.contains("data")) return std::unexpected(Error::kUpstream);
-        const auto& msg = doc["data"]["message"];
-        const auto& body = msg["body"];
-        if (!body.contains("execution_payload")) return std::unexpected(Error::kUpstream);
-        const auto& p = body["execution_payload"];
-
-        ClPayload cp{};
-        const auto ph = hash_of(p.value("parent_hash", json{}));
-        const auto bh = hash_of(p.value("block_hash", json{}));
-        const auto pr = hash_of(msg.value("parent_root", json{}));
-        if (!ph || !bh || !pr) return std::unexpected(Error::kUpstream);
-        cp.parent_hash = *ph;
-        cp.block_hash = *bh;
-        // The beacon block's parent_root IS the header's parentBeaconBlockRoot.
-        cp.parent_beacon_block_root = *pr;
-        cp.requests_hash = requests_hash_of(body);
-        cp.number = std::strtoull(p.value("block_number", "0").c_str(), nullptr, 10);
-        cp.engine_json = to_engine_shape(p).dump();
-        out.push_back(std::move(cp));
-
-        if (*ph == have_hash) {
-            // Collected back to the block that extends what we already have.
-            std::reverse(out.begin(), out.end());
-            return out;
-        }
-        ref = "0x" + silkworm::to_hex(ByteView{pr->bytes, 32});
+Result<std::optional<ClPayload>> ClFetch::fetch(const std::string& id) {
+    auto raw = get("/eth/v2/beacon/blocks/" + id);
+    if (!raw) {
+        // A 404 is an empty slot, which is ordinary. The client cannot tell us
+        // apart from a transport failure, so both retry -- an empty slot simply
+        // stays empty and the caller moves on.
+        return std::optional<ClPayload>{};
     }
-    // Ran out of budget before reaching our head. Returning what we have would
-    // be useless -- the caller can only apply a chain that starts at its head.
-    return std::unexpected(Error::kWitnessIncomplete);
+    json doc;
+    try {
+        doc = json::parse(*raw);
+    } catch (...) {
+        return std::unexpected(Error::kUpstream);
+    }
+    if (!doc.contains("data")) return std::optional<ClPayload>{};
+    const auto& msg = doc["data"]["message"];
+    const auto& body = msg["body"];
+    if (!body.contains("execution_payload")) return std::optional<ClPayload>{};
+    const auto& p = body["execution_payload"];
+
+    ClPayload cp{};
+    const auto ph = hash_of(p.value("parent_hash", json{}));
+    const auto bh = hash_of(p.value("block_hash", json{}));
+    const auto pr = hash_of(msg.value("parent_root", json{}));
+    if (!ph || !bh || !pr) return std::unexpected(Error::kUpstream);
+    cp.parent_hash = *ph;
+    cp.block_hash = *bh;
+    // The beacon block's parent_root IS the header's parentBeaconBlockRoot.
+    cp.parent_beacon_block_root = *pr;
+    cp.requests_hash = requests_hash_of(body);
+    cp.number = std::strtoull(p.value("block_number", "0").c_str(), nullptr, 10);
+    cp.slot = std::strtoull(msg.value("slot", "0").c_str(), nullptr, 10);
+    cp.engine_json = to_engine_shape(p).dump();
+    return cp;
+}
+
+Result<std::pair<uint64_t, uint64_t>> ClFetch::head_block_and_slot() {
+    auto h = fetch("head");
+    if (!h) return std::unexpected(h.error());
+    if (!h->has_value()) return std::unexpected(Error::kUpstream);
+    return std::make_pair((*h)->number, (*h)->slot);
+}
+
+Result<std::optional<uint64_t>> ClFetch::slot_for_block(uint64_t number) {
+    auto hs = head_block_and_slot();
+    if (!hs) return std::unexpected(hs.error());
+    const auto [head_num, head_slot] = *hs;
+    if (number > head_num) return std::optional<uint64_t>{};
+
+    // slot - block is the count of empty slots so far and moves slowly, so
+    // correcting the estimate converges in a couple of probes.
+    uint64_t slot = head_slot - (head_num - number);
+    for (int probe = 0; probe < 12; ++probe) {
+        auto got = payload_at_slot(slot);
+        if (!got) return std::unexpected(got.error());
+        if (got->has_value()) {
+            const uint64_t n = (*got)->number;
+            if (n == number) return slot;
+            if (n < number) {
+                slot += number - n;
+            } else {
+                if (slot < n - number) return std::optional<uint64_t>{};
+                slot -= n - number;
+            }
+            continue;
+        }
+        // Empty slot: step forward one and try again. Forward rather than back,
+        // so a run of empties cannot make this oscillate.
+        ++slot;
+        if (slot > head_slot) return std::optional<uint64_t>{};
+    }
+    return std::optional<uint64_t>{};
+}
+
+Result<std::optional<ClPayload>> ClFetch::payload_at_slot(uint64_t slot) {
+    return fetch(std::to_string(slot));
 }
 
 }  // namespace zilkworm::host

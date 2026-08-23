@@ -149,3 +149,40 @@ served from. The witness-derived database is a test artefact, not a supported
 configuration. It is recorded because the shape generalises — any future path
 that lets the node serve partial state re-opens it, and the guard that would
 otherwise catch it is blind to this case by construction.
+
+
+## 11.8 The consensus client cannot backfill an execution client far behind
+
+`--catchup-cl` walks the CL's beacon blocks forward and applies their execution
+payloads, which is what let a freshly imported node rejoin the chain without a
+second execution client. It has a hard limit, and the limit is structural.
+
+Lighthouse does not keep execution payloads for older beacon blocks. It prunes
+them and **reconstructs them on demand by asking the execution layer for the
+bodies**, via `engine_getPayloadBodiesByRangeV1`. So a request for a beacon block
+outside that window turns into a request to *us* for exactly the data we are
+trying to obtain from it. Measured on hoodi: the head slot served fine, head-2000
+returned
+
+```
+500 ExecutionLayerErrorPayloadReconstruction(...
+      EngineError("method not found: engine_getPayloadBodiesByRangeV1"))
+```
+
+The circularity cannot be engineered away: the CL genuinely does not have the
+payloads, and the only other holder is an execution client. A node far behind
+needs a peer EL (`--catchup-el`) or p2p. `--catchup-cl` closes a tail — the tens
+of blocks between an import finishing and the CL's current head — and that is the
+job it should be given.
+
+**A capability list is a promise.** `engine_exchangeCapabilities` advertised
+`engine_getPayloadBodiesByHashV1` and `engine_getPayloadBodiesByRangeV1`, which
+were never implemented. That was not cosmetic: Lighthouse took the advertisement
+at its word, and every historical beacon-block request failed with a 500 rather
+than returning a block. Now the list contains only what exists.
+
+Implementing them properly is possible for blocks this node has executed, since
+it would only need the bodies stored alongside the headers. It would not fix the
+circularity -- the blocks a catching-up node lacks are exactly the ones it could
+not answer for -- but it would let a *synced* z6m serve a CL that is itself
+backfilling, which is the direction that does work.

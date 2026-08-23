@@ -272,10 +272,15 @@ std::string EngineApi::handle(std::string_view body) {
         const json params = r.contains("params") ? r["params"] : json::array();
 
         if (m == "engine_exchangeCapabilities") {
+            // Only what is actually implemented. Advertising
+            // engine_getPayloadBodiesBy{Hash,Range}V1 without implementing them
+            // was not cosmetic: Lighthouse prunes execution payloads from older
+            // beacon blocks and reconstructs them by asking the EL for the
+            // bodies, so it took the advertisement at its word and every
+            // historical /eth/v2/beacon/blocks/{slot} request failed with a 500
+            // instead of returning a block. A capability list is a promise.
             return rpc_ok(id, json::array({"engine_newPayloadV3", "engine_newPayloadV4",
-                                           "engine_forkchoiceUpdatedV3",
-                                           "engine_getPayloadBodiesByHashV1",
-                                           "engine_getPayloadBodiesByRangeV1"}));
+                                           "engine_forkchoiceUpdatedV3"}));
         }
         if (m == "eth_chainId") return rpc_ok(id, hex_of(chain_.chain_id));
         if (m == "eth_syncing") return rpc_ok(id, false);

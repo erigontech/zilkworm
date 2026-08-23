@@ -8,6 +8,16 @@
 // extend our head, and a node with no p2p has nowhere else to look. The beacon
 // blocks the CL already holds carry the execution payloads, so the client that
 // drives us can also be the one that catches us up.
+//
+// **This only reaches back as far as the CL retains full payloads.** Lighthouse
+// prunes execution payloads from older beacon blocks and reconstructs them on
+// demand by asking the execution layer for the bodies -- so beyond that window
+// the CL is asking *us* for what we are trying to get from it, and the request
+// fails. Measured on hoodi: the head slot served fine, head-2000 did not.
+//
+// So this closes a tail, not a large gap. A node far behind needs a peer
+// execution client (--catchup-el) or p2p; there is no way around the
+// circularity.
 
 #pragma once
 
@@ -33,22 +43,32 @@ struct ClPayload {
     evmc::bytes32 parent_hash{};
     evmc::bytes32 block_hash{};
     uint64_t number{0};
+    uint64_t slot{0};
 };
 
 class ClFetch {
   public:
     explicit ClFetch(HttpClient::Options o) : http_{std::move(o)} {}
 
-    //! Walk back from the CL's head by parent root until reaching the block
-    //! whose parent is `have_hash`, then return what was collected in forward
-    //! order.
+    //! Execution block number and slot at the CL's head.
+    Result<std::pair<uint64_t, uint64_t>> head_block_and_slot();
+
+    //! The beacon slot carrying execution block `number`, or nullopt if it is
+    //! beyond the CL's head.
     //!
-    //! Walking by parent root rather than by slot is what makes empty slots a
-    //! non-issue: the chain of beacon blocks is dense even where slots are not.
-    Result<std::vector<ClPayload>> backfill_after(const evmc::bytes32& have_hash, size_t max);
+    //! Found by estimating from the head and correcting, rather than by binary
+    //! search: slot minus execution block number is the number of empty slots so
+    //! far, which changes slowly, so the first estimate is usually within a few
+    //! and converges in two or three probes.
+    Result<std::optional<uint64_t>> slot_for_block(uint64_t number);
+
+    //! The payload at `slot`, or nullopt if that slot is empty. Empty slots are
+    //! normal and are skipped by walking forward.
+    Result<std::optional<ClPayload>> payload_at_slot(uint64_t slot);
 
   private:
     Result<std::string> get(const std::string& path);
+    Result<std::optional<ClPayload>> fetch(const std::string& id);
     HttpClient http_;
 };
 

@@ -167,48 +167,79 @@ int main(int argc, char** argv) {
             ho.port = static_cast<uint16_t>(std::stoi(catchup_cl.substr(colon + 1)));
             ho.io_timeout_s = 60;
             ClFetch cl{ho};
+            uint64_t slot = 0;
+            uint64_t reported = 0;
+
             while (g_stop == 0) {
                 const auto h = engine.head_locked();
-                auto chain = cl.backfill_after(h.hash, 4096);
-                if (!chain) {
-                    // Either the CL is unreachable or our head is further back
-                    // than the walk budget. Both are worth retrying rather than
-                    // exiting: the CL may still be starting, and a head that is
-                    // too far back is a permanent condition an operator has to
-                    // see in the log.
-                    std::this_thread::sleep_for(std::chrono::seconds(6));
-                    continue;
+
+                // Locate our position once, then walk forward. The earlier
+                // design walked back from the CL head every round, which is
+                // O(gap) full-block fetches repeated each time and cannot
+                // converge if the chain outruns the walk -- and it applied
+                // nothing until the whole gap was in memory.
+                if (slot == 0) {
+                    auto s = cl.slot_for_block(h.number + 1);
+                    if (!s) {
+                        std::fprintf(stderr, "cl-catchup: cannot reach the CL\n");
+                        std::this_thread::sleep_for(std::chrono::seconds(6));
+                        continue;
+                    }
+                    if (!s->has_value()) {
+                        // We are at or ahead of the CL head; newPayload has it.
+                        std::this_thread::sleep_for(std::chrono::seconds(4));
+                        continue;
+                    }
+                    slot = **s;
+                    std::printf("cl-catchup: block %llu is at slot %llu\n",
+                                static_cast<unsigned long long>(h.number + 1),
+                                static_cast<unsigned long long>(slot));
+                    std::fflush(stdout);
                 }
-                if (chain->empty() || chain->size() == 1) {
-                    // Nothing to do but the tip itself; let newPayload have it.
+
+                auto got = cl.payload_at_slot(slot);
+                if (!got) {
                     std::this_thread::sleep_for(std::chrono::seconds(4));
                     continue;
                 }
-                std::printf("cl-catchup: %zu payloads from %llu\n", chain->size(),
-                            static_cast<unsigned long long>(chain->front().number));
-                std::fflush(stdout);
-                bool bad = false;
-                for (const auto& cp : *chain) {
-                    if (g_stop != 0) break;
-                    evmc::bytes32 claimed{};
-                    auto blk = payload_to_block(cp.engine_json, cp.parent_beacon_block_root,
-                                                cp.requests_hash, claimed);
-                    if (!blk) {
-                        std::fprintf(stderr, "cl-catchup: block %llu did not rebuild\n",
-                                     static_cast<unsigned long long>(cp.number));
-                        bad = true;
-                        break;
-                    }
-                    auto out = engine.execute_locked(std::move(*blk));
-                    if (out.status != BlockPipeline::Outcome::Status::kValid) {
-                        std::fprintf(stderr, "cl-catchup: block %llu not valid (%s)\n",
-                                     static_cast<unsigned long long>(cp.number),
-                                     out.validation_error.c_str());
-                        bad = true;
-                        break;
-                    }
+                if (!got->has_value()) {
+                    ++slot;  // empty slot, ordinary
+                    continue;
                 }
-                if (bad) std::this_thread::sleep_for(std::chrono::seconds(10));
+                const auto& cp = **got;
+                if (cp.parent_hash != h.hash) {
+                    // Lost our place: a reorg, or newPayload advanced the head
+                    // past us. Re-locate rather than guess.
+                    slot = 0;
+                    std::this_thread::sleep_for(std::chrono::seconds(2));
+                    continue;
+                }
+
+                evmc::bytes32 claimed{};
+                auto blk = payload_to_block(cp.engine_json, cp.parent_beacon_block_root,
+                                            cp.requests_hash, claimed);
+                if (!blk) {
+                    std::fprintf(stderr, "cl-catchup: block %llu did not rebuild\n",
+                                 static_cast<unsigned long long>(cp.number));
+                    std::this_thread::sleep_for(std::chrono::seconds(10));
+                    slot = 0;
+                    continue;
+                }
+                auto out = engine.execute_locked(std::move(*blk));
+                if (out.status != BlockPipeline::Outcome::Status::kValid) {
+                    std::fprintf(stderr, "cl-catchup: block %llu not valid (%s)\n",
+                                 static_cast<unsigned long long>(cp.number),
+                                 out.validation_error.c_str());
+                    std::this_thread::sleep_for(std::chrono::seconds(10));
+                    slot = 0;
+                    continue;
+                }
+                ++slot;
+                if (cp.number - reported >= 50) {
+                    reported = cp.number;
+                    std::printf("cl-catchup %llu\n", static_cast<unsigned long long>(cp.number));
+                    std::fflush(stdout);
+                }
             }
         });
     }
