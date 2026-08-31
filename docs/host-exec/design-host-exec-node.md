@@ -412,6 +412,48 @@ Worth stating plainly because it was invisible until the node ran against real s
 earlier measurement in this document was taken against a witness-fed store small enough to sit in
 page cache.
 
+### 6.3.3 Measured: 99x write amplification, and where it went
+
+The storage class (§6.3.2) was only half the story. Measured over 49,400 executed
+mainnet blocks:
+
+| | per block |
+|---|---|
+| bytes written | **187.6 MB** |
+| bytes read | 137.7 MB |
+| logical trie data | ~7,600 nodes x ~250 B = **~1.9 MB** |
+| amplification | **~99x** |
+
+The reference point that made this legible is Erigon on the same disk with the same
+`--prune.mode=minimal`: it sustains **20.1 MB/s** of writes and keeps up with the
+chain, while z6m wrote **13.7 MB/s** and fell behind at 4.80 blocks/min against
+5.60 produced. Fewer bytes, and still too slow. So neither the device nor the
+write volume was the ceiling — the *pattern* was: 42,431 small scattered writes a
+second against Erigon's fewer, larger, more sequential ones.
+
+Three sources, addressed in order of size:
+
+**Copy-on-write against unsorted keys.** mdbx allocates a new page for every
+modification and rewrites the whole ancestor chain up to the root. A block's nodes
+arrive grouped by account, which is random in key order, so each one pays the full
+depth. Sorted writes share ancestors and amortise it. The write set is already in
+memory before commit, so this costs nothing — but the sort must be **stable**,
+because the sink dedups by hash rather than position and the last write to a
+repeated position is the one that counts.
+
+**Two tables per node.** The hash-keyed row cost a read-modify-write (`node_link`:
+cursor seek, delete, put) purely to maintain a refcount. It is now gone from the
+block path, replaced by the node undo journal that §17.8 showed was the real
+requirement.
+
+**Tree depth.** 16 KB pages instead of 4 KB give a shallower B-tree, so fewer
+ancestor pages are rewritten per modification. Set at creation via `--page-size`.
+
+The general lesson is that a per-block cost invisible at witness scale — where the
+store fits in page cache — becomes the binding constraint at full state, and the
+honest way to find it was to compare against a client that already works on the
+same hardware.
+
 ### 6.3.1 Measured churn, and what it implies
 
 Eight consecutive mainnet blocks, instrumented through the fold's sink:
