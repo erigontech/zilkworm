@@ -828,7 +828,13 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
         std::vector<const BlockWriteSet::NodePut*> order;
         order.reserve(s.nodes_put.size());
         for (const auto& np : s.nodes_put) order.push_back(&np);
-        std::sort(order.begin(), order.end(),
+        // stable_sort, not sort. The sink dedups by hash, not by position, so a
+        // block can write the same position more than once -- a restructure can
+        // land a different node where one already went -- and the LAST emission
+        // is the final value. An unstable sort picks an arbitrary winner among
+        // equal keys, which silently writes the wrong node and shows up later as
+        // a missing node partway down a storage trie.
+        std::stable_sort(order.begin(), order.end(),
                   [](const BlockWriteSet::NodePut* a, const BlockWriteSet::NodePut* b) {
                       uint8_t ka[kNodeKeyMax], kb2[kNodeKeyMax];
                       const size_t la = encode_node_key(

@@ -588,3 +588,70 @@ TEST_CASE("readers see a consistent snapshot across a concurrent write",
     reader.join();
     CHECK(after == r2);
 }
+
+TEST_CASE("commit_block keeps the last write at a repeated trie position",
+          "[node][hostdb][unit17]") {
+    TempDb tmp{"duppos"};
+    auto db = tmp.open();
+
+    // A block can write the same position twice: the sink dedups by hash, not by
+    // position, and a restructure can land a different node where one already
+    // went. The final value must be the LAST one emitted.
+    //
+    // This exists because sorting the write set by key -- done to make mdbx's
+    // copy-on-write cheaper -- reordered equal keys and silently kept the wrong
+    // node. It surfaced only as a missing node eleven levels down a storage trie
+    // several blocks later.
+    BlockWriteSet ws{};
+    ws.number = 1;
+    ws.header.number = 1;
+
+    const std::array<uint8_t, 3> path{1, 2, 3};
+    auto add = [&](uint8_t fill) {
+        BlockWriteSet::NodePut np{};
+        np.owner = evmc::bytes32{};
+        np.path_len = static_cast<uint8_t>(path.size());
+        std::memcpy(np.path.data(), path.data(), path.size());
+        np.rlp.assign(40, fill);
+        const auto h = silkworm::keccak256(ByteView{np.rlp.data(), np.rlp.size()});
+        std::memcpy(np.hash.bytes, h.bytes, 32);
+        ws.nodes_put.push_back(std::move(np));
+        return ws.nodes_put.back().hash;
+    };
+    // Enough entries that std::sort actually uses quicksort. Below ~16 elements
+    // it falls back to insertion sort, which is stable -- so a small case cannot
+    // distinguish sort from stable_sort and the test would pass either way.
+    auto filler = [&](unsigned k) {
+        BlockWriteSet::NodePut np{};
+        np.path_len = 4;
+        np.path[0] = static_cast<uint8_t>((k >> 8) & 0x0F);
+        np.path[1] = static_cast<uint8_t>((k >> 4) & 0x0F);
+        np.path[2] = static_cast<uint8_t>(k & 0x0F);
+        np.path[3] = static_cast<uint8_t>((k * 7) & 0x0F);
+        np.rlp.assign(40, static_cast<uint8_t>(k));
+        const auto h = silkworm::keccak256(ByteView{np.rlp.data(), np.rlp.size()});
+        std::memcpy(np.hash.bytes, h.bytes, 32);
+        ws.nodes_put.push_back(std::move(np));
+    };
+    for (unsigned k = 0; k < 300; ++k) filler(k);
+    add(0xAA);
+    for (unsigned k = 300; k < 600; ++k) filler(k);
+    const auto last = add(0xBB);
+    for (unsigned k = 600; k < 900; ++k) filler(k);
+
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->commit_block(*w, ws).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+
+    auto r = db->begin_read();
+    REQUIRE(r.has_value());
+    const auto got = db->get_node_at(*r, evmc::bytes32{},
+                                     std::span<const uint8_t>{path.data(), path.size()});
+    REQUIRE(got.has_value());
+    CHECK(got->first == last);          // the later emission, not the earlier
+    REQUIRE(got->second.size() == 40);
+    CHECK(got->second[0] == 0xBB);
+}

@@ -24,8 +24,11 @@ namespace zilkworm::host {
 //! both pack to 0x10.
 constexpr size_t kNodeKeyMax = 32 + 32 + 1;
 
+//! `out` is a reference to a correctly sized array rather than a pointer, so the
+//! buffer's extent is part of the type. With a bare pointer the optimiser cannot
+//! prove the 32-byte owner copy fits and rejects the write at -O2.
 inline size_t encode_node_key(const evmc::bytes32& owner, std::span<const uint8_t> path,
-                              uint8_t* out) noexcept {
+                              uint8_t (&out)[kNodeKeyMax]) noexcept {
     std::memcpy(out, owner.bytes, 32);
     size_t n = 32;
     size_t i = 0;
