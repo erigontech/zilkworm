@@ -22,6 +22,7 @@ void usage() {
         "  --db <path>            state database to create\n"
         "  --tmp <dir>            sort spill directory (default <db>.tmp)\n"
         "  --sort-buffer-mb <n>   per sorter; FOUR are live at once (default 1024)\n"
+        "  --page-size <n>        mdbx page size, fixed at creation (default 4096)\n"
         "\n"
         "Rebuilds every trie from flat state and refuses the import unless the\n"
         "computed state root equals the one the dump claims.\n");
@@ -31,6 +32,7 @@ void usage() {
 int main(int argc, char** argv) {
     std::string prefix, db_path, tmp;
     size_t buf_mb = 1024;
+    uint32_t page_size = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> std::string {
@@ -44,6 +46,7 @@ int main(int argc, char** argv) {
         else if (a == "--db") db_path = next("--db");
         else if (a == "--tmp") tmp = next("--tmp");
         else if (a == "--sort-buffer-mb") buf_mb = std::stoul(next("--sort-buffer-mb"));
+        else if (a == "--page-size") page_size = std::stoul(next("--page-size"));
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown argument: %s\n", a.c_str()); return 2; }
     }
@@ -51,6 +54,7 @@ int main(int argc, char** argv) {
     if (tmp.empty()) tmp = db_path + ".tmp";
 
     HostDb::Options dbo{};
+    dbo.page_size = page_size;
     auto db = HostDb::open(db_path, dbo);
     if (!db) {
         std::fprintf(stderr, "cannot open %s\n", db_path.c_str());

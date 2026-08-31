@@ -98,6 +98,23 @@ evmc::bytes32 pad_left32(ByteView) noexcept;
 struct UndoRecord {
     std::vector<std::pair<evmc::address, std::optional<AccountRow>>> accounts;
     std::vector<std::tuple<evmc::address, evmc::bytes32, evmc::bytes32>> storage;
+
+    //! What a trie position held before this block overwrote it.
+    //!
+    //! Path-keyed rows are updated in place, so the superseded node is gone the
+    //! moment it is written -- and an unwind rebuilds the trie from nodes that
+    //! must still exist. The hash-keyed table used to provide that history as a
+    //! side effect of refcounting; this replaces it with one sequential append
+    //! per block instead of a read-modify-write per node (unit 17 §17.8).
+    struct NodeUndo {
+        evmc::bytes32 owner{};
+        uint8_t path_len{0};
+        std::array<uint8_t, 64> path{};
+        bool present{false};  //!< false = the position was empty; unwind deletes
+        evmc::bytes32 hash{};
+        Bytes rlp;
+    };
+    std::vector<NodeUndo> nodes;
 };
 
 //! Everything one block produces, handed to HostDb::commit_block in a single

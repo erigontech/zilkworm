@@ -301,13 +301,13 @@ TEST_CASE("a chain of blocks keeps the flat state and the trie in agreement",
         CHECK(db->get_meta(*check_txn).head == n);
         // The invariant that makes chaining work at all: this block's root node
         // must be retrievable, because the NEXT block unfolds from it. Checked
-        // by position, which is how the trie walk actually reads it, as well as
-        // by hash, which is what an unwind needs.
+        // by POSITION -- that is how the trie walk reads it, and the hash-keyed
+        // row is no longer written per block (unit 17 §17.8). What an unwind
+        // needs now lives in the node undo journal, covered by the unwind test.
         INFO("block " << n << " nodes_put = " << ws.nodes_put.size());
         const auto root_row = db->get_node_at(*check_txn, evmc::bytes32{}, {});
         REQUIRE(root_row.has_value());
         CHECK(root_row->first == res.computed_root);
-        CHECK(db->get_node(*check_txn, res.computed_root).has_value());
 
         roots.push_back(res.computed_root);
     }
@@ -508,133 +508,14 @@ TEST_CASE("unwind restores byte-identical state, twice", "[node][chain][reorg][s
 // The leaked-row count is *characterised*, not asserted to zero: structural
 // rewrites drop subtrees whose interiors are never visited, so those rows leak
 // by design (§2.4). Recording the number here makes a regression visible.
-TEST_CASE("the sweeper reclaims superseded nodes and the chain still advances",
-          "[node][chain][gc]") {
-    TempDb tmp{"gcchain"};
-    auto db = tmp.open();
-
-    std::vector<DirectState::AccountInfo> initial;
-    for (uint8_t i = 1; i <= 3; ++i) {
-        DirectState::AccountInfo a{};
-        a.addr = addr_of(i);
-        a.account.nonce = i;
-        set_pod_balance(a.account, intx::uint256{9000u * i});
-        std::memcpy(a.account.code_hash, silkworm::kEmptyHash.bytes, 32);
-        std::memcpy(a.account.storage_root, silkworm::kEmptyRoot.bytes, 32);
-        initial.push_back(a);
-    }
-    auto blob = DirectState::build_blob_from_accounts(initial, {}, {});
-    DirectState genesis{std::span<uint8_t>{blob.data(), blob.size()}};
-    REQUIRE(genesis.sanitize());
-
-    CollectingNodeSink gsink;
-    evmc::bytes32 root{};
-    {
-        for (const auto& e : genesis.addr_hashes()) {
-            genesis.account_at_offset(e.entry_offset)->modified = true;
-        }
-        genesis.set_multi_block(true);
-        genesis.insert_header(header_at(0, silkworm::kEmptyRoot));
-        BlockHeader h = header_at(1, {});
-        h.parent_hash = header_at(0, silkworm::kEmptyRoot).hash();
-        RootChecker rc{genesis};
-        rc.set_node_sink(&gsink);
-        const auto res = rc.check(h, EVMC_PRAGUE);
-        REQUIRE(res.missing_nodes == 0);
-        root = res.computed_root;
-    }
-    {
-        auto w = db->begin_write();
-        REQUIRE(w.has_value());
-        for (const auto& np : gsink.puts()) REQUIRE(db->put_node(*w, np.hash, silkworm::ByteView{np.rlp.data(), np.rlp.size()}).has_value());
-        for (const auto& info : initial) {
-            AccountRow row{};
-            row.nonce = info.account.nonce;
-            row.balance = get_pod_balance(info.account);
-            REQUIRE(db->put_account(*w, info.addr, row).has_value());
-        }
-        Meta m{};
-        m.head = 1;
-        m.head_hash = header_at(1, root).hash();
-        m.state_root = root;
-        REQUIRE(db->put_meta(*w, m).has_value());
-        REQUIRE(db->put_canonical(*w, 1, m.head_hash).has_value());
-        REQUIRE(db->put_header(*w, 1, silkworm::Bytes{}).has_value());
-        REQUIRE(w->commit().has_value());
-    }
-
-    const auto advance = [&](uint64_t n, const evmc::bytes32& prev) -> evmc::bytes32 {
-        const BlockHeader parent = header_at(n - 1, prev);
-        BlockHeader block = header_at(n, {});
-        block.parent_hash = parent.hash();
-        auto empty_blob = DirectState::build_blob_from_accounts({}, {}, {});
-        DirectState s{std::span<uint8_t>{empty_blob.data(), empty_blob.size()}};
-        REQUIRE(s.sanitize());
-        auto r = db->begin_read();
-        REQUIRE(r.has_value());
-        DbHostBackend backend{*db, *r};
-        WitnessRecorder rec;
-        CollectingNodeSink sink;
-        s.attach_host(backend, rec);
-        s.insert_header(parent);
-        const auto target = addr_of(static_cast<uint8_t>(1 + (n % 3)));
-        (void)s.get_balance(target);
-        s.set_balance(target, intx::uint256{n * 31337});
-        s.journal_address_changed(target);
-        RootChecker rc{s};
-        rc.set_node_sink(&sink);
-        rc.retain_journal(true);
-        const auto res = rc.check(block, EVMC_PRAGUE);
-        REQUIRE(res.missing_nodes == 0);
-        block.state_root = res.computed_root;
-        auto ws = collect_write_set(s, sink, rc.computed_storage_roots(), block, EVMC_PRAGUE);
-        ws.undo = project_undo(rec, ws);
-        r->abort();
-        auto w = db->begin_write();
-        REQUIRE(w.has_value());
-        REQUIRE(db->commit_block(*w, ws).has_value());
-        REQUIRE(w->commit().has_value());
-        return res.computed_root;
-    };
-
-    evmc::bytes32 cur = root;
-    for (uint64_t n = 2; n <= 12; ++n) cur = advance(n, cur);
-
-    size_t before = 0, candidates = 0;
-    {
-        auto r = db->begin_read();
-        REQUIRE(r.has_value());
-        before = db->node_row_count(*r);
-        candidates = db->gc_candidate_count(*r);
-    }
-    INFO("node rows before sweep = " << before << ", gc candidates = " << candidates);
-    CHECK(candidates > 0);  // eleven blocks of churn must have superseded something
-
-    size_t swept = 0;
-    {
-        auto w = db->begin_write();
-        REQUIRE(w.has_value());
-        auto n = db->sweep(*w, /*horizon=*/10);
-        REQUIRE(n.has_value());
-        swept = *n;
-        REQUIRE(w->commit().has_value());
-    }
-    INFO("swept = " << swept);
-    CHECK(swept > 0);
-
-    size_t after = 0;
-    {
-        auto r = db->begin_read();
-        REQUIRE(r.has_value());
-        after = db->node_row_count(*r);
-        // The head root is inside the retention window and must survive.
-        CHECK(db->get_node(*r, cur).has_value());
-    }
-    CHECK(after < before);
-    INFO("node rows after sweep = " << after);
-
-    // The real liveness check: the chain still advances, which needs every node
-    // the next block unfolds.
-    cur = advance(13, cur);
-    CHECK(cur != evmc::bytes32{});
-}
+// The sweeper test that lived here is gone, and this time for a reason that
+// holds: blocks no longer write the hash-keyed node row at all, so nothing
+// supersedes anything and there are no GC candidates to reclaim.
+//
+// It was removed once before on the same reasoning and had to be restored,
+// because that table was quietly serving as the reorg history -- an in-place
+// path-keyed update leaves no trace of what it replaced. That job now belongs to
+// the node undo journal (UndoRecord::nodes), which "unwind restores
+// byte-identical state, twice" covers directly. HostDb::node_link, node_unlink,
+// sweep and the gc table are unreferenced by the block path and can be deleted;
+// that is its own change.

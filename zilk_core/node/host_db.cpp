@@ -98,6 +98,18 @@ namespace {
             out.push_back(static_cast<uint8_t>(t.size()));
             out.append(t.data(), t.data() + t.size());
         }
+        push32(static_cast<uint32_t>(u.nodes.size()));
+        for (const auto& nu : u.nodes) {
+            out.append(nu.owner.bytes, nu.owner.bytes + 32);
+            out.push_back(nu.path_len);
+            out.append(nu.path.data(), nu.path.data() + nu.path_len);
+            out.push_back(nu.present ? 1 : 0);
+            if (nu.present) {
+                out.append(nu.hash.bytes, nu.hash.bytes + 32);
+                push32(static_cast<uint32_t>(nu.rlp.size()));
+                out.append(nu.rlp.begin(), nu.rlp.end());
+            }
+        }
     }
 
     Result<UndoRecord> decode_undo(ByteView v) {
@@ -141,6 +153,32 @@ namespace {
             const size_t len = take(1)[0];
             if (len > 32 || !need(len)) return std::unexpected(Error::kDbCorrupt);
             u.storage.emplace_back(a, s, pad_left32(take(len)));
+        }
+        // Node undo is optional: records written before it existed simply end
+        // here, and an unwind over them restores flat state only -- which is
+        // what those blocks were committed with.
+        if (need(4)) {
+            n = pop32();
+            for (uint32_t i = 0; i < n; ++i) {
+                if (!need(34)) return std::unexpected(Error::kDbCorrupt);
+                UndoRecord::NodeUndo nu{};
+                std::memcpy(nu.owner.bytes, take(32).data(), 32);
+                nu.path_len = take(1)[0];
+                if (nu.path_len > 64 || !need(nu.path_len + 1u)) {
+                    return std::unexpected(Error::kDbCorrupt);
+                }
+                std::memcpy(nu.path.data(), take(nu.path_len).data(), nu.path_len);
+                nu.present = take(1)[0] != 0;
+                if (nu.present) {
+                    if (!need(36)) return std::unexpected(Error::kDbCorrupt);
+                    std::memcpy(nu.hash.bytes, take(32).data(), 32);
+                    const uint32_t len = pop32();
+                    if (!need(len)) return std::unexpected(Error::kDbCorrupt);
+                    const ByteView r = take(len);
+                    nu.rlp.assign(r.begin(), r.end());
+                }
+                u.nodes.push_back(std::move(nu));
+            }
         }
         return u;
     }
@@ -196,6 +234,12 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
 
     // Named sub-DBs need the limit set BEFORE open, and MDBX_CREATE is only
     // legal on a named DBI -- passing it for the unnamed main DBI crashes.
+    if (opts.page_size != 0) {
+        // Must precede open: mdbx fixes the page size when the file is created.
+        rc = mdbx_env_set_geometry(db->env_, -1, -1, static_cast<intptr_t>(opts.map_size), -1, -1,
+                                   static_cast<intptr_t>(opts.page_size));
+        if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+    }
     rc = mdbx_env_set_option(db->env_, MDBX_opt_max_db, 16);
     if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
     rc = mdbx_env_set_option(db->env_, MDBX_opt_max_readers, opts.max_readers);
@@ -518,6 +562,16 @@ Result<void> HostDb::put_node_at(Txn& t, const evmc::bytes32& owner,
     return {};
 }
 
+Result<void> HostDb::del_node_at(Txn& t, const evmc::bytes32& owner,
+                                std::span<const uint8_t> path) {
+    uint8_t kb[kNodeKeyMax];
+    const size_t klen = encode_node_key(owner, path, kb);
+    MDBX_val k = val(kb, klen);
+    const int rc = mdbx_del(t.raw(), nodes_p_, &k, nullptr);
+    if (rc != MDBX_SUCCESS && rc != MDBX_NOTFOUND) return std::unexpected(map_err(rc));
+    return {};
+}
+
 std::optional<std::pair<evmc::bytes32, ByteView>>
 HostDb::get_node_at(const Txn& t, const evmc::bytes32& owner,
                     std::span<const uint8_t> path) const {
@@ -740,6 +794,10 @@ Result<size_t> HostDb::sweep(Txn& t, uint64_t horizon, size_t budget) {
 // ---- commit / unwind -------------------------------------------------------
 
 Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
+    // Superseded trie rows, collected as they are overwritten below and written
+    // into this block's undo record.
+    std::vector<UndoRecord::NodeUndo> undo_nodes;
+    undo_nodes.reserve(s.nodes_put.size());
     const Meta before = get_meta(t);
     // I-3. The pipeline unwinds first if the head moved backwards; refusing
     // here beats papering over a gap.
@@ -762,36 +820,46 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
     }
     // Puts before unlinks: a block that rewrites a node to the same value would
     // otherwise decrement it to zero and schedule a live node for deletion.
-    for (const auto& np : s.nodes_put) {
-        const ByteView rlp{np.rlp.data(), np.rlp.size()};
-        // By position first: this is the row the trie walk actually reads. Until
-        // this existed the block write path only refreshed the hash-keyed table,
-        // so a node following the chain left its path-keyed store frozen at
-        // whatever the import wrote, and every later read fell through to the
-        // hash-keyed fallback.
-        if (auto r = put_node_at(t, np.owner,
-                                 std::span<const uint8_t>{np.path.data(), np.path_len},
-                                 np.hash, rlp);
-            !r) {
-            return r;
+    // Written in key order, not emission order. mdbx is copy-on-write: every
+    // modified page rewrites its whole ancestor chain, so scattered writes pay
+    // that cost per node while sorted ones amortise it across a shared path.
+    // A block's nodes arrive grouped by account, which is random in key order.
+    {
+        std::vector<const BlockWriteSet::NodePut*> order;
+        order.reserve(s.nodes_put.size());
+        for (const auto& np : s.nodes_put) order.push_back(&np);
+        std::sort(order.begin(), order.end(),
+                  [](const BlockWriteSet::NodePut* a, const BlockWriteSet::NodePut* b) {
+                      uint8_t ka[kNodeKeyMax], kb2[kNodeKeyMax];
+                      const size_t la = encode_node_key(
+                          a->owner, std::span<const uint8_t>{a->path.data(), a->path_len}, ka);
+                      const size_t lb = encode_node_key(
+                          b->owner, std::span<const uint8_t>{b->path.data(), b->path_len}, kb2);
+                      const int c = std::memcmp(ka, kb2, std::min(la, lb));
+                      return c != 0 ? c < 0 : la < lb;
+                  });
+
+        for (const auto* np : order) {
+            const std::span<const uint8_t> path{np->path.data(), np->path_len};
+            const ByteView rlp{np->rlp.data(), np->rlp.size()};
+
+            // Journal what this position held, so an unwind can put it back.
+            // The read is nearly free: it faults in the very page the write
+            // below dirties, unlike the old hash-keyed refcount update which
+            // read a different table entirely.
+            UndoRecord::NodeUndo nu{};
+            nu.owner = np->owner;
+            nu.path_len = np->path_len;
+            nu.path = np->path;
+            if (auto old = get_node_at(t, np->owner, path)) {
+                nu.present = true;
+                nu.hash = old->first;
+                nu.rlp.assign(old->second.begin(), old->second.end());
+            }
+            undo_nodes.push_back(std::move(nu));
+
+            if (auto r = put_node_at(t, np->owner, path, np->hash, rlp); !r) return r;
         }
-        // The hash-keyed row is NOT redundant, despite find_node_at never
-        // falling back to it. It is what makes a reorg possible: a path-keyed
-        // row is overwritten in place, so the superseded node is gone, while the
-        // hash-keyed row keeps it retrievable until the sweeper drops it past
-        // the retention horizon. Removing this write passed every unit test that
-        // executes a chain forward and broke the one that unwinds -- the trie
-        // could not be rebuilt because its old nodes no longer existed.
-        //
-        // It is expensive: node_link is a read-modify-write per node to maintain
-        // the refcount, and a node following mainnet measured 86,669 write IOPS
-        // saturating an NVMe. Removing it needs an undo journal for node rows
-        // first, so unwind has somewhere to restore them from. Until that
-        // exists this stays.
-        if (auto r = node_link(t, np.hash, rlp); !r) return r;
-    }
-    for (const auto& h : s.nodes_unlink) {
-        if (auto r = node_unlink(t, s.number, h); !r) return r;
     }
 
     Bytes hdr;
@@ -801,7 +869,11 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
 
     {
         Bytes u;
-        encode_undo(s.undo, u);
+        // The write set is const, so the node undos join it here rather than
+        // being pushed back into the caller's record.
+        UndoRecord full = s.undo;
+        full.nodes = std::move(undo_nodes);
+        encode_undo(full, u);
         uint8_t kb[8];
         put_be64(s.number, kb);
         MDBX_val k = val(kb, 8), v = val(ByteView{u});
@@ -863,11 +935,30 @@ Result<void> HostDb::unwind_to(Txn& t, uint64_t target) {
             if (auto r = put_storage(t, addr, slot, value); !r) return r;
         }
 
+        // Trie rows are restored, not left alone. A path-keyed row was
+        // overwritten in place when this block was committed, so the node the
+        // previous root refers to no longer exists unless it is put back.
+        // Applied in reverse so a position written more than once in a block
+        // ends on its oldest value.
+        for (auto it = u->nodes.rbegin(); it != u->nodes.rend(); ++it) {
+            const std::span<const uint8_t> path{it->path.data(), it->path_len};
+            if (it->present) {
+                if (auto r = put_node_at(t, it->owner, path, it->hash,
+                                         ByteView{it->rlp.data(), it->rlp.size()});
+                    !r) {
+                    return r;
+                }
+            } else if (auto r = del_node_at(t, it->owner, path); !r) {
+                return r;
+            }
+        }
+
         mdbx_del(t.raw(), undo_, &k, nullptr);
         mdbx_del(t.raw(), witness_, &k, nullptr);
         mdbx_del(t.raw(), headers_, &k, nullptr);
         mdbx_del(t.raw(), canonical_, &k, nullptr);
-        // `nodes` is deliberately untouched -- see the header comment.
+        // The hash-keyed `nodes` table is deliberately untouched -- see the
+        // header comment.
     }
 
     m.head = target;

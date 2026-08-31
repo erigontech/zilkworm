@@ -27,6 +27,11 @@ class HostDb {
         uint32_t retention{512};   // blocks of undo + witness + headers + GC delay
         bool read_ahead{false};    // on only for unit 09's full scans
         bool read_only{false};
+        //! mdbx page size, fixed at creation. Larger pages mean a shallower
+        //! B-tree, and mdbx is copy-on-write -- every modified page rewrites its
+        //! whole ancestor chain -- so depth is a direct multiplier on write
+        //! amplification. 0 leaves mdbx's default (4 KB).
+        uint32_t page_size{0};
     };
 
     //! A transaction. Reads are MVCC snapshots and never block the single
@@ -124,6 +129,10 @@ class HostDb {
     //! orphaning one (unit 17 §17.7).
     Result<void> put_node_at(Txn&, const evmc::bytes32& owner, std::span<const uint8_t> path,
                              const evmc::bytes32& node_hash, ByteView rlp);
+
+    //! Remove the row at a position. Used by unwind to undo a node that this
+    //! block created where none existed.
+    Result<void> del_node_at(Txn&, const evmc::bytes32& owner, std::span<const uint8_t> path);
     Result<void> put_header(Txn&, uint64_t block_num, ByteView header_rlp);
     Result<void> put_canonical(Txn&, uint64_t block_num, const evmc::bytes32&);
     Result<void> put_meta(Txn&, const Meta&);
