@@ -308,6 +308,7 @@ TEST_CASE("a chain of blocks keeps the flat state and the trie in agreement",
         const auto root_row = db->get_node_at(*check_txn, evmc::bytes32{}, {});
         REQUIRE(root_row.has_value());
         CHECK(root_row->first == res.computed_root);
+        CHECK(db->get_node(*check_txn, res.computed_root).has_value());
 
         roots.push_back(res.computed_root);
     }

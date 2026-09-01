@@ -798,6 +798,7 @@ DirectState::find_node_at(const evmc::bytes32& owner, std::span<const uint8_t> p
 
     if (db_ == nullptr) return std::nullopt;
 
+    bool row_present = false;
     if (auto row = db_->get_node_at(owner, path)) {
         if (row->first == node_hash) {
             ++node_src_.path_hits;
@@ -807,6 +808,7 @@ DirectState::find_node_at(const evmc::bytes32& owner, std::span<const uint8_t> p
         // The position holds something else. Counted, not returned: serving it
         // would feed the fold a node it did not ask for.
         ++node_src_.path_hash_bad;
+        row_present = true;
     }
 
     if (auto v = db_->get_node(node_hash)) {
@@ -815,6 +817,19 @@ DirectState::find_node_at(const evmc::bytes32& owner, std::span<const uint8_t> p
         return v;
     }
 
+    // Neither store had it. Which of the two ways the position failed is the
+    // whole diagnostic: an ABSENT row means nothing was ever written there, a
+    // STALE row means something else was, and those have different causes.
+    if (missing_node_hashes_.size() < 32) {
+        std::string owner_hex = silkworm::to_hex(ByteView{owner.bytes, 32});
+        std::string path_hex;
+        path_hex.reserve(path.size());
+        for (uint8_t nib : path) path_hex.push_back("0123456789abcdef"[nib & 0x0F]);
+        sys_println(std::string{"{\"node_gap\":{\"row\":\""} +
+                    (row_present ? "stale" : "absent") + "\",\"owner\":\"" + owner_hex +
+                    "\",\"path\":\"" + path_hex + "\",\"want\":\"" +
+                    silkworm::to_hex(node_hash) + "\"}}");
+    }
     report_missing_node_(node_hash);
     return std::nullopt;
 }

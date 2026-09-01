@@ -359,3 +359,44 @@ read, a delete and a write, and it prunes by range rather than by refcount.
 
 Until that exists, the write stays. §17.7's list was wrong to include the
 refcount machinery without naming what would replace the guarantee it provides.
+
+
+## 17.9 Unresolved: the path store is not self-consistent across blocks
+
+Dropping the per-block hash-keyed write a second time — this time with the node
+undo journal in place, so the reorg objection of §17.8 was answered — broke
+something else, and the something else is more serious.
+
+On a **freshly imported, root-verified** mainnet database (computed root equals
+`f3f31fdd…`, 2,786,178,242 rows), six blocks of chained execution failed:
+
+```
+{"node_gap":{"row":"stale","owner":"dd65bac4…","path":"f65","want":"87dca704…"}}
+{"node_gap":{"row":"stale","owner":"f0ea12d4…","path":"401","want":"e2fdb314…"}}
+catchup: block 25804094 not valid
+```
+
+**Stale, not absent.** The position had a row; it held a different node than the
+trie being descended referenced. So this is not a missing write — something is
+written at that position, just from a different version of that account's storage
+trie than the root the fold started from.
+
+That points at the flat `storage_root` disagreeing with the nodes actually
+stored, which is the seam-D class of bug this unit was partly meant to eliminate
+(§17.2) and evidently has not, rather than anything about path keying itself.
+
+**Why it was invisible until now.** The witness service gives every block a
+freshly imported store, so a cross-block inconsistency cannot arise there — which
+is where all 288k of the zero-fallback reads in §17.5 were measured. And the
+chained mainnet run that executed 49,400 blocks did so with the hash-keyed table
+present, where `find_node_at` silently fell through to it and produced the right
+answer by a slower route. The fallback counter was the only witness, and it is
+not surfaced by `z6m_node`.
+
+**Restored the write.** It is load-bearing for two distinct reasons now: reorg
+history (§17.8) and this. Removing it is still worth doing — it is a
+read-modify-write per node and the largest single item in the 99x write
+amplification of design §6.3.3 — but the gap has to be found first, and finding
+it means answering one question: at the moment a stale position is read, does the
+account's flat `storage_root` match the root of the trie actually stored under
+that owner? If not, the write set is updating one and not the other.
