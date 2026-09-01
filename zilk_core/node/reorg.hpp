@@ -30,6 +30,15 @@ namespace zilkworm::host {
 struct HeaderSource {
     virtual ~HeaderSource() = default;
     virtual std::optional<BlockHeader> by_hash(const evmc::bytes32&) = 0;
+
+    //! The target chain's canonical hash at a height, if the source can index by
+    //! number. A peer execution client can; a bare chain of beacon blocks cannot.
+    //!
+    //! When available this turns the search from a walk into a binary search,
+    //! which matters enormously: the fork point sits near OUR head, while the
+    //! walk starts at THEIRS, so a node far behind pays the whole distance
+    //! between them just to find a fork one block deep.
+    virtual std::optional<evmc::bytes32> canonical_at(uint64_t) { return std::nullopt; }
 };
 
 struct ReorgPlan {
@@ -50,8 +59,12 @@ struct ReorgPlan {
 //! Bounded by `max_depth`: a divergence deeper than the retention window cannot
 //! be undone, and discovering that early is better than unwinding most of the
 //! way and failing.
+//! `max_unwind` bounds how far back we are willing to roll OUR chain, which is
+//! the retention window. It deliberately does not bound how far the search may
+//! look: those are different distances, and conflating them refuses reorgs that
+//! are one block deep simply because the peer is far ahead.
 Result<ReorgPlan> plan_reorg(const HostDb&, const HostDb::Txn&, HeaderSource&,
-                             const evmc::bytes32& target, uint64_t max_depth);
+                             const evmc::bytes32& target, uint64_t max_unwind);
 
 }  // namespace zilkworm::host
 

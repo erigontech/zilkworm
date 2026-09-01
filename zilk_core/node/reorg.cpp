@@ -8,13 +8,43 @@
 namespace zilkworm::host {
 
 Result<ReorgPlan> plan_reorg(const HostDb& db, const HostDb::Txn& txn, HeaderSource& src,
-                             const evmc::bytes32& target, uint64_t max_depth) {
+                             const evmc::bytes32& target, uint64_t max_unwind) {
     ReorgPlan plan{};
 
     const Meta m = db.get_meta(txn);
     if (target == m.head_hash) {
         plan.common_ancestor = m.head;
         plan.is_extension = true;
+        return plan;
+    }
+
+    // Fast path: if the source can index by number, binary search for the
+    // highest height at which the two chains still agree. O(log n) lookups
+    // instead of one per block between the two heads.
+    if (auto probe = src.canonical_at(m.head); probe.has_value()) {
+        if (*probe == m.head_hash) {
+            plan.common_ancestor = m.head;
+            plan.is_extension = true;
+            return plan;
+        }
+        uint64_t lo = m.head > max_unwind ? m.head - max_unwind : 0;
+        uint64_t hi = m.head;  // known to disagree
+        // Refuse early if even the oldest block we could unwind to disagrees:
+        // the fork is deeper than we can undo.
+        auto lo_theirs = src.canonical_at(lo);
+        auto lo_mine = db.get_canonical(txn, lo);
+        if (!lo_theirs || !lo_mine || *lo_theirs != *lo_mine) {
+            return std::unexpected(Error::kNotFound);
+        }
+        while (hi - lo > 1) {
+            const uint64_t mid = lo + (hi - lo) / 2;
+            auto theirs = src.canonical_at(mid);
+            auto mine = db.get_canonical(txn, mid);
+            if (theirs && mine && *theirs == *mine) lo = mid; else hi = mid;
+        }
+        plan.common_ancestor = lo;
+        plan.depth = m.head - lo;
+        plan.is_extension = false;
         return plan;
     }
 
@@ -37,7 +67,7 @@ Result<ReorgPlan> plan_reorg(const HostDb& db, const HostDb::Txn& txn, HeaderSou
         return plan;
     };
 
-    for (uint64_t steps = 0; steps <= max_depth; ++steps) {
+    for (uint64_t steps = 0; steps <= max_unwind; ++steps) {
         const uint64_t n = h->number;
         if (agree_at(n, h->hash())) return settle(n);
         if (n == 0) break;

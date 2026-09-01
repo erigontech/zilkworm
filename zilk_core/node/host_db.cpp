@@ -157,7 +157,8 @@ namespace {
         // Node undo is optional: records written before it existed simply end
         // here, and an unwind over them restores flat state only -- which is
         // what those blocks were committed with.
-        if (need(4)) {
+        u.has_node_journal = need(4);
+        if (u.has_node_journal) {
             n = pop32();
             for (uint32_t i = 0; i < n; ++i) {
                 if (!need(34)) return std::unexpected(Error::kDbCorrupt);
@@ -1001,6 +1002,11 @@ Result<void> HostDb::unwind_to(Txn& t, uint64_t target) {
         }
         auto u = decode_undo(view(v));
         if (!u) return std::unexpected(u.error());
+        // Refuse rather than half-undo. A record from before node journaling can
+        // restore flat state but not the trie rows this block overwrote, which
+        // would leave the database matching neither branch -- and would surface
+        // much later, as a missing node, far from the cause.
+        if (!u->has_node_journal) return std::unexpected(Error::kNotFound);
 
         for (const auto& [addr, row] : u->accounts) {
             if (row) {

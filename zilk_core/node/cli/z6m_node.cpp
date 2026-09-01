@@ -255,6 +255,7 @@ int main(int argc, char** argv) {
             ElFetch el{ho};
             uint64_t reported = 0;
             uint64_t path_hits = 0, fallbacks = 0, stale = 0;
+            evmc::bytes32 last_unplannable{};
             while (g_stop == 0) {
                 auto peer = el.block_number();
                 if (!peer) {
@@ -273,6 +274,20 @@ int main(int argc, char** argv) {
                 if (auto want = engine.wanted_head(); want && *want != h.hash) {
                     struct ElHeaders final : HeaderSource {
                         ElFetch* el;
+                        // The peer indexes by number, so the fork point is found
+                        // by binary search rather than by walking back from the
+                        // peer's head -- which on a node far behind is tens of
+                        // thousands of fetches to locate a fork one block deep.
+                        std::optional<evmc::bytes32> canonical_at(uint64_t n) override {
+                            auto raw = el->raw_block(n);
+                            if (!raw) return std::nullopt;
+                            silkworm::Block b;
+                            silkworm::ByteView v{raw->data(), raw->size()};
+                            if (!silkworm::rlp::decode(v, b, silkworm::rlp::Leftover::kProhibit)) {
+                                return std::nullopt;
+                            }
+                            return b.header.hash();
+                        }
                         std::optional<silkworm::BlockHeader> by_hash(
                             const evmc::bytes32& hash) override {
                             auto raw = el->raw_block_by_hash(hash);
@@ -291,7 +306,20 @@ int main(int argc, char** argv) {
                     std::optional<ReorgPlan> plan;
                     if (rtxn) {
                         auto p = plan_reorg(**db, *rtxn, hs, *want, dbo.retention);
-                        if (p) plan = *p;
+                        if (p) {
+                            plan = *p;
+                        } else if (*want != last_unplannable) {
+                            // Log once per distinct target. Silence here is what
+                            // made this hard to see: the branch was entered and
+                            // gave up without a word.
+                            last_unplannable = *want;
+                            std::fprintf(stderr,
+                                         "reorg: cannot locate a fork point for %s "
+                                         "(unknown to the peer, or deeper than %u blocks)\n",
+                                         silkworm::to_hex(
+                                             silkworm::ByteView{want->bytes, 32}).c_str(),
+                                         dbo.retention);
+                        }
                         rtxn->abort();
                     }
                     if (plan && !plan->is_extension && plan->depth > 0) {
@@ -323,20 +351,28 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if (blk.header.parent_hash != h.hash) {
-                    // The peer is on a different branch at our head. Stopping is
-                    // right: silently following it would reorg our state without
-                    // the consensus client having asked for it.
+                    // The peer is on a different branch at our head. Do not
+                    // follow it on our own -- that would reorg our state without
+                    // the consensus client having asked -- but do NOT exit
+                    // either. Exiting here is what left the node stranded: the
+                    // reorg check above needs a forkchoice from the CL to act
+                    // on, and a thread that has returned can never see one.
                     std::fprintf(stderr,
-                                 "catchup: parent mismatch at %llu; stopping\n",
+                                 "catchup: parent mismatch at %llu; waiting for the CL\n",
                                  static_cast<unsigned long long>(next_n));
-                    return;
+                    std::this_thread::sleep_for(std::chrono::seconds(5));
+                    continue;
                 }
                 auto out = engine.execute_locked(std::move(blk));
                 if (out.status != BlockPipeline::Outcome::Status::kValid) {
+                    // Also a wait rather than an exit: an invalid block here may
+                    // be one the CL is about to reorg away from, and a thread
+                    // that has returned cannot follow it when that happens.
                     std::fprintf(stderr, "catchup: block %llu not valid (%s)\n",
                                  static_cast<unsigned long long>(next_n),
                                  out.validation_error.c_str());
-                    return;
+                    std::this_thread::sleep_for(std::chrono::seconds(10));
+                    continue;
                 }
                 // Where the trie reads came from. A nonzero fallback count means
                 // the path-keyed store did not answer on its own and the

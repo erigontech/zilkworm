@@ -59,6 +59,16 @@ struct FakeSource final : HeaderSource {
         const auto hh = h.hash();
         by[std::string(reinterpret_cast<const char*>(hh.bytes), 32)] = h;
     }
+
+    //! Set when the source is standing in for a peer execution client, which can
+    //! index by number; left empty to exercise the parent-walk path.
+    std::map<uint64_t, evmc::bytes32> canon;
+    std::optional<evmc::bytes32> canonical_at(uint64_t n) override {
+        if (canon.empty()) return std::nullopt;
+        auto it = canon.find(n);
+        if (it == canon.end()) return std::nullopt;
+        return it->second;
+    }
 };
 
 BlockHeader hdr(uint64_t n, const evmc::bytes32& parent, uint8_t salt) {
@@ -159,4 +169,55 @@ TEST_CASE("plan_reorg finds the fork point and its depth", "[node][reorg]") {
         nope.bytes[0] = 0x99;
         CHECK_FALSE(plan_reorg(**&db, *r, src, nope, 128).has_value());
     }
+}
+
+TEST_CASE("plan_reorg binary-searches the fork when the peer indexes by number",
+          "[node][reorg]") {
+    TempDb tmp{"bsearch"};
+    auto db = tmp.open();
+    FakeSource src;
+
+    // The shape that broke hoodi: a fork one block below our head, while the
+    // peer is tens of thousands of blocks ahead. Walking back from the peer's
+    // head would take the whole distance; the fork is one step away from ours.
+    constexpr uint64_t kOurHead = 3'471'834;
+    constexpr uint64_t kForkAt = kOurHead - 1;
+    constexpr uint64_t kTheirHead = 3'538'305;
+
+    auto mk = [](uint64_t n, uint8_t salt) { return hdr(n, evmc::bytes32{}, salt); };
+
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        // Only the retention window needs to exist on our side.
+        for (uint64_t n = kOurHead - 600; n <= kOurHead; ++n) {
+            const uint8_t salt = (n <= kForkAt) ? 0 : 0xAA;  // ours diverges above the fork
+            REQUIRE(db->put_canonical(*w, n, mk(n, salt).hash()).has_value());
+        }
+        Meta m{};
+        m.head = kOurHead;
+        m.head_hash = mk(kOurHead, 0xAA).hash();
+        m.chain_id = 1;
+        REQUIRE(db->put_meta(*w, m).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+
+    // The peer agrees up to the fork and differs above it.
+    for (uint64_t n = kOurHead - 600; n <= kOurHead; ++n) {
+        src.canon[n] = mk(n, (n <= kForkAt) ? 0 : 0xBB).hash();
+    }
+    const auto their_head = mk(kTheirHead, 0xBB);
+    src.add(their_head);
+
+    auto r = db->begin_read();
+    REQUIRE(r.has_value());
+    const size_t before = src.lookups;
+    auto p = plan_reorg(**&db, *r, src, their_head.hash(), 512);
+    REQUIRE(p.has_value());
+    CHECK(p->common_ancestor == kForkAt);
+    CHECK(p->depth == 1);
+    CHECK_FALSE(p->is_extension);
+    // And it did not walk: by_hash is what the slow path uses.
+    INFO("by_hash lookups = " << (src.lookups - before));
+    CHECK(src.lookups - before == 0);
 }

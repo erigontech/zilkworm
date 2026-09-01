@@ -115,6 +115,15 @@ struct UndoRecord {
         Bytes rlp;
     };
     std::vector<NodeUndo> nodes;
+
+    //! Whether this record carries a node section at all.
+    //!
+    //! Records written before node journaling existed simply end after storage,
+    //! and are indistinguishable from a record with zero node writes unless the
+    //! difference is kept. It matters: unwinding one restores flat state and
+    //! leaves the trie on the newer branch, which is a database matching neither
+    //! chain and fails as missing nodes several blocks later.
+    bool has_node_journal{true};
 };
 
 //! Everything one block produces, handed to HostDb::commit_block in a single
