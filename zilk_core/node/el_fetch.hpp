@@ -30,6 +30,10 @@ class ElFetch {
 
     Result<uint64_t> block_number();
     Result<Bytes> raw_block(uint64_t n);
+
+    //! By hash, which is how a branch the node is not on has to be walked: its
+    //! blocks have no canonical number from our side.
+    Result<Bytes> raw_block_by_hash(const evmc::bytes32&);
     Result<ExecutionWitness> execution_witness(uint64_t n);
 
   private:

@@ -255,6 +255,21 @@ BlockPipeline::HeadInfo EngineApi::head_locked() {
     return pipe_.head();
 }
 
+std::optional<evmc::bytes32> EngineApi::wanted_head() {
+    std::lock_guard lk{mu_};
+    return wanted_head_;
+}
+
+Result<void> EngineApi::unwind_locked(uint64_t block) {
+    std::lock_guard lk{mu_};
+    auto txn = db_.begin_write();
+    if (!txn) return std::unexpected(txn.error());
+    if (auto r = db_.unwind_to(*txn, block); !r) return r;
+    if (auto r = txn->commit(); !r) return std::unexpected(r.error());
+    pipe_.refresh_head();
+    return {};
+}
+
 std::string EngineApi::handle(std::string_view body) {
     json req;
     try {
@@ -375,6 +390,11 @@ std::string EngineApi::handle(std::string_view body) {
 
             std::lock_guard lk{mu_};
             const auto head = pipe_.head();
+            // Record what the CL wants even when we cannot serve it yet. Until
+            // this existed the node had no way to learn it was on an abandoned
+            // branch: forkchoice only compared and reported, so a reorg left it
+            // stranded on a block the network had dropped, permanently.
+            wanted_head_ = *head_hash;
             json res{{"payloadStatus", *head_hash == head.hash
                                            ? payload_status("VALID", head.hash)
                                            : payload_status("SYNCING", std::nullopt)},

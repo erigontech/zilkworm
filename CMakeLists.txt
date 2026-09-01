@@ -258,6 +258,7 @@ if(BUILD_TESTING)
       zilk_core/node/chain_replay_test.cpp
       zilk_core/node/trie_builder_test.cpp
       zilk_core/node/external_sort_test.cpp
+      zilk_core/node/reorg_test.cpp
       zilk_core/node/snapshot_import_test.cpp
       zilk_core/node/jwt_test.cpp
       zilk_core/node/http_server_test.cpp

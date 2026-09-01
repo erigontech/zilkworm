@@ -9,6 +9,7 @@
 #ifdef HOST_EXEC
 
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -53,6 +54,18 @@ class EngineApi {
     //! Head as of now, read under the lock.
     BlockPipeline::HeadInfo head_locked();
 
+    //! The head the consensus client last asked for, and whether we are on it.
+    //!
+    //! forkchoiceUpdated cannot do the reorg itself: finding the fork point
+    //! needs headers for the *other* branch, which means network fetches, and an
+    //! FCU has to answer promptly. So it records the request and the catch-up
+    //! thread -- which already has a header source -- reconciles.
+    std::optional<evmc::bytes32> wanted_head();
+
+    //! Roll back to `block`, so the branch the CL wants becomes reachable by
+    //! ordinary forward execution. Taken under the pipeline lock.
+    Result<void> unwind_locked(uint64_t block);
+
     uint64_t payloads_valid() const noexcept { return valid_; }
     uint64_t payloads_invalid() const noexcept { return invalid_; }
     uint64_t payloads_syncing() const noexcept { return syncing_; }
@@ -63,6 +76,7 @@ class EngineApi {
     const ChainConfig& chain_;
     std::mutex mu_;
     uint64_t valid_{0}, invalid_{0}, syncing_{0};
+    std::optional<evmc::bytes32> wanted_head_{};
 };
 
 }  // namespace zilkworm::host

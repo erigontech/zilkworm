@@ -15,6 +15,7 @@
 #include <zilk_core/node/engine_api.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/cl_fetch.hpp>
+#include <zilk_core/node/reorg.hpp>
 #include <zilk_core/node/el_fetch.hpp>
 #include <zilk_core/node/http_server.hpp>
 #include <zilk_core/node/jwt.hpp>
@@ -265,6 +266,48 @@ int main(int argc, char** argv) {
                     std::this_thread::sleep_for(std::chrono::seconds(4));
                     continue;
                 }
+                // Is the CL asking for a branch we are not on? Checked before
+                // fetching the next block, because on an abandoned branch there
+                // is no next block to fetch and the node would otherwise sit
+                // there forever -- which is exactly what happened on hoodi.
+                if (auto want = engine.wanted_head(); want && *want != h.hash) {
+                    struct ElHeaders final : HeaderSource {
+                        ElFetch* el;
+                        std::optional<silkworm::BlockHeader> by_hash(
+                            const evmc::bytes32& hash) override {
+                            auto raw = el->raw_block_by_hash(hash);
+                            if (!raw) return std::nullopt;
+                            silkworm::Block b;
+                            silkworm::ByteView v{raw->data(), raw->size()};
+                            if (!silkworm::rlp::decode(v, b, silkworm::rlp::Leftover::kProhibit)) {
+                                return std::nullopt;
+                            }
+                            return b.header;
+                        }
+                    } hs;
+                    hs.el = &el;
+
+                    auto rtxn = (*db)->begin_read();
+                    std::optional<ReorgPlan> plan;
+                    if (rtxn) {
+                        auto p = plan_reorg(**db, *rtxn, hs, *want, dbo.retention);
+                        if (p) plan = *p;
+                        rtxn->abort();
+                    }
+                    if (plan && !plan->is_extension && plan->depth > 0) {
+                        std::printf("reorg: unwinding %llu blocks to %llu to follow the CL\n",
+                                    static_cast<unsigned long long>(plan->depth),
+                                    static_cast<unsigned long long>(plan->common_ancestor));
+                        std::fflush(stdout);
+                        if (auto u = engine.unwind_locked(plan->common_ancestor); !u) {
+                            std::fprintf(stderr, "reorg: unwind to %llu failed\n",
+                                         static_cast<unsigned long long>(plan->common_ancestor));
+                            std::this_thread::sleep_for(std::chrono::seconds(30));
+                        }
+                        continue;  // re-read the head and walk forward on the new branch
+                    }
+                }
+
                 const uint64_t next_n = h.number + 1;
                 auto raw = el.raw_block(next_n);
                 if (!raw) {

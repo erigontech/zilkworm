@@ -89,6 +89,23 @@ Result<Bytes> ElFetch::raw_block(uint64_t n) {
     }
 }
 
+Result<Bytes> ElFetch::raw_block_by_hash(const evmc::bytes32& h) {
+    auto raw = call("debug_getRawBlock",
+                    "[\"0x" + silkworm::to_hex(ByteView{h.bytes, 32}) + "\"]");
+    if (!raw) return std::unexpected(raw.error());
+    try {
+        auto doc = nlohmann::json::parse(*raw);
+        if (!doc.contains("result") || !doc["result"].is_string()) {
+            return std::unexpected(Error::kUpstream);
+        }
+        auto bytes = unhex(doc["result"].get<std::string>());
+        if (bytes.empty()) return std::unexpected(Error::kUpstream);
+        return Bytes{bytes.begin(), bytes.end()};
+    } catch (...) {
+        return std::unexpected(Error::kUpstream);
+    }
+}
+
 Result<ExecutionWitness> ElFetch::execution_witness(uint64_t n) {
     auto raw = call("debug_executionWitness", "[" + hex_num(n) + "]");
     if (!raw) return std::unexpected(raw.error());
