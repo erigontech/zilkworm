@@ -356,3 +356,62 @@ that reason: it samples accounts that have storage, computes their storage roots
 from the dump, and compares nonce, balance, code hash and storage root against
 `eth_getProof` on a live node. Minutes, against an oracle that is not ours,
 instead of hours of import followed by a single bit of information.
+
+
+## 9.8 The exporter, and what it is for
+
+§9.2 was specified at the start and then not built for a long time, while
+everything called "the export path" was actually `dump_state_full` — the
+Erigon-side program, in Go, reading Erigon's domains. z6m could consume a dump
+and not produce one. `snapshot_export.{hpp,cpp}` and `z6m_export` close that.
+
+It writes the same five files the importer reads, which is the point: a database
+round-trips, and **export → import → compare state roots** is a far stronger test
+of both halves than either had alone. An exporter that drops a field, reverses a
+byte order or misses a table produces a second root that differs, and the check
+needs no oracle beyond the two runs agreeing. That test is mutation-checked
+against the exact balance byte-order bug that cost two mainnet imports.
+
+Three things it does deliberately:
+
+- **One read transaction for the whole export.** mdbx readers are MVCC
+  snapshots, so consistency is free here — unlike the Erigon side, where
+  `RangeLatest` had to be replaced with a pinned `RangeAsOf` to stop the dump
+  tearing across an advancing node (§9.7).
+- **No trie nodes**, matching the Erigon dump. The receiver rebuilds them and
+  checks the result against `state_root`, which is what makes a dump verifiable
+  rather than trusted. Exporting nodes would also mean exporting the garbage.
+- **Code re-keyed by address.** This database keys code by `keccak(code)` and the
+  format is address-keyed, so a shared implementation is written once per
+  address again. That is the format's trade, not something this direction adds,
+  and the import dedups it back down (2.2x on mainnet).
+
+It refuses to write a dump missing bytecode an account commits to, rather than
+producing one that fails hours later on import.
+
+### Measured on hoodi
+
+164 GB database, block 3,471,834:
+
+| | |
+|---|---|
+| export time | **25m53s** |
+| output | 32.8 GB |
+| accounts | 44,584,163 |
+| slots | 279,770,437 |
+| codes | 6,018,649 (5.07 GB) |
+| state_root | `0x2d7dca38…`, matching the database's own head |
+
+Slower than Erigon's 4 minutes for comparable data, and the reason is worth
+recording: the account and storage scans are sequential cursor walks, but every
+contract's code is fetched by `keccak(code)`, which is a random read per account
+with code — on a QLC SATA drive. Sorting the code lookups, or emitting code from
+a cursor over the code table with a separate address→hash index, would remove it.
+
+### Why it matters beyond cold start
+
+A companion mode — advance a database with `--catchup-el`, then use it as the
+next import's source — needs exactly this, and could not be built without it. So
+does a state diff between two blocks, and so does §9.2.1's original purpose:
+compacting the store by round-tripping it, which is the only correct GC for the
+hash-keyed table.

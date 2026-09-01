@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -148,6 +149,16 @@ class HostDb {
     //! one: the refcount leak on structural rewrites is invisible until a disk
     //! fills, so `nodes` growth has to be observable before it is a problem.
     size_t node_row_count(const Txn&) const;
+
+    //! Full scans, for the exporter. Both walk in key order, which is the order
+    //! the dump format wants, so nothing downstream has to sort. The visitor
+    //! returns false to stop early.
+    using AccountVisitor = std::function<bool(const evmc::address&, const AccountRow&)>;
+    Result<void> for_each_account(const Txn&, const AccountVisitor&) const;
+
+    using StorageVisitor = std::function<bool(const evmc::address&, const evmc::bytes32& slot,
+                                              const evmc::bytes32& value)>;
+    Result<void> for_each_storage(const Txn&, const StorageVisitor&) const;
     size_t gc_candidate_count(const Txn&) const;
 
     //! Delete GC candidates from blocks at or below `horizon` whose refcount is

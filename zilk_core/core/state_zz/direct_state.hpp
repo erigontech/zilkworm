@@ -809,6 +809,24 @@ DirectState::find_node_at(const evmc::bytes32& owner, std::span<const uint8_t> p
         // would feed the fold a node it did not ask for.
         ++node_src_.path_hash_bad;
         row_present = true;
+        // Log the shape of the first few. These are rare (0.006% of reads) and
+        // never fail a block, because the hash-keyed table answers underneath --
+        // so without this they leave no trace at all.
+        if (node_src_.path_hash_bad <= 64) {
+            std::string ph;
+            ph.reserve(path.size());
+            for (uint8_t nib : path) ph.push_back("0123456789abcdef"[nib & 0x0F]);
+            sys_println(std::string{"{\"stale_pos\":{\"owner\":\""} +
+                        silkworm::to_hex(ByteView{owner.bytes, 32}) + "\",\"path\":\"" + ph +
+                        "\",\"depth\":" + std::to_string(path.size()) + ",\"want\":\"" +
+                        silkworm::to_hex(node_hash) + "\",\"found\":\"" +
+                        silkworm::to_hex(row->first) + "\",\"found_len\":" +
+                        std::to_string(row->second.size()) + ",\"owner_root\":\"" +
+                        (db_->get_node_at(owner, {})
+                             ? silkworm::to_hex(db_->get_node_at(owner, {})->first)
+                             : std::string{"none"}) +
+                        "\"}}");
+        }
     }
 
     if (auto v = db_->get_node(node_hash)) {

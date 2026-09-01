@@ -740,6 +740,65 @@ namespace {
     }
 }  // namespace
 
+Result<void> HostDb::for_each_account(const Txn& t, const AccountVisitor& fn) const {
+    MDBX_cursor* c = nullptr;
+    if (mdbx_cursor_open(t.raw(), accounts_, &c) != MDBX_SUCCESS) {
+        return std::unexpected(Error::kDbIo);
+    }
+    MDBX_val k{}, v{};
+    int rc = mdbx_cursor_get(c, &k, &v, MDBX_FIRST);
+    while (rc == MDBX_SUCCESS) {
+        const ByteView kv = view(k);
+        if (kv.size() == 20) {
+            evmc::address a{};
+            std::memcpy(a.bytes, kv.data(), 20);
+            auto row = decode_account_row(view(v));
+            if (!row) {
+                mdbx_cursor_close(c);
+                return std::unexpected(row.error());
+            }
+            if (!fn(a, *row)) break;
+        }
+        rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT);
+    }
+    mdbx_cursor_close(c);
+    if (rc != MDBX_SUCCESS && rc != MDBX_NOTFOUND) return std::unexpected(map_err(rc));
+    return {};
+}
+
+Result<void> HostDb::for_each_storage(const Txn& t, const StorageVisitor& fn) const {
+    MDBX_cursor* c = nullptr;
+    if (mdbx_cursor_open(t.raw(), storage_, &c) != MDBX_SUCCESS) {
+        return std::unexpected(Error::kDbIo);
+    }
+    MDBX_val k{}, d{};
+    // MDBX_NEXT walks duplicates before advancing the key, which is exactly
+    // (address, slot) order.
+    int rc = mdbx_cursor_get(c, &k, &d, MDBX_FIRST);
+    while (rc == MDBX_SUCCESS) {
+        const ByteView kv = view(k);
+        const ByteView dv = view(d);
+        // datum is slot[32] followed by the value with leading zeros trimmed.
+        if (kv.size() == 20 && dv.size() >= 32) {
+            evmc::address a{};
+            std::memcpy(a.bytes, kv.data(), 20);
+            evmc::bytes32 slot{}, value{};
+            std::memcpy(slot.bytes, dv.data(), 32);
+            const size_t vlen = dv.size() - 32;
+            if (vlen > 32) {
+                mdbx_cursor_close(c);
+                return std::unexpected(Error::kDbCorrupt);
+            }
+            std::memcpy(value.bytes + (32 - vlen), dv.data() + 32, vlen);
+            if (!fn(a, slot, value)) break;
+        }
+        rc = mdbx_cursor_get(c, &k, &d, MDBX_NEXT);
+    }
+    mdbx_cursor_close(c);
+    if (rc != MDBX_SUCCESS && rc != MDBX_NOTFOUND) return std::unexpected(map_err(rc));
+    return {};
+}
+
 size_t HostDb::node_row_count(const Txn& t) const { return count_rows(t.raw(), nodes_); }
 size_t HostDb::gc_candidate_count(const Txn& t) const { return count_rows(t.raw(), gc_); }
 

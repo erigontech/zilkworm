@@ -251,3 +251,88 @@ TEST_CASE("BulkTrieBuilder and GridMPT agree on node positions, not just the roo
     CHECK(only_folded.empty());
     CHECK(differing.empty());
 }
+
+// Small tries are where extensions live, and the layout test above does not
+// reach them.
+//
+// A 3,000-leaf trie of sequential keccaks is broad and shallow: mostly branches,
+// few extensions. A contract with two or three storage slots is the opposite --
+// long extension paths and nodes near the 32-byte embedding boundary. Unit 17
+// §17.10's stale positions are all depth 1-4 with 39 to 66 byte nodes, and the
+// same paths recur across unrelated accounts, which is what proxy contracts
+// sharing a storage layout would produce.
+TEST_CASE("BulkTrieBuilder and GridMPT agree on small, extension-heavy tries",
+          "[node][trie][unit17]") {
+    TempDb tmp{"small"};
+    auto db = tmp.open();
+
+    auto key_of = [](uint64_t i) {
+        bytes32 raw{};
+        for (int b = 0; b < 8; ++b) raw.bytes[31 - b] = static_cast<uint8_t>(i >> (8 * b));
+        return keccak_bytes(ByteView{raw.bytes, 32});
+    };
+
+    size_t shapes = 0, mismatched = 0;
+    std::string first_detail;
+    for (uint64_t base = 0; base < 60; ++base) {
+        for (size_t count = 1; count <= 5; ++count) {
+            zilkworm::host::testutil::LeafMap leaves;
+            for (size_t j = 0; j < count; ++j) {
+                // Mix short and long values so nodes land on both sides of the
+                // 32-byte boundary where a node stops having a row of its own.
+                leaves.emplace(key_of(base * 7 + j),
+                               value_rlp((j % 2) ? (1u + j) : (0x1000000ull + base + j)));
+            }
+            ++shapes;
+
+            std::map<std::string, bytes32> built;
+            evmc::bytes32 owner{};
+            owner.bytes[0] = static_cast<uint8_t>(base);
+            owner.bytes[1] = static_cast<uint8_t>(count);
+            bytes32 built_root{};
+            {
+                auto txn = db->begin_write();
+                REQUIRE(txn.has_value());
+                BulkTrieBuilder b{[&](const evmc::bytes32& o, std::span<const uint8_t> path,
+                                      const evmc::bytes32& h, ByteView rlp) {
+                                      built[std::string(path.begin(), path.end())] = h;
+                                      return db->put_node_at(*txn, o, path, h, rlp).has_value();
+                                  },
+                                  owner};
+                for (const auto& [k, v] : leaves) b.add_leaf(k, ByteView{v.data(), v.size()});
+                auto r = b.finish();
+                REQUIRE(r.has_value());
+                built_root = *r;
+                REQUIRE(txn->commit().has_value());
+            }
+
+            std::map<std::string, bytes32> folded;
+            const bytes32 folded_root =
+                zilkworm::host::testutil::gridmpt_positions(leaves, folded);
+
+            auto hexpath = [](const std::string& p) {
+                std::string o;
+                for (char c : p) o.push_back("0123456789abcdef"[static_cast<unsigned char>(c) & 0x0F]);
+                return o.empty() ? std::string{"(root)"} : o;
+            };
+            if (built_root != folded_root || built != folded) {
+                ++mismatched;
+                if (first_detail.empty()) {
+                    first_detail = "base=" + std::to_string(base) +
+                                   " count=" + std::to_string(count) + " roots_equal=" +
+                                   (built_root == folded_root ? "yes" : "no");
+                    for (const auto& [k, h] : built) {
+                        auto it = folded.find(k);
+                        if (it == folded.end()) first_detail += " import-only[" + hexpath(k) + "]";
+                        else if (it->second != h) first_detail += " differs[" + hexpath(k) + "]";
+                    }
+                    for (const auto& [k, h] : folded) {
+                        if (!built.count(k)) first_detail += " fold-only[" + hexpath(k) + "]";
+                    }
+                }
+            }
+        }
+    }
+    INFO("shapes=" << shapes << " mismatched=" << mismatched << "  " << first_detail);
+    CHECK(mismatched == 0);
+}

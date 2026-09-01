@@ -7,6 +7,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cstdio>
@@ -21,6 +22,7 @@
 #include <zilk_core/core/types_zz/account.hpp>
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/core/types/block.hpp>
+#include <zilk_core/node/snapshot_export.hpp>
 #include <zilk_core/node/snapshot_import.hpp>
 #include <zilk_core/node/trie_test_util.hpp>
 
@@ -346,4 +348,145 @@ TEST_CASE("dump_account_leaf matches an independently computed canonical leaf",
           "f84c0388047fccb80d934963"
           "a056e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
           "a0c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470");
+}
+
+TEST_CASE("export and import round-trip to the same state root", "[node][import][unit09]") {
+    Temp t{"roundtrip"};
+
+    // Build a dump, import it, export the result, import that, and require the
+    // two databases to agree on the state root.
+    //
+    // This is a much stronger test of both halves than either has alone: an
+    // exporter that drops a field, reverses a byte order or misses a table
+    // produces a second root that differs, and the check needs no oracle beyond
+    // the two runs agreeing.
+    constexpr size_t kN = 250;
+    std::vector<SynthAccount> accts;
+    for (size_t i = 0; i < kN; ++i) {
+        SynthAccount a{};
+        const auto seed = kec(ByteView{reinterpret_cast<const uint8_t*>(&i), sizeof i});
+        std::memcpy(a.addr.bytes, seed.bytes, 20);
+        a.nonce = i * 3 + 1;
+        // Large balances on purpose: a byte-order slip is invisible on small ones.
+        a.balance = be32(0x0123456789abcdefull + i);
+        if (i % 5 == 0) a.code.assign(4 + i % 23, static_cast<uint8_t>(0x60 + (i % 13)));
+        if (i % 2 == 0) {
+            for (size_t s = 0; s < 1 + (i % 7); ++s) {
+                a.slots.emplace(be32(s * 31 + 1), be32((i + 3) * (s + 11)));
+            }
+        }
+        accts.push_back(std::move(a));
+    }
+    std::sort(accts.begin(), accts.end(), [](const SynthAccount& x, const SynthAccount& y) {
+        return std::memcmp(x.addr.bytes, y.addr.bytes, 20) < 0;
+    });
+
+    std::vector<uint8_t> acct_buf, stor_buf, code_buf;
+    for (const auto& a : accts) {
+        const auto ch = a.code.empty() ? silkworm::kEmptyHash
+                                       : kec(ByteView{a.code.data(), a.code.size()});
+        acct_buf.insert(acct_buf.end(), a.addr.bytes, a.addr.bytes + 20);
+        for (int i = 0; i < 8; ++i) acct_buf.push_back(static_cast<uint8_t>(a.nonce >> (8 * i)));
+        acct_buf.insert(acct_buf.end(), a.balance.bytes, a.balance.bytes + 32);
+        acct_buf.insert(acct_buf.end(), ch.bytes, ch.bytes + 32);
+        for (const auto& [slot, val] : a.slots) {
+            stor_buf.insert(stor_buf.end(), a.addr.bytes, a.addr.bytes + 20);
+            stor_buf.insert(stor_buf.end(), slot.bytes, slot.bytes + 32);
+            stor_buf.insert(stor_buf.end(), val.bytes, val.bytes + 32);
+        }
+        if (!a.code.empty()) {
+            code_buf.insert(code_buf.end(), a.addr.bytes, a.addr.bytes + 20);
+            const uint32_t len = static_cast<uint32_t>(a.code.size());
+            for (int i = 0; i < 4; ++i) code_buf.push_back(static_cast<uint8_t>(len >> (8 * i)));
+            code_buf.insert(code_buf.end(), a.code.begin(), a.code.end());
+        }
+    }
+
+    // Root computed independently, so the first import is anchored on something
+    // other than its own output.
+    zilkworm::host::testutil::LeafMap acct_leaves;
+    for (const auto& a : accts) {
+        zilkworm::host::testutil::LeafMap sl;
+        for (const auto& [slot, val] : a.slots) {
+            Bytes v;
+            silkworm::rlp::encode(v, silkworm::zeroless_view(ByteView{val.bytes, 32}));
+            sl.emplace(kec(ByteView{slot.bytes, 32}), v);
+        }
+        bool bad = false;
+        const auto sroot = zilkworm::host::testutil::gridmpt_root(sl, &bad);
+        REQUIRE_FALSE(bad);
+        Account acc{};
+        std::memcpy(acc.addr, a.addr.bytes, 20);
+        acc.nonce = a.nonce;
+        {
+            const auto b = intx::be::load<intx::uint256>(a.balance.bytes);
+            std::memcpy(acc.balance, &b, 32);
+        }
+        const auto ch = a.code.empty() ? silkworm::kEmptyHash
+                                       : kec(ByteView{a.code.data(), a.code.size()});
+        std::memcpy(acc.code_hash, ch.bytes, 32);
+        uint8_t buf[zilkworm::kAccRlpBufSize];
+        const uint8_t n = acc.rlp_into(buf, sroot);
+        acct_leaves.emplace(kec(ByteView{a.addr.bytes, 20}), Bytes{buf, buf + n});
+    }
+    bool bad = false;
+    const auto expected_root = zilkworm::host::testutil::gridmpt_root(acct_leaves, &bad);
+    REQUIRE_FALSE(bad);
+
+    write_all(t.dir / "a.acct", acct_buf);
+    write_all(t.dir / "a.stor", stor_buf);
+    write_all(t.dir / "a.code", code_buf);
+    const auto [hdrs, anchor_hash] = make_hdrs(7000, expected_root);
+    write_all(t.dir / "a.hdrs", hdrs);
+    {
+        const std::string meta =
+            "{\"chain\": \"mainnet\", \"block_number\": 7000, \"block_hash\": \"0x" +
+            silkworm::to_hex(ByteView{anchor_hash.bytes, 32}) + "\", \"state_root\": \"0x" +
+            silkworm::to_hex(ByteView{expected_root.bytes, 32}) + "\"}\n";
+        write_all(t.dir / "a.meta.json", std::vector<uint8_t>{meta.begin(), meta.end()});
+    }
+
+    HostDb::Options o{};
+    o.map_size = 1024ull << 20;
+    auto db1 = HostDb::open(t.dir / "one.mdbx", o);
+    REQUIRE(db1.has_value());
+
+    ImportOptions io{};
+    io.dump = {t.dir / "a.acct", t.dir / "a.stor", t.dir / "a.code", t.dir / "a.hdrs",
+               t.dir / "a.meta.json"};
+    io.tmp_dir = t.dir / "tmp1";
+    io.sort_buffer_bytes = 16 * 1024;
+    io.txn_batch_rows = 64;
+    auto rep1 = import_dump(**db1, io);
+    REQUIRE(rep1.has_value());
+    REQUIRE(rep1->root_ok);
+
+    // ---- export it back out ------------------------------------------------
+    ExportOptions eo{};
+    eo.out_prefix = t.dir / "b";
+    auto exp = export_dump(**db1, eo);
+    REQUIRE(exp.has_value());
+    CHECK(exp->accounts == rep1->accounts);
+    CHECK(exp->slots == rep1->slots);
+    CHECK(exp->state_root == expected_root);
+    CHECK(exp->block_number == 7000);
+    CHECK(exp->code_missing == 0);
+
+    // ---- and import the export --------------------------------------------
+    auto db2 = HostDb::open(t.dir / "two.mdbx", o);
+    REQUIRE(db2.has_value());
+    ImportOptions io2{};
+    io2.dump = {t.dir / "b.acct", t.dir / "b.stor", t.dir / "b.code", t.dir / "b.hdrs",
+                t.dir / "b.meta.json"};
+    io2.tmp_dir = t.dir / "tmp2";
+    io2.sort_buffer_bytes = 16 * 1024;
+    io2.txn_batch_rows = 64;
+    auto rep2 = import_dump(**db2, io2);
+    REQUIRE(rep2.has_value());
+
+    CHECK(rep2->root_ok);
+    CHECK(rep2->computed_root == expected_root);
+    CHECK(rep2->accounts == rep1->accounts);
+    CHECK(rep2->slots == rep1->slots);
+    CHECK(rep2->node_rows == rep1->node_rows);
 }

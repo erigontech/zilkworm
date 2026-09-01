@@ -699,8 +699,18 @@ std::optional<ByteView> GridMPT<DeletionEnabled, StateT>::fetch_child_(const byt
         uint8_t buf[64];
         std::memcpy(buf, base->nib.data(), base->len);
         if (extra_len != 0) std::memcpy(buf + base->len, extra, extra_len);
-        return state_->find_node_at(owner_, std::span<const uint8_t>{buf, base->len + extra_len},
-                                    child_hash);
+        const size_t bad_before = state_->node_source_stats().path_hash_bad;
+        auto out = state_->find_node_at(owner_, std::span<const uint8_t>{buf, base->len + extra_len},
+                                        child_hash);
+        // Pair a stale position with the root this fold descended from. If they
+        // disagree, the trie the store holds is not the trie the caller asked for,
+        // and every read below the divergence lands on the wrong version.
+        if (state_->node_source_stats().path_hash_bad != bad_before) {
+            sys_println(std::format(
+                "{{\"stale_ctx\":{{\"trie\":\"{}\",\"prev_root\":\"{}\",\"owner\":\"{}\"}}}}",
+                trie_label_, silkworm::to_hex(prev_root_), silkworm::to_hex(owner_)));
+        }
+        return out;
     }
 }
 
