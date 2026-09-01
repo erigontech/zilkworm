@@ -173,3 +173,81 @@ TEST_CASE("BulkTrieBuilder namespaces tries by owner", "[node][trie][unit09]") {
     CHECK(ga.value[0] == 0x01);
     CHECK(gb.value[0] == 0x02);
 }
+
+// Do the import and the fold put nodes in the SAME places?
+//
+// The existing differential test above compares roots, and roots agreeing does
+// not mean the two engines laid the trie out identically -- a node embedded in
+// its parent by one and given its own row by the other produces the same root
+// and a different set of positions. That matters because the import builds the
+// trie with HashBuilder and every subsequent block reads it with GridMPT: if
+// they disagree about where a node lives, chained execution asks for nodes the
+// path store does not hold, which is exactly the symptom in unit 17 §17.9.
+TEST_CASE("BulkTrieBuilder and GridMPT agree on node positions, not just the root",
+          "[node][trie][unit17]") {
+    constexpr size_t kN = 3000;
+    zilkworm::host::testutil::LeafMap leaves;
+    for (size_t i = 0; i < kN; ++i) {
+        bytes32 raw{};
+        for (int b = 0; b < 8; ++b) raw.bytes[31 - b] = static_cast<uint8_t>(i >> (8 * b));
+        leaves.emplace(keccak_bytes(ByteView{raw.bytes, 32}), value_rlp(i + 1));
+    }
+
+    // --- the import's layout -------------------------------------------------
+    TempDb tmp{"layout"};
+    auto db = tmp.open();
+    const evmc::bytes32 owner{};
+    std::map<std::string, bytes32> built;
+    bytes32 built_root{};
+    {
+        auto txn = db->begin_write();
+        REQUIRE(txn.has_value());
+        BulkTrieBuilder b{
+            [&](const evmc::bytes32& o, std::span<const uint8_t> path, const evmc::bytes32& h,
+                ByteView rlp) {
+                std::string key(path.begin(), path.end());
+                built[key] = h;
+                return db->put_node_at(*txn, o, path, h, rlp).has_value();
+            },
+            owner};
+        for (const auto& [k, v] : leaves) b.add_leaf(k, ByteView{v.data(), v.size()});
+        auto r = b.finish();
+        REQUIRE(r.has_value());
+        built_root = *r;
+        REQUIRE(txn->commit().has_value());
+    }
+
+    // --- the fold's layout ---------------------------------------------------
+    std::map<std::string, bytes32> folded;
+    const bytes32 folded_root =
+        zilkworm::host::testutil::gridmpt_positions(leaves, folded);
+
+    CHECK(built_root == folded_root);  // the weaker property, already covered
+
+    // The stronger one: same positions, same node at each.
+    std::vector<std::string> only_built, only_folded, differing;
+    for (const auto& [k, h] : built) {
+        auto it = folded.find(k);
+        if (it == folded.end()) only_built.push_back(k);
+        else if (it->second != h) differing.push_back(k);
+    }
+    for (const auto& [k, h] : folded) {
+        if (!built.count(k)) only_folded.push_back(k);
+    }
+    auto show = [](const std::vector<std::string>& v) {
+        std::string out;
+        for (size_t i = 0; i < v.size() && i < 5; ++i) {
+            out += " [";
+            for (char c : v[i]) out.push_back("0123456789abcdef"[static_cast<unsigned char>(c) & 0x0F]);
+            out += "]";
+        }
+        return out;
+    };
+    INFO("built=" << built.size() << " folded=" << folded.size()
+                  << " only_built=" << only_built.size() << show(only_built)
+                  << " only_folded=" << only_folded.size() << show(only_folded)
+                  << " differing=" << differing.size() << show(differing));
+    CHECK(only_built.empty());
+    CHECK(only_folded.empty());
+    CHECK(differing.empty());
+}

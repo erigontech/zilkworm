@@ -16,6 +16,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <span>
+
 #include <atomic>
 #include <filesystem>
 #include <string>
@@ -202,9 +204,17 @@ TEST_CASE("DB-backed check_root agrees with the witness-blob path, with storage"
         auto w = db->begin_write();
         REQUIRE(w.has_value());
         for (const auto& np : genesis_sink.puts()) {
-            REQUIRE(db->put_node(*w, np.hash,
-                                 silkworm::ByteView{np.rlp.data(), np.rlp.size()})
-                        .has_value());
+            {
+                const silkworm::ByteView r{np.rlp.data(), np.rlp.size()};
+                REQUIRE(db->put_node(*w, np.hash, r).has_value());
+                // Also by position, or the path store starts empty and
+                // every read falls back to the hash table.
+                REQUIRE(db->put_node_at(
+                            *w, np.owner,
+                            std::span<const uint8_t>{np.path.data(), np.path_len},
+                            np.hash, r)
+                            .has_value());
+            }
         }
         for (const auto& info : pre_state) {
             AccountRow row{};
@@ -343,9 +353,17 @@ TEST_CASE("DB-backed check_root agrees for accounts without storage",
             REQUIRE(db->put_account(*w, info.addr, row).has_value());
         }
         for (const auto& np : sink.puts()) {
-            REQUIRE(db->put_node(*w, np.hash,
-                                 silkworm::ByteView{np.rlp.data(), np.rlp.size()})
-                        .has_value());
+            {
+                const silkworm::ByteView r{np.rlp.data(), np.rlp.size()};
+                REQUIRE(db->put_node(*w, np.hash, r).has_value());
+                // Also by position, or the path store starts empty and
+                // every read falls back to the hash table.
+                REQUIRE(db->put_node_at(
+                            *w, np.owner,
+                            std::span<const uint8_t>{np.path.data(), np.path_len},
+                            np.hash, r)
+                            .has_value());
+            }
         }
         REQUIRE(w->commit().has_value());
     }
@@ -371,9 +389,17 @@ TEST_CASE("DB-backed check_root agrees for accounts without storage",
             auto w = db2->begin_write();
             REQUIRE(w.has_value());
             for (const auto& np : sink.puts()) {
-                REQUIRE(db2->put_node(*w, np.hash,
-                                 silkworm::ByteView{np.rlp.data(), np.rlp.size()})
-                        .has_value());
+                {
+                const silkworm::ByteView r{np.rlp.data(), np.rlp.size()};
+                REQUIRE(db2->put_node(*w, np.hash, r).has_value());
+                // Also by position, or the path store starts empty and
+                // every read falls back to the hash table.
+                REQUIRE(db2->put_node_at(
+                            *w, np.owner,
+                            std::span<const uint8_t>{np.path.data(), np.path_len},
+                            np.hash, r)
+                            .has_value());
+            }
             }
             REQUIRE(w->commit().has_value());
         }
@@ -495,9 +521,17 @@ TEST_CASE("a witness assembled from the recorder reproduces the root",
         auto w = db->begin_write();
         REQUIRE(w.has_value());
         for (const auto& np : gsink.puts()) {
-            REQUIRE(db->put_node(*w, np.hash,
-                                 silkworm::ByteView{np.rlp.data(), np.rlp.size()})
-                        .has_value());
+            {
+                const silkworm::ByteView r{np.rlp.data(), np.rlp.size()};
+                REQUIRE(db->put_node(*w, np.hash, r).has_value());
+                // Also by position, or the path store starts empty and
+                // every read falls back to the hash table.
+                REQUIRE(db->put_node_at(
+                            *w, np.owner,
+                            std::span<const uint8_t>{np.path.data(), np.path_len},
+                            np.hash, r)
+                            .has_value());
+            }
         }
         for (const auto& info : initial) {
             AccountRow row{};

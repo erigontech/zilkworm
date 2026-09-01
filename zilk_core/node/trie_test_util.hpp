@@ -11,6 +11,7 @@
 #include <cstring>
 #include <map>
 #include <span>
+#include <string>
 #include <vector>
 
 #include <zilk_core/core/common_zz/mphf_builder.hpp>
@@ -66,6 +67,47 @@ inline evmc::bytes32 gridmpt_root(const LeafMap& leaves, bool* failed = nullptr)
     const auto root = trie.calc_root_from_updates({updates.data(), updates.size()});
     if (trie.failed() && failed != nullptr) *failed = true;
     return root;
+}
+
+//! Root plus the full (path -> node hash) map a fold produces, so a caller can
+//! compare *layout* and not only the root.
+inline evmc::bytes32 gridmpt_positions(const LeafMap& leaves,
+                                       std::map<std::string, evmc::bytes32>& out) {
+    if (leaves.empty()) return silkworm::kEmptyRoot;
+    auto prestate =
+        ::zilkworm::DirectState::build_blob_from_accounts({}, /*block_hashes=*/{},
+                                                         /*code_store=*/{});
+    std::vector<uint8_t> empty_nodes;
+    {
+        ::zilkworm::MphfBuilder<32> nb{::zilkworm::kMphfNodeStoreMagic,
+                                       ::zilkworm::kMphfMapVersion};
+        empty_nodes = std::move(nb).finalize();
+    }
+    ::zilkworm::DirectState direct{std::span<uint8_t>{prestate}, std::span<uint8_t>{empty_nodes}};
+
+    struct Sink final : ::zilkworm::NodeSink {
+        std::map<std::string, evmc::bytes32>* out;
+        void put(const evmc::bytes32&, std::span<const uint8_t> path, const evmc::bytes32& hash,
+                 silkworm::ByteView) override {
+            (*out)[std::string(path.begin(), path.end())] = hash;
+        }
+        void unlink(const evmc::bytes32&) override {}
+    } sink;
+    sink.out = &out;
+
+    std::vector<::zilkworm::TrieNodeFlat> updates;
+    updates.reserve(leaves.size());
+    for (const auto& [k, v] : leaves) {
+        auto& n = updates.emplace_back(k);
+        n.self_initial_len = 0;
+        n.ext_initial = {};
+        std::memcpy(n.buf, v.data(), v.size());
+        n.current_off = 0;
+        n.current_len = static_cast<uint8_t>(v.size());
+    }
+    ::zilkworm::GridMPT<true> trie{direct, silkworm::kEmptyRoot};
+    trie.set_node_sink(&sink);
+    return trie.calc_root_from_updates({updates.data(), updates.size()});
 }
 
 }  // namespace zilkworm::host::testutil

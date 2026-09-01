@@ -14,6 +14,10 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <bit>
+
+#include <span>
+
 #include <atomic>
 #include <filesystem>
 #include <map>
@@ -191,9 +195,17 @@ TEST_CASE("a chain of blocks keeps the flat state and the trie in agreement",
         auto w = db->begin_write();
         REQUIRE(w.has_value());
         for (const auto& np : gsink.puts()) {
-            REQUIRE(db->put_node(*w, np.hash,
-                                 silkworm::ByteView{np.rlp.data(), np.rlp.size()})
-                        .has_value());
+            {
+                const silkworm::ByteView r{np.rlp.data(), np.rlp.size()};
+                REQUIRE(db->put_node(*w, np.hash, r).has_value());
+                // Also by position, or the path store starts empty and
+                // every read falls back to the hash table.
+                REQUIRE(db->put_node_at(
+                            *w, np.owner,
+                            std::span<const uint8_t>{np.path.data(), np.path_len},
+                            np.hash, r)
+                            .has_value());
+            }
         }
         for (const auto& info : initial) {
             AccountRow row{};
@@ -267,6 +279,23 @@ TEST_CASE("a chain of blocks keeps the flat state and the trie in agreement",
         REQUIRE(res.missing_nodes == 0);
         REQUIRE(res.computed_root != evmc::bytes32{});
         block.state_root = res.computed_root;
+
+        // Every node this block read must have come from the path-keyed store.
+        //
+        // The hash-keyed table is still written, so a gap in the path store does
+        // not fail a block -- find_node_at silently falls through and gets the
+        // right answer by a slower route. That is exactly how a cross-block
+        // staleness stayed invisible through 49,400 mainnet blocks (unit 17
+        // §17.9). Asserting the fallback count is what makes the path store
+        // prove it is self-sufficient.
+        {
+            const auto& ns = s.node_source_stats();
+            INFO("block " << n << " node sources: path=" << ns.path_hits
+                          << " stale=" << ns.path_hash_bad
+                          << " hash_fallback=" << ns.hash_fallbacks);
+            CHECK(ns.path_hash_bad == 0);
+            CHECK(ns.hash_fallbacks == 0);
+        }
 
         auto ws = collect_write_set(s, sink, rc.computed_storage_roots(), block, EVMC_PRAGUE);
         ws.undo = project_undo(rec, ws);
@@ -520,3 +549,180 @@ TEST_CASE("unwind restores byte-identical state, twice", "[node][chain][reorg][s
 // byte-identical state, twice" covers directly. HostDb::node_link, node_unlink,
 // sweep and the gc table are unreferenced by the block path and can be deleted;
 // that is its own change.
+
+// Does the path-keyed store stay self-sufficient across a chain that actually
+// restructures the trie?
+//
+// Unit 17 §17.9: on mainnet, chained execution asked for storage nodes the path
+// store did not hold, at trie depths 6 and 11. It never failed a block, because
+// find_node_at falls through to the hash-keyed table and gets the right answer
+// by a slower route -- so the symptom is a nonzero fallback count, not a wrong
+// root, and nothing surfaced it.
+//
+// The existing chain test does not reproduce it: three slots and a single
+// deletion never restructure anything. This one churns a wide storage trie hard
+// enough to force branch collapses, extension merges and leaves moving between
+// depths, and asserts after every block that every node read came from its
+// position.
+TEST_CASE("a churning storage trie keeps the path store self-sufficient",
+          "[node][chain][unit17]") {
+    TempDb tmp{"churn"};
+    auto db = tmp.open();
+
+    // Slots spread by keccak, so a few hundred give a trie with real branching.
+    auto slot_n = [](uint32_t i) {
+        evmc::bytes32 s{};
+        for (int b = 0; b < 4; ++b) s.bytes[31 - static_cast<size_t>(b)] =
+            static_cast<uint8_t>(i >> (8 * b));
+        return s;
+    };
+    constexpr uint32_t kSlots = 400;
+    const auto owner = addr_of(2);
+
+    std::vector<DirectState::AccountInfo> initial;
+    for (uint8_t i = 1; i <= 3; ++i) {
+        DirectState::AccountInfo a{};
+        a.addr = addr_of(i);
+        a.account.nonce = i;
+        set_pod_balance(a.account, intx::uint256{1000u * i});
+        std::memcpy(a.account.code_hash, silkworm::kEmptyHash.bytes, 32);
+        std::memcpy(a.account.storage_root, silkworm::kEmptyRoot.bytes, 32);
+        initial.push_back(a);
+    }
+
+    evmc::bytes32 root{};
+    {
+        auto blob = DirectState::build_blob_from_accounts(initial, {}, {});
+        DirectState genesis{std::span<uint8_t>{blob.data(), blob.size()}};
+        REQUIRE(genesis.sanitize());
+        CollectingNodeSink gsink;
+        Account* pb = genesis.find_or_create_account(owner);
+        REQUIRE(pb != nullptr);
+        for (uint32_t i = 0; i < kSlots; ++i) {
+            genesis.set_storage_slot(owner, *pb, slot_n(i), word(1000 + i));
+            genesis.journal_slot_changed(owner, slot_n(i));
+        }
+        for (uint8_t i = 1; i <= 3; ++i) genesis.journal_address_changed(addr_of(i));
+        genesis.insert_header(header_at(0, silkworm::kEmptyRoot));
+
+        BlockHeader g = header_at(1, {});
+        g.parent_hash = header_at(0, silkworm::kEmptyRoot).hash();
+        RootChecker rc{genesis};
+        rc.set_node_sink(&gsink);
+        rc.retain_journal(true);
+        const auto res = rc.check(g, EVMC_PRAGUE);
+        REQUIRE(res.computed_root != evmc::bytes32{});
+        root = res.computed_root;
+
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        for (const auto& np : gsink.puts()) {
+            const silkworm::ByteView r{np.rlp.data(), np.rlp.size()};
+            REQUIRE(db->put_node(*w, np.hash, r).has_value());
+            REQUIRE(db->put_node_at(*w, np.owner,
+                                    std::span<const uint8_t>{np.path.data(), np.path_len},
+                                    np.hash, r)
+                        .has_value());
+        }
+        for (const auto& info : initial) {
+            AccountRow row{};
+            row.nonce = info.account.nonce;
+            row.balance = get_pod_balance(info.account);
+            if (info.addr == owner) row.storage_root = rc.computed_storage_roots().at(owner);
+            REQUIRE(db->put_account(*w, info.addr, row).has_value());
+        }
+        for (uint32_t i = 0; i < kSlots; ++i) {
+            REQUIRE(db->put_storage(*w, owner, slot_n(i), word(1000 + i)).has_value());
+        }
+        Meta m{};
+        m.head = 1;
+        m.head_hash = header_at(1, root).hash();
+        m.state_root = root;
+        REQUIRE(db->put_meta(*w, m).has_value());
+        REQUIRE(db->put_header(*w, 1, silkworm::Bytes{}).has_value());
+        REQUIRE(db->put_canonical(*w, 1, m.head_hash).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+
+    std::vector<evmc::bytes32> roots{root};
+    for (uint64_t n = 2; n <= 12; ++n) {
+        const BlockHeader parent = header_at(n - 1, roots.back());
+        BlockHeader block = header_at(n, {});
+        block.parent_hash = parent.hash();
+
+        auto empty_blob = DirectState::build_blob_from_accounts({}, {}, {});
+        DirectState s{std::span<uint8_t>{empty_blob.data(), empty_blob.size()}};
+        REQUIRE(s.sanitize());
+        auto r = db->begin_read();
+        REQUIRE(r.has_value());
+        DbHostBackend backend{*db, *r};
+        WitnessRecorder rec;
+        CollectingNodeSink sink;
+        s.attach_host(backend, rec);
+        s.insert_header(parent);
+
+        Account* pb = s.find_or_create_account(owner);
+        REQUIRE(pb != nullptr);
+        // Delete a strided run and insert a shifted one: deletions collapse
+        // branches and merge extensions, insertions split leaves back apart, so
+        // the shape changes rather than just the values.
+        for (uint32_t i = static_cast<uint32_t>(n); i < kSlots; i += 7) {
+            (void)s.read_storage(owner, slot_n(i));
+            s.set_storage_slot(owner, *pb, slot_n(i), evmc::bytes32{});
+            s.journal_slot_changed(owner, slot_n(i));
+        }
+        for (uint32_t i = 0; i < 40; ++i) {
+            const uint32_t k = kSlots + static_cast<uint32_t>(n) * 40 + i;
+            (void)s.read_storage(owner, slot_n(k));
+            s.set_storage_slot(owner, *pb, slot_n(k), word(7000 + k));
+            s.journal_slot_changed(owner, slot_n(k));
+        }
+        s.journal_address_changed(owner);
+
+        RootChecker rc{s};
+        rc.set_node_sink(&sink);
+        rc.retain_journal(true);
+        const auto res = rc.check(block, EVMC_PRAGUE);
+        INFO("block " << n);
+        REQUIRE(res.missing_nodes == 0);
+        REQUIRE(res.computed_root != evmc::bytes32{});
+        block.state_root = res.computed_root;
+
+        {
+            const auto& ns = s.node_source_stats();
+            INFO("block " << n << " sources: path=" << ns.path_hits
+                          << " stale=" << ns.path_hash_bad
+                          << " fallback=" << ns.hash_fallbacks);
+            CHECK(ns.path_hash_bad == 0);
+            CHECK(ns.hash_fallbacks == 0);
+        }
+
+        auto ws = collect_write_set(s, sink, rc.computed_storage_roots(), block, EVMC_PRAGUE);
+        ws.undo = project_undo(rec, ws);
+        r->abort();
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->commit_block(*w, ws).has_value());
+        REQUIRE(w->commit().has_value());
+        roots.push_back(res.computed_root);
+
+        // Seam D as an invariant: the storage_root the flat account row carries
+        // must be the root of the trie actually stored under that owner. If
+        // these drift, the next block descends a trie the store no longer holds
+        // and reads land on positions occupied by a different version -- which
+        // is precisely the "stale" symptom of unit 17 §17.9.
+        {
+            auto rr = db->begin_read();
+            REQUIRE(rr.has_value());
+            const auto row = db->get_account(*rr, owner);
+            REQUIRE(row.has_value());
+            const auto oh = std::bit_cast<evmc::bytes32>(
+                silkworm::keccak256(silkworm::ByteView{owner.bytes, 20}));
+            const auto root_row = db->get_node_at(*rr, oh, {});
+            INFO("block " << n << " flat storage_root "
+                          << silkworm::to_hex(row->storage_root));
+            REQUIRE(root_row.has_value());
+            CHECK(root_row->first == row->storage_root);
+        }
+    }
+}
