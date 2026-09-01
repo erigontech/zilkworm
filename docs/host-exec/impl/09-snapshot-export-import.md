@@ -408,6 +408,28 @@ contract's code is fetched by `keccak(code)`, which is a random read per account
 with code — on a QLC SATA drive. Sorting the code lookups, or emitting code from
 a cursor over the code table with a separate address→hash index, would remove it.
 
+### The round trip, measured on real chain data
+
+The 164 GB hoodi database at block 3,471,834, exported and re-imported:
+
+| | |
+|---|---|
+| export | 25m53s, 32.8 GB |
+| import | ~36 min, 163 GB |
+| accounts / slots / codes | 44,584,163 / 279,770,437 / 6,018,649 — all identical |
+| node rows | 442,060,022 |
+| state root | `2d7dca38…` **identical to the source** |
+
+What makes this worth more than the counts agreeing is that the root was
+reproduced by a completely different route than the one that produced it. The
+source database's root came from thousands of incremental GridMPT folds during
+block execution; the round trip's came from cursor scans, a dump, an external
+sort by keccak, and a HashBuilder bulk build. Two independent paths through the
+same state, the same 32 bytes.
+
+That validates the exporter, and it re-validates the importer against something
+other than an Erigon dump.
+
 ### Why it matters beyond cold start
 
 A companion mode — advance a database with `--catchup-el`, then use it as the
