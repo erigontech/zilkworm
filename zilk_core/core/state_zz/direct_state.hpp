@@ -825,10 +825,27 @@ DirectState::find_node_at(const evmc::bytes32& owner, std::span<const uint8_t> p
         std::string path_hex;
         path_hex.reserve(path.size());
         for (uint8_t nib : path) path_hex.push_back("0123456789abcdef"[nib & 0x0F]);
+        // Also report what this owner's trie actually roots to. The fold started
+        // from a storage_root taken from the flat account row; if the root row
+        // stored under the owner is a different node, flat state and the trie
+        // have diverged and every descent below it lands on the wrong version.
+        std::string stored_root = "none";
+        if (auto rr = db_->get_node_at(owner, {})) stored_root = silkworm::to_hex(rr->first);
+        // What the position actually holds, and how long its RLP is. If the
+        // found node is the one the PARENT position should hold, the paths are
+        // off by a level; if it is unrelated, the row is simply stale.
+        std::string found = "none";
+        size_t found_len = 0;
+        if (auto fr = db_->get_node_at(owner, path)) {
+            found = silkworm::to_hex(fr->first);
+            found_len = fr->second.size();
+        }
         sys_println(std::string{"{\"node_gap\":{\"row\":\""} +
                     (row_present ? "stale" : "absent") + "\",\"owner\":\"" + owner_hex +
                     "\",\"path\":\"" + path_hex + "\",\"want\":\"" +
-                    silkworm::to_hex(node_hash) + "\"}}");
+                    silkworm::to_hex(node_hash) + "\",\"owner_root_row\":\"" + stored_root +
+                    "\",\"found\":\"" + found + "\",\"found_len\":" +
+                    std::to_string(found_len) + "}}");
     }
     report_missing_node_(node_hash);
     return std::nullopt;

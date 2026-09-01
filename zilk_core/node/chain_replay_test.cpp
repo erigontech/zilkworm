@@ -726,3 +726,175 @@ TEST_CASE("a churning storage trie keeps the path store self-sufficient",
         }
     }
 }
+
+// Does an account's storage survive its own death?
+//
+// The remaining untested dimension for unit 17 §17.9. A storage trie is keyed by
+// owner = keccak(address), which does not change when an account is destroyed
+// and recreated at the same address -- CREATE2 makes that ordinary. Nothing
+// deletes a dead account's subtree, so the recreated account's trie shares a
+// namespace with rows from its predecessor, and any position the new trie does
+// not happen to overwrite still holds the old node.
+//
+// If that is the mainnet gap, this fails on the block after the recreation with
+// a stale position rather than an absent one.
+TEST_CASE("a destroyed and recreated account does not inherit stale storage rows",
+          "[node][chain][unit17]") {
+    TempDb tmp{"rebirth"};
+    auto db = tmp.open();
+
+    auto slot_n = [](uint32_t i) {
+        evmc::bytes32 s{};
+        for (int b = 0; b < 4; ++b)
+            s.bytes[31 - static_cast<size_t>(b)] = static_cast<uint8_t>(i >> (8 * b));
+        return s;
+    };
+    const auto victim = addr_of(2);
+    const auto bystander = addr_of(3);
+    constexpr uint32_t kSlots = 300;
+
+    std::vector<DirectState::AccountInfo> initial;
+    for (uint8_t i = 1; i <= 3; ++i) {
+        DirectState::AccountInfo a{};
+        a.addr = addr_of(i);
+        a.account.nonce = i;
+        set_pod_balance(a.account, intx::uint256{1000u * i});
+        std::memcpy(a.account.code_hash, silkworm::kEmptyHash.bytes, 32);
+        std::memcpy(a.account.storage_root, silkworm::kEmptyRoot.bytes, 32);
+        initial.push_back(a);
+    }
+
+    evmc::bytes32 root{};
+    {
+        auto blob = DirectState::build_blob_from_accounts(initial, {}, {});
+        DirectState g{std::span<uint8_t>{blob.data(), blob.size()}};
+        REQUIRE(g.sanitize());
+        CollectingNodeSink gs;
+        Account* pv = g.find_or_create_account(victim);
+        REQUIRE(pv != nullptr);
+        for (uint32_t i = 0; i < kSlots; ++i) {
+            g.set_storage_slot(victim, *pv, slot_n(i), word(2000 + i));
+            g.journal_slot_changed(victim, slot_n(i));
+        }
+        for (uint8_t i = 1; i <= 3; ++i) g.journal_address_changed(addr_of(i));
+        g.insert_header(header_at(0, silkworm::kEmptyRoot));
+        BlockHeader h = header_at(1, {});
+        h.parent_hash = header_at(0, silkworm::kEmptyRoot).hash();
+        RootChecker rc{g};
+        rc.set_node_sink(&gs);
+        rc.retain_journal(true);
+        const auto res = rc.check(h, EVMC_PRAGUE);
+        REQUIRE(res.computed_root != evmc::bytes32{});
+        root = res.computed_root;
+
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        for (const auto& np : gs.puts()) {
+            const silkworm::ByteView r{np.rlp.data(), np.rlp.size()};
+            REQUIRE(db->put_node(*w, np.hash, r).has_value());
+            REQUIRE(db->put_node_at(*w, np.owner,
+                                    std::span<const uint8_t>{np.path.data(), np.path_len},
+                                    np.hash, r)
+                        .has_value());
+        }
+        for (const auto& info : initial) {
+            AccountRow row{};
+            row.nonce = info.account.nonce;
+            row.balance = get_pod_balance(info.account);
+            if (info.addr == victim) row.storage_root = rc.computed_storage_roots().at(victim);
+            REQUIRE(db->put_account(*w, info.addr, row).has_value());
+        }
+        for (uint32_t i = 0; i < kSlots; ++i) {
+            REQUIRE(db->put_storage(*w, victim, slot_n(i), word(2000 + i)).has_value());
+        }
+        Meta m{};
+        m.head = 1;
+        m.head_hash = header_at(1, root).hash();
+        m.state_root = root;
+        REQUIRE(db->put_meta(*w, m).has_value());
+        REQUIRE(db->put_header(*w, 1, silkworm::Bytes{}).has_value());
+        REQUIRE(db->put_canonical(*w, 1, m.head_hash).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+
+    std::vector<evmc::bytes32> roots{root};
+    for (uint64_t n = 2; n <= 5; ++n) {
+        const BlockHeader parent = header_at(n - 1, roots.back());
+        BlockHeader block = header_at(n, {});
+        block.parent_hash = parent.hash();
+
+        auto empty_blob = DirectState::build_blob_from_accounts({}, {}, {});
+        DirectState s{std::span<uint8_t>{empty_blob.data(), empty_blob.size()}};
+        REQUIRE(s.sanitize());
+        auto r = db->begin_read();
+        REQUIRE(r.has_value());
+        DbHostBackend backend{*db, *r};
+        WitnessRecorder rec;
+        CollectingNodeSink sink;
+        s.attach_host(backend, rec);
+        s.insert_header(parent);
+
+        if (n == 2) {
+            // Destroy it. Every slot must be read first, or the undo journal and
+            // the trie update set are incomplete.
+            for (uint32_t i = 0; i < kSlots; ++i) (void)s.read_storage(victim, slot_n(i));
+            (void)s.get_balance(victim);
+            s.destruct(victim);
+            s.journal_address_changed(victim);
+            for (uint32_t i = 0; i < kSlots; ++i) s.journal_slot_changed(victim, slot_n(i));
+        } else if (n == 3) {
+            // Recreate at the same address with a different, smaller storage
+            // set. Same owner, so the predecessor's rows are still in place.
+            (void)s.get_balance(victim);
+            Account* pv = s.find_or_create_account(victim);
+            REQUIRE(pv != nullptr);
+            for (uint32_t i = 0; i < 20; ++i) {
+                const uint32_t k = 9000 + i;
+                (void)s.read_storage(victim, slot_n(k));
+                s.set_storage_slot(victim, *pv, slot_n(k), word(5000 + k));
+                s.journal_slot_changed(victim, slot_n(k));
+            }
+            s.journal_address_changed(victim);
+        } else {
+            // Keep touching the reborn account so later blocks descend its trie.
+            (void)s.get_balance(victim);
+            Account* pv = s.find_or_create_account(victim);
+            REQUIRE(pv != nullptr);
+            const uint32_t k = 9000 + static_cast<uint32_t>(n);
+            (void)s.read_storage(victim, slot_n(k));
+            s.set_storage_slot(victim, *pv, slot_n(k), word(6000 + n));
+            s.journal_slot_changed(victim, slot_n(k));
+            s.journal_address_changed(victim);
+        }
+        (void)s.get_balance(bystander);
+        s.set_balance(bystander, intx::uint256{n * 31});
+        s.journal_address_changed(bystander);
+
+        RootChecker rc{s};
+        rc.set_node_sink(&sink);
+        rc.retain_journal(true);
+        const auto res = rc.check(block, EVMC_PRAGUE);
+        INFO("block " << n);
+        REQUIRE(res.missing_nodes == 0);
+        REQUIRE(res.computed_root != evmc::bytes32{});
+        block.state_root = res.computed_root;
+
+        {
+            const auto& ns = s.node_source_stats();
+            INFO("block " << n << " sources: path=" << ns.path_hits
+                          << " stale=" << ns.path_hash_bad
+                          << " fallback=" << ns.hash_fallbacks);
+            CHECK(ns.path_hash_bad == 0);
+            CHECK(ns.hash_fallbacks == 0);
+        }
+
+        auto ws = collect_write_set(s, sink, rc.computed_storage_roots(), block, EVMC_PRAGUE);
+        ws.undo = project_undo(rec, ws);
+        r->abort();
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->commit_block(*w, ws).has_value());
+        REQUIRE(w->commit().has_value());
+        roots.push_back(res.computed_root);
+    }
+}

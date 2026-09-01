@@ -400,3 +400,47 @@ amplification of design §6.3.3 — but the gap has to be found first, and findi
 it means answering one question: at the moment a stale position is read, does the
 account's flat `storage_root` match the root of the trie actually stored under
 that owner? If not, the write set is updating one and not the other.
+
+
+## 17.10 Correction: the gap is real but rare, and it did not cause the failure
+
+§17.9 drew its conclusion from a database that had been advanced five blocks by a
+binary with the hash-keyed write removed, so nodes those blocks created existed
+only as path rows. That contamination came from the experiment itself, and
+reading it as a property of path keying was wrong.
+
+`z6m_import --unwind-to` rolled that database back to the verified import block —
+restoring the exact state root `f3f31fdd…` from the node undo journal, on real
+mainnet data, which is incidentally the strongest test that journal has had. The
+clean re-run says something different:
+
+| over 100 mainnet blocks | |
+|---|---|
+| reads served by position | **1,141,507** |
+| stale positions | **60** |
+| hash-keyed fallbacks | **69** |
+| blocks failed | **0** |
+
+So the gap is real — 69 in 1.14 M reads, 0.006% — but it is nothing like the
+outright breakage §17.9 described, and it was not what stopped the earlier run.
+The hash-keyed table still cannot be dropped, and the reason is now a specific,
+small thing to hunt rather than a structural doubt about path keying.
+
+What the unit tests in this round establish is that the common paths are sound:
+restructuring under churn, import-vs-fold layout agreement over 3,000 leaves,
+seam D after every block, and destroy/recreate at the same address all hold with
+zero fallbacks. Whatever produces those 60 positions is outside all four.
+
+## 17.11 The write fixes work
+
+Same 100 blocks, against the baseline in design §6.3.3:
+
+| | before | after |
+|---|---|---|
+| blocks/min | 4.80 | **7.89** |
+| MB written per block | 187.6 | **143.4** |
+
+Mainnet produces ~5.6 blocks a minute, so the node has gone from losing 0.8 a
+minute to gaining 2.3 — a catch-up that diverged now converges. The remaining
+amplification is still ~75x, and the largest single item left is the hash-keyed
+write, which §17.10's 60 stale positions currently block.

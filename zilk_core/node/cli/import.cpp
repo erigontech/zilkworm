@@ -23,6 +23,7 @@ void usage() {
         "  --tmp <dir>            sort spill directory (default <db>.tmp)\n"
         "  --sort-buffer-mb <n>   per sorter; FOUR are live at once (default 1024)\n"
         "  --page-size <n>        mdbx page size, fixed at creation (default 4096)\n"
+        "  --unwind-to <block>    roll the database back to <block> and exit\n"
         "\n"
         "Rebuilds every trie from flat state and refuses the import unless the\n"
         "computed state root equals the one the dump claims.\n");
@@ -31,6 +32,7 @@ void usage() {
 
 int main(int argc, char** argv) {
     std::string prefix, db_path, tmp;
+    uint64_t unwind_to = 0;
     size_t buf_mb = 1024;
     uint32_t page_size = 0;
     for (int i = 1; i < argc; ++i) {
@@ -47,10 +49,12 @@ int main(int argc, char** argv) {
         else if (a == "--tmp") tmp = next("--tmp");
         else if (a == "--sort-buffer-mb") buf_mb = std::stoul(next("--sort-buffer-mb"));
         else if (a == "--page-size") page_size = std::stoul(next("--page-size"));
+        else if (a == "--unwind-to") unwind_to = std::stoull(next("--unwind-to"));
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown argument: %s\n", a.c_str()); return 2; }
     }
-    if (prefix.empty() || db_path.empty()) { usage(); return 2; }
+    if (db_path.empty()) { usage(); return 2; }
+    if (prefix.empty() && unwind_to == 0) { usage(); return 2; }
     if (tmp.empty()) tmp = db_path + ".tmp";
 
     HostDb::Options dbo{};
@@ -59,6 +63,34 @@ int main(int argc, char** argv) {
     if (!db) {
         std::fprintf(stderr, "cannot open %s\n", db_path.c_str());
         return 1;
+    }
+
+    if (unwind_to != 0) {
+        // Rolling back rather than re-importing. The undo journal carries the
+        // flat rows and, since unit 17 §17.8, the superseded trie rows too, so a
+        // database advanced past a known-good point can be returned to it in
+        // seconds instead of hours.
+        auto txn = (*db)->begin_write();
+        if (!txn) {
+            std::fprintf(stderr, "cannot open a write transaction\n");
+            return 1;
+        }
+        const auto before = (*db)->get_meta(*txn).head;
+        if (auto r = (*db)->unwind_to(*txn, unwind_to); !r) {
+            std::fprintf(stderr, "unwind failed: error %d (retention is %u blocks)\n",
+                         static_cast<int>(r.error()), dbo.retention);
+            return 1;
+        }
+        const auto m = (*db)->get_meta(*txn);
+        if (auto r = txn->commit(); !r) {
+            std::fprintf(stderr, "commit failed\n");
+            return 1;
+        }
+        std::printf("unwound %llu -> %llu\nstate_root %s\n",
+                    static_cast<unsigned long long>(before),
+                    static_cast<unsigned long long>(m.head),
+                    silkworm::to_hex(silkworm::ByteView{m.state_root.bytes, 32}).c_str());
+        return 0;
     }
 
     ImportOptions io{};

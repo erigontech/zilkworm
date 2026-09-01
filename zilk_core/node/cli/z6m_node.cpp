@@ -253,6 +253,7 @@ int main(int argc, char** argv) {
             ho.port = static_cast<uint16_t>(std::stoi(catchup.substr(colon + 1)));
             ElFetch el{ho};
             uint64_t reported = 0;
+            uint64_t path_hits = 0, fallbacks = 0, stale = 0;
             while (g_stop == 0) {
                 auto peer = el.block_number();
                 if (!peer) {
@@ -294,11 +295,21 @@ int main(int argc, char** argv) {
                                  out.validation_error.c_str());
                     return;
                 }
+                // Where the trie reads came from. A nonzero fallback count means
+                // the path-keyed store did not answer on its own and the
+                // hash-keyed table covered for it -- the exact condition that
+                // stayed invisible for 49,400 blocks (unit 17 §17.9).
+                path_hits += out.node_path_hits;
+                fallbacks += out.node_hash_fallbacks;
+                stale += out.node_path_bad;
                 if (next_n - reported >= 100 || *peer - next_n < 4) {
                     reported = next_n;
-                    std::printf("catchup %llu / %llu\n",
+                    std::printf("catchup %llu / %llu  path=%llu stale=%llu fallback=%llu\n",
                                 static_cast<unsigned long long>(next_n),
-                                static_cast<unsigned long long>(*peer));
+                                static_cast<unsigned long long>(*peer),
+                                static_cast<unsigned long long>(path_hits),
+                                static_cast<unsigned long long>(stale),
+                                static_cast<unsigned long long>(fallbacks));
                     std::fflush(stdout);
                 }
             }
