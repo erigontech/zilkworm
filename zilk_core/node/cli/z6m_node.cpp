@@ -348,7 +348,19 @@ int main(int argc, char** argv) {
                 progressed();
                 if (cp.number - reported >= 50) {
                     reported = cp.number;
-                    std::printf("cl-catchup %llu\n", static_cast<unsigned long long>(cp.number));
+                    // Where node reads came from, not just how far we got. A
+                    // fallback is the path store missing a position the fold
+                    // asked for, answered from content instead -- which is the
+                    // one number that says whether the hash-keyed write can go
+                    // (unit 17 §17.12). It was never surfaced here, which is why
+                    // the gap it measures went unnoticed for as long as it did.
+                    const auto nr = engine.node_reads();
+                    std::printf("cl-catchup %llu  reads: %llu by position, %llu stale, "
+                                "%llu by hash\n",
+                                static_cast<unsigned long long>(cp.number),
+                                static_cast<unsigned long long>(nr.path_hits),
+                                static_cast<unsigned long long>(nr.path_bad),
+                                static_cast<unsigned long long>(nr.hash_fallbacks));
                     std::fflush(stdout);
                 }
             }

@@ -66,6 +66,25 @@ class EngineApi {
     //! ordinary forward execution. Taken under the pipeline lock.
     Result<void> unwind_locked(uint64_t block);
 
+    //! Where trie node reads came from, accumulated over every block this
+    //! process executed.
+    //!
+    //! This is the gate on dropping the hash-keyed write (unit 17 §17.12). A
+    //! fallback means the path store did not have a position the fold asked for
+    //! and the hash-keyed table answered instead -- so a run with fallbacks at
+    //! zero over thousands of blocks is direct evidence that the path store is
+    //! complete where execution actually goes, which sampling tries cannot give:
+    //! the damage lives in a handful of busy tries out of 44.6 million.
+    struct NodeReads {
+        uint64_t path_hits{0};
+        uint64_t path_bad{0};      //!< position held a different node
+        uint64_t hash_fallbacks{0};
+    };
+    NodeReads node_reads() const noexcept {
+        std::lock_guard lk{stats_mu_};
+        return reads_;
+    }
+
     uint64_t payloads_valid() const noexcept { return valid_; }
     uint64_t payloads_invalid() const noexcept { return invalid_; }
     uint64_t payloads_syncing() const noexcept { return syncing_; }
@@ -77,6 +96,11 @@ class EngineApi {
     std::mutex mu_;
     uint64_t valid_{0}, invalid_{0}, syncing_{0};
     std::optional<evmc::bytes32> wanted_head_{};
+    mutable std::mutex stats_mu_;
+    NodeReads reads_{};
+
+    //! Fold one block's node-source counters into the running totals.
+    void note_reads(const BlockPipeline::Outcome&);
 };
 
 }  // namespace zilkworm::host

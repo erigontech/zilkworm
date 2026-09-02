@@ -245,9 +245,18 @@ Result<Block> payload_to_block(std::string_view payload_json,
     return block;
 }
 
+void EngineApi::note_reads(const BlockPipeline::Outcome& o) {
+    std::lock_guard lk{stats_mu_};
+    reads_.path_hits += o.node_path_hits;
+    reads_.path_bad += o.node_path_bad;
+    reads_.hash_fallbacks += o.node_hash_fallbacks;
+}
+
 BlockPipeline::Outcome EngineApi::execute_locked(Block&& b) {
     std::lock_guard lk{mu_};
-    return pipe_.execute(std::move(b));
+    auto out = pipe_.execute(std::move(b));
+    note_reads(out);
+    return out;
 }
 
 BlockPipeline::HeadInfo EngineApi::head_locked() {
@@ -356,6 +365,7 @@ std::string EngineApi::handle(std::string_view body) {
             }
 
             auto out = pipe_.execute(std::move(*blk));
+            note_reads(out);
             switch (out.status) {
                 case BlockPipeline::Outcome::Status::kValid:
                     ++valid_;
