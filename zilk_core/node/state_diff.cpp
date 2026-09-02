@@ -597,7 +597,11 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
                 !x) {
                 return std::unexpected(x.error());
             }
-            if (auto x = db.put_node(*txn, np.hash, r); !x) return std::unexpected(x.error());
+            // Honour the database's own setting. A node running with the
+            // hash-keyed write off must not grow one back through a diff.
+            if (db.options().write_hash_nodes) {
+                if (auto x = db.put_node(*txn, np.hash, r); !x) return std::unexpected(x.error());
+            }
         }
     }
 

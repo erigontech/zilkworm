@@ -168,14 +168,19 @@ Result<ImportStats> import_witness(HostDb& db, const ExecutionWitness& w,
     auto txn = db.begin_write();
     if (!txn) return std::unexpected(txn.error());
 
-    for (const auto& [h, rlp] : nodes) {
-        if (auto r = db.put_node(*txn, h, rlp); !r) return std::unexpected(r.error());
+    // Only when the database still keeps a hash-keyed table. The comment below
+    // used to call these "the migration fallback"; with unit 17 §17.12 the
+    // migration is done, and seeding one here would quietly undo it.
+    if (db.options().write_hash_nodes) {
+        for (const auto& [h, rlp] : nodes) {
+            if (auto r = db.put_node(*txn, h, rlp); !r) return std::unexpected(r.error());
+        }
     }
     st.nodes = nodes.size();
 
     // Path-keyed rows (unit 17). Written by walking down from the state root so
-    // each node is placed at its real trie position; the flat hash-keyed rows
-    // above stay for now as the migration fallback.
+    // each node is placed at its real trie position. These are the store; the
+    // hash-keyed rows above are written only where one still exists.
     bool put_failed = false;
     zilkworm::witness::for_each_node(
         nodes, parent.state_root,
