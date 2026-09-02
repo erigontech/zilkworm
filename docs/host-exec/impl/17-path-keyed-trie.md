@@ -574,6 +574,26 @@ The evidence that cleared it:
 It is reversible by restarting without the flag, and the pre-heal database is
 kept, so the cost of being wrong is a restart rather than a resync.
 
+### What it bought
+
+Two 15-minute windows on the live hoodi node, `write_bytes` from `/proc/<pid>/io`
+divided by blocks executed:
+
+| | blocks | written | per block |
+|---|---|---|---|
+| hash-keyed write on | 66 | 607 MB | **9 MB** |
+| hash-keyed write off | 73 | 278 MB | **3 MB** |
+
+A third of the write volume, which is a much larger effect than block-size
+variation across ~70-block samples can account for, and `write_bytes` counts the
+log too — so the real ratio is if anything better than 3:1.
+
+Worth being clear about which resource this saved. The hash-keyed table was 851
+MB against `nodes_p`'s 130,982 MB, so it was never a storage problem; the sweep
+kept it to live nodes plus recent history. What it cost was a read-modify-write
+per node per block, and that is what went. Design §6.3.3's amplification figure
+should be re-measured against this.
+
 **The rows already there are frozen, not reclaimed.** `commit_block` skips
 `node_link` *and* `node_unlink` under the flag, so existing hash-keyed rows keep
 their refcounts forever, `gc` gets no new candidates, and `sweep` has nothing to
