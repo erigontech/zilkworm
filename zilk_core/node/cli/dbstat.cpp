@@ -15,6 +15,9 @@
 #include <string>
 
 #include <zilk_core/core/common/util.hpp>
+#include <vector>
+
+#include <zilk_core/core/rlp/decode.hpp>
 #include <zilk_core/node/host_db.hpp>
 
 using namespace zilkworm::host;
@@ -30,6 +33,12 @@ void usage() {
         "                     \"account\" for the account trie, path as nibbles\n"
         "                     (\"\" for the root, \"0a3\" for depth 3)\n"
         "  --undo <block>     summarise that block's undo record\n"
+        "  --walk <owner>     descend that trie from its root row, checking that\n"
+        "                     every parent's child reference is the node actually\n"
+        "                     stored at the child position; owner 32-byte hex or\n"
+        "                     \"account\". One transaction, so the answer is a\n"
+        "                     consistent snapshot rather than a tear across an\n"
+        "                     advancing node.\n"
         "\n"
         "With no extra flags: meta, plus whether the account trie's root position\n"
         "holds the root the meta names.\n");
@@ -39,6 +48,112 @@ std::string hex32(const evmc::bytes32& h) {
     return silkworm::to_hex(silkworm::ByteView{h.bytes, 32});
 }
 
+//! Descend `owner`'s trie breadth-first from its root row, checking every
+//! reference against the node actually stored at the child's position.
+//!
+//! This is the question §17.9 keeps asking in different disguises. A node row is
+//! keyed by position, and a reference is a hash; the two only agree if every
+//! write landed. When they disagree the fold still succeeds, because the
+//! hash-keyed table answers underneath -- so nothing fails and nothing is
+//! logged, and the disagreement accumulates invisibly.
+int walk_trie(const HostDb& db, const HostDb::Txn& txn, const evmc::bytes32& owner) {
+    auto root = db.get_node_at(txn, owner, {});
+    if (!root) {
+        std::printf("walk: no root row for this owner\n");
+        return 1;
+    }
+    struct Item {
+        std::vector<uint8_t> path;
+        evmc::bytes32 expect;
+    };
+    std::vector<Item> queue{{{}, root->first}};
+    size_t checked = 0, refs = 0, bad = 0, absent = 0, inlined = 0;
+    // Of the positions that came up empty or wrong, how many hold a node the
+    // hash-keyed table still has? That separates "the node was lost" from "the
+    // node exists and the path store has it filed somewhere else" -- and only
+    // the second is consistent with a restructure moving an unmodified subtree
+    // without telling the path store where it went.
+    size_t absent_in_hash = 0, stale_in_hash = 0;
+
+    while (!queue.empty()) {
+        const Item it = std::move(queue.back());
+        queue.pop_back();
+        auto row = db.get_node_at(txn, owner, {it.path.data(), it.path.size()});
+        std::string ph;
+        for (uint8_t n : it.path) ph.push_back("0123456789abcdef"[n & 0x0F]);
+        if (!row) {
+            ++absent;
+            if (db.get_node(txn, it.expect)) ++absent_in_hash;
+            if (absent <= 8) {
+                std::printf("  ABSENT  /%s  expected %s\n", ph.c_str(), hex32(it.expect).c_str());
+            }
+            continue;
+        }
+        ++checked;
+        if (row->first != it.expect) {
+            ++bad;
+            if (db.get_node(txn, it.expect)) ++stale_in_hash;
+            if (bad <= 8) {
+                std::printf("  STALE   /%s  parent wants %s, row holds %s (%zu bytes)\n",
+                            ph.c_str(), hex32(it.expect).c_str(), hex32(row->first).c_str(),
+                            row->second.size());
+            }
+            continue;  // below a stale node the positions mean nothing
+        }
+        // Decode just enough to find child references: a 17-item branch, or a
+        // 2-item extension whose value is a hash.
+        std::vector<silkworm::ByteView> items;
+        {
+            silkworm::ByteView v{row->second};
+            auto h = silkworm::rlp::decode_header(v);
+            if (!h || !h->list) continue;
+            while (!v.empty()) {
+                auto ih = silkworm::rlp::decode_header(v);
+                if (!ih) break;
+                if (ih->payload_length > v.size()) break;
+                items.emplace_back(v.data(), ih->payload_length);
+                v.remove_prefix(ih->payload_length);
+                if (items.size() > 17) { items.clear(); break; }
+            }
+        }
+        if (items.size() == 17) {
+            for (size_t i = 0; i < 16; ++i) {
+                if (items[i].empty()) continue;
+                ++refs;
+                if (items[i].size() != 32) { ++inlined; continue; }
+                Item child{};
+                child.path = it.path;
+                child.path.push_back(static_cast<uint8_t>(i));
+                std::memcpy(child.expect.bytes, items[i].data(), 32);
+                queue.push_back(std::move(child));
+            }
+        } else if (items.size() == 2) {
+            // Extension: first item is the hex-prefix path, second the child.
+            if (items[1].size() != 32 || items[0].empty()) { ++inlined; continue; }
+            const uint8_t first = items[0][0];
+            if ((first & 0x20) != 0) continue;  // leaf, not an extension
+            ++refs;
+            Item child{};
+            child.path = it.path;
+            const bool odd = (first & 0x10) != 0;
+            if (odd) child.path.push_back(static_cast<uint8_t>(first & 0x0F));
+            for (size_t i = 1; i < items[0].size(); ++i) {
+                child.path.push_back(static_cast<uint8_t>(items[0][i] >> 4));
+                child.path.push_back(static_cast<uint8_t>(items[0][i] & 0x0F));
+            }
+            std::memcpy(child.expect.bytes, items[1].data(), 32);
+            queue.push_back(std::move(child));
+        }
+    }
+    std::printf("walk: %zu positions checked, %zu references, %zu stale, %zu absent, "
+                "%zu inlined-or-short\n",
+                checked, refs, bad, absent, inlined);
+    std::printf("      of those: %zu/%zu absent and %zu/%zu stale had the wanted node in the\n"
+                "      hash-keyed table -- present, but not where the path store says\n",
+                absent_in_hash, absent, stale_in_hash, bad);
+    return (bad != 0 || absent != 0) ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -46,6 +161,8 @@ int main(int argc, char** argv) {
     bool want_node = false;
     uint64_t undo_block = 0;
     bool want_undo = false;
+    std::string walk_arg;
+    bool want_walk = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -54,6 +171,9 @@ int main(int argc, char** argv) {
             owner_arg = argv[++i];
             path_arg = argv[++i];
             want_node = true;
+        } else if (a == "--walk" && i + 1 < argc) {
+            walk_arg = argv[++i];
+            want_walk = true;
         } else if (a == "--undo" && i + 1 < argc) {
             undo_block = std::stoull(argv[++i]);
             want_undo = true;
@@ -77,7 +197,7 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(m.head), hex32(m.head_hash).c_str(),
                 hex32(m.state_root).c_str());
 
-    if (!want_node && !want_undo) {
+    if (!want_node && !want_undo && !want_walk) {
         // The account trie's root position against the root the meta names. If
         // these differ, every fold from here descends into a different version
         // of the trie than the one the head claims.
@@ -97,6 +217,19 @@ int main(int argc, char** argv) {
         std::printf("           the meta's root is%s in the hash-keyed table\n",
                     in_hash ? "" : " NOT");
         return 1;
+    }
+
+    if (want_walk) {
+        evmc::bytes32 owner{};
+        if (walk_arg != "account") {
+            const auto b = silkworm::from_hex(walk_arg);
+            if (!b || b->size() != 32) {
+                std::fprintf(stderr, "owner must be 32-byte hex or \"account\"\n");
+                return 2;
+            }
+            std::memcpy(owner.bytes, b->data(), 32);
+        }
+        return walk_trie(**db, *txn, owner);
     }
 
     if (want_node) {
@@ -122,7 +255,7 @@ int main(int argc, char** argv) {
         }
         std::printf("node@%s/%s  %s (%zu bytes)\n  rlp %s\n", owner_arg.c_str(), path_arg.c_str(),
                     hex32(row->first).c_str(), row->second.size(),
-                    row->second.size() <= 128 ? silkworm::to_hex(row->second).c_str() : "(large)");
+                    row->second.size() <= 1024 ? silkworm::to_hex(row->second).c_str() : "(large)");
     }
 
     if (want_undo) {
