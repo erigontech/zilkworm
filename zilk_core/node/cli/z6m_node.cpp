@@ -239,6 +239,23 @@ int main(int argc, char** argv) {
             ClFetch cl{ho};
             uint64_t slot = 0;
             uint64_t reported = 0;
+            // Every branch below that waits used to wait silently, and three of
+            // them can wait forever. A backfill that stops has spent two
+            // debugging sessions being mistaken for a backfill that is slow, so
+            // each stall now says what it is waiting for -- once when it starts,
+            // not once per retry.
+            const char* stalled_on = nullptr;
+            uint64_t stall_head = 0;
+            auto stall = [&](const char* why, uint64_t at, int seconds) {
+                if (stalled_on != why || stall_head != at) {
+                    stalled_on = why;
+                    stall_head = at;
+                    std::fprintf(stderr, "cl-catchup: at %llu, waiting: %s\n",
+                                 static_cast<unsigned long long>(at), why);
+                }
+                std::this_thread::sleep_for(std::chrono::seconds(seconds));
+            };
+            auto progressed = [&] { stalled_on = nullptr; };
 
             while (g_stop == 0) {
                 const auto h = engine.head_locked();
@@ -251,13 +268,12 @@ int main(int argc, char** argv) {
                 if (slot == 0) {
                     auto s = cl.slot_for_block(h.number + 1);
                     if (!s) {
-                        std::fprintf(stderr, "cl-catchup: cannot reach the CL\n");
-                        std::this_thread::sleep_for(std::chrono::seconds(6));
+                        stall("the CL is not answering", h.number, 6);
                         continue;
                     }
                     if (!s->has_value()) {
-                        // We are at or ahead of the CL head; newPayload has it.
-                        std::this_thread::sleep_for(std::chrono::seconds(4));
+                        // At or ahead of the CL head: newPayload has it from here.
+                        stall("nothing past our head on the CL yet", h.number, 4);
                         continue;
                     }
                     slot = **s;
@@ -269,7 +285,20 @@ int main(int argc, char** argv) {
 
                 auto got = cl.payload_at_slot(slot);
                 if (!got) {
-                    std::this_thread::sleep_for(std::chrono::seconds(4));
+                    // Not an empty slot -- that is the has_value() case below.
+                    // This is the CL refusing, and the refusal that matters is
+                    // HTTP 500: it rebuilds payloads by asking ITS execution
+                    // client, and when that client is this node the request is
+                    // circular and will never succeed. Say which, and re-locate
+                    // rather than asking the same slot forever.
+                    if (cl.last_status() == 500) {
+                        stall("the CL cannot rebuild that payload (its execution "
+                              "client is us, and we do not have the block)",
+                              h.number, 15);
+                    } else {
+                        stall("the CL request failed", h.number, 4);
+                    }
+                    slot = 0;
                     continue;
                 }
                 if (!got->has_value()) {
@@ -279,9 +308,12 @@ int main(int argc, char** argv) {
                 const auto& cp = **got;
                 if (cp.parent_hash != h.hash) {
                     // Lost our place: a reorg, or newPayload advanced the head
-                    // past us. Re-locate rather than guess.
+                    // past us. Re-locate rather than guess -- but say so, because
+                    // this one can also mean we are on a branch the CL abandoned
+                    // and nothing here can get us off it.
+                    stall("the next block's parent is not our head (reorg, or the "
+                          "Engine API moved us)", h.number, 2);
                     slot = 0;
-                    std::this_thread::sleep_for(std::chrono::seconds(2));
                     continue;
                 }
 
@@ -305,6 +337,7 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 ++slot;
+                progressed();
                 if (cp.number - reported >= 50) {
                     reported = cp.number;
                     std::printf("cl-catchup %llu\n", static_cast<unsigned long long>(cp.number));
