@@ -19,8 +19,6 @@
 
 namespace zilkworm::host {
 
-using ::silkworm::FlatHashSet;
-
 class CollectingNodeSink final : public ::zilkworm::NodeSink {
   public:
     void put(const evmc::bytes32& owner, std::span<const uint8_t> path,
@@ -50,10 +48,7 @@ class CollectingNodeSink final : public ::zilkworm::NodeSink {
         // is the final value. So a repeat overwrites in place rather than being
         // dropped or appended.
         const auto [it, fresh] = pos_index_.try_emplace(std::move(key), puts_.size());
-        if (fresh) {
-            ++distinct_positions_;
-            puts_.emplace_back();
-        }
+        if (fresh) puts_.emplace_back();
         // MUST copy. encode_line returns a reference to a shared static buffer
         // that the next fold overwrites (trie_zz/rlp_sw.hpp:87,166); holding the
         // view would be a use-after-free that looks like trie corruption.
@@ -78,11 +73,10 @@ class CollectingNodeSink final : public ::zilkworm::NodeSink {
         unlinks_.clear();
         pos_index_.clear();
         put_calls_ = 0;
-        distinct_positions_ = 0;
     }
 
-    //! Distinct positions this block writes, which is now puts_.size().
-    size_t distinct_positions() const noexcept { return distinct_positions_; }
+    //! Distinct positions this block writes: one row each, by construction.
+    size_t distinct_positions() const noexcept { return puts_.size(); }
     //! Total emissions, before either dedup.
     size_t put_calls() const noexcept { return put_calls_; }
 
@@ -92,7 +86,6 @@ class CollectingNodeSink final : public ::zilkworm::NodeSink {
     //! Position key -> index into puts_, so a repeat overwrites its own row.
     silkworm::FlatHashMap<std::string, size_t> pos_index_;
     size_t put_calls_{0};
-    size_t distinct_positions_{0};
 };
 
 }  // namespace zilkworm::host

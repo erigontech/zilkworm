@@ -809,9 +809,12 @@ DirectState::find_node_at(const evmc::bytes32& owner, std::span<const uint8_t> p
         // would feed the fold a node it did not ask for.
         ++node_src_.path_hash_bad;
         row_present = true;
-        // Log the shape of the first few. These are rare (0.006% of reads) and
-        // never fail a block, because the hash-keyed table answers underneath --
-        // so without this they leave no trace at all.
+        // Log the shape of the first few. Historically these were masked by the
+        // hash-keyed fallback below and left no trace but this counter; that
+        // silence is how §17.9 survived 284k stale positions. On a database
+        // without the hash table a stale row fails the block instead, so today
+        // this log is the difference between a failure that names its position
+        // and one that does not.
         if (node_src_.path_hash_bad <= 64) {
             std::string ph;
             ph.reserve(path.size());

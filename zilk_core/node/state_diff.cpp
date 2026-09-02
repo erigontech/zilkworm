@@ -393,7 +393,8 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
     if (!txn) return std::unexpected(txn.error());
 
     // Snapshot the prior values of every key the diff touches.
-    for (const auto& [addr, row] : new_accounts) {
+    auto capture = [&](const evmc::address& addr) {
+        if (touched.count(addr)) return;
         Before b{};
         if (auto cur = db.get_account(*txn, addr)) {
             b.existed = true;
@@ -403,22 +404,10 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
             b.storage_root = silkworm::kEmptyRoot;
         }
         touched.emplace(addr, b);
-    }
-    for (const auto& entry : new_slots) {
-        const auto& addr = std::get<0>(entry);
-        const auto& slot = std::get<1>(entry);
-        const auto& value = std::get<2>(entry);
-        if (!touched.count(addr)) {
-            Before b{};
-            if (auto cur = db.get_account(*txn, addr)) {
-                b.existed = true;
-                b.row = *cur;
-                b.storage_root = cur->storage_root;
-            } else {
-                b.storage_root = silkworm::kEmptyRoot;
-            }
-            touched.emplace(addr, b);
-        }
+    };
+    for (const auto& [addr, row] : new_accounts) capture(addr);
+    for (const auto& [addr, slot, value] : new_slots) {
+        capture(addr);
         const auto old = db.get_storage(*txn, addr, slot);
         slot_changes[addr][slot] = {old ? *old : evmc::bytes32{}, value};
     }

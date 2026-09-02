@@ -985,14 +985,12 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
 
             if (auto r = put_node_at(t, np->owner, path, np->hash, rlp); !r) return r;
 
-            // Still written, and not only for reorgs. Removing it broke chained
-            // execution on a freshly imported, root-verified database: six
-            // blocks in, a storage-trie descent asked for a node the path store
-            // did not hold, and the diagnostic said the position was STALE
-            // rather than absent -- it held a node from a different version of
-            // that trie. So the path store has a cross-block consistency gap
-            // that this table has been masking, and the gap is the thing to fix
-            // before this write can go. See docs/host-exec/impl/17 §17.9.
+            // Optional since §17.12 resolved the gap this table was masking
+            // (the sink deduped by hash, so two positions sharing a node got
+            // one row). With the write on, the table is a content-addressed
+            // fallback for reads the path store gets wrong; with it off, such
+            // a read fails, which is the point. The measured cost of keeping
+            // it is 3x the write volume per block.
             if (opts_.write_hash_nodes) {
                 if (auto r = node_link(t, np->hash, rlp); !r) return r;
             }
