@@ -66,6 +66,11 @@ class ClFetch {
     //! normal and are skipped by walking forward.
     Result<std::optional<ClPayload>> payload_at_slot(uint64_t slot);
 
+    //! HTTP status of the last beacon request. 404 means an empty slot; 500 on
+    //! this stack means the CL could not rebuild the payload because its own
+    //! execution client is the node doing the asking.
+    int last_status() const noexcept { return http_.last_status(); }
+
   private:
     Result<std::string> get(const std::string& path);
     Result<std::optional<ClPayload>> fetch(const std::string& id);

@@ -3,6 +3,8 @@
 
 #include "http_client.hpp"
 
+#include <cstdlib>
+
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -223,7 +225,12 @@ Result<std::string> HttpClient::request(std::string_view head, std::string_view 
             if (attempt == 0) continue;
             return std::unexpected(headers.error());
         }
-        if (headers->find(" 200") == std::string::npos) {
+        // "HTTP/1.1 <code> <reason>" -- the code starts after the first space.
+        last_status_ = 0;
+        if (const auto sp = headers->find(' '); sp != std::string::npos) {
+            last_status_ = std::atoi(headers->c_str() + sp + 1);
+        }
+        if (last_status_ != 200) {
             close();
             return std::unexpected(Error::kUpstream);
         }

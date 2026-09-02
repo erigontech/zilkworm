@@ -43,7 +43,14 @@ void usage() {
         "      the oldest the peer can serve; without --to, its head.\n"
         "\n"
         "  range --peer <host:port>\n"
-        "      What range that peer can serve.\n");
+        "      What range that peer can serve.\n"
+        "\n"
+        "A diff spans the serving node's undo journal, so it reaches back exactly\n"
+        "as far as that node's --retention. At the default 512 and 12s slots that\n"
+        "is under two hours; bridging a base snapshot that is a day old wants\n"
+        "either a serving node with a larger retention, or several diffs applied\n"
+        "in sequence -- each one checks the head and root it starts from, so a\n"
+        "chain of them verifies itself.\n");
 }
 
 std::string hex_u64(uint64_t v) {
@@ -157,7 +164,23 @@ int cmd_fetch(const std::string& peer, const std::string& out, uint64_t from, ui
                 static_cast<unsigned long long>(from), static_cast<unsigned long long>(to));
 
     auto prep = call(c, "z6m_stateDiffPrepare", json::array({hex_u64(from), hex_u64(to)}));
-    if (!prep) return 1;
+    if (!prep) {
+        // The window moves while we talk to it: a node executing blocks retires
+        // undo records from the back, and a range that was servable when we
+        // asked can be gone by the time we request it. Re-read the range and try
+        // once more rather than making the caller do it.
+        auto again = call(c, "z6m_stateDiffRange", json::array());
+        if (!again) return 1;
+        const uint64_t e2 = from_hex_u64((*again)["earliest"]);
+        const uint64_t h2 = from_hex_u64((*again)["head"]);
+        if (e2 >= h2 || e2 <= from) return 1;
+        std::printf("range moved to %llu..%llu while we asked; retrying\n",
+                    static_cast<unsigned long long>(e2), static_cast<unsigned long long>(h2));
+        from = e2;
+        if (to < from || to > h2) to = h2;
+        prep = call(c, "z6m_stateDiffPrepare", json::array({hex_u64(from), hex_u64(to)}));
+        if (!prep) return 1;
+    }
     const std::string id = (*prep)["id"].get<std::string>();
     std::printf("prepared %s  from_root %s  to_root %s\n", id.c_str(),
                 (*prep)["fromStateRoot"].get<std::string>().c_str(),

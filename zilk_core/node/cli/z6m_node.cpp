@@ -41,6 +41,12 @@ void usage() {
         "  --authrpc-port <n>     Engine API port (default 8551)\n"
         "  --authrpc-addr <ip>    bind address (default 127.0.0.1)\n"
         "  --workers <n>          request workers (default 4)\n"
+        "  --retention <n>        blocks of undo journal, witnesses and headers\n"
+        "                         kept (default 512). This is also how far back\n"
+        "                         --diff-port can serve: a diff is built from the\n"
+        "                         undo journal, so a peer bridging a gap of N\n"
+        "                         blocks needs a serving node whose retention\n"
+        "                         covers N.\n"
         "  --no-witness           do not emit an MFBD per block\n"
         "  --diff-port <n>        serve state diffs to other nodes on this port\n"
         "                         (0 = off, the default)\n"
@@ -59,6 +65,7 @@ int main(int argc, char** argv) {
     uint16_t port = 8551;
     size_t workers = 4;
     bool emit_witness = true;
+    uint32_t retention = 0;  // 0 = the database default
     std::string catchup, catchup_cl, diff_addr{"127.0.0.1"}, diff_cache;
     uint16_t diff_port = 0;
 
@@ -76,6 +83,7 @@ int main(int argc, char** argv) {
         else if (a == "--authrpc-port") port = static_cast<uint16_t>(std::stoi(next("--authrpc-port")));
         else if (a == "--authrpc-addr") addr = next("--authrpc-addr");
         else if (a == "--workers") workers = static_cast<size_t>(std::stoul(next("--workers")));
+        else if (a == "--retention") retention = static_cast<uint32_t>(std::stoul(next("--retention")));
         else if (a == "--no-witness") emit_witness = false;
         else if (a == "--diff-port") diff_port = static_cast<uint16_t>(std::stoi(next("--diff-port")));
         else if (a == "--diff-addr") diff_addr = next("--diff-addr");
@@ -101,6 +109,7 @@ int main(int argc, char** argv) {
     }
 
     HostDb::Options dbo{};
+    if (retention != 0) dbo.retention = retention;
     auto db = HostDb::open(db_path, dbo);
     if (!db) {
         std::fprintf(stderr, "cannot open %s\n", db_path.c_str());

@@ -151,10 +151,16 @@ Result<std::string> ClFetch::get(const std::string& path) { return http_.get(pat
 Result<std::optional<ClPayload>> ClFetch::fetch(const std::string& id) {
     auto raw = get("/eth/v2/beacon/blocks/" + id);
     if (!raw) {
-        // A 404 is an empty slot, which is ordinary. The client cannot tell us
-        // apart from a transport failure, so both retry -- an empty slot simply
-        // stays empty and the caller moves on.
-        return std::optional<ClPayload>{};
+        // 404 is an empty slot: ordinary, and the caller steps forward.
+        // Anything else is not, and must not be reported as one. A 500 here is
+        // the CL saying it cannot rebuild that payload -- which on this stack
+        // means it asked ITS execution client, and its execution client is us,
+        // and we do not have the block we are trying to fetch. Reporting that as
+        // an empty slot walks the probe budget out one slot at a time and then
+        // claims we are at the chain head, which is how a backfill spends ten
+        // minutes doing nothing without a word.
+        if (last_status() == 404) return std::optional<ClPayload>{};
+        return std::unexpected(Error::kUpstream);
     }
     json doc;
     try {
@@ -219,7 +225,10 @@ Result<std::optional<uint64_t>> ClFetch::slot_for_block(uint64_t number) {
         ++slot;
         if (slot > head_slot) return std::optional<uint64_t>{};
     }
-    return std::optional<uint64_t>{};
+    // Out of probes. NOT the same as "at or ahead of the head", which is what
+    // this used to return -- the caller reads that as "nothing to do" and sleeps
+    // in a loop forever. Say we failed instead.
+    return std::unexpected(Error::kUpstream);
 }
 
 Result<std::optional<ClPayload>> ClFetch::payload_at_slot(uint64_t slot) {
