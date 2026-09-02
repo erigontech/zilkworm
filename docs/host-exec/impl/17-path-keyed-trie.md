@@ -549,3 +549,27 @@ its own export to rebuild every trie from flat state (`hoodi-selfheal.sh` — a
 repair rather than a resync, since flat state was never the part that was wrong),
 walk to confirm zero, then flip the flag. `z6m_dbstat --walk` is the gate on that
 last step and it is a real gate.
+
+### The write is off
+
+Running with `--no-hash-nodes` from block 3543591 on hoodi.
+
+What made it safe to try, beyond the counter: every node read under `HOST_EXEC`
+goes through `fetch_child_`, which builds the position from `path_to` and calls
+`find_node_at`. The two remaining hash-only call sites — one in `grid_mpt.cpp`,
+one in `fold_unfold.hpp` — are both inside `#else` branches for the guest path,
+which reads an in-memory node store and never touches the database. So there is
+no read left without a position to try first, and the only route to a hash
+lookup is a `path_to` failure, which is a defect that should fail loudly rather
+than be answered by content.
+
+The evidence that cleared it:
+
+- the import writes **no** hash-keyed rows at all, so the entire catch-up after
+  the self-heal already ran with no fallback available;
+- ~250,000 position reads, 0 stale, 0 by hash;
+- the trie that carried 64 stale and 211 absent walks clean;
+- the mechanism is understood and has a reproduction test.
+
+It is reversible by restarting without the flag, and the pre-heal database is
+kept, so the cost of being wrong is a restart rather than a resync.
