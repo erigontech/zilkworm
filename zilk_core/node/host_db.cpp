@@ -988,6 +988,16 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
     return put_meta(t, m);  // written last: a torn read sees the old head
 }
 
+Result<UndoRecord> HostDb::get_undo(const Txn& t, uint64_t block) const {
+    uint8_t kb[8];
+    put_be64(block, kb);
+    MDBX_val k = val(kb, 8), v{};
+    if (mdbx_get(t.raw(), undo_, &k, &v) != MDBX_SUCCESS) {
+        return std::unexpected(Error::kNotFound);
+    }
+    return decode_undo(view(v));
+}
+
 Result<void> HostDb::unwind_to(Txn& t, uint64_t target) {
     Meta m = get_meta(t);
     if (target > m.head) return std::unexpected(Error::kBadPayload);

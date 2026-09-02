@@ -5,6 +5,8 @@
 // API, with no second EL involved. See docs/host-exec/impl/11.
 
 #include <csignal>
+#include <filesystem>
+#include <optional>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -12,6 +14,7 @@
 
 #include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
+#include <zilk_core/node/diff_api.hpp>
 #include <zilk_core/node/engine_api.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/cl_fetch.hpp>
@@ -39,6 +42,11 @@ void usage() {
         "  --authrpc-addr <ip>    bind address (default 127.0.0.1)\n"
         "  --workers <n>          request workers (default 4)\n"
         "  --no-witness           do not emit an MFBD per block\n"
+        "  --diff-port <n>        serve state diffs to other nodes on this port\n"
+        "                         (0 = off, the default)\n"
+        "  --diff-addr <ip>       bind address for the diff API (default 127.0.0.1)\n"
+        "  --diff-cache <path>    where prepared diffs are materialised\n"
+        "                         (default <db>/../diffcache)\n"
         "\n"
         "No TLS. The Engine API is expected on loopback; put a terminator in\n"
         "front of it if it must not be.\n");
@@ -51,7 +59,8 @@ int main(int argc, char** argv) {
     uint16_t port = 8551;
     size_t workers = 4;
     bool emit_witness = true;
-    std::string catchup, catchup_cl;
+    std::string catchup, catchup_cl, diff_addr{"127.0.0.1"}, diff_cache;
+    uint16_t diff_port = 0;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -68,6 +77,9 @@ int main(int argc, char** argv) {
         else if (a == "--authrpc-addr") addr = next("--authrpc-addr");
         else if (a == "--workers") workers = static_cast<size_t>(std::stoul(next("--workers")));
         else if (a == "--no-witness") emit_witness = false;
+        else if (a == "--diff-port") diff_port = static_cast<uint16_t>(std::stoi(next("--diff-port")));
+        else if (a == "--diff-addr") diff_addr = next("--diff-addr");
+        else if (a == "--diff-cache") diff_cache = next("--diff-cache");
         else if (a == "--catchup-el") catchup = next("--catchup-el");
         else if (a == "--catchup-cl") catchup_cl = next("--catchup-cl");
         else if (a == "-h" || a == "--help") { usage(); return 0; }
@@ -146,6 +158,31 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("engine api on %s:%u (jwt required)\n", addr.c_str(), server.port());
+
+    // The diff API gets its own port and no JWT. It serves state a peer could
+    // also get by syncing, so it is not privileged the way the Engine API is --
+    // but it does read the disk and pin files, so it stays off unless asked for
+    // and on loopback unless bound elsewhere deliberately.
+    std::optional<DiffApi> diff_api;
+    std::optional<HttpServer> diff_server;
+    if (diff_port != 0) {
+        DiffApiConfig dc{};
+        dc.cache_dir = diff_cache.empty()
+                           ? std::filesystem::path{db_path}.parent_path() / "diffcache"
+                           : std::filesystem::path{diff_cache};
+        diff_api.emplace(**db, dc);
+        ServerConfig dsc{};
+        dsc.host = diff_addr;
+        dsc.port = diff_port;
+        dsc.workers = 2;
+        diff_server.emplace(dsc, [&diff_api](std::string_view b) { return diff_api->handle(b); });
+        if (auto r = diff_server->start(); !r) {
+            std::fprintf(stderr, "cannot bind diff api on %s:%u\n", diff_addr.c_str(), diff_port);
+            return 1;
+        }
+        std::printf("state diff api on %s:%u (cache %s)\n", diff_addr.c_str(),
+                    diff_server->port(), dc.cache_dir.c_str());
+    }
     std::fflush(stdout);
 
     std::signal(SIGINT, on_signal);

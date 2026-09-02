@@ -28,6 +28,9 @@
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/core/types_zz/account.hpp>
 #include <zilk_core/node/snapshot_import.hpp>
+#include <nlohmann/json.hpp>
+
+#include <zilk_core/node/diff_api.hpp>
 #include <zilk_core/node/state_diff.hpp>
 #include <zilk_core/node/trie_test_util.hpp>
 
@@ -35,6 +38,7 @@ using namespace zilkworm::host;
 using silkworm::ByteView;
 using silkworm::Bytes;
 using zilkworm::Account;
+using nlohmann::json;
 
 namespace {
 
@@ -323,6 +327,124 @@ World advance(const World& base) {
     return w;
 }
 
+//! Commit real blocks -- write set, undo journal, header, canonical, meta --
+//! so export_diff has a journal to read. The trie is not folded here; the
+//! header of each block carries the root the flat state really has, which is
+//! the anchor a receiver checks its own fold against.
+World advance_blocks(HostDb& db, World w, uint64_t from, uint64_t to) {
+    // Advance `db` through blocks (from, to]. The trie is not folded here -- export_diff
+    // reads flat state, the undo journal and headers, and nothing else -- but the
+    // header of each block must carry the root that state really has, because
+    // that is the anchor the receiver checks its own fold against.
+    for (uint64_t n = from + 1; n <= to; ++n) {
+        World next = w;
+        size_t i = 0;
+        std::vector<evmc::address> erased;
+        for (auto& [addr, a] : next) {
+            if ((i + n) % 17 == 0) a.nonce += 1;
+            if ((i + n) % 19 == 0) a.slots[be32(500 + n)] = be32(n * 3 + i);
+            if ((i + n) % 29 == 0 && !a.slots.empty()) a.slots.begin()->second = evmc::bytes32{};
+            if ((i + n) % 61 == 0) erased.push_back(addr);
+            ++i;
+        }
+        for (const auto& a : erased) next.erase(a);
+        {   // one fresh contract per block, so code and new accounts are covered
+            Acct a{};
+            const uint64_t tag = 0xBEEF0000ull + n;
+            const auto seed = kec(ByteView{reinterpret_cast<const uint8_t*>(&tag), sizeof tag});
+            evmc::address addr{};
+            std::memcpy(addr.bytes, seed.bytes, 20);
+            a.nonce = 1;
+            a.balance = be32(n);
+            a.code.assign(6, static_cast<uint8_t>(n));
+            a.slots.emplace(be32(1), be32(n));
+            next.emplace(addr, std::move(a));
+        }
+
+        BlockWriteSet ws{};
+        ws.number = n;
+        const auto next_root = world_root(next);
+        const auto [hrlp, hhash] = header_rlp(n, next_root);
+        ByteView hv{hrlp};
+        REQUIRE(silkworm::rlp::decode(hv, ws.header, silkworm::rlp::Leftover::kProhibit));
+        ws.block_hash = hhash;
+        ws.state_root = next_root;
+        ws.undo.has_node_journal = true;
+
+        for (const auto& [addr, a] : next) {
+            auto it = w.find(addr);
+            const bool fresh = it == w.end();
+            if (fresh || it->second.nonce != a.nonce || it->second.balance != a.balance ||
+                it->second.code != a.code) {
+                AccountRow row{};
+                row.nonce = a.nonce;
+                row.balance = intx::be::load<intx::uint256>(a.balance.bytes);
+                row.code_hash = a.code.empty() ? silkworm::kEmptyHash
+                                               : kec(ByteView{a.code.data(), a.code.size()});
+                ws.accounts.emplace_back(addr, row);
+                if (fresh) {
+                    ws.undo.accounts.emplace_back(addr, std::nullopt);
+                } else {
+                    AccountRow old{};
+                    old.nonce = it->second.nonce;
+                    old.balance = intx::be::load<intx::uint256>(it->second.balance.bytes);
+                    old.code_hash = it->second.code.empty()
+                                        ? silkworm::kEmptyHash
+                                        : kec(ByteView{it->second.code.data(),
+                                                       it->second.code.size()});
+                    ws.undo.accounts.emplace_back(addr, old);
+                }
+                if (!a.code.empty()) {
+                    ws.code.emplace_back(kec(ByteView{a.code.data(), a.code.size()}), a.code);
+                }
+            }
+            for (const auto& [slot, val] : a.slots) {
+                evmc::bytes32 old{};
+                if (it != w.end()) {
+                    auto s = it->second.slots.find(slot);
+                    if (s != it->second.slots.end()) old = s->second;
+                }
+                if (old == val) continue;
+                ws.storage.emplace_back(addr, slot, val);
+                ws.undo.storage.emplace_back(addr, slot, old);
+            }
+        }
+        for (const auto& [addr, a] : w) {
+            if (next.count(addr)) continue;
+            ws.accounts.emplace_back(addr, std::nullopt);
+            AccountRow old{};
+            old.nonce = a.nonce;
+            old.balance = intx::be::load<intx::uint256>(a.balance.bytes);
+            old.code_hash = a.code.empty() ? silkworm::kEmptyHash
+                                           : kec(ByteView{a.code.data(), a.code.size()});
+            ws.undo.accounts.emplace_back(addr, old);
+            // A self-destruct takes the storage with it, and the journal has to
+            // say so or the diff never mentions those slots.
+            for (const auto& [slot, val] : a.slots) {
+                if (evmc::is_zero(val)) continue;
+                ws.undo.storage.emplace_back(addr, slot, val);
+            }
+        }
+
+        auto wtxn = db.begin_write();
+        REQUIRE(wtxn.has_value());
+        REQUIRE(db.commit_block(*wtxn, ws).has_value());
+        REQUIRE(db.put_header(*wtxn, n, ByteView{hrlp}).has_value());
+        REQUIRE(db.put_canonical(*wtxn, n, hhash).has_value());
+        {
+            Meta m = db.get_meta(*wtxn);
+            m.head = n;
+            m.head_hash = hhash;
+            m.state_root = next_root;
+            REQUIRE(db.put_meta(*wtxn, m).has_value());
+        }
+        REQUIRE(wtxn->commit().has_value());
+        w = std::move(next);
+    }
+
+    return w;
+}
+
 }  // namespace
 
 TEST_CASE("apply_diff reaches the root a full rebuild reaches", "[node][diff][unit17]") {
@@ -437,116 +559,7 @@ TEST_CASE("export_diff then apply_diff moves a base snapshot to the sender's roo
     auto receiver = import_world(t, "recv", w0, 2000, unused);
     REQUIRE(root0 == unused);
 
-    // Advance the sender four blocks. The trie is not folded here -- export_diff
-    // reads flat state, the undo journal and headers, and nothing else -- but the
-    // header of each block must carry the root that state really has, because
-    // that is the anchor the receiver checks its own fold against.
-    World w = w0;
-    for (uint64_t n = 2001; n <= 2004; ++n) {
-        World next = w;
-        size_t i = 0;
-        std::vector<evmc::address> erased;
-        for (auto& [addr, a] : next) {
-            if ((i + n) % 17 == 0) a.nonce += 1;
-            if ((i + n) % 19 == 0) a.slots[be32(500 + n)] = be32(n * 3 + i);
-            if ((i + n) % 29 == 0 && !a.slots.empty()) a.slots.begin()->second = evmc::bytes32{};
-            if ((i + n) % 61 == 0) erased.push_back(addr);
-            ++i;
-        }
-        for (const auto& a : erased) next.erase(a);
-        {   // one fresh contract per block, so code and new accounts are covered
-            Acct a{};
-            const uint64_t tag = 0xBEEF0000ull + n;
-            const auto seed = kec(ByteView{reinterpret_cast<const uint8_t*>(&tag), sizeof tag});
-            evmc::address addr{};
-            std::memcpy(addr.bytes, seed.bytes, 20);
-            a.nonce = 1;
-            a.balance = be32(n);
-            a.code.assign(6, static_cast<uint8_t>(n));
-            a.slots.emplace(be32(1), be32(n));
-            next.emplace(addr, std::move(a));
-        }
-
-        BlockWriteSet ws{};
-        ws.number = n;
-        const auto next_root = world_root(next);
-        const auto [hrlp, hhash] = header_rlp(n, next_root);
-        ByteView hv{hrlp};
-        REQUIRE(silkworm::rlp::decode(hv, ws.header, silkworm::rlp::Leftover::kProhibit));
-        ws.block_hash = hhash;
-        ws.state_root = next_root;
-        ws.undo.has_node_journal = true;
-
-        for (const auto& [addr, a] : next) {
-            auto it = w.find(addr);
-            const bool fresh = it == w.end();
-            if (fresh || it->second.nonce != a.nonce || it->second.balance != a.balance ||
-                it->second.code != a.code) {
-                AccountRow row{};
-                row.nonce = a.nonce;
-                row.balance = intx::be::load<intx::uint256>(a.balance.bytes);
-                row.code_hash = a.code.empty() ? silkworm::kEmptyHash
-                                               : kec(ByteView{a.code.data(), a.code.size()});
-                ws.accounts.emplace_back(addr, row);
-                if (fresh) {
-                    ws.undo.accounts.emplace_back(addr, std::nullopt);
-                } else {
-                    AccountRow old{};
-                    old.nonce = it->second.nonce;
-                    old.balance = intx::be::load<intx::uint256>(it->second.balance.bytes);
-                    old.code_hash = it->second.code.empty()
-                                        ? silkworm::kEmptyHash
-                                        : kec(ByteView{it->second.code.data(),
-                                                       it->second.code.size()});
-                    ws.undo.accounts.emplace_back(addr, old);
-                }
-                if (!a.code.empty()) {
-                    ws.code.emplace_back(kec(ByteView{a.code.data(), a.code.size()}), a.code);
-                }
-            }
-            for (const auto& [slot, val] : a.slots) {
-                evmc::bytes32 old{};
-                if (it != w.end()) {
-                    auto s = it->second.slots.find(slot);
-                    if (s != it->second.slots.end()) old = s->second;
-                }
-                if (old == val) continue;
-                ws.storage.emplace_back(addr, slot, val);
-                ws.undo.storage.emplace_back(addr, slot, old);
-            }
-        }
-        for (const auto& [addr, a] : w) {
-            if (next.count(addr)) continue;
-            ws.accounts.emplace_back(addr, std::nullopt);
-            AccountRow old{};
-            old.nonce = a.nonce;
-            old.balance = intx::be::load<intx::uint256>(a.balance.bytes);
-            old.code_hash = a.code.empty() ? silkworm::kEmptyHash
-                                           : kec(ByteView{a.code.data(), a.code.size()});
-            ws.undo.accounts.emplace_back(addr, old);
-            // A self-destruct takes the storage with it, and the journal has to
-            // say so or the diff never mentions those slots.
-            for (const auto& [slot, val] : a.slots) {
-                if (evmc::is_zero(val)) continue;
-                ws.undo.storage.emplace_back(addr, slot, val);
-            }
-        }
-
-        auto wtxn = sender->begin_write();
-        REQUIRE(wtxn.has_value());
-        REQUIRE(sender->commit_block(*wtxn, ws).has_value());
-        REQUIRE(sender->put_header(*wtxn, n, ByteView{hrlp}).has_value());
-        REQUIRE(sender->put_canonical(*wtxn, n, hhash).has_value());
-        {
-            Meta m = sender->get_meta(*wtxn);
-            m.head = n;
-            m.head_hash = hhash;
-            m.state_root = next_root;
-            REQUIRE(sender->put_meta(*wtxn, m).has_value());
-        }
-        REQUIRE(wtxn->commit().has_value());
-        w = std::move(next);
-    }
+    const World w = advance_blocks(*sender, w0, 2000, 2004);
 
     const auto root4 = world_root(w);
 
@@ -729,4 +742,191 @@ TEST_CASE("apply_diff ignores keys the range touched but left absent",
     auto rtxn = db->begin_read();
     REQUIRE(rtxn.has_value());
     CHECK(db->get_meta(*rtxn).state_root == root_m);
+}
+
+// ---------------------------------------------------------------------------
+// Serving diffs to other nodes.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+json rpc(DiffApi& api, const std::string& method, const json& params) {
+    const json req{{"jsonrpc", "2.0"}, {"id", 1}, {"method", method}, {"params", params}};
+    return json::parse(api.handle(req.dump()));
+}
+
+std::vector<uint8_t> unhex(std::string_view s) {
+    REQUIRE(s.size() >= 2);
+    REQUIRE(s.substr(0, 2) == "0x");
+    s.remove_prefix(2);
+    REQUIRE(s.size() % 2 == 0);
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::vector<uint8_t> out;
+    out.reserve(s.size() / 2);
+    for (size_t i = 0; i < s.size(); i += 2) {
+        const int hi = nib(s[i]), lo = nib(s[i + 1]);
+        REQUIRE(hi >= 0);
+        REQUIRE(lo >= 0);
+        out.push_back(static_cast<uint8_t>(hi * 16 + lo));
+    }
+    return out;
+}
+
+//! Page one section out of a prepared diff, exactly as a peer would.
+std::vector<uint8_t> pull(DiffApi& api, const std::string& id, const char* section,
+                          uint64_t chunk) {
+    std::vector<uint8_t> out;
+    for (uint64_t off = 0;;) {
+        const auto r = rpc(api, "z6m_stateDiffChunk", json::array({id, section, off, chunk}));
+        REQUIRE(r.contains("result"));
+        const auto& res = r["result"];
+        const auto part = unhex(res["data"].get<std::string>());
+        out.insert(out.end(), part.begin(), part.end());
+        off += part.size();
+        if (res["eof"].get<bool>()) break;
+        REQUIRE_FALSE(part.empty());  // no progress would spin forever
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("DiffApi serves a diff a peer can apply", "[node][diff][unit17]") {
+    Temp t{"api"};
+    const World w0 = make_world(150);
+    evmc::bytes32 root0{}, mirror{};
+    auto server_db = import_world(t, "srv", w0, 4000, root0);
+    auto peer_db = import_world(t, "peer", w0, 4000, mirror);
+    REQUIRE(root0 == mirror);
+
+    const World w = advance_blocks(*server_db, w0, 4000, 4006);
+    const auto root_final = world_root(w);
+
+    DiffApiConfig cfg{};
+    cfg.cache_dir = t.dir / "diffcache";
+    cfg.max_chunk = 700;   // tiny, so the paging path runs for real
+    cfg.max_range = 100;
+    DiffApi api{*server_db, cfg};
+
+    // What can this node serve? A peer asks before it asks for anything else.
+    {
+        const auto r = rpc(api, "z6m_stateDiffRange", json::array());
+        REQUIRE(r.contains("result"));
+        CHECK(r["result"]["head"].get<std::string>() == "0x" + [&] {
+            char b[19];
+            std::snprintf(b, sizeof b, "%llx", 4006ull);
+            return std::string{b};
+        }());
+        CHECK(r["result"]["headStateRoot"].get<std::string>() ==
+              "0x" + silkworm::to_hex(ByteView{root_final.bytes, 32}));
+    }
+
+    std::string id;
+    {
+        const auto r = rpc(api, "z6m_stateDiffPrepare", json::array({4000, 4006}));
+        REQUIRE(r.contains("result"));
+        const auto& res = r["result"];
+        id = res["id"].get<std::string>();
+        CHECK(res["fromStateRoot"].get<std::string>() ==
+              "0x" + silkworm::to_hex(ByteView{root0.bytes, 32}));
+        CHECK(res["toStateRoot"].get<std::string>() ==
+              "0x" + silkworm::to_hex(ByteView{root_final.bytes, 32}));
+        CHECK(res["sections"].contains("dacct"));
+    }
+
+    // Page every section down and write it out as the peer's local diff, then
+    // apply it. Reaching root_final means the bytes survived the transfer and
+    // the receiver's own fold agrees -- which is the whole point of the API.
+    for (const char* sect : {"dacct", "dstor", "dcode", "dhdrs", "dmeta.json"}) {
+        write_all(t.dir / (std::string{"pulled."} + sect), pull(api, id, sect, cfg.max_chunk));
+    }
+    CHECK(api.chunks_served() > 5);  // it really did page
+
+    auto arep = apply_diff(*peer_db, t.dir / "pulled");
+    REQUIRE(arep.has_value());
+    auto rtxn = peer_db->begin_read();
+    REQUIRE(rtxn.has_value());
+    CHECK(peer_db->get_meta(*rtxn).head == 4006);
+    CHECK(peer_db->get_meta(*rtxn).state_root == root_final);
+
+    // Released ids stop answering, so a caller cannot page a diff whose bytes
+    // the node has already reclaimed and get a silent short read.
+    REQUIRE(rpc(api, "z6m_stateDiffRelease", json::array({id})).contains("result"));
+    const auto after = rpc(api, "z6m_stateDiffChunk", json::array({id, "dacct", 0}));
+    CHECK(after.contains("error"));
+}
+
+TEST_CASE("DiffApi refuses ranges it cannot serve", "[node][diff][unit17]") {
+    Temp t{"apilimits"};
+    const World w0 = make_world(40);
+    evmc::bytes32 root0{};
+    auto db = import_world(t, "srv", w0, 5000, root0);
+    (void)advance_blocks(*db, w0, 5000, 5002);
+
+    DiffApiConfig cfg{};
+    cfg.cache_dir = t.dir / "cache";
+    cfg.max_range = 4;
+    DiffApi api{*db, cfg};
+
+    SECTION("wider than max_range") {
+        CHECK(rpc(api, "z6m_stateDiffPrepare", json::array({0, 5002})).contains("error"));
+    }
+    SECTION("beyond the head") {
+        CHECK(rpc(api, "z6m_stateDiffPrepare", json::array({5001, 6000})).contains("error"));
+    }
+    SECTION("inverted range") {
+        CHECK(rpc(api, "z6m_stateDiffPrepare", json::array({5002, 5001})).contains("error"));
+    }
+    SECTION("unknown prepared id") {
+        CHECK(rpc(api, "z6m_stateDiffChunk", json::array({"nope", "dacct", 0})).contains("error"));
+    }
+    SECTION("a section name that is really a path") {
+        // `section` reaches the filesystem. It is matched against a fixed list
+        // rather than concatenated, and this is what says so.
+        const auto r = rpc(api, "z6m_stateDiffPrepare", json::array({5000, 5002}));
+        REQUIRE(r.contains("result"));
+        const auto id = r["result"]["id"].get<std::string>();
+        for (const char* bad : {"../../etc/passwd", "dacct/../../x", ".dacct", ""}) {
+            CHECK(rpc(api, "z6m_stateDiffChunk", json::array({id, bad, 0})).contains("error"));
+        }
+    }
+    SECTION("unknown method") {
+        CHECK(rpc(api, "z6m_stateDiffNope", json::array()).contains("error"));
+    }
+}
+
+TEST_CASE("DiffApi evicts prepared diffs and cleans up their files",
+          "[node][diff][unit17]") {
+    Temp t{"apievict"};
+    const World w0 = make_world(30);
+    evmc::bytes32 root0{};
+    auto db = import_world(t, "srv", w0, 6000, root0);
+    (void)advance_blocks(*db, w0, 6000, 6004);
+
+    DiffApiConfig cfg{};
+    cfg.cache_dir = t.dir / "cache";
+    cfg.max_prepared = 2;
+    DiffApi api{*db, cfg};
+
+    std::vector<std::string> ids;
+    for (uint64_t to = 6001; to <= 6004; ++to) {
+        const auto r = rpc(api, "z6m_stateDiffPrepare", json::array({6000, to}));
+        REQUIRE(r.contains("result"));
+        ids.push_back(r["result"]["id"].get<std::string>());
+    }
+    // The oldest two are gone, and so are their bytes: a cache that evicts the
+    // handle but keeps the file fills the disk of a node that serves peers.
+    CHECK(rpc(api, "z6m_stateDiffChunk", json::array({ids[0], "dacct", 0})).contains("error"));
+    CHECK(rpc(api, "z6m_stateDiffChunk", json::array({ids[1], "dacct", 0})).contains("error"));
+    CHECK(rpc(api, "z6m_stateDiffChunk", json::array({ids[3], "dacct", 0})).contains("result"));
+    size_t files = 0;
+    for (const auto& e : std::filesystem::directory_iterator{cfg.cache_dir}) {
+        if (e.path().filename().string().rfind(ids[0], 0) == 0) ++files;
+    }
+    CHECK(files == 0);
 }

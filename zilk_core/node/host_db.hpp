@@ -116,6 +116,13 @@ class HostDb {
     //! intact -- unwind is O(changed keys), not O(trie).
     Result<void> unwind_to(Txn&, uint64_t target);
 
+    //! The undo record for a block, if it is still inside the retention window.
+    //!
+    //! Exposed because it is the only record of WHICH keys a block touched, and
+    //! a state diff over a range is exactly that key set paired with the values
+    //! the database now holds.
+    Result<UndoRecord> get_undo(const Txn&, uint64_t block) const;
+
     //! Direct writes, for snapshot import and tests. commit_block is the path
     //! the pipeline uses.
     Result<void> put_account(Txn&, const evmc::address&, const AccountRow&);

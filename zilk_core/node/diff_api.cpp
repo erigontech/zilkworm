@@ -1,0 +1,279 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "diff_api.hpp"
+
+#ifdef HOST_EXEC
+
+#include <cstdio>
+#include <system_error>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include <zilk_core/core/common/util.hpp>
+#include <zilk_core/print.hpp>
+
+namespace zilkworm::host {
+
+using nlohmann::json;
+
+namespace {
+
+    const char* const kSections[] = {".dacct", ".dstor", ".dcode", ".dhdrs", ".dmeta.json"};
+
+    json rpc_error(const json& id, int code, std::string_view msg) {
+        return json{{"jsonrpc", "2.0"},
+                    {"id", id},
+                    {"error", {{"code", code}, {"message", std::string{msg}}}}};
+    }
+    json rpc_ok(const json& id, json result) {
+        return json{{"jsonrpc", "2.0"}, {"id", id}, {"result", std::move(result)}};
+    }
+
+    std::string hex_of(uint64_t v) {
+        char buf[19];
+        const int n = std::snprintf(buf, sizeof buf, "0x%llx", static_cast<unsigned long long>(v));
+        return std::string{buf, static_cast<size_t>(n)};
+    }
+    std::string hex_of(const evmc::bytes32& h) {
+        return "0x" + silkworm::to_hex(silkworm::ByteView{h.bytes, 32});
+    }
+
+    //! Accepts both "0x1f" and a bare JSON number: callers of a bootstrap API
+    //! are scripts as often as they are nodes, and refusing 12 in favour of
+    //! "0xc" buys nothing.
+    std::optional<uint64_t> want_u64(const json& j) {
+        if (j.is_number_unsigned()) return j.get<uint64_t>();
+        if (!j.is_string()) return std::nullopt;
+        const std::string s = j.get<std::string>();
+        const bool pfx = s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
+        if (s.empty() || (pfx && s.size() == 2)) return std::nullopt;
+        uint64_t v = 0;
+        for (size_t i = pfx ? 2 : 0; i < s.size(); ++i) {
+            const char c = s[i];
+            unsigned d;
+            if (c >= '0' && c <= '9') d = static_cast<unsigned>(c - '0');
+            else if (pfx && c >= 'a' && c <= 'f') d = static_cast<unsigned>(c - 'a' + 10);
+            else if (pfx && c >= 'A' && c <= 'F') d = static_cast<unsigned>(c - 'A' + 10);
+            else return std::nullopt;
+            const uint64_t base = pfx ? 16 : 10;
+            if (v > (UINT64_MAX - d) / base) return std::nullopt;
+            v = v * base + d;
+        }
+        return v;
+    }
+
+    uint64_t file_size_or_zero(const std::filesystem::path& p) {
+        std::error_code ec;
+        const auto n = std::filesystem::file_size(p, ec);
+        return ec ? 0 : static_cast<uint64_t>(n);
+    }
+
+    //! A section is one of a fixed set of suffixes, never a caller-supplied
+    //! path fragment: `section` reaches the filesystem, and "../.." must not.
+    const char* section_suffix(const std::string& name) {
+        for (const char* s : kSections) {
+            if (name == s + 1) return s;  // callers say "dacct", not ".dacct"
+        }
+        return nullptr;
+    }
+
+}  // namespace
+
+DiffApi::DiffApi(HostDb& db, DiffApiConfig cfg) : db_{db}, cfg_{std::move(cfg)} {
+    std::error_code ec;
+    std::filesystem::create_directories(cfg_.cache_dir, ec);
+}
+
+DiffApi::~DiffApi() {
+    std::lock_guard lk{mu_};
+    while (!prepared_diffs_.empty()) drop_locked(prepared_diffs_.begin()->first);
+}
+
+void DiffApi::drop_locked(const std::string& id) {
+    auto it = prepared_diffs_.find(id);
+    if (it == prepared_diffs_.end()) return;
+    std::error_code ec;
+    for (const char* s : kSections) {
+        std::filesystem::remove(it->second.prefix.string() + s, ec);
+    }
+    prepared_diffs_.erase(it);
+}
+
+void DiffApi::evict_locked() {
+    while (prepared_diffs_.size() > cfg_.max_prepared) {
+        const std::string* oldest = nullptr;
+        uint64_t best = UINT64_MAX;
+        for (const auto& [id, p] : prepared_diffs_) {
+            if (p.seq < best) { best = p.seq; oldest = &id; }
+        }
+        if (oldest == nullptr) return;
+        drop_locked(*oldest);
+    }
+}
+
+std::string DiffApi::handle(std::string_view body) {
+    json req;
+    try {
+        req = json::parse(body);
+    } catch (...) {
+        return rpc_error(nullptr, -32700, "parse error").dump();
+    }
+
+    auto one = [&](const json& r) -> json {
+        const json id = r.contains("id") ? r["id"] : json(nullptr);
+        if (!r.is_object() || !r.contains("method") || !r["method"].is_string()) {
+            return rpc_error(id, -32600, "invalid request");
+        }
+        const std::string m = r["method"].get<std::string>();
+        const json params = r.contains("params") ? r["params"] : json::array();
+
+        if (m == "z6m_stateDiffRange") {
+            auto txn = db_.begin_read();
+            if (!txn) return rpc_error(id, -32603, "db unavailable");
+            const Meta meta = db_.get_meta(*txn);
+            // The undo journal is what says which keys a range touched, so the
+            // oldest servable base is the retention floor -- not block 0.
+            const uint64_t ret = db_.options().retention;
+            const uint64_t earliest = meta.head > ret ? meta.head - ret : 0;
+            return rpc_ok(id, json{{"chainId", hex_of(meta.chain_id)},
+                                   {"earliest", hex_of(earliest)},
+                                   {"head", hex_of(meta.head)},
+                                   {"headStateRoot", hex_of(meta.state_root)},
+                                   {"maxRange", hex_of(cfg_.max_range)},
+                                   {"maxChunk", hex_of(cfg_.max_chunk)}});
+        }
+
+        if (m == "z6m_stateDiffPrepare") {
+            if (!params.is_array() || params.size() < 2) {
+                return rpc_error(id, -32602, "invalid params");
+            }
+            const auto from = want_u64(params[0]);
+            const auto to = want_u64(params[1]);
+            if (!from || !to || *to <= *from) return rpc_error(id, -32602, "invalid params");
+            if (*to - *from > cfg_.max_range) {
+                return rpc_error(id, -32005, "range too wide: max " + hex_of(cfg_.max_range));
+            }
+
+            std::lock_guard lk{mu_};
+            const uint64_t seq = ++seq_;
+            const std::string ident = "d" + std::to_string(seq) + "-" + std::to_string(*from) +
+                                      "-" + std::to_string(*to);
+            const auto prefix = cfg_.cache_dir / ident;
+            auto rep = export_diff(db_, *from, *to, prefix);
+            if (!rep) {
+                // kNotFound here means the range is outside retention, which is
+                // the caller's most likely mistake and worth saying plainly.
+                std::error_code ec;
+                for (const char* s : kSections) std::filesystem::remove(prefix.string() + s, ec);
+                return rpc_error(id, rep.error() == Error::kNotFound ? -32004 : -32603,
+                                 std::string{"export_diff: "} + to_string(rep.error()));
+            }
+
+            Prepared p{};
+            p.seq = seq;
+            p.rep = *rep;
+            p.prefix = prefix;
+            json sections = json::object();
+            for (const char* s : kSections) {
+                const uint64_t n = file_size_or_zero(prefix.string() + s);
+                p.sections[s + 1] = n;
+                sections[s + 1] = hex_of(n);
+            }
+            prepared_diffs_.emplace(ident, std::move(p));
+            evict_locked();
+            ++prepared_;
+
+            return rpc_ok(id, json{{"id", ident},
+                                   {"from", hex_of(rep->from_block)},
+                                   {"to", hex_of(rep->to_block)},
+                                   {"fromStateRoot", hex_of(rep->from_state_root)},
+                                   {"toStateRoot", hex_of(rep->to_state_root)},
+                                   {"sections", sections},
+                                   {"accounts", hex_of(rep->accounts)},
+                                   {"accountsDeleted", hex_of(rep->accounts_gone)},
+                                   {"slots", hex_of(rep->slots)},
+                                   {"slotsDeleted", hex_of(rep->slots_gone)},
+                                   {"codes", hex_of(rep->codes)},
+                                   {"headers", hex_of(rep->headers)}});
+        }
+
+        if (m == "z6m_stateDiffChunk") {
+            if (!params.is_array() || params.size() < 3 || !params[0].is_string() ||
+                !params[1].is_string()) {
+                return rpc_error(id, -32602, "invalid params");
+            }
+            const std::string ident = params[0].get<std::string>();
+            const std::string sect = params[1].get<std::string>();
+            const auto off = want_u64(params[2]);
+            const uint64_t want = params.size() > 3
+                                      ? want_u64(params[3]).value_or(cfg_.max_chunk)
+                                      : cfg_.max_chunk;
+            const char* suffix = section_suffix(sect);
+            if (!off || suffix == nullptr) return rpc_error(id, -32602, "invalid params");
+
+            std::filesystem::path path;
+            uint64_t total = 0;
+            {
+                std::lock_guard lk{mu_};
+                auto it = prepared_diffs_.find(ident);
+                // Evicted, not merely unknown: say so, because the caller's
+                // recovery is to prepare again, not to give up.
+                if (it == prepared_diffs_.end()) {
+                    return rpc_error(id, -32003, "no such prepared diff (expired?)");
+                }
+                path = it->second.prefix.string() + suffix;
+                total = it->second.sections[sect];
+            }
+            if (*off > total) return rpc_error(id, -32602, "offset past end");
+
+            const uint64_t n = std::min(std::min(want, cfg_.max_chunk), total - *off);
+            std::vector<uint8_t> buf(static_cast<size_t>(n));
+            if (n != 0) {
+                std::FILE* f = std::fopen(path.c_str(), "rb");
+                if (f == nullptr) return rpc_error(id, -32603, "section unreadable");
+                if (std::fseek(f, static_cast<long>(*off), SEEK_SET) != 0 ||
+                    std::fread(buf.data(), 1, buf.size(), f) != buf.size()) {
+                    std::fclose(f);
+                    return rpc_error(id, -32603, "short read");
+                }
+                std::fclose(f);
+            }
+            {
+                std::lock_guard lk{mu_};
+                ++chunks_;
+                bytes_ += n;
+            }
+            return rpc_ok(id, json{{"data", "0x" + silkworm::to_hex(
+                                                  silkworm::ByteView{buf.data(), buf.size()})},
+                                   {"offset", hex_of(*off)},
+                                   {"length", hex_of(n)},
+                                   {"total", hex_of(total)},
+                                   {"eof", *off + n >= total}});
+        }
+
+        if (m == "z6m_stateDiffRelease") {
+            if (!params.is_array() || params.empty() || !params[0].is_string()) {
+                return rpc_error(id, -32602, "invalid params");
+            }
+            std::lock_guard lk{mu_};
+            drop_locked(params[0].get<std::string>());
+            return rpc_ok(id, json(true));
+        }
+
+        return rpc_error(id, -32601, "method not found: " + m);
+    };
+
+    if (req.is_array()) {
+        if (req.empty()) return rpc_error(nullptr, -32600, "invalid request").dump();
+        json out = json::array();
+        for (const auto& r : req) out.push_back(one(r));
+        return out.dump();
+    }
+    return one(req).dump();
+}
+
+}  // namespace zilkworm::host
+
+#endif  // HOST_EXEC

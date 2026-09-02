@@ -1,0 +1,280 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// State diffs from the command line: write one, apply one, or pull one from a
+// node that is serving them.
+//
+// The bootstrap this exists for: take base-<N> once, apply diff N->M to reach a
+// head close enough to the chain that ordinary sync covers the rest. `fetch`
+// plus `apply` is that, without either side holding the whole diff in memory.
+
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include <zilk_core/core/common/util.hpp>
+#include <zilk_core/node/http_client.hpp>
+#include <zilk_core/node/state_diff.hpp>
+
+using namespace zilkworm::host;
+using nlohmann::json;
+
+namespace {
+
+void usage() {
+    std::puts(
+        "z6m_diff <command> [options]\n"
+        "\n"
+        "  export --db <path> --from <n> --to <n> --out <prefix>\n"
+        "      Write the net change over (from, to] as <prefix>.dacct/.dstor/\n"
+        "      .dcode/.dhdrs/.dmeta.json. `from` must be inside the undo\n"
+        "      journal's retention window: that is what says which keys moved.\n"
+        "\n"
+        "  apply --db <path> --in <prefix>\n"
+        "      Apply a diff to a database sitting at its from_block. The root is\n"
+        "      recomputed and checked, not taken from the diff's word for it.\n"
+        "\n"
+        "  fetch --peer <host:port> --out <prefix> [--from <n>] [--to <n>]\n"
+        "      Pull a diff from a node running with --diff-port. Without --from,\n"
+        "      the oldest the peer can serve; without --to, its head.\n"
+        "\n"
+        "  range --peer <host:port>\n"
+        "      What range that peer can serve.\n");
+}
+
+std::string hex_u64(uint64_t v) {
+    char b[19];
+    const int n = std::snprintf(b, sizeof b, "0x%llx", static_cast<unsigned long long>(v));
+    return std::string{b, static_cast<size_t>(n)};
+}
+
+uint64_t from_hex_u64(const json& j) {
+    if (j.is_number_unsigned()) return j.get<uint64_t>();
+    const std::string s = j.get<std::string>();
+    return std::strtoull(s.c_str() + (s.rfind("0x", 0) == 0 ? 2 : 0), nullptr, 16);
+}
+
+std::pair<std::string, uint16_t> split_hostport(const std::string& s) {
+    const auto colon = s.rfind(':');
+    if (colon == std::string::npos) return {s, 8552};
+    return {s.substr(0, colon),
+            static_cast<uint16_t>(std::stoi(s.substr(colon + 1)))};
+}
+
+//! One JSON-RPC call, with the peer's error surfaced rather than swallowed.
+std::optional<json> call(HttpClient& c, const std::string& method, const json& params) {
+    const json req{{"jsonrpc", "2.0"}, {"id", 1}, {"method", method}, {"params", params}};
+    auto resp = c.post_json(req.dump());
+    if (!resp) {
+        std::fprintf(stderr, "%s: transport: %s\n", method.c_str(), to_string(resp.error()));
+        return std::nullopt;
+    }
+    json j;
+    try {
+        j = json::parse(*resp);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s: bad response: %s\n", method.c_str(), e.what());
+        return std::nullopt;
+    }
+    if (j.contains("error")) {
+        std::fprintf(stderr, "%s: peer: %s\n", method.c_str(), j["error"].dump().c_str());
+        return std::nullopt;
+    }
+    if (!j.contains("result")) {
+        std::fprintf(stderr, "%s: response has no result\n", method.c_str());
+        return std::nullopt;
+    }
+    return j["result"];
+}
+
+bool write_section(HttpClient& c, const std::string& id, const std::string& section,
+                   const std::filesystem::path& path, uint64_t& bytes_out) {
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (f == nullptr) {
+        std::fprintf(stderr, "cannot write %s\n", path.c_str());
+        return false;
+    }
+    uint64_t off = 0;
+    for (;;) {
+        auto res = call(c, "z6m_stateDiffChunk", json::array({id, section, hex_u64(off)}));
+        if (!res) { std::fclose(f); return false; }
+        const auto data = silkworm::from_hex((*res)["data"].get<std::string>());
+        if (!data) {
+            std::fprintf(stderr, "%s: peer sent data that is not hex\n", section.c_str());
+            std::fclose(f);
+            return false;
+        }
+        if (!data->empty() &&
+            std::fwrite(data->data(), 1, data->size(), f) != data->size()) {
+            std::fprintf(stderr, "short write to %s\n", path.c_str());
+            std::fclose(f);
+            return false;
+        }
+        off += data->size();
+        if ((*res)["eof"].get<bool>()) break;
+        if (data->empty()) {
+            // Not eof and no bytes: the peer would have us spin forever.
+            std::fprintf(stderr, "%s: peer made no progress at offset %llu\n", section.c_str(),
+                         static_cast<unsigned long long>(off));
+            std::fclose(f);
+            return false;
+        }
+    }
+    if (std::fclose(f) != 0) {
+        std::fprintf(stderr, "cannot close %s\n", path.c_str());
+        return false;
+    }
+    bytes_out = off;
+    return true;
+}
+
+int cmd_fetch(const std::string& peer, const std::string& out, uint64_t from, uint64_t to) {
+    const auto [host, port] = split_hostport(peer);
+    HttpClient::Options o{};
+    o.host = host;
+    o.port = port;
+    HttpClient c{o};
+
+    auto range = call(c, "z6m_stateDiffRange", json::array());
+    if (!range) return 1;
+    const uint64_t earliest = from_hex_u64((*range)["earliest"]);
+    const uint64_t head = from_hex_u64((*range)["head"]);
+    if (from == 0) from = earliest;
+    if (to == 0) to = head;
+    std::printf("peer serves %llu..%llu; requesting %llu..%llu\n",
+                static_cast<unsigned long long>(earliest), static_cast<unsigned long long>(head),
+                static_cast<unsigned long long>(from), static_cast<unsigned long long>(to));
+
+    auto prep = call(c, "z6m_stateDiffPrepare", json::array({hex_u64(from), hex_u64(to)}));
+    if (!prep) return 1;
+    const std::string id = (*prep)["id"].get<std::string>();
+    std::printf("prepared %s  from_root %s  to_root %s\n", id.c_str(),
+                (*prep)["fromStateRoot"].get<std::string>().c_str(),
+                (*prep)["toStateRoot"].get<std::string>().c_str());
+
+    int rc = 0;
+    uint64_t total = 0;
+    for (const char* sect : {"dacct", "dstor", "dcode", "dhdrs", "dmeta.json"}) {
+        uint64_t n = 0;
+        if (!write_section(c, id, sect, out + "." + sect, n)) { rc = 1; break; }
+        std::printf("  %-10s %llu bytes\n", sect, static_cast<unsigned long long>(n));
+        total += n;
+    }
+    // Release even on failure: a half-pulled diff still pins its bytes on the
+    // peer, and the peer has no way to know we gave up.
+    (void)call(c, "z6m_stateDiffRelease", json::array({id}));
+    if (rc == 0) {
+        std::printf("wrote %s.* (%llu bytes)\nnow: z6m_diff apply --db <path> --in %s\n",
+                    out.c_str(), static_cast<unsigned long long>(total), out.c_str());
+    }
+    return rc;
+}
+
+int cmd_range(const std::string& peer) {
+    const auto [host, port] = split_hostport(peer);
+    HttpClient::Options o{};
+    o.host = host;
+    o.port = port;
+    HttpClient c{o};
+    auto r = call(c, "z6m_stateDiffRange", json::array());
+    if (!r) return 1;
+    std::printf("chain %llu  serves %llu..%llu  head_root %s\n",
+                static_cast<unsigned long long>(from_hex_u64((*r)["chainId"])),
+                static_cast<unsigned long long>(from_hex_u64((*r)["earliest"])),
+                static_cast<unsigned long long>(from_hex_u64((*r)["head"])),
+                (*r)["headStateRoot"].get<std::string>().c_str());
+    return 0;
+}
+
+void report(const DiffReport& d) {
+    std::printf(
+        "blocks %llu..%llu\n  from_root %s\n  to_root   %s\n"
+        "  accounts %llu (+%llu gone)  slots %llu (+%llu gone)  codes %llu  headers %llu\n",
+        static_cast<unsigned long long>(d.from_block), static_cast<unsigned long long>(d.to_block),
+        silkworm::to_hex(silkworm::ByteView{d.from_state_root.bytes, 32}).c_str(),
+        silkworm::to_hex(silkworm::ByteView{d.to_state_root.bytes, 32}).c_str(),
+        static_cast<unsigned long long>(d.accounts), static_cast<unsigned long long>(d.accounts_gone),
+        static_cast<unsigned long long>(d.slots), static_cast<unsigned long long>(d.slots_gone),
+        static_cast<unsigned long long>(d.codes), static_cast<unsigned long long>(d.headers));
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) { usage(); return 2; }
+    const std::string cmd = argv[1];
+    if (cmd == "-h" || cmd == "--help") { usage(); return 0; }
+
+    std::string db_path, out, in, peer;
+    uint64_t from = 0, to = 0;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&](const char* what) -> std::string {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "%s requires a value\n", what);
+                std::exit(2);
+            }
+            return argv[++i];
+        };
+        if (a == "--db") db_path = next("--db");
+        else if (a == "--out") out = next("--out");
+        else if (a == "--in") in = next("--in");
+        else if (a == "--peer") peer = next("--peer");
+        else if (a == "--from") from = std::stoull(next("--from"));
+        else if (a == "--to") to = std::stoull(next("--to"));
+        else { std::fprintf(stderr, "unknown argument: %s\n", a.c_str()); usage(); return 2; }
+    }
+
+    if (cmd == "range") {
+        if (peer.empty()) { usage(); return 2; }
+        return cmd_range(peer);
+    }
+    if (cmd == "fetch") {
+        if (peer.empty() || out.empty()) { usage(); return 2; }
+        return cmd_fetch(peer, out, from, to);
+    }
+
+    if (db_path.empty()) { usage(); return 2; }
+    HostDb::Options dbo{};
+    auto db = HostDb::open(db_path, dbo);
+    if (!db) {
+        std::fprintf(stderr, "cannot open %s\n", db_path.c_str());
+        return 1;
+    }
+
+    if (cmd == "export") {
+        if (out.empty() || to == 0) { usage(); return 2; }
+        auto r = export_diff(**db, from, to, out);
+        if (!r) {
+            std::fprintf(stderr, "export_diff: %s\n", to_string(r.error()));
+            if (r.error() == Error::kNotFound) {
+                std::fprintf(stderr,
+                             "  (block %llu may be outside the undo journal's retention)\n",
+                             static_cast<unsigned long long>(from));
+            }
+            return 1;
+        }
+        report(*r);
+        return 0;
+    }
+
+    if (cmd == "apply") {
+        if (in.empty()) { usage(); return 2; }
+        auto r = apply_diff(**db, in);
+        if (!r) {
+            std::fprintf(stderr, "apply_diff: %s\n", to_string(r.error()));
+            return 1;
+        }
+        report(*r);
+        std::printf("applied; head is now %llu\n", static_cast<unsigned long long>(r->to_block));
+        return 0;
+    }
+
+    std::fprintf(stderr, "unknown command: %s\n", cmd.c_str());
+    usage();
+    return 2;
+}
