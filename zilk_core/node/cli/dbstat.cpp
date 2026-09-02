@@ -198,6 +198,17 @@ int main(int argc, char** argv) {
                 hex32(m.state_root).c_str());
 
     if (!want_node && !want_undo && !want_walk) {
+        std::printf("\n%-11s %14s %12s %10s\n", "table", "rows", "pages", "MB");
+        size_t total = 0;
+        for (const auto& [name, st] : (*db)->table_stats(*txn)) {
+            if (st.entries == 0 && st.pages == 0) continue;
+            std::printf("%-11s %14zu %12zu %10.1f\n", name.c_str(), st.entries, st.pages,
+                        static_cast<double>(st.bytes) / (1024.0 * 1024.0));
+            total += st.bytes;
+        }
+        std::printf("%-11s %14s %12s %10.1f\n\n", "total", "", "",
+                    static_cast<double>(total) / (1024.0 * 1024.0));
+
         // The account trie's root position against the root the meta names. If
         // these differ, every fold from here descends into a different version
         // of the trie than the one the head claims.

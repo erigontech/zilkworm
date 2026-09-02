@@ -11,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <mdbx.h>
@@ -172,6 +173,19 @@ class HostDb {
     //! one: the refcount leak on structural rewrites is invisible until a disk
     //! fills, so `nodes` growth has to be observable before it is a problem.
     size_t node_row_count(const Txn&) const;
+
+    //! Rows and bytes per table.
+    //!
+    //! Written because the obvious way to ask "what does path-keying cost"
+    //! -- du on the mdbx file -- answers a different question: the file is
+    //! preallocated, so it does not move when the data inside it does. Pages
+    //! actually in use do.
+    struct TableStat {
+        size_t entries{0};
+        size_t pages{0};
+        size_t bytes{0};
+    };
+    std::vector<std::pair<std::string, TableStat>> table_stats(const Txn&) const;
 
     //! Full scans, for the exporter. Both walk in key order, which is the order
     //! the dump format wants, so nothing downstream has to sort. The visitor

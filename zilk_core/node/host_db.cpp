@@ -3,6 +3,10 @@
 
 #include "host_db.hpp"
 
+#include <zilk_core/print.hpp>
+
+#include <cstdlib>
+
 #include <zilk_core/node/node_key.hpp>
 
 #include <algorithm>
@@ -801,6 +805,27 @@ Result<void> HostDb::for_each_storage(const Txn& t, const StorageVisitor& fn) co
 }
 
 size_t HostDb::node_row_count(const Txn& t) const { return count_rows(t.raw(), nodes_); }
+
+std::vector<std::pair<std::string, HostDb::TableStat>> HostDb::table_stats(const Txn& t) const {
+    const std::pair<const char*, MDBX_dbi> tables[] = {
+        {"accounts", accounts_}, {"storage", storage_},     {"code", code_},
+        {"nodes", nodes_},       {"nodes_p", nodes_p_},     {"headers", headers_},
+        {"canonical", canonical_}, {"undo", undo_},         {"witness", witness_},
+        {"gc", gc_},             {"meta", meta_},
+    };
+    std::vector<std::pair<std::string, TableStat>> out;
+    for (const auto& [name, dbi] : tables) {
+        MDBX_stat st{};
+        if (mdbx_dbi_stat(t.raw(), dbi, &st, sizeof st) != MDBX_SUCCESS) continue;
+        TableStat ts{};
+        ts.entries = static_cast<size_t>(st.ms_entries);
+        ts.pages = static_cast<size_t>(st.ms_branch_pages + st.ms_leaf_pages +
+                                       st.ms_overflow_pages);
+        ts.bytes = ts.pages * static_cast<size_t>(st.ms_psize);
+        out.emplace_back(name, ts);
+    }
+    return out;
+}
 size_t HostDb::gc_candidate_count(const Txn& t) const { return count_rows(t.raw(), gc_); }
 
 Result<size_t> HostDb::sweep(Txn& t, uint64_t horizon, size_t budget) {
@@ -852,6 +877,31 @@ Result<size_t> HostDb::sweep(Txn& t, uint64_t horizon, size_t budget) {
 }
 
 // ---- commit / unwind -------------------------------------------------------
+
+namespace {
+
+//! Z6M_TRACE_OWNER=<64 hex> logs every position written for that owner.
+//!
+//! §17.9 comes down to one question the walk cannot answer: a position that
+//! ends up with no row -- was it emitted and lost on the way to the database,
+//! or never emitted at all? Those have different causes, and guessing between
+//! them has already cost three wrong hypotheses. This logs what actually
+//! reaches the write, so the two can be told apart by diffing against the
+//! positions a later walk reports missing.
+const evmc::bytes32* trace_owner() {
+    static const evmc::bytes32* cached = [] () -> const evmc::bytes32* {
+        static evmc::bytes32 owner{};
+        const char* env = std::getenv("Z6M_TRACE_OWNER");
+        if (env == nullptr) return nullptr;
+        const auto b = silkworm::from_hex(env);
+        if (!b || b->size() != 32) return nullptr;
+        std::memcpy(owner.bytes, b->data(), 32);
+        return &owner;
+    }();
+    return cached;
+}
+
+}  // namespace
 
 Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
     // Superseded trie rows, collected as they are overwritten below and written
@@ -908,6 +958,15 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
         for (const auto* np : order) {
             const std::span<const uint8_t> path{np->path.data(), np->path_len};
             const ByteView rlp{np->rlp.data(), np->rlp.size()};
+
+            if (const auto* to = trace_owner(); to != nullptr && np->owner == *to) {
+                std::string ph;
+                for (uint8_t nib : path) ph.push_back("0123456789abcdef"[nib & 0x0F]);
+                sys_println(std::string{"{\"wrote_pos\":{\"block\":"} +
+                            std::to_string(s.number) + ",\"path\":\"" + ph + "\",\"hash\":\"" +
+                            silkworm::to_hex(ByteView{np->hash.bytes, 32}) + "\",\"len\":" +
+                            std::to_string(rlp.size()) + "}}");
+            }
 
             // Journal what this position held, so an unwind can put it back.
             // The read is nearly free: it faults in the very page the write
