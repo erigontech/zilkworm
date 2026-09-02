@@ -1,0 +1,732 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// State diffs: a base snapshot at N brought forward to M without re-exporting
+// all of it.
+//
+// The check that matters is that apply_diff's INCREMENTAL fold lands on the
+// same root a full rebuild reaches. Those are two different trie engines --
+// GridMPT unfold/fold against the importer's HashBuilder -- so agreement is
+// evidence, not a tautology. A test that folded the diff and then compared it
+// against a root the same fold produced would pass on a broken fold, which is
+// exactly how the balance-endianness bug survived its first test.
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <string>
+#include <vector>
+
+#include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/rlp/encode.hpp>
+#include <zilk_core/core/types/block.hpp>
+#include <zilk_core/core/types_zz/account.hpp>
+#include <zilk_core/node/snapshot_import.hpp>
+#include <zilk_core/node/state_diff.hpp>
+#include <zilk_core/node/trie_test_util.hpp>
+
+using namespace zilkworm::host;
+using silkworm::ByteView;
+using silkworm::Bytes;
+using zilkworm::Account;
+
+namespace {
+
+struct Temp {
+    std::filesystem::path dir;
+    explicit Temp(const char* tag) {
+        static std::atomic<int> seq{0};
+        dir = std::filesystem::temp_directory_path() /
+              ("z6m_diff_" + std::string{tag} + "_" + std::to_string(seq++));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+    }
+    ~Temp() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+void write_all(const std::filesystem::path& p, const std::vector<uint8_t>& v) {
+    std::FILE* f = std::fopen(p.c_str(), "wb");
+    REQUIRE(f != nullptr);
+    if (!v.empty()) REQUIRE(std::fwrite(v.data(), 1, v.size(), f) == v.size());
+    REQUIRE(std::fclose(f) == 0);
+}
+
+std::vector<uint8_t> read_all(const std::filesystem::path& p) {
+    std::FILE* f = std::fopen(p.c_str(), "rb");
+    REQUIRE(f != nullptr);
+    std::vector<uint8_t> out;
+    uint8_t buf[4096];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) out.insert(out.end(), buf, buf + n);
+    std::fclose(f);
+    return out;
+}
+
+struct AddrLess {
+    bool operator()(const evmc::address& a, const evmc::address& b) const {
+        return std::memcmp(a.bytes, b.bytes, 20) < 0;
+    }
+};
+
+evmc::bytes32 kec(ByteView v) { return std::bit_cast<evmc::bytes32>(silkworm::keccak256(v)); }
+
+evmc::bytes32 be32(uint64_t v) {
+    evmc::bytes32 o{};
+    for (int i = 0; i < 8; ++i) o.bytes[31 - static_cast<size_t>(i)] = static_cast<uint8_t>(v >> (8 * i));
+    return o;
+}
+
+void put_u64_le(uint64_t v, std::vector<uint8_t>& o) {
+    for (int i = 0; i < 8; ++i) o.push_back(static_cast<uint8_t>(v >> (8 * i)));
+}
+void put_u32_le(uint32_t v, std::vector<uint8_t>& o) {
+    for (int i = 0; i < 4; ++i) o.push_back(static_cast<uint8_t>(v >> (8 * i)));
+}
+
+struct Acct {
+    uint64_t nonce{};
+    evmc::bytes32 balance{};  // big-endian, as in a dump
+    Bytes code;
+    std::map<evmc::bytes32, evmc::bytes32, zilkworm::host::testutil::Bytes32Less> slots;
+};
+using World = std::map<evmc::address, Acct, AddrLess>;
+
+//! The root of `w`, via GridMPT over leaf encodings -- the same route the
+//! importer's own independent check uses.
+evmc::bytes32 world_root(const World& w) {
+    zilkworm::host::testutil::LeafMap acct_leaves;
+    for (const auto& [addr, a] : w) {
+        zilkworm::host::testutil::LeafMap sl;
+        for (const auto& [slot, val] : a.slots) {
+            if (evmc::is_zero(val)) continue;
+            Bytes v;
+            silkworm::rlp::encode(v, silkworm::zeroless_view(ByteView{val.bytes, 32}));
+            sl.emplace(kec(ByteView{slot.bytes, 32}), v);
+        }
+        bool bad = false;
+        const auto sroot = zilkworm::host::testutil::gridmpt_root(sl, &bad);
+        REQUIRE_FALSE(bad);
+
+        Account acc{};
+        std::memcpy(acc.addr, addr.bytes, 20);
+        acc.nonce = a.nonce;
+        const auto b = intx::be::load<intx::uint256>(a.balance.bytes);
+        std::memcpy(acc.balance, &b, 32);
+        const auto ch = a.code.empty() ? silkworm::kEmptyHash
+                                       : kec(ByteView{a.code.data(), a.code.size()});
+        std::memcpy(acc.code_hash, ch.bytes, 32);
+        uint8_t buf[zilkworm::kAccRlpBufSize];
+        const uint8_t n = acc.rlp_into(buf, sroot);
+        acct_leaves.emplace(kec(ByteView{addr.bytes, 20}), Bytes{buf, buf + n});
+    }
+    bool bad = false;
+    const auto r = zilkworm::host::testutil::gridmpt_root(acct_leaves, &bad);
+    REQUIRE_FALSE(bad);
+    return r;
+}
+
+std::pair<Bytes, evmc::bytes32> header_rlp(uint64_t number, const evmc::bytes32& state_root) {
+    silkworm::BlockHeader h{};
+    h.number = number;
+    h.state_root = state_root;
+    h.gas_limit = 30'000'000;
+    h.timestamp = 1'700'000'000 + number;
+    h.difficulty = 0;
+    h.base_fee_per_gas = 7;
+    Bytes rlp;
+    silkworm::rlp::encode(rlp, h);
+    return {rlp, h.hash()};
+}
+
+//! Write a base snapshot for `w` at `block` and import it into a fresh db.
+std::unique_ptr<HostDb> import_world(const Temp& t, const char* tag, const World& w,
+                                     uint64_t block, evmc::bytes32& out_root) {
+    out_root = world_root(w);
+    std::vector<uint8_t> acct, stor, code;
+    for (const auto& [addr, a] : w) {
+        const auto ch = a.code.empty() ? silkworm::kEmptyHash
+                                       : kec(ByteView{a.code.data(), a.code.size()});
+        acct.insert(acct.end(), addr.bytes, addr.bytes + 20);
+        put_u64_le(a.nonce, acct);
+        acct.insert(acct.end(), a.balance.bytes, a.balance.bytes + 32);
+        acct.insert(acct.end(), ch.bytes, ch.bytes + 32);
+        for (const auto& [slot, val] : a.slots) {
+            if (evmc::is_zero(val)) continue;
+            stor.insert(stor.end(), addr.bytes, addr.bytes + 20);
+            stor.insert(stor.end(), slot.bytes, slot.bytes + 32);
+            stor.insert(stor.end(), val.bytes, val.bytes + 32);
+        }
+        if (!a.code.empty()) {
+            code.insert(code.end(), addr.bytes, addr.bytes + 20);
+            put_u32_le(static_cast<uint32_t>(a.code.size()), code);
+            code.insert(code.end(), a.code.begin(), a.code.end());
+        }
+    }
+    const auto [hrlp, hhash] = header_rlp(block, out_root);
+    std::vector<uint8_t> hdrs;
+    put_u64_le(block, hdrs);
+    put_u32_le(static_cast<uint32_t>(hrlp.size()), hdrs);
+    hdrs.insert(hdrs.end(), hrlp.begin(), hrlp.end());
+
+    const std::string base = std::string{tag};
+    write_all(t.dir / (base + ".acct"), acct);
+    write_all(t.dir / (base + ".stor"), stor);
+    write_all(t.dir / (base + ".code"), code);
+    write_all(t.dir / (base + ".hdrs"), hdrs);
+    const std::string meta =
+        "{\"chain\": \"mainnet\", \"block_number\": " + std::to_string(block) +
+        ", \"block_hash\": \"0x" + silkworm::to_hex(ByteView{hhash.bytes, 32}) +
+        "\", \"state_root\": \"0x" + silkworm::to_hex(ByteView{out_root.bytes, 32}) + "\"}\n";
+    write_all(t.dir / (base + ".meta.json"), std::vector<uint8_t>{meta.begin(), meta.end()});
+
+    HostDb::Options o{};
+    o.map_size = 1024ull << 20;
+    o.retention = 64;
+    auto db = HostDb::open(t.dir / (base + ".mdbx"), o);
+    REQUIRE(db.has_value());
+
+    ImportOptions io{};
+    io.dump = {t.dir / (base + ".acct"), t.dir / (base + ".stor"), t.dir / (base + ".code"),
+               t.dir / (base + ".hdrs"), t.dir / (base + ".meta.json")};
+    io.tmp_dir = t.dir / (base + "_tmp");
+    auto rep = import_dump(**db, io);
+    REQUIRE(rep.has_value());
+    REQUIRE(rep->root_ok);
+    REQUIRE(rep->computed_root == out_root);
+    return std::move(*db);
+}
+
+//! Hand-write the diff files for `before` -> `after`. Deliberately not produced
+//! by export_diff: this test is about apply_diff, and generating the input with
+//! the code under test would let a shared misunderstanding pass.
+void write_diff(const Temp& t, const char* tag, const World& before, const World& after,
+                uint64_t from_block, uint64_t to_block, const evmc::bytes32& from_root,
+                const evmc::bytes32& to_root) {
+    std::vector<uint8_t> da, ds, dc, dh;
+    for (const auto& [addr, a] : after) {
+        auto it = before.find(addr);
+        const bool same = it != before.end() && it->second.nonce == a.nonce &&
+                          it->second.balance == a.balance && it->second.code == a.code;
+        if (!same) {
+            da.insert(da.end(), addr.bytes, addr.bytes + 20);
+            da.push_back(1);
+            put_u64_le(a.nonce, da);
+            da.insert(da.end(), a.balance.bytes, a.balance.bytes + 32);
+            const auto ch = a.code.empty() ? silkworm::kEmptyHash
+                                           : kec(ByteView{a.code.data(), a.code.size()});
+            da.insert(da.end(), ch.bytes, ch.bytes + 32);
+            if (!a.code.empty()) {
+                dc.insert(dc.end(), addr.bytes, addr.bytes + 20);
+                put_u32_le(static_cast<uint32_t>(a.code.size()), dc);
+                dc.insert(dc.end(), a.code.begin(), a.code.end());
+            }
+        }
+        for (const auto& [slot, val] : a.slots) {
+            evmc::bytes32 old{};
+            if (it != before.end()) {
+                auto s = it->second.slots.find(slot);
+                if (s != it->second.slots.end()) old = s->second;
+            }
+            if (old == val) continue;
+            ds.insert(ds.end(), addr.bytes, addr.bytes + 20);
+            ds.insert(ds.end(), slot.bytes, slot.bytes + 32);
+            ds.insert(ds.end(), val.bytes, val.bytes + 32);
+        }
+    }
+    for (const auto& [addr, a] : before) {
+        if (after.count(addr)) continue;
+        da.insert(da.end(), addr.bytes, addr.bytes + 20);
+        da.push_back(0);
+        da.resize(da.size() + 72, 0);
+    }
+    const auto [hrlp, hhash] = header_rlp(to_block, to_root);
+    put_u64_le(to_block, dh);
+    put_u32_le(static_cast<uint32_t>(hrlp.size()), dh);
+    dh.insert(dh.end(), hrlp.begin(), hrlp.end());
+
+    const std::string base = std::string{tag};
+    write_all(t.dir / (base + ".dacct"), da);
+    write_all(t.dir / (base + ".dstor"), ds);
+    write_all(t.dir / (base + ".dcode"), dc);
+    write_all(t.dir / (base + ".dhdrs"), dh);
+    const std::string meta =
+        "{\"chain\": \"mainnet\", \"from_block\": " + std::to_string(from_block) +
+        ", \"to_block\": " + std::to_string(to_block) + ", \"from_state_root\": \"0x" +
+        silkworm::to_hex(ByteView{from_root.bytes, 32}) + "\", \"to_state_root\": \"0x" +
+        silkworm::to_hex(ByteView{to_root.bytes, 32}) + "\"}\n";
+    write_all(t.dir / (base + ".dmeta.json"),
+              std::vector<uint8_t>{meta.begin(), meta.end()});
+}
+
+World make_world(size_t n) {
+    World w;
+    for (size_t i = 0; i < n; ++i) {
+        Acct a{};
+        const auto seed = kec(ByteView{reinterpret_cast<const uint8_t*>(&i), sizeof i});
+        evmc::address addr{};
+        std::memcpy(addr.bytes, seed.bytes, 20);
+        a.nonce = i;
+        a.balance = be32(1000 + i * 7);
+        if (i % 7 == 0) a.code.assign(3 + i % 11, static_cast<uint8_t>(0x60 + (i % 16)));
+        if (i % 3 == 0) {
+            for (size_t s = 0; s < 1 + (i % 5); ++s) a.slots.emplace(be32(s + 1), be32((i + 1) * (s + 3)));
+        }
+        w.emplace(addr, std::move(a));
+    }
+    return w;
+}
+
+//! Every shape a range can produce: value change, slot add, slot delete, whole
+//! account delete, brand-new account, brand-new contract with code.
+World advance(const World& base) {
+    World w = base;
+    size_t i = 0;
+    std::vector<evmc::address> to_erase;
+    for (auto& [addr, a] : w) {
+        if (i % 5 == 0) {
+            uint64_t v = 0;
+            for (int b = 24; b < 32; ++b) v = (v << 8) | a.balance.bytes[b];
+            a.nonce += 1;
+            a.balance = be32(v + 41);
+        }
+        if (i % 6 == 0 && !a.slots.empty()) a.slots.begin()->second = evmc::bytes32{};  // slot deleted
+        if (i % 4 == 0) a.slots[be32(900 + i)] = be32(7 * i + 3);                       // slot added
+        if (i % 23 == 7) to_erase.push_back(addr);                                       // selfdestruct
+        ++i;
+    }
+    for (const auto& a : to_erase) w.erase(a);
+    for (size_t k = 0; k < 12; ++k) {
+        Acct a{};
+        const uint64_t tag = 0xF00D0000ull + k;
+        const auto seed = kec(ByteView{reinterpret_cast<const uint8_t*>(&tag), sizeof tag});
+        evmc::address addr{};
+        std::memcpy(addr.bytes, seed.bytes, 20);
+        a.nonce = k + 1;
+        a.balance = be32(5555 + k);
+        if (k % 2 == 0) {
+            a.code.assign(4 + k, static_cast<uint8_t>(0xA0 + k));
+            a.slots.emplace(be32(1), be32(100 + k));
+            a.slots.emplace(be32(2), be32(200 + k));
+        }
+        w.emplace(addr, std::move(a));
+    }
+    return w;
+}
+
+}  // namespace
+
+TEST_CASE("apply_diff reaches the root a full rebuild reaches", "[node][diff][unit17]") {
+    Temp t{"apply"};
+    const World w_n = make_world(300);
+    const World w_m = advance(w_n);
+
+    evmc::bytes32 root_n{}, root_m{};
+    auto db_base = import_world(t, "base", w_n, 1000, root_n);
+    auto db_full = import_world(t, "full", w_m, 1100, root_m);
+    REQUIRE(root_n != root_m);
+
+    write_diff(t, "d", w_n, w_m, 1000, 1100, root_n, root_m);
+
+    auto rep = apply_diff(*db_base, t.dir / "d");
+    REQUIRE(rep.has_value());
+    CHECK(rep->to_block == 1100);
+    CHECK(rep->to_state_root == root_m);
+    CHECK(rep->accounts_gone > 0);
+    CHECK(rep->slots_gone > 0);
+
+    // The claim that matters: the incrementally folded database now says the
+    // same root as the one rebuilt from scratch.
+    auto rtxn = db_base->begin_read();
+    REQUIRE(rtxn.has_value());
+    const auto m = db_base->get_meta(*rtxn);
+    CHECK(m.head == 1100);
+    CHECK(m.state_root == root_m);
+
+    auto ftxn = db_full->begin_read();
+    REQUIRE(ftxn.has_value());
+    CHECK(db_full->get_meta(*ftxn).state_root == m.state_root);
+
+    // ...and the flat state underneath it agrees key for key, so the root is
+    // not right by accident over the wrong data.
+    size_t slots_checked = 0;
+    for (const auto& [addr, a] : w_m) {
+        const auto row = db_base->get_account(*rtxn, addr);
+        REQUIRE(row.has_value());
+        CHECK(row->nonce == a.nonce);
+        CHECK(row->balance == intx::be::load<intx::uint256>(a.balance.bytes));
+        for (const auto& [slot, val] : a.slots) {
+            const auto got = db_base->get_storage(*rtxn, addr, slot);
+            if (evmc::is_zero(val)) {
+                CHECK_FALSE(got.has_value());
+            } else {
+                REQUIRE(got.has_value());
+                CHECK(*got == val);
+                ++slots_checked;
+            }
+        }
+    }
+    CHECK(slots_checked > 100);
+    for (const auto& [addr, a] : w_n) {
+        if (w_m.count(addr)) continue;
+        CHECK_FALSE(db_base->get_account(*rtxn, addr).has_value());
+    }
+}
+
+TEST_CASE("apply_diff rejects a diff whose contents do not produce its root",
+          "[node][diff][unit17]") {
+    Temp t{"mutate"};
+    const World w_n = make_world(120);
+    const World w_m = advance(w_n);
+    evmc::bytes32 root_n{}, root_m{};
+    auto db_base = import_world(t, "base", w_n, 1000, root_n);
+    write_diff(t, "d", w_n, w_m, 1000, 1100, root_n, world_root(w_m));
+    root_m = world_root(w_m);
+
+    // Flip one byte of one storage value. Nothing else changes -- the meta, the
+    // account records and the header all still claim to_state_root -- so only a
+    // real fold can tell the difference.
+    SECTION("a storage value") {
+        auto ds = read_all(t.dir / "d.dstor");
+        REQUIRE(ds.size() >= 84);
+        ds[83] ^= 0x01;
+        write_all(t.dir / "d.dstor", ds);
+    }
+    SECTION("an account nonce") {
+        auto da = read_all(t.dir / "d.dacct");
+        REQUIRE(da.size() >= 93);
+        da[21] ^= 0x01;
+        write_all(t.dir / "d.dacct", da);
+    }
+
+    auto rep = apply_diff(*db_base, t.dir / "d");
+    REQUIRE_FALSE(rep.has_value());
+    CHECK(rep.error() == Error::kRootMismatch);
+}
+
+TEST_CASE("apply_diff refuses a database that is not at the diff's base",
+          "[node][diff][unit17]") {
+    Temp t{"wrongbase"};
+    const World w_n = make_world(80);
+    const World w_m = advance(w_n);
+    evmc::bytes32 root_n{};
+    auto db_base = import_world(t, "base", w_n, 1000, root_n);
+
+    // Right contents, wrong anchor: the diff says it starts one block later.
+    write_diff(t, "d", w_n, w_m, 1001, 1100, root_n, world_root(w_m));
+    auto rep = apply_diff(*db_base, t.dir / "d");
+    REQUIRE_FALSE(rep.has_value());
+}
+
+TEST_CASE("export_diff then apply_diff moves a base snapshot to the sender's root",
+          "[node][diff][unit17]") {
+    Temp t{"roundtrip"};
+    const World w0 = make_world(200);
+
+    evmc::bytes32 root0{}, unused{};
+    auto sender = import_world(t, "send", w0, 2000, root0);
+    auto receiver = import_world(t, "recv", w0, 2000, unused);
+    REQUIRE(root0 == unused);
+
+    // Advance the sender four blocks. The trie is not folded here -- export_diff
+    // reads flat state, the undo journal and headers, and nothing else -- but the
+    // header of each block must carry the root that state really has, because
+    // that is the anchor the receiver checks its own fold against.
+    World w = w0;
+    for (uint64_t n = 2001; n <= 2004; ++n) {
+        World next = w;
+        size_t i = 0;
+        std::vector<evmc::address> erased;
+        for (auto& [addr, a] : next) {
+            if ((i + n) % 17 == 0) a.nonce += 1;
+            if ((i + n) % 19 == 0) a.slots[be32(500 + n)] = be32(n * 3 + i);
+            if ((i + n) % 29 == 0 && !a.slots.empty()) a.slots.begin()->second = evmc::bytes32{};
+            if ((i + n) % 61 == 0) erased.push_back(addr);
+            ++i;
+        }
+        for (const auto& a : erased) next.erase(a);
+        {   // one fresh contract per block, so code and new accounts are covered
+            Acct a{};
+            const uint64_t tag = 0xBEEF0000ull + n;
+            const auto seed = kec(ByteView{reinterpret_cast<const uint8_t*>(&tag), sizeof tag});
+            evmc::address addr{};
+            std::memcpy(addr.bytes, seed.bytes, 20);
+            a.nonce = 1;
+            a.balance = be32(n);
+            a.code.assign(6, static_cast<uint8_t>(n));
+            a.slots.emplace(be32(1), be32(n));
+            next.emplace(addr, std::move(a));
+        }
+
+        BlockWriteSet ws{};
+        ws.number = n;
+        const auto next_root = world_root(next);
+        const auto [hrlp, hhash] = header_rlp(n, next_root);
+        ByteView hv{hrlp};
+        REQUIRE(silkworm::rlp::decode(hv, ws.header, silkworm::rlp::Leftover::kProhibit));
+        ws.block_hash = hhash;
+        ws.state_root = next_root;
+        ws.undo.has_node_journal = true;
+
+        for (const auto& [addr, a] : next) {
+            auto it = w.find(addr);
+            const bool fresh = it == w.end();
+            if (fresh || it->second.nonce != a.nonce || it->second.balance != a.balance ||
+                it->second.code != a.code) {
+                AccountRow row{};
+                row.nonce = a.nonce;
+                row.balance = intx::be::load<intx::uint256>(a.balance.bytes);
+                row.code_hash = a.code.empty() ? silkworm::kEmptyHash
+                                               : kec(ByteView{a.code.data(), a.code.size()});
+                ws.accounts.emplace_back(addr, row);
+                if (fresh) {
+                    ws.undo.accounts.emplace_back(addr, std::nullopt);
+                } else {
+                    AccountRow old{};
+                    old.nonce = it->second.nonce;
+                    old.balance = intx::be::load<intx::uint256>(it->second.balance.bytes);
+                    old.code_hash = it->second.code.empty()
+                                        ? silkworm::kEmptyHash
+                                        : kec(ByteView{it->second.code.data(),
+                                                       it->second.code.size()});
+                    ws.undo.accounts.emplace_back(addr, old);
+                }
+                if (!a.code.empty()) {
+                    ws.code.emplace_back(kec(ByteView{a.code.data(), a.code.size()}), a.code);
+                }
+            }
+            for (const auto& [slot, val] : a.slots) {
+                evmc::bytes32 old{};
+                if (it != w.end()) {
+                    auto s = it->second.slots.find(slot);
+                    if (s != it->second.slots.end()) old = s->second;
+                }
+                if (old == val) continue;
+                ws.storage.emplace_back(addr, slot, val);
+                ws.undo.storage.emplace_back(addr, slot, old);
+            }
+        }
+        for (const auto& [addr, a] : w) {
+            if (next.count(addr)) continue;
+            ws.accounts.emplace_back(addr, std::nullopt);
+            AccountRow old{};
+            old.nonce = a.nonce;
+            old.balance = intx::be::load<intx::uint256>(a.balance.bytes);
+            old.code_hash = a.code.empty() ? silkworm::kEmptyHash
+                                           : kec(ByteView{a.code.data(), a.code.size()});
+            ws.undo.accounts.emplace_back(addr, old);
+            // A self-destruct takes the storage with it, and the journal has to
+            // say so or the diff never mentions those slots.
+            for (const auto& [slot, val] : a.slots) {
+                if (evmc::is_zero(val)) continue;
+                ws.undo.storage.emplace_back(addr, slot, val);
+            }
+        }
+
+        auto wtxn = sender->begin_write();
+        REQUIRE(wtxn.has_value());
+        REQUIRE(sender->commit_block(*wtxn, ws).has_value());
+        REQUIRE(sender->put_header(*wtxn, n, ByteView{hrlp}).has_value());
+        REQUIRE(sender->put_canonical(*wtxn, n, hhash).has_value());
+        {
+            Meta m = sender->get_meta(*wtxn);
+            m.head = n;
+            m.head_hash = hhash;
+            m.state_root = next_root;
+            REQUIRE(sender->put_meta(*wtxn, m).has_value());
+        }
+        REQUIRE(wtxn->commit().has_value());
+        w = std::move(next);
+    }
+
+    const auto root4 = world_root(w);
+
+    // Before blaming the diff: the sender's own flat state must be the world the
+    // test thinks it built, or every root below is measured against fiction.
+    {
+        auto stxn = sender->begin_read();
+        REQUIRE(stxn.has_value());
+        size_t acct_bad = 0, slot_bad = 0, ghost = 0;
+        for (const auto& [addr, a] : w) {
+            const auto row = sender->get_account(*stxn, addr);
+            if (!row || row->nonce != a.nonce) { ++acct_bad; continue; }
+            for (const auto& [slot, val] : a.slots) {
+                const auto got = sender->get_storage(*stxn, addr, slot);
+                const bool want_zero = evmc::is_zero(val);
+                if (want_zero ? got.has_value() : (!got || *got != val)) ++slot_bad;
+            }
+        }
+        for (const auto& [addr, a] : w0) {
+            if (w.count(addr)) continue;
+            if (sender->get_account(*stxn, addr)) ++ghost;
+        }
+        CHECK(acct_bad == 0);
+        CHECK(slot_bad == 0);
+        CHECK(ghost == 0);
+    }
+
+    auto erep = export_diff(*sender, 2000, 2004, t.dir / "rt");
+    REQUIRE(erep.has_value());
+    CHECK(erep->from_block == 2000);
+    CHECK(erep->to_block == 2004);
+    CHECK(erep->from_state_root == root0);
+    CHECK(erep->to_state_root == root4);
+    CHECK(erep->headers == 4);
+    CHECK(erep->accounts_gone > 0);
+    CHECK(erep->slots_gone > 0);
+
+    // Split the blame before applying: replay the diff FILES onto w0 by hand.
+    // If that world's root is root4 the files are complete and any mismatch is
+    // the fold's; if it is not, the export left something out.
+    {
+        World rebuilt = w0;
+        const auto da = read_all(t.dir / "rt.dacct");
+        REQUIRE(da.size() % 93 == 0);
+        for (size_t o = 0; o < da.size(); o += 93) {
+            evmc::address addr{};
+            std::memcpy(addr.bytes, da.data() + o, 20);
+            if (da[o + 20] == 0) { rebuilt.erase(addr); continue; }
+            auto& a = rebuilt[addr];
+            a.nonce = 0;
+            for (int b = 7; b >= 0; --b) a.nonce = (a.nonce << 8) | da[o + 21 + static_cast<size_t>(b)];
+            std::memcpy(a.balance.bytes, da.data() + o + 29, 32);
+        }
+        const auto dc = read_all(t.dir / "rt.dcode");
+        for (size_t o = 0; o + 24 <= dc.size();) {
+            evmc::address addr{};
+            std::memcpy(addr.bytes, dc.data() + o, 20);
+            uint32_t len = 0;
+            for (int b = 3; b >= 0; --b) len = (len << 8) | dc[o + 20 + static_cast<size_t>(b)];
+            o += 24;
+            auto it = rebuilt.find(addr);
+            if (it != rebuilt.end()) it->second.code.assign(dc.begin() + static_cast<long>(o),
+                                                           dc.begin() + static_cast<long>(o + len));
+            o += len;
+        }
+        const auto ds = read_all(t.dir / "rt.dstor");
+        REQUIRE(ds.size() % 84 == 0);
+        for (size_t o = 0; o < ds.size(); o += 84) {
+            evmc::address addr{};
+            evmc::bytes32 slot{}, val{};
+            std::memcpy(addr.bytes, ds.data() + o, 20);
+            std::memcpy(slot.bytes, ds.data() + o + 20, 32);
+            std::memcpy(val.bytes, ds.data() + o + 52, 32);
+            auto it = rebuilt.find(addr);
+            if (it != rebuilt.end()) it->second.slots[slot] = val;
+        }
+        INFO("diff files replayed by hand must reproduce the sender's world");
+        CHECK(world_root(rebuilt) == root4);
+    }
+
+    auto arep = apply_diff(*receiver, t.dir / "rt");
+    REQUIRE(arep.has_value());
+
+    auto rtxn = receiver->begin_read();
+    REQUIRE(rtxn.has_value());
+    const auto m = receiver->get_meta(*rtxn);
+    CHECK(m.head == 2004);
+    CHECK(m.state_root == root4);
+
+    for (const auto& [addr, a] : w) {
+        const auto row = receiver->get_account(*rtxn, addr);
+        REQUIRE(row.has_value());
+        CHECK(row->nonce == a.nonce);
+        for (const auto& [slot, val] : a.slots) {
+            const auto got = receiver->get_storage(*rtxn, addr, slot);
+            if (evmc::is_zero(val)) {
+                CHECK_FALSE(got.has_value());
+            } else {
+                REQUIRE(got.has_value());
+                CHECK(*got == val);
+            }
+        }
+    }
+    for (const auto& [addr, a] : w0) {
+        if (w.count(addr)) continue;
+        CHECK_FALSE(receiver->get_account(*rtxn, addr).has_value());
+    }
+}
+
+TEST_CASE("apply_diff ignores keys the range touched but left absent",
+          "[node][diff][unit17]") {
+    // The undo journal reports every key a block wrote, and over a range some of
+    // those end where they started: a contract created and self-destructed, a
+    // slot set and cleared. Both endpoints show nothing, so there is no leaf --
+    // and handing GridMPT a deletion for a leaf that is not there does not
+    // no-op, it inserts one holding the empty value and reshapes the trie around
+    // a key the state never had. This was a real bug; the round-trip test found
+    // it by accident, so it is pinned here on purpose.
+    Temp t{"phantom"};
+    World w_n = make_world(60);
+    World w_m = w_n;
+    w_m.begin()->second.nonce += 1;  // one genuine change, so the diff is not empty
+    const auto root_m = world_root(w_m);
+
+    evmc::bytes32 root_n{};
+    auto db = import_world(t, "base", w_n, 3000, root_n);
+
+    std::vector<uint8_t> da, ds, dc, dh;
+    {   // the genuine change
+        const auto& [addr, a] = *w_m.begin();
+        da.insert(da.end(), addr.bytes, addr.bytes + 20);
+        da.push_back(1);
+        put_u64_le(a.nonce, da);
+        da.insert(da.end(), a.balance.bytes, a.balance.bytes + 32);
+        const auto ch = a.code.empty() ? silkworm::kEmptyHash
+                                       : kec(ByteView{a.code.data(), a.code.size()});
+        da.insert(da.end(), ch.bytes, ch.bytes + 32);
+    }
+    {   // an account that never existed at either end, reported as gone
+        const uint64_t tag = 0xDEAD0001ull;
+        const auto seed = kec(ByteView{reinterpret_cast<const uint8_t*>(&tag), sizeof tag});
+        evmc::address ghost{};
+        std::memcpy(ghost.bytes, seed.bytes, 20);
+        REQUIRE(w_n.count(ghost) == 0);
+        da.insert(da.end(), ghost.bytes, ghost.bytes + 20);
+        da.push_back(0);
+        da.resize(da.size() + 72, 0);
+        // ...and a slot under it, likewise absent at both ends
+        const auto gslot = be32(7);
+        ds.insert(ds.end(), ghost.bytes, ghost.bytes + 20);
+        ds.insert(ds.end(), gslot.bytes, gslot.bytes + 32);
+        ds.resize(ds.size() + 32, 0);
+    }
+    {   // a slot on a live account, set and cleared inside the range
+        const auto& [addr, a] = *w_n.begin();
+        (void)a;
+        const auto slot = be32(4242);
+        REQUIRE(w_n.begin()->second.slots.count(slot) == 0);
+        ds.insert(ds.end(), addr.bytes, addr.bytes + 20);
+        ds.insert(ds.end(), slot.bytes, slot.bytes + 32);
+        ds.resize(ds.size() + 32, 0);
+    }
+    const auto [hrlp, hhash] = header_rlp(3100, root_m);
+    put_u64_le(3100, dh);
+    put_u32_le(static_cast<uint32_t>(hrlp.size()), dh);
+    dh.insert(dh.end(), hrlp.begin(), hrlp.end());
+
+    write_all(t.dir / "p.dacct", da);
+    write_all(t.dir / "p.dstor", ds);
+    write_all(t.dir / "p.dcode", dc);
+    write_all(t.dir / "p.dhdrs", dh);
+    const std::string meta =
+        "{\"chain\": \"mainnet\", \"from_block\": 3000, \"to_block\": 3100,"
+        " \"from_state_root\": \"0x" + silkworm::to_hex(ByteView{root_n.bytes, 32}) +
+        "\", \"to_state_root\": \"0x" + silkworm::to_hex(ByteView{root_m.bytes, 32}) + "\"}\n";
+    write_all(t.dir / "p.dmeta.json", std::vector<uint8_t>{meta.begin(), meta.end()});
+
+    auto rep = apply_diff(*db, t.dir / "p");
+    REQUIRE(rep.has_value());
+    auto rtxn = db->begin_read();
+    REQUIRE(rtxn.has_value());
+    CHECK(db->get_meta(*rtxn).state_root == root_m);
+}

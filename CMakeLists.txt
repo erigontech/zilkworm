@@ -260,6 +260,7 @@ if(BUILD_TESTING)
       zilk_core/node/external_sort_test.cpp
       zilk_core/node/reorg_test.cpp
       zilk_core/node/snapshot_import_test.cpp
+      zilk_core/node/state_diff_test.cpp
       zilk_core/node/jwt_test.cpp
       zilk_core/node/http_server_test.cpp
       zilk_core/node/engine_api_test.cpp)
