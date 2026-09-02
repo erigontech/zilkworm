@@ -134,14 +134,26 @@ std::string DiffApi::handle(std::string_view body) {
             if (!txn) return rpc_error(id, -32603, "db unavailable");
             const Meta meta = db_.get_meta(*txn);
             // The undo journal is what says which keys a range touched, so the
-            // oldest servable base is the retention floor -- not block 0.
+            // oldest servable base is where the journal actually starts -- which
+            // is NOT the retention floor. A freshly imported database has a full
+            // retention window's worth of room and not one record in it, and
+            // reporting the floor there sends every peer to a prepare that then
+            // refuses. Walk back while the records are contiguous instead: a gap
+            // ends the range as surely as an absence, because a diff is the union
+            // of what the blocks between the endpoints touched.
             const uint64_t ret = db_.options().retention;
-            const uint64_t earliest = meta.head > ret ? meta.head - ret : 0;
+            const uint64_t floor = meta.head > ret ? meta.head - ret : 0;
+            uint64_t earliest = meta.head;
+            for (uint64_t n = meta.head; n > floor; --n) {
+                if (!db_.get_undo(*txn, n)) break;
+                earliest = n - 1;
+            }
             return rpc_ok(id, json{{"chainId", hex_of(meta.chain_id)},
                                    {"earliest", hex_of(earliest)},
                                    {"head", hex_of(meta.head)},
                                    {"headStateRoot", hex_of(meta.state_root)},
                                    {"maxRange", hex_of(cfg_.max_range)},
+                                   {"servable", earliest < meta.head},
                                    {"maxChunk", hex_of(cfg_.max_chunk)}});
         }
 

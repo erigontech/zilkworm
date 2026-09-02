@@ -143,6 +143,13 @@ int cmd_fetch(const std::string& peer, const std::string& out, uint64_t from, ui
     if (!range) return 1;
     const uint64_t earliest = from_hex_u64((*range)["earliest"]);
     const uint64_t head = from_hex_u64((*range)["head"]);
+    if (earliest >= head) {
+        std::fprintf(stderr,
+                     "peer has no diffs to serve: its head is %llu and its undo journal is\n"
+                     "empty (a freshly imported database has not executed any blocks yet).\n",
+                     static_cast<unsigned long long>(head));
+        return 1;
+    }
     if (from == 0) from = earliest;
     if (to == 0) to = head;
     std::printf("peer serves %llu..%llu; requesting %llu..%llu\n",
@@ -182,6 +189,12 @@ int cmd_range(const std::string& peer) {
     HttpClient c{o};
     auto r = call(c, "z6m_stateDiffRange", json::array());
     if (!r) return 1;
+    if (from_hex_u64((*r)["earliest"]) >= from_hex_u64((*r)["head"])) {
+        std::printf("chain %llu  head %llu  NOTHING SERVABLE (undo journal empty)\n",
+                    static_cast<unsigned long long>(from_hex_u64((*r)["chainId"])),
+                    static_cast<unsigned long long>(from_hex_u64((*r)["head"])));
+        return 0;
+    }
     std::printf("chain %llu  serves %llu..%llu  head_root %s\n",
                 static_cast<unsigned long long>(from_hex_u64((*r)["chainId"])),
                 static_cast<unsigned long long>(from_hex_u64((*r)["earliest"])),

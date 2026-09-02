@@ -861,6 +861,42 @@ TEST_CASE("DiffApi serves a diff a peer can apply", "[node][diff][unit17]") {
     CHECK(after.contains("error"));
 }
 
+TEST_CASE("DiffApi reports the journal's floor, not the retention window",
+          "[node][diff][unit17]") {
+    // A freshly imported database has a full retention window of room and not
+    // one record in it. Reporting the window there tells every peer it can ask
+    // for a range that prepare then refuses -- which is how the first live
+    // fetch against a real node failed.
+    Temp t{"apifloor"};
+    const World w0 = make_world(30);
+    evmc::bytes32 root0{};
+    auto db = import_world(t, "srv", w0, 7000, root0);
+
+    DiffApiConfig cfg{};
+    cfg.cache_dir = t.dir / "cache";
+    DiffApi api{*db, cfg};
+
+    {
+        const auto r = rpc(api, "z6m_stateDiffRange", json::array());
+        REQUIRE(r.contains("result"));
+        CHECK(r["result"]["servable"].get<bool>() == false);
+        CHECK(r["result"]["earliest"] == r["result"]["head"]);
+    }
+    // Three blocks of journal: now blocks 7000..7003 are servable and nothing
+    // older is, whatever the retention window would allow.
+    (void)advance_blocks(*db, w0, 7000, 7003);
+    {
+        const auto r = rpc(api, "z6m_stateDiffRange", json::array());
+        REQUIRE(r.contains("result"));
+        CHECK(r["result"]["servable"].get<bool>() == true);
+        CHECK(r["result"]["earliest"].get<std::string>() == "0x1b58");  // 7000
+        CHECK(r["result"]["head"].get<std::string>() == "0x1b5b");      // 7003
+    }
+    // And what it reports is exactly what it will serve.
+    CHECK(rpc(api, "z6m_stateDiffPrepare", json::array({7000, 7003})).contains("result"));
+    CHECK(rpc(api, "z6m_stateDiffPrepare", json::array({6999, 7003})).contains("error"));
+}
+
 TEST_CASE("DiffApi refuses ranges it cannot serve", "[node][diff][unit17]") {
     Temp t{"apilimits"};
     const World w0 = make_world(40);
