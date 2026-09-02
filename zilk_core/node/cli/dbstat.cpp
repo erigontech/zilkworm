@@ -33,6 +33,10 @@ void usage() {
         "                     \"account\" for the account trie, path as nibbles\n"
         "                     (\"\" for the root, \"0a3\" for depth 3)\n"
         "  --undo <block>     summarise that block's undo record\n"
+        "  --walk-sample <n>  walk the first <n> non-empty storage tries. This is\n"
+        "                     the gate on --no-hash-nodes: one storage trie proves\n"
+        "                     nothing. Add --walk account to include the account\n"
+        "                     trie, which is 61.7M positions and minutes of I/O.\n"
         "  --walk <owner>     descend that trie from its root row, checking that\n"
         "                     every parent's child reference is the node actually\n"
         "                     stored at the child position; owner 32-byte hex or\n"
@@ -56,24 +60,42 @@ std::string hex32(const evmc::bytes32& h) {
 //! write landed. When they disagree the fold still succeeds, because the
 //! hash-keyed table answers underneath -- so nothing fails and nothing is
 //! logged, and the disagreement accumulates invisibly.
-int walk_trie(const HostDb& db, const HostDb::Txn& txn, const evmc::bytes32& owner) {
+struct WalkStats {
+    size_t checked{0}, refs{0}, stale{0}, absent{0}, inlined{0};
+    size_t absent_in_hash{0}, stale_in_hash{0};
+};
+
+WalkStats walk_stats(const HostDb& db, const HostDb::Txn& txn, const evmc::bytes32& owner,
+                     bool verbose = false);
+
+int walk_trie(const HostDb& db, const HostDb::Txn& txn, const evmc::bytes32& owner,
+              bool verbose = true) {
+    const auto w = walk_stats(db, txn, owner, verbose);
+    std::printf("walk: %zu positions checked, %zu references, %zu stale, %zu absent, "
+                "%zu inlined-or-short\n",
+                w.checked, w.refs, w.stale, w.absent, w.inlined);
+    std::printf("      of those: %zu/%zu absent and %zu/%zu stale had the wanted node in the\n"
+                "      hash-keyed table -- present, but not where the path store says\n",
+                w.absent_in_hash, w.absent, w.stale_in_hash, w.stale);
+    return (w.stale != 0 || w.absent != 0) ? 1 : 0;
+}
+
+WalkStats walk_stats(const HostDb& db, const HostDb::Txn& txn, const evmc::bytes32& owner,
+                     bool verbose) {
+    WalkStats out{};
     auto root = db.get_node_at(txn, owner, {});
     if (!root) {
-        std::printf("walk: no root row for this owner\n");
-        return 1;
+        if (verbose) std::printf("walk: no root row for this owner\n");
+        return out;
     }
     struct Item {
         std::vector<uint8_t> path;
         evmc::bytes32 expect;
     };
     std::vector<Item> queue{{{}, root->first}};
-    size_t checked = 0, refs = 0, bad = 0, absent = 0, inlined = 0;
     // Of the positions that came up empty or wrong, how many hold a node the
     // hash-keyed table still has? That separates "the node was lost" from "the
-    // node exists and the path store has it filed somewhere else" -- and only
-    // the second is consistent with a restructure moving an unmodified subtree
-    // without telling the path store where it went.
-    size_t absent_in_hash = 0, stale_in_hash = 0;
+    // node exists and the path store has it filed somewhere else".
 
     while (!queue.empty()) {
         const Item it = std::move(queue.back());
@@ -82,18 +104,18 @@ int walk_trie(const HostDb& db, const HostDb::Txn& txn, const evmc::bytes32& own
         std::string ph;
         for (uint8_t n : it.path) ph.push_back("0123456789abcdef"[n & 0x0F]);
         if (!row) {
-            ++absent;
-            if (db.get_node(txn, it.expect)) ++absent_in_hash;
-            if (absent <= 400) {
+            ++out.absent;
+            if (db.get_node(txn, it.expect)) ++out.absent_in_hash;
+            if (verbose && out.absent <= 400) {
                 std::printf("  ABSENT  /%s  expected %s\n", ph.c_str(), hex32(it.expect).c_str());
             }
             continue;
         }
-        ++checked;
+        ++out.checked;
         if (row->first != it.expect) {
-            ++bad;
-            if (db.get_node(txn, it.expect)) ++stale_in_hash;
-            if (bad <= 400) {
+            ++out.stale;
+            if (db.get_node(txn, it.expect)) ++out.stale_in_hash;
+            if (verbose && out.stale <= 400) {
                 std::printf("  STALE   /%s  parent wants %s, row holds %s (%zu bytes)\n",
                             ph.c_str(), hex32(it.expect).c_str(), hex32(row->first).c_str(),
                             row->second.size());
@@ -119,8 +141,8 @@ int walk_trie(const HostDb& db, const HostDb::Txn& txn, const evmc::bytes32& own
         if (items.size() == 17) {
             for (size_t i = 0; i < 16; ++i) {
                 if (items[i].empty()) continue;
-                ++refs;
-                if (items[i].size() != 32) { ++inlined; continue; }
+                ++out.refs;
+                if (items[i].size() != 32) { ++out.inlined; continue; }
                 Item child{};
                 child.path = it.path;
                 child.path.push_back(static_cast<uint8_t>(i));
@@ -129,10 +151,10 @@ int walk_trie(const HostDb& db, const HostDb::Txn& txn, const evmc::bytes32& own
             }
         } else if (items.size() == 2) {
             // Extension: first item is the hex-prefix path, second the child.
-            if (items[1].size() != 32 || items[0].empty()) { ++inlined; continue; }
+            if (items[1].size() != 32 || items[0].empty()) { ++out.inlined; continue; }
             const uint8_t first = items[0][0];
             if ((first & 0x20) != 0) continue;  // leaf, not an extension
-            ++refs;
+            ++out.refs;
             Item child{};
             child.path = it.path;
             const bool odd = (first & 0x10) != 0;
@@ -145,13 +167,7 @@ int walk_trie(const HostDb& db, const HostDb::Txn& txn, const evmc::bytes32& own
             queue.push_back(std::move(child));
         }
     }
-    std::printf("walk: %zu positions checked, %zu references, %zu stale, %zu absent, "
-                "%zu inlined-or-short\n",
-                checked, refs, bad, absent, inlined);
-    std::printf("      of those: %zu/%zu absent and %zu/%zu stale had the wanted node in the\n"
-                "      hash-keyed table -- present, but not where the path store says\n",
-                absent_in_hash, absent, stale_in_hash, bad);
-    return (bad != 0 || absent != 0) ? 1 : 0;
+    return out;
 }
 
 }  // namespace
@@ -163,6 +179,7 @@ int main(int argc, char** argv) {
     bool want_undo = false;
     std::string walk_arg;
     bool want_walk = false;
+    uint64_t walk_sample = 0;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -171,6 +188,8 @@ int main(int argc, char** argv) {
             owner_arg = argv[++i];
             path_arg = argv[++i];
             want_node = true;
+        } else if (a == "--walk-sample" && i + 1 < argc) {
+            walk_sample = std::stoull(argv[++i]);
         } else if (a == "--walk" && i + 1 < argc) {
             walk_arg = argv[++i];
             want_walk = true;
@@ -197,7 +216,7 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(m.head), hex32(m.head_hash).c_str(),
                 hex32(m.state_root).c_str());
 
-    if (!want_node && !want_undo && !want_walk) {
+    if (!want_node && !want_undo && !want_walk && walk_sample == 0) {
         std::printf("\n%-11s %14s %12s %10s\n", "table", "rows", "pages", "MB");
         size_t total = 0;
         for (const auto& [name, st] : (*db)->table_stats(*txn)) {
@@ -228,6 +247,43 @@ int main(int argc, char** argv) {
         std::printf("           the meta's root is%s in the hash-keyed table\n",
                     in_hash ? "" : " NOT");
         return 1;
+    }
+
+    if (walk_sample != 0) {
+        // The account trie is 61.7M positions and takes minutes; the storage
+        // tries are the ones that broke. --walk-sample 0 is not a thing, so
+        // "account" as the owner asks for that walk on its own.
+        int arc = 0;
+        if (walk_arg == "account") {
+            std::printf("account trie:\n");
+            arc = walk_trie(**db, *txn, evmc::bytes32{}, /*verbose=*/false);
+        }
+        size_t tries = 0, dirty = 0, positions = 0, stale = 0, absent = 0;
+        auto visit = [&](const evmc::address& addr, const AccountRow& row) {
+            if (row.storage_root == silkworm::kEmptyRoot ||
+                evmc::is_zero(row.storage_root)) {
+                return true;
+            }
+            const auto owner = std::bit_cast<evmc::bytes32>(
+                ::silkworm::keccak256(silkworm::ByteView{addr.bytes, 20}));
+            const auto r = walk_stats(**db, *txn, owner);
+            ++tries;
+            positions += r.checked;
+            stale += r.stale;
+            absent += r.absent;
+            if (r.stale != 0 || r.absent != 0) {
+                ++dirty;
+                std::printf("  %s  %zu stale, %zu absent (of %zu)\n",
+                            silkworm::to_hex(silkworm::ByteView{addr.bytes, 20}).c_str(),
+                            r.stale, r.absent, r.checked);
+            }
+            return tries < walk_sample;
+        };
+        (void)(**db).for_each_account(*txn, visit);
+        std::printf("\n%zu storage tries, %zu positions: %zu stale, %zu absent  (%zu tries "
+                    "dirty)\n",
+                    tries, positions, stale, absent, dirty);
+        return (arc != 0 || stale != 0 || absent != 0) ? 1 : 0;
     }
 
     if (want_walk) {
