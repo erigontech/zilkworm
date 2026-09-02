@@ -821,7 +821,15 @@ DirectState::find_node_at(const evmc::bytes32& owner, std::span<const uint8_t> p
                         "\",\"depth\":" + std::to_string(path.size()) + ",\"want\":\"" +
                         silkworm::to_hex(node_hash) + "\",\"found\":\"" +
                         silkworm::to_hex(row->first) + "\",\"found_len\":" +
-                        std::to_string(row->second.size()) + ",\"owner_root\":\"" +
+                        std::to_string(row->second.size()) + ",\"found_rlp\":\"" +
+                        // The node itself, not just its hash. These are 39-66
+                        // bytes, so it decodes by hand: if it is a leaf whose key
+                        // matches the one wanted, the position simply was not
+                        // rewritten; if it is a different leaf, something else
+                        // owns that position.
+                        (row->second.size() <= 96 ? silkworm::to_hex(row->second)
+                                                  : std::string{"(large)"}) +
+                        "\",\"owner_root\":\"" +
                         (db_->get_node_at(owner, {})
                              ? silkworm::to_hex(db_->get_node_at(owner, {})->first)
                              : std::string{"none"}) +
