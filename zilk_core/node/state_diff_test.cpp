@@ -504,6 +504,44 @@ TEST_CASE("apply_diff reaches the root a full rebuild reaches", "[node][diff][un
     }
 }
 
+TEST_CASE("apply_diff on a database with no hash-keyed table keeps it that way",
+          "[node][diff][unit17]") {
+    // apply_diff writes trie nodes, and until it was gated it wrote hash-keyed
+    // rows unconditionally -- so a node running with the write off would have
+    // grown a table back the first time it applied a diff, silently, and that
+    // table would start answering reads the path store got wrong again.
+    Temp t{"nohash"};
+    const World w_n = make_world(80);
+    const World w_m = advance(w_n);
+    const auto root_m = world_root(w_m);
+
+    evmc::bytes32 root_n{};
+    auto db = import_world(t, "base", w_n, 8000, root_n);
+    // Reopen with the hash-keyed write off; the import wrote none either way.
+    {
+        auto rtxn = db->begin_read();
+        REQUIRE(rtxn.has_value());
+        REQUIRE(db->node_row_count(*rtxn) == 0);
+    }
+    db.reset();
+    HostDb::Options o{};
+    o.map_size = 1024ull << 20;
+    o.retention = 64;
+    o.write_hash_nodes = false;
+    auto reopened = HostDb::open(t.dir / "base.mdbx", o);
+    REQUIRE(reopened.has_value());
+
+    write_diff(t, "d", w_n, w_m, 8000, 8100, root_n, root_m);
+    auto rep = apply_diff(**reopened, t.dir / "d");
+    REQUIRE(rep.has_value());
+
+    auto rtxn = (*reopened)->begin_read();
+    REQUIRE(rtxn.has_value());
+    // The fold ran and the root still verifies -- from positions alone.
+    CHECK((*reopened)->get_meta(*rtxn).state_root == root_m);
+    CHECK((*reopened)->node_row_count(*rtxn) == 0);
+}
+
 TEST_CASE("apply_diff rejects a diff whose contents do not produce its root",
           "[node][diff][unit17]") {
     Temp t{"mutate"};
