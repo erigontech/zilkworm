@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstring>
+#include <utility>
 #include <span>
 #include <string>
 #include <vector>
@@ -24,25 +25,39 @@ class CollectingNodeSink final : public ::zilkworm::NodeSink {
   public:
     void put(const evmc::bytes32& owner, std::span<const uint8_t> path,
              const evmc::bytes32& hash, ByteView rlp) override {
-        // Positions, for unit 17: a path-keyed store holds one row per position,
-        // so this is what it would actually write. Counted before the hash dedup
-        // below, whose difference from this is the cross-account subtree sharing
-        // that hash-keying gets for free and path-keying cannot.
+        // Dedup by POSITION, not by hash.
+        //
+        // Hash dedup is right for a hash-keyed store, where one row serves every
+        // position that references it. It is wrong for a path-keyed one, where a
+        // position IS the key: two contracts with the same storage layout -- the
+        // same token, the same proxy, anything deployed twice -- emit the same
+        // node under two owners, and dropping the second leaves that position
+        // with no row at all. On hoodi that showed up as 271 wrong positions in
+        // one storage trie against none in 61.7M account-trie positions, every
+        // missing node still present in the hash-keyed table. Nothing was lost;
+        // position was. See impl unit 17 §17.9.
+        //
+        // This is the cost the old comment here predicted: the cross-account
+        // subtree sharing hash-keying gets for free, path-keying has to pay for
+        // in rows.
         uint8_t kbuf[kNodeKeyMax];
         const size_t klen = encode_node_key(owner, path, kbuf);
+        std::string key{reinterpret_cast<const char*>(kbuf), klen};
         ++put_calls_;
-        if (pos_seen_.insert(std::string{reinterpret_cast<const char*>(kbuf), klen}).second) {
-            ++distinct_positions_;
-        }
 
-        // Dedup within the block: check_root reuses one GridMPT across accounts
-        // and folds both the account trie and every storage trie through the
-        // same path, so the same node can be emitted more than once.
-        if (!seen_.insert(hash).second) return;
+        // A block CAN write the same position more than once -- a restructure can
+        // land a different node where one already went -- and the last emission
+        // is the final value. So a repeat overwrites in place rather than being
+        // dropped or appended.
+        const auto [it, fresh] = pos_index_.try_emplace(std::move(key), puts_.size());
+        if (fresh) {
+            ++distinct_positions_;
+            puts_.emplace_back();
+        }
         // MUST copy. encode_line returns a reference to a shared static buffer
         // that the next fold overwrites (trie_zz/rlp_sw.hpp:87,166); holding the
         // view would be a use-after-free that looks like trie corruption.
-        auto& put = puts_.emplace_back();
+        auto& put = puts_[it->second];
         put.owner = owner;
         put.hash = hash;
         put.rlp.assign(rlp.begin(), rlp.end());
@@ -61,13 +76,12 @@ class CollectingNodeSink final : public ::zilkworm::NodeSink {
     void reset() noexcept {
         puts_.clear();
         unlinks_.clear();
-        seen_.clear();
-        pos_seen_.clear();
+        pos_index_.clear();
         put_calls_ = 0;
         distinct_positions_ = 0;
     }
 
-    //! Rows a path-keyed store would write this block.
+    //! Distinct positions this block writes, which is now puts_.size().
     size_t distinct_positions() const noexcept { return distinct_positions_; }
     //! Total emissions, before either dedup.
     size_t put_calls() const noexcept { return put_calls_; }
@@ -75,8 +89,8 @@ class CollectingNodeSink final : public ::zilkworm::NodeSink {
   private:
     std::vector<BlockWriteSet::NodePut> puts_;
     std::vector<evmc::bytes32> unlinks_;
-    FlatHashSet<evmc::bytes32> seen_;
-    FlatHashSet<std::string> pos_seen_;
+    //! Position key -> index into puts_, so a repeat overwrites its own row.
+    silkworm::FlatHashMap<std::string, size_t> pos_index_;
     size_t put_calls_{0};
     size_t distinct_positions_{0};
 };
