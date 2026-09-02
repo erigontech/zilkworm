@@ -444,3 +444,108 @@ Mainnet produces ~5.6 blocks a minute, so the node has gone from losing 0.8 a
 minute to gaining 2.3 — a catch-up that diverged now converges. The remaining
 amplification is still ~75x, and the largest single item left is the hash-keyed
 write, which §17.10's 60 stale positions currently block.
+
+## 17.12 Resolved: the sink deduped by hash, and a path store cannot
+
+§17.10 left 60 stale positions in 1.14 M reads as "a specific, small thing to
+hunt". This is the hunt.
+
+### Turning it into a measurement
+
+The counter said reads went wrong; it could not say what the store held. So
+`z6m_dbstat --walk` descends one owner's trie from its root row in a single read
+transaction — a consistent MVCC snapshot, not a tear across an advancing node —
+and checks every parent's child reference against the node stored at the child's
+position. On hoodi at 3542412, freshly imported, 2,118 blocks in:
+
+| | positions | stale | absent |
+|---|---|---|---|
+| account trie | 61,739,298 | 0 | 0 |
+| one storage trie | 190,660 | 65 | 206 |
+
+and **every one of those 271 wanted nodes was in the hash-keyed table**. Nothing
+was lost. Position was.
+
+That the account trie is spotless over 61.7 M positions while a storage trie is
+not was the discriminator that mattered.
+
+### Three hypotheses died first
+
+Each is a test now, because a dead hypothesis with a test is worth more than a
+live one without.
+
+- **A collapse relocates a subtree.** No. In a radix trie a node's path *is* its
+  key prefix, so removing an ancestor deletes intermediate nodes without moving
+  the survivors. Nothing is relocated, so nothing can be left behind by
+  relocation. (`path_store_test.cpp`, eight rounds of deletions forcing branch
+  collapse and extension merge, zero bad positions.)
+- **The import's position coverage has holes.** No. A 3,000-slot trie spanning
+  inlined and stored leaves imports with complete coverage.
+- **Blocks execute twice**, so a fold reads rows the earlier execution already
+  advanced. No: 72 blocks, 72 distinct roots.
+- **The sweep deletes live path rows.** No: it only touches the hash-keyed table.
+
+### The cause
+
+`CollectingNodeSink` dropped any node whose **hash** it had already seen in that
+block.
+
+That is correct for a hash-keyed store, where one row serves every position that
+references it. It is wrong for a path-keyed one, where the position *is* the key.
+Two contracts with the same storage layout — the same token, the same proxy,
+anything deployed twice — emit the same node under two owners, and the second was
+dropped, leaving that position with no row at all. Account leaves are unique per
+address, which is exactly why the account trie could never hit this and why the
+symptom only ever appeared in storage.
+
+The reproduction is exact: two owners with identical tries emit **336 puts across
+334 positions, and hash dedup keeps 167** — half the rows, the second owner's
+root included.
+
+The sink now keys its dedup on `(owner, path)` and a repeat overwrites in place,
+so "the last emission wins" still holds without leaning on `commit_block`'s
+`stable_sort` to recover it.
+
+### Confirmed in the field
+
+274 blocks after the fix, on the live node:
+
+| | before | after |
+|---|---|---|
+| new bad positions per 274 blocks | ~9 expected | **0** |
+| stale reads | 0.032/block | 1 total |
+
+Zero new positions is the structural measure; the read counter merely agrees.
+
+### What it costs, measured properly
+
+`du` on the mdbx file answers a different question — the file is preallocated, so
+it does not move when the data inside it does. Pages in use do:
+
+| table | rows | MB |
+|---|---|---|
+| `nodes_p` | 442,573,317 | 130,982 |
+| `storage` | 280,123,031 | 15,861 |
+| `code` | 4,845,766 | 6,928 |
+| `accounts` | 44,605,018 | 1,966 |
+| `nodes` | 1,749,499 | 851 |
+| total | | 157,168 |
+
+The path store is 83% of the database. And the hash-keyed table is 1.7 M rows
+against 442 M positions, because the sweep prunes it to live nodes plus recent
+history — so the "fallback" that masked all of this was never a complete store.
+It covers recent nodes. That a missing position's node is always found there
+means the node was written recently, not that the table is a safety net.
+
+### Why the write still cannot just be deleted
+
+A bad row is never repaired in place: a position is only rewritten when a fold
+descends through it *and* the node there changes. So the 275 positions this
+database already carries outlive the fix, and `--no-hash-nodes` would turn all
+275 into failures at once.
+
+The order is therefore: stop the accrual (done), round-trip the database through
+its own export to rebuild every trie from flat state (`hoodi-selfheal.sh` — a
+repair rather than a resync, since flat state was never the part that was wrong),
+walk to confirm zero, then flip the flag. `z6m_dbstat --walk` is the gate on that
+last step and it is a real gate.
