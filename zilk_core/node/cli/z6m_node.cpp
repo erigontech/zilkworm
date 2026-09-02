@@ -524,12 +524,21 @@ int main(int argc, char** argv) {
         if (v != last_valid) {
             last_valid = v;
             const auto h = pipe.head();
-            std::printf("head %llu  valid=%llu invalid=%llu syncing=%llu auth_fail=%llu\n",
+            // Node reads belong on the steady-state line, not only on the
+            // catch-up one. A node driven by its consensus client never prints
+            // the catch-up line at all, and that is exactly the configuration
+            // this number has to be watched in (unit 17 §17.12).
+            const auto nr = engine.node_reads();
+            std::printf("head %llu  valid=%llu invalid=%llu syncing=%llu auth_fail=%llu  "
+                        "reads: %llu by position, %llu stale, %llu by hash\n",
                         static_cast<unsigned long long>(h.number),
                         static_cast<unsigned long long>(v),
                         static_cast<unsigned long long>(engine.payloads_invalid()),
                         static_cast<unsigned long long>(engine.payloads_syncing()),
-                        static_cast<unsigned long long>(server.auth_failures()));
+                        static_cast<unsigned long long>(server.auth_failures()),
+                        static_cast<unsigned long long>(nr.path_hits),
+                        static_cast<unsigned long long>(nr.path_bad),
+                        static_cast<unsigned long long>(nr.hash_fallbacks));
             std::fflush(stdout);
         }
     }
