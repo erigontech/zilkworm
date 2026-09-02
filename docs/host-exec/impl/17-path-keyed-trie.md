@@ -573,3 +573,15 @@ The evidence that cleared it:
 
 It is reversible by restarting without the flag, and the pre-heal database is
 kept, so the cost of being wrong is a restart rather than a resync.
+
+**The rows already there are frozen, not reclaimed.** `commit_block` skips
+`node_link` *and* `node_unlink` under the flag, so existing hash-keyed rows keep
+their refcounts forever, `gc` gets no new candidates, and `sweep` has nothing to
+find. On the hoodi node that is 263,760 rows and 129 MB sitting still.
+
+That is deliberate for now rather than an oversight: those rows are the only
+remaining recovery for any position written before the flag went on, so
+reclaiming them would remove the net at exactly the moment it is still worth
+having. They can go once a database has been imported clean and run from the
+start with the write off -- at which point there are none to reclaim anyway, and
+the right fix is that no new database ever grows them.
