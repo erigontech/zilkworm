@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
-# Erigon on hoodi. Separate datadir and ports from the mainnet stack so both can
-# run at once: hoodi is the fast loop for validating the export/import/Engine API
-# flow, and mainnet stays up as the reference.
+# Erigon on hoodi, driving itself with Caplin.
+#
+# CL=external puts it back under Lighthouse.
+#
+# Why it drives itself: z6m is meant to be the consensus client's execution
+# client, and the moment it is, it has no way to recover from falling behind.
+# Lighthouse stores BLINDED beacon blocks and reconstructs execution payloads by
+# asking its EL, so a z6m that is behind is asking the CL for blocks the CL will
+# only produce by asking z6m -- 500 PayloadBodiesByRangeNotSupported, at any gap
+# size, not just large ones. Erigon keeping itself at the tip gives z6m a
+# --catchup-el source that does not depend on where Lighthouse is pointed, which
+# is what breaks that circle.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 BASE="$PWD"
@@ -11,12 +20,19 @@ if [ -f erigon-hoodi.pid ] && kill -0 "$(cat erigon-hoodi.pid)" 2>/dev/null; the
 fi
 mkdir -p "$BASE/logs" "$BASE/data/erigon-hoodi"
 
+CL="${CL:-internal}"
+case "$CL" in
+  internal) CL_FLAGS="--caplin.checkpoint-sync-url=https://checkpoint-sync.hoodi.ethpandaops.io" ;;
+  external) CL_FLAGS="--externalcl" ;;
+  *) echo "CL must be internal or external" >&2; exit 2 ;;
+esac
+
 setsid nohup ./bin/erigon \
   --datadir="$BASE/data/erigon-hoodi" \
   --chain=hoodi \
   --prune.mode=minimal \
   --prune.include-commitment-history \
-  --externalcl \
+  $CL_FLAGS \
   --private.api.addr=127.0.0.1:9096 \
   --authrpc.addr=127.0.0.1 \
   --authrpc.port=8561 \

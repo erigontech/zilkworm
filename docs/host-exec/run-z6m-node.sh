@@ -16,15 +16,22 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 BASE="$PWD"
 CHAIN="${CHAIN:-hoodi}"
+# CATCHUP=cl backfills from the consensus client's beacon blocks, which only
+# reaches as far back as the CL retains full payloads (impl/11 §11.8) -- right
+# for a tail. CATCHUP=el pulls from a peer execution client and is what a large
+# gap needs.
+CATCHUP="${CATCHUP:-cl}"
 BIN=${BIN:-/home/somnath/Documents/code/z6m/build-host/zilk_core/node/cli/z6m_node}
 
 case "$CHAIN" in
   hoodi)
     DB=${DB:-/mnt/Nodes_Nuc/z6m-hoodi/state.mdbx}
-    JWT="$BASE/jwt/jwt-hoodi.hex"; PORT=8562; CL=127.0.0.1:5062 ;;
+    JWT="$BASE/jwt/jwt-hoodi.hex"; PORT=8562; CL=127.0.0.1:5062; EL=127.0.0.1:8555
+    DIFF_PORT=${DIFF_PORT:-8572} ;;
   mainnet)
     DB=${DB:-/mnt/Nodes_Nuc/z6m-state/state.mdbx}
-    JWT="$BASE/jwt/jwt.hex"; PORT=8552; CL=127.0.0.1:5052 ;;
+    JWT="$BASE/jwt/jwt.hex"; PORT=8552; CL=127.0.0.1:5052; EL=127.0.0.1:8545
+    DIFF_PORT=${DIFF_PORT:-8571} ;;
   *) echo "CHAIN must be hoodi or mainnet" >&2; exit 2 ;;
 esac
 PIDFILE="z6m-node-$CHAIN.pid"
@@ -38,14 +45,29 @@ if [ ! -f "$DB" ]; then
 fi
 mkdir -p "$BASE/logs"
 
+# NO_HASH_NODES=1 stops writing the hash-keyed node table, so a position the
+# path store is missing fails instead of being answered from content. Only on a
+# database whose path store has been shown complete -- see impl 17 §17.12.
+HASH_FLAG=""
+[ "${NO_HASH_NODES:-0}" = "1" ] && HASH_FLAG="--no-hash-nodes"
+
+case "$CATCHUP" in
+  cl) CATCHUP_FLAG="--catchup-cl $CL" ;;
+  el) CATCHUP_FLAG="--catchup-el $EL" ;;
+  *)  echo "CATCHUP must be cl or el" >&2; exit 2 ;;
+esac
+
 setsid nohup "$BIN" \
   --db "$DB" \
   --jwt-secret "$JWT" \
   --authrpc-addr 127.0.0.1 \
   --authrpc-port "$PORT" \
   --workers 4 \
-  --catchup-cl "$CL" \
+  --diff-port "$DIFF_PORT" \
+  $HASH_FLAG \
+  $CATCHUP_FLAG \
   >> "$LOG" 2>&1 &
 
 echo $! > "$PIDFILE"
-echo "z6m_node ($CHAIN) started (pid $(cat "$PIDFILE")) on 127.0.0.1:$PORT; log: $LOG"
+echo "z6m_node ($CHAIN) started (pid $(cat "$PIDFILE")) on 127.0.0.1:$PORT"
+echo "  state diff api on 127.0.0.1:$DIFF_PORT (DIFF_PORT=0 to disable); log: $LOG"

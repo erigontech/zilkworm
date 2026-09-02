@@ -1,6 +1,6 @@
 # Z6M Witness-Generator Node — Initial Design
 
-**Status:** draft for review · **Date:** 2026-08-19 · **Flag:** `HOST_EXEC` (CMake `ZILK_HOST_EXEC`)
+**Status:** superseded by [`design-z6m-as-built.md`](design-z6m-as-built.md) — kept as the record of the initial decisions · **Date:** 2026-08-19 · **Flag:** `HOST_EXEC` (CMake `ZILK_HOST_EXEC`)
 
 A node built off zilk_core that follows mainnet under a consensus client, keeps full state
 and trie in a local embedded DB, and emits an MFBD execution witness for every block it
