@@ -1062,7 +1062,22 @@ Result<void> HostDb::unwind_to(Txn& t, uint64_t target) {
         ByteView vv{*hr};
         if (silkworm::rlp::decode(vv, hh)) m.state_root = hh.state_root;
     }
-    return put_meta(t, m);
+    if (auto r = put_meta(t, m); !r) return r;
+    // Check the result rather than trusting the loop above. The undo records
+    // are the only thing that can put the trie back, and a record that cannot
+    // is refused above -- but this is the assertion that the refusal actually
+    // covered every case. Failing here aborts the transaction, which leaves the
+    // database on the branch it was already on instead of on neither.
+    return verify_head_root(t);
+}
+
+Result<void> HostDb::verify_head_root(const Txn& t) const {
+    const Meta m = get_meta(t);
+    if (m.head == 0 || evmc::is_zero(m.state_root)) return {};
+    auto row = get_node_at(t, evmc::bytes32{}, {});
+    if (!row) return {};  // inlined root; nothing to compare against
+    if (row->first != m.state_root) return std::unexpected(Error::kRootMismatch);
+    return {};
 }
 
 }  // namespace zilkworm::host

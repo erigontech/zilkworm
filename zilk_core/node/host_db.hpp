@@ -116,6 +116,22 @@ class HostDb {
     //! intact -- unwind is O(changed keys), not O(trie).
     Result<void> unwind_to(Txn&, uint64_t target);
 
+    //! Does the trie on disk agree with the head the meta names?
+    //!
+    //! A node row is keyed by position, so "the root the meta claims" and "the
+    //! node sitting at the root position" are two separate facts. They came
+    //! apart once for real: a reorg unwound over undo records written before
+    //! node journaling existed, which moved the meta back a block and left every
+    //! trie row on the newer branch. Nothing noticed. The hash-keyed table
+    //! answered the reads the path store got wrong, so the database limped on
+    //! for 284,032 stale positions before failing on a node neither store had --
+    //! by which point the cause was a day and a reorg away.
+    //!
+    //! An ABSENT root row is not an error here: a trie whose root RLP is under
+    //! 32 bytes is inlined rather than stored, so tiny tries legitimately have
+    //! nothing at the root position. Only a row that disagrees is a fault.
+    Result<void> verify_head_root(const Txn&) const;
+
     //! The undo record for a block, if it is still inside the retention window.
     //!
     //! Exposed because it is the only record of WHICH keys a block touched, and

@@ -655,3 +655,126 @@ TEST_CASE("commit_block keeps the last write at a repeated trie position",
     REQUIRE(got->second.size() == 40);
     CHECK(got->second[0] == 0xBB);
 }
+
+TEST_CASE("unwind_to refuses to leave the trie behind the meta",
+          "[node][hostdb][seam-b]") {
+    // What actually happened, on hoodi, in one run:
+    //
+    //   the node was executing blocks with a binary that had no node journal;
+    //   the CL asked for a different 3471834; the reorg unwound one block; the
+    //   undo record restored flat state and had no trie rows to restore, so the
+    //   meta went back to 3471833 while every trie row stayed on 3471834.
+    //
+    // Nothing failed. The hash-keyed table answered the reads the path store got
+    // wrong, and the database limped through 284,032 stale positions before a
+    // fold asked for a node neither store had -- a day and a reorg from the
+    // cause. The has_node_journal guard stops that record being used; this is
+    // the check that the guard actually covered it, taken from the result rather
+    // than from the reasoning.
+    TempDb tmp{"unwind_root"};
+    auto db = tmp.open();
+    const auto a = addr_of(9);
+
+    AccountRow r1{};
+    r1.nonce = 1;
+    AccountRow r2{};
+    r2.nonce = 2;
+
+    // Each block moves the account trie's root position, as a real one does.
+    auto with_root = [](BlockWriteSet s, uint8_t fill) {
+        BlockWriteSet::NodePut np{};
+        np.owner = evmc::bytes32{};
+        np.path_len = 0;
+        np.rlp.assign(64, fill);
+        const auto h = silkworm::keccak256(ByteView{np.rlp.data(), np.rlp.size()});
+        std::memcpy(np.hash.bytes, h.bytes, 32);
+        s.state_root = np.hash;
+        s.header.state_root = np.hash;
+        s.nodes_put.push_back(std::move(np));
+        return s;
+    };
+
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        auto s = with_root(make_block(1, a, r1, h32(1), h32(11), std::nullopt, evmc::bytes32{}),
+                           0xA1);
+        REQUIRE(db->commit_block(*w, s).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        auto s = with_root(make_block(2, a, r2, h32(1), h32(22), r1, h32(11)), 0xB2);
+        REQUIRE(db->commit_block(*w, s).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    {
+        auto r = db->begin_read();
+        REQUIRE(r.has_value());
+        CHECK(db->verify_head_root(*r).has_value());
+    }
+
+    // A journalled unwind puts the root position back with the rest.
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->unwind_to(*w, 1).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    auto r = db->begin_read();
+    REQUIRE(r.has_value());
+    const Meta m = db->get_meta(*r);
+    CHECK(m.head == 1);
+    auto row = db->get_node_at(*r, evmc::bytes32{}, {});
+    REQUIRE(row.has_value());
+    CHECK(row->first == m.state_root);
+    CHECK(db->verify_head_root(*r).has_value());
+}
+
+TEST_CASE("verify_head_root catches a trie left on the newer branch",
+          "[node][hostdb][seam-b]") {
+    TempDb tmp{"headroot"};
+    auto db = tmp.open();
+    const auto a = addr_of(10);
+    AccountRow r1{};
+    r1.nonce = 1;
+
+    BlockWriteSet::NodePut np{};
+    np.rlp.assign(64, 0xC3);
+    const auto h = silkworm::keccak256(ByteView{np.rlp.data(), np.rlp.size()});
+    std::memcpy(np.hash.bytes, h.bytes, 32);
+
+    auto s = make_block(1, a, r1, h32(1), h32(11), std::nullopt, evmc::bytes32{});
+    s.state_root = np.hash;
+    s.header.state_root = np.hash;
+    s.nodes_put.push_back(np);
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->commit_block(*w, s).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    {
+        auto r = db->begin_read();
+        REQUIRE(r.has_value());
+        CHECK(db->verify_head_root(*r).has_value());
+    }
+    // Move the root position on without the meta, which is the shape a
+    // half-undone reorg leaves.
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        Bytes other(64, 0xD4);
+        auto oh = silkworm::keccak256(ByteView{other.data(), other.size()});
+        evmc::bytes32 ohash{};
+        std::memcpy(ohash.bytes, oh.bytes, 32);
+        REQUIRE(db->put_node_at(*w, evmc::bytes32{}, {}, ohash, ByteView{other}).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    auto r = db->begin_read();
+    REQUIRE(r.has_value());
+    auto v = db->verify_head_root(*r);
+    REQUIRE_FALSE(v.has_value());
+    CHECK(v.error() == Error::kRootMismatch);
+}

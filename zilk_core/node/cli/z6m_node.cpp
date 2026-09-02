@@ -140,6 +140,29 @@ int main(int argc, char** argv) {
                      "database has no head; run the snapshot import before starting\n");
         return 1;
     }
+    // The trie on disk must agree with the head the meta names. Starting on a
+    // database where they disagree does not fail -- the hash-keyed table answers
+    // the reads the path store gets wrong -- it just accumulates stale positions
+    // until a fold asks for a node neither store has, hours later and nowhere
+    // near the cause. Refusing here costs one read.
+    {
+        auto rtxn = (*db)->begin_read();
+        if (rtxn) {
+            if (auto v = (*db)->verify_head_root(*rtxn); !v) {
+                std::fprintf(stderr,
+                             "database's trie does not match its head: meta says block %llu "
+                             "root %s, but the account trie's root position holds a different "
+                             "node.\nThis is what a reorg over undo records without a node "
+                             "journal leaves behind. Re-import, or unwind to a block whose "
+                             "trie is intact.\nz6m_dbstat --db %s says which.\n",
+                             static_cast<unsigned long long>((*db)->get_meta(*rtxn).head),
+                             silkworm::to_hex(silkworm::ByteView{
+                                 (*db)->get_meta(*rtxn).state_root.bytes, 32}).c_str(),
+                             db_path.c_str());
+                return 1;
+            }
+        }
+    }
     std::printf("chain %llu  head %llu  state_root %s\n",
                 static_cast<unsigned long long>(chain_id),
                 static_cast<unsigned long long>(head.number),
