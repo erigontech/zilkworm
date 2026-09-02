@@ -171,9 +171,43 @@ returned
 
 The circularity cannot be engineered away: the CL genuinely does not have the
 payloads, and the only other holder is an execution client. A node far behind
-needs a peer EL (`--catchup-el`) or p2p. `--catchup-cl` closes a tail — the tens
-of blocks between an import finishing and the CL's current head — and that is the
-job it should be given.
+needs a peer EL (`--catchup-el`) or p2p.
+
+**Correction: it does not close a tail either.** This section used to end by
+saying `--catchup-cl` closes the tens of blocks between an import finishing and
+the CL's head, and that is wrong. Measured on hoodi with z6m as Lighthouse's
+only EL, a **189-block** gap failed exactly as a 3,788-block one did:
+
+```
+500 ExecutionLayerErrorPayloadReconstruction(0xfebb50f5…,
+      PayloadBodiesByRangeNotSupported)
+```
+
+The window in which Lighthouse serves a payload from its own store is not "the
+last few hundred blocks" — it is the blocks it has not yet blinded, which in
+practice means the head. `--catchup-cl` worked earlier the same day only because
+Lighthouse was pointed at Erigon at the time, so the reconstruction it fell back
+on reached an execution client that *had* the blocks. Against its own z6m it has
+never worked at any distance.
+
+### The deadlock this produces
+
+The failure is not that catch-up is slow. It is that the stack stops, and stops
+looking broken:
+
+1. z6m falls behind — an import, a restart, anything.
+2. It answers `SYNCING` to a forkchoice, so Lighthouse backs off and stops
+   sending payloads until the EL catches up.
+3. z6m tries to catch up from the CL and gets 500s forever.
+
+Both sides are then waiting for the other. Observed for 39 minutes: the process
+alive, listening, 0% CPU, workers idle on a futex, one keep-alive connection open
+to a Lighthouse that had nothing more to say.
+
+So a z6m acting as a CL's execution client needs a peer EL that stays at the tip
+**independently of where that CL is pointed**. Erigon under its own Caplin is
+that peer (`run-erigon-hoodi.sh`, `CL=internal`); anything that requires moving
+the CL over to Erigon to un-stick z6m re-creates the deadlock the next time.
 
 **A capability list is a promise.** `engine_exchangeCapabilities` advertised
 `engine_getPayloadBodiesByHashV1` and `engine_getPayloadBodiesByRangeV1`, which
