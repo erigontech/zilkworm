@@ -84,7 +84,7 @@ int walk_trie(const HostDb& db, const HostDb::Txn& txn, const evmc::bytes32& own
         if (!row) {
             ++absent;
             if (db.get_node(txn, it.expect)) ++absent_in_hash;
-            if (absent <= 8) {
+            if (absent <= 400) {
                 std::printf("  ABSENT  /%s  expected %s\n", ph.c_str(), hex32(it.expect).c_str());
             }
             continue;
@@ -93,7 +93,7 @@ int walk_trie(const HostDb& db, const HostDb::Txn& txn, const evmc::bytes32& own
         if (row->first != it.expect) {
             ++bad;
             if (db.get_node(txn, it.expect)) ++stale_in_hash;
-            if (bad <= 8) {
+            if (bad <= 400) {
                 std::printf("  STALE   /%s  parent wants %s, row holds %s (%zu bytes)\n",
                             ph.c_str(), hex32(it.expect).c_str(), hex32(row->first).c_str(),
                             row->second.size());
