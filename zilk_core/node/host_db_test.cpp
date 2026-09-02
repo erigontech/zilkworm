@@ -778,3 +778,50 @@ TEST_CASE("verify_head_root catches a trie left on the newer branch",
     REQUIRE_FALSE(v.has_value());
     CHECK(v.error() == Error::kRootMismatch);
 }
+
+TEST_CASE("write_hash_nodes=false writes positions and nothing else",
+          "[node][hostdb][unit17]") {
+    // The hash-keyed table is what answers reads the path store gets wrong, so
+    // while it is written a hole in the path store costs nothing and shows up as
+    // a counter rather than a failure. That is why §17.9 stayed invisible. This
+    // is the switch that makes a hole fail, and this test is that it actually
+    // stops the write rather than merely intending to.
+    TempDb tmp{"nohash"};
+    HostDb::Options o{};
+    o.map_size = 256ull << 20;
+    o.write_hash_nodes = false;
+    auto opened = HostDb::open(tmp.path, o);
+    REQUIRE(opened.has_value());
+    auto& db = *opened;
+
+    const auto a = addr_of(12);
+    AccountRow r1{};
+    r1.nonce = 1;
+
+    auto s = make_block(1, a, r1, h32(1), h32(11), std::nullopt, evmc::bytes32{});
+    BlockWriteSet::NodePut np{};
+    np.path_len = 2;
+    np.path[0] = 3;
+    np.path[1] = 9;
+    np.rlp.assign(48, 0xEE);
+    const auto hh = silkworm::keccak256(ByteView{np.rlp.data(), np.rlp.size()});
+    std::memcpy(np.hash.bytes, hh.bytes, 32);
+    s.nodes_put.push_back(np);
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->commit_block(*w, s).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+
+    auto r = db->begin_read();
+    REQUIRE(r.has_value());
+    // The position is there...
+    const std::array<uint8_t, 2> path{3, 9};
+    auto row = db->get_node_at(*r, evmc::bytes32{}, {path.data(), path.size()});
+    REQUIRE(row.has_value());
+    CHECK(row->first == np.hash);
+    // ...and there is nothing to fall back to.
+    CHECK(db->node_row_count(*r) == 0);
+    CHECK_FALSE(db->get_node(*r, np.hash).has_value());
+}

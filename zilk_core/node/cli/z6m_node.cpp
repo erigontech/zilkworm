@@ -48,6 +48,11 @@ void usage() {
         "                         blocks needs a serving node whose retention\n"
         "                         covers N.\n"
         "  --no-witness           do not emit an MFBD per block\n"
+        "  --no-hash-nodes        stop writing the hash-keyed node table, so a\n"
+        "                         position the path store is missing fails instead\n"
+        "                         of being answered from content. Only on a\n"
+        "                         database z6m_dbstat --walk reports clean: any\n"
+        "                         existing hole becomes a failure at once.\n"
         "  --diff-port <n>        serve state diffs to other nodes on this port\n"
         "                         (0 = off, the default)\n"
         "  --diff-addr <ip>       bind address for the diff API (default 127.0.0.1)\n"
@@ -66,6 +71,7 @@ int main(int argc, char** argv) {
     size_t workers = 4;
     bool emit_witness = true;
     uint32_t retention = 0;  // 0 = the database default
+    bool write_hash_nodes = true;
     std::string catchup, catchup_cl, diff_addr{"127.0.0.1"}, diff_cache;
     uint16_t diff_port = 0;
 
@@ -85,6 +91,7 @@ int main(int argc, char** argv) {
         else if (a == "--workers") workers = static_cast<size_t>(std::stoul(next("--workers")));
         else if (a == "--retention") retention = static_cast<uint32_t>(std::stoul(next("--retention")));
         else if (a == "--no-witness") emit_witness = false;
+        else if (a == "--no-hash-nodes") write_hash_nodes = false;
         else if (a == "--diff-port") diff_port = static_cast<uint16_t>(std::stoi(next("--diff-port")));
         else if (a == "--diff-addr") diff_addr = next("--diff-addr");
         else if (a == "--diff-cache") diff_cache = next("--diff-cache");
@@ -110,6 +117,7 @@ int main(int argc, char** argv) {
 
     HostDb::Options dbo{};
     if (retention != 0) dbo.retention = retention;
+    dbo.write_hash_nodes = write_hash_nodes;
     auto db = HostDb::open(db_path, dbo);
     if (!db) {
         std::fprintf(stderr, "cannot open %s\n", db_path.c_str());

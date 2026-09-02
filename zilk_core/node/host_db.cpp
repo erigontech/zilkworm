@@ -993,11 +993,15 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
             // that trie. So the path store has a cross-block consistency gap
             // that this table has been masking, and the gap is the thing to fix
             // before this write can go. See docs/host-exec/impl/17 §17.9.
-            if (auto r = node_link(t, np->hash, rlp); !r) return r;
+            if (opts_.write_hash_nodes) {
+                if (auto r = node_link(t, np->hash, rlp); !r) return r;
+            }
         }
     }
-    for (const auto& h : s.nodes_unlink) {
-        if (auto r = node_unlink(t, s.number, h); !r) return r;
+    if (opts_.write_hash_nodes) {
+        for (const auto& h : s.nodes_unlink) {
+            if (auto r = node_unlink(t, s.number, h); !r) return r;
+        }
     }
 
     Bytes hdr;

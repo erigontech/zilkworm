@@ -34,6 +34,19 @@ class HostDb {
         //! whole ancestor chain -- so depth is a direct multiplier on write
         //! amplification. 0 leaves mdbx's default (4 KB).
         uint32_t page_size{0};
+        //! Also write the hash-keyed node table (unit 17 §17.9).
+        //!
+        //! On by default, and not because it is wanted. It is what answers reads
+        //! the path store gets wrong, and while it does, a hole in the path store
+        //! costs nothing and shows up as a counter rather than a failure. That is
+        //! the whole reason §17.9 went unnoticed for as long as it did.
+        //!
+        //! Turning it off makes a missing position a hard failure, which is the
+        //! point -- but only do it on a database whose path store has been shown
+        //! complete, because existing holes become failures immediately.
+        //! z6m_dbstat --walk is what shows that; it is the gate on this flag,
+        //! not a formality.
+        bool write_hash_nodes{true};
     };
 
     //! A transaction. Reads are MVCC snapshots and never block the single
