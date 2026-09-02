@@ -14,18 +14,32 @@ Branch: `host-exec`.
 | 6 | 06 recorder, 07 assembler | **done** | witness round-trip |
 | 7 | 08 pipeline | **done** | drives real mainnet blocks end to end |
 | 8 | 13 EL fetch (HTTP half) | **done** | minimal HTTP/1.1 client, chunked + content-length |
-| — | **16 continuous witness service** | **running** | validating live mainnet blocks continuously |
-| 9 | 09 snapshot / full state | not started | the remaining blocker for a real node |
-| 10 | 10–12 transport, Engine API, eth/debug | not started | |
+| 9 | 09 snapshot / full state | **done** | mainnet and hoodi imported root-verified; exporter round-trips |
+| 10 | 10–12 transport, Engine API, eth/debug | **done** | hoodi node runs as Lighthouse's execution client |
+| — | 17 path-keyed trie | **done** | §17.9 resolved; running with the hash-keyed write off |
+| — | 18 state diffs + serve | **done** | export/apply verified against a full rebuild; paged over JSON-RPC |
+| — | **16 continuous witness service** | **down** | not restarted since the mainnet stack was retired |
 
-Test totals: guest **1517 / 26**, HOST_EXEC **2383 / 50**. `make dual-build`, `host-asan` and
-`replay-fixture` green.
+Test totals: HOST_EXEC **115,022 assertions / 95 cases**.
+
+## Where the node actually is
+
+Hoodi, 2026-09-02: z6m is the execution client under lighthouse-hoodi, at the tip and
+non-optimistic — the consensus client accepts its head as verified. Erigon-hoodi runs alongside
+under its own Caplin, not as a second opinion but because a z6m that falls behind cannot recover
+from a CL that reconstructs payloads by asking it (impl [11](11-engine-api.md) §11.8).
+
+Mainnet is retired: the stack was stopped and its 533 GB deleted, so everything below that refers
+to mainnet is history rather than a running system.
 
 ## Continuous service
 
 `z6m_witness_service` follows the local Erigon and generates a witness for every block, requiring
 the header's state root each time. Started via `../ethnode/run-witness-service.sh`; witnesses and
-any failures land under `/mnt/Nodes_Nuc/z6m-service/`. See [16-witness-service.md](16-witness-service.md).
+any failures land under `/mnt/Nodes_Nuc/z6m-service/`.
+
+**Currently down.** It followed mainnet Erigon, which no longer exists. Pointing it at
+erigon-hoodi would restart it; nobody has. See [16-witness-service.md](16-witness-service.md).
 
 It found a real bug within three blocks: `assemble_mfbd` demanded bytecode for every account with
 a non-empty `code_hash`, but the recorder only holds code that was actually **read** — a contract
