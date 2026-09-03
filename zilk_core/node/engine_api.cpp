@@ -269,14 +269,38 @@ std::optional<evmc::bytes32> EngineApi::wanted_head() {
     return wanted_head_;
 }
 
-Result<void> EngineApi::unwind_locked(uint64_t block) {
-    std::lock_guard lk{mu_};
+Result<void> EngineApi::unwind_nolock(uint64_t block) {
     auto txn = db_.begin_write();
     if (!txn) return std::unexpected(txn.error());
     if (auto r = db_.unwind_to(*txn, block); !r) return r;
     if (auto r = txn->commit(); !r) return std::unexpected(r.error());
     pipe_.refresh_head();
     return {};
+}
+
+Result<void> EngineApi::unwind_locked(uint64_t block) {
+    std::lock_guard lk{mu_};
+    return unwind_nolock(block);
+}
+
+bool EngineApi::reorg_to_parent_nolock(const evmc::bytes32& parent_hash) {
+    const auto head = pipe_.head();
+    auto rtxn = db_.begin_read();
+    if (!rtxn) return false;
+
+    const auto num = db_.block_number_by_hash(*rtxn, parent_hash);
+    if (!num || *num >= head.number) return false;  // unknown, or not behind us
+
+    // The index only holds canonical blocks inside the unwind window, so a hit
+    // is already the guarantee we can reach it -- but re-check both, cheaply,
+    // because a wrong unwind target is far worse than a missed reorg.
+    if (head.number - *num > db_.options().retention) return false;
+    const auto canon = db_.get_canonical(*rtxn, *num);
+    if (!canon || *canon != parent_hash) return false;
+    rtxn->abort();
+
+    if (auto r = unwind_nolock(*num); !r) return false;
+    return true;
 }
 
 std::string EngineApi::handle(std::string_view body) {
@@ -356,12 +380,21 @@ std::string EngineApi::handle(std::string_view body) {
             std::lock_guard lk{mu_};
             const auto head = pipe_.head();
             // Only the block that directly extends our head can be executed. A
-            // gap means the CL is ahead of us and the honest answer is SYNCING;
-            // claiming VALID for a block we did not execute is the one thing a
-            // node must never do.
+            // parent that is not our head is one of two things: a shallow reorg,
+            // where the CL feeds the new branch from a fork point we still hold
+            // and can roll back to (handled from cache, no peer needed); or a
+            // real gap, where the CL is ahead of us and the honest answer is
+            // SYNCING. Claiming VALID for a block we did not execute is the one
+            // thing a node must never do.
             if (blk->header.parent_hash != head.hash) {
-                ++syncing_;
-                return rpc_ok(id, payload_status("SYNCING", std::nullopt));
+                if (!reorg_to_parent_nolock(blk->header.parent_hash)) {
+                    ++syncing_;
+                    return rpc_ok(id, payload_status("SYNCING", std::nullopt));
+                }
+                ++shallow_reorgs_;
+                sys_println("{\"reorg\":\"shallow\",\"to_parent\":" +
+                            std::to_string(pipe_.head().number) + "}");
+                // head is now the parent; the block extends it.
             }
 
             auto out = pipe_.execute(std::move(*blk));

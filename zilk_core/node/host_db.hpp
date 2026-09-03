@@ -109,6 +109,22 @@ class HostDb {
     std::optional<Bytes> get_header_rlp(const Txn&, uint64_t block_num) const;
     std::optional<evmc::bytes32> get_canonical(const Txn&, uint64_t block_num) const;
 
+    //! The height of a block by its hash, if it is a canonical block still inside
+    //! the retention window.
+    //!
+    //! This is what lets newPayload recognise a shallow reorg: the CL feeds the
+    //! new branch from its fork point, so the first block's parent is a block we
+    //! recently had canonical. Without a hash index there is no way to tell that
+    //! parent from an unknown one, and every reorg has to leave the process to be
+    //! reconciled against a peer EL. The index only ever holds the canonical
+    //! chain over the unwindable window -- exactly the blocks a reorg could
+    //! target -- so a hit is also a guarantee the unwind can reach it.
+    std::optional<uint64_t> block_number_by_hash(const Txn&, const evmc::bytes32&) const;
+
+    //! Empty the hash->height index. Exists only to let a test reproduce a
+    //! database that predates the index and check that open() backfills it.
+    Result<void> clear_hash_index_for_test(Txn&);
+
     //! The MFBD commit_block stored for this block, while it is still inside the
     //! retention window. This is what debug_executionWitness serves from.
     std::optional<Bytes> get_witness(const Txn&, uint64_t block_num) const;
@@ -236,6 +252,7 @@ class HostDb {
     MDBX_dbi nodes_p_{0};  //!< path-keyed, unit 17
     MDBX_dbi headers_{0};
     MDBX_dbi canonical_{0};
+    MDBX_dbi hash2num_{0};  //!< canonical block hash -> height, over the unwind window
     MDBX_dbi undo_{0};
     MDBX_dbi witness_{0};
     MDBX_dbi gc_{0};

@@ -88,13 +88,27 @@ class EngineApi {
     uint64_t payloads_valid() const noexcept { return valid_; }
     uint64_t payloads_invalid() const noexcept { return invalid_; }
     uint64_t payloads_syncing() const noexcept { return syncing_; }
+    uint64_t shallow_reorgs() const noexcept { return shallow_reorgs_; }
 
   private:
+    //! The reorg the CL drives itself, done from cache. mu_ must be held.
+    //!
+    //! In a reorg the CL feeds the new branch from its fork point, so a
+    //! newPayload arrives whose parent is not our head but IS a block we recently
+    //! had canonical. If that parent is inside the unwind window, roll back to it
+    //! so the block extends the head and can be executed forward -- no peer EL,
+    //! no network. Returns false when the parent is not a recognised recent
+    //! block, i.e. the divergence is deeper than the cache and belongs to the
+    //! catch-up path.
+    bool reorg_to_parent_nolock(const evmc::bytes32& parent_hash);
+
+    //! unwind_locked's body, without taking mu_. For callers already holding it.
+    Result<void> unwind_nolock(uint64_t block);
     BlockPipeline& pipe_;
     HostDb& db_;
     const ChainConfig& chain_;
     std::mutex mu_;
-    uint64_t valid_{0}, invalid_{0}, syncing_{0};
+    uint64_t valid_{0}, invalid_{0}, syncing_{0}, shallow_reorgs_{0};
     std::optional<evmc::bytes32> wanted_head_{};
     mutable std::mutex stats_mu_;
     NodeReads reads_{};

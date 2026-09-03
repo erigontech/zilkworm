@@ -307,6 +307,7 @@ Result<void> HostDb::open_dbis() {
     if (rc == MDBX_SUCCESS) rc = dbi("nodes_p", MDBX_DB_DEFAULTS, nodes_p_);
     if (rc == MDBX_SUCCESS) rc = dbi("headers", MDBX_DB_DEFAULTS, headers_);
     if (rc == MDBX_SUCCESS) rc = dbi("canonical", MDBX_DB_DEFAULTS, canonical_);
+    if (rc == MDBX_SUCCESS) rc = dbi("hash2num", MDBX_DB_DEFAULTS, hash2num_);
     if (rc == MDBX_SUCCESS) rc = dbi("undo", MDBX_DB_DEFAULTS, undo_);
     if (rc == MDBX_SUCCESS) rc = dbi("witness", MDBX_DB_DEFAULTS, witness_);
     if (rc == MDBX_SUCCESS) rc = dbi("gc", MDBX_DUPSORT, gc_);
@@ -315,6 +316,42 @@ Result<void> HostDb::open_dbis() {
         mdbx_txn_abort(t);
         return std::unexpected(map_err(rc));
     }
+    // Backfill the hash index for the recent window on a database that predates
+    // it. It self-maintains from commit_block onward, but a database imported
+    // before this table existed would otherwise not recognise a reorg target
+    // until `retention` fresh blocks had gone by. Only when writable and empty.
+    bool hash2num_empty = true;
+    if (!opts_.read_only) {
+        MDBX_cursor* hc = nullptr;
+        if (mdbx_cursor_open(t, hash2num_, &hc) == MDBX_SUCCESS) {
+            MDBX_val hk{}, hv{};
+            hash2num_empty = mdbx_cursor_get(hc, &hk, &hv, MDBX_FIRST) != MDBX_SUCCESS;
+            mdbx_cursor_close(hc);
+        }
+    }
+    if (!opts_.read_only && hash2num_empty) {
+        MDBX_cursor* c = nullptr;
+        if (mdbx_cursor_open(t, canonical_, &c) == MDBX_SUCCESS) {
+            MDBX_val k{}, v{};
+            if (mdbx_cursor_get(c, &k, &v, MDBX_LAST) == MDBX_SUCCESS && k.iov_len == 8) {
+                const uint64_t head = get_be64(static_cast<const uint8_t*>(k.iov_base));
+                const uint64_t floor = head > opts_.retention ? head - opts_.retention : 0;
+                int rc2 = MDBX_SUCCESS;
+                do {
+                    if (k.iov_len != 8 || v.iov_len != 32) break;
+                    const uint64_t n = get_be64(static_cast<const uint8_t*>(k.iov_base));
+                    if (n < floor) break;
+                    uint8_t nb[8];
+                    put_be64(n, nb);
+                    MDBX_val hk = v, nv = val(nb, 8);
+                    mdbx_put(t, hash2num_, &hk, &nv, MDBX_UPSERT);
+                    rc2 = mdbx_cursor_get(c, &k, &v, MDBX_PREV);
+                } while (rc2 == MDBX_SUCCESS);
+            }
+            mdbx_cursor_close(c);
+        }
+    }
+
     rc = mdbx_txn_commit(t);
     if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
     return {};
@@ -447,6 +484,21 @@ std::optional<evmc::bytes32> HostDb::get_canonical(const Txn& t, uint64_t n) con
     evmc::bytes32 h{};
     std::memcpy(h.bytes, v.iov_base, 32);
     return h;
+}
+
+std::optional<uint64_t> HostDb::block_number_by_hash(const Txn& t,
+                                                     const evmc::bytes32& hash) const {
+    MDBX_val k = val(hash.bytes, 32), v{};
+    if (mdbx_get(t.raw(), hash2num_, &k, &v) != MDBX_SUCCESS) return std::nullopt;
+    if (v.iov_len != 8) return std::nullopt;
+    return get_be64(static_cast<const uint8_t*>(v.iov_base));
+}
+
+Result<void> HostDb::clear_hash_index_for_test(Txn& t) {
+    if (mdbx_drop(t.raw(), hash2num_, /*del=*/false) != MDBX_SUCCESS) {
+        return std::unexpected(Error::kDbIo);
+    }
+    return {};
 }
 
 std::optional<Bytes> HostDb::get_witness(const Txn& t, uint64_t n) const {
@@ -810,8 +862,8 @@ std::vector<std::pair<std::string, HostDb::TableStat>> HostDb::table_stats(const
     const std::pair<const char*, MDBX_dbi> tables[] = {
         {"accounts", accounts_}, {"storage", storage_},     {"code", code_},
         {"nodes", nodes_},       {"nodes_p", nodes_p_},     {"headers", headers_},
-        {"canonical", canonical_}, {"undo", undo_},         {"witness", witness_},
-        {"gc", gc_},             {"meta", meta_},
+        {"canonical", canonical_}, {"hash2num", hash2num_}, {"undo", undo_},
+        {"witness", witness_},   {"gc", gc_},               {"meta", meta_},
     };
     std::vector<std::pair<std::string, TableStat>> out;
     for (const auto& [name, dbi] : tables) {
@@ -1006,6 +1058,14 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
     silkworm::rlp::encode(hdr, s.header);
     if (auto r = put_header(t, s.number, hdr); !r) return r;
     if (auto r = put_canonical(t, s.number, s.block_hash); !r) return r;
+    {
+        uint8_t nb[8];
+        put_be64(s.number, nb);
+        MDBX_val hk = val(s.block_hash.bytes, 32), nv = val(nb, 8);
+        if (int rc = mdbx_put(t.raw(), hash2num_, &hk, &nv, MDBX_UPSERT); rc != MDBX_SUCCESS) {
+            return std::unexpected(map_err(rc));
+        }
+    }
 
     {
         Bytes u;
@@ -1037,6 +1097,14 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
         uint8_t kb[8];
         put_be64(drop, kb);
         MDBX_val k = val(kb, 8);
+        // hash2num tracks the undo window, not the header window: an entry is
+        // only useful while the block can still be unwound to, and the undo
+        // record for `drop` is being deleted right here. Its hash comes from the
+        // canonical row, which outlives it.
+        if (auto h = get_canonical(t, drop)) {
+            MDBX_val hk = val(h->bytes, 32);
+            mdbx_del(t.raw(), hash2num_, &hk, nullptr);
+        }
         mdbx_del(t.raw(), undo_, &k, nullptr);
         mdbx_del(t.raw(), witness_, &k, nullptr);
     }
@@ -1108,6 +1176,13 @@ Result<void> HostDb::unwind_to(Txn& t, uint64_t target) {
             }
         }
 
+        // Drop the hash index before the canonical row it is derived from: this
+        // block is leaving the canonical chain, so a later newPayload must not
+        // recognise its hash as a reorg target.
+        if (auto h = get_canonical(t, n)) {
+            MDBX_val hk = val(h->bytes, 32);
+            mdbx_del(t.raw(), hash2num_, &hk, nullptr);
+        }
         mdbx_del(t.raw(), undo_, &k, nullptr);
         mdbx_del(t.raw(), witness_, &k, nullptr);
         mdbx_del(t.raw(), headers_, &k, nullptr);

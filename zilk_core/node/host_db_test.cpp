@@ -516,6 +516,118 @@ TEST_CASE("unwind_to restores the pre-block state", "[node][hostdb][seam-b]") {
     CHECK_FALSE(db->get_canonical(*r, 2).has_value());
 }
 
+TEST_CASE("block_number_by_hash tracks the canonical unwind window",
+          "[node][hostdb][reorg]") {
+    // This index is what lets newPayload recognise a shallow reorg's fork point:
+    // the CL feeds the new branch from a block we recently had canonical, and a
+    // hit here (with the canonical row still agreeing) is the guarantee we can
+    // unwind to it. So its lifecycle is the whole safety of the feature: present
+    // while canonical and unwindable, gone the moment either stops being true.
+    TempDb tmp{"h2n"};
+    auto db = tmp.open();  // retention = 8
+    const auto a = addr_of(7);
+    AccountRow row{};
+    auto commit = [&](uint64_t n) {
+        row.nonce = n;
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        auto s = make_block(n, a, row, h32(1), h32(static_cast<uint8_t>(n)),
+                            n == 1 ? std::nullopt : std::optional<AccountRow>{row},
+                            h32(static_cast<uint8_t>(n - 1)));
+        REQUIRE(db->commit_block(*w, s).has_value());
+        REQUIRE(w->commit().has_value());
+    };
+
+    for (uint64_t n = 1; n <= 5; ++n) commit(n);
+
+    {
+        auto r = db->begin_read();
+        REQUIRE(r.has_value());
+        // Every committed block is findable at its height.
+        for (uint64_t n = 1; n <= 5; ++n) {
+            const auto got = db->block_number_by_hash(*r, h32(static_cast<uint8_t>(n)));
+            REQUIRE(got.has_value());
+            CHECK(*got == n);
+        }
+        // A hash we never committed is not.
+        CHECK_FALSE(db->block_number_by_hash(*r, h32(200)).has_value());
+    }
+
+    // Unwind to 3: blocks 4 and 5 leave the canonical chain, so their hashes
+    // must stop being recognised -- otherwise a later reorg could target a block
+    // we no longer have.
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->unwind_to(*w, 3).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    {
+        auto r = db->begin_read();
+        REQUIRE(r.has_value());
+        CHECK(db->block_number_by_hash(*r, h32(3)) == std::optional<uint64_t>{3});
+        CHECK_FALSE(db->block_number_by_hash(*r, h32(4)).has_value());
+        CHECK_FALSE(db->block_number_by_hash(*r, h32(5)).has_value());
+    }
+
+    // Advance well past retention: the oldest entries fall out with their undo
+    // records, because a block that can no longer be unwound to is not a reorg
+    // target and a stale hit would send a reorg to a block whose state is gone.
+    for (uint64_t n = 4; n <= 20; ++n) commit(n);
+    {
+        auto r = db->begin_read();
+        REQUIRE(r.has_value());
+        const auto head = db->get_meta(*r).head;
+        CHECK(head == 20);
+        // The prune drops block `n - retention` on the commit of n, so at head
+        // 20 the retained undo window is (12, 20]. The index tracks exactly that:
+        // 13 is the oldest still unwindable, 12 has gone with its undo record.
+        CHECK(db->block_number_by_hash(*r, h32(20)) == std::optional<uint64_t>{20});
+        CHECK(db->block_number_by_hash(*r, h32(13)) == std::optional<uint64_t>{13});
+        CHECK_FALSE(db->block_number_by_hash(*r, h32(12)).has_value());
+        CHECK_FALSE(db->block_number_by_hash(*r, h32(3)).has_value());
+    }
+}
+
+TEST_CASE("block_number_by_hash backfills a database that predates the index",
+          "[node][hostdb][reorg]") {
+    // A database imported before this table existed has canonical rows but an
+    // empty index. Open must seed the recent window, or a reorg right after an
+    // upgrade would go unrecognised until retention fresh blocks had passed.
+    TempDb tmp{"h2n-backfill"};
+    {
+        auto db = tmp.open();
+        const auto a = addr_of(7);
+        AccountRow row{};
+        for (uint64_t n = 1; n <= 6; ++n) {
+            row.nonce = n;
+            auto w = db->begin_write();
+            REQUIRE(w.has_value());
+            auto s = make_block(n, a, row, h32(1), h32(static_cast<uint8_t>(n)),
+                                n == 1 ? std::nullopt : std::optional<AccountRow>{row},
+                                h32(static_cast<uint8_t>(n - 1)));
+            REQUIRE(db->commit_block(*w, s).has_value());
+            REQUIRE(w->commit().has_value());
+        }
+        // Wipe the index to mimic a pre-index database, keeping canonical intact.
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->clear_hash_index_for_test(*w).has_value());
+        REQUIRE(w->commit().has_value());
+        auto r = db->begin_read();
+        REQUIRE(r.has_value());
+        REQUIRE_FALSE(db->block_number_by_hash(*r, h32(6)).has_value());
+    }
+    // Reopen: the backfill runs, and the recent window is recognised again.
+    auto db = tmp.open();
+    auto r = db->begin_read();
+    REQUIRE(r.has_value());
+    for (uint64_t n = 1; n <= 6; ++n) {
+        CHECK(db->block_number_by_hash(*r, h32(static_cast<uint8_t>(n))) ==
+              std::optional<uint64_t>{n});
+    }
+}
+
 TEST_CASE("unwind_to refuses to go deeper than retention", "[node][hostdb]") {
     TempDb tmp{"deep"};
     auto db = tmp.open();  // retention = 8 in TempDb::open
