@@ -25,13 +25,30 @@ count flat since.
 
 ### Mainnet sync started (alongside hoodi)
 
-`CL=internal ./run-erigon.sh` — Erigon 3.7.1 self-driving with Caplin
-(checkpoint `beaconstate.ethstaker.cc`), datadir `data/erigon` on NVMe. Runs
-**alongside** the hoodi stack (separate ports 8551/8545/9095/6060; hoodi
-untouched). Snapshot download via OtterSync at ~45 MB/s. This is the long pole
-(~a day unattended) toward a mainnet z6m; z6m state import follows once Erigon
-is at tip. `run-erigon.sh` gained the same `CL=internal|external` toggle as the
-hoodi script.
+Runs **alongside** the hoodi stack (separate ports; hoodi untouched). Datadir
+`data/erigon` on NVMe, `--prune.mode=minimal`. This is the long pole (~a day
+unattended) toward a mainnet z6m; the z6m state import follows once Erigon is
+at tip.
+
+**Caplin's checkpoint sync failed**, so mainnet is Lighthouse-driven, unlike
+hoodi. `CL=internal` (Erigon's own Caplin) got `403` fetching the finalized
+state from the public checkpointz endpoints and `could not start caplin`, which
+cancelled the staged sync — the downloader finished its 14.4 GB header-chain
+batch and then stalled with nothing driving it. curl-probing those endpoints is
+a poor predictor (they each serve a different subset of paths). The working
+setup:
+
+```
+CL=external ./run-erigon.sh                                   # --externalcl
+EL_PORT=8551 CHECKPOINT_URL=https://mainnet-checkpoint-sync.attestant.io   ./run-lighthouse.sh                                         # drives erigon
+```
+
+Lighthouse checkpoint-synced cleanly (finalized state at slot ~15.42 M, 180+
+peers) and drives Erigon to tip; the 14.4 GB already downloaded was reused. For
+z6m later this means a *second* mainnet Lighthouse will drive z6m, with this
+Erigon as z6m's `--catchup-el` + getBlobs source — same shape as hoodi but with
+Lighthouse where hoodi uses Caplin. `run-erigon.sh` keeps the `CL=internal|
+external` toggle; mainnet uses external until Caplin's checkpoint is sorted.
 
 ## 2026-10-12 — node upgrades + witness-latency measurement
 
