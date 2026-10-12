@@ -2,6 +2,37 @@
 
 Operational notes for the running z6m stack. Newest first.
 
+## 2026-10-12 (later) — getBlobs passthrough + mainnet sync started
+
+### engine_getBlobs passthrough (fixes the CL error spam)
+
+Lighthouse logged `GetBlobsNotSupported` for every blob block — 417k and
+climbing — because z6m keeps no txpool and so advertised no getBlobs. Fixed by
+forwarding `engine_getBlobsV1/V2` to Erigon's authrpc, which serves them from
+its pool. New flag `--blobs-el <host:port>` (hoodi: `127.0.0.1:8561`, mainnet:
+`:8551`), reusing `--jwt-secret`. Off → not advertised, CL uses p2p (prior
+behaviour). Any upstream failure degrades to one null per hash, never an error.
+
+**Gotcha that cost a restart:** Lighthouse caches EL capabilities per
+connection. Restarting z6m alone did **not** make LH pick up the newly
+advertised getBlobs — it kept erroring. Restarting **Lighthouse** forced a
+fresh `exchangeCapabilities`, after which the errors stopped cold (0 new vs
++16/90 s). So: after changing z6m's advertised capabilities, restart the CL,
+not just z6m.
+
+Verified: z6m's forward matches Erigon's direct answer byte-for-byte; LH error
+count flat since.
+
+### Mainnet sync started (alongside hoodi)
+
+`CL=internal ./run-erigon.sh` — Erigon 3.7.1 self-driving with Caplin
+(checkpoint `beaconstate.ethstaker.cc`), datadir `data/erigon` on NVMe. Runs
+**alongside** the hoodi stack (separate ports 8551/8545/9095/6060; hoodi
+untouched). Snapshot download via OtterSync at ~45 MB/s. This is the long pole
+(~a day unattended) toward a mainnet z6m; z6m state import follows once Erigon
+is at tip. `run-erigon.sh` gained the same `CL=internal|external` toggle as the
+hoodi script.
+
 ## 2026-10-12 — node upgrades + witness-latency measurement
 
 ### Client upgrades (hoodi)
