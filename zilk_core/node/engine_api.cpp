@@ -10,6 +10,8 @@
 #include <optional>
 #include <vector>
 
+#include <ctime>
+
 #include <nlohmann/json.hpp>
 
 #include <zilk_core/core/common/util.hpp>
@@ -17,6 +19,8 @@
 #include <zilk_core/core/rlp/encode_vector.hpp>
 #include <zilk_core/core/trie/vector_root.hpp>
 #include <zilk_core/core/types/eip_7685_requests.hpp>
+#include <zilk_core/node/http_client.hpp>
+#include <zilk_core/node/jwt.hpp>
 #include <zilk_core/print.hpp>
 
 namespace zilkworm::host {
@@ -245,6 +249,44 @@ Result<Block> payload_to_block(std::string_view payload_json,
     return block;
 }
 
+json EngineApi::get_blobs_passthrough(const json& id, const std::string& method,
+                                      const json& params) {
+    // The response the spec wants when nothing is available: one null per
+    // requested versioned hash, which tells the CL to go to p2p. This is also
+    // the fallback for every failure below -- a passthrough that cannot reach
+    // the pool must degrade to "not here", never to an error, or it reintroduces
+    // the exact reconstruction failure it exists to remove.
+    auto nulls = [&]() -> json {
+        size_t n = (params.is_array() && !params.empty() && params[0].is_array())
+                       ? params[0].size()
+                       : 0;
+        return rpc_ok(id, json(n, json(nullptr)));
+    };
+    if (blobs_host_.empty()) return nulls();
+
+    const std::string token =
+        jwt_sign(ByteView{blobs_jwt_.data(), blobs_jwt_.size()}, std::time(nullptr));
+    const json fwd{{"jsonrpc", "2.0"}, {"id", 1}, {"method", method}, {"params", params}};
+
+    // A short-lived client per call: getBlobs arrives at most once per block and
+    // from any worker thread, so isolation is simpler than sharing one socket.
+    HttpClient::Options o{};
+    o.host = blobs_host_;
+    o.port = blobs_port_;
+    o.io_timeout_s = 8;
+    HttpClient up{o};
+    auto resp = up.post_json(fwd.dump(), token);
+    if (!resp) return nulls();
+    json r;
+    try {
+        r = json::parse(*resp);
+    } catch (...) {
+        return nulls();
+    }
+    if (!r.is_object() || !r.contains("result")) return nulls();
+    return rpc_ok(id, r["result"]);
+}
+
 void EngineApi::note_reads(const BlockPipeline::Outcome& o) {
     std::lock_guard lk{stats_mu_};
     reads_.path_hits += o.node_path_hits;
@@ -327,8 +369,18 @@ std::string EngineApi::handle(std::string_view body) {
             // bodies, so it took the advertisement at its word and every
             // historical /eth/v2/beacon/blocks/{slot} request failed with a 500
             // instead of returning a block. A capability list is a promise.
-            return rpc_ok(id, json::array({"engine_newPayloadV3", "engine_newPayloadV4",
-                                           "engine_forkchoiceUpdatedV3"}));
+            json caps = json::array({"engine_newPayloadV3", "engine_newPayloadV4",
+                                     "engine_forkchoiceUpdatedV3"});
+            // getBlobs is a promise we can keep only when a passthrough target is
+            // configured (see the note above about advertising what is real).
+            if (!blobs_host_.empty()) {
+                caps.push_back("engine_getBlobsV1");
+                caps.push_back("engine_getBlobsV2");
+            }
+            return rpc_ok(id, std::move(caps));
+        }
+        if ((m == "engine_getBlobsV1" || m == "engine_getBlobsV2") && !blobs_host_.empty()) {
+            return get_blobs_passthrough(id, m, params);
         }
         if (m == "eth_chainId") return rpc_ok(id, hex_of(chain_.chain_id));
         if (m == "eth_syncing") return rpc_ok(id, false);

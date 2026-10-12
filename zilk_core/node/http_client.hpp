@@ -38,7 +38,10 @@ class HttpClient {
     //! POST `body` to "/" as application/json and return the response body.
     //! Reconnects once on a dropped keep-alive, since an idle socket closed by
     //! the peer is indistinguishable from a real failure until the first write.
-    Result<std::string> post_json(std::string_view body);
+    //! When `bearer` is non-empty it is sent as `Authorization: Bearer ...`,
+    //! which is how z6m reaches another node's authenticated Engine API (the
+    //! getBlobs passthrough to Erigon).
+    Result<std::string> post_json(std::string_view body, std::string_view bearer = {});
 
     //! GET `path` and return the response body. Same connection handling and
     //! same one-shot reconnect as post_json.

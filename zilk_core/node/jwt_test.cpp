@@ -88,6 +88,22 @@ TEST_CASE("hmac_sha256 matches RFC 4231 vectors", "[node][jwt]") {
           "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
 }
 
+TEST_CASE("jwt_sign produces a token jwt_verify accepts", "[node][jwt]") {
+    // z6m signs a token when it is the client of another node's authrpc (the
+    // getBlobs passthrough to Erigon). The proof it is well-formed is that the
+    // same verifier that gates our own Engine API accepts it.
+    const auto k = secret();
+    const auto tok = jwt_sign(ByteView{k.data(), k.size()}, 1000);
+    CHECK(jwt_verify(tok, ByteView{k.data(), k.size()}, 1000).has_value());
+    CHECK(jwt_verify(tok, ByteView{k.data(), k.size()}, 1055).has_value());  // inside skew
+    // Wrong key must fail, or the token would authenticate to anyone.
+    auto other = secret();
+    other[0] ^= 0xFF;
+    CHECK_FALSE(jwt_verify(tok, ByteView{other.data(), other.size()}, 1000).has_value());
+    // The iat is honoured: far outside the window is stale.
+    CHECK_FALSE(jwt_verify(tok, ByteView{k.data(), k.size()}, 5000).has_value());
+}
+
 TEST_CASE("jwt_verify accepts a well-formed current token", "[node][jwt]") {
     const auto k = secret();
     const auto tok = mint(R"({"alg":"HS256","typ":"JWT"})", R"({"iat":1000})",

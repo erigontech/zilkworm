@@ -253,14 +253,19 @@ Result<std::string> HttpClient::request(std::string_view head, std::string_view 
     return std::unexpected(Error::kUpstream);
 }
 
-Result<std::string> HttpClient::post_json(std::string_view json) {
+Result<std::string> HttpClient::post_json(std::string_view json, std::string_view bearer) {
     std::string head;
-    head.reserve(256);
+    head.reserve(320);
     head += "POST / HTTP/1.1\r\nHost: ";
     head += opts_.host;
     head += ':';
     head += std::to_string(opts_.port);
     head += "\r\nContent-Type: application/json\r\nAccept: application/json\r\n";
+    if (!bearer.empty()) {
+        head += "Authorization: Bearer ";
+        head += bearer;
+        head += "\r\n";
+    }
     head += "Connection: keep-alive\r\nContent-Length: ";
     head += std::to_string(json.size());
     head += "\r\n\r\n";

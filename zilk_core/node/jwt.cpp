@@ -55,6 +55,26 @@ namespace {
         return bits < 6 && ((acc & ((1u << bits) - 1)) == 0 || bits == 0);
     }
 
+    //! base64url without padding, the inverse of the decoder above.
+    std::string b64url_encode(ByteView in) {
+        static constexpr char kAlpha[] =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        std::string out;
+        out.reserve((in.size() + 2) / 3 * 4);
+        uint32_t acc = 0;
+        int bits = 0;
+        for (uint8_t b : in) {
+            acc = (acc << 8) | b;
+            bits += 8;
+            while (bits >= 6) {
+                bits -= 6;
+                out.push_back(kAlpha[(acc >> bits) & 0x3F]);
+            }
+        }
+        if (bits > 0) out.push_back(kAlpha[(acc << (6 - bits)) & 0x3F]);
+        return out;  // no '=' padding, as JWT requires
+    }
+
 }  // namespace
 
 void hmac_sha256(ByteView key, ByteView msg, uint8_t out[32]) {
@@ -193,6 +213,21 @@ Result<Bytes> jwt_secret_from_file(const std::filesystem::path& p) {
     auto bytes = silkworm::from_hex(v);
     if (!bytes || bytes->size() != 32) return std::unexpected(Error::kBadSnapshot);
     return Bytes{bytes->begin(), bytes->end()};
+}
+
+std::string jwt_sign(ByteView secret, int64_t now_unix) {
+    auto enc = [](std::string_view s) {
+        return b64url_encode(ByteView{reinterpret_cast<const uint8_t*>(s.data()), s.size()});
+    };
+    const std::string payload = std::string{"{\"iat\":"} + std::to_string(now_unix) + "}";
+    const std::string signing_input =
+        enc(R"({"alg":"HS256","typ":"JWT"})") + "." + enc(payload);
+    uint8_t mac[32];
+    hmac_sha256(secret,
+                ByteView{reinterpret_cast<const uint8_t*>(signing_input.data()),
+                         signing_input.size()},
+                mac);
+    return signing_input + "." + b64url_encode(ByteView{mac, 32});
 }
 
 }  // namespace zilkworm::host

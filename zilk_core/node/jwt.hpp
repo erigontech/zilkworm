@@ -43,6 +43,12 @@ std::expected<void, JwtError> jwt_verify(std::string_view token, ByteView secret
 //! surrounding whitespace and an optional 0x, which is how CLs write it.
 Result<Bytes> jwt_secret_from_file(const std::filesystem::path&);
 
+//! Mint an Engine API bearer token: HS256 over {"alg":"HS256","typ":"JWT"} and
+//! {"iat":now_unix}. This is what z6m presents when it is the CLIENT of another
+//! node's authrpc -- the getBlobs passthrough to Erigon's txpool (impl 12).
+//! `now_unix` is passed in so the issued-at claim is testable.
+std::string jwt_sign(ByteView secret, int64_t now_unix);
+
 }  // namespace zilkworm::host
 
 #endif  // HOST_EXEC

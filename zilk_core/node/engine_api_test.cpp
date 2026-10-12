@@ -90,6 +90,40 @@ json bogus_payload() {
 
 }  // namespace
 
+TEST_CASE("getBlobs is advertised only with a passthrough, and never errors",
+          "[node][engine]") {
+    Fixture f;
+
+    // Off by default: not advertised, and calling it is method-not-found -- the
+    // honest answer, and what makes the CL fall back to p2p without logging an
+    // EL reconstruction failure.
+    {
+        const auto caps = f.call("engine_exchangeCapabilities", json::array({json::array()}));
+        for (const auto& c : caps["result"]) CHECK(c != "engine_getBlobsV1");
+        const auto r = f.call("engine_getBlobsV1", json::array({json::array({"0x01"})}));
+        CHECK(r.contains("error"));
+    }
+
+    // Configure a passthrough to a dead port. Now it is advertised, and a call
+    // degrades to one null per requested hash -- never an error, which is the
+    // property that keeps it from reintroducing the failure it removes.
+    f.api->set_blob_passthrough("127.0.0.1", 1, Bytes(32, 0x11));
+    {
+        const auto caps = f.call("engine_exchangeCapabilities", json::array({json::array()}));
+        bool has = false;
+        for (const auto& c : caps["result"]) has = has || c == "engine_getBlobsV1";
+        CHECK(has);
+
+        const std::string h = "0x" + std::string(64, '0');
+        const auto r = f.call("engine_getBlobsV1", json::array({json::array({h, h})}));
+        REQUIRE(r.contains("result"));
+        REQUIRE(r["result"].is_array());
+        CHECK(r["result"].size() == 2);
+        CHECK(r["result"][0].is_null());
+        CHECK(r["result"][1].is_null());
+    }
+}
+
 TEST_CASE("EngineApi reports its capabilities and refuses to propose", "[node][engine]") {
     Fixture f;
 

@@ -47,6 +47,10 @@ void usage() {
         "                         undo journal, so a peer bridging a gap of N\n"
         "                         blocks needs a serving node whose retention\n"
         "                         covers N.\n"
+        "  --blobs-el <host:port> authrpc of a node with a txpool (Erigon) to\n"
+        "                         answer the CL's engine_getBlobs calls from;\n"
+        "                         reuses --jwt-secret. Off by default (z6m then\n"
+        "                         does not advertise getBlobs and the CL uses p2p).\n"
         "  --no-witness           do not emit an MFBD per block\n"
         "  --no-hash-nodes        stop writing the hash-keyed node table, so a\n"
         "                         position the path store is missing fails instead\n"
@@ -72,7 +76,7 @@ int main(int argc, char** argv) {
     bool emit_witness = true;
     uint32_t retention = 0;  // 0 = the database default
     bool write_hash_nodes = true;
-    std::string catchup, catchup_cl, diff_addr{"127.0.0.1"}, diff_cache;
+    std::string catchup, catchup_cl, diff_addr{"127.0.0.1"}, diff_cache, blobs_el;
     uint16_t diff_port = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -95,6 +99,7 @@ int main(int argc, char** argv) {
         else if (a == "--diff-port") diff_port = static_cast<uint16_t>(std::stoi(next("--diff-port")));
         else if (a == "--diff-addr") diff_addr = next("--diff-addr");
         else if (a == "--diff-cache") diff_cache = next("--diff-cache");
+        else if (a == "--blobs-el") blobs_el = next("--blobs-el");
         else if (a == "--catchup-el") catchup = next("--catchup-el");
         else if (a == "--catchup-cl") catchup_cl = next("--catchup-cl");
         else if (a == "-h" || a == "--help") { usage(); return 0; }
@@ -186,6 +191,22 @@ int main(int argc, char** argv) {
                 silkworm::to_hex(silkworm::ByteView{head.state_root.bytes, 32}).c_str());
 
     EngineApi engine{pipe, **db, **cfg};
+
+    // getBlobs passthrough: z6m keeps no txpool, so it answers the CL's blob
+    // requests from a node that does -- Erigon's authrpc, which serves them from
+    // its pool. Reuses --jwt-secret, correct where the stack shares one secret
+    // (our hoodi/mainnet layout). Off unless --blobs-el is given.
+    if (!blobs_el.empty()) {
+        const auto colon = blobs_el.rfind(':');
+        if (colon == std::string::npos) {
+            std::fprintf(stderr, "--blobs-el must be host:port\n");
+            return 2;
+        }
+        engine.set_blob_passthrough(blobs_el.substr(0, colon),
+                                    static_cast<uint16_t>(std::stoi(blobs_el.substr(colon + 1))),
+                                    *secret);
+        std::printf("getBlobs passthrough -> %s\n", blobs_el.c_str());
+    }
 
     ServerConfig sc{};
     sc.host = addr;

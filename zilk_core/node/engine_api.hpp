@@ -13,6 +13,8 @@
 #include <string>
 #include <string_view>
 
+#include <nlohmann/json_fwd.hpp>
+
 #include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
@@ -37,6 +39,21 @@ class EngineApi {
   public:
     EngineApi(BlockPipeline& pipe, HostDb& db, const ChainConfig& chain)
         : pipe_{pipe}, db_{db}, chain_{chain} {}
+
+    //! Serve engine_getBlobs* by forwarding to another node's authrpc.
+    //!
+    //! z6m does not keep a transaction pool, so it has no blob sidecars to answer
+    //! a CL's getBlobs with -- which is why Lighthouse logs a reconstruction
+    //! error per blob block. The blobs it wants live in Erigon's txpool, and
+    //! Erigon's authrpc already serves engine_getBlobsV1..V4 from it. So z6m
+    //! mints a token with the shared secret and forwards the call. Best effort:
+    //! a hash the pool does not have comes back null and the CL falls back to
+    //! p2p, exactly as the spec intends -- but the call no longer fails.
+    void set_blob_passthrough(std::string host, uint16_t port, Bytes jwt_secret) {
+        blobs_host_ = std::move(host);
+        blobs_port_ = port;
+        blobs_jwt_ = std::move(jwt_secret);
+    }
 
     //! One JSON-RPC request body in, one response body out. Handles batches.
     //! Serialised internally: BlockPipeline is a single writer, and a CL will
@@ -104,6 +121,13 @@ class EngineApi {
 
     //! unwind_locked's body, without taking mu_. For callers already holding it.
     Result<void> unwind_nolock(uint64_t block);
+
+    //! Forward a getBlobs call to the configured authrpc, or return nulls.
+    //! Takes no lock: it is a stateless passthrough and must not serialise with
+    //! block execution. `method` is echoed so V1..V4 share one path.
+    nlohmann::json get_blobs_passthrough(const nlohmann::json& id, const std::string& method,
+                                         const nlohmann::json& params);
+
     BlockPipeline& pipe_;
     HostDb& db_;
     const ChainConfig& chain_;
@@ -112,6 +136,11 @@ class EngineApi {
     std::optional<evmc::bytes32> wanted_head_{};
     mutable std::mutex stats_mu_;
     NodeReads reads_{};
+
+    //! getBlobs passthrough target (empty host = disabled).
+    std::string blobs_host_;
+    uint16_t blobs_port_{0};
+    Bytes blobs_jwt_;
 
     //! Fold one block's node-source counters into the running totals.
     void note_reads(const BlockPipeline::Outcome&);
