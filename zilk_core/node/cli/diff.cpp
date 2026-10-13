@@ -35,6 +35,7 @@ void usage() {
         "      journal's retention window: that is what says which keys moved.\n"
         "\n"
         "  apply --db <path> --in <prefix> [--warm-threads <n>] [--dirty-pages <n>]\n"
+        "        [--no-hash-nodes]   (use exactly as the node does for this db)\n"
         "      Apply a diff to a database sitting at its from_block. The root is\n"
         "      recomputed and checked, not taken from the diff's word for it.\n"
         "\n"
@@ -249,6 +250,7 @@ int main(int argc, char** argv) {
     uint64_t from = 0, to = 0;
     unsigned warm_threads = 0;
     size_t dirty_pages = 4u << 20;  // 16 GB of 4 KB pages: a 2048-block range stays in memory
+    bool write_hash_nodes = true;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> std::string {
@@ -263,6 +265,7 @@ int main(int argc, char** argv) {
         else if (a == "--in") in = next("--in");
         else if (a == "--warm-threads") warm_threads = static_cast<unsigned>(std::stoul(next("--warm-threads")));
         else if (a == "--dirty-pages") dirty_pages = std::stoull(next("--dirty-pages"));
+        else if (a == "--no-hash-nodes") write_hash_nodes = false;
         else if (a == "--peer") peer = next("--peer");
         else if (a == "--from") from = std::stoull(next("--from"));
         else if (a == "--to") to = std::stoull(next("--to"));
@@ -281,6 +284,11 @@ int main(int argc, char** argv) {
     if (db_path.empty()) { usage(); return 2; }
     HostDb::Options dbo{};
     if (cmd == "apply") dbo.dirty_pages_limit = dirty_pages;
+    // Must match how the node runs against this database: with the hash-keyed
+    // table off, an apply that writes it grows a table nothing reads (and pays
+    // a random read-modify-write per node for it -- measured as a large share
+    // of the write phase).
+    dbo.write_hash_nodes = write_hash_nodes;
     auto db = HostDb::open(db_path, dbo);
     if (!db) {
         std::fprintf(stderr, "cannot open %s\n", db_path.c_str());
