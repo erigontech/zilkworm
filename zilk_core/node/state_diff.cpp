@@ -13,6 +13,7 @@
 #include <thread>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -108,6 +109,60 @@ namespace {
             }
         }
     }
+
+    //! Readers that walk trie paths a bounded distance ahead of a consumer,
+    //! so what they pull into the page cache is still there when the consumer
+    //! reads it. A one-shot warm of a whole range (5 M positions, ~20 GB of
+    //! pages) was measured to fall out of the cache before the fold reached
+    //! it, on a machine that shares the cache with the live node; a window of
+    //! a few hundred thousand positions does not.
+    class PathPrefetcher {
+      public:
+        using Job = std::pair<evmc::bytes32, evmc::bytes32>;  // owner, key
+
+        PathPrefetcher(const HostDb& db, std::vector<Job> jobs, unsigned threads, size_t window)
+            : db_{db}, jobs_{std::move(jobs)}, window_{window} {
+            for (unsigned t = 0; t < threads; ++t) readers_.emplace_back([this] { run(); });
+        }
+        ~PathPrefetcher() { finish(); }
+
+        //! The consumer has reached job `pos`; readers may run to pos + window.
+        void advance(size_t pos) noexcept { limit_.store(pos + window_); }
+        //! Let the readers run to the end and wait for them.
+        void finish() {
+            limit_.store(jobs_.size());
+            for (auto& r : readers_) if (r.joinable()) r.join();
+            readers_.clear();
+        }
+        size_t positions() const noexcept { return positions_.load(); }
+
+      private:
+        void run() {
+            auto rt = db_.begin_read();
+            if (!rt) return;
+            constexpr size_t kChunk = 64;
+            size_t mine = 0;
+            for (;;) {
+                size_t j = next_.load();
+                if (j >= jobs_.size()) break;
+                if (j >= limit_.load()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    continue;
+                }
+                if (!next_.compare_exchange_weak(j, j + kChunk)) continue;
+                for (size_t i = j; i < std::min(j + kChunk, jobs_.size()); ++i) {
+                    mine += warm_path(db_, *rt, jobs_[i].first, jobs_[i].second);
+                }
+            }
+            positions_.fetch_add(mine);
+        }
+
+        const HostDb& db_;
+        std::vector<Job> jobs_;
+        size_t window_;
+        std::atomic<size_t> next_{0}, limit_{0}, positions_{0};
+        std::vector<std::thread> readers_;
+    };
 
     struct SlotKeyLess {
         bool operator()(const std::pair<evmc::address, evmc::bytes32>& a,
@@ -473,31 +528,15 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
         warm_threads = std::clamp(std::thread::hardware_concurrency(), 2u, 16u);
     }
     if (warm_threads > 1) {
-        // (owner, key) per trie path: the account trie for every touched
-        // address, the address's storage trie for each of its slots.
-        std::vector<std::pair<evmc::bytes32, evmc::bytes32>> paths;
-        paths.reserve(new_accounts.size() + new_slots.size() * 2);
-        std::set<evmc::address, AddrLess> addrs;
-        for (const auto& [addr, row] : new_accounts) addrs.insert(addr);
-        for (const auto& [addr, slot, value] : new_slots) addrs.insert(addr);
-        for (const auto& addr : addrs) {
-            paths.emplace_back(evmc::bytes32{}, std::bit_cast<evmc::bytes32>(
-                                                    ::silkworm::keccak256(ByteView{addr.bytes, 20})));
-        }
-        for (const auto& [addr, slot, value] : new_slots) {
-            paths.emplace_back(
-                std::bit_cast<evmc::bytes32>(::silkworm::keccak256(ByteView{addr.bytes, 20})),
-                std::bit_cast<evmc::bytes32>(::silkworm::keccak256(ByteView{slot.bytes, 32})));
-        }
-        std::atomic<size_t> next_row{0}, next_path{0};
-        std::atomic<size_t> positions{0};
+        // Flat rows first: the capture below reads every one of them, in the
+        // write transaction, serially. ~1 M rows of pages fit the cache.
+        std::atomic<size_t> next_row{0};
         constexpr size_t kChunk = 64;
         std::vector<std::thread> readers;
         for (unsigned t = 0; t < warm_threads; ++t) {
             readers.emplace_back([&] {
                 auto rt = db.begin_read();
                 if (!rt) return;
-                size_t mine = 0;
                 for (;;) {
                     const size_t i0 = next_row.fetch_add(kChunk);
                     if (i0 >= new_slots.size() + new_accounts.size()) break;
@@ -510,18 +549,10 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
                         }
                     }
                 }
-                for (;;) {
-                    const size_t i0 = next_path.fetch_add(kChunk);
-                    if (i0 >= paths.size()) break;
-                    for (size_t i = i0; i < std::min(i0 + kChunk, paths.size()); ++i) {
-                        mine += warm_path(db, *rt, paths[i].first, paths[i].second);
-                    }
-                }
-                positions.fetch_add(mine);
             });
         }
         for (auto& r : readers) r.join();
-        phase("warmed", positions.load());
+        phase("warmed_rows", new_accounts.size() + new_slots.size());
     }
 
     // Snapshot the prior values of every key the diff touches.
@@ -620,7 +651,37 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
         acc_updates.reserve(touched.size());
         leaf_keep.reserve(touched.size());
 
+        // Storage-trie paths, in exactly the order the loop below folds them,
+        // warmed a window ahead of it. Account-trie paths are warmed in one go
+        // just before the account fold (they are few enough to stay cached).
+        std::vector<PathPrefetcher::Job> sjobs;
+        std::vector<size_t> sjob_start;  // first job of each touched account
+        std::vector<PathPrefetcher::Job> ajobs;
+        sjob_start.reserve(touched.size());
+        ajobs.reserve(touched.size());
         for (const auto& [addr, before] : touched) {
+            const auto owner = std::bit_cast<evmc::bytes32>(
+                ::silkworm::keccak256(ByteView{addr.bytes, 20}));
+            sjob_start.push_back(sjobs.size());
+            ajobs.emplace_back(evmc::bytes32{}, owner);
+            if (auto sit = slot_changes.find(addr); sit != slot_changes.end()) {
+                for (const auto& [slot, oldnew] : sit->second) {
+                    if (oldnew.first == oldnew.second) continue;
+                    sjobs.emplace_back(owner, std::bit_cast<evmc::bytes32>(
+                                                  ::silkworm::keccak256(ByteView{slot.bytes, 32})));
+                }
+            }
+        }
+        std::unique_ptr<PathPrefetcher> spf;
+        if (warm_threads > 1 && !sjobs.empty()) {
+            spf = std::make_unique<PathPrefetcher>(db, std::move(sjobs), warm_threads,
+                                                   /*window=*/200000);
+        }
+        size_t account_ordinal = 0;
+
+        for (const auto& [addr, before] : touched) {
+            if (spf) spf->advance(sjob_start[account_ordinal]);
+            ++account_ordinal;
             // Storage first: the account leaf commits to its root.
             evmc::bytes32 new_sroot = before.storage_root;
             auto sit = slot_changes.find(addr);
@@ -705,6 +766,19 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
                 node.current_len = 1;
             }
         }
+        size_t warmed_positions = 0;
+        if (spf) {
+            spf->finish();
+            warmed_positions += spf->positions();
+            spf.reset();
+        }
+        if (warm_threads > 1) {
+            PathPrefetcher apf{db, std::move(ajobs), warm_threads, ajobs.size() + 1};
+            apf.finish();
+            warmed_positions += apf.positions();
+        }
+        phase("warmed_paths", warmed_positions);
+
         std::sort(acc_updates.begin(), acc_updates.end());
         ::zilkworm::GridMPT<true> acc_trie{direct, rep.from_state_root};
         acc_trie.set_node_sink(&sink);

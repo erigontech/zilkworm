@@ -221,6 +221,10 @@ int main(int argc, char** argv) {
     HostDb::Options dbo{};
     if (retention != 0) dbo.retention = retention;
     dbo.write_hash_nodes = write_hash_nodes;
+    // A range apply dirties millions of pages in one transaction; past mdbx's
+    // default limit (65,536) they spill to disk one at a time. 16 GB of 4 KB
+    // pages covers a 2048-block mainnet range in memory.
+    if (!catchup_erigon.empty()) dbo.dirty_pages_limit = 4u << 20;
     auto db = HostDb::open(db_path, dbo);
     if (!db) {
         std::fprintf(stderr, "cannot open %s\n", db_path.c_str());

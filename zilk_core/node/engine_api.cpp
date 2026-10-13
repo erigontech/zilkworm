@@ -6,6 +6,7 @@
 #ifdef HOST_EXEC
 
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <optional>
 #include <vector>
@@ -427,6 +428,13 @@ std::string EngineApi::handle(std::string_view body) {
                 req_hash = std::bit_cast<evmc::bytes32>(fr.calculate_sha256());
             }
 
+            // Arrival, against the block's own timestamp: what the CL and the
+            // network took to get the payload here. Execution is timed
+            // separately below. Together they split the witness latency.
+            const auto t_arrive = std::chrono::steady_clock::now();
+            const auto arrival_lag_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+
             evmc::bytes32 claimed{};
             auto blk = payload_to_block(params[0].dump(), pbbr, req_hash, claimed);
             if (!blk) {
@@ -461,14 +469,24 @@ std::string EngineApi::handle(std::string_view body) {
                 // head is now the parent; the block extends it.
             }
 
+            const uint64_t block_ts = blk->header.timestamp;
+            const uint64_t gas_used = blk->header.gas_used;
             auto out = pipe_.execute(std::move(*blk));
             note_reads(out);
             switch (out.status) {
-                case BlockPipeline::Outcome::Status::kValid:
+                case BlockPipeline::Outcome::Status::kValid: {
                     ++valid_;
+                    const auto exec_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t_arrive).count();
+                    const long long lag = arrival_lag_ms - static_cast<long long>(block_ts) * 1000;
                     sys_println("{\"newPayload\":\"VALID\",\"block\":" +
-                                std::to_string(pipe_.head().number) + "}");
+                                std::to_string(pipe_.head().number) +
+                                ",\"arrival_lag_ms\":" + std::to_string(lag) +
+                                ",\"exec_ms\":" + std::to_string(exec_ms) +
+                                ",\"gas\":" + std::to_string(gas_used) +
+                                ",\"witness_bytes\":" + std::to_string(out.witness_bytes) + "}");
                     return rpc_ok(id, payload_status("VALID", claimed));
+                }
                 case BlockPipeline::Outcome::Status::kInvalid:
                     ++invalid_;
                     return rpc_ok(id, payload_status("INVALID", out.latest_valid_hash,

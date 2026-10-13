@@ -25,6 +25,13 @@ class HostDb {
     struct Options {
         uint64_t map_size{2ull << 40};  // 2 TB of address space, lazily backed
         uint32_t max_readers{128};
+        //! mdbx's in-process dirty-page limit for a write transaction, in
+        //! pages; 0 keeps mdbx's default (RAM/42). A range apply dirties one
+        //! leaf page per trie position -- millions, ~10 GB -- and past the
+        //! limit mdbx spills them to disk one at a time, synchronously, which
+        //! measured 4.6 k pages/s. Held in memory until commit they go out as
+        //! one sorted write instead.
+        size_t dirty_pages_limit{0};
         uint32_t sync_every{64};   // blocks between explicit mdbx_env_sync
         uint32_t retention{512};   // blocks of undo + witness + headers + GC delay
         bool read_ahead{false};    // on only for unit 09's full scans

@@ -249,6 +249,10 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
     if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
     rc = mdbx_env_set_option(db->env_, MDBX_opt_max_readers, opts.max_readers);
     if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+    if (opts.dirty_pages_limit != 0 && !opts.read_only) {
+        rc = mdbx_env_set_option(db->env_, MDBX_opt_txn_dp_limit, opts.dirty_pages_limit);
+        if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+    }
 
     rc = mdbx_env_set_geometry(db->env_,
                                /*size_lower*/ -1,
