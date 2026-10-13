@@ -189,6 +189,9 @@ class HostDb {
     Result<void> del_node_at(Txn&, const evmc::bytes32& owner, std::span<const uint8_t> path);
     Result<void> put_header(Txn&, uint64_t block_num, ByteView header_rlp);
     Result<void> put_canonical(Txn&, uint64_t block_num, const evmc::bytes32&);
+    //! Index a canonical hash by height so block_number_by_hash answers for it.
+    //! commit_block does this per block; apply_diff does it for a range.
+    Result<void> put_hash2num(Txn&, const evmc::bytes32&, uint64_t block_num);
     Result<void> put_meta(Txn&, const Meta&);
 
     //! Node-store refcounting (unit 02). link inserts or increments; unlink

@@ -5,7 +5,9 @@
 
 #ifdef HOST_EXEC
 
+#include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -26,6 +28,7 @@
 #include <zilk_core/core/types_zz/account.hpp>
 #include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
+#include <zilk_core/node/node_key.hpp>
 #include <zilk_core/node/witness_recorder.hpp>
 #include <zilk_core/print.hpp>
 
@@ -269,6 +272,16 @@ namespace {
 }  // namespace
 
 Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix) {
+    // Phase timings go to the log: a range apply on mainnet runs for minutes,
+    // and which phase is slow is the whole question when tuning the range.
+    const auto t_start = std::chrono::steady_clock::now();
+    auto phase = [&](const char* name, uint64_t n) {
+        const auto s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start);
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "{\"apply_diff\":\"%s\",\"n\":%llu,\"s\":%.1f}",
+                      name, static_cast<unsigned long long>(n), s.count());
+        sys_println(buf);
+    };
     DiffReport rep{};
     const std::string p = in_prefix.string();
 
@@ -411,6 +424,7 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
         const auto old = db.get_storage(*txn, addr, slot);
         slot_changes[addr][slot] = {old ? *old : evmc::bytes32{}, value};
     }
+    phase("captured", touched.size());
 
     // ---- apply the flat state ---------------------------------------------
     for (const auto& [h, code] : new_codes) {
@@ -448,8 +462,16 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
             return std::unexpected(r.error());
         }
         if (auto r = db.put_canonical(*txn, num, bh.hash()); !r) return std::unexpected(r.error());
+        // The hash index covers the unwind window; a range longer than that
+        // only needs its tail indexed, and commit_block sweeps it from there.
+        if (num + db.options().retention > rep.to_block) {
+            if (auto r = db.put_hash2num(*txn, bh.hash(), num); !r) {
+                return std::unexpected(r.error());
+            }
+        }
         ++rep.headers;
     }
+    phase("flat", rep.accounts + rep.accounts_gone + rep.slots + rep.slots_gone);
 
     // ---- recompute the root, rather than believing the diff ---------------
     //
@@ -578,20 +600,43 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
             return std::unexpected(Error::kRootMismatch);
         }
 
-        for (const auto& np : sink.puts()) {
-            const ByteView r{np.rlp.data(), np.rlp.size()};
-            if (auto x = db.put_node_at(*txn, np.owner,
-                                        std::span<const uint8_t>{np.path.data(), np.path_len},
-                                        np.hash, r);
+        phase("folded", sink.puts().size());
+
+        // Written in key order, for the same reason commit_block does it: mdbx
+        // is copy-on-write, and a range's node set is millions of positions
+        // scattered over an 840 GB tree. Sorted, neighbouring positions share
+        // their rewritten ancestor pages; in emission order each pays alone.
+        // stable_sort because the sink dedups by hash, not position, and the
+        // last emission for a position is the one that counts.
+        std::vector<const BlockWriteSet::NodePut*> order;
+        order.reserve(sink.puts().size());
+        for (const auto& np : sink.puts()) order.push_back(&np);
+        std::stable_sort(order.begin(), order.end(),
+                         [](const BlockWriteSet::NodePut* a, const BlockWriteSet::NodePut* b) {
+                             uint8_t ka[kNodeKeyMax], kb[kNodeKeyMax];
+                             const size_t la = encode_node_key(
+                                 a->owner, std::span<const uint8_t>{a->path.data(), a->path_len}, ka);
+                             const size_t lb = encode_node_key(
+                                 b->owner, std::span<const uint8_t>{b->path.data(), b->path_len}, kb);
+                             const int c = std::memcmp(ka, kb, std::min(la, lb));
+                             return c != 0 ? c < 0 : la < lb;
+                         });
+        for (const auto* np : order) {
+            const ByteView r{np->rlp.data(), np->rlp.size()};
+            if (auto x = db.put_node_at(*txn, np->owner,
+                                        std::span<const uint8_t>{np->path.data(), np->path_len},
+                                        np->hash, r);
                 !x) {
                 return std::unexpected(x.error());
             }
             // Honour the database's own setting. A node running with the
             // hash-keyed write off must not grow one back through a diff.
             if (db.options().write_hash_nodes) {
-                if (auto x = db.put_node(*txn, np.hash, r); !x) return std::unexpected(x.error());
+                if (auto x = db.put_node(*txn, np->hash, r); !x) return std::unexpected(x.error());
             }
+            ++rep.nodes;
         }
+        phase("nodes_written", rep.nodes);
     }
 
     Meta m = db.get_meta(*txn);
@@ -600,6 +645,7 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
     m.state_root = rep.to_state_root;
     if (auto r = db.put_meta(*txn, m); !r) return std::unexpected(r.error());
     if (auto r = txn->commit(); !r) return std::unexpected(r.error());
+    phase("committed", rep.to_block);
     return rep;
 }
 

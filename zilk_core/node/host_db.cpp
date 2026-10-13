@@ -661,6 +661,15 @@ Result<void> HostDb::put_canonical(Txn& t, uint64_t n, const evmc::bytes32& h) {
     return {};
 }
 
+Result<void> HostDb::put_hash2num(Txn& t, const evmc::bytes32& h, uint64_t n) {
+    uint8_t nb[8];
+    put_be64(n, nb);
+    MDBX_val k = val(h.bytes, 32), v = val(nb, 8);
+    const int rc = mdbx_put(t.raw(), hash2num_, &k, &v, MDBX_UPSERT);
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+    return {};
+}
+
 Result<void> HostDb::put_meta(Txn& t, const Meta& m) {
     auto put = [&](const char* name, const void* p, size_t n) {
         MDBX_val k = val(name, std::strlen(name)), v = val(p, n);

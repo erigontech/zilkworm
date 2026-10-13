@@ -473,6 +473,9 @@ TEST_CASE("apply_diff reaches the root a full rebuild reaches", "[node][diff][un
     const auto m = db_base->get_meta(*rtxn);
     CHECK(m.head == 1100);
     CHECK(m.state_root == root_m);
+    // The applied range is reachable by hash too, so a shallow reorg off a
+    // diff-applied head resolves from cache like any other.
+    CHECK(db_base->block_number_by_hash(*rtxn, m.head_hash) == std::optional<uint64_t>{1100});
 
     auto ftxn = db_full->begin_read();
     REQUIRE(ftxn.has_value());

@@ -40,6 +40,7 @@ struct DiffReport {
     uint64_t codes{0};
     uint64_t code_bytes{0};
     uint64_t headers{0};
+    uint64_t nodes{0};         //!< trie positions the fold wrote (apply only)
 };
 
 //! Write the net change between `from` and `to` (inclusive of to).

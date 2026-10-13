@@ -4,6 +4,9 @@
 // The node: an execution client driven by a consensus client over the Engine
 // API, with no second EL involved. See docs/host-exec/impl/11.
 
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <filesystem>
 #include <optional>
@@ -11,6 +14,13 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <vector>
+
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+
+extern char** environ;
 
 #include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
@@ -31,6 +41,50 @@ namespace {
 
 volatile std::sig_atomic_t g_stop = 0;
 void on_signal(int) { g_stop = 1; }
+
+//! Erigon's name for a chain, as its integration tool's --chain wants it.
+const char* erigon_chain_name(uint64_t chain_id) {
+    switch (chain_id) {
+        case 1: return "mainnet";
+        case 560048: return "hoodi";
+        case 11155111: return "sepolia";
+        case 17000: return "holesky";
+        default: return nullptr;
+    }
+}
+
+//! Run the Erigon integration tool's dump_state_diff as a child process, its
+//! output captured to <prefix>.log. Returns the exit status; -1 if it could not
+//! be started or did not exit normally. No shell: the arguments go straight to
+//! the binary.
+int run_dump(const std::string& bin, const std::string& datadir, const char* chain,
+             uint64_t from, uint64_t to, const std::string& prefix) {
+    const std::string log = prefix + ".log";
+    std::vector<std::string> args{bin,
+                                  "dump_state_diff",
+                                  "--datadir=" + datadir,
+                                  std::string{"--chain="} + chain,
+                                  "--from=" + std::to_string(from),
+                                  "--to=" + std::to_string(to),
+                                  "--out=" + prefix};
+    std::vector<char*> argv;
+    for (auto& a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 1, log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    posix_spawn_file_actions_adddup2(&fa, 1, 2);
+    pid_t pid{};
+    const int rc = posix_spawnp(&pid, bin.c_str(), &fa, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&fa);
+    if (rc != 0) {
+        std::fprintf(stderr, "catchup-diff: cannot start %s: %s\n", bin.c_str(), std::strerror(rc));
+        return -1;
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
 
 void usage() {
     std::puts(
@@ -61,6 +115,26 @@ void usage() {
         "                         of being answered from content. Only on a\n"
         "                         database z6m_dbstat --walk reports clean: any\n"
         "                         existing hole becomes a failure at once.\n"
+        "  --catchup-el <host:port>\n"
+        "                         JSON-RPC of a peer execution client to walk the\n"
+        "                         chain forward from, block by block\n"
+        "  --catchup-erigon <datadir>\n"
+        "                         with --catchup-el: when more than twice\n"
+        "                         --catchup-threshold behind, replay that Erigon's\n"
+        "                         state history in ranges instead of executing --\n"
+        "                         no execution, one trie fold per range, root-\n"
+        "                         verified at the range end. Runs the Erigon\n"
+        "                         integration tool's dump_state_diff as a child.\n"
+        "  --catchup-dump-bin <path>\n"
+        "                         that tool (default: integration-371 on PATH)\n"
+        "  --catchup-range <n>    blocks per range (default 2048)\n"
+        "  --catchup-threshold <n>\n"
+        "                         stay this many blocks short of the peer's tip in\n"
+        "                         range mode and execute the rest block by block;\n"
+        "                         a diff-applied block has no undo record and\n"
+        "                         cannot be unwound (default 64)\n"
+        "  --catchup-dir <path>   where ranges are materialised\n"
+        "                         (default <db>/../catchup)\n"
         "  --diff-port <n>        serve state diffs to other nodes on this port\n"
         "                         (0 = off, the default)\n"
         "  --diff-addr <ip>       bind address for the diff API (default 127.0.0.1)\n"
@@ -82,6 +156,8 @@ int main(int argc, char** argv) {
     uint32_t retention = 0;  // 0 = the database default
     bool write_hash_nodes = true;
     std::string catchup, catchup_cl, diff_addr{"127.0.0.1"}, diff_cache, blobs_el;
+    std::string catchup_erigon, catchup_dump_bin{"integration-371"}, catchup_dir;
+    uint64_t catchup_range = 2048, catchup_threshold = 64;
     uint16_t diff_port = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -108,6 +184,11 @@ int main(int argc, char** argv) {
         else if (a == "--blobs-el") blobs_el = next("--blobs-el");
         else if (a == "--catchup-el") catchup = next("--catchup-el");
         else if (a == "--catchup-cl") catchup_cl = next("--catchup-cl");
+        else if (a == "--catchup-erigon") catchup_erigon = next("--catchup-erigon");
+        else if (a == "--catchup-dump-bin") catchup_dump_bin = next("--catchup-dump-bin");
+        else if (a == "--catchup-range") catchup_range = std::stoull(next("--catchup-range"));
+        else if (a == "--catchup-threshold") catchup_threshold = std::stoull(next("--catchup-threshold"));
+        else if (a == "--catchup-dir") catchup_dir = next("--catchup-dir");
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else {
             std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
@@ -118,6 +199,17 @@ int main(int argc, char** argv) {
     if (db_path.empty() || jwt_path.empty()) {
         usage();
         return 2;
+    }
+    if (!catchup_erigon.empty() && catchup.empty()) {
+        std::fprintf(stderr, "--catchup-erigon needs --catchup-el for the peer's tip\n");
+        return 2;
+    }
+    if (catchup_range == 0 || catchup_threshold == 0) {
+        std::fprintf(stderr, "--catchup-range and --catchup-threshold must be positive\n");
+        return 2;
+    }
+    if (catchup_dir.empty()) {
+        catchup_dir = (std::filesystem::path{db_path}.parent_path() / "catchup").string();
     }
 
     auto secret = jwt_secret_from_file(jwt_path);
@@ -407,6 +499,21 @@ int main(int argc, char** argv) {
             uint64_t reported = 0;
             uint64_t path_hits = 0, fallbacks = 0, stale = 0;
             evmc::bytes32 last_unplannable{};
+            // Range mode is on until an apply fails. A failed apply changed
+            // nothing (it is one transaction), so per-block execution from
+            // the same head is always a valid way forward.
+            bool diff_ok = !catchup_erigon.empty();
+            const char* chain_name = erigon_chain_name(chain_id);
+            if (diff_ok && chain_name == nullptr) {
+                std::fprintf(stderr, "catchup-diff: no Erigon chain name for id %llu; "
+                                     "executing block by block\n",
+                             static_cast<unsigned long long>(chain_id));
+                diff_ok = false;
+            }
+            if (diff_ok) {
+                std::error_code ec;
+                std::filesystem::create_directories(catchup_dir, ec);
+            }
             while (g_stop == 0) {
                 auto peer = el.block_number();
                 if (!peer) {
@@ -485,6 +592,60 @@ int main(int argc, char** argv) {
                         }
                         continue;  // re-read the head and walk forward on the new branch
                     }
+                }
+
+                // Range mode: far behind, replay the peer's state history in
+                // ranges rather than executing block by block (design review,
+                // docs/host-exec/design-review-catchup-throughput.md). No
+                // execution, no undo journal, no witness; one trie fold per
+                // range, verified by the root at its end. It stops `threshold`
+                // blocks short of the peer's tip because a diff-applied block
+                // cannot be unwound, so the tail -- where a reorg can still
+                // reach -- is left to per-block execution, which can.
+                if (diff_ok && *peer > h.number + 2 * catchup_threshold) {
+                    const uint64_t from = h.number;
+                    const uint64_t to = std::min(from + catchup_range, *peer - catchup_threshold);
+                    const std::string prefix =
+                        (std::filesystem::path{catchup_dir} /
+                         ("d-" + std::to_string(from) + "-" + std::to_string(to))).string();
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const int rc = run_dump(catchup_dump_bin, catchup_erigon, chain_name, from, to, prefix);
+                    const auto t1 = std::chrono::steady_clock::now();
+                    if (rc != 0) {
+                        std::fprintf(stderr, "catchup-diff: dump %llu..%llu failed (exit %d), see %s.log\n",
+                                     static_cast<unsigned long long>(from),
+                                     static_cast<unsigned long long>(to), rc, prefix.c_str());
+                        std::this_thread::sleep_for(std::chrono::seconds(30));
+                        continue;
+                    }
+                    auto rep = engine.apply_diff_locked(prefix);
+                    const auto t2 = std::chrono::steady_clock::now();
+                    if (!rep) {
+                        std::fprintf(stderr, "catchup-diff: apply %llu..%llu failed (%s); "
+                                             "falling back to per-block execution\n",
+                                     static_cast<unsigned long long>(from),
+                                     static_cast<unsigned long long>(to), to_string(rep.error()));
+                        diff_ok = false;
+                        continue;
+                    }
+                    const double dump_s = std::chrono::duration<double>(t1 - t0).count();
+                    const double apply_s = std::chrono::duration<double>(t2 - t1).count();
+                    std::printf("catchup-diff %llu -> %llu  %llu blocks  dump %.1fs  apply %.1fs  "
+                                "%.1f blocks/s  accounts=%llu slots=%llu codes=%llu nodes=%llu\n",
+                                static_cast<unsigned long long>(from),
+                                static_cast<unsigned long long>(to),
+                                static_cast<unsigned long long>(to - from), dump_s, apply_s,
+                                static_cast<double>(to - from) / std::max(dump_s + apply_s, 1e-9),
+                                static_cast<unsigned long long>(rep->accounts + rep->accounts_gone),
+                                static_cast<unsigned long long>(rep->slots + rep->slots_gone),
+                                static_cast<unsigned long long>(rep->codes),
+                                static_cast<unsigned long long>(rep->nodes));
+                    std::fflush(stdout);
+                    for (const char* ext : {".dacct", ".dstor", ".dcode", ".dhdrs", ".dmeta.json", ".log"}) {
+                        std::error_code ec;
+                        std::filesystem::remove(prefix + ext, ec);
+                    }
+                    continue;
                 }
 
                 const uint64_t next_n = h.number + 1;

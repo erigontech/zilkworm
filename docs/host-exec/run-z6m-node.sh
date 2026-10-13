@@ -27,11 +27,13 @@ case "$CHAIN" in
   hoodi)
     DB=${DB:-/mnt/Nodes_Nuc/z6m-hoodi/state.mdbx}
     JWT="$BASE/jwt/jwt-hoodi.hex"; PORT=8562; CL=127.0.0.1:5062; EL=127.0.0.1:8555
-    DIFF_PORT=${DIFF_PORT:-8572} ;;
+    DIFF_PORT=${DIFF_PORT:-8572}; BLOBS_EL=${BLOBS_EL:-127.0.0.1:8561}
+    ERIGON_DATADIR="$BASE/data/erigon-hoodi" ;;
   mainnet)
-    DB=${DB:-/mnt/Nodes_Nuc/z6m-state/state.mdbx}
+    DB=${DB:-/home/somnath/z6m-state/state.mdbx}   # NVMe (Crucial P3); moved off the SATA 870 for witness-commit latency
     JWT="$BASE/jwt/jwt.hex"; PORT=8552; CL=127.0.0.1:5052; EL=127.0.0.1:8545
-    DIFF_PORT=${DIFF_PORT:-8571} ;;
+    DIFF_PORT=${DIFF_PORT:-8571}; BLOBS_EL=${BLOBS_EL:-127.0.0.1:8551}
+    ERIGON_DATADIR="$BASE/data/erigon" ;;
   *) echo "CHAIN must be hoodi or mainnet" >&2; exit 2 ;;
 esac
 PIDFILE="z6m-node-$CHAIN.pid"
@@ -53,7 +55,13 @@ HASH_FLAG=""
 
 case "$CATCHUP" in
   cl) CATCHUP_FLAG="--catchup-cl $CL" ;;
-  el) CATCHUP_FLAG="--catchup-el $EL" ;;
+  # Far behind, --catchup-erigon replays Erigon's state history in ranges
+  # (no execution, one trie fold per range) via the integration tool's
+  # dump_state_diff; the last CATCHUP_THRESHOLD blocks are executed one by
+  # one so they stay unwindable. See design-review-catchup-throughput.md.
+  el) CATCHUP_FLAG="--catchup-el $EL --catchup-erigon $ERIGON_DATADIR \
+        --catchup-dump-bin $BASE/bin/integration-371 \
+        --catchup-range ${CATCHUP_RANGE:-2048} --catchup-threshold ${CATCHUP_THRESHOLD:-64}" ;;
   *)  echo "CATCHUP must be cl or el" >&2; exit 2 ;;
 esac
 
@@ -64,6 +72,7 @@ setsid nohup "$BIN" \
   --authrpc-port "$PORT" \
   --workers 4 \
   --diff-port "$DIFF_PORT" \
+  --blobs-el "$BLOBS_EL" \
   $HASH_FLAG \
   $CATCHUP_FLAG \
   >> "$LOG" 2>&1 &

@@ -307,8 +307,17 @@ BlockPipeline::HeadInfo EngineApi::head_locked() {
 }
 
 std::optional<evmc::bytes32> EngineApi::wanted_head() {
-    std::lock_guard lk{mu_};
+    std::lock_guard lk{wanted_mu_};
     return wanted_head_;
+}
+
+Result<DiffReport> EngineApi::apply_diff_locked(const std::filesystem::path& prefix) {
+    std::lock_guard lk{mu_};
+    catching_up_.store(true);
+    auto r = apply_diff(db_, prefix);
+    pipe_.refresh_head();
+    catching_up_.store(false);
+    return r;
 }
 
 Result<void> EngineApi::unwind_nolock(uint64_t block) {
@@ -429,6 +438,9 @@ std::string EngineApi::handle(std::string_view body) {
                                                      : "malformed payload"));
             }
 
+            if (catching_up_.load()) {
+                return rpc_ok(id, payload_status("SYNCING", std::nullopt));
+            }
             std::lock_guard lk{mu_};
             const auto head = pipe_.head();
             // Only the block that directly extends our head can be executed. A
@@ -483,13 +495,20 @@ std::string EngineApi::handle(std::string_view body) {
                                                            : std::nullopt;
             if (!head_hash) return rpc_error(id, -32602, "invalid params");
 
-            std::lock_guard lk{mu_};
-            const auto head = pipe_.head();
             // Record what the CL wants even when we cannot serve it yet. Until
             // this existed the node had no way to learn it was on an abandoned
             // branch: forkchoice only compared and reported, so a reorg left it
             // stranded on a block the network had dropped, permanently.
-            wanted_head_ = *head_hash;
+            {
+                std::lock_guard wl{wanted_mu_};
+                wanted_head_ = *head_hash;
+            }
+            if (catching_up_.load()) {
+                return rpc_ok(id, json{{"payloadStatus", payload_status("SYNCING", std::nullopt)},
+                                       {"payloadId", nullptr}});
+            }
+            std::lock_guard lk{mu_};
+            const auto head = pipe_.head();
             json res{{"payloadStatus", *head_hash == head.hash
                                            ? payload_status("VALID", head.hash)
                                            : payload_status("SYNCING", std::nullopt)},

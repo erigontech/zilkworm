@@ -8,6 +8,8 @@
 
 #ifdef HOST_EXEC
 
+#include <atomic>
+#include <filesystem>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -19,6 +21,7 @@
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/state_diff.hpp>
 
 namespace zilkworm::host {
 
@@ -70,6 +73,16 @@ class EngineApi {
 
     //! Head as of now, read under the lock.
     BlockPipeline::HeadInfo head_locked();
+
+    //! Apply a range state diff (state_diff.hpp) under the pipeline lock, and
+    //! refresh the pipeline's head from it.
+    //!
+    //! This is the catch-up fast path: no execution, one trie fold for the
+    //! whole range. It holds the lock for minutes, so while it runs newPayload
+    //! and forkchoiceUpdated answer SYNCING without waiting on it -- a
+    //! consensus client times out an engine call in seconds and would
+    //! otherwise mark us offline, which is wrong: we are syncing, loudly.
+    Result<DiffReport> apply_diff_locked(const std::filesystem::path& prefix);
 
     //! The head the consensus client last asked for, and whether we are on it.
     //!
@@ -133,6 +146,12 @@ class EngineApi {
     const ChainConfig& chain_;
     std::mutex mu_;
     uint64_t valid_{0}, invalid_{0}, syncing_{0}, shallow_reorgs_{0};
+    //! Set for the duration of apply_diff_locked. Engine calls that would take
+    //! mu_ answer SYNCING instead while it is set.
+    std::atomic<bool> catching_up_{false};
+    //! wanted_head_ has its own lock so forkchoiceUpdated can record the CL's
+    //! target while mu_ is held by a range apply.
+    mutable std::mutex wanted_mu_;
     std::optional<evmc::bytes32> wanted_head_{};
     mutable std::mutex stats_mu_;
     NodeReads reads_{};
