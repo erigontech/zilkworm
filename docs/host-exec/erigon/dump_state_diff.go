@@ -18,7 +18,6 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
-	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -121,6 +120,11 @@ var dumpStateDiff = &cobra.Command{
 		}
 		defer chainDb.Close()
 
+		// Snapshot-aware: under --prune.mode=minimal, headers older than the
+		// retained window live in snapshot files, and rawdb.ReadHeader only
+		// sees the DB. The base block of a catch-up diff is exactly that old.
+		blockReader, _ := blocksIO(chainDb, logger)
+
 		tx, err := chainDb.BeginTemporalRo(ctx)
 		if err != nil {
 			return fmt.Errorf("beginning temporal tx: %w", err)
@@ -147,11 +151,10 @@ var dumpStateDiff = &cobra.Command{
 		from := dumpDiffFrom
 
 		readRoot := func(n uint64) (string, error) {
-			h, err := rawdb.ReadCanonicalHash(tx, n)
+			hdr, err := blockReader.HeaderByNumber(ctx, tx, n)
 			if err != nil {
-				return "", fmt.Errorf("reading canonical hash %d: %w", n, err)
+				return "", fmt.Errorf("reading header %d: %w", n, err)
 			}
-			hdr := rawdb.ReadHeader(tx, h, n)
 			if hdr == nil {
 				return "", fmt.Errorf("no header for block %d", n)
 			}
@@ -207,13 +210,12 @@ var dumpStateDiff = &cobra.Command{
 		{
 			hdr := make([]byte, 12)
 			for n := from + 1; n <= to; n++ {
-				h, err := rawdb.ReadCanonicalHash(tx, n)
+				bh, err := blockReader.HeaderByNumber(ctx, tx, n)
 				if err != nil {
-					return fmt.Errorf("reading canonical hash %d: %w", n, err)
+					return fmt.Errorf("reading header %d: %w", n, err)
 				}
-				bh := rawdb.ReadHeader(tx, h, n)
 				if bh == nil {
-					continue // in a snapshot file under --prune.mode=minimal
+					continue // genuinely absent; only the anchor (readRoot) is mandatory
 				}
 				enc, err := rlp.EncodeToBytes(bh)
 				if err != nil {
