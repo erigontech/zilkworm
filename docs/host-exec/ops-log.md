@@ -2,6 +2,43 @@
 
 Operational notes for the running z6m stack. Newest first.
 
+## 2026-10-13 — z6m is a verified mainnet execution client; witness latency measured
+
+### Milestone
+
+z6m runs mainnet. State imported from the 3.7.1 Erigon dump and **root-verified**
+(`b62edb6b...` at block 26,179,990; 424 M accounts, 1.67 B slots, 2.26 B
+path-keyed node rows; ~4 h import). A dedicated mainnet Lighthouse (5053) drives
+it, Erigon (8545/8551) is its catch-up + getBlobs source, and the CL reports
+**optimistic=false, dist=0** -- it accepts z6m's head as verified. Running
+`--no-hash-nodes`.
+
+The §17.9 fix holds at mainnet scale: **0 stale, 0 by hash across 19 M position
+reads** on real mainnet blocks (~14 k node reads/block). getBlobs passthrough
+active (mainnet Erigon's txpool on :8551).
+
+### Witness latency (block timestamp -> MFBD in DB)
+
+| | hoodi | mainnet |
+|---|---|---|
+| median | **0.84 s** | **7.8 s** |
+| mean | 1.26 s | 9.7 s |
+| range | 0.5-2.7 s | 4.2-23.2 s |
+| per-block compute | ~ms (empty blocks) | ~1.75 s (31 M gas + 8 MB MFBD) |
+
+**The mainnet number is I/O-bound, not z6m-bound.** During the measurement: 16
+cores at load ~6 (CPU not saturated), z6m itself at **14% CPU**, but the shared
+**NVMe at 87% util**. Mainnet Erigon following tip (writing), z6m committing
+8 MB witnesses to a 2.26 B-row store, and the whole coexisting hoodi stack all
+contend for one disk. z6m's intrinsic compute is ~1.75 s (measured during
+catch-up); the rest of the 7.8 s is the witness/trie commit queuing behind
+Erigon's tip-writes.
+
+So the lever for witness latency is **storage provisioning** -- dedicate fast
+NVMe to z6m, separate it from the EL -- not CPU. Same conclusion the Aug
+storage-class analysis reached. A clean intrinsic number needs reduced disk
+contention (pause the hoodi stack, or put z6m's DB on its own device).
+
 ## 2026-10-12 (later) — getBlobs passthrough + mainnet sync started
 
 ### engine_getBlobs passthrough (fixes the CL error spam)
