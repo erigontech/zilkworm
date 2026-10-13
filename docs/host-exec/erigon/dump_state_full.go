@@ -106,7 +106,7 @@ var dumpStateFull = &cobra.Command{
 		// applyMigrations=false on purpose. With it set, openDB re-opens the DB in
 		// EXCLUSIVE mode when any migration is pending, which would fight the
 		// running node for the datadir. This command only ever reads.
-		chainDb, err := openDB(dbCfg(dbcfg.ChainDB, dirs.Chaindata), false, chain, logger)
+		chainDb, err := openDB(ctx, dbCfg(dbcfg.ChainDB, dirs.Chaindata), false, chain, logger)
 		if err != nil {
 			return fmt.Errorf("opening db: %w", err)
 		}
