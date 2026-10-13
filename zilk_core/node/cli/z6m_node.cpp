@@ -9,6 +9,7 @@
 #include <chrono>
 #include <csignal>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <cstdio>
 #include <cstring>
@@ -19,6 +20,7 @@
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 extern char** environ;
 
@@ -53,38 +55,106 @@ const char* erigon_chain_name(uint64_t chain_id) {
     }
 }
 
-//! Run the Erigon integration tool's dump_state_diff as a child process, its
-//! output captured to <prefix>.log. Returns the exit status; -1 if it could not
-//! be started or did not exit normally. No shell: the arguments go straight to
-//! the binary.
-int run_dump(const std::string& bin, const std::string& datadir, const char* chain,
-             uint64_t from, uint64_t to, const std::string& prefix) {
-    const std::string log = prefix + ".log";
-    std::vector<std::string> args{bin,
-                                  "dump_state_diff",
-                                  "--datadir=" + datadir,
-                                  std::string{"--chain="} + chain,
-                                  "--from=" + std::to_string(from),
-                                  "--to=" + std::to_string(to),
-                                  "--out=" + prefix};
-    std::vector<char*> argv;
-    for (auto& a : args) argv.push_back(a.data());
-    argv.push_back(nullptr);
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_addopen(&fa, 1, log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    posix_spawn_file_actions_adddup2(&fa, 1, 2);
-    pid_t pid{};
-    const int rc = posix_spawnp(&pid, bin.c_str(), &fa, nullptr, argv.data(), environ);
-    posix_spawn_file_actions_destroy(&fa);
-    if (rc != 0) {
-        std::fprintf(stderr, "catchup-diff: cannot start %s: %s\n", bin.c_str(), std::strerror(rc));
-        return -1;
+//! The Erigon integration tool, kept resident in `dump_state_diff --serve`
+//! mode so its datadir is opened once: mapping ~26 M blocks' snapshot indices
+//! cost 25-90 s per cold start against a 9-23 s dump. One line per range on
+//! its stdin, "OK"/"ERR" back on its stdout; its log goes to a file. No shell.
+class DumpServer {
+  public:
+    DumpServer(std::string bin, std::string datadir, std::string chain, std::string log_path)
+        : bin_{std::move(bin)}, datadir_{std::move(datadir)}, chain_{std::move(chain)},
+          log_{std::move(log_path)} {}
+    ~DumpServer() { stop(); }
+
+    bool alive() const noexcept { return pid_ > 0; }
+
+    bool start() {
+        stop();
+        int to_child[2], from_child[2];
+        if (pipe(to_child) != 0 || pipe(from_child) != 0) return false;
+        std::vector<std::string> args{bin_, "dump_state_diff", "--datadir=" + datadir_,
+                                      "--chain=" + chain_, "--serve"};
+        std::vector<char*> argv;
+        for (auto& a : args) argv.push_back(a.data());
+        argv.push_back(nullptr);
+        posix_spawn_file_actions_t fa;
+        posix_spawn_file_actions_init(&fa);
+        posix_spawn_file_actions_adddup2(&fa, to_child[0], 0);
+        posix_spawn_file_actions_adddup2(&fa, from_child[1], 1);
+        posix_spawn_file_actions_addopen(&fa, 2, log_.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+        for (int fd : {to_child[0], to_child[1], from_child[0], from_child[1]}) {
+            posix_spawn_file_actions_addclose(&fa, fd);
+        }
+        const int rc = posix_spawnp(&pid_, bin_.c_str(), &fa, nullptr, argv.data(), environ);
+        posix_spawn_file_actions_destroy(&fa);
+        close(to_child[0]);
+        close(from_child[1]);
+        if (rc != 0) {
+            std::fprintf(stderr, "catchup-diff: cannot start %s: %s\n", bin_.c_str(), std::strerror(rc));
+            close(to_child[1]);
+            close(from_child[0]);
+            pid_ = -1;
+            return false;
+        }
+        in_fd_ = to_child[1];
+        out_ = fdopen(from_child[0], "r");
+        std::string line;
+        // The tool logs its startup to stderr; stdout carries only the protocol.
+        while (read_line(line)) {
+            if (line == "READY") return true;
+        }
+        std::fprintf(stderr, "catchup-diff: %s exited before READY, see %s\n", bin_.c_str(), log_.c_str());
+        stop();
+        return false;
     }
-    int status = 0;
-    if (waitpid(pid, &status, 0) < 0) return -1;
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-}
+
+    //! One range. False with `err` set on failure; the server is left running
+    //! unless it died, in which case alive() turns false.
+    bool dump(uint64_t from, uint64_t to, const std::string& prefix, std::string& err) {
+        if (!alive()) { err = "not running"; return false; }
+        const std::string req = std::to_string(from) + " " + std::to_string(to) + " " + prefix + "\n";
+        if (write(in_fd_, req.data(), req.size()) != static_cast<ssize_t>(req.size())) {
+            err = "write to dump server failed";
+            stop();
+            return false;
+        }
+        std::string line;
+        while (read_line(line)) {
+            if (line.rfind("OK ", 0) == 0) return true;
+            if (line.rfind("ERR ", 0) == 0) { err = line.substr(4); return false; }
+        }
+        err = "dump server exited";
+        stop();
+        return false;
+    }
+
+    void stop() {
+        if (pid_ <= 0) return;
+        if (in_fd_ >= 0) { (void)!write(in_fd_, "quit\n", 5); close(in_fd_); in_fd_ = -1; }
+        if (out_) { fclose(out_); out_ = nullptr; }
+        int status = 0;
+        waitpid(pid_, &status, 0);
+        pid_ = -1;
+    }
+
+  private:
+    bool read_line(std::string& line) {
+        if (!out_) return false;
+        char* buf = nullptr;
+        size_t cap = 0;
+        const ssize_t n = getline(&buf, &cap, out_);
+        if (n < 0) { free(buf); return false; }
+        line.assign(buf, static_cast<size_t>(n));
+        free(buf);
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        return true;
+    }
+
+    std::string bin_, datadir_, chain_, log_;
+    pid_t pid_{-1};
+    int in_fd_{-1};
+    FILE* out_{nullptr};
+};
 
 void usage() {
     std::puts(
@@ -126,7 +196,8 @@ void usage() {
         "                         verified at the range end. Runs the Erigon\n"
         "                         integration tool's dump_state_diff as a child.\n"
         "  --catchup-dump-bin <path>\n"
-        "                         that tool (default: integration-371 on PATH)\n"
+        "                         that tool (default: integration-371 on PATH);\n"
+        "                         kept resident (--serve) across ranges\n"
         "  --catchup-range <n>    blocks per range (default 2048)\n"
         "  --catchup-threshold <n>\n"
         "                         stay this many blocks short of the peer's tip in\n"
@@ -514,9 +585,13 @@ int main(int argc, char** argv) {
                              static_cast<unsigned long long>(chain_id));
                 diff_ok = false;
             }
+            std::unique_ptr<DumpServer> dumper;
             if (diff_ok) {
                 std::error_code ec;
                 std::filesystem::create_directories(catchup_dir, ec);
+                dumper = std::make_unique<DumpServer>(
+                    catchup_dump_bin, catchup_erigon, chain_name,
+                    (std::filesystem::path{catchup_dir} / "dump.log").string());
             }
             while (g_stop == 0) {
                 auto peer = el.block_number();
@@ -613,15 +688,23 @@ int main(int argc, char** argv) {
                         (std::filesystem::path{catchup_dir} /
                          ("d-" + std::to_string(from) + "-" + std::to_string(to))).string();
                     const auto t0 = std::chrono::steady_clock::now();
-                    const int rc = run_dump(catchup_dump_bin, catchup_erigon, chain_name, from, to, prefix);
-                    const auto t1 = std::chrono::steady_clock::now();
-                    if (rc != 0) {
-                        std::fprintf(stderr, "catchup-diff: dump %llu..%llu failed (exit %d), see %s.log\n",
-                                     static_cast<unsigned long long>(from),
-                                     static_cast<unsigned long long>(to), rc, prefix.c_str());
+                    if (!dumper->alive() && !dumper->start()) {
                         std::this_thread::sleep_for(std::chrono::seconds(30));
                         continue;
                     }
+                    const auto t_ready = std::chrono::steady_clock::now();
+                    std::string derr;
+                    const bool dumped = dumper->dump(from, to, prefix, derr);
+                    const auto t1 = std::chrono::steady_clock::now();
+                    if (!dumped) {
+                        std::fprintf(stderr, "catchup-diff: dump %llu..%llu failed: %s (log: %s/dump.log)\n",
+                                     static_cast<unsigned long long>(from),
+                                     static_cast<unsigned long long>(to), derr.c_str(),
+                                     catchup_dir.c_str());
+                        std::this_thread::sleep_for(std::chrono::seconds(30));
+                        continue;
+                    }
+                    const double open_s = std::chrono::duration<double>(t_ready - t0).count();
                     auto rep = engine.apply_diff_locked(prefix);
                     const auto t2 = std::chrono::steady_clock::now();
                     if (!rep) {
@@ -632,20 +715,20 @@ int main(int argc, char** argv) {
                         diff_ok = false;
                         continue;
                     }
-                    const double dump_s = std::chrono::duration<double>(t1 - t0).count();
+                    const double dump_s = std::chrono::duration<double>(t1 - t_ready).count();
                     const double apply_s = std::chrono::duration<double>(t2 - t1).count();
-                    std::printf("catchup-diff %llu -> %llu  %llu blocks  dump %.1fs  apply %.1fs  "
+                    std::printf("catchup-diff %llu -> %llu  %llu blocks  open %.1fs  dump %.1fs  apply %.1fs  "
                                 "%.1f blocks/s  accounts=%llu slots=%llu codes=%llu nodes=%llu\n",
                                 static_cast<unsigned long long>(from),
                                 static_cast<unsigned long long>(to),
-                                static_cast<unsigned long long>(to - from), dump_s, apply_s,
-                                static_cast<double>(to - from) / std::max(dump_s + apply_s, 1e-9),
+                                static_cast<unsigned long long>(to - from), open_s, dump_s, apply_s,
+                                static_cast<double>(to - from) / std::max(open_s + dump_s + apply_s, 1e-9),
                                 static_cast<unsigned long long>(rep->accounts + rep->accounts_gone),
                                 static_cast<unsigned long long>(rep->slots + rep->slots_gone),
                                 static_cast<unsigned long long>(rep->codes),
                                 static_cast<unsigned long long>(rep->nodes));
                     std::fflush(stdout);
-                    for (const char* ext : {".dacct", ".dstor", ".dcode", ".dhdrs", ".dmeta.json", ".log"}) {
+                    for (const char* ext : {".dacct", ".dstor", ".dcode", ".dhdrs", ".dmeta.json"}) {
                         std::error_code ec;
                         std::filesystem::remove(prefix + ext, ec);
                     }

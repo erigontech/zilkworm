@@ -116,15 +116,15 @@ namespace {
     //! pages) was measured to fall out of the cache before the fold reached
     //! it, on a machine that shares the cache with the live node; a window of
     //! a few hundred thousand positions does not.
-    class PathPrefetcher {
+    template <typename Job, typename Read>
+    class Prefetcher {
       public:
-        using Job = std::pair<evmc::bytes32, evmc::bytes32>;  // owner, key
-
-        PathPrefetcher(const HostDb& db, std::vector<Job> jobs, unsigned threads, size_t window)
-            : db_{db}, jobs_{std::move(jobs)}, window_{window} {
+        //! `read(db, txn, job)` performs one job's reads and returns how many.
+        Prefetcher(const HostDb& db, std::vector<Job> jobs, unsigned threads, size_t window, Read read)
+            : db_{db}, jobs_{std::move(jobs)}, window_{window}, read_{std::move(read)} {
             for (unsigned t = 0; t < threads; ++t) readers_.emplace_back([this] { run(); });
         }
-        ~PathPrefetcher() { finish(); }
+        ~Prefetcher() { finish(); }
 
         //! The consumer has reached job `pos`; readers may run to pos + window.
         void advance(size_t pos) noexcept { limit_.store(pos + window_); }
@@ -151,7 +151,7 @@ namespace {
                 }
                 if (!next_.compare_exchange_weak(j, j + kChunk)) continue;
                 for (size_t i = j; i < std::min(j + kChunk, jobs_.size()); ++i) {
-                    mine += warm_path(db_, *rt, jobs_[i].first, jobs_[i].second);
+                    mine += read_(db_, *rt, jobs_[i]);
                 }
             }
             positions_.fetch_add(mine);
@@ -160,9 +160,26 @@ namespace {
         const HostDb& db_;
         std::vector<Job> jobs_;
         size_t window_;
+        Read read_;
         std::atomic<size_t> next_{0}, limit_{0}, positions_{0};
         std::vector<std::thread> readers_;
     };
+
+    //! Prefetcher over (owner, key) trie paths.
+    using PathJob = std::pair<evmc::bytes32, evmc::bytes32>;
+    inline size_t read_path(const HostDb& db, const HostDb::Txn& rt, const PathJob& j) {
+        return warm_path(db, rt, j.first, j.second);
+    }
+    using PathPrefetcher = Prefetcher<PathJob, size_t (*)(const HostDb&, const HostDb::Txn&, const PathJob&)>;
+
+    //! Prefetcher over exact node positions, for the write phase: put_node_at
+    //! reads the leaf page it is about to dirty, one random read per position.
+    inline size_t read_position(const HostDb& db, const HostDb::Txn& rt, const BlockWriteSet::NodePut* np) {
+        (void)db.get_node_at(rt, np->owner, std::span<const uint8_t>{np->path.data(), np->path_len});
+        return 1;
+    }
+    using PositionPrefetcher = Prefetcher<const BlockWriteSet::NodePut*,
+                                          size_t (*)(const HostDb&, const HostDb::Txn&, const BlockWriteSet::NodePut*)>;
 
     struct SlotKeyLess {
         bool operator()(const std::pair<evmc::address, evmc::bytes32>& a,
@@ -654,9 +671,9 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
         // Storage-trie paths, in exactly the order the loop below folds them,
         // warmed a window ahead of it. Account-trie paths are warmed in one go
         // just before the account fold (they are few enough to stay cached).
-        std::vector<PathPrefetcher::Job> sjobs;
+        std::vector<PathJob> sjobs;
         std::vector<size_t> sjob_start;  // first job of each touched account
-        std::vector<PathPrefetcher::Job> ajobs;
+        std::vector<PathJob> ajobs;
         sjob_start.reserve(touched.size());
         ajobs.reserve(touched.size());
         for (const auto& [addr, before] : touched) {
@@ -675,7 +692,7 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
         std::unique_ptr<PathPrefetcher> spf;
         if (warm_threads > 1 && !sjobs.empty()) {
             spf = std::make_unique<PathPrefetcher>(db, std::move(sjobs), warm_threads,
-                                                   /*window=*/200000);
+                                                   /*window=*/200000, &read_path);
         }
         size_t account_ordinal = 0;
 
@@ -773,7 +790,7 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
             spf.reset();
         }
         if (warm_threads > 1) {
-            PathPrefetcher apf{db, std::move(ajobs), warm_threads, ajobs.size() + 1};
+            PathPrefetcher apf{db, std::move(ajobs), warm_threads, ajobs.size() + 1, &read_path};
             apf.finish();
             warmed_positions += apf.positions();
         }
@@ -814,7 +831,19 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
                              const int c = std::memcmp(ka, kb, std::min(la, lb));
                              return c != 0 ? c < 0 : la < lb;
                          });
+        // The write phase is read-bound too: each put reads the leaf page it
+        // dirties, and the pages the fold's prefetch pulled in are long gone by
+        // now (measured: 431 s for 2.69 M sorted positions). Same remedy, in
+        // write order, a window ahead of the writer.
+        std::unique_ptr<PositionPrefetcher> wpf;
+        if (warm_threads > 1 && !order.empty()) {
+            wpf = std::make_unique<PositionPrefetcher>(db, order, warm_threads,
+                                                       /*window=*/200000, &read_position);
+        }
+        size_t written = 0;
         for (const auto* np : order) {
+            if (wpf && (written & 4095) == 0) wpf->advance(written);
+            ++written;
             const ByteView r{np->rlp.data(), np->rlp.size()};
             if (auto x = db.put_node_at(*txn, np->owner,
                                         std::span<const uint8_t>{np->path.data(), np->path_len},
@@ -829,6 +858,7 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
             }
             ++rep.nodes;
         }
+        wpf.reset();
         phase("nodes_written", rep.nodes);
     }
 
