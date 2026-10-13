@@ -2,6 +2,93 @@
 
 Operational notes for the running z6m stack. Newest first.
 
+## 2026-10-14 — catch-up redesigned: range state-diff replay from Erigon
+
+### Why
+
+Mainnet catch-up via `--catchup-el` measured **0.66 blocks/s** (1,520 ms/block,
+**81.4 MB written per block**, z6m at 17 % of one core, NVMe 65 % busy). The
+database is 956 GB of which the path-keyed trie (`nodes_p`) is 840 GB / 88 %;
+each block updated ~14 k trie positions as random copy-on-write B-tree writes.
+Design review: `design-review-catchup-throughput.md`. The NVMe move did not
+help — the Crucial P3 is DRAM-less QLC and ran this pattern *slower* than the
+SATA 870 (0.43 vs 0.57 blocks/s cold); the bottleneck was bytes per block.
+
+### What changed
+
+- **`dump_state_diff`** added to the Erigon 3.7.1 integration tool
+  (`docs/host-exec/erigon/dump_state_diff.go`): walks the accounts/storage/code
+  domain history for txnums in (from, to], reads each touched key's value at
+  `to`, and emits z6m's own diff format (`.dacct/.dstor/.dcode/.dhdrs/.dmeta.json`).
+  Headers come through the block reader (the from-block's header lives in a
+  snapshot file under `--prune.mode=minimal`, not the DB).
+- **`--catchup-erigon <datadir>`** on z6m_node (with `--catchup-el`): when more
+  than 2× `--catchup-threshold` (64) behind, run the dump for the next
+  `--catchup-range` (2048) blocks as a child process and `apply_diff` it under
+  the pipeline lock — flat state in one batch, **one sorted trie fold per range**,
+  root verified at the range end. No execution, undo or witness for those
+  blocks. The last `threshold` blocks are executed one by one, because a
+  diff-applied block has no undo record and cannot be unwound. While a range
+  applies, newPayload/forkchoiceUpdated answer SYNCING without blocking on the
+  lock (Lighthouse would otherwise time the EL out).
+- `apply_diff` writes nodes in key order (it did not before), indexes the
+  applied tail in `hash2num`, logs phase timings; `DiffReport.nodes` added.
+- `run-z6m-node.sh` `CATCHUP=el` passes the new flags (`CATCHUP_RANGE`,
+  `CATCHUP_THRESHOLD` env to tune).
+
+### Measured
+
+Gap at the time: 26,183,766 → 26,186,536 (2,770 blocks, ~1.2 h by the old crawl).
+
+| step | time | notes |
+|---|---|---|
+| `dump_state_diff` 2,770 blocks | **18 s** | 321,696 accts (+94 gone), 553,386 slots (+173,172 gone), 38,245 codes; 103 MB of files |
+| `z6m_diff apply` (pre-rewire binary: unsorted node writes) | **1,499 s** | 26.8 GB read, 17.4 GB written, ~12.8 GB RSS peak; root matched Erigon's header |
+| end to end | **2,770 blocks / 1,517 s = 1.83 blocks/s** | 2.8× the crawl; **6.3 MB written per block vs 81 MB** |
+
+Rewired node, first live range (71 blocks, 26,186,536 → 26,186,607):
+
+| phase | time |
+|---|---|
+| dump (child process) | 63.2 s — the tool's own work was 1 s; ~62 s opening the Erigon datadir with a cold page cache (the first run opened in ~3 s) |
+| capture prior values (14,126 accts, 29,594 slots) | 10.1 s |
+| flat writes | 0.4 s |
+| **fold** (184,977 positions) | **27.6 s** |
+| sorted node write (184,977 positions) | **1.0 s** |
+| commit | 0.6 s |
+
+Per-block tail (last 64–128 blocks) unchanged at ~1.5 s/block; Lighthouse-3
+then takes over.
+
+### What this says
+
+- The **trie write is off the critical path**: 185 k positions landed in 1.0 s
+  sorted, where per-block folding wrote 81 MB per block. 71 blocks needed
+  2.6 k positions per block instead of 14 k — the amortisation is real and grows
+  with the range.
+- The limit is now **random reads**, not writes: the fold reads the nodes along
+  each touched path at ~150 µs per position (one QLC NVMe random read each,
+  single-threaded), and the capture step reads flat rows at ~230 µs each. Reads
+  parallelise where copy-on-write writes did not — the next step is a parallel
+  prefetch of the fold's read set (mdbx readers are concurrent; 16 cores, NVMe
+  queue depth) and of the capture set, expected to lift the fold from ~7 k to
+  tens of k positions/s.
+- The dump's ~60 s datadir open must be amortised: larger ranges, or keep the
+  tool resident (server mode) so a range costs its 1–15 s of real work.
+- Projection at the current code for a 2,048-block range: ~1 min dump + ~2 min
+  capture + ~6 min fold ≈ 9 min → **~4 blocks/s**; with the read prefetch, an
+  order of magnitude more. "~100 blocks/s" is reachable only as an amortised
+  rate over long ranges with both of those in — it is not there yet.
+- Memory: the 2,770-block apply peaked at ~12.8 GB RSS; the default range of
+  2,048 keeps that bounded. Tune with `CATCHUP_RANGE`.
+
+### State of the stack
+
+z6m-mainnet restarted at 02:51 on the rewired binary (`NO_HASH_NODES=1
+CHAIN=mainnet CATCHUP=el`), DB on NVMe (`/home/somnath/z6m-state/state.mdbx`),
+driven by Lighthouse-3 (5053). Erigon 3.7.1 mainnet (Lighthouse-1, 5052) is the
+diff source. All hoodi stopped.
+
 ## 2026-10-13 — z6m is a verified mainnet execution client; witness latency measured
 
 ### Milestone

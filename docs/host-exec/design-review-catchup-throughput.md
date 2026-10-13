@@ -189,3 +189,31 @@ hour-plus `--catchup-el` crawl that stalled z6m twice this week.
 - `--keep-witness` was correct and necessary — it took 8 MB/block off the path —
   but it addressed ~10 % of the per-block write; the remaining ~90 % is the trie
   and is structural, not tunable.
+
+## 8. Measured (2026-10-14, after items 1–2)
+
+Items 1–2 are in (`dump_state_diff`; `--catchup-erigon` on the node, commit
+`2b5b9e9d`). Numbers are in the ops log; the short version:
+
+| | before | after |
+|---|---|---|
+| 2,770-block gap, end to end | ~1.2 h (crawl, 0.66 blocks/s) | **25 min, 1.83 blocks/s** — on the pre-sorted-write apply |
+| bytes written per block | 81 MB | 6.3 MB |
+| trie positions written, 71-block range | 71 × ~14 k, per block | 185 k once, **1.0 s** sorted |
+| what the apply waits on | COW page writes | **random reads**: fold ~150 µs/position, capture ~230 µs/row, single-threaded |
+
+So §4's claim holds — the per-block trie write is gone from catch-up — but the
+expected-outcome table in §5 was optimistic about what is left. The fold's
+reads of the nodes along each touched path are now the cost, and they are
+serial. Two more items before the amortised rate reaches the target:
+
+5. **Parallel read prefetch** for the fold and the capture step. mdbx read
+   transactions are concurrent, the touched key set is known before the fold
+   starts, and the drive has queue depth to spare. Expected: fold from ~7 k to
+   tens of k positions/s.
+6. **Amortise the Erigon datadir open** (~60 s cold) — larger ranges, or keep
+   the integration tool resident as a diff server instead of a per-range child.
+
+Projection at the current code, 2,048-block range: ~9 min ≈ 4 blocks/s; with
+item 5, an order of magnitude more; ~100 blocks/s amortised needs both 5 and 6
+and ranges of several thousand blocks.
