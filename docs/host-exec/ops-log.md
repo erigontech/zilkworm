@@ -82,6 +82,44 @@ then takes over.
 - Memory: the 2,770-block apply peaked at ~12.8 GB RSS; the default range of
   2,048 keeps that bounded. Tune with `CATCHUP_RANGE`.
 
+### Second round (same day)
+
+- `apply_diff` prefetch: one-shot warm → windowed (200 k paths ahead of the
+  fold, in fold order) → fold 261 s → ~43 s on a 2,048-block range.
+- mdbx dirty-page limit raised to 4 M pages for range applies (default
+  65,536; past it every dirty page was spilled synchronously).
+- The node write (2.69 M sorted positions) is read-bound the same way:
+  588 s → 431 s; now prefetched a window ahead of the writer too. Not yet
+  measured on a full range.
+- `dump_state_diff --serve`: resident tool, datadir opened once (cold open
+  measured 25–90 s). Node spawns it once per catch-up, pipes protocol.
+- End to end on the SATA copy: 2,048 blocks in 987 s → 642 s (2.1 → 3.2
+  blocks/s) between the two measured rounds; the write prefetch is expected
+  to take the next big step. Numbers and the floor analysis in
+  `design-review-catchup-throughput.md` §9.
+- newPayload VALID log line now carries `arrival_lag_ms`, `exec_ms`, `gas`,
+  `witness_bytes`.
+
+### Witness latency, mainnet (block timestamp → MFBD in memory)
+
+18 consecutive blocks at tip (26,186,710–727), z6m alone on the machine with
+Erigon and two Lighthouses, `--keep-witness` on:
+
+| | s |
+|---|---|
+| min | 2.506 |
+| median | **4.925** |
+| mean | 4.734 |
+| p90 | 6.217 |
+| max | 6.451 |
+
+Split (from the instrumented line, first sample): payload arrived **1.6 s**
+after the block timestamp; z6m execute + fold + commit + witness took
+**3.0 s** (14.8 M gas, 4.8 MB MFBD). So on mainnet z6m's own per-block work
+is the larger term — the per-block trie copy-on-write write that the catch-up
+redesign took off the catch-up path is still on the tip path. Hoodi's 0.84 s
+median was propagation-bound; mainnet is not.
+
 ### State of the stack
 
 z6m-mainnet restarted at 02:51 on the rewired binary (`NO_HASH_NODES=1

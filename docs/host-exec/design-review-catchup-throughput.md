@@ -217,3 +217,55 @@ serial. Two more items before the amortised rate reaches the target:
 Projection at the current code, 2,048-block range: ~9 min ≈ 4 blocks/s; with
 item 5, an order of magnitude more; ~100 blocks/s amortised needs both 5 and 6
 and ranges of several thousand blocks.
+
+## 9. Measured again (2026-10-14, items 5–6 in)
+
+Two 2,048-block ranges applied to the idle SATA copy of the database, root
+verified both times. Phase times in seconds:
+
+| phase | bench 1: one-shot prefetch | bench 2: windowed prefetch + 4 M dirty pages |
+|---|---|---|
+| dump (tool open / work) | 48 (25 / 23) | 97 (88 / 9) |
+| flat-row warm + capture + flat writes | 55 + 5 + 21 | 13 + 5 + 5 |
+| **fold** (2.69 M positions) | **261** | **~43** |
+| **node write** (2.69 M positions, sorted) | **588** | **431** |
+| commit | 3 | 42 |
+| **apply total** | **939** | **545** |
+| **end to end** | 987 s → **2.1 blocks/s** | 642 s → **3.2 blocks/s** |
+
+What the numbers say:
+
+- The windowed prefetch did what it was for: the fold went 6× faster and is
+  no longer the cost.
+- The dirty-page limit removed mdbx's synchronous spill (the commit grew from
+  3 s to 42 s because the 10 GB of dirty pages now go out there, as one sorted
+  write), but the **node write stayed at 431 s: it is read-bound too**.
+  `put_node_at` reads the leaf page it dirties — one random read per position,
+  serial — and the pages the fold's prefetch pulled in are evicted by the time
+  the writer reaches them. The same windowed prefetch, over the sorted write
+  set, is now in (commit `bc6ab5a6`); not yet measured on a full range because
+  the SATA copy has caught up to within a few hundred blocks of the tip. A
+  6× there, as on the fold, puts a 2,048-block range near ~170 s → ~12
+  blocks/s on SATA.
+- The tool's datadir open (25–90 s, variable) is amortised by `--serve`: the
+  node now keeps the tool resident, so a range costs its 9–23 s of work.
+
+### Where the floor is
+
+With prefetching done, each unique trie position in a range still costs one
+4 KB leaf page read and one 4 KB copy-on-write page written, plus ancestors.
+At 2,048-block ranges that is ~1.3 k positions per block (14 k when folded per
+block; 2.6 k at 71 blocks), so **~5 MB of page writes per block, 16× less than
+before**, and it keeps falling with longer ranges. The rate is then the
+drive's random 4 KB throughput with parallel reads and one sorted write
+stream: SATA TLC ≈ 10–15 blocks/s; a DRAM-backed TLC NVMe (not the QLC P3)
+should be several times that. **~100 blocks/s amortised needs ranges of
+several thousand blocks and a drive doing ~100 k random 4 KB ops/s**; the
+software side is now in place to use it.
+
+Beyond that is a different trie store — one that does not pay a page per
+position (append-only node log with an in-memory position index, or storing
+only branch nodes and deriving leaves from flat state, which would also cut
+the 840 GB table by roughly the 2.1 B leaf rows). That is a storage-engine
+change, not a tuning, and is the next design decision if 100 blocks/s has to
+come from this hardware.
