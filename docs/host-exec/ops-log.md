@@ -99,6 +99,14 @@ then takes over.
   `design-review-catchup-throughput.md` §9.
 - newPayload VALID log line now carries `arrival_lag_ms`, `exec_ms`, `gas`,
   `witness_bytes`.
+- **Correction:** the slow node write in the benchmarks was `z6m_diff apply`
+  writing the hash-keyed `nodes` table (default `write_hash_nodes=true`; the
+  node runs `--no-hash-nodes`). With `--no-hash-nodes` the sorted path-store
+  write is ~300 k positions/s. A 40-block range applied in 4.3 s end to end
+  (plus 6 s dump from the resident tool). Projection for 2,048 blocks on
+  SATA: ~2.5 min → ~14 blocks/s. See design review §9.1. The SATA copy
+  (`/mnt/Nodes_Nuc/z6m-state/state.mdbx`, now at 26,186,900) carries a
+  stray 2.4 GB `nodes` table from those runs; harmless, nothing reads it.
 
 ### Witness latency, mainnet (block timestamp → MFBD in memory)
 

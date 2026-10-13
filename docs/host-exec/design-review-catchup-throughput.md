@@ -269,3 +269,34 @@ only branch nodes and deriving leaves from flat state, which would also cut
 the 840 GB table by roughly the 2.1 B leaf rows). That is a storage-engine
 change, not a tuning, and is the next design decision if 100 blocks/s has to
 come from this hardware.
+
+### 9.1 Correction: the write phase was the hash-keyed table
+
+The 431–588 s node writes above were not the path store at all. `z6m_diff
+apply` opened the database with the default `write_hash_nodes=true`, so each
+node also went into the hash-keyed `nodes` table the node itself no longer
+writes or reads (`--no-hash-nodes`): one random read-modify-write of a
+refcount per node, 5.6 M rows grown on the benchmark copy. The node's own
+range mode never paid this.
+
+Re-run with `--no-hash-nodes` (40-block range, 164 k positions):
+
+| phase | s |
+|---|---|
+| dump (resident tool) | 6 |
+| warm rows + capture + flat | 1.6 |
+| fold (windowed prefetch) | 1.7 |
+| **node write, 164 k sorted positions** | **0.5** |
+| commit | 0.5 |
+| **apply total** | **4.3** |
+
+The path-store write is ~300 k positions/s sorted, i.e. not a cost. Projected
+2,048-block range on the SATA copy with everything in: ~10–20 s dump + ~25 s
+rows/capture/flat + ~43 s fold + ~10 s write + ~40 s commit ≈ **~2.5 min →
+~14 blocks/s on SATA TLC**, against 0.66 blocks/s at the start of the day. The
+remaining time is the fold's reads (parallel, drive-bound) and the commit's
+10 GB of page writes (sequential, drive-bound); both scale with the drive.
+The 100 blocks/s target is a hardware question from here: a DRAM-backed TLC
+NVMe with ~100 k random 4 KB reads/s and ~1 GB/s sequential writes should
+land in that range with ranges of a few thousand blocks. Measure on the next
+long gap rather than extrapolate further.
