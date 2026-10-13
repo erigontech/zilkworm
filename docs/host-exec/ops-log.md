@@ -121,12 +121,21 @@ Erigon and two Lighthouses, `--keep-witness` on:
 | p90 | 6.217 |
 | max | 6.451 |
 
-Split (from the instrumented line, first sample): payload arrived **1.6 s**
-after the block timestamp; z6m execute + fold + commit + witness took
-**3.0 s** (14.8 M gas, 4.8 MB MFBD). So on mainnet z6m's own per-block work
-is the larger term — the per-block trie copy-on-write write that the catch-up
-redesign took off the catch-up path is still on the tip path. Hoodi's 0.84 s
-median was propagation-bound; mainnet is not.
+Split, from the instrumented line over 26 clean consecutive blocks
+(26,186,913–938, nothing else running, median gas 25.3 M, median MFBD 6.7 MB):
+
+| | median | min | max |
+|---|---|---|---|
+| arrival (block timestamp → payload at z6m) | **1.80 s** | 1.44 | 3.68 |
+| z6m execute + fold + commit + witness | **3.35 s** | 2.05 | 7.67 |
+| total | **5.48 s** (p90 7.30) | | 9.42 |
+
+Execution cost ~121 ms per M gas, dominated by the per-block trie
+copy-on-write write that the catch-up redesign took off the *catch-up* path but
+which is still on the tip path. Hoodi's 0.84 s median was propagation-bound;
+mainnet is z6m-bound, and the per-block write is the lever (same
+analysis as the catch-up one: a drive with fast random 4 KB I/O, or a trie
+store that does not pay a page per position).
 
 ### State of the stack
 
