@@ -6,7 +6,9 @@
 
 #pragma once
 
+#include <filesystem>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <string>
 
@@ -16,6 +18,7 @@
 #include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/witness_recorder.hpp>
+#include <zilk_core/node/witness_store.hpp>
 
 namespace zilkworm::host {
 
@@ -84,9 +87,17 @@ class BlockPipeline {
         //! execution. Diagnostic: it is what a third-party witness has to be
         //! topped up with before it can serve as a pre-state (see STATUS.md).
         std::string dump_reads_path;
+
+        //! Keep this many recent witnesses in memory and dump them to disk every
+        //! `keep_witness` blocks, instead of writing each one into the mdbx
+        //! witness table on the per-block commit path. 0 keeps the old in-DB
+        //! behaviour. See WitnessStore -- this is a latency lever, not a
+        //! correctness one.
+        size_t keep_witness{0};
+        std::filesystem::path witness_dir;  //!< where the rolling dump lives
     };
 
-    BlockPipeline(HostDb& db, Config cfg) : db_{db}, cfg_{std::move(cfg)} {}
+    BlockPipeline(HostDb& db, Config cfg);
 
     //! Execute one block and, if it is valid, commit it. Called from one thread
     //! only. Never throws: anything escaping execution becomes
@@ -102,12 +113,20 @@ class BlockPipeline {
     HeadInfo head() const noexcept { return head_; }
     void refresh_head();
 
+    //! The witness for `block`, when retained in memory (keep_witness > 0).
+    //! Empty otherwise -- then witnesses live in the db's witness table.
+    std::optional<Bytes> witness(uint64_t block) const;
+
+    uint64_t witness_dumps() const noexcept { return witness_store_ ? witness_store_->dumps() : 0; }
+
   private:
     HostDb& db_;
     Config cfg_;
     HeadInfo head_{};
     WitnessRecorder recorder_;
     CollectingNodeSink sink_;
+    std::unique_ptr<WitnessStore> witness_store_;  //!< set when keep_witness > 0
+    Bytes pending_witness_;  //!< carries a block's witness across its commit, within execute()
 };
 
 }  // namespace zilkworm::host

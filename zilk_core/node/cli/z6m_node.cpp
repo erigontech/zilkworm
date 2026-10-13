@@ -52,6 +52,10 @@ void usage() {
         "                         reuses --jwt-secret. Off by default (z6m then\n"
         "                         does not advertise getBlobs and the CL uses p2p).\n"
         "  --no-witness           do not emit an MFBD per block\n"
+        "  --keep-witness <n>     keep the last <n> witnesses in memory and dump\n"
+        "                         them to disk every <n> blocks (replacing the\n"
+        "                         old), instead of writing each into the db on the\n"
+        "                         commit path. Default 128 (~1-2 GB); 0 = in-db.\n"
         "  --no-hash-nodes        stop writing the hash-keyed node table, so a\n"
         "                         position the path store is missing fails instead\n"
         "                         of being answered from content. Only on a\n"
@@ -74,6 +78,7 @@ int main(int argc, char** argv) {
     uint16_t port = 8551;
     size_t workers = 4;
     bool emit_witness = true;
+    size_t keep_witness = 128;  // in-memory witnesses + batched dump; 0 = in-db
     uint32_t retention = 0;  // 0 = the database default
     bool write_hash_nodes = true;
     std::string catchup, catchup_cl, diff_addr{"127.0.0.1"}, diff_cache, blobs_el;
@@ -94,6 +99,7 @@ int main(int argc, char** argv) {
         else if (a == "--authrpc-addr") addr = next("--authrpc-addr");
         else if (a == "--workers") workers = static_cast<size_t>(std::stoul(next("--workers")));
         else if (a == "--retention") retention = static_cast<uint32_t>(std::stoul(next("--retention")));
+        else if (a == "--keep-witness") keep_witness = static_cast<size_t>(std::stoul(next("--keep-witness")));
         else if (a == "--no-witness") emit_witness = false;
         else if (a == "--no-hash-nodes") write_hash_nodes = false;
         else if (a == "--diff-port") diff_port = static_cast<uint16_t>(std::stoi(next("--diff-port")));
@@ -151,6 +157,8 @@ int main(int argc, char** argv) {
     BlockPipeline::Config pc{};
     pc.chain = *cfg;
     pc.emit_witness = emit_witness;
+    pc.keep_witness = keep_witness;
+    pc.witness_dir = std::filesystem::path{db_path}.parent_path() / "witnesses";
     BlockPipeline pipe{**db, pc};
     pipe.refresh_head();
     const auto head = pipe.head();

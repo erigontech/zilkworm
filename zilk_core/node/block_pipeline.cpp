@@ -21,6 +21,16 @@ namespace zilkworm::host {
 
 using ::silkworm::cmd::state_transition::RootChecker;
 
+BlockPipeline::BlockPipeline(HostDb& db, Config cfg) : db_{db}, cfg_{std::move(cfg)} {
+    if (cfg_.keep_witness > 0 && cfg_.emit_witness) {
+        witness_store_ = std::make_unique<WitnessStore>(cfg_.keep_witness, cfg_.witness_dir);
+    }
+}
+
+std::optional<Bytes> BlockPipeline::witness(uint64_t block) const {
+    return witness_store_ ? witness_store_->get(block) : std::nullopt;
+}
+
 void BlockPipeline::refresh_head() {
     auto r = db_.begin_read();
     if (!r) return;
@@ -181,8 +191,16 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             auto built = assemble_from_recorder(recorder_, ByteView{block_rlp},
                                                 ByteView{genesis_rlp}, ancestors, cfg_.network);
             if (built) {
-                ws.witness = std::move(*built);
-                out.witness_bytes = ws.witness.size();
+                out.witness_bytes = built->size();
+                // With a WitnessStore, the MFBD stays out of the commit
+                // transaction -- it goes to memory after the commit succeeds, so
+                // 127 of every 128 blocks write no witness to disk at all.
+                // Without one, it rides the write set into the db's table.
+                if (witness_store_) {
+                    pending_witness_ = std::move(*built);
+                } else {
+                    ws.witness = std::move(*built);
+                }
             } else {
                 // A witness we cannot assemble is our bug, never a bad block.
                 out.status = Outcome::Status::kInternalError;
@@ -200,6 +218,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.status = Outcome::Status::kInternalError;
             out.internal = r.error();
             return out;
+        }
+
+        // Only after the block is durably committed: a witness for a block that
+        // did not land would be servable for a state that never existed.
+        if (witness_store_ && !pending_witness_.empty()) {
+            witness_store_->put(block.header.number, std::move(pending_witness_));
+            pending_witness_.clear();
         }
 
         head_.number = block.header.number;
