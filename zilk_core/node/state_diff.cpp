@@ -6,9 +6,11 @@
 #ifdef HOST_EXEC
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstdio>
+#include <thread>
 #include <cstring>
 #include <map>
 #include <set>
@@ -55,6 +57,58 @@ namespace {
             return std::memcmp(a.bytes, b.bytes, 32) < 0;
         }
     };
+    //! Walk the stored trie `owner` along `key`, reading every node position on
+    //! the way. Pure prefetch: the point is the page-cache side effect, so the
+    //! fold's own walk of the same path a moment later costs no disk reads.
+    //! Positions are root-relative nibble paths, as the path store keys them;
+    //! an extension's nibbles are consumed, a branch takes the key's next
+    //! nibble, a leaf or a divergence ends the walk -- exactly where the fold
+    //! stops too. Returns how many positions were read.
+    size_t warm_path(const HostDb& db, const HostDb::Txn& rt, const evmc::bytes32& owner,
+                     const evmc::bytes32& key) {
+        uint8_t nib[64];
+        for (size_t i = 0; i < 32; ++i) {
+            nib[2 * i] = key.bytes[i] >> 4;
+            nib[2 * i + 1] = key.bytes[i] & 0x0F;
+        }
+        uint8_t path[64];
+        size_t plen = 0, n = 0;
+        auto step = [&](uint8_t x) {
+            if (plen >= 64 || nib[plen] != x) return false;
+            path[plen++] = x;
+            return true;
+        };
+        for (;;) {
+            auto node = db.get_node_at(rt, owner, std::span<const uint8_t>{path, plen});
+            if (!node) return n;
+            ++n;
+            ByteView v{node->second};
+            const auto h = silkworm::rlp::decode_header(v);
+            if (!h || !h->list) return n;
+            ByteView payload = v.substr(0, h->payload_length);
+            ByteView first{};
+            size_t fields = 0;
+            while (!payload.empty() && fields < 17) {
+                const auto fh = silkworm::rlp::decode_header(payload);
+                if (!fh || fh->payload_length > payload.size()) return n;
+                if (fields == 0) first = payload.substr(0, fh->payload_length);
+                payload.remove_prefix(fh->payload_length);
+                ++fields;
+            }
+            if (fields == 17) {
+                if (!step(nib[plen])) return n;
+                continue;
+            }
+            if (fields != 2 || first.empty()) return n;
+            const uint8_t flag = first[0] >> 4;
+            if (flag & 2) return n;  // leaf
+            if ((flag & 1) && !step(first[0] & 0x0F)) return n;
+            for (size_t i = 1; i < first.size(); ++i) {
+                if (!step(first[i] >> 4) || !step(first[i] & 0x0F)) return n;
+            }
+        }
+    }
+
     struct SlotKeyLess {
         bool operator()(const std::pair<evmc::address, evmc::bytes32>& a,
                         const std::pair<evmc::address, evmc::bytes32>& b) const {
@@ -271,7 +325,8 @@ namespace {
 
 }  // namespace
 
-Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix) {
+Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix,
+                              unsigned warm_threads) {
     // Phase timings go to the log: a range apply on mainnet runs for minutes,
     // and which phase is slow is the whole question when tuning the range.
     const auto t_start = std::chrono::steady_clock::now();
@@ -404,6 +459,70 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
 
     auto txn = db.begin_write();
     if (!txn) return std::unexpected(txn.error());
+
+    // Prefetch, in parallel, everything the serial code below will read: the
+    // flat rows the capture reads and the trie paths the fold walks. On a
+    // 956 GB database both are one random read per key or per position, and
+    // the walker in the write transaction issues them one at a time -- the
+    // measured cost was ~150 us per trie position with the drive mostly idle.
+    // The read set is known up front, mdbx read transactions are concurrent,
+    // and the drive has queue depth, so N readers touch it first and the
+    // write transaction then finds it in the page cache. No effect on the
+    // result; a position the walk cannot follow is simply not warmed.
+    if (warm_threads == 0) {
+        warm_threads = std::clamp(std::thread::hardware_concurrency(), 2u, 16u);
+    }
+    if (warm_threads > 1) {
+        // (owner, key) per trie path: the account trie for every touched
+        // address, the address's storage trie for each of its slots.
+        std::vector<std::pair<evmc::bytes32, evmc::bytes32>> paths;
+        paths.reserve(new_accounts.size() + new_slots.size() * 2);
+        std::set<evmc::address, AddrLess> addrs;
+        for (const auto& [addr, row] : new_accounts) addrs.insert(addr);
+        for (const auto& [addr, slot, value] : new_slots) addrs.insert(addr);
+        for (const auto& addr : addrs) {
+            paths.emplace_back(evmc::bytes32{}, std::bit_cast<evmc::bytes32>(
+                                                    ::silkworm::keccak256(ByteView{addr.bytes, 20})));
+        }
+        for (const auto& [addr, slot, value] : new_slots) {
+            paths.emplace_back(
+                std::bit_cast<evmc::bytes32>(::silkworm::keccak256(ByteView{addr.bytes, 20})),
+                std::bit_cast<evmc::bytes32>(::silkworm::keccak256(ByteView{slot.bytes, 32})));
+        }
+        std::atomic<size_t> next_row{0}, next_path{0};
+        std::atomic<size_t> positions{0};
+        constexpr size_t kChunk = 64;
+        std::vector<std::thread> readers;
+        for (unsigned t = 0; t < warm_threads; ++t) {
+            readers.emplace_back([&] {
+                auto rt = db.begin_read();
+                if (!rt) return;
+                size_t mine = 0;
+                for (;;) {
+                    const size_t i0 = next_row.fetch_add(kChunk);
+                    if (i0 >= new_slots.size() + new_accounts.size()) break;
+                    for (size_t i = i0; i < i0 + kChunk; ++i) {
+                        if (i < new_accounts.size()) {
+                            (void)db.get_account(*rt, new_accounts[i].first);
+                        } else if (i - new_accounts.size() < new_slots.size()) {
+                            const auto& e = new_slots[i - new_accounts.size()];
+                            (void)db.get_storage(*rt, std::get<0>(e), std::get<1>(e));
+                        }
+                    }
+                }
+                for (;;) {
+                    const size_t i0 = next_path.fetch_add(kChunk);
+                    if (i0 >= paths.size()) break;
+                    for (size_t i = i0; i < std::min(i0 + kChunk, paths.size()); ++i) {
+                        mine += warm_path(db, *rt, paths[i].first, paths[i].second);
+                    }
+                }
+                positions.fetch_add(mine);
+            });
+        }
+        for (auto& r : readers) r.join();
+        phase("warmed", positions.load());
+    }
 
     // Snapshot the prior values of every key the diff touches.
     auto capture = [&](const evmc::address& addr) {

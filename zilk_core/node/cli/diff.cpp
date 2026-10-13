@@ -34,7 +34,7 @@ void usage() {
         "      .dcode/.dhdrs/.dmeta.json. `from` must be inside the undo\n"
         "      journal's retention window: that is what says which keys moved.\n"
         "\n"
-        "  apply --db <path> --in <prefix>\n"
+        "  apply --db <path> --in <prefix> [--warm-threads <n>]\n"
         "      Apply a diff to a database sitting at its from_block. The root is\n"
         "      recomputed and checked, not taken from the diff's word for it.\n"
         "\n"
@@ -247,6 +247,7 @@ int main(int argc, char** argv) {
 
     std::string db_path, out, in, peer;
     uint64_t from = 0, to = 0;
+    unsigned warm_threads = 0;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> std::string {
@@ -259,6 +260,7 @@ int main(int argc, char** argv) {
         if (a == "--db") db_path = next("--db");
         else if (a == "--out") out = next("--out");
         else if (a == "--in") in = next("--in");
+        else if (a == "--warm-threads") warm_threads = static_cast<unsigned>(std::stoul(next("--warm-threads")));
         else if (a == "--peer") peer = next("--peer");
         else if (a == "--from") from = std::stoull(next("--from"));
         else if (a == "--to") to = std::stoull(next("--to"));
@@ -300,7 +302,7 @@ int main(int argc, char** argv) {
 
     if (cmd == "apply") {
         if (in.empty()) { usage(); return 2; }
-        auto r = apply_diff(**db, in);
+        auto r = apply_diff(**db, in, warm_threads);
         if (!r) {
             std::fprintf(stderr, "apply_diff: %s\n", to_string(r.error()));
             return 1;

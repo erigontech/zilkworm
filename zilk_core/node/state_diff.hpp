@@ -55,7 +55,12 @@ Result<DiffReport> export_diff(const HostDb&, uint64_t from, uint64_t to,
 //! Refuses unless the database's head and state root are exactly the diff's
 //! base: applying a diff to the wrong state silently produces a state that never
 //! existed on any chain.
-Result<DiffReport> apply_diff(HostDb&, const std::filesystem::path& in_prefix);
+//!
+//! `warm_threads`: readers that touch the flat rows and trie paths the apply
+//! will read, before it reads them, so the serial fold finds them in the page
+//! cache. 0 picks a default from the core count; 1 disables the prefetch.
+Result<DiffReport> apply_diff(HostDb&, const std::filesystem::path& in_prefix,
+                              unsigned warm_threads = 0);
 
 }  // namespace zilkworm::host
 
