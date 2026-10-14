@@ -794,6 +794,7 @@ int main(int argc, char** argv) {
                     std::this_thread::sleep_for(std::chrono::seconds(5));
                     continue;
                 }
+                const uint64_t gas_used = blk.header.gas_used;
                 auto out = engine.execute_locked(std::move(blk));
                 if (out.status != BlockPipeline::Outcome::Status::kValid) {
                     // Also a wait rather than an exit: an invalid block here may
@@ -812,14 +813,22 @@ int main(int argc, char** argv) {
                 path_hits += out.node_path_hits;
                 fallbacks += out.node_hash_fallbacks;
                 stale += out.node_path_bad;
-                if (next_n - reported >= 100 || *peer - next_n < 4) {
+                if (next_n - reported >= catchup_log_every || *peer - next_n < 4) {
                     reported = next_n;
-                    std::printf("catchup %llu / %llu  path=%llu stale=%llu fallback=%llu\n",
+                    std::printf("catchup %llu / %llu  path=%llu stale=%llu fallback=%llu"
+                                "  ms: anc=%u snd=%u pre=%u exec=%u pf=%u root=%u wit=%u "
+                                "prev_commit=%u  db: acct=%zu/%ums slot=%zu/%ums code=%zu/%ums "
+                                "gas=%llu\n",
                                 static_cast<unsigned long long>(next_n),
                                 static_cast<unsigned long long>(*peer),
                                 static_cast<unsigned long long>(path_hits),
                                 static_cast<unsigned long long>(stale),
-                                static_cast<unsigned long long>(fallbacks));
+                                static_cast<unsigned long long>(fallbacks),
+                                out.ancestors_ms, out.senders_ms, out.prewarm_ms, out.exec_ms,
+                                out.prefetch_ms, out.root_ms, out.witness_ms, out.commit_ms,
+                                out.db_accounts, out.db_account_ms, out.db_slots, out.db_slot_ms,
+                                out.db_codes, out.db_code_ms,
+                                static_cast<unsigned long long>(gas_used));
                     std::fflush(stdout);
                 }
             }
