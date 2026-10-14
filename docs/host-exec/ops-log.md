@@ -104,11 +104,14 @@ page with keys out of order (libmdbx 0.12.9), so dupsort tables now go
 through checked upserts, which walk clean (0 problems) at ~90 % of the
 append speed. The copy compacts: hoodi 166 → 97 GB.
 
-Mainnet: `z6m_dbcopy --src /home/somnath/z6m-state/state.mdbx --dst
-/home/somnath/z6m-state/state.clean.mdbx`, running against the live node
-(read snapshot at head 26,191,992; log in the session scratchpad
-`dbcopy_mainnet.log`). Expect several hours. Swap procedure when it reports
-`done`:
+Mainnet: first attempt read the live NVMe file and saturated the drive at
+~11 k random reads/s (DRAM-less QLC), ~100 k rows/s on `nodes_p`, i.e. ~11 h,
+while slowing the live node. Restarted at 21:30 reading the clean SATA copy
+instead (`--src /mnt/Nodes_Nuc/z6m-state/state.mdbx`, head 26,186,900, GC
+checks clean; SATA does ~20 k reads/s) into
+`/home/somnath/z6m-state/state.clean.mdbx`; the gap to tip (~5,300 blocks)
+is a few range-mode cycles afterwards. Log: session scratchpad
+`dbcopy_mainnet.log`. Swap procedure when it reports `done`:
 
 1. `mdbx_chk -c -d -v state.clean.mdbx` (GC) and `z6m_dbstat` head/root/row
    counts against the source; optionally a full `mdbx_chk -c -v` walk.
