@@ -73,12 +73,55 @@ unfinalized window (~13 min) needed Erigon. z6m now keeps block bodies for
 the retention window (`bodies` table, by hash) and serves both methods.
 Restart Lighthouse after deploying (it caches capabilities).
 
+### The stall, second round: LIFO reclaim (commit `cb455a4e`)
+
+The scan limit only delayed it: the damaged record sits early in the free
+list and was reached after 51 k pages, and as older records are consumed it
+would become the first one every commit reads. The node now opens the
+database with `MDBX_LIFORECLAIM` (`--mdbx-fifo` restores FIFO) and an
+8,192-page scan limit: the allocator scans newest-first and never reaches
+the old record. Verified: the node committed through the failing blocks and
+is back at tip under Lighthouse-3.
+
+`mdbx_copy -c` fails on the same record (compaction walks GC too), so the
+clean rebuild is `z6m_dbcopy --src --dst`: walks every named table through a
+read transaction in key order and appends into a fresh environment (flags
+from the source, commits every 1 GB, 16 key-range warmers a window ahead of
+the writer). On the hoodi copy from SATA it runs at the drive's random-read
+ceiling (~20 k IOPS, 77 MB/s); on the NVMe mainnet file expect the writer
+(~100–150 k rows/s) to be the limit, i.e. several hours for ~5 B rows. Plan:
+run it overnight against the live database (the read snapshot pins pages;
+the node keeps running and the file grows by what it writes), then stop
+z6m, swap the files, and close the gap with `CATCHUP=el`. The SATA copy
+(`/mnt/Nodes_Nuc/z6m-state/state.mdbx`, 26,186,900) checks clean and is the
+fallback.
+
+### Live, CL-driven, pre-execution build (30 blocks, 26,191,200–229)
+
+With the hoodi copy test running on the same machine:
+
+| phase | median | max |
+|---|---|---|
+| sender recovery | 6 ms | 11 |
+| speculative pre-execution | 63 ms | 659 |
+| **EVM execution** | **51 ms** (1.5 ms per M gas; DB wait 13 %) | 208 |
+| trie-path prefetch | 102 ms | 704 |
+| root fold | 23 ms | 49 |
+| witness (9.0 MB median) | 19 ms | 46 |
+| **z6m critical path** | **314 ms** | 1,422 |
+| block timestamp → witness | **2.20 s** (p90 3.81) | |
+
+Execution 496 → 51 ms over the day. The trie-path prefetch is now the
+largest phase; it waits for the speculative prefetcher and then pulls the
+difference, and can start per worker as each finishes instead of after all
+of them.
+
 ### Erigon
 
 Started again for the harness and to close the stall's gap (`CL=external
 ./run-erigon.sh` + `./run-lighthouse.sh`; it needs its Lighthouse to sync,
-and p2p peers took ~10 min to come back). To be stopped again once z6m is at
-tip.
+and p2p peers took ~10 min to come back). Kept up until the database rebuild
+and its catch-up are done, then off again.
 
 ## 2026-10-14 (later) — tip path off the disk: prefetch + async commit; Erigon off
 
