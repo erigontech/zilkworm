@@ -96,6 +96,30 @@ z6m, swap the files, and close the gap with `CATCHUP=el`. The SATA copy
 (`/mnt/Nodes_Nuc/z6m-state/state.mdbx`, 26,186,900) checks clean and is the
 fallback.
 
+### Rebuild in progress (started 20:39 local, 14 Oct)
+
+`z6m_dbcopy` validated on hoodi: plain tables appended (`MDBX_APPEND`)
+check clean; `MDBX_APPENDDUP` on the 281 M-row storage table produced a leaf
+page with keys out of order (libmdbx 0.12.9), so dupsort tables now go
+through checked upserts, which walk clean (0 problems) at ~90 % of the
+append speed. The copy compacts: hoodi 166 → 97 GB.
+
+Mainnet: `z6m_dbcopy --src /home/somnath/z6m-state/state.mdbx --dst
+/home/somnath/z6m-state/state.clean.mdbx`, running against the live node
+(read snapshot at head 26,191,992; log in the session scratchpad
+`dbcopy_mainnet.log`). Expect several hours. Swap procedure when it reports
+`done`:
+
+1. `mdbx_chk -c -d -v state.clean.mdbx` (GC) and `z6m_dbstat` head/root/row
+   counts against the source; optionally a full `mdbx_chk -c -v` walk.
+2. `pkill -x z6m_node`, wait for "stopped"; `mv state.mdbx state.damaged.mdbx`
+   (keep until the new one has run a day), `mv state.clean.mdbx state.mdbx`,
+   remove the `-lck` files.
+3. Erigon + Lighthouse-1 are up: `NO_HASH_NODES=1 CHAIN=mainnet CATCHUP=el
+   BLOBS_EL="" ./run-z6m-node.sh` closes the gap in range mode; restart
+   `run-lighthouse-z6m-mainnet.sh`; at tip switch to `CATCHUP=cl` and
+   `./stop.sh` Erigon.
+
 ### Live, CL-driven, pre-execution build (30 blocks, 26,191,200–229)
 
 With the hoodi copy test running on the same machine:
