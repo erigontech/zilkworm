@@ -204,3 +204,33 @@ TEST_CASE("EngineApi handles malformed requests without dying", "[node][engine]"
     CHECK(batch[0]["result"] == "0x1");
     CHECK(batch[1]["id"] == 2);
 }
+
+TEST_CASE("engine_getPayloadBodies answers nulls for unknown blocks and cuts the range",
+          "[node][engine]") {
+    Fixture f;
+    const auto caps = f.call("engine_exchangeCapabilities", json::array({json::array()}));
+    bool by_hash = false, by_range = false;
+    for (const auto& c : caps["result"]) {
+        if (c == "engine_getPayloadBodiesByHashV1") by_hash = true;
+        if (c == "engine_getPayloadBodiesByRangeV1") by_range = true;
+    }
+    CHECK(by_hash);
+    CHECK(by_range);
+
+    const std::string z32 = "0x" + std::string(64, '0');
+    const auto h = f.call("engine_getPayloadBodiesByHashV1", json::array({json::array({z32, z32})}));
+    REQUIRE(h.contains("result"));
+    REQUIRE(h["result"].is_array());
+    CHECK(h["result"].size() == 2);
+    CHECK(h["result"][0].is_null());
+
+    // Nothing is in the database, so a range past the head is cut to empty.
+    const auto r = f.call("engine_getPayloadBodiesByRangeV1", json::array({"0x1", "0x10"}));
+    REQUIRE(r.contains("result"));
+    CHECK(r["result"].is_array());
+    CHECK(r["result"].empty());
+
+    CHECK(f.call("engine_getPayloadBodiesByRangeV1", json::array({"0x1", "0x0"}))["error"]["code"] == -32602);
+    CHECK(f.call("engine_getPayloadBodiesByRangeV1", json::array({"0x1", "0x401"}))["error"]["code"] == -38004);
+    CHECK(f.call("engine_getPayloadBodiesByHashV1", json::array())["error"]["code"] == -32602);
+}

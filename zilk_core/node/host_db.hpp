@@ -32,6 +32,16 @@ class HostDb {
         //! measured 4.6 k pages/s. Held in memory until commit they go out as
         //! one sorted write instead.
         size_t dirty_pages_limit{0};
+        //! mdbx's MDBX_opt_rp_augment_limit, in pages; 0 keeps mdbx's default
+        //! (1/3 of the database). When a write needs a long contiguous run of
+        //! pages -- a block's ~3.5 MB undo record is ~900 pages -- mdbx scans
+        //! garbage-collection records accumulating free pages until it finds
+        //! one, up to this limit, and only then grows the file instead. The
+        //! default makes it scan the whole 1.2 M-page free list of a 1 TB
+        //! database, and a damaged record deep in that list turned every
+        //! large commit into MDBX_CORRUPTED (2026-10-14). A small limit
+        //! keeps large values at the end of the file and the scan shallow.
+        size_t rp_augment_limit{0};
         uint32_t sync_every{64};   // blocks between explicit mdbx_env_sync
         uint32_t retention{512};   // blocks of undo + witness + headers + GC delay
         bool read_ahead{false};    // on only for unit 09's full scans

@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
 
 #include <zilk_core/core/common/util.hpp>
@@ -35,7 +37,25 @@ namespace {
         return std::memcmp(h.bytes, expect.bytes, 32) == 0;
     }
 
+    //! mdbx's own log line, routed to ours. Set up once per process at the
+    //! first open, at error level: the first fatal event is what explains a
+    //! later MDBX_PANIC, and without this it was invisible.
+    void mdbx_log_hook(MDBX_log_level_t level, const char* function, int line, const char* fmt,
+                       va_list args) noexcept {
+        char msg[512];
+        std::vsnprintf(msg, sizeof msg, fmt, args);
+        for (char* p = msg; *p; ++p) if (*p == '\n' || *p == '"') *p = ' ';
+        std::fprintf(stderr, "{\"mdbx\":{\"level\":%d,\"where\":\"%s:%d\",\"msg\":\"%s\"}}\n",
+                     static_cast<int>(level), function ? function : "?", line, msg);
+        std::fflush(stderr);
+    }
+
     inline Error map_err(int rc) noexcept {
+        if (rc != MDBX_SUCCESS && rc != MDBX_NOTFOUND) {
+            std::fprintf(stderr, "{\"mdbx_error\":{\"rc\":%d,\"msg\":\"%s\"}}\n", rc,
+                         mdbx_strerror(rc));
+            std::fflush(stderr);
+        }
         switch (rc) {
             case MDBX_MAP_FULL:
             case MDBX_TXN_FULL:
@@ -245,10 +265,19 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
                                    static_cast<intptr_t>(opts.page_size));
         if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
     }
+    static const bool log_hooked = [] {
+        mdbx_setup_debug(MDBX_LOG_ERROR, MDBX_DBG_DONTCHANGE, &mdbx_log_hook);
+        return true;
+    }();
+    (void)log_hooked;
     rc = mdbx_env_set_option(db->env_, MDBX_opt_max_db, 16);
     if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
     rc = mdbx_env_set_option(db->env_, MDBX_opt_max_readers, opts.max_readers);
     if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+    if (opts.rp_augment_limit != 0 && !opts.read_only) {
+        rc = mdbx_env_set_option(db->env_, MDBX_opt_rp_augment_limit, opts.rp_augment_limit);
+        if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+    }
     if (opts.dirty_pages_limit != 0 && !opts.read_only) {
         rc = mdbx_env_set_option(db->env_, MDBX_opt_txn_dp_limit, opts.dirty_pages_limit);
         if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));

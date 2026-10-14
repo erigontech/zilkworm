@@ -212,6 +212,9 @@ void usage() {
         "  --prewarm-threads <n>  speculatively execute the block's transactions on\n"
         "                         <n> threads first, to pull its read set into\n"
         "                         memory (default 16; 0 = off)\n"
+        "  --mdbx-augment-limit <pages>\n"
+        "                         how far mdbx scans its free list for a contiguous\n"
+        "                         run before growing the file (default 65536)\n"
         "  --sync-commit          commit each block before answering VALID, instead\n"
         "                         of on a background thread (the default)\n"
         "  --verify-account-trie  cross-check every account read against the trie\n"
@@ -241,6 +244,7 @@ int main(int argc, char** argv) {
     uint64_t catchup_range = 2048, catchup_threshold = 64;
     unsigned prefetch_threads = 16;
     unsigned prewarm_threads = 16;
+    size_t mdbx_augment_limit = 1u << 16;  // 256 MB of free pages per allocation scan
     uint64_t catchup_log_every = 50;
     bool sync_commit = false;
     bool verify_account_trie = false;
@@ -277,6 +281,7 @@ int main(int argc, char** argv) {
         else if (a == "--catchup-dir") catchup_dir = next("--catchup-dir");
         else if (a == "--prefetch-threads") prefetch_threads = static_cast<unsigned>(std::stoul(next("--prefetch-threads")));
         else if (a == "--sync-commit") sync_commit = true;
+        else if (a == "--mdbx-augment-limit") mdbx_augment_limit = std::stoull(next("--mdbx-augment-limit"));
         else if (a == "--prewarm-threads") prewarm_threads = static_cast<unsigned>(std::stoul(next("--prewarm-threads")));
         else if (a == "--catchup-log-every") catchup_log_every = std::stoull(next("--catchup-log-every"));
         else if (a == "--verify-account-trie") verify_account_trie = true;
@@ -316,6 +321,7 @@ int main(int argc, char** argv) {
     // default limit (65,536) they spill to disk one at a time. 16 GB of 4 KB
     // pages covers a 2048-block mainnet range in memory.
     if (!catchup_erigon.empty()) dbo.dirty_pages_limit = 4u << 20;
+    dbo.rp_augment_limit = mdbx_augment_limit;
     auto db = HostDb::open(db_path, dbo);
     if (!db) {
         std::fprintf(stderr, "cannot open %s\n", db_path.c_str());
@@ -558,9 +564,11 @@ int main(int argc, char** argv) {
                 const uint64_t gas_used = blk->header.gas_used;
                 auto out = engine.execute_locked(std::move(*blk));
                 if (out.status != BlockPipeline::Outcome::Status::kValid) {
-                    std::fprintf(stderr, "cl-catchup: block %llu not valid (%s)\n",
+                    std::fprintf(stderr, "cl-catchup: block %llu not valid (%s%s)\n",
                                  static_cast<unsigned long long>(cp.number),
-                                 out.validation_error.c_str());
+                                 out.validation_error.c_str(),
+                                 out.status == BlockPipeline::Outcome::Status::kInternalError
+                                     ? to_string(out.internal) : "");
                     std::this_thread::sleep_for(std::chrono::seconds(10));
                     slot = 0;
                     continue;
@@ -800,9 +808,11 @@ int main(int argc, char** argv) {
                     // Also a wait rather than an exit: an invalid block here may
                     // be one the CL is about to reorg away from, and a thread
                     // that has returned cannot follow it when that happens.
-                    std::fprintf(stderr, "catchup: block %llu not valid (%s)\n",
+                    std::fprintf(stderr, "catchup: block %llu not valid (%s%s)\n",
                                  static_cast<unsigned long long>(next_n),
-                                 out.validation_error.c_str());
+                                 out.validation_error.c_str(),
+                                 out.status == BlockPipeline::Outcome::Status::kInternalError
+                                     ? to_string(out.internal) : "");
                     std::this_thread::sleep_for(std::chrono::seconds(10));
                     continue;
                 }
