@@ -137,6 +137,15 @@ mainnet is z6m-bound, and the per-block write is the lever (same
 analysis as the catch-up one: a drive with fast random 4 KB I/O, or a trie
 store that does not pay a page per position).
 
+### Base snapshot
+
+`mainnet-z6m-snapshot.sh` exported z6m's own verifiable base snapshot while
+the node ran at tip: `/mnt/Nodes_Nuc/z6m-state/snap/z6m-base-26186939.*`
+(acct 39.1 GB, stor 140.4 GB, code 44.8 GB, hdrs, meta.json; ~224 GB). A fresh
+z6m imports it to reach 26,186,939 and then range-diffs forward. The export
+took ~1.3 h with the live node sharing the NVMe (vs ~0.5 h idle); the old
+`base-26179990.*` is still there and can go.
+
 ### State of the stack
 
 z6m-mainnet restarted at 02:51 on the rewired binary (`NO_HASH_NODES=1
