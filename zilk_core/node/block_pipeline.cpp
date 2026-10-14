@@ -3,15 +3,21 @@
 
 #include "block_pipeline.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 
 #include <magic_enum/magic_enum.hpp>
 
 #include <zilk_core/core/common/util.hpp>
 
+#include <zilk_core/core/execution/processor.hpp>
 #include <zilk_core/core/protocol/blockchain.hpp>
+#include <zilk_core/core/protocol/rule_set.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/dev/root_checker.hpp>
@@ -150,6 +156,106 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         }
 
         out.ancestors_ms = ms_since(t_anc);
+
+        // Sender recovery is lazy and serial inside execution: one ECDSA
+        // recovery per transaction, on the executing thread, as each is
+        // reached. The signatures are independent, so recover them first on
+        // every core; execution then finds the senders cached.
+        const auto t_snd = clock::now();
+        if (block.transactions.size() >= 16) {
+            const unsigned nthreads = std::clamp(std::thread::hardware_concurrency(), 2u, 16u);
+            std::atomic<size_t> next{0};
+            std::vector<std::thread> workers;
+            for (unsigned t = 0; t < nthreads; ++t) {
+                workers.emplace_back([&] {
+                    for (;;) {
+                        const size_t i = next.fetch_add(1);
+                        if (i >= block.transactions.size()) break;
+                        (void)block.transactions[i].sender();
+                    }
+                });
+            }
+            for (auto& w2 : workers) w2.join();
+        }
+        out.senders_ms = ms_since(t_snd);
+
+        // Speculative pre-execution. The serial execution below was measured
+        // at ~70 % waiting on mdbx: ~2,700 flat-state lookups per block, each
+        // a page-cache miss on a 131 GB table. Which keys a block reads is not
+        // known until it runs -- so run it first, in parallel, against the
+        // parent state, and throw the results away. Each worker gets its own
+        // snapshot, state and EVM, and the transactions of one sender stay on
+        // one worker in order (so their nonces chain and the later ones are
+        // not rejected before they read anything). What the workers read is
+        // then in memory for the real execution, and the keys they touched
+        // give the trie paths to prefetch while it runs.
+        const auto t_pre = clock::now();
+        std::vector<prefetch::PathJob> spec_jobs;
+        if (cfg_.prewarm_threads > 1 && block.transactions.size() >= 4) {
+            const unsigned W = static_cast<unsigned>(
+                std::min<size_t>(cfg_.prewarm_threads, block.transactions.size()));
+            std::vector<std::vector<size_t>> assign(W);
+            for (size_t i = 0; i < block.transactions.size(); ++i) {
+                const auto& snd = block.transactions[i].sender();
+                if (!snd) continue;
+                uint32_t h = 0;
+                std::memcpy(&h, snd->bytes + 16, 4);
+                assign[h % W].push_back(i);
+            }
+            std::mutex jobs_mu;
+            std::vector<std::thread> workers;
+            for (unsigned t = 0; t < W; ++t) {
+                if (assign[t].empty()) continue;
+                workers.emplace_back([&, t] {
+                    try {
+                        auto rt = db_.begin_read();
+                        if (!rt) return;
+                        auto blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
+                        ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
+                        if (!st.sanitize()) return;
+                        DbHostBackend be{db_, *rt};
+                        WitnessRecorder rec;
+                        st.attach_host(be, rec);
+                        for (const auto& h : ancestors) st.insert_header(h);
+                        auto rs = silkworm::protocol::rule_set_factory(*cfg_.chain);
+                        if (!rs) return;
+                        silkworm::ExecutionProcessor proc{block, *rs, st, *cfg_.chain};
+                        for (const size_t i : assign[t]) {
+                            silkworm::Receipt r;
+                            proc.execute_transaction(block.transactions[i], r);
+                        }
+                        std::vector<prefetch::PathJob> mine;
+                        mine.reserve(rec.accounts().size() * 2);
+                        for (const auto& [addr, ar] : rec.accounts()) {
+                            const auto owner = std::bit_cast<evmc::bytes32>(
+                                ::silkworm::keccak256(ByteView{addr.bytes, 20}));
+                            mine.emplace_back(evmc::bytes32{}, owner);
+                            for (const auto& [slot, pre] : ar.slots) {
+                                mine.emplace_back(owner, std::bit_cast<evmc::bytes32>(
+                                                             ::silkworm::keccak256(
+                                                                 ByteView{slot.bytes, 32})));
+                            }
+                        }
+                        std::lock_guard lk{jobs_mu};
+                        spec_jobs.insert(spec_jobs.end(), mine.begin(), mine.end());
+                    } catch (...) {
+                        // Speculation only; nothing to recover.
+                    }
+                });
+            }
+            for (auto& w2 : workers) w2.join();
+        }
+        out.prewarm_ms = ms_since(t_pre);
+        out.prewarm_keys = spec_jobs.size();
+        // The speculative read set's trie paths are prefetched while the real
+        // execution runs; the fold's own prefetch below then only has the
+        // difference left to pull.
+        std::unique_ptr<prefetch::PathPrefetcher> spec_pf;
+        if (cfg_.prefetch_threads > 1 && !spec_jobs.empty()) {
+            const size_t n = spec_jobs.size();
+            spec_pf = std::make_unique<prefetch::PathPrefetcher>(
+                db_, std::move(spec_jobs), cfg_.prefetch_threads, n + 1, &prefetch::read_path);
+        }
         const auto t_run = clock::now();
         for (const auto& a : cfg_.preload) {
             (void)state.get_balance(a);  // materializes through the DB
@@ -188,6 +294,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // cache with every core, so the fold -- which is serial -- finds them
         // in memory. This is what keeps the disk out of witness generation.
         const auto t_pf = clock::now();
+        if (spec_pf) {
+            spec_pf->finish();
+            out.prefetched += spec_pf->positions();
+            spec_pf.reset();
+        }
         if (cfg_.prefetch_threads > 1) {
             std::vector<prefetch::PathJob> jobs;
             jobs.reserve(recorder_.accounts().size() * 2);
@@ -205,7 +316,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 prefetch::PathPrefetcher pf{db_, std::move(jobs), cfg_.prefetch_threads, n + 1,
                                             &prefetch::read_path};
                 pf.finish();
-                out.prefetched = pf.positions();
+                out.prefetched += pf.positions();
             }
         }
         out.prefetch_ms = ms_since(t_pf);

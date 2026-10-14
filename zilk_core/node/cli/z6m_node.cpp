@@ -209,6 +209,9 @@ void usage() {
         "  --prefetch-threads <n> readers that pull a block's touched trie paths\n"
         "                         into the page cache before the fold (default\n"
         "                         16; 0 = off)\n"
+        "  --prewarm-threads <n>  speculatively execute the block's transactions on\n"
+        "                         <n> threads first, to pull its read set into\n"
+        "                         memory (default 16; 0 = off)\n"
         "  --sync-commit          commit each block before answering VALID, instead\n"
         "                         of on a background thread (the default)\n"
         "  --verify-account-trie  cross-check every account read against the trie\n"
@@ -237,6 +240,8 @@ int main(int argc, char** argv) {
     std::string catchup_erigon, catchup_dump_bin{"integration-371"}, catchup_dir;
     uint64_t catchup_range = 2048, catchup_threshold = 64;
     unsigned prefetch_threads = 16;
+    unsigned prewarm_threads = 16;
+    uint64_t catchup_log_every = 50;
     bool sync_commit = false;
     bool verify_account_trie = false;
     uint16_t diff_port = 0;
@@ -272,6 +277,8 @@ int main(int argc, char** argv) {
         else if (a == "--catchup-dir") catchup_dir = next("--catchup-dir");
         else if (a == "--prefetch-threads") prefetch_threads = static_cast<unsigned>(std::stoul(next("--prefetch-threads")));
         else if (a == "--sync-commit") sync_commit = true;
+        else if (a == "--prewarm-threads") prewarm_threads = static_cast<unsigned>(std::stoul(next("--prewarm-threads")));
+        else if (a == "--catchup-log-every") catchup_log_every = std::stoull(next("--catchup-log-every"));
         else if (a == "--verify-account-trie") verify_account_trie = true;
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else {
@@ -340,6 +347,7 @@ int main(int argc, char** argv) {
     pc.keep_witness = keep_witness;
     pc.witness_dir = std::filesystem::path{db_path}.parent_path() / "witnesses";
     pc.prefetch_threads = prefetch_threads;
+    pc.prewarm_threads = prewarm_threads;
     pc.async_commit = !sync_commit;
     pc.verify_account_trie = verify_account_trie;
     BlockPipeline pipe{**db, pc};
@@ -547,6 +555,7 @@ int main(int argc, char** argv) {
                     slot = 0;
                     continue;
                 }
+                const uint64_t gas_used = blk->header.gas_used;
                 auto out = engine.execute_locked(std::move(*blk));
                 if (out.status != BlockPipeline::Outcome::Status::kValid) {
                     std::fprintf(stderr, "cl-catchup: block %llu not valid (%s)\n",
@@ -558,7 +567,7 @@ int main(int argc, char** argv) {
                 }
                 ++slot;
                 progressed();
-                if (cp.number - reported >= 50) {
+                if (cp.number - reported >= catchup_log_every) {
                     reported = cp.number;
                     // Where node reads came from, not just how far we got. A
                     // fallback is the path store missing a position the fold
@@ -568,11 +577,18 @@ int main(int argc, char** argv) {
                     // the gap it measures went unnoticed for as long as it did.
                     const auto nr = engine.node_reads();
                     std::printf("cl-catchup %llu  reads: %llu by position, %llu stale, "
-                                "%llu by hash\n",
+                                "%llu by hash  ms: anc=%u snd=%u pre=%u exec=%u pf=%u root=%u wit=%u "
+                                "prev_commit=%u  db: acct=%zu/%ums slot=%zu/%ums code=%zu/%ums "
+                                "gas=%llu\n",
                                 static_cast<unsigned long long>(cp.number),
                                 static_cast<unsigned long long>(nr.path_hits),
                                 static_cast<unsigned long long>(nr.path_bad),
-                                static_cast<unsigned long long>(nr.hash_fallbacks));
+                                static_cast<unsigned long long>(nr.hash_fallbacks),
+                                out.ancestors_ms, out.senders_ms, out.prewarm_ms, out.exec_ms, out.prefetch_ms,
+                                out.root_ms, out.witness_ms, out.commit_ms, out.db_accounts,
+                                out.db_account_ms, out.db_slots, out.db_slot_ms, out.db_codes,
+                                out.db_code_ms,
+                                static_cast<unsigned long long>(gas_used));
                     std::fflush(stdout);
                 }
             }

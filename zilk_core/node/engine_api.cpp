@@ -495,7 +495,10 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"witness\":" + std::to_string(out.witness_ms) +
                                 ",\"prev_commit\":" + std::to_string(out.commit_ms) +
                                 ",\"ancestors\":" + std::to_string(out.ancestors_ms) +
+                                ",\"senders\":" + std::to_string(out.senders_ms) +
+                                ",\"prewarm\":" + std::to_string(out.prewarm_ms) +
                                 "},\"prefetched\":" + std::to_string(out.prefetched) +
+                                ",\"prewarm_keys\":" + std::to_string(out.prewarm_keys) +
                                 ",\"db\":{\"accounts\":" + std::to_string(out.db_accounts) +
                                 ",\"slots\":" + std::to_string(out.db_slots) +
                                 ",\"codes\":" + std::to_string(out.db_codes) +
