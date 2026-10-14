@@ -2,6 +2,84 @@
 
 Operational notes for the running z6m stack. Newest first.
 
+## 2026-10-14 (evening) — execution 10x: pre-execution warms the read set; mdbx GC damage found
+
+Direction: "execution is too slow, we need 10x the speed" (496 ms median EVM phase).
+
+### Where execution's time went
+
+Per-block read counters on the newPayload line showed ~2,700 flat-state
+lookups per block (accounts ~650, slots ~2,000, code ~350) at 50–90 µs each:
+page-cache misses on the 131 GB flat state, **69 % of execution**. On top,
+every account read also descended the trie (unit 17 stage 3a cross-check,
+~7 random reads each) — now opt-in (`--verify-account-trie`), which alone
+took execution from 496 to 252 ms.
+
+### Speculative pre-execution (commit `961a25c4`)
+
+Which keys a block reads is unknown until it runs, so it runs first:
+`--prewarm-threads` (16) workers each take a read snapshot, their own
+DirectState and EVM, and execute a share of the transactions against the
+parent state (one sender's transactions on one worker, in order, so nonces
+chain), discarding the results. The real serial execution then finds its
+rows in memory, and the speculative read set's trie paths are prefetched
+while it runs. Senders are recovered in parallel beforehand.
+
+Offline harness (second z6m_node on the SATA copy, blocks from Erigon,
+`--catchup-log-every 1`), 54 blocks, median 25 M gas:
+
+| phase | median | p90 |
+|---|---|---|
+| sender recovery (parallel) | 4 ms | 5 |
+| speculative pre-execution | 101 ms | 176 |
+| **real execution** | **27 ms** (1.1 ms per M gas; DB wait 0–2 ms) | 53 |
+| trie-path prefetch (remaining) | 116 ms | 259 |
+| root fold | 16 ms | 29 |
+| witness | 12 ms | 22 |
+| critical path | **286 ms** | 539 |
+
+Execution itself: 496 → 27 ms, ~18x. The critical path is now the two
+parallel read phases (speculation and trie prefetch), both drive-bound and
+lower on the live NVMe (live catch-up line: pre 59, exec 35, pf 65, root 21,
+wit 16 ms).
+
+### The stall: a damaged mdbx garbage-collection record
+
+Two blocks (26,190,895, later 26,191,048) failed to commit with "db corrupt",
+every retry alike, and the node sat there. With mdbx's own error log routed
+to ours: `page_alloc_slowpath: unable alloc 873 pages … err -30796` — the
+block's ~3.5 MB undo record needs ~900 contiguous pages; mdbx scanned the
+free list (1.22 M pages of GC records) for a run and hit one GC record whose
+page list is out of order (`mdbx_chk -c -d -vv`: `entry #145365: bad
+sequence (253662543 < [698].253664566)`), which it reports as
+MDBX_CORRUPTED. Small allocations never scan that deep, so everything else
+kept working. txn#145365 is ~7,000 transactions back — around the first
+2,770-block range apply with the pre-sorted-write binary and its 17 GB of
+synchronous spills; libmdbx is v0.12.9 (2024-03).
+
+Mitigation in (commit `6b29a6f2`): `--mdbx-augment-limit` (default 65,536
+pages) sets `MDBX_opt_rp_augment_limit`, so a large value stops scanning
+after 256 MB of free pages and goes to the end of the file instead of
+reaching the damaged record. The record stays until the database is
+compacted (`mdbx_copy -c`, ~1 TB, offline) or rebuilt from a snapshot.
+`ethnode/bin/mdbx_chk` (built from the vendored sources) checks GC in ~1 s
+with `-c -d -v`. Consider upgrading libmdbx.
+
+### engine_getPayloadBodiesBy{Hash,Range}V1 (commit `ab7aef21`)
+
+Lighthouse keeps only blinded blocks once an epoch is finalized and asks the
+EL for bodies to rebuild payloads; without it a restart gap longer than the
+unfinalized window (~13 min) needed Erigon. z6m now keeps block bodies for
+the retention window (`bodies` table, by hash) and serves both methods.
+Restart Lighthouse after deploying (it caches capabilities).
+
+### Erigon
+
+Started again for the harness and to close the stall's gap (`CL=external
+./run-erigon.sh` + `./run-lighthouse.sh`; it needs its Lighthouse to sync,
+and p2p peers took ~10 min to come back). To be stopped again once z6m is at
+tip.
+
 ## 2026-10-14 (later) — tip path off the disk: prefetch + async commit; Erigon off
 
 Direction: the disk must not be used during witness generation; commits go
