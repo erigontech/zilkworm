@@ -58,3 +58,6 @@ add_executable(z6m_dbstat "dbstat.cpp")
 target_link_libraries(
   z6m_dbstat PRIVATE ${ZILK_REPLAY_LIBS} nlohmann_json::nlohmann_json
 )
+
+add_executable(z6m_dbcopy "dbcopy.cpp")
+target_link_libraries(z6m_dbcopy PRIVATE ${ZILK_REPLAY_LIBS})

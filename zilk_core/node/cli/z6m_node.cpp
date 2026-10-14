@@ -214,7 +214,9 @@ void usage() {
         "                         memory (default 16; 0 = off)\n"
         "  --mdbx-augment-limit <pages>\n"
         "                         how far mdbx scans its free list for a contiguous\n"
-        "                         run before growing the file (default 65536)\n"
+        "                         run before growing the file (default 8192)\n"
+        "  --mdbx-fifo            reclaim oldest-freed pages first (mdbx default)\n"
+        "                         instead of newest-first (MDBX_LIFORECLAIM)\n"
         "  --sync-commit          commit each block before answering VALID, instead\n"
         "                         of on a background thread (the default)\n"
         "  --verify-account-trie  cross-check every account read against the trie\n"
@@ -244,7 +246,8 @@ int main(int argc, char** argv) {
     uint64_t catchup_range = 2048, catchup_threshold = 64;
     unsigned prefetch_threads = 16;
     unsigned prewarm_threads = 16;
-    size_t mdbx_augment_limit = 1u << 16;  // 256 MB of free pages per allocation scan
+    size_t mdbx_augment_limit = 8192;  // 32 MB of free pages per allocation scan
+    bool mdbx_lifo = true;
     uint64_t catchup_log_every = 50;
     bool sync_commit = false;
     bool verify_account_trie = false;
@@ -282,6 +285,7 @@ int main(int argc, char** argv) {
         else if (a == "--prefetch-threads") prefetch_threads = static_cast<unsigned>(std::stoul(next("--prefetch-threads")));
         else if (a == "--sync-commit") sync_commit = true;
         else if (a == "--mdbx-augment-limit") mdbx_augment_limit = std::stoull(next("--mdbx-augment-limit"));
+        else if (a == "--mdbx-fifo") mdbx_lifo = false;
         else if (a == "--prewarm-threads") prewarm_threads = static_cast<unsigned>(std::stoul(next("--prewarm-threads")));
         else if (a == "--catchup-log-every") catchup_log_every = std::stoull(next("--catchup-log-every"));
         else if (a == "--verify-account-trie") verify_account_trie = true;
@@ -322,6 +326,7 @@ int main(int argc, char** argv) {
     // pages covers a 2048-block mainnet range in memory.
     if (!catchup_erigon.empty()) dbo.dirty_pages_limit = 4u << 20;
     dbo.rp_augment_limit = mdbx_augment_limit;
+    dbo.lifo_reclaim = mdbx_lifo;
     auto db = HostDb::open(db_path, dbo);
     if (!db) {
         std::fprintf(stderr, "cannot open %s\n", db_path.c_str());

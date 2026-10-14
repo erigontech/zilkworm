@@ -42,6 +42,10 @@ class HostDb {
         //! large commit into MDBX_CORRUPTED (2026-10-14). A small limit
         //! keeps large values at the end of the file and the scan shallow.
         size_t rp_augment_limit{0};
+        //! MDBX_LIFORECLAIM: reuse the most recently freed pages first, so the
+        //! allocator's scan starts from the newest garbage-collection records
+        //! and, with rp_augment_limit, never reaches an old damaged one.
+        bool lifo_reclaim{false};
         uint32_t sync_every{64};   // blocks between explicit mdbx_env_sync
         uint32_t retention{512};   // blocks of undo + witness + headers + GC delay
         bool read_ahead{false};    // on only for unit 09's full scans

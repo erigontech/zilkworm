@@ -299,6 +299,7 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
         // A crash costs re-execution of at most sync_every blocks, which the
         // canonical head and the undo journal make recoverable.
         flags |= MDBX_SAFE_NOSYNC;
+        if (opts.lifo_reclaim) flags |= MDBX_LIFORECLAIM;
     }
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
