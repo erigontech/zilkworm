@@ -114,6 +114,8 @@ class HostDb {
     std::optional<std::pair<evmc::bytes32, ByteView>>
     get_node_at(const Txn&, const evmc::bytes32& owner, std::span<const uint8_t> path) const;
     std::optional<Bytes> get_header_rlp(const Txn&, uint64_t block_num) const;
+    //! Body RLP of a block inside the retention window, by block hash.
+    std::optional<Bytes> get_body_rlp(const Txn&, const evmc::bytes32& hash) const;
     std::optional<evmc::bytes32> get_canonical(const Txn&, uint64_t block_num) const;
 
     //! The height of a block by its hash, if it is a canonical block still inside
@@ -261,6 +263,7 @@ class HostDb {
     MDBX_dbi nodes_{0};
     MDBX_dbi nodes_p_{0};  //!< path-keyed, unit 17
     MDBX_dbi headers_{0};
+    MDBX_dbi bodies_{0};    //!< block hash -> body RLP, retention window
     MDBX_dbi canonical_{0};
     MDBX_dbi hash2num_{0};  //!< canonical block hash -> height, over the unwind window
     MDBX_dbi undo_{0};

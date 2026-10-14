@@ -25,6 +25,7 @@
 #include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/write_set.hpp>
+#include <zilk_core/print.hpp>
 
 namespace zilkworm::host {
 
@@ -384,6 +385,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.acc_trie_unresolved = ta.missing_node + ta.malformed;
         }
         ws.undo = project_undo(recorder_, ws);
+        silkworm::rlp::encode(ws.body_rlp, static_cast<const silkworm::BlockBody&>(block));
         out.writeset_ms = ms_since(t_ws);
         const auto t_wit = clock::now();
 
@@ -431,6 +433,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 [this, ws = std::move(ws), wit = std::move(pending_witness_), number]() mutable {
                     if (auto r = commit_now(ws, std::move(wit), number); !r) {
                         commit_err_ = r.error();
+                        sys_println(std::string{"{\"commit_failed\":{\"block\":"} +
+                                    std::to_string(number) + ",\"error\":\"" +
+                                    to_string(r.error()) + "\"}}");
                     }
                 });
             pending_witness_.clear();

@@ -383,7 +383,9 @@ std::string EngineApi::handle(std::string_view body) {
             // historical /eth/v2/beacon/blocks/{slot} request failed with a 500
             // instead of returning a block. A capability list is a promise.
             json caps = json::array({"engine_newPayloadV3", "engine_newPayloadV4",
-                                     "engine_forkchoiceUpdatedV3"});
+                                     "engine_forkchoiceUpdatedV3",
+                                     "engine_getPayloadBodiesByHashV1",
+                                     "engine_getPayloadBodiesByRangeV1"});
             // getBlobs is a promise we can keep only when a passthrough target is
             // configured (see the note above about advertising what is real).
             if (!blobs_host_.empty()) {
@@ -394,6 +396,70 @@ std::string EngineApi::handle(std::string_view body) {
         }
         if ((m == "engine_getBlobsV1" || m == "engine_getBlobsV2") && !blobs_host_.empty()) {
             return get_blobs_passthrough(id, m, params);
+        }
+        // Payload bodies for the retention window, from the bodies table. The
+        // CL keeps only blinded blocks once an epoch is finalized and rebuilds
+        // the execution payload from these when asked for the block; without
+        // them a restart gap longer than the unfinalized window could only be
+        // closed by another EL. Database reads only: no pipeline lock, and a
+        // block whose background commit has not landed yet reads as unknown.
+        if (m == "engine_getPayloadBodiesByHashV1" || m == "engine_getPayloadBodiesByRangeV1") {
+            auto rt = db_.begin_read();
+            if (!rt) return rpc_error(id, -32000, "database unavailable");
+            auto body_json = [&](const evmc::bytes32& h) -> json {
+                auto rlp = db_.get_body_rlp(*rt, h);
+                if (!rlp) return nullptr;
+                silkworm::BlockBody bb;
+                silkworm::ByteView v{*rlp};
+                if (!silkworm::rlp::decode(v, bb)) return nullptr;
+                json txs = json::array();
+                for (const auto& t : bb.transactions) {
+                    Bytes b;
+                    silkworm::rlp::encode(b, t, /*wrap_eip2718_into_string=*/false);
+                    txs.push_back("0x" + silkworm::to_hex(b));
+                }
+                json out{{"transactions", std::move(txs)}};
+                if (bb.withdrawals) {
+                    json ws = json::array();
+                    for (const auto& w : *bb.withdrawals) {
+                        ws.push_back({{"index", hex_of(w.index)},
+                                      {"validatorIndex", hex_of(w.validator_index)},
+                                      {"address", "0x" + silkworm::to_hex(silkworm::ByteView{w.address.bytes, 20})},
+                                      {"amount", hex_of(w.amount)}});
+                    }
+                    out["withdrawals"] = std::move(ws);
+                } else {
+                    out["withdrawals"] = nullptr;
+                }
+                return out;
+            };
+            json result = json::array();
+            if (m == "engine_getPayloadBodiesByHashV1") {
+                if (!params.is_array() || params.empty() || !params[0].is_array()) {
+                    return rpc_error(id, -32602, "invalid params");
+                }
+                if (params[0].size() > 1024) return rpc_error(id, -38004, "too large request");
+                for (const auto& hj : params[0]) {
+                    auto h = hex_hash(hj);
+                    result.push_back(h ? body_json(*h) : json(nullptr));
+                }
+            } else {
+                if (!params.is_array() || params.size() < 2) return rpc_error(id, -32602, "invalid params");
+                auto start = hex_u64(params[0]);
+                auto count = hex_u64(params[1]);
+                if (!start || !count || *start == 0 || *count == 0) {
+                    return rpc_error(id, -32602, "invalid params");
+                }
+                if (*count > 1024) return rpc_error(id, -38004, "too large request");
+                for (uint64_t n = *start; n < *start + *count; ++n) {
+                    auto h = db_.get_canonical(*rt, n);
+                    result.push_back(h ? body_json(*h) : json(nullptr));
+                }
+                // Not trailing nulls past what we have: the spec wants the list
+                // cut at the last known block.
+                while (!result.empty() && result.back().is_null()) result.erase(result.end() - 1);
+            }
+            return rpc_ok(id, std::move(result));
         }
         if (m == "eth_chainId") return rpc_ok(id, hex_of(chain_.chain_id));
         if (m == "eth_syncing") return rpc_ok(id, false);

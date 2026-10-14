@@ -310,6 +310,7 @@ Result<void> HostDb::open_dbis() {
     // point -- writes overwrite instead of accumulating (unit 17 §17.7).
     if (rc == MDBX_SUCCESS) rc = dbi("nodes_p", MDBX_DB_DEFAULTS, nodes_p_);
     if (rc == MDBX_SUCCESS) rc = dbi("headers", MDBX_DB_DEFAULTS, headers_);
+    if (rc == MDBX_SUCCESS) rc = dbi("bodies", MDBX_DB_DEFAULTS, bodies_);
     if (rc == MDBX_SUCCESS) rc = dbi("canonical", MDBX_DB_DEFAULTS, canonical_);
     if (rc == MDBX_SUCCESS) rc = dbi("hash2num", MDBX_DB_DEFAULTS, hash2num_);
     if (rc == MDBX_SUCCESS) rc = dbi("undo", MDBX_DB_DEFAULTS, undo_);
@@ -656,6 +657,13 @@ Result<void> HostDb::put_header(Txn& t, uint64_t n, ByteView rlp) {
     return {};
 }
 
+std::optional<Bytes> HostDb::get_body_rlp(const Txn& t, const evmc::bytes32& h) const {
+    MDBX_val k = val(h.bytes, 32), v{};
+    if (mdbx_get(t.raw(), bodies_, &k, &v) != MDBX_SUCCESS) return std::nullopt;
+    const ByteView dv = view(v);
+    return Bytes{dv.begin(), dv.end()};
+}
+
 Result<void> HostDb::put_canonical(Txn& t, uint64_t n, const evmc::bytes32& h) {
     uint8_t kb[8];
     put_be64(n, kb);
@@ -875,7 +883,7 @@ std::vector<std::pair<std::string, HostDb::TableStat>> HostDb::table_stats(const
     const std::pair<const char*, MDBX_dbi> tables[] = {
         {"accounts", accounts_}, {"storage", storage_},     {"code", code_},
         {"nodes", nodes_},       {"nodes_p", nodes_p_},     {"headers", headers_},
-        {"canonical", canonical_}, {"hash2num", hash2num_}, {"undo", undo_},
+        {"canonical", canonical_}, {"hash2num", hash2num_}, {"undo", undo_}, {"bodies", bodies_},
         {"witness", witness_},   {"gc", gc_},               {"meta", meta_},
     };
     std::vector<std::pair<std::string, TableStat>> out;
@@ -1102,6 +1110,12 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
             return std::unexpected(map_err(rc));
         }
     }
+    if (!s.body_rlp.empty()) {
+        MDBX_val k = val(s.block_hash.bytes, 32), v = val(ByteView{s.body_rlp});
+        if (int rc = mdbx_put(t.raw(), bodies_, &k, &v, MDBX_UPSERT); rc != MDBX_SUCCESS) {
+            return std::unexpected(map_err(rc));
+        }
+    }
 
     // Prune the retention windows. headers stay: BLOCKHASH reaches back 256 and
     // the witness ancestors need them.
@@ -1117,6 +1131,7 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
         if (auto h = get_canonical(t, drop)) {
             MDBX_val hk = val(h->bytes, 32);
             mdbx_del(t.raw(), hash2num_, &hk, nullptr);
+            mdbx_del(t.raw(), bodies_, &hk, nullptr);
         }
         mdbx_del(t.raw(), undo_, &k, nullptr);
         mdbx_del(t.raw(), witness_, &k, nullptr);
@@ -1195,6 +1210,7 @@ Result<void> HostDb::unwind_to(Txn& t, uint64_t target) {
         if (auto h = get_canonical(t, n)) {
             MDBX_val hk = val(h->bytes, 32);
             mdbx_del(t.raw(), hash2num_, &hk, nullptr);
+            mdbx_del(t.raw(), bodies_, &hk, nullptr);
         }
         mdbx_del(t.raw(), undo_, &k, nullptr);
         mdbx_del(t.raw(), witness_, &k, nullptr);

@@ -156,6 +156,10 @@ struct BlockWriteSet {
 
     UndoRecord undo;
     Bytes witness;  // assembled MFBD; empty when over budget (unit 06 §6.5)
+    //! The block body (transactions, ommers, withdrawals) as RLP, kept for
+    //! the retention window so the consensus client can reconstruct the
+    //! execution payloads it has pruned (engine_getPayloadBodiesBy*).
+    Bytes body_rlp;
 };
 
 //! Chain pointers, kept in the `meta` table.
