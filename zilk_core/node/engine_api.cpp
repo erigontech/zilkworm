@@ -494,7 +494,14 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"writeset\":" + std::to_string(out.writeset_ms) +
                                 ",\"witness\":" + std::to_string(out.witness_ms) +
                                 ",\"prev_commit\":" + std::to_string(out.commit_ms) +
-                                "},\"prefetched\":" + std::to_string(out.prefetched) + "}");
+                                ",\"ancestors\":" + std::to_string(out.ancestors_ms) +
+                                "},\"prefetched\":" + std::to_string(out.prefetched) +
+                                ",\"db\":{\"accounts\":" + std::to_string(out.db_accounts) +
+                                ",\"slots\":" + std::to_string(out.db_slots) +
+                                ",\"codes\":" + std::to_string(out.db_codes) +
+                                ",\"account_ms\":" + std::to_string(out.db_account_ms) +
+                                ",\"slot_ms\":" + std::to_string(out.db_slot_ms) +
+                                ",\"code_ms\":" + std::to_string(out.db_code_ms) + "}}");
                     return rpc_ok(id, payload_status("VALID", claimed));
                 }
                 case BlockPipeline::Outcome::Status::kInvalid:

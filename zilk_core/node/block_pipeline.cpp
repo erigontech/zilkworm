@@ -115,10 +115,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
 
         recorder_.reset();
         sink_.reset();
-        const auto t_exec = clock::now();
 
         // Every value the recorder sees is as of the parent block.
-        DbHostBackend backend{db_, *w};
+        DbHostBackend backend{db_, *w, cfg_.verify_account_trie};
 
         auto empty_blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
         ::zilkworm::DirectState state{
@@ -131,6 +130,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         state.attach_host(backend, recorder_);
 
         // Ancestors, for BLOCKHASH and for check_root's prev-root lookup.
+        const auto t_anc = clock::now();
         std::vector<BlockHeader> ancestors;
         const uint64_t first =
             block.header.number > cfg_.ancestors ? block.header.number - cfg_.ancestors : 1;
@@ -149,6 +149,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             return out;
         }
 
+        out.ancestors_ms = ms_since(t_anc);
+        const auto t_run = clock::now();
         for (const auto& a : cfg_.preload) {
             (void)state.get_balance(a);  // materializes through the DB
         }
@@ -167,7 +169,16 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             return out;  // the write txn rolls back on destruction
         }
 
-        out.exec_ms = ms_since(t_exec);
+        out.exec_ms = ms_since(t_run);
+        {
+            const auto& rs = backend.read_stats();
+            out.db_accounts = rs.accounts;
+            out.db_slots = rs.slots;
+            out.db_codes = rs.codes;
+            out.db_account_ms = static_cast<uint32_t>(rs.account_ns / 1000000);
+            out.db_slot_ms = static_cast<uint32_t>(rs.slot_ns / 1000000);
+            out.db_code_ms = static_cast<uint32_t>(rs.code_ns / 1000000);
+        }
 
         const evmc_revision rev =
             cfg_.chain->revision(block.header.number, block.header.timestamp);

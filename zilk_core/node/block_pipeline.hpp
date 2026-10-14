@@ -66,8 +66,12 @@ class BlockPipeline {
         //! block was waiting for its payload; this block's own commit is still
         //! running when the outcome is returned.
         uint32_t exec_ms{0}, prefetch_ms{0}, root_ms{0}, writeset_ms{0}, witness_ms{0},
-                 commit_ms{0};
+                 commit_ms{0}, ancestors_ms{0};
         size_t prefetched{0};  //!< trie positions the prefetch touched
+        //! Database reads execution issued (unique keys, DirectState dedups)
+        //! and the milliseconds spent waiting for them.
+        size_t db_accounts{0}, db_slots{0}, db_codes{0};
+        uint32_t db_account_ms{0}, db_slot_ms{0}, db_code_ms{0};
     };
 
     struct Config {
@@ -110,6 +114,9 @@ class BlockPipeline {
         //! the page cache, in parallel, between execution and the root fold.
         //! 0 or 1 = no prefetch.
         unsigned prefetch_threads{16};
+        //! Cross-check every account read against the trie (unit 17 stage 3a).
+        //! Diagnostic; costs ~7 random reads per account read. Default off.
+        bool verify_account_trie{false};
         //! Commit the block's write set on a background thread after VALID is
         //! answered, so the payload's latency is execution and the fold, not
         //! the disk. The next block waits for it (mdbx has one writer).

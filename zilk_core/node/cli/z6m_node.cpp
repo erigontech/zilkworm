@@ -211,6 +211,8 @@ void usage() {
         "                         16; 0 = off)\n"
         "  --sync-commit          commit each block before answering VALID, instead\n"
         "                         of on a background thread (the default)\n"
+        "  --verify-account-trie  cross-check every account read against the trie\n"
+        "                         (diagnostic, ~7 extra random reads per account)\n"
         "  --diff-port <n>        serve state diffs to other nodes on this port\n"
         "                         (0 = off, the default)\n"
         "  --diff-addr <ip>       bind address for the diff API (default 127.0.0.1)\n"
@@ -236,6 +238,7 @@ int main(int argc, char** argv) {
     uint64_t catchup_range = 2048, catchup_threshold = 64;
     unsigned prefetch_threads = 16;
     bool sync_commit = false;
+    bool verify_account_trie = false;
     uint16_t diff_port = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -269,6 +272,7 @@ int main(int argc, char** argv) {
         else if (a == "--catchup-dir") catchup_dir = next("--catchup-dir");
         else if (a == "--prefetch-threads") prefetch_threads = static_cast<unsigned>(std::stoul(next("--prefetch-threads")));
         else if (a == "--sync-commit") sync_commit = true;
+        else if (a == "--verify-account-trie") verify_account_trie = true;
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else {
             std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
@@ -337,6 +341,7 @@ int main(int argc, char** argv) {
     pc.witness_dir = std::filesystem::path{db_path}.parent_path() / "witnesses";
     pc.prefetch_threads = prefetch_threads;
     pc.async_commit = !sync_commit;
+    pc.verify_account_trie = verify_account_trie;
     BlockPipeline pipe{**db, pc};
     pipe.refresh_head();
     const auto head = pipe.head();

@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <chrono>
+
 #include <bit>
 #include <string>
 #include <cstring>
@@ -25,11 +27,28 @@ namespace zilkworm::host {
 //! I-11) and therefore what makes the witness and the undo journal correct.
 class DbHostBackend final : public ::zilkworm::HostBackend {
   public:
-    DbHostBackend(const HostDb& db, const HostDb::Txn& txn) noexcept : db_{db}, txn_{txn} {}
+    //! `verify_trie`: unit 17 stage 3a's cross-check -- read every account
+    //! out of the trie as well and compare. Diagnostic only, and expensive: a
+    //! trie descent is ~7 random page reads plus a keccak per account read,
+    //! where the flat row is one. It ran for days with zero disagreements
+    //! and is off by default; the per-block log carries the read counts and
+    //! the time they cost instead.
+    DbHostBackend(const HostDb& db, const HostDb::Txn& txn, bool verify_trie = false) noexcept
+        : db_{db}, txn_{txn}, verify_trie_{verify_trie} {}
+
+    //! What execution asked the database for, and how long it waited.
+    struct ReadStats {
+        size_t accounts{0}, slots{0}, codes{0};
+        uint64_t account_ns{0}, slot_ns{0}, code_ns{0};
+    };
+    const ReadStats& read_stats() const noexcept { return reads_; }
 
     bool get_account(const evmc::address& addr, ::zilkworm::Account& out) const noexcept override {
+        const auto t0 = std::chrono::steady_clock::now();
         const auto row = db_.get_account(txn_, addr);
-        verify_against_trie_(addr, row);
+        if (verify_trie_) verify_against_trie_(addr, row);
+        ++reads_.accounts;
+        reads_.account_ns += static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
         if (!row) return false;
         out = row->to_pod(addr);  // stamps the pre-block leaf RLP (seam A)
         return true;
@@ -55,7 +74,10 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
 
     bool get_storage(const evmc::address& addr, const evmc::bytes32& key,
                      evmc::bytes32& out) const noexcept override {
+        const auto t0 = std::chrono::steady_clock::now();
         const auto v = db_.get_storage(txn_, addr, key);
+        ++reads_.slots;
+        reads_.slot_ns += static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
         if (!v) {
             out = evmc::bytes32{};
             return false;
@@ -65,7 +87,10 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     }
 
     ByteView get_code(const evmc::bytes32& code_hash) const noexcept override {
+        const auto t0 = std::chrono::steady_clock::now();
         const auto c = db_.get_code(txn_, code_hash);
+        ++reads_.codes;
+        reads_.code_ns += static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
         return c ? *c : ByteView{};
     }
 
@@ -135,6 +160,8 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
 
     const HostDb& db_;
     const HostDb::Txn& txn_;
+    bool verify_trie_{false};
+    mutable ReadStats reads_{};
     mutable evmc::bytes32 root_{};
     mutable bool root_loaded_{false};
     mutable TrieAgreement agree_{};
