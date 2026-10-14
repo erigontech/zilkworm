@@ -14,11 +14,14 @@
 // is also compacted. A long read transaction on a live source pins its pages
 // for the duration; the source keeps working and grows by what it writes.
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -35,11 +38,79 @@ double secs(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
+//! Readers that walk 2-byte key-prefix ranges of a table a bounded window
+//! ahead of the writer's own walk, touching the leaf pages so the writer finds
+//! them in the page cache. A single cursor walk is one random 4 KB read per
+//! leaf at queue depth 1 (measured ~11 MB/s on the code table); sixteen walks
+//! at once use the drive. Nothing is buffered.
+class RangeWarmers {
+  public:
+    RangeWarmers(MDBX_env* env, const std::string& table, unsigned threads, unsigned window)
+        : env_{env}, table_{table}, window_{window} {
+        for (unsigned t = 0; t < threads; ++t) readers_.emplace_back([this] { run(); });
+    }
+    ~RangeWarmers() { finish(); }
+    void advance(unsigned prefix) noexcept { limit_.store(std::min(65536u, prefix + window_)); }
+    void finish() {
+        limit_.store(65536);
+        for (auto& r : readers_) if (r.joinable()) r.join();
+        readers_.clear();
+    }
+    unsigned long long pages() const noexcept { return rows_.load(); }
+
+  private:
+    void run() {
+        MDBX_txn* txn = nullptr;
+        if (mdbx_txn_begin(env_, nullptr, MDBX_TXN_RDONLY, &txn) != MDBX_SUCCESS) return;
+        MDBX_dbi dbi = 0;
+        if (mdbx_dbi_open(txn, table_.c_str(), MDBX_DB_ACCEDE, &dbi) != MDBX_SUCCESS) {
+            mdbx_txn_abort(txn);
+            return;
+        }
+        MDBX_cursor* c = nullptr;
+        if (mdbx_cursor_open(txn, dbi, &c) != MDBX_SUCCESS) {
+            mdbx_txn_abort(txn);
+            return;
+        }
+        unsigned long long mine = 0;
+        for (;;) {
+            unsigned p = next_.load();
+            if (p >= 65536) break;
+            if (p >= limit_.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
+            if (!next_.compare_exchange_weak(p, p + 1)) continue;
+            uint8_t lo[2] = {static_cast<uint8_t>(p >> 8), static_cast<uint8_t>(p & 0xFF)};
+            MDBX_val k{lo, 2}, v{};
+            int rc = mdbx_cursor_get(c, &k, &v, MDBX_SET_RANGE);
+            while (rc == MDBX_SUCCESS) {
+                const auto* kb = static_cast<const uint8_t*>(k.iov_base);
+                if (k.iov_len < 2 || kb[0] != lo[0] || kb[1] != lo[1]) break;
+                ++mine;
+                rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT);
+            }
+        }
+        rows_.fetch_add(mine);
+        mdbx_cursor_close(c);
+        mdbx_txn_abort(txn);
+    }
+
+    MDBX_env* env_;
+    std::string table_;
+    unsigned window_;
+    std::atomic<unsigned> next_{0}, limit_{0};
+    std::atomic<unsigned long long> rows_{0};
+    std::vector<std::thread> readers_;
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string src, dst;
     size_t commit_mb = 1024;
+    unsigned warm_threads = 16, warm_window = 64;
+    std::string only;  // copy just this table (testing)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -49,6 +120,9 @@ int main(int argc, char** argv) {
         if (a == "--src") src = next();
         else if (a == "--dst") dst = next();
         else if (a == "--commit-mb") commit_mb = std::stoull(next());
+        else if (a == "--warm-threads") warm_threads = static_cast<unsigned>(std::stoul(next()));
+        else if (a == "--warm-window") warm_window = static_cast<unsigned>(std::stoul(next()));
+        else if (a == "--only") only = next();
         else { std::fprintf(stderr, "usage: z6m_dbcopy --src <path> --dst <path> [--commit-mb <n>]\n"); return 2; }
     }
     if (src.empty() || dst.empty()) {
@@ -102,6 +176,7 @@ int main(int argc, char** argv) {
     const auto t_all = std::chrono::steady_clock::now();
     unsigned long long total_rows = 0, total_bytes = 0;
     for (const auto& name : names) {
+        if (!only.empty() && name != only) continue;
         MDBX_dbi sdbi = 0;
         rc = mdbx_dbi_open(st, name.c_str(), MDBX_DB_ACCEDE, &sdbi);
         if (rc != MDBX_SUCCESS) return die(("src dbi " + name).c_str(), rc);
@@ -121,11 +196,31 @@ int main(int argc, char** argv) {
         rc = mdbx_cursor_open(st, sdbi, &c);
         if (rc != MDBX_SUCCESS) return die(("src cursor " + name).c_str(), rc);
         const auto t0 = std::chrono::steady_clock::now();
+        MDBX_stat stt{};
+        mdbx_dbi_stat(st, sdbi, &stt, sizeof stt);
+        std::unique_ptr<RangeWarmers> warm;
+        if (warm_threads > 1 && stt.ms_entries > 1000000) {
+            warm = std::make_unique<RangeWarmers>(se, name, warm_threads, warm_window);
+        }
+        unsigned cur_prefix = 0;
         unsigned long long rows = 0, bytes = 0, since_commit = 0;
         MDBX_val k{}, v{};
-        const MDBX_put_flags_t pf = static_cast<MDBX_put_flags_t>(dup ? (MDBX_APPEND | MDBX_APPENDDUP) : MDBX_APPEND);
+        // APPEND for plain tables only. MDBX_APPENDDUP on a large dupsort table
+        // produced a leaf page with keys out of order (mdbx_chk on the hoodi
+        // copy: "corrupted leaf-page, node[23] key wrong order", mod-txnid of
+        // the copy's own commit) with libmdbx 0.12.9; plain upserts in sorted
+        // order are nearly as fast and go through the checked insert path.
+        const MDBX_put_flags_t pf = static_cast<MDBX_put_flags_t>(dup ? MDBX_UPSERT : MDBX_APPEND);
         for (rc = mdbx_cursor_get(c, &k, &v, MDBX_FIRST); rc == MDBX_SUCCESS;
              rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT)) {
+            if (warm && k.iov_len >= 2) {
+                const auto* kb = static_cast<const uint8_t*>(k.iov_base);
+                const unsigned p = (static_cast<unsigned>(kb[0]) << 8) | kb[1];
+                if (p != cur_prefix) {
+                    cur_prefix = p;
+                    warm->advance(p);
+                }
+            }
             MDBX_val kk = k, vv = v;
             int prc = mdbx_put(dt, ddbi, &kk, &vv, pf);
             if (prc != MDBX_SUCCESS) return die(("put " + name).c_str(), prc);
@@ -144,6 +239,7 @@ int main(int argc, char** argv) {
             }
         }
         if (rc != MDBX_NOTFOUND) return die(("walk " + name).c_str(), rc);
+        if (warm) warm->finish();
         mdbx_cursor_close(c);
         rc = mdbx_txn_commit(dt);
         if (rc != MDBX_SUCCESS) return die("dst commit", rc);
