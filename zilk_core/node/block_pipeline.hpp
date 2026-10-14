@@ -6,9 +6,12 @@
 
 #pragma once
 
+#include <atomic>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <thread>
 #include <vector>
 #include <string>
 
@@ -58,6 +61,13 @@ class BlockPipeline {
         size_t acc_trie_unresolved{0};
         //! Rows a path-keyed store writes (one per position) vs distinct hashes.
         size_t node_positions{0};
+        //! Where the block's wall time went, in milliseconds. `commit_ms` is
+        //! the PREVIOUS block's commit, which ran in the background while this
+        //! block was waiting for its payload; this block's own commit is still
+        //! running when the outcome is returned.
+        uint32_t exec_ms{0}, prefetch_ms{0}, root_ms{0}, writeset_ms{0}, witness_ms{0},
+                 commit_ms{0};
+        size_t prefetched{0};  //!< trie positions the prefetch touched
     };
 
     struct Config {
@@ -95,9 +105,19 @@ class BlockPipeline {
         //! correctness one.
         size_t keep_witness{0};
         std::filesystem::path witness_dir;  //!< where the rolling dump lives
+
+        //! Readers that pull the trie paths of the block's touched keys into
+        //! the page cache, in parallel, between execution and the root fold.
+        //! 0 or 1 = no prefetch.
+        unsigned prefetch_threads{16};
+        //! Commit the block's write set on a background thread after VALID is
+        //! answered, so the payload's latency is execution and the fold, not
+        //! the disk. The next block waits for it (mdbx has one writer).
+        bool async_commit{true};
     };
 
     BlockPipeline(HostDb& db, Config cfg);
+    ~BlockPipeline();
 
     //! Execute one block and, if it is valid, commit it. Called from one thread
     //! only. Never throws: anything escaping execution becomes
@@ -113,6 +133,14 @@ class BlockPipeline {
     HeadInfo head() const noexcept { return head_; }
     void refresh_head();
 
+    //! Wait for a background commit, if one is running. Anything that opens
+    //! a write transaction on the database -- unwind, apply_diff -- must call
+    //! this first, and anything reading the database that expects it to be at
+    //! head(). Returns the commit's error if it failed; the pipeline's head is
+    //! then re-read from the database (the block that failed to commit is not
+    //! there, and the CL will send it again).
+    Result<void> sync();
+
     //! The witness for `block`, when retained in memory (keep_witness > 0).
     //! Empty otherwise -- then witnesses live in the db's witness table.
     std::optional<Bytes> witness(uint64_t block) const;
@@ -127,6 +155,16 @@ class BlockPipeline {
     CollectingNodeSink sink_;
     std::unique_ptr<WitnessStore> witness_store_;  //!< set when keep_witness > 0
     Bytes pending_witness_;  //!< carries a block's witness across its commit, within execute()
+
+    //! Background commit state. commit_ holds the thread for the block whose
+    //! write set is being committed; commit_err_ its failure, if any;
+    //! last_commit_ms_ how long the last one took.
+    std::thread commit_;
+    std::optional<Error> commit_err_;
+    std::atomic<uint32_t> last_commit_ms_{0};
+
+    //! Commit one write set in the calling thread; records witness and timing.
+    Result<void> commit_now(const BlockWriteSet& ws, Bytes witness, uint64_t number);
 };
 
 }  // namespace zilkworm::host

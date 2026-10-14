@@ -3,6 +3,8 @@
 
 #include "block_pipeline.hpp"
 
+#include <bit>
+#include <chrono>
 #include <cstdio>
 
 #include <magic_enum/magic_enum.hpp>
@@ -15,6 +17,7 @@
 #include <zilk_core/dev/root_checker.hpp>
 #include <zilk_core/node/bundle_assembler.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
+#include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/write_set.hpp>
 
 namespace zilkworm::host {
@@ -27,8 +30,37 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg) : db_{db}, cfg_{std::move(c
     }
 }
 
+BlockPipeline::~BlockPipeline() {
+    if (commit_.joinable()) commit_.join();
+}
+
 std::optional<Bytes> BlockPipeline::witness(uint64_t block) const {
     return witness_store_ ? witness_store_->get(block) : std::nullopt;
+}
+
+Result<void> BlockPipeline::sync() {
+    if (commit_.joinable()) commit_.join();
+    if (commit_err_) {
+        const Error e = *commit_err_;
+        commit_err_.reset();
+        refresh_head();  // the database is the truth; the failed block is not in it
+        return std::unexpected(e);
+    }
+    return {};
+}
+
+Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, Bytes witness, uint64_t number) {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto w = db_.begin_write();
+    if (!w) return std::unexpected(w.error());
+    if (auto r = db_.commit_block(*w, ws); !r) return r;
+    if (auto r = w->commit(); !r) return std::unexpected(r.error());
+    // Only after the block is durably committed: a witness for a block that
+    // did not land would be servable for a state that never existed.
+    if (witness_store_ && !witness.empty()) witness_store_->put(number, std::move(witness));
+    last_commit_ms_.store(static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count()));
+    return {};
 }
 
 void BlockPipeline::refresh_head() {
@@ -47,7 +79,20 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         out.internal = Error::kBadPayload;
         return out;
     }
+    // The previous block's commit may still be running. It must land before
+    // this block's snapshot is taken (the snapshot has to include it) and
+    // before any write transaction can begin (mdbx has one writer).
+    if (auto r = sync(); !r) {
+        out.status = Outcome::Status::kInternalError;
+        out.internal = r.error();
+        return out;
+    }
     refresh_head();
+    using clock = std::chrono::steady_clock;
+    auto ms_since = [](clock::time_point t) {
+        return static_cast<uint32_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t).count());
+    };
 
     // Step 1. The Engine API contract, not an optimisation: a payload whose
     // parent we do not have is SYNCING, which is exactly what a consensus
@@ -58,7 +103,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
     }
 
     try {
-        auto w = db_.begin_write();
+        // A read snapshot, not a write transaction: nothing is written until
+        // the block has been executed and its root verified, and by then the
+        // write set is self-contained and can be committed by another thread.
+        auto w = db_.begin_read();
         if (!w) {
             out.status = Outcome::Status::kInternalError;
             out.internal = w.error();
@@ -67,9 +115,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
 
         recorder_.reset();
         sink_.reset();
+        const auto t_exec = clock::now();
 
-        // The write transaction doubles as the block's read snapshot, so every
-        // value the recorder sees is as of the parent block.
+        // Every value the recorder sees is as of the parent block.
         DbHostBackend backend{db_, *w};
 
         auto empty_blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
@@ -119,8 +167,38 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             return out;  // the write txn rolls back on destruction
         }
 
+        out.exec_ms = ms_since(t_exec);
+
         const evmc_revision rev =
             cfg_.chain->revision(block.header.number, block.header.timestamp);
+
+        // Between execution and the fold, the touched keys are known and the
+        // fold's trie reads are not yet issued: pull their paths into the page
+        // cache with every core, so the fold -- which is serial -- finds them
+        // in memory. This is what keeps the disk out of witness generation.
+        const auto t_pf = clock::now();
+        if (cfg_.prefetch_threads > 1) {
+            std::vector<prefetch::PathJob> jobs;
+            jobs.reserve(recorder_.accounts().size() * 2);
+            for (const auto& [addr, rec] : recorder_.accounts()) {
+                const auto owner = std::bit_cast<evmc::bytes32>(
+                    ::silkworm::keccak256(ByteView{addr.bytes, 20}));
+                jobs.emplace_back(evmc::bytes32{}, owner);
+                for (const auto& [slot, pre] : rec.slots) {
+                    jobs.emplace_back(owner, std::bit_cast<evmc::bytes32>(
+                                                 ::silkworm::keccak256(ByteView{slot.bytes, 32})));
+                }
+            }
+            if (!jobs.empty()) {
+                const size_t n = jobs.size();
+                prefetch::PathPrefetcher pf{db_, std::move(jobs), cfg_.prefetch_threads, n + 1,
+                                            &prefetch::read_path};
+                pf.finish();
+                out.prefetched = pf.positions();
+            }
+        }
+        out.prefetch_ms = ms_since(t_pf);
+        const auto t_root = clock::now();
 
         if (!cfg_.dump_reads_path.empty()) {
             if (std::FILE* f = std::fopen(cfg_.dump_reads_path.c_str(), "w")) {
@@ -162,6 +240,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             return out;
         }
 
+        out.root_ms = ms_since(t_root);
+        const auto t_ws = clock::now();
         auto ws = collect_write_set(state, sink_, rc.computed_storage_roots(), block.header, rev);
         out.nodes_put = ws.nodes_put.size();
         out.nodes_unlinked = ws.nodes_unlink.size();
@@ -182,6 +262,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.acc_trie_unresolved = ta.missing_node + ta.malformed;
         }
         ws.undo = project_undo(recorder_, ws);
+        out.writeset_ms = ms_since(t_ws);
+        const auto t_wit = clock::now();
 
         if (cfg_.emit_witness && !recorder_.over_budget()) {
             Bytes genesis_rlp;
@@ -209,27 +291,38 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             }
         }
 
-        if (auto r = db_.commit_block(*w, ws); !r) {
-            out.status = Outcome::Status::kInternalError;
-            out.internal = r.error();
-            return out;
-        }
-        if (auto r = w->commit(); !r) {
-            out.status = Outcome::Status::kInternalError;
-            out.internal = r.error();
-            return out;
-        }
+        out.witness_ms = ms_since(t_wit);
+        out.commit_ms = last_commit_ms_.load();
+        w->abort();  // the snapshot is no longer needed; free the reader slot
 
-        // Only after the block is durably committed: a witness for a block that
-        // did not land would be servable for a state that never existed.
-        if (witness_store_ && !pending_witness_.empty()) {
-            witness_store_->put(block.header.number, std::move(pending_witness_));
-            pending_witness_.clear();
-        }
-
-        head_.number = block.header.number;
+        const uint64_t number = block.header.number;
+        head_.number = number;
         head_.hash = block.header.hash();
         head_.state_root = res.computed_root;
+
+        if (cfg_.async_commit) {
+            // VALID goes back now; the write set lands in the background. A
+            // crash in between loses this block, which is what SAFE_NOSYNC
+            // already allows: on restart the head is the parent and the CL
+            // sends the block again.
+            commit_ = std::thread(
+                [this, ws = std::move(ws), wit = std::move(pending_witness_), number]() mutable {
+                    if (auto r = commit_now(ws, std::move(wit), number); !r) {
+                        commit_err_ = r.error();
+                    }
+                });
+            pending_witness_.clear();
+        } else {
+            if (auto r = commit_now(ws, std::move(pending_witness_), number); !r) {
+                pending_witness_.clear();
+                refresh_head();
+                out.status = Outcome::Status::kInternalError;
+                out.internal = r.error();
+                return out;
+            }
+            pending_witness_.clear();
+            out.commit_ms = last_commit_ms_.load();
+        }
 
         out.status = Outcome::Status::kValid;
         out.latest_valid_hash = head_.hash;

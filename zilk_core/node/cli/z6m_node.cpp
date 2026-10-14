@@ -206,6 +206,11 @@ void usage() {
         "                         cannot be unwound (default 64)\n"
         "  --catchup-dir <path>   where ranges are materialised\n"
         "                         (default <db>/../catchup)\n"
+        "  --prefetch-threads <n> readers that pull a block's touched trie paths\n"
+        "                         into the page cache before the fold (default\n"
+        "                         16; 0 = off)\n"
+        "  --sync-commit          commit each block before answering VALID, instead\n"
+        "                         of on a background thread (the default)\n"
         "  --diff-port <n>        serve state diffs to other nodes on this port\n"
         "                         (0 = off, the default)\n"
         "  --diff-addr <ip>       bind address for the diff API (default 127.0.0.1)\n"
@@ -229,6 +234,8 @@ int main(int argc, char** argv) {
     std::string catchup, catchup_cl, diff_addr{"127.0.0.1"}, diff_cache, blobs_el;
     std::string catchup_erigon, catchup_dump_bin{"integration-371"}, catchup_dir;
     uint64_t catchup_range = 2048, catchup_threshold = 64;
+    unsigned prefetch_threads = 16;
+    bool sync_commit = false;
     uint16_t diff_port = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -260,6 +267,8 @@ int main(int argc, char** argv) {
         else if (a == "--catchup-range") catchup_range = std::stoull(next("--catchup-range"));
         else if (a == "--catchup-threshold") catchup_threshold = std::stoull(next("--catchup-threshold"));
         else if (a == "--catchup-dir") catchup_dir = next("--catchup-dir");
+        else if (a == "--prefetch-threads") prefetch_threads = static_cast<unsigned>(std::stoul(next("--prefetch-threads")));
+        else if (a == "--sync-commit") sync_commit = true;
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else {
             std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
@@ -326,6 +335,8 @@ int main(int argc, char** argv) {
     pc.emit_witness = emit_witness;
     pc.keep_witness = keep_witness;
     pc.witness_dir = std::filesystem::path{db_path}.parent_path() / "witnesses";
+    pc.prefetch_threads = prefetch_threads;
+    pc.async_commit = !sync_commit;
     BlockPipeline pipe{**db, pc};
     pipe.refresh_head();
     const auto head = pipe.head();

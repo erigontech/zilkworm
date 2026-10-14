@@ -314,6 +314,7 @@ std::optional<evmc::bytes32> EngineApi::wanted_head() {
 
 Result<DiffReport> EngineApi::apply_diff_locked(const std::filesystem::path& prefix) {
     std::lock_guard lk{mu_};
+    if (auto s = pipe_.sync(); !s) return std::unexpected(s.error());
     catching_up_.store(true);
     auto r = apply_diff(db_, prefix);
     pipe_.refresh_head();
@@ -322,6 +323,7 @@ Result<DiffReport> EngineApi::apply_diff_locked(const std::filesystem::path& pre
 }
 
 Result<void> EngineApi::unwind_nolock(uint64_t block) {
+    if (auto s = pipe_.sync(); !s) return s;
     auto txn = db_.begin_write();
     if (!txn) return std::unexpected(txn.error());
     if (auto r = db_.unwind_to(*txn, block); !r) return r;
@@ -336,6 +338,7 @@ Result<void> EngineApi::unwind_locked(uint64_t block) {
 }
 
 bool EngineApi::reorg_to_parent_nolock(const evmc::bytes32& parent_hash) {
+    if (!pipe_.sync()) return false;  // hash2num below reads the database
     const auto head = pipe_.head();
     auto rtxn = db_.begin_read();
     if (!rtxn) return false;
@@ -484,7 +487,14 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"arrival_lag_ms\":" + std::to_string(lag) +
                                 ",\"exec_ms\":" + std::to_string(exec_ms) +
                                 ",\"gas\":" + std::to_string(gas_used) +
-                                ",\"witness_bytes\":" + std::to_string(out.witness_bytes) + "}");
+                                ",\"witness_bytes\":" + std::to_string(out.witness_bytes) +
+                                ",\"ms\":{\"exec\":" + std::to_string(out.exec_ms) +
+                                ",\"prefetch\":" + std::to_string(out.prefetch_ms) +
+                                ",\"root\":" + std::to_string(out.root_ms) +
+                                ",\"writeset\":" + std::to_string(out.writeset_ms) +
+                                ",\"witness\":" + std::to_string(out.witness_ms) +
+                                ",\"prev_commit\":" + std::to_string(out.commit_ms) +
+                                "},\"prefetched\":" + std::to_string(out.prefetched) + "}");
                     return rpc_ok(id, payload_status("VALID", claimed));
                 }
                 case BlockPipeline::Outcome::Status::kInvalid:
