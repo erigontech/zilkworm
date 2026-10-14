@@ -31,8 +31,12 @@ case "$CHAIN" in
     ERIGON_DATADIR="$BASE/data/erigon-hoodi" ;;
   mainnet)
     DB=${DB:-/home/somnath/z6m-state/state.mdbx}   # NVMe (Crucial P3); moved off the SATA 870 for witness-commit latency
-    JWT="$BASE/jwt/jwt.hex"; PORT=8552; CL=127.0.0.1:5052; EL=127.0.0.1:8545
-    DIFF_PORT=${DIFF_PORT:-8571}; BLOBS_EL=${BLOBS_EL:-127.0.0.1:8551}
+    # CL is the Lighthouse that drives z6m (5053), not Erigon's (5052): with
+    # CATCHUP=cl a restart gap is backfilled from it, so z6m runs with Erigon off.
+    JWT="$BASE/jwt/jwt.hex"; PORT=8552; CL=127.0.0.1:5053; EL=127.0.0.1:8545
+    # BLOBS_EL="" (empty) disables the getBlobs passthrough -- required when
+    # Erigon is off; restart lighthouse-z6m afterwards so it re-reads capabilities.
+    DIFF_PORT=${DIFF_PORT:-8571}; BLOBS_EL=${BLOBS_EL-127.0.0.1:8551}
     ERIGON_DATADIR="$BASE/data/erigon" ;;
   *) echo "CHAIN must be hoodi or mainnet" >&2; exit 2 ;;
 esac
@@ -53,6 +57,9 @@ mkdir -p "$BASE/logs"
 HASH_FLAG=""
 [ "${NO_HASH_NODES:-0}" = "1" ] && HASH_FLAG="--no-hash-nodes"
 
+BLOBS_FLAG=""
+[ -n "$BLOBS_EL" ] && BLOBS_FLAG="--blobs-el $BLOBS_EL"
+
 case "$CATCHUP" in
   cl) CATCHUP_FLAG="--catchup-cl $CL" ;;
   # Far behind, --catchup-erigon replays Erigon's state history in ranges
@@ -72,7 +79,7 @@ setsid nohup "$BIN" \
   --authrpc-port "$PORT" \
   --workers 4 \
   --diff-port "$DIFF_PORT" \
-  --blobs-el "$BLOBS_EL" \
+  $BLOBS_FLAG \
   $HASH_FLAG \
   $CATCHUP_FLAG \
   >> "$LOG" 2>&1 &
