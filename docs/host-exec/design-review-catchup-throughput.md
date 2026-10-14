@@ -300,3 +300,15 @@ The 100 blocks/s target is a hardware question from here: a DRAM-backed TLC
 NVMe with ~100 k random 4 KB reads/s and ~1 GB/s sequential writes should
 land in that range with ranges of a few thousand blocks. Measure on the next
 long gap rather than extrapolate further.
+
+## 10. The tip path (same day, later)
+
+The same two moves applied to tip-following (commit `b6704b47`): prefetch the
+touched trie paths in parallel between execution and the fold, and commit on
+a background thread after VALID is answered. Standalone (Erigon off), 33
+mainnet blocks at median 34 M gas: z6m's critical-path time **3.35 s → 0.62 s**
+median (EVM 496 ms, prefetch 57 ms, fold 22 ms, witness 18 ms), block
+timestamp → witness **5.5 s → 2.6 s** median, NVMe utilisation median 0.1 %.
+The per-block trie write that this review set out to remove from catch-up is
+now also off the tip path's latency; it still happens, in the background,
+~100 ms per block. Numbers in the ops log.

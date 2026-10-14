@@ -2,6 +2,55 @@
 
 Operational notes for the running z6m stack. Newest first.
 
+## 2026-10-14 (later) — tip path off the disk: prefetch + async commit; Erigon off
+
+Direction: the disk must not be used during witness generation; commits go
+asynchronous; at tip z6m runs alone and Erigon is switched off.
+
+### What changed (commit `b6704b47`)
+
+- `BlockPipeline::execute` runs on a **read snapshot**; after execution, when
+  the touched keys are known, `--prefetch-threads` (16) readers walk their
+  account- and storage-trie paths into the page cache (`prefetch.hpp`, shared
+  with `apply_diff`), then the serial fold runs from memory.
+- After the root is verified and the write set and witness are built, VALID
+  is answered and **the commit runs on a background thread**. The next block
+  and every write-transaction user (unwind, cache reorg, apply_diff) call
+  `BlockPipeline::sync()` first. A failed background commit surfaces there and
+  the head is re-read from the DB; the CL re-sends. `--sync-commit` restores
+  the old order.
+- `run-z6m-node.sh` mainnet: `CATCHUP=cl` backfills from Lighthouse-3 (5053);
+  `BLOBS_EL=""` disables the getBlobs passthrough. Lighthouse-3 restarted so
+  it re-read the (now smaller) capability set.
+- **Erigon mainnet and Lighthouse-1 stopped** (`./stop.sh`). RAM in use fell
+  from 30 GB to 11 GB; ~50 GB is page cache for z6m. To catch up after a long
+  outage: `CL=external ./run-erigon.sh`, `./run-lighthouse.sh`, then start z6m
+  with `CATCHUP=el` (range mode) and `BLOBS_EL=127.0.0.1:8551`; switch back
+  to `CATCHUP=cl BLOBS_EL=""` at tip and stop them again.
+
+### Measured, standalone, 33 blocks (26,190,769–801, median 34.3 M gas, 9.9 MB MFBD)
+
+| phase (per block) | median | max |
+|---|---|---|
+| EVM execution | **496 ms** | 1,233 |
+| trie-path prefetch (16 threads, ~20 k positions) | 57 ms | 484 |
+| root fold (from memory) | **22 ms** | 44 |
+| witness assembly | 18 ms | 46 |
+| previous block's commit (background) | 108 ms | 1,894 |
+| **z6m total on the payload's critical path** | **616 ms** | 1,720 |
+| payload arrival after block timestamp | 1,935 ms | |
+| **block timestamp → witness** | **2.63 s** (p90 4.17) | 5.22 |
+
+NVMe (`nvme0n1`) during the same 396 s: utilisation **median 0.1 %, mean
+7 %**, 18 seconds above 50 % (the background commits' writeback and the
+prefetch bursts), 2.9 MB/s read, 8.4 MB/s written. The disk is out of the
+witness's critical path: the fold went from a disk walk to 22 ms, and z6m's
+share of the latency from 3.35 s to 0.6 s. What remains is EVM execution
+(~15 ms per M gas) and network arrival, which is now the larger term again.
+
+Earlier today for comparison: z6m share median 3.35 s / 1.56 s, block → witness
+5.48 s / 3.81 s (26-block and 3,000-block windows, Erigon running).
+
 ## 2026-10-14 — catch-up redesigned: range state-diff replay from Erigon
 
 ### Why
