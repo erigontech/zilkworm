@@ -569,12 +569,36 @@ int main(int argc, char** argv) {
                 }
                 const auto& cp = **got;
                 if (cp.parent_hash != h.hash) {
-                    // Lost our place: a reorg, or newPayload advanced the head
-                    // past us. Re-locate rather than guess -- but say so, because
-                    // this one can also mean we are on a branch the CL abandoned
-                    // and nothing here can get us off it.
-                    stall("the next block's parent is not our head (reorg, or the "
-                          "Engine API moved us)", h.number, 2);
+                    // Lost our place. One case we can fix ourselves: our head is
+                    // a fork block (newPayload executed a side-chain block the
+                    // CL then dropped). Ask the CL for the canonical block at
+                    // OUR height; if it is not ours and its parent is a block we
+                    // hold, unwind to that parent and let the loop execute the
+                    // canonical one. Without this the node sat on a dropped
+                    // branch until another execution client was brought up.
+                    bool recovered = false;
+                    if (auto s2 = cl.slot_for_block(h.number); s2 && *s2) {
+                        if (auto got2 = cl.payload_at_slot(**s2); got2 && *got2 &&
+                            (*got2)->number == h.number && (*got2)->block_hash != h.hash) {
+                            auto rtxn = (*db)->begin_read();
+                            std::optional<uint64_t> pnum;
+                            if (rtxn) {
+                                pnum = (*db)->block_number_by_hash(*rtxn, (*got2)->parent_hash);
+                                rtxn->abort();
+                            }
+                            if (pnum && *pnum < h.number) {
+                                std::printf("cl-catchup: our %llu is not the CL's; unwinding to %llu\n",
+                                            static_cast<unsigned long long>(h.number),
+                                            static_cast<unsigned long long>(*pnum));
+                                std::fflush(stdout);
+                                if (engine.unwind_locked(*pnum)) recovered = true;
+                            }
+                        }
+                    }
+                    if (!recovered) {
+                        stall("the next block's parent is not our head (reorg, or the "
+                              "Engine API moved us)", h.number, 2);
+                    }
                     slot = 0;
                     continue;
                 }
