@@ -2,6 +2,28 @@
 
 Operational notes for the running z6m stack. Newest first.
 
+## 2026-10-15 — speed loop and standalone txpool (in progress)
+
+Directive: a 30-iteration loop on execution and witness time, and a
+standalone txpool consistent with z6m. Tracked iteration by iteration in
+`speed-loop.md`; design of the pool in `txpool.md`.
+
+- z6m critical path (payload in → witness in memory): 252 → 121–135 ms median
+  over iterations 1–7 (overlapped trie warming, 32 speculative workers, pool
+  pre-execution between blocks, cached senders, thread pool).
+- Txpool: Erigon standalone sentry (`run-sentry.sh`, DNS discovery + bootnodes
+  as static peers, p2p 30304) → Go feeder `z6m-txfeed` (`run-txfeed.sh`) →
+  z6m `TxPool` validated against z6m's state; ~1,000 txs/min accepted;
+  41–46 % of block transactions are in the pool when the block arrives and
+  36–44 % already pre-executed. getBlobs served from the pool. Pool persisted
+  across restarts (`txpool.dat`).
+- Incidents: a Lighthouse re-sent/fork payload unwound 32 blocks through the
+  cache-reorg path (fixed: already-canonical payload → VALID; cl-catchup
+  unwinds a fork-block head); the first ThreadPool crashed the node (batch
+  lifetime race, and MDBX_BAD_RSLOT when the calling thread helped while
+  holding a read transaction) — both fixed.
+- Erigon was brought up once to close a gap and is stopped again.
+
 ## 2026-10-15 — database rebuilt and swapped; old file stalled on a root mismatch
 
 - `z6m_dbcopy` from the clean SATA copy (head 26,186,967) finished at 03:25:
