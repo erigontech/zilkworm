@@ -7,6 +7,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <cstdio>
@@ -375,16 +376,33 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             std::vector<evmc::bytes32> skip = std::move(skip_prewarm_);
             skip_prewarm_.clear();
             std::sort(skip.begin(), skip.end());
+            // Group by sender (a sender's transactions must stay on one
+            // worker, in order), then balance: longest chains first, each to
+            // the least-loaded worker. Hashing senders to workers put several
+            // long chains on one worker and that worker's cold reads set the
+            // length of the whole pass.
+            std::map<evmc::address, std::vector<size_t>> chains;
             for (size_t i = 0; i < block.transactions.size(); ++i) {
                 if (!skip.empty() && std::binary_search(skip.begin(), skip.end(), block.transactions[i].hash())) {
                     continue;  // the pool already ran it on this head
                 }
                 const auto& snd = block.transactions[i].sender();
                 if (!snd) continue;
-                uint32_t h = 0;
-                std::memcpy(&h, snd->bytes + 16, 4);
-                assign[h % W].push_back(i);
+                chains[*snd].push_back(i);
             }
+            std::vector<std::vector<size_t>*> by_len;
+            by_len.reserve(chains.size());
+            for (auto& [addr, v] : chains) by_len.push_back(&v);
+            std::stable_sort(by_len.begin(), by_len.end(),
+                             [](const auto* a, const auto* b) { return a->size() > b->size(); });
+            std::vector<size_t> load(W, 0);
+            for (auto* chain : by_len) {
+                const unsigned t = static_cast<unsigned>(
+                    std::min_element(load.begin(), load.end()) - load.begin());
+                assign[t].insert(assign[t].end(), chain->begin(), chain->end());
+                load[t] += chain->size();
+            }
+            for (auto& a : assign) std::sort(a.begin(), a.end());  // block order within a worker
             // Iteration 1 of the speed loop: a worker signals when its
             // transactions have run, then goes on to warm the trie paths of
             // what it touched. The real execution starts as soon as every
