@@ -52,3 +52,5 @@ taken in this loop: optimistic parallel execution that reuses the
 speculative pass's results (exec is the largest term), parallel storage-trie
 folds now that the fold reads from the node cache, and a faster node-store
 builder. The DRAM-less QLC NVMe sets the floor of every read phase.
+| 13 | arena-backed MPHF builder (`849cd05f`) | node store 9 ms, total 193 — but the pool had hit its 50 k cap: 11 % pre-executed, 50 pre-warm rounds of 2,048 stale txs interrupted 29 times, prefetch max 3.5 s | window invalidated by the backlog; iteration 14 fixes the pool |
+| 14 | pool expiry (300 blocks) + full nonce re-check every 64 blocks (`dd1d2bd9`); pre-warm rounds of 256, newest-first | — | measured next |

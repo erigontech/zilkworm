@@ -243,19 +243,31 @@ void TxPool::sweep() {
 
 std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head, size_t max) const {
     std::lock_guard lk{mu_};
-    // Senders ordered by the fee of their first pending transaction; within a
-    // sender, nonce order, so speculation does not trip on a gap.
-    std::vector<std::pair<intx::uint256, const std::map<uint64_t, evmc::bytes32>*>> order;
+    // Senders ordered newest-first by when their first pending transaction
+    // was accepted (a fresh transaction is the one most likely in the next
+    // block; an old high-fee one that is still here is probably stuck), then
+    // by fee; within a sender, nonce order, so speculation does not trip on a
+    // gap.
+    struct Key {
+        uint64_t added;
+        intx::uint256 fee;
+        const std::map<uint64_t, evmc::bytes32>* nonces;
+    };
+    std::vector<Key> order;
     order.reserve(by_sender_.size());
     for (const auto& [sender, nonces] : by_sender_) {
         if (nonces.empty()) continue;
         const auto& first = by_hash_.at(nonces.begin()->second);
-        order.emplace_back(first->max_fee, &nonces);
+        if (first->warmed_at == head) continue;  // already done on this head
+        order.push_back({first->added_at, first->max_fee, &nonces});
     }
-    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::sort(order.begin(), order.end(), [](const Key& a, const Key& b) {
+        if (a.added != b.added) return a.added > b.added;
+        return a.fee > b.fee;
+    });
     std::vector<std::shared_ptr<const Entry>> out;
-    for (const auto& [fee, nonces] : order) {
-        for (const auto& [nonce, hash] : *nonces) {
+    for (const auto& k : order) {
+        for (const auto& [nonce, hash] : *k.nonces) {
             const auto& e = by_hash_.at(hash);
             if (e->warmed_at == head) continue;
             out.push_back(e);
