@@ -191,11 +191,18 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // then in memory for the real execution, and the keys they touched
         // give the trie paths to prefetch while it runs.
         const auto t_pre = clock::now();
+        // These outlive the block below: the workers reference them and are
+        // joined only before the fold.
         std::vector<prefetch::PathJob> spec_jobs;
+        std::vector<std::vector<size_t>> assign;
+        std::mutex jobs_mu;
+        std::atomic<unsigned> exec_done{0};
+        std::atomic<size_t> spec_warmed{0};
+        unsigned spawned = 0;
         if (cfg_.prewarm_threads > 1 && block.transactions.size() >= 4) {
             const unsigned W = static_cast<unsigned>(
                 std::min<size_t>(cfg_.prewarm_threads, block.transactions.size()));
-            std::vector<std::vector<size_t>> assign(W);
+            assign.assign(W, {});
             for (size_t i = 0; i < block.transactions.size(); ++i) {
                 const auto& snd = block.transactions[i].sender();
                 if (!snd) continue;
@@ -203,11 +210,22 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 std::memcpy(&h, snd->bytes + 16, 4);
                 assign[h % W].push_back(i);
             }
-            std::mutex jobs_mu;
             std::vector<std::thread> workers;
+            // Iteration 1 of the speed loop: a worker signals when its
+            // transactions have run, then goes on to warm the trie paths of
+            // what it touched. The real execution starts as soon as every
+            // worker has run (its rows are in memory by then) and overlaps
+            // the path warming; the workers are joined only before the fold.
             for (unsigned t = 0; t < W; ++t) {
                 if (assign[t].empty()) continue;
+                ++spawned;
                 workers.emplace_back([&, t] {
+                    struct Done {
+                        std::atomic<unsigned>& c;
+                        bool fired{false};
+                        void fire() { if (!fired) { fired = true; c.fetch_add(1); } }
+                        ~Done() { fire(); }
+                    } done{exec_done};
                     try {
                         auto rt = db_.begin_read();
                         if (!rt) return;
@@ -225,6 +243,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                             silkworm::Receipt r;
                             proc.execute_transaction(block.transactions[i], r);
                         }
+                        done.fire();
                         std::vector<prefetch::PathJob> mine;
                         mine.reserve(rec.accounts().size() * 2);
                         for (const auto& [addr, ar] : rec.accounts()) {
@@ -237,26 +256,31 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                                                                  ByteView{slot.bytes, 32})));
                             }
                         }
-                        std::lock_guard lk{jobs_mu};
-                        spec_jobs.insert(spec_jobs.end(), mine.begin(), mine.end());
+                        {
+                            std::lock_guard lk{jobs_mu};
+                            spec_jobs.insert(spec_jobs.end(), mine.begin(), mine.end());
+                        }
+                        size_t n = 0;
+                        for (const auto& j : mine) n += prefetch::warm_path(db_, *rt, j.first, j.second);
+                        spec_warmed.fetch_add(n);
                     } catch (...) {
                         // Speculation only; nothing to recover.
                     }
                 });
             }
-            for (auto& w2 : workers) w2.join();
+            while (exec_done.load() < spawned) {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+            out.prewarm_ms = ms_since(t_pre);
+            // Joined after the real execution, before the fold.
+            prewarm_workers_ = std::move(workers);
+            spec_warmed_ptr_ = &spec_warmed;
         }
-        out.prewarm_ms = ms_since(t_pre);
+        if (out.prewarm_ms == 0) out.prewarm_ms = ms_since(t_pre);
         out.prewarm_keys = spec_jobs.size();
         // The speculative read set's trie paths are prefetched while the real
         // execution runs; the fold's own prefetch below then only has the
         // difference left to pull.
-        std::unique_ptr<prefetch::PathPrefetcher> spec_pf;
-        if (cfg_.prefetch_threads > 1 && !spec_jobs.empty()) {
-            const size_t n = spec_jobs.size();
-            spec_pf = std::make_unique<prefetch::PathPrefetcher>(
-                db_, std::move(spec_jobs), cfg_.prefetch_threads, n + 1, &prefetch::read_path);
-        }
         const auto t_run = clock::now();
         for (const auto& a : cfg_.preload) {
             (void)state.get_balance(a);  // materializes through the DB
@@ -295,10 +319,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // cache with every core, so the fold -- which is serial -- finds them
         // in memory. This is what keeps the disk out of witness generation.
         const auto t_pf = clock::now();
-        if (spec_pf) {
-            spec_pf->finish();
-            out.prefetched += spec_pf->positions();
-            spec_pf.reset();
+        for (auto& w2 : prewarm_workers_) if (w2.joinable()) w2.join();
+        prewarm_workers_.clear();
+        if (spec_warmed_ptr_) {
+            out.prefetched += spec_warmed_ptr_->load();
+            spec_warmed_ptr_ = nullptr;
         }
         if (cfg_.prefetch_threads > 1) {
             std::vector<prefetch::PathJob> jobs;

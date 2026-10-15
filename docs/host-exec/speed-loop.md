@@ -1,0 +1,13 @@
+# Speed loop — execution and witness time, and a standalone txpool
+
+Started 2026-10-15. Goal: faster execution and witness generation at the tip
+(the ~300 ms from payload arrival to witness in memory), and a standalone
+transaction pool that stays consistent with the z6m node. Each iteration is
+one change and one measurement; medians over ≥20 consecutive mainnet blocks
+unless noted. Baseline at the start (rebuilt database, checker walk loading
+the NVMe): prewarm 66 ms, exec 32, prefetch 100, root 18, witness 14,
+**z6m total 252 ms**.
+
+| # | change | result (median ms) | note |
+|---|---|---|---|
+| 0 | baseline | total 252 (prewarm 66, exec 32, pf 100, root 18, wit 14) | checker walk running |

@@ -174,6 +174,10 @@ class BlockPipeline {
     //! write set is being committed; commit_err_ its failure, if any;
     //! last_commit_ms_ how long the last one took.
     std::thread commit_;
+    //! Speculative workers still warming trie paths while the real execution
+    //! runs; joined before the fold.
+    std::vector<std::thread> prewarm_workers_;
+    std::atomic<size_t>* spec_warmed_ptr_{nullptr};
     std::optional<Error> commit_err_;
     std::atomic<uint32_t> last_commit_ms_{0};
 
