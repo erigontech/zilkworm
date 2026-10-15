@@ -229,13 +229,16 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
     // The previous block's commit may still be running. It must land before
     // this block's snapshot is taken (the snapshot has to include it) and
     // before any write transaction can begin (mdbx has one writer).
+    using clock = std::chrono::steady_clock;
+    const auto t_sync = clock::now();
     if (auto r = sync(); !r) {
         out.status = Outcome::Status::kInternalError;
         out.internal = r.error();
         return out;
     }
     refresh_head();
-    using clock = std::chrono::steady_clock;
+    out.sync_ms = static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t_sync).count());
     auto ms_since = [](clock::time_point t) {
         return static_cast<uint32_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t).count());

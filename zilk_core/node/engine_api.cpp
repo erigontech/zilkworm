@@ -619,6 +619,7 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"prev_commit\":" + std::to_string(out.commit_ms) +
                                 ",\"ancestors\":" + std::to_string(out.ancestors_ms) +
                                 ",\"decode\":" + std::to_string(decode_ms) +
+                                ",\"sync\":" + std::to_string(out.sync_ms) +
                                 ",\"senders\":" + std::to_string(out.senders_ms) +
                                 ",\"prewarm\":" + std::to_string(out.prewarm_ms) +
                                 "},\"prefetched\":" + std::to_string(out.prefetched) +
