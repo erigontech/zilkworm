@@ -75,6 +75,9 @@ class BlockPipeline {
                  pipeline_ms{0}, wit_codes_ms{0}, wit_blob_ms{0}, wit_nodes_ms{0}, wit_rest_ms{0},
                  undo_ms{0}, body_ms{0};
         size_t prewarm_keys{0};  //!< trie paths the speculative pass produced
+        //! Speculated transactions not yet run when the serial execution was
+        //! released (0 = it waited for all of them).
+        size_t spec_left{0};
         size_t prefetched{0};  //!< trie positions the prefetch touched
         size_t node_cache_size{0}, node_cache_hits{0}, node_cache_misses{0};
         uint32_t cache_merge_ms{0};
@@ -130,6 +133,12 @@ class BlockPipeline {
         //! to learn the trie paths to prefetch while the real execution runs.
         //! Results are discarded. 0 or 1 = off.
         unsigned prewarm_threads{16};
+        //! Release the serial execution once this fraction of the speculated
+        //! transactions has run, instead of waiting for the slowest worker;
+        //! the rest keep running alongside it. 1.0 = wait for all.
+        double exec_start_frac{1.0};
+        //! ...or once the speculative pass has run this long (0 = no cap).
+        uint32_t exec_start_cap_ms{0};
         //! Threads for the between-blocks pool pre-execution. Fewer than the
         //! per-block pass: it runs while the node idles and must leave the
         //! drive to the commit thread and to the next payload.

@@ -213,6 +213,10 @@ void usage() {
         "  --prewarm-threads <n>  speculatively execute the block's transactions on\n"
         "                         <n> threads first, to pull its read set into\n"
         "                         memory (default 16; 0 = off)\n"
+        "  --exec-start-frac <f>  start the serial execution once this fraction of\n"
+        "                         the speculated transactions has run (default 1.0)\n"
+        "  --exec-start-cap-ms <n> ...or after the speculation has run <n> ms\n"
+        "                         (default 0 = no cap)\n"
         "  --mdbx-augment-limit <pages>\n"
         "                         how far mdbx scans its free list for a contiguous\n"
         "                         run before growing the file (default 1048576;\n"
@@ -253,6 +257,8 @@ int main(int argc, char** argv) {
     uint64_t catchup_range = 2048, catchup_threshold = 64;
     unsigned prefetch_threads = 16;
     unsigned prewarm_threads = 16;
+    double exec_start_frac = 1.0;
+    uint32_t exec_start_cap_ms = 0;
     unsigned pool_prewarm_threads = 4;
     // mdbx defaults. --mdbx-lifo and a small --mdbx-augment-limit were the
     // workaround for a damaged GC record (2026-10-14/15); on a healthy file
@@ -306,6 +312,8 @@ int main(int argc, char** argv) {
         else if (a == "--mdbx-fifo") mdbx_lifo = false;
         else if (a == "--mdbx-lifo") mdbx_lifo = true;
         else if (a == "--prewarm-threads") prewarm_threads = static_cast<unsigned>(std::stoul(next("--prewarm-threads")));
+        else if (a == "--exec-start-frac") exec_start_frac = std::stod(next("--exec-start-frac"));
+        else if (a == "--exec-start-cap-ms") exec_start_cap_ms = static_cast<uint32_t>(std::stoul(next("--exec-start-cap-ms")));
         else if (a == "--pool-prewarm-threads") pool_prewarm_threads = static_cast<unsigned>(std::stoul(next("--pool-prewarm-threads")));
         else if (a == "--catchup-log-every") catchup_log_every = std::stoull(next("--catchup-log-every"));
         else if (a == "--verify-account-trie") verify_account_trie = true;
@@ -379,6 +387,8 @@ int main(int argc, char** argv) {
     pc.witness_dir = std::filesystem::path{db_path}.parent_path() / "witnesses";
     pc.prefetch_threads = prefetch_threads;
     pc.prewarm_threads = prewarm_threads;
+    pc.exec_start_frac = exec_start_frac;
+    pc.exec_start_cap_ms = exec_start_cap_ms;
     pc.pool_prewarm_threads = pool_prewarm_threads;
     pc.async_commit = !sync_commit;
     std::optional<TxPool> txpool;

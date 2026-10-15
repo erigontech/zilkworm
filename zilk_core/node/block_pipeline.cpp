@@ -348,8 +348,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // reached. The signatures are independent, so recover them first on
         // every core; execution then finds the senders cached.
         const auto t_snd = clock::now();
-        if (block.transactions.size() >= 16) {
-            const unsigned nthreads = std::min<unsigned>(pool_threads_->size(), 16u);
+        // Always, not only for large blocks: the serial execution can now
+        // start while speculative workers still run, and Transaction::sender()
+        // caches its result without a lock -- every sender must be cached
+        // before two threads can reach the same transaction.
+        if (block.transactions.size() >= 2) {
+            const unsigned nthreads = std::min<unsigned>(
+                pool_threads_->size(), std::min<unsigned>(16u, static_cast<unsigned>(block.transactions.size())));
             std::atomic<size_t> next{0};
             pool_threads_->parallel_for(nthreads, [&](unsigned) {
                 for (;;) {
@@ -383,6 +388,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         std::vector<std::vector<size_t>> assign;
         std::mutex jobs_mu;
         std::atomic<unsigned> exec_done{0};
+        std::atomic<size_t> spec_tx_done{0};
+        size_t spec_total = 0;
         std::atomic<size_t> spec_warmed{0};
         unsigned spawned = 0;
         // Nodes the warming threads read go straight into the per-block
@@ -411,7 +418,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             // what it touched. The real execution starts as soon as every
             // worker has run (its rows are in memory by then) and overlaps
             // the path warming; the workers are joined only before the fold.
-            for (unsigned t = 0; t < W; ++t) if (!assign[t].empty()) ++spawned;
+            for (unsigned t = 0; t < W; ++t) {
+                if (!assign[t].empty()) ++spawned;
+                spec_total += assign[t].size();
+            }
             // One launcher thread drives the pool, so the caller can go on to
             // the real execution while the workers are still warming paths.
             auto worker = [&](unsigned t) {
@@ -439,6 +449,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                         for (const size_t i : assign[t]) {
                             silkworm::Receipt r;
                             proc.execute_transaction(block.transactions[i], r);
+                            spec_tx_done.fetch_add(1, std::memory_order_relaxed);
                         }
                         done.fire();
                         std::vector<prefetch::PathJob> mine;
@@ -469,14 +480,25 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             // Every exit from this function must join the launcher: the
             // workers reference this frame's locals.
             launcher_guard.t = &prewarm_launcher_;
-            while (exec_done.load() < spawned) {
+            // Released when every worker has run (the old barrier), or when
+            // enough of the speculated transactions have, or at the cap: the
+            // slowest worker's chain no longer sets the start of the serial
+            // pass, which goes on behind the stragglers.
+            const size_t need = cfg_.exec_start_frac >= 1.0
+                                    ? spec_total
+                                    : static_cast<size_t>(cfg_.exec_start_frac * static_cast<double>(spec_total) + 0.999);
+            while (exec_done.load() < spawned && spec_tx_done.load(std::memory_order_relaxed) < need &&
+                   (cfg_.exec_start_cap_ms == 0 || ms_since(t_pre) < cfg_.exec_start_cap_ms)) {
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
             }
             out.prewarm_ms = ms_since(t_pre);
+            {
+                const size_t done_now = spec_tx_done.load(std::memory_order_relaxed);
+                out.spec_left = exec_done.load() < spawned && done_now < spec_total ? spec_total - done_now : 0;
+            }
             spec_warmed_ptr_ = &spec_warmed;
         }
         if (out.prewarm_ms == 0) out.prewarm_ms = ms_since(t_pre);
-        out.prewarm_keys = spec_jobs.size();
         // The speculative read set's trie paths are prefetched while the real
         // execution runs; the fold's own prefetch below then only has the
         // difference left to pull.
@@ -519,6 +541,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // in memory. This is what keeps the disk out of witness generation.
         const auto t_pf = clock::now();
         if (prewarm_launcher_.joinable()) prewarm_launcher_.join();
+        out.prewarm_keys = spec_jobs.size();  // after the join: workers append under jobs_mu
         if (spec_warmed_ptr_) {
             out.prefetched += spec_warmed_ptr_->load();
             spec_warmed_ptr_ = nullptr;

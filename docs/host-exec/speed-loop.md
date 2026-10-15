@@ -67,3 +67,14 @@ Payload in → witness in memory: **252 → 100 ms** median, p90 136, max 220
 execution (32 ms), the speculative pass for transactions the pool never saw
 (22 ms), the witness (14 ms, node-store MPHF 6), the fold (11 ms), and
 decode/parse/senders (5 ms). The next lever is `design-parallel-execution.md`.
+
+## Architectural loop (iterations 19-33), started 2026-10-15 16:20
+
+Second loop, at the user's request: architectural ideas, haiku subagents to test
+them, one measured change at a time. Reference window just before it (iteration
+18 build, 32 blocks at 28.1 M gas): total **110** (p90 166), prewarm 27, exec 35,
+prewarm+exec 62, prefetch 4, root 12, witness 14, 3.89 ms per M gas.
+
+| # | change | result (median ms) | note |
+|---|---|---|---|
+| 19 | serial execution released when 90 % of the speculated transactions have run or after 15 ms, instead of waiting for the slowest worker (`--exec-start-frac`, `--exec-start-cap-ms`); senders now always recovered before speculation (sender() caches without a lock); prewarm key count read after the join | total 125 (p90 177) at 33.5 M gas, 3.66 ms per M gas; prewarm 15 (capped), exec **47** (p90 78), prewarm+exec 61, prefetch 11 (p90 52) | released early in 31/31 blocks with a median 24 transactions left; the serial pass then does their cold reads itself and the workers' path warming finishes later. No gain: **off by default** (frac 1.0) |

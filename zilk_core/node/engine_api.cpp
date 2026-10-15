@@ -641,6 +641,7 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"prewarm\":" + std::to_string(out.prewarm_ms) +
                                 "},\"prefetched\":" + std::to_string(out.prefetched) +
                                 ",\"prewarm_keys\":" + std::to_string(out.prewarm_keys) +
+                                ",\"spec_left\":" + std::to_string(out.spec_left) +
                                 ",\"node_cache\":" + std::to_string(out.node_cache_size) +
                                 ",\"cache_hits\":" + std::to_string(out.node_cache_hits) +
                                 ",\"cache_misses\":" + std::to_string(out.node_cache_misses) +
