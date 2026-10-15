@@ -533,6 +533,8 @@ std::string EngineApi::handle(std::string_view body) {
 
             evmc::bytes32 claimed{};
             auto blk = payload_to_block(params[0].dump(), pbbr, req_hash, claimed);
+            const auto decode_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t_arrive).count();
             if (!blk) {
                 std::lock_guard lk{mu_};
                 ++invalid_;
@@ -596,6 +598,7 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"witness\":" + std::to_string(out.witness_ms) +
                                 ",\"prev_commit\":" + std::to_string(out.commit_ms) +
                                 ",\"ancestors\":" + std::to_string(out.ancestors_ms) +
+                                ",\"decode\":" + std::to_string(decode_ms) +
                                 ",\"senders\":" + std::to_string(out.senders_ms) +
                                 ",\"prewarm\":" + std::to_string(out.prewarm_ms) +
                                 "},\"prefetched\":" + std::to_string(out.prefetched) +

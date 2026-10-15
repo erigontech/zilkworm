@@ -76,6 +76,8 @@ class TxPool {
         size_t pending{0};
         size_t blobs{0};
         uint64_t accepted{0}, rejected{0}, replaced{0}, included{0}, stale{0}, evicted{0};
+        //! Rejections by reason.
+        uint64_t r_decode{0}, r_chain{0}, r_sig{0}, r_nonce_low{0}, r_nonce_gap{0}, r_balance{0}, r_fee{0}, r_dup{0};
     };
 
     TxPool(const HostDb& db, Config cfg);

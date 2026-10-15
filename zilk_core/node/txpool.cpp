@@ -18,12 +18,12 @@ TxPool::TxPool(const HostDb& db, Config cfg) : db_{db}, cfg_{cfg} {}
 bool TxPool::validate_(Entry& e, const HostDb::Txn& txn, std::string& why) const {
     const auto& tx = e.tx;
     if (tx.chain_id && *tx.chain_id != cfg_.chain_id) {
-        why = "chain id";
+        why = "chain";
         return false;
     }
     const auto sender = tx.sender();
     if (!sender) {
-        why = "signature";
+        why = "sig";
         return false;
     }
     e.sender = *sender;
@@ -35,11 +35,11 @@ bool TxPool::validate_(Entry& e, const HostDb::Txn& txn, std::string& why) const
     const uint64_t state_nonce = acct ? acct->nonce : 0;
     const intx::uint256 balance = acct ? acct->balance : intx::uint256{0};
     if (tx.nonce < state_nonce) {
-        why = "nonce too low";
+        why = "nonce_low";
         return false;
     }
     if (tx.nonce > state_nonce + cfg_.max_per_sender) {
-        why = "nonce gap";
+        why = "nonce_gap";
         return false;
     }
     intx::uint256 cost = tx.max_fee_per_gas * intx::uint256{tx.gas_limit} + tx.value;
@@ -47,11 +47,24 @@ bool TxPool::validate_(Entry& e, const HostDb::Txn& txn, std::string& why) const
         cost += tx.max_fee_per_blob_gas * intx::uint256{tx.total_blob_gas()};
     }
     if (balance < cost) {
-        why = "insufficient balance";
+        why = "balance";
         return false;
     }
     return true;
 }
+
+namespace {
+void count_reason(TxPool::Stats& st, const std::string& why) {
+    if (why == "decode") ++st.r_decode;
+    else if (why == "chain") ++st.r_chain;
+    else if (why == "sig") ++st.r_sig;
+    else if (why == "nonce_low") ++st.r_nonce_low;
+    else if (why == "nonce_gap") ++st.r_nonce_gap;
+    else if (why == "balance") ++st.r_balance;
+    else if (why == "fee") ++st.r_fee;
+    else if (why == "dup") ++st.r_dup;
+}
+}  // namespace
 
 size_t TxPool::add(const std::vector<Submission>& items) {
     auto txn = db_.begin_read();
@@ -67,20 +80,26 @@ size_t TxPool::add(const std::vector<Submission>& items) {
             v, e->tx, silkworm::rlp::Eip2718Wrapping::kBoth, silkworm::rlp::Leftover::kProhibit);
         if (!rc) {
             ++stats_.rejected;
+            count_reason(stats_, "decode");
             continue;
         }
         std::string why;
         if (!validate_(*e, *txn, why)) {
             ++stats_.rejected;
+            count_reason(stats_, why);
             continue;
         }
-        if (by_hash_.count(e->hash)) continue;  // already here
+        if (by_hash_.count(e->hash)) {  // already here
+            count_reason(stats_, "dup");
+            continue;
+        }
         if (auto sit = by_sender_.find(e->sender); sit != by_sender_.end()) {
             if (auto nit = sit->second.find(e->nonce); nit != sit->second.end()) {
                 // Same sender and nonce: a replacement must pay at least 10 % more.
                 const auto& old = by_hash_.at(nit->second);
                 if (e->max_fee < old->max_fee + old->max_fee / 10) {
                     ++stats_.rejected;
+                    count_reason(stats_, "fee");
                     continue;
                 }
                 erase_locked_(nit->second);

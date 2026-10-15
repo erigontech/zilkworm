@@ -166,7 +166,10 @@ std::string DiffApi::handle(std::string_view body) {
             const auto st = pool_->stats();
             return rpc_ok(id, json{{"pending", st.pending}, {"blobs", st.blobs}, {"accepted", st.accepted},
                                    {"rejected", st.rejected}, {"replaced", st.replaced},
-                                   {"included", st.included}, {"stale", st.stale}, {"evicted", st.evicted}});
+                                   {"included", st.included}, {"stale", st.stale}, {"evicted", st.evicted},
+                                   {"rejected_by", json{{"decode", st.r_decode}, {"chain", st.r_chain}, {"sig", st.r_sig},
+                                                        {"nonce_low", st.r_nonce_low}, {"nonce_gap", st.r_nonce_gap},
+                                                        {"balance", st.r_balance}, {"fee", st.r_fee}, {"dup", st.r_dup}}}});
         }
         if (m == "z6m_stateDiffRange") {
             auto txn = db_.begin_read();
