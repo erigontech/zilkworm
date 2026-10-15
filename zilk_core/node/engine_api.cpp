@@ -612,6 +612,8 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"ms\":{\"exec\":" + std::to_string(out.exec_ms) +
                                 ",\"prefetch\":" + std::to_string(out.prefetch_ms) +
                                 ",\"root\":" + std::to_string(out.root_ms) +
+                                ",\"root_storage\":" + std::to_string(out.root_storage_ms) +
+                                ",\"root_account\":" + std::to_string(out.root_account_ms) +
                                 ",\"writeset\":" + std::to_string(out.writeset_ms) +
                                 ",\"witness\":" + std::to_string(out.witness_ms) +
                                 ",\"prev_commit\":" + std::to_string(out.commit_ms) +

@@ -535,6 +535,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         }
 
         out.root_ms = ms_since(t_root);
+        out.root_storage_ms = res.storage_ms;
+        out.root_account_ms = res.account_ms;
         const auto t_ws = clock::now();
         auto ws = collect_write_set(state, sink_, rc.computed_storage_roots(), block.header, rev);
         out.nodes_put = ws.nodes_put.size();

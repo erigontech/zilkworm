@@ -11,6 +11,8 @@
 
 #include "root_checker.hpp"
 
+#include <chrono>
+
 #include <algorithm>
 #include <bit>
 #include <cstring>
@@ -107,6 +109,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     // verbatim move of StateTransition::check_root.
     DirectState& direct_state = direct_state_;
     RootCheckResult out{};
+    const auto t_check0 = std::chrono::steady_clock::now();
     const bool clear_empty = rev >= EVMC_SPURIOUS_DRAGON;
     std::vector<zilkworm::AddrHashEntry> created_acc_hashes_spill;  // to be used with InlineVec additional cache area
     zilkworm::InlineVec<zilkworm::AddrHashEntry, 32> created_acc_hashes(
@@ -535,6 +538,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     }
 #endif
 
+    out.storage_ms = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t_check0).count());
+    const auto t_acc0 = std::chrono::steady_clock::now();
     // acc_updates already sorted: merge of two sorted hash sequences.
     auto prev_root = direct_state.read_header(header.number - 1, header.parent_hash)->state_root;
     // The first check in a run anchors the whole transition. Which check that is
@@ -547,6 +553,8 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     acc_trie.set_trie_label("account");
 #endif
     auto new_root = acc_trie.calc_root_from_updates({acc_updates.data(), acc_updates.size()});
+    out.account_ms = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t_acc0).count());
     out.missing_nodes += acc_trie.missing_count();
 #ifdef HOST_EXEC
     {
