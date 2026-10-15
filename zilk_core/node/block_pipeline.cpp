@@ -21,6 +21,7 @@
 #include <zilk_core/core/common/util.hpp>
 
 #include <zilk_core/core/execution/processor.hpp>
+#include <zilk_core/core/execution/tx_capture.hpp>
 #include <zilk_core/core/protocol/blockchain.hpp>
 #include <zilk_core/core/protocol/rule_set.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
@@ -380,10 +381,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         const auto t_pre = clock::now();
         // These outlive the block below: the workers reference them and are
         // joined only before the fold.
-        struct LauncherGuard {
-            std::thread* t{nullptr};
-            ~LauncherGuard() { if (t != nullptr && t->joinable()) t->join(); }
-        } launcher_guard;
         std::vector<prefetch::PathJob> spec_jobs;
         std::vector<std::vector<size_t>> assign;
         std::mutex jobs_mu;
@@ -396,6 +393,19 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // cache (sharded; no merge).
         prefetch::NodeCache node_cache;
         node_cache.reserve(16384);
+        // Per-transaction captures of the speculative pass, for the serial
+        // pass to validate (shadow) or apply.
+        std::optional<silkworm::ReuseTable> reuse_table;
+        if (cfg_.reuse_mode != 0 && !no_reuse_once_ && cfg_.prewarm_threads > 1 && block.transactions.size() >= 4) {
+            reuse_table.emplace(block.transactions.size(), cfg_.reuse_mode == 2 ? silkworm::ReuseTable::Mode::kApply
+                                                                                : silkworm::ReuseTable::Mode::kShadow);
+        }
+        // Declared after every local the workers touch, so that on any early
+        // exit it is destroyed -- joining them -- before those locals are.
+        struct LauncherGuard {
+            std::thread* t{nullptr};
+            ~LauncherGuard() { if (t != nullptr && t->joinable()) t->join(); }
+        } launcher_guard;
         if (cfg_.prewarm_threads > 1 && block.transactions.size() >= 4) {
             const unsigned W = static_cast<unsigned>(
                 std::min<size_t>(cfg_.prewarm_threads, block.transactions.size()));
@@ -404,8 +414,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             skip_prewarm_.clear();
             std::sort(skip.begin(), skip.end());
             for (size_t i = 0; i < block.transactions.size(); ++i) {
-                if (!skip.empty() && std::binary_search(skip.begin(), skip.end(), block.transactions[i].hash())) {
-                    continue;  // the pool already ran it on this head
+                if (!reuse_table && !skip.empty() &&
+                    std::binary_search(skip.begin(), skip.end(), block.transactions[i].hash())) {
+                    continue;  // the pool already ran it on this head (and nothing is to be reused)
                 }
                 const auto& snd = block.transactions[i].sender();
                 if (!snd) continue;
@@ -448,7 +459,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                         silkworm::ExecutionProcessor proc{block, *rs, st, *cfg_.chain};
                         for (const size_t i : assign[t]) {
                             silkworm::Receipt r;
+                            if (reuse_table) proc.set_capture(&reuse_table->slot(i));
                             proc.execute_transaction(block.transactions[i], r);
+                            if (reuse_table) reuse_table->publish(i);
                             spec_tx_done.fetch_add(1, std::memory_order_relaxed);
                         }
                         done.fire();
@@ -513,8 +526,44 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // Step 5. check_state_root=false: the root check happens below, where
         // the sink is attached and the result is inspectable.
         silkworm::protocol::Blockchain chain{state, *cfg_.chain, cfg_.genesis};
+        if (reuse_table) chain.set_reuse(&*reuse_table);
         const auto err = chain.insert_block(block, /*check_state_root=*/false);
+        if (reuse_table) {
+            const auto& rs = reuse_table->stats;
+            out.reuse_used = true;
+            out.reuse_ready = rs.ready;
+            out.reuse_valid = rs.valid;
+            out.reuse_conflict = rs.conflict;
+            out.reuse_mismatch = rs.mismatch;
+            out.reuse_applied = rs.applied;
+            out.reuse_first_mismatch = rs.first_mismatch;
+            std::vector<std::pair<uint32_t, std::string>> top;
+            for (const auto& [k, n] : rs.conflict_keys) top.emplace_back(n, k);
+            std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            for (size_t i = 0; i < top.size() && i < 4; ++i) {
+                if (i) out.reuse_top_conflicts += ' ';
+                out.reuse_top_conflicts += top[i].second + "x" + std::to_string(top[i].first);
+            }
+        }
+        // A capture applied that should not have been is our bug, never the
+        // block's: before any verdict, the block runs again from scratch
+        // without reuse, and that run's answer is the answer.
+        auto rerun_without_reuse = [&](const std::string& why) -> Outcome {
+            if (prewarm_launcher_.joinable()) prewarm_launcher_.join();
+            w->abort();  // one read transaction per thread; the re-run opens its own
+            sys_println(std::string{"{\"reuse_fallback\":{\"block\":"} + std::to_string(block.header.number) +
+                        ",\"why\":\"" + why + "\",\"applied\":" +
+                        std::to_string(reuse_table ? reuse_table->stats.applied : 0) + "}}");
+            no_reuse_once_ = true;
+            Outcome again = execute(std::move(block));
+            no_reuse_once_ = false;
+            again.reuse_fallback = true;
+            return again;
+        };
         if (err != silkworm::ValidationResult::kOk) {
+            if (reuse_table && reuse_table->stats.applied > 0) {
+                return rerun_without_reuse(std::string{magic_enum::enum_name(err)});
+            }
             out.status = Outcome::Status::kInvalid;
             out.latest_valid_hash = head_.hash;
             out.validation_error = std::string{magic_enum::enum_name(err)};
@@ -613,6 +662,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         out.state_root = res.computed_root;
 
         if (!res.ok) {
+            if (reuse_table && reuse_table->stats.applied > 0) {
+                return rerun_without_reuse(res.missing_nodes > 0 ? "missing nodes" : "state root");
+            }
             if (res.missing_nodes > 0) {
                 // Our database is missing data. NOT an invalid block: answering
                 // INVALID would tell the consensus layer a good block is bad.

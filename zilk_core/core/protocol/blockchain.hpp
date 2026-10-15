@@ -18,6 +18,10 @@
 
 using ::zilkworm::ActiveState;
 
+namespace silkworm {
+class ReuseTable;
+}  // namespace silkworm
+
 namespace silkworm::protocol {
 
 /**
@@ -39,6 +43,9 @@ class Blockchain {
     Blockchain& operator=(const Blockchain&) = delete;
 
     ValidationResult insert_block(Block& block, bool check_state_root);
+
+    //! Captures from a speculative pass, for the block's execution to reuse.
+    void set_reuse(ReuseTable* t) noexcept { reuse_ = t; }
     inline const ChainConfig& config() { return config_;}
 
   private:
@@ -50,6 +57,7 @@ class Blockchain {
     const ChainConfig& config_;
     RuleSetPtr rule_set_;
     std::vector<Receipt> receipts_;
+    ReuseTable* reuse_{nullptr};
 };
 
 }  // namespace silkworm::protocol

@@ -94,6 +94,7 @@ ValidationResult Blockchain::insert_block(Block& block, bool check_state_root) {
 
 ValidationResult Blockchain::execute_block(const Block& block, bool check_state_root) {
     ExecutionProcessor processor{block, *rule_set_, direct_, config_};
+    processor.set_reuse(reuse_);
 
     if (const ValidationResult res = processor.execute_block(receipts_); res != ValidationResult::kOk) {
         return res;

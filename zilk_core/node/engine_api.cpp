@@ -642,6 +642,21 @@ std::string EngineApi::handle(std::string_view body) {
                                 "},\"prefetched\":" + std::to_string(out.prefetched) +
                                 ",\"prewarm_keys\":" + std::to_string(out.prewarm_keys) +
                                 ",\"spec_left\":" + std::to_string(out.spec_left) +
+                                (out.reuse_used
+                                     ? ",\"reuse\":{\"ready\":" + std::to_string(out.reuse_ready) +
+                                           (out.reuse_fallback ? ",\"fallback\":true" : "") +
+                                           ",\"valid\":" + std::to_string(out.reuse_valid) +
+                                           ",\"conflict\":" + std::to_string(out.reuse_conflict) +
+                                           ",\"mismatch\":" + std::to_string(out.reuse_mismatch) +
+                                           ",\"applied\":" + std::to_string(out.reuse_applied) +
+                                           (out.reuse_top_conflicts.empty()
+                                                ? std::string{}
+                                                : ",\"top\":\"" + out.reuse_top_conflicts + "\"") +
+                                           (out.reuse_first_mismatch.empty()
+                                                ? std::string{}
+                                                : ",\"first_mismatch\":\"" + out.reuse_first_mismatch + "\"") +
+                                           "}"
+                                     : std::string{}) +
                                 ",\"node_cache\":" + std::to_string(out.node_cache_size) +
                                 ",\"cache_hits\":" + std::to_string(out.node_cache_hits) +
                                 ",\"cache_misses\":" + std::to_string(out.node_cache_misses) +

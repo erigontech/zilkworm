@@ -11,6 +11,13 @@
 #include <evmone/vm.hpp>
 #include <evmone/test/state/state.hpp>
 #include <evmone/test/state/system_contracts.hpp>
+#include <algorithm>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <utility>
+
+#include <zilk_core/core/common/util.hpp>
 #include <zilk_core/core/protocol/intrinsic_gas.hpp>
 #include <zilk_core/core/protocol/param.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
@@ -74,7 +81,16 @@ evmc::bytes32 ExecutionProcessor::get_block_hash_for_evm(int64_t block_num) cons
 }
 
 void ExecutionProcessor::execute_transaction(const Transaction& txn, Receipt& receipt) noexcept {
-    ActiveStateView evm1_state_view{direct_};
+    ActiveStateView direct_view{direct_};
+    std::optional<CapturingStateView> capturing;
+    TxCapture* const cap = std::exchange(capture_, nullptr);
+    if (cap != nullptr) {
+        cap->clear();
+        capturing.emplace(direct_view, *cap);
+    }
+    const evmone::state::StateView& evm1_state_view =
+        capturing ? static_cast<const evmone::state::StateView&>(*capturing)
+                  : static_cast<const evmone::state::StateView&>(direct_view);
     BlockHashes evm1_block_hashes{*this};
 
     evmone::state::Transaction evm1_txn{
@@ -165,7 +181,148 @@ void ExecutionProcessor::execute_transaction(const Transaction& txn, Receipt& re
         receipt.logs.emplace_back(Log{addr, std::move(topics), std::move(data)});
     logs_bloom(receipt.bloom, receipt.logs);
 
+    if (cap != nullptr) {
+        cap->diff = evm1_receipt.state_diff;
+        cap->receipt = receipt;
+        cap->gas_used = gas_used;
+        cap->coinbase_balance_read = evm1_receipt.coinbase_balance_read;
+    }
     apply_state_diff(evm1_receipt.state_diff);
+}
+
+bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& txn, CbRebase& cbr,
+                                       std::string* why) const noexcept {
+    auto fail = [&](char kind, const evmc::address& a, const char* field) noexcept {
+        if (why != nullptr) {
+            try {
+                *why = std::string(1, kind) + ":" + silkworm::to_hex(ByteView{a.bytes, 20}) + ":" + field;
+            } catch (...) {
+            }
+        }
+        return false;
+    };
+    DirectStateView view{direct_};
+    const evmc::address& cb = evm1_block_.coinbase;
+    // The beneficiary's balance may be rebased only if the code never looked
+    // at it, the transaction is not its own (a sender's balance is checked),
+    // it runs no code of its own (SELFBALANCE, value sent from it), and it is
+    // not empty (an empty account turns non-empty, which EXTCODEHASH and the
+    // new-account gas see). Anything else is compared like any other read.
+    //
+    // Its nonce likewise: no opcode reads a nonce; the beneficiary's own
+    // transactions bump it, and only its own transactions (strict, above) or
+    // its own code (excluded) would observe that.
+    // An EIP-7702 authorization checks its authority's nonce, which could be
+    // the beneficiary's: such transactions compare it like any other read.
+    bool cb_delta = !cap.coinbase_balance_read && txn.sender() != cb && txn.authorizations.empty();
+    bool cb_seen = false;
+    for (const auto& r : cap.accounts) {
+        const auto now = view.get_account(r.addr);
+        if (now.has_value() != r.value.has_value()) return fail('A', r.addr, "exists");
+        if (!now) continue;
+        if (now->code_hash != r.value->code_hash) return fail('A', r.addr, "code");
+        // has_storage feeds only the EIP-7610 create-collision check, which a
+        // nonce or code already decides; DirectState's answer also depends on
+        // which slots happen to be loaded, so compare it only where it counts.
+        if (now->nonce == 0 && now->code_hash == evmone::state::Account::EMPTY_CODE_HASH &&
+            now->has_storage != r.value->has_storage) {
+            return fail('A', r.addr, "has_storage");
+        }
+        if (r.addr == cb) {
+            if (!cb_seen) {
+                cb_seen = true;
+                cbr.nonce = r.value->nonce;
+                cbr.balance = r.value->balance;
+                if (r.value->code_hash != evmone::state::Account::EMPTY_CODE_HASH ||
+                    (r.value->nonce == 0 && r.value->balance == 0)) {
+                    cb_delta = false;
+                }
+            }
+            if (cb_delta) continue;
+        }
+        if (now->nonce != r.value->nonce) return fail('A', r.addr, r.addr == cb ? "nonce(cb)" : "nonce");
+        if (now->balance != r.value->balance) return fail('A', r.addr, r.addr == cb ? "balance(cb)" : "balance");
+    }
+    cbr.on = cb_delta && cb_seen;
+    for (const auto& s : cap.slots) {
+        if (view.get_storage(s.addr, s.key) != s.value) return fail('S', s.addr, "slot");
+    }
+    // The bytecode itself follows from the code hash compared above; read it
+    // anyway, so the witness records it exactly as an execution would.
+    for (const auto& a : cap.codes) (void)direct_.read_code(a);
+    return true;
+}
+
+evmone::state::StateDiff ExecutionProcessor::rebased_diff(const TxCapture& cap, const CbRebase& cbr) const noexcept {
+    evmone::state::StateDiff d = cap.diff;
+    if (!cbr.on) return d;
+    const evmc::address& cb = evm1_block_.coinbase;
+    for (auto& m : d.modified_accounts) {
+        if (m.addr != cb) continue;
+        // current + (what the transaction left - what it saw); modular, and
+        // non-negative in effect: a transaction that never observed the
+        // balance can only have added to it, and left the nonce alone.
+        intx::uint256 now_balance{0};
+        uint64_t now_nonce = 0;
+        if (const auto* pa = direct_.read_account(cb); pa != nullptr) {
+            std::memcpy(&now_balance, pa->balance, 32);
+            now_nonce = pa->nonce;
+        }
+        m.balance = now_balance + (m.balance - cbr.balance);
+        m.nonce = now_nonce + (m.nonce - cbr.nonce);
+    }
+    return d;
+}
+
+namespace {
+    bool addr_less(const evmc::address& a, const evmc::address& b) noexcept {
+        return std::memcmp(a.bytes, b.bytes, 20) < 0;
+    }
+    bool key_less(const std::pair<evmc::bytes32, evmc::bytes32>& a,
+                  const std::pair<evmc::bytes32, evmc::bytes32>& b) noexcept {
+        return std::memcmp(a.first.bytes, b.first.bytes, 32) < 0;
+    }
+    std::string same_entry(const evmone::state::StateDiff::Entry& a, const evmone::state::StateDiff::Entry& b) {
+        if (a.addr != b.addr) return "addr";
+        if (a.nonce != b.nonce) return "nonce";
+        if (a.balance != b.balance) return "balance";
+        if (a.code != b.code) return "code";
+        auto sa = a.modified_storage;
+        auto sb = b.modified_storage;
+        std::sort(sa.begin(), sa.end(), key_less);
+        std::sort(sb.begin(), sb.end(), key_less);
+        if (sa != sb) return "storage";
+        return {};
+    }
+}  // namespace
+
+std::string ExecutionProcessor::compare_results(const TxCapture& real, const TxCapture& spec,
+                                                const evmone::state::StateDiff& spec_diff) {
+    if (real.gas_used != spec.gas_used) return "gas";
+    if (real.receipt.success != spec.receipt.success) return "status";
+    if (real.receipt.logs.size() != spec.receipt.logs.size()) return "log count";
+    for (size_t i = 0; i < real.receipt.logs.size(); ++i) {
+        const auto& x = real.receipt.logs[i];
+        const auto& y = spec.receipt.logs[i];
+        if (x.address != y.address || x.topics != y.topics || x.data != y.data) return "log " + std::to_string(i);
+    }
+    auto a = real.diff.modified_accounts;
+    auto b = spec_diff.modified_accounts;
+    if (a.size() != b.size()) return "accounts " + std::to_string(a.size()) + "/" + std::to_string(b.size());
+    auto by_addr = [](const auto& x, const auto& y) { return addr_less(x.addr, y.addr); };
+    std::sort(a.begin(), a.end(), by_addr);
+    std::sort(b.begin(), b.end(), by_addr);
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (auto why = same_entry(a[i], b[i]); !why.empty()) {
+            return why + " of " + silkworm::to_hex(ByteView{a[i].addr.bytes, 20});
+        }
+    }
+    auto da = real.diff.deleted_accounts;
+    auto db = spec_diff.deleted_accounts;
+    std::sort(da.begin(), da.end(), addr_less);
+    std::sort(db.begin(), db.end(), addr_less);
+    if (da != db) return "deleted";
+    return {};
 }
 
 uint64_t ExecutionProcessor::available_gas() const noexcept {
@@ -212,6 +369,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
     receipts.resize(block_.transactions.size());
     auto receipt_it{receipts.begin()};
 
+    size_t tx_index = 0;
     for (const auto& txn : block_.transactions) {
         if (rev >= EVMC_AMSTERDAM) {
             // EIP-8037 "Transaction validation" rule 2: per-dimension worst-case
@@ -232,8 +390,44 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         if (err != ValidationResult::kOk) {
             return err;
         }
-        execute_transaction(txn, *receipt_it);
+        TxCapture* spec = reuse_ != nullptr ? reuse_->ready(tx_index) : nullptr;
+        bool done = false;
+        if (spec != nullptr) {
+            ++reuse_->stats.ready;
+            CbRebase cbr;
+            std::string why;
+            if (!capture_holds(*spec, txn, cbr, &why)) {
+                ++reuse_->stats.conflict;
+                if (!why.empty()) ++reuse_->stats.conflict_keys[why];
+            } else {
+                ++reuse_->stats.valid;
+                auto diff = rebased_diff(*spec, cbr);
+                if (reuse_->mode() == ReuseTable::Mode::kApply) {
+                    cumulative_gas_used_ += spec->gas_used;
+                    *receipt_it = std::move(spec->receipt);
+                    receipt_it->cumulative_gas_used = cumulative_gas_used_;
+                    apply_state_diff(diff);
+                    ++reuse_->stats.applied;
+                    done = true;
+                } else {
+                    // Shadow: execute for real and check the capture would
+                    // have produced exactly the same.
+                    TxCapture real;
+                    capture_ = &real;
+                    execute_transaction(txn, *receipt_it);
+                    if (auto differs = compare_results(real, *spec, diff); !differs.empty()) {
+                        ++reuse_->stats.mismatch;
+                        if (reuse_->stats.first_mismatch.empty()) {
+                            reuse_->stats.first_mismatch = "tx " + std::to_string(tx_index) + ": " + differs;
+                        }
+                    }
+                    done = true;
+                }
+            }
+        }
+        if (!done) execute_transaction(txn, *receipt_it);
         ++receipt_it;
+        ++tx_index;
     }
 
     direct_.clear_touched();

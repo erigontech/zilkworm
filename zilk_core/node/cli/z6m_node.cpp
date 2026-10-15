@@ -217,6 +217,11 @@ void usage() {
         "                         the speculated transactions has run (default 1.0)\n"
         "  --exec-start-cap-ms <n> ...or after the speculation has run <n> ms\n"
         "                         (default 0 = no cap)\n"
+        "  --reuse-speculation <off|shadow|on>\n"
+        "                         keep the speculative pass's per-transaction\n"
+        "                         results; shadow validates and compares them\n"
+        "                         against the real execution, on applies them\n"
+        "                         (default off)\n"
         "  --mdbx-augment-limit <pages>\n"
         "                         how far mdbx scans its free list for a contiguous\n"
         "                         run before growing the file (default 1048576;\n"
@@ -259,6 +264,7 @@ int main(int argc, char** argv) {
     unsigned prewarm_threads = 16;
     double exec_start_frac = 1.0;
     uint32_t exec_start_cap_ms = 0;
+    uint8_t reuse_mode = 0;
     unsigned pool_prewarm_threads = 4;
     // mdbx defaults. --mdbx-lifo and a small --mdbx-augment-limit were the
     // workaround for a damaged GC record (2026-10-14/15); on a healthy file
@@ -314,6 +320,13 @@ int main(int argc, char** argv) {
         else if (a == "--prewarm-threads") prewarm_threads = static_cast<unsigned>(std::stoul(next("--prewarm-threads")));
         else if (a == "--exec-start-frac") exec_start_frac = std::stod(next("--exec-start-frac"));
         else if (a == "--exec-start-cap-ms") exec_start_cap_ms = static_cast<uint32_t>(std::stoul(next("--exec-start-cap-ms")));
+        else if (a == "--reuse-speculation") {
+            const std::string v = next("--reuse-speculation");
+            if (v == "off") reuse_mode = 0;
+            else if (v == "shadow") reuse_mode = 1;
+            else if (v == "on") reuse_mode = 2;
+            else { std::fprintf(stderr, "--reuse-speculation: off, shadow or on\n"); return 2; }
+        }
         else if (a == "--pool-prewarm-threads") pool_prewarm_threads = static_cast<unsigned>(std::stoul(next("--pool-prewarm-threads")));
         else if (a == "--catchup-log-every") catchup_log_every = std::stoull(next("--catchup-log-every"));
         else if (a == "--verify-account-trie") verify_account_trie = true;
@@ -389,6 +402,7 @@ int main(int argc, char** argv) {
     pc.prewarm_threads = prewarm_threads;
     pc.exec_start_frac = exec_start_frac;
     pc.exec_start_cap_ms = exec_start_cap_ms;
+    pc.reuse_mode = reuse_mode;
     pc.pool_prewarm_threads = pool_prewarm_threads;
     pc.async_commit = !sync_commit;
     std::optional<TxPool> txpool;

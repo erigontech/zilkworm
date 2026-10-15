@@ -78,6 +78,12 @@ class BlockPipeline {
         //! Speculated transactions not yet run when the serial execution was
         //! released (0 = it waited for all of them).
         size_t spec_left{0};
+        //! Reuse of the speculative pass (ReuseTable::Stats); used = a table existed.
+        bool reuse_used{false};
+        bool reuse_fallback{false};  //!< reuse failed a check; the block was re-run without it
+        uint32_t reuse_ready{0}, reuse_valid{0}, reuse_conflict{0}, reuse_mismatch{0}, reuse_applied{0};
+        std::string reuse_first_mismatch;
+        std::string reuse_top_conflicts;  //!< the most frequent failed observations
         size_t prefetched{0};  //!< trie positions the prefetch touched
         size_t node_cache_size{0}, node_cache_hits{0}, node_cache_misses{0};
         uint32_t cache_merge_ms{0};
@@ -139,6 +145,11 @@ class BlockPipeline {
         double exec_start_frac{1.0};
         //! ...or once the speculative pass has run this long (0 = no cap).
         uint32_t exec_start_cap_ms{0};
+        //! Keep what the speculative pass produced per transaction and let the
+        //! serial pass check it: 0 = off, 1 = shadow (validate, execute anyway
+        //! and compare; changes nothing), 2 = apply (a capture whose every
+        //! observation still holds is applied instead of executed).
+        uint8_t reuse_mode{0};
         //! Threads for the between-blocks pool pre-execution. Fewer than the
         //! per-block pass: it runs while the node idles and must leave the
         //! drive to the commit thread and to the next payload.
@@ -209,6 +220,7 @@ class BlockPipeline {
   private:
     HostDb& db_;
     Config cfg_;
+    bool no_reuse_once_{false};  //!< set for the re-run after a failed reuse
     HeadInfo head_{};
     WitnessRecorder recorder_;
     CollectingNodeSink sink_;
