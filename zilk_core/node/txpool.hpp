@@ -73,6 +73,7 @@ class TxPool {
     struct Submission {
         Bytes rlp;
         std::optional<Sidecar> sidecar;
+        uint64_t added_at{0};  //!< 0 = now; set when reloading from disk
     };
 
     struct Stats {
@@ -126,7 +127,7 @@ class TxPool {
 
     //! Persist the pool's raw transactions (and sidecars) so a restart does
     //! not start cold; load() re-validates everything against the state.
-    //! Format: records of [len4 LE][rlp][nblobs4 LE]{[len4][blob][len4][commitment][len4][proof]}*
+    //! Format: records of [added_at8 LE][len4 LE][rlp][nblobs4 LE]{[len4][blob][len4][commitment][len4][proof]}*
     bool save(const std::filesystem::path& file) const;
     size_t load(const std::filesystem::path& file);
 

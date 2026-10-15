@@ -111,7 +111,7 @@ size_t TxPool::add(const std::vector<Submission>& items) {
         if (item.sidecar && !item.sidecar->blobs.empty()) {
             e->sidecar = std::make_shared<const Sidecar>(*item.sidecar);
         }
-        e->added_at = head;
+        e->added_at = item.added_at != 0 ? item.added_at : head;
         insert_locked_(std::move(e));
         ++accepted;
         ++stats_.accepted;
@@ -148,12 +148,13 @@ void TxPool::erase_locked_(const evmc::bytes32& hash) {
 
 void TxPool::evict_locked_() {
     if (by_hash_.size() <= cfg_.max_txs) return;
-    // Cheapest first; a sender's higher nonces go before its lower ones so no
-    // gap is opened.
+    // Oldest first, then cheapest; a sender's higher nonces go before its
+    // lower ones so no gap is opened.
     std::vector<std::shared_ptr<Entry>> all;
     all.reserve(by_hash_.size());
     for (const auto& [h, e] : by_hash_) all.push_back(e);
     std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) {
+        if (a->added_at != b->added_at) return a->added_at < b->added_at;
         if (a->max_fee != b->max_fee) return a->max_fee < b->max_fee;
         if (a->sender != b->sender) return a->sender < b->sender;
         return a->nonce > b->nonce;
@@ -336,6 +337,8 @@ bool TxPool::save(const std::filesystem::path& file) const {
     {
         std::lock_guard lk{mu_};
         for (const auto& [h, e] : by_hash_) {
+            const uint64_t added = e->added_at;
+            std::fwrite(&added, 8, 1, f);
             put_bytes(f, e->rlp);
             const uint32_t nb = e->sidecar ? static_cast<uint32_t>(e->sidecar->blobs.size()) : 0;
             put_u32(f, nb);
@@ -358,6 +361,9 @@ size_t TxPool::load(const std::filesystem::path& file) {
     std::vector<Submission> items;
     for (;;) {
         Submission sub;
+        uint64_t added = 0;
+        if (std::fread(&added, 8, 1, f) != 1) break;
+        sub.added_at = added;
         if (!get_bytes(f, sub.rlp)) break;
         uint32_t nb = 0;
         if (!get_u32(f, nb)) break;
