@@ -51,10 +51,102 @@ WitnessStore::WitnessStore(size_t keep, std::filesystem::path dir)
     load_last_dump();
 }
 
+WitnessStore::WitnessStore(size_t keep, std::filesystem::path dir, bool incremental)
+    : keep_{keep == 0 ? 1 : keep}, dir_{std::move(dir)}, file_{dir_ / "witnesses.dat"} {
+    incremental_ = incremental;
+    std::error_code ec;
+    std::filesystem::create_directories(dir_, ec);
+    if (incremental_) {
+        load_segments();
+    } else {
+        load_last_dump();
+    }
+}
+
 WitnessStore::~WitnessStore() {
     // Best effort: a clean shutdown keeps the resident witnesses the next run can
-    // serve. A crash falls back to the last periodic dump.
-    flush();
+    // serve. A crash falls back to the last periodic dump. Incremental mode has
+    // already written every landed witness.
+    if (!incremental_) flush();
+}
+
+namespace {
+    // One record: block (u64), length (u32), the bytes, the length again (u32).
+    // The trailing length marks a complete record: a crash mid-append leaves a
+    // tail that fails it, and the reader stops there.
+    bool read_record(std::FILE* f, uint64_t& b, Bytes& w) {
+        uint32_t len = 0, len2 = 0;
+        if (!get_u64(f, b) || !get_u32(f, len)) return false;
+        w.assign(len, 0);
+        if (len != 0 && !read_n(f, w.data(), len)) return false;
+        return get_u32(f, len2) && len2 == len;
+    }
+}  // namespace
+
+void WitnessStore::load_segments() {
+    // Read both; the one with the newer last block is the active one.
+    uint64_t last[2] = {0, 0};
+    size_t count[2] = {0, 0};
+    for (int i = 0; i < 2; ++i) {
+        std::FILE* f = std::fopen(segment(i).c_str(), "rb");
+        if (f == nullptr) continue;
+        uint64_t b = 0;
+        Bytes w;
+        long good = 0;  // end of the last complete record
+        while (read_record(f, b, w)) {
+            mem_[b] = std::move(w);
+            last[i] = std::max(last[i], b);
+            ++count[i];
+            good = std::ftell(f);
+        }
+        std::fclose(f);
+        // A crash mid-append leaves a torn tail; cut it, or the next append
+        // would land behind it where no reader gets to.
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(segment(i), ec);
+        if (!ec && good >= 0 && static_cast<uintmax_t>(good) < size) {
+            std::filesystem::resize_file(segment(i), static_cast<uintmax_t>(good), ec);
+        }
+    }
+    while (mem_.size() > keep_) mem_.erase(mem_.begin());
+    active_ = last[1] > last[0] ? 1 : 0;
+    active_count_ = count[active_];
+    if (active_count_ >= keep_) {
+        active_ = 1 - active_;
+        active_count_ = 0;
+        std::FILE* f = std::fopen(segment(active_).c_str(), "wb");
+        if (f != nullptr) std::fclose(f);
+    }
+}
+
+void WitnessStore::persist(uint64_t block) {
+    if (!incremental_) return;
+    Bytes w;
+    {
+        std::lock_guard lk{mu_};
+        const auto it = mem_.find(block);
+        if (it == mem_.end()) return;
+        w = it->second;  // copy: get() must not wait on the file
+    }
+    std::lock_guard lk{log_mu_};
+    if (active_count_ >= keep_) {
+        active_ = 1 - active_;
+        active_count_ = 0;
+        std::FILE* t = std::fopen(segment(active_).c_str(), "wb");  // truncate the older segment
+        if (t != nullptr) std::fclose(t);
+    }
+    std::FILE* f = std::fopen(segment(active_).c_str(), "ab");
+    if (f == nullptr) {
+        sys_println("{\"witness_store\":\"segment open failed\"}");
+        return;
+    }
+    put_u64(block, f);
+    put_u32(static_cast<uint32_t>(w.size()), f);
+    if (!w.empty()) std::fwrite(w.data(), 1, w.size(), f);
+    put_u32(static_cast<uint32_t>(w.size()), f);
+    std::fclose(f);
+    ++active_count_;
+    ++dumps_;
 }
 
 size_t WitnessStore::resident() const noexcept {
@@ -72,6 +164,7 @@ bool WitnessStore::stage(uint64_t block, Bytes witness) {
     std::lock_guard lk{mu_};
     mem_[block] = std::move(witness);
     while (mem_.size() > keep_) mem_.erase(mem_.begin());  // drop the oldest
+    if (incremental_) return false;  // persist() writes each block as it lands
     if (++since_flush_ < keep_) return false;
     since_flush_ = 0;
     return true;
@@ -86,6 +179,25 @@ std::optional<Bytes> WitnessStore::get(uint64_t block) const {
     {
         std::lock_guard lk{mu_};
         if (auto it = mem_.find(block); it != mem_.end()) return it->second;
+    }
+    if (incremental_) {
+        // Not resident: the older segment may still hold it. Rare; scan.
+        for (int i = 0; i < 2; ++i) {
+            std::FILE* sf = std::fopen(segment(i).c_str(), "rb");
+            if (sf == nullptr) continue;
+            uint64_t b = 0;
+            Bytes w;
+            std::optional<Bytes> hit;
+            while (read_record(sf, b, w)) {
+                if (b == block) {
+                    hit = std::move(w);
+                    break;
+                }
+            }
+            std::fclose(sf);
+            if (hit) return hit;
+        }
+        return std::nullopt;
     }
     // Not resident: it may still be in the last dump (up to one keep-window
     // older than what memory holds). Scan the flat file rather than index it --

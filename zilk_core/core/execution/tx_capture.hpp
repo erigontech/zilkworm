@@ -4,8 +4,10 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <map>
+#include <thread>
 #include <optional>
 #include <string>
 #include <vector>
@@ -45,6 +47,8 @@ struct TxCapture {
     Receipt receipt;  //!< cumulative_gas_used is the serial pass's to set
     uint64_t gas_used{0};
     bool coinbase_balance_read{false};
+    //! Addresses whose balance the code observed (evmone Host::take_balance_reads).
+    std::vector<evmc::address> balance_reads;
 
     void clear() {
         accounts.clear();
@@ -54,6 +58,7 @@ struct TxCapture {
         receipt = {};
         gas_used = 0;
         coinbase_balance_read = false;
+        balance_reads.clear();
     }
 };
 
@@ -108,18 +113,55 @@ class ReuseTable {
     Mode mode() const noexcept { return mode_; }
     size_t size() const noexcept { return caps_.size(); }
 
+    //! Before the workers start: transaction i will be speculated, so the
+    //! serial pass may wait for it (await).
+    void queue(size_t i) noexcept { ready_[i].store(kQueued, std::memory_order_relaxed); }
+    //! A worker that will not run i after all (it failed or stopped).
+    void unqueue(size_t i) noexcept {
+        uint8_t q = kQueued;
+        ready_[i].compare_exchange_strong(q, kNone, std::memory_order_release);
+    }
+
     //! Worker side: the capture to fill for transaction i, then publish(i).
     TxCapture& slot(size_t i) noexcept { return caps_[i]; }
-    void publish(size_t i) noexcept { ready_[i].store(1, std::memory_order_release); }
+    void publish(size_t i) noexcept { ready_[i].store(kPublished, std::memory_order_release); }
 
     //! Serial side: the capture for transaction i if a worker has published it.
     TxCapture* ready(size_t i) noexcept {
-        return i < caps_.size() && ready_[i].load(std::memory_order_acquire) != 0 ? &caps_[i] : nullptr;
+        return i < caps_.size() && ready_[i].load(std::memory_order_acquire) == kPublished ? &caps_[i] : nullptr;
     }
+    //! Serial side, when it runs alongside the workers: the capture for i,
+    //! waiting while i is still queued. nullptr if i is not speculated, or
+    //! after `limit` (a stalled worker must not stall the block).
+    TxCapture* await(size_t i, std::chrono::microseconds limit) noexcept {
+        if (i >= caps_.size()) return nullptr;
+        uint8_t s = ready_[i].load(std::memory_order_acquire);
+        if (s == kQueued) {
+            const auto t0 = std::chrono::steady_clock::now();
+            unsigned spins = 0;
+            while ((s = ready_[i].load(std::memory_order_acquire)) == kQueued) {
+                if (++spins < 64) continue;
+                spins = 0;
+                std::this_thread::yield();
+                if (std::chrono::steady_clock::now() - t0 > limit) break;
+            }
+            waited_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count());
+        }
+        return s == kPublished ? &caps_[i] : nullptr;
+    }
+    //! The serial pass waits on captures (await) instead of finding them all
+    //! published before it starts.
+    bool pipelined{false};
+    //! Every account's balance and nonce are deltas unless observed (see
+    //! ExecutionProcessor::capture_holds); off: only the beneficiary's.
+    bool general_deltas{false};
+    uint64_t waited_us{0};  //!< serial side: total time spent in await
 
     Stats stats;  //!< written by the serial pass only
 
   private:
+    static constexpr uint8_t kNone = 0, kQueued = 1, kPublished = 2;
     std::vector<TxCapture> caps_;
     std::vector<std::atomic<uint8_t>> ready_;
     Mode mode_;

@@ -6,6 +6,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <exception>
+#include <functional>
+#include <system_error>
+#include <thread>
 #include <unordered_set>
 
 #include <zilk_core/core/common_zz/mphf_builder.hpp>
@@ -33,6 +37,41 @@ namespace {
         });
     }
 
+    // The node store depends on nothing but the node list, so it runs on a worker
+    // while the calling thread builds the code store and the pre-state.
+    struct NodeStage {
+        std::vector<uint8_t> blob;
+        uint32_t ms{0};
+        std::exception_ptr error;  // rethrown on the calling thread after the join
+    };
+
+    void run_node_stage(std::vector<std::pair<evmc::bytes32, Bytes>>& nodes, NodeStage& out) {
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            sort_by_hash(nodes);
+            if (!nodes.empty()) {
+                ::zilkworm::MphfBuilder<32> nb{::zilkworm::kMphfNodeStoreMagic, ::zilkworm::kMphfMapVersion};
+                // Body is hash ++ rlp (FlatKv layout), referenced in place: `nodes`
+                // outlives nb.finalize() (the join precedes its last use).
+                for (const auto& [h, rlp] : nodes) {
+                    nb.add_ref(::zilkworm::hash_key8(h), ByteView{h.bytes, 32}, ByteView{rlp});
+                }
+                out.blob = std::move(nb).finalize();
+            }
+        } catch (...) {
+            out.error = std::current_exception();
+        }
+        out.ms = ms_between(t0, std::chrono::steady_clock::now());
+    }
+
+    // Joins the worker on every exit path, so it never outlives `in` or the stage.
+    struct JoinOnExit {
+        std::thread& t;
+        ~JoinOnExit() {
+            if (t.joinable()) t.join();
+        }
+    };
+
 }  // namespace
 
 Result<Bytes> assemble_mfbd(BundleInputs&& in) {
@@ -59,19 +98,28 @@ Result<Bytes> assemble_mfbd(BundleInputs&& in) {
     }
 
     sort_by_hash(in.codes);
-    sort_by_hash(in.nodes);
+
+    // Node store on a worker. From here until the join, this thread must not
+    // touch in.nodes. If no thread can be created, the same work runs inline.
+    NodeStage node;
+    std::thread node_worker;
+    try {
+        node_worker = std::thread(run_node_stage, std::ref(in.nodes), std::ref(node));
+    } catch (const std::system_error&) {
+        run_node_stage(in.nodes, node);
+    }
+    const JoinOnExit join_node{node_worker};
 
     const auto t_codes = std::chrono::steady_clock::now();
     // ---- 1. code store -----------------------------------------------------
     std::vector<uint8_t> code_blob;
     if (!in.codes.empty()) {
         ::zilkworm::MphfBuilder<32> cb{::zilkworm::kMphfCodeStoreMagic, ::zilkworm::kMphfMapVersion};
-        std::vector<uint8_t> enc;
         for (const auto& [h, code] : in.codes) {
             if (code.empty()) continue;  // the guest never looks up empty code
-            enc.clear();
-            ::zilkworm::FlatKv::encode(enc, h, ByteView{code});
-            cb.add(::zilkworm::hash_key8(h), ByteView{enc.data(), enc.size()});
+            // Body is hash ++ code, the FlatKv wire layout, referenced in place:
+            // in.codes outlives cb.finalize() below.
+            cb.add_ref(::zilkworm::hash_key8(h), ByteView{h.bytes, 32}, ByteView{code});
         }
         code_blob = std::move(cb).finalize();
         if (code_blob.empty()) return std::unexpected(Error::kWitnessIncomplete);
@@ -118,22 +166,12 @@ Result<Bytes> assemble_mfbd(BundleInputs&& in) {
         std::move(in.accounts), std::move(block_hashes), std::move(code_blob));
     if (direct_blob.empty()) return std::unexpected(Error::kWitnessIncomplete);
 
-    const auto t_nodes = std::chrono::steady_clock::now();
-    // ---- 4. node store -----------------------------------------------------
-    std::vector<uint8_t> node_blob;
-    if (!in.nodes.empty()) {
-        ::zilkworm::MphfBuilder<32> nb{::zilkworm::kMphfNodeStoreMagic, ::zilkworm::kMphfMapVersion};
-        std::vector<uint8_t> enc;
-        for (const auto& [h, rlp] : in.nodes) {
-            enc.clear();
-            ::zilkworm::FlatKv::encode(enc, h, ByteView{rlp});
-            nb.add(::zilkworm::hash_key8(h), ByteView{enc.data(), enc.size()});
-        }
-        node_blob = std::move(nb).finalize();
-        if (node_blob.empty()) return std::unexpected(Error::kWitnessIncomplete);
-    }
+    const auto t_main_end = std::chrono::steady_clock::now();
+    // ---- 4. node store: join the worker -------------------------------------
+    if (node_worker.joinable()) node_worker.join();
+    if (node.error) std::rethrow_exception(node.error);
+    if (!in.nodes.empty() && node.blob.empty()) return std::unexpected(Error::kWitnessIncomplete);
 
-    const auto t_rest = std::chrono::steady_clock::now();
     // ---- 5. ancestors RLP list --------------------------------------------
     Bytes ancestors_rlp;
     {
@@ -157,7 +195,7 @@ Result<Bytes> assemble_mfbd(BundleInputs&& in) {
 
     std::vector<uint8_t> bundle = ::zilkworm::build_flat_bundle(
         ByteView{in.genesis_rlp}, std::span<const ByteView>{block_views},
-        ByteView{ancestors_rlp}, direct_blob, node_blob, in.network, in.block_flags);
+        ByteView{ancestors_rlp}, direct_blob, node.blob, in.network, in.block_flags);
     if (bundle.empty()) return std::unexpected(Error::kWitnessIncomplete);
 
     Bytes envelope;
@@ -170,8 +208,10 @@ Result<Bytes> assemble_mfbd(BundleInputs&& in) {
     std::memcpy(envelope.data() + 8, &n_bundles, sizeof n_bundles);
     std::memcpy(envelope.data() + ::zilkworm::kInputHeaderSizeMFBD, bundle.data(), bundle.size());
     const auto t_end = std::chrono::steady_clock::now();
-    g_timing = AssemblyTiming{ms_between(t_codes, t_blob), ms_between(t_blob, t_nodes),
-                              ms_between(t_nodes, t_rest), ms_between(t_rest, t_end)};
+    // codes_ms + blob_ms + rest_ms cover this thread's wall time, including any wait for
+    // the node worker; nodes_ms is the worker's own duration and overlaps the others.
+    g_timing = AssemblyTiming{ms_between(t_codes, t_blob), ms_between(t_blob, t_main_end),
+                              node.ms, ms_between(t_main_end, t_end)};
     return envelope;
 }
 

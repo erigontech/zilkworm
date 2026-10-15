@@ -14,6 +14,8 @@
 #include <magic_enum/magic_enum.hpp>
 
 #ifdef __linux__
+#include <sched.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
@@ -39,10 +41,54 @@ using ::silkworm::cmd::state_transition::RootChecker;
 
 BlockPipeline::BlockPipeline(HostDb& db, Config cfg) : db_{db}, cfg_{std::move(cfg)} {
     if (cfg_.keep_witness > 0 && cfg_.emit_witness) {
-        witness_store_ = std::make_unique<WitnessStore>(cfg_.keep_witness, cfg_.witness_dir);
+        witness_store_ = std::make_unique<WitnessStore>(cfg_.keep_witness, cfg_.witness_dir,
+                                                        /*incremental=*/true);
     }
     const unsigned n = std::max({cfg_.prewarm_threads, cfg_.prefetch_threads, 2u});
     pool_threads_ = std::make_unique<ThreadPool>(n);
+#ifdef __linux__
+    if (!cfg_.pool_cpus.empty()) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        // "a-b,c,d-e"
+        size_t pos = 0;
+        const std::string& l = cfg_.pool_cpus;
+        while (pos < l.size()) {
+            size_t end = l.find(',', pos);
+            if (end == std::string::npos) end = l.size();
+            const std::string part = l.substr(pos, end - pos);
+            const size_t dash = part.find('-');
+            try {
+                const int a = std::stoi(part.substr(0, dash));
+                const int b = dash == std::string::npos ? a : std::stoi(part.substr(dash + 1));
+                for (int c = a; c <= b && c < CPU_SETSIZE; ++c) CPU_SET(static_cast<size_t>(c), &set);
+            } catch (...) {
+            }
+            pos = end + 1;
+        }
+        if (CPU_COUNT(&set) > 0) {
+            std::atomic<unsigned> done{0};
+            pool_threads_->parallel_for(n, [&](unsigned) {
+                (void)sched_setaffinity(0, sizeof(set), &set);
+                done.fetch_add(1);
+                while (done.load() < n) std::this_thread::yield();
+            });
+        }
+    }
+    if (cfg_.pool_nice > 0) {
+        // Every pool thread lowers its own priority once (a thread's nice is
+        // its own on Linux). Raising it back would need privileges: these
+        // threads only ever help the engine thread, so they stay lowered.
+        std::atomic<unsigned> done{0};
+        const int nice = cfg_.pool_nice;
+        pool_threads_->parallel_for(n, [&](unsigned) {
+            (void)setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), nice);
+            done.fetch_add(1);
+            // Hold until every thread has taken one task, so each sets its own.
+            while (done.load() < n) std::this_thread::yield();
+        });
+    }
+#endif
 }
 
 BlockPipeline::~BlockPipeline() {
@@ -240,7 +286,11 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
 //! dump written after this cannot hold it.
 void BlockPipeline::settle_witness(uint64_t number, bool staged, bool dump_due, bool landed) {
     if (!staged) return;
-    if (!landed) witness_store_->erase(number);
+    if (!landed) {
+        witness_store_->erase(number);
+        return;
+    }
+    witness_store_->persist(number);  // incremental: this block's witness only
     if (dump_due) witness_store_->flush();
 }
 
@@ -255,6 +305,19 @@ void BlockPipeline::refresh_head() {
 
 BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
     Outcome out{};
+#ifdef __linux__
+    if (cfg_.engine_cpu >= 0) {
+        // Whichever server thread runs the block: pinned for the duration of
+        // its life, which is engine work only.
+        thread_local int pinned = -1;
+        if (pinned != cfg_.engine_cpu) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(static_cast<size_t>(cfg_.engine_cpu), &set);
+            if (sched_setaffinity(0, sizeof(set), &set) == 0) pinned = cfg_.engine_cpu;
+        }
+    }
+#endif
     executing_.store(true);
     struct Executing {
         std::atomic<bool>& f;
@@ -279,6 +342,16 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
     out.sync_ms = static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t_sync).count());
     const auto t_setup = clock::now();
+    const auto code_stats0 = silkworm::shared_code_cache_stats();
+    struct CodeStats {
+        Outcome& o;
+        std::pair<uint64_t, uint64_t> s0;
+        ~CodeStats() {
+            const auto s1 = silkworm::shared_code_cache_stats();
+            o.code_hits = s1.first - s0.first;
+            o.code_misses = s1.second - s0.second;
+        }
+    } code_stats{out, code_stats0};
     struct TotalMs {
         Outcome& o;
         clock::time_point t0;
@@ -438,6 +511,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             for (unsigned t = 0; t < W; ++t) {
                 if (!assign[t].empty()) ++spawned;
                 spec_total += assign[t].size();
+                if (reuse_table) {
+                    for (const size_t i : assign[t]) reuse_table->queue(i);
+                }
+            }
+            if (reuse_table) {
+                reuse_table->pipelined = cfg_.pipeline_walk;
+                reuse_table->general_deltas = cfg_.reuse_general_deltas;
             }
             // One launcher thread drives the pool, so the caller can go on to
             // the real execution while the workers are still warming paths.
@@ -450,6 +530,15 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                         void fire() { if (!fired) { fired = true; c.fetch_add(1); } }
                         ~Done() { fire(); }
                     } done{exec_done};
+                    // Whatever this worker leaves unrun (an early return, a
+                    // throw) must not keep the serial pass waiting for it.
+                    struct Unqueue {
+                        silkworm::ReuseTable* t;
+                        const std::vector<size_t>& mine;
+                        ~Unqueue() {
+                            if (t != nullptr) for (const size_t i : mine) t->unqueue(i);
+                        }
+                    } unqueue{reuse_table ? &*reuse_table : nullptr, assign[t]};
                     try {
                         auto rt = db_.begin_read();
                         if (!rt) return;
@@ -506,7 +595,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             const size_t need = cfg_.exec_start_frac >= 1.0
                                     ? spec_total
                                     : static_cast<size_t>(cfg_.exec_start_frac * static_cast<double>(spec_total) + 0.999);
-            while (exec_done.load() < spawned && spec_tx_done.load(std::memory_order_relaxed) < need &&
+            while (!(reuse_table && reuse_table->pipelined) && exec_done.load() < spawned &&
+                   spec_tx_done.load(std::memory_order_relaxed) < need &&
                    (cfg_.exec_start_cap_ms == 0 || ms_since(t_pre) < cfg_.exec_start_cap_ms)) {
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
             }
@@ -542,6 +632,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.reuse_conflict = rs.conflict;
             out.reuse_mismatch = rs.mismatch;
             out.reuse_applied = rs.applied;
+            out.reuse_wait_ms = static_cast<uint32_t>(reuse_table->waited_us / 1000);
             out.reuse_first_mismatch = rs.first_mismatch;
             std::vector<std::pair<uint32_t, std::string>> top;
             for (const auto& [k, n] : rs.conflict_keys) top.emplace_back(n, k);
@@ -568,7 +659,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         };
         if (err != silkworm::ValidationResult::kOk) {
             if (reuse_table && reuse_table->stats.applied > 0) {
-                return rerun_without_reuse(std::string{magic_enum::enum_name(err)});
+                // Assigned, not returned: every exit returns `out` itself, so the
+                // guards that finish its timings on the way out write into the
+                // object the caller gets (NRVO).
+                out = rerun_without_reuse(std::string{magic_enum::enum_name(err)});
+                return out;
             }
             out.status = Outcome::Status::kInvalid;
             out.latest_valid_hash = head_.hash;
@@ -669,7 +764,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
 
         if (!res.ok) {
             if (reuse_table && reuse_table->stats.applied > 0) {
-                return rerun_without_reuse(res.missing_nodes > 0 ? "missing nodes" : "state root");
+                out = rerun_without_reuse(res.missing_nodes > 0 ? "missing nodes" : "state root");
+                return out;
             }
             if (res.missing_nodes > 0) {
                 // Our database is missing data. NOT an invalid block: answering

@@ -29,6 +29,12 @@ using ::zilkworm::ActiveStateView;
 
 namespace silkworm {
 
+//! Process-wide: every ExecutionProcessor's VM uses one shared, thread-safe
+//! code-analysis cache instead of a fresh per-block one (off by default).
+void set_shared_code_cache(bool on) noexcept;
+//! Hits and misses of the shared cache so far (0, 0 when it is off).
+std::pair<uint64_t, uint64_t> shared_code_cache_stats() noexcept;
+
 class ExecutionProcessor {
   public:
     ExecutionProcessor(const ExecutionProcessor&) = delete;
@@ -75,15 +81,13 @@ class ExecutionProcessor {
     //! Re-asks every question `cap` recorded against the current state. True if
     //! every answer is unchanged (the beneficiary's balance aside, unless it was
     //! observed); `cb_delta` then says whether its balance is to be rebased.
-    struct CbRebase {
-        bool on{false};  //!< rebase the beneficiary's nonce and balance
-        uint64_t nonce{0};
-        intx::uint256 balance{0};  //!< what the speculative execution saw
-    };
-    bool capture_holds(const TxCapture& cap, const Transaction& txn, CbRebase& cb,
-                       std::string* why = nullptr) const noexcept;
-    //! The diff `cap` would apply now: the beneficiary rebased onto the current state.
-    evmone::state::StateDiff rebased_diff(const TxCapture& cap, const CbRebase& cb) const noexcept;
+    bool capture_holds(const TxCapture& cap, const Transaction& txn, std::string* why = nullptr) const noexcept;
+    bool capture_holds_general(const TxCapture& cap, const Transaction& txn, std::string* why) const noexcept;
+    //! The diff `cap` would apply now: every modified account's nonce and
+    //! balance rebased from what the speculative execution saw onto the
+    //! current state (current + (left - seen)). Where a field was compared
+    //! exactly, current == seen and this changes nothing.
+    evmone::state::StateDiff rebased_diff(const TxCapture& cap) const noexcept;
     //! Empty if a real execution and a capture (its diff already rebased)
     //! produced the same result, else what differs.
     static std::string compare_results(const TxCapture& real, const TxCapture& spec,

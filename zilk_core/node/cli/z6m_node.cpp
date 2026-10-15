@@ -25,6 +25,7 @@
 extern char** environ;
 
 #include <zilk_core/core/chain/config.hpp>
+#include <zilk_core/core/execution/processor.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/diff_api.hpp>
 #include <zilk_core/node/engine_api.hpp>
@@ -217,6 +218,16 @@ void usage() {
         "                         the speculated transactions has run (default 1.0)\n"
         "  --exec-start-cap-ms <n> ...or after the speculation has run <n> ms\n"
         "                         (default 0 = no cap)\n"
+        "  --pipeline-walk        with reuse: start the serial pass at once and let\n"
+        "                         it wait for each capture (default off)\n"
+        "  --pool-nice <n>        nice value for the shared helper threads\n"
+        "                         (default 0 = unchanged)\n"
+        "  --engine-cpu <n>       pin the block-executing thread to CPU <n>\n"
+        "  --reuse-deltas         with reuse: rebase every unobserved balance and\n"
+        "                         nonce as a delta, not only the beneficiary's\n"
+        "  --shared-code-cache    one code-analysis cache for every EVM, across\n"
+        "                         blocks and threads (default: per block)\n"
+        "  --pool-cpus <list>     keep the helper threads on these CPUs (\"2-15\")\n"
         "  --reuse-speculation <off|shadow|on>\n"
         "                         keep the speculative pass's per-transaction\n"
         "                         results; shadow validates and compares them\n"
@@ -265,6 +276,11 @@ int main(int argc, char** argv) {
     double exec_start_frac = 1.0;
     uint32_t exec_start_cap_ms = 0;
     uint8_t reuse_mode = 0;
+    bool pipeline_walk = false;
+    bool reuse_general_deltas = false;
+    int pool_nice = 0;
+    int engine_cpu = -1;
+    std::string pool_cpus;
     unsigned pool_prewarm_threads = 4;
     // mdbx defaults. --mdbx-lifo and a small --mdbx-augment-limit were the
     // workaround for a damaged GC record (2026-10-14/15); on a healthy file
@@ -320,6 +336,12 @@ int main(int argc, char** argv) {
         else if (a == "--prewarm-threads") prewarm_threads = static_cast<unsigned>(std::stoul(next("--prewarm-threads")));
         else if (a == "--exec-start-frac") exec_start_frac = std::stod(next("--exec-start-frac"));
         else if (a == "--exec-start-cap-ms") exec_start_cap_ms = static_cast<uint32_t>(std::stoul(next("--exec-start-cap-ms")));
+        else if (a == "--pipeline-walk") pipeline_walk = true;
+        else if (a == "--reuse-deltas") reuse_general_deltas = true;
+        else if (a == "--pool-nice") pool_nice = std::stoi(next("--pool-nice"));
+        else if (a == "--engine-cpu") engine_cpu = std::stoi(next("--engine-cpu"));
+        else if (a == "--shared-code-cache") silkworm::set_shared_code_cache(true);
+        else if (a == "--pool-cpus") pool_cpus = next("--pool-cpus");
         else if (a == "--reuse-speculation") {
             const std::string v = next("--reuse-speculation");
             if (v == "off") reuse_mode = 0;
@@ -403,6 +425,11 @@ int main(int argc, char** argv) {
     pc.exec_start_frac = exec_start_frac;
     pc.exec_start_cap_ms = exec_start_cap_ms;
     pc.reuse_mode = reuse_mode;
+    pc.pipeline_walk = pipeline_walk;
+    pc.reuse_general_deltas = reuse_general_deltas;
+    pc.pool_nice = pool_nice;
+    pc.engine_cpu = engine_cpu;
+    pc.pool_cpus = pool_cpus;
     pc.pool_prewarm_threads = pool_prewarm_threads;
     pc.async_commit = !sync_commit;
     std::optional<TxPool> txpool;

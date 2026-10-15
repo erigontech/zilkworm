@@ -33,6 +33,15 @@ class WitnessStore {
     //! the single rolling dump file.
     WitnessStore(size_t keep, std::filesystem::path dir);
 
+    //! Incremental persistence instead of the periodic dump: each block's
+    //! witness is appended (persist) to one of two segment files, which take
+    //! turns holding `keep` records; the other one is truncated when the
+    //! active one fills. Disk writes are ~one witness per block instead of the
+    //! whole resident set (~1.1 GB at keep = 128) every `keep` blocks and at
+    //! shutdown, a burst that stalled reads on the drive for seconds. In this
+    //! mode stage() never reports a dump due and the destructor writes nothing.
+    WitnessStore(size_t keep, std::filesystem::path dir, bool incremental);
+
     //! Record the witness for `block`. Evicts the oldest beyond `keep`, and
     //! every `keep`-th call flushes the resident set to disk, replacing the
     //! previous dump. Takes ownership of `witness`.
@@ -47,6 +56,10 @@ class WitnessStore {
     //! Drop the witness for a block whose commit failed. Memory only, and that is
     //! enough: a dump is taken only after a block lands, so none has held this one.
     void erase(uint64_t block);
+
+    //! Incremental mode: append the resident witness of `block` (which has
+    //! landed) to the active segment. A no-op otherwise.
+    void persist(uint64_t block);
 
     //! The witness for `block` if it is still resident, or in the last dump on
     //! disk. nullopt once it has rolled out of both.
@@ -64,6 +77,13 @@ class WitnessStore {
 
   private:
     void load_last_dump();  //!< on construction, so recent witnesses survive restart
+    void load_segments();   //!< incremental mode: both segments, oldest first
+
+    bool incremental_{false};
+    std::mutex log_mu_;          //!< serializes persist(); readers use mu_
+    int active_{0};              //!< segment being appended to
+    size_t active_count_{0};     //!< records in it
+    std::filesystem::path segment(int i) const { return dir_ / ("witnesses." + std::to_string(i) + ".log"); }
 
     const size_t keep_;
     const std::filesystem::path dir_;

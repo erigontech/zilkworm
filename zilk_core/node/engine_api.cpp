@@ -649,9 +649,14 @@ std::string EngineApi::handle(std::string_view body) {
                                 "},\"prefetched\":" + std::to_string(out.prefetched) +
                                 ",\"prewarm_keys\":" + std::to_string(out.prewarm_keys) +
                                 ",\"spec_left\":" + std::to_string(out.spec_left) +
+                                (out.code_hits + out.code_misses > 0
+                                     ? ",\"code_cache\":{\"hits\":" + std::to_string(out.code_hits) +
+                                           ",\"misses\":" + std::to_string(out.code_misses) + "}"
+                                     : std::string{}) +
                                 (out.reuse_used
                                      ? ",\"reuse\":{\"ready\":" + std::to_string(out.reuse_ready) +
                                            (out.reuse_fallback ? ",\"fallback\":true" : "") +
+                                           ",\"wait\":" + std::to_string(out.reuse_wait_ms) +
                                            ",\"valid\":" + std::to_string(out.reuse_valid) +
                                            ",\"conflict\":" + std::to_string(out.reuse_conflict) +
                                            ",\"mismatch\":" + std::to_string(out.reuse_mismatch) +

@@ -106,3 +106,84 @@ TEST_CASE("WitnessStore erase drops a block whose commit failed, and stage() dum
     CHECK(s2.get(3).has_value());
     CHECK(s2.get(4).has_value());
 }
+
+TEST_CASE("WitnessStore incremental mode appends per block, rotates two segments, survives restart",
+          "[node][witness]") {
+    Tmp t;
+    {
+        WitnessStore s{4, t.dir, /*incremental=*/true};
+        for (uint64_t b = 1; b <= 11; ++b) {
+            CHECK_FALSE(s.stage(b, wit(b, 50 + b)));  // never a dump due
+            s.persist(b);
+        }
+        CHECK(s.resident() == 4);
+        // An older block is gone from memory but still in the older segment.
+        auto old = s.get(6);
+        REQUIRE(old.has_value());
+        CHECK(old->size() == 56);
+    }
+    // Nothing written at shutdown: the segments already hold every landed block.
+    CHECK_FALSE(std::filesystem::exists(t.dir / "witnesses.dat"));
+    WitnessStore s2{4, t.dir, true};
+    CHECK(s2.resident() == 4);
+    for (uint64_t b = 8; b <= 11; ++b) {
+        auto w = s2.get(b);
+        REQUIRE(w.has_value());
+        CHECK(w->size() == 50 + b);
+        CHECK((*w)[0] == static_cast<uint8_t>(b));
+    }
+    // Appending continues where it left off.
+    s2.stage(12, wit(12, 62));
+    s2.persist(12);
+    WitnessStore s3{4, t.dir, true};
+    REQUIRE(s3.get(12).has_value());
+    CHECK(s3.get(12)->size() == 62);
+}
+
+TEST_CASE("WitnessStore incremental mode ignores a torn final record", "[node][witness]") {
+    Tmp t;
+    {
+        WitnessStore s{8, t.dir, true};
+        for (uint64_t b = 1; b <= 3; ++b) {
+            s.stage(b, wit(b, 40));
+            s.persist(b);
+        }
+    }
+    // A crash mid-append: a header and part of the body, no trailing length.
+    {
+        std::FILE* f = std::fopen((t.dir / "witnesses.0.log").c_str(), "ab");
+        REQUIRE(f != nullptr);
+        const uint8_t junk[16] = {4, 0, 0, 0, 0, 0, 0, 0, 40, 0, 0, 0, 1, 2, 3, 4};
+        std::fwrite(junk, 1, sizeof junk, f);
+        std::fclose(f);
+    }
+    WitnessStore s2{8, t.dir, true};
+    CHECK(s2.resident() == 3);
+    CHECK_FALSE(s2.get(4).has_value());
+    CHECK(s2.get(3).has_value());
+}
+
+TEST_CASE("WitnessStore incremental mode appends after a cut torn tail", "[node][witness]") {
+    Tmp t;
+    {
+        WitnessStore s{8, t.dir, true};
+        s.stage(1, wit(1, 40));
+        s.persist(1);
+    }
+    {
+        std::FILE* f = std::fopen((t.dir / "witnesses.0.log").c_str(), "ab");
+        REQUIRE(f != nullptr);
+        const uint8_t junk[5] = {9, 9, 9, 9, 9};
+        std::fwrite(junk, 1, sizeof junk, f);
+        std::fclose(f);
+    }
+    {
+        WitnessStore s{8, t.dir, true};  // cuts the tail on load
+        s.stage(2, wit(2, 41));
+        s.persist(2);
+    }
+    WitnessStore s2{8, t.dir, true};
+    REQUIRE(s2.get(1).has_value());
+    REQUIRE(s2.get(2).has_value());
+    CHECK(s2.get(2)->size() == 41);
+}

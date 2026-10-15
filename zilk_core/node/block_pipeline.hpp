@@ -82,6 +82,9 @@ class BlockPipeline {
         bool reuse_used{false};
         bool reuse_fallback{false};  //!< reuse failed a check; the block was re-run without it
         uint32_t reuse_ready{0}, reuse_valid{0}, reuse_conflict{0}, reuse_mismatch{0}, reuse_applied{0};
+        uint32_t reuse_wait_ms{0};  //!< pipelined: time the serial pass waited for captures
+        //! Shared code-analysis cache, during this block (all threads).
+        uint64_t code_hits{0}, code_misses{0};
         std::string reuse_first_mismatch;
         std::string reuse_top_conflicts;  //!< the most frequent failed observations
         size_t prefetched{0};  //!< trie positions the prefetch touched
@@ -150,6 +153,24 @@ class BlockPipeline {
         //! and compare; changes nothing), 2 = apply (a capture whose every
         //! observation still holds is applied instead of executed).
         uint8_t reuse_mode{0};
+        //! With reuse on: start the serial pass at once and let it wait for
+        //! each capture as the workers publish it, instead of waiting for
+        //! every worker first.
+        bool pipeline_walk{false};
+        //! With reuse on: every account's balance and nonce are rebased as
+        //! deltas unless the transaction observed them (evmone reports which
+        //! balances it read); off: only the block beneficiary's.
+        bool reuse_general_deltas{false};
+        //! Nice value for the shared pool threads (speculation, prefetch,
+        //! senders), so that the serial pass on the engine thread is never
+        //! the one starved when the two overlap. 0 = unchanged.
+        int pool_nice{0};
+        //! Pin the thread that executes blocks to this CPU (-1 = no pinning),
+        //! and keep the shared pool threads on `pool_cpus` (a list such as
+        //! "2-15"; empty = anywhere): the serial pass gets a core of its own
+        //! while the speculative workers run beside it.
+        int engine_cpu{-1};
+        std::string pool_cpus;
         //! Threads for the between-blocks pool pre-execution. Fewer than the
         //! per-block pass: it runs while the node idles and must leave the
         //! drive to the commit thread and to the next payload.
