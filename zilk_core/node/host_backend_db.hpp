@@ -9,6 +9,8 @@
 
 #include <chrono>
 
+#include <zilk_core/node/prefetch.hpp>
+
 #include <bit>
 #include <string>
 #include <cstring>
@@ -100,8 +102,20 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
 
     std::optional<std::pair<evmc::bytes32, ByteView>>
     get_node_at(const evmc::bytes32& owner, std::span<const uint8_t> path) const noexcept override {
+        if (node_cache_ != nullptr) {
+            if (auto hit = node_cache_->get(owner, path)) {
+                ++cache_hits_;
+                return hit;
+            }
+            ++cache_misses_;
+        }
         return db_.get_node_at(txn_, owner, path);
     }
+
+    //! Per-block cache of trie nodes the prefetch read, served before mdbx.
+    void set_node_cache(const prefetch::NodeCache* c) noexcept { node_cache_ = c; }
+    size_t node_cache_hits() const noexcept { return cache_hits_; }
+    size_t node_cache_misses() const noexcept { return cache_misses_; }
 
   private:
     void verify_against_trie_(const evmc::address& addr,
@@ -161,6 +175,8 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     const HostDb& db_;
     const HostDb::Txn& txn_;
     bool verify_trie_{false};
+    const prefetch::NodeCache* node_cache_{nullptr};
+    mutable size_t cache_hits_{0}, cache_misses_{0};
     mutable ReadStats reads_{};
     mutable evmc::bytes32 root_{};
     mutable bool root_loaded_{false};

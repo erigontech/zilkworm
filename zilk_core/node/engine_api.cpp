@@ -616,6 +616,7 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"prefetch\":" + std::to_string(out.prefetch_ms) +
                                 ",\"root\":" + std::to_string(out.root_ms) +
                                 ",\"root_storage\":" + std::to_string(out.root_storage_ms) +
+                                ",\"cache_merge\":" + std::to_string(out.cache_merge_ms) +
                                 ",\"root_account\":" + std::to_string(out.root_account_ms) +
                                 ",\"writeset\":" + std::to_string(out.writeset_ms) +
                                 ",\"witness\":" + std::to_string(out.witness_ms) +
@@ -635,6 +636,9 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"prewarm\":" + std::to_string(out.prewarm_ms) +
                                 "},\"prefetched\":" + std::to_string(out.prefetched) +
                                 ",\"prewarm_keys\":" + std::to_string(out.prewarm_keys) +
+                                ",\"node_cache\":" + std::to_string(out.node_cache_size) +
+                                ",\"cache_hits\":" + std::to_string(out.node_cache_hits) +
+                                ",\"cache_misses\":" + std::to_string(out.node_cache_misses) +
                                 ",\"txs\":" + std::to_string(tx_count) +
                                 ",\"pool_hits\":" + std::to_string(pool_hits) +
                                 ",\"pool_warmed\":" + std::to_string(pool_warmed) +

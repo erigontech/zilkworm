@@ -75,6 +75,8 @@ class BlockPipeline {
                  pipeline_ms{0}, wit_codes_ms{0}, wit_blob_ms{0}, wit_nodes_ms{0}, wit_rest_ms{0};
         size_t prewarm_keys{0};  //!< trie paths the speculative pass produced
         size_t prefetched{0};  //!< trie positions the prefetch touched
+        size_t node_cache_size{0}, node_cache_hits{0}, node_cache_misses{0};
+        uint32_t cache_merge_ms{0};
         //! Database reads execution issued (unique keys, DirectState dedups)
         //! and the milliseconds spent waiting for them.
         size_t db_accounts{0}, db_slots{0}, db_codes{0};

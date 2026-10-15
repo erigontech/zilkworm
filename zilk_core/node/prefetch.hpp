@@ -22,12 +22,58 @@
 #include <utility>
 #include <vector>
 
+#include <string>
+#include <unordered_map>
+
 #include <evmc/evmc.hpp>
 #include <zilk_core/core/rlp/decode.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/host_types.hpp>
+#include <zilk_core/node/node_key.hpp>
 
 namespace zilkworm::host::prefetch {
+
+//! A node the prefetch read: its position key and what the store holds there.
+struct CachedNode {
+    std::string key;  //!< encode_node_key(owner, path)
+    evmc::bytes32 hash{};
+    Bytes rlp;
+};
+
+//! Per-block cache of trie nodes along the touched paths, keyed by position.
+//! Filled from the prefetch threads' reads (per-thread vectors merged once),
+//! then read-only: the fold's node lookups are served from it instead of
+//! mdbx, which with the pages already cached was still ~1 us per lookup,
+//! ~16 k lookups per block.
+class NodeCache {
+  public:
+    void absorb(std::vector<CachedNode>& v) {
+        for (auto& n : v) map_.try_emplace(std::move(n.key), std::move(n.hash), std::move(n.rlp));
+        v.clear();
+    }
+    void reserve(size_t n) { map_.reserve(n); }
+    std::optional<std::pair<evmc::bytes32, ByteView>> get(const evmc::bytes32& owner,
+                                                           std::span<const uint8_t> path) const noexcept {
+        uint8_t kb[kNodeKeyMax];
+        const size_t klen = encode_node_key(owner, path, kb);
+        auto it = map_.find(std::string_view{reinterpret_cast<const char*>(kb), klen});
+        if (it == map_.end()) return std::nullopt;
+        return std::make_pair(it->second.first, ByteView{it->second.second});
+    }
+    size_t size() const noexcept { return map_.size(); }
+
+  private:
+    struct SvHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
+        size_t operator()(const std::string& s) const noexcept { return std::hash<std::string_view>{}(s); }
+    };
+    struct SvEq {
+        using is_transparent = void;
+        bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+    };
+    std::unordered_map<std::string, std::pair<evmc::bytes32, Bytes>, SvHash, SvEq> map_;
+};
 
 //! Walk the stored trie `owner` along `key`, reading every node position on
 //! the way. Positions are root-relative nibble paths, as the path store keys
@@ -35,7 +81,7 @@ namespace zilkworm::host::prefetch {
 //! nibble, a leaf or a divergence ends the walk -- exactly where a fold stops
 //! too. Returns how many positions were read.
 inline size_t warm_path(const HostDb& db, const HostDb::Txn& rt, const evmc::bytes32& owner,
-                        const evmc::bytes32& key) {
+                        const evmc::bytes32& key, std::vector<CachedNode>* capture = nullptr) {
     uint8_t nib[64];
     for (size_t i = 0; i < 32; ++i) {
         nib[2 * i] = key.bytes[i] >> 4;
@@ -52,6 +98,12 @@ inline size_t warm_path(const HostDb& db, const HostDb::Txn& rt, const evmc::byt
         auto node = db.get_node_at(rt, owner, std::span<const uint8_t>{path, plen});
         if (!node) return n;
         ++n;
+        if (capture != nullptr) {
+            uint8_t kb[kNodeKeyMax];
+            const size_t klen = encode_node_key(owner, std::span<const uint8_t>{path, plen}, kb);
+            capture->push_back(CachedNode{std::string{reinterpret_cast<const char*>(kb), klen}, node->first,
+                                          Bytes{node->second.begin(), node->second.end()}});
+        }
         ByteView v{node->second};
         const auto h = silkworm::rlp::decode_header(v);
         if (!h || !h->list) return n;
