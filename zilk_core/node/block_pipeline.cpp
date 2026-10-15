@@ -337,6 +337,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             });
         }
         out.senders_ms = ms_since(t_snd);
+        if (pool_ != nullptr) pool_->note_senders(block);
 
         // Speculative pre-execution. The serial execution below was measured
         // at ~70 % waiting on mdbx: ~2,700 flat-state lookups per block, each

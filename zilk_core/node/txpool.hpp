@@ -102,6 +102,10 @@ class TxPool {
     //! pool had already pre-executed on `head` are appended to `warmed`, so
     //! the pipeline can skip speculating on them.
     size_t note_block(silkworm::Block& block, uint64_t head, std::vector<evmc::bytes32>* warmed);
+    //! Senders of a block's transactions (already recovered by the caller,
+    //! in parallel) to sweep after the commit. note_block only reads the
+    //! senders it has cached; recovering the rest there cost ~18 ms serially.
+    void note_senders(const silkworm::Block& block);
     void sweep();
 
     //! Up to `max` pending transactions not yet pre-executed on `head`,
