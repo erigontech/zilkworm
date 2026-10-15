@@ -31,6 +31,7 @@ extern char** environ;
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/cl_fetch.hpp>
 #include <zilk_core/node/reorg.hpp>
+#include <zilk_core/node/txpool.hpp>
 #include <zilk_core/node/el_fetch.hpp>
 #include <zilk_core/node/http_server.hpp>
 #include <zilk_core/node/jwt.hpp>
@@ -217,6 +218,10 @@ void usage() {
         "                         run before growing the file (default 8192)\n"
         "  --mdbx-fifo            reclaim oldest-freed pages first (mdbx default)\n"
         "                         instead of newest-first (MDBX_LIFORECLAIM)\n"
+        "  --no-txpool            do not keep a pending-transaction pool (default on;\n"
+        "                         fed via z6m_pendingTransactions on the diff port,\n"
+        "                         serves engine_getBlobs, pre-executes between blocks)\n"
+        "  --txpool-max <n>       pool size (default 50000)\n"
         "  --sync-commit          commit each block before answering VALID, instead\n"
         "                         of on a background thread (the default)\n"
         "  --verify-account-trie  cross-check every account read against the trie\n"
@@ -250,6 +255,8 @@ int main(int argc, char** argv) {
     bool mdbx_lifo = true;
     uint64_t catchup_log_every = 50;
     bool sync_commit = false;
+    bool txpool_on = true;
+    size_t txpool_max = 50000;
     bool verify_account_trie = false;
     uint16_t diff_port = 0;
 
@@ -284,6 +291,8 @@ int main(int argc, char** argv) {
         else if (a == "--catchup-dir") catchup_dir = next("--catchup-dir");
         else if (a == "--prefetch-threads") prefetch_threads = static_cast<unsigned>(std::stoul(next("--prefetch-threads")));
         else if (a == "--sync-commit") sync_commit = true;
+        else if (a == "--no-txpool") txpool_on = false;
+        else if (a == "--txpool-max") txpool_max = std::stoull(next("--txpool-max"));
         else if (a == "--mdbx-augment-limit") mdbx_augment_limit = std::stoull(next("--mdbx-augment-limit"));
         else if (a == "--mdbx-fifo") mdbx_lifo = false;
         else if (a == "--prewarm-threads") prewarm_threads = static_cast<unsigned>(std::stoul(next("--prewarm-threads")));
@@ -360,6 +369,11 @@ int main(int argc, char** argv) {
     pc.prefetch_threads = prefetch_threads;
     pc.prewarm_threads = prewarm_threads;
     pc.async_commit = !sync_commit;
+    std::optional<TxPool> txpool;
+    if (txpool_on) {
+        txpool.emplace(**db, TxPool::Config{.chain_id = chain_id, .max_txs = txpool_max, .max_per_sender = 64});
+        pc.after_commit = [&txpool](uint64_t) { txpool->sweep(); };
+    }
     pc.verify_account_trie = verify_account_trie;
     BlockPipeline pipe{**db, pc};
     pipe.refresh_head();
@@ -401,6 +415,10 @@ int main(int argc, char** argv) {
                 silkworm::to_hex(silkworm::ByteView{head.state_root.bytes, 32}).c_str());
 
     EngineApi engine{pipe, **db, **cfg};
+    if (txpool) {
+        engine.set_txpool(&*txpool);
+        std::printf("txpool on (max %zu); feed it with z6m_pendingTransactions on the diff port\n", txpool_max);
+    }
 
     // getBlobs passthrough: z6m keeps no txpool, so it answers the CL's blob
     // requests from a node that does -- Erigon's authrpc, which serves them from
@@ -442,6 +460,7 @@ int main(int argc, char** argv) {
                            ? std::filesystem::path{db_path}.parent_path() / "diffcache"
                            : std::filesystem::path{diff_cache};
         diff_api.emplace(**db, dc);
+        if (txpool) diff_api->set_txpool(&*txpool);
         ServerConfig dsc{};
         dsc.host = diff_addr;
         dsc.port = diff_port;

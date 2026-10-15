@@ -129,6 +129,45 @@ std::string DiffApi::handle(std::string_view body) {
         const std::string m = r["method"].get<std::string>();
         const json params = r.contains("params") ? r["params"] : json::array();
 
+        if (m == "z6m_pendingTransactions") {
+            if (pool_ == nullptr) return rpc_error(id, -32601, "no txpool");
+            if (!params.is_array() || params.empty() || !params[0].is_array()) {
+                return rpc_error(id, -32602, "invalid params");
+            }
+            std::vector<TxPool::Submission> items;
+            items.reserve(params[0].size());
+            auto hex_bytes = [](const json& j) -> std::optional<Bytes> {
+                if (!j.is_string()) return std::nullopt;
+                std::string h = j.get<std::string>();
+                if (h.rfind("0x", 0) == 0) h = h.substr(2);
+                return silkworm::from_hex(h);
+            };
+            for (const auto& it : params[0]) {
+                if (!it.is_object() || !it.contains("rlp")) continue;
+                auto rlp = hex_bytes(it["rlp"]);
+                if (!rlp) continue;
+                TxPool::Submission sub;
+                sub.rlp = std::move(*rlp);
+                if (it.contains("blobs") && it["blobs"].is_array() && !it["blobs"].empty()) {
+                    TxPool::Sidecar sc;
+                    for (const auto& b : it["blobs"]) if (auto x = hex_bytes(b)) sc.blobs.push_back(std::move(*x));
+                    if (it.contains("commitments")) for (const auto& b : it["commitments"]) if (auto x = hex_bytes(b)) sc.commitments.push_back(std::move(*x));
+                    if (it.contains("proofs")) for (const auto& b : it["proofs"]) if (auto x = hex_bytes(b)) sc.proofs.push_back(std::move(*x));
+                    sub.sidecar = std::move(sc);
+                }
+                items.push_back(std::move(sub));
+            }
+            const size_t accepted = pool_->add(items);
+            const auto st = pool_->stats();
+            return rpc_ok(id, json{{"accepted", accepted}, {"pending", st.pending}});
+        }
+        if (m == "txpool_status") {
+            if (pool_ == nullptr) return rpc_error(id, -32601, "no txpool");
+            const auto st = pool_->stats();
+            return rpc_ok(id, json{{"pending", st.pending}, {"blobs", st.blobs}, {"accepted", st.accepted},
+                                   {"rejected", st.rejected}, {"replaced", st.replaced},
+                                   {"included", st.included}, {"stale", st.stale}, {"evicted", st.evicted}});
+        }
         if (m == "z6m_stateDiffRange") {
             auto txn = db_.begin_read();
             if (!txn) return rpc_error(id, -32603, "db unavailable");

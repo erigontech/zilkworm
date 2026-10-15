@@ -65,6 +65,9 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, Bytes witness, u
     // Only after the block is durably committed: a witness for a block that
     // did not land would be servable for a state that never existed.
     if (witness_store_ && !witness.empty()) witness_store_->put(number, std::move(witness));
+    if (cfg_.after_commit) {
+        try { cfg_.after_commit(number); } catch (...) {}
+    }
     last_commit_ms_.store(static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count()));
     return {};

@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -121,6 +122,9 @@ class BlockPipeline {
         //! to learn the trie paths to prefetch while the real execution runs.
         //! Results are discarded. 0 or 1 = off.
         unsigned prewarm_threads{16};
+        //! Called on the committing thread once a block has landed, with its
+        //! number. The pool's stale sweep hangs off it.
+        std::function<void(uint64_t)> after_commit;
         //! Cross-check every account read against the trie (unit 17 stage 3a).
         //! Diagnostic; costs ~7 random reads per account read. Default off.
         bool verify_account_trie{false};

@@ -145,18 +145,28 @@ void TxPool::evict_locked_() {
     }
 }
 
+void TxPool::note_block(const silkworm::Block& block) {
+    std::lock_guard lk{mu_};
+    for (const auto& tx : block.transactions) {
+        const auto h = tx.hash();
+        if (by_hash_.count(h)) {
+            erase_locked_(h);
+            ++stats_.included;
+        }
+        if (auto s = tx.sender()) sweep_senders_.push_back(*s);
+    }
+}
+
 void TxPool::on_block(const silkworm::Block& block) {
+    note_block(block);
+    sweep();
+}
+
+void TxPool::sweep() {
     std::vector<evmc::address> senders;
     {
         std::lock_guard lk{mu_};
-        for (const auto& tx : block.transactions) {
-            const auto h = tx.hash();
-            if (by_hash_.count(h)) {
-                erase_locked_(h);
-                ++stats_.included;
-            }
-            if (auto s = tx.sender()) senders.push_back(*s);
-        }
+        senders.swap(sweep_senders_);
     }
     if (senders.empty()) return;
     auto txn = db_.begin_read();

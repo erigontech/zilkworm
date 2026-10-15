@@ -22,6 +22,7 @@
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/state_diff.hpp>
+#include <zilk_core/node/txpool.hpp>
 
 namespace zilkworm::host {
 
@@ -57,6 +58,11 @@ class EngineApi {
         blobs_port_ = port;
         blobs_jwt_ = std::move(jwt_secret);
     }
+
+    //! The node's own transaction pool: engine_getBlobs is answered from its
+    //! sidecars first (the passthrough, if any, covers what it lacks), and a
+    //! VALID block removes what it included.
+    void set_txpool(TxPool* pool) noexcept { pool_ = pool; }
 
     //! One JSON-RPC request body in, one response body out. Handles batches.
     //! Serialised internally: BlockPipeline is a single writer, and a CL will
@@ -158,6 +164,7 @@ class EngineApi {
 
     //! getBlobs passthrough target (empty host = disabled).
     std::string blobs_host_;
+    TxPool* pool_{nullptr};
     uint16_t blobs_port_{0};
     Bytes blobs_jwt_;
 

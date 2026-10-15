@@ -263,6 +263,33 @@ json EngineApi::get_blobs_passthrough(const json& id, const std::string& method,
                        : 0;
         return rpc_ok(id, json(n, json(nullptr)));
     };
+    // From our own pool first. V1 answers per hash; V2 is all-or-nothing by
+    // spec, so a single miss falls through to the passthrough or to nulls.
+    if (pool_ != nullptr && params.is_array() && !params.empty() && params[0].is_array()) {
+        const bool v2 = method == "engine_getBlobsV2";
+        json out = json::array();
+        size_t found = 0;
+        for (const auto& hj : params[0]) {
+            auto vh = hex_hash(hj);
+            std::optional<TxPool::BlobRef> b;
+            if (vh) b = pool_->blob(*vh);
+            if (!b) {
+                out.push_back(nullptr);
+                continue;
+            }
+            ++found;
+            if (v2) {
+                // Cell proofs: the sidecar carries them one after another.
+                json proofs = json::array();
+                proofs.push_back("0x" + silkworm::to_hex(b->proof));
+                out.push_back({{"blob", "0x" + silkworm::to_hex(b->blob)}, {"proofs", std::move(proofs)}});
+            } else {
+                out.push_back({{"blob", "0x" + silkworm::to_hex(b->blob)}, {"proof", "0x" + silkworm::to_hex(b->proof)}});
+            }
+        }
+        if (found == params[0].size()) return rpc_ok(id, std::move(out));
+        if (!v2 && found > 0 && blobs_host_.empty()) return rpc_ok(id, std::move(out));
+    }
     if (blobs_host_.empty()) return nulls();
 
     const std::string token =
@@ -388,13 +415,13 @@ std::string EngineApi::handle(std::string_view body) {
                                      "engine_getPayloadBodiesByRangeV1"});
             // getBlobs is a promise we can keep only when a passthrough target is
             // configured (see the note above about advertising what is real).
-            if (!blobs_host_.empty()) {
+            if (!blobs_host_.empty() || pool_ != nullptr) {
                 caps.push_back("engine_getBlobsV1");
                 caps.push_back("engine_getBlobsV2");
             }
             return rpc_ok(id, std::move(caps));
         }
-        if ((m == "engine_getBlobsV1" || m == "engine_getBlobsV2") && !blobs_host_.empty()) {
+        if ((m == "engine_getBlobsV1" || m == "engine_getBlobsV2") && (!blobs_host_.empty() || pool_ != nullptr)) {
             return get_blobs_passthrough(id, m, params);
         }
         // Payload bodies for the retention window, from the bodies table. The
@@ -540,6 +567,7 @@ std::string EngineApi::handle(std::string_view body) {
 
             const uint64_t block_ts = blk->header.timestamp;
             const uint64_t gas_used = blk->header.gas_used;
+            if (pool_ != nullptr) pool_->note_block(*blk);
             auto out = pipe_.execute(std::move(*blk));
             note_reads(out);
             switch (out.status) {

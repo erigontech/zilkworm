@@ -28,6 +28,7 @@
 
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/state_diff.hpp>
+#include <zilk_core/node/txpool.hpp>
 
 namespace zilkworm::host {
 
@@ -45,6 +46,9 @@ class DiffApi {
 
     DiffApi(const DiffApi&) = delete;
     DiffApi& operator=(const DiffApi&) = delete;
+
+    //! The pool the feeder pushes into (z6m_pendingTransactions, txpool_status).
+    void set_txpool(TxPool* pool) noexcept { pool_ = pool; }
 
     //! One JSON-RPC request body in, one response body out. Handles batches.
     std::string handle(std::string_view body);
@@ -66,6 +70,7 @@ class DiffApi {
 
     HostDb& db_;
     DiffApiConfig cfg_;
+    TxPool* pool_{nullptr};
     std::mutex mu_;
     std::map<std::string, Prepared> prepared_diffs_;
     uint64_t seq_{0};

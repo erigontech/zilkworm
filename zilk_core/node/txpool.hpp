@@ -89,6 +89,13 @@ class TxPool {
     //! (any pool transaction whose nonce is now below its sender's).
     void on_block(const silkworm::Block& block);
 
+    //! Split form for the node, whose commit is asynchronous: note_block drops
+    //! the included transactions right away and remembers the senders;
+    //! sweep(), called once the block's commit has landed, drops what the new
+    //! nonces make stale.
+    void note_block(const silkworm::Block& block);
+    void sweep();
+
     //! Up to `max` pending transactions not yet pre-executed on `head`,
     //! highest fee first, grouped by sender in nonce order.
     std::vector<std::shared_ptr<const Entry>> to_warm(uint64_t head, size_t max) const;
@@ -117,6 +124,7 @@ class TxPool {
     std::map<evmc::address, std::map<uint64_t, evmc::bytes32>> by_sender_;
     //! versioned blob hash -> (tx hash, index into the sidecar).
     std::unordered_map<evmc::bytes32, std::pair<evmc::bytes32, size_t>, Bytes32Hash> blobs_;
+    std::vector<evmc::address> sweep_senders_;
     Stats stats_{};
 };
 
