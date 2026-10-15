@@ -163,7 +163,7 @@ Result<Bytes> assemble_mfbd(BundleInputs&& in) {
     return envelope;
 }
 
-Result<Bytes> assemble_from_recorder(const WitnessRecorder& rec, ByteView block_rlp,
+Result<Bytes> assemble_from_recorder(WitnessRecorder& rec, ByteView block_rlp,
                                      ByteView genesis_rlp,
                                      const std::vector<BlockHeader>& ancestors,
                                      std::string_view network) {
@@ -182,8 +182,14 @@ Result<Bytes> assemble_from_recorder(const WitnessRecorder& rec, ByteView block_
         }
         in.accounts.push_back(std::move(info));
     }
-    for (const auto& [h, code] : rec.codes()) in.codes.emplace_back(h, code);
-    for (const auto& [h, rlp] : rec.nodes()) in.nodes.emplace_back(h, rlp);
+    {
+        auto codes = rec.take_codes();
+        in.codes.reserve(codes.size());
+        for (auto& [h, code] : codes) in.codes.emplace_back(h, std::move(code));
+        auto nodes = rec.take_nodes();
+        in.nodes.reserve(nodes.size());
+        for (auto& [h, rlp] : nodes) in.nodes.emplace_back(h, std::move(rlp));
+    }
 
     in.ancestors = ancestors;
     in.block_rlps.emplace_back(block_rlp.data(), block_rlp.size());

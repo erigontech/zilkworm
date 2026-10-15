@@ -50,7 +50,7 @@ Result<Bytes> assemble_mfbd(BundleInputs&& in);
 //!     non-existent account and produce a wrong root;
 //!   - drops zero-valued slots, which are proofs of absence with no pre-trie
 //!     leaf, while keeping them during execution where unit 05 needs them.
-Result<Bytes> assemble_from_recorder(const WitnessRecorder&, ByteView block_rlp,
+Result<Bytes> assemble_from_recorder(WitnessRecorder&, ByteView block_rlp,
                                      ByteView genesis_rlp,
                                      const std::vector<BlockHeader>& ancestors,
                                      std::string_view network);

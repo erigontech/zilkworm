@@ -69,6 +69,10 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
     const FlatHashMap<evmc::address, AccRec>& accounts() const noexcept { return accounts_; }
     const FlatHashMap<evmc::bytes32, Bytes>& codes() const noexcept { return codes_; }
     const FlatHashMap<evmc::bytes32, Bytes>& nodes() const noexcept { return nodes_; }
+    //! Move the recorded bytes out (the recorder is reset before the next
+    //! block anyway); saves copying ~8 MB per mainnet block into the witness.
+    FlatHashMap<evmc::bytes32, Bytes> take_codes() noexcept { return std::move(codes_); }
+    FlatHashMap<evmc::bytes32, Bytes> take_nodes() noexcept { return std::move(nodes_); }
 
     //! Pre-block account, for the undo journal. nullopt when it did not exist.
     std::optional<AccountRow> pre_account(const evmc::address& a) const {
