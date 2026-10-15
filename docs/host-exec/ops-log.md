@@ -2,6 +2,31 @@
 
 Operational notes for the running z6m stack. Newest first.
 
+## 2026-10-15 — database rebuilt and swapped; old file stalled on a root mismatch
+
+- `z6m_dbcopy` from the clean SATA copy (head 26,186,967) finished at 03:25:
+  4.96 B rows, 565 GB of data, 6.3 h (nodes_p 2.85 B rows at ~150 k rows/s,
+  single-writer bound; storage 1.67 B rows in 45 min). The new file is
+  **612 GB** against the old 1,070 GB; `z6m_dbstat` head/root/row counts
+  match the source, `--walk-sample 4` is 0 stale / 0 absent, and the head's
+  hash and root match Erigon's canonical block. Swapped at 03:50 (old file
+  kept as `state.damaged.mdbx` until the new one has run a day), z6m
+  restarted with `CATCHUP=el`: 7,153 blocks in four range cycles at
+  4–5 blocks/s with a full `mdbx_chk` walk and a diagnostic apply loading
+  the same drives, then per-block to tip.
+- **Old file**: from 03:10 the node (per-block, Erigon source) failed block
+  26,193,934 with `state root mismatch` on every retry, 153 times, after
+  root checks had passed on every block before it. Either the old file's
+  flat state had diverged on a key that block touched (a root check only
+  covers touched keys), or execution of that block is wrong. The range
+  replay on the new file crossed that block with its range root verified,
+  so the state-diff path is fine; a diagnostic on the SATA copy (range to
+  26,193,933, then execute 26,193,934 per block) decides it.
+- A single 6,966-block range apply in that diagnostic was OOM-killed (7.9 M
+  positions, 16 M warmed paths); 2,048 is the right range size on 62 GB.
+- Full cooperative `mdbx_chk -c -v` walk of the new live file running in the
+  background (hours).
+
 ## 2026-10-14 (evening) — execution 10x: pre-execution warms the read set; mdbx GC damage found
 
 Direction: "execution is too slow, we need 10x the speed" (496 ms median EVM phase).
