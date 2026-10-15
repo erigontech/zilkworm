@@ -201,10 +201,30 @@ void TxPool::sweep() {
         std::lock_guard lk{mu_};
         senders.swap(sweep_senders_);
     }
-    if (senders.empty()) return;
     auto txn = db_.begin_read();
     if (!txn) return;
+    const uint64_t head = db_.get_meta(*txn).head;
     std::lock_guard lk{mu_};
+    // Age: a transaction that has waited max_age_blocks without being included
+    // is either priced out or private-pool noise; its slot is better spent.
+    if (cfg_.max_age_blocks != 0 && head > cfg_.max_age_blocks) {
+        const uint64_t floor_block = head - cfg_.max_age_blocks;
+        std::vector<evmc::bytes32> old;
+        for (const auto& [h, e] : by_hash_) if (e->added_at < floor_block) old.push_back(h);
+        for (const auto& h : old) {
+            erase_locked_(h);
+            ++stats_.expired;
+        }
+    }
+    // Every revalidate_every blocks, re-check every sender's nonce, not only
+    // those a block touched: nonces also advance through transactions this
+    // pool never saw.
+    if (cfg_.revalidate_every != 0 && head >= last_full_sweep_ + cfg_.revalidate_every) {
+        last_full_sweep_ = head;
+        senders.clear();
+        senders.reserve(by_sender_.size());
+        for (const auto& [addr, nonces] : by_sender_) senders.push_back(addr);
+    }
     for (const auto& s : senders) {
         auto sit = by_sender_.find(s);
         if (sit == by_sender_.end()) continue;

@@ -50,6 +50,8 @@ class TxPool {
         uint64_t chain_id{1};
         size_t max_txs{50000};        //!< evict the cheapest beyond this
         size_t max_per_sender{64};    //!< nonce gaps beyond this are dropped
+        uint64_t max_age_blocks{300}; //!< entries older than this (since accepted) are dropped
+        uint64_t revalidate_every{64};//!< blocks between full nonce re-checks
     };
 
     struct Sidecar {
@@ -76,7 +78,7 @@ class TxPool {
     struct Stats {
         size_t pending{0};
         size_t blobs{0};
-        uint64_t accepted{0}, rejected{0}, replaced{0}, included{0}, stale{0}, evicted{0};
+        uint64_t accepted{0}, rejected{0}, replaced{0}, included{0}, stale{0}, evicted{0}, expired{0};
         //! Rejections by reason.
         uint64_t r_decode{0}, r_chain{0}, r_sig{0}, r_nonce_low{0}, r_nonce_gap{0}, r_balance{0}, r_fee{0}, r_dup{0};
     };
@@ -143,6 +145,7 @@ class TxPool {
     //! versioned blob hash -> (tx hash, index into the sidecar).
     std::unordered_map<evmc::bytes32, std::pair<evmc::bytes32, size_t>, Bytes32Hash> blobs_;
     std::vector<evmc::address> sweep_senders_;
+    uint64_t last_full_sweep_{0};
     Stats stats_{};
 };
 

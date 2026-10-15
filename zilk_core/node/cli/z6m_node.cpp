@@ -927,12 +927,13 @@ int main(int argc, char** argv) {
             if (txpool) {
                 const auto ps = txpool->stats();
                 const auto pp = pipe.pool_prewarm_stats();
-                std::printf("txpool pending=%zu blobs=%zu accepted=%llu rejected=%llu included=%llu stale=%llu  "
+                std::printf("txpool pending=%zu blobs=%zu accepted=%llu rejected=%llu included=%llu stale=%llu expired=%llu  "
                             "prewarm rounds=%llu txs=%llu positions=%llu ms=%llu interrupted=%llu\n",
                             ps.pending, ps.blobs, static_cast<unsigned long long>(ps.accepted),
                             static_cast<unsigned long long>(ps.rejected),
                             static_cast<unsigned long long>(ps.included),
                             static_cast<unsigned long long>(ps.stale),
+                            static_cast<unsigned long long>(ps.expired),
                             static_cast<unsigned long long>(pp.rounds),
                             static_cast<unsigned long long>(pp.txs),
                             static_cast<unsigned long long>(pp.positions),
