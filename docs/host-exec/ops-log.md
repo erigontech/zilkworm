@@ -23,6 +23,12 @@ standalone txpool consistent with z6m. Tracked iteration by iteration in
   lifetime race, and MDBX_BAD_RSLOT when the calling thread helped while
   holding a read transaction) — both fixed.
 - Erigon was brought up once to close a gap and is stopped again.
+- Result after 12 measured iterations (see `speed-loop.md` for the table):
+  payload in → witness in memory **252 → ~110 ms** median; fold 18 → 10
+  (per-block node cache); prefetch 100 → 3; speculative pass 66 → 26; the
+  undo record is chunked and the reclaim scan limit is 1 M pages
+  (background commit ~0.2 s, file flat). Pool coverage ~50 % of block
+  transactions, ~37 % pre-executed before the payload arrives.
 - **Space leak found:** the rebuilt file grew 612 → 700 GB in 5.5 h. The
   node still opened it with the damaged-file workaround (`MDBX_LIFORECLAIM`
   + 8,192-page scan limit), which on a healthy file keeps the allocator

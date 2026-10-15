@@ -26,3 +26,29 @@ the NVMe): prewarm 66 ms, exec 32, prefetch 100, root 18, witness 14,
 | — | undo records in 32 KB chunks (`9c8612e8`); mdbx FIFO defaults | background commit 19–20 s per block → ~1.0–1.2 s; file flat at 699.83 GB | the 3.5 MB undo value needed ~900 contiguous pages; chunks need 8. Commit is off the critical path but a 20 s one blocked the next block |
 | 11 | per-block NodeCache from the prefetch, served to the fold (`c3d5b42b`) | fold 21 → **11** (storage 5, account 3; 99.8 % hits, merge 3); total 143 (prewarm 34, exec 41, pf 6, wit 16, other 13) | 31 heavy blocks at 34.1 M gas; coverage 52 % / 40 %; background commit 1.1 s contends with the next block |
 | 12 | `--mdbx-augment-limit 1048576` (FIFO; now the default) | background commit 1.1 s → **199 ms** (max 248); total **110** (prewarm 24, exec 37, pf 3, root 11, wit 14, other 13); file +0.13 GB over 30 blocks | 30 blocks at 29.4 M gas; coverage 49 % / 35 %; tightest tail so far (max 222 ms) |
+| — | request parse, undo projection, body encoding timed (`bba90da5`) | parse 1 ms; write set, undo projection, body encoding 0 ms; the residual "other" (8–10 ms) is fourteen millisecond-truncated timers, not time | 32 blocks at 28.3 M gas; total 114 (prewarm 26, exec 32, pf 3, root 10, wit 15); coverage 52 % / 37 % |
+
+## Where it stands after 12 measured iterations
+
+Payload in → witness in memory, median over 30-block windows: **252 → 106–114 ms**
+(typical 110; tail max ~220–430 ms in calm windows). Block timestamp →
+witness: 2.1 s median, of which ~1.9 s is before the block reaches z6m.
+
+| phase (median ms) | start of loop | now | what did it |
+|---|---|---|---|
+| parse + decode | — / 2 | 1 + 2 | measured only |
+| sender recovery | 4 | 2 | pool stamps cached senders; thread pool |
+| speculative pre-execution | 66 | 26 | overlapped with execution; 64 workers; pool pre-execution between blocks (37 % of block txs arrive pre-executed) |
+| EVM execution | 32 | 32 | unchanged (CPU; DB wait 8 %) |
+| trie-path prefetch | 100 | 3 | warmed per worker during execution |
+| fold + root check | 18 | 10 | per-block node cache (99.8 % hits) |
+| witness assembly | 14 | 15 | node-store MPHF 6 + rest 3; bytes moved not copied |
+| background commit | 133 | 194 | undo chunked (was 19 s under FIFO), 1 M-page scan limit; off the critical path |
+
+What is left is execution itself (~32 ms of CPU), the speculative pass for
+the ~50 % of transactions the pool never sees (private order flow), the
+witness's node-store build, and the fold. The next structural steps, not
+taken in this loop: optimistic parallel execution that reuses the
+speculative pass's results (exec is the largest term), parallel storage-trie
+folds now that the fold reads from the node cache, and a faster node-store
+builder. The DRAM-less QLC NVMe sets the floor of every read phase.
