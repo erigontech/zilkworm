@@ -24,6 +24,15 @@ Operational notes for the running z6m stack. Newest first.
   26,193,933, then execute 26,193,934 per block) decides it.
 - A single 6,966-block range apply in that diagnostic was OOM-killed (7.9 M
   positions, 16 M warmed paths); 2,048 is the right range size on 62 GB.
+- **Diagnostic result (04:40):** on the SATA copy brought to 26,193,933 by
+  four root-verified range diffs, block 26,193,934 executes and passes its
+  root check, and the seven blocks after it do too. So execution is right
+  and the old file's flat state had diverged: the most likely mechanism is
+  its damaged free list (a page list out of order) handing a page that was
+  still in use to a later write. The rebuilt file is clean by construction.
+- 04:45: node restarted standalone (`CATCHUP=cl BLOBS_EL=""`), Erigon and
+  Lighthouse-1 stopped (`./stop.sh`); RAM in use 10 GB. Old file
+  `state.damaged.mdbx` (1,070 GB) to be deleted after a day of clean running.
 - Full cooperative `mdbx_chk -c -v` walk of the new live file running in the
   background (hours).
 
