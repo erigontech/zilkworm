@@ -23,6 +23,11 @@ standalone txpool consistent with z6m. Tracked iteration by iteration in
   lifetime race, and MDBX_BAD_RSLOT when the calling thread helped while
   holding a read transaction) — both fixed.
 - Erigon was brought up once to close a gap and is stopped again.
+- **Space leak found:** the rebuilt file grew 612 → 700 GB in 5.5 h. The
+  node still opened it with the damaged-file workaround (`MDBX_LIFORECLAIM`
+  + 8,192-page scan limit), which on a healthy file keeps the allocator
+  from reusing freed pages. Defaults restored (FIFO, mdbx's own limit);
+  `--mdbx-lifo` / `--mdbx-augment-limit` remain for a damaged file only.
 
 ## 2026-10-15 — database rebuilt and swapped; old file stalled on a root mismatch
 

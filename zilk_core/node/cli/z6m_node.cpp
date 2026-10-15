@@ -215,9 +215,11 @@ void usage() {
         "                         memory (default 16; 0 = off)\n"
         "  --mdbx-augment-limit <pages>\n"
         "                         how far mdbx scans its free list for a contiguous\n"
-        "                         run before growing the file (default 8192)\n"
-        "  --mdbx-fifo            reclaim oldest-freed pages first (mdbx default)\n"
-        "                         instead of newest-first (MDBX_LIFORECLAIM)\n"
+        "                         run before growing the file (default: mdbx's,\n"
+        "                         1/3 of the database)\n"
+        "  --mdbx-lifo            reclaim newest-freed pages first (MDBX_LIFORECLAIM);\n"
+        "                         with a small augment limit this skirts a damaged\n"
+        "                         GC record, but leaks space on a healthy file\n"
         "  --no-txpool            do not keep a pending-transaction pool (default on;\n"
         "                         fed via z6m_pendingTransactions on the diff port,\n"
         "                         serves engine_getBlobs, pre-executes between blocks)\n"
@@ -252,8 +254,11 @@ int main(int argc, char** argv) {
     unsigned prefetch_threads = 16;
     unsigned prewarm_threads = 16;
     unsigned pool_prewarm_threads = 4;
-    size_t mdbx_augment_limit = 8192;  // 32 MB of free pages per allocation scan
-    bool mdbx_lifo = true;
+    // mdbx defaults. --mdbx-lifo and a small --mdbx-augment-limit were the
+    // workaround for a damaged GC record (2026-10-14/15); on a healthy file
+    // they stop free pages from being reused and the file grew 16 GB/h.
+    size_t mdbx_augment_limit = 0;
+    bool mdbx_lifo = false;
     uint64_t catchup_log_every = 50;
     bool sync_commit = false;
     bool txpool_on = true;
@@ -296,6 +301,7 @@ int main(int argc, char** argv) {
         else if (a == "--txpool-max") txpool_max = std::stoull(next("--txpool-max"));
         else if (a == "--mdbx-augment-limit") mdbx_augment_limit = std::stoull(next("--mdbx-augment-limit"));
         else if (a == "--mdbx-fifo") mdbx_lifo = false;
+        else if (a == "--mdbx-lifo") mdbx_lifo = true;
         else if (a == "--prewarm-threads") prewarm_threads = static_cast<unsigned>(std::stoul(next("--prewarm-threads")));
         else if (a == "--pool-prewarm-threads") pool_prewarm_threads = static_cast<unsigned>(std::stoul(next("--pool-prewarm-threads")));
         else if (a == "--catchup-log-every") catchup_log_every = std::stoull(next("--catchup-log-every"));
