@@ -72,7 +72,7 @@ class BlockPipeline {
         uint32_t exec_ms{0}, prefetch_ms{0}, root_ms{0}, writeset_ms{0}, witness_ms{0},
                  commit_ms{0}, ancestors_ms{0}, senders_ms{0}, prewarm_ms{0},
                  root_storage_ms{0}, root_account_ms{0}, sync_ms{0}, setup_ms{0}, tail_ms{0},
-                 pipeline_ms{0};
+                 pipeline_ms{0}, wit_codes_ms{0}, wit_blob_ms{0}, wit_nodes_ms{0}, wit_rest_ms{0};
         size_t prewarm_keys{0};  //!< trie paths the speculative pass produced
         size_t prefetched{0};  //!< trie positions the prefetch touched
         //! Database reads execution issued (unique keys, DirectState dedups)

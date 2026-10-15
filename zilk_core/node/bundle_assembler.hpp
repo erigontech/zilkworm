@@ -38,6 +38,14 @@ struct BundleInputs {
     std::vector<uint8_t> block_flags;
 };
 
+//! Wall time of the last assembly's phases on this thread, in milliseconds,
+//! for the per-block log: code store, account resolution + pre-state blob,
+//! node store, the rest (ancestors, bundle, envelope).
+struct AssemblyTiming {
+    uint32_t codes_ms{0}, blob_ms{0}, nodes_ms{0}, rest_ms{0};
+};
+const AssemblyTiming& last_assembly_timing() noexcept;
+
 //! Build the MFBD envelope. Deterministic: the same logical inputs produce
 //! byte-identical output regardless of the order they arrive in (§7.4).
 Result<Bytes> assemble_mfbd(BundleInputs&& in);

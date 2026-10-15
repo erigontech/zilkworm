@@ -619,6 +619,10 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"root_account\":" + std::to_string(out.root_account_ms) +
                                 ",\"writeset\":" + std::to_string(out.writeset_ms) +
                                 ",\"witness\":" + std::to_string(out.witness_ms) +
+                                ",\"wit_codes\":" + std::to_string(out.wit_codes_ms) +
+                                ",\"wit_blob\":" + std::to_string(out.wit_blob_ms) +
+                                ",\"wit_nodes\":" + std::to_string(out.wit_nodes_ms) +
+                                ",\"wit_rest\":" + std::to_string(out.wit_rest_ms) +
                                 ",\"prev_commit\":" + std::to_string(out.commit_ms) +
                                 ",\"ancestors\":" + std::to_string(out.ancestors_ms) +
                                 ",\"decode\":" + std::to_string(decode_ms) +

@@ -4,6 +4,7 @@
 #include "bundle_assembler.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <unordered_set>
 
@@ -16,6 +17,10 @@
 namespace zilkworm::host {
 
 namespace {
+    thread_local AssemblyTiming g_timing{};
+    inline uint32_t ms_between(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+        return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count());
+    }
 
     // Deterministic ordering. FlatHashMap iteration order is unspecified, and
     // two producers of the same witness must emit identical bytes or the parity
@@ -56,6 +61,7 @@ Result<Bytes> assemble_mfbd(BundleInputs&& in) {
     sort_by_hash(in.codes);
     sort_by_hash(in.nodes);
 
+    const auto t_codes = std::chrono::steady_clock::now();
     // ---- 1. code store -----------------------------------------------------
     std::vector<uint8_t> code_blob;
     if (!in.codes.empty()) {
@@ -71,6 +77,7 @@ Result<Bytes> assemble_mfbd(BundleInputs&& in) {
         if (code_blob.empty()) return std::unexpected(Error::kWitnessIncomplete);
     }
 
+    const auto t_blob = std::chrono::steady_clock::now();
     // ---- 2. resolve each account's code length -----------------------------
     for (auto& a : in.accounts) {
         const auto ch = std::bit_cast<evmc::bytes32>(a.account.code_hash);
@@ -111,6 +118,7 @@ Result<Bytes> assemble_mfbd(BundleInputs&& in) {
         std::move(in.accounts), std::move(block_hashes), std::move(code_blob));
     if (direct_blob.empty()) return std::unexpected(Error::kWitnessIncomplete);
 
+    const auto t_nodes = std::chrono::steady_clock::now();
     // ---- 4. node store -----------------------------------------------------
     std::vector<uint8_t> node_blob;
     if (!in.nodes.empty()) {
@@ -125,6 +133,7 @@ Result<Bytes> assemble_mfbd(BundleInputs&& in) {
         if (node_blob.empty()) return std::unexpected(Error::kWitnessIncomplete);
     }
 
+    const auto t_rest = std::chrono::steady_clock::now();
     // ---- 5. ancestors RLP list --------------------------------------------
     Bytes ancestors_rlp;
     {
@@ -160,8 +169,13 @@ Result<Bytes> assemble_mfbd(BundleInputs&& in) {
     std::memcpy(envelope.data() + 4, &version, sizeof version);
     std::memcpy(envelope.data() + 8, &n_bundles, sizeof n_bundles);
     std::memcpy(envelope.data() + ::zilkworm::kInputHeaderSizeMFBD, bundle.data(), bundle.size());
+    const auto t_end = std::chrono::steady_clock::now();
+    g_timing = AssemblyTiming{ms_between(t_codes, t_blob), ms_between(t_blob, t_nodes),
+                              ms_between(t_nodes, t_rest), ms_between(t_rest, t_end)};
     return envelope;
 }
+
+const AssemblyTiming& last_assembly_timing() noexcept { return g_timing; }
 
 Result<Bytes> assemble_from_recorder(WitnessRecorder& rec, ByteView block_rlp,
                                      ByteView genesis_rlp,

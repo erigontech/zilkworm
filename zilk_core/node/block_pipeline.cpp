@@ -625,6 +625,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         }
 
         out.witness_ms = ms_since(t_wit);
+        {
+            const auto& at = last_assembly_timing();
+            out.wit_codes_ms = at.codes_ms;
+            out.wit_blob_ms = at.blob_ms;
+            out.wit_nodes_ms = at.nodes_ms;
+            out.wit_rest_ms = at.rest_ms;
+        }
         const auto t_tail = clock::now();
         out.commit_ms = last_commit_ms_.load();
         w->abort();  // the snapshot is no longer needed; free the reader slot
