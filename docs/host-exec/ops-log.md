@@ -23,6 +23,11 @@ standalone txpool consistent with z6m. Tracked iteration by iteration in
   lifetime race, and MDBX_BAD_RSLOT when the calling thread helped while
   holding a read transaction) — both fixed.
 - Erigon was brought up once to close a gap and is stopped again.
+- Iterations 13–15: arena-backed MPHF builder; pool expiry by age, periodic
+  nonce re-check, 256-transaction newest-first pre-warm rounds (no longer
+  interrupted by payloads); pool age persisted and eviction oldest-first
+  (the pool had sat at its 50 k cap). A design note for optimistic parallel
+  execution (`design-parallel-execution.md`) covers the remaining lever.
 - Result after 12 measured iterations (see `speed-loop.md` for the table):
   payload in → witness in memory **252 → ~110 ms** median; fold 18 → 10
   (per-block node cache); prefetch 100 → 3; speculative pass 66 → 26; the
