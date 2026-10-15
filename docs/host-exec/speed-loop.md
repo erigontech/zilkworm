@@ -13,3 +13,6 @@ the NVMe): prewarm 66 ms, exec 32, prefetch 100, root 18, witness 14,
 | 0 | baseline | total 252 (prewarm 66, exec 32, pf 100, root 18, wit 14) | checker walk running |
 | 1 | trie-path warming per speculative worker, overlapped with the real execution (`36a6b25e`) | total **170** (prewarm 53, exec 34, pf 40, root 16, wit 14) | 16 blocks, machine idle |
 | 2 | 32 speculative workers instead of 16 (`--prewarm-threads 32`, IO-bound workers oversubscribe the cores) | total **135** (prewarm 43, exec 29, pf 16, root 16, wit 13) | 23 blocks |
+| 3 | standalone txpool: Erigon sentry → z6m-txfeed → z6m TxPool (`040dab44`); getBlobs from the pool | pool fills at ~1,000 txs/min once the sentry has peers (DNS discovery + bootnodes as static peers needed) | 45 % of block txs were in the pool within 20 min |
+| 4 | pre-execute pending pool txs between blocks (`652efd6c`) | 39 % of block txs arrive already pre-executed | first rounds slow (5 s for 500 txs) while the pool's state is cold, then sub-second |
+| 5 | pool hits reuse the recovered sender and skip the per-block speculation (`9a5117fb`) | total **121** (prewarm 25, exec 25, pf 7, root 18, wit 14, senders 2, decode 1) | 15 blocks; window cut short by a Lighthouse re-sent payload that the cache-reorg path took for a fork (fixed in `5a5cbb3e`) |
