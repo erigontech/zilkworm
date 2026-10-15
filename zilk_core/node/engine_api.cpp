@@ -589,12 +589,15 @@ std::string EngineApi::handle(std::string_view body) {
             const uint64_t gas_used = blk->header.gas_used;
             size_t pool_hits = 0, pool_warmed = 0;
             const size_t tx_count = blk->transactions.size();
+            const auto t_note = std::chrono::steady_clock::now();
             if (pool_ != nullptr) {
                 std::vector<evmc::bytes32> warmed;
                 pool_hits = pool_->note_block(*blk, head.number, &warmed);
                 pool_warmed = warmed.size();
                 pipe_.skip_prewarm(std::move(warmed));
             }
+            const auto note_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t_note).count();
             auto out = pipe_.execute(std::move(*blk));
             note_reads(out);
             switch (out.status) {
@@ -620,6 +623,10 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"ancestors\":" + std::to_string(out.ancestors_ms) +
                                 ",\"decode\":" + std::to_string(decode_ms) +
                                 ",\"sync\":" + std::to_string(out.sync_ms) +
+                                ",\"note\":" + std::to_string(note_ms) +
+                                ",\"setup\":" + std::to_string(out.setup_ms) +
+                                ",\"tail\":" + std::to_string(out.tail_ms) +
+                                ",\"pipeline\":" + std::to_string(out.pipeline_ms) +
                                 ",\"senders\":" + std::to_string(out.senders_ms) +
                                 ",\"prewarm\":" + std::to_string(out.prewarm_ms) +
                                 "},\"prefetched\":" + std::to_string(out.prefetched) +

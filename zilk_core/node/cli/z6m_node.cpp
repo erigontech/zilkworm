@@ -251,7 +251,7 @@ int main(int argc, char** argv) {
     uint64_t catchup_range = 2048, catchup_threshold = 64;
     unsigned prefetch_threads = 16;
     unsigned prewarm_threads = 16;
-    unsigned pool_prewarm_threads = 8;
+    unsigned pool_prewarm_threads = 4;
     size_t mdbx_augment_limit = 8192;  // 32 MB of free pages per allocation scan
     bool mdbx_lifo = true;
     uint64_t catchup_log_every = 50;

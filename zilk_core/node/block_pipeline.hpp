@@ -71,7 +71,8 @@ class BlockPipeline {
         //! running when the outcome is returned.
         uint32_t exec_ms{0}, prefetch_ms{0}, root_ms{0}, writeset_ms{0}, witness_ms{0},
                  commit_ms{0}, ancestors_ms{0}, senders_ms{0}, prewarm_ms{0},
-                 root_storage_ms{0}, root_account_ms{0}, sync_ms{0};
+                 root_storage_ms{0}, root_account_ms{0}, sync_ms{0}, setup_ms{0}, tail_ms{0},
+                 pipeline_ms{0};
         size_t prewarm_keys{0};  //!< trie paths the speculative pass produced
         size_t prefetched{0};  //!< trie positions the prefetch touched
         //! Database reads execution issued (unique keys, DirectState dedups)
@@ -129,7 +130,11 @@ class BlockPipeline {
         //! Threads for the between-blocks pool pre-execution. Fewer than the
         //! per-block pass: it runs while the node idles and must leave the
         //! drive to the commit thread and to the next payload.
-        unsigned pool_prewarm_threads{8};
+        unsigned pool_prewarm_threads{4};
+        //! A between-blocks round starts only within this many milliseconds
+        //! of the last commit, so it is over before the next payload arrives
+        //! and its reads do not compete with the critical path.
+        uint32_t pool_prewarm_window_ms{7000};
         //! Called on the committing thread once a block has landed, with its
         //! number. The pool's stale sweep hangs off it.
         std::function<void(uint64_t)> after_commit;
@@ -220,6 +225,7 @@ class BlockPipeline {
     std::atomic<bool> stop_{false};
     std::atomic<bool> executing_{false};
     PoolPrewarmStats pool_stats_{};
+    std::atomic<int64_t> last_commit_at_ms_{0};
     std::vector<evmc::bytes32> skip_prewarm_;
     //! Workers for the per-block parallel passes (senders, speculation,
     //! prefetch), kept across blocks.

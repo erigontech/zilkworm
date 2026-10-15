@@ -67,6 +67,11 @@ void BlockPipeline::pool_loop_() {
         }
         if (stop_.load()) break;
         if (executing_.load() || pool_ == nullptr || cfg_.chain == nullptr) continue;
+        {
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                clock::now().time_since_epoch()).count();
+            if (now_ms - last_commit_at_ms_.load() > cfg_.pool_prewarm_window_ms) continue;
+        }
         const HeadInfo head = head_;
         auto entries = pool_->to_warm(head.number, 2048);
         if (entries.empty()) continue;
@@ -197,6 +202,8 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, Bytes witness, u
     if (cfg_.after_commit) {
         try { cfg_.after_commit(number); } catch (...) {}
     }
+    last_commit_at_ms_.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
     {
         std::lock_guard lk{pool_mu_};
         pool_kick_ = true;
@@ -241,6 +248,15 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
     refresh_head();
     out.sync_ms = static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t_sync).count());
+    const auto t_setup = clock::now();
+    struct TotalMs {
+        Outcome& o;
+        clock::time_point t0;
+        ~TotalMs() {
+            o.pipeline_ms = static_cast<uint32_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t0).count());
+        }
+    } total_ms{out, t_sync};
     auto ms_since = [](clock::time_point t) {
         return static_cast<uint32_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t).count());
@@ -281,6 +297,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         }
         state.attach_host(backend, recorder_);
 
+        out.setup_ms = ms_since(t_setup);
         // Ancestors, for BLOCKHASH and for check_root's prev-root lookup.
         const auto t_anc = clock::now();
         std::vector<BlockHeader> ancestors;
@@ -607,6 +624,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         }
 
         out.witness_ms = ms_since(t_wit);
+        const auto t_tail = clock::now();
         out.commit_ms = last_commit_ms_.load();
         w->abort();  // the snapshot is no longer needed; free the reader slot
 
@@ -644,6 +662,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
 
         out.status = Outcome::Status::kValid;
         out.latest_valid_hash = head_.hash;
+        out.tail_ms = ms_since(t_tail);
         return out;
     } catch (...) {
         // The one place catching (...) is right: Blockchain, evmone and RLP
