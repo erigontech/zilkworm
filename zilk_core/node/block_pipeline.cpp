@@ -13,6 +13,11 @@
 
 #include <magic_enum/magic_enum.hpp>
 
+#ifdef __linux__
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 #include <zilk_core/core/common/util.hpp>
 
 #include <zilk_core/core/execution/processor.hpp>
@@ -192,6 +197,21 @@ Result<void> BlockPipeline::sync() {
     }
     return {};
 }
+
+namespace {
+//! Put the calling thread's IO in the idle class, so the kernel serves the
+//! critical path's reads (speculation, prefetch) before the commit's page
+//! writes. Every window showed prefetch outliers of 1-2 s coinciding with
+//! the previous block's commit. Best effort: ignored where unsupported.
+void lower_io_priority() noexcept {
+#ifdef __linux__
+    constexpr int kIoprioWhoProcess = 1;
+    constexpr int kIoprioClassIdle = 3;
+    constexpr int kIoprioClassShift = 13;
+    (void)syscall(SYS_ioprio_set, kIoprioWhoProcess, 0, kIoprioClassIdle << kIoprioClassShift);
+#endif
+}
+}  // namespace
 
 Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, Bytes witness, uint64_t number) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -677,6 +697,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             // sends the block again.
             commit_ = std::thread(
                 [this, ws = std::move(ws), wit = std::move(pending_witness_), number]() mutable {
+                    lower_io_priority();
                     if (auto r = commit_now(ws, std::move(wit), number); !r) {
                         commit_err_ = r.error();
                         sys_println(std::string{"{\"commit_failed\":{\"block\":"} +
