@@ -215,6 +215,15 @@ class HostDb {
     //! Index a canonical hash by height so block_number_by_hash answers for it.
     //! commit_block does this per block; apply_diff does it for a range.
     Result<void> put_hash2num(Txn&, const evmc::bytes32&, uint64_t block_num);
+
+    //! Undo records are stored in 32 KB chunks under number(8)||chunk(2).
+    //! A record is ~3.5 MB on mainnet, i.e. ~900 contiguous pages as one
+    //! value; finding such a run in a large free list made every commit
+    //! take ~20 s under FIFO reclaim (2026-10-15). Chunks need runs of 8.
+    //! Records written before this (one value under number(8)) still read.
+    Result<void> put_undo_chunked(Txn&, uint64_t block_num, ByteView encoded);
+    std::optional<Bytes> get_undo_raw(const Txn&, uint64_t block_num) const;
+    void del_undo(Txn&, uint64_t block_num);
     Result<void> put_meta(Txn&, const Meta&);
 
     //! Node-store refcounting (unit 02). link inserts or increments; unlink

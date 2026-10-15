@@ -1125,12 +1125,7 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
         UndoRecord full = s.undo;
         full.nodes = std::move(undo_nodes);
         encode_undo(full, u);
-        uint8_t kb[8];
-        put_be64(s.number, kb);
-        MDBX_val k = val(kb, 8), v = val(ByteView{u});
-        if (int rc = mdbx_put(t.raw(), undo_, &k, &v, MDBX_UPSERT); rc != MDBX_SUCCESS) {
-            return std::unexpected(map_err(rc));
-        }
+        if (auto r = put_undo_chunked(t, s.number, ByteView{u}); !r) return r;
     }
     if (!s.witness.empty()) {
         uint8_t kb[8];
@@ -1163,7 +1158,7 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
             mdbx_del(t.raw(), hash2num_, &hk, nullptr);
             mdbx_del(t.raw(), bodies_, &hk, nullptr);
         }
-        mdbx_del(t.raw(), undo_, &k, nullptr);
+        del_undo(t, drop);
         mdbx_del(t.raw(), witness_, &k, nullptr);
     }
 
@@ -1175,14 +1170,67 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
     return put_meta(t, m);  // written last: a torn read sees the old head
 }
 
-Result<UndoRecord> HostDb::get_undo(const Txn& t, uint64_t block) const {
-    uint8_t kb[8];
-    put_be64(block, kb);
-    MDBX_val k = val(kb, 8), v{};
-    if (mdbx_get(t.raw(), undo_, &k, &v) != MDBX_SUCCESS) {
-        return std::unexpected(Error::kNotFound);
+namespace {
+constexpr size_t kUndoChunk = 32 * 1024;
+void undo_chunk_key(uint64_t n, uint16_t i, uint8_t out[10]) {
+    put_be64(n, out);
+    out[8] = static_cast<uint8_t>(i >> 8);
+    out[9] = static_cast<uint8_t>(i & 0xFF);
+}
+}  // namespace
+
+Result<void> HostDb::put_undo_chunked(Txn& t, uint64_t n, ByteView encoded) {
+    uint16_t i = 0;
+    for (size_t off = 0; off < encoded.size() || (off == 0 && encoded.empty()); off += kUndoChunk, ++i) {
+        uint8_t kb[10];
+        undo_chunk_key(n, i, kb);
+        const size_t len = std::min(kUndoChunk, encoded.size() - off);
+        MDBX_val k = val(kb, 10), v = val(encoded.substr(off, len));
+        if (int rc = mdbx_put(t.raw(), undo_, &k, &v, MDBX_UPSERT); rc != MDBX_SUCCESS) {
+            return std::unexpected(map_err(rc));
+        }
+        if (encoded.empty()) break;
     }
-    return decode_undo(view(v));
+    return {};
+}
+
+std::optional<Bytes> HostDb::get_undo_raw(const Txn& t, uint64_t n) const {
+    uint8_t kb[10];
+    put_be64(n, kb);
+    MDBX_val k = val(kb, 8), v{};
+    if (mdbx_get(t.raw(), undo_, &k, &v) == MDBX_SUCCESS) {  // legacy single value
+        const ByteView dv = view(v);
+        return Bytes{dv.begin(), dv.end()};
+    }
+    Bytes out;
+    for (uint16_t i = 0;; ++i) {
+        undo_chunk_key(n, i, kb);
+        MDBX_val ck = val(kb, 10), cv{};
+        if (mdbx_get(t.raw(), undo_, &ck, &cv) != MDBX_SUCCESS) break;
+        const ByteView dv = view(cv);
+        out.append(dv.begin(), dv.end());
+        if (dv.size() < kUndoChunk) break;
+    }
+    if (out.empty()) return std::nullopt;
+    return out;
+}
+
+void HostDb::del_undo(Txn& t, uint64_t n) {
+    uint8_t kb[10];
+    put_be64(n, kb);
+    MDBX_val k = val(kb, 8);
+    mdbx_del(t.raw(), undo_, &k, nullptr);  // legacy
+    for (uint16_t i = 0;; ++i) {
+        undo_chunk_key(n, i, kb);
+        MDBX_val ck = val(kb, 10);
+        if (mdbx_del(t.raw(), undo_, &ck, nullptr) != MDBX_SUCCESS) break;
+    }
+}
+
+Result<UndoRecord> HostDb::get_undo(const Txn& t, uint64_t block) const {
+    auto raw = get_undo_raw(t, block);
+    if (!raw) return std::unexpected(Error::kNotFound);
+    return decode_undo(ByteView{*raw});
 }
 
 Result<void> HostDb::unwind_to(Txn& t, uint64_t target) {
@@ -1193,11 +1241,10 @@ Result<void> HostDb::unwind_to(Txn& t, uint64_t target) {
     for (uint64_t n = m.head; n > target; --n) {
         uint8_t kb[8];
         put_be64(n, kb);
-        MDBX_val k = val(kb, 8), v{};
-        if (mdbx_get(t.raw(), undo_, &k, &v) != MDBX_SUCCESS) {
-            return std::unexpected(Error::kNotFound);
-        }
-        auto u = decode_undo(view(v));
+        MDBX_val k = val(kb, 8);
+        auto raw = get_undo_raw(t, n);
+        if (!raw) return std::unexpected(Error::kNotFound);
+        auto u = decode_undo(ByteView{*raw});
         if (!u) return std::unexpected(u.error());
         // Refuse rather than half-undo. A record from before node journaling can
         // restore flat state but not the trie rows this block overwrote, which
@@ -1242,7 +1289,7 @@ Result<void> HostDb::unwind_to(Txn& t, uint64_t target) {
             mdbx_del(t.raw(), hash2num_, &hk, nullptr);
             mdbx_del(t.raw(), bodies_, &hk, nullptr);
         }
-        mdbx_del(t.raw(), undo_, &k, nullptr);
+        del_undo(t, n);
         mdbx_del(t.raw(), witness_, &k, nullptr);
         mdbx_del(t.raw(), headers_, &k, nullptr);
         mdbx_del(t.raw(), canonical_, &k, nullptr);
