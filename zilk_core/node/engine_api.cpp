@@ -567,7 +567,9 @@ std::string EngineApi::handle(std::string_view body) {
 
             const uint64_t block_ts = blk->header.timestamp;
             const uint64_t gas_used = blk->header.gas_used;
-            if (pool_ != nullptr) pool_->note_block(*blk);
+            size_t pool_hits = 0;
+            const size_t tx_count = blk->transactions.size();
+            if (pool_ != nullptr) pool_hits = pool_->note_block(*blk);
             auto out = pipe_.execute(std::move(*blk));
             note_reads(out);
             switch (out.status) {
@@ -593,6 +595,8 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"prewarm\":" + std::to_string(out.prewarm_ms) +
                                 "},\"prefetched\":" + std::to_string(out.prefetched) +
                                 ",\"prewarm_keys\":" + std::to_string(out.prewarm_keys) +
+                                ",\"txs\":" + std::to_string(tx_count) +
+                                ",\"pool_hits\":" + std::to_string(pool_hits) +
                                 ",\"db\":{\"accounts\":" + std::to_string(out.db_accounts) +
                                 ",\"slots\":" + std::to_string(out.db_slots) +
                                 ",\"codes\":" + std::to_string(out.db_codes) +

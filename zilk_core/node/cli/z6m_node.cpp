@@ -417,6 +417,7 @@ int main(int argc, char** argv) {
     EngineApi engine{pipe, **db, **cfg};
     if (txpool) {
         engine.set_txpool(&*txpool);
+        pipe.set_txpool(&*txpool);
         std::printf("txpool on (max %zu); feed it with z6m_pendingTransactions on the diff port\n", txpool_max);
     }
 
@@ -881,6 +882,20 @@ int main(int argc, char** argv) {
             // the catch-up line at all, and that is exactly the configuration
             // this number has to be watched in (unit 17 §17.12).
             const auto nr = engine.node_reads();
+            if (txpool) {
+                const auto ps = txpool->stats();
+                const auto pp = pipe.pool_prewarm_stats();
+                std::printf("txpool pending=%zu blobs=%zu accepted=%llu rejected=%llu included=%llu stale=%llu  "
+                            "prewarm rounds=%llu txs=%llu positions=%llu ms=%llu\n",
+                            ps.pending, ps.blobs, static_cast<unsigned long long>(ps.accepted),
+                            static_cast<unsigned long long>(ps.rejected),
+                            static_cast<unsigned long long>(ps.included),
+                            static_cast<unsigned long long>(ps.stale),
+                            static_cast<unsigned long long>(pp.rounds),
+                            static_cast<unsigned long long>(pp.txs),
+                            static_cast<unsigned long long>(pp.positions),
+                            static_cast<unsigned long long>(pp.ms));
+            }
             std::printf("head %llu  valid=%llu invalid=%llu syncing=%llu reorg=%llu "
                         "auth_fail=%llu  reads: %llu by position, %llu stale, %llu by hash\n",
                         static_cast<unsigned long long>(h.number),

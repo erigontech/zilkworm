@@ -38,7 +38,128 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg) : db_{db}, cfg_{std::move(c
 }
 
 BlockPipeline::~BlockPipeline() {
+    stop_.store(true);
+    {
+        std::lock_guard lk{pool_mu_};
+        pool_kick_ = true;
+    }
+    pool_cv_.notify_all();
+    if (pool_thread_.joinable()) pool_thread_.join();
     if (commit_.joinable()) commit_.join();
+}
+
+void BlockPipeline::set_txpool(TxPool* pool) {
+    pool_ = pool;
+    if (pool_ != nullptr && !pool_thread_.joinable()) {
+        pool_thread_ = std::thread([this] { pool_loop_(); });
+    }
+}
+
+void BlockPipeline::pool_loop_() {
+    using clock = std::chrono::steady_clock;
+    while (!stop_.load()) {
+        {
+            std::unique_lock lk{pool_mu_};
+            pool_cv_.wait_for(lk, std::chrono::seconds(2), [&] { return pool_kick_ || stop_.load(); });
+            pool_kick_ = false;
+        }
+        if (stop_.load()) break;
+        if (executing_.load() || pool_ == nullptr || cfg_.chain == nullptr) continue;
+        const HeadInfo head = head_;
+        auto entries = pool_->to_warm(head.number, 2048);
+        if (entries.empty()) continue;
+        const auto t0 = clock::now();
+        try {
+            // A template for the next block: the head's header carried
+            // forward. Base fee and gas limit are the head's; a transaction
+            // the next block would reject on them is one it would not include.
+            auto rt0 = db_.begin_read();
+            if (!rt0) continue;
+            auto hrlp = db_.get_header_rlp(*rt0, head.number);
+            if (!hrlp) continue;
+            Block tmpl;
+            {
+                ByteView v{*hrlp};
+                if (!silkworm::rlp::decode(v, tmpl.header)) continue;
+            }
+            std::vector<BlockHeader> ancestors;
+            {
+                const uint64_t first = head.number > cfg_.ancestors ? head.number - cfg_.ancestors : 1;
+                for (uint64_t n = first; n <= head.number; ++n) {
+                    auto rlp = db_.get_header_rlp(*rt0, n);
+                    if (!rlp) continue;
+                    BlockHeader h;
+                    ByteView v{*rlp};
+                    if (silkworm::rlp::decode(v, h)) ancestors.push_back(h);
+                }
+            }
+            rt0->abort();
+            tmpl.header.parent_hash = head.hash;
+            tmpl.header.number = head.number + 1;
+            tmpl.header.timestamp += 12;
+            tmpl.header.gas_used = 0;
+            tmpl.transactions.reserve(entries.size());
+            for (const auto& e : entries) tmpl.transactions.push_back(e->tx);
+
+            const unsigned W = std::max(2u, std::min<unsigned>(cfg_.prewarm_threads,
+                                                               static_cast<unsigned>(tmpl.transactions.size())));
+            std::vector<std::vector<size_t>> assign(W);
+            for (size_t i = 0; i < tmpl.transactions.size(); ++i) {
+                const auto& snd = tmpl.transactions[i].sender();
+                if (!snd) continue;
+                uint32_t h = 0;
+                std::memcpy(&h, snd->bytes + 16, 4);
+                assign[h % W].push_back(i);
+            }
+            std::atomic<size_t> positions{0};
+            std::vector<std::thread> workers;
+            for (unsigned t = 0; t < W; ++t) {
+                if (assign[t].empty()) continue;
+                workers.emplace_back([&, t] {
+                    try {
+                        auto rt = db_.begin_read();
+                        if (!rt) return;
+                        auto blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
+                        ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
+                        if (!st.sanitize()) return;
+                        DbHostBackend be{db_, *rt};
+                        WitnessRecorder rec;
+                        st.attach_host(be, rec);
+                        for (const auto& h : ancestors) st.insert_header(h);
+                        auto rs = silkworm::protocol::rule_set_factory(*cfg_.chain);
+                        if (!rs) return;
+                        silkworm::ExecutionProcessor proc{tmpl, *rs, st, *cfg_.chain};
+                        for (const size_t i : assign[t]) {
+                            if (executing_.load() || stop_.load()) break;  // a payload arrived
+                            silkworm::Receipt r;
+                            proc.execute_transaction(tmpl.transactions[i], r);
+                        }
+                        size_t n = 0;
+                        for (const auto& [addr, ar] : rec.accounts()) {
+                            if (executing_.load() || stop_.load()) break;
+                            const auto owner = std::bit_cast<evmc::bytes32>(
+                                ::silkworm::keccak256(ByteView{addr.bytes, 20}));
+                            n += prefetch::warm_path(db_, *rt, evmc::bytes32{}, owner);
+                            for (const auto& [slot, pre] : ar.slots) {
+                                n += prefetch::warm_path(db_, *rt, owner, std::bit_cast<evmc::bytes32>(
+                                                                              ::silkworm::keccak256(ByteView{slot.bytes, 32})));
+                            }
+                        }
+                        positions.fetch_add(n);
+                    } catch (...) {
+                    }
+                });
+            }
+            for (auto& w : workers) w.join();
+            pool_->mark_warmed(entries, head.number);
+            pool_stats_.rounds += 1;
+            pool_stats_.txs += entries.size();
+            pool_stats_.positions += positions.load();
+            pool_stats_.ms += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t0).count());
+        } catch (...) {
+        }
+    }
 }
 
 std::optional<Bytes> BlockPipeline::witness(uint64_t block) const {
@@ -68,6 +189,11 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, Bytes witness, u
     if (cfg_.after_commit) {
         try { cfg_.after_commit(number); } catch (...) {}
     }
+    {
+        std::lock_guard lk{pool_mu_};
+        pool_kick_ = true;
+    }
+    pool_cv_.notify_one();
     last_commit_ms_.store(static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count()));
     return {};
@@ -84,6 +210,11 @@ void BlockPipeline::refresh_head() {
 
 BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
     Outcome out{};
+    executing_.store(true);
+    struct Executing {
+        std::atomic<bool>& f;
+        ~Executing() { f.store(false); }
+    } executing_guard{executing_};
     if (cfg_.chain == nullptr) {
         out.status = Outcome::Status::kInternalError;
         out.internal = Error::kBadPayload;

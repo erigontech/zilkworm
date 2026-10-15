@@ -7,6 +7,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -20,6 +21,7 @@
 #include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/node/collecting_node_sink.hpp>
+#include <zilk_core/node/txpool.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/witness_recorder.hpp>
 #include <zilk_core/node/witness_store.hpp>
@@ -165,6 +167,17 @@ class BlockPipeline {
 
     uint64_t witness_dumps() const noexcept { return witness_store_ ? witness_store_->dumps() : 0; }
 
+    //! Pre-execute the pool's pending transactions between blocks, on a
+    //! background thread, so that a block's state is already in memory when
+    //! its payload arrives. Kicked after every commit; stops the moment a
+    //! payload comes in. Speculation only: nothing is written.
+    void set_txpool(TxPool* pool);
+
+    struct PoolPrewarmStats {
+        uint64_t rounds{0}, txs{0}, positions{0}, ms{0};
+    };
+    PoolPrewarmStats pool_prewarm_stats() const noexcept { return pool_stats_; }
+
   private:
     HostDb& db_;
     Config cfg_;
@@ -187,6 +200,16 @@ class BlockPipeline {
 
     //! Commit one write set in the calling thread; records witness and timing.
     Result<void> commit_now(const BlockWriteSet& ws, Bytes witness, uint64_t number);
+
+    void pool_loop_();
+    TxPool* pool_{nullptr};
+    std::thread pool_thread_;
+    std::mutex pool_mu_;
+    std::condition_variable pool_cv_;
+    bool pool_kick_{false};
+    std::atomic<bool> stop_{false};
+    std::atomic<bool> executing_{false};
+    PoolPrewarmStats pool_stats_{};
 };
 
 }  // namespace zilkworm::host

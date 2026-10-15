@@ -93,7 +93,8 @@ class TxPool {
     //! the included transactions right away and remembers the senders;
     //! sweep(), called once the block's commit has landed, drops what the new
     //! nonces make stale.
-    void note_block(const silkworm::Block& block);
+    //! Returns how many of the block's transactions the pool held.
+    size_t note_block(const silkworm::Block& block);
     void sweep();
 
     //! Up to `max` pending transactions not yet pre-executed on `head`,

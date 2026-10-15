@@ -145,16 +145,19 @@ void TxPool::evict_locked_() {
     }
 }
 
-void TxPool::note_block(const silkworm::Block& block) {
+size_t TxPool::note_block(const silkworm::Block& block) {
     std::lock_guard lk{mu_};
+    size_t hits = 0;
     for (const auto& tx : block.transactions) {
         const auto h = tx.hash();
         if (by_hash_.count(h)) {
             erase_locked_(h);
             ++stats_.included;
+            ++hits;
         }
         if (auto s = tx.sender()) sweep_senders_.push_back(*s);
     }
+    return hits;
 }
 
 void TxPool::on_block(const silkworm::Block& block) {
