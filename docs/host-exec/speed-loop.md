@@ -58,3 +58,12 @@ builder. The DRAM-less QLC NVMe sets the floor of every read phase.
 | 16 | speculative workers balanced by sender-chain length (`66dae4e7`) | two windows: 158 and 133 (prewarm 39 / 34, max 711–950) vs 109 on iteration 15 | **reverted**: no gain, likely worse; hash assignment restored |
 | — | post-revert check | total 145 on heavy blocks (39.7 M gas median; exec 45, prewarm 29) | per-M-gas cost unchanged; window variance is mostly block weight |
 | 17 | commit thread in the idle IO class (`ae186264`) | total **104** (p90 158, max 266; prefetch max 20 ms, was 1–2 s); prewarm 24, exec 33, pf 4, root 10, wit 13; 3.37 ms per M gas | 32 blocks at 32.6 M gas; the first window without IO-stall outliers |
+| 18 | sharded node cache filled directly by the warming threads (`9703dcc4`) | total **100** (p90 136, max 220); prewarm 22, exec 32, pf 3, merge 0, root 11, wit 14; 3.56 ms per M gas | 31 blocks at 28.0 M gas; 48 % in pool, 29 % pre-executed |
+
+## After 18 iterations
+
+Payload in → witness in memory: **252 → 100 ms** median, p90 136, max 220
+(iterations 17–18, two consecutive windows). The remaining terms are EVM
+execution (32 ms), the speculative pass for transactions the pool never saw
+(22 ms), the witness (14 ms, node-store MPHF 6), the fold (11 ms), and
+decode/parse/senders (5 ms). The next lever is `design-parallel-execution.md`.
