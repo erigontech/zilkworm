@@ -187,6 +187,10 @@ class BlockPipeline {
         //! deltas unless the transaction observed them (evmone reports which
         //! balances it read); off: only the block beneficiary's.
         bool reuse_general_deltas{false};
+        //! Test only: treat every Nth block whose execution applied captures
+        //! (or used the node cache) as failed after the fold, so the re-run
+        //! path is exercised on real blocks. 0 = never.
+        uint32_t reuse_fallback_every{0};
         //! Nice value for the shared pool threads (speculation, prefetch,
         //! senders), so that the serial pass on the engine thread is never
         //! the one starved when the two overlap. 0 = unchanged.

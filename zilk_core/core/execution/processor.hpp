@@ -12,7 +12,9 @@
 #include <evmone/test/state/block.hpp>
 #include <evmone/test/state/state_diff.hpp>
 #include <zilk_core/core/chain/config.hpp>
+#ifdef HOST_EXEC
 #include <zilk_core/core/execution/tx_capture.hpp>
+#endif
 #include <zilk_core/core/protocol/rule_set.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
 #include <zilk_core/core/state_zz/active_state.hpp>
@@ -29,11 +31,13 @@ using ::zilkworm::ActiveStateView;
 
 namespace silkworm {
 
+#ifdef HOST_EXEC
 //! Process-wide: every ExecutionProcessor's VM uses one shared, thread-safe
 //! code-analysis cache instead of a fresh per-block one (off by default).
 void set_shared_code_cache(bool on) noexcept;
 //! Hits and misses of the shared cache so far (0, 0 when it is off).
 std::pair<uint64_t, uint64_t> shared_code_cache_stats() noexcept;
+#endif
 
 class ExecutionProcessor {
   public:
@@ -58,12 +62,14 @@ class ExecutionProcessor {
 
     uint64_t available_gas() const noexcept;
 
+#ifdef HOST_EXEC
     //! The next execute_transaction records its observations and results into
     //! `c` (speculative workers). Cleared after one transaction.
     void set_capture(TxCapture* c) noexcept { capture_ = c; }
 
     //! Captures from the speculative pass, consulted by execute_block.
     void set_reuse(ReuseTable* t) noexcept { reuse_ = t; }
+#endif
 
   public:
     //! The hash of an ancestor of the block, see DirectState::get_block_hash().
@@ -81,6 +87,7 @@ class ExecutionProcessor {
     //! Re-asks every question `cap` recorded against the current state. True if
     //! every answer is unchanged (the beneficiary's balance aside, unless it was
     //! observed); `cb_delta` then says whether its balance is to be rebased.
+#ifdef HOST_EXEC
     bool capture_holds(const TxCapture& cap, const Transaction& txn, std::string* why = nullptr) const noexcept;
     bool capture_holds_general(const TxCapture& cap, const Transaction& txn, std::string* why) const noexcept;
     //! The diff `cap` would apply now: every modified account's nonce and
@@ -92,6 +99,8 @@ class ExecutionProcessor {
     //! produced the same result, else what differs.
     static std::string compare_results(const TxCapture& real, const TxCapture& spec,
                                        const evmone::state::StateDiff& spec_diff);
+
+#endif
 
     uint64_t cumulative_gas_used_{0};
     // EIP-7778/8037 (Amsterdam): per-dimension block gas accounting.
@@ -107,8 +116,10 @@ class ExecutionProcessor {
     evmc::address beneficiary_;
     evmc::VM vm_;
     evmone::state::BlockInfo evm1_block_;
+#ifdef HOST_EXEC
     TxCapture* capture_{nullptr};
     ReuseTable* reuse_{nullptr};
+#endif
 };
 
 }  // namespace silkworm

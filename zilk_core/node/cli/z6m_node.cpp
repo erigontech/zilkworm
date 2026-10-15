@@ -290,6 +290,7 @@ int main(int argc, char** argv) {
     uint8_t reuse_mode = 0;
     bool pipeline_walk = false;
     bool reuse_general_deltas = false;
+    uint32_t reuse_fallback_every = 0;
     int pool_nice = 0;
     int engine_cpu = -1;
     std::string pool_cpus;
@@ -353,6 +354,7 @@ int main(int argc, char** argv) {
         else if (a == "--exec-start-cap-ms") exec_start_cap_ms = static_cast<uint32_t>(std::stoul(next("--exec-start-cap-ms")));
         else if (a == "--pipeline-walk") pipeline_walk = true;
         else if (a == "--reuse-deltas") reuse_general_deltas = true;
+        else if (a == "--reuse-fallback-every") reuse_fallback_every = static_cast<uint32_t>(std::stoul(next("--reuse-fallback-every")));
         else if (a == "--pool-nice") pool_nice = std::stoi(next("--pool-nice"));
         else if (a == "--engine-cpu") engine_cpu = std::stoi(next("--engine-cpu"));
         else if (a == "--shared-code-cache") silkworm::set_shared_code_cache(true);
@@ -445,6 +447,7 @@ int main(int argc, char** argv) {
     pc.reuse_mode = reuse_mode;
     pc.pipeline_walk = pipeline_walk;
     pc.reuse_general_deltas = reuse_general_deltas;
+    pc.reuse_fallback_every = reuse_fallback_every;
     pc.pool_nice = pool_nice;
     pc.engine_cpu = engine_cpu;
     pc.pool_cpus = pool_cpus;

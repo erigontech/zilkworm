@@ -27,6 +27,7 @@
 
 namespace silkworm {
 
+#ifdef HOST_EXEC  // node-only machinery; the guest build is unchanged
 namespace {
     // Analysis depends only on code bytes, so it is valid across blocks and
     // threads. 64 shards x 256 entries; ~1.1 us per KiB of code saved per hit.
@@ -38,6 +39,8 @@ void set_shared_code_cache(bool on) noexcept { g_code_cache_on.store(on); }
 std::pair<uint64_t, uint64_t> shared_code_cache_stats() noexcept {
     return {g_code_cache.hits(), g_code_cache.misses()};
 }
+
+#endif  // HOST_EXEC
 
 namespace {
     class BlockHashes final : public evmone::state::BlockHashes {
@@ -59,9 +62,11 @@ ExecutionProcessor::ExecutionProcessor(const Block& block, protocol::RuleSet& ru
       config_{config},
       beneficiary_{rule_set.get_beneficiary(block.header)},
       vm_{new evmone::VM{}} {
+#ifdef HOST_EXEC
     if (g_code_cache_on.load(std::memory_order_relaxed)) {
         static_cast<evmone::VM*>(vm_.get_raw_pointer())->set_shared_code_cache(&g_code_cache);
     }
+#endif
     evm1_block_ = {
         .number = static_cast<int64_t>(block.header.number),
         .timestamp = static_cast<int64_t>(block.header.timestamp),
@@ -98,6 +103,7 @@ evmc::bytes32 ExecutionProcessor::get_block_hash_for_evm(int64_t block_num) cons
 
 void ExecutionProcessor::execute_transaction(const Transaction& txn, Receipt& receipt) noexcept {
     ActiveStateView direct_view{direct_};
+#ifdef HOST_EXEC
     std::optional<CapturingStateView> capturing;
     TxCapture* const cap = std::exchange(capture_, nullptr);
     if (cap != nullptr) {
@@ -107,6 +113,9 @@ void ExecutionProcessor::execute_transaction(const Transaction& txn, Receipt& re
     const evmone::state::StateView& evm1_state_view =
         capturing ? static_cast<const evmone::state::StateView&>(*capturing)
                   : static_cast<const evmone::state::StateView&>(direct_view);
+#else
+    const evmone::state::StateView& evm1_state_view = direct_view;
+#endif
     BlockHashes evm1_block_hashes{*this};
 
     evmone::state::Transaction evm1_txn{
@@ -197,6 +206,7 @@ void ExecutionProcessor::execute_transaction(const Transaction& txn, Receipt& re
         receipt.logs.emplace_back(Log{addr, std::move(topics), std::move(data)});
     logs_bloom(receipt.bloom, receipt.logs);
 
+#ifdef HOST_EXEC
     if (cap != nullptr) {
         cap->diff = evm1_receipt.state_diff;
         cap->receipt = receipt;
@@ -205,9 +215,11 @@ void ExecutionProcessor::execute_transaction(const Transaction& txn, Receipt& re
         cap->balance_reads = std::move(evm1_receipt.balance_reads);
         cap->balance_thresholds = std::move(evm1_receipt.balance_thresholds);
     }
+#endif
     apply_state_diff(evm1_receipt.state_diff);
 }
 
+#ifdef HOST_EXEC
 bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& txn, std::string* why) const noexcept {
     if (reuse_ != nullptr && reuse_->general_deltas) return capture_holds_general(cap, txn, why);
     auto fail = [&](char kind, const evmc::address& a, const char* field) noexcept {
@@ -441,6 +453,8 @@ void ExecutionProcessor::apply_state_diff(const evmone::state::StateDiff& diff) 
     direct_.apply_state_diff(diff);
 }
 
+#endif  // HOST_EXEC
+
 ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipts) noexcept {
     const evmc_revision rev{revision()};
     rule_set_.initialize(block_, direct_);
@@ -471,7 +485,9 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
     receipts.resize(block_.transactions.size());
     auto receipt_it{receipts.begin()};
 
+#ifdef HOST_EXEC
     size_t tx_index = 0;
+#endif
     for (const auto& txn : block_.transactions) {
         if (rev >= EVMC_AMSTERDAM) {
             // EIP-8037 "Transaction validation" rule 2: per-dimension worst-case
@@ -492,6 +508,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         if (err != ValidationResult::kOk) {
             return err;
         }
+#ifdef HOST_EXEC
         TxCapture* spec = reuse_ == nullptr ? nullptr
                           : reuse_->pipelined ? reuse_->await(tx_index, std::chrono::milliseconds(50))
                                               : reuse_->ready(tx_index);
@@ -529,8 +546,11 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             }
         }
         if (!done) execute_transaction(txn, *receipt_it);
-        ++receipt_it;
         ++tx_index;
+#else
+        execute_transaction(txn, *receipt_it);
+#endif
+        ++receipt_it;
     }
 
     direct_.clear_touched();

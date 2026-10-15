@@ -1168,6 +1168,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         out.missing_node_hashes = state.missing_node_hashes();
         out.state_root = res.computed_root;
 
+        if (res.ok && cfg_.reuse_fallback_every > 0 && !no_reuse_once_ &&
+            block.header.number % cfg_.reuse_fallback_every == 0 &&
+            ((reuse_table && reuse_table->stats.applied > 0) || shared_nodes_.enabled())) {
+            if (shared_nodes_.enabled()) shared_nodes_.invalidate();
+            out = rerun_without_reuse("forced by --reuse-fallback-every (test)");
+            return out;
+        }
         if (!res.ok) {
             if (shared_nodes_.enabled() && !no_reuse_once_) {
                 // A node the cross-block cache served that the database no
