@@ -21,6 +21,7 @@
 #include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/node/collecting_node_sink.hpp>
+#include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/txpool.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/witness_recorder.hpp>
@@ -203,7 +204,6 @@ class BlockPipeline {
     std::thread commit_;
     //! Speculative workers still warming trie paths while the real execution
     //! runs; joined before the fold.
-    std::vector<std::thread> prewarm_workers_;
     std::atomic<size_t>* spec_warmed_ptr_{nullptr};
     std::optional<Error> commit_err_;
     std::atomic<uint32_t> last_commit_ms_{0};
@@ -221,6 +221,10 @@ class BlockPipeline {
     std::atomic<bool> executing_{false};
     PoolPrewarmStats pool_stats_{};
     std::vector<evmc::bytes32> skip_prewarm_;
+    //! Workers for the per-block parallel passes (senders, speculation,
+    //! prefetch), kept across blocks.
+    std::unique_ptr<ThreadPool> pool_threads_;
+    std::thread prewarm_launcher_;
 };
 
 }  // namespace zilkworm::host

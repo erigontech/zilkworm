@@ -35,6 +35,8 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg) : db_{db}, cfg_{std::move(c
     if (cfg_.keep_witness > 0 && cfg_.emit_witness) {
         witness_store_ = std::make_unique<WitnessStore>(cfg_.keep_witness, cfg_.witness_dir);
     }
+    const unsigned n = std::max({cfg_.prewarm_threads, cfg_.prefetch_threads, 2u});
+    pool_threads_ = std::make_unique<ThreadPool>(n);
 }
 
 BlockPipeline::~BlockPipeline() {
@@ -307,19 +309,15 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // every core; execution then finds the senders cached.
         const auto t_snd = clock::now();
         if (block.transactions.size() >= 16) {
-            const unsigned nthreads = std::clamp(std::thread::hardware_concurrency(), 2u, 16u);
+            const unsigned nthreads = std::min<unsigned>(pool_threads_->size(), 16u);
             std::atomic<size_t> next{0};
-            std::vector<std::thread> workers;
-            for (unsigned t = 0; t < nthreads; ++t) {
-                workers.emplace_back([&] {
-                    for (;;) {
-                        const size_t i = next.fetch_add(1);
-                        if (i >= block.transactions.size()) break;
-                        (void)block.transactions[i].sender();
-                    }
-                });
-            }
-            for (auto& w2 : workers) w2.join();
+            pool_threads_->parallel_for(nthreads, [&](unsigned) {
+                for (;;) {
+                    const size_t i = next.fetch_add(1);
+                    if (i >= block.transactions.size()) break;
+                    (void)block.transactions[i].sender();
+                }
+            });
         }
         out.senders_ms = ms_since(t_snd);
 
@@ -336,6 +334,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         const auto t_pre = clock::now();
         // These outlive the block below: the workers reference them and are
         // joined only before the fold.
+        struct LauncherGuard {
+            std::thread* t{nullptr};
+            ~LauncherGuard() { if (t != nullptr && t->joinable()) t->join(); }
+        } launcher_guard;
         std::vector<prefetch::PathJob> spec_jobs;
         std::vector<std::vector<size_t>> assign;
         std::mutex jobs_mu;
@@ -359,16 +361,17 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 std::memcpy(&h, snd->bytes + 16, 4);
                 assign[h % W].push_back(i);
             }
-            std::vector<std::thread> workers;
             // Iteration 1 of the speed loop: a worker signals when its
             // transactions have run, then goes on to warm the trie paths of
             // what it touched. The real execution starts as soon as every
             // worker has run (its rows are in memory by then) and overlaps
             // the path warming; the workers are joined only before the fold.
-            for (unsigned t = 0; t < W; ++t) {
-                if (assign[t].empty()) continue;
-                ++spawned;
-                workers.emplace_back([&, t] {
+            for (unsigned t = 0; t < W; ++t) if (!assign[t].empty()) ++spawned;
+            // One launcher thread drives the pool, so the caller can go on to
+            // the real execution while the workers are still warming paths.
+            auto worker = [&](unsigned t) {
+                if (assign[t].empty()) return;
+                {
                     struct Done {
                         std::atomic<unsigned>& c;
                         bool fired{false};
@@ -415,14 +418,16 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                     } catch (...) {
                         // Speculation only; nothing to recover.
                     }
-                });
-            }
+                }
+            };
+            prewarm_launcher_ = std::thread([this, W, worker] { pool_threads_->parallel_for(W, worker); });
+            // Every exit from this function must join the launcher: the
+            // workers reference this frame's locals.
+            launcher_guard.t = &prewarm_launcher_;
             while (exec_done.load() < spawned) {
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
             }
             out.prewarm_ms = ms_since(t_pre);
-            // Joined after the real execution, before the fold.
-            prewarm_workers_ = std::move(workers);
             spec_warmed_ptr_ = &spec_warmed;
         }
         if (out.prewarm_ms == 0) out.prewarm_ms = ms_since(t_pre);
@@ -468,8 +473,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // cache with every core, so the fold -- which is serial -- finds them
         // in memory. This is what keeps the disk out of witness generation.
         const auto t_pf = clock::now();
-        for (auto& w2 : prewarm_workers_) if (w2.joinable()) w2.join();
-        prewarm_workers_.clear();
+        if (prewarm_launcher_.joinable()) prewarm_launcher_.join();
         if (spec_warmed_ptr_) {
             out.prefetched += spec_warmed_ptr_->load();
             spec_warmed_ptr_ = nullptr;
@@ -487,11 +491,22 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 }
             }
             if (!jobs.empty()) {
-                const size_t n = jobs.size();
-                prefetch::PathPrefetcher pf{db_, std::move(jobs), cfg_.prefetch_threads, n + 1,
-                                            &prefetch::read_path};
-                pf.finish();
-                out.prefetched += pf.positions();
+                std::atomic<size_t> next{0}, positions{0};
+                const unsigned nt = std::min<unsigned>(pool_threads_->size(), cfg_.prefetch_threads);
+                pool_threads_->parallel_for(nt, [&](unsigned) {
+                    auto rt = db_.begin_read();
+                    if (!rt) return;
+                    size_t mine = 0;
+                    for (;;) {
+                        const size_t i = next.fetch_add(64);
+                        if (i >= jobs.size()) break;
+                        for (size_t j = i; j < std::min(i + 64, jobs.size()); ++j) {
+                            mine += prefetch::warm_path(db_, *rt, jobs[j].first, jobs[j].second);
+                        }
+                    }
+                    positions.fetch_add(mine);
+                });
+                out.prefetched += positions.load();
             }
         }
         out.prefetch_ms = ms_since(t_pf);
