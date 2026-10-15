@@ -24,6 +24,7 @@
 #include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/txpool.hpp>
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/witness_recorder.hpp>
 #include <zilk_core/node/witness_store.hpp>
 
@@ -94,6 +95,10 @@ class BlockPipeline {
         size_t key_prefetched{0}, key_prefetch_positions{0};
         uint32_t key_prefetch_join_ms{0};
         size_t node_cache_size{0}, node_cache_hits{0}, node_cache_misses{0};
+        //! The cross-block node cache (SharedNodeCache) during this block: the
+        //! warming threads' hits and misses, then what it holds after the block.
+        size_t shared_node_hits{0}, shared_node_misses{0};
+        size_t shared_node_entries{0}, shared_node_bytes{0};
         uint32_t cache_merge_ms{0};
         //! Database reads execution issued (unique keys, DirectState dedups)
         //! and the milliseconds spent waiting for them.
@@ -147,6 +152,10 @@ class BlockPipeline {
         //! to learn the trie paths to prefetch while the real execution runs.
         //! Results are discarded. 0 or 1 = off.
         unsigned prewarm_threads{16};
+        //! Trie nodes kept across blocks, in accounted bytes (SharedNodeCache).
+        //! The warming threads read them before mdbx and fill them from mdbx.
+        //! 0 (the default) turns the cache off and leaves every read as it was.
+        size_t shared_node_cache_bytes{0};
         //! Readers that pull the flat state a block is certain to touch into the
         //! page cache from the moment it is decoded: each transaction's recipient
         //! and its code, the coinbase, withdrawal recipients, access-list entries,
@@ -239,6 +248,12 @@ class BlockPipeline {
     HeadInfo head() const noexcept { return head_; }
     void refresh_head();
 
+    //! Drops every trie node the shared cache holds. Required before any write
+    //! to the database that is not a block commit (unwind, apply_diff): the
+    //! cache is only kept in step with commits. The next refresh_head() tags
+    //! it with whatever head the database then has.
+    void invalidate_shared_nodes() { shared_nodes_.invalidate(); }
+
     //! Wait for a background commit, if one is running. Anything that opens
     //! a write transaction on the database -- unwind, apply_diff -- must call
     //! this first, and anything reading the database that expects it to be at
@@ -277,6 +292,10 @@ class BlockPipeline {
     WitnessRecorder recorder_;
     CollectingNodeSink sink_;
     std::unique_ptr<WitnessStore> witness_store_;  //!< set when keep_witness > 0
+    //! Trie nodes that outlive a block (prefetch::SharedNodeCache). Written only
+    //! by commit_now after a commit lands; tagged by refresh_head; read only by
+    //! the warming threads of execute(), which run between the two.
+    prefetch::SharedNodeCache shared_nodes_;
 
     //! Background commit state. commit_ holds the thread for the block whose
     //! write set is being committed; commit_err_ its failure, if any;

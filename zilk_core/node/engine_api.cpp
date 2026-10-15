@@ -348,6 +348,9 @@ Result<DiffReport> EngineApi::apply_diff_locked(const std::filesystem::path& pre
     std::lock_guard lk{mu_};
     if (auto s = pipe_.sync(); !s) return std::unexpected(s.error());
     catching_up_.store(true);
+    // apply_diff rewrites trie positions outside any block commit: nothing the
+    // shared node cache holds may survive it. refresh_head() re-tags it below.
+    pipe_.invalidate_shared_nodes();
     auto r = apply_diff(db_, prefix);
     pipe_.refresh_head();
     catching_up_.store(false);
@@ -356,6 +359,9 @@ Result<DiffReport> EngineApi::apply_diff_locked(const std::filesystem::path& pre
 
 Result<void> EngineApi::unwind_nolock(uint64_t block) {
     if (auto s = pipe_.sync(); !s) return s;
+    // unwind_to restores trie positions in place: nothing the shared node cache
+    // holds may survive it, whether or not the unwind commits.
+    pipe_.invalidate_shared_nodes();
     auto txn = db_.begin_write();
     if (!txn) return std::unexpected(txn.error());
     if (auto r = db_.unwind_to(*txn, block); !r) return r;
@@ -675,6 +681,10 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"node_cache\":" + std::to_string(out.node_cache_size) +
                                 ",\"cache_hits\":" + std::to_string(out.node_cache_hits) +
                                 ",\"cache_misses\":" + std::to_string(out.node_cache_misses) +
+                                ",\"shared_hits\":" + std::to_string(out.shared_node_hits) +
+                                ",\"shared_misses\":" + std::to_string(out.shared_node_misses) +
+                                ",\"shared_entries\":" + std::to_string(out.shared_node_entries) +
+                                ",\"shared_bytes\":" + std::to_string(out.shared_node_bytes) +
                                 ",\"txs\":" + std::to_string(tx_count) +
                                 ",\"pool_hits\":" + std::to_string(pool_hits) +
                                 ",\"pool_warmed\":" + std::to_string(pool_warmed) +

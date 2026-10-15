@@ -378,7 +378,8 @@ class KeyPrefetch {
 }  // namespace
 
 
-BlockPipeline::BlockPipeline(HostDb& db, Config cfg) : db_{db}, cfg_{std::move(cfg)} {
+BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
+    : db_{db}, cfg_{std::move(cfg)}, shared_nodes_{cfg_.shared_node_cache_bytes} {
     if (cfg_.keep_witness > 0 && cfg_.emit_witness) {
         witness_store_ = std::make_unique<WitnessStore>(cfg_.keep_witness, cfg_.witness_dir,
                                                         /*incremental=*/true);
@@ -608,6 +609,10 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
     if (!w) return std::unexpected(w.error());
     if (auto r = db_.commit_block(*w, ws); !r) return r;
     if (auto r = w->commit(); !r) return std::unexpected(r.error());
+    // The database holds this block now, and only now may the shared node cache
+    // follow it. A failed commit returned above and leaves the cache tagged with
+    // the parent head, which is still what the database holds.
+    shared_nodes_.apply(ws);
     if (cfg_.after_commit) {
         try { cfg_.after_commit(number); } catch (...) {}
     }
@@ -643,6 +648,11 @@ void BlockPipeline::refresh_head() {
     head_.number = m.head;
     head_.hash = m.head_hash;
     head_.state_root = m.state_root;
+    // Every caller reaches here with no write in flight (sync() has joined the
+    // commit thread, and the engine holds its mutex across unwind and apply), so
+    // the head read here is the head this block will execute on. The cache keeps
+    // what it holds only if it was built for exactly that head.
+    shared_nodes_.bind(m.head, m.head_hash);
 }
 
 BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
@@ -694,6 +704,18 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             o.code_misses = s1.second - s0.second;
         }
     } code_stats{out, code_stats0};
+    struct SharedStats {
+        Outcome& o;
+        const prefetch::SharedNodeCache& c;
+        prefetch::SharedNodeCache::Stats s0;
+        ~SharedStats() {
+            const auto s1 = c.stats();
+            o.shared_node_hits = static_cast<size_t>(s1.hits - s0.hits);
+            o.shared_node_misses = static_cast<size_t>(s1.misses - s0.misses);
+            o.shared_node_entries = c.entries();
+            o.shared_node_bytes = c.bytes();
+        }
+    } shared_stats{out, shared_nodes_, shared_nodes_.stats()};
     struct TotalMs {
         Outcome& o;
         clock::time_point t0;
@@ -835,6 +857,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // cache (sharded; no merge).
         prefetch::NodeCache node_cache;
         node_cache.reserve(16384);
+        // The cross-block cache, for the warming threads below. refresh_head()
+        // tagged it with the head this block executes on, and every reader here
+        // opens its snapshot after that, so what they read and fill is that head.
+        prefetch::SharedNodeCache* const shared = shared_nodes_.enabled() ? &shared_nodes_ : nullptr;
         // Per-transaction captures of the speculative pass, for the serial
         // pass to validate (shadow) or apply.
         std::optional<silkworm::ReuseTable> reuse_table;
@@ -940,7 +966,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                             spec_jobs.insert(spec_jobs.end(), mine.begin(), mine.end());
                         }
                         size_t n = 0;
-                        for (const auto& j : mine) n += prefetch::warm_path(db_, *rt, j.first, j.second, nullptr, &node_cache);
+                        for (const auto& j : mine) n += prefetch::warm_path(db_, *rt, j.first, j.second, nullptr, &node_cache, shared);
                         spec_warmed.fetch_add(n);
                     } catch (...) {
                         // Speculation only; nothing to recover.
@@ -1099,7 +1125,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                         const size_t i = next.fetch_add(64);
                         if (i >= jobs.size()) break;
                         for (size_t j = i; j < std::min(i + 64, jobs.size()); ++j) {
-                            mine += prefetch::warm_path(db_, *rt, jobs[j].first, jobs[j].second, nullptr, &node_cache);
+                            mine += prefetch::warm_path(db_, *rt, jobs[j].first, jobs[j].second, nullptr, &node_cache, shared);
                         }
                     }
                     positions.fetch_add(mine);
@@ -1143,6 +1169,15 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         out.state_root = res.computed_root;
 
         if (!res.ok) {
+            if (shared_nodes_.enabled() && !no_reuse_once_) {
+                // A node the cross-block cache served that the database no
+                // longer holds fails the fold's hash check: drop the cache and
+                // run the block again from the database before any verdict.
+                shared_nodes_.invalidate();
+                out = rerun_without_reuse(res.missing_nodes > 0 ? "missing nodes (node cache cleared)"
+                                                                : "state root (node cache cleared)");
+                return out;
+            }
             if (reuse_table && reuse_table->stats.applied > 0) {
                 out = rerun_without_reuse(res.missing_nodes > 0 ? "missing nodes" : "state root");
                 return out;

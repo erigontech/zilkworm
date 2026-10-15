@@ -216,6 +216,8 @@ void usage() {
         "                         to touch (recipients and their code, withdrawals, the\n"
         "                         system contracts, senders) into the page cache from\n"
         "                         decode on (default 0 = off)\n"
+        "  --node-cache-mb <n>    keep trie nodes across blocks, up to <n> MiB\n"
+        "                         (default 0 = off)\n"
         "  --key-prefetch-trie    also walk each key's trie path (off: the workers\n"
         "                         and the fold already walk them)\n"
         "  --prewarm-threads <n>  speculatively execute the block's transactions on\n"
@@ -281,6 +283,7 @@ int main(int argc, char** argv) {
     unsigned prefetch_threads = 16;
     unsigned prewarm_threads = 16;
     unsigned key_prefetch_threads = 0;
+    size_t node_cache_mb = 0;
     bool key_prefetch_trie = false;
     double exec_start_frac = 1.0;
     uint32_t exec_start_cap_ms = 0;
@@ -338,6 +341,7 @@ int main(int argc, char** argv) {
         else if (a == "--prefetch-threads") prefetch_threads = static_cast<unsigned>(std::stoul(next("--prefetch-threads")));
         else if (a == "--key-prefetch-threads") key_prefetch_threads = static_cast<unsigned>(std::stoul(next("--key-prefetch-threads")));
         else if (a == "--key-prefetch-trie") key_prefetch_trie = true;
+        else if (a == "--node-cache-mb") node_cache_mb = static_cast<size_t>(std::stoul(next("--node-cache-mb")));
         else if (a == "--sync-commit") sync_commit = true;
         else if (a == "--no-txpool") txpool_on = false;
         else if (a == "--txpool-max") txpool_max = std::stoull(next("--txpool-max"));
@@ -435,6 +439,7 @@ int main(int argc, char** argv) {
     pc.prewarm_threads = prewarm_threads;
     pc.key_prefetch_threads = key_prefetch_threads;
     pc.key_prefetch_trie = key_prefetch_trie;
+    pc.shared_node_cache_bytes = node_cache_mb << 20;
     pc.exec_start_frac = exec_start_frac;
     pc.exec_start_cap_ms = exec_start_cap_ms;
     pc.reuse_mode = reuse_mode;

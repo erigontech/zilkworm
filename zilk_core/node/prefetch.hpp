@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <span>
 #include <thread>
 #include <utility>
@@ -24,7 +25,9 @@
 
 #include <array>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 #include <evmc/evmc.hpp>
@@ -107,14 +110,270 @@ class NodeCache {
     std::array<Shard, kShards> shards_;
 };
 
+//! Trie nodes that outlive a block. The per-block NodeCache above is dropped when
+//! its block ends; this one keeps the hot top of the account trie and the storage
+//! tries of busy contracts from one block to the next, so warm_path finds them
+//! here rather than in mdbx.
+//!
+//! Invariant: every entry equals what the database holds at that position as of
+//! the head the cache is tagged with. Three operations change it, and
+//! BlockPipeline is the only caller:
+//!   - apply(ws): after the block's transaction has committed successfully.
+//!     Overwrites the positions the block wrote, in the order commit_block
+//!     writes them (so the last write to a position wins), and moves the tag.
+//!   - bind(number, hash): with the database head, before a block executes.
+//!     Drops everything unless the cache is already tagged with that head.
+//!   - invalidate(): before any database write that is not a block commit
+//!     (unwind, apply_diff). Drops everything and stays untagged until bind().
+//! Reads and fills are valid only while the database is at the tagged head; the
+//! pipeline never runs them across a commit (sync() joins the commit first).
+//! lookup() and fill() may run on many threads at once. apply(), bind() and
+//! invalidate() take the tag lock and then every shard, and must not overlap a
+//! lookup or fill on another thread: BlockPipeline orders them so (sync() joins
+//! the commit before any read, and the engine holds its mutex across unwind and
+//! apply_diff).
+//!
+//! Only positions already held are overwritten: apply() never inserts, and an
+//! absent position is never recorded. So a later write that creates a position
+//! cannot leave a stale "absent" behind, and a miss is always answered by mdbx.
+class SharedNodeCache {
+  public:
+    static constexpr size_t kShards = 64;
+    //! Accounted per entry on top of its key and RLP: map node, clock slot, hash
+    //! and string header.
+    static constexpr size_t kEntryOverhead = 128;
+
+    struct Stats {
+        uint64_t hits{0}, misses{0}, fills{0}, overwrites{0}, evictions{0}, clears{0};
+    };
+
+    //! `budget_bytes` bounds the accounted size of all entries. Zero disables the
+    //! cache: every method then returns at once.
+    explicit SharedNodeCache(size_t budget_bytes) noexcept
+        : budget_{budget_bytes}, shard_budget_{budget_bytes / kShards} {}
+
+    SharedNodeCache(const SharedNodeCache&) = delete;
+    SharedNodeCache& operator=(const SharedNodeCache&) = delete;
+
+    bool enabled() const noexcept { return budget_ > 0; }
+
+    //! A copy of the node at a position, if held. Copies, because the entry may
+    //! be evicted by another thread the moment the shard lock is released.
+    std::optional<std::pair<evmc::bytes32, Bytes>> lookup(const evmc::bytes32& owner,
+                                                          std::span<const uint8_t> path) const {
+        if (!enabled() || !valid_.load(std::memory_order_acquire)) return std::nullopt;
+        uint8_t kb[kNodeKeyMax];
+        const size_t klen = encode_node_key(owner, path, kb);
+        const std::string_view key{reinterpret_cast<const char*>(kb), klen};
+        Shard& sh = shards_[shard_of(key)];
+        std::lock_guard lk{sh.mu};
+        const auto it = sh.map.find(key);
+        if (it == sh.map.end()) {
+            misses_.fetch_add(1, std::memory_order_relaxed);
+            return std::nullopt;
+        }
+        it->second.used = true;
+        hits_.fetch_add(1, std::memory_order_relaxed);
+        return std::make_pair(it->second.hash, it->second.rlp);
+    }
+
+    //! Offers a node that mdbx returned for a position. Inserted only while the
+    //! cache is tagged, and only if the position is not already held.
+    void fill(const evmc::bytes32& owner, std::span<const uint8_t> path, const evmc::bytes32& hash,
+              ByteView rlp) {
+        if (!enabled() || !valid_.load(std::memory_order_acquire)) return;
+        uint8_t kb[kNodeKeyMax];
+        const size_t klen = encode_node_key(owner, path, kb);
+        std::string key{reinterpret_cast<const char*>(kb), klen};
+        Shard& sh = shards_[shard_of(key)];
+        std::lock_guard lk{sh.mu};
+        if (sh.map.find(key) != sh.map.end()) return;
+        const auto [it, inserted] =
+            sh.map.try_emplace(std::move(key), Entry{hash, Bytes{rlp.begin(), rlp.end()}, true});
+        if (!inserted) return;
+        sh.clock.push_back(&it->first);
+        sh.bytes += entry_bytes(it->first.size(), it->second.rlp.size());
+        fills_.fetch_add(1, std::memory_order_relaxed);
+        evict_locked(sh);
+    }
+
+    //! Brings the cache to the head `ws` committed. Call only after the block's
+    //! commit has returned success. If the cache was not tagged with the block's
+    //! parent, it is dropped instead: an empty cache holds nothing that can
+    //! disagree with the database.
+    void apply(const BlockWriteSet& ws) {
+        if (!enabled()) return;
+        std::lock_guard tl{tag_mu_};
+        try {
+            const bool follows = valid_.load() && tag_number_ + 1 == ws.number &&
+                                 tag_hash_ == ws.header.parent_hash;
+            if (follows) {
+                // Vector order, not a sorted copy: a position written twice in
+                // one block ends on its last write, as commit_block's stable sort
+                // leaves it.
+                for (const auto& np : ws.nodes_put) overwrite_locked(np);
+            } else {
+                drop_all_locked();
+            }
+            tag_number_ = ws.number;
+            tag_hash_ = ws.block_hash;
+            valid_.store(true);
+        } catch (...) {
+            // A failure part-way leaves entries of unknown age: drop them all.
+            drop_all_locked();
+            valid_.store(false);
+        }
+    }
+
+    //! Tags the cache with the database head, dropping what it held unless it was
+    //! already tagged with exactly that head.
+    void bind(uint64_t number, const evmc::bytes32& hash) {
+        if (!enabled()) return;
+        std::lock_guard tl{tag_mu_};
+        if (valid_.load() && tag_number_ == number && tag_hash_ == hash) return;
+        drop_all_locked();
+        tag_number_ = number;
+        tag_hash_ = hash;
+        valid_.store(true);
+    }
+
+    //! Drops everything and stays untagged until the next bind().
+    void invalidate() {
+        if (!enabled()) return;
+        std::lock_guard tl{tag_mu_};
+        valid_.store(false);
+        drop_all_locked();
+    }
+
+    Stats stats() const noexcept {
+        return Stats{hits_.load(), misses_.load(), fills_.load(), overwrites_.load(),
+                     evictions_.load(), clears_.load()};
+    }
+    //! Entries and accounted bytes held now.
+    size_t entries() const {
+        size_t n = 0;
+        for (auto& sh : shards_) {
+            std::lock_guard lk{sh.mu};
+            n += sh.map.size();
+        }
+        return n;
+    }
+    size_t bytes() const {
+        size_t n = 0;
+        for (auto& sh : shards_) {
+            std::lock_guard lk{sh.mu};
+            n += sh.bytes;
+        }
+        return n;
+    }
+
+  private:
+    struct KeyHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
+        size_t operator()(const std::string& s) const noexcept { return std::hash<std::string_view>{}(s); }
+    };
+    struct KeyEq {
+        using is_transparent = void;
+        bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+    };
+    struct Entry {
+        evmc::bytes32 hash{};
+        Bytes rlp;
+        bool used{true};  //!< clock bit: set on use, cleared as the hand passes
+    };
+    struct Shard {
+        mutable std::mutex mu;
+        std::unordered_map<std::string, Entry, KeyHash, KeyEq> map;
+        //! Every key in `map`, once, in clock order. The pointers are to the
+        //! map's own keys, which stay put across rehashing.
+        std::deque<const std::string*> clock;
+        size_t bytes{0};  //!< accounted size of this shard's entries
+    };
+
+    static size_t shard_of(std::string_view key) noexcept {
+        return std::hash<std::string_view>{}(key) % kShards;
+    }
+    static size_t entry_bytes(size_t key_len, size_t rlp_len) noexcept {
+        return key_len + rlp_len + kEntryOverhead;
+    }
+
+    //! One clock pass: entries used since the hand last saw them get a second
+    //! chance, the rest are evicted until the shard is within budget.
+    void evict_locked(Shard& sh) {
+        while (sh.bytes > shard_budget_ && !sh.clock.empty()) {
+            const std::string* key = sh.clock.front();
+            sh.clock.pop_front();
+            const auto it = sh.map.find(*key);
+            if (it == sh.map.end()) continue;  // unreachable: every clock slot is a live key
+            if (it->second.used) {
+                it->second.used = false;
+                sh.clock.push_back(key);
+                continue;
+            }
+            sh.bytes -= entry_bytes(it->first.size(), it->second.rlp.size());
+            sh.map.erase(it);
+            evictions_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    //! Overwrites the entry for a position the block wrote, if one is held.
+    //! Caller holds tag_mu_.
+    void overwrite_locked(const BlockWriteSet::NodePut& np) {
+        uint8_t kb[kNodeKeyMax];
+        const size_t klen =
+            encode_node_key(np.owner, std::span<const uint8_t>{np.path.data(), np.path_len}, kb);
+        const std::string_view key{reinterpret_cast<const char*>(kb), klen};
+        Shard& sh = shards_[shard_of(key)];
+        std::lock_guard lk{sh.mu};
+        const auto it = sh.map.find(key);
+        if (it == sh.map.end()) return;  // absent positions are not cached
+        sh.bytes -= entry_bytes(it->first.size(), it->second.rlp.size());
+        it->second.hash = np.hash;
+        it->second.rlp.assign(np.rlp.begin(), np.rlp.end());
+        it->second.used = true;
+        sh.bytes += entry_bytes(it->first.size(), it->second.rlp.size());
+        overwrites_.fetch_add(1, std::memory_order_relaxed);
+        evict_locked(sh);
+    }
+
+    //! Empties every shard. Caller holds tag_mu_.
+    void drop_all_locked() {
+        for (auto& sh : shards_) {
+            std::lock_guard lk{sh.mu};
+            sh.clock.clear();
+            sh.map.clear();
+            sh.bytes = 0;
+        }
+        clears_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    const size_t budget_;
+    const size_t shard_budget_;
+    //! True while the cache is tagged, i.e. may serve reads and take fills.
+    std::atomic<bool> valid_{false};
+    //! Guards the tag and every change to valid_ and to the entries as a whole.
+    std::mutex tag_mu_;
+    uint64_t tag_number_{0};
+    evmc::bytes32 tag_hash_{};
+    mutable std::array<Shard, kShards> shards_;
+    mutable std::atomic<uint64_t> hits_{0}, misses_{0};
+    std::atomic<uint64_t> fills_{0}, overwrites_{0}, evictions_{0}, clears_{0};
+};
+
 //! Walk the stored trie `owner` along `key`, reading every node position on
 //! the way. Positions are root-relative nibble paths, as the path store keys
 //! them; an extension's nibbles are consumed, a branch takes the key's next
 //! nibble, a leaf or a divergence ends the walk -- exactly where a fold stops
 //! too. Returns how many positions were read.
+//!
+//! With `shared`, a position the shared cache holds is taken from it instead of
+//! mdbx, and a position read from mdbx is offered to it. The walk is the same
+//! either way, and so is what lands in the per-block cache: a node is the same
+//! node whichever store gave it.
 inline size_t warm_path(const HostDb& db, const HostDb::Txn& rt, const evmc::bytes32& owner,
                         const evmc::bytes32& key, std::vector<CachedNode>* capture = nullptr,
-                        NodeCache* cache = nullptr) {
+                        NodeCache* cache = nullptr, SharedNodeCache* shared = nullptr) {
     uint8_t nib[64];
     for (size_t i = 0; i < 32; ++i) {
         nib[2 * i] = key.bytes[i] >> 4;
@@ -128,8 +387,19 @@ inline size_t warm_path(const HostDb& db, const HostDb::Txn& rt, const evmc::byt
         return true;
     };
     for (;;) {
-        auto node = db.get_node_at(rt, owner, std::span<const uint8_t>{path, plen});
-        if (!node) return n;
+        const std::span<const uint8_t> pos{path, plen};
+        // An owned copy when the shared cache held the node, which lives for this
+        // step; otherwise mdbx answers, and its answer is offered to the cache.
+        std::optional<std::pair<evmc::bytes32, Bytes>> held;
+        std::optional<std::pair<evmc::bytes32, ByteView>> node;
+        if (shared != nullptr) held = shared->lookup(owner, pos);
+        if (held) {
+            node.emplace(held->first, ByteView{held->second});
+        } else {
+            node = db.get_node_at(rt, owner, pos);
+            if (!node) return n;
+            if (shared != nullptr) shared->fill(owner, pos, node->first, node->second);
+        }
         ++n;
         if (capture != nullptr || cache != nullptr) {
             uint8_t kb[kNodeKeyMax];

@@ -90,3 +90,37 @@ prewarm+exec 62, prefetch 4, root 12, witness 14, 3.89 ms per M gas.
 | 29 | threshold records: the value checks of CALL/CALLCODE and of a CREATE endowment now record "balance >= v, as seen at the check" instead of an exact read (evmone, host builds only); the serial pass re-checks the threshold on today's balance plus the transaction's own changes | shadow: **0 mismatches** over 2,548 captures; balance conflicts in the top keys 690 → 45; apply: total **105** median (p90 134) at 29.8 M gas, **3.28 ms per M gas**, applied 81 %, 0 fallbacks | what remains is mostly true storage dependencies (USDC/USDT balance slots of shared pools); self-check: 334/334 replays match (one fetch refused during a restart) |
 | 30 | pool pre-execution ordered as a builder would: by the effective tip (against the head's base fee) of each sender's first transaction, those accepted within 25 blocks first; senders that cannot pay the base fee skipped (was: newest accepted first) | total **101** median (p90 161) at 31.1 M gas, **3.04 ms per M gas**; 33 % of block transactions arrive pre-executed (was 29 %); applied 82 % | the pool sits at its 50 k cap: peers re-announce their whole mempool on every new connection, and acceptance order put that low-tip backlog first |
 | 31 | pool pre-execution window held open until the payload (was 7 s after a commit; the next payload lands ~11.8 s after it), polled every 100 ms, a per-head budget of 1,024 entries, whole sender chains warmed (haiku analysis: ~69 in-pool transactions per block arrived in the 5 s nobody warmed) | **50 %** of block transactions arrive pre-executed (was 33 %; 53 % are in the pool); total **90** median (p90 144) at 26.9 M gas, 3.21 ms per M gas; exec 17, applied 84 % | prewarm unchanged (27): the speculative pass's critical path is the ~47 % of transactions that never reach the pool |
+| 32 | early key prefetch (`--key-prefetch-threads 16`, haiku patch): from decode on, reader threads pull each block's certain keys (recipients and their code, coinbase, withdrawals, access lists, system contracts, then senders) into the page cache | 266-863 keys per block; prewarm 28 (was 27), clean total 95 median at 26.9 M gas, 3.14 ms per M gas; 5 of 32 blocks IO-stalled (1 in iteration 31) | the speculative workers reach the same keys within a read or two; the extra readers add queue depth on the QLC drive more than they save. **Off by default** |
+| 33 | cross-block trie node cache (`--node-cache-mb 512`, haiku-drafted `SharedNodeCache`): warm_path reads it before mdbx; updated from each block's write set only after the commit lands, bound to the committed head, cleared on unwind and diff application; a fold that fails with the cache on clears it and re-runs the block from the database before any verdict | **85** median (p90 135, max 198) at 30.1 M gas, **2.94 ms per M gas**, **0 IO-stalled blocks** of 32; prewarm 23 (was 27-29); 89 % of node reads from the cache (208 k nodes, 99 MB after 40 blocks); 0 fallbacks | the hot top of the account trie and the busy contracts' storage tries are no longer re-read every block, which also takes queue depth off the QLC drive |
+
+## After 33 iterations
+
+Payload in → witness **servable** (over RPC, not just built), median over 32
+consecutive mainnet blocks at 30.1 M gas: **85 ms** (p90 135, max 198),
+2.94 ms per M gas. At the start of this loop the witness was built at
+110 ms and became servable only after the background commit (~75-130 ms
+later), with no RPC to serve it.
+
+| phase (median ms, iteration 33) | |
+|---|---|
+| parse + decode + senders | 3 |
+| speculative pass, 64 threads (captures every transaction) | 23 |
+| serial pass: validate and apply captures (80 %), re-execute the rest | 24 |
+| remaining trie paths | 3 |
+| fold and state-root check | 13 |
+| witness assembly (node-store MPHF 4) | 10 |
+| background commit (off the path) | 101 |
+
+Kept, with the flags the node now runs with
+(`--prewarm-threads 64 --prefetch-threads 32 --reuse-speculation on
+--reuse-deltas --node-cache-mb 512`): reuse of the speculative pass with
+general deltas and threshold records (20-21, 26, 29), witness at VALID and
+served (22), faster MPHF (27), incremental witness log (28), tip-ordered
+pool warming held open to the payload (30-31), cross-block node cache
+(33). Tried and left off: early release (19), pipelined walk and pinning
+(23-24), shared code-analysis cache (25), early key prefetch (32).
+
+Safety nets: a failed check after reuse or with the node cache re-runs the
+block from scratch before a verdict (0 fallbacks so far); every served
+witness is replayed statelessly in the background and its root compared
+(`run-witness-selfcheck.sh`, all pass).
