@@ -504,11 +504,15 @@ int main(int argc, char** argv) {
                            : std::filesystem::path{diff_cache};
         diff_api.emplace(**db, dc);
         if (txpool) diff_api->set_txpool(&*txpool);
+        // keep_witness 0 keeps witnesses in the database, which this does not
+        // read yet: those come back null.
+        diff_api->set_witness_source([&pipe](uint64_t n) { return pipe.witness(n); });
         ServerConfig dsc{};
         dsc.host = diff_addr;
         dsc.port = diff_port;
         dsc.workers = 2;
         diff_server.emplace(dsc, [&diff_api](std::string_view b) { return diff_api->handle(b); });
+        diff_server->set_get_handler([&diff_api](std::string_view t) { return diff_api->get(t); });
         if (auto r = diff_server->start(); !r) {
             std::fprintf(stderr, "cannot bind diff api on %s:%u\n", diff_addr.c_str(), diff_port);
             return 1;

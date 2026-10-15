@@ -38,6 +38,15 @@ struct ServerConfig {
 //! implementations must be thread-safe or serialise internally.
 using BodyHandler = std::function<std::string(std::string_view body)>;
 
+//! A GET route's answer: its media type and its body.
+struct GetReply {
+    std::string content_type;
+    std::string body;
+};
+
+//! Answers GET for a target other than /health. nullopt is a 404.
+using GetHandler = std::function<std::optional<GetReply>(std::string_view target)>;
+
 class HttpServer {
   public:
     HttpServer(ServerConfig cfg, BodyHandler handler);
@@ -53,6 +62,10 @@ class HttpServer {
     //! how tests get a free port without racing.
     uint16_t port() const noexcept { return bound_port_; }
 
+    //! Set before start(). The engine server leaves it unset: GET is answered
+    //! before the JWT check, so a route is only safe on a port meant to be open.
+    void set_get_handler(GetHandler h) { get_handler_ = std::move(h); }
+
     uint64_t requests() const noexcept { return requests_.load(); }
     uint64_t auth_failures() const noexcept { return auth_failures_.load(); }
 
@@ -63,6 +76,7 @@ class HttpServer {
 
     ServerConfig cfg_;
     BodyHandler handler_;
+    GetHandler get_handler_;
     int listen_fd_{-1};
     uint16_t bound_port_{0};
     std::atomic<bool> stopping_{false};

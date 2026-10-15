@@ -63,18 +63,23 @@ size_t WitnessStore::resident() const noexcept {
 }
 
 void WitnessStore::put(uint64_t block, Bytes witness) {
-    bool do_flush = false;
-    {
-        std::lock_guard lk{mu_};
-        mem_[block] = std::move(witness);
-        while (mem_.size() > keep_) mem_.erase(mem_.begin());  // drop the oldest
-        if (++since_flush_ >= keep_) {
-            since_flush_ = 0;
-            do_flush = true;
-        }
-    }
-    // Flush outside the lock: it is file I/O, and get() must not block on it.
-    if (do_flush) flush();
+    // Flush outside the lock (stage() has released it): it is file I/O, and
+    // get() must not block on it.
+    if (stage(block, std::move(witness))) flush();
+}
+
+bool WitnessStore::stage(uint64_t block, Bytes witness) {
+    std::lock_guard lk{mu_};
+    mem_[block] = std::move(witness);
+    while (mem_.size() > keep_) mem_.erase(mem_.begin());  // drop the oldest
+    if (++since_flush_ < keep_) return false;
+    since_flush_ = 0;
+    return true;
+}
+
+void WitnessStore::erase(uint64_t block) {
+    std::lock_guard lk{mu_};
+    mem_.erase(block);
 }
 
 std::optional<Bytes> WitnessStore::get(uint64_t block) const {

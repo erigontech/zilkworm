@@ -201,7 +201,9 @@ class BlockPipeline {
     Result<void> sync();
 
     //! The witness for `block`, when retained in memory (keep_witness > 0).
-    //! Empty otherwise -- then witnesses live in the db's witness table.
+    //! Servable from VALID, before the block's commit lands, and dropped again
+    //! if that commit fails. Empty otherwise -- then witnesses live in the db's
+    //! witness table.
     std::optional<Bytes> witness(uint64_t block) const;
 
     uint64_t witness_dumps() const noexcept { return witness_store_ ? witness_store_->dumps() : 0; }
@@ -225,7 +227,6 @@ class BlockPipeline {
     WitnessRecorder recorder_;
     CollectingNodeSink sink_;
     std::unique_ptr<WitnessStore> witness_store_;  //!< set when keep_witness > 0
-    Bytes pending_witness_;  //!< carries a block's witness across its commit, within execute()
 
     //! Background commit state. commit_ holds the thread for the block whose
     //! write set is being committed; commit_err_ its failure, if any;
@@ -237,8 +238,11 @@ class BlockPipeline {
     std::optional<Error> commit_err_;
     std::atomic<uint32_t> last_commit_ms_{0};
 
-    //! Commit one write set in the calling thread; records witness and timing.
-    Result<void> commit_now(const BlockWriteSet& ws, Bytes witness, uint64_t number);
+    //! Commit one write set in the calling thread; records timing.
+    Result<void> commit_now(const BlockWriteSet& ws, uint64_t number);
+    //! Settles the witness staged for a block once its commit has been tried:
+    //! erased if the block did not land, and the dump written if one is due.
+    void settle_witness(uint64_t number, bool staged, bool dump_due, bool landed);
 
     void pool_loop_();
     TxPool* pool_{nullptr};

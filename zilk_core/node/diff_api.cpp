@@ -172,6 +172,18 @@ std::string DiffApi::handle(std::string_view body) {
                                                         {"nonce_low", st.r_nonce_low}, {"nonce_gap", st.r_nonce_gap},
                                                         {"balance", st.r_balance}, {"fee", st.r_fee}, {"dup", st.r_dup}}}});
         }
+        if (m == "z6m_getWitness") {
+            if (!witness_source_) return rpc_error(id, -32601, "no witness source");
+            const auto n = params.is_array() && !params.empty() ? want_u64(params[0])
+                                                                : std::nullopt;
+            if (!n) return rpc_error(id, -32602, "invalid params");
+            const auto w = witness_source_(*n);
+            // Null, not an error, when the block is not retained: that is the
+            // normal answer for a block that rolled out or never landed.
+            if (!w) return rpc_ok(id, nullptr);
+            const std::string hex = silkworm::to_hex(silkworm::ByteView{w->data(), w->size()});
+            return rpc_ok(id, json{{"block", *n}, {"bytes", w->size()}, {"witness", "0x" + hex}});
+        }
         if (m == "z6m_stateDiffRange") {
             auto txn = db_.begin_read();
             if (!txn) return rpc_error(id, -32603, "db unavailable");
@@ -327,6 +339,18 @@ std::string DiffApi::handle(std::string_view body) {
         return out.dump();
     }
     return one(req).dump();
+}
+
+std::optional<GetReply> DiffApi::get(std::string_view target) {
+    constexpr std::string_view kWitness = "/witness/";
+    if (!witness_source_ || !target.starts_with(kWitness)) return std::nullopt;
+    // Parsed as the JSON-RPC param is: decimal, or 0x-prefixed hex.
+    const auto n = want_u64(json(std::string{target.substr(kWitness.size())}));
+    if (!n) return std::nullopt;
+    const auto w = witness_source_(*n);
+    if (!w) return std::nullopt;
+    return GetReply{"application/octet-stream",
+                    std::string{reinterpret_cast<const char*>(w->data()), w->size()}};
 }
 
 }  // namespace zilkworm::host

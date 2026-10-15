@@ -214,15 +214,12 @@ void lower_io_priority() noexcept {
 }
 }  // namespace
 
-Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, Bytes witness, uint64_t number) {
+Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number) {
     const auto t0 = std::chrono::steady_clock::now();
     auto w = db_.begin_write();
     if (!w) return std::unexpected(w.error());
     if (auto r = db_.commit_block(*w, ws); !r) return r;
     if (auto r = w->commit(); !r) return std::unexpected(r.error());
-    // Only after the block is durably committed: a witness for a block that
-    // did not land would be servable for a state that never existed.
-    if (witness_store_ && !witness.empty()) witness_store_->put(number, std::move(witness));
     if (cfg_.after_commit) {
         try { cfg_.after_commit(number); } catch (...) {}
     }
@@ -236,6 +233,15 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, Bytes witness, u
     last_commit_ms_.store(static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count()));
     return {};
+}
+
+//! Runs on whichever thread committed the block, once its commit has been
+//! tried. A witness of a block that did not land goes before any dump, so a
+//! dump written after this cannot hold it.
+void BlockPipeline::settle_witness(uint64_t number, bool staged, bool dump_due, bool landed) {
+    if (!staged) return;
+    if (!landed) witness_store_->erase(number);
+    if (dump_due) witness_store_->flush();
 }
 
 void BlockPipeline::refresh_head() {
@@ -712,6 +718,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         out.body_ms = ms_since(t_body);
         const auto t_wit = clock::now();
 
+        Bytes wit;  // staged once the block is valid; without a store it rides ws
         if (cfg_.emit_witness && !recorder_.over_budget()) {
             Bytes genesis_rlp;
             silkworm::rlp::encode(genesis_rlp, cfg_.genesis);
@@ -722,11 +729,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             if (built) {
                 out.witness_bytes = built->size();
                 // With a WitnessStore, the MFBD stays out of the commit
-                // transaction -- it goes to memory after the commit succeeds, so
+                // transaction -- it goes to memory once the block is valid, so
                 // 127 of every 128 blocks write no witness to disk at all.
                 // Without one, it rides the write set into the db's table.
                 if (witness_store_) {
-                    pending_witness_ = std::move(*built);
+                    wit = std::move(*built);
                 } else {
                     ws.witness = std::move(*built);
                 }
@@ -755,31 +762,37 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         head_.hash = block.header.hash();
         head_.state_root = res.computed_root;
 
+        // Servable from VALID on, not from the commit: the RPC wants the witness
+        // as soon as the block is valid. The commit path takes it back out if
+        // the block does not land.
+        const bool staged = witness_store_ && !wit.empty();
+        const bool dump_due = staged && witness_store_->stage(number, std::move(wit));
+
         if (cfg_.async_commit) {
             // VALID goes back now; the write set lands in the background. A
             // crash in between loses this block, which is what SAFE_NOSYNC
             // already allows: on restart the head is the parent and the CL
             // sends the block again.
-            commit_ = std::thread(
-                [this, ws = std::move(ws), wit = std::move(pending_witness_), number]() mutable {
-                    lower_io_priority();
-                    if (auto r = commit_now(ws, std::move(wit), number); !r) {
-                        commit_err_ = r.error();
-                        sys_println(std::string{"{\"commit_failed\":{\"block\":"} +
-                                    std::to_string(number) + ",\"error\":\"" +
-                                    to_string(r.error()) + "\"}}");
-                    }
-                });
-            pending_witness_.clear();
+            commit_ = std::thread([this, ws = std::move(ws), number, staged, dump_due]() mutable {
+                lower_io_priority();
+                const auto r = commit_now(ws, number);
+                settle_witness(number, staged, dump_due, r.has_value());
+                if (!r) {
+                    commit_err_ = r.error();
+                    sys_println(std::string{"{\"commit_failed\":{\"block\":"} +
+                                std::to_string(number) + ",\"error\":\"" +
+                                to_string(r.error()) + "\"}}");
+                }
+            });
         } else {
-            if (auto r = commit_now(ws, std::move(pending_witness_), number); !r) {
-                pending_witness_.clear();
+            const auto r = commit_now(ws, number);
+            settle_witness(number, staged, dump_due, r.has_value());
+            if (!r) {
                 refresh_head();
                 out.status = Outcome::Status::kInternalError;
                 out.internal = r.error();
                 return out;
             }
-            pending_witness_.clear();
             out.commit_ms = last_commit_ms_.load();
         }
 

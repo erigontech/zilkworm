@@ -21,12 +21,16 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/host_types.hpp>
+#include <zilk_core/node/http_server.hpp>
 #include <zilk_core/node/state_diff.hpp>
 #include <zilk_core/node/txpool.hpp>
 
@@ -50,6 +54,15 @@ class DiffApi {
     //! The pool the feeder pushes into (z6m_pendingTransactions, txpool_status).
     void set_txpool(TxPool* pool) noexcept { pool_ = pool; }
 
+    //! The witness for a block, or nullopt when it is not retained. Set before
+    //! the servers start, like set_txpool.
+    using WitnessSource = std::function<std::optional<Bytes>(uint64_t)>;
+    void set_witness_source(WitnessSource f) { witness_source_ = std::move(f); }
+
+    //! GET routes on the diff port, beside the JSON-RPC body: /witness/<n>
+    //! returns the raw MFBD. nullopt is a 404.
+    std::optional<GetReply> get(std::string_view target);
+
     //! One JSON-RPC request body in, one response body out. Handles batches.
     std::string handle(std::string_view body);
 
@@ -71,6 +84,7 @@ class DiffApi {
     HostDb& db_;
     DiffApiConfig cfg_;
     TxPool* pool_{nullptr};
+    WitnessSource witness_source_;
     std::mutex mu_;
     std::map<std::string, Prepared> prepared_diffs_;
     uint64_t seq_{0};

@@ -277,6 +277,10 @@ void HttpServer::serve(int fd) {
         if (h.method == "GET") {
             if (h.target == "/health") {
                 write_all(fd, response(200, "OK", R"({"ok":true})"));
+            } else if (auto reply = get_handler_ ? get_handler_(h.target)
+                                                 : std::optional<GetReply>{};
+                       reply) {
+                write_all(fd, response(200, "OK", reply->body, reply->content_type));
             } else {
                 write_all(fd, response(404, "Not Found", R"({"error":"not found"})"));
             }

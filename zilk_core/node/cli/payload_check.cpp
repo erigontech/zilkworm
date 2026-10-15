@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
         const auto want = b.header.hash();
 
         evmc::bytes32 claimed{};
-        auto rebuilt = payload_to_block(payload_of(b).dump(),
+        auto rebuilt = payload_to_block(payload_of(b),
                                         b.header.parent_beacon_block_root,
                                         b.header.requests_hash, claimed);
         if (!rebuilt) {

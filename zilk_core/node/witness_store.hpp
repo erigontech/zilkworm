@@ -29,13 +29,24 @@ namespace zilkworm::host {
 class WitnessStore {
   public:
     //! `keep` is how many recent witnesses stay resident and how often the dump
-    //! runs (every `keep` puts). `dir` holds the single rolling dump file.
+    //! runs (every `keep` puts, or as the caller of stage() flushes). `dir` holds
+    //! the single rolling dump file.
     WitnessStore(size_t keep, std::filesystem::path dir);
 
     //! Record the witness for `block`. Evicts the oldest beyond `keep`, and
     //! every `keep`-th call flushes the resident set to disk, replacing the
     //! previous dump. Takes ownership of `witness`.
     void put(uint64_t block, Bytes witness);
+
+    //! put() without the flush: the witness is servable from now on, and the
+    //! return says whether the dump is due. The caller flushes once the block has
+    //! landed. Flushing here would put a resident-set write on the path that
+    //! answers VALID, every `keep` blocks.
+    bool stage(uint64_t block, Bytes witness);
+
+    //! Drop the witness for a block whose commit failed. Memory only, and that is
+    //! enough: a dump is taken only after a block lands, so none has held this one.
+    void erase(uint64_t block);
 
     //! The witness for `block` if it is still resident, or in the last dump on
     //! disk. nullopt once it has rolled out of both.

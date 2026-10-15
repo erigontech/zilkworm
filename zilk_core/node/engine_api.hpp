@@ -34,7 +34,17 @@ namespace zilkworm::host {
 //! The returned block's recomputed hash is checked against the payload's own
 //! `blockHash`: a payload whose stated hash does not match its contents is
 //! invalid, and accepting one would let the CL name a block we did not execute.
-Result<Block> payload_to_block(std::string_view payload_json,
+//!
+//! The json form takes a payload that is already parsed, so the Engine API path
+//! passes params[0] of the request as parsed, without serializing it. The string
+//! form parses and forwards. Its parameter is `const std::string&` rather than
+//! `std::string_view`: beside the json form, a string_view parameter would make a
+//! std::string argument ambiguous.
+Result<Block> payload_to_block(const nlohmann::json& payload,
+                               const std::optional<evmc::bytes32>& parent_beacon_block_root,
+                               const std::optional<evmc::bytes32>& requests_hash,
+                               evmc::bytes32& claimed_hash_out);
+Result<Block> payload_to_block(const std::string& payload_json,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
                                evmc::bytes32& claimed_hash_out);

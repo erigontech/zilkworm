@@ -82,3 +82,27 @@ TEST_CASE("WitnessStore flush is atomic: a stale .tmp never replaces the dump",
     CHECK(s2.resident() == 3);  // read the good file, not the corrupt .tmp
     CHECK(s2.get(2).has_value());
 }
+
+TEST_CASE("WitnessStore erase drops a block whose commit failed, and stage() dumps nothing",
+          "[node][witness]") {
+    Tmp t;
+    {
+        WitnessStore s{4, t.dir};
+        for (uint64_t b = 1; b <= 3; ++b) CHECK_FALSE(s.stage(b, wit(b, 64)));
+        // Staged witnesses are servable at once, before any dump exists.
+        REQUIRE(s.get(2).has_value());
+        // The fourth stage makes the dump due, but stage() leaves the flush to the caller.
+        CHECK(s.stage(4, wit(4, 64)));
+        CHECK(s.dumps() == 0);
+        s.erase(2);  // block 2's commit failed
+        CHECK_FALSE(s.get(2).has_value());
+        CHECK(s.resident() == 3);
+        s.flush();
+    }
+    // The dump written after the erase carries neither the block nor its witness.
+    WitnessStore s2{4, t.dir};
+    CHECK_FALSE(s2.get(2).has_value());
+    CHECK(s2.get(1).has_value());
+    CHECK(s2.get(3).has_value());
+    CHECK(s2.get(4).has_value());
+}

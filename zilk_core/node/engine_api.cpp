@@ -38,9 +38,7 @@ namespace {
         std::string_view s = j.get_ref<const std::string&>();
         if (s.starts_with("0x") || s.starts_with("0X")) s.remove_prefix(2);
         if (s.empty()) return Bytes{};
-        auto v = silkworm::from_hex(s);
-        if (!v) return std::nullopt;
-        return Bytes{v->begin(), v->end()};
+        return silkworm::from_hex(s);  // decoded straight into the result: no second copy
     }
 
     //! JSON-RPC QUANTITY: hex, minimal digits, no leading zeros beyond "0x0".
@@ -114,16 +112,10 @@ namespace {
 
 }  // namespace
 
-Result<Block> payload_to_block(std::string_view payload_json,
+Result<Block> payload_to_block(const json& p,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
                                evmc::bytes32& claimed_hash_out) {
-    json p;
-    try {
-        p = json::parse(payload_json);
-    } catch (...) {
-        return std::unexpected(Error::kBadSnapshot);
-    }
     if (!p.is_object()) return std::unexpected(Error::kBadSnapshot);
 
     Block block{};
@@ -248,6 +240,19 @@ Result<Block> payload_to_block(std::string_view payload_json,
     // would let the CL name a block whose contents we never agreed to.
     if (h.hash() != *claimed) return std::unexpected(Error::kRootMismatch);
     return block;
+}
+
+Result<Block> payload_to_block(const std::string& payload_json,
+                               const std::optional<evmc::bytes32>& parent_beacon_block_root,
+                               const std::optional<evmc::bytes32>& requests_hash,
+                               evmc::bytes32& claimed_hash_out) {
+    json p;
+    try {
+        p = json::parse(payload_json);
+    } catch (...) {
+        return std::unexpected(Error::kBadSnapshot);
+    }
+    return payload_to_block(p, parent_beacon_block_root, requests_hash, claimed_hash_out);
 }
 
 json EngineApi::get_blobs_passthrough(const json& id, const std::string& method,
@@ -400,7 +405,9 @@ std::string EngineApi::handle(std::string_view body) {
             return rpc_error(id, -32600, "invalid request");
         }
         const std::string m = r["method"].get<std::string>();
-        const json params = r.contains("params") ? r["params"] : json::array();
+        // A reference, not a copy: for newPayload, params[0] is the whole payload.
+        static const json kNoParams = json::array();
+        const json& params = r.contains("params") ? r["params"] : kNoParams;
 
         if (m == "engine_exchangeCapabilities") {
             // Only what is actually implemented. Advertising
@@ -534,7 +541,7 @@ std::string EngineApi::handle(std::string_view body) {
                 std::chrono::system_clock::now().time_since_epoch()).count();
 
             evmc::bytes32 claimed{};
-            auto blk = payload_to_block(params[0].dump(), pbbr, req_hash, claimed);
+            auto blk = payload_to_block(params[0], pbbr, req_hash, claimed);
             const auto decode_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - t_arrive).count();
             if (!blk) {
