@@ -6,6 +6,7 @@
 #ifdef HOST_EXEC
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 #include <zilk_core/core/rlp/decode.hpp>
@@ -269,6 +270,84 @@ TxPool::Stats TxPool::stats() const {
     s.pending = by_hash_.size();
     s.blobs = blobs_.size();
     return s;
+}
+
+}  // namespace zilkworm::host
+
+
+namespace zilkworm::host {
+
+namespace {
+void put_u32(std::FILE* f, uint32_t v) { std::fwrite(&v, 4, 1, f); }
+void put_bytes(std::FILE* f, const Bytes& b) {
+    put_u32(f, static_cast<uint32_t>(b.size()));
+    if (!b.empty()) std::fwrite(b.data(), 1, b.size(), f);
+}
+bool get_u32(std::FILE* f, uint32_t& v) { return std::fread(&v, 4, 1, f) == 1; }
+bool get_bytes(std::FILE* f, Bytes& b) {
+    uint32_t n = 0;
+    if (!get_u32(f, n) || n > (64u << 20)) return false;
+    b.resize(n);
+    return n == 0 || std::fread(b.data(), 1, n, f) == n;
+}
+}  // namespace
+
+bool TxPool::save(const std::filesystem::path& file) const {
+    const auto tmp = file.string() + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    {
+        std::lock_guard lk{mu_};
+        for (const auto& [h, e] : by_hash_) {
+            put_bytes(f, e->rlp);
+            const uint32_t nb = e->sidecar ? static_cast<uint32_t>(e->sidecar->blobs.size()) : 0;
+            put_u32(f, nb);
+            for (uint32_t i = 0; i < nb; ++i) {
+                put_bytes(f, e->sidecar->blobs[i]);
+                put_bytes(f, i < e->sidecar->commitments.size() ? e->sidecar->commitments[i] : Bytes{});
+                put_bytes(f, i < e->sidecar->proofs.size() ? e->sidecar->proofs[i] : Bytes{});
+            }
+        }
+    }
+    std::fclose(f);
+    std::error_code ec;
+    std::filesystem::rename(tmp, file, ec);
+    return !ec;
+}
+
+size_t TxPool::load(const std::filesystem::path& file) {
+    std::FILE* f = std::fopen(file.string().c_str(), "rb");
+    if (!f) return 0;
+    std::vector<Submission> items;
+    for (;;) {
+        Submission sub;
+        if (!get_bytes(f, sub.rlp)) break;
+        uint32_t nb = 0;
+        if (!get_u32(f, nb)) break;
+        if (nb > 0) {
+            Sidecar sc;
+            bool ok = true;
+            for (uint32_t i = 0; i < nb && ok; ++i) {
+                Bytes b, c, p;
+                ok = get_bytes(f, b) && get_bytes(f, c) && get_bytes(f, p);
+                if (ok) {
+                    sc.blobs.push_back(std::move(b));
+                    sc.commitments.push_back(std::move(c));
+                    sc.proofs.push_back(std::move(p));
+                }
+            }
+            if (!ok) break;
+            sub.sidecar = std::move(sc);
+        }
+        items.push_back(std::move(sub));
+        if (items.size() >= 1000) {
+            add(items);
+            items.clear();
+        }
+    }
+    std::fclose(f);
+    if (!items.empty()) add(items);
+    return stats().pending;
 }
 
 }  // namespace zilkworm::host

@@ -376,6 +376,12 @@ int main(int argc, char** argv) {
     if (txpool_on) {
         txpool.emplace(**db, TxPool::Config{.chain_id = chain_id, .max_txs = txpool_max, .max_per_sender = 64});
         pc.after_commit = [&txpool](uint64_t) { txpool->sweep(); };
+        // Warm start: the pool from the last run, re-validated against the
+        // state as it is now.
+        const auto pool_file = std::filesystem::path{db_path}.parent_path() / "txpool.dat";
+        if (const size_t n = txpool->load(pool_file); n > 0) {
+            std::printf("txpool: %zu transactions reloaded from %s\n", n, pool_file.string().c_str());
+        }
     }
     pc.verify_account_trie = verify_account_trie;
     BlockPipeline pipe{**db, pc};
@@ -939,6 +945,12 @@ int main(int argc, char** argv) {
         }
     }
     server.stop();
+    if (txpool) {
+        const auto pool_file = std::filesystem::path{db_path}.parent_path() / "txpool.dat";
+        if (txpool->save(pool_file)) {
+            std::printf("txpool: %zu transactions saved\n", txpool->stats().pending);
+        }
+    }
     if (catcher.joinable()) catcher.join();
     if (cl_catcher.joinable()) cl_catcher.join();
     std::puts("stopped");

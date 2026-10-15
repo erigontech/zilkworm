@@ -103,6 +103,17 @@ TEST_CASE("TxPool validates against state, replaces, and sweeps on blocks", "[no
     CHECK(pool.to_warm(100, 10).empty());
     CHECK(pool.to_warm(101, 10).size() == 2);
 
+    // Persistence: what is saved comes back, re-validated.
+    {
+        const auto file = t.path.string() + ".pool";
+        REQUIRE(pool.save(file));
+        TxPool again{**db, TxPool::Config{.chain_id = 1, .max_txs = 10, .max_per_sender = 8}};
+        CHECK(again.load(file) == 2);
+        CHECK(again.stats().pending == 2);
+        std::error_code ec;
+        std::filesystem::remove(file, ec);
+    }
+
     // A block that includes nonce 5 and advances the account to nonce 7
     // removes the included one and the now-stale nonce 6.
     silkworm::Block blk;

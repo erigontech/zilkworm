@@ -19,6 +19,7 @@
 #ifdef HOST_EXEC
 
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -116,6 +117,12 @@ class TxPool {
     std::optional<BlobRef> blob(const evmc::bytes32& versioned_hash) const;
 
     Stats stats() const;
+
+    //! Persist the pool's raw transactions (and sidecars) so a restart does
+    //! not start cold; load() re-validates everything against the state.
+    //! Format: records of [len4 LE][rlp][nblobs4 LE]{[len4][blob][len4][commitment][len4][proof]}*
+    bool save(const std::filesystem::path& file) const;
+    size_t load(const std::filesystem::path& file);
 
   private:
     bool validate_(Entry& e, const HostDb::Txn& txn, std::string& why) const;
