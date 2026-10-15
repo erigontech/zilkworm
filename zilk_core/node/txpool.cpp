@@ -145,15 +145,19 @@ void TxPool::evict_locked_() {
     }
 }
 
-size_t TxPool::note_block(const silkworm::Block& block) {
+size_t TxPool::note_block(silkworm::Block& block, uint64_t head, std::vector<evmc::bytes32>* warmed) {
     std::lock_guard lk{mu_};
     size_t hits = 0;
-    for (const auto& tx : block.transactions) {
+    for (auto& tx : block.transactions) {
         const auto h = tx.hash();
-        if (by_hash_.count(h)) {
+        if (auto it = by_hash_.find(h); it != by_hash_.end()) {
+            tx.set_sender(it->second->sender);
+            if (warmed != nullptr && it->second->warmed_at == head) warmed->push_back(h);
+            sweep_senders_.push_back(it->second->sender);
             erase_locked_(h);
             ++stats_.included;
             ++hits;
+            continue;
         }
         if (auto s = tx.sender()) sweep_senders_.push_back(*s);
     }
@@ -161,7 +165,8 @@ size_t TxPool::note_block(const silkworm::Block& block) {
 }
 
 void TxPool::on_block(const silkworm::Block& block) {
-    note_block(block);
+    silkworm::Block copy = block;
+    note_block(copy, 0, nullptr);
     sweep();
 }
 

@@ -337,7 +337,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             const unsigned W = static_cast<unsigned>(
                 std::min<size_t>(cfg_.prewarm_threads, block.transactions.size()));
             assign.assign(W, {});
+            std::vector<evmc::bytes32> skip = std::move(skip_prewarm_);
+            skip_prewarm_.clear();
+            std::sort(skip.begin(), skip.end());
             for (size_t i = 0; i < block.transactions.size(); ++i) {
+                if (!skip.empty() && std::binary_search(skip.begin(), skip.end(), block.transactions[i].hash())) {
+                    continue;  // the pool already ran it on this head
+                }
                 const auto& snd = block.transactions[i].sender();
                 if (!snd) continue;
                 uint32_t h = 0;

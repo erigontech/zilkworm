@@ -93,8 +93,12 @@ class TxPool {
     //! the included transactions right away and remembers the senders;
     //! sweep(), called once the block's commit has landed, drops what the new
     //! nonces make stale.
-    //! Returns how many of the block's transactions the pool held.
-    size_t note_block(const silkworm::Block& block);
+    //! Returns how many of the block's transactions the pool held. For each
+    //! of them the pool's recovered sender is stamped on the block's
+    //! transaction (saving the ECDSA recovery), and the hashes of those the
+    //! pool had already pre-executed on `head` are appended to `warmed`, so
+    //! the pipeline can skip speculating on them.
+    size_t note_block(silkworm::Block& block, uint64_t head, std::vector<evmc::bytes32>* warmed);
     void sweep();
 
     //! Up to `max` pending transactions not yet pre-executed on `head`,

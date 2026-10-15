@@ -567,9 +567,14 @@ std::string EngineApi::handle(std::string_view body) {
 
             const uint64_t block_ts = blk->header.timestamp;
             const uint64_t gas_used = blk->header.gas_used;
-            size_t pool_hits = 0;
+            size_t pool_hits = 0, pool_warmed = 0;
             const size_t tx_count = blk->transactions.size();
-            if (pool_ != nullptr) pool_hits = pool_->note_block(*blk);
+            if (pool_ != nullptr) {
+                std::vector<evmc::bytes32> warmed;
+                pool_hits = pool_->note_block(*blk, head.number, &warmed);
+                pool_warmed = warmed.size();
+                pipe_.skip_prewarm(std::move(warmed));
+            }
             auto out = pipe_.execute(std::move(*blk));
             note_reads(out);
             switch (out.status) {
@@ -597,6 +602,7 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"prewarm_keys\":" + std::to_string(out.prewarm_keys) +
                                 ",\"txs\":" + std::to_string(tx_count) +
                                 ",\"pool_hits\":" + std::to_string(pool_hits) +
+                                ",\"pool_warmed\":" + std::to_string(pool_warmed) +
                                 ",\"db\":{\"accounts\":" + std::to_string(out.db_accounts) +
                                 ",\"slots\":" + std::to_string(out.db_slots) +
                                 ",\"codes\":" + std::to_string(out.db_codes) +

@@ -15,6 +15,7 @@ setsid nohup ./bin/sentry \
   --port=30304 \
   --maxpeers=100 \
   --nat=none \
+  --discovery.dns=enrtree://AKA3AM6LPBYEUDMVNU3BSVQJ5AD45Y7YPOHJLEF6W26QOE4VTUDPE@all.mainnet.ethdisco.net \
   --log.console.verbosity=info \
   >> logs/sentry.log 2>&1 &
 echo $! > sentry.pid

@@ -139,6 +139,11 @@ class BlockPipeline {
     BlockPipeline(HostDb& db, Config cfg);
     ~BlockPipeline();
 
+    //! Hashes of transactions in the next block that the pool has already
+    //! pre-executed on the current head; execute() leaves them out of its own
+    //! speculative pass. Consumed by the next execute().
+    void skip_prewarm(std::vector<evmc::bytes32> hashes) { skip_prewarm_ = std::move(hashes); }
+
     //! Execute one block and, if it is valid, commit it. Called from one thread
     //! only. Never throws: anything escaping execution becomes
     //! kInternalError with the transaction rolled back, because a thrown
@@ -210,6 +215,7 @@ class BlockPipeline {
     std::atomic<bool> stop_{false};
     std::atomic<bool> executing_{false};
     PoolPrewarmStats pool_stats_{};
+    std::vector<evmc::bytes32> skip_prewarm_;
 };
 
 }  // namespace zilkworm::host
