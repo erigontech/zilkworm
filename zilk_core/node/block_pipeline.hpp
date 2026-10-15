@@ -124,6 +124,10 @@ class BlockPipeline {
         //! to learn the trie paths to prefetch while the real execution runs.
         //! Results are discarded. 0 or 1 = off.
         unsigned prewarm_threads{16};
+        //! Threads for the between-blocks pool pre-execution. Fewer than the
+        //! per-block pass: it runs while the node idles and must leave the
+        //! drive to the commit thread and to the next payload.
+        unsigned pool_prewarm_threads{8};
         //! Called on the committing thread once a block has landed, with its
         //! number. The pool's stale sweep hangs off it.
         std::function<void(uint64_t)> after_commit;
@@ -179,7 +183,7 @@ class BlockPipeline {
     void set_txpool(TxPool* pool);
 
     struct PoolPrewarmStats {
-        uint64_t rounds{0}, txs{0}, positions{0}, ms{0};
+        uint64_t rounds{0}, txs{0}, positions{0}, ms{0}, interrupted{0};
     };
     PoolPrewarmStats pool_prewarm_stats() const noexcept { return pool_stats_; }
 

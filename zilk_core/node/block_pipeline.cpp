@@ -101,7 +101,7 @@ void BlockPipeline::pool_loop_() {
             tmpl.transactions.reserve(entries.size());
             for (const auto& e : entries) tmpl.transactions.push_back(e->tx);
 
-            const unsigned W = std::max(2u, std::min<unsigned>(cfg_.prewarm_threads,
+            const unsigned W = std::max(2u, std::min<unsigned>(cfg_.pool_prewarm_threads,
                                                                static_cast<unsigned>(tmpl.transactions.size())));
             std::vector<std::vector<size_t>> assign(W);
             for (size_t i = 0; i < tmpl.transactions.size(); ++i) {
@@ -151,6 +151,12 @@ void BlockPipeline::pool_loop_() {
                 });
             }
             for (auto& w : workers) w.join();
+            // Only a round that ran to the end has warmed what it was given;
+            // an interrupted one leaves the entries for the next round.
+            if (executing_.load() || stop_.load()) {
+                pool_stats_.interrupted += 1;
+                continue;
+            }
             pool_->mark_warmed(entries, head.number);
             pool_stats_.rounds += 1;
             pool_stats_.txs += entries.size();

@@ -251,6 +251,7 @@ int main(int argc, char** argv) {
     uint64_t catchup_range = 2048, catchup_threshold = 64;
     unsigned prefetch_threads = 16;
     unsigned prewarm_threads = 16;
+    unsigned pool_prewarm_threads = 8;
     size_t mdbx_augment_limit = 8192;  // 32 MB of free pages per allocation scan
     bool mdbx_lifo = true;
     uint64_t catchup_log_every = 50;
@@ -296,6 +297,7 @@ int main(int argc, char** argv) {
         else if (a == "--mdbx-augment-limit") mdbx_augment_limit = std::stoull(next("--mdbx-augment-limit"));
         else if (a == "--mdbx-fifo") mdbx_lifo = false;
         else if (a == "--prewarm-threads") prewarm_threads = static_cast<unsigned>(std::stoul(next("--prewarm-threads")));
+        else if (a == "--pool-prewarm-threads") pool_prewarm_threads = static_cast<unsigned>(std::stoul(next("--pool-prewarm-threads")));
         else if (a == "--catchup-log-every") catchup_log_every = std::stoull(next("--catchup-log-every"));
         else if (a == "--verify-account-trie") verify_account_trie = true;
         else if (a == "-h" || a == "--help") { usage(); return 0; }
@@ -368,6 +370,7 @@ int main(int argc, char** argv) {
     pc.witness_dir = std::filesystem::path{db_path}.parent_path() / "witnesses";
     pc.prefetch_threads = prefetch_threads;
     pc.prewarm_threads = prewarm_threads;
+    pc.pool_prewarm_threads = pool_prewarm_threads;
     pc.async_commit = !sync_commit;
     std::optional<TxPool> txpool;
     if (txpool_on) {
@@ -886,7 +889,7 @@ int main(int argc, char** argv) {
                 const auto ps = txpool->stats();
                 const auto pp = pipe.pool_prewarm_stats();
                 std::printf("txpool pending=%zu blobs=%zu accepted=%llu rejected=%llu included=%llu stale=%llu  "
-                            "prewarm rounds=%llu txs=%llu positions=%llu ms=%llu\n",
+                            "prewarm rounds=%llu txs=%llu positions=%llu ms=%llu interrupted=%llu\n",
                             ps.pending, ps.blobs, static_cast<unsigned long long>(ps.accepted),
                             static_cast<unsigned long long>(ps.rejected),
                             static_cast<unsigned long long>(ps.included),
@@ -894,7 +897,8 @@ int main(int argc, char** argv) {
                             static_cast<unsigned long long>(pp.rounds),
                             static_cast<unsigned long long>(pp.txs),
                             static_cast<unsigned long long>(pp.positions),
-                            static_cast<unsigned long long>(pp.ms));
+                            static_cast<unsigned long long>(pp.ms),
+                            static_cast<unsigned long long>(pp.interrupted));
             }
             std::printf("head %llu  valid=%llu invalid=%llu syncing=%llu reorg=%llu "
                         "auth_fail=%llu  reads: %llu by position, %llu stale, %llu by hash\n",

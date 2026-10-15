@@ -557,6 +557,24 @@ std::string EngineApi::handle(std::string_view body) {
             // SYNCING. Claiming VALID for a block we did not execute is the one
             // thing a node must never do.
             if (blk->header.parent_hash != head.hash) {
+                // A payload for a block we already hold as canonical is not a
+                // reorg, it is a repeat: Lighthouse re-sends old payloads, and
+                // on 2026-10-15 one such repeat for a block 32 behind the head
+                // was taken for a fork and unwound 32 valid blocks. Answer
+                // VALID for it and touch nothing.
+                if (auto s = pipe_.sync(); s) {
+                    auto rtxn = db_.begin_read();
+                    if (rtxn) {
+                        const auto num = db_.block_number_by_hash(*rtxn, claimed);
+                        if (num) {
+                            const auto canon = db_.get_canonical(*rtxn, *num);
+                            if (canon && *canon == claimed) {
+                                sys_println("{\"newPayload\":\"known\",\"block\":" + std::to_string(*num) + "}");
+                                return rpc_ok(id, payload_status("VALID", claimed));
+                            }
+                        }
+                    }
+                }
                 if (!reorg_to_parent_nolock(blk->header.parent_hash)) {
                     ++syncing_;
                     return rpc_ok(id, payload_status("SYNCING", std::nullopt));
