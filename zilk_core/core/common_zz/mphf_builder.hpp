@@ -40,10 +40,19 @@ class MphfBuilder {
   private:
     uint32_t magic_;
     uint32_t version_;
+    // Bodies live in one arena; entries hold (offset, length) into it. One
+    // allocation and one copy per body instead of a vector each: ~20 k
+    // bodies per mainnet witness. len == 0 means "no body" (sidecar-resolved).
+    struct Range {
+        uint32_t off{0};
+        uint32_t len{0};
+    };
+    std::vector<uint8_t> arena_;
+    ByteView body_of(Range r) const noexcept { return ByteView{arena_.data() + r.off, r.len}; }
     // std::map keeps iteration order deterministic (ascending order).
-    std::map<uint64_t, std::vector<uint8_t>> unique_kv_entries_;
+    std::map<uint64_t, Range> unique_kv_entries_;
     std::vector<MphfCollisionEntry> collision_keys_;
-    std::vector<std::vector<uint8_t>> collision_bodies_;
+    std::vector<Range> collision_bodies_;
     uint32_t max_retries_override_{0u};
     uint32_t max_displacement_override_{0u};
 };

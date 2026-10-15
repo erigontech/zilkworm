@@ -192,18 +192,21 @@ bool chd_solve(std::span<const uint64_t> distinct_keys,
 
 template <size_t KeySize>
 void MphfBuilder<KeySize>::add(uint64_t key, ByteView body) {
+    if (arena_.capacity() == 0) arena_.reserve(16u << 20);
+    Range r{static_cast<uint32_t>(arena_.size()), static_cast<uint32_t>(body.size())};
+    arena_.insert(arena_.end(), body.begin(), body.end());
     auto it = unique_kv_entries_.find(key);
     if (it != unique_kv_entries_.end()) {
-        if (!it->second.empty()) {
+        if (it->second.len != 0) {
             collision_keys_.push_back({key, 0u});
-            collision_bodies_.emplace_back(std::move(it->second));
-            it->second.clear();
+            collision_bodies_.push_back(it->second);
+            it->second = Range{};
         }
         collision_keys_.push_back({key, 0u});
-        collision_bodies_.emplace_back(body.begin(), body.end());
+        collision_bodies_.push_back(r);
         return;
     }
-    unique_kv_entries_.emplace(key, std::vector<uint8_t>(body.begin(), body.end()));
+    unique_kv_entries_.emplace(key, r);
 }
 
 template <size_t KeySize>
@@ -227,10 +230,10 @@ std::vector<uint8_t> MphfBuilder<KeySize>::finalize() && {
     // CHD-spilled distinct keys route through the sidecar.
     for (uint32_t i : spilled) {
         auto& body = unique_kv_entries_.at(distinct_keys[i]);
-        if (!body.empty()) {
+        if (body.len != 0) {
             collision_keys_.push_back({distinct_keys[i], 0u});
-            collision_bodies_.emplace_back(std::move(body));
-            body.clear();
+            collision_bodies_.push_back(body);
+            body = Range{};
         }
     }
 
@@ -240,10 +243,10 @@ std::vector<uint8_t> MphfBuilder<KeySize>::finalize() && {
 
     uint32_t data_size = 8;  // reserved [0..8) so slot_offsets[idx]==0 means sidecar
     for (const auto& [_, body] : unique_kv_entries_) {
-        if (!body.empty()) data_size += entry_size(body.size());
+        if (body.len != 0) data_size += entry_size(body.len);
     }
     for (const auto& body : collision_bodies_) {
-        data_size += entry_size(body.size());
+        data_size += entry_size(body.len);
     }
 
     const uint32_t n_collisions = static_cast<uint32_t>(collision_keys_.size());
@@ -291,22 +294,22 @@ std::vector<uint8_t> MphfBuilder<KeySize>::finalize() && {
 
     for (uint32_t i = 0; i < n_keys; ++i) {
         const uint32_t idx = idx_for_key[i];
-        const auto& body = unique_kv_entries_.at(distinct_keys[i]);
-        if (body.empty()) continue;  // sidecar-resolved; leave slot zero-init
-        const uint64_t body_len = body.size();
+        const Range r = unique_kv_entries_.at(distinct_keys[i]);
+        if (r.len == 0) continue;  // sidecar-resolved; leave slot zero-init
+        const uint64_t body_len = r.len;
         slot_offsets[idx] = data_cur;
         std::memcpy(data + data_cur, &body_len, 8);
-        std::memcpy(data + data_cur + 8, body.data(), body.size());
-        data_cur += entry_size(body.size());
+        std::memcpy(data + data_cur + 8, arena_.data() + r.off, r.len);
+        data_cur += entry_size(r.len);
     }
 
     for (uint32_t i = 0; i < n_collisions; ++i) {
-        const auto& body = collision_bodies_[i];
-        const uint64_t body_len = body.size();
+        const Range r = collision_bodies_[i];
+        const uint64_t body_len = r.len;
         collision_keys_[i].offset = data_cur;
         std::memcpy(data + data_cur, &body_len, 8);
-        std::memcpy(data + data_cur + 8, body.data(), body.size());
-        data_cur += entry_size(body.size());
+        std::memcpy(data + data_cur + 8, arena_.data() + r.off, r.len);
+        data_cur += entry_size(r.len);
     }
 
     // stable_sort: same-key collisions keep insertion order so the data-section
