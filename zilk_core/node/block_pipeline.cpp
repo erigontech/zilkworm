@@ -385,9 +385,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         std::atomic<unsigned> exec_done{0};
         std::atomic<size_t> spec_warmed{0};
         unsigned spawned = 0;
-        // Nodes the warming threads read, per thread, merged into one cache
-        // before the fold.
-        std::vector<std::vector<prefetch::CachedNode>> captured(std::max(cfg_.prewarm_threads, cfg_.prefetch_threads) + 1);
+        // Nodes the warming threads read go straight into the per-block
+        // cache (sharded; no merge).
+        prefetch::NodeCache node_cache;
+        node_cache.reserve(16384);
         if (cfg_.prewarm_threads > 1 && block.transactions.size() >= 4) {
             const unsigned W = static_cast<unsigned>(
                 std::min<size_t>(cfg_.prewarm_threads, block.transactions.size()));
@@ -457,8 +458,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                             spec_jobs.insert(spec_jobs.end(), mine.begin(), mine.end());
                         }
                         size_t n = 0;
-                        auto& cap = captured[t];
-                        for (const auto& j : mine) n += prefetch::warm_path(db_, *rt, j.first, j.second, &cap);
+                        for (const auto& j : mine) n += prefetch::warm_path(db_, *rt, j.first, j.second, nullptr, &node_cache);
                         spec_warmed.fetch_add(n);
                     } catch (...) {
                         // Speculation only; nothing to recover.
@@ -538,22 +538,19 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             if (!jobs.empty()) {
                 std::atomic<size_t> next{0}, positions{0};
                 const unsigned nt = std::min<unsigned>(pool_threads_->size(), cfg_.prefetch_threads);
-                std::vector<std::vector<prefetch::CachedNode>> captured2(nt);
-                pool_threads_->parallel_for(nt, [&](unsigned t) {
+                pool_threads_->parallel_for(nt, [&](unsigned) {
                     auto rt = db_.begin_read();
                     if (!rt) return;
                     size_t mine = 0;
-                    auto& cap = captured2[t];
                     for (;;) {
                         const size_t i = next.fetch_add(64);
                         if (i >= jobs.size()) break;
                         for (size_t j = i; j < std::min(i + 64, jobs.size()); ++j) {
-                            mine += prefetch::warm_path(db_, *rt, jobs[j].first, jobs[j].second, &cap);
+                            mine += prefetch::warm_path(db_, *rt, jobs[j].first, jobs[j].second, nullptr, &node_cache);
                         }
                     }
                     positions.fetch_add(mine);
                 });
-                for (auto& v : captured2) captured.push_back(std::move(v));
                 out.prefetched += positions.load();
             }
         }
@@ -561,13 +558,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // Merge what the threads read into the per-block node cache and serve
         // the fold from it.
         const auto t_merge = clock::now();
-        prefetch::NodeCache node_cache;
-        {
-            size_t total = 0;
-            for (const auto& v : captured) total += v.size();
-            node_cache.reserve(total);
-            for (auto& v : captured) node_cache.absorb(v);
-        }
         backend.set_node_cache(&node_cache);
         out.node_cache_size = node_cache.size();
         out.cache_merge_ms = ms_since(t_merge);

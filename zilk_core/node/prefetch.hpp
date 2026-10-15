@@ -22,6 +22,8 @@
 #include <utility>
 #include <vector>
 
+#include <array>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -47,20 +49,43 @@ struct CachedNode {
 //! ~16 k lookups per block.
 class NodeCache {
   public:
+    //! Sharded by key hash so the warming threads insert directly (no
+    //! per-thread vectors and no serial merge, which cost ~3 ms per block).
+    static constexpr size_t kShards = 64;
+
+    void insert(std::string key, const evmc::bytes32& hash, const Bytes& rlp) {
+        auto& sh = shards_[shard_of(key)];
+        std::lock_guard lk{sh.mu};
+        sh.map.try_emplace(std::move(key), hash, rlp);
+    }
     void absorb(std::vector<CachedNode>& v) {
-        for (auto& n : v) map_.try_emplace(std::move(n.key), std::move(n.hash), std::move(n.rlp));
+        for (auto& n : v) {
+            auto& sh = shards_[shard_of(n.key)];
+            std::lock_guard lk{sh.mu};
+            sh.map.try_emplace(std::move(n.key), std::move(n.hash), std::move(n.rlp));
+        }
         v.clear();
     }
-    void reserve(size_t n) { map_.reserve(n); }
+    void reserve(size_t n) {
+        for (auto& sh : shards_) sh.map.reserve(n / kShards + 1);
+    }
     std::optional<std::pair<evmc::bytes32, ByteView>> get(const evmc::bytes32& owner,
                                                            std::span<const uint8_t> path) const noexcept {
         uint8_t kb[kNodeKeyMax];
         const size_t klen = encode_node_key(owner, path, kb);
-        auto it = map_.find(std::string_view{reinterpret_cast<const char*>(kb), klen});
-        if (it == map_.end()) return std::nullopt;
+        const std::string_view key{reinterpret_cast<const char*>(kb), klen};
+        const auto& sh = shards_[shard_of(key)];
+        // Read side runs after all inserts (the fold starts once the warming
+        // threads are joined), so no lock is taken here.
+        auto it = sh.map.find(key);
+        if (it == sh.map.end()) return std::nullopt;
         return std::make_pair(it->second.first, ByteView{it->second.second});
     }
-    size_t size() const noexcept { return map_.size(); }
+    size_t size() const noexcept {
+        size_t n = 0;
+        for (const auto& sh : shards_) n += sh.map.size();
+        return n;
+    }
 
   private:
     struct SvHash {
@@ -72,7 +97,14 @@ class NodeCache {
         using is_transparent = void;
         bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
     };
-    std::unordered_map<std::string, std::pair<evmc::bytes32, Bytes>, SvHash, SvEq> map_;
+    static size_t shard_of(std::string_view key) noexcept {
+        return std::hash<std::string_view>{}(key) % kShards;
+    }
+    struct Shard {
+        std::mutex mu;
+        std::unordered_map<std::string, std::pair<evmc::bytes32, Bytes>, SvHash, SvEq> map;
+    };
+    std::array<Shard, kShards> shards_;
 };
 
 //! Walk the stored trie `owner` along `key`, reading every node position on
@@ -81,7 +113,8 @@ class NodeCache {
 //! nibble, a leaf or a divergence ends the walk -- exactly where a fold stops
 //! too. Returns how many positions were read.
 inline size_t warm_path(const HostDb& db, const HostDb::Txn& rt, const evmc::bytes32& owner,
-                        const evmc::bytes32& key, std::vector<CachedNode>* capture = nullptr) {
+                        const evmc::bytes32& key, std::vector<CachedNode>* capture = nullptr,
+                        NodeCache* cache = nullptr) {
     uint8_t nib[64];
     for (size_t i = 0; i < 32; ++i) {
         nib[2 * i] = key.bytes[i] >> 4;
@@ -98,11 +131,16 @@ inline size_t warm_path(const HostDb& db, const HostDb::Txn& rt, const evmc::byt
         auto node = db.get_node_at(rt, owner, std::span<const uint8_t>{path, plen});
         if (!node) return n;
         ++n;
-        if (capture != nullptr) {
+        if (capture != nullptr || cache != nullptr) {
             uint8_t kb[kNodeKeyMax];
             const size_t klen = encode_node_key(owner, std::span<const uint8_t>{path, plen}, kb);
-            capture->push_back(CachedNode{std::string{reinterpret_cast<const char*>(kb), klen}, node->first,
-                                          Bytes{node->second.begin(), node->second.end()}});
+            if (cache != nullptr) {
+                cache->insert(std::string{reinterpret_cast<const char*>(kb), klen}, node->first,
+                              Bytes{node->second.begin(), node->second.end()});
+            } else {
+                capture->push_back(CachedNode{std::string{reinterpret_cast<const char*>(kb), klen}, node->first,
+                                              Bytes{node->second.begin(), node->second.end()}});
+            }
         }
         ByteView v{node->second};
         const auto h = silkworm::rlp::decode_header(v);
