@@ -50,11 +50,15 @@ class ThreadPool {
             ++generation_;
         }
         cv_.notify_all();
-        // The caller helps, so a batch never waits for a free worker.
-        work(b);
+        // The caller does not help: it may hold an mdbx read transaction,
+        // and a thread can hold only one (MDBX_BAD_RSLOT otherwise).
         std::unique_lock lk{mu_};
         done_cv_.wait(lk, [&] { return b.done == b.n; });
+        // No worker may still be inside this batch when it goes out of
+        // scope: unpublish it under the lock (no new worker can enter), then
+        // wait for the ones already in to leave.
         batch_ = nullptr;
+        done_cv_.wait(lk, [&] { return b.active == 0; });
     }
 
   private:
@@ -63,6 +67,7 @@ class ThreadPool {
         const std::function<void(unsigned)>* fn{nullptr};
         std::atomic<unsigned> next{0};
         std::atomic<unsigned> done{0};
+        std::atomic<unsigned> active{0};  //!< workers currently inside work()
     };
 
     void work(Batch& b) {
@@ -87,8 +92,15 @@ class ThreadPool {
                 if (stop_) return;
                 seen = generation_;
                 b = batch_;
+                if (b != nullptr) b->active.fetch_add(1);  // under the lock: the caller cannot be past unpublishing
             }
-            if (b != nullptr) work(*b);
+            if (b != nullptr) {
+                work(*b);
+                if (b->active.fetch_sub(1) == 1) {
+                    std::lock_guard lk{mu_};
+                    done_cv_.notify_all();
+                }
+            }
         }
     }
 
