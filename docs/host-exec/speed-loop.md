@@ -12,3 +12,4 @@ the NVMe): prewarm 66 ms, exec 32, prefetch 100, root 18, witness 14,
 |---|---|---|---|
 | 0 | baseline | total 252 (prewarm 66, exec 32, pf 100, root 18, wit 14) | checker walk running |
 | 1 | trie-path warming per speculative worker, overlapped with the real execution (`36a6b25e`) | total **170** (prewarm 53, exec 34, pf 40, root 16, wit 14) | 16 blocks, machine idle |
+| 2 | 32 speculative workers instead of 16 (`--prewarm-threads 32`, IO-bound workers oversubscribe the cores) | total **135** (prewarm 43, exec 29, pf 16, root 16, wit 13) | 23 blocks |
