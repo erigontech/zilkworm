@@ -215,8 +215,8 @@ void usage() {
         "                         memory (default 16; 0 = off)\n"
         "  --mdbx-augment-limit <pages>\n"
         "                         how far mdbx scans its free list for a contiguous\n"
-        "                         run before growing the file (default: mdbx's,\n"
-        "                         1/3 of the database)\n"
+        "                         run before growing the file (default 1048576;\n"
+        "                         0 = mdbx's own, 1/3 of the database)\n"
         "  --mdbx-lifo            reclaim newest-freed pages first (MDBX_LIFORECLAIM);\n"
         "                         with a small augment limit this skirts a damaged\n"
         "                         GC record, but leaks space on a healthy file\n"
@@ -257,7 +257,10 @@ int main(int argc, char** argv) {
     // mdbx defaults. --mdbx-lifo and a small --mdbx-augment-limit were the
     // workaround for a damaged GC record (2026-10-14/15); on a healthy file
     // they stop free pages from being reused and the file grew 16 GB/h.
-    size_t mdbx_augment_limit = 0;
+    // 1 M pages (4 GB of free pages per allocation scan): measured on the
+    // rebuilt file 2026-10-15 -- commits 1.1 s -> 0.2 s against mdbx's own
+    // limit (1/3 of the database), file growth 0.13 GB over 30 blocks.
+    size_t mdbx_augment_limit = 1u << 20;
     bool mdbx_lifo = false;
     uint64_t catchup_log_every = 50;
     bool sync_commit = false;
