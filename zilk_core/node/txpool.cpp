@@ -1,0 +1,239 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "txpool.hpp"
+
+#ifdef HOST_EXEC
+
+#include <algorithm>
+#include <cstring>
+
+#include <zilk_core/core/rlp/decode.hpp>
+#include <zilk_core/core/types/transaction.hpp>
+
+namespace zilkworm::host {
+
+TxPool::TxPool(const HostDb& db, Config cfg) : db_{db}, cfg_{cfg} {}
+
+bool TxPool::validate_(Entry& e, const HostDb::Txn& txn, std::string& why) const {
+    const auto& tx = e.tx;
+    if (tx.chain_id && *tx.chain_id != cfg_.chain_id) {
+        why = "chain id";
+        return false;
+    }
+    const auto sender = tx.sender();
+    if (!sender) {
+        why = "signature";
+        return false;
+    }
+    e.sender = *sender;
+    e.nonce = tx.nonce;
+    e.max_fee = tx.max_fee_per_gas;
+    e.hash = tx.hash();
+
+    const auto acct = db_.get_account(txn, e.sender);
+    const uint64_t state_nonce = acct ? acct->nonce : 0;
+    const intx::uint256 balance = acct ? acct->balance : intx::uint256{0};
+    if (tx.nonce < state_nonce) {
+        why = "nonce too low";
+        return false;
+    }
+    if (tx.nonce > state_nonce + cfg_.max_per_sender) {
+        why = "nonce gap";
+        return false;
+    }
+    intx::uint256 cost = tx.max_fee_per_gas * intx::uint256{tx.gas_limit} + tx.value;
+    if (!tx.blob_versioned_hashes.empty()) {
+        cost += tx.max_fee_per_blob_gas * intx::uint256{tx.total_blob_gas()};
+    }
+    if (balance < cost) {
+        why = "insufficient balance";
+        return false;
+    }
+    return true;
+}
+
+size_t TxPool::add(const std::vector<Submission>& items) {
+    auto txn = db_.begin_read();
+    if (!txn) return 0;
+    const uint64_t head = db_.get_meta(*txn).head;
+
+    size_t accepted = 0;
+    std::lock_guard lk{mu_};
+    for (const auto& item : items) {
+        auto e = std::make_shared<Entry>();
+        ByteView v{item.rlp};
+        const auto rc = silkworm::rlp::decode_transaction(
+            v, e->tx, silkworm::rlp::Eip2718Wrapping::kBoth, silkworm::rlp::Leftover::kProhibit);
+        if (!rc) {
+            ++stats_.rejected;
+            continue;
+        }
+        std::string why;
+        if (!validate_(*e, *txn, why)) {
+            ++stats_.rejected;
+            continue;
+        }
+        if (by_hash_.count(e->hash)) continue;  // already here
+        if (auto sit = by_sender_.find(e->sender); sit != by_sender_.end()) {
+            if (auto nit = sit->second.find(e->nonce); nit != sit->second.end()) {
+                // Same sender and nonce: a replacement must pay at least 10 % more.
+                const auto& old = by_hash_.at(nit->second);
+                if (e->max_fee < old->max_fee + old->max_fee / 10) {
+                    ++stats_.rejected;
+                    continue;
+                }
+                erase_locked_(nit->second);
+                ++stats_.replaced;
+            }
+        }
+        e->rlp = item.rlp;
+        if (item.sidecar && !item.sidecar->blobs.empty()) {
+            e->sidecar = std::make_shared<const Sidecar>(*item.sidecar);
+        }
+        e->added_at = head;
+        insert_locked_(std::move(e));
+        ++accepted;
+        ++stats_.accepted;
+    }
+    evict_locked_();
+    return accepted;
+}
+
+void TxPool::insert_locked_(std::shared_ptr<Entry> e) {
+    const auto hash = e->hash;
+    by_sender_[e->sender][e->nonce] = hash;
+    if (e->sidecar) {
+        for (size_t i = 0; i < e->tx.blob_versioned_hashes.size() && i < e->sidecar->blobs.size(); ++i) {
+            blobs_[e->tx.blob_versioned_hashes[i]] = {hash, i};
+        }
+    }
+    by_hash_[hash] = std::move(e);
+}
+
+void TxPool::erase_locked_(const evmc::bytes32& hash) {
+    auto it = by_hash_.find(hash);
+    if (it == by_hash_.end()) return;
+    const auto& e = *it->second;
+    if (auto sit = by_sender_.find(e.sender); sit != by_sender_.end()) {
+        sit->second.erase(e.nonce);
+        if (sit->second.empty()) by_sender_.erase(sit);
+    }
+    for (const auto& vh : e.tx.blob_versioned_hashes) {
+        auto bit = blobs_.find(vh);
+        if (bit != blobs_.end() && bit->second.first == hash) blobs_.erase(bit);
+    }
+    by_hash_.erase(it);
+}
+
+void TxPool::evict_locked_() {
+    if (by_hash_.size() <= cfg_.max_txs) return;
+    // Cheapest first; a sender's higher nonces go before its lower ones so no
+    // gap is opened.
+    std::vector<std::shared_ptr<Entry>> all;
+    all.reserve(by_hash_.size());
+    for (const auto& [h, e] : by_hash_) all.push_back(e);
+    std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) {
+        if (a->max_fee != b->max_fee) return a->max_fee < b->max_fee;
+        if (a->sender != b->sender) return a->sender < b->sender;
+        return a->nonce > b->nonce;
+    });
+    size_t drop = by_hash_.size() - cfg_.max_txs;
+    for (size_t i = 0; i < all.size() && drop > 0; ++i, --drop) {
+        erase_locked_(all[i]->hash);
+        ++stats_.evicted;
+    }
+}
+
+void TxPool::on_block(const silkworm::Block& block) {
+    std::vector<evmc::address> senders;
+    {
+        std::lock_guard lk{mu_};
+        for (const auto& tx : block.transactions) {
+            const auto h = tx.hash();
+            if (by_hash_.count(h)) {
+                erase_locked_(h);
+                ++stats_.included;
+            }
+            if (auto s = tx.sender()) senders.push_back(*s);
+        }
+    }
+    if (senders.empty()) return;
+    auto txn = db_.begin_read();
+    if (!txn) return;
+    std::lock_guard lk{mu_};
+    for (const auto& s : senders) {
+        auto sit = by_sender_.find(s);
+        if (sit == by_sender_.end()) continue;
+        const auto acct = db_.get_account(*txn, s);
+        const uint64_t state_nonce = acct ? acct->nonce : 0;
+        std::vector<evmc::bytes32> gone;
+        for (const auto& [nonce, hash] : sit->second) {
+            if (nonce < state_nonce) gone.push_back(hash);
+        }
+        for (const auto& h : gone) {
+            erase_locked_(h);
+            ++stats_.stale;
+        }
+    }
+}
+
+std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head, size_t max) const {
+    std::lock_guard lk{mu_};
+    // Senders ordered by the fee of their first pending transaction; within a
+    // sender, nonce order, so speculation does not trip on a gap.
+    std::vector<std::pair<intx::uint256, const std::map<uint64_t, evmc::bytes32>*>> order;
+    order.reserve(by_sender_.size());
+    for (const auto& [sender, nonces] : by_sender_) {
+        if (nonces.empty()) continue;
+        const auto& first = by_hash_.at(nonces.begin()->second);
+        order.emplace_back(first->max_fee, &nonces);
+    }
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<std::shared_ptr<const Entry>> out;
+    for (const auto& [fee, nonces] : order) {
+        for (const auto& [nonce, hash] : *nonces) {
+            const auto& e = by_hash_.at(hash);
+            if (e->warmed_at == head) continue;
+            out.push_back(e);
+            if (out.size() >= max) return out;
+        }
+    }
+    return out;
+}
+
+void TxPool::mark_warmed(const std::vector<std::shared_ptr<const Entry>>& entries, uint64_t head) {
+    std::lock_guard lk{mu_};
+    for (const auto& e : entries) {
+        auto it = by_hash_.find(e->hash);
+        if (it != by_hash_.end()) it->second->warmed_at = head;
+    }
+}
+
+std::optional<TxPool::BlobRef> TxPool::blob(const evmc::bytes32& versioned_hash) const {
+    std::lock_guard lk{mu_};
+    auto it = blobs_.find(versioned_hash);
+    if (it == blobs_.end()) return std::nullopt;
+    auto eit = by_hash_.find(it->second.first);
+    if (eit == by_hash_.end() || !eit->second->sidecar) return std::nullopt;
+    const auto& sc = *eit->second->sidecar;
+    const size_t i = it->second.second;
+    if (i >= sc.blobs.size()) return std::nullopt;
+    BlobRef r;
+    r.blob = sc.blobs[i];
+    if (i < sc.commitments.size()) r.commitment = sc.commitments[i];
+    if (i < sc.proofs.size()) r.proof = sc.proofs[i];
+    return r;
+}
+
+TxPool::Stats TxPool::stats() const {
+    std::lock_guard lk{mu_};
+    Stats s = stats_;
+    s.pending = by_hash_.size();
+    s.blobs = blobs_.size();
+    return s;
+}
+
+}  // namespace zilkworm::host
+
+#endif  // HOST_EXEC

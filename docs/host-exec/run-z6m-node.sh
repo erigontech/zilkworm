@@ -82,6 +82,7 @@ setsid nohup "$BIN" \
   $BLOBS_FLAG \
   $HASH_FLAG \
   $CATCHUP_FLAG \
+  ${EXTRA_FLAGS:-} \
   >> "$LOG" 2>&1 &
 
 echo $! > "$PIDFILE"
