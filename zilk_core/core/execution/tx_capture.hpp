@@ -15,6 +15,7 @@
 #include <evmc/evmc.hpp>
 #include <evmone/test/state/state_diff.hpp>
 #include <evmone/test/state/state_view.hpp>
+#include <evmone/test/state/transaction.hpp>
 #include <zilk_core/core/types/receipt.hpp>
 
 namespace silkworm {
@@ -49,6 +50,9 @@ struct TxCapture {
     bool coinbase_balance_read{false};
     //! Addresses whose balance the code observed (evmone Host::take_balance_reads).
     std::vector<evmc::address> balance_reads;
+    //! Balances the code only compared against a threshold (value-carrying
+    //! calls, CREATE endowments): re-checked, not required equal.
+    std::vector<evmone::state::BalanceThreshold> balance_thresholds;
 
     void clear() {
         accounts.clear();
@@ -59,6 +63,7 @@ struct TxCapture {
         gas_used = 0;
         coinbase_balance_read = false;
         balance_reads.clear();
+        balance_thresholds.clear();
     }
 };
 

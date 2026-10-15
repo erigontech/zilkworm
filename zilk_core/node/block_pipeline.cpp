@@ -4,12 +4,18 @@
 #include "block_pipeline.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
-#include <mutex>
-#include <thread>
+#include <condition_variable>
 #include <cstdio>
+#include <cstring>
+#include <deque>
+#include <iterator>
+#include <mutex>
+#include <set>
+#include <thread>
 
 #include <magic_enum/magic_enum.hpp>
 
@@ -39,6 +45,339 @@ namespace zilkworm::host {
 
 using ::silkworm::cmd::state_transition::RootChecker;
 
+namespace {
+
+#ifdef __linux__
+//! "a-b,c,d-e" into `set`; false when it names no CPU.
+bool parse_cpu_list(const std::string& l, cpu_set_t& set) {
+    CPU_ZERO(&set);
+    size_t pos = 0;
+    while (pos < l.size()) {
+        size_t end = l.find(',', pos);
+        if (end == std::string::npos) end = l.size();
+        const std::string part = l.substr(pos, end - pos);
+        const size_t dash = part.find('-');
+        try {
+            const int a = std::stoi(part.substr(0, dash));
+            const int b = dash == std::string::npos ? a : std::stoi(part.substr(dash + 1));
+            for (int c = a; c <= b && c < CPU_SETSIZE; ++c) CPU_SET(static_cast<size_t>(c), &set);
+        } catch (...) {
+        }
+        pos = end + 1;
+    }
+    return CPU_COUNT(&set) > 0;
+}
+#endif
+
+//! One read of the early key prefetch. Flat reads (accounts, code, slots) run
+//! before any trie walk, each queue in `order`: the transaction that needs the
+//! key first (block-wide keys first), so the earliest reads the speculative
+//! workers will make are the first in flight.
+struct KeyRead {
+    enum class Kind : uint8_t { kAccount, kAccountCode, kSlot, kTrieAccount, kTrieSlot };
+    Kind kind{Kind::kAccount};
+    evmc::address addr{};
+    evmc::bytes32 slot{};
+    uint32_t order{0};
+};
+
+evmc::bytes32 hash_address(const evmc::address& a) noexcept {
+    return std::bit_cast<evmc::bytes32>(::silkworm::keccak256(ByteView{a.bytes, 20}));
+}
+
+evmc::bytes32 hash_slot(const evmc::bytes32& s) noexcept {
+    return std::bit_cast<evmc::bytes32>(::silkworm::keccak256(ByteView{s.bytes, 32}));
+}
+
+//! Touches one byte per page of a value the database returned (a view into the
+//! mapped file), so every page it spans is in memory afterwards.
+void touch_pages(ByteView v) noexcept {
+    const volatile uint8_t* p = v.data();
+    for (size_t i = 0; i < v.size(); i += 4096) (void)p[i];
+    if (!v.empty()) (void)p[v.size() - 1];
+}
+
+evmc::address address_from_hex(std::string_view hex) noexcept {
+    evmc::address a{};
+    if (const auto b = silkworm::from_hex(hex); b && b->size() == sizeof(a.bytes)) {
+        std::memcpy(a.bytes, b->data(), sizeof(a.bytes));
+    }
+    return a;
+}
+
+//! A slot index as the EVM keys it: a big-endian 32-byte word.
+evmc::bytes32 slot_key(uint64_t i) noexcept {
+    evmc::bytes32 k{};
+    for (size_t b = 0; b < 8; ++b) k.bytes[31 - b] = static_cast<uint8_t>(i >> (8 * b));
+    return k;
+}
+
+//! The flat-state keys a block touches whatever its transactions do, known from
+//! the decoded block alone (no sender recovery): the block-start system contracts
+//! (EIP-4788 and EIP-2935; the serial pass runs them, the speculative workers
+//! never do), the coinbase (credited with every fee), withdrawal recipients
+//! (credited last), and each transaction's recipient, whose code a call runs,
+//! and its access-list entries.
+std::vector<KeyRead> early_flat_keys(const Block& block, evmc_revision rev) {
+    constexpr uint32_t kLast = 0xFFFFFFFFu;
+    std::vector<KeyRead> out;
+    auto acc = [&out](const evmc::address& a, bool code, uint32_t order) {
+        out.push_back(KeyRead{code ? KeyRead::Kind::kAccountCode : KeyRead::Kind::kAccount, a, {}, order});
+    };
+    auto sl = [&out](const evmc::address& a, const evmc::bytes32& s, uint32_t order) {
+        out.push_back(KeyRead{KeyRead::Kind::kSlot, a, s, order});
+    };
+    // EIP-4788 keeps the beacon root at timestamp % 8191 and the timestamp 8191
+    // later; EIP-2935 keeps the parent hash at (number - 1) % 8191.
+    if (rev >= EVMC_CANCUN) {
+        const evmc::address beacon = address_from_hex("000F3df6D732807Ef1319fB7B8bB8522d0Beac02");
+        const uint64_t i = block.header.timestamp % 8191;
+        acc(beacon, true, 0);
+        sl(beacon, slot_key(i), 0);
+        sl(beacon, slot_key(i + 8191), 0);
+    }
+    if (rev >= EVMC_PRAGUE) {
+        const evmc::address history = address_from_hex("0000F90827F1C53A10CB7A02335B175320002935");
+        acc(history, true, 0);
+        sl(history, slot_key((block.header.number - 1) % 8191), 0);
+    }
+    acc(block.header.beneficiary, false, 0);
+    if (block.withdrawals) {
+        for (const auto& w : *block.withdrawals) acc(w.address, false, kLast);
+    }
+    for (size_t i = 0; i < block.transactions.size(); ++i) {
+        const auto& tx = block.transactions[i];
+        const auto order = static_cast<uint32_t>(2 * i + 1);
+        if (tx.to) acc(*tx.to, true, order);
+        for (const auto& e : tx.access_list) {
+            acc(e.account, false, order);
+            for (const auto& k : e.storage_keys) sl(e.account, k, order);
+        }
+    }
+    return out;
+}
+
+//! The senders, once recovered: each transaction's first read in the workers.
+std::vector<KeyRead> sender_keys(const Block& block) {
+    std::vector<KeyRead> out;
+    out.reserve(block.transactions.size());
+    for (size_t i = 0; i < block.transactions.size(); ++i) {
+        if (const auto s = block.transactions[i].sender()) {
+            out.push_back(KeyRead{KeyRead::Kind::kAccount, *s, {}, static_cast<uint32_t>(2 * i)});
+        }
+    }
+    return out;
+}
+
+//! Sorts by `order` and drops repeats, keeping the first (the earliest need). An
+//! account that any repeat reads with code is read with code.
+void normalize(std::vector<KeyRead>& v) {
+    std::stable_sort(v.begin(), v.end(),
+                     [](const KeyRead& a, const KeyRead& b) { return a.order < b.order; });
+    using Key = std::array<uint8_t, 53>;
+    auto key_of = [](const KeyRead& r) {
+        Key k{};
+        k[0] = static_cast<uint8_t>(r.kind == KeyRead::Kind::kSlot ? 1 : 0);
+        std::memcpy(k.data() + 1, r.addr.bytes, 20);
+        std::memcpy(k.data() + 21, r.slot.bytes, 32);
+        return k;
+    };
+    std::set<Key> with_code;
+    for (const auto& r : v) {
+        if (r.kind == KeyRead::Kind::kAccountCode) with_code.insert(key_of(r));
+    }
+    std::set<Key> seen;
+    std::vector<KeyRead> out;
+    out.reserve(v.size());
+    for (auto r : v) {
+        const Key k = key_of(r);
+        if (!seen.insert(k).second) continue;
+        if (r.kind == KeyRead::Kind::kAccount && with_code.count(k) != 0) r.kind = KeyRead::Kind::kAccountCode;
+        out.push_back(r);
+    }
+    v.swap(out);
+}
+
+//! The trie walks for the same keys, in the same order.
+std::vector<KeyRead> trie_of(const std::vector<KeyRead>& flat) {
+    std::vector<KeyRead> out;
+    out.reserve(flat.size());
+    for (const auto& r : flat) {
+        KeyRead t = r;
+        t.kind = r.kind == KeyRead::Kind::kSlot ? KeyRead::Kind::kTrieSlot : KeyRead::Kind::kTrieAccount;
+        out.push_back(t);
+    }
+    return out;
+}
+
+//! Early reads of the flat state a block is certain to touch, on dedicated
+//! reader threads, one read transaction each. The engine thread queues reads
+//! twice -- the block-wide keys at decode, the senders once recovered -- and
+//! seals the queue; a launcher thread creates the readers, so the engine thread
+//! pays for one thread creation. prefetch::Prefetcher is not used: it takes its
+//! jobs at construction, its readers wait for a first advance(), and its
+//! finish() runs every job to the end, where this one stops at once on cancel().
+class KeyPrefetch {
+  public:
+    KeyPrefetch(const HostDb& db, unsigned threads, int nice, std::string pool_cpus, int engine_cpu)
+        : db_{db}, nice_{nice}, pool_cpus_{std::move(pool_cpus)}, engine_cpu_{engine_cpu} {
+        try {
+            launcher_ = std::thread([this, threads] {
+                tune_thread();  // before any clone: the engine thread's pin is inherited
+                std::vector<std::thread> readers;
+                try {
+                    for (unsigned t = 0; t < std::max(1u, threads); ++t) readers.emplace_back([this] { run(); });
+                } catch (...) {
+                    // Fewer readers than asked for; those that started still read.
+                }
+                for (auto& r : readers) r.join();
+            });
+        } catch (...) {
+            // No thread, no prefetch: speculation only, the block is unaffected.
+        }
+    }
+    ~KeyPrefetch() {
+        cancel();
+        join();
+    }
+    KeyPrefetch(const KeyPrefetch&) = delete;
+    KeyPrefetch& operator=(const KeyPrefetch&) = delete;
+
+    //! Queue reads, each list sorted by `order`; merged in after what is queued.
+    void add(std::vector<KeyRead> flat, std::vector<KeyRead> trie) {
+        {
+            std::lock_guard lk{mu_};
+            merge_into(flat_q_, std::move(flat));
+            merge_into(trie_q_, std::move(trie));
+        }
+        cv_.notify_all();
+    }
+    //! No more reads will be queued: the readers finish the queue and exit.
+    void seal() {
+        {
+            std::lock_guard lk{mu_};
+            sealed_ = true;
+        }
+        cv_.notify_all();
+    }
+    //! The readers stop after the read each has in hand; what is queued is dropped.
+    void cancel() {
+        {
+            std::lock_guard lk{mu_};
+            stop_ = true;
+        }
+        cv_.notify_all();
+    }
+    //! Waits for every reader: after cancel(), or after seal() once the queue drains.
+    void join() {
+        if (launcher_.joinable()) launcher_.join();
+    }
+    size_t keys() const noexcept { return keys_.load(); }
+    size_t positions() const noexcept { return positions_.load(); }
+
+  private:
+    static void merge_into(std::deque<KeyRead>& q, std::vector<KeyRead> more) {
+        auto by_order = [](const KeyRead& a, const KeyRead& b) { return a.order < b.order; };
+        std::deque<KeyRead> out;
+        std::merge(q.begin(), q.end(), more.begin(), more.end(), std::back_inserter(out), by_order);
+        q.swap(out);
+    }
+
+    void run() {
+        tune_thread();
+        auto rt = db_.begin_read();
+        if (!rt) return;
+        for (;;) {
+            KeyRead r;
+            {
+                std::unique_lock lk{mu_};
+                cv_.wait(lk, [&] { return stop_ || sealed_ || !flat_q_.empty() || !trie_q_.empty(); });
+                if (stop_ || (flat_q_.empty() && trie_q_.empty())) break;
+                auto& q = flat_q_.empty() ? trie_q_ : flat_q_;
+                r = q.front();
+                q.pop_front();
+            }
+            try {
+                read_one(*rt, r);
+            } catch (...) {
+                // Speculation only: a read that fails is one the workers make themselves.
+            }
+        }
+    }
+
+    void read_one(const HostDb::Txn& rt, const KeyRead& r) {
+        switch (r.kind) {
+            case KeyRead::Kind::kSlot:
+                (void)db_.get_storage(rt, r.addr, r.slot);
+                keys_.fetch_add(1, std::memory_order_relaxed);
+                break;
+            case KeyRead::Kind::kAccount:
+            case KeyRead::Kind::kAccountCode: {
+                const auto acc = db_.get_account(rt, r.addr);
+                if (acc && r.kind == KeyRead::Kind::kAccountCode && !acc->is_eoa()) read_code(rt, acc->code_hash);
+                keys_.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+            case KeyRead::Kind::kTrieAccount:
+                positions_.fetch_add(prefetch::warm_path(db_, rt, evmc::bytes32{}, hash_address(r.addr)),
+                                     std::memory_order_relaxed);
+                break;
+            case KeyRead::Kind::kTrieSlot:
+                positions_.fetch_add(prefetch::warm_path(db_, rt, hash_address(r.addr), hash_slot(r.slot)),
+                                     std::memory_order_relaxed);
+                break;
+        }
+    }
+
+    void read_code(const HostDb::Txn& rt, const evmc::bytes32& code_hash) {
+        const auto code = db_.get_code(rt, code_hash);
+        if (!code) return;
+        touch_pages(*code);
+        // An EIP-7702 delegation (0xef0100 || target) runs the target's code.
+        const ByteView c = *code;
+        if (c.size() == 23 && c[0] == 0xef && c[1] == 0x01 && c[2] == 0x00) {
+            evmc::address target{};
+            std::memcpy(target.bytes, c.data() + 3, sizeof(target.bytes));
+            const auto t = db_.get_account(rt, target);
+            if (t && !t->is_eoa()) {
+                if (const auto tc = db_.get_code(rt, t->code_hash)) touch_pages(*tc);
+            }
+        }
+    }
+
+    //! A thread inherits its creator's CPU mask, and the engine thread is pinned
+    //! when engine_cpu is set: the readers take the pool's CPUs (every CPU when
+    //! none are named) instead, so they never share the engine's core.
+    void tune_thread() const {
+#ifdef __linux__
+        cpu_set_t set;
+        if (pool_cpus_.empty() || !parse_cpu_list(pool_cpus_, set)) {
+            CPU_ZERO(&set);
+            const long n = sysconf(_SC_NPROCESSORS_ONLN);
+            for (long c = 0; c < n && c < CPU_SETSIZE; ++c) {
+                if (c != engine_cpu_) CPU_SET(static_cast<size_t>(c), &set);
+            }
+        }
+        (void)sched_setaffinity(0, sizeof(set), &set);
+        if (nice_ > 0) (void)setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), nice_);
+#endif
+    }
+
+    const HostDb& db_;
+    const int nice_;
+    const std::string pool_cpus_;
+    const int engine_cpu_;
+    std::thread launcher_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<KeyRead> flat_q_, trie_q_;
+    bool sealed_{false}, stop_{false};
+    std::atomic<size_t> keys_{0}, positions_{0};
+};
+
+}  // namespace
+
+
 BlockPipeline::BlockPipeline(HostDb& db, Config cfg) : db_{db}, cfg_{std::move(cfg)} {
     if (cfg_.keep_witness > 0 && cfg_.emit_witness) {
         witness_store_ = std::make_unique<WitnessStore>(cfg_.keep_witness, cfg_.witness_dir,
@@ -49,24 +388,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg) : db_{db}, cfg_{std::move(c
 #ifdef __linux__
     if (!cfg_.pool_cpus.empty()) {
         cpu_set_t set;
-        CPU_ZERO(&set);
-        // "a-b,c,d-e"
-        size_t pos = 0;
-        const std::string& l = cfg_.pool_cpus;
-        while (pos < l.size()) {
-            size_t end = l.find(',', pos);
-            if (end == std::string::npos) end = l.size();
-            const std::string part = l.substr(pos, end - pos);
-            const size_t dash = part.find('-');
-            try {
-                const int a = std::stoi(part.substr(0, dash));
-                const int b = dash == std::string::npos ? a : std::stoi(part.substr(dash + 1));
-                for (int c = a; c <= b && c < CPU_SETSIZE; ++c) CPU_SET(static_cast<size_t>(c), &set);
-            } catch (...) {
-            }
-            pos = end + 1;
-        }
-        if (CPU_COUNT(&set) > 0) {
+        if (parse_cpu_list(cfg_.pool_cpus, set)) {
             std::atomic<unsigned> done{0};
             pool_threads_->parallel_for(n, [&](unsigned) {
                 (void)sched_setaffinity(0, sizeof(set), &set);
@@ -111,24 +433,42 @@ void BlockPipeline::set_txpool(TxPool* pool) {
 
 void BlockPipeline::pool_loop_() {
     using clock = std::chrono::steady_clock;
+    auto window_open = [this] {
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            clock::now().time_since_epoch()).count();
+        return now_ms - last_commit_at_ms_.load() <= static_cast<int64_t>(cfg_.pool_prewarm_window_ms);
+    };
+    bool budget_set = false;
+    uint64_t budget_head = 0;
+    size_t budget_left = 0;
+    bool again = false;  // the last round filled its batch: run the next one without waiting
     while (!stop_.load()) {
-        {
+        if (!again) {
+            // Open window: poll every pool_prewarm_idle_ms, so a transaction accepted
+            // mid-window is warmed within a poll (a fixed 2 s timer left most of the
+            // window idle). Closed: the long timer.
             std::unique_lock lk{pool_mu_};
-            pool_cv_.wait_for(lk, std::chrono::seconds(2), [&] { return pool_kick_ || stop_.load(); });
+            const auto wait = window_open() ? std::chrono::milliseconds(cfg_.pool_prewarm_idle_ms)
+                                            : std::chrono::milliseconds(2000);
+            pool_cv_.wait_for(lk, wait, [&] { return pool_kick_ || stop_.load(); });
             pool_kick_ = false;
         }
+        again = false;
         if (stop_.load()) break;
         if (executing_.load() || pool_ == nullptr || cfg_.chain == nullptr) continue;
-        {
-            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                clock::now().time_since_epoch()).count();
-            if (now_ms - last_commit_at_ms_.load() > cfg_.pool_prewarm_window_ms) continue;
-        }
+        if (!window_open()) continue;
         const HeadInfo head = head_;
+        if (!budget_set || budget_head != head.number) {
+            budget_set = true;
+            budget_head = head.number;
+            budget_left = cfg_.pool_prewarm_budget;  // entries per head: bounds the reads it adds
+        }
+        if (budget_left == 0) continue;
         // Small rounds: one must end before the next payload arrives, or its
         // reads compete with the critical path (measured: 2,048-transaction
         // rounds on a backlog were interrupted 29 times in 50).
-        auto entries = pool_->to_warm(head.number, 256);
+        const size_t round_cap = std::min<size_t>(256, budget_left);
+        auto entries = pool_->to_warm(head.number, round_cap, intx::uint256{head_base_fee_lo_.load()});
         if (entries.empty()) continue;
         const auto t0 = clock::now();
         try {
@@ -220,6 +560,8 @@ void BlockPipeline::pool_loop_() {
                 continue;
             }
             pool_->mark_warmed(entries, head.number);
+            budget_left -= std::min(budget_left, entries.size());
+            again = entries.size() == round_cap;
             pool_stats_.rounds += 1;
             pool_stats_.txs += entries.size();
             pool_stats_.positions += positions.load();
@@ -384,6 +726,19 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             return out;
         }
 
+        // Early key prefetch. The keys the block touches whatever its transactions
+        // do go out now, before sender recovery; the senders follow once recovered
+        // (below). Speculation only: nothing is recorded or written. Off unless
+        // configured, and not for tiny blocks.
+        std::optional<KeyPrefetch> key_pf;
+        if (cfg_.key_prefetch_threads > 0 && block.transactions.size() >= 4) {
+            key_pf.emplace(db_, cfg_.key_prefetch_threads, cfg_.pool_nice, cfg_.pool_cpus, cfg_.engine_cpu);
+            auto flat = early_flat_keys(block, cfg_.chain->revision(block.header.number, block.header.timestamp));
+            normalize(flat);
+            auto trie = cfg_.key_prefetch_trie ? trie_of(flat) : std::vector<KeyRead>{};
+            key_pf->add(std::move(flat), std::move(trie));
+        }
+
         recorder_.reset();
         sink_.reset();
 
@@ -446,6 +801,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         }
         out.senders_ms = ms_since(t_snd);
         if (pool_ != nullptr) pool_->note_senders(block);
+        if (key_pf) {
+            // Phase two: each sender is its transaction's first read in the workers.
+            auto senders = sender_keys(block);
+            normalize(senders);
+            auto trie = cfg_.key_prefetch_trie ? trie_of(senders) : std::vector<KeyRead>{};
+            key_pf->add(std::move(senders), std::move(trie));
+            key_pf->seal();
+        }
 
         // Speculative pre-execution. The serial execution below was measured
         // at ~70 % waiting on mdbx: ~2,700 flat-state lookups per block, each
@@ -624,6 +987,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         silkworm::protocol::Blockchain chain{state, *cfg_.chain, cfg_.genesis};
         if (reuse_table) chain.set_reuse(&*reuse_table);
         const auto err = chain.insert_block(block, /*check_state_root=*/false);
+        // The serial pass has read what it needed. Whatever the readers still
+        // queue is duplicate IO now, running beside the launcher-join wait.
+        if (key_pf) key_pf->cancel();
         if (reuse_table) {
             const auto& rs = reuse_table->stats;
             out.reuse_used = true;
@@ -647,6 +1013,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // without reuse, and that run's answer is the answer.
         auto rerun_without_reuse = [&](const std::string& why) -> Outcome {
             if (prewarm_launcher_.joinable()) prewarm_launcher_.join();
+            if (key_pf) {
+                key_pf->cancel();
+                key_pf->join();
+            }
             w->abort();  // one read transaction per thread; the re-run opens its own
             sys_println(std::string{"{\"reuse_fallback\":{\"block\":"} + std::to_string(block.header.number) +
                         ",\"why\":\"" + why + "\",\"applied\":" +
@@ -691,6 +1061,16 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // in memory. This is what keeps the disk out of witness generation.
         const auto t_pf = clock::now();
         if (prewarm_launcher_.joinable()) prewarm_launcher_.join();
+        if (key_pf) {
+            // The serial pass has run, so the flat state it needed has been read:
+            // stop the readers, and wait only for the read each has in hand.
+            const auto t_kj = clock::now();
+            key_pf->cancel();
+            key_pf->join();
+            out.key_prefetch_join_ms = ms_since(t_kj);
+            out.key_prefetched = key_pf->keys();
+            out.key_prefetch_positions = key_pf->positions();
+        }
         out.prewarm_keys = spec_jobs.size();  // after the join: workers append under jobs_mu
         if (spec_warmed_ptr_) {
             out.prefetched += spec_warmed_ptr_->load();
@@ -854,6 +1234,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         w->abort();  // the snapshot is no longer needed; free the reader slot
 
         const uint64_t number = block.header.number;
+        head_base_fee_lo_.store(static_cast<uint64_t>(block.header.base_fee_per_gas.value_or(0)));
         head_.number = number;
         head_.hash = block.header.hash();
         head_.state_root = res.computed_root;

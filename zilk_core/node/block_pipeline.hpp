@@ -88,6 +88,11 @@ class BlockPipeline {
         std::string reuse_first_mismatch;
         std::string reuse_top_conflicts;  //!< the most frequent failed observations
         size_t prefetched{0};  //!< trie positions the prefetch touched
+        //! Early key prefetch (block_pipeline.cpp, KeyPrefetch): flat-state reads
+        //! it issued, trie positions it warmed, and the milliseconds the join
+        //! waited for its readers at the end of the block.
+        size_t key_prefetched{0}, key_prefetch_positions{0};
+        uint32_t key_prefetch_join_ms{0};
         size_t node_cache_size{0}, node_cache_hits{0}, node_cache_misses{0};
         uint32_t cache_merge_ms{0};
         //! Database reads execution issued (unique keys, DirectState dedups)
@@ -142,6 +147,18 @@ class BlockPipeline {
         //! to learn the trie paths to prefetch while the real execution runs.
         //! Results are discarded. 0 or 1 = off.
         unsigned prewarm_threads{16};
+        //! Readers that pull the flat state a block is certain to touch into the
+        //! page cache from the moment it is decoded: each transaction's recipient
+        //! and its code, the coinbase, withdrawal recipients, access-list entries,
+        //! the block-start system contracts' slots, and then every sender once
+        //! recovered. Pure page-cache warming -- no DirectState, no witness
+        //! recorder, no write. 0 = off.
+        unsigned key_prefetch_threads{0};
+        //! With key_prefetch_threads: also walk each key's trie path after its
+        //! flat reads. Off by default: every speculative worker already walks the
+        //! paths of the keys it reads, and the fold prefetch walks them again, so
+        //! this only adds IO while the workers are waiting on the drive.
+        bool key_prefetch_trie{false};
         //! Release the serial execution once this fraction of the speculated
         //! transactions has run, instead of waiting for the slowest worker;
         //! the rest keep running alongside it. 1.0 = wait for all.
@@ -175,10 +192,19 @@ class BlockPipeline {
         //! per-block pass: it runs while the node idles and must leave the
         //! drive to the commit thread and to the next payload.
         unsigned pool_prewarm_threads{4};
-        //! A between-blocks round starts only within this many milliseconds
-        //! of the last commit, so it is over before the next payload arrives
-        //! and its reads do not compete with the critical path.
-        uint32_t pool_prewarm_window_ms{7000};
+        //! The between-blocks window runs from the last commit for this long,
+        //! or until a payload starts executing, whichever comes first. The next
+        //! payload arrives about 11.8 s after a commit (median), so the payload
+        //! normally ends the window before this bound.
+        uint32_t pool_prewarm_window_ms{12000};
+        //! Poll interval while the window is open (see pool_loop_). Each poll is
+        //! one to_warm pass over the pool (milliseconds at the cap); 100 ms leaves
+        //! only the last ~100 ms of arrivals (about one or two per block) unwarmed.
+        unsigned pool_prewarm_idle_ms{100};
+        //! Entries pre-executed per head, across rounds: bounds the page-cache
+        //! reads the pool adds between blocks. About what the 7 s / 2 s schedule
+        //! already spends (4 rounds of 256).
+        size_t pool_prewarm_budget{1024};
         //! Called on the committing thread once a block has landed, with its
         //! number. The pool's stale sweep hangs off it.
         std::function<void(uint64_t)> after_commit;
@@ -244,6 +270,9 @@ class BlockPipeline {
     HostDb& db_;
     Config cfg_;
     bool no_reuse_once_{false};  //!< set for the re-run after a failed reuse
+    //! The head block's base fee (low 64 bits, ample for mainnet), for the
+    //! pool's estimate of what the next block can include.
+    std::atomic<uint64_t> head_base_fee_lo_{0};
     HeadInfo head_{};
     WitnessRecorder recorder_;
     CollectingNodeSink sink_;

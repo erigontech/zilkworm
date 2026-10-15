@@ -649,6 +649,9 @@ std::string EngineApi::handle(std::string_view body) {
                                 "},\"prefetched\":" + std::to_string(out.prefetched) +
                                 ",\"prewarm_keys\":" + std::to_string(out.prewarm_keys) +
                                 ",\"spec_left\":" + std::to_string(out.spec_left) +
+                                ",\"key_prefetch\":" + std::to_string(out.key_prefetched) +
+                                ",\"key_prefetch_pos\":" + std::to_string(out.key_prefetch_positions) +
+                                ",\"key_prefetch_join\":" + std::to_string(out.key_prefetch_join_ms) +
                                 (out.code_hits + out.code_misses > 0
                                      ? ",\"code_cache\":{\"hits\":" + std::to_string(out.code_hits) +
                                            ",\"misses\":" + std::to_string(out.code_misses) + "}"

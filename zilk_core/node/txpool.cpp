@@ -242,16 +242,20 @@ void TxPool::sweep() {
     }
 }
 
-std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head, size_t max) const {
+std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head, size_t max,
+                                                                   const intx::uint256& base_fee) const {
     std::lock_guard lk{mu_};
-    // Senders ordered newest-first by when their first pending transaction
-    // was accepted (a fresh transaction is the one most likely in the next
-    // block; an old high-fee one that is still here is probably stuck), then
-    // by fee; within a sender, nonce order, so speculation does not trip on a
-    // gap.
+    // Senders in the order a builder would take them: by the effective tip of
+    // their first pending transaction, the fresh ones (accepted within the
+    // last kFreshBlocks) before the rest. A pool at its cap is mostly an old,
+    // low-tip backlog that peers re-announce on every new connection; ordered
+    // by acceptance, a burst of those re-announcements took the pre-execution
+    // rounds away from the transactions blocks actually include. Within a
+    // sender, nonce order, so speculation does not trip on a gap.
     struct Key {
+        bool fresh;
+        intx::uint256 tip;
         uint64_t added;
-        intx::uint256 fee;
         const std::map<uint64_t, evmc::bytes32>* nonces;
     };
     std::vector<Key> order;
@@ -259,21 +263,46 @@ std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head,
     for (const auto& [sender, nonces] : by_sender_) {
         if (nonces.empty()) continue;
         const auto& first = by_hash_.at(nonces.begin()->second);
-        if (first->warmed_at == head) continue;  // already done on this head
-        order.push_back({first->added_at, first->max_fee, &nonces});
+        if (first->tx.max_fee_per_gas < base_fee) continue;  // cannot be in the next block
+        // Due while any of its transactions is not yet pre-executed on this
+        // head. A warmed first nonce does not make the rest done: the chain is
+        // warmed as a whole (below). Freshness and tip are those of the cold
+        // transactions, so a new transaction from a long-lived sender is not
+        // ranked by that sender's oldest one.
+        bool cold = false, fresh = false;
+        intx::uint256 tip{0};
+        for (const auto& [nonce, hash] : nonces) {
+            const auto& e = by_hash_.at(hash);
+            if (e->warmed_at == head) continue;
+            cold = true;
+            if (e->added_at + kFreshBlocks >= head) fresh = true;
+            if (e->tx.max_fee_per_gas < base_fee) continue;
+            const intx::uint256 t = std::min(e->tx.max_priority_fee_per_gas, e->tx.max_fee_per_gas - base_fee);
+            if (t > tip) tip = t;
+        }
+        if (!cold) continue;
+        order.push_back({fresh, tip, first->added_at, &nonces});
     }
     std::sort(order.begin(), order.end(), [](const Key& a, const Key& b) {
-        if (a.added != b.added) return a.added > b.added;
-        return a.fee > b.fee;
+        if (a.fresh != b.fresh) return a.fresh;
+        if (a.tip != b.tip) return a.tip > b.tip;
+        return a.added > b.added;
     });
     std::vector<std::shared_ptr<const Entry>> out;
     for (const auto& k : order) {
-        for (const auto& [nonce, hash] : *k.nonces) {
-            const auto& e = by_hash_.at(hash);
-            if (e->warmed_at == head) continue;
-            out.push_back(e);
-            if (out.size() >= max) return out;
+        // The chain from its first pending nonce up to its last cold one, in
+        // nonce order: a later nonce does not execute without the earlier ones.
+        std::vector<std::shared_ptr<const Entry>> chain;
+        chain.reserve(k.nonces->size());
+        for (const auto& [nonce, hash] : *k.nonces) chain.push_back(by_hash_.at(hash));
+        size_t last = 0;
+        for (size_t i = 0; i < chain.size(); ++i) {
+            if (chain[i]->warmed_at != head) last = i;
         }
+        if (last + 1 > max) continue;                // would never fit in a round this size
+        if (out.size() + last + 1 > max) return out;  // fits in the next round
+        for (size_t i = 0; i <= last; ++i) out.push_back(chain[i]);
+        if (out.size() >= max) return out;
     }
     return out;
 }

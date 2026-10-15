@@ -203,6 +203,7 @@ void ExecutionProcessor::execute_transaction(const Transaction& txn, Receipt& re
         cap->gas_used = gas_used;
         cap->coinbase_balance_read = evm1_receipt.coinbase_balance_read;
         cap->balance_reads = std::move(evm1_receipt.balance_reads);
+        cap->balance_thresholds = std::move(evm1_receipt.balance_thresholds);
     }
     apply_state_diff(evm1_receipt.state_diff);
 }
@@ -316,6 +317,23 @@ bool ExecutionProcessor::capture_holds_general(const TxCapture& cap, const Trans
         const bool balance_exact = strict_all || r.addr == sender || balance_observed(r.addr);
         const bool nonce_exact = strict_all || r.addr == sender || nonce_changed(r.addr, was.nonce);
         if (balance_exact && now->balance != was.balance) return fail('A', r.addr, "balance");
+        if (!balance_exact) {
+            // Sufficiency checks: the balance the check saw was the pre-tx
+            // balance plus the transaction's own changes so far; the same
+            // changes on today's balance must give the same answer.
+            for (const auto& t : cap.balance_thresholds) {
+                if (t.addr != r.addr) continue;
+                intx::uint256 at_check_now;
+                if (t.seen >= was.balance) {
+                    at_check_now = now->balance + (t.seen - was.balance);
+                } else {
+                    const intx::uint256 spent = was.balance - t.seen;
+                    if (now->balance < spent) return fail('A', r.addr, "threshold");
+                    at_check_now = now->balance - spent;
+                }
+                if ((at_check_now >= t.at_least) != (t.seen >= t.at_least)) return fail('A', r.addr, "threshold");
+            }
+        }
         if (nonce_exact && now->nonce != was.nonce) return fail('A', r.addr, "nonce");
         if (!balance_exact || !nonce_exact) {
             if ((now->nonce == 0) != (was.nonce == 0)) return fail('A', r.addr, "nonce0");

@@ -211,6 +211,13 @@ void usage() {
         "  --prefetch-threads <n> readers that pull a block's touched trie paths\n"
         "                         into the page cache before the fold (default\n"
         "                         16; 0 = off)\n"
+        "  --key-prefetch-threads <n>\n"
+        "                         readers that pull the flat state a block is certain\n"
+        "                         to touch (recipients and their code, withdrawals, the\n"
+        "                         system contracts, senders) into the page cache from\n"
+        "                         decode on (default 0 = off)\n"
+        "  --key-prefetch-trie    also walk each key's trie path (off: the workers\n"
+        "                         and the fold already walk them)\n"
         "  --prewarm-threads <n>  speculatively execute the block's transactions on\n"
         "                         <n> threads first, to pull its read set into\n"
         "                         memory (default 16; 0 = off)\n"
@@ -273,6 +280,8 @@ int main(int argc, char** argv) {
     uint64_t catchup_range = 2048, catchup_threshold = 64;
     unsigned prefetch_threads = 16;
     unsigned prewarm_threads = 16;
+    unsigned key_prefetch_threads = 0;
+    bool key_prefetch_trie = false;
     double exec_start_frac = 1.0;
     uint32_t exec_start_cap_ms = 0;
     uint8_t reuse_mode = 0;
@@ -327,6 +336,8 @@ int main(int argc, char** argv) {
         else if (a == "--catchup-threshold") catchup_threshold = std::stoull(next("--catchup-threshold"));
         else if (a == "--catchup-dir") catchup_dir = next("--catchup-dir");
         else if (a == "--prefetch-threads") prefetch_threads = static_cast<unsigned>(std::stoul(next("--prefetch-threads")));
+        else if (a == "--key-prefetch-threads") key_prefetch_threads = static_cast<unsigned>(std::stoul(next("--key-prefetch-threads")));
+        else if (a == "--key-prefetch-trie") key_prefetch_trie = true;
         else if (a == "--sync-commit") sync_commit = true;
         else if (a == "--no-txpool") txpool_on = false;
         else if (a == "--txpool-max") txpool_max = std::stoull(next("--txpool-max"));
@@ -422,6 +433,8 @@ int main(int argc, char** argv) {
     pc.witness_dir = std::filesystem::path{db_path}.parent_path() / "witnesses";
     pc.prefetch_threads = prefetch_threads;
     pc.prewarm_threads = prewarm_threads;
+    pc.key_prefetch_threads = key_prefetch_threads;
+    pc.key_prefetch_trie = key_prefetch_trie;
     pc.exec_start_frac = exec_start_frac;
     pc.exec_start_cap_ms = exec_start_cap_ms;
     pc.reuse_mode = reuse_mode;

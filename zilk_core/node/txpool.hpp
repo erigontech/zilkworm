@@ -113,7 +113,13 @@ class TxPool {
 
     //! Up to `max` pending transactions not yet pre-executed on `head`,
     //! highest fee first, grouped by sender in nonce order.
-    std::vector<std::shared_ptr<const Entry>> to_warm(uint64_t head, size_t max) const;
+    //! `base_fee`: the head's, as an estimate of the next block's. Senders whose
+    //! first transaction cannot pay it are skipped; the rest go by effective
+    //! tip (what a builder orders by), fresh ones (accepted within the last
+    //! kFreshBlocks) first.
+    std::vector<std::shared_ptr<const Entry>> to_warm(uint64_t head, size_t max,
+                                                       const intx::uint256& base_fee = 0) const;
+    static constexpr uint64_t kFreshBlocks = 25;
     void mark_warmed(const std::vector<std::shared_ptr<const Entry>>& entries, uint64_t head);
 
     //! Blob (with its commitment and proof) for a versioned hash, if the pool

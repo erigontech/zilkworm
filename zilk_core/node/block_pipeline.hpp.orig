@@ -1,0 +1,295 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// The single writer: decode -> execute -> root check -> witness -> commit.
+// See docs/host-exec/impl/08-block-pipeline.md.
+
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <vector>
+#include <string>
+
+#include <zilk_core/core/chain/config.hpp>
+#include <zilk_core/core/state_zz/direct_state.hpp>
+#include <zilk_core/core/types/block.hpp>
+#include <zilk_core/node/collecting_node_sink.hpp>
+#include <zilk_core/node/thread_pool.hpp>
+#include <zilk_core/node/txpool.hpp>
+#include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/witness_recorder.hpp>
+#include <zilk_core/node/witness_store.hpp>
+
+namespace zilkworm::host {
+
+using ::silkworm::Block;
+using ::silkworm::ChainConfig;
+
+class BlockPipeline {
+  public:
+    struct Outcome {
+        enum class Status { kValid, kInvalid, kSyncing, kInternalError };
+        Status status{Status::kInternalError};
+        evmc::bytes32 latest_valid_hash{};
+        evmc::bytes32 state_root{};
+        std::string validation_error;   // populated for kInvalid
+        Error internal{Error::kDbIo};   // populated for kInternalError
+        size_t witness_bytes{0};
+        unsigned missing_nodes{0};
+        std::vector<evmc::bytes32> missing_node_hashes;
+        //! Trie-node churn for this block: nodes the fold created, and 32-byte
+        //! child refs it replaced. The difference is what a hash-keyed store
+        //! grows by if every replaced ref is reclaimed.
+        size_t nodes_put{0};
+        size_t nodes_unlinked{0};
+        //! Unit 17 stage 1: path-reconstruction cross-checks and failures.
+        uint64_t path_checks{0};
+        uint64_t path_bad{0};
+        uint64_t consumed_drift{0};
+        //! Where trie-node reads were served from (unit 17 stage 2).
+        size_t node_path_hits{0};
+        size_t node_hash_fallbacks{0};
+        size_t node_path_bad{0};
+        size_t nodes_imported_at{0};
+        //! Unit 17 stage 3a: flat account row vs the same account read out of the
+        //! trie. Any nonzero disagreement blocks making the leaf authoritative.
+        size_t acc_trie_agree{0};
+        size_t acc_trie_disagree{0};
+        size_t acc_trie_unresolved{0};
+        //! Rows a path-keyed store writes (one per position) vs distinct hashes.
+        size_t node_positions{0};
+        //! Where the block's wall time went, in milliseconds. `commit_ms` is
+        //! the PREVIOUS block's commit, which ran in the background while this
+        //! block was waiting for its payload; this block's own commit is still
+        //! running when the outcome is returned.
+        uint32_t exec_ms{0}, prefetch_ms{0}, root_ms{0}, writeset_ms{0}, witness_ms{0},
+                 commit_ms{0}, ancestors_ms{0}, senders_ms{0}, prewarm_ms{0},
+                 root_storage_ms{0}, root_account_ms{0}, sync_ms{0}, setup_ms{0}, tail_ms{0},
+                 pipeline_ms{0}, wit_codes_ms{0}, wit_blob_ms{0}, wit_nodes_ms{0}, wit_rest_ms{0},
+                 undo_ms{0}, body_ms{0};
+        size_t prewarm_keys{0};  //!< trie paths the speculative pass produced
+        //! Speculated transactions not yet run when the serial execution was
+        //! released (0 = it waited for all of them).
+        size_t spec_left{0};
+        //! Reuse of the speculative pass (ReuseTable::Stats); used = a table existed.
+        bool reuse_used{false};
+        bool reuse_fallback{false};  //!< reuse failed a check; the block was re-run without it
+        uint32_t reuse_ready{0}, reuse_valid{0}, reuse_conflict{0}, reuse_mismatch{0}, reuse_applied{0};
+        uint32_t reuse_wait_ms{0};  //!< pipelined: time the serial pass waited for captures
+        //! Shared code-analysis cache, during this block (all threads).
+        uint64_t code_hits{0}, code_misses{0};
+        std::string reuse_first_mismatch;
+        std::string reuse_top_conflicts;  //!< the most frequent failed observations
+        size_t prefetched{0};  //!< trie positions the prefetch touched
+        size_t node_cache_size{0}, node_cache_hits{0}, node_cache_misses{0};
+        uint32_t cache_merge_ms{0};
+        //! Database reads execution issued (unique keys, DirectState dedups)
+        //! and the milliseconds spent waiting for them.
+        size_t db_accounts{0}, db_slots{0}, db_codes{0};
+        uint32_t db_account_ms{0}, db_slot_ms{0}, db_code_ms{0};
+    };
+
+    struct Config {
+        const ChainConfig* chain{nullptr};
+        Block genesis{};
+        std::string network{"Mainnet"};  // name in test::kNetworkConfig, for the bundle
+        bool verify_witness{false};      // replay every assembled witness (§8.4)
+        bool emit_witness{true};
+        uint32_t ancestors{256};         // headers to preload for BLOCKHASH
+
+        //! Accounts to touch before executing, so they join the root check as
+        //! read-only proofs.
+        //!
+        //! Not a production setting. It exists for harnesses whose pre-state
+        //! came from a *third-party* witness: that witness's node set covers
+        //! the traversal of whoever produced it, which is only the same as ours
+        //! when the update sets match (design §5.2). Preloading the witness's
+        //! account set makes them match. A node with full state never needs it.
+        std::vector<evmc::address> preload;
+
+        //! Same purpose as `preload`, for storage slots: the storage-trie
+        //! traversal diverges for exactly the same reason the account trie's
+        //! does, so matching a third-party witness needs both.
+        std::vector<std::pair<evmc::address, evmc::bytes32>> preload_storage;
+
+        //! If set, the recorded (account, slot) read set is written here after
+        //! execution. Diagnostic: it is what a third-party witness has to be
+        //! topped up with before it can serve as a pre-state (see STATUS.md).
+        std::string dump_reads_path;
+
+        //! Keep this many recent witnesses in memory and dump them to disk every
+        //! `keep_witness` blocks, instead of writing each one into the mdbx
+        //! witness table on the per-block commit path. 0 keeps the old in-DB
+        //! behaviour. See WitnessStore -- this is a latency lever, not a
+        //! correctness one.
+        size_t keep_witness{0};
+        std::filesystem::path witness_dir;  //!< where the rolling dump lives
+
+        //! Readers that pull the trie paths of the block's touched keys into
+        //! the page cache, in parallel, between execution and the root fold.
+        //! 0 or 1 = no prefetch.
+        unsigned prefetch_threads{16};
+        //! Speculatively execute the block's transactions on this many threads
+        //! against the parent state before the real, serial execution, purely
+        //! to pull their read set (flat rows and code) into the page cache and
+        //! to learn the trie paths to prefetch while the real execution runs.
+        //! Results are discarded. 0 or 1 = off.
+        unsigned prewarm_threads{16};
+        //! Release the serial execution once this fraction of the speculated
+        //! transactions has run, instead of waiting for the slowest worker;
+        //! the rest keep running alongside it. 1.0 = wait for all.
+        double exec_start_frac{1.0};
+        //! ...or once the speculative pass has run this long (0 = no cap).
+        uint32_t exec_start_cap_ms{0};
+        //! Keep what the speculative pass produced per transaction and let the
+        //! serial pass check it: 0 = off, 1 = shadow (validate, execute anyway
+        //! and compare; changes nothing), 2 = apply (a capture whose every
+        //! observation still holds is applied instead of executed).
+        uint8_t reuse_mode{0};
+        //! With reuse on: start the serial pass at once and let it wait for
+        //! each capture as the workers publish it, instead of waiting for
+        //! every worker first.
+        bool pipeline_walk{false};
+        //! With reuse on: every account's balance and nonce are rebased as
+        //! deltas unless the transaction observed them (evmone reports which
+        //! balances it read); off: only the block beneficiary's.
+        bool reuse_general_deltas{false};
+        //! Nice value for the shared pool threads (speculation, prefetch,
+        //! senders), so that the serial pass on the engine thread is never
+        //! the one starved when the two overlap. 0 = unchanged.
+        int pool_nice{0};
+        //! Pin the thread that executes blocks to this CPU (-1 = no pinning),
+        //! and keep the shared pool threads on `pool_cpus` (a list such as
+        //! "2-15"; empty = anywhere): the serial pass gets a core of its own
+        //! while the speculative workers run beside it.
+        int engine_cpu{-1};
+        std::string pool_cpus;
+        //! Threads for the between-blocks pool pre-execution. Fewer than the
+        //! per-block pass: it runs while the node idles and must leave the
+        //! drive to the commit thread and to the next payload.
+        unsigned pool_prewarm_threads{4};
+        //! The between-blocks window runs from the last commit for this long,
+        //! or until a payload starts executing, whichever comes first. The next
+        //! payload arrives about 11.8 s after a commit (median), so the payload
+        //! normally ends the window before this bound.
+        uint32_t pool_prewarm_window_ms{12000};
+        //! Poll interval while the window is open (see pool_loop_). Each poll is
+        //! one to_warm pass over the pool (milliseconds at the cap); 100 ms leaves
+        //! only the last ~100 ms of arrivals (about one or two per block) unwarmed.
+        unsigned pool_prewarm_idle_ms{100};
+        //! Entries pre-executed per head, across rounds: bounds the page-cache
+        //! reads the pool adds between blocks. About what the 7 s / 2 s schedule
+        //! already spends (4 rounds of 256).
+        size_t pool_prewarm_budget{1024};
+        //! Called on the committing thread once a block has landed, with its
+        //! number. The pool's stale sweep hangs off it.
+        std::function<void(uint64_t)> after_commit;
+        //! Cross-check every account read against the trie (unit 17 stage 3a).
+        //! Diagnostic; costs ~7 random reads per account read. Default off.
+        bool verify_account_trie{false};
+        //! Commit the block's write set on a background thread after VALID is
+        //! answered, so the payload's latency is execution and the fold, not
+        //! the disk. The next block waits for it (mdbx has one writer).
+        bool async_commit{true};
+    };
+
+    BlockPipeline(HostDb& db, Config cfg);
+    ~BlockPipeline();
+
+    //! Hashes of transactions in the next block that the pool has already
+    //! pre-executed on the current head; execute() leaves them out of its own
+    //! speculative pass. Consumed by the next execute().
+    void skip_prewarm(std::vector<evmc::bytes32> hashes) { skip_prewarm_ = std::move(hashes); }
+
+    //! Execute one block and, if it is valid, commit it. Called from one thread
+    //! only. Never throws: anything escaping execution becomes
+    //! kInternalError with the transaction rolled back, because a thrown
+    //! exception must not take the node down.
+    Outcome execute(Block&& block);
+
+    struct HeadInfo {
+        uint64_t number{0};
+        evmc::bytes32 hash{};
+        evmc::bytes32 state_root{};
+    };
+    HeadInfo head() const noexcept { return head_; }
+    void refresh_head();
+
+    //! Wait for a background commit, if one is running. Anything that opens
+    //! a write transaction on the database -- unwind, apply_diff -- must call
+    //! this first, and anything reading the database that expects it to be at
+    //! head(). Returns the commit's error if it failed; the pipeline's head is
+    //! then re-read from the database (the block that failed to commit is not
+    //! there, and the CL will send it again).
+    Result<void> sync();
+
+    //! The witness for `block`, when retained in memory (keep_witness > 0).
+    //! Servable from VALID, before the block's commit lands, and dropped again
+    //! if that commit fails. Empty otherwise -- then witnesses live in the db's
+    //! witness table.
+    std::optional<Bytes> witness(uint64_t block) const;
+
+    uint64_t witness_dumps() const noexcept { return witness_store_ ? witness_store_->dumps() : 0; }
+
+    //! Pre-execute the pool's pending transactions between blocks, on a
+    //! background thread, so that a block's state is already in memory when
+    //! its payload arrives. Kicked after every commit; stops the moment a
+    //! payload comes in. Speculation only: nothing is written.
+    void set_txpool(TxPool* pool);
+
+    struct PoolPrewarmStats {
+        uint64_t rounds{0}, txs{0}, positions{0}, ms{0}, interrupted{0};
+    };
+    PoolPrewarmStats pool_prewarm_stats() const noexcept { return pool_stats_; }
+
+  private:
+    HostDb& db_;
+    Config cfg_;
+    bool no_reuse_once_{false};
+    std::atomic<uint64_t> head_base_fee_lo_{0};  //!< the head block's base fee (low 64 bits; fits mainnet)  //!< set for the re-run after a failed reuse
+    HeadInfo head_{};
+    WitnessRecorder recorder_;
+    CollectingNodeSink sink_;
+    std::unique_ptr<WitnessStore> witness_store_;  //!< set when keep_witness > 0
+
+    //! Background commit state. commit_ holds the thread for the block whose
+    //! write set is being committed; commit_err_ its failure, if any;
+    //! last_commit_ms_ how long the last one took.
+    std::thread commit_;
+    //! Speculative workers still warming trie paths while the real execution
+    //! runs; joined before the fold.
+    std::atomic<size_t>* spec_warmed_ptr_{nullptr};
+    std::optional<Error> commit_err_;
+    std::atomic<uint32_t> last_commit_ms_{0};
+
+    //! Commit one write set in the calling thread; records timing.
+    Result<void> commit_now(const BlockWriteSet& ws, uint64_t number);
+    //! Settles the witness staged for a block once its commit has been tried:
+    //! erased if the block did not land, and the dump written if one is due.
+    void settle_witness(uint64_t number, bool staged, bool dump_due, bool landed);
+
+    void pool_loop_();
+    TxPool* pool_{nullptr};
+    std::thread pool_thread_;
+    std::mutex pool_mu_;
+    std::condition_variable pool_cv_;
+    bool pool_kick_{false};
+    std::atomic<bool> stop_{false};
+    std::atomic<bool> executing_{false};
+    PoolPrewarmStats pool_stats_{};
+    std::atomic<int64_t> last_commit_at_ms_{0};
+    std::vector<evmc::bytes32> skip_prewarm_;
+    //! Workers for the per-block parallel passes (senders, speculation,
+    //! prefetch), kept across blocks.
+    std::unique_ptr<ThreadPool> pool_threads_;
+    std::thread prewarm_launcher_;
+};
+
+}  // namespace zilkworm::host
