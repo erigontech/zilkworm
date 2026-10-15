@@ -615,9 +615,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.acc_trie_disagree = ta.value_disagree + ta.presence_disagree;
             out.acc_trie_unresolved = ta.missing_node + ta.malformed;
         }
-        ws.undo = project_undo(recorder_, ws);
-        silkworm::rlp::encode(ws.body_rlp, static_cast<const silkworm::BlockBody&>(block));
         out.writeset_ms = ms_since(t_ws);
+        const auto t_undo = clock::now();
+        ws.undo = project_undo(recorder_, ws);
+        out.undo_ms = ms_since(t_undo);
+        const auto t_body = clock::now();
+        silkworm::rlp::encode(ws.body_rlp, static_cast<const silkworm::BlockBody&>(block));
+        out.body_ms = ms_since(t_body);
         const auto t_wit = clock::now();
 
         if (cfg_.emit_witness && !recorder_.over_budget()) {

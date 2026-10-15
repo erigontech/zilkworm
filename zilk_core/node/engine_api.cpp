@@ -386,6 +386,7 @@ bool EngineApi::reorg_to_parent_nolock(const evmc::bytes32& parent_hash) {
 }
 
 std::string EngineApi::handle(std::string_view body) {
+    const auto t_recv = std::chrono::steady_clock::now();
     json req;
     try {
         req = json::parse(body);
@@ -528,6 +529,7 @@ std::string EngineApi::handle(std::string_view body) {
             // network took to get the payload here. Execution is timed
             // separately below. Together they split the witness latency.
             const auto t_arrive = std::chrono::steady_clock::now();
+            const auto parse_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_arrive - t_recv).count();
             const auto arrival_lag_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
 
@@ -619,6 +621,8 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"cache_merge\":" + std::to_string(out.cache_merge_ms) +
                                 ",\"root_account\":" + std::to_string(out.root_account_ms) +
                                 ",\"writeset\":" + std::to_string(out.writeset_ms) +
+                                ",\"undo_proj\":" + std::to_string(out.undo_ms) +
+                                ",\"body_enc\":" + std::to_string(out.body_ms) +
                                 ",\"witness\":" + std::to_string(out.witness_ms) +
                                 ",\"wit_codes\":" + std::to_string(out.wit_codes_ms) +
                                 ",\"wit_blob\":" + std::to_string(out.wit_blob_ms) +
@@ -627,6 +631,7 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"prev_commit\":" + std::to_string(out.commit_ms) +
                                 ",\"ancestors\":" + std::to_string(out.ancestors_ms) +
                                 ",\"decode\":" + std::to_string(decode_ms) +
+                                ",\"parse\":" + std::to_string(parse_ms) +
                                 ",\"sync\":" + std::to_string(out.sync_ms) +
                                 ",\"note\":" + std::to_string(note_ms) +
                                 ",\"setup\":" + std::to_string(out.setup_ms) +
