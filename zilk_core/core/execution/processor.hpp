@@ -99,6 +99,10 @@ class ExecutionProcessor {
     //! produced the same result, else what differs.
     static std::string compare_results(const TxCapture& real, const TxCapture& spec,
                                        const evmone::state::StateDiff& spec_diff);
+    //! Empty if a real execution and a capture read the same keys (accounts,
+    //! absent ones too, slots, code, and the observations of balances and
+    //! nonces), else the first key only one of them read: a witness gap.
+    static std::string compare_reads(const TxCapture& real, const TxCapture& spec);
 
 #endif
 

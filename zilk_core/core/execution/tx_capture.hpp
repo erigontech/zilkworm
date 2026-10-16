@@ -3,9 +3,11 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <thread>
 #include <optional>
@@ -20,6 +22,33 @@
 
 namespace silkworm {
 
+//! A set of addresses, kept as a sorted vector: membership in O(log n), and no
+//! hashing of keys that a transaction chooses (std::hash<evmc::address> is a
+//! plain FNV fold, so addresses that all land in one bucket are easy to make).
+class AddressSet {
+  public:
+    AddressSet() = default;
+    //! From any list: sorted, repeats dropped.
+    explicit AddressSet(std::vector<evmc::address> list) : list_{std::move(list)} {
+        std::sort(list_.begin(), list_.end(), less);
+        list_.erase(std::unique(list_.begin(), list_.end()), list_.end());
+    }
+    bool contains(const evmc::address& a) const noexcept {
+        return std::binary_search(list_.begin(), list_.end(), a, less);
+    }
+    bool empty() const noexcept { return list_.empty(); }
+    size_t size() const noexcept { return list_.size(); }
+    auto begin() const noexcept { return list_.begin(); }
+    auto end() const noexcept { return list_.end(); }
+    void clear() noexcept { list_.clear(); }
+
+  private:
+    static bool less(const evmc::address& a, const evmc::address& b) noexcept {
+        return std::memcmp(a.bytes, b.bytes, 20) < 0;
+    }
+    std::vector<evmc::address> list_;
+};
+
 //! What one speculative execution of a transaction observed and produced.
 //!
 //! evmone's result for a transaction is a function of the transaction, the
@@ -31,6 +60,16 @@ namespace silkworm {
 //! it, the fee credit loads it) but observed by almost none, so unless the
 //! code read it (`coinbase_balance_read`) it is treated as a commutative
 //! delta and rebased onto the current balance.
+//!
+//! The same argument covers what the execution reads, which is what the
+//! witness holds: with every answer equal it asks the same questions, so
+//! re-asking the recorded ones (accounts, slots, code) is a complete witness
+//! for it. That fails only where an answer may differ, as a delta, without the
+//! code noticing; so every way the code can look at a balance or a nonce is
+//! recorded (`balance_reads`, `balance_thresholds`, `nonce_reads`) and compared
+//! exactly, and a code read must not be hidden by a cache (evmone's analysis
+//! cache fetches the code on a hit). Shadow mode checks the argument against a
+//! real execution (ExecutionProcessor::compare_reads).
 struct TxCapture {
     struct AccountRead {
         evmc::address addr;
@@ -49,7 +88,10 @@ struct TxCapture {
     uint64_t gas_used{0};
     bool coinbase_balance_read{false};
     //! Addresses whose balance the code observed (evmone Host::take_balance_reads).
-    std::vector<evmc::address> balance_reads;
+    AddressSet balance_reads;
+    //! Addresses whose nonce the code read (evmone Host::take_nonce_reads): a
+    //! creator. The diff shows a nonce that was read only if the bump stayed.
+    AddressSet nonce_reads;
     //! Balances the code only compared against a threshold (value-carrying
     //! calls, CREATE endowments): re-checked, not required equal.
     std::vector<evmone::state::BalanceThreshold> balance_thresholds;
@@ -63,6 +105,7 @@ struct TxCapture {
         gas_used = 0;
         coinbase_balance_read = false;
         balance_reads.clear();
+        nonce_reads.clear();
         balance_thresholds.clear();
     }
 };
@@ -107,6 +150,9 @@ class ReuseTable {
         uint32_t valid{0};     //!< ...and every observation held
         uint32_t conflict{0};  //!< ...and one did not
         uint32_t mismatch{0};  //!< shadow: valid, yet the real execution differed (a bug)
+        //! shadow: valid, yet the real execution read other keys than the capture
+        //! did (a witness gap); also counted in `mismatch`
+        uint32_t read_mismatch{0};
         uint32_t applied{0};   //!< apply: executed by applying the capture
         std::string first_mismatch;
         //! Which observation failed, by "A:<addr>:<field>" or "S:<addr>" (diagnostics).

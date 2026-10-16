@@ -12,13 +12,18 @@
 #include <evmone/test/state/state.hpp>
 #include <evmone/test/state/system_contracts.hpp>
 #include <algorithm>
-#include <atomic>
 #include <cstring>
 #include <optional>
 #include <string>
 #include <utility>
+#ifdef HOST_EXEC
+#include <atomic>
+#include <set>
+#endif
 
+#ifdef HOST_EXEC
 #include <zilk_core/core/common/util.hpp>
+#endif
 #include <zilk_core/core/protocol/intrinsic_gas.hpp>
 #include <zilk_core/core/protocol/param.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
@@ -212,7 +217,8 @@ void ExecutionProcessor::execute_transaction(const Transaction& txn, Receipt& re
         cap->receipt = receipt;
         cap->gas_used = gas_used;
         cap->coinbase_balance_read = evm1_receipt.coinbase_balance_read;
-        cap->balance_reads = std::move(evm1_receipt.balance_reads);
+        cap->balance_reads = AddressSet{std::move(evm1_receipt.balance_reads)};
+        cap->nonce_reads = AddressSet{std::move(evm1_receipt.nonce_reads)};
         cap->balance_thresholds = std::move(evm1_receipt.balance_thresholds);
     }
 #endif
@@ -220,6 +226,63 @@ void ExecutionProcessor::execute_transaction(const Transaction& txn, Receipt& re
 }
 
 #ifdef HOST_EXEC
+namespace {
+    bool addr_less(const evmc::address& a, const evmc::address& b) noexcept {
+        return std::memcmp(a.bytes, b.bytes, 20) < 0;
+    }
+    //! Orders thresholds by address, and compares one with an address, so that the
+    //! ones of one account are a range of a sorted list.
+    struct ThresholdLess {
+        using Threshold = evmone::state::BalanceThreshold;
+        bool operator()(const Threshold* x, const Threshold* y) const noexcept { return addr_less(x->addr, y->addr); }
+        bool operator()(const Threshold* x, const evmc::address& a) const noexcept { return addr_less(x->addr, a); }
+        bool operator()(const evmc::address& a, const Threshold* y) const noexcept { return addr_less(a, y->addr); }
+    };
+
+    //! The entries of a diff by address: sorted, and a binary search, so that a
+    //! lookup costs O(log n) however the addresses were chosen (a hash table
+    //! would not hold that for addresses made to collide). The order is by the
+    //! first 8 bytes, which tell nearly every pair apart, then by the whole
+    //! address, then by position, so that the first of a repeated address wins
+    //! as it does in a scan from the front.
+    class DiffIndex {
+      public:
+        using Entry = evmone::state::StateDiff::Entry;
+        explicit DiffIndex(const std::vector<Entry>& entries) : first_{entries.data()} {
+            slots_.reserve(entries.size());
+            for (const auto& e : entries) slots_.push_back({key(e.addr), &e});
+            std::sort(slots_.begin(), slots_.end(), [](const Slot& x, const Slot& y) {
+                if (x.key != y.key) return x.key < y.key;
+                if (x.entry->addr != y.entry->addr) return addr_less(x.entry->addr, y.entry->addr);
+                return x.entry < y.entry;
+            });
+        }
+        //! The entry for `a`, or nullptr.
+        const Entry* find(const evmc::address& a) const noexcept {
+            const uint64_t k = key(a);
+            const auto it = std::lower_bound(slots_.begin(), slots_.end(), a, [k](const Slot& s, const evmc::address& v) {
+                return s.key != k ? s.key < k : addr_less(s.entry->addr, v);
+            });
+            return it != slots_.end() && it->entry->addr == a ? it->entry : nullptr;
+        }
+        //! Its position in the vector the index was made from.
+        size_t position(const Entry* e) const noexcept { return static_cast<size_t>(e - first_); }
+
+      private:
+        struct Slot {
+            uint64_t key;
+            const Entry* entry;
+        };
+        static uint64_t key(const evmc::address& a) noexcept {
+            uint64_t k;
+            std::memcpy(&k, a.bytes, sizeof k);
+            return k;
+        }
+        const Entry* first_;
+        std::vector<Slot> slots_;
+    };
+}  // namespace
+
 bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& txn, std::string* why) const noexcept {
     if (reuse_ != nullptr && reuse_->general_deltas) return capture_holds_general(cap, txn, why);
     auto fail = [&](char kind, const evmc::address& a, const char* field) noexcept {
@@ -299,24 +362,31 @@ bool ExecutionProcessor::capture_holds_general(const TxCapture& cap, const Trans
     //    is checked by the transaction itself. Anything else only adds to or
     //    takes from a balance it never looked at: a delta.
     //  - a nonce is observed by the sender's own transaction, by an EIP-7702
-    //    authorization, and by CREATE (which then bumps it: a changed nonce in
-    //    the diff). Elsewhere only "is it zero" matters (collision and
-    //    emptiness checks).
+    //    authorization, and by CREATE and CREATE2 (Host::get_nonce, in
+    //    nonce_reads): the new address, and the EIP-2681 limit, depend on it.
+    //    The bump that follows is undone with its frame if that reverts, so the
+    //    diff may not show it, and only the recorded read does. Elsewhere only
+    //    "is it zero" matters (collision and emptiness checks).
     //  - emptiness (nonce 0, balance 0, no code) is observed by the new-account
     //    gas of a value transfer, EXTCODEHASH, and the EIP-161 deletion of a
     //    touched account: compared whenever a field is a delta.
     // Exact means compared for equality; a delta is rebased by rebased_diff.
+    //
+    // The capture's lists are as long as the transaction's gas lets them be, and
+    // each account is asked about them: index them once (sorted, binary search),
+    // so that the work stays O(n log n) in their sizes and not O(n * m).
     DirectStateView view{direct_};
     const bool strict_all = !txn.authorizations.empty();
     const evmc::address sender = txn.sender().value_or(evmc::address{});
-    auto balance_observed = [&](const evmc::address& a) noexcept {
-        return std::find(cap.balance_reads.begin(), cap.balance_reads.end(), a) != cap.balance_reads.end();
-    };
+    std::vector<const evmone::state::BalanceThreshold*> thresholds;  // sorted by address
+    thresholds.reserve(cap.balance_thresholds.size());
+    for (const auto& t : cap.balance_thresholds) thresholds.push_back(&t);
+    std::sort(thresholds.begin(), thresholds.end(), ThresholdLess{});
+    std::optional<DiffIndex> modified;  // made when first needed: most captures never need it
     auto nonce_changed = [&](const evmc::address& a, uint64_t seen) noexcept {
-        for (const auto& m : cap.diff.modified_accounts) {
-            if (m.addr == a) return m.nonce != seen;
-        }
-        return false;
+        if (!modified) modified.emplace(cap.diff.modified_accounts);
+        const auto* m = modified->find(a);
+        return m != nullptr && m->nonce != seen;
     };
     for (const auto& r : cap.accounts) {
         const auto now = view.get_account(r.addr);
@@ -326,15 +396,20 @@ bool ExecutionProcessor::capture_holds_general(const TxCapture& cap, const Trans
         if (now->code_hash != was.code_hash) return fail('A', r.addr, "code");
         const bool codeless = was.code_hash == evmone::state::Account::EMPTY_CODE_HASH;
         if (codeless && now->nonce == 0 && now->has_storage != was.has_storage) return fail('A', r.addr, "has_storage");
-        const bool balance_exact = strict_all || r.addr == sender || balance_observed(r.addr);
-        const bool nonce_exact = strict_all || r.addr == sender || nonce_changed(r.addr, was.nonce);
+        const bool balance_exact = strict_all || r.addr == sender || cap.balance_reads.contains(r.addr);
+        // Whether the nonce was changed matters only if today's differs from the
+        // one seen: with equal nonces neither the comparison nor the zero and
+        // emptiness checks below depend on it.
+        const bool nonce_exact = strict_all || r.addr == sender || cap.nonce_reads.contains(r.addr) ||
+                                 (now->nonce != was.nonce && nonce_changed(r.addr, was.nonce));
         if (balance_exact && now->balance != was.balance) return fail('A', r.addr, "balance");
         if (!balance_exact) {
             // Sufficiency checks: the balance the check saw was the pre-tx
             // balance plus the transaction's own changes so far; the same
             // changes on today's balance must give the same answer.
-            for (const auto& t : cap.balance_thresholds) {
-                if (t.addr != r.addr) continue;
+            const auto [first, last] = std::equal_range(thresholds.begin(), thresholds.end(), r.addr, ThresholdLess{});
+            for (auto it = first; it != last; ++it) {
+                const auto& t = **it;
                 intx::uint256 at_check_now;
                 if (t.seen >= was.balance) {
                     at_check_now = now->balance + (t.seen - was.balance);
@@ -365,15 +440,19 @@ bool ExecutionProcessor::capture_holds_general(const TxCapture& cap, const Trans
 
 evmone::state::StateDiff ExecutionProcessor::rebased_diff(const TxCapture& cap) const noexcept {
     evmone::state::StateDiff d = cap.diff;
-    for (auto& m : d.modified_accounts) {
-        // What the speculative execution saw first for this account.
-        const TxCapture::AccountRead* seen = nullptr;
-        for (const auto& r : cap.accounts) {
-            if (r.addr == m.addr) {
-                seen = &r;
-                break;
-            }
-        }
+    // What the speculative execution saw first for each modified account, found
+    // in one pass over its reads instead of one pass per account.
+    const DiffIndex modified{d.modified_accounts};
+    std::vector<const TxCapture::AccountRead*> first(d.modified_accounts.size(), nullptr);
+    for (const auto& r : cap.accounts) {
+        const auto* m = modified.find(r.addr);
+        if (m == nullptr) continue;
+        const TxCapture::AccountRead*& seen_first = first[modified.position(m)];
+        if (seen_first == nullptr) seen_first = &r;
+    }
+    for (size_t i = 0; i < d.modified_accounts.size(); ++i) {
+        auto& m = d.modified_accounts[i];
+        const TxCapture::AccountRead* const seen = first[i];
         if (seen == nullptr || !seen->value) continue;  // created here: absolute
         const auto* pa = direct_.read_account(m.addr);
         if (pa == nullptr) continue;
@@ -389,9 +468,6 @@ evmone::state::StateDiff ExecutionProcessor::rebased_diff(const TxCapture& cap) 
 }
 
 namespace {
-    bool addr_less(const evmc::address& a, const evmc::address& b) noexcept {
-        return std::memcmp(a.bytes, b.bytes, 20) < 0;
-    }
     bool key_less(const std::pair<evmc::bytes32, evmc::bytes32>& a,
                   const std::pair<evmc::bytes32, evmc::bytes32>& b) noexcept {
         return std::memcmp(a.first.bytes, b.first.bytes, 32) < 0;
@@ -439,6 +515,36 @@ std::string ExecutionProcessor::compare_results(const TxCapture& real, const TxC
     return {};
 }
 
+std::string ExecutionProcessor::compare_reads(const TxCapture& real, const TxCapture& spec) {
+    // What each run asked of the state, as sets: the witness holds what was read,
+    // not how often or in what order. Every answer a held capture recorded still
+    // holds, so the same program asks the same questions; a difference here is
+    // an observation the capture did not record (the root check cannot see it:
+    // nothing in the result depends on a key that was read but not witnessed).
+    auto hex = [](const evmc::address& a) { return silkworm::to_hex(ByteView{a.bytes, 20}); };
+    auto keys = [&](const TxCapture& c) {
+        std::set<std::string> out;
+        for (const auto& r : c.accounts) out.insert("account " + hex(r.addr) + (r.value ? "" : " (absent)"));
+        for (const auto& sl : c.slots) out.insert("slot " + hex(sl.addr) + ":" + silkworm::to_hex(ByteView{sl.key.bytes, 32}));
+        for (const auto& a : c.codes) out.insert("code " + hex(a));
+        for (const auto& a : c.balance_reads) out.insert("balance read " + hex(a));
+        for (const auto& a : c.nonce_reads) out.insert("nonce read " + hex(a));
+        for (const auto& t : c.balance_thresholds) out.insert("balance check " + hex(t.addr));
+        return out;
+    };
+    const auto of_real = keys(real);
+    const auto of_spec = keys(spec);
+    for (const auto& k : of_real) {
+        if (!of_spec.contains(k)) return "reads: " + k + " only in the real run";
+    }
+    for (const auto& k : of_spec) {
+        if (!of_real.contains(k)) return "reads: " + k + " only in the capture";
+    }
+    return {};
+}
+
+#endif  // HOST_EXEC
+
 uint64_t ExecutionProcessor::available_gas() const noexcept {
     // EIP-7778/8037 (Amsterdam): the block gas consumed so far is the maximum
     // of the two accounting dimensions.
@@ -452,8 +558,6 @@ uint64_t ExecutionProcessor::available_gas() const noexcept {
 void ExecutionProcessor::apply_state_diff(const evmone::state::StateDiff& diff) {
     direct_.apply_state_diff(diff);
 }
-
-#endif  // HOST_EXEC
 
 ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipts) noexcept {
     const evmc_revision rev{revision()};
@@ -531,14 +635,19 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                     done = true;
                 } else {
                     // Shadow: execute for real and check the capture would
-                    // have produced exactly the same.
+                    // have produced exactly the same, and would have read
+                    // the same keys (what the witness holds).
                     TxCapture real;
                     capture_ = &real;
                     execute_transaction(txn, *receipt_it);
-                    if (auto differs = compare_results(real, *spec, diff); !differs.empty()) {
+                    const auto differs = compare_results(real, *spec, diff);
+                    const auto reads = compare_reads(real, *spec);
+                    if (!reads.empty()) ++reuse_->stats.read_mismatch;
+                    if (!differs.empty() || !reads.empty()) {
                         ++reuse_->stats.mismatch;
                         if (reuse_->stats.first_mismatch.empty()) {
-                            reuse_->stats.first_mismatch = "tx " + std::to_string(tx_index) + ": " + differs;
+                            reuse_->stats.first_mismatch =
+                                "tx " + std::to_string(tx_index) + ": " + (differs.empty() ? reads : differs);
                         }
                     }
                     done = true;
