@@ -202,6 +202,7 @@ int main(int argc, char** argv) {
     if (db_path.empty()) { usage(); return 2; }
 
     HostDb::Options o{};
+    o.read_only = true;  // as the usage says: a look, safe next to a running node
     auto db = HostDb::open(db_path, o);
     if (!db) {
         std::fprintf(stderr, "cannot open %s: %s\n", db_path.c_str(), to_string(db.error()));
