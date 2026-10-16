@@ -7,14 +7,45 @@ replay's post-state root against the root z6m computed (logged on the
 'New Root:' line just before the VALID line). One JSON line per block to
 stdout. Off the critical path: started under nice/ionice idle, and a block's
 replay (~0.1 s) finishes long before the next payload.
-"""
-import json, os, re, subprocess, sys, time, urllib.request
 
-LOG = os.environ.get("Z6M_LOG", "/home/somnath/Documents/code/ethnode/logs/z6m-node-mainnet.log")
+Self-contained: defaults are relative to this file's directory (the layout
+run-z6m-node.sh uses: logs/, bin/), every path can be set from the environment,
+and the scratch directory is created. Environment:
+  Z6M_LOG        the node's log                      <dir>/logs/z6m-node-mainnet.log
+  WITNESS_URL    GET /witness/<n> on the diff port   http://127.0.0.1:8571/witness/
+  REPLAY_BIN     the stateless replay: a copy of z6m's state_transition, so that a
+                 rebuild does not replace it under a running check
+                                                     <dir>/bin/state_transition-selfcheck
+  SELFCHECK_DIR  scratch for the MFBD fetched per block (~10 MB, written every
+                 block and removed after its replay): off the database's disk,
+                 where those writes stall the node's own reads
+                                                     /dev/shm/z6m-selfcheck, else the temp dir
+"""
+import json, os, re, subprocess, sys, tempfile, time, urllib.request
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+
+
+def default_scratch():
+    shm = "/dev/shm"
+    base = shm if os.path.isdir(shm) and os.access(shm, os.W_OK) else tempfile.gettempdir()
+    return os.path.join(base, "z6m-selfcheck")
+
+
+LOG = os.environ.get("Z6M_LOG", os.path.join(BASE, "logs", "z6m-node-mainnet.log"))
 URL = os.environ.get("WITNESS_URL", "http://127.0.0.1:8571/witness/")
-BIN = os.environ.get("REPLAY_BIN", "/home/somnath/Documents/code/ethnode/bin/state_transition-selfcheck")
-TMP = os.environ.get("SELFCHECK_DIR", "/home/somnath/Documents/code/ethnode/data/selfcheck")
+BIN = os.environ.get("REPLAY_BIN", os.path.join(BASE, "bin", "state_transition-selfcheck"))
+TMP = os.environ.get("SELFCHECK_DIR", default_scratch())
 ROOT_RE = re.compile(r"New Root: ([0-9a-f]{64})")
+
+def wait_for(path):
+    """The log may not exist yet (a node that has not started): say so once and wait."""
+    noted = False
+    while not os.path.exists(path):
+        if not noted:
+            print(json.dumps({"note": f"waiting for {path}"}), flush=True)
+            noted = True
+        time.sleep(1)
 
 def follow(path):
     f = open(path, "r", errors="replace")
@@ -40,15 +71,25 @@ def check(block, z6m_root):
     except Exception as e:
         return {"block": block, "ok": False, "error": f"fetch: {e}"}
     fetch_ms = round((time.monotonic() - t0) * 1000, 1)
-    path = os.path.join(TMP, "w.mfbd")
-    with open(path, "wb") as f:
-        f.write(data)
-    t1 = time.monotonic()
+    # One file per process, removed after the replay: two checkers sharing a
+    # directory do not overwrite each other, and a RAM disk does not fill up.
+    path = os.path.join(TMP, f"w.{os.getpid()}.mfbd")
     try:
-        p = subprocess.run([BIN, path], capture_output=True, text=True, timeout=120)
-        out, code = p.stdout + p.stderr, p.returncode
-    except subprocess.TimeoutExpired:
-        return {"block": block, "ok": False, "error": "replay timeout", "fetch_ms": fetch_ms}
+        with open(path, "wb") as f:
+            f.write(data)
+        t1 = time.monotonic()
+        try:
+            p = subprocess.run([BIN, path], capture_output=True, text=True, timeout=120)
+            out, code = p.stdout + p.stderr, p.returncode
+        except subprocess.TimeoutExpired:
+            return {"block": block, "ok": False, "error": "replay timeout", "fetch_ms": fetch_ms}
+    except OSError as e:  # scratch not writable, or the replay binary gone: report, do not die
+        return {"block": block, "ok": False, "error": f"replay: {e}", "fetch_ms": fetch_ms}
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
     replay_ms = round((time.monotonic() - t1) * 1000, 1)
     m = ROOT_RE.search(out)
     replay_root = m.group(1) if m else None
@@ -60,6 +101,10 @@ def check(block, z6m_root):
     return rec
 
 def main():
+    os.makedirs(TMP, exist_ok=True)
+    if not os.access(BIN, os.X_OK):
+        sys.exit(f"witness-selfcheck: no replay binary at {BIN} (copy z6m's state_transition there, or set REPLAY_BIN)")
+    wait_for(LOG)
     last_root = None
     for line in follow(LOG):
         m = ROOT_RE.search(line)

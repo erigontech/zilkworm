@@ -66,7 +66,8 @@ Payload in → witness in memory: **252 → 100 ms** median, p90 136, max 220
 (iterations 17–18, two consecutive windows). The remaining terms are EVM
 execution (32 ms), the speculative pass for transactions the pool never saw
 (22 ms), the witness (14 ms, node-store MPHF 6), the fold (11 ms), and
-decode/parse/senders (5 ms). The next lever is `design-parallel-execution.md`.
+decode/parse/senders (5 ms). The next lever was `design-parallel-execution.md`; it was built in the
+second loop below (iterations 20-21, 26, 29) and the note now describes what was built.
 
 ## Architectural loop (iterations 19-33), started 2026-10-15 16:20
 
@@ -83,7 +84,7 @@ prewarm+exec 62, prefetch 4, root 12, witness 14, 3.89 ms per M gas.
 | 22 | witness staged in the store **at VALID** (was: after the background commit), served by `z6m_getWitness` and `GET /witness/<n>` on the diff port; payload JSON parsed once; MFBD loader fixed (ancestors decoded as default headers, so every replay failed with kUnknownParent) (`6da67954`) | witness **servable at VALID**: payload-to-servable-witness drops by the commit time (prev_commit median 76-87 ms); decode 2 → **0**; a background self-check now replays every served witness statelessly (`run-witness-selfcheck.sh`): 17/17 then all subsequent blocks reproduce z6m's root, ~0.1 s per block | window perturbed by my builds and the haiku agents' compiles at 16:55-16:57 (blocks 048-058: prewarm up to 627, prefetch up to 776); the 23 clean blocks run at ~3.4 ms per M gas, as iteration 21 |
 | 23 | pipelined serial pass (`--pipeline-walk`): it starts at once and waits per transaction for its capture; pool threads at lower priority (`--pool-nice`) and, second try, the engine thread pinned to P-core 0 with the pool on CPUs 2-15 (`--engine-cpu`, `--pool-cpus`) | unpinned at nice 5: serial pass **114-128** ms of its own work (was 24): starved on a 16-thread hybrid CPU (4 P-cores with HT + 8 E-cores). Pinned at nice 10: total 140 (p90 639) with an IO cluster in blocks 124-131; clean blocks ~3.7 ms per M gas (iteration 21: 3.57); the serial pass waited a median 19 ms for captures | speculation, slower on 14 lower-priority CPUs, is the critical path either way; **off by default** |
 | 24 | engine thread pinned to P-core 0 (`--engine-cpu 0`), reuse on, not pipelined | total **109** (p90 169) at 29.6 M gas, 3.52 ms per M gas; exec 26, root 12, witness 16: as unpinned | the scheduler already keeps the busy engine thread on a P-core; no gain, off by default |
-| 25 | one code-analysis cache shared by every EVM across blocks and threads (`--shared-code-cache`; evmone `SharedCodeCache`, 64 shards; on a hit the code is still fetched, so the witness keeps its code reads) | total 114 (p90 196) at 30.2 M gas, 3.78 ms per M gas; prewarm 32, exec 26 | haiku benchmark: analysis ~1.1 us per KiB, ~5 ms per block if every code were analyzed on the serial pass; with reuse the serial pass re-executes only ~25 % of transactions, and the workers' analysis is parallel: no measurable gain, **off by default**. Pool pre-execution fell to 20 % this window |
+| 25 | one code-analysis cache shared by every EVM across blocks and threads (`--shared-code-cache`; evmone `SharedCodeCache`, 64 shards; on a hit the code is still fetched, so the witness keeps its code reads) | total 114 (p90 196) at 30.2 M gas, 3.78 ms per M gas; prewarm 32, exec 26 | haiku benchmark: analysis ~1.1 us per KiB, ~5 ms per block if every code were analyzed on the serial pass; with reuse the serial pass re-executes only ~25 % of transactions, and the workers' analysis is parallel: no measurable gain, **off by default**. Pool pre-execution fell to 20 % this window. **Two defects, found by the review of 2026-10-16 and not fixed: it must not be enabled before they are.** (1) On a miss it stores the analysis of whatever `get_code` returned under the code hash it was given, even empty bytes (`DirectState::read_code` returns `{}` for code its database lost), and a hit never looks at the bytes again: one empty read leaves a contract that executes as an empty program, on every thread and in every block, until 256 newer codes in its shard push it out. The re-run fallback cannot clear it: the cache is process-wide and the re-run uses it too. Fix: do not `put` when the code is empty, check `keccak256(code) == code_hash` before storing, and clear the cache on the fallback and database-error paths. (2) It is bounded by entry count, not bytes: 64 shards x 256 = 16,384 analyses of up to 1.125 x the code size (24 KiB limit: ~0.45 GB; 64 KiB under the Amsterdam rules: ~1.2 GB), on top of `--node-cache-mb`; eviction is first-in-first-out, so a contract is dropped once 256 others have been inserted after it, however often it is hit; `per_shard == 0` is not rejected, and the first `put` then indexes an empty ring and divides by zero; the two hit counters are one cache line written by every thread. Fix: budget by bytes, and make the eviction recency-based. |
 | 26 | reuse with **general deltas** (`--reuse-deltas`): evmone now reports every address whose balance the code observed (get_balance: BALANCE, SELFBALANCE, the value checks of CALL/CALLCODE and of a CREATE endowment; and SELFDESTRUCT); any other balance, and any nonce outside the sender, a creator or an EIP-7702 authority, is rebased as a delta, with emptiness and nonce-zero still compared | shadow: **0 mismatches**; applied **80 %** of transactions (was 75 %); exec 20 at 24.2 M gas | WETH and the v4 PoolManager still conflict when a withdrawal's value check observes their balance: a threshold record (balance >= v - local delta) would clear most of them |
 | 27 | node-store MPHF builder rewritten for identical bytes (CSR buckets, arrival-order records, tabulated displacement, add_ref without copies) and built on a worker thread beside the code store and pre-state (haiku subagent; 2,000-case differential test, repo MPHF tests) | witness **9** ms (was 16-17): node store 3 (was 7); total **84** median (p90 134) at 24.2 M gas, 3.45 ms per M gas, 30 clean blocks | self-check: 42/42 served witnesses replay and match |
 | 28 | witness persistence made incremental: each landed block's witness is appended to one of two rotating segment files (`witnesses.{0,1}.log`, `keep` records each) instead of rewriting the whole resident set (~1.1 GB at keep 128) every 128 blocks and at every shutdown; torn tails cut on load (`eb420319`) | no write burst at restart: the 8 blocks after it ran clean (92 median); segment grows ~9.5 MB per block; clean blocks **106** median at 31.6 M gas, **3.17 ms per M gas**; 6 of 32 blocks IO-stalled mid-window (not restart-related) | the 1.1 GB rewrite had followed every restart in this loop (and every ~25 min in production), and reads stalled for seconds behind it on the QLC drive |
@@ -118,9 +119,70 @@ general deltas and threshold records (20-21, 26, 29), witness at VALID and
 served (22), faster MPHF (27), incremental witness log (28), tip-ordered
 pool warming held open to the payload (30-31), cross-block node cache
 (33). Tried and left off: early release (19), pipelined walk and pinning
-(23-24), shared code-analysis cache (25), early key prefetch (32).
+(23-24), shared code-analysis cache (25; it has two defects and must not be
+enabled until they are fixed, see its row), early key prefetch (32).
 
 Safety nets: a failed check after reuse or with the node cache re-runs the
 block from scratch before a verdict (0 fallbacks so far); every served
 witness is replayed statelessly in the background and its root compared
-(`run-witness-selfcheck.sh`, all pass).
+(`run-witness-selfcheck.sh`, all pass). The first does not cover witness
+completeness: the root check validates the state transition, not that every
+account, slot and code a replay reads was recorded, so a reused transaction
+that leaves a read out passes it. Only the second sees that, after the witness
+was served (`design-parallel-execution.md`, "What the root check does not
+cover").
+
+## Reuse: what counts as observed (as of fc679159)
+
+The catalogue `ExecutionProcessor::capture_holds_general` (processor.cpp) refers to.
+A transaction's capture is applied only if everything it recorded still holds; a field
+is compared exactly only if something observed it, and is otherwise rebased as a delta.
+
+| what the execution did | recorded as | the serial pass |
+|---|---|---|
+| asked for an account (exists? code hash, nonce, balance) | `TxCapture::accounts`, with the answer or its absence | existence and code hash always; `has_storage` only for a nonce-0 account without code (EIP-7610 collision) |
+| read a storage slot | `slots` | the value, exactly |
+| read an account's code | `codes` | read again on the real pass, so the witness keeps the bytecode |
+| BALANCE, SELFBALANCE, SELFDESTRUCT (whose whole balance moves) | `balance_reads` | the balance, exactly |
+| value check of CALL/CALLCODE with value, endowment check of CREATE/CREATE2 | `balance_thresholds` (balance seen, value required) | re-evaluated on today's balance plus the transaction's own changes so far |
+| changed a balance without looking at it (a credit to a recipient, the fee to the beneficiary, a value transfer) | nothing | a delta: today's balance plus the change (`rebased_diff`); the sender's own balance is exact, the transaction checks it itself |
+| the sender's nonce; an account whose nonce the diff shows changed (a CREATE bumps its creator's); every account a type-4 (EIP-7702) transaction touches | nothing | the nonce, exactly (for a type-4 transaction, every field) |
+| any other nonce | nothing | only "is it zero" |
+| emptiness (nonce 0, balance 0, no code): new-account gas, EXTCODEHASH, EIP-161 deletion | nothing | compared whenever a balance or nonce is a delta |
+
+The list lives in two places, evmone's `Host` and `capture_holds_general`, and is kept by
+hand; a read it misses is invisible to every check the node has (see
+`design-parallel-execution.md`).
+
+## Before this branch is pushed (state at fc679159)
+
+- **The evmone gitlink points at commits that exist only on this machine.**
+  `third_party/evmone` is pinned to `038a5f2d`, the tip of the submodule's local branch
+  `z6m-reuse`: four commits (`63b9fd90`, `3da96173`, `923e1ec8`, `038a5f2d`) on top of
+  `152ce4d0`, the public commit the base (`8e0d9ef2`) pinned. No remote has them
+  (`git -C third_party/evmone branch -r --contains 038a5f2d` prints nothing), and no
+  remote has the z6m commits above them either. Push `host-exec` first and `git submodule
+  update --init` fails in every fresh clone (CI, the prover team, a reviewer) with
+  `not our ref 038a5f2d`. The order: (1) push `z6m-reuse` to `erigontech/zevmone`, the
+  submodule's `origin`; (2) check that
+  `git -C third_party/evmone branch -r --contains $(git rev-parse HEAD:third_party/evmone)`
+  now prints a branch; (3) push `host-exec`. `.gitmodules` tracks `hyper1`, not
+  `z6m-reuse`, so a later `git submodule update --remote` would not select these
+  commits: merge `z6m-reuse` into `hyper1`, or change the tracked branch, on purpose.
+  CI does initialise submodules on a fresh checkout (`init-submodules` in
+  `unit-tests.yml`), but only for pushes and pull requests to `main`/`master`: nothing
+  exercises it for this branch, so the first failure would come when it is proposed.
+  Nothing has been pushed.
+- **The guest build.** `guest-build.md` has the check (`check-guest-build.sh`, which
+  compiles and links the non-HOST_EXEC configuration without the RISC-V toolchain),
+  what it found at fc679159 (the guest configuration did not compile or link), and the
+  answer to whether the guest program and its verification key change (they do: nine of
+  the 80 translation units differ from the merge base, among them the rewritten MPHF
+  builder and the MFBD loader). Run it before pushing.
+- **What no test covers.** `zilkworm.tests` now has `shared_node_cache_test.cpp` (the
+  cross-block node cache against a model database and a real `HostDb`). Still without a
+  test: reuse validation and application (`capture_holds*`, `rebased_diff`,
+  `compare_results`, the apply branch of `execute_block`), the fallback paths (exercised
+  by hand with `--reuse-fallback-every`), evmone's balance observations, the MFBD loader's
+  ancestor decoding, and the MPHF builder's byte-identity with its predecessor (the
+  2,000-case differential that justified iteration 27 lives only in a scratch directory).

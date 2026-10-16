@@ -263,6 +263,7 @@ if(BUILD_TESTING)
       zilk_core/node/state_diff_test.cpp
       zilk_core/node/witness_store_test.cpp
       zilk_core/node/path_store_test.cpp
+      zilk_core/node/shared_node_cache_test.cpp
       zilk_core/node/jwt_test.cpp
       zilk_core/node/http_server_test.cpp
       zilk_core/node/engine_api_test.cpp
