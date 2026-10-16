@@ -567,6 +567,101 @@ class KeyPrefetch {
     std::atomic<size_t> keys_{0}, positions_{0};
 };
 
+//! The reaper holds at most this many blocks' worth (queued and being freed together); a block that finds
+//! it so busy frees its own on the spot. Two: one being freed while the next block has just been answered.
+constexpr size_t kReaperMaxPending = 2;
+//! How long after the hand-over it leaves a block alone: the engine is answering VALID then, and the reaper's frees
+//! slowed that down when they ran beside it (reaper.hpp). Nothing waits for them.
+constexpr std::chrono::microseconds kReaperStartDelay{2000};
+//! Its thread's niceness: none (0 leaves the one of the thread that made it). What it frees is nothing the next
+//! payload waits for, but it frees into the allocator's arenas (glibc: one per thread, each behind a lock) of the
+//! threads that built it -- the engine thread, the pool's workers -- which go on allocating from them, and a holder
+//! of one of those locks that the scheduler has put behind a crowd of busy threads blocks whichever of them asks
+//! next, until it is scheduled again. Measured on a model of this (a thread freeing 45,000 chunks of the engine
+//! thread's arena 2 ms after the hand-over while the engine thread allocates and frees, beside busy threads of the
+//! engine's own priority on 4 CPUs; 600 hand-overs a run, two runs): with the reaper 14 nice levels lower the
+//! engine thread stalled for more than 30 ms in 3-6 % of the hand-overs with 4 busy threads and with 8 (up to
+//! 177 ms; with 16 the reaper hardly ran: 109 ms for its 4 ms of work), and with the reaper 5 levels lower in
+//! 1-2 % with 16 (up to 51 ms); with the reaper at their priority, never (longest stall 19 ms; 17 ms without a
+//! reaper). Where the cores are idle, as at the tip between blocks, the niceness changes nothing; a catch-up on
+//! the live node has 64 pool threads on 16 CPUs. Its CPU time (~4 ms a block) is what the engine thread spent on
+//! the same frees before.
+constexpr int kReaperNice = 0;
+
+//! What one execute() builds that is expensive to free, in one heap object, so that a block answered VALID
+//! can hand it to the reaper (reaper.hpp) instead of freeing it before execute() returns: some 30 thousand
+//! small allocations on a mainnet block (the node cache's two strings and a node per entry, the state's
+//! hash-map nodes, every transaction's capture), 3.8 ms at the median.
+//!
+//! The members are the locals execute() used to have, in the order it declared them, and each one that
+//! refers to another comes after it: the destructor runs them in the opposite order, as the scope did, so
+//! nothing is destroyed while something it refers to is gone (`state` is over `empty_blob` and refers to
+//! `backend`; `chain` and `rc` refer to `state`; `backend` reads through the snapshot `w`). execute() binds a
+//! reference to each, so the rest of the function reads as it did.
+struct BlockHeld final : Reapable {
+    explicit BlockHeld(const HostDb& db) : w{db.begin_read()} {}
+
+    //! The block's read snapshot. It belongs to the thread that began it, which must end it: an open one
+    //! is never handed on (deferrable()).
+    Result<HostDb::Txn> w;
+    std::optional<KeyPrefetch> key_pf;
+    std::optional<DbHostBackend> backend;
+    std::vector<uint8_t> empty_blob;  //!< what `state` is over
+    std::optional<::zilkworm::DirectState> state;
+    std::shared_ptr<const AncestorSet> anc_set;
+    // What the speculative workers fill and read, joined before any of this is destroyed (see LauncherGuard).
+    std::vector<prefetch::PathJob> spec_jobs;
+    std::vector<std::vector<size_t>> assign;
+    prefetch::NodeCache node_cache;
+    std::optional<silkworm::ReuseTable> reuse_table;
+    std::optional<silkworm::protocol::Blockchain> chain;
+    std::optional<RootChecker> rc;
+
+    //! Whether it may be destroyed on another thread: no read transaction is open.
+    bool deferrable() const noexcept { return !w.has_value() || !*w; }
+    //! Whatever thread of the block's still runs against it stops and is joined (they have been: the early
+    //! key prefetch is joined before the fold). Idempotent.
+    void quiesce() noexcept {
+        try {
+            if (key_pf) {
+                key_pf->cancel();
+                key_pf->join();
+            }
+        } catch (...) {
+        }
+    }
+};
+
+//! The owner of execute()'s BlockHeld. It is declared before every local that refers to what it holds -- the
+//! launcher's guard, which joins the workers, among them -- so it goes out of scope after them all, which is
+//! where the members of BlockHeld used to be destroyed. If defer() was called (the block is answered VALID) and
+//! nothing of the block is still tied to this thread, it hands the objects to the reaper there; otherwise, and
+//! when the reaper would not take them, they are destroyed there and then, in the same order as before.
+class HeldBlock {
+  public:
+    //! `reaper` may be null (nothing is deferred). `inlined` is set to 1 when the reaper was there but would
+    //! not take the objects, so a slow teardown can be told from a slow reaper.
+    HeldBlock(const HostDb& db, Reaper* reaper, uint32_t& inlined)
+        : held_{std::make_unique<BlockHeld>(db)}, reaper_{reaper}, inlined_{inlined} {}
+    HeldBlock(const HeldBlock&) = delete;
+    HeldBlock& operator=(const HeldBlock&) = delete;
+    ~HeldBlock() {
+        if (!deferred_ || reaper_ == nullptr || !held_ || !held_->deferrable()) return;  // freed below, here
+        held_->quiesce();
+        if (reaper_->submit(std::move(held_)) == Reaper::Took::kFull) inlined_ = 1;
+    }
+
+    BlockHeld* operator->() const noexcept { return held_.get(); }
+    //! The block was answered VALID and everything it held has been joined: free it on the reaper's thread.
+    void defer() noexcept { deferred_ = true; }
+
+  private:
+    std::unique_ptr<BlockHeld> held_;
+    Reaper* const reaper_;
+    uint32_t& inlined_;
+    bool deferred_{false};
+};
+
 //! Every thread that begins a read transaction keeps a slot in libmdbx's reader
 //! table until it exits (the environment is opened without MDBX_NOTLS). The
 //! pool's threads each take one on their first read and keep it for life, and
@@ -617,6 +712,20 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
     (void)cpus::startup();
 #endif
     fit_reader_budget(db_, cfg_);
+    if (cfg_.reap_teardown) {
+        // At most two blocks' worth waiting at once: a reaper that cannot keep up costs what freeing on the
+        // spot always cost, and memory stays bounded. Its thread keeps off the engine's CPU, like the commit's.
+        try {
+            auto r = std::make_unique<Reaper>(kReaperMaxPending, kReaperNice,
+                                              [engine_cpu = cfg_.engine_cpu, pool_cpus = cfg_.pool_cpus] {
+                                                  leave_engine_cpu(engine_cpu, pool_cpus);
+                                              },
+                                              kReaperStartDelay);
+            if (r->live()) reaper_ = std::move(r);
+        } catch (...) {
+            // No reaper: every block frees what it held on the spot.
+        }
+    }
     if (cfg_.keep_witness > 0 && cfg_.emit_witness) {
         witness_store_ = std::make_unique<WitnessStore>(cfg_.keep_witness, cfg_.witness_dir,
                                                         /*incremental=*/true);
@@ -660,6 +769,7 @@ BlockPipeline::~BlockPipeline() {
     pool_cv_.notify_all();
     if (pool_thread_.joinable()) pool_thread_.join();
     if (commit_.joinable()) commit_.join();
+    reaper_.reset();  // frees whatever blocks still wait there, before anything they refer to goes
 }
 
 void BlockPipeline::set_txpool(TxPool* pool) {
@@ -942,6 +1052,7 @@ void BlockPipeline::refresh_head() {
 
 BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
     Outcome out{};
+    if (reaper_) out.us.reap = reaper_->last_us();
 #ifdef __linux__
     // Whichever thread runs the block is pinned for the call, and has its own
     // mask back after it. The pin used to stay for the thread's life, on the
@@ -1073,10 +1184,16 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // snapshot is opened (see FlatCache): refresh_head() has tagged the cache with
         // the head this block executes on, and no commit can land until the block is done.
         const FlatCache::Reader flat_reader = flat_cache_.reader();
+        // What this block builds that is costly to free -- the snapshot, the state, the node cache, the reuse
+        // table, ... -- is in `held`, a heap object that goes out of scope after every local below. On the
+        // success path (held.defer(), at the end) it is handed to the reaper and freed after VALID has been
+        // answered; on every other exit it is destroyed right there, as the locals were. The names below are
+        // references into it.
+        HeldBlock held{db_, reaper_.get(), out.us.reap_inline};
         // A read snapshot, not a write transaction: nothing is written until
         // the block has been executed and its root verified, and by then the
         // write set is self-contained and can be committed by another thread.
-        auto w = db_.begin_read();
+        auto& w = held->w;
         if (!w) {
             out.status = Outcome::Status::kInternalError;
             out.internal = w.error();
@@ -1088,7 +1205,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // do go out now, before sender recovery; the senders follow once recovered
         // (below). Speculation only: nothing is recorded or written. Off unless
         // configured, and not for tiny blocks.
-        std::optional<KeyPrefetch> key_pf;
+        auto& key_pf = held->key_pf;
         if (cfg_.key_prefetch_threads > 0 && block.transactions.size() >= 4) {
             key_pf.emplace(db_, cfg_.key_prefetch_threads, cfg_.pool_nice, cfg_.pool_cpus, cfg_.engine_cpu,
                            flat_reader);
@@ -1104,12 +1221,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         const auto t_rs = clock::now();
 
         // Every value the recorder sees is as of the parent block.
-        DbHostBackend backend{db_, *w, cfg_.verify_account_trie};
+        auto& backend = held->backend.emplace(db_, *w, cfg_.verify_account_trie);
         backend.set_flat_cache(flat_reader);
 
-        auto empty_blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
-        ::zilkworm::DirectState state{
-            std::span<uint8_t>{empty_blob.data(), empty_blob.size()}};
+        auto& empty_blob = held->empty_blob;
+        empty_blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
+        auto& state = held->state.emplace(std::span<uint8_t>{empty_blob.data(), empty_blob.size()});
         if (!state.sanitize()) {
             out.status = Outcome::Status::kInternalError;
             out.internal = Error::kWitnessIncomplete;
@@ -1128,8 +1245,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         out.us.state = us_between(t_rs, t_anc);
         out.us.setup = us_between(t_setup, t_anc);
         AncestorCache::How anc_how{};
-        const std::shared_ptr<const AncestorSet> anc_set =
-            ancestor_cache_.for_head(db_, *w, block.header.number - 1, block.header.parent_hash, anc_how);
+        held->anc_set = ancestor_cache_.for_head(db_, *w, block.header.number - 1, block.header.parent_hash, anc_how);
+        const std::shared_ptr<const AncestorSet>& anc_set = held->anc_set;
         const std::vector<BlockHeader>& ancestors = anc_set->headers;
         if (ancestors.empty()) {
             out.status = Outcome::Status::kInternalError;
@@ -1203,9 +1320,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         out.us.pool_note = us_between(t_note, t_pre);
         clock::time_point t_launch0{}, t_launch1{};  // around the launcher thread's creation
         // These outlive the block below: the workers reference them and are
-        // joined only before the fold.
-        std::vector<prefetch::PathJob> spec_jobs;
-        std::vector<std::vector<size_t>> assign;
+        // joined only before the fold. (The two vectors and the node cache are in `held`.)
+        auto& spec_jobs = held->spec_jobs;
+        auto& assign = held->assign;
         std::mutex jobs_mu;
         std::atomic<unsigned> exec_done{0};
         std::atomic<size_t> spec_tx_done{0};
@@ -1217,7 +1334,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         unsigned spawned = 0;
         // Nodes the warming threads read go straight into the per-block
         // cache (sharded; no merge).
-        prefetch::NodeCache node_cache;
+        auto& node_cache = held->node_cache;
         node_cache.reserve(16384);
         // The cross-block cache, for the warming threads below. refresh_head()
         // tagged it with the head this block executes on, and every reader here
@@ -1250,13 +1367,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         }
         // Per-transaction captures of the speculative pass, for the serial
         // pass to validate (shadow) or apply.
-        std::optional<silkworm::ReuseTable> reuse_table;
+        auto& reuse_table = held->reuse_table;
         if (cfg_.reuse_mode != 0 && !no_reuse_once_ && speculate) {
             reuse_table.emplace(block.transactions.size(), cfg_.reuse_mode == 2 ? silkworm::ReuseTable::Mode::kApply
                                                                                 : silkworm::ReuseTable::Mode::kShadow);
         }
-        // Declared after every local the workers touch, so that on any early
-        // exit it is destroyed -- joining them -- before those locals are. An
+        // Declared after every local the workers touch (`held`, which owns most of them, included),
+        // so that on any early exit it is destroyed -- joining them -- before those locals are. An
         // exit that finds them still running has no use for the rest of what
         // they do: they are told to stop, rather than waited out.
         struct LauncherGuard {
@@ -1422,7 +1539,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
 
         // Step 5. check_state_root=false: the root check happens below, where
         // the sink is attached and the result is inspectable.
-        silkworm::protocol::Blockchain chain{state, *cfg_.chain, cfg_.genesis};
+        auto& chain = held->chain.emplace(state, *cfg_.chain, cfg_.genesis);
         if (reuse_table) chain.set_reuse(&*reuse_table);
         const auto err = chain.insert_block(block, /*check_state_root=*/false);
         // The serial pass has read what it needed. Whatever the readers still
@@ -1635,7 +1752,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                                             fold_cache_hits, fold_cache_misses);
         }
 
-        RootChecker rc{state};
+        auto& rc = held->rc.emplace(state);
         rc.set_node_sink(&sink_);
         if (fold_threads > 0) rc.set_parallel_folds(&folds_cfg);
         // collect_write_set reads the change journal and must run after the
@@ -1914,13 +2031,17 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         out.status = Outcome::Status::kValid;
         out.latest_valid_hash = head_.hash;
         out.tail_ms = ms_since(t_tail);
-        // The tail ends here; the destructors of what this block held run next and
-        // are timed by TotalMs, which reads this point (Micros::teardown).
+        // The tail ends here; what runs next is the teardown, timed by TotalMs, which reads this point
+        // (Micros::teardown): the locals below `held` go out of scope, and then `held` itself -- which is handed
+        // to the reaper rather than freed. Every thread of this block has been joined by now (the launcher
+        // before the fold, in its guard otherwise; the commit thread holds the write set, which is
+        // self-contained), and the snapshot is aborted, so nothing ties the block's objects to this thread.
         t_leave = clock::now();
         out.us.tail = us_between(t_tail, t_leave);
         out.us.release = us_between(t_tail, t_released);
         out.us.stage = us_between(t_released, t_staged);
         out.us.commit = us_between(t_staged, t_leave);
+        held.defer();
         return out;
     } catch (...) {
         // The one place catching (...) is right: Blockchain, evmone and RLP

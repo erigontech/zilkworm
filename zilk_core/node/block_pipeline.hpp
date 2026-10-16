@@ -27,6 +27,7 @@
 #include <zilk_core/node/txpool.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/prefetch.hpp>
+#include <zilk_core/node/reaper.hpp>
 #include <zilk_core/node/witness_recorder.hpp>
 #include <zilk_core/node/witness_store.hpp>
 #include <zilk_core/node/write_coalescing.hpp>
@@ -95,9 +96,11 @@ class BlockPipeline {
             //! The stretches, in order. All but pool_note and teardown have an *_ms
             //! field of the same name (sync includes refresh_head, as sync_ms does).
             //! pool_note is the pool's sender bookkeeping before the speculative pass.
-            //! teardown is the destructors of what the block held (the reuse table,
-            //! the node cache, the state, ...): they run before pipeline_ms is read
-            //! and had no timer of their own.
+            //! teardown is what runs after the tail, up to the return: the destructors of what
+            //! the block held (the reuse table, the node cache, the state, ...), which took ~4 ms
+            //! and had no timer of their own. A block answered VALID hands them to the reaper
+            //! (reaper.hpp) instead, so what is left here is the hand-over; on a block the reaper
+            //! could not take (it was behind, or Config::reap_teardown is off) it is all of them.
             uint32_t sync{0}, setup{0}, ancestors{0}, senders{0}, pool_note{0}, prewarm{0}, exec{0},
                      prefetch{0}, cache_merge{0}, root{0}, writeset{0}, undo{0}, body{0}, witness{0},
                      tail{0}, teardown{0};
@@ -118,6 +121,12 @@ class BlockPipeline {
             //! tail: releasing the snapshot; the head and the staged witness; starting the commit thread.
             uint32_t release{0}, stage{0}, commit{0};
             uint32_t probe{0};  //!< the major-fault samples themselves, inside the stretches around them
+            //! The reaper's side, neither stretches of this block nor part of the sum: the time its
+            //! thread took over the last block it had finished when this one began (the previous block's,
+            //! unless it is still at that one; 0: none yet, or no reaper), and 1 if this block's own
+            //! objects were freed on the spot although there is a reaper, because it was still busy with
+            //! two blocks' worth (that block's teardown is then the old cost).
+            uint32_t reap{0}, reap_inline{0};
 
             uint64_t phases() const noexcept {
                 return uint64_t{sync} + setup + ancestors + senders + pool_note + prewarm + exec + prefetch +
@@ -347,6 +356,12 @@ class BlockPipeline {
         //! figures ride the next VALID line. The next block's execute() joins that thread, so with blocks back to back
         //! (a catch-up) the ms is on the way, which is why it is off unless asked for.
         bool coalesce_meter{false};
+        //! Free what a block held (its state, its node cache, its reuse table, ...) on a background
+        //! thread once the block has been answered VALID, instead of before execute() returns
+        //! (reaper.hpp; ~4 ms of every block on mainnet). A block that is not answered VALID, one that
+        //! fell back, and one that finds the thread still busy with two blocks' worth free theirs on the
+        //! spot, as before. false: always on the spot.
+        bool reap_teardown{true};
     };
 
     BlockPipeline(HostDb& db, Config cfg);
@@ -354,6 +369,8 @@ class BlockPipeline {
 
     //! Test only: the ancestor cache, to look at it and to make it wrong.
     AncestorCache& ancestor_cache_for_test() noexcept { return ancestor_cache_; }
+    //! Test only: the reaper (null with Config::reap_teardown off), to pause it and to count what it did.
+    Reaper* reaper_for_test() noexcept { return reaper_.get(); }
 
     //! Hashes of transactions in the next block that the pool has already
     //! pre-executed on the current head; execute() leaves them out of its own
@@ -497,6 +514,10 @@ class BlockPipeline {
     //! prefetch), kept across blocks.
     std::unique_ptr<ThreadPool> pool_threads_;
     std::thread prewarm_launcher_;
+    //! Frees what a block held, after its VALID (Config::reap_teardown). Null when that is off or there
+    //! is no thread for it. The destructor drains and joins it (after the commit thread), before anything
+    //! its items may refer to goes.
+    std::unique_ptr<Reaper> reaper_;
 };
 
 }  // namespace zilkworm::host

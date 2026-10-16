@@ -772,7 +772,12 @@ std::string EngineApi::handle(std::string_view body) {
                                 // pool's stamp: the decode and the engine lock), the pipeline, and "note" (the
                                 // rest: the pool's stamp); "parse" is what came before the arrival (the
                                 // request's read and parse). "probe" is what the
-                                // fault samples cost, inside the stretches around them. "parts" splits
+                                // fault samples cost, inside the stretches around them. "reap" is the
+                                // time the reaper thread took over the last block it had finished when this
+                                // one began (the previous block's objects, which a block answered VALID no
+                                // longer frees before it returns, so "teardown" is only the hand-over), and
+                                // "reap_inline" is 1 if this block's own had to be freed there and then
+                                // because the reaper was still busy; neither is in the sum. "parts" splits
                                 // sync, setup, prewarm, exec (waits on database reads), prefetch,
                                 // witness and tail; none of them is added to the sum. On a block that
                                 // fell back the stretches are the re-run's and pipeline covers both runs.
@@ -799,6 +804,8 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"decode\":" + std::to_string(decode_us) +
                                 ",\"note\":" + std::to_string(note_us) +
                                 ",\"probe\":" + std::to_string(out.us.probe) +
+                                ",\"reap\":" + std::to_string(out.us.reap) +
+                                ",\"reap_inline\":" + std::to_string(out.us.reap_inline) +
                                 ",\"parts\":{\"commit_wait\":" + std::to_string(out.us.commit_wait) +
                                 ",\"refresh_head\":" + std::to_string(out.us.refresh_head) +
                                 ",\"begin_read\":" + std::to_string(out.us.begin_read) +

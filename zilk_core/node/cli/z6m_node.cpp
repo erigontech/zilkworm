@@ -413,6 +413,9 @@ void usage() {
         "  --sync-commit          commit each block before answering VALID, instead\n"
         "                         of on a background thread (the default); the txpool's\n"
         "                         sweep after each commit then runs before VALID too\n"
+        "  --no-reaper            free what a block held (its state, node cache and\n"
+        "                         reuse table) before answering VALID, instead of on\n"
+        "                         a background thread after it (the default)\n"
         "  --verify-account-trie  cross-check every account read against the trie\n"
         "                         (diagnostic, ~7 extra random reads per account)\n"
         "  --diff-port <n>        serve state diffs to other nodes on this port\n"
@@ -477,6 +480,7 @@ int main(int argc, char** argv) {
     uint64_t catchup_log_every = 50;
     bool sync_commit = false;
     bool coalesce_meter = false;
+    bool no_reaper = false;
     bool txpool_on = true;
     size_t txpool_max = 50000;
     bool verify_account_trie = false;
@@ -545,6 +549,7 @@ int main(int argc, char** argv) {
             else { std::fprintf(stderr, "--coalesce-meter: on or off\n"); return 2; }
         }
         else if (a == "--sync-commit") sync_commit = true;
+        else if (a == "--no-reaper") no_reaper = true;
         else if (a == "--no-txpool") txpool_on = false;
         else if (a == "--txpool-max") { if (!num("--txpool-max", txpool_max, 0, kAnyValue)) return 2; }
         else if (a == "--mdbx-augment-limit") { if (!num("--mdbx-augment-limit", mdbx_augment_limit, 0, kAnyValue)) return 2; }
@@ -767,6 +772,7 @@ int main(int argc, char** argv) {
     pc.pool_prewarm_threads = pool_prewarm_threads;
     pc.async_commit = !sync_commit;
     pc.coalesce_meter = coalesce_meter;
+    pc.reap_teardown = !no_reaper;
     std::optional<TxPool> txpool;
     if (txpool_on) {
         txpool.emplace(**db, TxPool::Config{.chain_id = chain_id, .max_txs = txpool_max, .max_per_sender = 64});
