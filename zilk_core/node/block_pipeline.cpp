@@ -878,6 +878,16 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
     auto w = db_.begin_write();
     if (!w) return std::unexpected(w.error());
     if (auto r = db_.commit_block(*w, ws); !r) return r;
+    // What the block dirtied, for the write-coalescing meter. mdbx counts the pages as they are touched, so this is two
+    // loads, not a walk; taken before the commit, which is what hands the pages to the disk.
+    uint64_t dirty_bytes = 0, retired_bytes = 0;
+    if (cfg_.coalesce_meter) {
+        MDBX_txn_info info{};
+        if (mdbx_txn_info(w->raw(), &info, /*scan_rlt=*/false) == MDBX_SUCCESS) {
+            dirty_bytes = info.txn_space_dirty;
+            retired_bytes = info.txn_space_retired;
+        }
+    }
     if (auto r = w->commit(); !r) return std::unexpected(r.error());
     // The database holds this block now, and only now may the shared node cache and
     // the flat cache follow it. A failed commit returned above and leaves them tagged
@@ -898,6 +908,9 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
     pool_cv_.notify_one();
     last_commit_ms_.store(static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count()));
+    // After the commit's own figure is taken: the meter's time is not the commit's. Only blocks that landed are
+    // metered.
+    if (cfg_.coalesce_meter) coalesce_.observe(ws, dirty_bytes, retired_bytes);
     return {};
 }
 
@@ -1784,6 +1797,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         }
         const auto t_tail = clock::now();
         out.commit_ms = last_commit_ms_.load();
+        // The same way: sync() joined the last commit, so this is the report of the block it landed.
+        if (cfg_.coalesce_meter) out.coalesce = coalesce_.report();
         w->abort();  // the snapshot is no longer needed; free the reader slot
         const auto t_released = clock::now();
 
@@ -1893,6 +1908,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 return out;
             }
             out.commit_ms = last_commit_ms_.load();
+            if (cfg_.coalesce_meter) out.coalesce = coalesce_.report();  // this block's: it has landed
         }
 
         out.status = Outcome::Status::kValid;

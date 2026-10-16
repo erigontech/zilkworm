@@ -759,6 +759,11 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"account_ms\":" + std::to_string(out.db_account_ms) +
                                 ",\"slot_ms\":" + std::to_string(out.db_slot_ms) +
                                 ",\"code_ms\":" + std::to_string(out.db_code_ms) + "}" +
+                                // The write-coalescing meter (write_coalescing.hpp): what share of this node's row
+                                // writes a commit every K blocks would save. Its "block" is the last whose commit has
+                                // landed, the previous one while the commit runs in the background; absent until one
+                                // has.
+                                (out.coalesce.valid ? ",\"coalesce\":" + out.coalesce.json() : std::string{}) +
                                 // The two objects below come last, so that nothing before them moves.
                                 // "us": the pipeline's stretches in microseconds. The sixteen up to
                                 // "teardown" do not overlap: pipeline = their sum + untimed, the code

@@ -29,6 +29,7 @@
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/witness_recorder.hpp>
 #include <zilk_core/node/witness_store.hpp>
+#include <zilk_core/node/write_coalescing.hpp>
 
 namespace zilkworm::host {
 
@@ -68,6 +69,10 @@ class BlockPipeline {
         size_t acc_trie_unresolved{0};
         //! Rows a path-keyed store writes (one per position) vs distinct hashes.
         size_t node_positions{0};
+        //! The write-coalescing meter's latest reading (write_coalescing.hpp). It is of the last block whose commit has
+        //! landed -- the previous one, unless the commit is synchronous -- and says which. valid = false when the meter
+        //! is off, or nothing has landed since the start.
+        CoalesceReport coalesce;
         //! Where the block's wall time went, in milliseconds. `commit_ms` is
         //! the PREVIOUS block's commit, which ran in the background while this
         //! block was waiting for its payload; this block's own commit is still
@@ -336,6 +341,12 @@ class BlockPipeline {
         //! answered, so the payload's latency is execution and the fold, not
         //! the disk. The next block waits for it (mdbx has one writer).
         bool async_commit{true};
+        //! Meter, for every block that lands, how many of its trie-node, account and slot row writes the 8 and the 32
+        //! blocks before it also made: the share a node that commits every K blocks would not have to write
+        //! (write_coalescing.hpp). Runs on the commit thread once the commit has landed: about 1 ms and 10-20 MB. The
+        //! figures ride the next VALID line. The next block's execute() joins that thread, so with blocks back to back
+        //! (a catch-up) the ms is on the way, which is why it is off unless asked for.
+        bool coalesce_meter{false};
     };
 
     BlockPipeline(HostDb& db, Config cfg);
@@ -458,6 +469,9 @@ class BlockPipeline {
     std::thread commit_;
     std::optional<Error> commit_err_;
     std::atomic<uint32_t> last_commit_ms_{0};
+    //! The write-coalescing meter's tables. Written by the thread that commits, after a commit has landed; read by
+    //! execute() once it has joined that thread (the report is also under a lock of its own).
+    WriteCoalescingMeter coalesce_;
 
     //! Commit one write set in the calling thread; records timing.
     Result<void> commit_now(const BlockWriteSet& ws, uint64_t number);

@@ -402,6 +402,14 @@ void usage() {
         "  --pool-prewarm-threads <n>\n"
         "                         threads for the pool's pre-execution between blocks\n"
         "                         (default 4)\n"
+        "  --coalesce-meter <on|off>\n"
+        "                         meter, for every block that lands, how many of its\n"
+        "                         trie-node, account and slot row writes the 8 and the 32\n"
+        "                         blocks before it also made (what a node that commits\n"
+        "                         every K blocks would not write), and print it as\n"
+        "                         \"coalesce\" on the next VALID line. Runs on the commit\n"
+        "                         thread: about 1 ms and 10-20 MB, which the next block\n"
+        "                         waits for when blocks come back to back (default off)\n"
         "  --sync-commit          commit each block before answering VALID, instead\n"
         "                         of on a background thread (the default); the txpool's\n"
         "                         sweep after each commit then runs before VALID too\n"
@@ -468,6 +476,7 @@ int main(int argc, char** argv) {
     bool mdbx_lifo = false;
     uint64_t catchup_log_every = 50;
     bool sync_commit = false;
+    bool coalesce_meter = false;
     bool txpool_on = true;
     size_t txpool_max = 50000;
     bool verify_account_trie = false;
@@ -528,6 +537,12 @@ int main(int argc, char** argv) {
         else if (a == "--flat-cache-mb") {
             // In MiB, and shifted into bytes below: past this the shift wraps.
             if (!num("--flat-cache-mb", flat_cache_mb, 0, std::numeric_limits<size_t>::max() >> 20)) return 2;
+        }
+        else if (a == "--coalesce-meter") {
+            const std::string v = next("--coalesce-meter");
+            if (v == "on") coalesce_meter = true;
+            else if (v == "off") coalesce_meter = false;
+            else { std::fprintf(stderr, "--coalesce-meter: on or off\n"); return 2; }
         }
         else if (a == "--sync-commit") sync_commit = true;
         else if (a == "--no-txpool") txpool_on = false;
@@ -751,6 +766,7 @@ int main(int argc, char** argv) {
     pc.pool_cpus = pool_cpus;
     pc.pool_prewarm_threads = pool_prewarm_threads;
     pc.async_commit = !sync_commit;
+    pc.coalesce_meter = coalesce_meter;
     std::optional<TxPool> txpool;
     if (txpool_on) {
         txpool.emplace(**db, TxPool::Config{.chain_id = chain_id, .max_txs = txpool_max, .max_per_sender = 64});
