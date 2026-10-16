@@ -79,7 +79,9 @@ class BlockPipeline {
         //! Speculated transactions not yet run when the serial execution was
         //! released (0 = it waited for all of them).
         size_t spec_left{0};
-        //! Reuse of the speculative pass (ReuseTable::Stats); used = a table existed.
+        //! Reuse of the speculative pass (ReuseTable::Stats); used = a table existed
+        //! -- or, after a fallback, did: the re-run has none of its own, so it
+        //! carries the first run's figures and both flags.
         bool reuse_used{false};
         bool reuse_fallback{false};  //!< reuse failed a check; the block was re-run without it
         uint32_t reuse_ready{0}, reuse_valid{0}, reuse_conflict{0}, reuse_mismatch{0}, reuse_applied{0};
@@ -145,12 +147,19 @@ class BlockPipeline {
         //! Readers that pull the trie paths of the block's touched keys into
         //! the page cache, in parallel, between execution and the root fold.
         //! 0 or 1 = no prefetch.
+        //!
+        //! With prewarm_threads, key_prefetch_threads and pool_prewarm_threads
+        //! this is cut at construction if the pool threads and these readers
+        //! could not hold a slot each in the database's reader table (the
+        //! pool's threads keep one for life): see fit_reader_budget.
         unsigned prefetch_threads{16};
         //! Speculatively execute the block's transactions on this many threads
         //! against the parent state before the real, serial execution, purely
         //! to pull their read set (flat rows and code) into the page cache and
         //! to learn the trie paths to prefetch while the real execution runs.
-        //! Results are discarded. 0 or 1 = off.
+        //! Results are discarded. 0 or 1 = off. Only a block that can still be
+        //! valid is speculated, and no thread is given more transactions than
+        //! the block's gas limit could hold (SpecLimits, block_pipeline.cpp).
         unsigned prewarm_threads{16};
         //! Trie nodes kept across blocks, in accounted bytes (SharedNodeCache).
         //! The warming threads read them before mdbx and fill them from mdbx.
@@ -195,10 +204,11 @@ class BlockPipeline {
         //! senders), so that the serial pass on the engine thread is never
         //! the one starved when the two overlap. 0 = unchanged.
         int pool_nice{0};
-        //! Pin the thread that executes blocks to this CPU (-1 = no pinning),
-        //! and keep the shared pool threads on `pool_cpus` (a list such as
-        //! "2-15"; empty = anywhere): the serial pass gets a core of its own
-        //! while the speculative workers run beside it.
+        //! Pin the thread that executes blocks to this CPU (-1 = no pinning)
+        //! while it executes one, and keep the shared pool threads on
+        //! `pool_cpus` (a list such as "2-15"; empty = anywhere): the serial
+        //! pass gets a core of its own while the speculative workers run beside
+        //! it. The threads it starts leave the pin (commit, speculation).
         int engine_cpu{-1};
         std::string pool_cpus;
         //! Threads for the between-blocks pool pre-execution. Fewer than the
@@ -249,7 +259,12 @@ class BlockPipeline {
         evmc::bytes32 hash{};
         evmc::bytes32 state_root{};
     };
-    HeadInfo head() const noexcept { return head_; }
+    //! A consistent copy: the pool thread and the status thread read it while
+    //! the engine thread (or an unwind) writes it.
+    HeadInfo head() const noexcept {
+        std::lock_guard lk{head_mu_};
+        return head_;
+    }
     void refresh_head();
 
     //! Drops every trie node the shared cache holds. Required before any write
@@ -277,13 +292,22 @@ class BlockPipeline {
     //! Pre-execute the pool's pending transactions between blocks, on a
     //! background thread, so that a block's state is already in memory when
     //! its payload arrives. Kicked after every commit; stops the moment a
-    //! payload comes in. Speculation only: nothing is written.
+    //! payload comes in, between transactions (so a transaction is never run
+    //! that could take long: one that declares more gas than the head's limit,
+    //! or fails a block's stateless checks, is left out). Speculation only:
+    //! nothing is written.
     void set_txpool(TxPool* pool);
 
     struct PoolPrewarmStats {
         uint64_t rounds{0}, txs{0}, positions{0}, ms{0}, interrupted{0};
     };
-    PoolPrewarmStats pool_prewarm_stats() const noexcept { return pool_stats_; }
+    PoolPrewarmStats pool_prewarm_stats() const noexcept {
+        return PoolPrewarmStats{pool_stats_.rounds.load(std::memory_order_relaxed),
+                                pool_stats_.txs.load(std::memory_order_relaxed),
+                                pool_stats_.positions.load(std::memory_order_relaxed),
+                                pool_stats_.ms.load(std::memory_order_relaxed),
+                                pool_stats_.interrupted.load(std::memory_order_relaxed)};
+    }
 
   private:
     HostDb& db_;
@@ -292,7 +316,17 @@ class BlockPipeline {
     //! The head block's base fee (low 64 bits, ample for mainnet), for the
     //! pool's estimate of what the next block can include.
     std::atomic<uint64_t> head_base_fee_lo_{0};
+    //! Written by the engine thread and by unwind / apply_diff (refresh_head),
+    //! one at a time under the engine's mutex; read by those, by the pool
+    //! thread and by the status thread. head_mu_ makes a copy whole.
+    mutable std::mutex head_mu_;
     HeadInfo head_{};
+    void set_head_(uint64_t number, const evmc::bytes32& hash, const evmc::bytes32& state_root) {
+        std::lock_guard lk{head_mu_};
+        head_.number = number;
+        head_.hash = hash;
+        head_.state_root = state_root;
+    }
     WitnessRecorder recorder_;
     CollectingNodeSink sink_;
     std::unique_ptr<WitnessStore> witness_store_;  //!< set when keep_witness > 0
@@ -305,9 +339,6 @@ class BlockPipeline {
     //! write set is being committed; commit_err_ its failure, if any;
     //! last_commit_ms_ how long the last one took.
     std::thread commit_;
-    //! Speculative workers still warming trie paths while the real execution
-    //! runs; joined before the fold.
-    std::atomic<size_t>* spec_warmed_ptr_{nullptr};
     std::optional<Error> commit_err_;
     std::atomic<uint32_t> last_commit_ms_{0};
 
@@ -325,7 +356,10 @@ class BlockPipeline {
     bool pool_kick_{false};
     std::atomic<bool> stop_{false};
     std::atomic<bool> executing_{false};
-    PoolPrewarmStats pool_stats_{};
+    //! Written by the pool thread, read by the status thread.
+    struct {
+        std::atomic<uint64_t> rounds{0}, txs{0}, positions{0}, ms{0}, interrupted{0};
+    } pool_stats_;
     std::atomic<int64_t> last_commit_at_ms_{0};
     std::vector<evmc::bytes32> skip_prewarm_;
     //! Workers for the per-block parallel passes (senders, speculation,

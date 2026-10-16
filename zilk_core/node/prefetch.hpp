@@ -24,6 +24,7 @@
 #include <vector>
 
 #include <array>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -35,6 +36,7 @@
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/host_types.hpp>
 #include <zilk_core/node/node_key.hpp>
+#include <zilk_core/node/thread_pool.hpp>
 
 namespace zilkworm::host::prefetch {
 
@@ -290,6 +292,15 @@ class SharedNodeCache {
         std::deque<const std::string*> clock;
         size_t bytes{0};  //!< accounted size of this shard's entries
     };
+    //! What a shard held when it was dropped, until it is freed. Map and clock
+    //! go together: the clock points into the map's keys.
+    struct Husk {
+        std::unordered_map<std::string, Entry, KeyHash, KeyEq> map;
+        std::deque<const std::string*> clock;
+    };
+    using Husks = std::array<Husk, kShards>;
+    //! Fewer entries than this are freed on the spot; a thread costs more.
+    static constexpr size_t kFreeInlineBelow = 4096;
 
     static size_t shard_of(std::string_view key) noexcept {
         return std::hash<std::string_view>{}(key) % kShards;
@@ -338,14 +349,45 @@ class SharedNodeCache {
     }
 
     //! Empties every shard. Caller holds tag_mu_.
+    //!
+    //! A full 512 MiB cache is about 1.3 M entries of three heap objects each:
+    //! freeing them took ~160 ms, and this runs under the engine's mutex (a
+    //! reorg's unwind, a failed fold, a head the cache was not built for), so
+    //! the shards are swapped for empty ones and another thread does the
+    //! freeing. Nothing here throws: if there is no memory for the swap, or no
+    //! thread, the entries are freed in place as they always were.
     void drop_all_locked() {
-        for (auto& sh : shards_) {
+        std::unique_ptr<Husks> dead;
+        try {
+            dead = std::make_unique<Husks>();
+        } catch (...) {
+        }
+        size_t held = 0;
+        for (size_t i = 0; i < kShards; ++i) {
+            Shard& sh = shards_[i];
             std::lock_guard lk{sh.mu};
-            sh.clock.clear();
-            sh.map.clear();
+            if (dead) {
+                (*dead)[i].map.swap(sh.map);
+                (*dead)[i].clock.swap(sh.clock);
+                held += (*dead)[i].map.size();
+            } else {
+                sh.clock.clear();
+                sh.map.clear();
+            }
             sh.bytes = 0;
         }
         clears_.fetch_add(1, std::memory_order_relaxed);
+        if (!dead || held < kFreeInlineBelow) return;  // `dead` frees what it holds, here
+        try {
+            // Created by the engine thread, so it starts on the engine's CPU
+            // when that is pinned: give the mask back before the long free.
+            std::thread{[d = std::move(dead)]() mutable {
+                cpus::restore_startup();
+                d.reset();
+            }}.detach();
+        } catch (...) {
+            // No thread: the closure, and with it the entries, was destroyed here.
+        }
     }
 
     const size_t budget_;
@@ -387,6 +429,7 @@ inline size_t warm_path(const HostDb& db, const HostDb::Txn& rt, const evmc::byt
         return true;
     };
     for (;;) {
+        const size_t at = plen;
         const std::span<const uint8_t> pos{path, plen};
         // An owned copy when the shared cache held the node, which lives for this
         // step; otherwise mdbx answers, and its answer is offered to the cache.
@@ -426,7 +469,9 @@ inline size_t warm_path(const HostDb& db, const HostDb::Txn& rt, const evmc::byt
             ++fields;
         }
         if (fields == 17) {
-            if (!step(nib[plen])) return n;
+            // A branch with no nibble left to take (a malformed trie, 64 deep):
+            // stop before nib[plen] is evaluated, not inside step().
+            if (plen >= 64 || !step(nib[plen])) return n;
             continue;
         }
         if (fields != 2 || first.empty()) return n;
@@ -436,6 +481,11 @@ inline size_t warm_path(const HostDb& db, const HostDb::Txn& rt, const evmc::byt
         for (size_t i = 1; i < first.size(); ++i) {
             if (!step(first[i] >> 4) || !step(first[i] & 0x0F)) return n;
         }
+        // Every node of a real trie moves the walk: a branch takes a nibble, an
+        // extension has at least one. One that did not (an extension with an
+        // empty path, which only a corrupt row holds) would be read again from
+        // the same position, by this thread and by the shared cache, for ever.
+        if (plen == at) return n;
     }
 }
 

@@ -17,6 +17,7 @@
 #include <zilk_core/core/rlp/encode_vector.hpp>
 #include <zilk_core/core/types_zz/flat_bundle.hpp>
 #include <zilk_core/core/types_zz/flat_kv.hpp>
+#include <zilk_core/node/thread_pool.hpp>
 
 namespace zilkworm::host {
 
@@ -104,7 +105,14 @@ Result<Bytes> assemble_mfbd(BundleInputs&& in) {
     NodeStage node;
     std::thread node_worker;
     try {
-        node_worker = std::thread(run_node_stage, std::ref(in.nodes), std::ref(node));
+        node_worker = std::thread([&in, &node] {
+            // The caller is the thread that executes blocks, pinned to one CPU
+            // when --engine-cpu is set, and a new thread starts with its mask:
+            // without this the worker would share that core with the code store
+            // and pre-state build it is meant to overlap.
+            cpus::restore_startup();
+            run_node_stage(in.nodes, node);
+        });
     } catch (const std::system_error&) {
         run_node_stage(in.nodes, node);
     }

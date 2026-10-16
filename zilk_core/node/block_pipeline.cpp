@@ -13,9 +13,12 @@
 #include <cstring>
 #include <deque>
 #include <iterator>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <thread>
+#include <unordered_set>
 
 #include <magic_enum/magic_enum.hpp>
 
@@ -31,6 +34,7 @@
 #include <zilk_core/core/execution/processor.hpp>
 #include <zilk_core/core/execution/tx_capture.hpp>
 #include <zilk_core/core/protocol/blockchain.hpp>
+#include <zilk_core/core/protocol/param.hpp>
 #include <zilk_core/core/protocol/rule_set.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
 #include <zilk_core/core/rlp/encode.hpp>
@@ -67,6 +71,35 @@ bool parse_cpu_list(const std::string& l, cpu_set_t& set) {
     }
     return CPU_COUNT(&set) > 0;
 }
+
+//! The CPUs for a thread that must not share the engine thread's core: the
+//! pool's when `pool_cpus` names any, else the ones the process was started
+//! with, less the engine's (every online CPU would step outside a taskset).
+cpu_set_t helper_cpus(const std::string& pool_cpus, int engine_cpu) {
+    cpu_set_t set;
+    if (pool_cpus.empty() || !parse_cpu_list(pool_cpus, set)) {
+        set = cpus::startup();
+        if (CPU_COUNT(&set) == 0) {  // the kernel would not say: every online CPU
+            const long n = sysconf(_SC_NPROCESSORS_ONLN);
+            for (long c = 0; c < n && c < CPU_SETSIZE; ++c) CPU_SET(static_cast<size_t>(c), &set);
+        }
+        if (engine_cpu >= 0 && CPU_COUNT(&set) > 1) CPU_CLR(static_cast<size_t>(engine_cpu), &set);
+    }
+    return set;
+}
+
+//! A thread the engine thread started has the engine's one-CPU mask (see
+//! thread_pool.hpp): the commit and the speculation launcher move off it.
+void leave_engine_cpu(int engine_cpu, const std::string& pool_cpus) noexcept {
+    if (engine_cpu < 0) return;
+    try {
+        const cpu_set_t set = helper_cpus(pool_cpus, engine_cpu);
+        (void)sched_setaffinity(0, sizeof(set), &set);
+    } catch (...) {
+    }
+}
+#else
+void leave_engine_cpu(int, const std::string&) noexcept {}
 #endif
 
 //! One read of the early key prefetch. Flat reads (accounts, code, slots) run
@@ -210,6 +243,94 @@ std::vector<KeyRead> trie_of(const std::vector<KeyRead>& flat) {
     return out;
 }
 
+//! What the speculative pass may assume about a transaction before its payload
+//! has been validated. The workers execute with nothing between them and the
+//! EVM, but evmone only asserts its preconditions (compiled out of a release
+//! build): a transaction whose gas limit is below its intrinsic gas starts with
+//! an allowance that wrapped around, and one that declares 2^62 gas runs until
+//! it has burnt it, with memory that grows as the gas allows and no way to stop
+//! it from outside. Any proposer can send such a payload, and a pool
+//! transaction needs only a balance. So a transaction is speculated only if it
+//! passes what the serial pass applies to every transaction before it executes
+//! one (pre_validate_transaction, via pre_validate_block_body) and declares no
+//! more gas than a valid block of this height could allow.
+struct SpecLimits {
+    evmc_revision rev{EVMC_FRONTIER};
+    uint64_t chain_id{0};
+    std::optional<intx::uint256> base_fee;
+    std::optional<intx::uint256> blob_gas_price;
+    //! The most gas one transaction may declare, and the most that the
+    //! transactions one worker is given may declare together.
+    uint64_t gas_cap{0};
+
+    bool admits(const silkworm::Transaction& tx) const {
+        return tx.gas_limit <= gas_cap &&
+               silkworm::protocol::pre_validate_transaction(tx, rev, chain_id, base_fee, blob_gas_price) ==
+                   silkworm::ValidationResult::kOk;
+    }
+};
+
+//! The limits for a block on top of a parent of `parent_gas_limit`. The cap is
+//! the header's gas limit, held to what a valid header could carry (within 1/1024
+//! of its parent's, twice the parent's at the London fork). `h` must be a header
+//! that has passed validate_block_header, or one read from the database: the blob
+//! price below is a series whose length the excess blob gas sets, and a crafted
+//! one does not end in any useful time.
+SpecLimits spec_limits(const BlockHeader& h, uint64_t parent_gas_limit, const ChainConfig& chain) {
+    SpecLimits l;
+    l.rev = chain.revision(h.number, h.timestamp);
+    l.chain_id = chain.chain_id;
+    l.base_fee = h.base_fee_per_gas;
+    l.blob_gas_price = h.blob_gas_price(chain);
+    uint64_t base = parent_gas_limit;
+    if (chain.london_block && h.number == *chain.london_block) base *= silkworm::protocol::kElasticityMultiplier;
+    const uint64_t step = base / 1024;
+    const uint64_t legal = base > UINT64_MAX - step ? UINT64_MAX : base + step;
+    l.gas_cap = std::min({h.gas_limit, legal, silkworm::protocol::kMaxGasLimit});
+    return l;
+}
+
+//! Gives the speculative workers their transactions: all of a sender's go to
+//! one bucket, in order (so their nonces chain and a later one is not rejected
+//! before it has read anything), chosen by its address. A bucket takes at most
+//! `cap` of gas limits in total: that bounds what one worker can burn at
+//! `cap` gas however the payload is built (a valid block's transactions fit
+//! the block's gas together, and a bucket holds only some of them). A
+//! transaction left out has no capture, and with it every later one of its
+//! sender, which could not execute without it; the serial pass executes them
+//! or rejects the block.
+class SpecBuckets {
+  public:
+    SpecBuckets(unsigned buckets, uint64_t cap) : of_(buckets), used_(buckets, 0), cap_{cap} {}
+
+    //! Whether transaction i, which carries `tx`, was given to a worker.
+    bool place(size_t i, const silkworm::Transaction& tx) {
+        const auto& snd = tx.sender();
+        if (!snd || left_out_.count(*snd) != 0) return false;
+        uint32_t h = 0;
+        std::memcpy(&h, snd->bytes + 16, 4);
+        const size_t b = h % of_.size();
+        if (tx.gas_limit > cap_ - used_[b]) {
+            left_out_.insert(*snd);
+            return false;
+        }
+        used_[b] += tx.gas_limit;
+        of_[b].push_back(i);
+        return true;
+    }
+    //! A transaction speculation refuses to run at all (SpecLimits::admits).
+    void leave_out(const silkworm::Transaction& tx) {
+        if (const auto& snd = tx.sender()) left_out_.insert(*snd);
+    }
+    std::vector<std::vector<size_t>> take() { return std::move(of_); }
+
+  private:
+    std::vector<std::vector<size_t>> of_;
+    std::vector<uint64_t> used_;  //!< gas limits given to each bucket; never above cap_
+    const uint64_t cap_;
+    std::unordered_set<evmc::address> left_out_;
+};
+
 //! Early reads of the flat state a block is certain to touch, on dedicated
 //! reader threads, one read transaction each. The engine thread queues reads
 //! twice -- the block-wide keys at decode, the senders once recovered -- and
@@ -346,18 +467,12 @@ class KeyPrefetch {
     }
 
     //! A thread inherits its creator's CPU mask, and the engine thread is pinned
-    //! when engine_cpu is set: the readers take the pool's CPUs (every CPU when
-    //! none are named) instead, so they never share the engine's core.
+    //! when engine_cpu is set: the readers take the pool's CPUs (the CPUs the
+    //! process was given, less the engine's, when none are named) instead, so
+    //! they never share the engine's core.
     void tune_thread() const {
 #ifdef __linux__
-        cpu_set_t set;
-        if (pool_cpus_.empty() || !parse_cpu_list(pool_cpus_, set)) {
-            CPU_ZERO(&set);
-            const long n = sysconf(_SC_NPROCESSORS_ONLN);
-            for (long c = 0; c < n && c < CPU_SETSIZE; ++c) {
-                if (c != engine_cpu_) CPU_SET(static_cast<size_t>(c), &set);
-            }
-        }
+        const cpu_set_t set = helper_cpus(pool_cpus_, engine_cpu_);
         (void)sched_setaffinity(0, sizeof(set), &set);
         if (nice_ > 0) (void)setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), nice_);
 #endif
@@ -375,11 +490,53 @@ class KeyPrefetch {
     std::atomic<size_t> keys_{0}, positions_{0};
 };
 
+//! Every thread that begins a read transaction keeps a slot in libmdbx's reader
+//! table until it exits (the environment is opened without MDBX_NOTLS). The
+//! pool's threads each take one on their first read and keep it for life, and
+//! the readers of the early key prefetch and of the pool's rounds are alive
+//! beside them. When the table is full begin_read() fails in whichever thread
+//! comes last: a worker skips its work without a word, and an engine thread
+//! answers SYNCING. So thread counts the table cannot hold are cut to ones it
+//! can, and the cut is logged, instead of failing block after block.
+void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
+    unsigned slots = 0;
+    if (auto rt = db.begin_read()) {
+        if (const MDBX_env* env = mdbx_txn_env(rt->raw())) (void)mdbx_env_get_maxreaders(env, &slots);
+    }
+    if (slots == 0) slots = db.options().max_readers;  // what was asked for; libmdbx rounds it up
+    // Persistent threads that are not ours: the engine and diff API workers (4 and
+    // 2 by default), main, the catch-up threads, the pool thread, and a few
+    // transient ones (a commit's, a pool round's).
+    constexpr unsigned kOthers = 32;
+    const unsigned room = slots > kOthers ? slots - kOthers : 0;
+    const unsigned pool = std::max({cfg.prewarm_threads, cfg.prefetch_threads, 2u});
+    if (pool + cfg.key_prefetch_threads + cfg.pool_prewarm_threads <= room) return;
+    const unsigned asked_pool = pool, asked_key = cfg.key_prefetch_threads, asked_rounds = cfg.pool_prewarm_threads;
+    cfg.key_prefetch_threads = std::min(cfg.key_prefetch_threads, room / 4);
+    cfg.pool_prewarm_threads = std::min(cfg.pool_prewarm_threads, room / 4);
+    const unsigned pool_room = std::max(room - cfg.key_prefetch_threads - cfg.pool_prewarm_threads, 2u);
+    cfg.prewarm_threads = std::min(cfg.prewarm_threads, pool_room);
+    cfg.prefetch_threads = std::min(cfg.prefetch_threads, pool_room);
+    sys_println(std::string{"{\"reader_budget\":{\"slots\":"} + std::to_string(slots) +
+                ",\"others\":" + std::to_string(kOthers) + ",\"asked\":{\"pool\":" + std::to_string(asked_pool) +
+                ",\"key_prefetch\":" + std::to_string(asked_key) + ",\"pool_rounds\":" + std::to_string(asked_rounds) +
+                "},\"using\":{\"prewarm\":" + std::to_string(cfg.prewarm_threads) +
+                ",\"prefetch\":" + std::to_string(cfg.prefetch_threads) +
+                ",\"key_prefetch\":" + std::to_string(cfg.key_prefetch_threads) +
+                ",\"pool_rounds\":" + std::to_string(cfg.pool_prewarm_threads) + "}}}");
+}
+
 }  // namespace
 
 
 BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
     : db_{db}, cfg_{std::move(cfg)}, shared_nodes_{cfg_.shared_node_cache_bytes} {
+#ifdef __linux__
+    // The mask threads of ours go back to when the engine thread's pin must not
+    // be inherited. Read here, before any of them has pinned itself.
+    (void)cpus::startup();
+#endif
+    fit_reader_budget(db_, cfg_);
     if (cfg_.keep_witness > 0 && cfg_.emit_witness) {
         witness_store_ = std::make_unique<WitnessStore>(cfg_.keep_witness, cfg_.witness_dir,
                                                         /*incremental=*/true);
@@ -458,7 +615,7 @@ void BlockPipeline::pool_loop_() {
         if (stop_.load()) break;
         if (executing_.load() || pool_ == nullptr || cfg_.chain == nullptr) continue;
         if (!window_open()) continue;
-        const HeadInfo head = head_;
+        const HeadInfo head = this->head();
         if (!budget_set || budget_head != head.number) {
             budget_set = true;
             budget_head = head.number;
@@ -506,16 +663,36 @@ void BlockPipeline::pool_loop_() {
 
             const unsigned W = std::max(2u, std::min<unsigned>(cfg_.pool_prewarm_threads,
                                                                static_cast<unsigned>(tmpl.transactions.size())));
-            std::vector<std::vector<size_t>> assign(W);
+            // The pool admits a transaction for what its sender can pay, not for
+            // what a block can hold, and a round cannot be interrupted inside a
+            // transaction: one that declares more gas than the head's limit is
+            // not run (the next block could not include it), and no worker is
+            // given more than that in all.
+            const SpecLimits lim = spec_limits(tmpl.header, tmpl.header.gas_limit, *cfg_.chain);
+            SpecBuckets buckets{W, lim.gas_cap};
             for (size_t i = 0; i < tmpl.transactions.size(); ++i) {
-                const auto& snd = tmpl.transactions[i].sender();
-                if (!snd) continue;
-                uint32_t h = 0;
-                std::memcpy(&h, snd->bytes + 16, 4);
-                assign[h % W].push_back(i);
+                const auto& tx = tmpl.transactions[i];
+                if (lim.admits(tx)) {
+                    buckets.place(i, tx);
+                } else {
+                    buckets.leave_out(tx);
+                }
             }
+            const std::vector<std::vector<size_t>> assign = buckets.take();
             std::atomic<size_t> positions{0};
             std::vector<std::thread> workers;
+            // The workers reference this frame's locals, so whatever started is
+            // joined on every way out of here -- a failed thread creation
+            // included, which would otherwise destroy joinable threads.
+            struct Joiner {
+                std::vector<std::thread>& v;
+                ~Joiner() {
+                    for (auto& w : v) {
+                        if (w.joinable()) w.join();
+                    }
+                }
+            } joiner{workers};
+            workers.reserve(W);
             for (unsigned t = 0; t < W; ++t) {
                 if (assign[t].empty()) continue;
                 workers.emplace_back([&, t] {
@@ -557,17 +734,18 @@ void BlockPipeline::pool_loop_() {
             // Only a round that ran to the end has warmed what it was given;
             // an interrupted one leaves the entries for the next round.
             if (executing_.load() || stop_.load()) {
-                pool_stats_.interrupted += 1;
+                pool_stats_.interrupted.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
             pool_->mark_warmed(entries, head.number);
             budget_left -= std::min(budget_left, entries.size());
             again = entries.size() == round_cap;
-            pool_stats_.rounds += 1;
-            pool_stats_.txs += entries.size();
-            pool_stats_.positions += positions.load();
-            pool_stats_.ms += static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t0).count());
+            pool_stats_.rounds.fetch_add(1, std::memory_order_relaxed);
+            pool_stats_.txs.fetch_add(entries.size(), std::memory_order_relaxed);
+            pool_stats_.positions.fetch_add(positions.load(), std::memory_order_relaxed);
+            pool_stats_.ms.fetch_add(static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t0).count()),
+                std::memory_order_relaxed);
         } catch (...) {
         }
     }
@@ -645,9 +823,7 @@ void BlockPipeline::refresh_head() {
     auto r = db_.begin_read();
     if (!r) return;
     const Meta m = db_.get_meta(*r);
-    head_.number = m.head;
-    head_.hash = m.head_hash;
-    head_.state_root = m.state_root;
+    set_head_(m.head, m.head_hash, m.state_root);
     // Every caller reaches here with no write in flight (sync() has joined the
     // commit thread, and the engine holds its mutex across unwind and apply), so
     // the head read here is the head this block will execute on. The cache keeps
@@ -658,16 +834,22 @@ void BlockPipeline::refresh_head() {
 BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
     Outcome out{};
 #ifdef __linux__
-    if (cfg_.engine_cpu >= 0) {
-        // Whichever server thread runs the block: pinned for the duration of
-        // its life, which is engine work only.
-        thread_local int pinned = -1;
-        if (pinned != cfg_.engine_cpu) {
-            cpu_set_t set;
-            CPU_ZERO(&set);
-            CPU_SET(static_cast<size_t>(cfg_.engine_cpu), &set);
-            if (sched_setaffinity(0, sizeof(set), &set) == 0) pinned = cfg_.engine_cpu;
+    // Whichever thread runs the block is pinned for the call, and has its own
+    // mask back after it. The pin used to stay for the thread's life, on the
+    // assumption that it does engine work only; the catch-up thread also applies
+    // diffs, and the reader threads that starts inherited the single CPU.
+    struct EnginePin {
+        cpu_set_t before;
+        bool active{false};
+        ~EnginePin() {
+            if (active) (void)sched_setaffinity(0, sizeof(before), &before);
         }
+    } engine_pin;
+    if (cfg_.engine_cpu >= 0 && sched_getaffinity(0, sizeof(engine_pin.before), &engine_pin.before) == 0) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(static_cast<size_t>(cfg_.engine_cpu), &set);
+        engine_pin.active = sched_setaffinity(0, sizeof(set), &set) == 0;
     }
 #endif
     executing_.store(true);
@@ -852,6 +1034,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         std::atomic<size_t> spec_tx_done{0};
         size_t spec_total = 0;
         std::atomic<size_t> spec_warmed{0};
+        // Set when the block is answered without the rest of the speculation:
+        // the workers stop at their next transaction.
+        std::atomic<bool> spec_cancel{false};
         unsigned spawned = 0;
         // Nodes the warming threads read go straight into the per-block
         // cache (sharded; no merge).
@@ -861,23 +1046,55 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // tagged it with the head this block executes on, and every reader here
         // opens its snapshot after that, so what they read and fill is that head.
         prefetch::SharedNodeCache* const shared = shared_nodes_.enabled() ? &shared_nodes_ : nullptr;
+        // The workers run before the payload has been validated, so only a block
+        // that can still be valid is speculated. Its header is judged first, by
+        // the check the serial pass makes before anything else: the workers build
+        // the EVM's block context from it, and the blob base fee in that context
+        // is a series that runs for as long as the excess blob gas lets it (minutes
+        // or more, when crafted), so no field of a header is used before it has
+        // passed. Then its transactions (see SpecLimits): one the serial pass
+        // would reject before executing anything gets the serial pass alone, at
+        // once. The limits come from the parent's header, which must be the one
+        // stored for the block's parent.
+        bool speculate = cfg_.prewarm_threads > 1 && block.transactions.size() >= 4 &&
+                         ancestors.back().number + 1 == block.header.number;
+        if (speculate) {
+            const auto header_rules = silkworm::protocol::rule_set_factory(*cfg_.chain);
+            speculate = header_rules != nullptr &&
+                        header_rules->validate_block_header(block.header, state, /*with_future_timestamp_check=*/false) ==
+                            silkworm::ValidationResult::kOk;
+        }
+        std::optional<SpecLimits> spec_lim;
+        if (speculate) {
+            spec_lim = spec_limits(block.header, ancestors.back().gas_limit, *cfg_.chain);
+            for (size_t i = 0; speculate && i < block.transactions.size(); ++i) {
+                speculate = spec_lim->admits(block.transactions[i]);
+            }
+        }
         // Per-transaction captures of the speculative pass, for the serial
         // pass to validate (shadow) or apply.
         std::optional<silkworm::ReuseTable> reuse_table;
-        if (cfg_.reuse_mode != 0 && !no_reuse_once_ && cfg_.prewarm_threads > 1 && block.transactions.size() >= 4) {
+        if (cfg_.reuse_mode != 0 && !no_reuse_once_ && speculate) {
             reuse_table.emplace(block.transactions.size(), cfg_.reuse_mode == 2 ? silkworm::ReuseTable::Mode::kApply
                                                                                 : silkworm::ReuseTable::Mode::kShadow);
         }
         // Declared after every local the workers touch, so that on any early
-        // exit it is destroyed -- joining them -- before those locals are.
+        // exit it is destroyed -- joining them -- before those locals are. An
+        // exit that finds them still running has no use for the rest of what
+        // they do: they are told to stop, rather than waited out.
         struct LauncherGuard {
             std::thread* t{nullptr};
-            ~LauncherGuard() { if (t != nullptr && t->joinable()) t->join(); }
+            std::atomic<bool>* cancel{nullptr};
+            ~LauncherGuard() {
+                if (t == nullptr || !t->joinable()) return;
+                if (cancel != nullptr) cancel->store(true);
+                t->join();
+            }
         } launcher_guard;
-        if (cfg_.prewarm_threads > 1 && block.transactions.size() >= 4) {
+        if (speculate) {
             const unsigned W = static_cast<unsigned>(
                 std::min<size_t>(cfg_.prewarm_threads, block.transactions.size()));
-            assign.assign(W, {});
+            SpecBuckets buckets{W, spec_lim->gas_cap};
             std::vector<evmc::bytes32> skip = std::move(skip_prewarm_);
             skip_prewarm_.clear();
             std::sort(skip.begin(), skip.end());
@@ -886,12 +1103,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                     std::binary_search(skip.begin(), skip.end(), block.transactions[i].hash())) {
                     continue;  // the pool already ran it on this head (and nothing is to be reused)
                 }
-                const auto& snd = block.transactions[i].sender();
-                if (!snd) continue;
-                uint32_t h = 0;
-                std::memcpy(&h, snd->bytes + 16, 4);
-                assign[h % W].push_back(i);
+                buckets.place(i, block.transactions[i]);
             }
+            assign = buckets.take();
             // Iteration 1 of the speed loop: a worker signals when its
             // transactions have run, then goes on to warm the trie paths of
             // what it touched. The real execution starts as soon as every
@@ -942,6 +1156,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                         if (!rs) return;
                         silkworm::ExecutionProcessor proc{block, *rs, st, *cfg_.chain};
                         for (const size_t i : assign[t]) {
+                            if (spec_cancel.load(std::memory_order_relaxed)) break;
                             silkworm::Receipt r;
                             if (reuse_table) proc.set_capture(&reuse_table->slot(i));
                             proc.execute_transaction(block.transactions[i], r);
@@ -949,6 +1164,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                             spec_tx_done.fetch_add(1, std::memory_order_relaxed);
                         }
                         done.fire();
+                        if (spec_cancel.load(std::memory_order_relaxed)) return;
                         std::vector<prefetch::PathJob> mine;
                         mine.reserve(rec.accounts().size() * 2);
                         for (const auto& [addr, ar] : rec.accounts()) {
@@ -966,17 +1182,24 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                             spec_jobs.insert(spec_jobs.end(), mine.begin(), mine.end());
                         }
                         size_t n = 0;
-                        for (const auto& j : mine) n += prefetch::warm_path(db_, *rt, j.first, j.second, nullptr, &node_cache, shared);
+                        for (const auto& j : mine) {
+                            if (spec_cancel.load(std::memory_order_relaxed)) break;
+                            n += prefetch::warm_path(db_, *rt, j.first, j.second, nullptr, &node_cache, shared);
+                        }
                         spec_warmed.fetch_add(n);
                     } catch (...) {
                         // Speculation only; nothing to recover.
                     }
                 }
             };
-            prewarm_launcher_ = std::thread([this, W, worker] { pool_threads_->parallel_for(W, worker); });
+            prewarm_launcher_ = std::thread([this, W, worker] {
+                leave_engine_cpu(cfg_.engine_cpu, cfg_.pool_cpus);  // not the engine's pin
+                pool_threads_->parallel_for(W, worker);
+            });
             // Every exit from this function must join the launcher: the
             // workers reference this frame's locals.
             launcher_guard.t = &prewarm_launcher_;
+            launcher_guard.cancel = &spec_cancel;
             // Released when every worker has run (the old barrier), or when
             // enough of the speculated transactions have, or at the cap: the
             // slowest worker's chain no longer sets the start of the serial
@@ -994,7 +1217,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 const size_t done_now = spec_tx_done.load(std::memory_order_relaxed);
                 out.spec_left = exec_done.load() < spawned && done_now < spec_total ? spec_total - done_now : 0;
             }
-            spec_warmed_ptr_ = &spec_warmed;
         }
         if (out.prewarm_ms == 0) out.prewarm_ms = ms_since(t_pre);
         // The speculative read set's trie paths are prefetched while the real
@@ -1038,6 +1260,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // block's: before any verdict, the block runs again from scratch
         // without reuse, and that run's answer is the answer.
         auto rerun_without_reuse = [&](const std::string& why) -> Outcome {
+            spec_cancel.store(true);  // this run's speculation is moot; the re-run speculates for itself
             if (prewarm_launcher_.joinable()) prewarm_launcher_.join();
             if (key_pf) {
                 key_pf->cancel();
@@ -1050,7 +1273,20 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             no_reuse_once_ = true;
             Outcome again = execute(std::move(block));
             no_reuse_once_ = false;
+            // The re-run has no ReuseTable, so its own outcome says nothing about
+            // reuse and the VALID line (which prints the reuse object only when
+            // reuse_used) would not show that this block fell back. The first run's
+            // figures are the ones that led here: they go with the flag.
+            again.reuse_used = true;
             again.reuse_fallback = true;
+            again.reuse_ready = out.reuse_ready;
+            again.reuse_valid = out.reuse_valid;
+            again.reuse_conflict = out.reuse_conflict;
+            again.reuse_mismatch = out.reuse_mismatch;
+            again.reuse_applied = out.reuse_applied;
+            again.reuse_wait_ms = out.reuse_wait_ms;
+            again.reuse_first_mismatch = out.reuse_first_mismatch;
+            again.reuse_top_conflicts = out.reuse_top_conflicts;
             return again;
         };
         if (err != silkworm::ValidationResult::kOk) {
@@ -1098,10 +1334,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.key_prefetch_positions = key_pf->positions();
         }
         out.prewarm_keys = spec_jobs.size();  // after the join: workers append under jobs_mu
-        if (spec_warmed_ptr_) {
-            out.prefetched += spec_warmed_ptr_->load();
-            spec_warmed_ptr_ = nullptr;
-        }
+        out.prefetched += spec_warmed.load();
         if (cfg_.prefetch_threads > 1) {
             std::vector<prefetch::PathJob> jobs;
             jobs.reserve(recorder_.accounts().size() * 2);
@@ -1176,13 +1409,21 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             return out;
         }
         if (!res.ok) {
-            if (shared_nodes_.enabled() && !no_reuse_once_) {
-                // A node the cross-block cache served that the database no
-                // longer holds fails the fold's hash check: drop the cache and
-                // run the block again from the database before any verdict.
+            // A node the cross-block cache served that the database no longer
+            // holds is not the node the fold asked for: either a position holds
+            // another node than the one its parent names (path_hash_bad, then
+            // the hash-keyed table answers) or, with no such table, nothing
+            // answers (missing_nodes). A root that merely differs from the
+            // header's, with every node found and every position as expected, is
+            // the payload's, not the cache's: it keeps the cache and is answered
+            // below, without a second execution.
+            if (shared_nodes_.enabled() && !no_reuse_once_ &&
+                (res.missing_nodes > 0 || state.node_source_stats().path_hash_bad > 0)) {
+                // Drop the cache and run the block again from the database
+                // before any verdict.
                 shared_nodes_.invalidate();
                 out = rerun_without_reuse(res.missing_nodes > 0 ? "missing nodes (node cache cleared)"
-                                                                : "state root (node cache cleared)");
+                                                                : "stale node (node cache cleared)");
                 return out;
             }
             if (reuse_table && reuse_table->stats.applied > 0) {
@@ -1277,34 +1518,61 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
 
         const uint64_t number = block.header.number;
         head_base_fee_lo_.store(static_cast<uint64_t>(block.header.base_fee_per_gas.value_or(0)));
-        head_.number = number;
-        head_.hash = block.header.hash();
-        head_.state_root = res.computed_root;
+        set_head_(number, block.header.hash(), res.computed_root);
 
         // Servable from VALID on, not from the commit: the RPC wants the witness
         // as soon as the block is valid. The commit path takes it back out if
         // the block does not land.
         const bool staged = witness_store_ && !wit.empty();
         const bool dump_due = staged && witness_store_->stage(number, std::move(wit));
+        // Until a commit has settled it, the staged witness is one of a block
+        // that has not landed: an exit in between (no thread to commit on, or a
+        // throw from the commit itself) takes it back out of the store, as a
+        // failed commit does, instead of serving it for a block the database
+        // does not have.
+        struct StagedWitness {
+            BlockPipeline& p;
+            uint64_t number;
+            bool armed;
+            ~StagedWitness() {
+                if (!armed) return;
+                try {
+                    p.settle_witness(number, true, false, false);
+                } catch (...) {
+                }
+            }
+        } staged_guard{*this, number, staged};
 
         if (cfg_.async_commit) {
             // VALID goes back now; the write set lands in the background. A
             // crash in between loses this block, which is what SAFE_NOSYNC
             // already allows: on restart the head is the parent and the CL
             // sends the block again.
-            commit_ = std::thread([this, ws = std::move(ws), number, staged, dump_due]() mutable {
-                lower_io_priority();
-                const auto r = commit_now(ws, number);
-                settle_witness(number, staged, dump_due, r.has_value());
-                if (!r) {
-                    commit_err_ = r.error();
-                    sys_println(std::string{"{\"commit_failed\":{\"block\":"} +
-                                std::to_string(number) + ",\"error\":\"" +
-                                to_string(r.error()) + "\"}}");
-                }
-            });
+            try {
+                commit_ = std::thread([this, ws = std::move(ws), number, staged, dump_due]() mutable {
+                    leave_engine_cpu(cfg_.engine_cpu, cfg_.pool_cpus);  // not the engine's pin
+                    lower_io_priority();
+                    const auto r = commit_now(ws, number);
+                    settle_witness(number, staged, dump_due, r.has_value());
+                    if (!r) {
+                        commit_err_ = r.error();
+                        sys_println(std::string{"{\"commit_failed\":{\"block\":"} +
+                                    std::to_string(number) + ",\"error\":\"" +
+                                    to_string(r.error()) + "\"}}");
+                    }
+                });
+            } catch (...) {
+                // No thread, so no commit: the block is not in the database, and
+                // head_ (moved on above) must say so. The CL sends it again.
+                refresh_head();
+                out.status = Outcome::Status::kInternalError;
+                out.internal = Error::kDbIo;
+                return out;
+            }
+            staged_guard.armed = false;  // the commit thread settles it
         } else {
             const auto r = commit_now(ws, number);
+            staged_guard.armed = false;
             settle_witness(number, staged, dump_due, r.has_value());
             if (!r) {
                 refresh_head();

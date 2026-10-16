@@ -17,7 +17,42 @@
 #include <thread>
 #include <vector>
 
+#ifdef __linux__
+#include <sched.h>
+#endif
+
 namespace zilkworm::host {
+
+//! A thread starts with the CPU mask of the thread that creates it, and the
+//! thread that executes blocks is pinned to one CPU when BlockPipeline's
+//! engine_cpu is set. Every thread it starts (the commit, the speculation
+//! launcher, the node-store worker of a witness, the thread that frees a
+//! dropped cache) would stay on that one core, beside the engine thread's next
+//! payload. Such a thread gives the mask back with restore_startup().
+namespace cpus {
+#ifdef __linux__
+//! The CPUs the process was started with (taskset, a cgroup's cpuset), as the
+//! first caller saw them: BlockPipeline's constructor, which runs before any
+//! thread of ours has pinned itself. Empty if the kernel would not say.
+inline const cpu_set_t& startup() {
+    static const cpu_set_t set = [] {
+        cpu_set_t s;
+        CPU_ZERO(&s);
+        if (sched_getaffinity(0, sizeof(s), &s) != 0) CPU_ZERO(&s);
+        return s;
+    }();
+    return set;
+}
+
+//! The calling thread goes back to the startup mask. Best effort.
+inline void restore_startup() noexcept {
+    const cpu_set_t& s = startup();
+    if (CPU_COUNT(&s) > 0) (void)sched_setaffinity(0, sizeof(s), &s);
+}
+#else
+inline void restore_startup() noexcept {}
+#endif
+}  // namespace cpus
 
 class ThreadPool {
   public:
