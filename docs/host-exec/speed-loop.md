@@ -186,3 +186,44 @@ hand; a read it misses is invisible to every check the node has (see
   by hand with `--reuse-fallback-every`), evmone's balance observations, the MFBD loader's
   ancestor decoding, and the MPHF builder's byte-identity with its predecessor (the
   2,000-case differential that justified iteration 27 lives only in a scratch directory).
+
+
+## Review of iterations 19-33 and the fixes (2026-10-16)
+
+The user asked for a review of the loop's changes before continuing. Six Sonnet
+reviewers (reuse soundness, pipeline concurrency, witness path, node cache,
+txpool/engine, guest fences) each finding checked by two Sonnet skeptics, then a
+completeness critic: 125 agents, **59 findings, 54 confirmed, 2 plausible, 3
+refuted** (3 critical, 7 high, 14 medium, 30 low). Seven Sonnet drafters fixed
+them in file-owned groups, each patch reviewed by another Sonnet agent; the two
+patches the reviewers rejected were fixed (by the reviewer, or here) before landing.
+
+| commit | what it fixes |
+|---|---|
+| `729155c1` (+ evmone `a5ceda0a`) | **critical**: a CREATE in a frame that later reverts left no trace in the diff, so a capture could be applied with a stale derived address and an incomplete witness (the creator's nonce is now an observation); **critical**: evmone's per-VM analysis cache skipped the code fetch on a hit, so a reused transaction's witness could miss bytecode; quadratic validation made linear; the guest fence that hid `available_gas()`/`apply_state_diff()`; shadow mode compares read sets too |
+| `43869479` | reuse soundness test: directed cases and pinned random blocks compare diff, receipts and the witness read set; fails 21 assertions on the pre-fix code, 10/10 mutants killed |
+| `b5d0c2c8` | witness store reorg-safe (unwinds erase, tombstones survive restarts), records with magic+CRC, length checks, an index, write errors; the MFBD loader accepts both ancestor encodings (the previous fix had broken legacy bundles) |
+| `a9c4424d` | pool admission overflow-safe and capped at the head's gas limit; sidecars verified and bounded; a use-after-free; heavy work off the pool lock; **getBlobsV2 serves the 128 cell proofs per blob or a single null** (Lighthouse logged ~10,000 'Error fetching or processing blobs from EL' a day; 0 since) |
+| `e1a1a585` | **critical**: speculation ran unvalidated transactions with attacker-chosen gas limits (one crafted payload could hang the node): the header is validated first (a crafted excessBlobGas made the blob price series run for minutes), transactions must pass the stateless checks, worker buckets are capped at the block gas limit; plus lifetimes, races, CPU-pin inheritance, the node cache freed off the engine thread |
+| `30aa5aff` | `payload_to_block` overload trap; checked CLI flags; the pool keeps a block's transactions until it is VALID (`stamp_block` before, `forget_included` after) |
+| `27e211eb` | node-cache tests; `check-guest-build.sh` compiles and links everything the zkVM guest compiles, without HOST_EXEC — it found the guest build **broken since the first loop** (`f0c72f14`: fold timers set fields that only exist with HOST_EXEC), fixed; docs |
+
+Reuse harness campaigns (the reviewer's block fuzz): 79 witness-gap blocks in
+600 k before the fixes, 0 after; on mainnet, shadow mode after the fixes: 0
+mismatches including read sets; every served witness still replays and matches.
+
+## The tail (2026-10-16)
+
+A 1,200-block window without restarts or builds (the 32-block windows above hid
+this): p50 104 ms, **p90 483, p99 2,910, max 10,397**; 20 % of blocks stalled
+(prefetch > 100 or prewarm > 150 ms); clean blocks 93 ms. A Sonnet agent sampled
+the drive, writeback and per-process IO for 25 minutes (`iostall/`): the stalls
+coincide with **drive-internal slow states** of the DRAM-less QLC NVMe, ~63 s
+every ~7.2 min, with reads ~10x slower (2.7-3.5 ms vs 0.3 ms) whatever the host
+writes (22 of 28 stalled blocks; 83 % of the blocks arriving inside such a state
+stalled, 8 % outside). Not kernel writeback, not Lighthouse. A stalled block is a
+normal cold-read count (600-5,000 reads) times the slow latency, so the levers
+are fewer cold reads per block (caches) and fewer device writes (fewer fold/GC
+episodes, if volume triggers them: ~3.3 GB was written between episodes); the
+real fix is a drive with DRAM or TLC. The witness self-check's 10 MB per block
+moved to tmpfs.
