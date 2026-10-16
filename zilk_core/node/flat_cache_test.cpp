@@ -40,15 +40,19 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <iostream>
 #include <map>
 #include <memory>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
@@ -1569,7 +1573,8 @@ TEST_CASE("DbHostBackend with the flat cache answers what it answers without, an
     c.bind(1, h32(1));
 
     Answers plain, cold, warm;
-    DbHostBackend::ReadStats cold_stats{}, warm_stats{};
+    DbHostBackend::ReadStats plain_stats{}, cold_stats{}, warm_stats{};
+    silkworm::BackendReads plain_reads, cold_reads, warm_reads;  // as the serial pass's meter takes them
     {
         auto rt = db->begin_read();
         REQUIRE(rt.has_value());
@@ -1577,6 +1582,8 @@ TEST_CASE("DbHostBackend with the flat cache answers what it answers without, an
         plain = ask(be, u);
         CHECK(be.read_stats().account_hits == 0);
         CHECK(be.read_stats().accounts == u.accounts.size());
+        plain_stats = be.read_stats();
+        plain_reads = be.backend_reads();
     }
     {
         const auto reader = c.reader();
@@ -1586,6 +1593,7 @@ TEST_CASE("DbHostBackend with the flat cache answers what it answers without, an
         be.set_flat_cache(reader);
         cold = ask(be, u);
         cold_stats = be.read_stats();
+        cold_reads = be.backend_reads();
     }
     {
         const auto reader = c.reader();
@@ -1595,6 +1603,7 @@ TEST_CASE("DbHostBackend with the flat cache answers what it answers without, an
         be.set_flat_cache(reader);
         warm = ask(be, u);
         warm_stats = be.read_stats();
+        warm_reads = be.backend_reads();
     }
     REQUIRE(plain.lines.size() == 4 + 4 * 3 + 2);
     CHECK(cold == plain);
@@ -1613,6 +1622,25 @@ TEST_CASE("DbHostBackend with the flat cache answers what it answers without, an
     CHECK(c.entries(Kind::kAccount) == 4);
     CHECK(c.entries(Kind::kSlot) == 12);
     CHECK(c.entries(Kind::kCode) == 1);
+
+    // The serial pass's meter takes the same counts per kind: the reads that reached the backend (hits and misses), the ones
+    // mdbx answered (the misses), and the time in all of them. A figure under another kind's name would show here.
+    using Reads = silkworm::BackendReads;
+    auto check_reads = [](const char* what, const silkworm::BackendReads& r, const DbHostBackend::ReadStats& s,
+                          const size_t calls[Reads::kKinds], const size_t from_db[Reads::kKinds]) {
+        INFO(what);
+        for (unsigned k = 0; k < Reads::kKinds; ++k) {
+            INFO("kind " << k);
+            CHECK(r.calls[k] == calls[k]);
+            CHECK(r.db[k] == from_db[k]);
+        }
+        CHECK(r.wait_ns == s.account_ns + s.slot_ns + s.code_ns);
+        CHECK(r.wait_ns > 0);
+    };
+    const size_t every[Reads::kKinds] = {4, 12, 2}, last_code[Reads::kKinds] = {0, 0, 1};
+    check_reads("without the cache", plain_reads, plain_stats, every, every);
+    check_reads("cold", cold_reads, cold_stats, every, every);
+    check_reads("warm", warm_reads, warm_stats, every, last_code);  // the body the database lacks is asked of mdbx again
 
     // A view handed out stays valid for the backend's life, whatever happens to the cache.
     {
@@ -2278,6 +2306,54 @@ silkworm::Block make_tx_block(const silkworm::BlockHeader& parent, std::vector<s
     return b;
 }
 
+//! What a block's serial-pass meter (Outcome::Micros::Serial) must say whatever the speculative workers did: nothing, if the
+//! meter is off or the block had no table of captures; else figures that agree with the block's reuse statistics, with
+//! each other (the laps cannot add up to more than the loop, which is inside the block, which is inside "exec") and with
+//! the database reads of the serial state (the laps' reads are some of them, and their time some of theirs). For a block that
+//! did not fall back: after a fallback the figures are the first run's and the rest of the outcome is the re-run's.
+void check_serial_meter(const BlockPipeline::Outcome& o, bool metered, size_t txs) {
+    const auto& s = o.us.ser;
+    INFO("serial meter " << (metered ? "on" : "off") << ", " << txs << " transactions, " << o.reuse_ready << " captures");
+    if (!metered || !o.reuse_used) {
+        CHECK(s.block == 0);
+        CHECK(s.loop == 0);
+        CHECK(s.marks == 0);
+        CHECK(s.mark_ns == 0);
+        CHECK(s.acc_keys == 0);
+        CHECK(s.reexec_n == 0);
+        CHECK(s.nocap_n == 0);
+        return;
+    }
+    CHECK(s.marks >= 2 * txs);  // a validate lap and a wait lap for every transaction
+    CHECK(s.mark_ns > 0);       // what a mark costs here, measured when the pipeline was made
+    CHECK(s.nocap_n + o.reuse_ready == txs);
+    CHECK(s.reexec_n == o.reuse_conflict);
+    if (o.reuse_ready > 0) CHECK(s.acc_keys > 0);
+    const uint64_t laps = uint64_t{s.validate} + s.wait + s.acc + s.slot + s.code + s.rebase + s.receipt + s.apply + s.drop +
+                          s.reexec + s.shadow + s.nocap;
+    CHECK(laps <= s.loop);
+    CHECK(s.loop <= s.block);
+    CHECK(s.block <= o.us.exec);
+    // Reads that reached the backend, and the time they took: the serial state's own counters hold all of them.
+    const uint64_t first = uint64_t{s.validate_first} + s.acc_first + s.slot_first + s.code_first + s.reexec_first + s.nocap_first;
+    const uint64_t mdbx = uint64_t{s.validate_mdbx} + s.acc_mdbx + s.slot_mdbx + s.code_mdbx + s.reexec_mdbx + s.nocap_mdbx;
+    const uint64_t db_reads = uint64_t{o.db_accounts} + o.db_slots + o.db_codes;
+    const uint64_t cache_reads = uint64_t{o.flat_main_acc_hits} + o.flat_main_slot_hits + o.flat_main_code_hits;
+    CHECK(mdbx <= first);
+    CHECK(mdbx <= db_reads);
+    CHECK(first <= db_reads + cache_reads);
+    // A loop of the check reads one kind of key, so its reads are bounded by that kind's: the database's reads of it for the
+    // whole block, and with the flat cache's hits for those that reached the backend.
+    CHECK(s.acc_mdbx <= o.db_accounts);
+    CHECK(s.slot_mdbx <= o.db_slots);
+    CHECK(s.code_mdbx <= o.db_codes);
+    CHECK(s.acc_first <= uint64_t{o.db_accounts} + o.flat_main_acc_hits);
+    CHECK(s.slot_first <= uint64_t{o.db_slots} + o.flat_main_slot_hits);
+    CHECK(s.code_first <= uint64_t{o.db_codes} + o.flat_main_code_hits);
+    const uint64_t waited = uint64_t{s.validate_db} + s.acc_db + s.slot_db + s.code_db + s.reexec_db + s.nocap_db;
+    CHECK(waited <= uint64_t{o.us.db_account} + o.us.db_slot + o.us.db_code + 2);  // each of those is cut to whole microseconds
+}
+
 //! A pipeline as the node runs it: speculative workers with reuse (and deltas), the early key prefetch, the witness,
 //! and optionally a pool whose pre-warm rounds run between blocks.
 struct TxRig {
@@ -2287,7 +2363,9 @@ struct TxRig {
     std::unique_ptr<TxPool> pool;  // before the pipeline: the pipeline's pool thread uses it
     std::unique_ptr<BlockPipeline> pipe;
 
-    TxRig(const char* tag, size_t flat_bytes, bool key_prefetch, bool with_pool, bool node_cache) : tmp{tag} {
+    TxRig(const char* tag, size_t flat_bytes, bool key_prefetch, bool with_pool, bool node_cache, bool serial_meter = true,
+          uint32_t fallback_every = 0)
+        : tmp{tag} {
         db = tmp.open();
         auto ws = make_ws(1, evmc::bytes32{}, evmc::bytes32{});
         ws.header = base_header();
@@ -2304,6 +2382,8 @@ struct TxRig {
         pc.prewarm_threads = 4;
         pc.reuse_mode = 2;
         pc.reuse_general_deltas = true;
+        pc.serial_meter = serial_meter;
+        pc.reuse_fallback_every = fallback_every;
         pc.key_prefetch_threads = key_prefetch ? 2 : 0;
         pc.flat_cache_bytes = flat_bytes;
         // The node runs with both caches: they share the unwind and diff hooks and the re-run branches.
@@ -2343,8 +2423,9 @@ struct TxRig {
     }
 };
 
-//! Two pipelines over the same chain, fed the same blocks: one with no cache at all, one with the flat cache and the
-//! trie-node cache both on, as the node runs.
+//! Two pipelines over the same chain, fed the same blocks: one with no cache at all (and the serial pass's meter off), one
+//! with the flat cache and the trie-node cache both on, as the node runs (the meter on): everything they produce must be
+//! the same, so the meter changes nothing either.
 struct TxPair {
     std::vector<Signer> signers;
     std::vector<evmc::address> recipients, universe;
@@ -2353,9 +2434,10 @@ struct TxPair {
     uint64_t number{1};
     size_t acc_hits{0}, serial_acc_hits{0}, applied{0}, node_hits{0};
 
-    TxPair(size_t flat_bytes, bool key_prefetch, bool with_pool)
-        : plain{"tx_plain", 0, key_prefetch, with_pool, /*node_cache=*/false},
-          cached{"tx_cached", flat_bytes, key_prefetch, with_pool, /*node_cache=*/true} {
+    //! `cached_fallback_every`: Config::reuse_fallback_every of the cached pipeline (test only; 0 = never).
+    TxPair(size_t flat_bytes, bool key_prefetch, bool with_pool, uint32_t cached_fallback_every = 0)
+        : plain{"tx_plain", 0, key_prefetch, with_pool, /*node_cache=*/false, /*serial_meter=*/false},
+          cached{"tx_cached", flat_bytes, key_prefetch, with_pool, /*node_cache=*/true, /*serial_meter=*/true, cached_fallback_every} {
         for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
         for (const auto& s : signers) universe.push_back(s.address);
         for (uint64_t i = 0; i < 12; ++i) {
@@ -2400,6 +2482,8 @@ struct TxPair {
         // A stale row would be caught by the re-run before a verdict, and would look like a VALID block.
         CHECK_FALSE(a.reuse_fallback);
         CHECK_FALSE(b.reuse_fallback);
+        check_serial_meter(a, /*metered=*/false, txs.size());
+        check_serial_meter(b, /*metered=*/true, txs.size());
         acc_hits += b.flat_acc_hits;
         serial_acc_hits += b.flat_main_acc_hits;
         applied += b.reuse_applied;
@@ -2482,4 +2566,146 @@ TEST_CASE("BlockPipeline with a pool: pre-warm rounds between blocks read and fi
         pair.cached.pool->on_block(included);
     }
     if (flat == kAmple) CHECK(pair.cached.pipe->pool_prewarm_stats().rounds >= 1);
+}
+
+namespace {
+
+//! The engine_newPayloadV3 request that carries `block` (a block of make_tx_block: no blobs, no beacon root).
+nlohmann::json new_payload_request(const silkworm::Block& block) {
+    using nlohmann::json;
+    auto quantity = [](uint64_t v) {
+        char buf[24];
+        std::snprintf(buf, sizeof buf, "0x%llx", static_cast<unsigned long long>(v));
+        return std::string{buf};
+    };
+    auto data = [](ByteView v) { return "0x" + silkworm::to_hex(v); };
+    const auto& h = block.header;
+    json txs = json::array();
+    for (const auto& tx : block.transactions) {
+        Bytes raw;
+        silkworm::rlp::encode(raw, tx, /*wrap_eip2718_into_string=*/false);
+        txs.push_back(data(raw));
+    }
+    json ws = json::array();
+    for (const auto& w : *block.withdrawals) {
+        ws.push_back({{"index", quantity(w.index)},
+                      {"validatorIndex", quantity(w.validator_index)},
+                      {"address", data(ByteView{w.address.bytes, sizeof w.address.bytes})},
+                      {"amount", quantity(w.amount)}});
+    }
+    std::string base_fee = intx::hex(*h.base_fee_per_gas);
+    if (base_fee.size() % 2 != 0) base_fee.insert(0, "0");
+    json payload{{"parentHash", data(ByteView{h.parent_hash.bytes, 32})},
+                 {"feeRecipient", data(ByteView{h.beneficiary.bytes, 20})},
+                 {"stateRoot", data(ByteView{h.state_root.bytes, 32})},
+                 {"receiptsRoot", data(ByteView{h.receipts_root.bytes, 32})},
+                 {"logsBloom", data(ByteView{h.logs_bloom.data(), h.logs_bloom.size()})},
+                 {"prevRandao", data(ByteView{h.prev_randao.bytes, 32})},
+                 {"blockNumber", quantity(h.number)},
+                 {"gasLimit", quantity(h.gas_limit)},
+                 {"gasUsed", quantity(h.gas_used)},
+                 {"timestamp", quantity(h.timestamp)},
+                 {"extraData", "0x"},
+                 {"baseFeePerGas", "0x" + base_fee},
+                 {"blockHash", data(ByteView{h.hash().bytes, 32})},
+                 {"transactions", std::move(txs)},
+                 {"withdrawals", std::move(ws)}};
+    return json{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "engine_newPayloadV3"},
+                {"params", json::array({std::move(payload), json::array()})}};
+}
+
+//! Whatever is written to std::cout while it lives (the node's log lines).
+class CoutCapture {
+  public:
+    CoutCapture() : old_{std::cout.rdbuf(buf_.rdbuf())} {}
+    ~CoutCapture() { std::cout.rdbuf(old_); }
+    CoutCapture(const CoutCapture&) = delete;
+    CoutCapture& operator=(const CoutCapture&) = delete;
+    std::string text() const { return buf_.str(); }
+
+  private:
+    std::ostringstream buf_;
+    std::streambuf* old_;
+};
+
+}  // namespace
+
+TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter at the end of its parts",
+          "[node][flatcache][pipeline][engine][meter]") {
+    // Nothing else covers the line: a missing comma or brace in it would only show in the node's log. A block with
+    // transactions goes through the Engine API over a pipeline as the node runs it (workers, reuse, the meter on),
+    // and the line it logs is parsed, in the order it was written. Once with the block run as it is, once with the
+    // pipeline made to fall back (Config::reuse_fallback_every, which falls back the blocks whose number it divides: the
+    // funding block is 2 and the block under test 3): the block is run again without its table, and the figures are
+    // those of the first run.
+    const uint32_t fallback_every = GENERATE(0u, 3u);
+    CAPTURE(fallback_every);
+    TxPair pair{kAmple, /*key_prefetch=*/false, /*with_pool=*/false, fallback_every};
+    std::mt19937_64 rng{99};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});
+
+    const auto txs = pair.random_txs(rng, 8);
+    const auto parent = pair.plain.header(pair.number);
+    const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));  // learns the root
+    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+    const silkworm::Block block = make_tx_block(parent, {}, txs, probe.state_root);
+
+    EngineApi api{*pair.cached.pipe, *pair.cached.db, pair.cached.chain};
+    std::string reply;
+    std::string log;
+    {
+        CoutCapture capture;
+        reply = api.handle(new_payload_request(block).dump());
+        log = capture.text();
+    }
+    const auto answer = nlohmann::json::parse(reply);
+    INFO("reply " << reply << "\nlog " << log);
+    REQUIRE(answer.contains("result"));
+    REQUIRE(answer["result"]["status"] == "VALID");
+
+    std::string line;
+    std::istringstream lines{log};
+    for (std::string l; std::getline(lines, l);) {
+        if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) line = l;
+    }
+    REQUIRE_FALSE(line.empty());
+    const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));  // keeps the order of the members
+
+    auto keys_of = [](const nlohmann::ordered_json& o) {
+        std::vector<std::string> keys;
+        for (auto it = o.begin(); it != o.end(); ++it) keys.push_back(it.key());
+        return keys;
+    };
+    // "us" and "majflt" stay the last two members of the line, "parts" the last of "us".
+    const auto top = keys_of(j);
+    REQUIRE(top.size() >= 2);
+    CHECK(top[top.size() - 2] == "us");
+    CHECK(top.back() == "majflt");
+    REQUIRE(j["us"].is_object());
+    CHECK(keys_of(j["us"]).back() == "parts");
+    // The meter's members follow the last of the parts that were there before, in the order serial_parts_json writes them.
+    const auto parts = keys_of(j["us"]["parts"]);
+    const auto commit = std::find(parts.begin(), parts.end(), "commit");
+    REQUIRE(commit != parts.end());
+    REQUIRE(std::next(commit) != parts.end());
+    CHECK(*std::next(commit) == "ser_block");
+    CHECK(parts.back() == "ser_mark_ns");
+    for (auto it = std::next(commit); it != parts.end(); ++it) CHECK(it->starts_with("ser_"));
+    for (const auto& k : parts) CHECK(std::count(parts.begin(), parts.end(), k) == 1);
+    // ...and say what the block did.
+    const auto& p = j["us"]["parts"];
+    for (const auto& k : parts) CHECK(p[k].is_number_unsigned());
+    REQUIRE(j.contains("reuse"));
+    CHECK(j["reuse"].contains("fallback") == (fallback_every != 0));
+    CHECK(p["ser_marks"].get<uint64_t>() >= 2 * txs.size());
+    CHECK(p["ser_mark_ns"].get<uint64_t>() > 0);  // measured when the pipeline was made
+    CHECK(p["ser_nocap_n"].get<uint64_t>() + j["reuse"]["ready"].get<uint64_t>() == txs.size());
+    CHECK(p["ser_reexec_n"] == j["reuse"]["conflict"]);
+    if (j["reuse"]["ready"].get<uint64_t>() > 0) CHECK(p["ser_acc_keys"].get<uint64_t>() > 0);
+    CHECK(p["ser_loop"].get<uint64_t>() <= p["ser_block"].get<uint64_t>());
+    // The serial pass is inside "exec" of its own run. After a fallback the figures are the first run's and "exec" is the
+    // re-run's (no speculation, warm caches: it can be the shorter), so the two are not comparable then.
+    if (fallback_every == 0) CHECK(p["ser_block"].get<uint64_t>() <= j["us"]["exec"].get<uint64_t>());
 }

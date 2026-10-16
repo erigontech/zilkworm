@@ -113,6 +113,58 @@ namespace {
 
 }  // namespace
 
+std::string serial_parts_json(const BlockPipeline::Outcome& out) {
+    const auto& s = out.us.ser;
+    std::string j;
+    auto put = [&j](const char* name, uint32_t v) {
+        j += ",\"ser_";
+        j += name;
+        j += "\":";
+        j += std::to_string(v);
+    };
+    // Microseconds first, then the counts (see Outcome::Micros::Serial).
+    put("block", s.block);
+    put("loop", s.loop);
+    put("validate", s.validate);
+    put("wait", s.wait);
+    put("acc", s.acc);
+    put("slot", s.slot);
+    put("code", s.code);
+    put("rebase", s.rebase);
+    put("receipt", s.receipt);
+    put("apply", s.apply);
+    put("drop", s.drop);
+    put("reexec", s.reexec);
+    put("shadow", s.shadow);
+    put("nocap", s.nocap);
+    put("validate_db", s.validate_db);
+    put("acc_db", s.acc_db);
+    put("slot_db", s.slot_db);
+    put("code_db", s.code_db);
+    put("reexec_db", s.reexec_db);
+    put("nocap_db", s.nocap_db);
+    put("acc_keys", s.acc_keys);
+    put("acc_first", s.acc_first);
+    put("acc_mdbx", s.acc_mdbx);
+    put("slot_keys", s.slot_keys);
+    put("slot_first", s.slot_first);
+    put("slot_mdbx", s.slot_mdbx);
+    put("code_keys", s.code_keys);
+    put("code_first", s.code_first);
+    put("code_mdbx", s.code_mdbx);
+    put("validate_first", s.validate_first);
+    put("validate_mdbx", s.validate_mdbx);
+    put("reexec_n", s.reexec_n);
+    put("reexec_first", s.reexec_first);
+    put("reexec_mdbx", s.reexec_mdbx);
+    put("nocap_n", s.nocap_n);
+    put("nocap_first", s.nocap_first);
+    put("nocap_mdbx", s.nocap_mdbx);
+    put("marks", s.marks);
+    put("mark_ns", s.mark_ns);
+    return j;
+}
+
 Result<Block> payload_to_block(const json& p,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
@@ -779,8 +831,12 @@ std::string EngineApi::handle(std::string_view body) {
                                 // "reap_inline" is 1 if this block's own had to be freed there and then
                                 // because the reaper was still busy; neither is in the sum. "parts" splits
                                 // sync, setup, prewarm, exec (waits on database reads), prefetch,
-                                // witness and tail; none of them is added to the sum. On a block that
-                                // fell back the stretches are the re-run's and pipeline covers both runs.
+                                // witness and tail; none of them is added to the sum. The "ser_*" members that
+                                // end it are the serial pass's meter (microseconds, and counts where the name says:
+                                // *_keys, *_first, *_mdbx, *_n, marks, mark_ns): where "exec" went, lap by lap, and what
+                                // each lap asked of the database (Outcome::Micros::Serial). On a block that
+                                // fell back the stretches are the re-run's and pipeline covers both runs;
+                                // the "ser_*" are those of the run that had the table.
                                 ",\"us\":{\"sync\":" + std::to_string(out.us.sync) +
                                 ",\"setup\":" + std::to_string(out.us.setup) +
                                 ",\"ancestors\":" + std::to_string(out.us.ancestors) +
@@ -826,6 +882,8 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"release\":" + std::to_string(out.us.release) +
                                 ",\"stage\":" + std::to_string(out.us.stage) +
                                 ",\"commit\":" + std::to_string(out.us.commit) +
+                                // The serial pass's meter, after the last of the parts: ",\"ser_*\":N" members.
+                                serial_parts_json(out) +
                                 "}}" +
                                 // "majflt": major page faults (ru_majflt) of the whole process in each
                                 // stretch, the cold reads of the mmap'd database. "rest" is what the

@@ -145,6 +145,81 @@ class FaultProbe {
     std::chrono::steady_clock::duration spent_{};
 };
 
+//! What the serial pass's meter reads of the serial state's backend (SerialStats::probe): the reads that reached it,
+//! and how long they took. DbHostBackend counts them already, and times each (the "db_*" figures), on the one thread
+//! that executes the serial pass; the meter takes the difference between two samples.
+silkworm::BackendReads serial_backend_reads(const void* backend) noexcept {
+    return static_cast<const DbHostBackend*>(backend)->backend_reads();
+}
+
+//! What one lap mark costs on this machine, in nanoseconds: marks in a row on a scratch table, against a probe that copies
+//! the counters as the node's does, the least of three runs. The VALID line carries it ("ser_mark_ns"), so that the cost of
+//! the meter is read off the line, not taken on faith.
+uint32_t measure_mark_ns() noexcept {
+    constexpr int kMarks = 2048;
+    const silkworm::BackendReads counters{};
+    uint64_t best = UINT64_MAX;
+    for (int rep = 0; rep < 3; ++rep) {
+        silkworm::SerialStats scratch;
+        scratch.probe = [](const void* c) noexcept { return *static_cast<const silkworm::BackendReads*>(c); };
+        scratch.probe_ctx = &counters;
+        silkworm::SerialLap lap{&scratch};
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kMarks; ++i) lap.mark(silkworm::SerialStats::kWait);
+        const auto ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        best = std::min<uint64_t>(best, ns / kMarks);
+    }
+    return static_cast<uint32_t>(std::min<uint64_t>(best, UINT32_MAX));
+}
+
+//! The meter's nanoseconds as the VALID line carries them (microseconds, never wrapping), and its counts.
+BlockPipeline::Outcome::Micros::Serial serial_figures(const silkworm::SerialStats& st) noexcept {
+    using Id = silkworm::SerialStats::Id;
+    using Reads = silkworm::BackendReads;
+    auto us = [](uint64_t ns) { return static_cast<uint32_t>(std::min<uint64_t>(ns / 1000, UINT32_MAX)); };
+    BlockPipeline::Outcome::Micros::Serial f;
+    f.block = us(st[Id::kBlock].ns);
+    f.loop = us(st[Id::kLoop].ns);
+    f.validate = us(st[Id::kValidate].ns);
+    f.wait = us(st[Id::kWait].ns);
+    f.acc = us(st[Id::kAcc].ns);
+    f.slot = us(st[Id::kSlot].ns);
+    f.code = us(st[Id::kCode].ns);
+    f.rebase = us(st[Id::kRebase].ns);
+    f.receipt = us(st[Id::kReceipt].ns);
+    f.apply = us(st[Id::kApply].ns);
+    f.drop = us(st[Id::kDrop].ns);
+    f.reexec = us(st[Id::kReexec].ns);
+    f.shadow = us(st[Id::kShadow].ns);
+    f.nocap = us(st[Id::kNocap].ns);
+    f.validate_db = us(st[Id::kValidate].wait_ns);
+    f.acc_db = us(st[Id::kAcc].wait_ns);
+    f.slot_db = us(st[Id::kSlot].wait_ns);
+    f.code_db = us(st[Id::kCode].wait_ns);
+    f.reexec_db = us(st[Id::kReexec].wait_ns);
+    f.nocap_db = us(st[Id::kNocap].wait_ns);
+    f.acc_keys = st.keys[Reads::kAccount];
+    f.acc_first = st[Id::kAcc].first_total();
+    f.acc_mdbx = st[Id::kAcc].db_total();
+    f.slot_keys = st.keys[Reads::kSlot];
+    f.slot_first = st[Id::kSlot].first_total();
+    f.slot_mdbx = st[Id::kSlot].db_total();
+    f.code_keys = st.keys[Reads::kCode];
+    f.code_first = st[Id::kCode].first_total();
+    f.code_mdbx = st[Id::kCode].db_total();
+    f.validate_first = st[Id::kValidate].first_total();
+    f.validate_mdbx = st[Id::kValidate].db_total();
+    f.reexec_n = st[Id::kReexec].n;
+    f.reexec_first = st[Id::kReexec].first_total();
+    f.reexec_mdbx = st[Id::kReexec].db_total();
+    f.nocap_n = st[Id::kNocap].n;
+    f.nocap_first = st[Id::kNocap].first_total();
+    f.nocap_mdbx = st[Id::kNocap].db_total();
+    for (unsigned i = 0; i < Id::kLaps; ++i) f.marks += st.phase[i].n;
+    return f;
+}
+
 //! One read of the early key prefetch. Flat reads (accounts, code, slots) run
 //! before any trie walk, each queue in `order`: the transaction that needs the
 //! key first (block-wide keys first), so the earliest reads the speculative
@@ -726,6 +801,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
             // No reaper: every block frees what it held on the spot.
         }
     }
+    if (cfg_.serial_meter) serial_mark_ns_ = measure_mark_ns();
     if (cfg_.keep_witness > 0 && cfg_.emit_witness) {
         witness_store_ = std::make_unique<WitnessStore>(cfg_.keep_witness, cfg_.witness_dir,
                                                         /*incremental=*/true);
@@ -1540,7 +1616,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // Step 5. check_state_root=false: the root check happens below, where
         // the sink is attached and the result is inspectable.
         auto& chain = held->chain.emplace(state, *cfg_.chain, cfg_.genesis);
-        if (reuse_table) chain.set_reuse(&*reuse_table);
+        if (reuse_table) {
+            chain.set_reuse(&*reuse_table);
+            reuse_table->serial_meter = cfg_.serial_meter;
+            reuse_table->ser.probe = &serial_backend_reads;
+            reuse_table->ser.probe_ctx = &backend;
+        }
         const auto err = chain.insert_block(block, /*check_state_root=*/false);
         // The serial pass has read what it needed. Whatever the readers still
         // queue is duplicate IO now, running beside the launcher-join wait.
@@ -1555,6 +1636,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.reuse_applied = rs.applied;
             out.reuse_wait_ms = static_cast<uint32_t>(reuse_table->waited_us / 1000);
             out.reuse_first_mismatch = rs.first_mismatch;
+            out.us.ser = serial_figures(reuse_table->ser);
+            out.us.ser.mark_ns = serial_mark_ns_;
             std::vector<std::pair<uint32_t, std::string>> top;
             for (const auto& [k, n] : rs.conflict_keys) top.emplace_back(n, k);
             std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -1598,6 +1681,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             again.reuse_wait_ms = out.reuse_wait_ms;
             again.reuse_first_mismatch = out.reuse_first_mismatch;
             again.reuse_top_conflicts = out.reuse_top_conflicts;
+            again.us.ser = out.us.ser;  // the serial pass that had the table, like the figures above
             return again;
         };
         // A stale flat row has no symptom of its own: it surfaces as a wrong nonce, a fee

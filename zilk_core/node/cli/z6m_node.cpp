@@ -410,6 +410,14 @@ void usage() {
         "                         \"coalesce\" on the next VALID line. Runs on the commit\n"
         "                         thread: about 1 ms and 10-20 MB, which the next block\n"
         "                         waits for when blocks come back to back (default off)\n"
+        "  --serial-meter <on|off>\n"
+        "                         meter the serial pass of a block that has captures\n"
+        "                         (--reuse-speculation shadow or on): the time of its\n"
+        "                         transaction loop lap by lap (validate, the capture's\n"
+        "                         read-set check, rebase, apply, re-execution) and what\n"
+        "                         each lap read from the database, as \"ser_*\" in\n"
+        "                         \"us\".\"parts\" on the VALID line. A few clock reads per\n"
+        "                         transaction (default on)\n"
         "  --sync-commit          commit each block before answering VALID, instead\n"
         "                         of on a background thread (the default); the txpool's\n"
         "                         sweep after each commit then runs before VALID too\n"
@@ -481,6 +489,7 @@ int main(int argc, char** argv) {
     bool sync_commit = false;
     bool coalesce_meter = false;
     bool no_reaper = false;
+    bool serial_meter = true;
     bool txpool_on = true;
     size_t txpool_max = 50000;
     bool verify_account_trie = false;
@@ -547,6 +556,12 @@ int main(int argc, char** argv) {
             if (v == "on") coalesce_meter = true;
             else if (v == "off") coalesce_meter = false;
             else { std::fprintf(stderr, "--coalesce-meter: on or off\n"); return 2; }
+        }
+        else if (a == "--serial-meter") {
+            const std::string v = next("--serial-meter");
+            if (v == "on") serial_meter = true;
+            else if (v == "off") serial_meter = false;
+            else { std::fprintf(stderr, "--serial-meter: on or off\n"); return 2; }
         }
         else if (a == "--sync-commit") sync_commit = true;
         else if (a == "--no-reaper") no_reaper = true;
@@ -773,6 +788,7 @@ int main(int argc, char** argv) {
     pc.async_commit = !sync_commit;
     pc.coalesce_meter = coalesce_meter;
     pc.reap_teardown = !no_reaper;
+    pc.serial_meter = serial_meter;
     std::optional<TxPool> txpool;
     if (txpool_on) {
         txpool.emplace(**db, TxPool::Config{.chain_id = chain_id, .max_txs = txpool_max, .max_per_sender = 64});

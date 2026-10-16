@@ -137,6 +137,177 @@ class CapturingStateView final : public evmone::state::StateView {
     TxCapture& cap_;
 };
 
+//! What the host backend (the database, behind the flat cache if there is one) has been asked so far, as the serial pass's
+//! meter samples it (SerialStats::probe). Cumulative over the block. A key reaches the backend once per block, on its first
+//! touch by the executing state: an account (an absent one too), a slot or a code. The state answers every later read of it
+//! itself.
+struct BackendReads {
+    enum Kind : unsigned { kAccount, kSlot, kCode, kKinds };
+    uint64_t calls[kKinds]{};  //!< reads that reached the backend, whoever answered them
+    uint64_t db[kKinds]{};     //!< of those, the ones the database answered (the flat cache missed, or there is none)
+    uint64_t wait_ns{0};       //!< time spent inside them
+};
+
+//! Where the serial pass spends its time, for one block (ReuseTable::ser): nanosecond totals and counts. Written by the
+//! serial pass alone and read by the pipeline after it; every figure is a sum over the block's transactions. Metering reads
+//! clocks and counters and nothing else: no decision of the serial pass depends on it.
+//!
+//! The pass is cut into *laps*, intervals that follow one another within the transaction loop and are closed by one clock
+//! read each (SerialLap::mark), so that the laps tile the loop: what they charge adds up to the loop's time, less what runs
+//! between the last mark of one transaction and the first of the next (a few instructions). A transaction passes through
+//!   validate -> wait -> acc -> slot -> code -> rebase -> receipt -> apply -> drop      a capture that held, applied
+//!   validate -> wait -> acc [-> slot] -> reexec                                        a capture that failed its check
+//!   validate -> wait -> nocap                                                          no capture
+//! (a capture that held, in shadow mode: ... -> rebase -> shadow -> drop). The three read loops of the check (acc, slot,
+//! code) are charged on every way out of them, so the part of a check that ran before it failed is charged to the loop it
+//! failed in (the string that names the failed observation is built there too). `reexec` includes the tally of that name in
+//! Stats::conflict_keys. `reexec`, `nocap` and `shadow` run a whole transaction, so they include its own apply: `apply` is
+//! the reuse path's alone. `drop` is the rebased diff's destruction. `loop` and `block` are not laps but frames around them:
+//! the transaction loop, and all of execute_block (the block-start and block-end system calls, the finalization and the
+//! receipts' root as well).
+//!
+//! A phase also carries what the backend did meanwhile (the owner of the state installs `probe`, which the serial pass calls on
+//! its own thread, once per lap; without one these stay 0): the reads that reached it, which are the keys the
+//! executing state had not seen before, and the time they took.
+//!
+//! Aligned to a cache line, so that what the serial pass writes for every lap shares no line with the table's own members,
+//! which the speculative workers read.
+struct alignas(64) SerialStats {
+    enum Id : unsigned {
+        kValidate,  //!< protocol::validate_transaction: reads the sender
+        kWait,      //!< finding the transaction's capture; in a pipelined pass, waiting for it
+        kAcc,       //!< the check's account loop (with its set-up)
+        kSlot,      //!< ... its slot loop
+        kCode,      //!< ... and the code reads it replays for the witness
+        kRebase,    //!< rebased_diff: the capture's diff, copied and moved onto the current balances and nonces
+        kReceipt,   //!< the capture's receipt moved into the block's
+        kApply,     //!< apply_state_diff of the rebased diff
+        kDrop,      //!< the rebased diff's destruction
+        kReexec,    //!< execute_transaction, the capture having failed its check
+        kShadow,    //!< shadow mode: execute_transaction and the comparison with the capture that held
+        kNocap,     //!< execute_transaction, no capture to try
+        kLaps,      //!< how many laps there are; the ids from here on are frames
+        kLoop = kLaps,
+        kBlock,
+        kIds
+    };
+    struct Phase {
+        uint64_t ns{0};       //!< time in the phase
+        uint64_t wait_ns{0};  //!< of it, inside the backend (BackendReads::wait_ns)
+        uint32_t n{0};        //!< how often the phase ran
+        uint32_t first[BackendReads::kKinds]{};  //!< reads that reached the backend during it
+        uint32_t db[BackendReads::kKinds]{};     //!< of those, answered by the database
+        uint32_t first_total() const noexcept { return first[0] + first[1] + first[2]; }
+        uint32_t db_total() const noexcept { return db[0] + db[1] + db[2]; }
+    };
+    Phase phase[kIds];
+    //! Keys the checks asked the state for, by kind: the loops' iterations, a failing check's up to the observation that
+    //! failed. A key the state already held cost no backend read (`first` counts those that did).
+    uint32_t keys[BackendReads::kKinds]{};
+    //! The backend's counters, if the owner of the state can give them: sampled at the edge of every lap.
+    BackendReads (*probe)(const void* ctx) noexcept = nullptr;
+    const void* probe_ctx{nullptr};
+
+    const Phase& operator[](Id i) const noexcept { return phase[i]; }
+    //! What the laps charge in all.
+    uint64_t laps_ns() const noexcept {
+        uint64_t sum = 0;
+        for (unsigned i = 0; i < kLaps; ++i) sum += phase[i].ns;
+        return sum;
+    }
+    BackendReads sample() const noexcept { return probe != nullptr ? probe(probe_ctx) : BackendReads{}; }
+};
+
+//! The chain of laps through the transaction loop (see SerialStats). Inert, down to the clock reads, without stats.
+class SerialLap {
+  public:
+    using Clock = std::chrono::steady_clock;
+
+    explicit SerialLap(SerialStats* s) noexcept : s_{s} {
+        if (s_ == nullptr) return;
+        start_ = last_ = Clock::now();
+        first_ = last_reads_ = s_->sample();
+    }
+    SerialLap(const SerialLap&) = delete;
+    SerialLap& operator=(const SerialLap&) = delete;
+
+    //! Closes the interval that began at the previous mark (or at the start) and charges it to `id`; `keys` more keys of
+    //! `kind` were asked for in it (the read loops of a check).
+    void mark(SerialStats::Id id, unsigned kind = BackendReads::kKinds, uint32_t keys = 0) noexcept {
+        if (s_ == nullptr) return;
+        const auto now = Clock::now();
+        const BackendReads reads = s_->sample();
+        charge(s_->phase[id], now - last_, last_reads_, reads);
+        if (kind < BackendReads::kKinds) s_->keys[kind] += keys;
+        last_ = now;
+        last_reads_ = reads;
+    }
+    //! Charges everything since the start to a frame.
+    void finish(SerialStats::Id frame) noexcept {
+        if (s_ == nullptr) return;
+        charge(s_->phase[frame], Clock::now() - start_, first_, s_->sample());
+    }
+
+  private:
+    static void charge(SerialStats::Phase& p, Clock::duration d, const BackendReads& before, const BackendReads& after) noexcept {
+        p.ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+        ++p.n;
+        p.wait_ns += after.wait_ns - before.wait_ns;
+        for (unsigned k = 0; k < BackendReads::kKinds; ++k) {
+            p.first[k] += static_cast<uint32_t>(after.calls[k] - before.calls[k]);
+            p.db[k] += static_cast<uint32_t>(after.db[k] - before.db[k]);
+        }
+    }
+    SerialStats* s_;
+    Clock::time_point start_{}, last_{};
+    BackendReads first_{}, last_reads_{};
+};
+
+//! A frame around a stretch of code (SerialStats::kBlock): charged when it ends, however it ends.
+class SerialFrame {
+  public:
+    SerialFrame(SerialStats* s, SerialStats::Id id) noexcept : lap_{s}, id_{id} {}
+    ~SerialFrame() { lap_.finish(id_); }
+    SerialFrame(const SerialFrame&) = delete;
+    SerialFrame& operator=(const SerialFrame&) = delete;
+
+  private:
+    SerialLap lap_;
+    SerialStats::Id id_;
+};
+
+//! The read loops of one check, one after the other: enter() closes the loop that was running (a lap) and opens the next,
+//! and so does the end of the object's life, so that a check that fails inside a loop still charges it.
+class SerialLoops {
+  public:
+    explicit SerialLoops(SerialLap* lap) noexcept : lap_{lap} {}
+    ~SerialLoops() { leave(); }
+    SerialLoops(const SerialLoops&) = delete;
+    SerialLoops& operator=(const SerialLoops&) = delete;
+
+    void enter(SerialStats::Id id, unsigned kind) noexcept {
+        leave();
+        id_ = id;
+        kind_ = kind;
+        keys_ = 0;
+        in_ = true;
+    }
+    //! One key asked for (before the state is asked).
+    void key() noexcept { ++keys_; }
+    void leave() noexcept {
+        if (!in_) return;
+        in_ = false;
+        if (lap_ != nullptr) lap_->mark(id_, kind_, keys_);
+    }
+
+  private:
+    SerialLap* lap_;
+    SerialStats::Id id_{SerialStats::kAcc};
+    unsigned kind_{BackendReads::kAccount};
+    uint32_t keys_{0};
+    bool in_{false};
+};
+
 //! One block's captures, filled by the speculative workers (one writer per
 //! transaction, published with release) and read by the serial pass.
 class ReuseTable {
@@ -210,6 +381,9 @@ class ReuseTable {
     uint64_t waited_us{0};  //!< serial side: total time spent in await
 
     Stats stats;  //!< written by the serial pass only
+    //! Meter the serial pass into `ser`. Off, execute_block reads no clock and no counter for it.
+    bool serial_meter{true};
+    SerialStats ser;  //!< written by the serial pass only, when `serial_meter` is on
 
   private:
     static constexpr uint8_t kNone = 0, kQueued = 1, kPublished = 2;

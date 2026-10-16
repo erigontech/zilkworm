@@ -88,8 +88,11 @@ class ExecutionProcessor {
     //! every answer is unchanged (the beneficiary's balance aside, unless it was
     //! observed); `cb_delta` then says whether its balance is to be rebased.
 #ifdef HOST_EXEC
-    bool capture_holds(const TxCapture& cap, const Transaction& txn, std::string* why = nullptr) const noexcept;
-    bool capture_holds_general(const TxCapture& cap, const Transaction& txn, std::string* why) const noexcept;
+    //! `lap`, if given, is the serial pass's meter: the read loops charge themselves to it (SerialStats).
+    bool capture_holds(const TxCapture& cap, const Transaction& txn, std::string* why = nullptr,
+                       SerialLap* lap = nullptr) const noexcept;
+    bool capture_holds_general(const TxCapture& cap, const Transaction& txn, std::string* why,
+                               SerialLap* lap) const noexcept;
     //! The diff `cap` would apply now: every modified account's nonce and
     //! balance rebased from what the speculative execution saw onto the
     //! current state (current + (left - seen)). Where a field was compared

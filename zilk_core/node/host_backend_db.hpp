@@ -9,6 +9,7 @@
 
 #include <chrono>
 
+#include <zilk_core/core/execution/tx_capture.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/prefetch.hpp>
 
@@ -52,6 +53,22 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         uint64_t account_ns{0}, slot_ns{0}, code_ns{0};
     };
     const ReadStats& read_stats() const noexcept { return reads_; }
+
+    //! The same counters as the serial pass's meter takes them (silkworm::SerialStats::probe), per kind: the reads that
+    //! reached this backend (the flat cache's hits and misses; all of them without a cache), the ones the database answered
+    //! (its misses), and the time spent in all of them.
+    ::silkworm::BackendReads backend_reads() const noexcept {
+        using Reads = ::silkworm::BackendReads;
+        Reads r;
+        r.calls[Reads::kAccount] = reads_.accounts + reads_.account_hits;
+        r.calls[Reads::kSlot] = reads_.slots + reads_.slot_hits;
+        r.calls[Reads::kCode] = reads_.codes + reads_.code_hits;
+        r.db[Reads::kAccount] = reads_.accounts;
+        r.db[Reads::kSlot] = reads_.slots;
+        r.db[Reads::kCode] = reads_.codes;
+        r.wait_ns = reads_.account_ns + reads_.slot_ns + reads_.code_ns;
+        return r;
+    }
 
     //! Rows execution reads are asked of this cache first, and what mdbx answers
     //! for the ones it lacks is offered to it. A hit is the answer mdbx would give

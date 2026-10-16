@@ -11,6 +11,8 @@
 #include <atomic>
 #include <filesystem>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -233,4 +235,55 @@ TEST_CASE("engine_getPayloadBodies answers nulls for unknown blocks and cuts the
     CHECK(f.call("engine_getPayloadBodiesByRangeV1", json::array({"0x1", "0x0"}))["error"]["code"] == -32602);
     CHECK(f.call("engine_getPayloadBodiesByRangeV1", json::array({"0x1", "0x401"}))["error"]["code"] == -38004);
     CHECK(f.call("engine_getPayloadBodiesByHashV1", json::array())["error"]["code"] == -32602);
+}
+
+TEST_CASE("The serial pass's meter is written as the tail of the VALID line's parts, each figure under its own name",
+          "[node][engine][meter]") {
+    BlockPipeline::Outcome out;
+    auto& s = out.us.ser;
+    // Every figure gets a value of its own, so that one written under another's name, or twice, or not at all, shows.
+    const std::vector<std::pair<std::string, uint32_t*>> fields = {
+        {"block", &s.block},       {"loop", &s.loop},         {"validate", &s.validate},   {"wait", &s.wait},
+        {"acc", &s.acc},           {"slot", &s.slot},         {"code", &s.code},           {"rebase", &s.rebase},
+        {"receipt", &s.receipt},   {"apply", &s.apply},       {"drop", &s.drop},           {"reexec", &s.reexec},
+        {"shadow", &s.shadow},     {"nocap", &s.nocap},       {"validate_db", &s.validate_db}, {"acc_db", &s.acc_db},
+        {"slot_db", &s.slot_db},   {"code_db", &s.code_db},   {"reexec_db", &s.reexec_db}, {"nocap_db", &s.nocap_db},
+        {"acc_keys", &s.acc_keys}, {"acc_first", &s.acc_first}, {"acc_mdbx", &s.acc_mdbx},
+        {"slot_keys", &s.slot_keys}, {"slot_first", &s.slot_first}, {"slot_mdbx", &s.slot_mdbx},
+        {"code_keys", &s.code_keys}, {"code_first", &s.code_first}, {"code_mdbx", &s.code_mdbx},
+        {"validate_first", &s.validate_first}, {"validate_mdbx", &s.validate_mdbx},
+        {"reexec_n", &s.reexec_n}, {"reexec_first", &s.reexec_first}, {"reexec_mdbx", &s.reexec_mdbx},
+        {"nocap_n", &s.nocap_n},   {"nocap_first", &s.nocap_first}, {"nocap_mdbx", &s.nocap_mdbx}, {"marks", &s.marks},
+        {"mark_ns", &s.mark_ns},
+    };
+    SECTION("an empty outcome: every member there, all zero") {
+        const std::string tail = serial_parts_json(out);
+        REQUIRE(tail.starts_with(",\"ser_block\":0,"));
+        const json parts = json::parse("{" + tail.substr(1) + "}");  // the caller supplies the braces
+        CHECK(parts.size() == fields.size());
+        for (const auto& [name, field] : fields) {
+            INFO("ser_" << name);
+            REQUIRE(parts.contains("ser_" + name));
+            CHECK(parts["ser_" + name] == 0);
+        }
+    }
+    SECTION("distinct figures, written in the order they are declared, the last being the cost of a mark") {
+        uint32_t next = 1000;
+        for (const auto& f : fields) *f.second = next++;
+        s.acc = 4'000'000'000u;  // the largest a figure can be
+        const std::string tail = serial_parts_json(out);
+        const json parts = json::parse("{" + tail.substr(1) + "}");
+        CHECK(parts.size() == fields.size());
+        for (const auto& [name, field] : fields) {
+            INFO("ser_" + name);
+            REQUIRE(parts.contains("ser_" + name));
+            CHECK(parts["ser_" + name] == *field);
+        }
+        CHECK(tail.ends_with("\"ser_mark_ns\":" + std::to_string(s.mark_ns)));
+        // In a line they are the last members of "parts": the member before them and the braces that close it are the caller's.
+        const std::string line = "{\"parts\":{\"commit\":7" + tail + "}}";
+        const json whole = json::parse(line);
+        CHECK(whole["parts"]["commit"] == 7);
+        CHECK(whole["parts"].size() == fields.size() + 1);
+    }
 }

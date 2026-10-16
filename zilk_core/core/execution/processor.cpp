@@ -283,8 +283,9 @@ namespace {
     };
 }  // namespace
 
-bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& txn, std::string* why) const noexcept {
-    if (reuse_ != nullptr && reuse_->general_deltas) return capture_holds_general(cap, txn, why);
+bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& txn, std::string* why,
+                                       SerialLap* lap) const noexcept {
+    if (reuse_ != nullptr && reuse_->general_deltas) return capture_holds_general(cap, txn, why, lap);
     auto fail = [&](char kind, const evmc::address& a, const char* field) noexcept {
         if (why != nullptr) {
             try {
@@ -309,7 +310,10 @@ bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& 
     // the beneficiary's: such transactions compare it like any other read.
     bool cb_delta = !cap.coinbase_balance_read && txn.sender() != cb && txn.authorizations.empty();
     bool cb_seen = false;
+    SerialLoops loops{lap};  // charges the loop a return leaves, too
+    loops.enter(SerialStats::kAcc, BackendReads::kAccount);
     for (const auto& r : cap.accounts) {
+        loops.key();
         const auto now = view.get_account(r.addr);
         if (now.has_value() != r.value.has_value()) return fail('A', r.addr, "exists");
         if (!now) continue;
@@ -334,17 +338,23 @@ bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& 
         if (now->nonce != r.value->nonce) return fail('A', r.addr, r.addr == cb ? "nonce(cb)" : "nonce");
         if (now->balance != r.value->balance) return fail('A', r.addr, r.addr == cb ? "balance(cb)" : "balance");
     }
+    loops.enter(SerialStats::kSlot, BackendReads::kSlot);
     for (const auto& s : cap.slots) {
+        loops.key();
         if (view.get_storage(s.addr, s.key) != s.value) return fail('S', s.addr, "slot");
     }
     // The bytecode itself follows from the code hash compared above; read it
     // anyway, so the witness records it exactly as an execution would.
-    for (const auto& a : cap.codes) (void)direct_.read_code(a);
+    loops.enter(SerialStats::kCode, BackendReads::kCode);
+    for (const auto& a : cap.codes) {
+        loops.key();
+        (void)direct_.read_code(a);
+    }
     return true;
 }
 
-bool ExecutionProcessor::capture_holds_general(const TxCapture& cap, const Transaction& txn,
-                                               std::string* why) const noexcept {
+bool ExecutionProcessor::capture_holds_general(const TxCapture& cap, const Transaction& txn, std::string* why,
+                                               SerialLap* lap) const noexcept {
     auto fail = [&](char kind, const evmc::address& a, const char* field) noexcept {
         if (why != nullptr) {
             try {
@@ -388,7 +398,10 @@ bool ExecutionProcessor::capture_holds_general(const TxCapture& cap, const Trans
         const auto* m = modified->find(a);
         return m != nullptr && m->nonce != seen;
     };
+    SerialLoops loops{lap};  // charges the loop a return leaves, too
+    loops.enter(SerialStats::kAcc, BackendReads::kAccount);
     for (const auto& r : cap.accounts) {
+        loops.key();
         const auto now = view.get_account(r.addr);
         if (now.has_value() != r.value.has_value()) return fail('A', r.addr, "exists");
         if (!now) continue;
@@ -431,10 +444,16 @@ bool ExecutionProcessor::capture_holds_general(const TxCapture& cap, const Trans
             }
         }
     }
+    loops.enter(SerialStats::kSlot, BackendReads::kSlot);
     for (const auto& s : cap.slots) {
+        loops.key();
         if (view.get_storage(s.addr, s.key) != s.value) return fail('S', s.addr, "slot");
     }
-    for (const auto& a : cap.codes) (void)direct_.read_code(a);
+    loops.enter(SerialStats::kCode, BackendReads::kCode);
+    for (const auto& a : cap.codes) {
+        loops.key();
+        (void)direct_.read_code(a);
+    }
     return true;
 }
 
@@ -561,6 +580,12 @@ void ExecutionProcessor::apply_state_diff(const evmone::state::StateDiff& diff) 
 
 ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipts) noexcept {
     const evmc_revision rev{revision()};
+#ifdef HOST_EXEC
+    // The serial pass's meter (SerialStats): clock reads and counters, nothing the pass decides on. Without a table, or
+    // with the meter off, `ser` is null and every call below is a test of it.
+    SerialStats* const ser = reuse_ != nullptr && reuse_->serial_meter ? &reuse_->ser : nullptr;
+    const SerialFrame block_frame{ser, SerialStats::kBlock};
+#endif
     rule_set_.initialize(block_, direct_);
 
     // Block-start system calls (EIP-4788 beacon roots, EIP-2935 history storage)
@@ -591,6 +616,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
 
 #ifdef HOST_EXEC
     size_t tx_index = 0;
+    SerialLap lap{ser};  // the laps of the loop, each closed by a mark
 #endif
     for (const auto& txn : block_.transactions) {
         if (rev >= EVMC_AMSTERDAM) {
@@ -613,24 +639,31 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             return err;
         }
 #ifdef HOST_EXEC
+        lap.mark(SerialStats::kValidate);
         TxCapture* spec = reuse_ == nullptr ? nullptr
                           : reuse_->pipelined ? reuse_->await(tx_index, std::chrono::milliseconds(50))
                                               : reuse_->ready(tx_index);
+        lap.mark(SerialStats::kWait);
         bool done = false;
         if (spec != nullptr) {
             ++reuse_->stats.ready;
             std::string why;
-            if (!capture_holds(*spec, txn, &why)) {
+            bool held = false;
+            if (!capture_holds(*spec, txn, &why, &lap)) {
                 ++reuse_->stats.conflict;
                 if (!why.empty()) ++reuse_->stats.conflict_keys[why];
             } else {
+                held = true;
                 ++reuse_->stats.valid;
                 auto diff = rebased_diff(*spec);
+                lap.mark(SerialStats::kRebase);
                 if (reuse_->mode() == ReuseTable::Mode::kApply) {
                     cumulative_gas_used_ += spec->gas_used;
                     *receipt_it = std::move(spec->receipt);
                     receipt_it->cumulative_gas_used = cumulative_gas_used_;
+                    lap.mark(SerialStats::kReceipt);
                     apply_state_diff(diff);
+                    lap.mark(SerialStats::kApply);
                     ++reuse_->stats.applied;
                     done = true;
                 } else {
@@ -650,17 +683,25 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                                 "tx " + std::to_string(tx_index) + ": " + (differs.empty() ? reads : differs);
                         }
                     }
+                    lap.mark(SerialStats::kShadow);
                     done = true;
                 }
             }
+            if (held) lap.mark(SerialStats::kDrop);  // the rebased diff is gone
         }
-        if (!done) execute_transaction(txn, *receipt_it);
+        if (!done) {
+            execute_transaction(txn, *receipt_it);
+            lap.mark(spec != nullptr ? SerialStats::kReexec : SerialStats::kNocap);
+        }
         ++tx_index;
 #else
         execute_transaction(txn, *receipt_it);
 #endif
         ++receipt_it;
     }
+#ifdef HOST_EXEC
+    lap.finish(SerialStats::kLoop);
+#endif
 
     direct_.clear_touched();
 

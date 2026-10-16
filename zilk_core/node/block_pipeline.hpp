@@ -127,6 +127,40 @@ class BlockPipeline {
             //! objects were freed on the spot although there is a reaper, because it was still busy with
             //! two blocks' worth (that block's teardown is then the old cost).
             uint32_t reap{0}, reap_inline{0};
+            //! The serial pass's meter (ReuseTable::ser, see SerialStats), which says where the time of "exec" went: the
+            //! transaction loop, cut into laps, and what each lap asked of the host backend. Microseconds, and counts
+            //! where the name says (*_keys, *_first, *_mdbx, *_n). Not part of the sum of stretches. All 0 for a block
+            //! with no reuse table (fewer than 4 transactions, no speculation, reuse off) or with the meter off; on a
+            //! block that fell back, the first run's, the one that had the table, as the "reuse" figures are.
+            //!   block, loop   execute_block, and its transaction loop; the laps tile the loop
+            //!   validate      protocol::validate_transaction, which reads the sender
+            //!   wait          finding the capture (in a pipelined pass, waiting for it)
+            //!   acc/slot/code the capture's read-set check: account loop, slot loop, replay of the code reads
+            //!   rebase        rebased_diff: the diff copied and moved onto the current balances
+            //!   receipt       the capture's receipt moved into the block's; apply  apply_state_diff of the diff
+            //!   drop          the rebased diff's destruction
+            //!   reexec        a transaction whose capture failed its check, executed (with the conflict's bookkeeping)
+            //!   nocap         a transaction with no capture, executed;  shadow  shadow mode: executed and compared
+            //! `*_db` is the part of a lap spent inside the host backend's reads, `*_first` the reads that reached the
+            //! backend (the first touch of an account, slot or code by the serial state, which holds every key it has
+            //! seen), `*_mdbx` those of them the database answered (the flat cache missed or is off), `*_keys` the keys
+            //! the checks asked the state for (a failing check's up to the observation that failed).
+            struct Serial {
+                uint32_t block{0}, loop{0};
+                uint32_t validate{0}, wait{0}, acc{0}, slot{0}, code{0}, rebase{0}, receipt{0}, apply{0}, drop{0},
+                         reexec{0}, shadow{0}, nocap{0};
+                uint32_t validate_db{0}, acc_db{0}, slot_db{0}, code_db{0}, reexec_db{0}, nocap_db{0};
+                uint32_t acc_keys{0}, acc_first{0}, acc_mdbx{0};
+                uint32_t slot_keys{0}, slot_first{0}, slot_mdbx{0};
+                uint32_t code_keys{0}, code_first{0}, code_mdbx{0};
+                uint32_t validate_first{0}, validate_mdbx{0};
+                uint32_t reexec_n{0}, reexec_first{0}, reexec_mdbx{0};
+                uint32_t nocap_n{0}, nocap_first{0}, nocap_mdbx{0};
+                //! The meter's own cost: laps marked, and what one mark costs on this machine in nanoseconds (measured once,
+                //! when the pipeline is made: a clock read, the probe and the charge). Each lap holds about one mark's
+                //! worth of it, which is all a lap as short as `wait` or `receipt` is.
+                uint32_t marks{0}, mark_ns{0};
+            } ser;
 
             uint64_t phases() const noexcept {
                 return uint64_t{sync} + setup + ancestors + senders + pool_note + prewarm + exec + prefetch +
@@ -362,6 +396,10 @@ class BlockPipeline {
         //! fell back, and one that finds the thread still busy with two blocks' worth free theirs on the
         //! spot, as before. false: always on the spot.
         bool reap_teardown{true};
+        //! Meter the serial pass (ReuseTable::ser): per block, nanosecond totals of its laps and counts of the keys it
+        //! reads, which ride the VALID line as "ser_*" in "us"."parts". A handful of clock reads per transaction (the
+        //! line says what a mark costs: ser_mark_ns), on by default; off, the serial pass reads no clock for it.
+        bool serial_meter{true};
     };
 
     BlockPipeline(HostDb& db, Config cfg);
@@ -489,6 +527,8 @@ class BlockPipeline {
     //! The write-coalescing meter's tables. Written by the thread that commits, after a commit has landed; read by
     //! execute() once it has joined that thread (the report is also under a lock of its own).
     WriteCoalescingMeter coalesce_;
+    //! What one lap mark of the serial pass's meter costs here, measured when the pipeline is made (0: meter off).
+    uint32_t serial_mark_ns_{0};
 
     //! Commit one write set in the calling thread; records timing.
     Result<void> commit_now(const BlockWriteSet& ws, uint64_t number);

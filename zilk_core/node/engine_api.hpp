@@ -60,6 +60,11 @@ Result<Block> payload_to_block(std::string_view, const std::optional<evmc::bytes
 Result<Block> payload_to_block(const char*, const std::optional<evmc::bytes32>&,
                                const std::optional<evmc::bytes32>&, evmc::bytes32&) = delete;
 
+//! The serial pass's meter (Outcome::Micros::Serial) as the last members of the VALID line's "us"."parts" object: a
+//! comma, then `"ser_block":N,"ser_loop":N,...` and nothing else; the caller closes the object. A function of its own
+//! so that a test can parse what it makes.
+std::string serial_parts_json(const BlockPipeline::Outcome& out);
+
 class EngineApi {
   public:
     EngineApi(BlockPipeline& pipe, HostDb& db, const ChainConfig& chain)

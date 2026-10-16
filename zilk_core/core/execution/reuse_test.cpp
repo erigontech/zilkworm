@@ -34,9 +34,14 @@
 // (without the nonce and code-read observations, and without the read-set comparison of shadow mode)
 // the directed cases for them and the pinned blocks fail, which is what they are for.
 //
+// The serial pass's meter (ReuseTable::ser, which is on by default) rides every run here: each block's figures are held to
+// what the pass did (counts that add up to the table's statistics, laps that tile the transaction loop, reads that reached
+// the backend that add up to the witness) over a counting backend, and a pass with the meter off must give the same results,
+// the same statistics and no figure at all.
+//
 // Only the public interface of ExecutionProcessor is used, so what is tested is what the node runs.
 //
-// Run: zilkworm.tests "[reuse]"  (the directed cases alone: "[directed]", the random blocks: "[campaign]").
+// Run: zilkworm.tests "[reuse]"  (the directed cases alone: "[directed]", the random blocks: "[campaign]", the meter: "[meter]").
 // The campaign is sized to run in a few seconds; a longer one is a bigger `count` in its table.
 
 #include <catch2/catch_test_macros.hpp>
@@ -81,12 +86,14 @@ namespace {
 using evmc::address;
 using evmc::bytes32;
 using intx::uint256;
+using silkworm::BackendReads;
 using silkworm::Block;
 using silkworm::Bytes;
 using silkworm::ByteView;
 using silkworm::ExecutionProcessor;
 using silkworm::Receipt;
 using silkworm::ReuseTable;
+using silkworm::SerialStats;
 using silkworm::Transaction;
 using silkworm::TxCapture;
 using silkworm::ValidationResult;
@@ -276,6 +283,41 @@ class MemBackend final : public zilkworm::HostBackend {
     std::map<bytes32, const Bytes*> codes_;
 };
 
+//! A backend that counts what it is asked, pretends each read took 1 us, and that the database answered every other one
+//! (the flat cache the rest): the serial pass's meter reads these counters as it reads DbHostBackend::ReadStats in the node.
+class CountingBackend final : public zilkworm::HostBackend {
+  public:
+    static constexpr uint64_t kReadNs = 1000;
+
+    explicit CountingBackend(const zilkworm::HostBackend& inner) : inner_{inner} {}
+
+    bool get_account(const address& a, zilkworm::Account& out) const noexcept override {
+        count(BackendReads::kAccount);
+        return inner_.get_account(a, out);
+    }
+    bool get_storage(const address& a, const bytes32& key, bytes32& out) const noexcept override {
+        count(BackendReads::kSlot);
+        return inner_.get_storage(a, key, out);
+    }
+    ByteView get_code(const bytes32& hash) const noexcept override {
+        count(BackendReads::kCode);
+        return inner_.get_code(hash);
+    }
+    std::optional<ByteView> get_node(const bytes32& hash) const noexcept override { return inner_.get_node(hash); }
+
+    const BackendReads& reads() const noexcept { return reads_; }
+    //! SerialStats::probe.
+    static BackendReads probe(const void* self) noexcept { return static_cast<const CountingBackend*>(self)->reads_; }
+
+  private:
+    void count(unsigned kind) const noexcept {
+        if (++reads_.calls[kind] % 2 == 1) ++reads_.db[kind];
+        reads_.wait_ns += kReadNs;
+    }
+    const zilkworm::HostBackend& inner_;
+    mutable BackendReads reads_;
+};
+
 //! What an execution asked its backend for: the witness it leaves.
 struct ReadSet final : zilkworm::WitnessSink {
     std::set<address> accounts;  // present
@@ -293,7 +335,7 @@ struct ReadSet final : zilkworm::WitnessSink {
 //! One execution environment: a DirectState over the backend, recording into its own ReadSet.
 class Env {
   public:
-    explicit Env(const MemBackend& backend)
+    explicit Env(const zilkworm::HostBackend& backend)
         : blob_{DirectState::build_blob_from_accounts({}, {}, {})},
           state_{std::span<uint8_t>{blob_.data(), blob_.size()}} {
         REQUIRE(state_.sanitize());
@@ -392,15 +434,23 @@ Block make_block(const Scenario& sc, const Seal& seal) {
 struct Run {
     ValidationResult err{ValidationResult::kOk};
     std::vector<Receipt> receipts;
+    std::unique_ptr<CountingBackend> backend;  // before env: the state refers to it
     std::unique_ptr<Env> env;
+    BackendReads reads;  //!< what the state asked the backend for, all of execute_block
 };
 
 Run run_block(const MemBackend& backend, const Block& block, silkworm::protocol::RuleSet& rules, ReuseTable* reuse) {
     Run run;
-    run.env = std::make_unique<Env>(backend);
+    run.backend = std::make_unique<CountingBackend>(backend);
+    run.env = std::make_unique<Env>(*run.backend);
+    if (reuse != nullptr) {
+        reuse->ser.probe = &CountingBackend::probe;
+        reuse->ser.probe_ctx = run.backend.get();
+    }
     ExecutionProcessor proc{block, rules, run.env->state(), silkworm::kMainnetConfig};
     if (reuse != nullptr) proc.set_reuse(reuse);
     run.err = proc.execute_block(run.receipts);
+    run.reads = run.backend->reads();
     return run;
 }
 
@@ -437,9 +487,10 @@ Captures speculate(const MemBackend& backend, const Scenario& sc, const Block& b
     return out;
 }
 
-std::unique_ptr<ReuseTable> table_of(const Captures& caps, Mode mode, bool general_deltas) {
+std::unique_ptr<ReuseTable> table_of(const Captures& caps, Mode mode, bool general_deltas, bool meter = true) {
     auto table = std::make_unique<ReuseTable>(caps.size(), mode);
     table->general_deltas = general_deltas;
+    table->serial_meter = meter;
     for (size_t i = 0; i < caps.size(); ++i) {
         if (!caps[i]) continue;
         table->slot(i) = *caps[i];
@@ -540,6 +591,8 @@ struct Verdict {
     std::string problems;  // empty: the reuse run is indistinguishable from the plain one
     std::string extra_reads;  // what the reuse run read and the plain run did not: no problem in itself
     ReuseTable::Stats stats;
+    SerialStats ser;   // the meter's figures of the pass
+    Captures caps;     // the captures the pass was given, if Pass::keep_captures
 };
 
 //! One serial pass over the captures: its mode, and what is done to the captures first.
@@ -547,6 +600,8 @@ struct Pass {
     Mode mode{Mode::kApply};
     bool general_deltas{true};  // --reuse-deltas
     std::function<void(Captures&)> tamper;  // the self-tests break a capture here
+    bool meter{true};           // ReuseTable::serial_meter
+    bool keep_captures{false};  // the verdict holds the captures (after `tamper`), to compute what a case expects
 };
 
 //! The result of a block whose every transaction ran (what is left to fail is the sealing of an
@@ -554,6 +609,118 @@ struct Pass {
 bool ran_every_transaction(ValidationResult e) {
     return e == ValidationResult::kOk || e == ValidationResult::kWrongBlockGas || e == ValidationResult::kWrongReceiptsRoot ||
            e == ValidationResult::kWrongLogsBloom;
+}
+
+// ---- the meter -------------------------------------------------------------------------------
+
+//! Holds a pass's meter figures to what the pass did. With the meter off there must be none; on, each figure is tied to
+//! something else that is known: the table's own statistics (a lap per transaction, a check per capture, ...), the
+//! captures (the keys the checks asked for), the witness (every read that reached the backend is a first touch, and the
+//! witness holds each once) and the counting backend (the reads each lap saw add up to all of them, and cost what the
+//! backend says). The laps must tile the loop: their times cannot add up to more than the loop took.
+void check_meter(const Pass& pass, const Block& block, const Captures& caps, const ReuseTable& table, const Run& run,
+                 const ReadSet& witness, Problems& out) {
+    const SerialStats& s = table.ser;
+    const ReuseTable::Stats& st = table.stats;
+    auto expect = [&](const std::string& what, uint64_t got, uint64_t want) {
+        if (got != want) out.add("meter: " + what + " is " + std::to_string(got) + ", expected " + std::to_string(want));
+    };
+    auto at_most = [&](const std::string& what, uint64_t got, uint64_t limit) {
+        if (got > limit) out.add("meter: " + what + " is " + std::to_string(got) + ", more than " + std::to_string(limit));
+    };
+    if (!pass.meter) {
+        for (unsigned i = 0; i < SerialStats::kIds; ++i) {
+            const auto& p = s.phase[i];
+            if (p.ns != 0 || p.wait_ns != 0 || p.n != 0 || p.first_total() != 0 || p.db_total() != 0) {
+                out.add("meter is off, yet phase " + std::to_string(i) + " has figures");
+            }
+        }
+        for (const uint32_t k : s.keys) expect("keys with the meter off", k, 0);
+        return;
+    }
+    if (run.err != ValidationResult::kOk) return;  // reported already, and the loop may not have run to its end
+    const uint64_t txs = block.transactions.size();
+    const bool applying = pass.mode == Mode::kApply;
+
+    // Counts against the table's statistics.
+    expect("validate laps", s[SerialStats::kValidate].n, txs);
+    expect("wait laps", s[SerialStats::kWait].n, txs);
+    expect("account loops", s[SerialStats::kAcc].n, st.ready);
+    expect("code loops (every check that held)", s[SerialStats::kCode].n, st.valid);
+    expect("rebases", s[SerialStats::kRebase].n, st.valid);
+    expect("drops", s[SerialStats::kDrop].n, st.valid);
+    expect("receipt moves", s[SerialStats::kReceipt].n, applying ? st.applied : 0);
+    expect("applies", s[SerialStats::kApply].n, applying ? st.applied : 0);
+    expect("shadow runs", s[SerialStats::kShadow].n, applying ? 0 : st.valid);
+    expect("re-executions", s[SerialStats::kReexec].n, st.conflict);
+    expect("executions without a capture", s[SerialStats::kNocap].n, txs - st.ready);
+    expect("loop frames", s[SerialStats::kLoop].n, 1);
+    expect("block frames", s[SerialStats::kBlock].n, 1);
+    at_most("code loops", s[SerialStats::kCode].n, s[SerialStats::kSlot].n);  // a check that held went through the slot loop...
+    at_most("slot loops", s[SerialStats::kSlot].n, s[SerialStats::kAcc].n);   // ...and one that reached it, through the account loop
+    if (applying) expect("applied", st.applied, st.valid);
+
+    // Keys against the captures: a check asks for at most all of a capture's, and for all of them if none of the checks failed.
+    uint64_t accounts = 0, slots = 0, codes = 0;
+    for (const auto& c : caps) {
+        if (!c) continue;
+        accounts += c->accounts.size();
+        slots += c->slots.size();
+        codes += c->codes.size();
+    }
+    at_most("account keys", s.keys[BackendReads::kAccount], accounts);
+    at_most("slot keys", s.keys[BackendReads::kSlot], slots);
+    at_most("code keys", s.keys[BackendReads::kCode], codes);
+    if (st.conflict == 0) {
+        expect("account keys, no check failed", s.keys[BackendReads::kAccount], accounts);
+        expect("slot keys, no check failed", s.keys[BackendReads::kSlot], slots);
+        expect("code keys, no check failed", s.keys[BackendReads::kCode], codes);
+    }
+
+    // Time: the laps follow one another inside the loop, which is inside the block.
+    at_most("the laps' time", s.laps_ns(), s[SerialStats::kLoop].ns);
+    at_most("the loop's time", s[SerialStats::kLoop].ns, s[SerialStats::kBlock].ns);
+
+    // Reads that reached the backend: the laps add up to the loop, and every read of the run is inside the block.
+    uint64_t lap_wait_ns = 0;
+    uint64_t lap_first[BackendReads::kKinds]{}, lap_db[BackendReads::kKinds]{};
+    for (unsigned i = 0; i < SerialStats::kLaps; ++i) {
+        lap_wait_ns += s.phase[i].wait_ns;
+        for (unsigned k = 0; k < BackendReads::kKinds; ++k) {
+            lap_first[k] += s.phase[i].first[k];
+            lap_db[k] += s.phase[i].db[k];
+        }
+    }
+    expect("the laps' backend time", lap_wait_ns, s[SerialStats::kLoop].wait_ns);
+    for (unsigned k = 0; k < BackendReads::kKinds; ++k) {
+        const std::string kind = k == BackendReads::kAccount ? "account" : k == BackendReads::kSlot ? "slot" : "code";
+        expect("the laps' first " + kind + " reads", lap_first[k], s[SerialStats::kLoop].first[k]);
+        expect("the laps' database " + kind + " reads", lap_db[k], s[SerialStats::kLoop].db[k]);
+        expect("first " + kind + " reads of the block", s[SerialStats::kBlock].first[k], run.reads.calls[k]);
+        expect("database " + kind + " reads of the block", s[SerialStats::kBlock].db[k], run.reads.db[k]);
+    }
+    expect("first account reads against the witness", s[SerialStats::kBlock].first[BackendReads::kAccount],
+           witness.accounts.size() + witness.absent.size());
+    expect("first slot reads against the witness", s[SerialStats::kBlock].first[BackendReads::kSlot], witness.slots.size());
+    expect("first code reads against the witness", s[SerialStats::kBlock].first[BackendReads::kCode], witness.codes.size());
+    expect("backend time of the block", s[SerialStats::kBlock].wait_ns, run.reads.wait_ns);
+    for (unsigned i = 0; i < SerialStats::kIds; ++i) {
+        const auto& p = s.phase[i];
+        const std::string name = "phase " + std::to_string(i);
+        expect(name + ": backend time (1 us a read)", p.wait_ns, CountingBackend::kReadNs * p.first_total());
+        for (unsigned k = 0; k < BackendReads::kKinds; ++k) at_most(name + ": database reads", p.db[k], p.first[k]);
+    }
+    // A loop reads only its own kind of key.
+    expect("slot reads of the account loop", s[SerialStats::kAcc].first[BackendReads::kSlot], 0);
+    expect("code reads of the account loop", s[SerialStats::kAcc].first[BackendReads::kCode], 0);
+    expect("code reads of the slot loop", s[SerialStats::kSlot].first[BackendReads::kCode], 0);
+    expect("slot reads of the code loop", s[SerialStats::kCode].first[BackendReads::kSlot], 0);
+    for (unsigned k = 0; k < BackendReads::kKinds; ++k) {
+        // A key is read from the backend once; asking the state for it again costs nothing, so a loop cannot have more
+        // first touches than keys.
+        const unsigned loop = k == BackendReads::kAccount ? SerialStats::kAcc : k == BackendReads::kSlot ? SerialStats::kSlot : SerialStats::kCode;
+        at_most("first touches of loop " + std::to_string(loop), s.phase[loop].first[k], s.keys[k]);
+    }
 }
 
 std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& passes) {
@@ -579,9 +746,11 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
     for (size_t p = 0; p < passes.size(); ++p) {
         Captures caps = captured;
         if (passes[p].tamper) passes[p].tamper(caps);
-        const auto table = table_of(caps, passes[p].mode, passes[p].general_deltas);
+        const auto table = table_of(caps, passes[p].mode, passes[p].general_deltas, passes[p].meter);
         Run run = run_block(backend, block, *rules, table.get());
         verdicts[p].stats = table->stats;
+        verdicts[p].ser = table->ser;
+        if (passes[p].keep_captures) verdicts[p].caps = caps;
 
         Problems out;
         if (run.err != ValidationResult::kOk) {
@@ -590,6 +759,7 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
         }
         compare_receipts(plain.receipts, run.receipts, out);
         const ReadSet reuse_reads = run.env->reads();
+        check_meter(passes[p], block, caps, *table, run, reuse_reads, out);
         for (const auto& k : reads_only_in(plain_reads, reuse_reads)) out.add("witness lacks " + k);
         for (const auto& k : reads_only_in(reuse_reads, plain_reads)) verdicts[p].extra_reads += (verdicts[p].extra_reads.empty() ? "" : ", ") + k;
 
@@ -1117,15 +1287,19 @@ struct Report {
 };
 
 //! Every block goes through the apply pass and, unless the campaign tests the legacy rules, a
-//! shadow pass over the same captures.
+//! shadow pass over the same captures, and through the apply pass again with the meter off.
 Report run_campaign(const Campaign& c) {
     std::vector<Pass> passes;
     passes.push_back(Pass{.mode = Mode::kApply, .general_deltas = c.general_deltas});
     if (c.general_deltas) passes.push_back(Pass{.mode = Mode::kShadow});
+    // The same pass with the meter off: the same results (check_all holds it to the plain run like the others), and the same
+    // statistics as the first.
+    const size_t unmetered = passes.size();
+    passes.push_back(Pass{.mode = Mode::kApply, .general_deltas = c.general_deltas, .meter = false});
     Report rep;
     for (uint64_t it = c.first; it < c.first + c.count; ++it) {
         const Scenario sc = random_block(c.seed, it, c.options);
-        const std::vector<Verdict> verdicts = check_all(sc, passes);
+        std::vector<Verdict> verdicts = check_all(sc, passes);
         ++rep.blocks;
         if (verdicts.front().skipped) {
             ++rep.skipped;
@@ -1134,13 +1308,24 @@ Report run_campaign(const Campaign& c) {
         rep.txs += sc.txs.size();
         rep.applied += verdicts.front().stats.applied;
         rep.conflicts += verdicts.front().stats.conflict;
-        if (verdicts.size() > 1) rep.shadow_valid += verdicts[1].stats.valid;
+        if (c.general_deltas) rep.shadow_valid += verdicts[1].stats.valid;
         bool bad = false;
+        {
+            const auto& on = verdicts.front().stats;
+            const auto& off = verdicts[unmetered].stats;
+            if (on.ready != off.ready || on.valid != off.valid || on.conflict != off.conflict || on.applied != off.applied) {
+                verdicts[unmetered].problems += "\n  - the meter changed the table's statistics: ready " + std::to_string(on.ready) + "/" +
+                                                std::to_string(off.ready) + ", valid " + std::to_string(on.valid) + "/" + std::to_string(off.valid) +
+                                                ", conflict " + std::to_string(on.conflict) + "/" + std::to_string(off.conflict) + ", applied " +
+                                                std::to_string(on.applied) + "/" + std::to_string(off.applied);
+            }
+        }
         for (size_t p = 0; p < verdicts.size(); ++p) {
             if (verdicts[p].problems.empty()) continue;
             bad = true;
             if (rep.failures.size() < 3) {
-                rep.failures.push_back(sc.name + (passes[p].mode == Mode::kShadow ? " in shadow mode" : "") + verdicts[p].problems);
+                const char* how = passes[p].mode == Mode::kShadow ? " in shadow mode" : !passes[p].meter ? " with the meter off" : "";
+                rep.failures.push_back(sc.name + how + verdicts[p].problems);
             }
         }
         if (bad) ++rep.bad;
@@ -1382,6 +1567,37 @@ Scenario funded_case(FundedCase k, const char* name) {
     return sc;
 }
 
+// ---- directed cases: the serial pass's meter --------------------------------------------------
+//
+// check_meter holds every block's figures to the table's statistics, the captures, the witness and the backend. These cases
+// add what only a block built for it can say: the exact number of keys each check asked for, and of the laps a transaction
+// passed through, for a capture that held, one that failed and a transaction that had none.
+
+//! tx0 pays `target`, which does not exist yet; tx1 calls a contract that pays it too, and its capture, made while the
+//! account was absent, conflicts (it sees "exists" where it read "absent"); tx2 pays a third account.
+Scenario meter_case() {
+    Scenario sc = funded_case(FundedCase::kAbsent, "meter");
+    sc.name = "serial meter: applied, conflicting and uncaptured transactions";
+    sc.parent[addr_of(31)] = eoa(rich());
+    sc.add({.from = addr_of(31), .to = eoa_addr(0), .value = 1, .worker = 2});
+    return sc;
+}
+
+//! Two transactions call a contract that adds 1 to its slot 1: the second's capture saw the slot at 0, and conflicts in the
+//! slot loop of its check, after the account loop has held.
+Scenario slot_conflict_case() {
+    Scenario sc;
+    sc.name = "serial meter: a check that fails in its slot loop";
+    const address counter = addr_of(10);
+    sc.parent[addr_of(1)] = eoa(rich());
+    sc.parent[addr_of(30)] = eoa(rich());
+    sc.parent[sc.coinbase] = eoa(1'000'000);
+    sc.parent[counter] = contract(Asm{}.push(1).op(SLOAD).push(1).op(ADD).push(1).op(SSTORE).op(STOP).build());
+    sc.add({.from = addr_of(1), .to = counter, .worker = 0});
+    sc.add({.from = addr_of(30), .to = counter, .worker = 1});
+    return sc;
+}
+
 }  // namespace
 
 TEST_CASE("Reuse: a CREATE in a frame that reverts depends on the creator's nonce", "[execution][reuse][directed]") {
@@ -1522,6 +1738,122 @@ TEST_CASE("Reuse: the comparison sees a capture that should not have been applie
         CHECK(v.stats.applied == 2);
         CHECK(v.problems.find("witness lacks code") != std::string::npos);
     }
+}
+
+TEST_CASE("Reuse: the serial pass's meter counts what each lap did", "[execution][reuse][directed][meter]") {
+    const Scenario sc = meter_case();
+    const address s0 = addr_of(1), s1 = addr_of(30), target = addr_of(11);
+    // tx2 loses its capture: it is executed without one.
+    const auto drop_tx2 = [](Captures& caps) { caps[2].reset(); };
+
+    for (const bool general_deltas : {true, false}) {
+        DYNAMIC_SECTION("applying captures, " << (general_deltas ? "general deltas" : "the beneficiary's delta alone")) {
+            const Verdict v = check(sc, Pass{.general_deltas = general_deltas, .tamper = drop_tx2, .keep_captures = true});
+            require_sound(sc, v, Expect{2, 1, 1});  // and every figure agrees with check_meter
+            const SerialStats& s = v.ser;
+            // A lap per transaction up to the capture, then the path each took.
+            CHECK(s[SerialStats::kValidate].n == 3);
+            CHECK(s[SerialStats::kWait].n == 3);
+            CHECK(s[SerialStats::kAcc].n == 2);   // tx0 and tx1 were checked; tx1 failed in the account loop, so
+            CHECK(s[SerialStats::kSlot].n == 1);  // only tx0 went on to the slot loop
+            CHECK(s[SerialStats::kCode].n == 1);  // and to the code reads, and was applied:
+            CHECK(s[SerialStats::kRebase].n == 1);
+            CHECK(s[SerialStats::kReceipt].n == 1);
+            CHECK(s[SerialStats::kApply].n == 1);
+            CHECK(s[SerialStats::kDrop].n == 1);
+            CHECK(s[SerialStats::kReexec].n == 1);  // tx1 was executed again, tx2 (no capture) for the first time
+            CHECK(s[SerialStats::kNocap].n == 1);
+            CHECK(s[SerialStats::kShadow].n == 0);
+
+            // The keys the checks asked for: all of tx0's, and tx1's up to the account that is not absent any more.
+            REQUIRE(v.caps[0].has_value());
+            REQUIRE(v.caps[1].has_value());
+            CHECK_FALSE(v.caps[2].has_value());
+            const TxCapture& c0 = *v.caps[0];
+            const TxCapture& c1 = *v.caps[1];
+            const auto failed = std::find_if(c1.accounts.begin(), c1.accounts.end(), [&](const auto& r) { return r.addr == target; });
+            REQUIRE(failed != c1.accounts.end());
+            const size_t failed_at = static_cast<size_t>(failed - c1.accounts.begin()) + 1;
+            CHECK(s.keys[BackendReads::kAccount] == c0.accounts.size() + failed_at);
+            CHECK(s.keys[BackendReads::kSlot] == c0.slots.size());
+            CHECK(s.keys[BackendReads::kCode] == c0.codes.size());
+
+            // The first touches: validate_transaction reads each sender, which no check asks for again; the loop
+            // finds what is not in the state yet, once each.
+            CHECK(s[SerialStats::kValidate].first_total() == 3);
+            std::set<address> seen{s0};
+            size_t first = 0;
+            for (const auto& r : c0.accounts) {
+                if (seen.insert(r.addr).second) ++first;
+            }
+            seen.insert(s1);
+            for (size_t i = 0; i < failed_at; ++i) {
+                if (seen.insert(c1.accounts[i].addr).second) ++first;
+            }
+            CHECK(s[SerialStats::kAcc].first[BackendReads::kAccount] == first);
+            CHECK(s[SerialStats::kAcc].first_total() == first);
+            CHECK(s[SerialStats::kNocap].first[BackendReads::kAccount] >= 1);  // tx2's recipient: nothing has read it
+            // ...and the meter priced each read at what the backend said.
+            CHECK(s[SerialStats::kValidate].wait_ns == 3 * CountingBackend::kReadNs);
+            CHECK(s[SerialStats::kAcc].wait_ns == first * CountingBackend::kReadNs);
+            CHECK(s[SerialStats::kLoop].first_total() <= s[SerialStats::kBlock].first_total());
+        }
+    }
+
+    SECTION("shadow mode runs the transaction beside the capture that held") {
+        const Verdict v = check(sc, Pass{.mode = Mode::kShadow, .tamper = drop_tx2});
+        require_sound(sc, v, Expect{2, 0, 1});
+        const SerialStats& s = v.ser;
+        CHECK(s[SerialStats::kShadow].n == 1);
+        CHECK(s[SerialStats::kRebase].n == 1);
+        CHECK(s[SerialStats::kDrop].n == 1);
+        CHECK(s[SerialStats::kReceipt].n == 0);
+        CHECK(s[SerialStats::kApply].n == 0);
+        CHECK(s[SerialStats::kReexec].n == 1);
+        CHECK(s[SerialStats::kNocap].n == 1);
+    }
+    SECTION("no captures at all") {
+        const Verdict v = check(sc, Pass{.tamper = [](Captures& caps) { for (auto& c : caps) c.reset(); }});
+        require_sound(sc, v, Expect{0, 0, 0});
+        const SerialStats& s = v.ser;
+        CHECK(s[SerialStats::kNocap].n == 3);
+        CHECK(s[SerialStats::kAcc].n == 0);
+        CHECK(s.keys[BackendReads::kAccount] == 0);
+        CHECK(s[SerialStats::kNocap].first_total() > 0);  // the executions read everything for the first time
+    }
+    SECTION("the meter off changes nothing and records nothing") {
+        const auto v = check_all(sc, {Pass{.tamper = drop_tx2}, Pass{.tamper = drop_tx2, .meter = false}});
+        require_sound(sc, v[0], Expect{2, 1, 1});
+        require_sound(sc, v[1], Expect{2, 1, 1});  // the same results as the plain run, with the same statistics
+        CHECK(v[0].ser[SerialStats::kBlock].n == 1);
+        CHECK(v[1].ser.laps_ns() == 0);
+        CHECK(v[1].ser[SerialStats::kBlock].n == 0);
+        CHECK(v[1].ser.keys[BackendReads::kAccount] == 0);
+    }
+}
+
+TEST_CASE("Reuse: a check that fails in its slot loop charges the loops it went through", "[execution][reuse][directed][meter]") {
+    const Scenario sc = slot_conflict_case();
+    const Verdict v = check(sc, Pass{.keep_captures = true});
+    require_sound(sc, v, Expect{2, 1, 1});
+    const SerialStats& s = v.ser;
+    REQUIRE(v.caps[0].has_value());
+    REQUIRE(v.caps[1].has_value());
+    const TxCapture& c0 = *v.caps[0];
+    const TxCapture& c1 = *v.caps[1];
+    CHECK(s[SerialStats::kAcc].n == 2);  // both checks went through the account loop,
+    CHECK(s[SerialStats::kSlot].n == 2);  // and both into the slot loop,
+    CHECK(s[SerialStats::kCode].n == 1);  // but the second never got to the code reads.
+    CHECK(s[SerialStats::kReexec].n == 1);
+    // tx1's check asked for all its accounts, and for its slots up to the first that is not what it saw (slot 1: tx0 wrote it).
+    const auto failed = std::find_if(c1.slots.begin(), c1.slots.end(), [&](const auto& r) { return r.key == word(1); });
+    REQUIRE(failed != c1.slots.end());
+    CHECK(s.keys[BackendReads::kAccount] == c0.accounts.size() + c1.accounts.size());
+    CHECK(s.keys[BackendReads::kSlot] == c0.slots.size() + static_cast<size_t>(failed - c1.slots.begin()) + 1);
+    CHECK(s.keys[BackendReads::kCode] == c0.codes.size());
+    CHECK(s[SerialStats::kSlot].first[BackendReads::kSlot] == s[SerialStats::kSlot].first_total());  // the slot loop read slots
+    CHECK(s[SerialStats::kSlot].first[BackendReads::kSlot] >= 1);  // slot 1, first asked for by tx0's check
+    CHECK(s[SerialStats::kCode].first[BackendReads::kCode] == 1);  // the counter's code, replayed by tx0's check
 }
 
 TEST_CASE("Reuse: random blocks give the plain run's result, state and witness", "[execution][reuse][campaign]") {
