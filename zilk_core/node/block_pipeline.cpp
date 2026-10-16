@@ -102,6 +102,48 @@ void leave_engine_cpu(int engine_cpu, const std::string& pool_cpus) noexcept {
 void leave_engine_cpu(int, const std::string&) noexcept {}
 #endif
 
+//! Major page faults (ru_majflt) taken so far by the whole process, or by the
+//! calling thread alone. The database is read through mmap, so a read that
+//! misses the page cache is one of these: it is what a cold read costs a block
+//! (~0.3 ms, ~3 ms while the QLC drive is in a slow state). RUSAGE_SELF adds up
+//! every thread (~1 us with the node's 75, 3.5 us with 160), so a block takes a
+//! handful of samples and never one per transaction. 0 where it is not counted.
+uint64_t major_faults(bool whole_process) noexcept {
+#ifdef __linux__
+    struct rusage ru;
+    if (getrusage(whole_process ? RUSAGE_SELF : RUSAGE_THREAD, &ru) == 0 && ru.ru_majflt > 0) {
+        return static_cast<uint64_t>(ru.ru_majflt);
+    }
+#else
+    (void)whole_process;
+#endif
+    return 0;
+}
+
+//! The faults between two samples. The counter only grows (a thread's count joins the
+//! process's when it exits), but a figure on the VALID line must never wrap.
+uint32_t faults_between(uint64_t from, uint64_t to) noexcept {
+    return static_cast<uint32_t>(std::min<uint64_t>(to >= from ? to - from : 0, UINT32_MAX));
+}
+
+//! The process-wide samples of one execute(), timing their own calls: the VALID
+//! line then shows what the probes cost, so "negligible" is not a claim to take on faith.
+class FaultProbe {
+  public:
+    uint64_t sample() {
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint64_t n = major_faults(true);
+        spent_ += std::chrono::steady_clock::now() - t0;
+        return n;
+    }
+    uint32_t spent_us() const noexcept {
+        return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(spent_).count());
+    }
+
+  private:
+    std::chrono::steady_clock::duration spent_{};
+};
+
 //! One read of the early key prefetch. Flat reads (accounts, code, slots) run
 //! before any trie walk, each queue in `order`: the transaction that needs the
 //! key first (block-wide keys first), so the earliest reads the speculative
@@ -866,16 +908,35 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
     // this block's snapshot is taken (the snapshot has to include it) and
     // before any write transaction can begin (mdbx has one writer).
     using clock = std::chrono::steady_clock;
+    // Microseconds, for Outcome::Micros: the *_ms fields below are cut to whole
+    // milliseconds, and the stretches between them were not timed at all.
+    auto us_between = [](clock::time_point a, clock::time_point b) {
+        return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
+    };
+    auto us_since = [us_between](clock::time_point t) { return us_between(t, clock::now()); };
+    // Major faults are counted from before the pipeline's own clock starts, so the
+    // sample is not inside any stretch; the phases below are deltas of later samples.
+    FaultProbe faults;
+    const uint64_t mf_start = faults.sample();
+    const uint64_t mf_thread_start = major_faults(false);
+    // Set just before the success return: what runs after it is the destructors of
+    // everything this block held, and TotalMs times them (Micros::teardown).
+    clock::time_point t_leave{};
+    bool faults_closed = false;
     const auto t_sync = clock::now();
     if (auto r = sync(); !r) {
         out.status = Outcome::Status::kInternalError;
         out.internal = r.error();
         return out;
     }
+    const auto t_refresh = clock::now();
     refresh_head();
     out.sync_ms = static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t_sync).count());
     const auto t_setup = clock::now();
+    out.us.commit_wait = us_between(t_sync, t_refresh);
+    out.us.refresh_head = us_between(t_refresh, t_setup);
+    out.us.sync = us_between(t_sync, t_setup);
     const auto code_stats0 = silkworm::shared_code_cache_stats();
     struct CodeStats {
         Outcome& o;
@@ -901,11 +962,30 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
     struct TotalMs {
         Outcome& o;
         clock::time_point t0;
+        const clock::time_point& leaving;  //!< see t_leave
+        FaultProbe& faults;
+        uint64_t faults0, thread_faults0;
+        const bool& faults_closed;  //!< the success path has written the fault totals already
         ~TotalMs() {
+            const auto t1 = clock::now();
             o.pipeline_ms = static_cast<uint32_t>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t0).count());
+                std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
+            o.us.pipeline = static_cast<uint32_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+            // Only a block that reached its success return has a teardown to report. One
+            // that fell back keeps the re-run's (it was assigned into `out`), and the
+            // totals here cover both runs, as pipeline_ms always has.
+            if (leaving != clock::time_point{}) {
+                o.us.teardown = static_cast<uint32_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(t1 - leaving).count());
+            }
+            if (!faults_closed) {
+                o.majflt.total = faults_between(faults0, faults.sample());
+                o.majflt.engine = faults_between(thread_faults0, major_faults(false));
+            }
+            o.us.probe = faults.spent_us();
         }
-    } total_ms{out, t_sync};
+    } total_ms{out, t_sync, t_leave, faults, mf_start, mf_thread_start, faults_closed};
     auto ms_since = [](clock::time_point t) {
         return static_cast<uint32_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t).count());
@@ -929,6 +1009,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.internal = w.error();
             return out;
         }
+        const auto t_rd = clock::now();
 
         // Early key prefetch. The keys the block touches whatever its transactions
         // do go out now, before sender recovery; the senders follow once recovered
@@ -942,9 +1023,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             auto trie = cfg_.key_prefetch_trie ? trie_of(flat) : std::vector<KeyRead>{};
             key_pf->add(std::move(flat), std::move(trie));
         }
+        const auto t_kp = clock::now();
 
         recorder_.reset();
         sink_.reset();
+        const auto t_rs = clock::now();
 
         // Every value the recorder sees is as of the parent block.
         DbHostBackend backend{db_, *w, cfg_.verify_account_trie};
@@ -962,6 +1045,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         out.setup_ms = ms_since(t_setup);
         // Ancestors, for BLOCKHASH and for check_root's prev-root lookup.
         const auto t_anc = clock::now();
+        out.us.begin_read = us_between(t_setup, t_rd);
+        out.us.key_pf = us_between(t_rd, t_kp);
+        out.us.reset = us_between(t_kp, t_rs);
+        out.us.state = us_between(t_rs, t_anc);
+        out.us.setup = us_between(t_setup, t_anc);
         std::vector<BlockHeader> ancestors;
         const uint64_t first =
             block.header.number > cfg_.ancestors ? block.header.number - cfg_.ancestors : 1;
@@ -987,6 +1075,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // reached. The signatures are independent, so recover them first on
         // every core; execution then finds the senders cached.
         const auto t_snd = clock::now();
+        out.us.ancestors = us_between(t_anc, t_snd);
         // Always, not only for large blocks: the serial execution can now
         // start while speculative workers still run, and Transaction::sender()
         // caches its result without a lock -- every sender must be cached
@@ -1004,6 +1093,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             });
         }
         out.senders_ms = ms_since(t_snd);
+        const auto t_note = clock::now();
+        out.us.senders = us_between(t_snd, t_note);
+        // The pool takes its mutex here and the early key prefetch queues its second
+        // batch: no *_ms field covered either (Micros::pool_note).
         if (pool_ != nullptr) pool_->note_senders(block);
         if (key_pf) {
             // Phase two: each sender is its transaction's first read in the workers.
@@ -1024,7 +1117,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // not rejected before they read anything). What the workers read is
         // then in memory for the real execution, and the keys they touched
         // give the trie paths to prefetch while it runs.
+        const uint64_t mf_pre = faults.sample();
         const auto t_pre = clock::now();
+        out.us.pool_note = us_between(t_note, t_pre);
+        clock::time_point t_launch0{}, t_launch1{};  // around the launcher thread's creation
         // These outlive the block below: the workers reference them and are
         // joined only before the fold.
         std::vector<prefetch::PathJob> spec_jobs;
@@ -1192,10 +1288,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                     }
                 }
             };
+            t_launch0 = clock::now();
             prewarm_launcher_ = std::thread([this, W, worker] {
                 leave_engine_cpu(cfg_.engine_cpu, cfg_.pool_cpus);  // not the engine's pin
                 pool_threads_->parallel_for(W, worker);
             });
+            t_launch1 = clock::now();
             // Every exit from this function must join the launcher: the
             // workers reference this frame's locals.
             launcher_guard.t = &prewarm_launcher_;
@@ -1222,7 +1320,16 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // The speculative read set's trie paths are prefetched while the real
         // execution runs; the fold's own prefetch below then only has the
         // difference left to pull.
+        const uint64_t mf_run = faults.sample();
         const auto t_run = clock::now();
+        {
+            const bool launched = t_launch1 != clock::time_point{};
+            out.us.prewarm = us_between(t_pre, t_run);
+            out.us.spec_setup = us_between(t_pre, launched ? t_launch0 : t_run);
+            out.us.launch = launched ? us_between(t_launch0, t_launch1) : uint32_t{0};
+            out.us.spec_wait = launched ? us_between(t_launch1, t_run) : uint32_t{0};
+            out.majflt.spec = faults_between(mf_pre, mf_run);
+        }
         for (const auto& a : cfg_.preload) {
             (void)state.get_balance(a);  // materializes through the DB
         }
@@ -1304,6 +1411,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         }
 
         out.exec_ms = ms_since(t_run);
+        out.us.exec = us_since(t_run);
         {
             const auto& rs = backend.read_stats();
             out.db_accounts = rs.accounts;
@@ -1312,6 +1420,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.db_account_ms = static_cast<uint32_t>(rs.account_ns / 1000000);
             out.db_slot_ms = static_cast<uint32_t>(rs.slot_ns / 1000000);
             out.db_code_ms = static_cast<uint32_t>(rs.code_ns / 1000000);
+            out.us.db_account = static_cast<uint32_t>(rs.account_ns / 1000);
+            out.us.db_slot = static_cast<uint32_t>(rs.slot_ns / 1000);
+            out.us.db_code = static_cast<uint32_t>(rs.code_ns / 1000);
         }
 
         const evmc_revision rev =
@@ -1321,7 +1432,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // fold's trie reads are not yet issued: pull their paths into the page
         // cache with every core, so the fold -- which is serial -- finds them
         // in memory. This is what keeps the disk out of witness generation.
+        const uint64_t mf_pf = faults.sample();
         const auto t_pf = clock::now();
+        out.majflt.serial = faults_between(mf_run, mf_pf);
         if (prewarm_launcher_.joinable()) prewarm_launcher_.join();
         if (key_pf) {
             // The serial pass has run, so the flat state it needed has been read:
@@ -1335,6 +1448,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         }
         out.prewarm_keys = spec_jobs.size();  // after the join: workers append under jobs_mu
         out.prefetched += spec_warmed.load();
+        const auto t_pfj = clock::now();  // the workers and the key readers are done
+        auto t_pfw = t_pfj;               // the job list is built
         if (cfg_.prefetch_threads > 1) {
             std::vector<prefetch::PathJob> jobs;
             jobs.reserve(recorder_.accounts().size() * 2);
@@ -1347,6 +1462,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                                                  ::silkworm::keccak256(ByteView{slot.bytes, 32})));
                 }
             }
+            t_pfw = clock::now();
             if (!jobs.empty()) {
                 std::atomic<size_t> next{0}, positions{0};
                 const unsigned nt = std::min<unsigned>(pool_threads_->size(), cfg_.prefetch_threads);
@@ -1367,12 +1483,23 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             }
         }
         out.prefetch_ms = ms_since(t_pf);
+        {
+            const auto t_pfe = clock::now();
+            out.us.prefetch = us_between(t_pf, t_pfe);
+            out.us.pf_join = us_between(t_pf, t_pfj);
+            out.us.pf_jobs = us_between(t_pfj, t_pfw);
+            out.us.pf_warm = us_between(t_pfw, t_pfe);
+        }
+        // The merge below reads nothing from disk: its faults, if any, are the fold's.
+        const uint64_t mf_prefetch_end = faults.sample();
+        out.majflt.prefetch = faults_between(mf_pf, mf_prefetch_end);
         // Merge what the threads read into the per-block node cache and serve
         // the fold from it.
         const auto t_merge = clock::now();
         backend.set_node_cache(&node_cache);
         out.node_cache_size = node_cache.size();
         out.cache_merge_ms = ms_since(t_merge);
+        out.us.cache_merge = us_since(t_merge);
         const auto t_root = clock::now();
 
         if (!cfg_.dump_reads_path.empty()) {
@@ -1444,6 +1571,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         }
 
         out.root_ms = ms_since(t_root);
+        out.us.root = us_since(t_root);
+        out.majflt.fold = faults_between(mf_prefetch_end, faults.sample());
         out.root_storage_ms = res.storage_ms;
         out.root_account_ms = res.account_ms;
         out.node_cache_hits = backend.node_cache_hits();
@@ -1469,20 +1598,26 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.acc_trie_unresolved = ta.missing_node + ta.malformed;
         }
         out.writeset_ms = ms_since(t_ws);
+        out.us.writeset = us_since(t_ws);
         const auto t_undo = clock::now();
         ws.undo = project_undo(recorder_, ws);
         out.undo_ms = ms_since(t_undo);
+        out.us.undo = us_since(t_undo);
         const auto t_body = clock::now();
         silkworm::rlp::encode(ws.body_rlp, static_cast<const silkworm::BlockBody&>(block));
         out.body_ms = ms_since(t_body);
+        out.us.body = us_since(t_body);
+        const uint64_t mf_wit = faults.sample();
         const auto t_wit = clock::now();
 
         Bytes wit;  // staged once the block is valid; without a store it rides ws
+        auto t_asm = t_wit;  // the assembler starts once the genesis and the block are encoded
         if (cfg_.emit_witness && !recorder_.over_budget()) {
             Bytes genesis_rlp;
             silkworm::rlp::encode(genesis_rlp, cfg_.genesis);
             Bytes block_rlp;
             silkworm::rlp::encode(block_rlp, block);
+            t_asm = clock::now();
             auto built = assemble_from_recorder(recorder_, ByteView{block_rlp},
                                                 ByteView{genesis_rlp}, ancestors, cfg_.network);
             if (built) {
@@ -1506,6 +1641,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
 
         out.witness_ms = ms_since(t_wit);
         {
+            const auto t_wit_end = clock::now();
+            out.us.witness = us_between(t_wit, t_wit_end);
+            out.us.wit_encode = us_between(t_wit, t_asm);
+            out.us.wit_assemble = us_between(t_asm, t_wit_end);
+        }
+        out.majflt.witness = faults_between(mf_wit, faults.sample());
+        {
             const auto& at = last_assembly_timing();
             out.wit_codes_ms = at.codes_ms;
             out.wit_blob_ms = at.blob_ms;
@@ -1515,6 +1657,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         const auto t_tail = clock::now();
         out.commit_ms = last_commit_ms_.load();
         w->abort();  // the snapshot is no longer needed; free the reader slot
+        const auto t_released = clock::now();
 
         const uint64_t number = block.header.number;
         head_base_fee_lo_.store(static_cast<uint64_t>(block.header.base_fee_per_gas.value_or(0)));
@@ -1525,6 +1668,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // the block does not land.
         const bool staged = witness_store_ && !wit.empty();
         const bool dump_due = staged && witness_store_->stage(number, std::move(wit));
+        const auto t_staged = clock::now();
+        // The commit starts next, on a thread of its own, and the page reads it begins with are
+        // not this block's: the fault totals close here rather than in the guard, which runs
+        // after the thread has started.
+        out.majflt.total = faults_between(mf_start, faults.sample());
+        out.majflt.engine = faults_between(mf_thread_start, major_faults(false));
+        faults_closed = true;
         // Until a commit has settled it, the staged witness is one of a block
         // that has not landed: an exit in between (no thread to commit on, or a
         // throw from the commit itself) takes it back out of the store, as a
@@ -1586,6 +1736,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         out.status = Outcome::Status::kValid;
         out.latest_valid_hash = head_.hash;
         out.tail_ms = ms_since(t_tail);
+        // The tail ends here; the destructors of what this block held run next and
+        // are timed by TotalMs, which reads this point (Micros::teardown).
+        t_leave = clock::now();
+        out.us.tail = us_between(t_tail, t_leave);
+        out.us.release = us_between(t_tail, t_released);
+        out.us.stage = us_between(t_released, t_staged);
+        out.us.commit = us_between(t_staged, t_leave);
         return out;
     } catch (...) {
         // The one place catching (...) is right: Blockchain, evmone and RLP

@@ -668,6 +668,18 @@ std::string EngineApi::handle(std::string_view body) {
                     ++valid_;
                     const auto exec_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - t_arrive).count();
+                    // exec_ms and parse are cut to whole milliseconds; the "us" object below keeps the rest.
+                    const auto payload_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t_arrive).count();
+                    const auto parse_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        t_arrive - t_recv).count();
+                    // The engine's own stretches around the pipeline, from points already in scope:
+                    // arrival to the pool's stamp (the decode, the engine lock, the head check), and
+                    // what is left of the payload once that and the pipeline are taken out.
+                    const auto decode_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        t_note - t_arrive).count();
+                    const long long note_us = static_cast<long long>(payload_us) - static_cast<long long>(decode_us) -
+                                              static_cast<long long>(out.us.pipeline);
                     if (pool_ != nullptr) pool_->forget_included(pool_included);
                     const long long lag = arrival_lag_ms - static_cast<long long>(block_ts) * 1000;
                     sys_println("{\"newPayload\":\"VALID\",\"block\":" +
@@ -742,7 +754,75 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"codes\":" + std::to_string(out.db_codes) +
                                 ",\"account_ms\":" + std::to_string(out.db_account_ms) +
                                 ",\"slot_ms\":" + std::to_string(out.db_slot_ms) +
-                                ",\"code_ms\":" + std::to_string(out.db_code_ms) + "}}");
+                                ",\"code_ms\":" + std::to_string(out.db_code_ms) + "}" +
+                                // The two objects below come last, so that nothing before them moves.
+                                // "us": the pipeline's stretches in microseconds. The sixteen up to
+                                // "teardown" do not overlap: pipeline = their sum + untimed, the code
+                                // no timer covers (signed: a negative one means two overlap). "payload"
+                                // is exec_ms from the payload's arrival and splits into "decode" (up to the
+                                // pool's stamp: the decode and the engine lock), the pipeline, and "note" (the
+                                // rest: the pool's stamp); "parse" is what came before the arrival (the
+                                // request's read and parse). "probe" is what the
+                                // fault samples cost, inside the stretches around them. "parts" splits
+                                // sync, setup, prewarm, exec (waits on database reads), prefetch,
+                                // witness and tail; none of them is added to the sum. On a block that
+                                // fell back the stretches are the re-run's and pipeline covers both runs.
+                                ",\"us\":{\"sync\":" + std::to_string(out.us.sync) +
+                                ",\"setup\":" + std::to_string(out.us.setup) +
+                                ",\"ancestors\":" + std::to_string(out.us.ancestors) +
+                                ",\"senders\":" + std::to_string(out.us.senders) +
+                                ",\"pool_note\":" + std::to_string(out.us.pool_note) +
+                                ",\"prewarm\":" + std::to_string(out.us.prewarm) +
+                                ",\"exec\":" + std::to_string(out.us.exec) +
+                                ",\"prefetch\":" + std::to_string(out.us.prefetch) +
+                                ",\"cache_merge\":" + std::to_string(out.us.cache_merge) +
+                                ",\"root\":" + std::to_string(out.us.root) +
+                                ",\"writeset\":" + std::to_string(out.us.writeset) +
+                                ",\"undo_proj\":" + std::to_string(out.us.undo) +
+                                ",\"body_enc\":" + std::to_string(out.us.body) +
+                                ",\"witness\":" + std::to_string(out.us.witness) +
+                                ",\"tail\":" + std::to_string(out.us.tail) +
+                                ",\"teardown\":" + std::to_string(out.us.teardown) +
+                                ",\"pipeline\":" + std::to_string(out.us.pipeline) +
+                                ",\"untimed\":" + std::to_string(out.us.untimed()) +
+                                ",\"payload\":" + std::to_string(payload_us) +
+                                ",\"parse\":" + std::to_string(parse_us) +
+                                ",\"decode\":" + std::to_string(decode_us) +
+                                ",\"note\":" + std::to_string(note_us) +
+                                ",\"probe\":" + std::to_string(out.us.probe) +
+                                ",\"parts\":{\"commit_wait\":" + std::to_string(out.us.commit_wait) +
+                                ",\"refresh_head\":" + std::to_string(out.us.refresh_head) +
+                                ",\"begin_read\":" + std::to_string(out.us.begin_read) +
+                                ",\"key_pf\":" + std::to_string(out.us.key_pf) +
+                                ",\"reset\":" + std::to_string(out.us.reset) +
+                                ",\"state\":" + std::to_string(out.us.state) +
+                                ",\"spec_setup\":" + std::to_string(out.us.spec_setup) +
+                                ",\"launch\":" + std::to_string(out.us.launch) +
+                                ",\"spec_wait\":" + std::to_string(out.us.spec_wait) +
+                                ",\"db_account\":" + std::to_string(out.us.db_account) +
+                                ",\"db_slot\":" + std::to_string(out.us.db_slot) +
+                                ",\"db_code\":" + std::to_string(out.us.db_code) +
+                                ",\"pf_join\":" + std::to_string(out.us.pf_join) +
+                                ",\"pf_jobs\":" + std::to_string(out.us.pf_jobs) +
+                                ",\"pf_warm\":" + std::to_string(out.us.pf_warm) +
+                                ",\"wit_encode\":" + std::to_string(out.us.wit_encode) +
+                                ",\"wit_assemble\":" + std::to_string(out.us.wit_assemble) +
+                                ",\"release\":" + std::to_string(out.us.release) +
+                                ",\"stage\":" + std::to_string(out.us.stage) +
+                                ",\"commit\":" + std::to_string(out.us.commit) +
+                                "}}" +
+                                // "majflt": major page faults (ru_majflt) of the whole process in each
+                                // stretch, the cold reads of the mmap'd database. "rest" is what the
+                                // five stretches do not cover (setup, write set, tail);
+                                // "engine" is the engine thread's own, a part of the total.
+                                ",\"majflt\":{\"total\":" + std::to_string(out.majflt.total) +
+                                ",\"spec\":" + std::to_string(out.majflt.spec) +
+                                ",\"serial\":" + std::to_string(out.majflt.serial) +
+                                ",\"prefetch\":" + std::to_string(out.majflt.prefetch) +
+                                ",\"fold\":" + std::to_string(out.majflt.fold) +
+                                ",\"witness\":" + std::to_string(out.majflt.witness) +
+                                ",\"rest\":" + std::to_string(out.majflt.rest()) +
+                                ",\"engine\":" + std::to_string(out.majflt.engine) + "}}");
                     return rpc_ok(id, payload_status("VALID", claimed));
                 }
                 case BlockPipeline::Outcome::Status::kInvalid:

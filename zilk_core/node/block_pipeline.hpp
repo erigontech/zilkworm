@@ -75,6 +75,73 @@ class BlockPipeline {
                  root_storage_ms{0}, root_account_ms{0}, sync_ms{0}, setup_ms{0}, tail_ms{0},
                  pipeline_ms{0}, wit_codes_ms{0}, wit_blob_ms{0}, wit_nodes_ms{0}, wit_rest_ms{0},
                  undo_ms{0}, body_ms{0};
+        //! The same stretches in microseconds, and the code between them. A *_ms
+        //! field is cut to whole milliseconds, so the fourteen of them can fall
+        //! several milliseconds short of pipeline_ms (the 8-10 ms "other" of the
+        //! speed loop), and the destructors and a few calls between them had no
+        //! timer at all. Each field here is one stretch of execute() with its own
+        //! start and end, so none overlaps another and what no stretch covers is
+        //! untimed(); a remainder that does not stay near zero is code that still
+        //! needs a timer. On a block that fell back the stretches are the re-run's and
+        //! pipeline covers both runs, so untimed() is mostly the first one.
+        struct Micros {
+            //! The stretches, in order. All but pool_note and teardown have an *_ms
+            //! field of the same name (sync includes refresh_head, as sync_ms does).
+            //! pool_note is the pool's sender bookkeeping before the speculative pass.
+            //! teardown is the destructors of what the block held (the reuse table,
+            //! the node cache, the state, ...): they run before pipeline_ms is read
+            //! and had no timer of their own.
+            uint32_t sync{0}, setup{0}, ancestors{0}, senders{0}, pool_note{0}, prewarm{0}, exec{0},
+                     prefetch{0}, cache_merge{0}, root{0}, writeset{0}, undo{0}, body{0}, witness{0},
+                     tail{0}, teardown{0};
+            uint32_t pipeline{0};  //!< all of execute(), from sync() to the last destructor
+            //! Pieces of the stretches above, each inside the one named; none of
+            //! them is added to the sum.
+            uint32_t commit_wait{0}, refresh_head{0};  //!< sync: joining the last commit; reading the head
+            //! setup: the read snapshot; the early key prefetch's start; resetting the recorder and
+            //! the node sink (which frees the last block's); DbHostBackend and DirectState.
+            uint32_t begin_read{0}, key_pf{0}, reset{0}, state{0};
+            //! prewarm: limits, buckets, reuse table; creating the launcher thread; waiting for the workers.
+            uint32_t spec_setup{0}, launch{0}, spec_wait{0};
+            //! exec: waiting on database reads (DirectState dedups, so only the keys the serial pass fetched).
+            uint32_t db_account{0}, db_slot{0}, db_code{0};
+            //! prefetch: joining the launcher; building the job list (a keccak per account and slot); warming it.
+            uint32_t pf_join{0}, pf_jobs{0}, pf_warm{0};
+            uint32_t wit_encode{0}, wit_assemble{0};  //!< witness: the genesis and block RLP; the assembler
+            //! tail: releasing the snapshot; the head and the staged witness; starting the commit thread.
+            uint32_t release{0}, stage{0}, commit{0};
+            uint32_t probe{0};  //!< the major-fault samples themselves, inside the stretches around them
+
+            uint64_t phases() const noexcept {
+                return uint64_t{sync} + setup + ancestors + senders + pool_note + prewarm + exec + prefetch +
+                       cache_merge + root + writeset + undo + body + witness + tail + teardown;
+            }
+            //! What no stretch covers. Signed on purpose: a negative one means two overlap.
+            int64_t untimed() const noexcept { return int64_t{pipeline} - static_cast<int64_t>(phases()); }
+        } us;
+        //! Major page faults (ru_majflt) of the whole process during each stretch of
+        //! execute(). The database is read through mmap, so a read that misses the page
+        //! cache is one, and so is a page the kernel evicted and mdbx touches again:
+        //! they are the cold reads that stall a block. (A swapped-out page or one of the
+        //! binary waits for the disk the same way and is counted too.) Process-wide, so a
+        //! stretch also holds what other threads fault meanwhile: the speculative
+        //! workers' path warming runs beside the serial pass and is joined in `prefetch`,
+        //! and the last commit (joined inside sync()) lands in `rest`. One fault is one
+        //! synchronous read, however many pages the kernel brought in with it.
+        struct MajFlt {
+            //! All of execute(), closed when the commit thread is about to start: its page
+            //! reads are not this block's (a block that falls back is closed at its end).
+            uint32_t total{0};
+            uint32_t spec{0};   //!< from the speculative pass's start until the serial pass starts
+            uint32_t serial{0}, prefetch{0}, fold{0}, witness{0};
+            //! The engine thread's own, over all of execute(): the part of `total` that
+            //! stalls the serial pass and the fold directly, not a worker.
+            uint32_t engine{0};
+            //! Outside the five stretches: setup, ancestors, senders, the write set and the tail.
+            int64_t rest() const noexcept {
+                return int64_t{total} - (int64_t{spec} + serial + prefetch + fold + witness);
+            }
+        } majflt;
         size_t prewarm_keys{0};  //!< trie paths the speculative pass produced
         //! Speculated transactions not yet run when the serial execution was
         //! released (0 = it waited for all of them).
