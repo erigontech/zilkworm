@@ -198,6 +198,12 @@ class DirectState : public BlockState {
     bool require_block_hash_headers_{false};
     // Set when execution reads code the witness lacks; the block is then invalid.
     mutable bool witness_incomplete_{false};
+#ifdef HOST_EXEC
+    // The host's BLOCKHASH window, (number, hash) ascending: the node knows its ancestors' hashes from its own
+    // chain store (insert_block_hashes) and gives a speculative worker no headers to walk. get_block_hash()
+    // answers from it first; the header walk above is the witness's (guest) binding.
+    std::vector<BlockHashEntry> created_block_hashes_;
+#endif
     // Keeps sizeof(DirectState) a multiple of 16 on the rv32 guest (528 with USE_HASH_KEY, 464 without): 8 bytes
     // off that moved the buffers placed after it off their phase, and the guest's CSR copies of them took about
     // 1k more BigInt calls and 30-40k more cycles a block on nearly every mainnet block (504 bytes against
@@ -392,6 +398,23 @@ class DirectState : public BlockState {
     void insert_header(const BlockHeader& header);
     // The MFBD witness carries every code the block reads (sanitize): nothing to keep.
     void note_created_code(ByteView) noexcept {}
+#ifdef HOST_EXEC
+    //! insert_header for a caller that already has the hash (`hash == header.hash()`): the
+    //! header is stored under it and BLOCKHASH answers for it, with no RLP encoding and no
+    //! keccak. insert_header(header) computes the hash twice.
+    void insert_header(const BlockHeader& header, const evmc::bytes32& hash);
+
+    //! The BLOCKHASH half of insert_header, for a caller that has the hash and not the header:
+    //! block `number` is `hash`. Leaves created_block_hashes_ exactly as insert_header would
+    //! (sorted by number, a second hash for one number replaces the first) but stores no header,
+    //! so read_header does not know it.
+    void insert_block_hash(BlockNum number, const evmc::bytes32& hash);
+
+    //! insert_block_hash for a window of ancestors, e.g. the 256 BlockPipeline keeps across
+    //! blocks. Any order is accepted; strictly ascending numbers into an empty list (a worker's
+    //! state, which is what this is for) take one copy.
+    void insert_block_hashes(std::span<const BlockHashEntry> entries);
+#endif
 
     /// Binds the witness: false if it does not hold. Once per blob: on the Airbender guest (and
     /// the rv32 test build) it then zeroes bytes of the code store's entry headers, which a second

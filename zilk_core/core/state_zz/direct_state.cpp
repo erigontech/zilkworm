@@ -1160,6 +1160,43 @@ void DirectState::insert_header(const BlockHeader& header) {
     ancestors_.clear();  // The header may lead get_block_hash() further now.
 }
 
+#ifdef HOST_EXEC
+void DirectState::insert_header(const BlockHeader& header, const evmc::bytes32& hash) {
+    headers_[hash] = header;
+    ancestors_.clear();  // The header may lead get_block_hash() further now.
+    insert_block_hash(header.number, hash);
+}
+
+void DirectState::insert_block_hash(BlockNum number, const evmc::bytes32& hash) {
+    // created_block_hashes_ stays sorted ascending for the log-n lookup in get_block_hash.
+    auto it = std::lower_bound(created_block_hashes_.begin(), created_block_hashes_.end(), number,
+                               [](const BlockHashEntry& e, uint64_t n) { return e.block_number < n; });
+    if (it != created_block_hashes_.end() && it->block_number == number) {
+        std::memcpy(it->block_hash, hash.bytes, 32);
+    } else {
+        BlockHashEntry e{};
+        e.block_number = number;
+        std::memcpy(e.block_hash, hash.bytes, 32);
+        created_block_hashes_.insert(it, e);
+    }
+}
+
+void DirectState::insert_block_hashes(std::span<const BlockHashEntry> entries) {
+    // A speculative worker's list is empty and the window arrives as BlockPipeline keeps it,
+    // ascending with one entry per number: that is a copy. Anything else goes in one entry at a
+    // time, so the result is what repeated insert_header calls would have left whatever the order.
+    const auto not_ascending = [](const BlockHashEntry& a, const BlockHashEntry& b) {
+        return a.block_number >= b.block_number;
+    };
+    if (created_block_hashes_.empty() &&
+        std::adjacent_find(entries.begin(), entries.end(), not_ascending) == entries.end()) {
+        created_block_hashes_.assign(entries.begin(), entries.end());
+        return;
+    }
+    for (const auto& e : entries) insert_block_hash(e.block_number, std::bit_cast<evmc::bytes32>(e.block_hash));
+}
+#endif  // HOST_EXEC
+
 bool DirectState::read_body(BlockNum, const evmc::bytes32&, BlockBody&) const noexcept {
     return false;
 }
@@ -1377,6 +1414,15 @@ DirectState::code_entry_by_hash_(const uint8_t (&hash)[32]) const noexcept {
 evmc::bytes32 DirectState::get_block_hash(const BlockHeader& header, BlockNum n) const noexcept {
     if (n >= header.number) [[unlikely]]
         return {};
+#ifdef HOST_EXEC
+    // The host's own window first (insert_block_hash(es)): the node's chain store vouches for these hashes,
+    // and a speculative worker holds no headers for the walk below.
+    if (!created_block_hashes_.empty()) {
+        const auto it = std::lower_bound(created_block_hashes_.begin(), created_block_hashes_.end(), n,
+                                         [](const BlockHashEntry& e, BlockNum k) { return e.block_number < k; });
+        if (it != created_block_hashes_.end() && it->block_number == n) return std::bit_cast<evmc::bytes32>(it->block_hash);
+    }
+#endif
     // The walk is kept for the header, which BLOCKHASH asks again and again (up to 256 lookups each):
     // ancestors_ holds the hashes it found, the parent's first, so a hash is looked up once a block.
     if (ancestors_.empty() || ancestors_number_ != header.number || ancestors_[0] != header.parent_hash) {

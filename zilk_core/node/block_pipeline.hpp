@@ -20,6 +20,7 @@
 #include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/core/types/block.hpp>
+#include <zilk_core/node/ancestor_cache.hpp>
 #include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/txpool.hpp>
@@ -182,6 +183,15 @@ class BlockPipeline {
         bool verify_witness{false};      // replay every assembled witness (§8.4)
         bool emit_witness{true};
         uint32_t ancestors{256};         // headers to preload for BLOCKHASH
+        //! Keep the decoded ancestors and their hashes from one block to the next (ancestor_cache.hpp):
+        //! a block whose parent is the head the cache holds does not read, decode and hash 256 headers
+        //! (~0.8 ms on the engine thread). A block that would be answered INVALID (or fail) on the
+        //! strength of a kept set is first run again with the ancestors read from the database, and that
+        //! run's answer stands. On by default; false (an A/B run, a test) reads the ancestors from the
+        //! database for every block and keeps nothing. Either way each header is hashed once, not twice,
+        //! and the speculative workers take the hashes as they are (insert_block_hashes) instead of
+        //! hashing all 256 each.
+        bool ancestor_cache{true};
 
         //! Accounts to touch before executing, so they join the root check as
         //! read-only proofs.
@@ -310,6 +320,9 @@ class BlockPipeline {
     BlockPipeline(HostDb& db, Config cfg);
     ~BlockPipeline();
 
+    //! Test only: the ancestor cache, to look at it and to make it wrong.
+    AncestorCache& ancestor_cache_for_test() noexcept { return ancestor_cache_; }
+
     //! Hashes of transactions in the next block that the pool has already
     //! pre-executed on the current head; execute() leaves them out of its own
     //! speculative pass. Consumed by the next execute().
@@ -401,6 +414,10 @@ class BlockPipeline {
     //! by commit_now after a commit lands; tagged by refresh_head; read only by
     //! the warming threads of execute(), which run between the two.
     prefetch::SharedNodeCache shared_nodes_;
+    //! The ancestors of the block being executed (BLOCKHASH and the parent's header), kept from one
+    //! block to the next. Read by the engine thread and the pool's pre-warm; carried forward by the
+    //! commit once a block has landed.
+    AncestorCache ancestor_cache_{cfg_.ancestors, cfg_.ancestor_cache};
 
     //! Background commit state. commit_ holds the thread for the block whose
     //! write set is being committed; commit_err_ its failure, if any;

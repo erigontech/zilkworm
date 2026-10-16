@@ -675,27 +675,35 @@ void BlockPipeline::pool_loop_() {
             // A template for the next block: the head's header carried
             // forward. Base fee and gas limit are the head's; a transaction
             // the next block would reject on them is one it would not include.
-            auto rt0 = db_.begin_read();
-            if (!rt0) continue;
-            auto hrlp = db_.get_header_rlp(*rt0, head.number);
-            if (!hrlp) continue;
             Block tmpl;
-            {
-                ByteView v{*hrlp};
-                if (!silkworm::rlp::decode(v, tmpl.header)) continue;
-            }
-            std::vector<BlockHeader> ancestors;
-            {
+            // What BLOCKHASH answers in the workers' states, hashed once for all of them.
+            std::vector<::zilkworm::BlockHashEntry> window;
+            const auto kept = ancestor_cache_.get();
+            if (kept && kept->head_number == head.number && kept->head_hash == head.hash && !kept->headers.empty()) {
+                // The cache moves to a head only once its block has landed in the database, so a
+                // match is also what the read of the head's row proves in the other branch: the
+                // round runs on the head's state, not on its parent's while the commit is going.
+                tmpl.header = kept->headers.back();
+                window = kept->hashes;
+            } else {
+                auto rt0 = db_.begin_read();
+                if (!rt0) continue;
+                auto hrlp = db_.get_header_rlp(*rt0, head.number);
+                if (!hrlp) continue;
+                {
+                    ByteView v{*hrlp};
+                    if (!silkworm::rlp::decode(v, tmpl.header)) continue;
+                }
                 const uint64_t first = head.number > cfg_.ancestors ? head.number - cfg_.ancestors : 1;
                 for (uint64_t n = first; n <= head.number; ++n) {
                     auto rlp = db_.get_header_rlp(*rt0, n);
                     if (!rlp) continue;
                     BlockHeader h;
                     ByteView v{*rlp};
-                    if (silkworm::rlp::decode(v, h)) ancestors.push_back(h);
+                    if (silkworm::rlp::decode(v, h)) window.push_back(block_hash_entry(h.number, h.hash()));
                 }
+                rt0->abort();
             }
-            rt0->abort();
             tmpl.header.parent_hash = head.hash;
             tmpl.header.number = head.number + 1;
             tmpl.header.timestamp += 12;
@@ -747,7 +755,7 @@ void BlockPipeline::pool_loop_() {
                         DbHostBackend be{db_, *rt};
                         WitnessRecorder rec;
                         st.attach_host(be, rec);
-                        for (const auto& h : ancestors) st.insert_header(h);
+                        st.insert_block_hashes(window);
                         auto rs = silkworm::protocol::rule_set_factory(*cfg_.chain);
                         if (!rs) return;
                         silkworm::ExecutionProcessor proc{tmpl, *rs, st, *cfg_.chain};
@@ -833,6 +841,8 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
     // follow it. A failed commit returned above and leaves the cache tagged with
     // the parent head, which is still what the database holds.
     shared_nodes_.apply(ws);
+    // Likewise the ancestors: the next block's window is this one's plus this block.
+    ancestor_cache_.advance(ws.header);
     if (cfg_.after_commit) {
         try { cfg_.after_commit(number); } catch (...) {}
     }
@@ -1043,32 +1053,38 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         state.attach_host(backend, recorder_);
 
         out.setup_ms = ms_since(t_setup);
-        // Ancestors, for BLOCKHASH and for check_root's prev-root lookup.
+        // Ancestors, for BLOCKHASH and for check_root's prev-root lookup. The cache has them from the
+        // previous block when its head is this block's parent (ancestor_cache.hpp); otherwise they
+        // are read, decoded and hashed here, as they always were.
         const auto t_anc = clock::now();
         out.us.begin_read = us_between(t_setup, t_rd);
         out.us.key_pf = us_between(t_rd, t_kp);
         out.us.reset = us_between(t_kp, t_rs);
         out.us.state = us_between(t_rs, t_anc);
         out.us.setup = us_between(t_setup, t_anc);
-        std::vector<BlockHeader> ancestors;
-        const uint64_t first =
-            block.header.number > cfg_.ancestors ? block.header.number - cfg_.ancestors : 1;
-        for (uint64_t n = first; n < block.header.number; ++n) {
-            auto rlp = db_.get_header_rlp(*w, n);
-            if (!rlp) continue;
-            BlockHeader h;
-            ByteView v{*rlp};
-            if (!silkworm::rlp::decode(v, h)) continue;
-            state.insert_header(h);
-            ancestors.push_back(h);
-        }
+        AncestorCache::How anc_how{};
+        const std::shared_ptr<const AncestorSet> anc_set =
+            ancestor_cache_.for_head(db_, *w, block.header.number - 1, block.header.parent_hash, anc_how);
+        const std::vector<BlockHeader>& ancestors = anc_set->headers;
         if (ancestors.empty()) {
             out.status = Outcome::Status::kInternalError;
             out.internal = Error::kNotFound;  // the parent header must be stored
             return out;
         }
-
+        // What insert_header(h) did for each, from the hashes already computed: every header is
+        // answerable by read_header (the header check asks for the parent, the root check for its
+        // state root) and BLOCKHASH has its entry. `headers` and `hashes` are parallel.
+        for (size_t i = 0; i < ancestors.size(); ++i) state.insert_header(ancestors[i], entry_hash(anc_set->hashes[i]));
         out.ancestors_ms = ms_since(t_anc);
+        if (cfg_.ancestor_cache && anc_how == AncestorCache::How::kRebuilt) {
+            // Once at start, and after an unwind, a reorg or a catch-up: the only trace of the cache in
+            // the log, since a hit takes no time to speak of.
+            sys_println(std::string{"{\"ancestor_cache\":{\"rebuilt\":"} + std::to_string(block.header.number - 1) +
+                        ",\"headers\":" + std::to_string(ancestors.size()) + ",\"chained\":" +
+                        (anc_set->chained ? "true" : "false") + ",\"us\":" +
+                        std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - t_anc).count()) +
+                        "}}");
+        }
 
         // Sender recovery is lazy and serial inside execution: one ECDSA
         // recovery per transaction, on the executing thread, as each is
@@ -1247,7 +1263,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                         DbHostBackend be{db_, *rt};
                         WitnessRecorder rec;
                         st.attach_host(be, rec);
-                        for (const auto& h : ancestors) st.insert_header(h);
+                        // BLOCKHASH only: a worker executes transactions and never asks for a header.
+                        st.insert_block_hashes(anc_set->hashes);
                         auto rs = silkworm::protocol::rule_set_factory(*cfg_.chain);
                         if (!rs) return;
                         silkworm::ExecutionProcessor proc{block, *rs, st, *cfg_.chain};
@@ -1374,6 +1391,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 key_pf->join();
             }
             w->abort();  // one read transaction per thread; the re-run opens its own
+            ancestor_cache_.clear();  // ...and reads its ancestors from the database, whoever cached them
             sys_println(std::string{"{\"reuse_fallback\":{\"block\":"} + std::to_string(block.header.number) +
                         ",\"why\":\"" + why + "\",\"applied\":" +
                         std::to_string(reuse_table ? reuse_table->stats.applied : 0) + "}}");
@@ -1402,6 +1420,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 // guards that finish its timings on the way out write into the
                 // object the caller gets (NRVO).
                 out = rerun_without_reuse(std::string{magic_enum::enum_name(err)});
+                return out;
+            }
+            if (anc_how == AncestorCache::How::kHit && !no_reuse_once_) {
+                // BLOCKHASH and the parent's header came from the cache: no INVALID rests on them
+                // until the database has said the same. (The re-run reads them from the database.)
+                out = rerun_without_reuse(std::string{"ancestors: "} + std::string{magic_enum::enum_name(err)});
                 return out;
             }
             out.status = Outcome::Status::kInvalid;
@@ -1557,6 +1581,15 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 out = rerun_without_reuse(res.missing_nodes > 0 ? "missing nodes" : "state root");
                 return out;
             }
+            if (anc_how == AncestorCache::How::kHit && !no_reuse_once_) {
+                // A parent's state root that is not the database's usually shows as missing nodes (the
+                // fold starts from a root that is not there), not as a root that differs; when the fold
+                // goes on regardless (a stale position, then the node found there), the witness check
+                // below is what refuses the parent.
+                out = rerun_without_reuse(res.missing_nodes > 0 ? "missing nodes (ancestors read again)"
+                                                                : "state root (ancestors read again)");
+                return out;
+            }
             if (res.missing_nodes > 0) {
                 // Our database is missing data. NOT an invalid block: answering
                 // INVALID would tell the consensus layer a good block is bad.
@@ -1632,6 +1665,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                     ws.witness = std::move(*built);
                 }
             } else {
+                // The assembler checks the parent it was given against the block's parent hash: a
+                // parent header out of the cache that is not the stored one fails here.
+                if (anc_how == AncestorCache::How::kHit && !no_reuse_once_) {
+                    out = rerun_without_reuse("witness (ancestors read again)");
+                    return out;
+                }
                 // A witness we cannot assemble is our bug, never a bad block.
                 out.status = Outcome::Status::kInternalError;
                 out.internal = built.error();
