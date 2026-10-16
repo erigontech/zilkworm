@@ -241,3 +241,34 @@ window, or not at all.
 | 34 | the review fixes (`729155c1`..`27e211eb`); witness log written back and dropped from the page cache per record, and moved to the SATA drive (`--witness-dir`, `d8bec3c3`) | measured together with 35 | first post-fix window (163 ms p50) was taken while five drafters compiled and linked against the node's drive and page cache; discarded |
 | 35 | instrumentation: microsecond phases and major faults per phase on every VALID line (`9095c17a`); witness assembled in one buffer (`707ab532`, byte-identical); ancestors kept across blocks with their hashes, workers take block hashes (`fdd67d82`) | p50 **91** (clean **78**), p90 471, p99 4,997 at 26.6 M gas, 3.26 ms per M gas; 22 % stalled. witness **5.8** (was 9), serial pass 17.6, fold 13.1, speculation 27.7, prefetch 14.8 (join on the workers' path warming 11.1); **teardown 3.8 ms on the VALID path**; untimed 0.07 ms (the old "other ~9 ms" was millisecond truncation). Cold reads (major faults) p50 1,296: speculation 935, serial 171, prefetch 78 (p90 2,544) | self-check 210/210; no fallbacks |
 | 36 | `--parallel-folds 8` (storage tries folded on 8 pool threads, `9cf5bf68`) + `--flat-cache-mb 256` (cross-block flat-state cache, `08331d35`) + `--node-cache-mb 2048` (was 512) | p50 109 (clean **78**), p90 546, p99 4,667 at 27.5 M gas, 3.41 ms per M gas; 27.5 % stalled (the drive's period, see below). Fold **11.0** (was 13.1): parallel folds -2 ms. Flat cache: the serial pass's database time 4.4 -> 1.8 ms but the pass itself only 17.6 -> 16.9; speculation's cold reads unchanged (996 vs 935). Node cache: never grew past ~430 MB, so 2 GB changed nothing | the stalls are first touches of state no recent block read: no cache serves them. Kept: parallel folds. Left off: flat cache (small gain, more state to keep coherent); node cache back to 512 MB |
+| 37 | write-coalescing meter (`72dfd343`, `--coalesce-meter on`, off by default): per landed block, the trie-node, account and slot rows the previous 8/32 blocks also wrote, an age histogram, and mdbx's dirty bytes | 377 blocks with a full 32-block history: a block writes 7,078 trie positions, 730 accounts, 840 slots and dirties **58 MB** (2.1 pages per position). Committing every K blocks would leave 0.90 / 0.81 / **0.70** / 0.61 / 0.52 of the node rows at K = 2 / 4 / 8 / 16 / 32 (aligned batches; 40 % of positions were not written in the previous 32 blocks). The rows that recur are the top of the trie, which sits in a few hot pages, so the page saving is smaller than the row saving | not pursued: a K-block commit needs an uncommitted overlay for every reader, for a ~20-30 % cut in writes. The database: trie positions 457 GB of 603 (2.86 billion rows, leaves included), storage 97, accounts 21, code 18; undo ~1.5 MB a block; the 4 GB `witness` table holds orphans from before the witness store, nothing writes it. `z6m_dbstat` opened read-write despite its usage (`9f9ab98d`) |
+| 38 | per-block teardown handed to a reaper thread after VALID (`0c736258`): the heavy locals live in one heap object in their old order; at most 2 blocks wait, a third frees inline; the reaper runs at the engine's priority (at nice 19 it can be preempted holding a glibc arena lock the engine thread needs) | us.teardown **3.8 ms -> 4 us**; the reaper's own 4-6 ms run after the answer (`us.reap`), `reap_inline` 0 | kept |
+| 39 | serial-pass meter (`20ecc1de`, on by default, ~0.03 ms a block): the pass cut into laps with the backend reads of each | 309 blocks (263 txs, 217 reused, 45 failed captures at the median): us.exec p50 24.9 ms, of which **re-executing the failed captures 16.2 ms (64 %, 343 us each, only 21 us of it database reads)**, the read-set checks 5.2 (3.3 of it first touches), validate 0.6, rebase/receipt/apply/drop 0.4, outside the loop 2.0 | the serial pass's lever is the number of conflicts (hot USDT/USDC/WETH slots, the Uniswap v4 pool manager, the fee recipient), not its bookkeeping |
+
+Window after iterations 37-39 (300 blocks, 17:10-18:10, one reviewer compiling): p50 **90 ms**, p90 383, p99 1,232, max 2,052 at 30.2 M gas (2.84 ms per M gas); 14.3 % stalled; clean p50 81. Phases p50: speculation 26.8, serial pass 25.2, prefetch 6.0 (join 0 at p50, 176 at p90), root 12.0, witness 6.1, teardown 0.
+
+## Drive queue-depth probe (2026-10-16)
+
+The user authorized a fio probe of the NVMe under the live node: random 4 KiB O_DIRECT reads of the state file
+(`--readonly --invalidate=0`; fio's default `invalidate=1` fadvises the whole 700 GB file out of the page cache
+before every job and must never be used here), 0.5 s bursts at QD 1/4/16/64 every other slot, 5 s into the slot,
+15:48-16:18 (75 cycles). Three Sonnet analysts and a skeptic tied it to the node's own faults.
+
+| drive state (cycles) | IOPS at QD 1 / 4 / 16 / 64 | mean latency QD 1 / 16 / 64 |
+|---|---|---|
+| normal (55) | 5,267 / 19,383 / 53,379 / 73,447 | 0.18 / 0.30 / 0.87 ms |
+| slow (7, 3 episodes) | 303 / 1,244 / 4,699 / 6,923 | 3.3 / 3.4 / 9.2 ms; x22.8, knee ~QD 23 (older device counters: x19.9) |
+| degraded (9) | 4,126 / 16,321 / 13,258 / 14,075 | 0.23 / 1.2 / 4.5 ms; best at QD 4 |
+
+- The slow state is not a throughput wall: per-read latency stays ~3.3 ms up to QD 16, so the same reads
+  issued 16-32 at a time finish ~15x faster than one at a time. QD 64 adds only 47 % IOPS for 2.7x latency,
+  and two of the three slow onsets began inside the probe's QD-64 bursts: aim for 16-32, not more.
+- The node's tail is one read at a time. In slow-state blocks the trie-path warming that `pf_join` waits for
+  runs at **~400 faults/s, QD ~1.3** (on the device: exactly one read outstanding after the first 300 ms of
+  long tails), and it is 62-66 % of a slow block's pipeline: one speculative worker walks its private list
+  while the other ~60 pool threads idle. Speculation runs at QD ~12 (3.5k faults/s, half the slow ceiling),
+  most of it in the first 100 ms. One major fault is one 4 KiB read (no readahead).
+- Over 91 slow blocks in 21 episodes (5.5 h of log): pipeline p50 0.93 s, p90 5.0 s, max 12.9 s. Modelled with
+  the same faults issued 24 at a time: tail x8, slow-block pipeline -58 %, blocks over 4 s 13 -> 1; all blocks
+  p90 529 -> 278 ms (half the saving: 397). Model, not measurement: F3 (shared warming queue, width 24) is the
+  change that tests it, with old and new alternating by block parity.
