@@ -95,4 +95,34 @@ std::vector<uint8_t> build_flat_bundle(
     std::span<const uint8_t> block_flags = {},
     std::span<const std::optional<BlockEngineRecord>> engine_records = {});
 
+#ifdef HOST_EXEC
+// Host only: the guest loads bundles and never writes one, so none of this is compiled there.
+//
+// build_flat_bundle() fills a zero-initialised vector, which the node's assembler then copied into
+// the MFBD envelope: the whole witness (~9 MB) written, zero-filled and copied twice over. These two
+// build the same bytes in a buffer the caller has already sized, so the envelope is written once.
+
+//! Size of the bundle build_flat_bundle() returns for the same arguments.
+size_t flat_bundle_size(size_t genesis_size,
+                        std::span<const silkworm::ByteView> block_rlps,
+                        size_t ancestors_size,
+                        size_t direct_state_size,
+                        size_t node_store_size,
+                        size_t network_size,
+                        size_t block_flags_size = 0) noexcept;
+
+//! Writes into `out` exactly the bytes build_flat_bundle() returns for the same arguments. `out` must
+//! be flat_bundle_size() long (false and nothing written otherwise); what it held before does not
+//! matter: every byte is written, the alignment gaps as zeros.
+[[nodiscard]] bool write_flat_bundle(
+    std::span<uint8_t> out,
+    silkworm::ByteView genesis_rlp,
+    std::span<const silkworm::ByteView> block_rlps,
+    silkworm::ByteView ancestors_rlp,
+    std::span<const uint8_t> direct_state_blob,
+    std::span<const uint8_t> node_store_blob,
+    std::string_view network,
+    std::span<const uint8_t> block_flags = {}) noexcept;
+#endif  // HOST_EXEC
+
 }  // namespace zilkworm

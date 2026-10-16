@@ -364,3 +364,115 @@ namespace {
 // rather than silently disagreeing about the layout of DirectState.
 [[maybe_unused]] const char* const kAbiGuard = ::zilkworm::abi::build_tag();
 }  // namespace
+
+// ---- in-place writing (host only) -----------------------------------------------------------------
+//
+// After everything else in the file, so that nothing above moves. The guest does not see any of this.
+#ifdef HOST_EXEC
+
+namespace zilkworm {
+
+namespace {
+
+// The arithmetic of build_flat_bundle(), repeated rather than shared so that build_flat_bundle() stays
+// exactly as the guest builds it; bundle_assembler_test compares the two over random section sizes.
+struct BundleOffsets {
+    size_t blocks_size;  // the blocks section: count, each block padded to 8, flag bytes
+    size_t genesis_off, blocks_off, anc_off, direct_off, node_off, network_off, total;
+};
+
+BundleOffsets bundle_offsets(size_t genesis_size,
+                             std::span<const silkworm::ByteView> block_rlps,
+                             size_t ancestors_size,
+                             size_t direct_size,
+                             size_t node_size,
+                             size_t network_size,
+                             size_t block_flags_size) noexcept {
+    size_t blocks_payload = 0;
+    for (const auto& br : block_rlps) blocks_payload += align8(br.size());
+    BundleOffsets o{};
+    o.blocks_size = sizeof(uint64_t) + blocks_payload + block_flags_size;
+    o.genesis_off = align8(sizeof(FlatBundleHeader));
+    o.blocks_off = align8(o.genesis_off + genesis_size);
+    o.anc_off = align8(o.blocks_off + o.blocks_size);
+    o.direct_off = align8(o.anc_off + ancestors_size);
+    o.node_off = align8(o.direct_off + direct_size);
+    o.network_off = align8(o.node_off + node_size);
+    o.total = align8(o.network_off + network_size);
+    return o;
+}
+
+}  // namespace
+
+size_t flat_bundle_size(size_t genesis_size,
+                        std::span<const silkworm::ByteView> block_rlps,
+                        size_t ancestors_size,
+                        size_t direct_state_size,
+                        size_t node_store_size,
+                        size_t network_size,
+                        size_t block_flags_size) noexcept {
+    return bundle_offsets(genesis_size, block_rlps, ancestors_size, direct_state_size, node_store_size,
+                          network_size, block_flags_size).total;
+}
+
+bool write_flat_bundle(std::span<uint8_t> out,
+                       silkworm::ByteView genesis_rlp,
+                       std::span<const silkworm::ByteView> block_rlps,
+                       silkworm::ByteView ancestors_rlp,
+                       std::span<const uint8_t> direct_state_blob,
+                       std::span<const uint8_t> node_store_blob,
+                       std::string_view network,
+                       std::span<const uint8_t> block_flags) noexcept {
+    const BundleOffsets o = bundle_offsets(genesis_rlp.size(), block_rlps, ancestors_rlp.size(),
+                                           direct_state_blob.size(), node_store_blob.size(), network.size(),
+                                           block_flags.size());
+    if (out.size() != o.total) return false;
+    uint8_t* const p = out.data();
+
+    // A section, then the zeros up to where the next one starts (what build_flat_bundle() gets from the
+    // zero-initialised vector). Empty sections copy nothing: memcpy is declared nonnull, and an empty
+    // view or vector has a null data() (see build_flat_bundle()).
+    const auto put = [p](size_t off, const void* src, size_t n, size_t next_off) {
+        if (n != 0) std::memcpy(p + off, src, n);
+        if (next_off > off + n) std::memset(p + off + n, 0, next_off - (off + n));
+    };
+
+    FlatBundleHeader hdr{};
+    hdr.magic                 = kFlatBundleMagic;
+    hdr.version               = kFlatBundleVersion;
+    hdr.genesis_rlp_off       = static_cast<uint32_t>(o.genesis_off);
+    hdr.genesis_rlp_size      = static_cast<uint32_t>(genesis_rlp.size());
+    hdr.blocks_rlp_off        = static_cast<uint32_t>(o.blocks_off);
+    hdr.blocks_rlp_size       = static_cast<uint32_t>(o.blocks_size);
+    hdr.ancestors_rlp_off     = static_cast<uint32_t>(o.anc_off);
+    hdr.ancestors_rlp_size    = static_cast<uint32_t>(ancestors_rlp.size());
+    hdr.direct_state_off      = static_cast<uint32_t>(o.direct_off);
+    hdr.direct_state_size     = static_cast<uint32_t>(direct_state_blob.size());
+    hdr.node_store_off        = static_cast<uint32_t>(o.node_off);
+    hdr.node_store_size       = static_cast<uint32_t>(node_store_blob.size());
+    hdr.network_off           = static_cast<uint32_t>(o.network_off);
+    hdr.network_size          = static_cast<uint32_t>(network.size());
+    put(0, &hdr, sizeof hdr, o.genesis_off);
+
+    put(o.genesis_off, genesis_rlp.data(), genesis_rlp.size(), o.blocks_off);
+
+    const uint64_t n_blocks = static_cast<uint64_t>(block_rlps.size());
+    std::memcpy(p + o.blocks_off, &n_blocks, sizeof n_blocks);
+    size_t cursor = o.blocks_off + sizeof n_blocks;
+    for (const auto& br : block_rlps) {
+        put(cursor, br.data(), br.size(), cursor + align8(br.size()));
+        cursor += align8(br.size());
+    }
+    // The flag bytes are the end of the section; the gap after them runs to the ancestors.
+    put(cursor, block_flags.data(), block_flags.size(), o.anc_off);
+
+    put(o.anc_off, ancestors_rlp.data(), ancestors_rlp.size(), o.direct_off);
+    put(o.direct_off, direct_state_blob.data(), direct_state_blob.size(), o.node_off);
+    put(o.node_off, node_store_blob.data(), node_store_blob.size(), o.network_off);
+    put(o.network_off, network.data(), network.size(), o.total);
+    return true;
+}
+
+}  // namespace zilkworm
+
+#endif  // HOST_EXEC

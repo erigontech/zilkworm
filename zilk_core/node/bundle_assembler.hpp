@@ -38,13 +38,26 @@ struct BundleInputs {
     std::vector<uint8_t> block_flags;
 };
 
-//! Wall time of the last assembly's phases on this thread, in milliseconds,
-//! for the per-block log: code store, account resolution + pre-state blob,
-//! node store, the rest (ancestors, bundle, envelope).
+//! Wall time of the last assembly's phases on this thread, in milliseconds, for the
+//! per-block log. The code store, the pre-state (with the account resolution) and the node
+//! store are built side by side -- the node store on the calling thread, the rest on a helper --
+//! so these overlap: code store and pre-state blob are the helper's, `nodes_ms` is the node
+//! store's (the nodes listed, ordered and hashed into the store), and `rest_ms` is what the
+//! calling thread did after that: waited for the helper, if it was not done, and wrote the
+//! envelope. When `rest_ms` is large, which of the two it is shows in the microsecond fields:
+//! `nodes_us`, `chain_us` (everything the helper did), `wait_us` (the calling thread blocked on
+//! the helper) and `tail_us` (the envelope).
 struct AssemblyTiming {
     uint32_t codes_ms{0}, blob_ms{0}, nodes_ms{0}, rest_ms{0};
+    uint32_t nodes_us{0}, chain_us{0}, wait_us{0}, tail_us{0};
 };
 const AssemblyTiming& last_assembly_timing() noexcept;
+
+//! Below this many nodes the assembly runs on the calling thread alone: a helper thread starts
+//! cold, which a small block has no node store to hide behind (a mainnet block has ~10k nodes).
+inline constexpr size_t kHelperMinNodes = 2500;
+//! Test-only override of kHelperMinNodes: 0 always uses the helper, SIZE_MAX never does.
+void set_helper_min_nodes_for_test(size_t nodes) noexcept;
 
 //! Build the MFBD envelope. Deterministic: the same logical inputs produce
 //! byte-identical output regardless of the order they arrive in (§7.4).
