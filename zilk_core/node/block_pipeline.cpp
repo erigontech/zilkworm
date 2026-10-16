@@ -41,6 +41,7 @@
 #include <zilk_core/dev/root_checker.hpp>
 #include <zilk_core/node/bundle_assembler.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
+#include <zilk_core/node/pool_fold.hpp>
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/write_set.hpp>
 #include <zilk_core/print.hpp>
@@ -1542,8 +1543,21 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             }
         }
 
+        // --parallel-folds: the storage folds on the helper pool, each worker reading nodes
+        // from the per-block cache and, on a miss, from a snapshot of its own. The re-run
+        // after a failed check folds one after another, whatever the flag says.
+        std::atomic<size_t> fold_cache_hits{0}, fold_cache_misses{0};
+        const unsigned fold_threads =
+            no_reuse_once_ ? 0u : std::min(parallel_folds_setting().load(), pool_threads_->size());
+        ::silkworm::cmd::state_transition::ParallelFolds folds_cfg;
+        if (fold_threads > 0) {
+            folds_cfg = make_parallel_folds(*pool_threads_, db_, node_cache, recorder_, fold_threads,
+                                            fold_cache_hits, fold_cache_misses);
+        }
+
         RootChecker rc{state};
         rc.set_node_sink(&sink_);
+        if (fold_threads > 0) rc.set_parallel_folds(&folds_cfg);
         // collect_write_set reads the change journal and must run after the
         // check, which is what computes the storage roots (§8.3).
         rc.retain_journal(true);
@@ -1554,7 +1568,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
 
         if (res.ok && cfg_.reuse_fallback_every > 0 && !no_reuse_once_ &&
             block.header.number % cfg_.reuse_fallback_every == 0 &&
-            ((reuse_table && reuse_table->stats.applied > 0) || shared_nodes_.enabled())) {
+            ((reuse_table && reuse_table->stats.applied > 0) || shared_nodes_.enabled() ||
+             res.folds.parallel > 0)) {
             if (shared_nodes_.enabled()) shared_nodes_.invalidate();
             out = rerun_without_reuse("forced by --reuse-fallback-every (test)");
             return out;
@@ -1590,6 +1605,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                                                                 : "state root (ancestors read again)");
                 return out;
             }
+            // Folds that ran on other threads are the new code here: before any verdict
+            // the block is folded again one after another, which is what decides.
+            if (res.folds.parallel > 0 && !no_reuse_once_) {
+                out = rerun_without_reuse("state root (parallel folds)");
+                return out;
+            }
             if (res.missing_nodes > 0) {
                 // Our database is missing data. NOT an invalid block: answering
                 // INVALID would tell the consensus layer a good block is bad.
@@ -1608,8 +1629,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         out.majflt.fold = faults_between(mf_prefetch_end, faults.sample());
         out.root_storage_ms = res.storage_ms;
         out.root_account_ms = res.account_ms;
-        out.node_cache_hits = backend.node_cache_hits();
-        out.node_cache_misses = backend.node_cache_misses();
+        out.node_cache_hits = backend.node_cache_hits() + fold_cache_hits.load();
+        out.node_cache_misses = backend.node_cache_misses() + fold_cache_misses.load();
         const auto t_ws = clock::now();
         auto ws = collect_write_set(state, sink_, rc.computed_storage_roots(), block.header, rev);
         out.nodes_put = ws.nodes_put.size();
@@ -1620,7 +1641,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         out.consumed_drift = res.path_consumed_drift;
         {
             const auto& ns = state.node_source_stats();
-            out.node_path_hits = ns.path_hits;
+            out.node_path_hits = ns.path_hits + res.folds.path_hits;
             out.node_hash_fallbacks = ns.hash_fallbacks;
             out.node_path_bad = ns.path_hash_bad;
         }

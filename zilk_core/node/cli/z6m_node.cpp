@@ -44,6 +44,7 @@ extern char** environ;
 #include <zilk_core/node/el_fetch.hpp>
 #include <zilk_core/node/http_server.hpp>
 #include <zilk_core/node/jwt.hpp>
+#include <zilk_core/node/pool_fold.hpp>
 
 #include <zilk_core/core/rlp/decode.hpp>
 
@@ -345,6 +346,12 @@ void usage() {
         "                         (default 0 = off)\n"
         "  --key-prefetch-trie    also walk each key's trie path (off: the workers\n"
         "                         and the fold already walk them)\n"
+        "  --parallel-folds <n>   fold the storage tries of a block on <n> helper\n"
+        "                         threads instead of one after another (default 0 =\n"
+        "                         off); the state root, the write set and the witness\n"
+        "                         are the same. A block whose root check fails is run\n"
+        "                         again with serial folds before any verdict. At most\n"
+        "                         the helper pool's size is used\n"
         "  --prewarm-threads <n>  speculatively execute the block's transactions on\n"
         "                         <n> threads first, to pull its read set into\n"
         "                         memory (default 16; 0 = off)\n"
@@ -372,7 +379,8 @@ void usage() {
         "                         (default off)\n"
         "  --reuse-fallback-every <n>\n"
         "                         test only: run every <n>th block whose execution\n"
-        "                         applied reuse results (on) or used the node cache\n"
+        "                         applied reuse results (on), used the node cache or\n"
+        "                         folded on the helper threads (--parallel-folds)\n"
         "                         again without them, as after a failed check\n"
         "                         (default 0 = never)\n"
         "  --mdbx-augment-limit <pages>\n"
@@ -431,6 +439,7 @@ int main(int argc, char** argv) {
     unsigned prewarm_threads = 16;
     unsigned key_prefetch_threads = 0;
     size_t node_cache_mb = 0;
+    unsigned parallel_folds = 0;
     bool key_prefetch_trie = false;
     double exec_start_frac = 1.0;
     uint32_t exec_start_cap_ms = 0;
@@ -505,6 +514,7 @@ int main(int argc, char** argv) {
         else if (a == "--prefetch-threads") { if (!num("--prefetch-threads", prefetch_threads, 0, kMaxThreads)) return 2; }
         else if (a == "--key-prefetch-threads") { if (!num("--key-prefetch-threads", key_prefetch_threads, 0, kMaxThreads)) return 2; }
         else if (a == "--key-prefetch-trie") key_prefetch_trie = true;
+        else if (a == "--parallel-folds") { if (!num("--parallel-folds", parallel_folds, 0, kMaxThreads)) return 2; }
         else if (a == "--node-cache-mb") {
             // In MiB, and shifted into bytes below: past this the shift wraps.
             if (!num("--node-cache-mb", node_cache_mb, 0, std::numeric_limits<size_t>::max() >> 20)) return 2;
@@ -589,8 +599,9 @@ int main(int argc, char** argv) {
         if (pipeline_walk) warn("--pipeline-walk has no effect without --reuse-speculation shadow or on");
         if (reuse_general_deltas) warn("--reuse-deltas has no effect without --reuse-speculation shadow or on");
     }
-    if (reuse_fallback_every != 0 && reuse_mode != 2 && node_cache_mb == 0) {
-        warn("--reuse-fallback-every has no effect without --reuse-speculation on or --node-cache-mb");
+    if (reuse_fallback_every != 0 && reuse_mode != 2 && node_cache_mb == 0 && parallel_folds == 0) {
+        warn("--reuse-fallback-every has no effect without --reuse-speculation on, --node-cache-mb or "
+             "--parallel-folds");
     }
     if (exec_start_frac < 1.0 || exec_start_cap_ms != 0) {
         if (prewarm_threads <= 1) {
@@ -604,6 +615,11 @@ int main(int argc, char** argv) {
     if (key_prefetch_trie && key_prefetch_threads == 0) {
         warn("--key-prefetch-trie has no effect without --key-prefetch-threads");
     }
+    if (parallel_folds > std::max({prewarm_threads, prefetch_threads, 2u})) {
+        warn("--parallel-folds is more than the helper pool (the larger of --prewarm-threads and "
+             "--prefetch-threads), which is the most it can use");
+    }
+    parallel_folds_setting().store(parallel_folds);
     if (sync_commit && txpool_on) {
         warn("--sync-commit also runs the txpool's sweep (its nonce re-checks read the database) "
              "on the engine thread before VALID; --no-txpool measures the commit alone");

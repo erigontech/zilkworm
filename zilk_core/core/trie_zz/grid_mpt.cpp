@@ -540,6 +540,14 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
 
     while (grid_.size() > 1) {
         fold_line(grid_.size() - 1);
+#ifdef HOST_EXEC
+        // A fold_line that fails (the node a collapse had to unfold is missing) returns
+        // without taking its line off the grid, so this loop would never end. A node that
+        // cannot be read does happen -- a database that lacks it, a worker thread's
+        // transaction that fails where the engine's does not -- and has to come back as a
+        // failure, not as a thread that never does.
+        if (failed_) [[unlikely]] return {};
+#endif
     }
 
     if (grid_.size() == 0) {

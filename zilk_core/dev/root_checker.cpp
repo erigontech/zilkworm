@@ -153,6 +153,24 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     std::vector<uint64_t> absent_order;
     std::vector<bytes32> absent_keys;
 
+#ifdef HOST_EXEC
+    // --parallel-folds: the storage folds below are collected as the walk meets the
+    // accounts and run together after it, on other threads (parallel_folds.hpp). Null:
+    // they run here, one after another, exactly as written below.
+    const auto deferred = DeferredFolds::make(direct_state, node_sink_, parallel_);
+    bool folds_failed = false;
+    const auto finish_folds = [&] {
+        if (!deferred) return;
+        const auto t = deferred->finish(acc_updates, storage_roots_);
+        folds_failed = t.failed;
+        out.missing_nodes += t.missing_nodes;
+        out.path_checks += t.path_checks;
+        out.path_walk_bad += t.path_walk_bad;
+        out.path_consumed_drift += t.path_consumed_drift;
+        out.folds = t.stats;
+    };
+#endif
+
     zilkworm::GridMPT<true, DirectState> storage_trie{direct_state, kEmptyRoot};
 
     // A deleted or recreated account leaves none of its witness slots in the post-state.
@@ -177,6 +195,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
             cur_cmp = std::memcmp(it_existing_hashes->addr_hash, it_created_hashes->addr_hash, 32);
             if (cur_cmp == 0) [[unlikely]] {
                 sys_println("Created and existing hashes clash");
+#ifdef HOST_EXEC
+                finish_folds();  // the accounts walked so far are folded all the same, as the serial walk had
+#endif
                 return out;  // ok=false, prev_root_valid=false: nothing to anchor on
             }
         }
@@ -257,6 +278,20 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         const bool has_created = (created_slots != nullptr && !created_slots->empty());
         const bool has_absent_reads = pa->absent_reads != 0;
         bytes32 storage_root;
+#ifdef HOST_EXEC
+        // Deferred: the fold runs after the walk, with the others, and the root and the
+        // leaf that carries it are filled in then. What follows sees a placeholder.
+        // The block below has a copy in parallel_folds.cpp (fold_account), which is what
+        // runs a deferred fold: an edit to one is an edit to the other, and
+        // chain_replay_test.cpp's parallel-folds tests fold random blocks both ways.
+        // An account with reads of slots the witness does not carry (absence claims, which
+        // the copy does not make) folds here.
+        const bool fold_deferred = deferred && (has_pre_slots || has_created) && !has_absent_reads;
+        if (fold_deferred) {
+            deferred->add(addr, pa, has_existing, acc_modified, acc_updates.size());
+            storage_root = bytes32{};
+        } else
+#endif
 #if USE_HASH_KEY
         if (has_pre_slots || has_created || has_absent_reads || rec_count > 0) {
 #else
@@ -464,9 +499,18 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         storage_roots_[addr] = (has_pre_slots || has_created || has_absent_reads)
                                    ? storage_root
                                    : std::bit_cast<bytes32>(pa->storage_root);
+        if (fold_deferred) deferred->leaf_done(readonly);
 #endif
     }
 
+#ifdef HOST_EXEC
+    finish_folds();
+    if (folds_failed) [[unlikely]] {
+        // A deferred fold's walk failed, as the serial walk above rejects at once.
+        sys_println("ERROR: storage trie walk failed");
+        return out;
+    }
+#endif
 #if USE_HASH_KEY
     // Witness-bug fallback: emit recovered accounts (absent from addr_hashes) as updates — pre-state snapshot as initial, post-state as current when modified.
     if (!direct_state.recovered_accounts().empty()) {

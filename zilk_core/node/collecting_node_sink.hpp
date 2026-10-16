@@ -7,6 +7,8 @@
 #pragma once
 
 #include <cstring>
+#include <iterator>
+#include <memory>
 #include <utility>
 #include <span>
 #include <string>
@@ -61,6 +63,33 @@ class CollectingNodeSink final : public ::zilkworm::NodeSink {
     }
 
     void unlink(const evmc::bytes32& old_hash) override { unlinks_.push_back(old_hash); }
+
+    // ---- forks, for folds on other threads -----------------------------------
+    std::unique_ptr<::zilkworm::NodeSink> fork() override { return std::make_unique<CollectingNodeSink>(); }
+
+    //! A sealed fork takes no more puts, and the index only serves put(): freeing it
+    //! here, on the thread that filled it, keeps a string and a map node per position
+    //! off the thread that joins.
+    void seal() override { FlatHashMap<std::string, size_t>{}.swap(pos_index_); }
+
+    //! Appends what the fork collected, in its order. The fork's positions are NOT
+    //! entered in this sink's index: a position is (owner, path), and the folds that
+    //! fork are the storage tries of distinct accounts -- distinct owners, none of them
+    //! the account trie's zero owner -- so nothing put to this sink before or after
+    //! (until reset()) can name the same position, and indexing them here would cost
+    //! one string and one map node each on the one thread that has to wait for it.
+    //! Were a position ever to repeat, the two rows would both reach the write set
+    //! (and distinct_positions() would count both), and the later one would win when
+    //! commit_block's stable sort writes them -- the outcome put()'s overwrite gives.
+    void join(::zilkworm::NodeSink& part) override {
+        auto& p = static_cast<CollectingNodeSink&>(part);  // fork() made it
+        puts_.insert(puts_.end(), std::make_move_iterator(p.puts_.begin()), std::make_move_iterator(p.puts_.end()));
+        unlinks_.insert(unlinks_.end(), p.unlinks_.begin(), p.unlinks_.end());
+        put_calls_ += p.put_calls_;
+        p.puts_.clear();
+        p.unlinks_.clear();
+        p.put_calls_ = 0;
+    }
 
     std::vector<BlockWriteSet::NodePut> take_puts() { return std::move(puts_); }
     std::vector<evmc::bytes32> take_unlinks() { return std::move(unlinks_); }

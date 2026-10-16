@@ -9,6 +9,7 @@
 
 #ifdef HOST_EXEC
 
+#include <memory>
 #include <span>
 
 #include <evmc/evmc.hpp>
@@ -41,6 +42,23 @@ struct NodeSink {
     //! unlinked and leak -- an accounted space cost, never a correctness one
     //! (unit 02 §2.4, unit 04 I-10).
     virtual void unlink(const evmc::bytes32& old_hash) = 0;
+
+    //! For a fold that runs on another thread (RootChecker, --parallel-folds): a sink
+    //! of the same kind that collects privately, or null when this kind cannot, and
+    //! the fold then stays on the calling thread. A fork is used by one thread at a
+    //! time and is never shared.
+    virtual std::unique_ptr<NodeSink> fork() { return nullptr; }
+
+    //! The thread that used a fork is finished with it. Called on that thread, before
+    //! join(), so that what only the use needed is released there and not by whoever
+    //! joins.
+    virtual void seal() {}
+
+    //! Takes over everything `part` (a sealed fork of this sink) collected, as if its
+    //! put() and unlink() calls had been made on this sink, in order, now. `part` is
+    //! left empty. Only ever called with the forks of one sink, in the order the folds
+    //! would have run.
+    virtual void join(NodeSink& part) { (void)part; }
 };
 
 }  // namespace zilkworm

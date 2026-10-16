@@ -10,6 +10,8 @@
 // mismatch or missing-node report is a walker bug.
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <csignal>
@@ -19,6 +21,8 @@
 #include <map>
 #include <random>
 #include <span>
+#include <string>
+#include <thread>
 #include <vector>
 
 #include <sys/wait.h>
@@ -793,3 +797,78 @@ TEST_CASE("GridMPT<true, DirectState> refuses an incomplete store on a deeper tr
                          {key_with_prefix({1, 0, 0}), slot_value_rlp(4)}};
     check_missing_node_is_safe(pre, {key_with_prefix({0xc, 0xf, 7})});
 }
+
+#ifdef HOST_EXEC
+// A collapse that needs a node the store lacks must come back as a failure.
+//
+// Deleting the one leaf that has a sibling branch leaves its parent with a single child, which
+// the fold has to unfold to absorb it. When that child is not in the update batch it has not
+// been unfolded, and when its node is missing the unfold fails. fold_line then returns with its
+// line still on the grid, and the loop in calc_root_from_updates that folds the grid line by
+// line, last first, ran for ever: the failure was flagged and nothing ever looked at the flag.
+// (The two tests above omit nodes from a store whose batch holds every leaf, so the sibling is
+// always unfolded already and the collapse never has to read one.) A node that cannot be read
+// does happen -- a database that lacks it, a worker thread's transaction that fails where the
+// engine's does not -- and must not take the thread with it.
+TEST_CASE("GridMPT<true> stops, with a failure, when a collapse needs a node the store lacks",
+          "[trie][gridmpt][failsafe]") {
+    const bytes32 a = key_with_prefix({1, 0, 0});
+    const bytes32 b = key_with_prefix({1, 0, 1});
+    const bytes32 c = key_with_prefix({1, 1, 1});
+    const Bytes32Map pre{{a, slot_value_rlp(1)}, {b, slot_value_rlp(2)}, {c, slot_value_rlp(3)}};
+
+    // ext("1") -> branch{0 -> branch{0, 1} (a, b), 1 -> leaf c}; the branch under slot 0 sits at
+    // position (1, 0). Leave its node out of the store.
+    Bytes32Map nodes;
+    std::map<std::string, bytes32> at;
+    silkworm::trie::HashBuilder hb;
+    hb.rlp_collector = [&](ByteView path, ByteView rlp) {
+        const bytes32 h = keccak_bytes(rlp);
+        nodes.emplace(h, Bytes{rlp});
+        at[std::string{reinterpret_cast<const char*>(path.data()), path.size()}] = h;
+    };
+    for (const auto& [k, v] : pre) hb.add_leaf(silkworm::trie::unpack_nibbles(ByteView{k.bytes, 32}), v);
+    const bytes32 pre_root = hb.root_hash();
+    const auto inner = at.find(std::string{"\x01\x00", 2});
+    REQUIRE(inner != at.end());
+    REQUIRE(nodes.erase(inner->second) == 1);
+
+    std::vector<uint8_t> prestate = DirectState::build_blob_from_accounts({}, {}, {});
+    std::vector<uint8_t> nodestore = build_node_store(nodes);
+    DirectState direct{std::span<uint8_t>{prestate}, std::span<uint8_t>{nodestore}};
+
+    // Only c is in the batch: deleted, as check_root encodes a deletion.
+    std::vector<TrieNodeFlat> updates;
+    updates.reserve(1);
+    auto& node = updates.emplace_back(c);
+    const Bytes& cv = pre.at(c);
+    node.self_initial_len = static_cast<uint8_t>(cv.size());
+    std::memcpy(node.buf, cv.data(), cv.size());
+    node.buf[40] = 0x80;
+    node.current_off = 40;
+    node.current_len = 1;
+
+    // On a thread of its own, so that a walk that does not end fails this test and not the run.
+    std::atomic<bool> done{false};
+    bytes32 got{};
+    bool failed = false;
+    unsigned missing = 0;
+    std::thread walker{[&] {
+        GridMPT<true> trie{direct, pre_root};
+        got = trie.calc_root_from_updates({updates.data(), updates.size()});
+        failed = trie.failed();
+        missing = trie.missing_count();
+        done.store(true);
+    }};
+    for (int i = 0; i < 1000 && !done.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    if (!done.load()) {
+        std::fprintf(stderr,
+                     "GridMPT<true>::calc_root_from_updates does not return when a collapse's node is missing\n");
+        std::_Exit(3);  // the walker is spinning: joining it would hang the run it is meant to fail
+    }
+    walker.join();
+    CHECK(got == bytes32{});
+    CHECK(failed);
+    CHECK(missing > 0);
+}
+#endif  // HOST_EXEC

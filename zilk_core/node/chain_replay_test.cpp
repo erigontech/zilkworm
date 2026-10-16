@@ -20,15 +20,22 @@
 
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
+#include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/dev/root_checker.hpp>
+#include <zilk_core/node/bundle_assembler.hpp>
 #include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/pool_fold.hpp>
+#include <zilk_core/node/prefetch.hpp>
+#include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/witness_recorder.hpp>
 #include <zilk_core/node/write_set.hpp>
 
@@ -1221,4 +1228,1142 @@ TEST_CASE("accounts with byte-identical storage each keep their own rows",
         REQUIRE(w->commit().has_value());
         roots.push_back(res.computed_root);
     }
+}
+
+// =====================================================================================
+// --parallel-folds: folding the storage tries on other threads must change nothing.
+//
+// check() folds each modified account's storage trie one after another. Given a
+// ParallelFolds it folds them together on a thread pool and merges the results in the
+// order its walk met the accounts (dev/parallel_folds.hpp). The claim is that nothing
+// observable differs: not the root, not the storage roots, not one row of the write set
+// nor its order, not one node the recorder saw (so not one byte of the witness), not a
+// counter the pipeline decides on. These tests fold random blocks both ways, from the
+// same database snapshot, and compare all of it.
+//
+// A result that is merely right is not enough: a worker that fails (an mdbx
+// transaction used from the wrong thread, say) is covered for by the serial re-run, so
+// the clean runs also assert that no fold was re-run and that workers did the folds.
+// =====================================================================================
+
+namespace {
+
+using silkworm::cmd::state_transition::ParallelFolds;
+using silkworm::cmd::state_transition::RootCheckResult;
+using zilkworm::host::PoolFoldBackend;
+using zilkworm::host::ThreadPool;
+
+struct PfAddrLess {
+    bool operator()(const evmc::address& a, const evmc::address& b) const {
+        return std::memcmp(a.bytes, b.bytes, 20) < 0;
+    }
+};
+struct PfWordLess {
+    bool operator()(const evmc::bytes32& a, const evmc::bytes32& b) const {
+        return std::memcmp(a.bytes, b.bytes, 32) < 0;
+    }
+};
+
+//! splitmix64: deterministic and the same everywhere, so a failing seed replays.
+struct PfRng {
+    uint64_t s;
+    explicit PfRng(uint64_t seed) : s{seed} {}
+    uint64_t next() {
+        uint64_t z = (s += 0x9E3779B97F4A7C15ull);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        return z ^ (z >> 31);
+    }
+    uint32_t below(uint32_t n) { return static_cast<uint32_t>(next() % n); }
+    bool pct(uint32_t p) { return below(100) < p; }
+    //! 1..max, heavy-tailed: most draws small, a few near the top, as a block's accounts are.
+    uint32_t heavy(uint32_t max) {
+        const uint32_t r = below(1000);
+        if (r < 700) return 1 + below(std::max(1u, max / 40));
+        if (r < 950) return 1 + below(std::max(1u, max / 8));
+        return 1 + below(std::max(1u, max));
+    }
+};
+
+evmc::address pf_addr(uint32_t i) {
+    evmc::address a{};
+    const uint64_t x = (uint64_t{i} + 1) * 0x9E3779B97F4A7C15ull;
+    for (size_t b = 0; b < 8; ++b) a.bytes[b] = static_cast<uint8_t>(x >> (8 * b));
+    a.bytes[18] = static_cast<uint8_t>(i >> 8);
+    a.bytes[19] = static_cast<uint8_t>(i);
+    return a;
+}
+evmc::bytes32 pf_slot(uint32_t i) {
+    evmc::bytes32 s{};
+    for (size_t b = 0; b < 4; ++b) s.bytes[31 - b] = static_cast<uint8_t>(i >> (8 * b));
+    return s;
+}
+
+//! One thing a block does to the state, as the EVM adaptor would do it through DirectState.
+struct PfOp {
+    enum Kind : uint8_t { kTouch, kBalance, kCreate, kSlotRead, kWrite, kWriteBlind, kDestruct, kJournalSlot };
+    Kind kind;
+    evmc::address a{};
+    evmc::bytes32 key{}, val{};
+    uint64_t n{0};
+};
+
+void pf_apply(DirectState& s, const std::vector<PfOp>& ops) {
+    for (const auto& op : ops) {
+        switch (op.kind) {
+            case PfOp::kTouch:
+                (void)s.get_balance(op.a);
+                break;
+            case PfOp::kBalance:
+                (void)s.get_balance(op.a);
+                s.set_balance(op.a, intx::uint256{op.n});
+                s.journal_address_changed(op.a);
+                break;
+            case PfOp::kCreate:
+                (void)s.get_balance(op.a);
+                s.set_nonce(op.a, 1);
+                s.set_balance(op.a, intx::uint256{op.n});
+                s.journal_address_changed(op.a);
+                break;
+            case PfOp::kSlotRead:
+                (void)s.read_storage(op.a, op.key);
+                break;
+            case PfOp::kWrite:
+            case PfOp::kWriteBlind: {
+                // An SSTORE reads the slot first; the blind kind is a pure insertion
+                // that was never read (unit 05 §5.3b).
+                if (op.kind == PfOp::kWrite) (void)s.read_storage(op.a, op.key);
+                Account* pa = s.find_or_create_account(op.a);
+                REQUIRE(pa != nullptr);
+                s.set_storage_slot(op.a, *pa, op.key, op.val);
+                s.journal_address_changed(op.a);
+                s.journal_slot_changed(op.a, op.key);
+                break;
+            }
+            case PfOp::kDestruct:
+                s.destruct(op.a);
+                s.journal_address_changed(op.a);
+                break;
+            case PfOp::kJournalSlot:
+                s.journal_slot_changed(op.a, op.key);
+                break;
+        }
+    }
+}
+
+//! What the database holds, as far as the generator needs to know it.
+struct PfModel {
+    std::map<evmc::address, std::map<evmc::bytes32, evmc::bytes32, PfWordLess>, PfAddrLess> accts;
+    uint32_t next_new{0};
+};
+
+struct PfShape {
+    uint32_t create{4}, write{14}, read_only{6}, balance{8}, touch{20}, destruct{1}, ephemeral{1};
+    uint32_t max_slots{60};
+};
+
+std::vector<PfOp> pf_gen_block(PfRng& rng, PfModel& m, const PfShape& sh) {
+    std::vector<PfOp> ops;
+    std::set<std::pair<std::string, std::string>> touched;  // (addr, key) already used this block
+    const auto tk = [](const evmc::address& a, const evmc::bytes32& k) {
+        return std::make_pair(std::string{reinterpret_cast<const char*>(a.bytes), 20},
+                              std::string{reinterpret_cast<const char*>(k.bytes), 32});
+    };
+    const auto nth = [](auto& map, uint32_t i) {
+        auto it = map.begin();
+        std::advance(it, static_cast<std::ptrdiff_t>(i));
+        return it;
+    };
+    const auto fresh_key = [&](const evmc::address& a, const auto& slots) {
+        for (;;) {
+            const auto k = pf_slot(100000 + rng.below(1u << 20));
+            if (slots.count(k) == 0 && touched.count(tk(a, k)) == 0) return k;
+        }
+    };
+
+    // New accounts, some with storage of their own.
+    for (uint32_t i = 0; i < sh.create; ++i) {
+        const auto a = pf_addr(m.next_new++);
+        ops.push_back({PfOp::kCreate, a, {}, {}, 1 + rng.below(1000000)});
+        auto& slots = m.accts[a];
+        const uint32_t k = rng.pct(65) ? rng.heavy(sh.max_slots) : 0;
+        for (uint32_t j = 0; j < k; ++j) {
+            const auto key = fresh_key(a, slots);
+            const auto val = word(rng.next() | 1u);
+            ops.push_back({PfOp::kWrite, a, key, val, 0});
+            touched.insert(tk(a, key));
+            slots[key] = val;
+        }
+    }
+    // Existing accounts: every way a slot can change, and some that do not change it.
+    for (uint32_t i = 0; i < sh.write && !m.accts.empty(); ++i) {
+        auto it = nth(m.accts, rng.below(static_cast<uint32_t>(m.accts.size())));
+        const auto a = it->first;
+        auto& slots = it->second;
+        const uint32_t k = rng.heavy(sh.max_slots);
+        for (uint32_t j = 0; j < k; ++j) {
+            const uint32_t roll = rng.below(100);
+            if (!slots.empty() && roll < 55) {  // changed
+                auto sit = nth(slots, rng.below(static_cast<uint32_t>(slots.size())));
+                if (touched.count(tk(a, sit->first)) != 0) continue;
+                const auto val = word(rng.next() | 1u);
+                ops.push_back({PfOp::kWrite, a, sit->first, val, 0});
+                touched.insert(tk(a, sit->first));
+                sit->second = val;
+            } else if (!slots.empty() && roll < 70) {  // zeroed
+                auto sit = nth(slots, rng.below(static_cast<uint32_t>(slots.size())));
+                if (touched.count(tk(a, sit->first)) != 0) continue;
+                ops.push_back({PfOp::kWrite, a, sit->first, evmc::bytes32{}, 0});
+                touched.insert(tk(a, sit->first));
+                slots.erase(sit);
+            } else if (roll < 84) {  // read absent, then written
+                const auto key = fresh_key(a, slots);
+                const auto val = word(rng.next() | 1u);
+                ops.push_back({PfOp::kWrite, a, key, val, 0});
+                touched.insert(tk(a, key));
+                slots[key] = val;
+            } else if (roll < 89) {  // never read, written
+                const auto key = fresh_key(a, slots);
+                const auto val = word(rng.next() | 1u);
+                ops.push_back({PfOp::kWriteBlind, a, key, val, 0});
+                touched.insert(tk(a, key));
+                slots[key] = val;
+            } else if (!slots.empty() && roll < 94) {  // written with the value it has
+                auto sit = nth(slots, rng.below(static_cast<uint32_t>(slots.size())));
+                if (touched.count(tk(a, sit->first)) != 0) continue;
+                ops.push_back({PfOp::kWrite, a, sit->first, sit->second, 0});
+                touched.insert(tk(a, sit->first));
+            } else if (roll < 97) {  // read absent, written zero
+                const auto key = fresh_key(a, slots);
+                ops.push_back({PfOp::kWrite, a, key, evmc::bytes32{}, 0});
+                touched.insert(tk(a, key));
+            } else if (!slots.empty()) {  // only read
+                auto sit = nth(slots, rng.below(static_cast<uint32_t>(slots.size())));
+                if (touched.count(tk(a, sit->first)) != 0) continue;
+                ops.push_back({PfOp::kSlotRead, a, sit->first, {}, 0});
+                touched.insert(tk(a, sit->first));
+            }
+        }
+        if (rng.pct(30)) ops.push_back({PfOp::kBalance, a, {}, {}, 1 + rng.below(1000000)});
+    }
+    // Accounts whose storage is only read.
+    for (uint32_t i = 0; i < sh.read_only && !m.accts.empty(); ++i) {
+        auto it = nth(m.accts, rng.below(static_cast<uint32_t>(m.accts.size())));
+        if (it->second.empty()) continue;
+        const uint32_t k = std::min<uint32_t>(rng.heavy(sh.max_slots), static_cast<uint32_t>(it->second.size()));
+        for (uint32_t j = 0; j < k; ++j) {
+            auto sit = nth(it->second, rng.below(static_cast<uint32_t>(it->second.size())));
+            if (touched.count(tk(it->first, sit->first)) != 0) continue;
+            ops.push_back({PfOp::kSlotRead, it->first, sit->first, {}, 0});
+            touched.insert(tk(it->first, sit->first));
+        }
+    }
+    // Balance changes and bare touches: accounts that fold nothing.
+    for (uint32_t i = 0; i < sh.balance && !m.accts.empty(); ++i) {
+        auto it = nth(m.accts, rng.below(static_cast<uint32_t>(m.accts.size())));
+        ops.push_back({PfOp::kBalance, it->first, {}, {}, 1 + rng.below(1000000)});
+    }
+    for (uint32_t i = 0; i < sh.touch && !m.accts.empty(); ++i) {
+        auto it = nth(m.accts, rng.below(static_cast<uint32_t>(m.accts.size())));
+        ops.push_back({PfOp::kTouch, it->first, {}, {}, 0});
+    }
+    for (uint32_t i = 0; i < 3; ++i) {  // accounts that do not exist
+        ops.push_back({PfOp::kTouch, pf_addr(5000000 + rng.below(1000)), {}, {}, 0});
+    }
+    // An account that is destroyed, every slot read first and journaled after.
+    for (uint32_t i = 0; i < sh.destruct && m.accts.size() > 8; ++i) {
+        auto it = nth(m.accts, rng.below(static_cast<uint32_t>(m.accts.size())));
+        if (it->second.size() > 80) continue;
+        bool busy = false;
+        for (const auto& [k, v] : it->second) busy = busy || touched.count(tk(it->first, k)) != 0;
+        if (busy) continue;
+        for (const auto& [k, v] : it->second) ops.push_back({PfOp::kSlotRead, it->first, k, {}, 0});
+        ops.push_back({PfOp::kTouch, it->first, {}, {}, 0});
+        ops.push_back({PfOp::kDestruct, it->first, {}, {}, 0});
+        for (const auto& [k, v] : it->second) ops.push_back({PfOp::kJournalSlot, it->first, k, {}, 0});
+        m.accts.erase(it);
+    }
+    // Created and destroyed in the same block: nothing of it reaches the trie.
+    for (uint32_t i = 0; i < sh.ephemeral; ++i) {
+        const auto a = pf_addr(m.next_new++);
+        ops.push_back({PfOp::kCreate, a, {}, {}, 5});
+        for (uint32_t j = 0; j < 3; ++j) ops.push_back({PfOp::kWrite, a, pf_slot(j), word(7 + j), 0});
+        ops.push_back({PfOp::kDestruct, a, {}, {}, 0});
+    }
+    return ops;
+}
+
+//! One block folded one way, with everything the other way's run is compared against.
+struct PfRun {
+    std::vector<uint8_t> blob;
+    std::unique_ptr<DirectState> s;
+    WitnessRecorder rec;
+    CollectingNodeSink sink;
+    RootCheckResult res;
+    BlockHeader block;
+    ::silkworm::FlatHashMap<evmc::address, evmc::bytes32> roots;
+    std::vector<BlockWriteSet::NodePut> puts;
+    std::vector<evmc::bytes32> unlinks;
+    size_t put_calls{0}, distinct{0};
+    DirectState::NodeSourceStats stats{};
+    std::vector<evmc::bytes32> missing;
+    ::silkworm::FlatHashMap<evmc::bytes32, Bytes> nodes;
+    BlockWriteSet ws;
+    Bytes witness;
+};
+
+//! Folds `ops` on the database as `parent` left it, serially or with `pf`, through
+//! everything the pipeline does after the check: the write set, the undo record, and the
+//! witness the recorder yields. The read transaction is gone when it returns, so another
+//! run can open its own.
+void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const std::vector<PfOp>& ops,
+                  const ParallelFolds* pf, const prefetch::NodeCache* cache, PfRun& r) {
+    r.blob = DirectState::build_blob_from_accounts({}, {}, {});
+    r.s = std::make_unique<DirectState>(std::span<uint8_t>{r.blob.data(), r.blob.size()});
+    REQUIRE(r.s->sanitize());
+    auto rt = db.begin_read();
+    REQUIRE(rt.has_value());
+    DbHostBackend backend{db, *rt};
+    if (cache != nullptr) backend.set_node_cache(cache);
+    r.s->attach_host(backend, r.rec);
+    r.s->insert_header(parent);
+    pf_apply(*r.s, ops);
+
+    r.block = header_at(n, {});
+    r.block.parent_hash = parent.hash();
+    RootChecker rc{*r.s};
+    rc.set_node_sink(&r.sink);
+    rc.retain_journal(true);
+    if (pf != nullptr) rc.set_parallel_folds(pf);
+    r.res = rc.check(r.block, EVMC_PRAGUE);
+    r.block.state_root = r.res.computed_root;
+    r.roots = rc.computed_storage_roots();
+    // Before the write set takes the sink's rows and the witness the recorder's nodes.
+    r.puts = r.sink.puts();
+    r.unlinks = r.sink.unlinks();
+    r.put_calls = r.sink.put_calls();
+    r.distinct = r.sink.distinct_positions();
+    r.stats = r.s->node_source_stats();
+    r.missing = r.s->missing_node_hashes();
+    r.nodes = r.rec.nodes();
+    r.ws = collect_write_set(*r.s, r.sink, rc.computed_storage_roots(), r.block, EVMC_PRAGUE);
+    r.ws.undo = project_undo(r.rec, r.ws);
+
+    silkworm::Block blk{};
+    blk.header = r.block;
+    Bytes block_rlp;
+    silkworm::rlp::encode(block_rlp, blk);
+    silkworm::Block gen{};
+    gen.header = header_at(0, silkworm::kEmptyRoot);
+    Bytes genesis_rlp;
+    silkworm::rlp::encode(genesis_rlp, gen);
+    auto built = assemble_from_recorder(r.rec, silkworm::ByteView{block_rlp}, silkworm::ByteView{genesis_rlp},
+                                        {parent}, "Mainnet");
+    REQUIRE(built.has_value());
+    r.witness = std::move(*built);
+    rt->abort();
+}
+
+//! What the warming threads would have left in the per-block cache for this block's reads: a
+//! `percent` share of the trie paths of the accounts and slots the recorder saw.
+void pf_warm(const HostDb& db, const WitnessRecorder& rec, PfRng& rng, uint32_t percent,
+             prefetch::NodeCache& cache) {
+    if (percent == 0) return;
+    auto rt = db.begin_read();
+    REQUIRE(rt.has_value());
+    for (const auto& [addr, ar] : rec.accounts()) {
+        const auto owner = std::bit_cast<evmc::bytes32>(silkworm::keccak256(silkworm::ByteView{addr.bytes, 20}));
+        if (rng.pct(percent)) prefetch::warm_path(db, *rt, evmc::bytes32{}, owner, nullptr, &cache, nullptr);
+        for (const auto& [k, v] : ar.slots) {
+            if (!rng.pct(percent)) continue;
+            const auto hk = std::bit_cast<evmc::bytes32>(silkworm::keccak256(silkworm::ByteView{k.bytes, 32}));
+            prefetch::warm_path(db, *rt, owner, hk, nullptr, &cache, nullptr);
+        }
+    }
+    rt->abort();
+}
+
+//! Everything the two runs must agree on.
+void pf_expect_same(const PfRun& a, const PfRun& b) {
+    CHECK(a.res.computed_root == b.res.computed_root);
+    CHECK(a.res.prev_root == b.res.prev_root);
+    CHECK(a.res.prev_root_valid == b.res.prev_root_valid);
+    CHECK(a.res.missing_nodes == b.res.missing_nodes);
+    CHECK(a.res.path_checks == b.res.path_checks);
+    CHECK(a.res.path_walk_bad == b.res.path_walk_bad);
+    CHECK(a.res.path_consumed_drift == b.res.path_consumed_drift);
+    {
+        const bool same = a.roots == b.roots;
+        CHECK(same);
+    }
+    // The sink, row by row and in order.
+    REQUIRE(a.puts.size() == b.puts.size());
+    bool same_puts = true;
+    for (size_t i = 0; i < a.puts.size(); ++i) {
+        const auto& x = a.puts[i];
+        const auto& y = b.puts[i];
+        same_puts = same_puts && x.owner == y.owner && x.hash == y.hash && x.rlp == y.rlp &&
+                    x.path_len == y.path_len && x.path == y.path;
+    }
+    CHECK(same_puts);
+    CHECK(a.unlinks == b.unlinks);
+    CHECK(a.put_calls == b.put_calls);
+    CHECK(a.distinct == b.distinct);
+    // The recorder: every node, so every byte of the witness.
+    {
+        const bool same = a.nodes == b.nodes;
+        CHECK(same);
+    }
+    CHECK(a.rec.account_count() == b.rec.account_count());
+    CHECK(a.rec.node_count() == b.rec.node_count());
+    // What the pipeline decides on and reports.
+    CHECK(a.stats.path_hash_bad == b.stats.path_hash_bad);
+    CHECK(a.stats.hash_fallbacks == b.stats.hash_fallbacks);
+    CHECK(a.stats.path_hits == b.stats.path_hits + b.res.folds.path_hits);
+    CHECK(a.missing == b.missing);
+    // The write set and the undo record built from them.
+    CHECK(a.ws.accounts == b.ws.accounts);
+    CHECK(a.ws.storage == b.ws.storage);
+    CHECK(a.ws.code == b.ws.code);
+    CHECK(a.ws.nodes_unlink == b.ws.nodes_unlink);
+    CHECK(a.ws.undo.accounts == b.ws.undo.accounts);
+    CHECK(a.ws.undo.storage == b.ws.undo.storage);
+    // The witness, byte for byte.
+    {
+        const bool same = a.witness == b.witness;
+        CHECK(same);
+    }
+}
+
+//! A worker's backend that answers some reads wrongly, to show that the serial re-run
+//! covers for it: the result must still be the serial one, and some fold must have been
+//! re-run.
+class PfFaulty final : public ::zilkworm::HostBackend {
+  public:
+    enum class Mode {
+        kMissing,   //!< a position and the hash table both fail to answer: a node that is not there
+        kFallback,  //!< the position does not answer, the hash table does: right, but by the slow route
+        kStale,     //!< the position holds another node than its parent named
+    };
+    PfFaulty(std::unique_ptr<::zilkworm::HostBackend> inner, Mode mode, uint32_t every)
+        : inner_{std::move(inner)}, mode_{mode}, every_{every} {}
+
+    bool get_account(const evmc::address& a, Account& out) const noexcept override {
+        return inner_->get_account(a, out);
+    }
+    bool get_storage(const evmc::address& a, const evmc::bytes32& k, evmc::bytes32& out) const noexcept override {
+        return inner_->get_storage(a, k, out);
+    }
+    silkworm::ByteView get_code(const evmc::bytes32& h) const noexcept override { return inner_->get_code(h); }
+    std::optional<silkworm::ByteView> get_node(const evmc::bytes32& h) const noexcept override {
+        if (mode_ == Mode::kMissing) return std::nullopt;  // no hash table to fall back on
+        return inner_->get_node(h);
+    }
+    std::optional<std::pair<evmc::bytes32, silkworm::ByteView>>
+    get_node_at(const evmc::bytes32& owner, std::span<const uint8_t> path) const noexcept override {
+        auto r = inner_->get_node_at(owner, path);
+        if (!r) return r;
+        uint32_t h = 2166136261u;
+        for (const uint8_t b : path) h = (h ^ b) * 16777619u;
+        h = (h ^ owner.bytes[0]) * 16777619u;
+        h = (h ^ owner.bytes[7]) * 16777619u;
+        if (h % every_ != 0) return r;
+        if (mode_ == Mode::kStale) {
+            r->first.bytes[0] ^= 0xFF;
+            return r;
+        }
+        return std::nullopt;
+    }
+
+  private:
+    std::unique_ptr<::zilkworm::HostBackend> inner_;
+    Mode mode_;
+    uint32_t every_;
+};
+
+//! The chain under test: random blocks on a real database, each folded serially and in
+//! parallel from the same snapshot, the serial result committed.
+struct PfTotals {
+    uint32_t parallel{0}, redo{0}, inlined{0}, tasks{0}, blocks_parallel{0}, workers_max{0};
+    size_t puts{0}, nodes{0}, wit_bytes{0};
+};
+
+struct PfCfg {
+    uint64_t seed{1};
+    unsigned threads{2};
+    uint32_t cache_pct{100};
+    size_t min_updates{0};
+    uint64_t blocks{10};
+    PfShape first{}, shape{};
+    //! Wraps each worker's backend (null = as it is).
+    std::function<std::unique_ptr<::zilkworm::HostBackend>(std::unique_ptr<::zilkworm::HostBackend>)> wrap;
+    //! A database with no hash-keyed node table, as the node runs: a position that does not answer is a
+    //! missing node, with nothing to fall back on.
+    bool no_hash_nodes{false};
+    bool expect_clean{true};    //! compare everything, counters too
+    bool expect_workers{true};  //! every fold was done by a worker
+};
+
+PfTotals pf_chain(const PfCfg& cfg) {
+    TempDb tmp{"pfold"};
+    auto db = cfg.no_hash_nodes ? tmp.open_without_hash_nodes() : tmp.open();
+    ThreadPool pool{cfg.threads};
+    PfRng rng{cfg.seed};
+    PfModel model;
+    PfTotals tot;
+    BlockHeader parent = header_at(0, silkworm::kEmptyRoot);
+    for (uint64_t n = 1; n <= cfg.blocks; ++n) {
+        INFO("seed " << cfg.seed << " threads " << cfg.threads << " cache " << cfg.cache_pct << "% block " << n);
+        const auto ops = pf_gen_block(rng, model, n == 1 ? cfg.first : cfg.shape);
+
+        PfRun ser;
+        pf_run_block(*db, parent, n, ops, nullptr, nullptr, ser);
+        REQUIRE(ser.res.missing_nodes == 0);
+        REQUIRE(ser.res.computed_root != evmc::bytes32{});
+        CHECK(ser.stats.path_hash_bad == 0);
+        CHECK(ser.stats.hash_fallbacks == 0);
+
+        prefetch::NodeCache cache;
+        pf_warm(*db, ser.rec, rng, cfg.cache_pct, cache);
+        std::atomic<size_t> hits{0}, misses{0};
+        PfRun par;
+        auto pf = zilkworm::host::make_parallel_folds(pool, *db, cache, par.rec, cfg.threads, hits, misses);
+        pf.min_updates = cfg.min_updates;
+        if (cfg.wrap) {
+            pf.open_backend = [&] {
+                return cfg.wrap(PoolFoldBackend::open(*db, cache, hits, misses));
+            };
+        }
+        pf_run_block(*db, parent, n, ops, &pf, &cache, par);
+
+        if (cfg.expect_clean) {
+            pf_expect_same(ser, par);
+        } else {
+            // A worker's stale or fallback reads are counted where the serial pass counts
+            // them -- the re-run is the serial pass -- so everything but those counters is
+            // the same, and those are checked below.
+            CHECK(ser.res.computed_root == par.res.computed_root);
+            CHECK(ser.res.missing_nodes == par.res.missing_nodes);
+            const bool same_roots = ser.roots == par.roots;
+            CHECK(same_roots);
+            const bool same_nodes = ser.nodes == par.nodes;
+            CHECK(same_nodes);
+            CHECK(ser.unlinks == par.unlinks);
+            CHECK(ser.puts.size() == par.puts.size());
+            CHECK(ser.witness == par.witness);
+        }
+        const auto& f = par.res.folds;
+        CHECK(f.parallel + f.inlined + f.redo == f.tasks);
+        if (cfg.expect_clean) CHECK(f.redo == 0);
+        // Workers did the folds, and none had to be done again: a broken worker would be
+        // covered for by the serial re-run, and the comparison above would not see it.
+        if (cfg.expect_clean && cfg.expect_workers && cfg.min_updates == 0 && f.tasks >= 2) {
+            CHECK(f.parallel == f.tasks);
+        }
+        if (f.parallel > 0) CHECK(f.workers > 0);
+        CHECK(f.workers <= cfg.threads);
+        tot.parallel += f.parallel;
+        tot.redo += f.redo;
+        tot.inlined += f.inlined;
+        tot.tasks += f.tasks;
+        if (f.parallel > 0) ++tot.blocks_parallel;
+        tot.workers_max = std::max(tot.workers_max, f.workers);
+
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->commit_block(*w, ser.ws).has_value());
+        REQUIRE(w->commit().has_value());
+        parent = header_at(n, ser.res.computed_root);
+        tot.puts += ser.puts.size();
+        tot.nodes += ser.nodes.size();
+        tot.wit_bytes += ser.witness.size();
+    }
+    return tot;
+}
+
+PfShape pf_first_shape() {
+    PfShape f;
+    f.create = 160;
+    f.write = 0;
+    f.max_slots = 600;
+    return f;
+}
+
+void pf_show(const char* what, const PfTotals& t) {
+    std::printf("parallel folds, %s: folds %u (parallel %u, inlined %u, redone %u) in %u blocks, at most %u workers; "
+                "%zu rows put, %zu nodes read, %zu witness bytes\n",
+                what, t.tasks, t.parallel, t.inlined, t.redo, t.blocks_parallel, t.workers_max, t.puts, t.nodes,
+                t.wit_bytes);
+}
+
+}  // namespace
+
+TEST_CASE("parallel storage folds change nothing: random blocks", "[node][chain][parallel-folds]") {
+    PfCfg c;
+    c.first = pf_first_shape();
+    c.shape.write = 30;
+    c.shape.max_slots = 120;
+    // Two workers, the whole cache: every node a worker reads is the cache's.
+    c.seed = 1; c.threads = 2; c.cache_pct = 100; c.blocks = 16;
+    {
+        const auto t = pf_chain(c);
+        pf_show("2 workers, full cache", t);
+        CHECK(t.parallel > 0);
+        CHECK(t.redo == 0);
+    }
+    // Eight workers, half the cache: the rest is read from mdbx by the workers' own transactions.
+    c.seed = 2; c.threads = 8; c.cache_pct = 50; c.blocks = 16;
+    {
+        const auto t = pf_chain(c);
+        pf_show("8 workers, half the cache", t);
+        CHECK(t.parallel > 0);
+        CHECK(t.redo == 0);
+        CHECK(t.workers_max >= 2);
+    }
+    // No cache at all: every node read is the worker's own mdbx read.
+    c.seed = 3; c.threads = 4; c.cache_pct = 0; c.blocks = 12;
+    {
+        const auto t = pf_chain(c);
+        pf_show("4 workers, no cache", t);
+        CHECK(t.parallel > 0);
+        CHECK(t.redo == 0);
+    }
+    // One worker: the machinery with no concurrency.
+    c.seed = 4; c.threads = 1; c.cache_pct = 100; c.blocks = 10;
+    {
+        const auto t = pf_chain(c);
+        pf_show("1 worker", t);
+        CHECK(t.parallel > 0);
+        CHECK(t.redo == 0);
+    }
+    // More workers than a block has folds.
+    c.seed = 5; c.threads = 16; c.cache_pct = 70; c.blocks = 10; c.shape.write = 3; c.shape.create = 1;
+    {
+        const auto t = pf_chain(c);
+        pf_show("16 workers, small blocks", t);
+        CHECK(t.parallel > 0);
+        CHECK(t.redo == 0);
+    }
+    // The node's database: no hash-keyed table, so every node comes by its position.
+    c.seed = 7; c.threads = 6; c.cache_pct = 80; c.blocks = 12; c.min_updates = 0; c.no_hash_nodes = true;
+    c.shape.write = 30; c.shape.create = 4; c.shape.read_only = 6; c.shape.max_slots = 120;
+    {
+        const auto t = pf_chain(c);
+        pf_show("6 workers, no hash table", t);
+        CHECK(t.parallel > 0);
+        CHECK(t.redo == 0);
+    }
+    c.no_hash_nodes = false;
+    // The default threshold: small blocks fold on the calling thread through the same
+    // code, large ones go to the pool.
+    c.seed = 6; c.threads = 3; c.cache_pct = 100; c.blocks = 14;
+    c.min_updates = silkworm::cmd::state_transition::kParallelFoldMinUpdates;
+    c.shape.write = 4; c.shape.create = 1; c.shape.read_only = 1; c.shape.max_slots = 16;
+    {
+        const auto t = pf_chain(c);
+        pf_show("3 workers, default threshold, small blocks", t);
+        CHECK(t.inlined > 0);
+        CHECK(t.redo == 0);
+    }
+}
+
+// The same comparison over many more chains: different seeds, worker counts, cache coverage, shapes
+// and database kinds. Hidden by default (it runs for tens of seconds); run it by name or with "[.parallel-folds-long]".
+TEST_CASE("parallel storage folds change nothing: many chains", "[.][parallel-folds-long]") {
+    const unsigned threads[] = {1, 2, 3, 4, 6, 8, 13, 16, 32, 64};
+    const uint32_t caches[] = {0, 30, 60, 100};
+    for (uint64_t seed = 100; seed < 160; ++seed) {
+        PfCfg c;
+        c.seed = seed;
+        c.threads = threads[seed % 10];
+        c.cache_pct = caches[(seed / 10) % 4];
+        c.no_hash_nodes = seed % 3 == 0;
+        c.blocks = 8;
+        c.min_updates = seed % 5 == 0 ? silkworm::cmd::state_transition::kParallelFoldMinUpdates : 0;
+        PfRng shape_rng{seed * 7919};
+        c.first = pf_first_shape();
+        c.first.create = 40 + shape_rng.below(160);
+        c.first.max_slots = 50 + shape_rng.below(900);
+        c.shape.create = shape_rng.below(8);
+        c.shape.write = 2 + shape_rng.below(50);
+        c.shape.read_only = shape_rng.below(12);
+        c.shape.balance = shape_rng.below(20);
+        c.shape.touch = shape_rng.below(40);
+        c.shape.destruct = shape_rng.below(3);
+        c.shape.ephemeral = shape_rng.below(3);
+        c.shape.max_slots = 10 + shape_rng.below(300);
+        const auto t = pf_chain(c);
+        CHECK(t.redo == 0);
+        if (seed % 10 == 0) pf_show("one of many", t);
+    }
+}
+
+TEST_CASE("parallel storage folds: a worker that cannot fold is covered by the serial pass",
+          "[node][chain][parallel-folds]") {
+    PfCfg c;
+    c.first = pf_first_shape();
+    c.shape.write = 30;
+    c.shape.max_slots = 100;
+    c.threads = 4;
+    c.cache_pct = 60;
+    c.blocks = 8;
+    c.expect_clean = false;
+    uint64_t seed = 20;
+    for (const auto mode : {PfFaulty::Mode::kMissing, PfFaulty::Mode::kFallback, PfFaulty::Mode::kStale}) {
+        c.seed = seed++;
+        c.wrap = [mode](std::unique_ptr<::zilkworm::HostBackend> inner) -> std::unique_ptr<::zilkworm::HostBackend> {
+            if (!inner) return nullptr;
+            return std::make_unique<PfFaulty>(std::move(inner), mode, 7);
+        };
+        const auto t = pf_chain(c);
+        pf_show(mode == PfFaulty::Mode::kMissing    ? "missing nodes"
+                : mode == PfFaulty::Mode::kFallback ? "hash fallbacks"
+                                                    : "stale positions",
+                t);
+        CHECK(t.redo > 0);
+        CHECK(t.parallel > 0);  // the folds that read no faulty position were still used
+    }
+    // The same on the node's database, which has no hash table to answer a stale or absent position:
+    // there each of them is a missing node, and it is the serial pass that finds the right one.
+    c.no_hash_nodes = true;
+    for (const auto mode : {PfFaulty::Mode::kFallback, PfFaulty::Mode::kStale}) {
+        c.seed = seed++;
+        c.wrap = [mode](std::unique_ptr<::zilkworm::HostBackend> inner) -> std::unique_ptr<::zilkworm::HostBackend> {
+            if (!inner) return nullptr;
+            return std::make_unique<PfFaulty>(std::move(inner), mode, 7);
+        };
+        const auto t = pf_chain(c);
+        pf_show(mode == PfFaulty::Mode::kFallback ? "absent positions, no hash table"
+                                                  : "stale positions, no hash table",
+                t);
+        CHECK(t.redo > 0);
+        CHECK(t.parallel > 0);
+    }
+    c.no_hash_nodes = false;
+    // No worker can open a backend at all (no reader slot): every fold runs on the
+    // calling thread, and nothing else changes.
+    {
+        c.seed = seed++;
+        c.expect_clean = true;
+        c.expect_workers = false;
+        c.wrap = [](std::unique_ptr<::zilkworm::HostBackend>) -> std::unique_ptr<::zilkworm::HostBackend> {
+            return nullptr;
+        };
+        const auto t = pf_chain(c);
+        pf_show("no worker has a backend", t);
+        CHECK(t.parallel == 0);
+        CHECK(t.redo == 0);
+        CHECK(t.inlined == t.tasks);
+        CHECK(t.tasks > 0);
+        CHECK(t.workers_max == 0);
+    }
+    // ...or opening one throws.
+    {
+        c.seed = seed++;
+        c.wrap = [](std::unique_ptr<::zilkworm::HostBackend>) -> std::unique_ptr<::zilkworm::HostBackend> {
+            throw std::runtime_error{"no backend"};
+        };
+        const auto t = pf_chain(c);
+        pf_show("opening a backend throws", t);
+        CHECK(t.parallel == 0);
+        CHECK(t.inlined == t.tasks);
+    }
+}
+
+namespace {
+
+//! A sink that records and cannot fork: what a test or a tool might pass to RootChecker.
+struct PfPlainSink final : zilkworm::NodeSink {
+    std::vector<std::pair<std::string, evmc::bytes32>> puts;  // path ++ owner, hash
+    std::vector<silkworm::Bytes> rlps;
+    std::vector<evmc::bytes32> unlinks;
+    void put(const evmc::bytes32& owner, std::span<const uint8_t> path, const evmc::bytes32& hash,
+             silkworm::ByteView rlp) override {
+        std::string k{reinterpret_cast<const char*>(path.data()), path.size()};
+        k.append(reinterpret_cast<const char*>(owner.bytes), 32);
+        puts.emplace_back(std::move(k), hash);
+        rlps.emplace_back(rlp.data(), rlp.size());
+    }
+    void unlink(const evmc::bytes32& h) override { unlinks.push_back(h); }
+};
+
+//! A check on the database as `parent` left it, into whatever sink the caller gives (or none),
+//! with nothing committed: the parts of the result that do not depend on the sink's kind.
+struct PfCheck {
+    std::vector<uint8_t> blob;
+    std::unique_ptr<DirectState> s;
+    WitnessRecorder rec;
+    RootCheckResult res;
+    ::silkworm::FlatHashMap<evmc::address, evmc::bytes32> roots;
+    ::silkworm::FlatHashMap<evmc::bytes32, Bytes> nodes;
+    DirectState::NodeSourceStats stats{};
+};
+
+void pf_check(const HostDb& db, const BlockHeader& parent, uint64_t n, const std::vector<PfOp>& ops,
+              zilkworm::NodeSink* sink, const ParallelFolds* pf, const prefetch::NodeCache* cache, PfCheck& r) {
+    r.blob = DirectState::build_blob_from_accounts({}, {}, {});
+    r.s = std::make_unique<DirectState>(std::span<uint8_t>{r.blob.data(), r.blob.size()});
+    auto rt = db.begin_read();
+    REQUIRE(rt.has_value());
+    DbHostBackend backend{db, *rt};
+    if (cache != nullptr) backend.set_node_cache(cache);
+    r.s->attach_host(backend, r.rec);
+    r.s->insert_header(parent);
+    pf_apply(*r.s, ops);
+    BlockHeader block = header_at(n, {});
+    block.parent_hash = parent.hash();
+    RootChecker rc{*r.s};
+    rc.set_node_sink(sink);
+    rc.retain_journal(true);
+    if (pf != nullptr) rc.set_parallel_folds(pf);
+    r.res = rc.check(block, EVMC_PRAGUE);
+    r.roots = rc.computed_storage_roots();
+    r.nodes = r.rec.nodes();
+    r.stats = r.s->node_source_stats();
+    rt->abort();
+}
+
+}  // namespace
+
+TEST_CASE("parallel storage folds: configurations that must not defer", "[node][chain][parallel-folds]") {
+    TempDb tmp{"pfcfg"};
+    auto db = tmp.open();
+    ThreadPool pool{4};
+    PfRng rng{77};
+    PfModel model;
+    BlockHeader parent = header_at(0, silkworm::kEmptyRoot);
+    // A few serial blocks to have a state with storage tries in the database.
+    PfShape shape;
+    shape.write = 25;
+    shape.max_slots = 80;
+    for (uint64_t n = 1; n <= 3; ++n) {
+        const auto ops = pf_gen_block(rng, model, n == 1 ? pf_first_shape() : shape);
+        PfRun ser;
+        pf_run_block(*db, parent, n, ops, nullptr, nullptr, ser);
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->commit_block(*w, ser.ws).has_value());
+        REQUIRE(w->commit().has_value());
+        parent = header_at(n, ser.res.computed_root);
+    }
+    const auto ops = pf_gen_block(rng, model, shape);
+    const uint64_t n = 4;
+
+    prefetch::NodeCache cache;
+    std::atomic<size_t> hits{0}, misses{0};
+
+    PfCheck ref;  // the serial check, with a sink that cannot fork
+    PfPlainSink ref_sink;
+    pf_check(*db, parent, n, ops, &ref_sink, nullptr, &cache, ref);
+    REQUIRE(ref.res.missing_nodes == 0);
+    REQUIRE_FALSE(ref.roots.empty());
+    REQUIRE(ref.res.computed_root != evmc::bytes32{});
+
+    const auto same = [&](const PfCheck& x) {
+        CHECK(x.res.computed_root == ref.res.computed_root);
+        CHECK(x.res.missing_nodes == ref.res.missing_nodes);
+        const bool r = x.roots == ref.roots;
+        CHECK(r);
+        const bool nd = x.nodes == ref.nodes;
+        CHECK(nd);
+    };
+
+    {  // The sink cannot fork: the folds stay where they are, and nothing is deferred.
+        PfCheck c;
+        PfPlainSink sink;
+        auto pf = zilkworm::host::make_parallel_folds(pool, *db, cache, c.rec, 4, hits, misses);
+        pf.min_updates = 0;
+        pf_check(*db, parent, n, ops, &sink, &pf, &cache, c);
+        same(c);
+        CHECK(c.res.folds.tasks == 0);
+        CHECK(sink.puts == ref_sink.puts);
+        CHECK(sink.rlps == ref_sink.rlps);
+        CHECK(sink.unlinks == ref_sink.unlinks);
+    }
+    {  // No sink at all (a read-only root check): the workers fold, with nothing to put into.
+        PfCheck c;
+        auto pf = zilkworm::host::make_parallel_folds(pool, *db, cache, c.rec, 4, hits, misses);
+        pf.min_updates = 0;
+        pf_check(*db, parent, n, ops, nullptr, &pf, &cache, c);
+        same(c);
+        CHECK(c.res.folds.tasks > 0);
+        CHECK(c.res.folds.parallel == c.res.folds.tasks);
+        CHECK(c.res.folds.redo == 0);
+    }
+    {  // Nothing asked for: threads 0, no pool function, no backend, no recorder.
+        PfCheck c0, c1, c2, c3;
+        PfPlainSink s0, s1, s2, s3;
+        ParallelFolds off;
+        pf_check(*db, parent, n, ops, &s0, &off, &cache, c0);
+        same(c0);
+        CHECK(c0.res.folds.tasks == 0);
+        auto pf = zilkworm::host::make_parallel_folds(pool, *db, cache, c1.rec, 4, hits, misses);
+        pf.threads = 0;
+        pf_check(*db, parent, n, ops, &s1, &pf, &cache, c1);
+        CHECK(c1.res.folds.tasks == 0);
+        pf = zilkworm::host::make_parallel_folds(pool, *db, cache, c2.rec, 4, hits, misses);
+        pf.recorder = nullptr;  // a recorder it could not replay into is a config it must refuse
+        pf_check(*db, parent, n, ops, &s2, &pf, &cache, c2);
+        CHECK(c2.res.folds.tasks == 0);
+        same(c2);
+        pf = zilkworm::host::make_parallel_folds(pool, *db, cache, c3.rec, 4, hits, misses);
+        pf.open_backend = nullptr;
+        pf_check(*db, parent, n, ops, &s3, &pf, &cache, c3);
+        CHECK(c3.res.folds.tasks == 0);
+        same(c3);
+    }
+    {  // A state with no database behind it (the witness path) has nothing for a worker to read through.
+        std::vector<DirectState::AccountInfo> none;
+        auto blob = DirectState::build_blob_from_accounts(none, {}, {});
+        DirectState bs{std::span<uint8_t>{blob.data(), blob.size()}};
+        REQUIRE(bs.sanitize());
+        bs.insert_header(header_at(0, silkworm::kEmptyRoot));
+        WitnessRecorder rec;
+        ParallelFolds pf;
+        pf.threads = 2;
+        pf.run = [&](unsigned k, const std::function<void(unsigned)>& fn) { pool.parallel_for(k, fn); };
+        pf.open_backend = [] { return std::unique_ptr<zilkworm::HostBackend>{}; };
+        pf.recorder = &rec;
+        BlockHeader b = header_at(1, {});
+        b.parent_hash = header_at(0, silkworm::kEmptyRoot).hash();
+        RootChecker rc{bs};
+        rc.set_parallel_folds(&pf);
+        const auto res = rc.check(b, EVMC_PRAGUE);
+        CHECK(res.folds.tasks == 0);
+        CHECK(res.computed_root == silkworm::kEmptyRoot);
+    }
+}
+
+TEST_CASE("CollectingNodeSink forks join into the sink the calls would have made", "[node][sink][parallel-folds]") {
+    PfRng rng{9};
+    for (int round = 0; round < 40; ++round) {
+        // A call sequence over a few owners, with repeated positions inside one owner (a restructure
+        // writes a position more than once) and unlinks between. Account 0's calls stay on the
+        // main sink; the others go through forks, one per owner, joined in the order of first call.
+        struct Call {
+            bool put;
+            uint32_t owner;
+            std::vector<uint8_t> path;
+            evmc::bytes32 hash;
+            silkworm::Bytes rlp;
+        };
+        std::vector<Call> calls;
+        const uint32_t owners = 2 + rng.below(6);
+        const uint32_t n = 10 + rng.below(200);
+        for (uint32_t i = 0; i < n; ++i) {
+            Call c;
+            c.put = rng.pct(75);
+            c.owner = rng.below(owners);
+            const uint32_t len = rng.below(5);
+            // Few distinct positions, so that they repeat.
+            for (uint32_t k = 0; k < len; ++k) c.path.push_back(static_cast<uint8_t>(rng.below(3)));
+            c.hash = word(rng.next());
+            const uint32_t rl = 33 + rng.below(60);
+            for (uint32_t k = 0; k < rl; ++k) c.rlp.push_back(static_cast<uint8_t>(rng.next()));
+            calls.push_back(std::move(c));
+        }
+        const auto owner_id = [](uint32_t o) {
+            evmc::bytes32 b{};
+            if (o != 0) b.bytes[0] = static_cast<uint8_t>(o);  // owner 0 is the account trie's
+            return b;
+        };
+        CollectingNodeSink direct;
+        for (const auto& c : calls) {
+            if (c.put) direct.put(owner_id(c.owner), c.path, c.hash, silkworm::ByteView{c.rlp});
+            else direct.unlink(c.hash);
+        }
+        // Through forks: every storage owner's calls (and the unlinks that fall between them, which
+        // belong to whichever fold made them -- here, the owner of the call) in a fork of its own.
+        CollectingNodeSink main;
+        std::map<uint32_t, std::unique_ptr<zilkworm::NodeSink>> forks;
+        std::vector<uint32_t> order;
+        for (const auto& c : calls) {
+            if (c.owner == 0) continue;
+            if (forks.count(c.owner) == 0) {
+                forks[c.owner] = main.fork();
+                REQUIRE(forks[c.owner] != nullptr);
+                order.push_back(c.owner);
+            }
+        }
+        // Per owner the fork sees that owner's calls in order; the unlinks of owner 0 stay on main.
+        for (const auto& c : calls) {
+            if (c.owner == 0) {
+                if (c.put) main.put(owner_id(0), c.path, c.hash, silkworm::ByteView{c.rlp});
+                else main.unlink(c.hash);
+            } else if (c.put) {
+                forks[c.owner]->put(owner_id(c.owner), c.path, c.hash, silkworm::ByteView{c.rlp});
+            } else {
+                forks[c.owner]->unlink(c.hash);
+            }
+        }
+        for (const auto o : order) forks[o]->seal();
+        for (const auto o : order) {
+            main.join(*forks[o]);
+            auto& f = static_cast<CollectingNodeSink&>(*forks[o]);
+            CHECK(f.puts().empty());
+            CHECK(f.unlinks().empty());
+            CHECK(f.put_calls() == 0);
+        }
+        // What was collected is the same set of rows and of unlinks; owner 0 first-seen order interleaves
+        // differently between the two, so compare per owner, in order.
+        const auto rows_of = [](const CollectingNodeSink& s, uint32_t o) {
+            std::vector<const BlockWriteSet::NodePut*> out;
+            for (const auto& p : s.puts()) {
+                const bool account_trie = p.owner == evmc::bytes32{};
+                if ((o == 0 && account_trie) || (o != 0 && !account_trie && p.owner.bytes[0] == o)) {
+                    out.push_back(&p);
+                }
+            }
+            return out;
+        };
+        CHECK(main.put_calls() == direct.put_calls());
+        CHECK(main.distinct_positions() == direct.distinct_positions());
+        for (uint32_t o = 0; o < owners; ++o) {
+            const auto a = rows_of(direct, o);
+            const auto b = rows_of(main, o);
+            REQUIRE(a.size() == b.size());
+            bool same = true;
+            for (size_t i = 0; i < a.size(); ++i) {
+                same = same && a[i]->hash == b[i]->hash && a[i]->rlp == b[i]->rlp && a[i]->path_len == b[i]->path_len &&
+                       a[i]->path == b[i]->path;
+            }
+            CHECK(same);
+        }
+        // Unlinks: owner 0's on main first, then each fork's in join order.
+        std::vector<evmc::bytes32> want;
+        for (const auto& c : calls) if (!c.put && c.owner == 0) want.push_back(c.hash);
+        for (const auto o : order) for (const auto& c : calls) if (!c.put && c.owner == o) want.push_back(c.hash);
+        CHECK(main.unlinks() == want);
+    }
+}
+
+// A state can carry accounts in its pre-state blob and still read the rest from the
+// database. The node's never does (its blob is empty), but check() handles it, and so must
+// the folds on other threads: the blob's slots are read-only proofs or changes the walk
+// finds through the Account record, not through the database.
+TEST_CASE("parallel storage folds: accounts that came with a pre-state blob", "[node][chain][parallel-folds]") {
+    TempDb tmp{"pfblob"};
+    auto db = tmp.open();
+    ThreadPool pool{4};
+    PfRng rng{91};
+    PfModel model;
+    BlockHeader parent = header_at(0, silkworm::kEmptyRoot);
+    PfShape shape;
+    shape.write = 25;
+    shape.max_slots = 80;
+    for (uint64_t n = 1; n <= 3; ++n) {
+        const auto ops = pf_gen_block(rng, model, n == 1 ? pf_first_shape() : shape);
+        PfRun ser;
+        pf_run_block(*db, parent, n, ops, nullptr, nullptr, ser);
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->commit_block(*w, ser.ws).has_value());
+        REQUIRE(w->commit().has_value());
+        parent = header_at(n, ser.res.computed_root);
+    }
+
+    // The accounts the blob carries, with half their slots; the rest of their storage is the database's.
+    std::vector<DirectState::AccountInfo> infos;
+    std::vector<evmc::address> addrs;
+    std::vector<std::vector<evmc::bytes32>> blob_slots, db_slots;
+    {
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        for (const auto& [addr, slots] : model.accts) {
+            if (slots.size() < 8 || infos.size() >= 4) continue;
+            const auto row = db->get_account(*rt, addr);
+            REQUIRE(row.has_value());
+            DirectState::AccountInfo info{};
+            info.addr = addr;
+            info.account = row->to_pod(addr);
+            std::vector<evmc::bytes32> in_blob, in_db;
+            size_t k = 0;
+            for (const auto& [key, val] : slots) {
+                if (k++ % 2 == 0 && in_blob.size() < 5) {
+                    info.storage.emplace_back(key, val);
+                    in_blob.push_back(key);
+                } else {
+                    in_db.push_back(key);
+                }
+            }
+            addrs.push_back(addr);
+            blob_slots.push_back(in_blob);
+            db_slots.push_back(in_db);
+            infos.push_back(std::move(info));
+        }
+        rt->abort();
+    }
+    REQUIRE(infos.size() >= 3);
+
+    // One logical block. Run with a blob, it must give the root the same block gives with
+    // none; run serially and in parallel with the blob, the two must agree on everything.
+    std::vector<PfOp> logical;
+    logical.push_back({PfOp::kWrite, addrs[0], blob_slots[0][0], word(424242), 0});      // a blob slot, changed
+    logical.push_back({PfOp::kWrite, addrs[0], db_slots[0][0], word(515151), 0});        // a database slot, changed
+    logical.push_back({PfOp::kWrite, addrs[0], pf_slot(9000001), word(616161), 0});      // a new one
+    logical.push_back({PfOp::kBalance, addrs[1], {}, {}, 31337});  // balance only: its blob slots are proofs
+    logical.push_back({PfOp::kWrite, addrs[2], db_slots[2][1], evmc::bytes32{}, 0});     // a database slot, deleted
+    logical.push_back({PfOp::kWrite, addrs[2], blob_slots[2][1], word(717171), 0});      // a blob slot, changed
+
+    const auto run = [&](bool with_blob, const ParallelFolds* pf, PfCheck& r,
+                         zilkworm::host::CollectingNodeSink& sink) {
+        std::vector<DirectState::AccountInfo> copy = infos;  // build_blob moves the slots out
+        if (!with_blob) copy.clear();
+        r.blob = DirectState::build_blob_from_accounts(std::move(copy), {}, {});
+        r.s = std::make_unique<DirectState>(std::span<uint8_t>{r.blob.data(), r.blob.size()});
+        REQUIRE(r.s->sanitize());
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend backend{*db, *rt};
+        r.s->attach_host(backend, r.rec);
+        r.s->insert_header(parent);
+        pf_apply(*r.s, logical);
+        BlockHeader block = header_at(4, {});
+        block.parent_hash = parent.hash();
+        RootChecker rc{*r.s};
+        rc.set_node_sink(&sink);
+        rc.retain_journal(true);
+        if (pf != nullptr) rc.set_parallel_folds(pf);
+        r.res = rc.check(block, EVMC_PRAGUE);
+        r.roots = rc.computed_storage_roots();
+        r.nodes = r.rec.nodes();
+        r.stats = r.s->node_source_stats();
+        rt->abort();
+    };
+
+    PfCheck host_only, blob_serial, blob_parallel;
+    zilkworm::host::CollectingNodeSink s0, s1, s2;
+    run(false, nullptr, host_only, s0);
+    run(true, nullptr, blob_serial, s1);
+    REQUIRE(host_only.res.missing_nodes == 0);
+    REQUIRE(blob_serial.res.missing_nodes == 0);
+    CHECK(blob_serial.res.computed_root == host_only.res.computed_root);
+
+    prefetch::NodeCache cache;
+    std::atomic<size_t> hits{0}, misses{0};
+    auto pf = zilkworm::host::make_parallel_folds(pool, *db, cache, blob_parallel.rec, 3, hits, misses);
+    pf.min_updates = 0;
+    run(true, &pf, blob_parallel, s2);
+    CHECK(blob_parallel.res.computed_root == blob_serial.res.computed_root);
+    CHECK(blob_parallel.res.missing_nodes == 0);
+    CHECK(blob_parallel.res.folds.tasks >= 3);
+    CHECK(blob_parallel.res.folds.parallel == blob_parallel.res.folds.tasks);
+    CHECK(blob_parallel.res.folds.redo == 0);
+    {
+        const bool r = blob_parallel.roots == blob_serial.roots;
+        CHECK(r);
+        const bool nd = blob_parallel.nodes == blob_serial.nodes;
+        CHECK(nd);
+    }
+    REQUIRE(s1.puts().size() == s2.puts().size());
+    bool same_puts = true;
+    for (size_t i = 0; i < s1.puts().size(); ++i) {
+        const auto& x = s1.puts()[i];
+        const auto& y = s2.puts()[i];
+        same_puts = same_puts && x.owner == y.owner && x.hash == y.hash && x.rlp == y.rlp && x.path_len == y.path_len &&
+                    x.path == y.path;
+    }
+    CHECK(same_puts);
+    CHECK(s1.unlinks() == s2.unlinks());
+    CHECK(s1.put_calls() == s2.put_calls());
 }

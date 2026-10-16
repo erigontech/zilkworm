@@ -20,6 +20,9 @@
 #include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/core/trie_zz/node_sink.hpp>
 #include <zilk_core/core/types/block.hpp>
+#ifdef HOST_EXEC
+#include <zilk_core/dev/parallel_folds.hpp>
+#endif
 
 namespace silkworm::cmd::state_transition {
 
@@ -65,6 +68,9 @@ struct RootCheckResult {
     //! bookkeeping drift, not a path fault; tracked so it cannot hide inside a
     //! single "path failures" number.
     uint64_t path_consumed_drift{0};
+    //! What --parallel-folds did in this check; all zero when the storage folds ran
+    //! one after another on the calling thread.
+    FoldStats folds;
 #endif
 };
 
@@ -102,6 +108,11 @@ class RootChecker {
     //! (seam D).
     const ::silkworm::FlatHashMap<evmc::address, evmc::bytes32>&
     computed_storage_roots() const noexcept { return storage_roots_; }
+
+    //! Fold the storage tries of check() on other threads (parallel_folds.hpp). Null,
+    //! the default, runs them one after another here, as before. Same root, same write
+    //! set, same witness either way; `p` must outlive the check.
+    void set_parallel_folds(const ParallelFolds* p) noexcept { parallel_ = p; }
 #endif
 
     RootChecker(const RootChecker&) = delete;
@@ -122,6 +133,7 @@ class RootChecker {
     ::zilkworm::NodeSink* node_sink_{nullptr};
     bool retain_journal_{false};
     ::silkworm::FlatHashMap<evmc::address, evmc::bytes32> storage_roots_;
+    const ParallelFolds* parallel_{nullptr};
 #endif
 };
 
