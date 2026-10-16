@@ -386,8 +386,10 @@ Result<DiffReport> EngineApi::apply_diff_locked(const std::filesystem::path& pre
     if (auto s = pipe_.sync(); !s) return std::unexpected(s.error());
     catching_up_.store(true);
     // apply_diff rewrites trie positions outside any block commit: nothing the
-    // shared node cache holds may survive it. refresh_head() re-tags it below.
+    // shared node cache holds may survive it, and the flat rows it rewrites with
+    // them are not the cache's either. refresh_head() re-tags both below.
     pipe_.invalidate_shared_nodes();
+    pipe_.invalidate_flat_cache();
     auto r = apply_diff(db_, prefix);
     pipe_.refresh_head();
     catching_up_.store(false);
@@ -397,8 +399,10 @@ Result<DiffReport> EngineApi::apply_diff_locked(const std::filesystem::path& pre
 Result<void> EngineApi::unwind_nolock(uint64_t block) {
     if (auto s = pipe_.sync(); !s) return s;
     // unwind_to restores trie positions in place: nothing the shared node cache
-    // holds may survive it, whether or not the unwind commits.
+    // holds may survive it, whether or not the unwind commits -- nor the flat rows
+    // it puts back from the undo records.
     pipe_.invalidate_shared_nodes();
+    pipe_.invalidate_flat_cache();
     auto txn = db_.begin_write();
     if (!txn) return std::unexpected(txn.error());
     if (auto r = db_.unwind_to(*txn, block); !r) return r;

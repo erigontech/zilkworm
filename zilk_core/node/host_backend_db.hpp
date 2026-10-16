@@ -9,12 +9,15 @@
 
 #include <chrono>
 
+#include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/prefetch.hpp>
 
 #include <bit>
+#include <memory>
 #include <string>
 #include <cstring>
 #include <optional>
+#include <vector>
 #include <zilk_core/core/state_zz/host_backend.hpp>
 #include <zilk_core/print.hpp>
 #include <zilk_core/node/host_db.hpp>
@@ -38,18 +41,44 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     DbHostBackend(const HostDb& db, const HostDb::Txn& txn, bool verify_trie = false) noexcept
         : db_{db}, txn_{txn}, verify_trie_{verify_trie} {}
 
-    //! What execution asked the database for, and how long it waited.
+    //! What execution asked the database for, and how long it waited. With a
+    //! flat cache, `accounts`, `slots` and `codes` count the reads that reached
+    //! mdbx (the cache's misses) and the `*_hits` the ones it answered; without
+    //! one, every read is a database read, as before. The nanoseconds cover
+    //! both: the time execution waited for the row, wherever it came from.
     struct ReadStats {
         size_t accounts{0}, slots{0}, codes{0};
+        size_t account_hits{0}, slot_hits{0}, code_hits{0};
         uint64_t account_ns{0}, slot_ns{0}, code_ns{0};
     };
     const ReadStats& read_stats() const noexcept { return reads_; }
 
+    //! Rows execution reads are asked of this cache first, and what mdbx answers
+    //! for the ones it lacks is offered to it. A hit is the answer mdbx would give
+    //! for the same row at this transaction's snapshot -- which is why the reader
+    //! must have been taken before the transaction was begun (FlatCache). Inert by
+    //! default.
+    void set_flat_cache(FlatCache::Reader r) noexcept { flat_ = r; }
+
     bool get_account(const evmc::address& addr, ::zilkworm::Account& out) const noexcept override {
         const auto t0 = std::chrono::steady_clock::now();
-        const auto row = db_.get_account(txn_, addr);
+        std::optional<AccountRow> row;
+        AccountRow held;
+        switch (flat_.account(addr, held)) {
+            case FlatCache::Hit::kPresent:
+                row = held;
+                ++reads_.account_hits;
+                break;
+            case FlatCache::Hit::kAbsent:
+                ++reads_.account_hits;
+                break;
+            case FlatCache::Hit::kMiss:
+                row = db_.get_account(txn_, addr);
+                flat_.fill_account(addr, row);
+                ++reads_.accounts;
+                break;
+        }
         if (verify_trie_) verify_against_trie_(addr, row);
-        ++reads_.accounts;
         reads_.account_ns += static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
         if (!row) return false;
         out = row->to_pod(addr);  // stamps the pre-block leaf RLP (seam A)
@@ -77,8 +106,22 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     bool get_storage(const evmc::address& addr, const evmc::bytes32& key,
                      evmc::bytes32& out) const noexcept override {
         const auto t0 = std::chrono::steady_clock::now();
-        const auto v = db_.get_storage(txn_, addr, key);
-        ++reads_.slots;
+        std::optional<evmc::bytes32> v;
+        evmc::bytes32 held{};
+        switch (flat_.storage(addr, key, held)) {
+            case FlatCache::Hit::kPresent:
+                v = held;
+                ++reads_.slot_hits;
+                break;
+            case FlatCache::Hit::kAbsent:
+                ++reads_.slot_hits;
+                break;
+            case FlatCache::Hit::kMiss:
+                v = db_.get_storage(txn_, addr, key);
+                flat_.fill_storage(addr, key, v);
+                ++reads_.slots;
+                break;
+        }
         reads_.slot_ns += static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
         if (!v) {
             out = evmc::bytes32{};
@@ -90,10 +133,29 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
 
     ByteView get_code(const evmc::bytes32& code_hash) const noexcept override {
         const auto t0 = std::chrono::steady_clock::now();
-        const auto c = db_.get_code(txn_, code_hash);
-        ++reads_.codes;
+        ByteView out{};
+        // A body the cache holds is kept alive by this backend, not by the cache,
+        // which may evict it at once: the port promises a view that stays valid for
+        // the block, and the mdbx view it replaces did so for the transaction.
+        if (auto held = flat_.code(code_hash)) {
+            try {
+                held_codes_.push_back(held);
+                out = ByteView{held->data(), held->size()};
+                ++reads_.code_hits;
+            } catch (...) {
+                // No memory to keep it alive: it is read from mdbx below.
+            }
+        }
+        if (out.empty()) {
+            const auto c = db_.get_code(txn_, code_hash);
+            ++reads_.codes;
+            if (c) {
+                flat_.fill_code(code_hash, *c);
+                out = *c;
+            }
+        }
         reads_.code_ns += static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
-        return c ? *c : ByteView{};
+        return out;
     }
 
     std::optional<ByteView> get_node(const evmc::bytes32& h) const noexcept override {
@@ -177,6 +239,8 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     bool verify_trie_{false};
     const prefetch::NodeCache* node_cache_{nullptr};
     mutable size_t cache_hits_{0}, cache_misses_{0};
+    FlatCache::Reader flat_;
+    mutable std::vector<std::shared_ptr<const Bytes>> held_codes_;
     mutable ReadStats reads_{};
     mutable evmc::bytes32 root_{};
     mutable bool root_loaded_{false};

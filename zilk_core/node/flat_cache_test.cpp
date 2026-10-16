@@ -1,0 +1,2485 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// FlatCache (flat_cache.hpp): the accounts, storage slots and code that live across blocks.
+//
+// What keeps it correct is a set of rules that span files and that nothing else enforces:
+//   - apply(ws) mirrors what HostDb::commit_block writes to the flat tables, in its order:
+//     every account put or delete, in vector order, and then every storage put, in vector
+//     order -- and a delete removes the account's storage with it (del_account), so a slot put
+//     after it in the same block re-creates the row, and a zero put is no row at all;
+//   - a block writes only rows it read, so apply() updates the rows held and never inserts: a
+//     miss is always answered by mdbx, and a row that was not read cannot be wrong;
+//   - every other writer of flat rows (unwind_to, apply_diff) is preceded by invalidate(), and
+//     the cache is tagged again with bind() afterwards;
+//   - the cache serves, and takes fills from, a Reader only while the epoch the Reader noted
+//     before it began its read transaction is current: a reader that straddles a commit is not
+//     served any more, and cannot put a pre-commit value back after apply() has moved on.
+// Break one and the cache serves a row the database no longer holds: a wrong nonce, a fee the
+// sender cannot pay, a root that differs, or -- worst -- a witness whose recorded pre-state is
+// not the parent's, which only the background replay of served witnesses would notice.
+//
+// The first half drives the cache alone against a model database that does what commit_block
+// does to the flat tables. The second half drives it against a real HostDb, through
+// DbHostBackend and DirectState, and through the engine's unwind and diff hooks. The last
+// drives BlockPipeline with signed transactions -- speculative workers, reuse, the early key
+// prefetch and the pool's pre-warm rounds all reading through the cache -- and compares what it
+// produces with a pipeline that has none.
+
+#include <unistd.h>
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include <evmone_precompiles/secp256k1.hpp>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <optional>
+#include <random>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include <zilk_core/core/chain/config.hpp>
+#include <zilk_core/core/protocol/validation.hpp>
+#include <zilk_core/core/state_zz/direct_state.hpp>
+#include <zilk_core/core/trie/vector_root.hpp>
+#include <zilk_core/core/types/receipt.hpp>
+#include <zilk_core/core/types/transaction.hpp>
+#include <zilk_core/node/block_pipeline.hpp>
+#include <zilk_core/node/engine_api.hpp>
+#include <zilk_core/node/flat_cache.hpp>
+#include <zilk_core/node/host_backend_db.hpp>
+#include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/txpool.hpp>
+#include <zilk_core/node/witness_recorder.hpp>
+
+using namespace zilkworm::host;
+using silkworm::Bytes;
+using silkworm::ByteView;
+using Hit = FlatCache::Hit;
+using Kind = FlatCache::Kind;
+
+namespace {
+
+constexpr size_t kAmple = size_t{256} << 20;  // nothing is evicted
+constexpr size_t kTight = 100 * 1024;         // a few entries per shard in each table
+
+evmc::bytes32 word(uint64_t n) {
+    evmc::bytes32 h{};
+    for (size_t i = 0; i < 8; ++i) h.bytes[31 - i] = static_cast<uint8_t>(n >> (8 * i));
+    return h;
+}
+evmc::bytes32 h32(uint64_t n) {
+    evmc::bytes32 h = word(n);
+    h.bytes[0] = 0xC0;
+    return h;
+}
+evmc::address addr(uint64_t n) {
+    evmc::address a{};
+    for (size_t i = 0; i < 8; ++i) a.bytes[19 - i] = static_cast<uint8_t>(n >> (8 * i));
+    a.bytes[0] = 0xA1;
+    return a;
+}
+//! A row that differs with `n` in every field a row has.
+AccountRow row(uint64_t n) {
+    AccountRow r;
+    r.nonce = n;
+    r.balance = intx::uint256{n} * 1000 + 1;
+    if (n % 3 == 0) r.code_hash = h32(n);
+    if (n % 4 == 0) r.storage_root = h32(n + 7);
+    return r;
+}
+Bytes body(uint64_t n, size_t len) { return Bytes(len, static_cast<uint8_t>(n)); }
+ByteView view(const Bytes& b) { return ByteView{b.data(), b.size()}; }
+
+std::string raw(const evmc::address& a) { return std::string{reinterpret_cast<const char*>(a.bytes), 20}; }
+std::string raw(const evmc::bytes32& h) { return std::string{reinterpret_cast<const char*>(h.bytes), 32}; }
+
+//! A write set of the shape apply() looks at: its number, its hash, its parent's hash, and the
+//! flat writes.
+BlockWriteSet make_ws(uint64_t number, const evmc::bytes32& block_hash, const evmc::bytes32& parent_hash) {
+    BlockWriteSet ws{};
+    ws.number = number;
+    ws.block_hash = block_hash;
+    ws.header.number = number;
+    ws.header.parent_hash = parent_hash;
+    return ws;
+}
+
+//! What a database that does what HostDb::commit_block does to the flat tables holds. commit()
+//! is written from the reading of commit_block, not from the cache: accounts first, in vector
+//! order (a delete takes the account's storage with it), then storage in vector order (a zero is
+//! no row), then code (never replacing a row).
+struct Model {
+    std::map<std::string, AccountRow> accounts;
+    std::map<std::string, evmc::bytes32> storage;  // addr(20) || slot(32); never a zero value
+    std::map<std::string, Bytes> code;
+
+    static std::string skey(const evmc::address& a, const evmc::bytes32& s) { return raw(a) + raw(s); }
+
+    std::optional<AccountRow> account(const evmc::address& a) const {
+        const auto it = accounts.find(raw(a));
+        return it == accounts.end() ? std::nullopt : std::optional<AccountRow>{it->second};
+    }
+    std::optional<evmc::bytes32> slot(const evmc::address& a, const evmc::bytes32& s) const {
+        const auto it = storage.find(skey(a, s));
+        return it == storage.end() ? std::nullopt : std::optional<evmc::bytes32>{it->second};
+    }
+    const Bytes* body_of(const evmc::bytes32& h) const {
+        const auto it = code.find(raw(h));
+        return it == code.end() ? nullptr : &it->second;
+    }
+    void wipe(const evmc::address& a) {
+        const std::string prefix = raw(a);
+        for (auto it = storage.lower_bound(prefix); it != storage.end() && it->first.compare(0, 20, prefix) == 0;) {
+            it = storage.erase(it);
+        }
+    }
+    void commit(const BlockWriteSet& ws) {
+        for (const auto& [a, r] : ws.accounts) {
+            if (r) {
+                accounts[raw(a)] = *r;
+            } else {
+                accounts.erase(raw(a));
+                wipe(a);
+            }
+        }
+        for (const auto& [a, s, v] : ws.storage) {
+            if (evmc::is_zero(v)) {
+                storage.erase(skey(a, s));
+            } else {
+                storage[skey(a, s)] = v;
+            }
+        }
+        for (const auto& [h, c] : ws.code) code.emplace(raw(h), c);
+    }
+};
+
+//! How a read went: answered by the cache, or by the database.
+struct Tally {
+    size_t hits{0}, reads{0};
+};
+
+//! What the pipeline's readers do: the cache first, the database on a miss, and what the
+//! database answered is offered to the cache.
+std::optional<AccountRow> read_account(const FlatCache::Reader& r, const Model& db, const evmc::address& a,
+                                       Tally& t) {
+    AccountRow held;
+    switch (r.account(a, held)) {
+        case Hit::kPresent: ++t.hits; return held;
+        case Hit::kAbsent: ++t.hits; return std::nullopt;
+        case Hit::kMiss: break;
+    }
+    ++t.reads;
+    auto v = db.account(a);
+    r.fill_account(a, v);
+    return v;
+}
+std::optional<evmc::bytes32> read_slot(const FlatCache::Reader& r, const Model& db, const evmc::address& a,
+                                       const evmc::bytes32& s, Tally& t) {
+    evmc::bytes32 held{};
+    switch (r.storage(a, s, held)) {
+        case Hit::kPresent: ++t.hits; return held;
+        case Hit::kAbsent: ++t.hits; return std::nullopt;
+        case Hit::kMiss: break;
+    }
+    ++t.reads;
+    auto v = db.slot(a, s);
+    r.fill_storage(a, s, v);
+    return v;
+}
+std::shared_ptr<const Bytes> read_code(const FlatCache::Reader& r, const Model& db, const evmc::bytes32& h,
+                                       Tally& t) {
+    if (auto held = r.code(h)) {
+        ++t.hits;
+        return held;
+    }
+    ++t.reads;
+    const Bytes* b = db.body_of(h);
+    if (b == nullptr) return nullptr;
+    r.fill_code(h, view(*b));
+    return std::make_shared<const Bytes>(*b);
+}
+
+//! The keys a test universe is made of.
+struct Universe {
+    std::vector<evmc::address> accounts;
+    std::vector<evmc::bytes32> slots;
+    std::vector<evmc::bytes32> codes;
+};
+
+//! Probes every key of `u` and checks what the cache answers against the database: a hit must
+//! be the row the database holds, the entry count of each table must be the number of hits, and
+//! the accounted bytes must be what those entries cost and within the table's budget.
+struct Audit {
+    size_t acc_hits{0}, slot_hits{0}, code_hits{0};
+    size_t wrong{0};
+    size_t acc_charged{0}, slot_charged{0}, code_charged{0};
+};
+Audit audit(FlatCache& c, const Model& db, const Universe& u) {
+    Audit a;
+    const auto r = c.reader();
+    for (const auto& x : u.accounts) {
+        AccountRow held;
+        const Hit h = r.account(x, held);
+        if (h == Hit::kMiss) continue;
+        ++a.acc_hits;
+        a.acc_charged += FlatCache::kAccountCharge;
+        const auto want = db.account(x);
+        if (h == Hit::kAbsent ? want.has_value() : (!want || !(*want == held))) ++a.wrong;
+    }
+    for (const auto& x : u.accounts) {
+        for (const auto& s : u.slots) {
+            evmc::bytes32 v{};
+            const Hit h = r.storage(x, s, v);
+            if (h == Hit::kMiss) continue;
+            ++a.slot_hits;
+            a.slot_charged += FlatCache::kSlotCharge;
+            const auto want = db.slot(x, s);
+            if (h == Hit::kAbsent ? want.has_value() : (!want || !(*want == v))) ++a.wrong;
+        }
+    }
+    for (const auto& h : u.codes) {
+        const auto held = r.code(h);
+        if (!held) continue;
+        ++a.code_hits;
+        a.code_charged += FlatCache::kCodeOverhead + held->size();
+        const Bytes* want = db.body_of(h);
+        if (want == nullptr || *want != *held) ++a.wrong;
+    }
+    return a;
+}
+
+//! The audit's counts against the cache's own, and the budgets.
+void expect_audit(FlatCache& c, const Model& db, const Universe& u) {
+    const Audit a = audit(c, db, u);
+    CHECK(a.wrong == 0);
+    CHECK(a.acc_hits == c.entries(Kind::kAccount));
+    CHECK(a.slot_hits == c.entries(Kind::kSlot));
+    CHECK(a.code_hits == c.entries(Kind::kCode));
+    CHECK(a.acc_charged == c.bytes(Kind::kAccount));
+    CHECK(a.slot_charged == c.bytes(Kind::kSlot));
+    CHECK(a.code_charged == c.bytes(Kind::kCode));
+    CHECK(c.bytes(Kind::kAccount) <= c.budget(Kind::kAccount));
+    CHECK(c.bytes(Kind::kSlot) <= c.budget(Kind::kSlot));
+    CHECK(c.bytes(Kind::kCode) <= c.budget(Kind::kCode));
+}
+
+}  // namespace
+
+// ------------------------------------------------------------ the cache alone
+
+TEST_CASE("FlatCache with no budget does nothing", "[node][flatcache]") {
+    FlatCache c{0};
+    CHECK_FALSE(c.enabled());
+    c.bind(1, h32(1));
+    const auto r = c.reader();
+    CHECK_FALSE(r.active());
+    r.fill_account(addr(1), row(1));
+    r.fill_storage(addr(1), word(1), word(2));
+    const Bytes b = body(1, 40);
+    r.fill_code(h32(1), view(b));
+    AccountRow out;
+    evmc::bytes32 v{};
+    CHECK(r.account(addr(1), out) == Hit::kMiss);
+    CHECK(r.storage(addr(1), word(1), v) == Hit::kMiss);
+    CHECK(r.code(h32(1)) == nullptr);
+    auto ws = make_ws(2, h32(2), h32(1));
+    ws.accounts.emplace_back(addr(1), row(2));
+    c.apply(ws);
+    c.invalidate();
+    CHECK(c.epoch() == 0);
+    CHECK(c.entries() == 0);
+    CHECK(c.bytes() == 0);
+    const auto s = c.stats();
+    CHECK(s.hits() == 0);
+    CHECK(s.misses() == 0);
+    CHECK(s.fills == 0);
+    CHECK(s.clears == 0);
+}
+
+TEST_CASE("FlatCache serves nothing and takes no fills until it is tagged", "[node][flatcache]") {
+    FlatCache c{kAmple};
+    CHECK(c.enabled());
+    CHECK(c.epoch() == 0);
+    const auto early = c.reader();
+    CHECK_FALSE(early.active());
+    early.fill_account(addr(1), row(1));  // not tagged: refused
+    CHECK(c.entries() == 0);
+    AccountRow out;
+    CHECK(early.account(addr(1), out) == Hit::kMiss);
+
+    c.bind(7, h32(7));
+    CHECK(c.epoch() != 0);
+    early.fill_account(addr(1), row(1));  // a reader noted before the tag is inert for good
+    CHECK(c.entries() == 0);
+    const auto r = c.reader();
+    CHECK(r.active());
+    r.fill_account(addr(1), row(1));
+    CHECK(c.entries() == 1);
+    CHECK(r.account(addr(1), out) == Hit::kPresent);
+    CHECK(out == row(1));
+    CHECK(early.account(addr(1), out) == Hit::kMiss);
+}
+
+TEST_CASE("FlatCache answers what mdbx answered, absences included, and the first fill stands",
+          "[node][flatcache]") {
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+    const auto r = c.reader();
+    AccountRow out = row(99);
+    evmc::bytes32 v = word(99);
+
+    SECTION("accounts") {
+        CHECK(r.account(addr(1), out) == Hit::kMiss);
+        r.fill_account(addr(1), row(1));
+        r.fill_account(addr(2), std::nullopt);  // a row mdbx did not have
+        r.fill_account(addr(1), row(5));        // two threads read the same key: the first stands
+        r.fill_account(addr(2), row(6));
+        CHECK(c.entries(Kind::kAccount) == 2);
+        CHECK(c.stats().fills == 2);
+        CHECK(r.account(addr(1), out) == Hit::kPresent);
+        CHECK(out == row(1));
+        out = row(99);
+        CHECK(r.account(addr(2), out) == Hit::kAbsent);
+        CHECK(out == row(99));  // `out` is for a present row only
+        const auto s = c.stats();
+        CHECK(s.accounts.hits == 2);  // an absence is an answer: an mdbx read avoided
+        CHECK(s.accounts.misses == 1);
+    }
+    SECTION("slots: an absent row, a zero-padded value, and the same slot of another account") {
+        CHECK(r.storage(addr(1), word(1), v) == Hit::kMiss);
+        r.fill_storage(addr(1), word(1), word(7));
+        r.fill_storage(addr(1), word(2), std::nullopt);
+        r.fill_storage(addr(2), word(1), word(8));
+        r.fill_storage(addr(1), word(1), word(9));  // the first fill stands
+        CHECK(c.entries(Kind::kSlot) == 3);
+        CHECK(r.storage(addr(1), word(1), v) == Hit::kPresent);
+        CHECK(v == word(7));
+        v = word(99);
+        CHECK(r.storage(addr(1), word(2), v) == Hit::kAbsent);
+        CHECK(v == word(99));
+        CHECK(r.storage(addr(2), word(1), v) == Hit::kPresent);
+        CHECK(v == word(8));
+        CHECK(r.storage(addr(2), word(2), v) == Hit::kMiss);  // not the slot of the other account
+        const auto s = c.stats();
+        CHECK(s.slots.hits == 3);
+        CHECK(s.slots.misses == 2);
+    }
+    SECTION("code: shared bytes, never empty, an absence never recorded") {
+        CHECK(r.code(h32(1)) == nullptr);
+        const Bytes b = body(1, 300);
+        r.fill_code(h32(1), view(b));
+        r.fill_code(h32(2), ByteView{});  // DirectState reads an empty body as a database that lost it
+        r.fill_code(h32(1), view(body(2, 50)));
+        CHECK(c.entries(Kind::kCode) == 1);
+        const auto held = r.code(h32(1));
+        REQUIRE(held != nullptr);
+        CHECK(*held == b);
+        CHECK(r.code(h32(2)) == nullptr);
+        CHECK(c.stats().codes.hits == 1);
+        // The bytes are the caller's for as long as it keeps them.
+        c.invalidate();
+        CHECK(c.entries() == 0);
+        CHECK(*held == b);
+    }
+}
+
+TEST_CASE("FlatCache::bind keeps its entries only for the exact head it was built for", "[node][flatcache]") {
+    FlatCache c{kAmple};
+    c.bind(5, h32(0xA));
+    const auto e1 = c.epoch();
+    auto r = c.reader();
+    r.fill_account(addr(1), row(1));
+    REQUIRE(c.entries() == 1);
+
+    const auto clears = c.stats().clears;
+    c.bind(5, h32(0xA));  // the head the database is at: unchanged, and so is the epoch
+    CHECK(c.entries() == 1);
+    CHECK(c.stats().clears == clears);
+    CHECK(c.epoch() == e1);
+    AccountRow out;
+    CHECK(r.account(addr(1), out) == Hit::kPresent);
+
+    c.bind(5, h32(0xB));  // same height, another block: a reorg the cache never saw
+    CHECK(c.entries() == 0);
+    CHECK(c.stats().clears > clears);
+    CHECK(c.epoch() != e1);
+    CHECK(r.account(addr(1), out) == Hit::kMiss);  // the reader of the old head is not served...
+    r.fill_account(addr(2), row(2));               // ...and takes no fills
+    CHECK(c.entries() == 0);
+    r = c.reader();
+    r.fill_account(addr(1), row(1));  // while a new one serves the new head
+    CHECK(c.entries() == 1);
+
+    c.bind(6, h32(0xB));  // same hash, another height
+    CHECK(c.entries() == 0);
+    c.reader().fill_account(addr(1), row(1));
+    c.bind(4, h32(0xB));  // behind: after an unwind the cache cannot be trusted either
+    CHECK(c.entries() == 0);
+    CHECK(c.bytes() == 0);
+}
+
+TEST_CASE("FlatCache::invalidate drops everything and is inert until the next bind", "[node][flatcache]") {
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+    auto r = c.reader();
+    r.fill_account(addr(1), row(1));
+    r.fill_storage(addr(1), word(1), word(1));
+    const Bytes b = body(1, 60);
+    r.fill_code(h32(1), view(b));
+    REQUIRE(c.entries() == 3);
+
+    c.invalidate();
+    CHECK(c.epoch() == 0);
+    CHECK(c.entries() == 0);
+    CHECK(c.bytes() == 0);
+    const auto s0 = c.stats();
+    AccountRow out;
+    CHECK(r.account(addr(1), out) == Hit::kMiss);  // a reader that was running is not served any more
+    r.fill_account(addr(1), row(1));
+    CHECK(c.entries() == 0);
+    CHECK_FALSE(c.reader().active());
+    c.reader().fill_account(addr(1), row(1));
+    CHECK(c.entries() == 0);
+    CHECK(c.stats().fills == s0.fills);
+    CHECK(c.stats().misses() == s0.misses());  // a lookup it was not tagged for is not a miss: it was not asked
+
+    c.bind(1, h32(1));  // the database head, whatever the tag was before
+    CHECK(c.reader().active());
+    c.reader().fill_account(addr(1), row(1));
+    CHECK(c.entries() == 1);
+    CHECK(r.account(addr(1), out) == Hit::kMiss);  // and the reader from before the invalidation stays out
+}
+
+TEST_CASE("FlatCache::apply keeps the cache only when the block follows the tagged head", "[node][flatcache]") {
+    auto fresh = [&](FlatCache& c) {
+        c.bind(5, h32(0xA));
+        c.reader().fill_account(addr(1), row(1));
+        REQUIRE(c.entries() == 1);
+    };
+    AccountRow out;
+
+    SECTION("number + 1 and the tagged hash as parent: kept, and moved to the block") {
+        FlatCache c{kAmple};
+        fresh(c);
+        c.apply(make_ws(6, h32(0xB), h32(0xA)));
+        CHECK(c.reader().account(addr(1), out) == Hit::kPresent);
+        const auto clears = c.stats().clears;
+        c.bind(6, h32(0xB));  // tagged with the block just committed
+        CHECK(c.entries() == 1);
+        CHECK(c.stats().clears == clears);
+        c.apply(make_ws(7, h32(0xC), h32(0xB)));  // and the next block follows it in turn
+        CHECK(c.reader().account(addr(1), out) == Hit::kPresent);
+    }
+    SECTION("another parent hash: dropped, and tagged with the block all the same") {
+        FlatCache c{kAmple};
+        fresh(c);
+        c.apply(make_ws(6, h32(0xB), h32(0xEE)));
+        CHECK(c.entries() == 0);
+        c.reader().fill_account(addr(1), row(1));  // serves the committed head
+        CHECK(c.entries() == 1);
+        c.bind(6, h32(0xB));
+        CHECK(c.entries() == 1);
+    }
+    SECTION("a gap in the numbers: dropped") {
+        FlatCache c{kAmple};
+        fresh(c);
+        c.apply(make_ws(7, h32(0xB), h32(0xA)));
+        CHECK(c.entries() == 0);
+        CHECK(c.bytes() == 0);
+    }
+    SECTION("an untagged cache is brought to the committed head, empty") {
+        FlatCache c{kAmple};
+        c.apply(make_ws(6, h32(0xB), h32(0xA)));
+        CHECK(c.entries() == 0);
+        c.reader().fill_account(addr(1), row(1));
+        CHECK(c.entries() == 1);
+        c.bind(6, h32(0xB));
+        CHECK(c.entries() == 1);
+    }
+    SECTION("an invalidated cache is brought to the committed head, empty") {
+        FlatCache c{kAmple};
+        fresh(c);
+        c.invalidate();
+        c.apply(make_ws(6, h32(0xB), h32(0xA)));  // a re-run's commit after a failed check
+        CHECK(c.entries() == 0);
+        c.reader().fill_account(addr(1), row(1));
+        CHECK(c.entries() == 1);
+    }
+}
+
+TEST_CASE("FlatCache::apply updates held rows in write order and never inserts", "[node][flatcache]") {
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+    const auto r = c.reader();
+    // Held: three accounts (one an absence), four slots (one an absence), one body.
+    r.fill_account(addr(1), row(1));
+    r.fill_account(addr(2), row(2));
+    r.fill_account(addr(3), std::nullopt);
+    r.fill_storage(addr(1), word(1), word(11));
+    r.fill_storage(addr(1), word(2), word(12));
+    r.fill_storage(addr(2), word(1), std::nullopt);
+    r.fill_storage(addr(2), word(2), word(22));
+    const Bytes b1 = body(1, 80);
+    r.fill_code(h32(1), view(b1));
+    REQUIRE(c.entries() == 8);
+    const size_t bytes_before = c.bytes();
+
+    // One block: addr(1) written twice (the later stands), addr(3) created, addr(2) deleted; a
+    // slot put twice, one zeroed, one created that was an absence, one nobody read, and a new body.
+    auto ws = make_ws(2, h32(2), h32(1));
+    ws.accounts.emplace_back(addr(1), row(10));
+    ws.accounts.emplace_back(addr(3), row(30));
+    ws.accounts.emplace_back(addr(1), row(11));
+    ws.accounts.emplace_back(addr(4), row(40));  // never read
+    ws.accounts.emplace_back(addr(2), std::nullopt);
+    ws.storage.emplace_back(addr(1), word(1), word(101));
+    ws.storage.emplace_back(addr(1), word(2), evmc::bytes32{});  // zero: no row
+    ws.storage.emplace_back(addr(1), word(1), word(102));
+    ws.storage.emplace_back(addr(1), word(3), word(103));  // never read
+    ws.storage.emplace_back(addr(5), word(1), word(51));   // an account nobody read
+    ws.code.emplace_back(h32(1), body(9, 10));             // a row that exists is never replaced
+    ws.code.emplace_back(h32(2), body(2, 90));             // a new body: not held, so not inserted
+    c.apply(ws);
+
+    AccountRow out;
+    evmc::bytes32 v{};
+    const auto r2 = c.reader();
+    CHECK(r2.account(addr(1), out) == Hit::kPresent);
+    CHECK(out == row(11));
+    CHECK(r2.account(addr(3), out) == Hit::kPresent);  // an absence that the block ended
+    CHECK(out == row(30));
+    CHECK(r2.account(addr(2), out) == Hit::kAbsent);   // deleted
+    CHECK(r2.account(addr(4), out) == Hit::kMiss);     // not read, not inserted
+    CHECK(r2.storage(addr(1), word(1), v) == Hit::kPresent);
+    CHECK(v == word(102));  // the later write of the repeated slot
+    CHECK(r2.storage(addr(1), word(2), v) == Hit::kAbsent);  // zeroed
+    CHECK(r2.storage(addr(1), word(3), v) == Hit::kMiss);
+    CHECK(r2.storage(addr(5), word(1), v) == Hit::kMiss);
+    // The deleted account's slots went with it: its absence and its value are both absences now.
+    CHECK(r2.storage(addr(2), word(1), v) == Hit::kAbsent);
+    CHECK(r2.storage(addr(2), word(2), v) == Hit::kAbsent);
+    CHECK(*r2.code(h32(1)) == b1);
+    CHECK(r2.code(h32(2)) == nullptr);
+    CHECK(c.entries() == 8);
+    CHECK(c.bytes() == bytes_before);  // fixed-size rows: the sizes did not move
+    CHECK(c.stats().overwrites >= 6);
+
+    // A block after it that creates a row the cache did not hold: still not inserted, and what mdbx
+    // then answers can be offered and sticks; held, it follows the next block.
+    auto ws3 = make_ws(3, h32(3), h32(2));
+    ws3.accounts.emplace_back(addr(4), row(41));
+    c.apply(ws3);
+    const auto r3 = c.reader();
+    CHECK(r3.account(addr(4), out) == Hit::kMiss);
+    r3.fill_account(addr(4), row(41));
+    auto ws4 = make_ws(4, h32(4), h32(3));
+    ws4.accounts.emplace_back(addr(4), row(42));
+    c.apply(ws4);
+    CHECK(c.reader().account(addr(4), out) == Hit::kPresent);
+    CHECK(out == row(42));
+}
+
+TEST_CASE("FlatCache::apply: a deleted account takes its slots, and a slot put after it re-creates the row",
+          "[node][flatcache]") {
+    // collect_write_set can emit (X, nullopt) in accounts and (X, slot, value) in storage for the same
+    // X, and commit_block runs every delete before the first slot put: del_account purges the account's
+    // storage, then put_storage writes the slot back.
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+    const auto r = c.reader();
+    for (uint64_t s = 1; s <= 4; ++s) {
+        r.fill_storage(addr(1), word(s), word(10 + s));  // X = addr(1)
+        r.fill_storage(addr(2), word(s), word(20 + s));  // an account that stays
+    }
+    r.fill_account(addr(1), row(1));
+    REQUIRE(c.entries() == 9);
+    CHECK(c.stats().wipes == 0);
+
+    auto ws = make_ws(2, h32(2), h32(1));
+    ws.storage.emplace_back(addr(1), word(2), word(200));  // listed BEFORE the delete in vector order...
+    ws.accounts.emplace_back(addr(1), std::nullopt);       // ...but storage is applied after every account
+    ws.storage.emplace_back(addr(1), word(3), evmc::bytes32{});
+    ws.storage.emplace_back(addr(1), word(4), word(204));
+    c.apply(ws);
+
+    evmc::bytes32 v{};
+    AccountRow out;
+    const auto r2 = c.reader();
+    CHECK(r2.account(addr(1), out) == Hit::kAbsent);
+    CHECK(r2.storage(addr(1), word(1), v) == Hit::kAbsent);  // wiped, and not put back
+    CHECK(r2.storage(addr(1), word(2), v) == Hit::kPresent);  // wiped, then re-created
+    CHECK(v == word(200));
+    CHECK(r2.storage(addr(1), word(3), v) == Hit::kAbsent);   // wiped, then a zero put
+    CHECK(r2.storage(addr(1), word(4), v) == Hit::kPresent);
+    CHECK(v == word(204));
+    for (uint64_t s = 1; s <= 4; ++s) {
+        CHECK(r2.storage(addr(2), word(s), v) == Hit::kPresent);  // other accounts keep theirs
+        CHECK(v == word(20 + s));
+    }
+    CHECK(c.stats().wipes == 1);
+    CHECK(c.entries() == 9);
+}
+
+TEST_CASE("FlatCache::apply scans the slot table for a deleted account only if a present row of it is held",
+          "[node][flatcache]") {
+    // The usual deletion is of an account created and destroyed in one transaction, or one touched empty: nothing of
+    // it is held, or only absences (a slot of a new contract read from mdbx is an absence), and the delete leaves
+    // exactly that. No scan.
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+    const auto r = c.reader();
+    for (uint64_t i = 1; i <= 40; ++i) r.fill_storage(addr(i), word(1), word(i));
+    r.fill_account(addr(500), std::nullopt);  // read before it was created, as a CREATE2 target is
+    r.fill_storage(addr(50), word(1), std::nullopt);
+    r.fill_storage(addr(50), word(2), std::nullopt);
+
+    auto ws = make_ws(2, h32(2), h32(1));
+    for (uint64_t i = 100; i < 130; ++i) ws.accounts.emplace_back(addr(i), std::nullopt);
+    ws.accounts.emplace_back(addr(500), std::nullopt);
+    ws.accounts.emplace_back(addr(50), std::nullopt);  // holds two absences, no row
+    c.apply(ws);
+    CHECK(c.stats().wipes == 0);
+    evmc::bytes32 v{};
+    CHECK(c.reader().storage(addr(50), word(1), v) == Hit::kAbsent);
+    CHECK(c.reader().storage(addr(50), word(2), v) == Hit::kAbsent);
+
+    // An account that does hold a present row is wiped, whatever else is deleted with it.
+    auto ws3 = make_ws(3, h32(3), h32(2));
+    ws3.accounts.emplace_back(addr(7), std::nullopt);
+    ws3.accounts.emplace_back(addr(131), std::nullopt);
+    c.apply(ws3);
+    CHECK(c.stats().wipes == 1);
+    CHECK(c.reader().storage(addr(7), word(1), v) == Hit::kAbsent);
+    CHECK(c.reader().storage(addr(8), word(1), v) == Hit::kPresent);
+    CHECK(v == word(8));
+
+    // Once wiped it holds none: deleting it again is no scan.
+    auto ws4 = make_ws(4, h32(4), h32(3));
+    ws4.accounts.emplace_back(addr(7), std::nullopt);
+    c.apply(ws4);
+    CHECK(c.stats().wipes == 1);
+}
+
+TEST_CASE("FlatCache::apply: a row that was evicted is no row, and its account's deletion costs no scan",
+          "[node][flatcache]") {
+    FlatCache c{kTight};
+    c.bind(1, h32(1));
+    const auto r = c.reader();
+    r.fill_storage(addr(1), word(1), word(1));
+    evmc::bytes32 v{};
+    REQUIRE(r.storage(addr(1), word(1), v) == Hit::kPresent);
+    for (uint64_t i = 0; i < 20000; ++i) r.fill_storage(addr(1000 + i % 97), word(i), word(i + 1));  // evicts it
+    REQUIRE(c.stats().evictions > 0);
+    REQUIRE(r.storage(addr(1), word(1), v) == Hit::kMiss);
+    auto ws = make_ws(2, h32(2), h32(1));
+    ws.accounts.emplace_back(addr(1), std::nullopt);
+    c.apply(ws);
+    CHECK(c.stats().wipes == 0);
+}
+
+TEST_CASE("FlatCache: a row that a block turns from an absence into a value is wiped by the block after that deletes "
+          "its account",
+          "[node][flatcache]") {
+    // The registry of present rows must follow the transitions apply() itself makes, or an account whose first row
+    // arrived through a commit would keep it past its own deletion.
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+    c.reader().fill_storage(addr(1), word(1), std::nullopt);  // held as an absence
+    auto ws2 = make_ws(2, h32(2), h32(1));
+    ws2.storage.emplace_back(addr(1), word(1), word(11));  // the block writes it
+    c.apply(ws2);
+    evmc::bytes32 v{};
+    REQUIRE(c.reader().storage(addr(1), word(1), v) == Hit::kPresent);
+    auto ws3 = make_ws(3, h32(3), h32(2));
+    ws3.accounts.emplace_back(addr(1), std::nullopt);
+    c.apply(ws3);
+    CHECK(c.stats().wipes == 1);
+    CHECK(c.reader().storage(addr(1), word(1), v) == Hit::kAbsent);
+
+    // And the other way: a value that a block zeroes is no longer a row, whatever happens to its account after.
+    c.reader().fill_storage(addr(2), word(1), word(5));
+    auto ws4 = make_ws(4, h32(4), h32(3));
+    ws4.storage.emplace_back(addr(2), word(1), evmc::bytes32{});
+    c.apply(ws4);
+    auto ws5 = make_ws(5, h32(5), h32(4));
+    ws5.accounts.emplace_back(addr(2), std::nullopt);
+    c.apply(ws5);
+    CHECK(c.stats().wipes == 1);  // nothing of addr(2) was a row any more: no second scan
+    CHECK(c.reader().storage(addr(2), word(1), v) == Hit::kAbsent);
+}
+
+TEST_CASE("FlatCache: a reader noted before a commit is not served, and cannot put a stale row back",
+          "[node][flatcache]") {
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+    const auto old = c.reader();  // a pool round: begun at head 1, still running when block 2 commits
+    old.fill_account(addr(1), row(1));
+    old.fill_storage(addr(1), word(1), word(1));
+
+    auto ws = make_ws(2, h32(2), h32(1));
+    ws.accounts.emplace_back(addr(1), row(2));
+    ws.accounts.emplace_back(addr(2), row(20));  // not held when the block lands
+    ws.storage.emplace_back(addr(1), word(1), word(2));
+    ws.storage.emplace_back(addr(1), word(9), word(9));
+    c.apply(ws);
+
+    AccountRow out;
+    evmc::bytes32 v{};
+    CHECK(old.account(addr(1), out) == Hit::kMiss);
+    CHECK(old.storage(addr(1), word(1), v) == Hit::kMiss);
+    // Its snapshot predates the commit, so what it read for these is the OLD value: refused.
+    old.fill_account(addr(2), std::nullopt);
+    old.fill_storage(addr(1), word(9), std::nullopt);
+    CHECK(c.entries() == 2);  // the two rows it filled, updated; neither of these two added
+    const auto now = c.reader();
+    CHECK(now.account(addr(2), out) == Hit::kMiss);
+    CHECK(now.storage(addr(1), word(9), v) == Hit::kMiss);
+    CHECK(now.account(addr(1), out) == Hit::kPresent);
+    CHECK(out == row(2));
+    CHECK(now.storage(addr(1), word(1), v) == Hit::kPresent);
+    CHECK(v == word(2));
+    // The reader of the new head is the one that fills, from a snapshot that includes the commit.
+    now.fill_account(addr(2), row(20));
+    CHECK(now.account(addr(2), out) == Hit::kPresent);
+    CHECK(out == row(20));
+}
+
+TEST_CASE("FlatCache stays within its byte budget, table by table, and evicts what was not used",
+          "[node][flatcache]") {
+    SECTION("fills of every kind, with the accounting exact") {
+        FlatCache c{kTight};
+        c.bind(1, h32(1));
+        const auto r = c.reader();
+        Model db;
+        Universe u;
+        for (uint64_t i = 0; i < 400; ++i) u.accounts.push_back(addr(i));
+        for (uint64_t i = 1; i <= 20; ++i) u.slots.push_back(word(i));
+        for (uint64_t i = 0; i < 300; ++i) u.codes.push_back(h32(i));
+        for (const auto& a : u.accounts) {
+            db.accounts[raw(a)] = row(a.bytes[19] + 256u * a.bytes[18]);
+            for (const auto& s : u.slots) db.storage[Model::skey(a, s)] = word(7);
+        }
+        for (uint64_t i = 0; i < 300; ++i) db.code[raw(h32(i))] = body(i, 20 + i % 90);
+        Tally t;
+        for (const auto& a : u.accounts) {
+            (void)read_account(r, db, a, t);
+            for (const auto& s : u.slots) (void)read_slot(r, db, a, s, t);
+        }
+        for (const auto& h : u.codes) (void)read_code(r, db, h, t);
+        const auto s = c.stats();
+        CHECK(s.evictions > 0);
+        CHECK(s.fills == t.reads);
+        CHECK(c.bytes() <= kTight);
+        CHECK(c.entries(Kind::kAccount) > 0);
+        CHECK(c.entries(Kind::kSlot) > 0);
+        CHECK(c.entries(Kind::kCode) > 0);
+        CHECK(c.entries(Kind::kAccount) < u.accounts.size());
+        expect_audit(c, db, u);
+    }
+    SECTION("flooding one table does not evict another's rows") {
+        FlatCache c{kTight};
+        c.bind(1, h32(1));
+        const auto r = c.reader();
+        for (uint64_t i = 0; i < 8; ++i) r.fill_account(addr(i), row(i));
+        const size_t accounts = c.entries(Kind::kAccount);
+        for (uint64_t i = 0; i < 20000; ++i) r.fill_storage(addr(i % 50), word(i), word(i + 1));
+        CHECK(c.entries(Kind::kAccount) == accounts);
+        CHECK(c.bytes(Kind::kSlot) <= c.budget(Kind::kSlot));
+        CHECK(c.stats().evictions > 0);
+    }
+    SECTION("an entry larger than a shard's share is not kept") {
+        FlatCache c{kTight};
+        c.bind(1, h32(1));
+        const auto r = c.reader();
+        r.fill_code(h32(1), view(body(1, 40)));
+        r.fill_code(h32(2), view(body(2, 8192)));
+        CHECK(r.code(h32(1)) != nullptr);
+        CHECK(r.code(h32(2)) == nullptr);
+        CHECK(c.bytes() <= kTight);
+    }
+    SECTION("a body an evicted entry handed out stays valid") {
+        FlatCache c{kTight};
+        c.bind(1, h32(1));
+        const auto r = c.reader();
+        r.fill_code(h32(0), view(body(0, 60)));
+        const auto held = r.code(h32(0));
+        REQUIRE(held != nullptr);
+        for (uint64_t i = 1; i < 5000; ++i) r.fill_code(h32(i), view(body(i, 60)));
+        CHECK(*held == body(0, 60));
+        CHECK(c.stats().evictions > 0);
+    }
+    SECTION("entries used since the clock hand last passed survive a storm of fills") {
+        // About forty slot rows per shard, so a shard's clock has room to give second chances.
+        FlatCache c{FlatCache::kShards * FlatCache::kSlotCharge * 40 * 100 / FlatCache::kSlotPercent};
+        c.bind(1, h32(1));
+        const auto r = c.reader();
+        auto cold = [&](uint64_t i) { r.fill_storage(addr(5000 + i), word(1), word(i)); };
+        uint64_t next = 0;
+        for (; next < 10000; ++next) cold(next);  // fill every shard and let the hands pass
+        std::vector<evmc::address> hot, control;
+        for (uint64_t i = 0; i < 64; ++i) {
+            hot.push_back(addr(1000 + i));
+            control.push_back(addr(2000 + i));
+            r.fill_storage(hot.back(), word(1), word(i));
+            r.fill_storage(control.back(), word(1), word(i));
+        }
+        evmc::bytes32 v{};
+        for (; next < 50000; ++next) {
+            cold(next);
+            if (next % 32 == 0) {
+                for (const auto& h : hot) (void)r.storage(h, word(1), v);  // the hot set keeps being asked for
+            }
+        }
+        size_t hot_kept = 0, control_kept = 0;
+        for (uint64_t i = 0; i < 64; ++i) {
+            if (r.storage(hot[i], word(1), v) != Hit::kMiss) ++hot_kept;
+            if (r.storage(control[i], word(1), v) != Hit::kMiss) ++control_kept;
+        }
+        CHECK(c.stats().evictions > 0);
+        // A clock, not a perfect LRU: a sweep that finds every entry used evicts the oldest whatever it is,
+        // so some hot entries go. What must hold is that used entries outlast the ones nobody asks for
+        // again, which first-in-first-out would not give.
+        CHECK(hot_kept >= 32);
+        CHECK(control_kept * 4 < hot_kept);
+    }
+}
+
+TEST_CASE("AccountRow survives the database's codec unchanged, so apply() may store the row it was given",
+          "[node][flatcache]") {
+    // apply() puts ws.accounts' row into the cache as it is; mdbx holds decode(encode(row)). They are the
+    // same row for every row, which is what this checks on the edges and on random rows.
+    std::mt19937_64 rng{42};
+    auto rnd32 = [&] {
+        evmc::bytes32 h{};
+        for (auto& b : h.bytes) b = static_cast<uint8_t>(rng());
+        return h;
+    };
+    std::vector<AccountRow> rows;
+    rows.push_back(AccountRow{});
+    {
+        AccountRow r;
+        r.nonce = UINT64_MAX;
+        r.balance = ~intx::uint256{0};
+        r.code_hash = evmc::bytes32{};
+        r.storage_root = evmc::bytes32{};  // all-zero hashes are not the empty ones: they are kept
+        rows.push_back(r);
+    }
+    for (int i = 0; i < 2000; ++i) {
+        AccountRow r;
+        if (rng() % 2) r.nonce = rng() >> (rng() % 64);
+        if (rng() % 2) r.balance = intx::uint256{rng(), rng(), rng(), rng()} >> (rng() % 256);
+        if (rng() % 3 == 0) r.code_hash = rnd32();
+        if (rng() % 3 == 0) r.storage_root = rnd32();
+        rows.push_back(r);
+    }
+    for (const auto& r : rows) {
+        uint8_t buf[kAccountRowMaxEncoded];
+        const size_t n = encode(r, buf);
+        const auto back = decode_account_row(ByteView{buf, n});
+        REQUIRE(back.has_value());
+        CHECK(*back == r);
+    }
+}
+
+// ------------------------------------------------- against a database that only commits
+
+namespace {
+
+//! A small universe, so that the same rows are read, written, deleted and re-created over and over: eight
+//! accounts, six slots each, and ten bodies.
+Universe small_universe() {
+    Universe u;
+    for (uint64_t i = 1; i <= 8; ++i) u.accounts.push_back(addr(i));
+    for (uint64_t i = 1; i <= 6; ++i) u.slots.push_back(word(i));
+    for (uint64_t i = 1; i <= 10; ++i) u.codes.push_back(h32(i));
+    return u;
+}
+
+//! One block's write set, random over the universe: deletes (with and without slot puts after them), zero
+//! slots, repeated rows, new bodies.
+BlockWriteSet random_ws(std::mt19937_64& rng, const Universe& u, uint64_t number, const evmc::bytes32& hash,
+                        const evmc::bytes32& parent, uint64_t& tag) {
+    auto ws = make_ws(number, hash, parent);
+    auto pick = [&](const auto& v) -> const auto& { return v[rng() % v.size()]; };
+    for (size_t i = 0, n = rng() % 6; i < n; ++i) {
+        if (rng() % 4 == 0) {
+            ws.accounts.emplace_back(pick(u.accounts), std::nullopt);
+        } else {
+            ws.accounts.emplace_back(pick(u.accounts), row(++tag));
+        }
+    }
+    for (size_t i = 0, n = rng() % 12; i < n; ++i) {
+        ws.storage.emplace_back(pick(u.accounts), pick(u.slots), rng() % 3 == 0 ? evmc::bytes32{} : word(++tag));
+    }
+    for (size_t i = 0, n = rng() % 2; i < n; ++i) ws.code.emplace_back(pick(u.codes), body(++tag, 10 + rng() % 200));
+    return ws;
+}
+
+}  // namespace
+
+TEST_CASE("FlatCache never serves a row the database does not hold (model-based)", "[node][flatcache]") {
+    const size_t budget = GENERATE(as<size_t>{}, kTight, kAmple);
+    const uint64_t seed = GENERATE(as<uint64_t>{}, 1, 2, 3, 4, 5, 6, 7, 8);
+    CAPTURE(budget, seed);
+    std::mt19937_64 rng{seed};
+    const Universe u = small_universe();
+    FlatCache c{budget};
+    Model db;
+    uint64_t number = 10;
+    evmc::bytes32 head = h32(10);
+    uint64_t tag = 100;
+    c.bind(number, head);
+
+    size_t checks = 0;
+    for (int step = 0; step < 800; ++step) {
+        const unsigned op = static_cast<unsigned>(rng() % 100);
+        if (op < 45) {
+            // A block's reads, the way the pipeline does them: a reader noted first, then each row from the cache,
+            // else from the database, and what the database answered offered back.
+            const auto r = c.reader();
+            Tally t;
+            for (int i = 0; i < 12; ++i) {
+                const auto& a = u.accounts[rng() % u.accounts.size()];
+                switch (rng() % 3) {
+                    case 0: {
+                        const auto got = read_account(r, db, a, t);
+                        const auto want = db.account(a);
+                        REQUIRE(got.has_value() == want.has_value());
+                        if (want) REQUIRE(*got == *want);
+                        break;
+                    }
+                    case 1: {
+                        const auto& s = u.slots[rng() % u.slots.size()];
+                        const auto got = read_slot(r, db, a, s, t);
+                        const auto want = db.slot(a, s);
+                        REQUIRE(got.has_value() == want.has_value());
+                        if (want) REQUIRE(*got == *want);
+                        break;
+                    }
+                    default: {
+                        const auto& h = u.codes[rng() % u.codes.size()];
+                        const auto got = read_code(r, db, h, t);
+                        const Bytes* want = db.body_of(h);
+                        REQUIRE((got != nullptr) == (want != nullptr));
+                        if (want) REQUIRE(*got == *want);
+                        break;
+                    }
+                }
+            }
+        } else if (op < 75) {
+            // A block commits: the writes land, and then the cache follows.
+            const evmc::bytes32 block_hash = h32(++tag);
+            const auto ws = random_ws(rng, u, number + 1, block_hash, head, tag);
+            db.commit(ws);
+            c.apply(ws);
+            ++number;
+            head = block_hash;
+        } else if (op < 85) {
+            c.bind(number, head);  // refresh_head with nothing moved
+        } else if (op < 92) {
+            // An unwind or a diff: rows change under the cache, and invalidate() came first.
+            c.invalidate();
+            for (size_t i = 0, n = 1 + rng() % 10; i < n; ++i) {
+                const auto& a = u.accounts[rng() % u.accounts.size()];
+                const auto& s = u.slots[rng() % u.slots.size()];
+                switch (rng() % 4) {
+                    case 0: db.accounts[raw(a)] = row(++tag); break;
+                    case 1: db.accounts.erase(raw(a)); db.wipe(a); break;
+                    case 2: db.storage[Model::skey(a, s)] = word(++tag); break;
+                    default: db.storage.erase(Model::skey(a, s)); break;
+                }
+            }
+            if (number > 5 && rng() % 2 == 0) --number;
+            head = h32(++tag);
+            c.reader().fill_account(u.accounts[0], row(1));  // not tagged: refused
+            REQUIRE(c.entries() == 0);
+            c.bind(number, head);
+        } else {
+            // A failed check: the cache is dropped and the block runs again from the database.
+            c.invalidate();
+            REQUIRE(c.entries() == 0);
+            Tally t;
+            (void)read_account(c.reader(), db, u.accounts[rng() % u.accounts.size()], t);
+            REQUIRE(c.entries() == 0);
+            c.bind(number, head);  // the next execute()'s refresh_head
+        }
+        if (step % 10 == 0) {
+            expect_audit(c, db, u);
+            ++checks;
+        }
+    }
+    CHECK(checks > 0);
+    expect_audit(c, db, u);
+}
+
+// ------------------------------------------------------------ concurrent readers
+
+TEST_CASE("FlatCache serves concurrent readers that also fill it", "[node][flatcache][mt]") {
+    // lookups and fills are what the speculative workers do, all at once, under one tag, while the cache evicts.
+    FlatCache c{FlatCache::kShards * 24 * 1024};  // a few thousand rows of tens of thousands
+    c.bind(1, h32(1));
+    Model db;
+    Universe u;
+    for (uint64_t i = 1; i <= 600; ++i) {
+        u.accounts.push_back(addr(i));
+        db.accounts[raw(addr(i))] = row(i);
+    }
+    for (uint64_t i = 1; i <= 24; ++i) u.slots.push_back(word(i));
+    for (const auto& a : u.accounts) {
+        for (const auto& s : u.slots) {
+            if ((a.bytes[19] + s.bytes[31]) % 5 != 0) {
+                db.storage[Model::skey(a, s)] = word(a.bytes[19] * 100u + s.bytes[31]);
+            }
+        }
+    }
+    for (uint64_t i = 1; i <= 200; ++i) {
+        u.codes.push_back(h32(i));
+        db.code[raw(h32(i))] = body(i, 50 + (i * 37) % 400);
+    }
+
+    constexpr unsigned kThreads = 8;
+    constexpr uint64_t kOps = 30000;
+    std::atomic<uint64_t> wrong{0}, lookups{0};
+    std::atomic<unsigned> ready{0};
+    std::vector<std::thread> threads;
+    for (unsigned t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            std::mt19937_64 rng{0xC0FFEEull + t};
+            const auto r = c.reader();
+            ready.fetch_add(1);
+            while (ready.load() < kThreads) std::this_thread::yield();
+            uint64_t bad = 0, n = 0;
+            Tally tally;
+            for (uint64_t i = 0; i < kOps; ++i) {
+                // Overlapping working sets: every thread favours the first half, so the same rows are looked up,
+                // filled and evicted by several at once.
+                const size_t ai = (rng() % 4 != 0) ? rng() % (u.accounts.size() / 2) : rng() % u.accounts.size();
+                const auto& a = u.accounts[ai];
+                switch (rng() % 4) {
+                    case 0: {
+                        const auto got = read_account(r, db, a, tally);
+                        const auto want = db.account(a);
+                        bad += got.has_value() != want.has_value() || (want && !(*got == *want));
+                        ++n;
+                        break;
+                    }
+                    case 1:
+                    case 2: {
+                        const auto& s = u.slots[rng() % u.slots.size()];
+                        const auto got = read_slot(r, db, a, s, tally);
+                        const auto want = db.slot(a, s);
+                        bad += got.has_value() != want.has_value() || (want && !(*got == *want));
+                        ++n;
+                        break;
+                    }
+                    default: {
+                        const auto& h = u.codes[rng() % u.codes.size()];
+                        const auto got = read_code(r, db, h, tally);
+                        const Bytes* want = db.body_of(h);
+                        bad += (got != nullptr) != (want != nullptr) || (want && *got != *want);
+                        ++n;
+                        break;
+                    }
+                }
+            }
+            lookups.fetch_add(n);
+            wrong.fetch_add(bad);
+        });
+    }
+    for (auto& th : threads) th.join();
+
+    CHECK(wrong.load() == 0);
+    const auto s = c.stats();
+    CHECK(s.hits() + s.misses() == lookups.load());
+    CHECK(s.misses() > 0);
+    CHECK(s.hits() > 0);
+    CHECK(s.evictions > 0);
+    CHECK(c.bytes() <= FlatCache::kShards * 24 * 1024);
+    expect_audit(c, db, u);
+}
+
+TEST_CASE("FlatCache keeps no row from before a commit that a reader brought in after it (concurrent)",
+          "[node][flatcache][mt]") {
+    // Each round: readers note their epoch and begin (a snapshot of version n-1), the writer commits version n
+    // and then apply()s it while the readers keep reading from their old snapshot, as a pool round that spans a
+    // commit does. A hit a reader is given must be what its own snapshot holds, and when the round is over no row
+    // of the cache may be anything but the new version -- a reader's late fill of an old value into a row that
+    // apply() did not hold is what that would be.
+    const Universe u = small_universe();
+    std::mt19937_64 rng{7};
+    Model db;
+    uint64_t tag = 1000;
+    for (const auto& a : u.accounts) {
+        db.accounts[raw(a)] = row(++tag);
+        for (const auto& s : u.slots) db.storage[Model::skey(a, s)] = word(++tag);
+    }
+    FlatCache c{kAmple};
+    uint64_t number = 1;
+    evmc::bytes32 head = h32(1);
+    c.bind(number, head);
+
+    constexpr unsigned kThreads = 6;
+    std::atomic<uint64_t> wrong{0}, served{0};
+    for (int round = 0; round < 300; ++round) {
+        if (round % 2 == 0) {  // an empty cache at the start of every other round: nothing is held to be updated
+            c.invalidate();
+            c.bind(number, head);
+        }
+        const Model before = db;  // the readers' snapshot
+        std::atomic<unsigned> ready{0};
+        std::atomic<bool> applied{false};
+        std::vector<std::thread> threads;
+        for (unsigned t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t] {
+                std::mt19937_64 trng{static_cast<uint64_t>(round) * 100 + t};
+                const auto r = c.reader();  // noted BEFORE the snapshot, as the pipeline does
+                ready.fetch_add(1);
+                uint64_t bad = 0, hits = 0;
+                Tally tally;
+                for (uint64_t i = 0;; ++i) {
+                    if (applied.load() && i % 64 == 0 && trng() % 2 == 0) break;
+                    const auto& a = u.accounts[trng() % u.accounts.size()];
+                    if (trng() % 2 == 0) {
+                        const size_t reads = tally.reads;
+                        const auto got = read_account(r, before, a, tally);
+                        const auto want = before.account(a);
+                        bad += got.has_value() != want.has_value() || (want && !(*got == *want));
+                        hits += tally.reads == reads;
+                    } else {
+                        const auto& s = u.slots[trng() % u.slots.size()];
+                        const size_t reads = tally.reads;
+                        const auto got = read_slot(r, before, a, s, tally);
+                        const auto want = before.slot(a, s);
+                        bad += got.has_value() != want.has_value() || (want && !(*got == *want));
+                        hits += tally.reads == reads;
+                    }
+                    if (i % 16 == 0) std::this_thread::yield();
+                }
+                wrong.fetch_add(bad);
+                served.fetch_add(hits);
+            });
+        }
+        while (ready.load() < kThreads) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::microseconds(rng() % 300));
+        const evmc::bytes32 block_hash = h32(++tag);
+        const auto ws = random_ws(rng, u, number + 1, block_hash, head, tag);
+        db.commit(ws);  // the commit lands...
+        c.apply(ws);    // ...and then the cache follows
+        ++number;
+        head = block_hash;
+        applied.store(true);
+        for (auto& th : threads) th.join();
+        const Audit a = audit(c, db, u);
+        REQUIRE(a.wrong == 0);
+    }
+    CHECK(wrong.load() == 0);
+    CHECK(served.load() > 0);
+}
+
+TEST_CASE("FlatCache: a slot filled as its account is deleted does not outlive the delete (concurrent)",
+          "[node][flatcache][mt]") {
+    // The first slot of an account is filled by a reader that began before the commit that deletes the
+    // account, at the very moment apply() decides whether the account may hold slots. Whichever wins, no row
+    // of the account may be served as present afterwards: the fill is either refused (apply() had stopped
+    // service), finished before apply() looked (so apply() wipes it), or -- the case the barrier in the
+    // wipe is for -- begun before apply() stopped service, when apply() must wait for it before it counts.
+    FlatCache c{FlatCache::kShards * 64 * 1024};
+    const evmc::address a = addr(1);
+    constexpr unsigned kThreads = 3;
+    constexpr uint64_t kRounds = 4000;
+    uint64_t number = 1;
+    evmc::bytes32 head = h32(1);
+    std::mt19937_64 rng{11};
+    size_t stale = 0, filled_before = 0;
+    // A busy wait: the two sides are to meet within nanoseconds of each other, which a sleep cannot do.
+    auto spin_for = [](uint64_t n) {
+        for (uint64_t i = 0; i < n; ++i) __asm__ __volatile__("" ::: "memory");
+    };
+    for (uint64_t round = 0; round < kRounds; ++round) {
+        c.invalidate();
+        c.bind(number, head);
+        std::atomic<unsigned> ready{0};
+        std::atomic<bool> go{false};
+        std::vector<std::thread> threads;
+        for (unsigned t = 0; t < kThreads; ++t) {
+            const uint64_t spin = rng() % 600;
+            threads.emplace_back([&, t, spin] {
+                const auto r = c.reader();  // begun before the commit
+                ready.fetch_add(1);
+                while (!go.load()) {
+                }
+                spin_for(spin);
+                r.fill_storage(a, word(t + 1), word(100 + t));
+            });
+        }
+        while (ready.load() < kThreads) std::this_thread::yield();
+        auto ws = make_ws(number + 1, h32(1000 + round), head);
+        ws.accounts.emplace_back(a, std::nullopt);
+        go.store(true);
+        spin_for(rng() % 300);
+        c.apply(ws);
+        for (auto& th : threads) th.join();
+        ++number;
+        head = h32(1000 + round);
+        const auto r = c.reader();
+        for (unsigned t = 0; t < kThreads; ++t) {
+            evmc::bytes32 v{};
+            const Hit h = r.storage(a, word(t + 1), v);
+            stale += h == Hit::kPresent;
+            filled_before += h == Hit::kAbsent;
+        }
+    }
+    // How often the fill beat the delete (and was wiped) rather than lost to it depends on how many CPUs the
+    // threads get to run on at once: not a property to assert, only to show.
+    INFO("fills that landed before the delete and were wiped: " << filled_before << " of " << kRounds * kThreads);
+    CHECK(stale == 0);
+}
+
+// ------------------------------------------------------------- against a real HostDb
+
+namespace {
+
+struct TempDb {
+    std::filesystem::path path;
+    explicit TempDb(const char* tag) {
+        static std::atomic<int> seq{0};
+        // The process id too: ctest runs each test case as a process of its own, and in parallel.
+        path = std::filesystem::temp_directory_path() /
+               ("z6m_flatcache_" + std::string{tag} + "_" + std::to_string(::getpid()) + "_" +
+                std::to_string(seq++) + ".mdbx");
+        cleanup();
+    }
+    ~TempDb() { cleanup(); }
+    void cleanup() const {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        std::filesystem::remove(path.string() + "-lck", ec);
+    }
+    std::unique_ptr<HostDb> open() const {
+        HostDb::Options o{};
+        o.map_size = 256ull << 20;  // the tests do not need 2 TB of address space
+        o.retention = 8;
+        auto db = HostDb::open(path, o);
+        REQUIRE(db.has_value());
+        return std::move(*db);
+    }
+};
+
+void commit(HostDb& db, const BlockWriteSet& ws) {
+    auto w = db.begin_write();
+    REQUIRE(w.has_value());
+    REQUIRE(db.commit_block(*w, ws).has_value());
+    REQUIRE(w->commit().has_value());
+}
+
+//! What mdbx answers for the rows of a universe, offered to the cache the way a reader's misses are.
+void read_through_db(const HostDb& db, const FlatCache::Reader& r, const Universe& u) {
+    auto rt = db.begin_read();
+    REQUIRE(rt.has_value());
+    for (const auto& a : u.accounts) {
+        AccountRow held;
+        if (r.account(a, held) == Hit::kMiss) r.fill_account(a, db.get_account(*rt, a));
+        for (const auto& s : u.slots) {
+            evmc::bytes32 v{};
+            if (r.storage(a, s, v) == Hit::kMiss) r.fill_storage(a, s, db.get_storage(*rt, a, s));
+        }
+    }
+    for (const auto& h : u.codes) {
+        if (r.code(h) == nullptr) {
+            if (const auto b = db.get_code(*rt, h)) r.fill_code(h, *b);
+        }
+    }
+}
+
+//! The cache against the database over the whole universe: a hit must be what mdbx holds. Returns how
+//! many rows the cache answered.
+size_t expect_consistent(const HostDb& db, FlatCache& c, const Universe& u) {
+    auto rt = db.begin_read();
+    REQUIRE(rt.has_value());
+    const auto r = c.reader();
+    size_t hits = 0;
+    for (const auto& a : u.accounts) {
+        AccountRow held;
+        const Hit h = r.account(a, held);
+        if (h != Hit::kMiss) {
+            ++hits;
+            const auto row = db.get_account(*rt, a);
+            CHECK(row.has_value() == (h == Hit::kPresent));
+            if (row && h == Hit::kPresent) CHECK(*row == held);
+        }
+        for (const auto& s : u.slots) {
+            evmc::bytes32 v{};
+            const Hit sh = r.storage(a, s, v);
+            if (sh == Hit::kMiss) continue;
+            ++hits;
+            const auto got = db.get_storage(*rt, a, s);
+            CHECK(got.has_value() == (sh == Hit::kPresent));
+            if (got && sh == Hit::kPresent) CHECK(*got == v);
+        }
+    }
+    for (const auto& h : u.codes) {
+        const auto held = r.code(h);
+        if (!held) continue;
+        ++hits;
+        const auto got = db.get_code(*rt, h);
+        REQUIRE(got.has_value());
+        CHECK(Bytes{got->begin(), got->end()} == *held);
+    }
+    return hits;
+}
+
+}  // namespace
+
+TEST_CASE("FlatCache follows HostDb::commit_block, including a deleted account's storage and its re-creation",
+          "[node][flatcache][hostdb]") {
+    TempDb tmp{"commit"};
+    auto db = tmp.open();
+    const evmc::address x = addr(1), y = addr(2), z = addr(3), w = addr(4);
+    Universe u;
+    u.accounts = {x, y, z, w};
+    u.slots = {word(1), word(2), word(3)};
+    u.codes = {h32(1), h32(2)};
+
+    // Block 1: x, y, z exist; x and y have slots, z one.
+    auto ws1 = make_ws(1, h32(1), evmc::bytes32{});
+    ws1.accounts.emplace_back(x, row(1));
+    ws1.accounts.emplace_back(y, row(2));
+    ws1.accounts.emplace_back(z, row(3));
+    ws1.storage.emplace_back(x, word(1), word(11));
+    ws1.storage.emplace_back(x, word(2), word(12));
+    ws1.storage.emplace_back(y, word(1), word(21));
+    ws1.storage.emplace_back(z, word(3), word(33));
+    ws1.code.emplace_back(h32(1), body(1, 70));
+    ws1.state_root = h32(101);
+    commit(*db, ws1);
+
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+    read_through_db(*db, c.reader(), u);
+    // 4 accounts + 12 slots + 1 body held (absences included: w has no row, and most slots are none).
+    CHECK(c.entries(Kind::kAccount) == 4);
+    CHECK(c.entries(Kind::kSlot) == 12);
+    CHECK(c.entries(Kind::kCode) == 1);
+    CHECK(expect_consistent(*db, c, u) == 17);
+
+    // Block 2: x is deleted (and its slot 1 with it) yet slot 2 is put in the same block -- commit_block
+    // deletes first, so the row is back; y's row changes and its slot 1 goes to zero; w is created with a
+    // slot; z's slot changes; a body is added.
+    auto ws2 = make_ws(2, h32(2), h32(1));
+    ws2.accounts.emplace_back(x, std::nullopt);
+    ws2.accounts.emplace_back(y, row(20));
+    ws2.accounts.emplace_back(w, row(4));
+    ws2.storage.emplace_back(x, word(2), word(22));
+    ws2.storage.emplace_back(y, word(1), evmc::bytes32{});
+    ws2.storage.emplace_back(w, word(1), word(41));
+    ws2.storage.emplace_back(z, word(3), word(34));
+    ws2.code.emplace_back(h32(2), body(2, 90));
+    ws2.state_root = h32(102);
+    commit(*db, ws2);
+    c.apply(ws2);
+
+    CHECK(expect_consistent(*db, c, u) == 17);  // nothing was dropped, nothing inserted
+    const auto r = c.reader();
+    AccountRow out;
+    evmc::bytes32 v{};
+    CHECK(r.account(x, out) == Hit::kAbsent);
+    CHECK(r.storage(x, word(1), v) == Hit::kAbsent);  // taken with the account
+    CHECK(r.storage(x, word(2), v) == Hit::kPresent);  // put back after it
+    CHECK(v == word(22));
+    CHECK(r.account(y, out) == Hit::kPresent);
+    CHECK(out == row(20));
+    CHECK(r.storage(y, word(1), v) == Hit::kAbsent);
+    CHECK(r.account(w, out) == Hit::kPresent);  // was an absence the cache held
+    CHECK(out == row(4));
+    CHECK(r.storage(w, word(1), v) == Hit::kPresent);
+    CHECK(v == word(41));
+    CHECK(r.storage(z, word(3), v) == Hit::kPresent);
+    CHECK(v == word(34));
+    CHECK(r.code(h32(2)) == nullptr);  // a new body is not held until a read brings it
+
+    // What mdbx answers for the rest is offered and agrees.
+    read_through_db(*db, c.reader(), u);
+    CHECK(expect_consistent(*db, c, u) == 18);
+
+    // And the next block follows it in turn.
+    auto ws3 = make_ws(3, h32(3), h32(2));
+    ws3.accounts.emplace_back(z, std::nullopt);
+    ws3.state_root = h32(103);
+    commit(*db, ws3);
+    c.apply(ws3);
+    expect_consistent(*db, c, u);
+    CHECK(c.reader().storage(z, word(3), v) == Hit::kAbsent);
+}
+
+TEST_CASE("FlatCache after an unwind: invalidate, unwind_to, bind, and the replacement branch",
+          "[node][flatcache][hostdb]") {
+    TempDb tmp{"unwind"};
+    auto db = tmp.open();
+    const evmc::address x = addr(1), y = addr(2);
+    Universe u;
+    u.accounts = {x, y};
+    u.slots = {word(1), word(2)};
+
+    auto ws1 = make_ws(1, h32(1), evmc::bytes32{});
+    ws1.accounts.emplace_back(x, row(1));
+    ws1.storage.emplace_back(x, word(1), word(11));
+    ws1.state_root = h32(101);
+    commit(*db, ws1);
+
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+    read_through_db(*db, c.reader(), u);
+
+    // Block 2 changes x and its slot and creates y and its slot, with the pre-images an unwind restores from;
+    // the cache follows, and then reads what it did not hold.
+    auto ws2 = make_ws(2, h32(2), h32(1));
+    ws2.accounts.emplace_back(x, row(2));
+    ws2.accounts.emplace_back(y, row(10));
+    ws2.storage.emplace_back(x, word(1), word(12));
+    ws2.storage.emplace_back(y, word(1), word(21));
+    ws2.undo.accounts.emplace_back(x, row(1));
+    ws2.undo.accounts.emplace_back(y, std::nullopt);
+    ws2.undo.storage.emplace_back(x, word(1), word(11));
+    ws2.undo.storage.emplace_back(y, word(1), evmc::bytes32{});
+    ws2.state_root = h32(102);
+    commit(*db, ws2);
+    c.apply(ws2);
+    read_through_db(*db, c.reader(), u);
+    expect_consistent(*db, c, u);
+    evmc::bytes32 v{};
+    REQUIRE(c.reader().storage(y, word(1), v) == Hit::kPresent);
+
+    // The unwind puts block 1's rows back; the pipeline invalidates before it, and refresh_head() tags the
+    // cache with the head the database is at.
+    const auto stale = c.reader();
+    c.invalidate();
+    {
+        auto wt = db->begin_write();
+        REQUIRE(wt.has_value());
+        REQUIRE(db->unwind_to(*wt, 1).has_value());
+        REQUIRE(wt->commit().has_value());
+    }
+    c.bind(1, h32(1));
+    CHECK(c.entries() == 0);
+    stale.fill_account(y, row(10));  // the reader that was running through it fills nothing
+    CHECK(c.entries() == 0);
+    read_through_db(*db, c.reader(), u);
+    CHECK(expect_consistent(*db, c, u) == 2 + 4);
+    AccountRow out;
+    CHECK(c.reader().account(y, out) == Hit::kAbsent);
+    CHECK(c.reader().storage(x, word(1), v) == Hit::kPresent);
+    CHECK(v == word(11));
+
+    // The replacement block 2' goes the other way.
+    auto ws2b = make_ws(2, h32(0x22), h32(1));
+    ws2b.accounts.emplace_back(y, row(30));
+    ws2b.storage.emplace_back(y, word(2), word(23));
+    ws2b.state_root = h32(0x1022);
+    commit(*db, ws2b);
+    c.apply(ws2b);
+    expect_consistent(*db, c, u);
+    CHECK(c.reader().account(y, out) == Hit::kPresent);
+    CHECK(out == row(30));
+    CHECK(c.reader().storage(y, word(2), v) == Hit::kPresent);
+    CHECK(v == word(23));
+}
+
+namespace {
+
+//! What a HostBackend answered for a list of questions, in a form that compares.
+struct Answers {
+    std::vector<std::string> lines;
+    bool operator==(const Answers&) const = default;
+};
+
+std::string hexs(const uint8_t* p, size_t n) { return silkworm::to_hex(ByteView{p, n}); }
+
+std::string describe(const ::zilkworm::Account& a) {
+    return hexs(a.addr, 20) + "/" + std::to_string(a.nonce) + "/" + hexs(a.balance, 32) + "/" + hexs(a.code_hash, 32) +
+           "/" + hexs(a.storage_root, 32) + "/rlp=" + hexs(a.acc_rlp_buf, a.acc_rlp_len) + "/" +
+           std::to_string(a.acc_rlp_sroot_off) + "/" + std::to_string(a.deleted) + std::to_string(a.modified) +
+           std::to_string(a.slot_count) + "/" + std::to_string(a.code_store_len);
+}
+
+//! The questions DirectState's first touches put to the port, in the order execution would.
+Answers ask(const ::zilkworm::HostBackend& be, const Universe& u) {
+    Answers out;
+    for (const auto& a : u.accounts) {
+        ::zilkworm::Account acc{};
+        const bool found = be.get_account(a, acc);
+        out.lines.push_back("A " + hexs(a.bytes, 20) + (found ? " " + describe(acc) : " absent"));
+        for (const auto& s : u.slots) {
+            evmc::bytes32 v;
+            std::memset(v.bytes, 0xEE, 32);  // an absence must leave zero, whatever was there
+            const bool f = be.get_storage(a, s, v);
+            out.lines.push_back("S " + hexs(a.bytes, 20) + " " + hexs(s.bytes, 32) + (f ? " " : " absent ") +
+                                hexs(v.bytes, 32));
+        }
+    }
+    for (const auto& h : u.codes) {
+        const ByteView c = be.get_code(h);
+        out.lines.push_back("C " + hexs(h.bytes, 32) + " " + hexs(c.data(), c.size()));
+    }
+    return out;
+}
+
+//! A database of three accounts (one a contract), some slots, one body.
+std::unique_ptr<HostDb> backend_db(const TempDb& tmp, Universe& u) {
+    auto db = tmp.open();
+    const evmc::address eoa = addr(1), contract = addr(2), empty = addr(3), nobody = addr(9);
+    u.accounts = {eoa, contract, empty, nobody};
+    u.slots = {word(1), word(2), word(3)};
+    u.codes = {h32(1), h32(2)};  // h32(2) is a body the database does not hold
+    auto ws = make_ws(1, h32(1), evmc::bytes32{});
+    ws.accounts.emplace_back(eoa, row(1));
+    AccountRow c = row(2);
+    c.code_hash = h32(1);
+    ws.accounts.emplace_back(contract, c);
+    ws.accounts.emplace_back(empty, AccountRow{});
+    ws.storage.emplace_back(contract, word(1), word(5));
+    ws.storage.emplace_back(contract, word(3), word(7));
+    ws.storage.emplace_back(eoa, word(2), word(8));
+    ws.code.emplace_back(h32(1), body(1, 130));
+    ws.state_root = h32(101);
+    commit(*db, ws);
+    return db;
+}
+
+}  // namespace
+
+TEST_CASE("DbHostBackend with the flat cache answers what it answers without, and reads mdbx only for the rest",
+          "[node][flatcache][hostdb]") {
+    TempDb tmp{"backend"};
+    Universe u;
+    auto db = backend_db(tmp, u);
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+
+    Answers plain, cold, warm;
+    DbHostBackend::ReadStats cold_stats{}, warm_stats{};
+    {
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend be{*db, *rt};
+        plain = ask(be, u);
+        CHECK(be.read_stats().account_hits == 0);
+        CHECK(be.read_stats().accounts == u.accounts.size());
+    }
+    {
+        const auto reader = c.reader();
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend be{*db, *rt};
+        be.set_flat_cache(reader);
+        cold = ask(be, u);
+        cold_stats = be.read_stats();
+    }
+    {
+        const auto reader = c.reader();
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend be{*db, *rt};
+        be.set_flat_cache(reader);
+        warm = ask(be, u);
+        warm_stats = be.read_stats();
+    }
+    REQUIRE(plain.lines.size() == 4 + 4 * 3 + 2);
+    CHECK(cold == plain);
+    CHECK(warm == plain);
+    // Cold: everything went to mdbx and was offered. Warm: nothing did -- absences included.
+    CHECK(cold_stats.accounts == 4);
+    CHECK(cold_stats.slots == 12);
+    CHECK(cold_stats.codes == 2);
+    CHECK(cold_stats.account_hits + cold_stats.slot_hits + cold_stats.code_hits == 0);
+    CHECK(warm_stats.accounts == 0);
+    CHECK(warm_stats.slots == 0);
+    CHECK(warm_stats.account_hits == 4);
+    CHECK(warm_stats.slot_hits == 12);
+    CHECK(warm_stats.code_hits == 1);  // the body the database lacks is never recorded: asked of mdbx again
+    CHECK(warm_stats.codes == 1);
+    CHECK(c.entries(Kind::kAccount) == 4);
+    CHECK(c.entries(Kind::kSlot) == 12);
+    CHECK(c.entries(Kind::kCode) == 1);
+
+    // A view handed out stays valid for the backend's life, whatever happens to the cache.
+    {
+        const auto reader = c.reader();
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend be{*db, *rt};
+        be.set_flat_cache(reader);
+        const ByteView code = be.get_code(h32(1));
+        REQUIRE(code.size() == 130);
+        c.invalidate();
+        c.bind(1, h32(1));
+        for (uint64_t i = 100; i < 600; ++i) c.reader().fill_code(h32(i), view(body(i, 100)));
+        CHECK(Bytes{code.begin(), code.end()} == body(1, 130));
+    }
+}
+
+TEST_CASE("a DirectState first-touch run records the same pre-state with the flat cache, cold or warm",
+          "[node][flatcache][hostdb]") {
+    TempDb tmp{"recorder"};
+    Universe u;
+    auto db = backend_db(tmp, u);
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+    const evmc::address eoa = addr(1), contract = addr(2), empty = addr(3), nobody = addr(9);
+
+    // What execution does: first touches through the state, which the recorder sees.
+    auto run = [&](const FlatCache::Reader& reader) {
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend be{*db, *rt};
+        be.set_flat_cache(reader);
+        auto blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
+        ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
+        REQUIRE(st.sanitize());
+        WitnessRecorder rec;
+        st.attach_host(be, rec);
+        (void)st.get_balance(eoa);
+        (void)st.read_storage(contract, word(1));
+        (void)st.read_storage(contract, word(2));  // an absent slot: still recorded
+        (void)st.read_storage(eoa, word(2));
+        (void)st.read_code(contract);
+        (void)st.get_balance(empty);
+        (void)st.get_balance(nobody);  // an absent account: recorded for the undo journal
+        (void)st.read_storage(nobody, word(1));
+        Answers out;
+        std::map<std::string, std::string> accounts;
+        for (const auto& [a, ar] : rec.accounts()) {
+            std::string s = ar.present ? describe(ar.pre) : "absent";
+            for (const auto& [k, v] : ar.slots) s += " " + hexs(k.bytes, 32) + "=" + hexs(v.bytes, 32);
+            accounts[hexs(a.bytes, 20)] = s;
+        }
+        for (const auto& [k, s] : accounts) out.lines.push_back(k + " " + s);
+        std::map<std::string, std::string> codes;
+        for (const auto& [h, b] : rec.codes()) codes[hexs(h.bytes, 32)] = hexs(b.data(), b.size());
+        for (const auto& [k, s] : codes) out.lines.push_back("code " + k + " " + s);
+        return out;
+    };
+    const Answers plain = run(FlatCache::Reader{});
+    const Answers cold = run(c.reader());
+    const Answers warm = run(c.reader());
+    REQUIRE(plain.lines.size() >= 5);
+    CHECK(cold == plain);
+    CHECK(warm == plain);
+    CHECK(c.stats().hits() > 0);
+}
+
+// --------------------------------------------------------------- the engine's hooks
+
+TEST_CASE("an unwind through the engine drops the flat cache and tags it with the head it leaves",
+          "[node][flatcache][hostdb][reorg]") {
+    TempDb tmp{"engine"};
+    auto db = tmp.open();
+    // A chain of three blocks, each with the pre-image an unwind restores from.
+    const evmc::address a = addr(1);
+    for (uint64_t n = 1; n <= 3; ++n) {
+        auto ws = make_ws(n, h32(n), n == 1 ? evmc::bytes32{} : h32(n - 1));
+        ws.header.state_root = ws.state_root = h32(n + 100);
+        ws.accounts.emplace_back(a, row(n));
+        ws.undo.accounts.emplace_back(a, n == 1 ? std::nullopt : std::optional<AccountRow>{row(n - 1)});
+        commit(*db, ws);
+    }
+    BlockPipeline::Config pc{};
+    pc.chain = &silkworm::kMainnetConfig;
+    pc.emit_witness = false;
+    pc.flat_cache_bytes = kAmple;
+    BlockPipeline pipe{*db, pc};
+    pipe.refresh_head();
+    EngineApi engine{pipe, *db, silkworm::kMainnetConfig};
+
+    FlatCache& cache = pipe.flat_cache();
+    REQUIRE(cache.enabled());
+    REQUIRE(cache.reader().active());  // refresh_head() tagged it with the head
+    cache.reader().fill_account(a, row(3));
+    REQUIRE(cache.entries() == 1);
+
+    // One that fails (above the head) is not an unwind, yet the cache is gone before it can matter: it stays
+    // untagged until refresh_head() says which head the database is at.
+    CHECK_FALSE(engine.unwind_locked(7).has_value());
+    CHECK(cache.entries() == 0);
+    CHECK_FALSE(cache.reader().active());
+    pipe.refresh_head();
+    CHECK(cache.reader().active());
+    cache.reader().fill_account(a, row(3));
+    CHECK(cache.entries() == 1);
+
+    // The CL reorgs to a branch from block 1.
+    REQUIRE(engine.unwind_locked(1).has_value());
+    CHECK(cache.entries() == 0);
+    REQUIRE(cache.reader().active());  // tagged with block 1, the head the database is at
+    AccountRow out;
+    cache.reader().fill_account(a, db->get_account(*db->begin_read(), a));
+    CHECK(cache.reader().account(a, out) == Hit::kPresent);
+    CHECK(out == row(1));
+    const uint64_t epoch = cache.epoch();
+    pipe.refresh_head();  // nothing moved: the same head, so the same cache
+    CHECK(cache.epoch() == epoch);
+    CHECK(cache.entries() == 1);
+}
+
+TEST_CASE("a diff applied through the engine drops the flat cache and tags it with the head the database is at",
+          "[node][flatcache][hostdb][reorg]") {
+    TempDb tmp{"engine_diff"};
+    auto db = tmp.open();
+    const evmc::address a = addr(1);
+    auto ws = make_ws(1, h32(1), evmc::bytes32{});
+    ws.state_root = ws.header.state_root = h32(101);
+    ws.accounts.emplace_back(a, row(1));
+    commit(*db, ws);
+    BlockPipeline::Config pc{};
+    pc.chain = &silkworm::kMainnetConfig;
+    pc.emit_witness = false;
+    pc.flat_cache_bytes = kAmple;
+    BlockPipeline pipe{*db, pc};
+    pipe.refresh_head();
+    EngineApi engine{pipe, *db, silkworm::kMainnetConfig};
+
+    FlatCache& cache = pipe.flat_cache();
+    REQUIRE(cache.reader().active());
+    cache.reader().fill_account(a, row(1));
+    REQUIRE(cache.entries() == 1);
+    const uint64_t clears = cache.stats().clears;
+
+    // A diff that cannot be read is not applied; the rows are gone all the same, because apply_diff may have
+    // rewritten any of them by the time it fails. refresh_head() tags the cache with the head the database is at
+    // (and, tagged, a cache that was not dropped would keep its row).
+    const auto r = engine.apply_diff_locked("/nonexistent/z6m_flat_cache_test_no_such_diff");
+    CHECK_FALSE(r.has_value());
+    CHECK(cache.entries() == 0);
+    CHECK(cache.stats().clears > clears);
+    CHECK(cache.reader().active());
+}
+
+// ------------------------------------------- the pipeline, end to end, with and without it
+
+namespace {
+
+//! A chain in which every rule of the merge is in force from the first block, so that a block needs no
+//! proof of work and no transactions: a list of withdrawals is enough to change the state.
+silkworm::ChainConfig test_chain() {
+    silkworm::ChainConfig c;
+    c.chain_id = 1337;
+    c.homestead_block = c.tangerine_whistle_block = c.spurious_dragon_block = c.byzantium_block = 0;
+    c.constantinople_block = c.petersburg_block = c.istanbul_block = c.muir_glacier_block = c.berlin_block = 0;
+    c.london_block = c.arrow_glacier_block = c.gray_glacier_block = 0;
+    c.terminal_total_difficulty = 0;
+    c.merge_netsplit_block = 0;
+    c.shanghai_time = 0;
+    return c;
+}
+
+silkworm::BlockHeader base_header() {
+    silkworm::BlockHeader h;
+    h.number = 1;
+    h.ommers_hash = silkworm::kEmptyListHash;
+    h.state_root = silkworm::kEmptyRoot;
+    h.transactions_root = silkworm::kEmptyRoot;
+    h.receipts_root = silkworm::kEmptyRoot;
+    h.withdrawals_root = silkworm::kEmptyRoot;
+    h.gas_limit = 30'000'000;
+    h.gas_used = 15'000'000;
+    h.timestamp = 1000;
+    h.base_fee_per_gas = 1'000'000'000;
+    return h;
+}
+
+silkworm::Block make_block(const silkworm::BlockHeader& parent, std::vector<silkworm::Withdrawal> withdrawals,
+                           const evmc::bytes32& state_root) {
+    silkworm::Block b;
+    b.withdrawals = std::move(withdrawals);
+    auto& h = b.header;
+    h.parent_hash = parent.hash();
+    h.ommers_hash = silkworm::kEmptyListHash;
+    h.beneficiary = addr(7);
+    h.state_root = state_root;
+    h.transactions_root = silkworm::protocol::compute_transaction_root(b);
+    h.receipts_root = silkworm::kEmptyRoot;
+    h.number = parent.number + 1;
+    h.gas_limit = parent.gas_limit;
+    h.timestamp = parent.timestamp + 12;
+    h.prev_randao = word(h.number);
+    h.base_fee_per_gas = silkworm::protocol::expected_base_fee_per_gas(parent);
+    h.withdrawals_root = silkworm::protocol::compute_withdrawals_root(b);
+    return b;
+}
+
+//! A database holding only the header of block 1, and a pipeline over it.
+struct Rig {
+    TempDb tmp;
+    std::unique_ptr<HostDb> db;
+    silkworm::ChainConfig chain = test_chain();
+    std::unique_ptr<BlockPipeline> pipe;
+    std::unique_ptr<EngineApi> engine;
+
+    Rig(const char* tag, size_t flat_bytes, uint32_t fallback_every = 0) : tmp{tag} {
+        db = tmp.open();
+        auto ws = make_ws(1, evmc::bytes32{}, evmc::bytes32{});
+        ws.header = base_header();
+        ws.block_hash = ws.header.hash();
+        ws.state_root = ws.header.state_root;
+        commit(*db, ws);
+        BlockPipeline::Config pc{};
+        pc.chain = &chain;
+        pc.network = "Mainnet";  // a name the bundle knows; nothing is verified against it
+        pc.emit_witness = true;
+        pc.keep_witness = 0;      // the witness rides the write set into the database
+        pc.async_commit = false;  // the commit lands before execute() returns
+        pc.prefetch_threads = 4;
+        pc.prewarm_threads = 2;
+        pc.flat_cache_bytes = flat_bytes;
+        pc.reuse_fallback_every = fallback_every;
+        pipe = std::make_unique<BlockPipeline>(*db, pc);
+        pipe->refresh_head();
+        engine = std::make_unique<EngineApi>(*pipe, *db, chain);
+    }
+
+    silkworm::BlockHeader header(uint64_t n) {
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        const auto rlp = db->get_header_rlp(*rt, n);
+        REQUIRE(rlp.has_value());
+        silkworm::BlockHeader h;
+        ByteView v{*rlp};
+        REQUIRE(silkworm::rlp::decode(v, h));
+        return h;
+    }
+    Bytes witness(uint64_t n) {
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        const auto w = db->get_witness(*rt, n);
+        return w ? *w : Bytes{};
+    }
+    //! The flat rows of the universe, as the database holds them.
+    std::string state(const Universe& u) {
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        std::string s;
+        for (const auto& a : u.accounts) {
+            const auto row = db->get_account(*rt, a);
+            s += row ? std::to_string(row->nonce) + ":" + intx::to_string(row->balance) + ":" +
+                           silkworm::to_hex(row->storage_root)
+                     : "none";
+            s += ";";
+        }
+        return s;
+    }
+};
+
+//! A block of withdrawals to these accounts, in this order.
+std::vector<silkworm::Withdrawal> withdrawals(std::mt19937_64& rng, const Universe& u, uint64_t& next_index) {
+    std::vector<silkworm::Withdrawal> w;
+    for (size_t i = 0, n = 3 + rng() % 6; i < n; ++i) {
+        silkworm::Withdrawal x;
+        x.index = next_index++;
+        x.validator_index = 1000 + rng() % 50;
+        x.address = u.accounts[rng() % u.accounts.size()];
+        x.amount = 1 + rng() % 1'000'000;
+        w.push_back(x);
+    }
+    return w;
+}
+
+struct Ran {
+    BlockPipeline::Outcome out;
+    evmc::bytes32 root{};
+};
+
+//! The block as the chain has it: its root is found by running it once with a wrong one (the pipeline answers
+//! INVALID, leaves the database as it was, and says what it computed), then it is run for real.
+Ran run_block(Rig& rig, const silkworm::BlockHeader& parent, const std::vector<silkworm::Withdrawal>& w) {
+    Ran r;
+    auto probe = rig.pipe->execute(make_block(parent, w, evmc::bytes32{}));
+    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+    REQUIRE(probe.validation_error == "state root mismatch");
+    r.root = probe.state_root;
+    r.out = rig.pipe->execute(make_block(parent, w, r.root));
+    return r;
+}
+
+}  // namespace
+
+TEST_CASE("BlockPipeline with the flat cache runs a chain as it runs without it, across a reorg",
+          "[node][flatcache][pipeline]") {
+    Universe u;
+    for (uint64_t i = 0; i < 12; ++i) u.accounts.push_back(addr(200 + i));
+    constexpr uint64_t kBlocks = 14;
+    const size_t flat = GENERATE(as<size_t>{}, kAmple, kTight);
+    const uint32_t fallback_every = GENERATE(as<uint32_t>{}, 0u, 1u);
+    CAPTURE(flat, fallback_every);
+
+    Rig plain{"pipe_plain", 0};
+    Rig cached{"pipe_cached", flat, fallback_every};
+    REQUIRE(cached.pipe->flat_cache().enabled());
+    REQUIRE_FALSE(plain.pipe->flat_cache().enabled());
+
+    std::mt19937_64 rng{99};
+    uint64_t next_index = 0;
+    size_t hits = 0, serial_hits = 0;
+    auto step = [&](uint64_t n, const std::vector<silkworm::Withdrawal>& w, bool warm) {
+        const auto parent_a = plain.header(n - 1);
+        const auto parent_b = cached.header(n - 1);
+        REQUIRE(parent_a == parent_b);
+        const Ran a = run_block(plain, parent_a, w);
+        REQUIRE(a.out.status == BlockPipeline::Outcome::Status::kValid);
+        // The cached pipeline is given the block with the root the plain one found: it must reach the same.
+        const auto b_out = cached.pipe->execute(make_block(parent_b, w, a.root));
+        INFO("block " << n);
+        REQUIRE(b_out.status == BlockPipeline::Outcome::Status::kValid);
+        CHECK(b_out.state_root == a.root);
+        CHECK(b_out.witness_bytes == a.out.witness_bytes);
+        CHECK(cached.witness(n) == plain.witness(n));
+        CHECK_FALSE(cached.witness(n).empty());
+        CHECK(cached.state(u) == plain.state(u));
+        CHECK(cached.header(n) == plain.header(n));
+        // A stale row would be caught by the re-run before a verdict, and look like a VALID block: it must not
+        // have happened (unless it was asked for).
+        CHECK(b_out.reuse_fallback == (fallback_every != 0));
+        hits += b_out.flat_acc_hits;
+        serial_hits += b_out.flat_main_acc_hits;
+        // With a forced fallback the cache is dropped and a block runs from the database, so nothing is
+        // answered; unforced, a cache that has been filled by a block answers the next one.
+        if (fallback_every == 0 && warm) CHECK(b_out.flat_main_acc_hits > 0);
+    };
+
+    for (uint64_t n = 2; n <= kBlocks; ++n) step(n, withdrawals(rng, u, next_index), /*warm=*/n >= 4);
+    if (fallback_every == 0) {
+        CHECK(hits > 0);
+        CHECK(serial_hits > 0);
+        CHECK(cached.pipe->flat_cache().entries() > 0);
+    }
+    const auto before_reorg = cached.pipe->flat_cache().stats();
+
+    // A reorg: the CL moves to a branch from block kBlocks-3; the engine unwinds, and the new branch is executed.
+    REQUIRE(plain.engine->unwind_locked(kBlocks - 3).has_value());
+    REQUIRE(cached.engine->unwind_locked(kBlocks - 3).has_value());
+    CHECK(cached.pipe->flat_cache().entries() == 0);
+    CHECK(cached.pipe->flat_cache().stats().clears > before_reorg.clears);
+    CHECK(cached.pipe->flat_cache().reader().active());  // re-tagged with the head the database is at
+    CHECK(cached.state(u) == plain.state(u));
+    for (uint64_t n = kBlocks - 2; n <= kBlocks + 1; ++n) {
+        // The first block after the reorg starts from an empty cache.
+        step(n, withdrawals(rng, u, next_index), /*warm=*/n > kBlocks - 2);
+    }
+    if (fallback_every == 0) CHECK(cached.pipe->flat_cache().entries() > 0);
+}
+
+TEST_CASE("BlockPipeline: a row the flat cache holds wrongly is never a verdict", "[node][flatcache][pipeline]") {
+    Universe u;
+    for (uint64_t i = 0; i < 4; ++i) u.accounts.push_back(addr(300 + i));
+    u.accounts.push_back(addr(777));
+    Rig plain{"poison_plain", 0};
+    Rig cached{"poison_cached", kAmple};
+
+    // The block the chain has: a withdrawal to an account that does not exist yet.
+    const std::vector<silkworm::Withdrawal> w{{0, 1, addr(777), 5}, {1, 2, addr(300), 7}};
+    const Ran good = run_block(plain, plain.header(1), w);
+    REQUIRE(good.out.status == BlockPipeline::Outcome::Status::kValid);
+
+    // The cache is made to hold a row the database does not: a balance for the account that is not there.
+    cached.pipe->flat_cache().reader().fill_account(addr(777), row(999));
+    REQUIRE(cached.pipe->flat_cache().entries() == 1);
+
+    const auto out = cached.pipe->execute(make_block(cached.header(1), w, good.root));
+    // The root the wrong row produces differs from the header's; the pipeline takes that for the cache's doing,
+    // drops the cache and runs the block again from the database: VALID, and the same as the plain run's.
+    REQUIRE(out.status == BlockPipeline::Outcome::Status::kValid);
+    CHECK(out.reuse_fallback);
+    CHECK(out.state_root == good.root);
+    CHECK(cached.witness(2) == plain.witness(2));
+    CHECK(cached.state(u) == plain.state(u));
+    CHECK(cached.pipe->flat_cache().stats().clears >= 2);
+    // What it holds now was read from the database (and updated by the block's commit).
+    AccountRow held;
+    REQUIRE(cached.pipe->flat_cache().reader().account(addr(777), held) == Hit::kPresent);
+    CHECK(held.balance == intx::uint256{5} * 1'000'000'000);
+}
+
+TEST_CASE("BlockPipeline with the flat cache still answers INVALID for a block that is",
+          "[node][flatcache][pipeline]") {
+    Universe u;
+    for (uint64_t i = 0; i < 4; ++i) u.accounts.push_back(addr(300 + i));
+    Rig plain{"invalid_plain", 0};
+    Rig cached{"invalid_cached", kAmple};
+    std::mt19937_64 rng{5};
+    uint64_t next_index = 0;
+    const auto w1 = withdrawals(rng, u, next_index);
+    const Ran first = run_block(plain, plain.header(1), w1);
+    REQUIRE(cached.pipe->execute(make_block(cached.header(1), w1, first.root)).status ==
+            BlockPipeline::Outcome::Status::kValid);
+
+    // The next block withdraws to the same accounts, so the cache answers, and carries a root that is wrong:
+    // after the cache is blamed and cleared and the block is run again from the database, it is INVALID all
+    // the same, and nothing was written.
+    const auto w2 = withdrawals(rng, u, next_index);
+    const auto head_before = cached.pipe->head();
+    const auto out = cached.pipe->execute(make_block(cached.header(2), w2, word(0xBAD)));
+    CHECK(out.status == BlockPipeline::Outcome::Status::kInvalid);
+    CHECK(out.validation_error == "state root mismatch");
+    CHECK(out.reuse_fallback);  // run twice: once with the cache, once without
+    const auto head_after = cached.pipe->head();
+    CHECK(head_after.number == head_before.number);
+    CHECK(head_after.hash == head_before.hash);
+    CHECK(cached.state(u) == plain.state(u));
+    // And the chain goes on from where it was.
+    const Ran second = run_block(plain, plain.header(2), w2);
+    const auto ok = cached.pipe->execute(make_block(cached.header(2), w2, second.root));
+    CHECK(ok.status == BlockPipeline::Outcome::Status::kValid);
+    CHECK(ok.state_root == second.root);
+    CHECK(cached.witness(3) == plain.witness(3));
+}
+
+// ------------------------------------------- randomized, against the real HostDb::commit_block
+
+TEST_CASE("FlatCache follows HostDb::commit_block for random write sets (differential, real mdbx)",
+          "[node][flatcache][hostdb]") {
+    // A universe small enough that deletions, re-creations, zero puts, repeated accounts in one write set and
+    // evictions collide all the time. After every commit the cache's every answer is compared with mdbx's.
+    const uint64_t seed = GENERATE(as<uint64_t>{}, 1, 2, 3);
+    const size_t budget = GENERATE(as<size_t>{}, kAmple, kTight);
+    CAPTURE(seed, budget);
+    TempDb tmp{"diff"};
+    auto db = tmp.open();
+    std::mt19937_64 rng{seed * 7919};
+    Universe u;
+    for (uint64_t i = 1; i <= 5; ++i) u.accounts.push_back(addr(i));
+    for (uint64_t i = 1; i <= 5; ++i) u.slots.push_back(word(i));
+    u.slots.push_back(h32(77));  // high bytes set: a different trimmed encoding
+    for (uint64_t i = 0; i < 3; ++i) u.codes.push_back(h32(500 + i));
+
+    FlatCache c{budget};
+    c.bind(0, evmc::bytes32{});
+    uint64_t number = 0;
+    evmc::bytes32 head{};
+    size_t wrong = 0, answers = 0;
+    auto rand_row = [&] {
+        AccountRow r;
+        r.nonce = rng() % 4;
+        r.balance = intx::uint256{rng() % 3};
+        if (rng() % 3 == 0) r.code_hash = h32(500 + rng() % 3);
+        if (rng() % 3 == 0) r.storage_root = h32(900 + rng() % 5);
+        return r;
+    };
+    auto rand_val = [&] {
+        switch (rng() % 4) {
+            case 0: return evmc::bytes32{};
+            case 1: return word(1 + rng() % 5);
+            case 2: return h32(rng() % 1000);
+            default: return word(rng());
+        }
+    };
+    for (uint64_t step = 0; step < 80; ++step) {
+        {
+            // What readers do between commits: note the reader, begin the snapshot, offer what mdbx answers.
+            const auto r = c.reader();
+            auto rt = db->begin_read();
+            REQUIRE(rt.has_value());
+            for (size_t i = 0, n = rng() % 40; i < n; ++i) {
+                const auto& a = u.accounts[rng() % u.accounts.size()];
+                switch (rng() % 3) {
+                    case 0: {
+                        AccountRow held;
+                        if (r.account(a, held) == Hit::kMiss) r.fill_account(a, db->get_account(*rt, a));
+                        break;
+                    }
+                    case 1: {
+                        const auto& sl = u.slots[rng() % u.slots.size()];
+                        evmc::bytes32 v{};
+                        if (r.storage(a, sl, v) == Hit::kMiss) r.fill_storage(a, sl, db->get_storage(*rt, a, sl));
+                        break;
+                    }
+                    default: {
+                        const auto& h = u.codes[rng() % u.codes.size()];
+                        if (!r.code(h)) {
+                            if (const auto b = db->get_code(*rt, h)) r.fill_code(h, *b);
+                        }
+                    }
+                }
+            }
+        }
+        auto ws = make_ws(number + 1, h32(10000 + number + 1), head);
+        ws.state_root = ws.header.state_root = h32(number + 1);
+        for (size_t i = 0, n = rng() % 7; i < n; ++i) {
+            const auto& a = u.accounts[rng() % u.accounts.size()];
+            if (rng() % 3 == 0) {
+                ws.accounts.emplace_back(a, std::nullopt);
+            } else {
+                ws.accounts.emplace_back(a, rand_row());
+            }
+        }
+        for (size_t i = 0, n = rng() % 12; i < n; ++i) {
+            ws.storage.emplace_back(u.accounts[rng() % u.accounts.size()], u.slots[rng() % u.slots.size()], rand_val());
+        }
+        for (size_t i = 0, n = rng() % 3; i < n; ++i) {
+            const size_t k = rng() % u.codes.size();
+            ws.code.emplace_back(u.codes[k], Bytes(10 + k, static_cast<uint8_t>(0x60 + k)));
+        }
+        commit(*db, ws);
+        c.apply(ws);
+        ++number;
+        head = ws.block_hash;
+        if (rng() % 23 == 0) {  // a reorg's invalidate, then the head the database is at
+            c.invalidate();
+            c.bind(number, head);
+        }
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        const auto r = c.reader();
+        for (const auto& a : u.accounts) {
+            AccountRow held;
+            if (const Hit h = r.account(a, held); h != Hit::kMiss) {
+                ++answers;
+                const auto want = db->get_account(*rt, a);
+                wrong += want.has_value() != (h == Hit::kPresent) || (want && !(*want == held));
+            }
+            for (const auto& sl : u.slots) {
+                evmc::bytes32 v{};
+                const Hit h = r.storage(a, sl, v);
+                if (h == Hit::kMiss) continue;
+                ++answers;
+                const auto want = db->get_storage(*rt, a, sl);
+                wrong += want.has_value() != (h == Hit::kPresent) || (want && !(*want == v));
+            }
+        }
+        for (const auto& h : u.codes) {
+            const auto held = r.code(h);
+            if (!held) continue;
+            ++answers;
+            const auto want = db->get_code(*rt, h);
+            wrong += !want || Bytes{want->begin(), want->end()} != *held;
+        }
+        if (wrong != 0) break;
+    }
+    CHECK(wrong == 0);
+    CHECK(answers > 0);
+}
+
+// ------------------------------------------- the pipeline with transactions
+
+namespace {
+
+using Curve = evmmax::secp256k1::Curve;
+using Fr = Curve::Fr;
+
+const evmmax::secp256k1::AffinePoint& generator() {
+    using namespace intx::literals;
+    static const evmmax::secp256k1::AffinePoint G{
+        Curve::Fp{0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798_u256},
+        Curve::Fp{0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8_u256}};
+    return G;
+}
+
+//! A sender with a real secp256k1 key (a deterministic nonce), so that the pipeline recovers it as it would on the wire.
+struct Signer {
+    intx::uint256 d;
+    evmc::address address;
+
+    explicit Signer(uint64_t seed) {
+        const std::string tag = "z6m flat cache test key " + std::to_string(seed);
+        const auto h = silkworm::keccak256(ByteView{reinterpret_cast<const uint8_t*>(tag.data()), tag.size()});
+        d = intx::be::load<intx::uint256>(h.bytes) % (Curve::ORDER - 1) + 1;
+        address = evmmax::secp256k1::to_address(evmmax::ecc::to_affine(evmmax::ecc::mul(generator(), d)));
+    }
+
+    void sign(silkworm::Transaction& tx) const {
+        constexpr const auto& n = Curve::ORDER;
+        Bytes preimage;
+        tx.encode_for_signing(preimage);
+        const auto h = silkworm::keccak256(preimage);
+        const intx::uint256 z = intx::be::load<intx::uint256>(h.bytes) % n;
+        for (uint64_t attempt = 0;; ++attempt) {
+            uint8_t seed[72];
+            intx::be::unsafe::store(seed, d);
+            intx::be::unsafe::store(seed + 32, z);
+            std::memcpy(seed + 64, &attempt, 8);
+            const auto kh = silkworm::keccak256(ByteView{seed, sizeof seed});
+            const intx::uint256 k = intx::be::load<intx::uint256>(kh.bytes) % (n - 1) + 1;
+            const auto R = evmmax::ecc::to_affine(evmmax::ecc::mul(generator(), k));
+            const intx::uint256 rx = R.x.value();
+            if (rx == 0 || rx >= n) continue;
+            const Fr s = Fr{k}.inv() * (Fr{z} + Fr{rx} * Fr{d});
+            intx::uint256 sv = s.value();
+            if (sv == 0) continue;
+            bool odd = (R.y.value() & 1) != 0;
+            if (sv > n / 2) {  // EIP-2: the low half; the other root flips the parity
+                sv = n - sv;
+                odd = !odd;
+            }
+            tx.r = rx;
+            tx.s = sv;
+            tx.odd_y_parity = odd;
+            tx.reset();
+            return;
+        }
+    }
+};
+
+//! A 21,000-gas transfer of `value` wei.
+silkworm::Transaction transfer(const Signer& from, uint64_t nonce, const evmc::address& to, uint64_t value) {
+    silkworm::Transaction tx;
+    tx.type = silkworm::TransactionType::kDynamicFee;
+    tx.chain_id = intx::uint256{1337};
+    tx.nonce = nonce;
+    tx.max_priority_fee_per_gas = 1'000'000'000;
+    tx.max_fee_per_gas = 50'000'000'000ull;
+    tx.gas_limit = 21000;
+    tx.to = to;
+    tx.value = value;
+    from.sign(tx);
+    return tx;
+}
+
+//! A block of `txs` (plain transfers: 21,000 gas each, no logs) and `withdrawals`.
+silkworm::Block make_tx_block(const silkworm::BlockHeader& parent, std::vector<silkworm::Withdrawal> withdrawals,
+                              std::vector<silkworm::Transaction> txs, const evmc::bytes32& state_root) {
+    silkworm::Block b;
+    b.withdrawals = std::move(withdrawals);
+    b.transactions = std::move(txs);
+    auto& h = b.header;
+    h.parent_hash = parent.hash();
+    h.ommers_hash = silkworm::kEmptyListHash;
+    h.beneficiary = addr(7);
+    h.state_root = state_root;
+    h.transactions_root = silkworm::protocol::compute_transaction_root(b);
+    std::vector<silkworm::Receipt> receipts;
+    uint64_t cumulative = 0;
+    for (const auto& tx : b.transactions) {
+        cumulative += 21000;
+        silkworm::Receipt r;
+        r.type = tx.type;
+        r.success = true;
+        r.cumulative_gas_used = cumulative;
+        receipts.push_back(r);
+    }
+    h.gas_used = cumulative;
+    static constexpr auto kEncoder = [](Bytes& to, const silkworm::Receipt& r) { silkworm::rlp::encode(to, r); };
+    h.receipts_root = receipts.empty() ? silkworm::kEmptyRoot : silkworm::trie::root_hash(receipts, kEncoder);
+    h.number = parent.number + 1;
+    h.gas_limit = parent.gas_limit;
+    h.timestamp = parent.timestamp + 12;
+    h.prev_randao = word(h.number);
+    h.base_fee_per_gas = silkworm::protocol::expected_base_fee_per_gas(parent);
+    h.withdrawals_root = silkworm::protocol::compute_withdrawals_root(b);
+    return b;
+}
+
+//! A pipeline as the node runs it: speculative workers with reuse (and deltas), the early key prefetch, the witness,
+//! and optionally a pool whose pre-warm rounds run between blocks.
+struct TxRig {
+    TempDb tmp;
+    std::unique_ptr<HostDb> db;
+    silkworm::ChainConfig chain = test_chain();
+    std::unique_ptr<TxPool> pool;  // before the pipeline: the pipeline's pool thread uses it
+    std::unique_ptr<BlockPipeline> pipe;
+
+    TxRig(const char* tag, size_t flat_bytes, bool key_prefetch, bool with_pool, bool node_cache) : tmp{tag} {
+        db = tmp.open();
+        auto ws = make_ws(1, evmc::bytes32{}, evmc::bytes32{});
+        ws.header = base_header();
+        ws.block_hash = ws.header.hash();
+        ws.state_root = ws.header.state_root;
+        commit(*db, ws);
+        BlockPipeline::Config pc{};
+        pc.chain = &chain;
+        pc.network = "Mainnet";
+        pc.emit_witness = true;
+        pc.keep_witness = 0;
+        pc.async_commit = false;
+        pc.prefetch_threads = 4;
+        pc.prewarm_threads = 4;
+        pc.reuse_mode = 2;
+        pc.reuse_general_deltas = true;
+        pc.key_prefetch_threads = key_prefetch ? 2 : 0;
+        pc.flat_cache_bytes = flat_bytes;
+        // The node runs with both caches: they share the unwind and diff hooks and the re-run branches.
+        pc.shared_node_cache_bytes = node_cache ? size_t{64} << 20 : 0;
+        pool = std::make_unique<TxPool>(*db, TxPool::Config{.chain_id = 1337});
+        pipe = std::make_unique<BlockPipeline>(*db, pc);
+        pipe->refresh_head();
+        if (with_pool) pipe->set_txpool(pool.get());
+    }
+
+    silkworm::BlockHeader header(uint64_t n) const {
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        const auto rlp = db->get_header_rlp(*rt, n);
+        REQUIRE(rlp.has_value());
+        silkworm::BlockHeader h;
+        ByteView v{*rlp};
+        REQUIRE(silkworm::rlp::decode(v, h));
+        return h;
+    }
+    Bytes witness(uint64_t n) const {
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        const auto w = db->get_witness(*rt, n);
+        return w ? *w : Bytes{};
+    }
+    std::string state(const std::vector<evmc::address>& accounts) const {
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        std::string s;
+        for (const auto& a : accounts) {
+            const auto r = db->get_account(*rt, a);
+            s += r ? std::to_string(r->nonce) + ":" + intx::to_string(r->balance) : "none";
+            s += ";";
+        }
+        return s;
+    }
+};
+
+//! Two pipelines over the same chain, fed the same blocks: one with no cache at all, one with the flat cache and the
+//! trie-node cache both on, as the node runs.
+struct TxPair {
+    std::vector<Signer> signers;
+    std::vector<evmc::address> recipients, universe;
+    std::vector<uint64_t> nonces;
+    TxRig plain, cached;
+    uint64_t number{1};
+    size_t acc_hits{0}, serial_acc_hits{0}, applied{0}, node_hits{0};
+
+    TxPair(size_t flat_bytes, bool key_prefetch, bool with_pool)
+        : plain{"tx_plain", 0, key_prefetch, with_pool, /*node_cache=*/false},
+          cached{"tx_cached", flat_bytes, key_prefetch, with_pool, /*node_cache=*/true} {
+        for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
+        for (const auto& s : signers) universe.push_back(s.address);
+        for (uint64_t i = 0; i < 12; ++i) {
+            recipients.push_back(addr(500 + i));
+            universe.push_back(recipients.back());
+        }
+        universe.push_back(addr(7));  // the beneficiary
+        nonces.assign(signers.size(), 0);
+    }
+
+    //! `n` transfers from random senders, in nonce order per sender, to random recipients.
+    std::vector<silkworm::Transaction> random_txs(std::mt19937_64& rng, size_t n) {
+        std::vector<silkworm::Transaction> txs;
+        for (size_t i = 0; i < n; ++i) {
+            const size_t s = rng() % signers.size();
+            txs.push_back(transfer(signers[s], nonces[s]++, recipients[rng() % recipients.size()], 1 + rng() % 1000));
+        }
+        return txs;
+    }
+
+    //! The block as the chain has it (its root is found by running it once with a wrong one on the plain pipeline),
+    //! run on both: everything they produce must be the same.
+    void run(const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs) {
+        const auto parent = plain.header(number);
+        REQUIRE(parent == cached.header(number));
+        const auto probe = plain.pipe->execute(make_tx_block(parent, w, txs, evmc::bytes32{}));
+        INFO("probe: " << probe.validation_error);
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        REQUIRE(probe.validation_error == "state root mismatch");
+        const auto a = plain.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
+        REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
+        const auto b = cached.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
+        INFO("block " << number + 1 << ": " << b.validation_error);
+        REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+        ++number;
+        CHECK(b.state_root == a.state_root);
+        CHECK(b.witness_bytes == a.witness_bytes);
+        CHECK(cached.witness(number) == plain.witness(number));
+        CHECK_FALSE(cached.witness(number).empty());
+        CHECK(cached.state(universe) == plain.state(universe));
+        CHECK(cached.header(number) == plain.header(number));
+        // A stale row would be caught by the re-run before a verdict, and would look like a VALID block.
+        CHECK_FALSE(a.reuse_fallback);
+        CHECK_FALSE(b.reuse_fallback);
+        acc_hits += b.flat_acc_hits;
+        serial_acc_hits += b.flat_main_acc_hits;
+        applied += b.reuse_applied;
+        node_hits += b.shared_node_hits;
+    }
+};
+
+}  // namespace
+
+TEST_CASE("BlockPipeline with transactions: speculative workers, reuse and key prefetch read through the flat cache "
+          "and change nothing",
+          "[node][flatcache][pipeline]") {
+    const bool key_prefetch = GENERATE(false, true);
+    const size_t flat = GENERATE(as<size_t>{}, kAmple, kTight);
+    CAPTURE(key_prefetch, flat);
+    TxPair pair{flat, key_prefetch, /*with_pool=*/false};
+    std::mt19937_64 rng{42};
+
+    // Block 2 funds the senders (a withdrawal is paid in gwei).
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});
+    for (int blk = 0; blk < 8; ++blk) pair.run({}, pair.random_txs(rng, 5 + rng() % 8));
+
+    INFO("account hits " << pair.acc_hits << " of them the serial pass's " << pair.serial_acc_hits << ", captures applied "
+                         << pair.applied);
+    CHECK(pair.applied > 0);  // the workers ran, and what they captured was used
+    CHECK(pair.node_hits > 0);  // the trie-node cache was on beside it and answered
+    if (flat == kAmple) {
+        CHECK(pair.serial_acc_hits > 0);
+        // The workers' reads are the rest: a pipeline whose workers did not ask the cache would show none.
+        CHECK(pair.acc_hits > pair.serial_acc_hits);
+    }
+}
+
+TEST_CASE("BlockPipeline with a pool: pre-warm rounds between blocks read and fill the flat cache and change nothing",
+          "[node][flatcache][pipeline][pool]") {
+    const size_t flat = GENERATE(as<size_t>{}, kAmple, kTight);
+    CAPTURE(flat);
+    TxPair pair{flat, /*key_prefetch=*/false, /*with_pool=*/true};
+    std::mt19937_64 rng{7};
+
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});
+
+    for (uint64_t blk = 1; blk <= 5; ++blk) {
+        const auto txs = pair.random_txs(rng, 5 + rng() % 8);
+        for (TxRig* r : {&pair.plain, &pair.cached}) {
+            std::vector<TxPool::Submission> subs;
+            for (const auto& tx : txs) {
+                Bytes raw;
+                silkworm::rlp::encode(raw, tx, /*wrap_eip2718_into_string=*/false);
+                subs.push_back(TxPool::Submission{std::move(raw), std::nullopt, 0});
+            }
+            REQUIRE(r->pool->add(subs) == txs.size());
+        }
+        if (flat == kAmple && blk == 1) {
+            // The pool thread polls every 100 ms while the window after a commit is open, and pre-executes the pooled
+            // transactions on the head: it reads the recipients, which nothing else has read yet. They are in the cache
+            // before the block that carries the transactions arrives (waited for, up to 20 s, on the row itself: a round
+            // that ran on the previous block's leftovers is not this one).
+            bool held_all = false;
+            for (int i = 0; i < 400 && !held_all; ++i) {
+                const auto r = pair.cached.pipe->flat_cache().reader();
+                held_all = true;
+                for (const auto& tx : txs) {
+                    AccountRow held;
+                    if (r.account(*tx.to, held) == Hit::kMiss) held_all = false;
+                }
+                if (!held_all) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            CHECK(held_all);
+        }
+        // From here on a round may be running while the block executes (it stops at its next transaction), and the
+        // commit lands under it: nothing it does may change what the block produces.
+        pair.run({}, txs);
+        silkworm::Block included = make_tx_block(pair.plain.header(pair.number - 1), {}, txs, evmc::bytes32{});
+        pair.plain.pool->on_block(included);
+        pair.cached.pool->on_block(included);
+    }
+    if (flat == kAmple) CHECK(pair.cached.pipe->pool_prewarm_stats().rounds >= 1);
+}

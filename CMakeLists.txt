@@ -265,6 +265,7 @@ if(BUILD_TESTING)
       zilk_core/node/bundle_assembler_test.cpp
       zilk_core/node/path_store_test.cpp
       zilk_core/node/shared_node_cache_test.cpp
+      zilk_core/node/flat_cache_test.cpp
       zilk_core/node/jwt_test.cpp
       zilk_core/node/http_server_test.cpp
       zilk_core/node/engine_api_test.cpp

@@ -344,6 +344,10 @@ void usage() {
         "                         decode on (default 0 = off)\n"
         "  --node-cache-mb <n>    keep trie nodes across blocks, up to <n> MiB\n"
         "                         (default 0 = off)\n"
+        "  --flat-cache-mb <n>    keep flat state (accounts, storage slots, code)\n"
+        "                         across blocks, up to <n> MiB: reads ask it before\n"
+        "                         mdbx, each commit updates it, an unwind or a diff\n"
+        "                         drops it (default 0 = off)\n"
         "  --key-prefetch-trie    also walk each key's trie path (off: the workers\n"
         "                         and the fold already walk them)\n"
         "  --parallel-folds <n>   fold the storage tries of a block on <n> helper\n"
@@ -379,9 +383,10 @@ void usage() {
         "                         (default off)\n"
         "  --reuse-fallback-every <n>\n"
         "                         test only: run every <n>th block whose execution\n"
-        "                         applied reuse results (on), used the node cache or\n"
-        "                         folded on the helper threads (--parallel-folds)\n"
-        "                         again without them, as after a failed check\n"
+        "                         applied reuse results (on), used the node cache,\n"
+        "                         the flat cache, or folded on the helper threads\n"
+        "                         (--parallel-folds) again without them, as after a\n"
+        "                         failed check\n"
         "                         (default 0 = never)\n"
         "  --mdbx-augment-limit <pages>\n"
         "                         how far mdbx scans its free list for a contiguous\n"
@@ -408,8 +413,8 @@ void usage() {
         "  --diff-cache <path>    where prepared diffs are materialised\n"
         "                         (default <db>/../diffcache)\n"
         "\n"
-        "Numeric flags take a whole number: no sign, no unit (--node-cache-mb is in\n"
-        "MiB), thread counts at most 256. A flag that cannot take effect with the others\n"
+        "Numeric flags take a whole number: no sign, no unit (--node-cache-mb and\n"
+        "--flat-cache-mb are in MiB), thread counts at most 256. A flag that cannot take effect with the others\n"
         "is refused (exit 2) when it would change what the node does, and warned about\n"
         "when it is merely ignored.\n"
         "\n"
@@ -440,6 +445,7 @@ int main(int argc, char** argv) {
     unsigned key_prefetch_threads = 0;
     size_t node_cache_mb = 0;
     unsigned parallel_folds = 0;
+    size_t flat_cache_mb = 0;
     bool key_prefetch_trie = false;
     double exec_start_frac = 1.0;
     uint32_t exec_start_cap_ms = 0;
@@ -518,6 +524,10 @@ int main(int argc, char** argv) {
         else if (a == "--node-cache-mb") {
             // In MiB, and shifted into bytes below: past this the shift wraps.
             if (!num("--node-cache-mb", node_cache_mb, 0, std::numeric_limits<size_t>::max() >> 20)) return 2;
+        }
+        else if (a == "--flat-cache-mb") {
+            // In MiB, and shifted into bytes below: past this the shift wraps.
+            if (!num("--flat-cache-mb", flat_cache_mb, 0, std::numeric_limits<size_t>::max() >> 20)) return 2;
         }
         else if (a == "--sync-commit") sync_commit = true;
         else if (a == "--no-txpool") txpool_on = false;
@@ -599,9 +609,10 @@ int main(int argc, char** argv) {
         if (pipeline_walk) warn("--pipeline-walk has no effect without --reuse-speculation shadow or on");
         if (reuse_general_deltas) warn("--reuse-deltas has no effect without --reuse-speculation shadow or on");
     }
-    if (reuse_fallback_every != 0 && reuse_mode != 2 && node_cache_mb == 0 && parallel_folds == 0) {
-        warn("--reuse-fallback-every has no effect without --reuse-speculation on, --node-cache-mb or "
-             "--parallel-folds");
+    if (reuse_fallback_every != 0 && reuse_mode != 2 && node_cache_mb == 0 && parallel_folds == 0 &&
+        flat_cache_mb == 0) {
+        warn("--reuse-fallback-every has no effect without --reuse-speculation on, --node-cache-mb, "
+             "--flat-cache-mb or --parallel-folds");
     }
     if (exec_start_frac < 1.0 || exec_start_cap_ms != 0) {
         if (prewarm_threads <= 1) {
@@ -728,6 +739,7 @@ int main(int argc, char** argv) {
     pc.key_prefetch_threads = key_prefetch_threads;
     pc.key_prefetch_trie = key_prefetch_trie;
     pc.shared_node_cache_bytes = node_cache_mb << 20;
+    pc.flat_cache_bytes = flat_cache_mb << 20;
     pc.exec_start_frac = exec_start_frac;
     pc.exec_start_cap_ms = exec_start_cap_ms;
     pc.reuse_mode = reuse_mode;

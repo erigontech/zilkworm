@@ -22,6 +22,7 @@
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/node/ancestor_cache.hpp>
 #include <zilk_core/node/collecting_node_sink.hpp>
+#include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/txpool.hpp>
 #include <zilk_core/node/host_db.hpp>
@@ -169,9 +170,22 @@ class BlockPipeline {
         //! warming threads' hits and misses, then what it holds after the block.
         size_t shared_node_hits{0}, shared_node_misses{0};
         size_t shared_node_entries{0}, shared_node_bytes{0};
+        //! The flat-state cache (FlatCache) during this block, all threads: rows it
+        //! answered (hits) and rows that went to mdbx and were offered back (misses),
+        //! per kind; the hits of the serial pass alone; and what it holds.
+        size_t flat_acc_hits{0}, flat_acc_misses{0}, flat_slot_hits{0}, flat_slot_misses{0};
+        size_t flat_code_hits{0}, flat_code_misses{0};
+        size_t flat_main_acc_hits{0}, flat_main_slot_hits{0}, flat_main_code_hits{0};
+        size_t flat_entries{0}, flat_bytes{0};
+        //! Rows evicted for room during the block; and, over the process's life, the scans
+        //! of the slot table that a deleted account made necessary, and the times the whole
+        //! cache was dropped (a reorg, a diff, a failed block).
+        size_t flat_evictions{0};
+        uint64_t flat_wipes{0}, flat_clears{0};
         uint32_t cache_merge_ms{0};
         //! Database reads execution issued (unique keys, DirectState dedups)
-        //! and the milliseconds spent waiting for them.
+        //! and the milliseconds spent waiting for them. With the flat cache on,
+        //! the reads it answered are not database reads: only the misses count.
         size_t db_accounts{0}, db_slots{0}, db_codes{0};
         uint32_t db_account_ms{0}, db_slot_ms{0}, db_code_ms{0};
     };
@@ -242,6 +256,13 @@ class BlockPipeline {
         //! The warming threads read them before mdbx and fill them from mdbx.
         //! 0 (the default) turns the cache off and leaves every read as it was.
         size_t shared_node_cache_bytes{0};
+        //! Flat state (accounts, storage slots, code) kept across blocks, in accounted
+        //! bytes (FlatCache). Every read of a row that would go to mdbx -- the
+        //! speculative workers', the serial pass's, the pool rounds' and the key
+        //! prefetch's -- asks it first and offers it what mdbx answers, and each
+        //! commit updates it from the block's write set. 0 (the default) turns it off
+        //! and leaves every read as it was.
+        size_t flat_cache_bytes{0};
         //! Readers that pull the flat state a block is certain to touch into the
         //! page cache from the moment it is decoded: each transaction's recipient
         //! and its code, the coinbase, withdrawal recipients, access-list entries,
@@ -353,6 +374,14 @@ class BlockPipeline {
     //! it with whatever head the database then has.
     void invalidate_shared_nodes() { shared_nodes_.invalidate(); }
 
+    //! Drops every row the flat cache holds. Required before the same writes, from
+    //! the same places, as invalidate_shared_nodes(): the cache follows block
+    //! commits only. The next refresh_head() tags it with the head the database then
+    //! has.
+    void invalidate_flat_cache() { flat_cache_.invalidate(); }
+    //! For tests and the status line.
+    FlatCache& flat_cache() noexcept { return flat_cache_; }
+
     //! Wait for a background commit, if one is running. Anything that opens
     //! a write transaction on the database -- unwind, apply_diff -- must call
     //! this first, and anything reading the database that expects it to be at
@@ -418,6 +447,10 @@ class BlockPipeline {
     //! block to the next. Read by the engine thread and the pool's pre-warm; carried forward by the
     //! commit once a block has landed.
     AncestorCache ancestor_cache_{cfg_.ancestors, cfg_.ancestor_cache};
+    //! Flat rows that outlive a block (FlatCache). Updated only by commit_now after a
+    //! commit lands, tagged by refresh_head, read and filled by every reader of
+    //! flat state that execute() and the pool's rounds start.
+    FlatCache flat_cache_;
 
     //! Background commit state. commit_ holds the thread for the block whose
     //! write set is being committed; commit_err_ its failure, if any;

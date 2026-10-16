@@ -383,8 +383,12 @@ class SpecBuckets {
 //! finish() runs every job to the end, where this one stops at once on cancel().
 class KeyPrefetch {
   public:
-    KeyPrefetch(const HostDb& db, unsigned threads, int nice, std::string pool_cpus, int engine_cpu)
-        : db_{db}, nice_{nice}, pool_cpus_{std::move(pool_cpus)}, engine_cpu_{engine_cpu} {
+    //! `flat`: the flat cache's reader, noted before the readers' transactions are
+    //! begun. A row it holds is not read again; one it lacks is read and offered to it,
+    //! so that the speculative workers find it there.
+    KeyPrefetch(const HostDb& db, unsigned threads, int nice, std::string pool_cpus, int engine_cpu,
+                FlatCache::Reader flat = {})
+        : db_{db}, nice_{nice}, pool_cpus_{std::move(pool_cpus)}, engine_cpu_{engine_cpu}, flat_{flat} {
         try {
             launcher_ = std::thread([this, threads] {
                 tune_thread();  // before any clone: the engine thread's pin is inherited
@@ -471,13 +475,17 @@ class KeyPrefetch {
 
     void read_one(const HostDb::Txn& rt, const KeyRead& r) {
         switch (r.kind) {
-            case KeyRead::Kind::kSlot:
-                (void)db_.get_storage(rt, r.addr, r.slot);
+            case KeyRead::Kind::kSlot: {
+                evmc::bytes32 held{};
+                if (flat_.storage(r.addr, r.slot, held) == FlatCache::Hit::kMiss) {
+                    flat_.fill_storage(r.addr, r.slot, db_.get_storage(rt, r.addr, r.slot));
+                }
                 keys_.fetch_add(1, std::memory_order_relaxed);
                 break;
+            }
             case KeyRead::Kind::kAccount:
             case KeyRead::Kind::kAccountCode: {
-                const auto acc = db_.get_account(rt, r.addr);
+                const auto acc = read_account(rt, r.addr);
                 if (acc && r.kind == KeyRead::Kind::kAccountCode && !acc->is_eoa()) read_code(rt, acc->code_hash);
                 keys_.fetch_add(1, std::memory_order_relaxed);
                 break;
@@ -493,18 +501,43 @@ class KeyPrefetch {
         }
     }
 
-    void read_code(const HostDb::Txn& rt, const evmc::bytes32& code_hash) {
+    //! The account as the flat cache holds it, else from mdbx (and offered to it).
+    std::optional<AccountRow> read_account(const HostDb::Txn& rt, const evmc::address& a) {
+        AccountRow held;
+        switch (flat_.account(a, held)) {
+            case FlatCache::Hit::kPresent: return held;
+            case FlatCache::Hit::kAbsent: return std::nullopt;
+            case FlatCache::Hit::kMiss: break;
+        }
+        auto row = db_.get_account(rt, a);
+        flat_.fill_account(a, row);
+        return row;
+    }
+
+    //! Reads the code of `code_hash` into the page cache and the flat cache, and
+    //! hands back what it read (empty if there is none), owned by `keep`.
+    ByteView read_code_body(const HostDb::Txn& rt, const evmc::bytes32& code_hash,
+                            std::shared_ptr<const Bytes>& keep) {
+        keep = flat_.code(code_hash);
+        if (keep) return ByteView{keep->data(), keep->size()};
         const auto code = db_.get_code(rt, code_hash);
-        if (!code) return;
+        if (!code) return {};
         touch_pages(*code);
+        flat_.fill_code(code_hash, *code);
+        return *code;
+    }
+
+    void read_code(const HostDb::Txn& rt, const evmc::bytes32& code_hash) {
+        std::shared_ptr<const Bytes> keep;
+        const ByteView c = read_code_body(rt, code_hash, keep);
         // An EIP-7702 delegation (0xef0100 || target) runs the target's code.
-        const ByteView c = *code;
         if (c.size() == 23 && c[0] == 0xef && c[1] == 0x01 && c[2] == 0x00) {
             evmc::address target{};
             std::memcpy(target.bytes, c.data() + 3, sizeof(target.bytes));
-            const auto t = db_.get_account(rt, target);
+            const auto t = read_account(rt, target);
             if (t && !t->is_eoa()) {
-                if (const auto tc = db_.get_code(rt, t->code_hash)) touch_pages(*tc);
+                std::shared_ptr<const Bytes> keep_target;
+                (void)read_code_body(rt, t->code_hash, keep_target);
             }
         }
     }
@@ -525,6 +558,7 @@ class KeyPrefetch {
     const int nice_;
     const std::string pool_cpus_;
     const int engine_cpu_;
+    const FlatCache::Reader flat_;
     std::thread launcher_;
     std::mutex mu_;
     std::condition_variable cv_;
@@ -573,7 +607,10 @@ void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
 
 
 BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
-    : db_{db}, cfg_{std::move(cfg)}, shared_nodes_{cfg_.shared_node_cache_bytes} {
+    : db_{db},
+      cfg_{std::move(cfg)},
+      shared_nodes_{cfg_.shared_node_cache_bytes},
+      flat_cache_{cfg_.flat_cache_bytes} {
 #ifdef __linux__
     // The mask threads of ours go back to when the engine thread's pin must not
     // be inherited. Read here, before any of them has pinned itself.
@@ -676,6 +713,9 @@ void BlockPipeline::pool_loop_() {
             // A template for the next block: the head's header carried
             // forward. Base fee and gas limit are the head's; a transaction
             // the next block would reject on them is one it would not include.
+            // One reader for the round, noted before any transaction of it is begun: a round
+            // that spans a commit is simply no longer served (FlatCache).
+            const FlatCache::Reader round_flat = flat_cache_.reader();
             Block tmpl;
             // What BLOCKHASH answers in the workers' states, hashed once for all of them.
             std::vector<::zilkworm::BlockHashEntry> window;
@@ -754,6 +794,7 @@ void BlockPipeline::pool_loop_() {
                         ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
                         if (!st.sanitize()) return;
                         DbHostBackend be{db_, *rt};
+                        be.set_flat_cache(round_flat);
                         WitnessRecorder rec;
                         st.attach_host(be, rec);
                         st.insert_block_hashes(window);
@@ -838,12 +879,13 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
     if (!w) return std::unexpected(w.error());
     if (auto r = db_.commit_block(*w, ws); !r) return r;
     if (auto r = w->commit(); !r) return std::unexpected(r.error());
-    // The database holds this block now, and only now may the shared node cache
-    // follow it. A failed commit returned above and leaves the cache tagged with
-    // the parent head, which is still what the database holds.
+    // The database holds this block now, and only now may the shared node cache and
+    // the flat cache follow it. A failed commit returned above and leaves them tagged
+    // with the parent head, which is still what the database holds.
     shared_nodes_.apply(ws);
     // Likewise the ancestors: the next block's window is this one's plus this block.
     ancestor_cache_.advance(ws.header);
+    flat_cache_.apply(ws);
     if (cfg_.after_commit) {
         try { cfg_.after_commit(number); } catch (...) {}
     }
@@ -879,9 +921,10 @@ void BlockPipeline::refresh_head() {
     set_head_(m.head, m.head_hash, m.state_root);
     // Every caller reaches here with no write in flight (sync() has joined the
     // commit thread, and the engine holds its mutex across unwind and apply), so
-    // the head read here is the head this block will execute on. The cache keeps
-    // what it holds only if it was built for exactly that head.
+    // the head read here is the head this block will execute on. The caches keep
+    // what they hold only if they were built for exactly that head.
     shared_nodes_.bind(m.head, m.head_hash);
+    flat_cache_.bind(m.head, m.head_hash);
 }
 
 BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
@@ -970,6 +1013,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             o.shared_node_bytes = c.bytes();
         }
     } shared_stats{out, shared_nodes_, shared_nodes_.stats()};
+    // What the flat cache has answered so far: the block's share is the difference.
+    const FlatCache::Stats flat0 = flat_cache_.enabled() ? flat_cache_.stats() : FlatCache::Stats{};
     struct TotalMs {
         Outcome& o;
         clock::time_point t0;
@@ -1011,6 +1056,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
     }
 
     try {
+        // The flat cache's reader for everything this block reads, noted BEFORE the
+        // snapshot is opened (see FlatCache): refresh_head() has tagged the cache with
+        // the head this block executes on, and no commit can land until the block is done.
+        const FlatCache::Reader flat_reader = flat_cache_.reader();
         // A read snapshot, not a write transaction: nothing is written until
         // the block has been executed and its root verified, and by then the
         // write set is self-contained and can be committed by another thread.
@@ -1028,7 +1077,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // configured, and not for tiny blocks.
         std::optional<KeyPrefetch> key_pf;
         if (cfg_.key_prefetch_threads > 0 && block.transactions.size() >= 4) {
-            key_pf.emplace(db_, cfg_.key_prefetch_threads, cfg_.pool_nice, cfg_.pool_cpus, cfg_.engine_cpu);
+            key_pf.emplace(db_, cfg_.key_prefetch_threads, cfg_.pool_nice, cfg_.pool_cpus, cfg_.engine_cpu,
+                           flat_reader);
             auto flat = early_flat_keys(block, cfg_.chain->revision(block.header.number, block.header.timestamp));
             normalize(flat);
             auto trie = cfg_.key_prefetch_trie ? trie_of(flat) : std::vector<KeyRead>{};
@@ -1042,6 +1092,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
 
         // Every value the recorder sees is as of the parent block.
         DbHostBackend backend{db_, *w, cfg_.verify_account_trie};
+        backend.set_flat_cache(flat_reader);
 
         auto empty_blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
         ::zilkworm::DirectState state{
@@ -1262,6 +1313,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                         ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
                         if (!st.sanitize()) return;
                         DbHostBackend be{db_, *rt};
+                        be.set_flat_cache(flat_reader);
                         WitnessRecorder rec;
                         st.attach_host(be, rec);
                         // BLOCKHASH only: a worker executes transactions and never asks for a header.
@@ -1393,6 +1445,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             }
             w->abort();  // one read transaction per thread; the re-run opens its own
             ancestor_cache_.clear();  // ...and reads its ancestors from the database, whoever cached them
+            // Whatever the flat cache holds may be what went wrong, and a re-run that
+            // inherited it could go wrong the same way: it starts from the database.
+            flat_cache_.invalidate();
             sys_println(std::string{"{\"reuse_fallback\":{\"block\":"} + std::to_string(block.header.number) +
                         ",\"why\":\"" + why + "\",\"applied\":" +
                         std::to_string(reuse_table ? reuse_table->stats.applied : 0) + "}}");
@@ -1415,12 +1470,21 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             again.reuse_top_conflicts = out.reuse_top_conflicts;
             return again;
         };
+        // A stale flat row has no symptom of its own: it surfaces as a wrong nonce, a fee
+        // the sender cannot pay or a root that differs, which is what a bad block looks like
+        // too. So after the cache has answered anything for this block, any failed check is
+        // taken for the cache's until a run from the database says otherwise.
+        auto flat_served = [&] {
+            return flat_cache_.enabled() && !no_reuse_once_ && flat_cache_.stats().hits() > flat0.hits();
+        };
+        // What the re-run line says besides the failure: that the cache was dropped for it.
+        const std::string flat_note = flat_cache_.enabled() ? " (flat cache cleared)" : "";
         if (err != silkworm::ValidationResult::kOk) {
-            if (reuse_table && reuse_table->stats.applied > 0) {
+            if ((reuse_table && reuse_table->stats.applied > 0) || flat_served()) {
                 // Assigned, not returned: every exit returns `out` itself, so the
                 // guards that finish its timings on the way out write into the
                 // object the caller gets (NRVO).
-                out = rerun_without_reuse(std::string{magic_enum::enum_name(err)});
+                out = rerun_without_reuse(std::string{magic_enum::enum_name(err)} + flat_note);
                 return out;
             }
             if (anc_how == AncestorCache::How::kHit && !no_reuse_once_) {
@@ -1442,6 +1506,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.db_accounts = rs.accounts;
             out.db_slots = rs.slots;
             out.db_codes = rs.codes;
+            out.flat_main_acc_hits = rs.account_hits;
+            out.flat_main_slot_hits = rs.slot_hits;
+            out.flat_main_code_hits = rs.code_hits;
             out.db_account_ms = static_cast<uint32_t>(rs.account_ns / 1000000);
             out.db_slot_ms = static_cast<uint32_t>(rs.slot_ns / 1000000);
             out.db_code_ms = static_cast<uint32_t>(rs.code_ns / 1000000);
@@ -1569,7 +1636,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         if (res.ok && cfg_.reuse_fallback_every > 0 && !no_reuse_once_ &&
             block.header.number % cfg_.reuse_fallback_every == 0 &&
             ((reuse_table && reuse_table->stats.applied > 0) || shared_nodes_.enabled() ||
-             res.folds.parallel > 0)) {
+             flat_cache_.enabled() || res.folds.parallel > 0)) {
             if (shared_nodes_.enabled()) shared_nodes_.invalidate();
             out = rerun_without_reuse("forced by --reuse-fallback-every (test)");
             return out;
@@ -1592,8 +1659,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                                                                 : "stale node (node cache cleared)");
                 return out;
             }
-            if (reuse_table && reuse_table->stats.applied > 0) {
-                out = rerun_without_reuse(res.missing_nodes > 0 ? "missing nodes" : "state root");
+            if ((reuse_table && reuse_table->stats.applied > 0) || flat_served()) {
+                out = rerun_without_reuse(
+                    std::string{res.missing_nodes > 0 ? "missing nodes" : "state root"} + flat_note);
                 return out;
             }
             if (anc_how == AncestorCache::How::kHit && !no_reuse_once_) {
@@ -1720,6 +1788,40 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         const auto t_released = clock::now();
 
         const uint64_t number = block.header.number;
+        if (flat_cache_.enabled()) {
+            // One line per block beside the VALID line (same block number), so the cache's
+            // answers can be read against the reads the block still made (the "db" figures
+            // of the VALID line now count only the ones that reached mdbx). Taken before the
+            // commit thread starts, whose apply() would be in the way of the shard locks it
+            // takes, and so of the answer.
+            const auto fs = flat_cache_.stats();
+            out.flat_acc_hits = static_cast<size_t>(fs.accounts.hits - flat0.accounts.hits);
+            out.flat_acc_misses = static_cast<size_t>(fs.accounts.misses - flat0.accounts.misses);
+            out.flat_slot_hits = static_cast<size_t>(fs.slots.hits - flat0.slots.hits);
+            out.flat_slot_misses = static_cast<size_t>(fs.slots.misses - flat0.slots.misses);
+            out.flat_code_hits = static_cast<size_t>(fs.codes.hits - flat0.codes.hits);
+            out.flat_code_misses = static_cast<size_t>(fs.codes.misses - flat0.codes.misses);
+            out.flat_entries = flat_cache_.entries();
+            out.flat_bytes = flat_cache_.bytes();
+            out.flat_evictions = static_cast<size_t>(fs.evictions - flat0.evictions);
+            out.flat_wipes = fs.wipes;
+            out.flat_clears = fs.clears;
+            sys_println(std::string{"{\"flat_cache\":{\"block\":"} + std::to_string(number) +
+                        ",\"acc\":{\"hit\":" + std::to_string(out.flat_acc_hits) +
+                        ",\"miss\":" + std::to_string(out.flat_acc_misses) +
+                        "},\"slot\":{\"hit\":" + std::to_string(out.flat_slot_hits) +
+                        ",\"miss\":" + std::to_string(out.flat_slot_misses) +
+                        "},\"code\":{\"hit\":" + std::to_string(out.flat_code_hits) +
+                        ",\"miss\":" + std::to_string(out.flat_code_misses) +
+                        "},\"serial\":{\"acc\":" + std::to_string(out.flat_main_acc_hits) +
+                        ",\"slot\":" + std::to_string(out.flat_main_slot_hits) +
+                        ",\"code\":" + std::to_string(out.flat_main_code_hits) +
+                        "},\"entries\":" + std::to_string(out.flat_entries) +
+                        ",\"bytes\":" + std::to_string(out.flat_bytes) +
+                        ",\"evict\":" + std::to_string(out.flat_evictions) +
+                        ",\"wipes\":" + std::to_string(out.flat_wipes) +
+                        ",\"clears\":" + std::to_string(out.flat_clears) + "}}");
+        }
         head_base_fee_lo_.store(static_cast<uint64_t>(block.header.base_fee_per_gas.value_or(0)));
         set_head_(number, block.header.hash(), res.computed_root);
 
