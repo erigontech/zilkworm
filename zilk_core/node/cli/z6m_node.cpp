@@ -293,6 +293,9 @@ void usage() {
         "                         reuses --jwt-secret. Off by default (z6m then\n"
         "                         does not advertise getBlobs and the CL uses p2p).\n"
         "  --no-witness           do not emit an MFBD per block\n"
+        "  --witness-dir <path>   where the witness log lives (default: next to the\n"
+        "                         database); another drive keeps its writes off\n"
+        "                         the database's\n"
         "  --keep-witness <n>     keep the last <n> witnesses in memory and dump\n"
         "                         them to disk every <n> blocks (replacing the\n"
         "                         old), instead of writing each into the db on the\n"
@@ -414,6 +417,7 @@ int main(int argc, char** argv) {
     size_t workers = 4;
     bool emit_witness = true;
     size_t keep_witness = 128;  // in-memory witnesses + batched dump; 0 = in-db
+    std::string witness_dir;    // default: <db dir>/witnesses
     uint32_t retention = 0;  // 0 = the database default
     bool write_hash_nodes = true;
     std::string catchup, catchup_cl, diff_addr{"127.0.0.1"}, diff_cache, blobs_el;
@@ -474,6 +478,7 @@ int main(int argc, char** argv) {
         else if (a == "--workers") { if (!num("--workers", workers, 1, kMaxThreads)) return 2; }
         else if (a == "--retention") { if (!num("--retention", retention, 0, kAnyValue)) return 2; }
         else if (a == "--keep-witness") { if (!num("--keep-witness", keep_witness, 0, kAnyValue)) return 2; }
+        else if (a == "--witness-dir") witness_dir = next("--witness-dir");
         else if (a == "--no-witness") emit_witness = false;
         else if (a == "--no-hash-nodes") write_hash_nodes = false;
         else if (a == "--diff-port") { if (!num("--diff-port", diff_port, 0, 65535)) return 2; }
@@ -700,7 +705,8 @@ int main(int argc, char** argv) {
     pc.chain = *cfg;
     pc.emit_witness = emit_witness;
     pc.keep_witness = keep_witness;
-    pc.witness_dir = std::filesystem::path{db_path}.parent_path() / "witnesses";
+    pc.witness_dir = witness_dir.empty() ? std::filesystem::path{db_path}.parent_path() / "witnesses"
+                                         : std::filesystem::path{witness_dir};
     pc.prefetch_threads = prefetch_threads;
     pc.prewarm_threads = prewarm_threads;
     pc.key_prefetch_threads = key_prefetch_threads;

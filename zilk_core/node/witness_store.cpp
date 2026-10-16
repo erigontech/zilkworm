@@ -472,6 +472,22 @@ bool WitnessStore::append_locked(uint32_t kind, uint64_t lo, uint64_t hi, const 
         return false;
     }
 
+#ifdef __linux__
+    // Write the record back now and drop it from the page cache: the log is read
+    // only after a restart or for a block beyond the resident set, while the
+    // ~9 MB a block appends would otherwise sit in the cache and push out the
+    // database's pages, whose re-reads are the node's cold reads. Runs on the
+    // commit thread, at idle IO priority, between blocks.
+    {
+        const auto rec_off = static_cast<off64_t>(active_off_);
+        const auto rec_len = static_cast<off64_t>(kHeaderSize + len);
+        if (::sync_file_range(fd.fd, rec_off, rec_len,
+                              SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER) == 0) {
+            (void)::posix_fadvise(fd.fd, static_cast<off_t>(rec_off), static_cast<off_t>(rec_len),
+                                  POSIX_FADV_DONTNEED);
+        }
+    }
+#endif
     const uint64_t seq = next_seq_++;
     const uint64_t off = active_off_;
     active_off_ += kHeaderSize + len;
