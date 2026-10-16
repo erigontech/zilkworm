@@ -117,6 +117,19 @@ class BlockPipeline {
             uint32_t db_account{0}, db_slot{0}, db_code{0};
             //! prefetch: joining the launcher; building the job list (a keccak per account and slot); warming it.
             uint32_t pf_join{0}, pf_jobs{0}, pf_warm{0};
+            //! The speculative workers' trie-path warming over the whole pass (warm_queue.hpp), in "parts" on the
+            //! VALID line and in none of the sums. warm_jobs: paths the workers published, repeats included
+            //! (prewarm_keys); warm_distinct: how many of them differ; warm_done: warm calls made (the distinct
+            //! ones with warm_shared, every one without); warm_threads: threads that made one; warm_max and
+            //! warm_mean: the busiest thread's time inside warm calls and the mean over the threads that warmed;
+            //! warm_span: from the pass's start to the end of the last warm anywhere (the critical path of the
+            //! warming); warm_tail: from the last worker's last transaction to the end of the last warm, 0 if that
+            //! came first (what the join before the fold can have to wait for); warm_mode: 1 for the shared queue,
+            //! 0 for a list per worker; warm_width: Config::warm_width when shared (0: none, or not shared); warm_peak:
+            //! the most paths being warmed at the same moment (each one has a read on the drive at most: the queue
+            //! depth the warming added).
+            uint32_t warm_jobs{0}, warm_distinct{0}, warm_done{0}, warm_threads{0};
+            uint32_t warm_max{0}, warm_mean{0}, warm_span{0}, warm_tail{0}, warm_mode{0}, warm_width{0}, warm_peak{0};
             uint32_t wit_encode{0}, wit_assemble{0};  //!< witness: the genesis and block RLP; the assembler
             //! tail: releasing the snapshot; the head and the staged witness; starting the commit thread.
             uint32_t release{0}, stage{0}, commit{0};
@@ -300,6 +313,33 @@ class BlockPipeline {
         //! valid is speculated, and no thread is given more transactions than
         //! the block's gas limit could hold (SpecLimits, block_pipeline.cpp).
         unsigned prewarm_threads{16};
+        //! How the speculative workers warm the trie paths of what they touched (warm_queue.hpp). On: a worker
+        //! publishes the paths each transaction touched as soon as it has run it, a path that two workers touched is
+        //! warmed once, and every thread that has run its transactions (or was given none) warms from the one queue
+        //! until it is empty and every worker has finished publishing, so a worker with many cold keys is no longer
+        //! left to warm them alone. Off: each worker warms its own list, one path after another, after its last
+        //! transaction, as it always did.
+        bool warm_shared{true};
+        //! With warm_shared: share the warming on odd-numbered blocks only, and warm per worker on even ones, so that
+        //! one run measures both ways under the same drive (its slow states last ~5 blocks); warm_mode on the VALID
+        //! line says which a block got.
+        bool warm_alternate{false};
+        //! With warm_shared: the most threads that warm trie paths at the same moment; the others that are done wait
+        //! for a place (no CPU, no read), and a thread that has a place keeps it from one chunk of paths to the next.
+        //! A thread in a cold path has a read on the drive, so this is the queue depth the warming adds, beside the
+        //! speculative pass's own (some 12 at the start): the drive answers at its usual latency up to 16-32 reads in
+        //! flight and slower past that, and two of the three slow states the probe saw began inside its 64-deep bursts
+        //! (docs/host-exec/speed-loop.md, "Drive queue-depth probe"). 0: no limit, every thread that is done warms.
+        unsigned warm_width{24};
+        //! With warm_shared: this many more threads in the helper pool that run no transaction and only warm from the
+        //! queue, from the first path published. They wait in page faults rather than compute, but each holds a
+        //! database reader slot for life (fit_reader_budget) and puts more reads on the drive at once, which the early
+        //! key prefetch showed the QLC drive does not always repay: 0 until measured. They count in warm_width, which
+        //! they only help to reach sooner: with fewer workers done than the width, they are the threads that warm.
+        unsigned warm_io_threads{0};
+        //! Test only: called with each path the speculative warming is about to warm, on the thread that warms it (the
+        //! second pass, over the serial pass's keys, is not hooked). A test makes it slow to stand in for a cold read.
+        std::function<void(const prefetch::PathJob&)> warm_probe_for_test;
         //! Trie nodes kept across blocks, in accounted bytes (SharedNodeCache).
         //! The warming threads read them before mdbx and fill them from mdbx.
         //! 0 (the default) turns the cache off and leaves every read as it was.

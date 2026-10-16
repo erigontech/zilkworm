@@ -882,6 +882,25 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"release\":" + std::to_string(out.us.release) +
                                 ",\"stage\":" + std::to_string(out.us.stage) +
                                 ",\"commit\":" + std::to_string(out.us.commit) +
+                                // The speculative workers' trie-path warming (warm_queue.hpp), after "commit" and before the
+                                // serial pass's meter, which ends "parts": "warm_jobs" paths published (repeats included,
+                                // = prewarm_keys) of which "warm_distinct" differ, "warm_done" warm calls made by
+                                // "warm_threads" threads, the busiest thread's time in them ("warm_max") and the mean
+                                // ("warm_mean"), "warm_span" from the start of the pass to the end of the last warm and
+                                // "warm_tail" from the last worker's last transaction to that end (what the join can wait
+                                // for); "warm_mode" 1 = shared queue, "warm_width" its cap on threads warming at once (0:
+                                // none), "warm_peak" the most paths that were being warmed at once.
+                                ",\"warm_jobs\":" + std::to_string(out.us.warm_jobs) +
+                                ",\"warm_distinct\":" + std::to_string(out.us.warm_distinct) +
+                                ",\"warm_done\":" + std::to_string(out.us.warm_done) +
+                                ",\"warm_threads\":" + std::to_string(out.us.warm_threads) +
+                                ",\"warm_max\":" + std::to_string(out.us.warm_max) +
+                                ",\"warm_mean\":" + std::to_string(out.us.warm_mean) +
+                                ",\"warm_span\":" + std::to_string(out.us.warm_span) +
+                                ",\"warm_tail\":" + std::to_string(out.us.warm_tail) +
+                                ",\"warm_mode\":" + std::to_string(out.us.warm_mode) +
+                                ",\"warm_width\":" + std::to_string(out.us.warm_width) +
+                                ",\"warm_peak\":" + std::to_string(out.us.warm_peak) +
                                 // The serial pass's meter, after the last of the parts: ",\"ser_*\":N" members.
                                 serial_parts_json(out) +
                                 "}}" +

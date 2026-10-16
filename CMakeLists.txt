@@ -254,6 +254,7 @@ if(BUILD_TESTING)
   if(ZILK_HOST_EXEC)
     target_sources(zilkworm.tests PRIVATE
       zilk_core/node/host_db_test.cpp
+      zilk_core/node/warm_queue_test.cpp
       zilk_core/node/host_differential_test.cpp
       zilk_core/node/chain_replay_test.cpp
       zilk_core/node/trie_builder_test.cpp

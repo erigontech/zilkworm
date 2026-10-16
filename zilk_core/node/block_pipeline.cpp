@@ -18,6 +18,7 @@
 #include <optional>
 #include <set>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 #include <magic_enum/magic_enum.hpp>
@@ -43,6 +44,7 @@
 #include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/pool_fold.hpp>
 #include <zilk_core/node/prefetch.hpp>
+#include <zilk_core/node/warm_queue.hpp>
 #include <zilk_core/node/write_set.hpp>
 #include <zilk_core/print.hpp>
 
@@ -218,6 +220,12 @@ BlockPipeline::Outcome::Micros::Serial serial_figures(const silkworm::SerialStat
     f.nocap_mdbx = st[Id::kNocap].db_total();
     for (unsigned i = 0; i < Id::kLaps; ++i) f.marks += st.phase[i].n;
     return f;
+}
+
+//! Threads the helper pool holds beyond the speculative workers: the helpers that only warm from the shared queue
+//! (Config::warm_io_threads). None without a speculative pass.
+unsigned warm_helpers(const BlockPipeline::Config& c) noexcept {
+    return c.warm_shared && c.prewarm_threads > 1 ? c.warm_io_threads : 0u;
 }
 
 //! One read of the early key prefetch. Flat reads (accounts, code, slots) run
@@ -689,6 +697,10 @@ struct BlockHeld final : Reapable {
     std::vector<std::vector<size_t>> assign;
     prefetch::NodeCache node_cache;
     std::optional<silkworm::ReuseTable> reuse_table;
+    // The speculative workers' trie-path warming (warm_queue.hpp): each holds a set with a node per path, some 3 thousand
+    // on a mainnet block. Joined before any of this is destroyed, like the rest.
+    std::optional<prefetch::WarmQueue> warm_queue;  // engaged when the warming is shared
+    prefetch::JobSet warm_seen_off;                 // not shared: the distinct paths of the lists, only counted
     std::optional<silkworm::protocol::Blockchain> chain;
     std::optional<RootChecker> rc;
 
@@ -756,7 +768,8 @@ void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
     // transient ones (a commit's, a pool round's).
     constexpr unsigned kOthers = 32;
     const unsigned room = slots > kOthers ? slots - kOthers : 0;
-    const unsigned pool = std::max({cfg.prewarm_threads, cfg.prefetch_threads, 2u});
+    const unsigned asked_io = warm_helpers(cfg);
+    const unsigned pool = std::max({cfg.prewarm_threads + asked_io, cfg.prefetch_threads, 2u});
     if (pool + cfg.key_prefetch_threads + cfg.pool_prewarm_threads <= room) return;
     const unsigned asked_pool = pool, asked_key = cfg.key_prefetch_threads, asked_rounds = cfg.pool_prewarm_threads;
     cfg.key_prefetch_threads = std::min(cfg.key_prefetch_threads, room / 4);
@@ -764,13 +777,18 @@ void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
     const unsigned pool_room = std::max(room - cfg.key_prefetch_threads - cfg.pool_prewarm_threads, 2u);
     cfg.prewarm_threads = std::min(cfg.prewarm_threads, pool_room);
     cfg.prefetch_threads = std::min(cfg.prefetch_threads, pool_room);
+    // The workers come first; what is left of the pool's room goes to the helpers.
+    cfg.warm_io_threads =
+        std::min(cfg.warm_io_threads, pool_room > cfg.prewarm_threads ? pool_room - cfg.prewarm_threads : 0u);
     sys_println(std::string{"{\"reader_budget\":{\"slots\":"} + std::to_string(slots) +
                 ",\"others\":" + std::to_string(kOthers) + ",\"asked\":{\"pool\":" + std::to_string(asked_pool) +
                 ",\"key_prefetch\":" + std::to_string(asked_key) + ",\"pool_rounds\":" + std::to_string(asked_rounds) +
+                ",\"warm_io\":" + std::to_string(asked_io) +
                 "},\"using\":{\"prewarm\":" + std::to_string(cfg.prewarm_threads) +
                 ",\"prefetch\":" + std::to_string(cfg.prefetch_threads) +
                 ",\"key_prefetch\":" + std::to_string(cfg.key_prefetch_threads) +
-                ",\"pool_rounds\":" + std::to_string(cfg.pool_prewarm_threads) + "}}}");
+                ",\"pool_rounds\":" + std::to_string(cfg.pool_prewarm_threads) +
+                ",\"warm_io\":" + std::to_string(warm_helpers(cfg)) + "}}}");
 }
 
 }  // namespace
@@ -806,7 +824,8 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         witness_store_ = std::make_unique<WitnessStore>(cfg_.keep_witness, cfg_.witness_dir,
                                                         /*incremental=*/true);
     }
-    const unsigned n = std::max({cfg_.prewarm_threads, cfg_.prefetch_threads, 2u});
+    // The speculative workers, and beside them the helpers that only warm from the shared queue (none unless asked for).
+    const unsigned n = std::max({cfg_.prewarm_threads + warm_helpers(cfg_), cfg_.prefetch_threads, 2u});
     pool_threads_ = std::make_unique<ThreadPool>(n);
 #ifdef __linux__
     if (!cfg_.pool_cpus.empty()) {
@@ -1448,6 +1467,31 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             reuse_table.emplace(block.transactions.size(), cfg_.reuse_mode == 2 ? silkworm::ReuseTable::Mode::kApply
                                                                                 : silkworm::ReuseTable::Mode::kShadow);
         }
+        // The speculative workers' trie-path warming (warm_queue.hpp). Before the guard below, so that the workers that
+        // reference these are joined before they go.
+        bool shared_warm = false;                    // Config::warm_shared, and every worker can run at once
+        auto& warm_queue = held->warm_queue;         // engaged when shared_warm
+        auto& warm_seen_off = held->warm_seen_off;   // not shared: the distinct paths of the lists, only counted
+        std::vector<prefetch::WarmSlot> warm_slots;  // each worker's and helper's own times, read after the join
+        // How many paths are being warmed at this moment, and the most there were (Micros::warm_peak): each is a read on
+        // the drive at most, so this is the queue depth the warming added.
+        std::atomic<unsigned> warm_inflight{0}, warm_peak{0};
+        // One path warmed, on the calling thread's own snapshot: what every worker and helper does with a path.
+        auto warm_on = [&](const HostDb::Txn& txn) {
+            const HostDb::Txn* const snap = &txn;
+            return [&, snap](const prefetch::PathJob& j) -> size_t {
+                const unsigned level = warm_inflight.fetch_add(1, std::memory_order_relaxed) + 1;
+                struct InFlight {
+                    std::atomic<unsigned>& n;
+                    ~InFlight() { n.fetch_sub(1, std::memory_order_relaxed); }
+                } in_flight{warm_inflight};
+                for (unsigned peak = warm_peak.load(std::memory_order_relaxed);
+                     peak < level && !warm_peak.compare_exchange_weak(peak, level, std::memory_order_relaxed);) {
+                }
+                if (cfg_.warm_probe_for_test) cfg_.warm_probe_for_test(j);
+                return prefetch::warm_path(db_, *snap, j.first, j.second, nullptr, &node_cache, shared);
+            };
+        };
         // Declared after every local the workers touch (`held`, which owns most of them, included),
         // so that on any early exit it is destroyed -- joining them -- before those locals are. An
         // exit that finds them still running has no use for the rest of what
@@ -1455,9 +1499,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         struct LauncherGuard {
             std::thread* t{nullptr};
             std::atomic<bool>* cancel{nullptr};
+            std::optional<prefetch::WarmQueue>* queue{nullptr};
             ~LauncherGuard() {
                 if (t == nullptr || !t->joinable()) return;
                 if (cancel != nullptr) cancel->store(true);
+                if (queue != nullptr && queue->has_value()) (*queue)->wake();  // threads waiting for paths stop too
                 t->join();
             }
         } launcher_guard;
@@ -1492,10 +1538,39 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 reuse_table->pipelined = cfg_.pipeline_walk;
                 reuse_table->general_deltas = cfg_.reuse_general_deltas;
             }
+            // Shared warming has a worker wait for the others to finish publishing, so every worker must be able to
+            // run at once: none may wait for a pool thread that a waiting one holds. The pool holds at least
+            // prewarm_threads. With no worker to publish there is nothing to share. Config::warm_alternate: odd
+            // blocks only.
+            shared_warm = cfg_.warm_shared && (!cfg_.warm_alternate || (block.header.number & 1u) != 0) &&
+                          spawned > 0 && W <= pool_threads_->size();
+            const unsigned helpers = shared_warm ? std::min(warm_helpers(cfg_), pool_threads_->size() - W) : 0u;
+            warm_slots.resize(W + helpers);
+            if (shared_warm) warm_queue.emplace(spawned, W + helpers, &spec_cancel, cfg_.warm_width);
             // One launcher thread drives the pool, so the caller can go on to
             // the real execution while the workers are still warming paths.
+            //
+            // Config::warm_shared (warm_queue.hpp): after each transaction a worker publishes the paths of what it
+            // first touched there, a path two workers touched is queued once, and a thread that is done -- a worker
+            // that has run its transactions or was given none, or one of the `helpers` (tasks W and up) -- warms from
+            // the queue until it is empty and every worker has finished publishing, at most Config::warm_width of them
+            // at a time (the others wait for a place). Off: each worker warms its own list, alone, after its last
+            // transaction.
             auto worker = [&](unsigned t) {
-                if (assign[t].empty()) return;
+                prefetch::WarmSlot& wslot = warm_slots[t];
+                if (t >= assign.size() || assign[t].empty()) {
+                    // Nothing to run (a helper, task W or more, or a worker given no transaction). Shared, it warms
+                    // like any worker that is done; otherwise it has nothing to do.
+                    if (!shared_warm) return;
+                    try {
+                        auto rt = db_.begin_read();
+                        if (!rt) return;
+                        spec_warmed.fetch_add(warm_queue->drain(warm_on(*rt), &wslot.warm));
+                    } catch (...) {
+                        // Speculation only; nothing to recover.
+                    }
+                    return;
+                }
                 {
                     struct Done {
                         std::atomic<unsigned>& c;
@@ -1512,6 +1587,19 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                             if (t != nullptr) for (const size_t i : mine) t->unqueue(i);
                         }
                     } unqueue{reuse_table ? &*reuse_table : nullptr, assign[t]};
+                    // Whatever way this worker leaves, the queue is told, once, that it publishes no more: a thread that
+                    // is done waits for every worker, and one that never said so would be waited for for ever.
+                    struct Publishing {
+                        prefetch::WarmQueue* q;
+                        bool fired{false};
+                        void fire() {
+                            if (q != nullptr && !fired) {
+                                fired = true;
+                                q->producer_done();
+                            }
+                        }
+                        ~Publishing() { fire(); }
+                    } publishing{shared_warm ? &*warm_queue : nullptr};
                     try {
                         auto rt = db_.begin_read();
                         if (!rt) return;
@@ -1527,6 +1615,35 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                         auto rs = silkworm::protocol::rule_set_factory(*cfg_.chain);
                         if (!rs) return;
                         silkworm::ExecutionProcessor proc{block, *rs, st, *cfg_.chain};
+                        // Shared: for each account this worker has published, its hash and how many of its slots (the
+                        // recorder only ever appends to those), so that a transaction publishes what it added, no more.
+                        struct Published {
+                            evmc::bytes32 owner{};
+                            size_t slots{0};
+                        };
+                        std::unordered_map<evmc::address, Published> published;
+                        std::vector<prefetch::PathJob> fresh;
+                        auto publish_new = [&] {
+                            fresh.clear();
+                            for (const auto& [addr, ar] : rec.accounts()) {
+                                const auto [it, first] = published.try_emplace(addr);
+                                Published& p = it->second;
+                                if (first) {
+                                    p.owner = hash_address(addr);
+                                    fresh.emplace_back(evmc::bytes32{}, p.owner);
+                                }
+                                for (; p.slots < ar.slots.size(); ++p.slots) {
+                                    fresh.emplace_back(p.owner, hash_slot(ar.slots[p.slots].first));
+                                }
+                            }
+                            if (fresh.empty()) return;
+                            {
+                                std::lock_guard lk{jobs_mu};
+                                spec_jobs.insert(spec_jobs.end(), fresh.begin(), fresh.end());
+                            }
+                            warm_queue->publish(fresh);
+                        };
+                        size_t left = assign[t].size();
                         for (const size_t i : assign[t]) {
                             if (spec_cancel.load(std::memory_order_relaxed)) break;
                             silkworm::Receipt r;
@@ -1534,9 +1651,19 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                             proc.execute_transaction(block.transactions[i], r);
                             if (reuse_table) reuse_table->publish(i);
                             spec_tx_done.fetch_add(1, std::memory_order_relaxed);
+                            // All but the last transaction publish here; the last one's paths go after the serial pass
+                            // has been released (done.fire(), below), as the whole list always did.
+                            if (shared_warm && --left > 0) publish_new();
                         }
+                        wslot.exec_end = clock::now();
                         done.fire();
                         if (spec_cancel.load(std::memory_order_relaxed)) return;
+                        if (shared_warm) {
+                            publish_new();
+                            publishing.fire();
+                            spec_warmed.fetch_add(warm_queue->drain(warm_on(*rt), &wslot.warm));
+                            return;
+                        }
                         std::vector<prefetch::PathJob> mine;
                         mine.reserve(rec.accounts().size() * 2);
                         for (const auto& [addr, ar] : rec.accounts()) {
@@ -1553,27 +1680,25 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                             std::lock_guard lk{jobs_mu};
                             spec_jobs.insert(spec_jobs.end(), mine.begin(), mine.end());
                         }
-                        size_t n = 0;
-                        for (const auto& j : mine) {
-                            if (spec_cancel.load(std::memory_order_relaxed)) break;
-                            n += prefetch::warm_path(db_, *rt, j.first, j.second, nullptr, &node_cache, shared);
-                        }
-                        spec_warmed.fetch_add(n);
+                        // Only to count the distinct paths (Micros::warm_distinct): what is warmed is the list as it was.
+                        for (const auto& j : mine) (void)warm_seen_off.insert(j);
+                        spec_warmed.fetch_add(prefetch::warm_each(mine, warm_on(*rt), spec_cancel, wslot.warm));
                     } catch (...) {
                         // Speculation only; nothing to recover.
                     }
                 }
             };
             t_launch0 = clock::now();
-            prewarm_launcher_ = std::thread([this, W, worker] {
+            prewarm_launcher_ = std::thread([this, W, helpers, worker] {
                 leave_engine_cpu(cfg_.engine_cpu, cfg_.pool_cpus);  // not the engine's pin
-                pool_threads_->parallel_for(W, worker);
+                pool_threads_->parallel_for(W + helpers, worker);
             });
             t_launch1 = clock::now();
             // Every exit from this function must join the launcher: the
             // workers reference this frame's locals.
             launcher_guard.t = &prewarm_launcher_;
             launcher_guard.cancel = &spec_cancel;
+            launcher_guard.queue = &warm_queue;
             // Released when every worker has run (the old barrier), or when
             // enough of the speculated transactions have, or at the cap: the
             // slowest worker's chain no longer sets the start of the serial
@@ -1651,6 +1776,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // without reuse, and that run's answer is the answer.
         auto rerun_without_reuse = [&](const std::string& why) -> Outcome {
             spec_cancel.store(true);  // this run's speculation is moot; the re-run speculates for itself
+            if (warm_queue) warm_queue->wake();  // threads waiting for paths stop too
             if (prewarm_launcher_.joinable()) prewarm_launcher_.join();
             if (key_pf) {
                 key_pf->cancel();
@@ -1753,6 +1879,23 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.key_prefetch_positions = key_pf->positions();
         }
         out.prewarm_keys = spec_jobs.size();  // after the join: workers append under jobs_mu
+        {
+            // The speculative warming's figures. Each thread wrote its own slot and has been joined.
+            const auto sm = prefetch::summarize(warm_slots, t_launch0);
+            auto& u = out.us;
+            u.warm_jobs = static_cast<uint32_t>(std::min<size_t>(spec_jobs.size(), UINT32_MAX));
+            u.warm_distinct = static_cast<uint32_t>(
+                std::min<size_t>(shared_warm ? warm_queue->distinct() : warm_seen_off.size(), UINT32_MAX));
+            u.warm_done = sm.done;
+            u.warm_threads = sm.threads;
+            u.warm_max = sm.max_us;
+            u.warm_mean = sm.mean_us;
+            u.warm_span = sm.span_us;
+            u.warm_tail = sm.tail_us;
+            u.warm_mode = shared_warm ? 1u : 0u;
+            u.warm_width = shared_warm ? cfg_.warm_width : 0u;
+            u.warm_peak = warm_peak.load();
+        }
         out.prefetched += spec_warmed.load();
         const auto t_pfj = clock::now();  // the workers and the key readers are done
         auto t_pfw = t_pfj;               // the job list is built

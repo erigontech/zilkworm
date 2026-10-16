@@ -359,6 +359,26 @@ void usage() {
         "  --prewarm-threads <n>  speculatively execute the block's transactions on\n"
         "                         <n> threads first, to pull its read set into\n"
         "                         memory (default 16; 0 = off)\n"
+        "  --warm-shared <on|off|alternate>\n"
+        "                         how the speculative workers warm the trie paths of\n"
+        "                         what they touched: on (the default) puts them on one\n"
+        "                         queue, each published as soon as the transaction that\n"
+        "                         touched it has run, a path two workers touched warmed\n"
+        "                         once, and every worker that is done (or had no\n"
+        "                         transaction) warms from it until it is empty; off: each\n"
+        "                         worker warms its own list, alone, after its last\n"
+        "                         transaction; alternate: on for odd-numbered blocks, off\n"
+        "                         for even ones, to compare the two in one run (warm_mode\n"
+        "                         on the VALID line)\n"
+        "  --warm-width <n>       with --warm-shared on: at most <n> threads warm paths at\n"
+        "                         the same moment, the others that are done wait (default\n"
+        "                         24; 0 = all of them). Each has a read on the drive: the\n"
+        "                         NVMe answers at its usual latency to some 16-32 reads in\n"
+        "                         flight and slowly past that (docs/host-exec/speed-loop.md)\n"
+        "  --warm-io-threads <n>  with --warm-shared on: <n> more helper-pool threads that\n"
+        "                         run no transaction and only warm from the queue, from\n"
+        "                         the first path published (default 0). Each holds a\n"
+        "                         reader slot for life; they count in --warm-width\n"
         "  --exec-start-frac <f>  start the serial execution once this fraction (0 to 1)\n"
         "                         of the speculated transactions has run (default 1.0)\n"
         "  --exec-start-cap-ms <n> ...or after the speculation has run <n> ms\n"
@@ -461,6 +481,11 @@ int main(int argc, char** argv) {
     uint64_t catchup_range = 2048, catchup_threshold = 64;
     unsigned prefetch_threads = 16;
     unsigned prewarm_threads = 16;
+    bool warm_shared = true;
+    bool warm_alternate = false;  // --warm-shared alternate
+    unsigned warm_width = 24;  // BlockPipeline::Config::warm_width
+    bool warm_width_given = false;
+    unsigned warm_io_threads = 0;
     unsigned key_prefetch_threads = 0;
     size_t node_cache_mb = 0;
     unsigned parallel_folds = 0;
@@ -571,6 +596,18 @@ int main(int argc, char** argv) {
         else if (a == "--mdbx-fifo") mdbx_lifo = false;
         else if (a == "--mdbx-lifo") mdbx_lifo = true;
         else if (a == "--prewarm-threads") { if (!num("--prewarm-threads", prewarm_threads, 0, kMaxThreads)) return 2; }
+        else if (a == "--warm-shared") {
+            const std::string v = next("--warm-shared");
+            if (v == "on") warm_shared = true;
+            else if (v == "off") warm_shared = false;
+            else if (v == "alternate") warm_shared = warm_alternate = true;
+            else { std::fprintf(stderr, "--warm-shared: on, off or alternate\n"); return 2; }
+        }
+        else if (a == "--warm-width") {
+            if (!num("--warm-width", warm_width, 0, kMaxThreads)) return 2;
+            warm_width_given = true;
+        }
+        else if (a == "--warm-io-threads") { if (!num("--warm-io-threads", warm_io_threads, 0, kMaxThreads)) return 2; }
         else if (a == "--exec-start-frac") {
             if (!fraction_flag("--exec-start-frac", next("--exec-start-frac"), exec_start_frac)) return 2;
         }
@@ -661,9 +698,19 @@ int main(int argc, char** argv) {
     if (key_prefetch_trie && key_prefetch_threads == 0) {
         warn("--key-prefetch-trie has no effect without --key-prefetch-threads");
     }
-    if (parallel_folds > std::max({prewarm_threads, prefetch_threads, 2u})) {
-        warn("--parallel-folds is more than the helper pool (the larger of --prewarm-threads and "
-             "--prefetch-threads), which is the most it can use");
+    if (warm_width_given && (!warm_shared || prewarm_threads <= 1)) {
+        warn("--warm-width has no effect without --warm-shared on and a speculative pass "
+             "(--prewarm-threads above 1)");
+    }
+    if (warm_io_threads != 0 && (!warm_shared || prewarm_threads <= 1)) {
+        warn("--warm-io-threads has no effect without --warm-shared on and a speculative pass "
+             "(--prewarm-threads above 1)");
+    }
+    // The helper pool: the speculative workers and, beside them, the threads that only warm from the shared queue.
+    const unsigned warm_helpers = warm_shared && prewarm_threads > 1 ? warm_io_threads : 0u;
+    if (parallel_folds > std::max({prewarm_threads + warm_helpers, prefetch_threads, 2u})) {
+        warn("--parallel-folds is more than the helper pool (the larger of --prewarm-threads, with "
+             "--warm-io-threads on top, and --prefetch-threads), which is the most it can use");
     }
     parallel_folds_setting().store(parallel_folds);
     if (sync_commit && txpool_on) {
@@ -699,7 +746,7 @@ int main(int argc, char** argv) {
         // run. A reader that finds the table full skips its work without a word: a
         // speculative worker drops out, TxPool::add() discards the feeder's batch.
         const uint64_t slots = dbo.max_readers;
-        const uint64_t helpers = std::max({prewarm_threads, prefetch_threads, 2u});
+        const uint64_t helpers = std::max({prewarm_threads + warm_helpers, prefetch_threads, 2u});
         const uint64_t held = helpers + workers + (diff_port != 0 ? 2u : 0u) + (txpool_on ? 1u : 0u) + 1u +
                               (catchup_cl.empty() ? 0u : 1u) + (catchup.empty() ? 0u : 1u);
         const uint64_t passing = key_prefetch_threads + (txpool_on ? std::max(2u, pool_prewarm_threads) : 0u) + 1u +
@@ -708,7 +755,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr,
                          "reader slots: this configuration keeps %llu threads reading the database for "
                          "life (helper pool %llu, request workers %zu, the rest %llu) but it has %llu "
-                         "slots: lower --prewarm-threads, --prefetch-threads or --workers\n",
+                         "slots: lower --prewarm-threads, --warm-io-threads, --prefetch-threads or --workers\n",
                          static_cast<unsigned long long>(held), static_cast<unsigned long long>(helpers),
                          workers, static_cast<unsigned long long>(held - helpers - workers),
                          static_cast<unsigned long long>(slots));
@@ -771,6 +818,10 @@ int main(int argc, char** argv) {
                                          : std::filesystem::path{witness_dir};
     pc.prefetch_threads = prefetch_threads;
     pc.prewarm_threads = prewarm_threads;
+    pc.warm_shared = warm_shared;
+    pc.warm_alternate = warm_alternate;
+    pc.warm_width = warm_width;
+    pc.warm_io_threads = warm_io_threads;
     pc.key_prefetch_threads = key_prefetch_threads;
     pc.key_prefetch_trie = key_prefetch_trie;
     pc.shared_node_cache_bytes = node_cache_mb << 20;

@@ -2685,14 +2685,19 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
     CHECK(top.back() == "majflt");
     REQUIRE(j["us"].is_object());
     CHECK(keys_of(j["us"]).back() == "parts");
-    // The meter's members follow the last of the parts that were there before, in the order serial_parts_json writes them.
+    // The meter's members follow the last of the parts that were there before (the speculative warming's, which come
+    // after "commit": warm_queue_test.cpp), in the order serial_parts_json writes them.
     const auto parts = keys_of(j["us"]["parts"]);
     const auto commit = std::find(parts.begin(), parts.end(), "commit");
     REQUIRE(commit != parts.end());
-    REQUIRE(std::next(commit) != parts.end());
-    CHECK(*std::next(commit) == "ser_block");
+    const auto first_ser =
+        std::find_if(parts.begin(), parts.end(), [](const std::string& k) { return k.starts_with("ser_"); });
+    REQUIRE(first_ser != parts.end());
+    REQUIRE(first_ser > commit);
+    CHECK(*first_ser == "ser_block");
     CHECK(parts.back() == "ser_mark_ns");
-    for (auto it = std::next(commit); it != parts.end(); ++it) CHECK(it->starts_with("ser_"));
+    for (auto it = first_ser; it != parts.end(); ++it) CHECK(it->starts_with("ser_"));
+    for (auto it = std::next(commit); it != first_ser; ++it) CHECK_FALSE(it->starts_with("ser_"));
     for (const auto& k : parts) CHECK(std::count(parts.begin(), parts.end(), k) == 1);
     // ...and say what the block did.
     const auto& p = j["us"]["parts"];
