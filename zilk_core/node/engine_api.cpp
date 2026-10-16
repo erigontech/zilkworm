@@ -256,47 +256,76 @@ Result<Block> payload_to_block(const std::string& payload_json,
     return payload_to_block(p, parent_beacon_block_root, requests_hash, claimed_hash_out);
 }
 
+namespace {
+
+//! Hashes one engine_getBlobs call may carry: what the spec says a client must
+//! support, and where Erigon answers -38004.
+constexpr size_t kMaxBlobsRequest = 128;
+
+//! BlobAndProofV2: the blob and its cell proofs, in cell order.
+json blob_and_proofs_v2(const TxPool::BlobRef& b) {
+    json proofs = json::array();
+    for (const auto& p : b.proofs()) proofs.push_back("0x" + silkworm::to_hex(p));
+    return json{{"blob", "0x" + silkworm::to_hex(b.blob())}, {"proofs", std::move(proofs)}};
+}
+
+//! BlobAndProofV1: the blob and its blob proof.
+json blob_and_proof_v1(const TxPool::BlobRef& b) {
+    return json{{"blob", "0x" + silkworm::to_hex(b.blob())}, {"proof", "0x" + silkworm::to_hex(b.proofs()[0])}};
+}
+
+}  // namespace
+
 json EngineApi::get_blobs_passthrough(const json& id, const std::string& method,
                                       const json& params) {
-    // The response the spec wants when nothing is available: one null per
-    // requested versioned hash, which tells the CL to go to p2p. This is also
-    // the fallback for every failure below -- a passthrough that cannot reach
-    // the pool must degrade to "not here", never to an error, or it reintroduces
-    // the exact reconstruction failure it exists to remove.
-    auto nulls = [&]() -> json {
-        size_t n = (params.is_array() && !params.empty() && params[0].is_array())
-                       ? params[0].size()
-                       : 0;
-        return rpc_ok(id, json(n, json(nullptr)));
-    };
-    // From our own pool first. V1 answers per hash; V2 is all-or-nothing by
-    // spec, so a single miss falls through to the passthrough or to nulls.
-    if (pool_ != nullptr && params.is_array() && !params.empty() && params[0].is_array()) {
-        const bool v2 = method == "engine_getBlobsV2";
-        json out = json::array();
-        size_t found = 0;
-        for (const auto& hj : params[0]) {
-            auto vh = hex_hash(hj);
-            std::optional<TxPool::BlobRef> b;
-            if (vh) b = pool_->blob(*vh);
-            if (!b) {
-                out.push_back(nullptr);
-                continue;
-            }
-            ++found;
-            if (v2) {
-                // Cell proofs: the sidecar carries them one after another.
-                json proofs = json::array();
-                proofs.push_back("0x" + silkworm::to_hex(b->proof));
-                out.push_back({{"blob", "0x" + silkworm::to_hex(b->blob)}, {"proofs", std::move(proofs)}});
-            } else {
-                out.push_back({{"blob", "0x" + silkworm::to_hex(b->blob)}, {"proof", "0x" + silkworm::to_hex(b->proof)}});
-            }
-        }
-        if (found == params[0].size()) return rpc_ok(id, std::move(out));
-        if (!v2 && found > 0 && blobs_host_.empty()) return rpc_ok(id, std::move(out));
+    const bool v2 = method == "engine_getBlobsV2";
+    if (!params.is_array() || params.empty() || !params[0].is_array()) {
+        return rpc_error(id, -32602, "invalid params");
     }
-    if (blobs_host_.empty()) return nulls();
+    const json& hashes = params[0];
+    if (hashes.size() > kMaxBlobsRequest) return rpc_error(id, -38004, "too large request");
+
+    // The response the spec wants when nothing is available, which tells the CL
+    // to go to p2p. V1 answers per hash: one null for each. V2 is all or
+    // nothing: the whole result is null as soon as one blob is missing, and an
+    // array of nulls is not that -- it does not decode as the optional list of
+    // BlobAndProofV2 the CL expects, so Lighthouse failed every such answer
+    // instead of falling back. This is also the fallback for every failure
+    // below -- a passthrough that cannot reach the pool must degrade to "not
+    // here", never to an error, or it reintroduces the exact reconstruction
+    // failure it exists to remove.
+    auto nothing = [&]() -> json {
+        return rpc_ok(id, v2 ? json(nullptr) : json(hashes.size(), json(nullptr)));
+    };
+    // From our own pool first. V1 answers per hash; V2 needs every blob, so a
+    // single miss falls through to the passthrough or to null.
+    if (pool_ != nullptr) {
+        // Looked up first, encoded after: the pool shares its sidecars, and a V2
+        // miss must not have paid for megabytes of hex before it is known.
+        std::vector<std::optional<TxPool::BlobRef>> held;
+        held.reserve(hashes.size());
+        size_t found = 0;
+        for (const auto& hj : hashes) {
+            std::optional<TxPool::BlobRef> b;
+            if (const auto vh = hex_hash(hj)) b = pool_->blob(*vh);
+            // Each version answers the proofs it defines: V2 the 128 cell proofs
+            // of Osaka, V1 the one blob proof of before. A blob held with the
+            // other kind is not available to this call (Erigon answers it null
+            // for V1, and V2 must be null for "older version blobs").
+            if (b && b->cell_proofs() != v2) b.reset();
+            if (b) ++found;
+            held.push_back(std::move(b));
+        }
+        if (found == hashes.size() || (!v2 && found > 0 && blobs_host_.empty())) {
+            json out = json::array();
+            for (const auto& b : held) {
+                if (!b) out.push_back(nullptr);
+                else out.push_back(v2 ? blob_and_proofs_v2(*b) : blob_and_proof_v1(*b));
+            }
+            return rpc_ok(id, std::move(out));
+        }
+    }
+    if (blobs_host_.empty()) return nothing();
 
     const std::string token =
         jwt_sign(ByteView{blobs_jwt_.data(), blobs_jwt_.size()}, std::time(nullptr));
@@ -310,14 +339,21 @@ json EngineApi::get_blobs_passthrough(const json& id, const std::string& method,
     o.io_timeout_s = 8;
     HttpClient up{o};
     auto resp = up.post_json(fwd.dump(), token);
-    if (!resp) return nulls();
+    if (!resp) return nothing();
     json r;
     try {
         r = json::parse(*resp);
     } catch (...) {
-        return nulls();
+        return nothing();
     }
-    if (!r.is_object() || !r.contains("result")) return nulls();
+    if (!r.is_object() || !r.contains("result")) return nothing();
+    // A node that answers V2 per hash (an array with nulls in it) breaks the CL
+    // the same way: only whole entries pass.
+    if (v2 && r["result"].is_array()) {
+        for (const auto& entry : r["result"]) {
+            if (!entry.is_object()) return nothing();
+        }
+    }
     return rpc_ok(id, r["result"]);
 }
 

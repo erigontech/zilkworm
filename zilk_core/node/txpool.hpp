@@ -6,13 +6,17 @@
 // z6m has no p2p stack; transactions arrive from a feeder (see
 // docs/host-exec/txpool.md) that listens on an Erigon sentry and pushes raw
 // transactions here. The pool validates each one against the node's state
-// (chain id, signature, nonce not below the account's, balance covering the
-// worst-case cost), keeps blob sidecars so engine_getBlobs can be answered
-// locally, and hands the pipeline batches of pending transactions to
-// pre-execute between blocks -- so a block's state is already in memory when
-// its payload arrives. Consistency is by construction: every check reads the
-// same database the pipeline executes against, and every block removes what
-// it included and what it made stale.
+// (chain id, signature, the head's fork rules and block gas limit, nonce not
+// below the account's, balance covering the worst-case cost), keeps blob
+// sidecars so engine_getBlobs can be answered locally, and hands the pipeline
+// batches of pending transactions to pre-execute between blocks -- so a
+// block's state is already in memory when its payload arrives. Consistency is
+// by construction: every check reads the same database the pipeline executes
+// against, and every block removes what it included and what it made stale.
+//
+// Locking: the engine thread takes the pool's lock for every block
+// (note_block), so under it the pool only updates its maps. Decoding,
+// signature recovery and database reads all happen before it is taken.
 
 #pragma once
 
@@ -24,12 +28,16 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
+#include <span>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
 #include <evmc/evmc.hpp>
 #include <intx/intx.hpp>
 
+#include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/core/types/transaction.hpp>
 #include <zilk_core/node/host_db.hpp>
@@ -52,10 +60,36 @@ class TxPool {
         size_t max_per_sender{64};    //!< nonce gaps beyond this are dropped
         uint64_t max_age_blocks{300}; //!< entries older than this (since accepted) are dropped
         uint64_t revalidate_every{64};//!< blocks between full nonce re-checks
+        //! Bytes of blob sidecars (blobs, commitments, proofs) held across all
+        //! transactions. One blob transaction is ~0.8 MB, so the entry count
+        //! bounds nothing; beyond this the oldest blob transactions go first.
+        size_t max_sidecar_bytes{512ull << 20};
+        size_t max_blob_txs_per_sender{16};  //!< 0 = no limit
+        //! Blobs one transaction may carry: above any limit a chain z6m follows
+        //! has had (9 before Osaka, 6 per transaction since).
+        size_t max_blobs_per_tx{9};
+        //! Largest transaction accepted, as Geth's pool does (128 KiB).
+        size_t max_tx_bytes{128 * 1024};
+        //! The chain's rules, for the head's fork. Null: looked up by chain_id
+        //! among the known chains; for any other chain only the checks that do
+        //! not depend on the fork run.
+        const silkworm::ChainConfig* chain{nullptr};
     };
 
+    //! One blob is 4096 field elements of 32 bytes; a KZG commitment or proof
+    //! is a compressed G1 point; since Osaka (EIP-7594) a blob carries 128 cell
+    //! proofs instead of one blob proof (devp2p network wrapper version 1).
+    static constexpr size_t kBlobBytes = 131072;
+    static constexpr size_t kKzgBytes = 48;
+    static constexpr uint32_t kCellsPerBlob = 128;
+
+    //! As the feeder delivers it: one list per kind, flat. `proofs` holds one
+    //! proof per blob, or kCellsPerBlob per blob in blob order.
     struct Sidecar {
         std::vector<Bytes> blobs, commitments, proofs;
+        //! Set by the pool when it accepts the sidecar (1 or kCellsPerBlob);
+        //! whatever a submission says is ignored.
+        uint32_t proofs_per_blob{0};
     };
 
     struct Entry {
@@ -68,6 +102,7 @@ class TxPool {
         std::shared_ptr<const Sidecar> sidecar;  //!< blob transactions only
         uint64_t warmed_at{0};        //!< head number it was last pre-executed on
         uint64_t added_at{0};         //!< head number when accepted
+        size_t sidecar_bytes{0};      //!< what the sidecar costs against the budget
     };
 
     struct Submission {
@@ -82,13 +117,19 @@ class TxPool {
         uint64_t accepted{0}, rejected{0}, replaced{0}, included{0}, stale{0}, evicted{0}, expired{0};
         //! Rejections by reason.
         uint64_t r_decode{0}, r_chain{0}, r_sig{0}, r_nonce_low{0}, r_nonce_gap{0}, r_balance{0}, r_fee{0}, r_dup{0};
+        //! A transaction the head's rules or the pool's size limits refuse (gas
+        //! limit, intrinsic gas, blob count, size); a sidecar that does not
+        //! match its transaction; a blob transaction past its sender's limit.
+        uint64_t r_invalid{0}, r_sidecar{0}, r_limit{0};
+        size_t sidecar_bytes{0};  //!< held now
     };
 
     TxPool(const HostDb& db, Config cfg);
 
     //! Validate and add. Returns how many were accepted. A transaction already
     //! present is ignored; a higher-fee one for the same sender and nonce
-    //! replaces the old one.
+    //! replaces the old one. A blob transaction whose sidecar does not match
+    //! it is refused whole, so a bad copy cannot shadow the honest one.
     size_t add(const std::vector<Submission>& items);
 
     //! A block was committed: drop what it included and what it made stale
@@ -122,10 +163,24 @@ class TxPool {
     static constexpr uint64_t kFreshBlocks = 25;
     void mark_warmed(const std::vector<std::shared_ptr<const Entry>>& entries, uint64_t head);
 
-    //! Blob (with its commitment and proof) for a versioned hash, if the pool
-    //! holds the transaction that carries it.
+    //! A blob for a versioned hash, if the pool holds the transaction that
+    //! carries it, with its commitment and proofs. It shares the sidecar, which
+    //! never changes once accepted: nothing is copied under the pool's lock and
+    //! the answer outlives the entry.
     struct BlobRef {
-        Bytes blob, commitment, proof;
+        std::shared_ptr<const Sidecar> sidecar;
+        size_t index{0};
+        const Bytes& blob() const { return sidecar->blobs[index]; }
+        const Bytes& commitment() const { return sidecar->commitments[index]; }
+        //! kCellsPerBlob cell proofs (Osaka), or the single blob proof of a
+        //! sidecar from before it. engine_getBlobsV2 answers only the first,
+        //! V1 only the second.
+        bool cell_proofs() const noexcept { return sidecar->proofs_per_blob == kCellsPerBlob; }
+        //! This blob's proofs, in cell order.
+        std::span<const Bytes> proofs() const {
+            const size_t n = sidecar->proofs_per_blob;
+            return {sidecar->proofs.data() + index * n, n};
+        }
     };
     std::optional<BlobRef> blob(const evmc::bytes32& versioned_hash) const;
 
@@ -133,15 +188,44 @@ class TxPool {
 
     //! Persist the pool's raw transactions (and sidecars) so a restart does
     //! not start cold; load() re-validates everything against the state.
-    //! Format: records of [added_at8 LE][len4 LE][rlp][nblobs4 LE]{[len4][blob][len4][commitment][len4][proof]}*
+    //! Format: "Z6MPOOL2", then records of
+    //! [added_at8 LE][len4 LE][rlp][nblobs4 LE]
+    //!   and, when nblobs > 0, {[len4][blob][len4][commitment]}*nblobs [nproofs4]{[len4][proof]}*nproofs.
+    //! The proofs are kept as they came (1 or 128 per blob); the first layout,
+    //! with no magic, wrote one proof per blob, which for cell proofs was the
+    //! first of the first blob and nothing a CL could use: load() takes the
+    //! transactions of such a file and drops its sidecars.
     bool save(const std::filesystem::path& file) const;
     size_t load(const std::filesystem::path& file);
 
   private:
-    bool validate_(Entry& e, const HostDb::Txn& txn, std::string& why) const;
+    struct Head;
+    Head read_head_(const HostDb::Txn& txn, uint64_t number) const;
+    bool admissible_(const silkworm::Transaction& tx, const Head& head, std::string& why) const;
+    bool validate_(Entry& e, const HostDb::Txn& txn, const Head& head, std::string& why) const;
+    uint32_t sidecar_proofs_(const silkworm::Transaction& tx, const Sidecar& sc) const;
     void insert_locked_(std::shared_ptr<Entry> e);
-    void erase_locked_(const evmc::bytes32& hash);
+    //! By value: callers pass hashes that live in the very maps this erases from.
+    void erase_locked_(evmc::bytes32 hash);
     void evict_locked_();
+
+    //! The order entries leave in: oldest first, then cheapest; a sender's
+    //! higher nonces before its lower ones, so no gap is opened. Kept as an
+    //! index so that eviction and expiry cost what they remove rather than a
+    //! sort of the whole pool under the lock.
+    struct AgeKey {
+        uint64_t added_at;
+        intx::uint256 max_fee;
+        evmc::address sender;
+        uint64_t nonce;
+        evmc::bytes32 hash;
+        friend bool operator<(const AgeKey& a, const AgeKey& b) {
+            if (a.added_at != b.added_at) return a.added_at < b.added_at;
+            if (a.max_fee != b.max_fee) return a.max_fee < b.max_fee;
+            if (a.sender != b.sender) return a.sender < b.sender;
+            return a.nonce > b.nonce;
+        }
+    };
 
     const HostDb& db_;
     Config cfg_;
@@ -151,8 +235,12 @@ class TxPool {
     std::map<evmc::address, std::map<uint64_t, evmc::bytes32>> by_sender_;
     //! versioned blob hash -> (tx hash, index into the sidecar).
     std::unordered_map<evmc::bytes32, std::pair<evmc::bytes32, size_t>, Bytes32Hash> blobs_;
+    std::set<AgeKey> by_age_;       //!< every entry
+    std::set<AgeKey> blob_by_age_;  //!< those carrying a sidecar
+    size_t sidecar_bytes_{0};
     std::vector<evmc::address> sweep_senders_;
     uint64_t last_full_sweep_{0};
+    uint64_t swept_head_{0};  //!< the newest head a sweep has read
     Stats stats_{};
 };
 
