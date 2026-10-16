@@ -121,6 +121,9 @@ std::string DiffApi::handle(std::string_view body) {
         return rpc_error(nullptr, -32700, "parse error").dump();
     }
 
+    const bool in_batch = req.is_array();
+    uint64_t batch_witness_bytes = 0;  // witness bytes this request has been answered with
+
     auto one = [&](const json& r) -> json {
         const json id = r.contains("id") ? r["id"] : json(nullptr);
         if (!r.is_object() || !r.contains("method") || !r["method"].is_string()) {
@@ -177,12 +180,30 @@ std::string DiffApi::handle(std::string_view body) {
             const auto n = params.is_array() && !params.empty() ? want_u64(params[0])
                                                                 : std::nullopt;
             if (!n) return rpc_error(id, -32602, "invalid params");
-            const auto w = witness_source_(*n);
-            // Null, not an error, when the block is not retained: that is the
-            // normal answer for a block that rolled out or never landed.
-            if (!w) return rpc_ok(id, nullptr);
-            const std::string hex = silkworm::to_hex(silkworm::ByteView{w->data(), w->size()});
-            return rpc_ok(id, json{{"block", *n}, {"bytes", w->size()}, {"witness", "0x" + hex}});
+            // Checked before the fetch, so a refused call costs nothing: the
+            // budget is what makes a long batch of these cheap to answer. The
+            // first call is always answered, as it would be outside a batch.
+            if (in_batch && batch_witness_bytes != 0 && batch_witness_bytes >= cfg_.max_batch_witness_bytes) {
+                return rpc_error(id, -32005, "batch witness budget spent: use GET /witness/<n>");
+            }
+            try {
+                std::optional<WitnessBlock> block;
+                const auto w = servable_witness(*n, block);
+                // Null, not an error, when the block is not retained: that is the
+                // normal answer for a block that rolled out or never landed.
+                if (!w) return rpc_ok(id, nullptr);
+                batch_witness_bytes += w->size();
+                json result = json::object();
+                result["block"] = *n;
+                // Which block the bytes are for: two branches have a witness at
+                // the same height, and a caller that holds a hash can tell them apart.
+                if (block) result["hash"] = hex_of(block->hash);
+                result["bytes"] = w->size();
+                result["witness"] = silkworm::to_hex(silkworm::ByteView{w->data(), w->size()}, true);
+                return rpc_ok(id, std::move(result));
+            } catch (const std::exception&) {
+                return rpc_error(id, -32603, "witness unavailable");
+            }
         }
         if (m == "z6m_stateDiffRange") {
             auto txn = db_.begin_read();
@@ -332,7 +353,7 @@ std::string DiffApi::handle(std::string_view body) {
         return rpc_error(id, -32601, "method not found: " + m);
     };
 
-    if (req.is_array()) {
+    if (in_batch) {
         if (req.empty()) return rpc_error(nullptr, -32600, "invalid request").dump();
         json out = json::array();
         for (const auto& r : req) out.push_back(one(r));
@@ -341,16 +362,46 @@ std::string DiffApi::handle(std::string_view body) {
     return one(req).dump();
 }
 
+std::optional<Bytes> DiffApi::servable_witness(uint64_t n, std::optional<WitnessBlock>& block) const {
+    auto w = witness_source_(n);
+    if (!w) return std::nullopt;
+    // Not a witness for the block asked for, or for a block the database does not
+    // have canonical: the answer is "not retained", however the source came by it.
+    block = witness_block(ByteView{w->data(), w->size()});
+    if (block && (block->number != n || !on_canonical_chain(n, *block))) return std::nullopt;
+    return w;
+}
+
+bool DiffApi::on_canonical_chain(uint64_t n, const WitnessBlock& block) const {
+    auto txn = db_.begin_read();
+    if (!txn) {
+        sys_println("{\"diff_api\":\"witness check: database unavailable\"}");
+        return false;
+    }
+    const Meta meta = db_.get_meta(*txn);
+    if (n > meta.head) return n == meta.head + 1 && block.parent_hash == meta.head_hash;
+    // No canonical row (older than the retention window) is not a contradiction.
+    const auto canonical = db_.get_canonical(*txn, n);
+    return !canonical || *canonical == block.hash;
+}
+
 std::optional<GetReply> DiffApi::get(std::string_view target) {
     constexpr std::string_view kWitness = "/witness/";
     if (!witness_source_ || !target.starts_with(kWitness)) return std::nullopt;
-    // Parsed as the JSON-RPC param is: decimal, or 0x-prefixed hex.
-    const auto n = want_u64(json(std::string{target.substr(kWitness.size())}));
-    if (!n) return std::nullopt;
-    const auto w = witness_source_(*n);
-    if (!w) return std::nullopt;
-    return GetReply{"application/octet-stream",
-                    std::string{reinterpret_cast<const char*>(w->data()), w->size()}};
+    // The server does not guard this route: an allocation for a ~10 MB body that
+    // throws must end as a 404, not take the node with it.
+    try {
+        // Parsed as the JSON-RPC param is: decimal, or 0x-prefixed hex.
+        const auto n = want_u64(json(std::string{target.substr(kWitness.size())}));
+        if (!n) return std::nullopt;
+        std::optional<WitnessBlock> block;
+        const auto w = servable_witness(*n, block);
+        if (!w) return std::nullopt;
+        return GetReply{"application/octet-stream",
+                        std::string{reinterpret_cast<const char*>(w->data()), w->size()}};
+    } catch (...) {
+        return std::nullopt;
+    }
 }
 
 }  // namespace zilkworm::host

@@ -22,6 +22,7 @@
 #include <zilk_core/core/types/eip_7685_requests.hpp>
 #include <zilk_core/node/http_client.hpp>
 #include <zilk_core/node/jwt.hpp>
+#include <zilk_core/node/witness_store.hpp>
 #include <zilk_core/print.hpp>
 
 namespace zilkworm::host {
@@ -366,6 +367,12 @@ Result<void> EngineApi::unwind_nolock(uint64_t block) {
     if (!txn) return std::unexpected(txn.error());
     if (auto r = db_.unwind_to(*txn, block); !r) return r;
     if (auto r = txn->commit(); !r) return std::unexpected(r.error());
+    // The blocks above `block` are off the canonical chain. Their witnesses
+    // describe a branch that is gone, and must not be served for those heights
+    // (nor outlive a restart, nor be found first once the new branch's blocks are
+    // stored beside them). Every path that rolls the chain back comes through
+    // here: a payload on a shallow fork, and the catch-up thread's reconcile.
+    WitnessStore::unwound_to(block);
     pipe_.refresh_head();
     return {};
 }
