@@ -227,3 +227,16 @@ are fewer cold reads per block (caches) and fewer device writes (fewer fold/GC
 episodes, if volume triggers them: ~3.3 GB was written between episodes); the
 real fix is a drive with DRAM or TLC. The witness self-check's 10 MB per block
 moved to tmpfs.
+
+## Continuing the loop (2026-10-16): tail first, Sonnet subagents drafting
+
+From here every window is long (200 blocks, ~40 minutes, 8 skipped after a
+restart) and summarized with p50/p90/p99 and the stall share
+(`window4.py`), plus microsecond phases and major faults per phase
+(`window5.py`, from the new log fields). Subagents build in tmpfs during a
+window, or not at all.
+
+| # | change | result (200 blocks) | note |
+|---|---|---|---|
+| 34 | the review fixes (`729155c1`..`27e211eb`); witness log written back and dropped from the page cache per record, and moved to the SATA drive (`--witness-dir`, `d8bec3c3`) | measured together with 35 | first post-fix window (163 ms p50) was taken while five drafters compiled and linked against the node's drive and page cache; discarded |
+| 35 | instrumentation: microsecond phases and major faults per phase on every VALID line (`9095c17a`); witness assembled in one buffer (`707ab532`, byte-identical); ancestors kept across blocks with their hashes, workers take block hashes (`fdd67d82`) | p50 **91** (clean **78**), p90 471, p99 4,997 at 26.6 M gas, 3.26 ms per M gas; 22 % stalled. witness **5.8** (was 9), serial pass 17.6, fold 13.1, speculation 27.7, prefetch 14.8 (join on the workers' path warming 11.1); **teardown 3.8 ms on the VALID path**; untimed 0.07 ms (the old "other ~9 ms" was millisecond truncation). Cold reads (major faults) p50 1,296: speculation 935, serial 171, prefetch 78 (p90 2,544) | self-check 210/210; no fallbacks |
