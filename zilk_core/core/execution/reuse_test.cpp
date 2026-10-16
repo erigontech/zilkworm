@@ -1,0 +1,1566 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Reuse of speculative executions (docs/host-exec/speed-loop.md, rows 19-33), end to end.
+//
+// A speculative worker executes a transaction against the parent state and records everything it
+// observed (TxCapture). The serial pass applies that capture instead of executing the transaction
+// when every observation still holds (ExecutionProcessor::capture_holds). That is sound only if
+// "every answer is the same" implies "the same execution", and the witness is complete only if
+// replaying the observations asks the state for everything the execution would have asked. Nothing
+// downstream can tell: the state root and the receipts root see results, and no root depends on a
+// key that was read and not witnessed. So the executions are compared directly.
+//
+// For one block the test runs
+//   plain  execute_block without reuse: the reference;
+//   reuse  workers speculate the transactions on copies of the parent state (each with its own
+//          state and VM, so its own code-analysis cache, as in the node; which transactions share a
+//          worker is chosen by the case), then execute_block with ReuseTable::Mode::kApply;
+// over an in-memory HostBackend, and requires that the reuse run
+//   - ends in the same result with the same receipts (the header is sealed with the plain run's
+//     gas used, receipts root and bloom, so execute_block checks them itself),
+//   - ends in the same state,
+//   - asked the recorder for everything the plain run asked it for: accounts, absent accounts,
+//     slots and code. The directed cases require the very same set. In general asking for more is
+//     allowed (probing a capture that then conflicts may read what the real execution does not),
+//     so the random campaign requires only that nothing is missing.
+// Shadow mode (kShadow) runs over the same captures and must report no mismatch.
+//
+// Directed cases pin what the speed-loop review found (a CREATE in a frame that reverts reads the
+// creator's nonce; the per-VM analysis cache hides code reads) and the rules capture_holds rests on
+// (the beneficiary's balance is a delta unless observed, value thresholds, an account created or
+// funded earlier in the block). A seeded random campaign, ported from the reviewer's generator, covers
+// the rest; the pinned blocks of it failed before those fixes. On the code as it was before them
+// (without the nonce and code-read observations, and without the read-set comparison of shadow mode)
+// the directed cases for them and the pinned blocks fail, which is what they are for.
+//
+// Only the public interface of ExecutionProcessor is used, so what is tested is what the node runs.
+//
+// Run: zilkworm.tests "[reuse]"  (the directed cases alone: "[directed]", the random blocks: "[campaign]").
+// The campaign is sized to run in a few seconds; a longer one is a bigger `count` in its table.
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <initializer_list>
+#include <map>
+#include <memory>
+#include <optional>
+#include <random>
+#include <set>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <evmc/evmc.hpp>
+#include <intx/intx.hpp>
+
+#include <zilk_core/core/chain/config.hpp>
+#include <zilk_core/core/common/empty_hashes.hpp>
+#include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/execution/processor.hpp>
+#include <zilk_core/core/execution/tx_capture.hpp>
+#include <zilk_core/core/protocol/rule_set.hpp>
+#include <zilk_core/core/protocol/validation.hpp>
+#include <zilk_core/core/state_zz/direct_state.hpp>
+#include <zilk_core/core/state_zz/host_backend.hpp>
+#include <zilk_core/core/trie/vector_root.hpp>
+#include <zilk_core/core/types/address.hpp>
+#include <zilk_core/core/types/block.hpp>
+#include <zilk_core/core/types/receipt.hpp>
+#include <zilk_core/core/types/transaction.hpp>
+
+namespace {
+
+using evmc::address;
+using evmc::bytes32;
+using intx::uint256;
+using silkworm::Block;
+using silkworm::Bytes;
+using silkworm::ByteView;
+using silkworm::ExecutionProcessor;
+using silkworm::Receipt;
+using silkworm::ReuseTable;
+using silkworm::Transaction;
+using silkworm::TxCapture;
+using silkworm::ValidationResult;
+using zilkworm::DirectState;
+using Mode = ReuseTable::Mode;
+using namespace evmc::literals;
+
+// Mainnet configuration: Osaka (after BPO2) from kOsaka; Cancun, before Prague (no EIP-7702), at kCancun.
+constexpr uint64_t kOsaka = 1'770'000'000;
+constexpr uint64_t kCancun = 1'720'000'000;
+constexpr uint64_t kBlockNumber = 25'000'000;
+constexpr uint64_t kBaseFee = 1'000'000'000;
+
+constexpr address addr_of(uint8_t n) noexcept {
+    address a{};
+    a.bytes[0] = 0x10;
+    a.bytes[18] = 0x77;
+    a.bytes[19] = n;
+    return a;
+}
+
+bytes32 word(uint64_t v) {
+    bytes32 w{};
+    for (size_t i = 0; i < 8; ++i) w.bytes[31 - i] = static_cast<uint8_t>(v >> (8 * i));
+    return w;
+}
+
+//! The last bytes only: the test addresses differ there, and a message stays readable.
+std::string hex(const address& a) { return "..." + silkworm::to_hex(ByteView{a.bytes + 16, 4}); }
+std::string hex(const bytes32& b) { return "..." + silkworm::to_hex(ByteView{b.bytes + 28, 4}); }
+
+uint256 rich() { return uint256{1'000'000'000'000'000'000ull} * 1000; }
+
+bytes32 code_hash_of(const Bytes& code) {
+    if (code.empty()) return silkworm::kEmptyHash;
+    return std::bit_cast<bytes32>(silkworm::keccak256(code));
+}
+
+// ---- a tiny assembler ------------------------------------------------------------------------
+
+enum Op : uint8_t {
+    STOP = 0x00, ADD = 0x01, SUB = 0x03, DIV = 0x04, LT = 0x10, GT = 0x11, EQ = 0x14, ISZERO = 0x15,
+    ADDRESS = 0x30, BALANCE = 0x31, CALLVALUE = 0x34, CALLDATALOAD = 0x35, CALLDATASIZE = 0x36,
+    EXTCODESIZE = 0x3b, RETURNDATASIZE = 0x3d, RETURNDATACOPY = 0x3e, EXTCODEHASH = 0x3f,
+    COINBASE = 0x41, TIMESTAMP = 0x42, NUMBER = 0x43, SELFBALANCE = 0x47,
+    POP = 0x50, MLOAD = 0x51, MSTORE = 0x52, MSTORE8 = 0x53, SLOAD = 0x54, SSTORE = 0x55,
+    JUMP = 0x56, JUMPI = 0x57, GAS = 0x5a, JUMPDEST = 0x5b, TLOAD = 0x5c, TSTORE = 0x5d,
+    PUSH20 = 0x73, PUSH32 = 0x7f, DUP1 = 0x80, SWAP1 = 0x90, LOG1 = 0xa1,
+    CREATE = 0xf0, CALL = 0xf1, CALLCODE = 0xf2, RETURN = 0xf3, DELEGATECALL = 0xf4, CREATE2 = 0xf5,
+    STATICCALL = 0xfa, REVERT = 0xfd, SELFDESTRUCT = 0xff,
+};
+
+class Asm {
+  public:
+    using Label = size_t;
+
+    Asm& op(uint8_t o) {
+        code_.push_back(o);
+        return *this;
+    }
+    //! The shortest PUSH1..PUSH8 that holds `v`.
+    Asm& push(uint64_t v) {
+        uint8_t n = 1;
+        for (uint64_t t = v >> 8; t != 0; t >>= 8) ++n;
+        code_.push_back(static_cast<uint8_t>(0x5f + n));
+        for (uint8_t i = n; i > 0; --i) code_.push_back(static_cast<uint8_t>(v >> (8 * (i - 1))));
+        return *this;
+    }
+    Asm& push_addr(const address& a) {
+        code_.push_back(PUSH20);
+        code_.insert(code_.end(), a.bytes, a.bytes + sizeof a.bytes);
+        return *this;
+    }
+    //! memory[at..) = `data`, a PUSH32 and an MSTORE per word (left-aligned in it).
+    Asm& mstore_bytes(const Bytes& data, uint64_t at) {
+        for (size_t i = 0; i < data.size(); i += 32) {
+            std::array<uint8_t, 32> w{};
+            std::memcpy(w.data(), data.data() + i, std::min<size_t>(32, data.size() - i));
+            code_.push_back(PUSH32);
+            code_.insert(code_.end(), w.begin(), w.end());
+            push(at + i);
+            op(MSTORE);
+        }
+        return *this;
+    }
+    //! CALL(GAS, to, value, no input, no output): the success flag stays on the stack.
+    Asm& call_to(const address& to, uint64_t value) {
+        push(0).push(0).push(0).push(0).push(value).push_addr(to);
+        return op(GAS).op(CALL);
+    }
+
+    Label label() {
+        targets_.push_back(0);
+        return targets_.size() - 1;
+    }
+    //! Marks the position of `l` with a JUMPDEST.
+    Asm& place(Label l) {
+        targets_[l] = code_.size();
+        return op(JUMPDEST);
+    }
+    Asm& jump(Label l) { return jump_op(l, JUMP); }
+    Asm& jumpi(Label l) { return jump_op(l, JUMPI); }
+
+    Bytes build() const {
+        Bytes out = code_;
+        for (const auto& [at, l] : fixups_) {
+            out[at] = static_cast<uint8_t>(targets_[l] >> 8);
+            out[at + 1] = static_cast<uint8_t>(targets_[l]);
+        }
+        return out;
+    }
+
+  private:
+    Asm& jump_op(Label l, Op o) {
+        code_.push_back(0x61);  // PUSH2
+        fixups_.emplace_back(code_.size(), l);
+        code_.push_back(0);
+        code_.push_back(0);
+        return op(o);
+    }
+    Bytes code_;
+    std::vector<size_t> targets_;
+    std::vector<std::pair<size_t, Label>> fixups_;
+};
+
+Bytes bytes_of(std::initializer_list<uint8_t> l) { return Bytes{l.begin(), l.size()}; }
+
+// ---- the state under test --------------------------------------------------------------------
+
+struct Acct {
+    uint64_t nonce{0};
+    uint256 balance{0};
+    Bytes code;
+    std::map<bytes32, bytes32> storage;
+};
+using World = std::map<address, Acct>;
+
+Acct eoa(uint256 balance, uint64_t nonce = 0) { return Acct{.nonce = nonce, .balance = balance}; }
+Acct contract(Bytes code, uint256 balance = 0, uint64_t nonce = 1) {
+    return Acct{.nonce = nonce, .balance = balance, .code = std::move(code)};
+}
+//! An EIP-7702 delegated account.
+Acct delegated_to(const address& target, uint256 balance = 0) {
+    Bytes designator(23, uint8_t{0});  // 0xef0100 || address
+    designator[0] = 0xef;
+    designator[1] = 0x01;
+    std::memcpy(designator.data() + 3, target.bytes, sizeof target.bytes);
+    return contract(std::move(designator), balance);
+}
+
+//! The parent state, as the node's HostDb serves it: what the witness blob would have held.
+class MemBackend final : public zilkworm::HostBackend {
+  public:
+    explicit MemBackend(const World& world) : world_{world} {
+        for (const auto& [a, acct] : world_) {
+            if (!acct.code.empty()) codes_.emplace(code_hash_of(acct.code), &acct.code);
+        }
+    }
+    bool get_account(const address& a, zilkworm::Account& out) const noexcept override {
+        const auto it = world_.find(a);
+        if (it == world_.end()) return false;
+        out = {};
+        std::memcpy(out.addr, a.bytes, sizeof a.bytes);
+        out.nonce = it->second.nonce;
+        std::memcpy(out.balance, &it->second.balance, sizeof out.balance);  // native-endian, as in AccountRow::to_pod
+        const bytes32 ch = code_hash_of(it->second.code);
+        std::memcpy(out.code_hash, ch.bytes, sizeof ch.bytes);
+        std::memcpy(out.storage_root, silkworm::kEmptyRoot.bytes, sizeof out.storage_root);  // no root is computed here
+        return true;
+    }
+    bool get_storage(const address& a, const bytes32& key, bytes32& out) const noexcept override {
+        const auto it = world_.find(a);
+        if (it == world_.end()) return false;
+        const auto s = it->second.storage.find(key);
+        if (s == it->second.storage.end()) return false;
+        out = s->second;
+        return true;
+    }
+    ByteView get_code(const bytes32& hash) const noexcept override {
+        const auto it = codes_.find(hash);
+        return it == codes_.end() ? ByteView{} : ByteView{it->second->data(), it->second->size()};
+    }
+    std::optional<ByteView> get_node(const bytes32&) const noexcept override { return std::nullopt; }
+
+  private:
+    const World& world_;
+    std::map<bytes32, const Bytes*> codes_;
+};
+
+//! What an execution asked its backend for: the witness it leaves.
+struct ReadSet final : zilkworm::WitnessSink {
+    std::set<address> accounts;  // present
+    std::set<address> absent;    // asked for, not there
+    std::set<std::pair<address, bytes32>> slots;
+    std::set<bytes32> codes;  // by code hash
+
+    void note_account(const address& a, const zilkworm::Account&) noexcept override { accounts.insert(a); }
+    void note_absent_account(const address& a) noexcept override { absent.insert(a); }
+    void note_storage(const address& a, const bytes32& key, const bytes32&) noexcept override { slots.emplace(a, key); }
+    void note_code(const bytes32& hash, ByteView) noexcept override { codes.insert(hash); }
+    void note_node(const bytes32&, ByteView) noexcept override {}
+};
+
+//! One execution environment: a DirectState over the backend, recording into its own ReadSet.
+class Env {
+  public:
+    explicit Env(const MemBackend& backend)
+        : blob_{DirectState::build_blob_from_accounts({}, {}, {})},
+          state_{std::span<uint8_t>{blob_.data(), blob_.size()}} {
+        REQUIRE(state_.sanitize());
+        state_.attach_host(backend, reads_);
+    }
+    Env(const Env&) = delete;
+    Env& operator=(const Env&) = delete;
+
+    DirectState& state() noexcept { return state_; }
+    const ReadSet& reads() const noexcept { return reads_; }
+
+  private:
+    ReadSet reads_;
+    std::vector<uint8_t> blob_;
+    DirectState state_;
+};
+
+// ---- a block, and the workers that speculate it ----------------------------------------------
+
+struct Scenario {
+    std::string name;
+    World parent;
+    address coinbase{addr_of(2)};
+    uint64_t timestamp{kOsaka};
+    std::vector<Transaction> txs;
+    std::vector<size_t> worker;  // the speculative worker (own state, own VM) that runs each transaction
+
+    struct Call {
+        address from;
+        std::optional<address> to;  // empty: a contract creation
+        uint64_t value{0};
+        Bytes data;
+        uint64_t gas_limit{1'000'000};
+        uint64_t priority_fee{1'000'000'000};  // wei per gas
+        size_t worker{0};
+    };
+
+    //! Appends a transaction; its nonce follows the sender's earlier ones in the block.
+    Scenario& add(const Call& c) {
+        const auto it = parent.find(c.from);
+        auto [slot, fresh] = next_nonce_.try_emplace(c.from, it == parent.end() ? 0 : it->second.nonce);
+        Transaction t{};
+        t.type = silkworm::TransactionType::kDynamicFee;
+        t.chain_id = uint256{1};
+        t.nonce = slot->second++;
+        t.max_priority_fee_per_gas = uint256{c.priority_fee};
+        t.max_fee_per_gas = uint256{kBaseFee + c.priority_fee};
+        t.gas_limit = c.gas_limit;
+        t.to = c.to;
+        t.value = uint256{c.value};
+        t.data = c.data;
+        t.set_sender(c.from);
+        txs.push_back(std::move(t));
+        worker.push_back(c.worker);
+        return *this;
+    }
+
+  private:
+    std::map<address, uint64_t> next_nonce_;
+};
+
+//! What the header of a block says about its outcome, from the plain run's receipts.
+struct Seal {
+    uint64_t gas_used{0};
+    bytes32 receipts_root{};
+    silkworm::Bloom bloom{};
+};
+
+Seal seal_of(const std::vector<Receipt>& receipts) {
+    Seal s;
+    s.gas_used = receipts.empty() ? 0 : receipts.back().cumulative_gas_used;
+    constexpr auto kEncoder = [](Bytes& to, const Receipt& r) { silkworm::rlp::encode(to, r); };
+    s.receipts_root = silkworm::trie::root_hash(receipts, kEncoder);
+    for (const auto& r : receipts) silkworm::join(s.bloom, r.bloom);
+    return s;
+}
+
+Block make_block(const Scenario& sc, const Seal& seal) {
+    Block block{};
+    auto& h = block.header;
+    h.number = kBlockNumber;
+    h.timestamp = sc.timestamp;
+    h.gas_limit = 60'000'000;
+    h.gas_used = seal.gas_used;
+    h.receipts_root = seal.receipts_root;
+    h.logs_bloom = seal.bloom;
+    h.beneficiary = sc.coinbase;
+    h.base_fee_per_gas = uint256{kBaseFee};
+    h.blob_gas_used = 0;
+    h.excess_blob_gas = 0;
+    h.parent_beacon_block_root = word(0xbeac0);
+    block.transactions = sc.txs;
+    return block;
+}
+
+struct Run {
+    ValidationResult err{ValidationResult::kOk};
+    std::vector<Receipt> receipts;
+    std::unique_ptr<Env> env;
+};
+
+Run run_block(const MemBackend& backend, const Block& block, silkworm::protocol::RuleSet& rules, ReuseTable* reuse) {
+    Run run;
+    run.env = std::make_unique<Env>(backend);
+    ExecutionProcessor proc{block, rules, run.env->state(), silkworm::kMainnetConfig};
+    if (reuse != nullptr) proc.set_reuse(reuse);
+    run.err = proc.execute_block(run.receipts);
+    return run;
+}
+
+using Captures = std::vector<std::optional<TxCapture>>;
+
+//! What the workers record: each runs its transactions in block order on its own state and VM,
+//! none of them sees what the others do, and none runs the block-start system calls.
+Captures speculate(const MemBackend& backend, const Scenario& sc, const Block& block, silkworm::protocol::RuleSet& rules) {
+    struct Worker {
+        std::unique_ptr<Env> env;
+        std::unique_ptr<ExecutionProcessor> proc;
+    };
+    std::vector<Worker> workers(sc.worker.empty() ? 0 : *std::max_element(sc.worker.begin(), sc.worker.end()) + 1);
+    Captures out(sc.txs.size());
+    for (size_t i = 0; i < sc.txs.size(); ++i) {
+        Worker& w = workers[sc.worker[i]];
+        if (!w.env) {
+            w.env = std::make_unique<Env>(backend);
+            w.proc = std::make_unique<ExecutionProcessor>(block, rules, w.env->state(), silkworm::kMainnetConfig);
+        }
+        // execute_transaction requires a valid transaction (evmone asserts it in debug builds). A
+        // sender that an earlier transaction of another worker funds is not valid here, yet: it is
+        // left to the serial pass.
+        if (silkworm::protocol::validate_transaction(sc.txs[i], w.env->state(), block.header.gas_limit) !=
+            ValidationResult::kOk) {
+            continue;
+        }
+        TxCapture cap;
+        Receipt scratch;
+        w.proc->set_capture(&cap);
+        w.proc->execute_transaction(sc.txs[i], scratch);
+        out[i] = std::move(cap);
+    }
+    return out;
+}
+
+std::unique_ptr<ReuseTable> table_of(const Captures& caps, Mode mode, bool general_deltas) {
+    auto table = std::make_unique<ReuseTable>(caps.size(), mode);
+    table->general_deltas = general_deltas;
+    for (size_t i = 0; i < caps.size(); ++i) {
+        if (!caps[i]) continue;
+        table->slot(i) = *caps[i];
+        table->publish(i);
+    }
+    return table;
+}
+
+// ---- the comparison --------------------------------------------------------------------------
+
+class Problems {
+  public:
+    void add(const std::string& what) {
+        if (++count_ <= kMax) text_ += "\n  - " + what;
+    }
+    std::string str() const { return count_ > kMax ? text_ + "\n  ... and " + std::to_string(count_ - kMax) + " more" : text_; }
+    bool empty() const noexcept { return count_ == 0; }
+
+  private:
+    static constexpr size_t kMax = 8;
+    size_t count_{0};
+    std::string text_;
+};
+
+void compare_receipts(const std::vector<Receipt>& want, const std::vector<Receipt>& got, Problems& out) {
+    if (want.size() != got.size()) {
+        out.add("receipt count " + std::to_string(got.size()) + ", plain " + std::to_string(want.size()));
+        return;
+    }
+    for (size_t i = 0; i < want.size(); ++i) {
+        const Receipt& a = want[i];
+        const Receipt& b = got[i];
+        const std::string at = "receipt " + std::to_string(i) + ": ";
+        if (a.type != b.type) out.add(at + "type");
+        if (a.success != b.success) out.add(at + "status " + std::to_string(b.success) + ", plain " + std::to_string(a.success));
+        if (a.cumulative_gas_used != b.cumulative_gas_used) {
+            out.add(at + "cumulative gas " + std::to_string(b.cumulative_gas_used) + ", plain " + std::to_string(a.cumulative_gas_used));
+        }
+        if (a.bloom != b.bloom) out.add(at + "bloom");
+        if (a.logs.size() != b.logs.size()) {
+            out.add(at + std::to_string(b.logs.size()) + " logs, plain " + std::to_string(a.logs.size()));
+            continue;
+        }
+        for (size_t k = 0; k < a.logs.size(); ++k) {
+            if (a.logs[k].address != b.logs[k].address || a.logs[k].topics != b.logs[k].topics || a.logs[k].data != b.logs[k].data) {
+                out.add(at + "log " + std::to_string(k));
+            }
+        }
+    }
+}
+
+//! The keys `a` was asked for and `b` was not.
+std::vector<std::string> reads_only_in(const ReadSet& a, const ReadSet& b) {
+    std::vector<std::string> out;
+    for (const auto& x : a.accounts) {
+        if (!b.accounts.contains(x)) out.push_back("account " + hex(x));
+    }
+    for (const auto& x : a.absent) {
+        if (!b.absent.contains(x)) out.push_back("the absence of account " + hex(x));
+    }
+    for (const auto& x : a.slots) {
+        if (!b.slots.contains(x)) out.push_back("slot " + hex(x.first) + ":" + hex(x.second));
+    }
+    for (const auto& x : a.codes) {
+        if (!b.codes.contains(x)) out.push_back("code " + hex(x));
+    }
+    return out;
+}
+
+void compare_states(DirectState& want, DirectState& got, const std::set<address>& addrs, const std::set<bytes32>& keys,
+                    Problems& out) {
+    for (const auto& a : addrs) {
+        const auto* pw = want.read_account(a);
+        const auto* pg = got.read_account(a);
+        if ((pw == nullptr) != (pg == nullptr)) {
+            out.add("account " + hex(a) + (pg != nullptr ? " exists, plain: not" : " is gone, plain: exists"));
+            continue;
+        }
+        if (pw == nullptr) continue;
+        uint256 bw, bg;
+        std::memcpy(&bw, pw->balance, sizeof pw->balance);
+        std::memcpy(&bg, pg->balance, sizeof pg->balance);
+        if (bw != bg) out.add("balance of " + hex(a) + " " + intx::to_string(bg) + ", plain " + intx::to_string(bw));
+        if (pw->nonce != pg->nonce) {
+            out.add("nonce of " + hex(a) + " " + std::to_string(pg->nonce) + ", plain " + std::to_string(pw->nonce));
+        }
+        if (std::memcmp(pw->code_hash, pg->code_hash, sizeof pw->code_hash) != 0) out.add("code of " + hex(a));
+        for (const auto& k : keys) {
+            const bytes32 vw = want.read_storage(a, k);
+            const bytes32 vg = got.read_storage(a, k);
+            if (vw != vg) out.add("slot " + hex(a) + ":" + hex(k) + " " + hex(vg) + ", plain " + hex(vw));
+        }
+    }
+}
+
+struct Verdict {
+    bool skipped{false};   // the plain run rejected one of the block's own transactions: not a block to compare
+    std::string problems;  // empty: the reuse run is indistinguishable from the plain one
+    std::string extra_reads;  // what the reuse run read and the plain run did not: no problem in itself
+    ReuseTable::Stats stats;
+};
+
+//! One serial pass over the captures: its mode, and what is done to the captures first.
+struct Pass {
+    Mode mode{Mode::kApply};
+    bool general_deltas{true};  // --reuse-deltas
+    std::function<void(Captures&)> tamper;  // the self-tests break a capture here
+};
+
+//! The result of a block whose every transaction ran (what is left to fail is the sealing of an
+//! unsealed header).
+bool ran_every_transaction(ValidationResult e) {
+    return e == ValidationResult::kOk || e == ValidationResult::kWrongBlockGas || e == ValidationResult::kWrongReceiptsRoot ||
+           e == ValidationResult::kWrongLogsBloom;
+}
+
+std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& passes) {
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    REQUIRE(rules != nullptr);
+    std::vector<Verdict> verdicts(passes.size());
+
+    // The reference. Its header is not sealed yet, so it fails the checks that follow the transactions.
+    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr);
+    if (!ran_every_transaction(plain.err)) {
+        for (auto& v : verdicts) {
+            v.skipped = true;
+            v.problems = "the plain run rejects the block: ValidationResult " + std::to_string(static_cast<int>(plain.err));
+        }
+        return verdicts;
+    }
+    // The recorder is snapshotted before anything reads the state to compare it.
+    const ReadSet plain_reads = plain.env->reads();
+    const Block block = make_block(sc, seal_of(plain.receipts));
+    const Captures captured = speculate(backend, sc, block, *rules);
+
+    for (size_t p = 0; p < passes.size(); ++p) {
+        Captures caps = captured;
+        if (passes[p].tamper) passes[p].tamper(caps);
+        const auto table = table_of(caps, passes[p].mode, passes[p].general_deltas);
+        Run run = run_block(backend, block, *rules, table.get());
+        verdicts[p].stats = table->stats;
+
+        Problems out;
+        if (run.err != ValidationResult::kOk) {
+            out.add("the reuse run ends with ValidationResult " + std::to_string(static_cast<int>(run.err)) +
+                    ", though the block is sealed with the plain run's outcome");
+        }
+        compare_receipts(plain.receipts, run.receipts, out);
+        const ReadSet reuse_reads = run.env->reads();
+        for (const auto& k : reads_only_in(plain_reads, reuse_reads)) out.add("witness lacks " + k);
+        for (const auto& k : reads_only_in(reuse_reads, plain_reads)) verdicts[p].extra_reads += (verdicts[p].extra_reads.empty() ? "" : ", ") + k;
+
+        std::set<address> addrs{sc.coinbase};
+        std::set<bytes32> keys;
+        for (const auto& [a, acct] : sc.parent) {
+            addrs.insert(a);
+            for (const auto& [k, v] : acct.storage) keys.insert(k);
+        }
+        for (const ReadSet* r : {&plain_reads, &reuse_reads}) {
+            addrs.insert(r->accounts.begin(), r->accounts.end());
+            addrs.insert(r->absent.begin(), r->absent.end());
+            for (const auto& s : r->slots) keys.insert(s.second);
+        }
+        for (uint64_t k = 0; k <= 8; ++k) keys.insert(word(k));
+        compare_states(plain.env->state(), run.env->state(), addrs, keys, out);
+
+        if (passes[p].mode == Mode::kShadow && table->stats.mismatch != 0) {
+            out.add("shadow mode reports " + std::to_string(table->stats.mismatch) + " mismatch(es): " + table->stats.first_mismatch);
+        }
+        verdicts[p].problems = out.str();
+    }
+    return verdicts;
+}
+
+Verdict check(const Scenario& sc, Pass pass = {}) { return check_all(sc, {std::move(pass)}).front(); }
+
+//! Removes the code read of `callee` from the capture of transaction `tx`: what the analysis cache did.
+void drop_code_read(Captures& caps, size_t tx, const address& callee) {
+    if (caps[tx]) std::erase(caps[tx]->codes, callee);
+}
+
+//! What a case expects of the table's statistics: how many captures there were, how many were
+//! applied (or, in shadow mode, validated and executed anyway) and how many conflicted.
+struct Expect {
+    uint32_t ready;
+    uint32_t applied;
+    uint32_t conflict;
+};
+
+//! Which observation failed, for a message ("A:<addr>:<field>" or "S:<addr>", see ReuseTable::Stats).
+std::string conflicts_of(const ReuseTable::Stats& stats) {
+    std::string out;
+    for (const auto& [key, n] : stats.conflict_keys) out += " " + key + (n > 1 ? "x" + std::to_string(n) : "");
+    return out.empty() ? out : "\n  conflicts:" + out;
+}
+
+void require_sound(const Scenario& sc, const Verdict& v, const Expect& e) {
+    INFO(sc.name << ":" << v.problems << conflicts_of(v.stats));
+    REQUIRE_FALSE(v.skipped);
+    CHECK(v.problems.empty());
+    {
+        INFO(sc.name << ": the reuse run also read " << v.extra_reads);
+        CHECK(v.extra_reads.empty());
+    }
+    // A reuse that conflicts or applies everywhere would pass the comparison without testing it.
+    CHECK(v.stats.ready == e.ready);
+    CHECK(v.stats.applied == e.applied);
+    CHECK(v.stats.conflict == e.conflict);
+}
+
+// ---- the review's random generator (ported from its scratch harness) -------------------------
+//
+// Contracts of a few hundred bytes made of snippets that observe or move balances, create accounts,
+// read and write storage and call each other, over a small universe of addresses, so that the
+// transactions of a block collide on state. Every draw is made in a statement of its own: the
+// order of evaluation of function arguments is not specified, and the blocks must be the same
+// whatever compiles this.
+
+class Gen {
+  public:
+    explicit Gen(uint64_t seed) : rng_{seed} {}
+    uint64_t r(uint64_t n) { return n == 0 ? 0 : rng_() % n; }
+    bool p(double x) { return static_cast<double>(rng_() >> 11) * (1.0 / 9007199254740992.0) < x; }
+    template <class T>
+    const T& pick(const std::vector<T>& v) {
+        return v[r(v.size())];
+    }
+
+  private:
+    std::mt19937_64 rng_;
+};
+
+constexpr int kContracts = 4;  // C0..C3
+constexpr int kEoas = 4;       // E0..E3
+constexpr address contract_addr(int i) { return addr_of(static_cast<uint8_t>(10 + i)); }
+constexpr address eoa_addr(int i) { return addr_of(static_cast<uint8_t>(3 + i)); }
+constexpr address kCoinbase = addr_of(2);
+constexpr address kGhost1 = addr_of(20);  // in no world
+constexpr address kGhost2 = addr_of(21);
+constexpr address kSysReader = addr_of(14);
+constexpr std::array<address, 4> kSenders = {addr_of(1), addr_of(30), addr_of(31), addr_of(32)};
+constexpr address kBeaconRoots = 0x000f3df6d732807ef1319fb7b8bb8522d0beac02_address;  // EIP-4788
+constexpr address kHistory = 0x0000f90827f1c53a10cb7a02335b175320002935_address;      // EIP-2935
+
+Bytes code_from_hex(std::string_view h) {
+    const auto b = silkworm::from_hex(h);
+    REQUIRE(b.has_value());
+    return *b;
+}
+
+uint256 rand_balance(Gen& g) {
+    static constexpr uint64_t kValues[] = {0, 1, 5, 7, 100, 1000, 1000000, 100000000000ull};
+    return uint256{kValues[g.r(std::size(kValues))]};
+}
+
+//! Init codes for the CREATE and CREATE2 snippets and for creating transactions.
+Bytes initcode_kind(uint64_t k) {
+    Asm a;
+    switch (k) {
+        case 1: a.op(STOP); break;
+        case 2: a.push(0).push(0).op(MSTORE8).push(1).push(0).op(RETURN); break;  // runtime code: 00
+        case 3: a.push(0).push(0).op(REVERT); break;
+        case 4: a.op(SELFBALANCE).push(1).op(SSTORE).push(0).push(0).op(RETURN); break;
+        case 5:
+            a.push(0).push(0).push(0).push(0).op(SELFBALANCE).push_addr(eoa_addr(0)).op(GAS).op(CALL).op(POP);
+            a.push(0).push(0).op(RETURN);
+            break;
+        case 6: a.push_addr(eoa_addr(0)).op(SELFDESTRUCT); break;
+        case 7: a.op(ADDRESS).op(SELFDESTRUCT); break;
+        case 8: a.push_addr(eoa_addr(1)).op(BALANCE).push(2).op(SSTORE).push(0).push(0).op(RETURN); break;
+        case 9:  // a value-carrying CALL from an account that has just been created
+            a.push(0).push(0).push(0).push(0).push(1).push_addr(eoa_addr(0)).op(GAS).op(CALL).op(POP);
+            a.push(0).push(0).op(RETURN);
+            break;
+        default: break;  // 0: empty
+    }
+    return a.build();
+}
+constexpr uint64_t kInitKinds = 10;
+
+address pick_target(Gen& g, int ci, bool for_call) {
+    std::vector<address> t;
+    for (int i = 0; i < kEoas; ++i) t.push_back(eoa_addr(i));
+    t.push_back(kCoinbase);
+    t.push_back(kSenders[0]);
+    t.push_back(kGhost1);
+    t.push_back(kGhost2);
+    for (int j = 0; j < kContracts; ++j) {
+        if (for_call && j <= ci) continue;  // acyclic: a contract calls only later ones
+        t.push_back(contract_addr(j));
+    }
+    if (!for_call) t.push_back(contract_addr(ci));
+    if (g.p(0.06)) {  // a precompile
+        address pc{};
+        pc.bytes[19] = static_cast<uint8_t>(1 + g.r(9));
+        return pc;
+    }
+    return g.pick(t);
+}
+
+void push_value(Gen& g, Asm& a, const address& t) {
+    switch (g.r(9)) {
+        case 0: a.push(0); break;
+        case 1: a.push(1); break;
+        case 2: a.push(7); break;
+        case 3: a.push(100); break;
+        case 4: a.op(SELFBALANCE); break;
+        case 5: a.push(2).op(SELFBALANCE).op(DIV); break;
+        case 6: a.push_addr(t).op(BALANCE); break;
+        case 7: a.push(1).push_addr(t).op(BALANCE).op(ADD); break;
+        default: a.push(1000000); break;
+    }
+}
+
+void push_gas(Gen& g, Asm& a) {
+    switch (g.r(6)) {
+        case 0: a.push(0); break;
+        case 1: a.push(100); break;
+        case 2: a.push(2300); break;
+        case 3: a.push(50000); break;
+        default: a.op(GAS); break;
+    }
+}
+
+void snippet(Gen& g, Asm& a, int ci, bool inner) {
+    const uint64_t slot = 1 + g.r(6);
+    switch (g.r(inner ? 21 : 22)) {
+        case 0: {
+            const address t = pick_target(g, ci, false);
+            a.push_addr(t).op(BALANCE).push(slot).op(SSTORE);
+            break;
+        }
+        case 1: a.op(SELFBALANCE).push(slot).op(SSTORE); break;
+        case 2: {
+            const address t = pick_target(g, ci, false);
+            a.push_addr(t).op(EXTCODEHASH).push(slot).op(SSTORE);
+            break;
+        }
+        case 3: {
+            const address t = pick_target(g, ci, false);
+            a.push_addr(t).op(EXTCODESIZE).push(slot).op(SSTORE);
+            break;
+        }
+        case 4:
+        case 5: {  // CALL with a value
+            const address t = pick_target(g, ci, true);
+            a.push(0).push(0).push(0).push(0);
+            push_value(g, a, t);
+            push_gas(g, a);
+            a.push_addr(t).op(SWAP1).op(CALL).push(slot).op(SSTORE);
+            break;
+        }
+        case 6: {  // CALLCODE with a value (only its sufficiency check matters)
+            const address t = pick_target(g, ci, true);
+            a.push(0).push(0).push(0).push(0);
+            push_value(g, a, t);
+            a.push_addr(t).op(GAS).op(CALLCODE).push(slot).op(SSTORE);
+            break;
+        }
+        case 7: {  // DELEGATECALL or STATICCALL
+            const address t = pick_target(g, ci, true);
+            const bool delegate = g.p(0.5);
+            a.push(0).push(0).push(0).push(0).push_addr(t).op(GAS).op(delegate ? DELEGATECALL : STATICCALL).push(slot).op(SSTORE);
+            break;
+        }
+        case 8:
+        case 9: {  // CREATE or CREATE2
+            const Bytes ic = initcode_kind(g.r(kInitKinds));
+            if (!ic.empty()) a.mstore_bytes(ic, 0);
+            const bool create2 = g.p(0.4);
+            if (create2) a.push(g.r(3));  // the salt
+            a.push(ic.size()).push(0);
+            const address t = pick_target(g, ci, true);
+            push_value(g, a, t);
+            a.op(create2 ? CREATE2 : CREATE);
+            a.op(DUP1).push(slot).op(SSTORE).push(0).op(MSTORE);  // slot = the new address; memory[0] = it
+            break;
+        }
+        case 10: {
+            const uint64_t from = 1 + g.r(6);
+            a.push(from).op(SLOAD).push(slot).op(SSTORE);
+            break;
+        }
+        case 11: a.op(GAS).push(slot).op(SSTORE); break;
+        case 12: {  // a branch on a balance
+            const address t = pick_target(g, ci, false);
+            static constexpr uint64_t kLimits[] = {0, 1, 5, 100, 1000000};
+            const uint64_t limit = kLimits[g.r(std::size(kLimits))];
+            const Asm::Label skip = a.label();
+            a.push(limit).push_addr(t).op(BALANCE).op(GT).jumpi(skip);  // BALANCE(t) > limit
+            a.push(7).push(slot).op(SSTORE);
+            a.place(skip);
+            break;
+        }
+        case 13: {  // the balance, through an offset that is not used
+            const address t = pick_target(g, ci, false);
+            a.push(0).push(0).push_addr(t).op(BALANCE).op(LOG1);
+            break;
+        }
+        case 14: a.op(RETURNDATASIZE).push(slot).op(SSTORE); break;
+        case 15: a.push(5).push(0).op(TSTORE).push(0).op(TLOAD).push(slot).op(SSTORE); break;
+        case 16: a.op(CALLVALUE).push(slot).op(SSTORE); break;
+        case 18: a.push(0).op(MLOAD).op(BALANCE).push(slot).op(SSTORE); break;
+        case 19: a.push(0).op(MLOAD).op(EXTCODEHASH).push(slot).op(SSTORE); break;
+        case 20: {  // CALL the address that was created last, with a value
+            a.push(0).push(0).push(0).push(0);
+            switch (g.r(4)) {
+                case 0: a.push(0); break;
+                case 1: a.push(1); break;
+                case 2: a.op(SELFBALANCE); break;
+                default: a.push(2).op(SELFBALANCE).op(DIV); break;
+            }
+            a.push(0).op(MLOAD).op(GAS).op(CALL).push(slot).op(SSTORE);
+            break;
+        }
+        case 17: {  // call itself with calldata: the inner path, and keep what it reverted with
+            const uint64_t after = 1 + g.r(6);
+            a.push(1).push(0).op(MSTORE8);
+            a.push(0).push(0).push(1).push(0);
+            push_value(g, a, contract_addr(ci));
+            a.op(ADDRESS).op(GAS).op(CALL).push(slot).op(SSTORE);
+            a.op(RETURNDATASIZE).push(0).push(0).op(RETURNDATACOPY);
+            a.push(0).op(MLOAD).push(after).op(SSTORE);
+            break;
+        }
+        default: break;
+    }
+}
+
+void terminator(Gen& g, Asm& a, int ci, bool inner) {
+    switch (g.r(inner ? 5 : 4)) {
+        case 0: a.op(STOP); break;
+        case 1: a.push(32).push(0).op(RETURN); break;
+        case 3: {
+            const address t = pick_target(g, ci, false);
+            a.push_addr(t).op(SELFDESTRUCT);
+            break;
+        }
+        default: a.push(32).push(0).op(REVERT); break;
+    }
+}
+
+//! Two paths: no calldata runs the first, any calldata the second (what a contract calling itself reaches).
+Bytes gen_contract(Gen& g, int ci) {
+    Asm a;
+    const Asm::Label inner = a.label();
+    a.op(CALLDATASIZE).jumpi(inner);
+    for (uint64_t n = 1 + g.r(5); n > 0; --n) snippet(g, a, ci, false);
+    terminator(g, a, ci, false);
+    a.place(inner);
+    for (uint64_t n = 1 + g.r(4); n > 0; --n) snippet(g, a, ci, true);
+    terminator(g, a, ci, true);
+    return a.build();
+}
+
+//! A random program: weighted opcodes, jumps to JUMPDESTs that exist, addresses from the universe.
+Bytes gen_soup(Gen& g) {
+    static constexpr uint8_t kSimple[] = {
+        0x01, 0x02, 0x03, 0x04, 0x06, 0x10, 0x11, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1b, 0x1c,  // arithmetic, logic
+        0x30, 0x31, 0x31, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x3f,
+        0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x47, 0x48, 0x49, 0x4a,                    // environment, block
+        0x50, 0x51, 0x52, 0x53, 0x54, 0x54, 0x55, 0x55, 0x55, 0x58, 0x59, 0x5a, 0x5c, 0x5d, 0x5e,  // memory, storage
+        0xa0, 0xa1, 0xa2, 0xa3, 0xa4,                                                              // logs
+        0xf0, 0xf1, 0xf1, 0xf1, 0xf2, 0xf4, 0xf5, 0xfa, 0xf3, 0xfd, 0xff, 0xfe, 0x00};            // calls, halts
+    std::vector<address> pool;
+    for (int j = 0; j < kEoas; ++j) pool.push_back(eoa_addr(j));
+    for (int j = 0; j < kContracts; ++j) pool.push_back(contract_addr(j));
+    pool.insert(pool.end(), {kCoinbase, kSenders[0], kGhost1, kGhost2});
+    address precompile{};
+    precompile.bytes[19] = static_cast<uint8_t>(1 + g.r(10));
+    pool.push_back(precompile);
+
+    enum Kind { kRaw, kDest, kJump, kJumpi };
+    struct Token {
+        Kind kind{kRaw};
+        Bytes raw;
+    };
+    std::vector<Token> tokens;
+    size_t dests = 1;  // the one at the end
+    for (uint64_t n = 20 + g.r(100); n > 0; --n) {
+        const uint64_t k = g.r(100);
+        Token t;
+        if (k < 30) {  // a push
+            if (g.p(0.4)) {
+                const address pa = g.pick(pool);
+                t.raw.push_back(PUSH20);
+                t.raw.append(pa.bytes, sizeof pa.bytes);
+            } else if (g.p(0.6)) {
+                const uint64_t big = g.r(8);
+                const uint64_t v = big == 0 ? g.r(256) : g.r(8);
+                t.raw = {0x60, static_cast<uint8_t>(v)};
+            } else {
+                const uint64_t len = 1 + g.r(32);
+                t.raw.push_back(static_cast<uint8_t>(0x5f + len));
+                for (uint64_t b = 0; b < len; ++b) t.raw.push_back(static_cast<uint8_t>(g.r(256)));
+            }
+        } else if (k < 45) {  // DUPn, SWAPn
+            const uint8_t base = g.p(0.5) ? 0x80 : 0x90;
+            t.raw.push_back(static_cast<uint8_t>(base + g.r(6)));
+        } else if (k < 52) {
+            t.kind = kDest;
+            ++dests;
+        } else if (k < 58) {
+            t.kind = g.p(0.5) ? kJump : kJumpi;
+        } else {
+            t.raw.push_back(kSimple[g.r(std::size(kSimple))]);
+        }
+        tokens.push_back(std::move(t));
+    }
+    Asm a;
+    std::vector<Asm::Label> labels;
+    for (size_t i = 0; i < dests; ++i) labels.push_back(a.label());
+    size_t next = 0;
+    for (const Token& t : tokens) {
+        switch (t.kind) {
+            case kRaw: for (const uint8_t b : t.raw) a.op(b); break;
+            case kDest: a.place(labels[next++]); break;
+            case kJump: a.jump(labels[g.r(dests)]); break;
+            case kJumpi: a.jumpi(labels[g.r(dests)]); break;
+        }
+    }
+    a.place(labels[next]);
+    a.op(STOP);
+    return a.build();
+}
+
+//! STATICCALLs to the two system contracts, whose slots the block-start calls have just written.
+void snippet_sys(Gen& g, Asm& a, uint64_t timestamp) {
+    const uint64_t slot = 1 + g.r(6);
+    if (g.p(0.5)) {  // EIP-4788, asked for this block's timestamp or an earlier one
+        if (g.p(0.6)) {
+            a.op(TIMESTAMP);
+        } else {
+            a.push(timestamp - 12 * g.r(3));
+        }
+        a.push(0).op(MSTORE);
+        a.push(32).push(32).push(32).push(0).push_addr(kBeaconRoots).op(GAS).op(STATICCALL).push(slot).op(SSTORE);
+        const uint64_t into = 1 + g.r(6);
+        a.push(32).op(MLOAD).push(into).op(SSTORE);
+    } else {  // EIP-2935, asked for the parent's hash or an earlier one
+        a.op(NUMBER).push(1).op(SWAP1).op(SUB);
+        if (g.p(0.3)) {
+            const uint64_t back = g.r(3);
+            a.push(back).op(SWAP1).op(SUB);
+        }
+        a.push(0).op(MSTORE);
+        a.push(32).push(32).push(32).push(0).push_addr(kHistory).op(GAS).op(STATICCALL).push(slot).op(SSTORE);
+        const uint64_t into = 1 + g.r(6);
+        a.push(32).op(MLOAD).push(into).op(SSTORE);
+    }
+}
+
+struct GenOptions {
+    uint64_t timestamp{kOsaka};
+    bool soup{false};              // random programs instead of structured contracts
+    bool system_contracts{true};   // EIP-4788 and EIP-2935 contracts in the state, and a contract that reads their slots
+};
+
+//! One block of the campaign: a parent state of senders, EOAs, contracts and delegated EOAs, and
+//! 4..20 transactions that collide on it, speculated by 1..8 workers.
+Scenario random_block(uint64_t seed, uint64_t iteration, const GenOptions& opt) {
+    Gen g{seed * 7919ull + iteration};
+    Scenario sc;
+    sc.name = "random block (seed " + std::to_string(seed) + ", iteration " + std::to_string(iteration) + ")";
+    sc.timestamp = opt.timestamp;
+    {
+        const uint64_t r = g.r(100);
+        sc.coinbase = r < 80 ? kCoinbase : r < 85 ? kSenders[0] : r < 90 ? contract_addr(0) : r < 95 ? eoa_addr(0) : kGhost1;
+    }
+    World& w = sc.parent;
+    for (const address& s : kSenders) {
+        const uint64_t nonce = g.r(3);
+        w[s] = eoa(rich(), nonce);
+    }
+    if (g.p(0.8)) {
+        const uint64_t nonce = g.r(2);
+        const uint256 balance = rand_balance(g) + 1;
+        w[kCoinbase] = eoa(balance, nonce);
+    }
+    for (int i = 0; i < kEoas; ++i) {
+        if (!g.p(0.7)) continue;
+        const uint64_t nonce = g.r(2);
+        const uint256 balance = rand_balance(g) + 1;
+        w[eoa_addr(i)] = eoa(balance, nonce);
+    }
+    for (int j = 0; j < kContracts; ++j) {
+        Acct x;
+        x.nonce = 1 + g.r(3);
+        x.balance = rand_balance(g);
+        x.code = opt.soup ? gen_soup(g) : gen_contract(g, j);
+        for (int s = 0; s < 3; ++s) {
+            if (!g.p(0.5)) continue;
+            const uint64_t key = 1 + g.r(6);
+            const uint64_t value = 1 + g.r(5);
+            x.storage[word(key)] = word(value);
+        }
+        w[contract_addr(j)] = std::move(x);
+    }
+    for (int i = 1; i <= 2; ++i) {  // EIP-7702 delegated EOAs
+        if (!g.p(0.6)) continue;
+        const uint64_t nonce = 1 + g.r(2);
+        const uint256 balance = rand_balance(g) + 1;
+        const int target = static_cast<int>(g.r(kContracts));
+        Acct x = delegated_to(contract_addr(target), balance);
+        x.nonce = nonce;
+        w[eoa_addr(i)] = std::move(x);
+    }
+    if (opt.system_contracts) {
+        w[kBeaconRoots] = contract(code_from_hex(
+            "3373fffffffffffffffffffffffffffffffffffffffe14604d57602036146024575f5ffd5b5f35801560495762001fff810690815414603c575f5ffd5b"
+            "62001fff01545f5260205ff35b5f5ffd5b62001fff42064281555f359062001fff015500"));
+        w[kHistory] = contract(code_from_hex(
+            "3373fffffffffffffffffffffffffffffffffffffffe14604657602036036042575f35600143038111604257611fff81430311604257611fff9006545f"
+            "5260205ff35b5f5ffd5b5f35611fff60014303065500"));
+        Asm reader;
+        snippet_sys(g, reader, opt.timestamp);
+        snippet_sys(g, reader, opt.timestamp);
+        reader.op(STOP);
+        w[kSysReader] = contract(reader.build());
+    }
+    const bool funded = g.p(0.3);  // the fourth sender starts empty and is paid by the first transaction
+    if (funded) w[kSenders[3]] = eoa(0);
+
+    const uint64_t n_txs = 4 + g.r(17);
+    const uint64_t workers = 1 + g.r(8);
+    for (uint64_t k = 0; k < n_txs; ++k) {
+        const size_t si = (funded && k == 0) ? 0 : static_cast<size_t>(g.r(4));
+        Scenario::Call c;
+        c.from = kSenders[si];
+        c.priority_fee = g.p(0.15) ? uint64_t{0} : 1'000'000'000 + g.r(2) * 1'000'000'000;
+        c.gas_limit = 1'000'000 + 500'000 * g.r(3);
+        if (g.p(0.07)) {
+            c.data = initcode_kind(g.r(kInitKinds));
+        } else {
+            const uint64_t r = g.r(100);
+            if (r < 60) {
+                c.to = contract_addr(static_cast<int>(g.r(kContracts)));
+            } else if (r < 70) {
+                c.to = kSysReader;
+            } else if (r < 85) {
+                c.to = eoa_addr(static_cast<int>(g.r(kEoas)));
+            } else if (r < 92) {
+                c.to = kGhost1;
+            } else {
+                c.to = kSenders[g.r(4)];
+            }
+            if (g.p(0.2)) c.data = bytes_of({0x00, 0x01});
+        }
+        c.value = g.p(0.3) ? 1 + g.r(10) : uint64_t{0};
+        if (funded && k == 0) {
+            c.to = kSenders[3];
+            c.data.clear();
+            c.value = 100'000'000'000'000'000ull;
+        }
+        c.worker = si % workers;
+        sc.add(c);
+    }
+    return sc;
+}
+
+struct Campaign {
+    const char* name;
+    uint64_t seed;
+    uint64_t first;
+    uint64_t count;
+    GenOptions options{};
+    bool general_deltas{true};
+    uint64_t txs{0};  // a pinned block: how many transactions it has, to notice a generator that no longer makes it
+};
+
+struct Report {
+    uint64_t blocks{0}, skipped{0}, bad{0}, txs{0}, applied{0}, conflicts{0}, shadow_valid{0};
+    std::vector<std::string> failures;  // the first few, each with the seed and iteration to replay it
+};
+
+//! Every block goes through the apply pass and, unless the campaign tests the legacy rules, a
+//! shadow pass over the same captures.
+Report run_campaign(const Campaign& c) {
+    std::vector<Pass> passes;
+    passes.push_back(Pass{.mode = Mode::kApply, .general_deltas = c.general_deltas});
+    if (c.general_deltas) passes.push_back(Pass{.mode = Mode::kShadow});
+    Report rep;
+    for (uint64_t it = c.first; it < c.first + c.count; ++it) {
+        const Scenario sc = random_block(c.seed, it, c.options);
+        const std::vector<Verdict> verdicts = check_all(sc, passes);
+        ++rep.blocks;
+        if (verdicts.front().skipped) {
+            ++rep.skipped;
+            continue;
+        }
+        rep.txs += sc.txs.size();
+        rep.applied += verdicts.front().stats.applied;
+        rep.conflicts += verdicts.front().stats.conflict;
+        if (verdicts.size() > 1) rep.shadow_valid += verdicts[1].stats.valid;
+        bool bad = false;
+        for (size_t p = 0; p < verdicts.size(); ++p) {
+            if (verdicts[p].problems.empty()) continue;
+            bad = true;
+            if (rep.failures.size() < 3) {
+                rep.failures.push_back(sc.name + (passes[p].mode == Mode::kShadow ? " in shadow mode" : "") + verdicts[p].problems);
+            }
+        }
+        if (bad) ++rep.bad;
+    }
+    return rep;
+}
+
+// ---- directed cases: a CREATE in a frame that reverts ----------------------------------------
+//
+// CREATE derives the new address from the creator's nonce, and a revert undoes the nonce bump of a
+// CREATE inside the reverting frame, so the transaction's diff may not show that the nonce was
+// looked at. A capture made when the factory's nonce was 1 derives another address than the
+// execution does once an earlier transaction has taken it to 2: the answers to everything else
+// are the same, the result may be the same too, and what the execution reads is not.
+
+enum class Leak { kNothing, kAddress, kBalance };
+
+struct CreateCase {
+    const char* name;
+    Leak leak;       // what the init code of the CREATE reverts with
+    bool prefunded;  // the addresses the factory creates at hold 7 wei already
+    bool whole_tx;   // the transaction itself reverts, not a sub-call
+    bool bump_first; // an earlier transaction (another sender, another worker) made the factory CREATE
+};
+
+//! Calldata of 1 byte: CREATE whose init code reverts, which leaves the nonce one higher and
+//! nothing else changed. 2 or 3 bytes: CREATE, then revert with what the init code reverted with:
+//! the bump is undone. No calldata: call itself with 2 bytes and keep what the frame reverted with.
+Bytes factory_code(const Bytes& initcode) {
+    Asm a;
+    const Asm::Label outer = a.label();
+    const Asm::Label bump = a.label();
+    a.op(CALLDATASIZE).op(ISZERO).jumpi(outer);
+    a.op(CALLDATASIZE).push(1).op(EQ).jumpi(bump);
+    a.mstore_bytes(initcode, 0).push(initcode.size()).push(0).push(0).op(CREATE).op(POP);
+    a.op(RETURNDATASIZE).push(0).push(0).op(RETURNDATACOPY);
+    a.op(RETURNDATASIZE).push(0).op(REVERT);
+    a.place(outer);
+    a.push(0).push(0).push(2).push(0).push(0).op(ADDRESS).op(GAS).op(CALL);
+    a.push(1).op(SSTORE);  // slot 1: did the frame succeed
+    a.op(RETURNDATASIZE).push(0).push(0).op(RETURNDATACOPY);
+    a.push(0).op(MLOAD).push(0).op(SSTORE);  // slot 0: the first word it reverted with
+    a.op(STOP);
+    a.place(bump);
+    a.mstore_bytes(initcode, 0).push(initcode.size()).push(0).push(0).op(CREATE).op(POP).op(STOP);
+    return a.build();
+}
+
+Scenario create_in_reverted_frame(const CreateCase& c) {
+    Scenario sc;
+    sc.name = std::string{"CREATE in a reverted frame: "} + c.name;
+    const address factory = addr_of(10);
+    Asm init;
+    switch (c.leak) {
+        case Leak::kNothing: init.push(0).push(0).op(REVERT); break;
+        case Leak::kAddress: init.op(ADDRESS).push(0).op(MSTORE).push(32).push(0).op(REVERT); break;
+        case Leak::kBalance: init.op(SELFBALANCE).push(0).op(MSTORE).push(32).push(0).op(REVERT); break;
+    }
+    sc.parent[addr_of(1)] = eoa(rich());
+    sc.parent[addr_of(30)] = eoa(rich());
+    sc.parent[sc.coinbase] = eoa(1'000'000);
+    sc.parent[factory] = contract(factory_code(init.build()));
+    if (c.prefunded) {
+        sc.parent[silkworm::create_address(factory, 1)] = eoa(7);
+        sc.parent[silkworm::create_address(factory, 2)] = eoa(7);
+    }
+    if (c.bump_first) sc.add({.from = addr_of(1), .to = factory, .data = bytes_of({1}), .worker = 0});
+    sc.add({.from = addr_of(30), .to = factory, .data = c.whole_tx ? bytes_of({0, 0, 0}) : Bytes{}, .worker = 1});
+    return sc;
+}
+
+// ---- directed cases: code reads that the analysis cache hides --------------------------------
+//
+// A worker runs all its transactions on one VM, and the VM keeps the analysis of code it has run;
+// the code is fetched from the host only on a miss. So a transaction that runs code an earlier one
+// of its worker ran leaves no code read in its capture. If the serial pass then runs the earlier
+// transaction for real, and that does not reach the code (its capture conflicted), the witness of
+// the block misses code that the applied capture executed. Before Prague this is the code of every
+// callee; since then the callee's own code is read anyway, which leaves what an EIP-7702
+// designator points to.
+
+struct HiddenCodeCase {
+    const char* name;
+    uint64_t timestamp;
+    bool delegated;     // the callee is reached through an EIP-7702 designator
+    bool shared_cache;  // the process-wide analysis cache instead of the VM's own
+};
+
+//! The process-wide cache is a global switch: leave it as found.
+class SharedCacheScope {
+  public:
+    explicit SharedCacheScope(bool on) { silkworm::set_shared_code_cache(on); }
+    ~SharedCacheScope() { silkworm::set_shared_code_cache(false); }
+    SharedCacheScope(const SharedCacheScope&) = delete;
+    SharedCacheScope& operator=(const SharedCacheScope&) = delete;
+};
+
+//! tx0 pays Y, which tx1's contract looks at: tx1 reaches the callee if Y holds less than 6 wei,
+//! as the workers see it, and does not once tx0 is in. tx2 reaches the callee unconditionally, and
+//! runs on tx1's worker.
+Scenario hidden_code_read(const HiddenCodeCase& c) {
+    Scenario sc;
+    sc.name = std::string{"hidden code read: "} + c.name;
+    sc.timestamp = c.timestamp;
+    const address s0 = addr_of(1), s1 = addr_of(30), s2 = addr_of(31);
+    const address z = addr_of(10), callee = addr_of(11), y = addr_of(12), w = addr_of(16);
+    const address delegate1 = addr_of(14), delegate2 = addr_of(15);
+    for (const address& s : {s0, s1, s2}) sc.parent[s] = eoa(rich());
+    sc.parent[sc.coinbase] = eoa(1'000'000);
+    sc.parent[y] = eoa(1);
+    sc.parent[callee] = contract(Asm{}.push(42).push(0).op(MSTORE).op(STOP).build());
+    const address reached = c.delegated ? delegate1 : callee;
+    if (c.delegated) {
+        sc.parent[delegate1] = delegated_to(callee);
+        sc.parent[delegate2] = delegated_to(callee);
+    }
+    Asm code_z;
+    const Asm::Label go = code_z.label();
+    code_z.push(6).push_addr(y).op(BALANCE).op(LT).jumpi(go);  // BALANCE(y) < 6
+    code_z.op(STOP);
+    code_z.place(go);
+    code_z.call_to(reached, 0).op(POP).op(STOP);
+    sc.parent[z] = contract(code_z.build());
+    sc.parent[w] = contract(Asm{}.call_to(callee, 0).op(POP).op(STOP).build());
+    sc.add({.from = s0, .to = y, .value = 100, .worker = 0});
+    sc.add({.from = s1, .to = z, .worker = 1});
+    sc.add({.from = s2, .to = c.delegated ? delegate2 : w, .worker = 1});
+    return sc;
+}
+
+// ---- directed cases: the beneficiary ---------------------------------------------------------
+//
+// Every transaction credits the beneficiary with its fee, so its balance would conflict every
+// capture with every earlier transaction. It is a delta (rebased onto what the state holds) unless
+// the transaction looked at it: BALANCE or SELFBALANCE of it, or it sends the transaction.
+
+enum class CoinbaseCase { kFeesOnly, kObservedAfterFees, kObservedFirst, kSends, kAbsent };
+
+Scenario coinbase_case(CoinbaseCase k, const char* name) {
+    Scenario sc;
+    sc.name = std::string{"beneficiary: "} + name;
+    const address s0 = addr_of(1), s1 = addr_of(30), s2 = addr_of(31);
+    const address e0 = eoa_addr(0), e1 = eoa_addr(1), e2 = eoa_addr(2), observer = addr_of(10);
+    for (const address& s : {s0, s1, s2}) sc.parent[s] = eoa(rich());
+    for (const address& e : {e0, e1, e2}) sc.parent[e] = eoa(1);
+    if (k != CoinbaseCase::kAbsent) sc.parent[sc.coinbase] = eoa(k == CoinbaseCase::kSends ? rich() : uint256{1000});
+    sc.parent[observer] = contract(Asm{}.op(COINBASE).op(BALANCE).push(1).op(SSTORE).op(STOP).build());
+    switch (k) {
+        case CoinbaseCase::kFeesOnly:  // six captures, each with the fees of the ones before it to rebase onto
+            sc.add({.from = s0, .to = e0, .value = 1, .worker = 0});
+            sc.add({.from = s1, .to = e1, .value = 2, .worker = 1});
+            sc.add({.from = s2, .to = e2, .value = 3, .worker = 2});
+            sc.add({.from = s0, .to = sc.coinbase, .value = 5, .worker = 0});  // paid to the beneficiary as well
+            sc.add({.from = s1, .to = e0, .value = 1, .worker = 1});
+            sc.add({.from = s2, .to = e1, .value = 1, .worker = 2});
+            break;
+        case CoinbaseCase::kObservedAfterFees:
+            sc.add({.from = s0, .to = e0, .value = 1, .worker = 0});
+            sc.add({.from = s1, .to = observer, .worker = 1});
+            break;
+        case CoinbaseCase::kObservedFirst:
+            sc.add({.from = s1, .to = observer, .worker = 1});
+            sc.add({.from = s0, .to = e0, .value = 1, .worker = 0});
+            break;
+        case CoinbaseCase::kSends:
+            sc.add({.from = s0, .to = e0, .value = 1, .worker = 0});
+            sc.add({.from = sc.coinbase, .to = e1, .value = 1, .worker = 2});
+            break;
+        case CoinbaseCase::kAbsent:  // created by the first fee; the last transaction pays none
+            sc.add({.from = s0, .to = e0, .value = 1, .worker = 0});
+            sc.add({.from = s1, .to = e1, .value = 1, .worker = 1});
+            sc.add({.from = s2, .to = e2, .value = 1, .priority_fee = 0, .worker = 2});
+            break;
+    }
+    return sc;
+}
+
+// ---- directed cases: value thresholds --------------------------------------------------------
+//
+// A value-carrying CALL asks whether the caller's balance covers the value, not what it is: the
+// answer is re-asked of the balance the state holds now, adjusted by what the transaction had
+// spent before the check. The boundary is balance == value.
+
+struct ThresholdCase {
+    const char* name;
+    uint64_t balance;      // the payer's, in the parent state
+    uint64_t funded;       // sent to the payer with tx0
+    uint64_t first_pays;   // what tx0 has it pay out
+    uint64_t pays[2];      // what tx1 has it pay out, one CALL each
+    bool holds;            // whether tx1's answers are the same as in the parent state
+};
+
+Bytes calldata_of(uint64_t first, uint64_t second) {
+    Bytes d;
+    for (const uint64_t v : {first, second}) d.append(word(v).bytes, sizeof(bytes32::bytes));
+    return d;
+}
+
+Scenario threshold_case(const ThresholdCase& c) {
+    Scenario sc;
+    sc.name = std::string{"value threshold: "} + c.name;
+    const address s0 = addr_of(1), s1 = addr_of(30), payer = addr_of(10), payee = addr_of(11);
+    sc.parent[s0] = eoa(rich());
+    sc.parent[s1] = eoa(rich());
+    sc.parent[sc.coinbase] = eoa(1'000'000);
+    sc.parent[payee] = eoa(1);  // exists and is not empty: no new-account gas to confuse the comparison
+    Asm code;
+    for (uint64_t k = 0; k < 2; ++k) {
+        code.push(0).push(0).push(0).push(0).push(32 * k).op(CALLDATALOAD).push_addr(payee).op(GAS).op(CALL);
+        code.push(0).push(0).op(LOG1);  // whether the payment succeeded, as a topic: in the receipt, not in storage the two share
+    }
+    code.op(STOP);
+    sc.parent[payer] = contract(code.build(), c.balance);
+    sc.add({.from = s0, .to = payer, .value = c.funded, .data = calldata_of(c.first_pays, 0), .worker = 0});
+    sc.add({.from = s1, .to = payer, .data = calldata_of(c.pays[0], c.pays[1]), .worker = 1});
+    return sc;
+}
+
+// ---- directed cases: an account that is created or funded earlier in the block ---------------
+//
+// Sending value to an account that does not exist, or is empty, costs the new-account gas; the
+// speculative run charged it on the state it saw, and an earlier transaction may have changed it.
+
+enum class FundedCase { kAbsent, kEmpty, kNonEmpty, kNeverFunded };
+
+Scenario funded_case(FundedCase k, const char* name) {
+    Scenario sc;
+    sc.name = std::string{"account funded mid-block: "} + name;
+    const address s0 = addr_of(1), s1 = addr_of(30), caller = addr_of(10), target = addr_of(11), other = eoa_addr(0);
+    sc.parent[s0] = eoa(rich());
+    sc.parent[s1] = eoa(rich());
+    sc.parent[sc.coinbase] = eoa(1'000'000);
+    sc.parent[other] = eoa(1);
+    sc.parent[caller] = contract(Asm{}.call_to(target, 1).push(1).op(SSTORE).op(STOP).build(), 10);
+    if (k == FundedCase::kEmpty) sc.parent[target] = eoa(0);
+    if (k == FundedCase::kNonEmpty) sc.parent[target] = eoa(5);
+    sc.add({.from = s0, .to = k == FundedCase::kNeverFunded ? other : target, .value = 1, .worker = 0});
+    sc.add({.from = s1, .to = caller, .worker = 1});
+    return sc;
+}
+
+}  // namespace
+
+TEST_CASE("Reuse: a CREATE in a frame that reverts depends on the creator's nonce", "[execution][reuse][directed]") {
+    const CreateCase cases[] = {
+        {"nothing escapes, only the witness shows it", Leak::kNothing, false, false, true},
+        {"the address escapes into storage", Leak::kAddress, false, false, true},
+        {"the addresses exist and show their balance", Leak::kBalance, true, false, true},
+        {"the whole transaction reverts", Leak::kNothing, false, true, true},
+        {"control: no earlier CREATE, so the capture is reused", Leak::kAddress, false, false, false},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.name) {
+            const Scenario sc = create_in_reverted_frame(c);
+            const Verdict v = check(sc);
+            // tx0 raises the factory's nonce, tx1's capture was made before it: it may not be applied.
+            require_sound(sc, v, c.bump_first ? Expect{2, 1, 1} : Expect{1, 1, 0});
+        }
+    }
+}
+
+TEST_CASE("Reuse: code the analysis cache hides from a capture stays in the witness", "[execution][reuse][directed]") {
+    const HiddenCodeCase cases[] = {
+        {"EIP-7702 delegate, per-VM cache", kOsaka, true, false},
+        {"EIP-7702 delegate, shared cache", kOsaka, true, true},
+        {"callee before Prague, per-VM cache", kCancun, false, false},
+        {"callee before Prague, shared cache", kCancun, false, true},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.name) {
+            const SharedCacheScope scope{c.shared_cache};
+            const Scenario sc = hidden_code_read(c);
+            // tx1's capture conflicts (it saw Y poorer), tx0 and tx2 are applied.
+            require_sound(sc, check(sc), Expect{3, 2, 1});
+        }
+    }
+}
+
+TEST_CASE("Reuse: the beneficiary's balance is a delta unless the transaction observed it", "[execution][reuse][directed]") {
+    struct Case {
+        CoinbaseCase kind;
+        const char* name;
+        Expect expect;  // under reuse-deltas
+    };
+    const Case cases[] = {
+        {CoinbaseCase::kFeesOnly, "only fees and a payment: every capture is rebased", {6, 6, 0}},
+        {CoinbaseCase::kObservedAfterFees, "BALANCE(COINBASE) after another transaction's fee", {2, 1, 1}},
+        {CoinbaseCase::kObservedFirst, "BALANCE(COINBASE) before any fee", {2, 2, 0}},
+        {CoinbaseCase::kSends, "the beneficiary sends a transaction", {2, 1, 1}},
+        {CoinbaseCase::kAbsent, "the beneficiary is created by the first fee", {3, 1, 2}},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.name) {
+            const Scenario sc = coinbase_case(c.kind, c.name);
+            // The same captures through the rules before reuse-deltas (only the beneficiary is a delta) and through shadow mode.
+            const auto v = check_all(sc, {Pass{}, Pass{.general_deltas = false}, Pass{.mode = Mode::kShadow}});
+            require_sound(sc, v[0], c.expect);
+            INFO(sc.name << " without reuse-deltas:" << v[1].problems);
+            CHECK(v[1].problems.empty());
+            INFO(sc.name << " in shadow mode:" << v[2].problems);
+            CHECK(v[2].problems.empty());
+            CHECK(v[2].stats.valid == c.expect.applied);
+        }
+    }
+}
+
+TEST_CASE("Reuse: a value-carrying call re-asks whether the balance still covers it", "[execution][reuse][directed]") {
+    const ThresholdCase cases[] = {
+        {"covered down to the last wei", 100, 0, 60, {40, 0}, true},
+        {"one wei short", 100, 0, 60, {41, 0}, false},
+        {"second payment still covered", 100, 0, 5, {30, 60}, true},
+        {"second payment no longer covered", 100, 0, 20, {30, 60}, false},
+        {"funded mid-block: the payment now goes through", 30, 50, 0, {50, 0}, false},
+        {"funded mid-block, still short", 30, 10, 0, {50, 0}, true},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.name) {
+            const Scenario sc = threshold_case(c);
+            require_sound(sc, check(sc), c.holds ? Expect{2, 2, 0} : Expect{2, 1, 1});
+        }
+    }
+}
+
+TEST_CASE("Reuse: an account that an earlier transaction created or funded", "[execution][reuse][directed]") {
+    struct Case {
+        FundedCase kind;
+        const char* name;
+        Expect expect;
+    };
+    const Case cases[] = {
+        {FundedCase::kAbsent, "absent in the parent state: the new-account gas is gone", {2, 1, 1}},
+        {FundedCase::kEmpty, "present but empty: it is not empty any more", {2, 1, 1}},
+        {FundedCase::kNonEmpty, "present and not empty: a plain delta", {2, 2, 0}},
+        {FundedCase::kNeverFunded, "control: not funded, so the capture is reused", {2, 2, 0}},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.name) {
+            const Scenario sc = funded_case(c.kind, c.name);
+            require_sound(sc, check(sc), c.expect);
+        }
+    }
+}
+
+TEST_CASE("Reuse: shadow mode compares the keys read, not only the results", "[execution][reuse][directed]") {
+    const Scenario sc = hidden_code_read({"EIP-7702 delegate", kOsaka, true, false});
+    SECTION("complete captures raise no alarm") {
+        const Verdict v = check(sc, Pass{.mode = Mode::kShadow});
+        require_sound(sc, v, Expect{3, 0, 1});
+        CHECK(v.stats.valid == 2);
+        CHECK(v.stats.mismatch == 0);
+    }
+    SECTION("a capture that lacks a code read is a mismatch") {
+        // tx2 ran the delegate's code: take that read out of its capture.
+        const Verdict v = check(sc, Pass{.mode = Mode::kShadow, .tamper = [](Captures& caps) { drop_code_read(caps, 2, addr_of(11)); }});
+        REQUIRE_FALSE(v.skipped);
+        CHECK(v.stats.valid == 2);
+        CHECK(v.stats.mismatch == 1);
+        CHECK(v.stats.first_mismatch.find("tx 2") != std::string::npos);
+    }
+}
+
+TEST_CASE("Reuse: the comparison sees a capture that should not have been applied", "[execution][reuse][directed]") {
+    SECTION("a result that differs") {
+        // Without its observations a capture always holds: tx1 of the case where the address of a
+        // CREATE escapes is then applied with the address it derived from nonce 1.
+        const Scenario sc = create_in_reverted_frame({"tampered", Leak::kAddress, false, false, true});
+        const Verdict v = check(sc, Pass{.tamper = [](Captures& caps) {
+            caps[1]->accounts.clear();
+            caps[1]->slots.clear();
+        }});
+        REQUIRE_FALSE(v.skipped);
+        CHECK(v.stats.applied == 2);
+        CHECK_FALSE(v.problems.empty());
+    }
+    SECTION("a witness that lacks code") {
+        const Scenario sc = hidden_code_read({"EIP-7702 delegate", kOsaka, true, false});
+        const Verdict v = check(sc, Pass{.tamper = [](Captures& caps) { drop_code_read(caps, 2, addr_of(11)); }});
+        REQUIRE_FALSE(v.skipped);
+        CHECK(v.stats.applied == 2);
+        CHECK(v.problems.find("witness lacks code") != std::string::npos);
+    }
+}
+
+TEST_CASE("Reuse: random blocks give the plain run's result, state and witness", "[execution][reuse][campaign]") {
+    // Blocks that failed before the fixes of the review, found by running the generator over
+    // 100,000 blocks of a seed on the code as it was: each left a gap in the witness (the absent
+    // account that a CREATE reads, derived by the capture from another nonce). One block each here,
+    // replayed exactly. A block that fails in the campaign is named by its seed and iteration: add
+    // it here to keep it.
+    const Campaign pinned[] = {
+        {.name = "pinned", .seed = 11, .first = 9264, .count = 1, .txs = 19},
+        {.name = "pinned", .seed = 11, .first = 21157, .count = 1, .txs = 16},
+        {.name = "pinned", .seed = 11, .first = 28319, .count = 1, .txs = 9},
+        {.name = "pinned", .seed = 11, .first = 56948, .count = 1, .txs = 10},
+        {.name = "pinned, before Prague", .seed = 15, .first = 25272, .count = 1, .options = {.timestamp = kCancun}, .txs = 10},
+    };
+    std::vector<Campaign> campaigns = {
+        {.name = "structured contracts", .seed = 11, .first = 0, .count = 1200},
+        {.name = "byte-soup contracts", .seed = 12, .first = 0, .count = 500, .options = {.soup = true}},
+        {.name = "before Prague", .seed = 15, .first = 0, .count = 600, .options = {.timestamp = kCancun}},
+        {.name = "no system contracts", .seed = 13, .first = 0, .count = 300, .options = {.system_contracts = false}},
+        {.name = "without reuse-deltas", .seed = 14, .first = 0, .count = 300, .general_deltas = false},
+    };
+    campaigns.insert(campaigns.end(), std::begin(pinned), std::end(pinned));
+
+    for (const auto& c : campaigns) {
+        DYNAMIC_SECTION(c.name << " (seed " << c.seed << ", from " << c.first << ")") {
+            const Report rep = run_campaign(c);
+            INFO(rep.blocks << " blocks, " << rep.skipped << " rejected by the plain run, " << rep.txs << " transactions, " << rep.applied
+                            << " applied, " << rep.conflicts << " conflicted");
+            for (const auto& f : rep.failures) INFO(f);
+            CHECK(rep.bad == 0);
+            // Blocks that never reach the comparison, or reuse that never applies or never conflicts, test nothing.
+            CHECK(rep.skipped * 10 <= rep.blocks);
+            if (c.txs != 0) CHECK(rep.txs == c.txs);  // else the generator has drifted: re-pin
+            if (c.count > 1) {
+                CHECK(rep.applied > rep.txs / 4);
+                CHECK(rep.conflicts > rep.txs / 20);
+                if (c.general_deltas) CHECK(rep.shadow_valid > 0);
+            }
+        }
+    }
+}

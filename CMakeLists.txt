@@ -266,7 +266,9 @@ if(BUILD_TESTING)
       zilk_core/node/jwt_test.cpp
       zilk_core/node/http_server_test.cpp
       zilk_core/node/engine_api_test.cpp
-      zilk_core/node/txpool_test.cpp)
+      zilk_core/node/txpool_test.cpp
+      # Not a node test, but ReuseTable and the host backend port exist only in this configuration.
+      zilk_core/core/execution/reuse_test.cpp)
   endif()
   # addr_hash_orphan_test drives StateTransition::run (silkworm_dev). ld64 resolves the
   # silkworm_core<->types_zz archive cycle globally; --start-group is GNU-ld-only.
