@@ -379,6 +379,19 @@ void usage() {
         "                         run no transaction and only warm from the queue, from\n"
         "                         the first path published (default 0). Each holds a\n"
         "                         reader slot for life; they count in --warm-width\n"
+        "  --spec-schedule <static|chains|alternate>\n"
+        "                         how the speculative workers are given the block's\n"
+        "                         transactions: static: each sender's transactions go to the\n"
+        "                         bucket its address hashes to, with whatever else hashed\n"
+        "                         there, before the workers start; chains: each sender's\n"
+        "                         transactions are a chain, the chains are sorted heaviest\n"
+        "                         first (by the sum of their gas limits) and each worker takes\n"
+        "                         the next that fits its share of the block's gas limit as soon\n"
+        "                         as it is free, so the slowest worker ends about when the\n"
+        "                         heaviest chain does; alternate (the default): chains on\n"
+        "                         blocks whose number has bit 1 set, static on the others, to\n"
+        "                         compare the two in one run (spec_sched on the VALID line; it\n"
+        "                         composes with --warm-shared alternate, which splits on bit 0)\n"
         "  --exec-start-frac <f>  start the serial execution once this fraction (0 to 1)\n"
         "                         of the speculated transactions has run (default 1.0)\n"
         "  --exec-start-cap-ms <n> ...or after the speculation has run <n> ms\n"
@@ -483,6 +496,8 @@ int main(int argc, char** argv) {
     unsigned prewarm_threads = 16;
     bool warm_shared = true;
     bool warm_alternate = false;  // --warm-shared alternate
+    SpecSchedule spec_schedule = SpecSchedule::kAlternate;  // BlockPipeline::Config::spec_schedule
+    bool spec_schedule_given = false;
     unsigned warm_width = 24;  // BlockPipeline::Config::warm_width
     bool warm_width_given = false;
     unsigned warm_io_threads = 0;
@@ -608,6 +623,14 @@ int main(int argc, char** argv) {
             warm_width_given = true;
         }
         else if (a == "--warm-io-threads") { if (!num("--warm-io-threads", warm_io_threads, 0, kMaxThreads)) return 2; }
+        else if (a == "--spec-schedule") {
+            const std::string v = next("--spec-schedule");
+            if (v == "static") spec_schedule = SpecSchedule::kStatic;
+            else if (v == "chains") spec_schedule = SpecSchedule::kChains;
+            else if (v == "alternate") spec_schedule = SpecSchedule::kAlternate;
+            else { std::fprintf(stderr, "--spec-schedule: static, chains or alternate\n"); return 2; }
+            spec_schedule_given = true;
+        }
         else if (a == "--exec-start-frac") {
             if (!fraction_flag("--exec-start-frac", next("--exec-start-frac"), exec_start_frac)) return 2;
         }
@@ -694,6 +717,15 @@ int main(int argc, char** argv) {
             warn("--exec-start-frac and --exec-start-cap-ms have no effect with --pipeline-walk, "
                  "whose serial pass starts at once");
         }
+    }
+    if (spec_schedule_given && prewarm_threads <= 1) {
+        warn("--spec-schedule has no effect without a speculative pass (--prewarm-threads above 1)");
+    }
+    if (spec_schedule != SpecSchedule::kStatic && prewarm_threads > 1 && reuse_mode != 0 &&
+        (pipeline_walk || exec_start_frac < 1.0 || exec_start_cap_ms != 0)) {
+        warn("--spec-schedule chains claims the chains heaviest first, not in index order, while a serial pass "
+             "that starts before every worker is done (--pipeline-walk, --exec-start-frac, --exec-start-cap-ms) "
+             "wants the captures of the first transactions first: --spec-schedule static fits that better");
     }
     if (key_prefetch_trie && key_prefetch_threads == 0) {
         warn("--key-prefetch-trie has no effect without --key-prefetch-threads");
@@ -822,6 +854,7 @@ int main(int argc, char** argv) {
     pc.warm_alternate = warm_alternate;
     pc.warm_width = warm_width;
     pc.warm_io_threads = warm_io_threads;
+    pc.spec_schedule = spec_schedule;
     pc.key_prefetch_threads = key_prefetch_threads;
     pc.key_prefetch_trie = key_prefetch_trie;
     pc.shared_node_cache_bytes = node_cache_mb << 20;

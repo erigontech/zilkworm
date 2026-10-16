@@ -2364,7 +2364,7 @@ struct TxRig {
     std::unique_ptr<BlockPipeline> pipe;
 
     TxRig(const char* tag, size_t flat_bytes, bool key_prefetch, bool with_pool, bool node_cache, bool serial_meter = true,
-          uint32_t fallback_every = 0)
+          uint32_t fallback_every = 0, SpecSchedule sched = BlockPipeline::Config{}.spec_schedule)
         : tmp{tag} {
         db = tmp.open();
         auto ws = make_ws(1, evmc::bytes32{}, evmc::bytes32{});
@@ -2383,6 +2383,7 @@ struct TxRig {
         pc.reuse_mode = 2;
         pc.reuse_general_deltas = true;
         pc.serial_meter = serial_meter;
+        pc.spec_schedule = sched;
         pc.reuse_fallback_every = fallback_every;
         pc.key_prefetch_threads = key_prefetch ? 2 : 0;
         pc.flat_cache_bytes = flat_bytes;
@@ -2434,10 +2435,13 @@ struct TxPair {
     uint64_t number{1};
     size_t acc_hits{0}, serial_acc_hits{0}, applied{0}, node_hits{0};
 
-    //! `cached_fallback_every`: Config::reuse_fallback_every of the cached pipeline (test only; 0 = never).
-    TxPair(size_t flat_bytes, bool key_prefetch, bool with_pool, uint32_t cached_fallback_every = 0)
-        : plain{"tx_plain", 0, key_prefetch, with_pool, /*node_cache=*/false, /*serial_meter=*/false},
-          cached{"tx_cached", flat_bytes, key_prefetch, with_pool, /*node_cache=*/true, /*serial_meter=*/true, cached_fallback_every} {
+    //! `cached_fallback_every`: Config::reuse_fallback_every of the cached pipeline (test only; 0 = never). `sched`: the
+    //! speculative schedule (Config::spec_schedule) of both.
+    TxPair(size_t flat_bytes, bool key_prefetch, bool with_pool, uint32_t cached_fallback_every = 0,
+           SpecSchedule sched = BlockPipeline::Config{}.spec_schedule)
+        : plain{"tx_plain", 0, key_prefetch, with_pool, /*node_cache=*/false, /*serial_meter=*/false, 0, sched},
+          cached{"tx_cached", flat_bytes, key_prefetch, with_pool, /*node_cache=*/true, /*serial_meter=*/true, cached_fallback_every,
+                 sched} {
         for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
         for (const auto& s : signers) universe.push_back(s.address);
         for (uint64_t i = 0; i < 12; ++i) {
@@ -2498,8 +2502,9 @@ TEST_CASE("BlockPipeline with transactions: speculative workers, reuse and key p
           "[node][flatcache][pipeline]") {
     const bool key_prefetch = GENERATE(false, true);
     const size_t flat = GENERATE(as<size_t>{}, kAmple, kTight);
-    CAPTURE(key_prefetch, flat);
-    TxPair pair{flat, key_prefetch, /*with_pool=*/false};
+    const auto sched = GENERATE(SpecSchedule::kStatic, SpecSchedule::kChains);
+    CAPTURE(key_prefetch, flat, sched);
+    TxPair pair{flat, key_prefetch, /*with_pool=*/false, /*cached_fallback_every=*/0, sched};
     std::mt19937_64 rng{42};
 
     // Block 2 funds the senders (a withdrawal is paid in gwei).
@@ -2522,8 +2527,9 @@ TEST_CASE("BlockPipeline with transactions: speculative workers, reuse and key p
 TEST_CASE("BlockPipeline with a pool: pre-warm rounds between blocks read and fill the flat cache and change nothing",
           "[node][flatcache][pipeline][pool]") {
     const size_t flat = GENERATE(as<size_t>{}, kAmple, kTight);
-    CAPTURE(flat);
-    TxPair pair{flat, /*key_prefetch=*/false, /*with_pool=*/true};
+    const auto sched = GENERATE(SpecSchedule::kStatic, SpecSchedule::kChains);
+    CAPTURE(flat, sched);
+    TxPair pair{flat, /*key_prefetch=*/false, /*with_pool=*/true, /*cached_fallback_every=*/0, sched};
     std::mt19937_64 rng{7};
 
     std::vector<silkworm::Withdrawal> fund;
@@ -2639,8 +2645,9 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
     // funding block is 2 and the block under test 3): the block is run again without its table, and the figures are
     // those of the first run.
     const uint32_t fallback_every = GENERATE(0u, 3u);
-    CAPTURE(fallback_every);
-    TxPair pair{kAmple, /*key_prefetch=*/false, /*with_pool=*/false, fallback_every};
+    const auto sched = GENERATE(SpecSchedule::kStatic, SpecSchedule::kChains);
+    CAPTURE(fallback_every, sched);
+    TxPair pair{kAmple, /*key_prefetch=*/false, /*with_pool=*/false, fallback_every, sched};
     std::mt19937_64 rng{99};
     std::vector<silkworm::Withdrawal> fund;
     for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});

@@ -20,6 +20,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include <magic_enum/magic_enum.hpp>
 
@@ -44,6 +45,7 @@
 #include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/pool_fold.hpp>
 #include <zilk_core/node/prefetch.hpp>
+#include <zilk_core/node/spec_chains.hpp>
 #include <zilk_core/node/warm_queue.hpp>
 #include <zilk_core/node/write_set.hpp>
 #include <zilk_core/print.hpp>
@@ -449,12 +451,53 @@ class SpecBuckets {
         if (const auto& snd = tx.sender()) left_out_.insert(*snd);
     }
     std::vector<std::vector<size_t>> take() { return std::move(of_); }
+    //! The senders left out so far (for the VALID line: Micros::spec_left_out).
+    size_t left_out() const noexcept { return left_out_.size(); }
 
   private:
     std::vector<std::vector<size_t>> of_;
     std::vector<uint64_t> used_;  //!< gas limits given to each bucket; never above cap_
     const uint64_t cap_;
     std::unordered_set<evmc::address> left_out_;
+};
+
+//! What the speculative pass's workers run on when a test or a harness has set Config::spec_read_probe_for_test: the
+//! database backend, behind a call to the probe before every read that reaches it (so one that a cache would have answered
+//! pays too: the test runs without one). Never made otherwise, so the node's reads are the backend's own.
+class ProbedBackend final : public ::zilkworm::HostBackend {
+  public:
+    using Probe = std::function<void(unsigned, const evmc::address&, const evmc::bytes32&)>;
+    ProbedBackend(const ::zilkworm::HostBackend& inner, const Probe& probe) noexcept : inner_{inner}, probe_{probe} {}
+
+    bool get_account(const evmc::address& a, ::zilkworm::Account& out) const noexcept override {
+        probe_(0, a, evmc::bytes32{});
+        return inner_.get_account(a, out);
+    }
+    bool get_storage(const evmc::address& a, const evmc::bytes32& key, evmc::bytes32& out) const noexcept override {
+        probe_(1, a, key);
+        return inner_.get_storage(a, key, out);
+    }
+    ByteView get_code(const evmc::bytes32& code_hash) const noexcept override {
+        probe_(2, evmc::address{}, code_hash);
+        return inner_.get_code(code_hash);
+    }
+    std::optional<ByteView> get_node(const evmc::bytes32& h) const noexcept override { return inner_.get_node(h); }
+    std::optional<std::pair<evmc::bytes32, ByteView>> get_node_at(const evmc::bytes32& owner,
+                                                                  std::span<const uint8_t> path) const noexcept override {
+        return inner_.get_node_at(owner, path);
+    }
+
+  private:
+    const ::zilkworm::HostBackend& inner_;
+    const Probe& probe_;
+};
+
+//! What one speculative worker did with the transactions it ran, for the VALID line (Micros::spec_*): a cache line of its own,
+//! written by that thread alone and read after the workers have been joined.
+struct alignas(64) SpecSlot {
+    std::chrono::steady_clock::time_point end{};  //!< when it finished its last run; unset for a thread that ran no transaction
+    std::chrono::nanoseconds busy{};              //!< the time inside the runs it was given (a run: a chain, or the bucket)
+    uint32_t txs{0};                              //!< transactions it ran
 };
 
 //! Early reads of the flat state a block is certain to touch, on dedicated
@@ -694,7 +737,8 @@ struct BlockHeld final : Reapable {
     std::shared_ptr<const AncestorSet> anc_set;
     // What the speculative workers fill and read, joined before any of this is destroyed (see LauncherGuard).
     std::vector<prefetch::PathJob> spec_jobs;
-    std::vector<std::vector<size_t>> assign;
+    std::vector<std::vector<size_t>> assign;  // static buckets
+    std::optional<SpecChains> spec_chains;     // the sender chains (also built, for the count, when the buckets are used)
     prefetch::NodeCache node_cache;
     std::optional<silkworm::ReuseTable> reuse_table;
     // The speculative workers' trie-path warming (warm_queue.hpp): each holds a set with a node per path, some 3 thousand
@@ -1473,6 +1517,16 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         auto& warm_queue = held->warm_queue;         // engaged when shared_warm
         auto& warm_seen_off = held->warm_seen_off;   // not shared: the distinct paths of the lists, only counted
         std::vector<prefetch::WarmSlot> warm_slots;  // each worker's and helper's own times, read after the join
+        // How the transactions are given to the workers (Config::spec_schedule; spec_chains.hpp). By chains, the tasks 0 to
+        // `claimers` - 1 each claim the next chain they can take until none is left, and `claimers_left` of them have not
+        // yet stopped claiming; else each worker has a bucket (`assign`). `spec_chains` holds the block's chains either
+        // way, for their number on the VALID line. Before the guard below, like the rest the workers read.
+        const bool by_chains = spec_uses_chains(cfg_.spec_schedule, block.header.number);
+        auto& spec_chains = held->spec_chains;
+        unsigned claimers = 0;
+        std::atomic<unsigned> claimers_left{0};
+        size_t spec_left_out = 0;              // buckets: the senders the cap left out (chains: counted after the join)
+        std::vector<SpecSlot> spec_slots;      // each worker's own figures, read after the join
         // How many paths are being warmed at this moment, and the most there were (Micros::warm_peak): each is a read on
         // the drive at most, so this is the queue depth the warming added.
         std::atomic<unsigned> warm_inflight{0}, warm_peak{0};
@@ -1514,20 +1568,41 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             std::vector<evmc::bytes32> skip = std::move(skip_prewarm_);
             skip_prewarm_.clear();
             std::sort(skip.begin(), skip.end());
+            // The block's sender chains: what the workers claim by chains, and with the buckets only counted (spec_chains).
+            auto& plan = spec_chains.emplace(spec_lim->gas_cap);
             for (size_t i = 0; i < block.transactions.size(); ++i) {
                 if (!reuse_table && !skip.empty() &&
                     std::binary_search(skip.begin(), skip.end(), block.transactions[i].hash())) {
                     continue;  // the pool already ran it on this head (and nothing is to be reused)
                 }
-                buckets.place(i, block.transactions[i]);
+                if (!by_chains) buckets.place(i, block.transactions[i]);
+                if (const auto& snd = block.transactions[i].sender()) plan.add(i, *snd, block.transactions[i].gas_limit);
             }
-            assign = buckets.take();
+            plan.seal();
+            if (by_chains) {
+                // The first `claimers` tasks claim chains (the pool starts the tasks in order, so these are the threads awake
+                // first; one that wakes late finds fewer left and is not waited for beyond that). No more of them than there
+                // are chains to take. A chain over the cap is left out as a whole: it is not queued, so no capture is awaited.
+                claimers = static_cast<unsigned>(std::min<size_t>(W, plan.claimable_chains()));
+                claimers_left.store(claimers);
+                spawned = claimers;
+                spec_total = plan.claimable_txs();
+                spec_left_out = plan.over_cap_chains();
+                if (reuse_table) {
+                    for (const auto& c : plan.in_claim_order()) {
+                        for (const size_t i : plan.indices(c)) reuse_table->queue(i);
+                    }
+                }
+            } else {
+                assign = buckets.take();
+                spec_left_out = buckets.left_out();
+            }
             // Iteration 1 of the speed loop: a worker signals when its
             // transactions have run, then goes on to warm the trie paths of
             // what it touched. The real execution starts as soon as every
             // worker has run (its rows are in memory by then) and overlaps
             // the path warming; the workers are joined only before the fold.
-            for (unsigned t = 0; t < W; ++t) {
+            for (unsigned t = 0; t < assign.size(); ++t) {  // (the buckets; none by chains)
                 if (!assign[t].empty()) ++spawned;
                 spec_total += assign[t].size();
                 if (reuse_table) {
@@ -1546,6 +1621,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                           spawned > 0 && W <= pool_threads_->size();
             const unsigned helpers = shared_warm ? std::min(warm_helpers(cfg_), pool_threads_->size() - W) : 0u;
             warm_slots.resize(W + helpers);
+            spec_slots.resize(W + helpers);
             if (shared_warm) warm_queue.emplace(spawned, W + helpers, &spec_cancel, cfg_.warm_width);
             // One launcher thread drives the pool, so the caller can go on to
             // the real execution while the workers are still warming paths.
@@ -1558,7 +1634,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             // transaction.
             auto worker = [&](unsigned t) {
                 prefetch::WarmSlot& wslot = warm_slots[t];
-                if (t >= assign.size() || assign[t].empty()) {
+                SpecSlot& sslot = spec_slots[t];
+                // Whether this task runs transactions: by chains, the first `claimers` do; else the workers with a bucket.
+                const bool runs = by_chains ? t < claimers : t < assign.size() && !assign[t].empty();
+                if (!runs) {
                     // Nothing to run (a helper, task W or more, or a worker given no transaction). Shared, it warms
                     // like any worker that is done; otherwise it has nothing to do.
                     if (!shared_warm) return;
@@ -1578,15 +1657,35 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                         void fire() { if (!fired) { fired = true; c.fetch_add(1); } }
                         ~Done() { fire(); }
                     } done{exec_done};
-                    // Whatever this worker leaves unrun (an early return, a
-                    // throw) must not keep the serial pass waiting for it.
+                    // Whatever this worker leaves unrun (an early return, a throw) must not keep the serial pass waiting for
+                    // it: its bucket (given from the start), or the chain it holds (from the moment it takes one; the earlier
+                    // ones have run, and a transaction that has published is not touched).
                     struct Unqueue {
                         silkworm::ReuseTable* t;
-                        const std::vector<size_t>& mine;
+                        std::span<const size_t> mine;
                         ~Unqueue() {
                             if (t != nullptr) for (const size_t i : mine) t->unqueue(i);
                         }
-                    } unqueue{reuse_table ? &*reuse_table : nullptr, assign[t]};
+                    } unqueue{reuse_table ? &*reuse_table : nullptr,
+                              by_chains ? std::span<const size_t>{} : std::span<const size_t>{assign[t]}};
+                    // By chains, whatever way this worker stops claiming, once: the last to stop gives back the chains that no
+                    // worker took (none will run them), so that the serial pass is not released with them still awaited.
+                    struct ClaimEnd {
+                        std::atomic<unsigned>* left;  // null: buckets
+                        const SpecChains* plan;
+                        silkworm::ReuseTable* table;
+                        bool fired{false};
+                        void fire() noexcept {
+                            if (fired) return;
+                            fired = true;
+                            if (left == nullptr) return;
+                            if (left->fetch_sub(1, std::memory_order_acq_rel) != 1 || table == nullptr) return;
+                            plan->for_each_unclaimed([this](const SpecChains::Chain& c) {
+                                for (const size_t i : plan->indices(c)) table->unqueue(i);
+                            });
+                        }
+                        ~ClaimEnd() { fire(); }
+                    } claim_end{by_chains ? &claimers_left : nullptr, &*spec_chains, reuse_table ? &*reuse_table : nullptr};
                     // Whatever way this worker leaves, the queue is told, once, that it publishes no more: a thread that
                     // is done waits for every worker, and one that never said so would be waited for for ever.
                     struct Publishing {
@@ -1608,8 +1707,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                         if (!st.sanitize()) return;
                         DbHostBackend be{db_, *rt};
                         be.set_flat_cache(flat_reader);
+                        // A test's or a harness's probe before every read that reaches the database, if there is one.
+                        std::optional<ProbedBackend> probed;
+                        if (cfg_.spec_read_probe_for_test) probed.emplace(be, cfg_.spec_read_probe_for_test);
                         WitnessRecorder rec;
-                        st.attach_host(be, rec);
+                        if (probed) st.attach_host(*probed, rec); else st.attach_host(be, rec);
                         // BLOCKHASH only: a worker executes transactions and never asks for a header.
                         st.insert_block_hashes(anc_set->hashes);
                         auto rs = silkworm::protocol::rule_set_factory(*cfg_.chain);
@@ -1643,19 +1745,50 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                             }
                             warm_queue->publish(fresh);
                         };
-                        size_t left = assign[t].size();
-                        for (const size_t i : assign[t]) {
-                            if (spec_cancel.load(std::memory_order_relaxed)) break;
-                            silkworm::Receipt r;
-                            if (reuse_table) proc.set_capture(&reuse_table->slot(i));
-                            proc.execute_transaction(block.transactions[i], r);
-                            if (reuse_table) reuse_table->publish(i);
-                            spec_tx_done.fetch_add(1, std::memory_order_relaxed);
-                            // All but the last transaction publish here; the last one's paths go after the serial pass
-                            // has been released (done.fire(), below), as the whole list always did.
-                            if (shared_warm && --left > 0) publish_new();
+                        // What it runs, a run at a time: the bucket, once; or, by chains, the chains it takes one after
+                        // another, each the first that is free and fits what is left of its cap, until none is (or a stop).
+                        SpecChains::Claimer me;
+                        bool bucket_given = false;
+                        auto next_run = [&]() -> std::span<const size_t> {
+                            if (spec_cancel.load(std::memory_order_relaxed)) return {};
+                            if (by_chains) {
+                                const SpecChains::Chain* c = spec_chains->claim(me);
+                                return c != nullptr ? spec_chains->indices(*c) : std::span<const size_t>{};
+                            }
+                            if (std::exchange(bucket_given, true)) return {};
+                            return assign[t];
+                        };
+                        bool unpublished = false;  // the paths of the last transaction run are not on the queue yet
+                        bool stopped = false;
+                        for (std::span<const size_t> run = next_run(); !run.empty() && !stopped; run = next_run()) {
+                            if (by_chains) unqueue.mine = run;
+                            const auto t_run = clock::now();
+                            for (const size_t i : run) {
+                                if (spec_cancel.load(std::memory_order_relaxed)) {
+                                    stopped = true;
+                                    break;
+                                }
+                                // All but the last transaction publish here, before the next one begins; the last one's
+                                // paths go after the serial pass has been released (done.fire(), below), as the whole
+                                // list always did.
+                                if (unpublished) {
+                                    publish_new();
+                                    unpublished = false;
+                                }
+                                if (cfg_.spec_run_probe_for_test) cfg_.spec_run_probe_for_test(i);
+                                silkworm::Receipt r;
+                                if (reuse_table) proc.set_capture(&reuse_table->slot(i));
+                                proc.execute_transaction(block.transactions[i], r);
+                                if (reuse_table) reuse_table->publish(i);
+                                spec_tx_done.fetch_add(1, std::memory_order_relaxed);
+                                ++sslot.txs;
+                                unpublished = shared_warm;
+                            }
+                            sslot.end = clock::now();
+                            sslot.busy += sslot.end - t_run;
                         }
-                        wslot.exec_end = clock::now();
+                        if (sslot.txs > 0) wslot.exec_end = sslot.end;
+                        claim_end.fire();
                         done.fire();
                         if (spec_cancel.load(std::memory_order_relaxed)) return;
                         if (shared_warm) {
@@ -1895,6 +2028,27 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             u.warm_mode = shared_warm ? 1u : 0u;
             u.warm_width = shared_warm ? cfg_.warm_width : 0u;
             u.warm_peak = warm_peak.load();
+        }
+        if (t_launch1 != clock::time_point{}) {
+            // The pass's schedule and how it went (Micros::spec_*). Each worker wrote its own slot and has been joined; the
+            // chains' flags are read once the last of them has stopped claiming.
+            std::chrono::nanoseconds busy{};
+            clock::time_point last{};
+            for (const SpecSlot& sl : spec_slots) {
+                busy += sl.busy;
+                if (sl.txs > 0 && sl.end > last) last = sl.end;
+            }
+            auto saturate = [](uint64_t v) { return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX)); };
+            auto ms = [&](std::chrono::nanoseconds d) {  // rounded to the nearest millisecond
+                const auto ns = std::max(d, std::chrono::nanoseconds{0}) + std::chrono::microseconds{500};
+                return saturate(static_cast<uint64_t>(ns / std::chrono::milliseconds{1}));
+            };
+            auto& u = out.us;
+            u.spec_sched = by_chains ? 1u : 0u;
+            u.spec_chains = saturate(spec_chains->chains());
+            u.spec_busy_ms = ms(busy);
+            u.spec_last_ms = last == clock::time_point{} ? 0u : ms(last - t_launch1);
+            u.spec_left_out = saturate(by_chains ? spec_chains->left_out_chains() : spec_left_out);
         }
         out.prefetched += spec_warmed.load();
         const auto t_pfj = clock::now();  // the workers and the key readers are done

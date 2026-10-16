@@ -16,7 +16,8 @@
 //     that goes on from one chunk to the next keeps its place and one that waits for a place holds none, a throw or a
 //     stop gives the place back, and every wake-up a waiter relies on is sent (the tests that say so give the queue a
 //     backstop of seconds, which a lost wake-up would have to wait out).
-// The second half runs whole blocks through BlockPipeline::execute with the shared queue on and off, and with helpers: the
+// The second half runs whole blocks through BlockPipeline::execute with the shared queue on and off, and with helpers (each
+// test in both schedules of the speculative workers: fixed buckets and sender chains, spec_chains_test.cpp): the
 // state root, the witness and the paths warmed must not differ (the storage slots a contract's transactions touch too,
 // which a worker publishes as its recorder grows), the figures on the VALID line must add up and sit where they were
 // meant to (after the older parts and before the serial meter's, with us and majflt still the last two objects), a worker
@@ -1022,9 +1023,9 @@ struct Rig {
     std::shared_ptr<Probe> probe = std::make_shared<Probe>();
     std::unique_ptr<BlockPipeline> pipe;
 
-    //! `width` (if not negative): Config::warm_width; otherwise the node's default.
+    //! `width` (if not negative): Config::warm_width; otherwise the node's default. `sched`: Config::spec_schedule.
     Rig(const char* tag, bool shared, unsigned helpers, unsigned workers, uint32_t max_readers = 0, unsigned reuse = 2,
-        int width = -1)
+        int width = -1, SpecSchedule sched = BlockPipeline::Config{}.spec_schedule)
         : tmp{tag} {
         db = tmp.open(max_readers);
         auto ws = make_ws(1, evmc::bytes32{}, evmc::bytes32{});
@@ -1046,6 +1047,7 @@ struct Rig {
         pc.warm_shared = shared;
         if (width >= 0) pc.warm_width = static_cast<unsigned>(width);
         pc.warm_io_threads = helpers;
+        pc.spec_schedule = sched;
         pc.warm_probe_for_test = [p = probe](const PathJob& j) { p->hit(j); };
         pipe = std::make_unique<BlockPipeline>(*db, pc);
         pipe->refresh_head();
@@ -1106,12 +1108,15 @@ struct Twins {
     std::vector<std::vector<BlockPipeline::Outcome>> history;  // per rig, per block
     uint64_t number{1};
     size_t blocks_with_repeats{0};
+    SpecSchedule sched;  //!< how the rigs' workers are given their transactions
 
-    explicit Twins(unsigned workers, size_t senders = 5, size_t helpers_in_last = 3, bool narrow = false) {
-        rigs.push_back(std::make_unique<Rig>("off", false, 0, workers));
-        rigs.push_back(std::make_unique<Rig>("on", true, 0, workers));
-        rigs.push_back(std::make_unique<Rig>("io", true, static_cast<unsigned>(helpers_in_last), workers));
-        if (narrow) rigs.push_back(std::make_unique<Rig>("narrow", true, 0, workers, 0, 2, /*width=*/2));
+    explicit Twins(unsigned workers, size_t senders = 5, size_t helpers_in_last = 3, bool narrow = false,
+                   SpecSchedule sched_ = BlockPipeline::Config{}.spec_schedule)
+        : sched{sched_} {
+        rigs.push_back(std::make_unique<Rig>("off", false, 0, workers, 0, 2, -1, sched));
+        rigs.push_back(std::make_unique<Rig>("on", true, 0, workers, 0, 2, -1, sched));
+        rigs.push_back(std::make_unique<Rig>("io", true, static_cast<unsigned>(helpers_in_last), workers, 0, 2, -1, sched));
+        if (narrow) rigs.push_back(std::make_unique<Rig>("narrow", true, 0, workers, 0, 2, /*width=*/2, sched));
         history.resize(rigs.size());
         for (uint64_t i = 1; i <= senders; ++i) signers.emplace_back(i);
         for (const auto& s : signers) universe.push_back(s.address);
@@ -1185,9 +1190,15 @@ struct Twins {
             CHECK(rigs[k]->header(number) == rigs[0]->header(number));
 
             // The same paths were published, once each by the worker that touched them: the lists are the same
-            // multiset, and counted the same way in both modes.
+            // multiset, and counted the same way in both modes. With the buckets, which worker runs what is fixed, so the
+            // count is too (an account that several workers touch is published by each); with the chains it depends on which
+            // workers happened to take a chain, so only the distinct paths are the same, and no list is shorter than that.
             const auto& u = out.us;
-            CHECK(out.prewarm_keys == base.prewarm_keys);
+            if (sched == SpecSchedule::kStatic) {
+                CHECK(out.prewarm_keys == base.prewarm_keys);
+            } else {
+                CHECK(out.prewarm_keys >= base.us.warm_distinct);
+            }
             CHECK(u.warm_jobs == out.prewarm_keys);
             CHECK(u.warm_distinct == base.us.warm_distinct);
             CHECK(u.warm_distinct <= u.warm_jobs);
@@ -1241,7 +1252,9 @@ TEST_CASE("BlockPipeline: the shared warming is on by default, and its helpers a
 
 TEST_CASE("BlockPipeline: a chain runs the same with the paths warmed per worker, from the shared queue, and with helpers",
           "[node][warm][pipeline]") {
-    Twins twins{/*workers=*/4, /*senders=*/5, /*helpers_in_last=*/3, /*narrow=*/true};
+    const auto sched = GENERATE(SpecSchedule::kStatic, SpecSchedule::kChains);
+    CAPTURE(sched);
+    Twins twins{/*workers=*/4, /*senders=*/5, /*helpers_in_last=*/3, /*narrow=*/true, sched};
     std::mt19937_64 rng{42};
     twins.fund();
     for (int blk = 0; blk < 8; ++blk) twins.run({}, twins.random_txs(rng, 5 + rng() % 8));
@@ -1258,10 +1271,12 @@ TEST_CASE("BlockPipeline: a chain runs the same with the paths warmed per worker
 
 TEST_CASE("BlockPipeline: the storage slots a worker touches are published by the transaction that touched them, once",
           "[node][warm][pipeline]") {
+    const auto sched = GENERATE(SpecSchedule::kStatic, SpecSchedule::kChains);
+    CAPTURE(sched);
     // Plain transfers touch accounts only. Here several transactions of one sender (so of one worker) call one contract, each
     // setting a slot nobody has set: the contract's account is published by the first, and the slots by the one that read
     // them, one after another, as the recorder grows. Other senders call it too, so that its slots arrive from several workers.
-    Twins twins{/*workers=*/4, /*senders=*/4};
+    Twins twins{/*workers=*/4, /*senders=*/4, /*helpers_in_last=*/3, /*narrow=*/false, sched};
     twins.fund();
     const evmc::address contract = silkworm::create_address(twins.signers[0].address, twins.nonces[0]);
     twins.run({}, {create_contract(twins.signers[0], twins.nonces[0]++)}, {kCreateGas});
@@ -1349,9 +1364,11 @@ std::vector<std::string> keys_of(const nlohmann::ordered_json& o) {
 
 TEST_CASE("The VALID line carries the warming's figures after the older parts, and us and majflt stay the last two objects",
           "[node][warm][pipeline][engine]") {
+    const auto sched = GENERATE(SpecSchedule::kStatic, SpecSchedule::kChains);
+    CAPTURE(sched);
     const bool shared = GENERATE(false, true);
     CAPTURE(shared);
-    Rig rig{"line", shared, 0, 4};
+    Rig rig{"line", shared, 0, 4, 0, 2, -1, sched};
     EngineApi api{*rig.pipe, *rig.db, rig.chain};
     std::vector<Signer> signers;
     for (uint64_t i = 1; i <= 4; ++i) signers.emplace_back(i);
@@ -1396,9 +1413,11 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
     CHECK(top[top.size() - 1] == "majflt");
     CHECK(top.front() == "newPayload");
     const auto parts = keys_of(j["us"]["parts"]);
-    // Every figure that was there is still there, before the warming's, in its place...
+    // Every figure that was there is still there, before the warming's, in its place (the speculative pass's schedule, spec_chains_test.cpp,
+    // follows spec_wait)...
     const std::vector<std::string> before{"commit_wait", "refresh_head", "begin_read", "key_pf",  "reset",       "state",
-                                          "spec_setup",  "launch",       "spec_wait",  "db_account", "db_slot",   "db_code",
+                                          "spec_setup",  "launch",       "spec_wait",  "spec_sched", "spec_chains", "spec_busy_ms",
+                                          "spec_last_ms", "spec_left_out", "db_account", "db_slot",   "db_code",
                                           "pf_join",     "pf_jobs",      "pf_warm",    "wit_encode", "wit_assemble"};
     REQUIRE(parts.size() >= before.size() + 11);
     CHECK(std::vector<std::string>(parts.begin(), parts.begin() + static_cast<std::ptrdiff_t>(before.size())) == before);
@@ -1424,10 +1443,20 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
     CHECK(p["warm_threads"].get<uint64_t>() >= 1);
     CHECK(p["warm_mean"].get<uint64_t>() <= p["warm_max"].get<uint64_t>());
     CHECK(p["warm_tail"].get<uint64_t>() <= p["warm_span"].get<uint64_t>());
+    // The pass's schedule (spec_chains.hpp): which way the transactions were given out, how many chains the block had (four
+    // senders), none left out, and how it went (in milliseconds, as the two names say): the last transaction ended before the
+    // serial pass was released, and the workers were busy for no longer than all four of them for as long as that took.
+    CHECK(p["spec_sched"] == (sched == SpecSchedule::kChains ? 1 : 0));
+    CHECK(p["spec_chains"] == 4);
+    CHECK(p["spec_left_out"] == 0);
+    CHECK(p["spec_last_ms"].get<uint64_t>() <= (p["spec_wait"].get<uint64_t>() + 500) / 1000);
+    CHECK(p["spec_busy_ms"].get<uint64_t>() <= 4 * (p["spec_last_ms"].get<uint64_t>() + 1) + 1);
 }
 
 TEST_CASE("BlockPipeline: a worker with many slow paths no longer sets how long the join waits", "[node][warm][pipeline]") {
-    Twins twins{/*workers=*/8, /*senders=*/6, /*helpers_in_last=*/4};
+    const auto sched = GENERATE(SpecSchedule::kStatic, SpecSchedule::kChains);
+    CAPTURE(sched);
+    Twins twins{/*workers=*/8, /*senders=*/6, /*helpers_in_last=*/4, /*narrow=*/false, sched};
     std::mt19937_64 rng{7};
     twins.fund();
     constexpr int kBlocks = 5;
@@ -1481,6 +1510,8 @@ TEST_CASE("BlockPipeline: a worker with many slow paths no longer sets how long 
 
 TEST_CASE("BlockPipeline: a block answered before its workers are done does not wait for them, or meet them later",
           "[node][warm][pipeline][cancel]") {
+    const auto sched = GENERATE(SpecSchedule::kStatic, SpecSchedule::kChains);
+    CAPTURE(sched);
     // A first transaction with a nonce the sender has not reached: the serial pass rejects the block as soon as it starts,
     // while the workers (which ran the other transactions) are still warming paths that take 200 ms each. The same block
     // with a wrong state root is rejected only after the join, so it takes as long as the warming does.
@@ -1491,7 +1522,7 @@ TEST_CASE("BlockPipeline: a block answered before its workers are done does not 
     // the first run's workers and starts others); with the cache emptied it is answered at once.
     const bool again = GENERATE(false, true);
     CAPTURE(arm, again);
-    Twins twins{/*workers=*/8, /*senders=*/6, /*helpers_in_last=*/0, /*narrow=*/true};
+    Twins twins{/*workers=*/8, /*senders=*/6, /*helpers_in_last=*/0, /*narrow=*/true, sched};
     std::mt19937_64 rng{11};
     twins.fund();
     twins.run({}, twins.random_txs(rng, 6));  // after it the ancestors come from the cache, as in the node
@@ -1533,10 +1564,12 @@ TEST_CASE("BlockPipeline: a block answered before its workers are done does not 
 
 TEST_CASE("BlockPipeline: helpers the reader table cannot hold are cut, and the paths are still warmed",
           "[node][warm][pipeline]") {
+    const auto sched = GENERATE(SpecSchedule::kStatic, SpecSchedule::kChains);
+    CAPTURE(sched);
     // 48 reader slots less the 32 the pipeline keeps for others leave room for 16 threads: 8 workers and 12 helpers asked
     // for become 8 workers and what is left.
-    Rig tight{"tight", true, 12, 8, /*max_readers=*/48};
-    Rig plain{"plain", false, 0, 8};
+    Rig tight{"tight", true, 12, 8, /*max_readers=*/48, 2, -1, sched};
+    Rig plain{"plain", false, 0, 8, 0, 2, -1, sched};
     std::mt19937_64 rng{5};
     std::vector<Signer> signers;
     for (uint64_t i = 1; i <= 4; ++i) signers.emplace_back(i);
@@ -1570,13 +1603,15 @@ TEST_CASE("BlockPipeline: helpers the reader table cannot hold are cut, and the 
 
 TEST_CASE("BlockPipeline: with a width, no more paths are warmed at once than it allows, and the block is the same",
           "[node][warm][pipeline][width]") {
+    const auto sched = GENERATE(SpecSchedule::kStatic, SpecSchedule::kChains);
+    CAPTURE(sched);
     // Eight workers, every path a 1.5 ms read (the hook): the arm without a limit has every thread that is done warm at
     // once, the other the number it was given, and both answer as the per-worker arm does.
     const int width = GENERATE(1, 2, 3);
     CAPTURE(width);
-    Rig plain{"w_plain", false, 0, 8};
-    Rig unlimited{"w_open", true, 0, 8, 0, 2, /*width=*/0};
-    Rig narrow{"w_narrow", true, 0, 8, 0, 2, width};
+    Rig plain{"w_plain", false, 0, 8, 0, 2, -1, sched};
+    Rig unlimited{"w_open", true, 0, 8, 0, 2, /*width=*/0, sched};
+    Rig narrow{"w_narrow", true, 0, 8, 0, 2, width, sched};
     unlimited.probe->delay_us.store(1500);
     narrow.probe->delay_us.store(1500);
     std::vector<Signer> signers;
@@ -1624,6 +1659,8 @@ TEST_CASE("BlockPipeline: with a width, no more paths are warmed at once than it
 
 TEST_CASE("BlockPipeline: a worker publishes after each transaction, so the paths it touched first are warmed while it runs",
           "[node][warm][pipeline]") {
+    const auto sched = GENERATE(SpecSchedule::kStatic, SpecSchedule::kChains);
+    CAPTURE(sched);
     // One sender sends a long chain of transfers to accounts nobody has touched: one worker runs them all, and the others,
     // with a few transactions each, are done long before it is. Published after each transaction, the first of its paths
     // are warmed by those others (and by the helpers) in the first moments of the speculative pass. Published only when
@@ -1631,7 +1668,7 @@ TEST_CASE("BlockPipeline: a worker publishes after each transaction, so the path
     // Without reuse and with the ancestors read from the database, a block with a wrong root is answered by the run that
     // executed it, not by a second one (which is what a block that applied captures, or whose ancestors a cache supplied,
     // gets before any verdict): the stretches in its outcome are those of the run the hook saw.
-    Rig rig{"incremental", /*shared=*/true, /*helpers=*/3, /*workers=*/8, /*max_readers=*/0, /*reuse=*/0};
+    Rig rig{"incremental", /*shared=*/true, /*helpers=*/3, /*workers=*/8, /*max_readers=*/0, /*reuse=*/0, /*width=*/-1, sched};
     std::vector<Signer> signers;
     for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
     std::vector<silkworm::Withdrawal> fund;
@@ -1688,13 +1725,15 @@ TEST_CASE("BlockPipeline: a worker publishes after each transaction, so the path
 
 TEST_CASE("BlockPipeline: a warm that throws costs paths, not the block, and nothing waits for the thread that threw",
           "[node][warm][pipeline]") {
+    const auto sched = GENERATE(SpecSchedule::kStatic, SpecSchedule::kChains);
+    CAPTURE(sched);
     // The hook fails every 7th path, on whichever thread has it: a worker that is done and drains, a helper, or (per
     // worker) a worker with a list of its own. That thread leaves, the others go on, and every worker still tells the
     // queue that it is done, so that none of the threads left waits for it for ever.
     const int arm = GENERATE(0, 1, 2);  // per worker, shared, shared with helpers
     CAPTURE(arm);
-    Rig plain{"fail_plain", false, 0, 8};
-    Rig rig{"fail_rig", arm != 0, arm == 2 ? 2u : 0u, 8};
+    Rig plain{"fail_plain", false, 0, 8, 0, 2, -1, sched};
+    Rig rig{"fail_rig", arm != 0, arm == 2 ? 2u : 0u, 8, 0, 2, -1, sched};
     rig.probe->fail_every.store(7);
     std::vector<Signer> signers;
     for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
@@ -1730,14 +1769,16 @@ TEST_CASE("BlockPipeline: a warm that throws costs paths, not the block, and not
 
 TEST_CASE("BlockPipeline: workers that cannot get a reader slot leave, and the threads that did finish the block",
           "[node][warm][pipeline]") {
+    const auto sched = GENERATE(SpecSchedule::kStatic, SpecSchedule::kChains);
+    CAPTURE(sched);
     // The reader table of the database is filled but for three slots (each thread that reads keeps one for life), so that
     // five of the eight workers find begin_read() failing and leave at once, before any transaction: each still has to
     // tell the queue it is done, or the three that did get a slot would wait for it for ever.
     const bool shared = GENERATE(false, true);
     CAPTURE(shared);
     constexpr unsigned kSlots = 64, kFree = 3;
-    Rig plain{"full_plain", false, 0, 8};
-    Rig rig{"full_rig", shared, 0, 8, /*max_readers=*/kSlots};
+    Rig plain{"full_plain", false, 0, 8, 0, 2, -1, sched};
+    Rig rig{"full_rig", shared, 0, 8, /*max_readers=*/kSlots, 2, -1, sched};
     struct Holder {
         std::thread thread;
         std::atomic<bool> leave{false};
@@ -1800,9 +1841,11 @@ TEST_CASE("BlockPipeline: workers that cannot get a reader slot leave, and the t
 
 TEST_CASE("BlockPipeline: with as many workers as the pool has threads, every one runs at once and the block is answered",
           "[node][warm][pipeline]") {
+    const auto sched = GENERATE(SpecSchedule::kStatic, SpecSchedule::kChains);
+    CAPTURE(sched);
     // A thread that is done waits for every worker to have published, so every worker needs a pool thread of its own: here the
     // pool has exactly one for each of the 64. (Twins checks that every arm answers alike and warms the same paths.)
-    Twins twins{/*workers=*/64, /*senders=*/20, /*helpers_in_last=*/0};
+    Twins twins{/*workers=*/64, /*senders=*/20, /*helpers_in_last=*/0, /*narrow=*/false, sched};
     std::mt19937_64 rng{64};
     twins.fund();
     for (int blk = 0; blk < 5; ++blk) {
@@ -1814,10 +1857,12 @@ TEST_CASE("BlockPipeline: with as many workers as the pool has threads, every on
 
 TEST_CASE("BlockPipeline: a block answered while its workers publish, take and warm is answered, and they stop",
           "[node][warm][pipeline][cancel]") {
+    const auto sched = GENERATE(SpecSchedule::kStatic, SpecSchedule::kChains);
+    CAPTURE(sched);
     // The serial pass rejects a block at a transaction placed at random, with the paths of the others taking up to 3 ms each,
     // so that the stop comes while a worker publishes, while threads wait for paths, and in the middle of a chunk. The
     // block is answered without the warming, nothing is warmed after execute() has returned, and the node goes on.
-    Twins twins{/*workers=*/8, /*senders=*/6, /*helpers_in_last=*/0, /*narrow=*/true};
+    Twins twins{/*workers=*/8, /*senders=*/6, /*helpers_in_last=*/0, /*narrow=*/true, sched};
     std::mt19937_64 rng{101};
     twins.fund();
     twins.run({}, twins.random_txs(rng, 6));  // after it the ancestors come from the cache, as in the node
@@ -1852,10 +1897,12 @@ TEST_CASE("BlockPipeline: a block answered while its workers publish, take and w
 
 TEST_CASE("BlockPipeline: blocks of any shape, with or without helpers, never wait for ever and always agree",
           "[node][warm][pipeline]") {
+    const auto sched = GENERATE(SpecSchedule::kStatic, SpecSchedule::kChains);
+    CAPTURE(sched);
     const unsigned workers = GENERATE(3u, 16u);
     const unsigned helpers = GENERATE(0u, 3u);
     CAPTURE(workers, helpers);
-    Twins twins{workers, /*senders=*/7, /*helpers_in_last=*/helpers, /*narrow=*/true};
+    Twins twins{workers, /*senders=*/7, /*helpers_in_last=*/helpers, /*narrow=*/true, sched};
     std::mt19937_64 rng{workers * 100 + helpers};
     twins.fund();
     for (int blk = 0; blk < 8; ++blk) {

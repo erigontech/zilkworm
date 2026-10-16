@@ -37,6 +37,23 @@ namespace zilkworm::host {
 using ::silkworm::Block;
 using ::silkworm::ChainConfig;
 
+//! How the speculative pass gives out a block's transactions (Config::spec_schedule; spec_chains.hpp).
+enum class SpecSchedule : uint8_t {
+    //! Fixed buckets: all of a sender's transactions go to the bucket its address hashes to, in index order, and a bucket
+    //! holds whatever else hashed to it.
+    kStatic,
+    //! Sender chains, heaviest first (the sum of their gas limits), each claimed by whichever worker is free next.
+    kChains,
+    //! Chains on the blocks whose number has bit 1 set, static buckets on the others: to compare the two in one run, and
+    //! composing with --warm-shared alternate, which splits on bit 0 (so all four pairs are seen).
+    kAlternate,
+};
+
+//! Whether block `number` is speculated with sender chains under `s`.
+constexpr bool spec_uses_chains(SpecSchedule s, uint64_t number) noexcept {
+    return s == SpecSchedule::kChains || (s == SpecSchedule::kAlternate && (number & 2u) != 0);
+}
+
 class BlockPipeline {
   public:
     struct Outcome {
@@ -113,6 +130,23 @@ class BlockPipeline {
             uint32_t begin_read{0}, key_pf{0}, reset{0}, state{0};
             //! prewarm: limits, buckets, reuse table; creating the launcher thread; waiting for the workers.
             uint32_t spec_setup{0}, launch{0}, spec_wait{0};
+            //! The speculative pass's schedule and how it went. In "parts" on the VALID line, in none of the sums; the only two
+            //! figures there in milliseconds are the two named so.
+            //!   spec_sched     1: the transactions were claimed as sender chains; 0: given out in fixed buckets
+            //!                  (Config::spec_schedule); 0 too on a block that was not speculated
+            //!   spec_chains    the block's sender chains (one per sender with a transaction offered to the pass),
+            //!                  whichever way they were given out
+            //!   spec_busy_ms   the time-integral of the number of workers executing, in worker-milliseconds: the sum, over
+            //!                  the workers, of the time each spent inside the transactions it was given (an exact sum of
+            //!                  intervals, not a sample). Over the workers and spec_last_ms, how full the pass was
+            //!   spec_last_ms   from the end of the launcher's creation (where spec_wait begins) to the end of the last
+            //!                  transaction any worker ran. With the serial pass released before every worker is done
+            //!                  (exec_start_frac below 1, exec_start_cap_ms, pipeline_walk) it can exceed spec_wait; at 1.0
+            //!                  it cannot
+            //!   spec_left_out  chains left out of the pass, none of whose transactions has a capture: one whose gas limits
+            //!                  together exceed what a worker may be given, or that no worker had room left for (buckets:
+            //!                  the senders the cap left out, from the transaction that did not fit)
+            uint32_t spec_sched{0}, spec_chains{0}, spec_busy_ms{0}, spec_last_ms{0}, spec_left_out{0};
             //! exec: waiting on database reads (DirectState dedups, so only the keys the serial pass fetched).
             uint32_t db_account{0}, db_slot{0}, db_code{0};
             //! prefetch: joining the launcher; building the job list (a keccak per account and slot); warming it.
@@ -340,6 +374,34 @@ class BlockPipeline {
         //! Test only: called with each path the speculative warming is about to warm, on the thread that warms it (the
         //! second pass, over the serial pass's keys, is not hooked). A test makes it slow to stand in for a cold read.
         std::function<void(const prefetch::PathJob&)> warm_probe_for_test;
+        //! How the speculative workers are given the block's transactions (SpecSchedule; spec_chains.hpp). Static: before they
+        //! start, all of a sender's go to the bucket its address hashes to, so one worker holds the heaviest sender and
+        //! whatever else hashed to it, and the engine thread waits for it. Chains: a sender's transactions are one chain, the
+        //! chains are sorted heaviest first (the sum of their gas limits, ties by the first index), and every worker takes the
+        //! next one that fits what is left of its cap as soon as it has run the last, until none is left: the slowest worker
+        //! ends about when the heaviest chain does. Either way a sender's transactions run on one worker, in order, and a
+        //! worker is given at most the block's gas limit of gas limits in all. A worker runs the chains it takes one after
+        //! another on its one state, in the order it took them, so a capture may have seen the writes of a transaction that
+        //! comes later in the block (a capture that does not hold is run again by the serial pass). The serial pass wants the
+        //! captures in index order, so with it released before every worker is done (exec_start_frac, exec_start_cap_ms,
+        //! pipeline_walk) static fits better: chains are claimed by weight, whatever their index.
+        //! The default is alternate (chains on the blocks whose number has bit 1 set, buckets on the others; "spec_sched" on
+        //! the VALID line tells which). Chains were measured on models of the drive only, and what they gain depends on how
+        //! many reads it serves at once (docs/host-exec/speed-loop.md, "Drive queue-depth probe"): where it keeps up with
+        //! every worker they shorten the pass by a fifth at the median and a third at p90; in its slow state (some 23 at a
+        //! time) by 4 % and a fifth at p90; in its degraded one (some 5) by nothing at the median and 6 % at p90. They add a
+        //! few percent to the captures the serial pass must run again, and a block whose trie-path warming outlasts the pass,
+        //! as the slow ones do, ends when the warming does, however short the pass was. Until one node has run both on the
+        //! same blocks (the drive's state drifts, so a before and after proves nothing) neither is taken for granted.
+        SpecSchedule spec_schedule{SpecSchedule::kAlternate};
+        //! Test only: called with the index of each transaction a speculative worker is about to run, on the thread that
+        //! runs it. A test makes it slow to stand in for what the transaction costs, and counts what ran.
+        std::function<void(size_t)> spec_run_probe_for_test;
+        //! Test only: called by a speculative worker before every read its state sends to the database -- (0: an account,
+        //! 1: a slot, 2: code; the address, and the slot or the code hash) -- and by nothing else (not the serial pass, not
+        //! the pool's rounds). A test or a harness makes it slow to stand in for a cold read (a drive in a slow state). It
+        //! must not throw: it is called from the backend's noexcept reads.
+        std::function<void(unsigned, const evmc::address&, const evmc::bytes32&)> spec_read_probe_for_test;
         //! Trie nodes kept across blocks, in accounted bytes (SharedNodeCache).
         //! The warming threads read them before mdbx and fill them from mdbx.
         //! 0 (the default) turns the cache off and leaves every read as it was.

@@ -871,6 +871,20 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"spec_setup\":" + std::to_string(out.us.spec_setup) +
                                 ",\"launch\":" + std::to_string(out.us.launch) +
                                 ",\"spec_wait\":" + std::to_string(out.us.spec_wait) +
+                                // The speculative pass's schedule and how it went (spec_chains.hpp), after "spec_wait" and
+                                // before the database reads: "spec_sched" 1 = the transactions were claimed as sender
+                                // chains, 0 = given out in fixed buckets (0 too if the block was not speculated);
+                                // "spec_chains" the block's sender chains, either way; "spec_busy_ms" the time-integral of
+                                // the number of workers executing, in worker-milliseconds (the sum over the workers of the
+                                // time each spent in the transactions it was given), and "spec_last_ms" from the end of the
+                                // launcher's creation to the last transaction any worker ran, in milliseconds (these two are
+                                // the only figures of "parts" that are, as the names say); "spec_left_out" the chains (buckets:
+                                // senders) the pass left out, which have no capture.
+                                ",\"spec_sched\":" + std::to_string(out.us.spec_sched) +
+                                ",\"spec_chains\":" + std::to_string(out.us.spec_chains) +
+                                ",\"spec_busy_ms\":" + std::to_string(out.us.spec_busy_ms) +
+                                ",\"spec_last_ms\":" + std::to_string(out.us.spec_last_ms) +
+                                ",\"spec_left_out\":" + std::to_string(out.us.spec_left_out) +
                                 ",\"db_account\":" + std::to_string(out.us.db_account) +
                                 ",\"db_slot\":" + std::to_string(out.us.db_slot) +
                                 ",\"db_code\":" + std::to_string(out.us.db_code) +
