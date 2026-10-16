@@ -1,0 +1,951 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Re-speculation ("round two"): running again, before the serial pass gets to them, the transactions whose first capture
+// the serial pass will find stale.
+//
+// The speculative pass runs every transaction against the parent state, so a transaction that reads what an earlier
+// transaction of another sender wrote (a token balance everyone pays into, the pool a swap goes through, the fee
+// recipient) has a capture that cannot hold, and the serial pass executes it again: ~45 of a mainnet block's ~260
+// transactions, 343 us each, 64 % of the serial pass's time, of which 21 us go to the database (docs/host-exec/speed-loop.md,
+// row 39). That work is EVM execution, and nothing in it needs the serial pass to be the one that does it: what the earlier
+// transactions leave behind can be known, with a few exceptions, from their captures.
+//
+//   1. VersionMap: one sweep over the first captures in transaction order does what applying them would do (the diffs
+//      rebased as ExecutionProcessor::rebased_diff rebases them, applied as DirectState::apply_state_diff applies them)
+//      and keeps, for every account and slot a transaction wrote, the list of what each writer left. lookup(key, i) is the
+//      value after the last writer before i, and "no version" -- the parent's -- if there is none.
+//   2. Prediction: the account and slot reads of transaction i's capture are compared with what the map says the state is
+//      before i, by the very check the serial pass makes (AccountCheck). A transaction that disagrees is a predicted
+//      conflict.
+//   3. Round two: a predicted conflict is run again, on a thread of a small set, by a worker whose backend answers the first
+//      touch of every account, slot and code from the map as of that transaction (RespecOverlay) and from the database
+//      otherwise. Its capture goes into the transaction's second slot of the ReuseTable.
+//   4. The serial pass tries a second capture before the first one, with the same check (capture_holds). If it holds it is
+//      applied; if not, the first capture is tried, and then the transaction is executed, as before. It waits for a run
+//      that a thread has begun (never for long: ReuseTable::await2) and not for one that no thread has: that it takes off the
+//      queue and executes, since a thread starting it now would do no better. Where a transaction that others wait for is
+//      executed by the serial pass, the pass says what it did (ReuseTable::fed), and they go on from that.
+//
+// Soundness. A capture holds only if every answer it recorded is what the serial pass's state gives now; the result of a
+// transaction is a function of its answers (tx_capture.hpp). That is independent of how the capture was made, so nothing in
+// the map has to be right for the block to be right: a wrong prediction costs a run that is thrown away. There are two things
+// that the EVM takes from its surroundings and that no capture records: the ancestors BLOCKHASH answers from (a worker is given
+// the window the serial pass's state has), and the bytes of a code, which are taken to be those of the code hash that the
+// capture records (RespecOverlay never gives an account whose code it cannot give). What the map must be is *useful*, and the
+// ways it can be wrong are listed here, each ending in a failed check and nothing worse:
+//   - a transaction without a first capture contributes nothing; a transaction whose capture will fail contributes what the
+//     capture says, which is what applying it would do, not what executing it will do;
+//   - the block-start system calls (EIP-4788, EIP-2935) run before the first transaction and are not in the map;
+//   - an account the map cannot give the parent's value of (no first read) is "unmodelled": a transaction that reads it is
+//     not run again;
+//   - a key whose last writer is a predicted conflict is "uncertain": its value is that writer's first capture's, which
+//     the serial pass will not apply. A transaction that reads an uncertain key would run on a value that is stale in the
+//     same way as its own first capture. Without `chain` it is not run again; with it (the second, stronger mode)
+//     it waits for those writers' second captures, which replace their first captures' versions in the map
+//     (VersionMap::supersede) before it starts, so that it runs on what executing them leaves. A chain of transfers to one
+//     hot balance, or of swaps through one pool, is then run again link by link, on the threads, while the serial pass
+//     goes through the transactions in between.
+//
+// Nothing here is part of the zkVM guest.
+
+#pragma once
+
+#ifdef HOST_EXEC
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <random>
+#include <span>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <evmc/evmc.hpp>
+#include <evmone/test/state/account.hpp>
+#include <evmone/test/state/state_diff.hpp>
+#include <zilk_core/core/chain/config.hpp>
+#include <zilk_core/core/common/bytes.hpp>
+#include <zilk_core/core/common/empty_hashes.hpp>
+#include <zilk_core/core/execution/capture_check.hpp>
+#include <zilk_core/core/execution/processor.hpp>
+#include <zilk_core/core/execution/tx_capture.hpp>
+#include <zilk_core/core/protocol/rule_set.hpp>
+#include <zilk_core/core/protocol/validation.hpp>
+#include <zilk_core/core/state_zz/direct_state.hpp>
+#include <zilk_core/core/state_zz/host_backend.hpp>
+#include <zilk_core/core/types/block.hpp>
+#include <zilk_core/core/types/receipt.hpp>
+#include <zilk_core/core/types/transaction.hpp>
+
+namespace silkworm {
+
+namespace respec_detail {
+
+inline uint64_t mix64(uint64_t x) noexcept {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ull;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebull;
+    x ^= x >> 31;
+    return x;
+}
+
+//! The keys of the map are chosen by the block's transactions, so the hash of a key is made with a seed that is drawn once
+//! per process: a block cannot be built to put thousands of keys in one bucket.
+inline uint64_t seed() noexcept {
+    static const uint64_t s = [] {
+        uint64_t v = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        try {
+            std::random_device rd;
+            v ^= (static_cast<uint64_t>(rd()) << 32) ^ rd();
+        } catch (...) {
+        }
+        return mix64(v) | 1;
+    }();
+    return s;
+}
+
+inline uint64_t load64(const uint8_t* p) noexcept {
+    uint64_t v;
+    std::memcpy(&v, p, sizeof v);
+    return v;
+}
+
+struct Hash {
+    size_t operator()(const evmc::address& a) const noexcept {
+        uint32_t tail;
+        std::memcpy(&tail, a.bytes + 16, sizeof tail);
+        uint64_t h = seed();
+        h = mix64(h ^ load64(a.bytes));
+        h = mix64(h ^ load64(a.bytes + 8));
+        h = mix64(h ^ tail);
+        return static_cast<size_t>(h);
+    }
+    size_t operator()(const evmc::bytes32& b) const noexcept {
+        uint64_t h = seed();
+        for (size_t i = 0; i < 32; i += 8) h = mix64(h ^ load64(b.bytes + i));
+        return static_cast<size_t>(h);
+    }
+};
+
+struct SlotKey {
+    evmc::address addr;
+    evmc::bytes32 key;
+    friend bool operator==(const SlotKey&, const SlotKey&) = default;
+};
+
+struct SlotHash {
+    size_t operator()(const SlotKey& k) const noexcept {
+        return static_cast<size_t>(mix64(Hash{}(k.addr) + 0x9e3779b97f4a7c15ull * (Hash{}(k.key) | 1)));
+    }
+};
+
+}  // namespace respec_detail
+
+//! What the state is expected to hold, transaction by transaction: the versions of every account and slot that the first
+//! captures of a block write (see the head of this file).
+class VersionMap {
+  public:
+    static constexpr uint32_t kNone = UINT32_MAX;
+
+    //! An account as the map follows it.
+    struct AcctState {
+        bool exists{false};
+        uint64_t nonce{0};
+        intx::uint256 balance{0};
+        evmc::bytes32 code_hash{evmone::state::Account::EMPTY_CODE_HASH};
+    };
+
+    //! What one transaction does to one account: DirectState::apply_state_diff of its rebased diff entry
+    //! (ExecutionProcessor::rebased_diff), or its deletion.
+    struct AcctVersion {
+        enum Kind : uint8_t { kModify, kDelete };
+        uint32_t tx{0};
+        Kind kind{kModify};
+        bool rebase{false};     //!< the capture saw the account exist: its nonce and balance move by (d_nonce, d_balance)
+        bool code_set{false};   //!< the diff carries code (empty: cleared)
+        bool delegated{false};  //!< ...and it is an EIP-7702 designation
+        bool wipes{false};      //!< ...and applying it wipes the account's storage (DirectState::apply_code_diff)
+        uint64_t nonce{0};      //!< the diff's own values: what an account that is not there yet becomes
+        intx::uint256 balance{0};
+        uint64_t d_nonce{0};    //!< what the transaction added to the nonce and the balance it saw (modular, like rebased_diff)
+        intx::uint256 d_balance{0};
+        evmc::bytes32 code_hash{evmone::state::Account::EMPTY_CODE_HASH};
+    };
+
+    struct SlotVersion {
+        uint32_t tx;
+        evmc::bytes32 value;
+    };
+
+    //! What the prediction says of one transaction.
+    struct Prediction {
+        bool conflict{false};    //!< a read of the capture disagrees with what the map says the state is
+        bool unmodelled{false};  //!< a read of an account whose parent value the map could not take from a capture
+        bool uncertain{false};   //!< a read of a key that a predicted conflict wrote last (and whose value is therefore not known)
+        std::vector<uint32_t> deps;  //!< those writers, ascending and without repeats
+    };
+
+    //! Starts over, for a block of `txs` transactions. `dynamic`: the map will be changed while it is read
+    //! (supersede), so every reader takes its lock; off, nothing is written after the sweep and no reader takes one.
+    void reset(size_t txs, bool dynamic = false) {
+        accts_.clear();
+        slots_.clear();
+        codes_.clear();
+        in_c_.assign(txs, 0);
+        dynamic_ = dynamic;
+        refs_.assign(dynamic ? txs : 0, {});
+        source_.assign(dynamic ? txs : 0, Source::kFirst);
+        accts_.reserve(txs * 3 + 16);
+        slots_.reserve(txs * 8 + 16);
+    }
+
+    //! Predicts whether the capture of transaction `tx` holds on the state the earlier ones leave. Transactions must be
+    //! predicted and then added in order, one after the other.
+    Prediction predict(uint32_t tx, const TxCapture& cap, const Transaction& txn) const {
+        (void)tx;
+        Prediction p;
+        const AccountCheck check{cap, txn};
+        auto note = [&p](uint32_t writer) {
+            if (writer == kNone) return;
+            p.uncertain = true;
+            if (p.deps.empty() || p.deps.back() != writer) p.deps.push_back(writer);
+        };
+        for (const auto& r : cap.accounts) {
+            const AcctHist* h = find(r.addr);
+            if (h == nullptr || h->v.empty()) continue;  // nobody has written it yet: the parent's, which the capture saw
+            if (!h->base_known) {
+                p.unmodelled = true;
+                continue;
+            }
+            std::optional<evmone::state::StateView::Account> now;
+            if (h->cur.exists) {
+                now = evmone::state::StateView::Account{
+                    .nonce = h->cur.nonce,
+                    .balance = h->cur.balance,
+                    .code_hash = h->cur.code_hash,
+                    // DirectState's answer depends on which slots happen to be loaded, and the check compares it only for
+                    // a codeless account at nonce 0: not something the map can say.
+                    .has_storage = r.value ? r.value->has_storage : false};
+            }
+            if (check.mismatch(r, now) != nullptr) p.conflict = true;
+            // The fields it compared exactly (or by a threshold) must not be moved by a writer that is itself stale.
+            note(h->c_struct);
+            if (check.balance_exact(r.addr) || check.has_threshold(r.addr)) note(h->c_balance);
+            if (check.nonce_exact(r.addr)) note(h->c_nonce);
+        }
+        for (const auto& s : cap.slots) {
+            evmc::bytes32 now;
+            uint32_t writer = kNone;
+            if (!slot_now(s.addr, s.key, now, writer)) continue;  // not written, not wiped: the parent's
+            if (now != s.value) p.conflict = true;
+            if (writer != kNone && in_c_[writer] != 0) note(writer);
+        }
+        std::sort(p.deps.begin(), p.deps.end());
+        p.deps.erase(std::unique(p.deps.begin(), p.deps.end()), p.deps.end());
+        return p;
+    }
+
+    //! Adds what transaction `tx` does if its capture is applied (rebased, as the serial pass applies one that holds).
+    //! `in_c`: it was predicted to conflict, so what it writes is not to be relied on. In order, one transaction after the
+    //! other, and before any thread reads the map.
+    void add(uint32_t tx, const TxCapture& cap, bool in_c) {
+        if (in_c) in_c_[tx] = 1;
+        add_versions(tx, cap, in_c, nullptr);
+    }
+
+    //! Replaces what transaction `tx` was to write (by its first capture, or by an earlier call) with what `cap` says it
+    //! writes: its second capture, which ran on the state the map predicted for it and, if the serial pass applies it, leaves
+    //! that; or, if `real`, what the serial pass itself did when it executed it, which is the state. A second capture's
+    //! versions do not replace a real one's (a run that was overtaken and finishes later). Only on a map made `dynamic`;
+    //! safe against concurrent readers.
+    void supersede(uint32_t tx, const TxCapture& cap, bool real = false) {
+        std::lock_guard lk{mu_};
+        if (!dynamic_ || tx >= refs_.size()) return;
+        if (!real && source_[tx] == Source::kReal) return;
+        std::vector<AcctHist*> dirty;
+        // What was written before is gone...
+        for (const KeyRef& r : refs_[tx]) {
+            if (r.is_slot) {
+                const auto it = slots_.find(respec_detail::SlotKey{r.addr, r.key});
+                if (it != slots_.end()) erase_tx(it->second.v, tx);
+            } else if (const auto it = accts_.find(r.addr); it != accts_.end()) {
+                if (erase_tx(it->second.v, tx)) dirty.push_back(&it->second);
+            }
+        }
+        refs_[tx].clear();
+        source_[tx] = real ? Source::kReal : Source::kSecond;
+        // ...and what `cap` writes is there, in its place in each list; an account's state is then followed again from its
+        // parent value.
+        add_versions(tx, cap, false, &dirty);
+        std::sort(dirty.begin(), dirty.end());
+        dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
+        for (AcctHist* h : dirty) refold(*h);
+    }
+
+    //! The account as the state is expected to hold it before transaction `i`. False: no transaction before `i` wrote it
+    //! (or its parent value is not known), so it is the parent's.
+    bool account_before(const evmc::address& a, uint32_t i, AcctState& out) const {
+        const Guard lk{*this};
+        const AcctHist* h = find(a);
+        if (h == nullptr || !h->base_known || h->v.empty() || h->v.front().tx >= i) return false;
+        AcctState s = h->base;
+        for (const auto& v : h->v) {
+            if (v.tx >= i) break;
+            apply(s, v);
+        }
+        out = s;
+        return true;
+    }
+
+    //! The slot as the state is expected to hold it before transaction `i`: what the last writer before `i` left, or zero
+    //! if the account's storage was wiped after that (or there was no writer). False: the parent's.
+    bool slot_before(const evmc::address& a, const evmc::bytes32& key, uint32_t i, evmc::bytes32& out) const {
+        const Guard lk{*this};
+        const AcctHist* ah = find(a);
+        uint32_t barrier = kNone;
+        if (ah != nullptr && ah->base_known) {
+            for (const uint32_t b : ah->barriers) {
+                if (b >= i) break;
+                barrier = b;
+            }
+        }
+        const auto it = slots_.find(respec_detail::SlotKey{a, key});
+        if (it != slots_.end()) {
+            const auto& v = it->second.v;
+            const auto last = std::lower_bound(v.begin(), v.end(), i, [](const SlotVersion& e, uint32_t t) { return e.tx < t; });
+            if (last != v.begin()) {
+                const SlotVersion& e = *(last - 1);
+                if (barrier == kNone || e.tx >= barrier) {
+                    out = e.value;
+                    return true;
+                }
+            }
+        }
+        if (barrier != kNone) {
+            out = evmc::bytes32{};
+            return true;
+        }
+        return false;
+    }
+
+    //! The code created or set by the block's transactions, by its hash. The bytes stay where they are for as long as
+    //! the map lives (the table is a node-based one that is only added to).
+    const Bytes* code(const evmc::bytes32& hash) const {
+        const Guard lk{*this};
+        const auto it = codes_.find(hash);
+        return it == codes_.end() ? nullptr : &it->second;
+    }
+
+    size_t accounts() const noexcept { return accts_.size(); }
+    size_t slots() const noexcept { return slots_.size(); }
+    size_t versions() const noexcept {
+        size_t n = 0;
+        for (const auto& [a, h] : accts_) n += h.v.size();
+        for (const auto& [k, h] : slots_) n += h.v.size();
+        return n;
+    }
+    //! The writers of an account, ascending (for tests).
+    std::vector<uint32_t> writers_of(const evmc::address& a) const {
+        const Guard lk{*this};
+        std::vector<uint32_t> out;
+        if (const AcctHist* h = find(a)) {
+            for (const auto& v : h->v) out.push_back(v.tx);
+        }
+        return out;
+    }
+
+  private:
+    struct AcctHist {
+        bool base_known{false};
+        AcctState base;  //!< the parent's, as the first transaction that wrote the account saw it first
+        AcctState cur;   //!< after the last version
+        std::vector<AcctVersion> v;       //!< ascending by tx; a transaction writes an account once
+        std::vector<uint32_t> barriers;   //!< transactions after which the account's earlier slots read as zero
+        bool delegation_target{false};    //!< some version set an EIP-7702 designation (DirectState::delegated_designations_)
+        //! The last predicted conflict that changed (an exact field of) the account, by what it changed.
+        uint32_t c_struct{kNone}, c_balance{kNone}, c_nonce{kNone};
+    };
+    struct SlotHist {
+        std::vector<SlotVersion> v;  //!< ascending by tx
+    };
+    //! A key a transaction wrote, so that supersede can take its versions away again.
+    struct KeyRef {
+        bool is_slot;
+        evmc::address addr;
+        evmc::bytes32 key;
+    };
+    //! Whose versions a transaction's are: its first capture's, its second's, or what the serial pass did.
+    enum class Source : uint8_t { kFirst, kSecond, kReal };
+    //! The lock of a map that is changed while it is read; none otherwise.
+    struct Guard {
+        explicit Guard(const VersionMap& m) {
+            if (m.dynamic_) lk = std::unique_lock<std::mutex>{m.mu_};
+        }
+        std::unique_lock<std::mutex> lk;
+    };
+
+    const AcctHist* find(const evmc::address& a) const {
+        const auto it = accts_.find(a);
+        return it == accts_.end() ? nullptr : &it->second;
+    }
+
+    //! The slot's current value (after every transaction added so far), and the transaction that left it: false if
+    //! the parent's.
+    bool slot_now(const evmc::address& a, const evmc::bytes32& key, evmc::bytes32& out, uint32_t& writer) const {
+        const AcctHist* ah = find(a);
+        const uint32_t barrier = ah != nullptr && ah->base_known && !ah->barriers.empty() ? ah->barriers.back() : kNone;
+        const auto it = slots_.find(respec_detail::SlotKey{a, key});
+        if (it != slots_.end() && !it->second.v.empty()) {
+            const SlotVersion& e = it->second.v.back();
+            if (barrier == kNone || e.tx >= barrier) {
+                out = e.value;
+                writer = e.tx;
+                return true;
+            }
+        }
+        if (barrier != kNone) {
+            out = evmc::bytes32{};
+            writer = barrier;
+            return true;
+        }
+        return false;
+    }
+
+    static void set_base(AcctHist& h, const TxCapture::AccountRead* seen) {
+        if (seen == nullptr) {
+            h.base_known = false;
+            return;
+        }
+        h.base_known = true;
+        h.base = AcctState{};
+        if (seen->value) {
+            h.base = AcctState{true, seen->value->nonce, seen->value->balance, seen->value->code_hash};
+        }
+        h.cur = h.base;
+    }
+
+    //! What applying the version does to the account, as DirectState::apply_state_diff does it to the record that
+    //! find_or_create_account hands back.
+    static void apply(AcctState& s, const AcctVersion& v) noexcept {
+        if (v.kind == AcctVersion::kDelete) {
+            s = AcctState{};
+            return;
+        }
+        const bool existed = s.exists;
+        uint64_t nonce = v.nonce;
+        intx::uint256 balance = v.balance;
+        if (v.rebase && existed) {  // rebased_diff: now + (left - seen), and the diff's own value if there is no now
+            nonce = s.nonce + v.d_nonce;
+            balance = s.balance + v.d_balance;
+        }
+        if (!existed) s.code_hash = evmone::state::Account::EMPTY_CODE_HASH;  // revive_if_deleted: a fresh account
+        if (v.code_set) s.code_hash = v.code_hash;
+        s.exists = true;
+        s.nonce = nonce;
+        s.balance = balance;
+    }
+
+    //! Takes the version of `tx` out of an account's list; true if it was one that changes more than a balance and a nonce
+    //! (so that what is derived from the list -- see refold -- must be made again).
+    static bool erase_tx(std::vector<AcctVersion>& v, uint32_t tx) {
+        const auto it = std::lower_bound(v.begin(), v.end(), tx, [](const AcctVersion& e, uint32_t t) { return e.tx < t; });
+        if (it == v.end() || it->tx != tx) return false;
+        const bool structural = is_structural(*it);
+        v.erase(it);
+        return structural;
+    }
+    template <class V>
+    static void erase_tx(std::vector<V>& v, uint32_t tx) {
+        const auto it = std::lower_bound(v.begin(), v.end(), tx, [](const V& e, uint32_t t) { return e.tx < t; });
+        if (it != v.end() && it->tx == tx) v.erase(it);
+    }
+    //! A version that decides something beyond what a fold of the deltas gives: a deletion, code, or an account made from
+    //! nothing. (The state of an account is followed from its parent value whenever it is asked for; the list of
+    //! storage barriers and the flag of the designation are what a refold keeps.)
+    static bool is_structural(const AcctVersion& v) noexcept {
+        return v.kind == AcctVersion::kDelete || v.code_set || !v.rebase;
+    }
+    template <class V>
+    static void insert_tx(std::vector<V>& v, const V& e) {
+        v.insert(std::upper_bound(v.begin(), v.end(), e.tx, [](uint32_t t, const V& x) { return t < x.tx; }), e);
+    }
+
+    //! The account's state, barriers and designation flag again, from its parent value and every version.
+    static void refold(AcctHist& h) {
+        h.cur = h.base;
+        h.barriers.clear();
+        h.delegation_target = false;
+        if (!h.base_known) return;
+        for (AcctVersion& v : h.v) {
+            const bool revive = v.kind == AcctVersion::kModify && !h.cur.exists;
+            if (v.code_set) v.wipes = !v.delegated && !h.delegation_target;
+            apply(h.cur, v);
+            if (v.kind == AcctVersion::kDelete || revive || (v.code_set && v.wipes)) h.barriers.push_back(v.tx);
+            if (v.code_set && v.delegated) h.delegation_target = true;
+        }
+    }
+
+    //! The versions one capture makes, put in their place in each list. `dirty` null: the sweep, which adds the
+    //! transactions in order, so each version is the last of its account and the account's state follows it; else
+    //! the accounts that were touched are left in `dirty`, for refold.
+    void add_versions(uint32_t tx, const TxCapture& cap, bool in_c, std::vector<AcctHist*>* dirty) {
+        const auto& diff = cap.diff;
+        // What the capture saw first of each account it modified, which rebased_diff takes as the value to move from.
+        const DiffIndex modified{diff.modified_accounts};
+        std::vector<const TxCapture::AccountRead*> first(diff.modified_accounts.size(), nullptr);
+        std::vector<const TxCapture::AccountRead*> first_deleted(diff.deleted_accounts.size(), nullptr);
+        for (const auto& r : cap.accounts) {
+            if (const auto* m = modified.find(r.addr)) {
+                const TxCapture::AccountRead*& f = first[modified.position(m)];
+                if (f == nullptr) f = &r;
+            }
+            for (size_t k = 0; k < first_deleted.size(); ++k) {  // deleted accounts are few: a pass each
+                if (first_deleted[k] == nullptr && diff.deleted_accounts[k] == r.addr) first_deleted[k] = &r;
+            }
+        }
+        const bool record = dynamic_;
+        for (size_t k = 0; k < diff.modified_accounts.size(); ++k) {
+            const auto& m = diff.modified_accounts[k];
+            const TxCapture::AccountRead* seen = first[k];
+            AcctHist& h = accts_[m.addr];
+            if (h.v.empty() && !h.base_known) set_base(h, seen);
+            AcctVersion v;
+            v.tx = tx;
+            v.nonce = m.nonce;
+            v.balance = m.balance;
+            if (seen != nullptr && seen->value) {
+                v.rebase = true;
+                v.d_nonce = m.nonce - seen->value->nonce;
+                v.d_balance = m.balance - seen->value->balance;
+            }
+            if (m.code) {
+                v.code_set = true;
+                v.code_hash = intern(*m.code);
+                v.delegated = eip7702::is_code_delegated(ByteView{m.code->data(), m.code->size()});
+                v.wipes = !v.delegated && !h.delegation_target;
+            }
+            push(h, v, in_c, dirty);
+            if (record) refs_[tx].push_back(KeyRef{false, m.addr, {}});
+            for (const auto& [key, value] : m.modified_storage) {
+                insert_tx(slots_[respec_detail::SlotKey{m.addr, key}].v, SlotVersion{tx, value});
+                if (record) refs_[tx].push_back(KeyRef{true, m.addr, key});
+            }
+        }
+        for (size_t k = 0; k < diff.deleted_accounts.size(); ++k) {
+            AcctHist& h = accts_[diff.deleted_accounts[k]];
+            if (h.v.empty() && !h.base_known) set_base(h, first_deleted[k]);
+            AcctVersion v;
+            v.tx = tx;
+            v.kind = AcctVersion::kDelete;
+            push(h, v, in_c, dirty);
+            if (record) refs_[tx].push_back(KeyRef{false, diff.deleted_accounts[k], {}});
+        }
+    }
+
+    void push(AcctHist& h, const AcctVersion& v, bool in_c, std::vector<AcctHist*>* dirty) {
+        insert_tx(h.v, v);
+        if (dirty != nullptr) {
+            if (is_structural(v)) dirty->push_back(&h);
+            return;
+        }
+        const bool revive = v.kind == AcctVersion::kModify && h.base_known && !h.cur.exists;
+        if (h.base_known) apply(h.cur, v);
+        if (v.kind == AcctVersion::kDelete || revive || (v.code_set && v.wipes)) h.barriers.push_back(v.tx);
+        if (v.code_set && v.delegated) h.delegation_target = true;
+        if (in_c) {
+            if (v.kind == AcctVersion::kDelete || revive || v.code_set || !v.rebase) h.c_struct = v.tx;
+            if (!v.rebase || v.d_balance != 0) h.c_balance = v.tx;
+            if (!v.rebase || v.d_nonce != 0) h.c_nonce = v.tx;
+        }
+    }
+
+    evmc::bytes32 intern(const evmc::bytes& code) {
+        if (code.empty()) return evmone::state::Account::EMPTY_CODE_HASH;
+        const ByteView view{code.data(), code.size()};
+        const auto hash = std::bit_cast<evmc::bytes32>(silkworm::keccak256(view));
+        codes_.try_emplace(hash, Bytes{view});
+        return hash;
+    }
+
+    std::unordered_map<evmc::address, AcctHist, respec_detail::Hash> accts_;
+    std::unordered_map<respec_detail::SlotKey, SlotHist, respec_detail::SlotHash> slots_;
+    std::unordered_map<evmc::bytes32, Bytes, respec_detail::Hash> codes_;
+    std::vector<uint8_t> in_c_;  //!< by transaction: predicted to conflict
+    bool dynamic_{false};
+    mutable std::mutex mu_;
+    std::vector<std::vector<KeyRef>> refs_;  //!< dynamic: by transaction, the keys it wrote
+    std::vector<Source> source_;             //!< dynamic: by transaction, whose versions are in the map
+};
+
+//! The backend a round-two worker reads from: the version map's answer for the first touch of an account, a slot or a
+//! code as of transaction `at()`, and the inner backend's (the parent's) where the map has none. It holds nothing of its
+//! own and writes nowhere: what a worker's state caches is the worker's, and is reset for every transaction.
+//!
+//! One thing about its answers is not the capture's to check. A capture records the hash of the code an account has, and
+//! the serial pass compares that hash with the real one; the bytes the EVM ran under it are not recorded, and are taken to be
+//! the code of that hash. This overlay is the one place where that is not a given: a code hash that the map holds as the
+//! parent's (the first read of a capture) is only as good as the map's idea of the parent, and the inner backend may not have
+//! the bytes. A worker that ran "no code" under such a hash would record a capture that holds against the real state, and
+//! applying it would be wrong (a run's gas, its writes, its logs), and the EVM would keep the analysis of the empty code under
+//! that hash in its code cache -- the worker's own, where the next run of that code finds it, and the process-wide one if
+//! --shared-code-cache is on and this was the first run of that code. So an account whose code the overlay cannot give is
+//! shown as absent (the capture then fails its check against a real state that has it, or was made on a state that has
+//! not), and `unserved()` says it happened, whichever way the code was asked for.
+class RespecOverlay final : public zilkworm::HostBackend {
+  public:
+    RespecOverlay(const zilkworm::HostBackend& inner, const VersionMap& map) noexcept : inner_{inner}, map_{map} {}
+
+    //! The transaction the worker is running: every answer is the state before it.
+    void at(uint32_t tx) noexcept {
+        index_ = tx;
+        unserved_ = false;
+    }
+    //! Since at(): the overlay was asked for the account or the code of a code hash that it could not give.
+    bool unserved() const noexcept { return unserved_; }
+
+    bool get_account(const evmc::address& addr, zilkworm::Account& out) const noexcept override {
+        VersionMap::AcctState s;
+        if (!map_.account_before(addr, index_, s)) {
+            if (!inner_.get_account(addr, out)) return false;
+            if (!servable(out.code_hash)) {
+                unserved_ = true;
+                return false;
+            }
+            return true;
+        }
+        if (!s.exists) return false;
+        if (!servable(s.code_hash.bytes)) {
+            unserved_ = true;
+            return false;
+        }
+        out = zilkworm::Account{};
+        std::memcpy(out.addr, addr.bytes, sizeof out.addr);
+        out.nonce = s.nonce;
+        std::memcpy(out.balance, &s.balance, sizeof out.balance);  // native-endian, as AccountRow::to_pod stores it
+        std::memcpy(out.code_hash, s.code_hash.bytes, sizeof out.code_hash);
+        std::memcpy(out.storage_root, kEmptyRoot.bytes, sizeof out.storage_root);
+        return true;
+    }
+    bool get_storage(const evmc::address& addr, const evmc::bytes32& key, evmc::bytes32& out) const noexcept override {
+        evmc::bytes32 v;
+        if (!map_.slot_before(addr, key, index_, v)) return inner_.get_storage(addr, key, out);
+        out = v;
+        return !evmc::is_zero(v);
+    }
+    ByteView get_code(const evmc::bytes32& code_hash) const noexcept override {
+        const ByteView c = code_of(code_hash);
+        if (c.empty() && code_hash != evmone::state::Account::EMPTY_CODE_HASH) unserved_ = true;
+        return c;
+    }
+    std::optional<ByteView> get_node(const evmc::bytes32& h) const noexcept override { return inner_.get_node(h); }
+    std::optional<std::pair<evmc::bytes32, ByteView>> get_node_at(const evmc::bytes32& owner,
+                                                                  std::span<const uint8_t> path) const noexcept override {
+        return inner_.get_node_at(owner, path);
+    }
+
+  private:
+    //! The bytes of a code hash: what the map holds of the code the block creates, else the inner backend's. What the inner
+    //! backend answers is kept (a view of it stays valid as long as the backend does, which the port promises), so that the
+    //! question "can this account's code be given?" costs the one read that running it costs.
+    ByteView code_of(const evmc::bytes32& h) const noexcept {
+        if (const Bytes* c = map_.code(h)) return ByteView{c->data(), c->size()};
+        if (const auto it = served_.find(h); it != served_.end()) return it->second;
+        const ByteView v = inner_.get_code(h);
+        try {
+            served_.emplace(h, v);
+        } catch (...) {
+        }
+        return v;
+    }
+    bool servable(const uint8_t (&hash)[32]) const noexcept {
+        evmc::bytes32 h;
+        std::memcpy(h.bytes, hash, sizeof h.bytes);
+        return servable(h);
+    }
+    bool servable(const evmc::bytes32& h) const noexcept {
+        return h == evmone::state::Account::EMPTY_CODE_HASH || !code_of(h).empty();
+    }
+
+    const zilkworm::HostBackend& inner_;
+    const VersionMap& map_;
+    uint32_t index_{0};
+    mutable bool unserved_{false};
+    mutable std::unordered_map<evmc::bytes32, ByteView, respec_detail::Hash> served_;
+};
+
+//! One thread's environment for round two: a state over the overlay, its own EVM, and what it takes to run a transaction in
+//! it. The state is reset for every transaction (it holds what the previous one read and wrote); the EVM keeps its code
+//! analyses, which depend on code alone.
+class RespecWorker {
+  public:
+    //! `inner`: the parent state, which must stay readable (and, for a database, on the snapshot the block executes on)
+    //! as long as the worker lives. `block_hashes`: the BLOCKHASH window.
+    RespecWorker(const Block& block, const ChainConfig& chain, const zilkworm::HostBackend& inner, const VersionMap& map,
+                 std::span<const zilkworm::BlockHashEntry> block_hashes)
+        : overlay_{inner, map},
+          blob_{zilkworm::DirectState::build_blob_from_accounts({}, {}, {})},
+          state_{std::span<uint8_t>{blob_.data(), blob_.size()}},
+          rules_{protocol::rule_set_factory(chain)},
+          block_{block},
+          chain_{chain},
+          gas_limit_{block.header.gas_limit} {
+        if (rules_ != nullptr && state_.sanitize()) {
+            state_.attach_host(overlay_, sink_);
+            state_.insert_block_hashes(block_hashes);
+            proc_.emplace(block, *rules_, state_, chain);
+        }
+    }
+    RespecWorker(const RespecWorker&) = delete;
+    RespecWorker& operator=(const RespecWorker&) = delete;
+
+    bool ok() const noexcept { return proc_.has_value(); }
+
+    //! Runs `txn`, which is transaction `index` of the block, on the state the map says precedes it, recording into `cap`.
+    //! False if that state does not admit it (the nonce, the balance, the sender's code: protocol::validate_transaction,
+    //! which the serial pass applies to every transaction before executing it) -- then nothing was run -- or if the overlay
+    //! could not give the code of an account that the run showed or asked for (RespecOverlay): then `cap` is not to be used,
+    //! and the EVM, which keeps an analysis for every code it has run, by its hash, is made anew.
+    bool run(uint32_t index, const Transaction& txn, TxCapture& cap) {
+        if (!proc_) return false;  // an EVM that could not be made anew (below) leaves the worker with nothing to run on
+        overlay_.at(index);
+        state_.reset_for_block();
+        if (protocol::validate_transaction(txn, state_, gas_limit_) != ValidationResult::kOk) return false;
+        if (overlay_.unserved()) return false;  // the sender, or what validation read, could not be shown
+        proc_->set_capture(&cap);
+        Receipt receipt;
+        proc_->execute_transaction(txn, receipt);
+        if (overlay_.unserved()) {
+            proc_.reset();
+            proc_.emplace(block_, *rules_, state_, chain_);
+            return false;
+        }
+        return true;
+    }
+
+  private:
+    struct NullSink final : zilkworm::WitnessSink {
+        void note_account(const evmc::address&, const zilkworm::Account&) noexcept override {}
+        void note_absent_account(const evmc::address&) noexcept override {}
+        void note_storage(const evmc::address&, const evmc::bytes32&, const evmc::bytes32&) noexcept override {}
+        void note_code(const evmc::bytes32&, ByteView) noexcept override {}
+        void note_node(const evmc::bytes32&, ByteView) noexcept override {}
+    };
+
+    NullSink sink_;
+    RespecOverlay overlay_;
+    std::vector<uint8_t> blob_;
+    zilkworm::DirectState state_;
+    protocol::RuleSetPtr rules_;
+    const Block& block_;
+    const ChainConfig& chain_;
+    const uint64_t gas_limit_;
+    std::optional<ExecutionProcessor> proc_;
+};
+
+//! One block's round two: the plan, and the work the threads do.
+class RespecRun {
+  public:
+    using Clock = std::chrono::steady_clock;
+
+    //! The most writers a transaction waits for (chain mode); one that depends on more is left to the serial pass.
+    static constexpr size_t kMaxDeps = 32;
+    //! The most gas a transaction may declare to be run again. A thread cannot be stopped inside an execution, and the
+    //! engine thread joins the threads before the fold: a transaction that could run for tens of milliseconds is left to the
+    //! serial pass, which has to execute it anyway if its first capture fails.
+    static constexpr uint64_t kMaxJobGas = 3'000'000;
+
+    //! `table`: the block's captures, every first capture published. `block`: its transactions. `chain`: the stronger
+    //! mode (see the head of this file): a transaction that reads what a predicted conflict wrote is run again too, after
+    //! that writer's second capture has taken the place of its first one in the map.
+    RespecRun(ReuseTable& table, const Block& block, bool chain = false) : table_{table}, block_{block}, chain_{chain} {}
+
+    //! The prediction: one sweep over the first captures, in transaction order, that builds the version map, marks the
+    //! transactions that are predicted to conflict (ReuseTable::predict) and queues those that can be run again. Before
+    //! any thread starts, and before the serial pass reaches the first transaction.
+    //!
+    //! The map takes the first read of an account by its first writer for the parent's value of it. That holds as long as
+    //! every transaction that a speculative worker ran has its capture in the table: a worker publishes after each
+    //! execution and runs nothing it does not publish (and SpecBuckets leaves out a sender from its first refused
+    //! transaction on, so that what is left out is not run either). It is a matter of usefulness: when it fails (a transaction
+    //! that ran and left no capture) the predictions are wrong and the runs are wasted. A wrong balance, nonce or slot is
+    //! caught by the check of the capture; a code hash that nobody has the bytes of is what RespecOverlay keeps out.
+    void plan() {
+        const auto t0 = Clock::now();
+        table_.enable_round_two();
+        const size_t n = std::min(table_.size(), block_.transactions.size());
+        map_.reset(n, chain_);
+        if (chain_) {
+            // The serial pass reports what it does when it executes a transaction that the others wait for.
+            table_.on_executed = [this](size_t tx, const TxCapture& real) { map_.supersede(static_cast<uint32_t>(tx), real, true); };
+        }
+        std::vector<uint8_t> queued(n, 0);
+        dep_off_.assign(1, 0);
+        for (size_t i = 0; i < n; ++i) {
+            const TxCapture* cap = table_.ready(i);
+            if (cap == nullptr) continue;  // nothing to predict, and nothing it will write that the map knows
+            const auto tx = static_cast<uint32_t>(i);
+            const VersionMap::Prediction p = map_.predict(tx, *cap, block_.transactions[i]);
+            bool queue = false;
+            if (p.conflict && !p.unmodelled && block_.transactions[i].gas_limit <= kMaxJobGas) {
+                if (!chain_) {
+                    queue = !p.uncertain;
+                } else {
+                    // It runs after every writer it read from that is itself predicted to conflict, and only if each of them
+                    // will be run (else what it reads from them is the stale value).
+                    queue = p.deps.size() <= kMaxDeps &&
+                            std::all_of(p.deps.begin(), p.deps.end(), [&](uint32_t d) { return queued[d] != 0; });
+                }
+            }
+            if (p.conflict) {
+                ++predicted_;
+                if (p.unmodelled) ++unmodelled_;
+                if (p.uncertain) ++uncertain_;
+                table_.predict(i, queue);
+            }
+            if (queue) {
+                queued[i] = 1;
+                jobs_.push_back(tx);
+                if (chain_) deps_.insert(deps_.end(), p.deps.begin(), p.deps.end());
+                dep_off_.push_back(static_cast<uint32_t>(deps_.size()));
+            }
+            map_.add(tx, *cap, p.conflict);
+        }
+        map_ns_ = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
+    }
+
+    //! A thread's side: takes a queued transaction whose writers have all published their second captures (the lowest
+    //! first), runs it on `worker`, puts what it wrote in the map and publishes the capture; until none is left or `cancel`
+    //! is set. A transaction the serial pass has passed or taken is left alone, and so is one that depends on a writer that
+    //! was left alone or made nothing: it would run on a value that is stale. `probe` (tests) is called with a transaction's
+    //! index before it is run.
+    void work(RespecWorker& worker, const std::atomic<bool>& cancel,
+              const std::function<void(uint32_t)>* probe = nullptr) noexcept {
+        if (!worker.ok()) return;
+        for (;;) {
+            const size_t k = pick(cancel);
+            if (k == kNoJob) return;
+            const uint32_t tx = jobs_[k];
+            bool made = false;
+            try {
+                if (probe != nullptr && *probe) (*probe)(tx);
+                made = worker.run(tx, block_.transactions[tx], table_.slot2(tx));
+                // What this run leaves is what the transactions that read from it must be run on: before it is published.
+                if (made && chain_) map_.supersede(tx, table_.slot2(tx));
+            } catch (...) {
+                made = false;
+            }
+            if (made) {
+                table_.publish2(tx);
+                run_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                table_.drop2(tx);
+                invalid_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    //! After the threads are done (or never started): whatever nobody ran will not be, and the serial pass must not wait
+    //! for it.
+    void finish() noexcept {
+        for (const uint32_t tx : jobs_) {
+            if (table_.skip2(tx)) left_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    const VersionMap& map() const noexcept { return map_; }
+    bool chain() const noexcept { return chain_; }
+    uint32_t predicted() const noexcept { return predicted_; }   //!< transactions predicted to conflict
+    uint32_t queued() const noexcept { return static_cast<uint32_t>(jobs_.size()); }
+    uint32_t unmodelled() const noexcept { return unmodelled_; }
+    uint32_t uncertain() const noexcept { return uncertain_; }
+    uint32_t run() const noexcept { return run_.load(std::memory_order_relaxed); }          //!< captures published
+    uint32_t invalid() const noexcept { return invalid_.load(std::memory_order_relaxed); }  //!< the state did not admit them
+    uint32_t late() const noexcept { return late_.load(std::memory_order_relaxed); }        //!< the serial pass was past them
+    uint32_t stale() const noexcept { return stale_.load(std::memory_order_relaxed); }      //!< a writer they read from made nothing
+    uint32_t left() const noexcept { return left_.load(std::memory_order_relaxed); }        //!< nobody ran them
+    uint64_t map_ns() const noexcept { return map_ns_; }
+    const std::vector<uint32_t>& jobs() const noexcept { return jobs_; }
+
+  private:
+    static constexpr size_t kNoJob = static_cast<size_t>(-1);
+
+    enum class Ready { kYes, kWait, kStale };
+
+    //! Whether the writers job `k` reads from have all published (and are therefore in the map).
+    Ready deps_ready(size_t k) const noexcept {
+        Ready r = Ready::kYes;
+        for (uint32_t d = dep_off_[k]; d < dep_off_[k + 1]; ++d) {
+            switch (table_.state2(deps_[d])) {
+                case ReuseTable::kR2Published:
+                case ReuseTable::kR2Fed: break;  // its second capture is in the map, or the serial pass said what it did
+                case ReuseTable::kR2Queued:
+                case ReuseTable::kR2Running:
+                case ReuseTable::kR2Stolen: r = Ready::kWait; break;
+                default: return Ready::kStale;  // skipped, dropped, or never queued: its first capture's versions stand
+            }
+        }
+        return r;
+    }
+
+    //! The job to run next, claimed: the lowest index among the queued ones that are ready. Waits while there are queued
+    //! jobs and none is ready. kNoJob: nothing is left to run, or `cancel`.
+    size_t pick(const std::atomic<bool>& cancel) noexcept {
+        unsigned idle = 0;
+        for (;;) {
+            if (cancel.load(std::memory_order_relaxed)) return kNoJob;
+            bool waiting = false;
+            for (size_t k = 0; k < jobs_.size(); ++k) {
+                const uint32_t tx = jobs_[k];
+                if (table_.state2(tx) != ReuseTable::kR2Queued) continue;
+                if (table_.serial_cursor() > tx) {  // the serial pass is past it: it would only be thrown away
+                    if (table_.skip2(tx)) late_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                const Ready r = deps_ready(k);
+                if (r == Ready::kStale) {
+                    if (table_.skip2(tx)) stale_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                if (r == Ready::kWait) {
+                    waiting = true;
+                    continue;
+                }
+                if (table_.claim2(tx)) return k;
+                waiting = true;  // another thread was quicker: look again
+            }
+            if (!waiting) return kNoJob;
+            if (++idle < 64) {
+                std::this_thread::yield();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(20));
+            }
+        }
+    }
+
+    ReuseTable& table_;
+    const Block& block_;
+    const bool chain_;
+    VersionMap map_;
+    std::vector<uint32_t> jobs_;     //!< the queued transactions, ascending
+    std::vector<uint32_t> deps_;     //!< chain mode: for job k, the writers deps_[dep_off_[k]..dep_off_[k + 1])
+    std::vector<uint32_t> dep_off_;
+    std::atomic<uint32_t> run_{0}, invalid_{0}, late_{0}, stale_{0}, left_{0};
+    uint32_t predicted_{0}, unmodelled_{0}, uncertain_{0};
+    uint64_t map_ns_{0};
+};
+
+}  // namespace silkworm
+
+#endif  // HOST_EXEC

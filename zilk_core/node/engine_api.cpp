@@ -165,6 +165,34 @@ std::string serial_parts_json(const BlockPipeline::Outcome& out) {
     return j;
 }
 
+std::string respec_parts_json(const BlockPipeline::Outcome& out) {
+    const auto& r = out.us.respec;
+    std::string j;
+    auto put = [&j](const char* name, uint32_t v) {
+        j += ",\"respec_";
+        j += name;
+        j += "\":";
+        j += std::to_string(v);
+    };
+    put("mode", r.mode);
+    put("chain", r.chain);
+    put("predicted", r.predicted);
+    put("queued", r.queued);
+    put("run", r.run);
+    put("held", r.held);
+    put("failed", r.failed);
+    put("missed", r.missed);
+    put("false", r.false_pred);
+    put("stolen", r.stolen);
+    put("late", r.late);
+    put("fed", r.fed);
+    put("dead", r.dead);
+    put("map_us", r.map_us);
+    put("wait_us", r.wait_us);
+    put("check_us", r.check_us);
+    return j;
+}
+
 Result<Block> payload_to_block(const json& p,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
@@ -915,6 +943,21 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"warm_mode\":" + std::to_string(out.us.warm_mode) +
                                 ",\"warm_width\":" + std::to_string(out.us.warm_width) +
                                 ",\"warm_peak\":" + std::to_string(out.us.warm_peak) +
+                                // The re-speculation (respec.hpp), after the warming's and before the serial pass's meter:
+                                // "respec_mode" 0 off for the block, 1 on, 2 on but not started, "respec_chain" 1 if a
+                                // transaction that reads what a predicted conflict wrote waits for it; "respec_predicted"
+                                // transactions whose first capture the version map said would fail its check, of which
+                                // "respec_queued" were to be run again and "respec_run" made a second capture; "respec_held" second
+                                // captures the serial pass applied (shadow mode: that held), "respec_failed" ones that failed
+                                // their check; "respec_missed" first captures that failed though they were not predicted, and
+                                // "respec_false" ones that held though they were (and no second capture did); "respec_stolen"
+                                // queued transactions that no thread had begun when the serial pass got to them, "respec_late" ones
+                                // that a thread was still at after it had waited, "respec_fed" executions it reported to the
+                                // transactions waiting for them; "respec_dead" queued transactions that were not run (a writer they
+                                // read from made no capture, or the serial pass was past them); "respec_map_us" the sweep before
+                                // the serial pass, "respec_wait_us" the serial pass waiting for second captures and "respec_check_us"
+                                // its checks of them.
+                                respec_parts_json(out) +
                                 // The serial pass's meter, after the last of the parts: ",\"ser_*\":N" members.
                                 serial_parts_json(out) +
                                 "}}" +

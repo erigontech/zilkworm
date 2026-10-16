@@ -287,3 +287,46 @@ TEST_CASE("The serial pass's meter is written as the tail of the VALID line's pa
         CHECK(whole["parts"].size() == fields.size() + 1);
     }
 }
+
+TEST_CASE("The re-speculation's figures are written as members of the VALID line's parts, each under its own name",
+          "[node][engine][respec]") {
+    BlockPipeline::Outcome out;
+    auto& r = out.us.respec;
+    // Every figure gets a value of its own, so that one written under another's name, or twice, or not at all, shows.
+    const std::vector<std::pair<std::string, uint32_t*>> fields = {
+        {"mode", &r.mode},     {"chain", &r.chain},         {"predicted", &r.predicted}, {"queued", &r.queued}, {"run", &r.run},
+        {"held", &r.held},     {"failed", &r.failed},       {"missed", &r.missed},       {"false", &r.false_pred}, {"stolen", &r.stolen},
+        {"late", &r.late},     {"fed", &r.fed},             {"dead", &r.dead},           {"map_us", &r.map_us},    {"wait_us", &r.wait_us},
+        {"check_us", &r.check_us},
+    };
+    SECTION("an empty outcome: every member there, all zero") {
+        const std::string tail = respec_parts_json(out);
+        REQUIRE(tail.starts_with(",\"respec_mode\":0,"));
+        const json parts = json::parse("{" + tail.substr(1) + "}");  // the caller supplies the braces
+        CHECK(parts.size() == fields.size());
+        for (const auto& [name, field] : fields) {
+            INFO("respec_" << name);
+            REQUIRE(parts.contains("respec_" + name));
+            CHECK(parts["respec_" + name] == 0);
+        }
+    }
+    SECTION("distinct figures, in the order they are declared") {
+        uint32_t next = 1000;
+        for (const auto& f : fields) *f.second = next++;
+        r.map_us = 4'000'000'000u;  // the largest a figure can be
+        const std::string tail = respec_parts_json(out);
+        const json parts = json::parse("{" + tail.substr(1) + "}");
+        CHECK(parts.size() == fields.size());
+        for (const auto& [name, field] : fields) {
+            INFO("respec_" + name);
+            REQUIRE(parts.contains("respec_" + name));
+            CHECK(parts["respec_" + name] == *field);
+        }
+        CHECK(tail.ends_with("\"respec_check_us\":" + std::to_string(r.check_us)));
+        // In a line they sit between the last of the warming's and the first of the meter's: the caller's commas.
+        const std::string meter = serial_parts_json(out);
+        const json whole = json::parse("{\"parts\":{\"warm_peak\":7" + tail + meter + "}}");
+        CHECK(whole["parts"]["warm_peak"] == 7);
+        CHECK(whole["parts"].size() == fields.size() + 1 + json::parse("{" + meter.substr(1) + "}").size());
+    }
+}

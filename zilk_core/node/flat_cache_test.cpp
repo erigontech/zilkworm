@@ -2363,8 +2363,10 @@ struct TxRig {
     std::unique_ptr<TxPool> pool;  // before the pipeline: the pipeline's pool thread uses it
     std::unique_ptr<BlockPipeline> pipe;
 
+    //! `respec_mode`: Config::respec_mode (0 off, 1 on, 2 alternate); `reuse_mode`: 2 apply, 1 shadow.
     TxRig(const char* tag, size_t flat_bytes, bool key_prefetch, bool with_pool, bool node_cache, bool serial_meter = true,
-          uint32_t fallback_every = 0, SpecSchedule sched = BlockPipeline::Config{}.spec_schedule)
+          uint32_t fallback_every = 0, uint8_t respec_mode = 0, uint8_t reuse_mode = 2, bool respec_chain = true,
+          uint32_t respec_delay_us = 0, SpecSchedule sched = BlockPipeline::Config{}.spec_schedule)
         : tmp{tag} {
         db = tmp.open();
         auto ws = make_ws(1, evmc::bytes32{}, evmc::bytes32{});
@@ -2380,8 +2382,21 @@ struct TxRig {
         pc.async_commit = false;
         pc.prefetch_threads = 4;
         pc.prewarm_threads = 4;
-        pc.reuse_mode = 2;
+        pc.reuse_mode = reuse_mode;
         pc.reuse_general_deltas = true;
+        pc.respec_mode = respec_mode;
+        pc.respec_chain = respec_chain;
+        pc.respec_threads = 3;
+        // A block of a dozen transfers is over in less time than a thread needs to wake: the serial pass waits for a second
+        // capture that is queued or being made, so that what the tests say of them does not depend on how quickly it does.
+        pc.respec_wait_limit_us = 200'000;
+        pc.respec_wait_budget_us = 2'000'000;
+        if (respec_delay_us != 0) {
+            // A thread that is slow to begin a transaction, or slow to run it: the serial pass is at it first, or waits.
+            pc.respec_probe_for_test = [respec_delay_us](uint32_t) { std::this_thread::sleep_for(std::chrono::microseconds(respec_delay_us)); };
+            pc.respec_wait_limit_us = 1'000;
+            pc.respec_wait_budget_us = 3'000;
+        }
         pc.serial_meter = serial_meter;
         pc.spec_schedule = sched;
         pc.reuse_fallback_every = fallback_every;
@@ -2435,13 +2450,15 @@ struct TxPair {
     uint64_t number{1};
     size_t acc_hits{0}, serial_acc_hits{0}, applied{0}, node_hits{0};
 
-    //! `cached_fallback_every`: Config::reuse_fallback_every of the cached pipeline (test only; 0 = never). `sched`: the
-    //! speculative schedule (Config::spec_schedule) of both.
-    TxPair(size_t flat_bytes, bool key_prefetch, bool with_pool, uint32_t cached_fallback_every = 0,
+    //! `cached_fallback_every`: Config::reuse_fallback_every of the cached pipeline (test only; 0 = never). `respec_mode` and
+    //! `reuse_mode`: those of the cached pipeline, the plain one having neither the re-speculation nor the reuse's shadow mode.
+    //! `sched`: the speculative schedule (Config::spec_schedule) of both.
+    TxPair(size_t flat_bytes, bool key_prefetch, bool with_pool, uint32_t cached_fallback_every = 0, uint8_t respec_mode = 0,
+           uint8_t reuse_mode = 2, bool respec_chain = true, uint32_t respec_delay_us = 0,
            SpecSchedule sched = BlockPipeline::Config{}.spec_schedule)
-        : plain{"tx_plain", 0, key_prefetch, with_pool, /*node_cache=*/false, /*serial_meter=*/false, 0, sched},
+        : plain{"tx_plain", 0, key_prefetch, with_pool, /*node_cache=*/false, /*serial_meter=*/false, 0, 0, 2, true, 0, sched},
           cached{"tx_cached", flat_bytes, key_prefetch, with_pool, /*node_cache=*/true, /*serial_meter=*/true, cached_fallback_every,
-                 sched} {
+                 respec_mode, reuse_mode, respec_chain, respec_delay_us, sched} {
         for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
         for (const auto& s : signers) universe.push_back(s.address);
         for (uint64_t i = 0; i < 12; ++i) {
@@ -2451,6 +2468,9 @@ struct TxPair {
         universe.push_back(addr(7));  // the beneficiary
         nonces.assign(signers.size(), 0);
     }
+    //! The speculative schedule alone (the re-speculation off, the reuse applied).
+    TxPair(size_t flat_bytes, bool key_prefetch, bool with_pool, uint32_t cached_fallback_every, SpecSchedule sched)
+        : TxPair(flat_bytes, key_prefetch, with_pool, cached_fallback_every, 0, 2, true, 0, sched) {}
 
     //! `n` transfers from random senders, in nonce order per sender, to random recipients.
     std::vector<silkworm::Transaction> random_txs(std::mt19937_64& rng, size_t n) {
@@ -2458,6 +2478,21 @@ struct TxPair {
         for (size_t i = 0; i < n; ++i) {
             const size_t s = rng() % signers.size();
             txs.push_back(transfer(signers[s], nonces[s]++, recipients[rng() % recipients.size()], 1 + rng() % 1000));
+        }
+        return txs;
+    }
+
+    //! `n` transfers whose recipients are, for the most part, the senders themselves: a sender that has just been paid spends from
+    //! a balance that its speculative worker saw before the payment (the sender's balance is compared exactly), so the captures of
+    //! these blocks conflict, and the conflicts are the kind that a second capture resolves.
+    std::vector<silkworm::Transaction> chained_txs(std::mt19937_64& rng, size_t n) {
+        std::vector<silkworm::Transaction> txs;
+        for (size_t i = 0; i < n; ++i) {
+            const size_t s = rng() % signers.size();
+            const bool to_signer = rng() % 4 != 0;
+            const evmc::address to = to_signer ? signers[(s + 1 + rng() % (signers.size() - 1)) % signers.size()].address
+                                               : recipients[rng() % recipients.size()];
+            txs.push_back(transfer(signers[s], nonces[s]++, to, 1 + rng() % 1000));
         }
         return txs;
     }
@@ -2492,7 +2527,23 @@ struct TxPair {
         serial_acc_hits += b.flat_main_acc_hits;
         applied += b.reuse_applied;
         node_hits += b.shared_node_hits;
+        last = b;
+        respec_blocks += b.us.respec.mode == 1 ? 1 : 0;
+        respec_skipped += b.us.respec.mode == 2 ? 1 : 0;
+        predicted += b.us.respec.predicted;
+        respec_run += b.us.respec.run;
+        respec_held += b.us.respec.held;
+        respec_failed += b.us.respec.failed;
+        respec_stolen += b.us.respec.stolen;
+        respec_late += b.us.respec.late;
+        respec_fed += b.us.respec.fed;
+        mismatches += b.reuse_mismatch;
+        conflicts += b.reuse_conflict;
     }
+    //! What the cached pipeline's last block, and all of them, said of the re-speculation and of the shadow comparison.
+    BlockPipeline::Outcome last;
+    size_t respec_blocks{0}, respec_skipped{0}, predicted{0}, respec_run{0}, respec_held{0}, respec_failed{0}, mismatches{0},
+        conflicts{0}, respec_stolen{0}, respec_late{0}, respec_fed{0};
 };
 
 }  // namespace
@@ -2572,6 +2623,94 @@ TEST_CASE("BlockPipeline with a pool: pre-warm rounds between blocks read and fi
         pair.cached.pool->on_block(included);
     }
     if (flat == kAmple) CHECK(pair.cached.pipe->pool_prewarm_stats().rounds >= 1);
+}
+
+TEST_CASE("BlockPipeline with the re-speculation: blocks whose senders pay each other end as they do without it",
+          "[node][respec][pipeline]") {
+    // Senders that are paid and then spend what they were paid have first captures that cannot hold: the balance they spend
+    // from is compared exactly, and the payment came from another worker. The version map knows the payment, the second
+    // capture reads the balance as it will be, and the block ends in the plain run's state, receipts and witness either way:
+    // TxPair::run holds every block to that, in apply mode and in shadow mode (where a second capture is also compared with a
+    // real execution: reuse_mismatch).
+    const uint8_t reuse_mode = GENERATE(uint8_t{2}, uint8_t{1});  // apply, shadow
+    const uint8_t respec = GENERATE(uint8_t{1}, uint8_t{2});      // on, alternate (bit 2 of the block number)
+    const bool chain = GENERATE(true, false);                     // a chain of conflicts is run link by link, or only its first link
+    CAPTURE(reuse_mode, respec, chain);
+    TxPair pair{kAmple, /*key_prefetch=*/false, /*with_pool=*/false, /*fallback_every=*/0, respec, reuse_mode, chain};
+    std::mt19937_64 rng{5};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});
+    for (int blk = 0; blk < 12; ++blk) pair.run({}, pair.chained_txs(rng, 8 + rng() % 8));
+    INFO(pair.respec_blocks << " blocks with the re-speculation (" << pair.respec_skipped << " not started), predicted " << pair.predicted
+                            << ", second captures made " << pair.respec_run << ", applied or verified " << pair.respec_held << ", failed "
+                            << pair.respec_failed << "; first-capture conflicts " << pair.conflicts);
+    CHECK(pair.respec_blocks >= (respec == 1 ? 12u : 5u));
+    CHECK(pair.respec_skipped == 0);
+    CHECK(pair.predicted > 0);
+    CHECK(pair.respec_run > 0);
+    CHECK(pair.respec_held > 0);
+    CHECK(pair.mismatches == 0);
+}
+
+TEST_CASE("BlockPipeline with the re-speculation: threads that are slow, or never run, change nothing", "[node][respec][pipeline]") {
+    // The second captures are an offer: a thread that has not begun a transaction when the serial pass reaches it loses it (the
+    // pass executes it, and tells whoever waits for it what it did), one that is still at it after a millisecond is left behind.
+    // Either way the block is the plain run's, in apply mode and in shadow mode.
+    const uint8_t reuse_mode = GENERATE(uint8_t{2}, uint8_t{1});
+    const bool chain = GENERATE(true, false);
+    const uint32_t delay_us = GENERATE(uint32_t{300}, uint32_t{3'000});
+    CAPTURE(reuse_mode, chain, delay_us);
+    TxPair pair{kAmple, /*key_prefetch=*/false, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/1, reuse_mode, chain, delay_us};
+    std::mt19937_64 rng{23};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});
+    for (int blk = 0; blk < 8; ++blk) pair.run({}, pair.chained_txs(rng, 8 + rng() % 8));
+    INFO(pair.respec_blocks << " blocks with the re-speculation, predicted " << pair.predicted << ", second captures made " << pair.respec_run
+                            << ", applied or verified " << pair.respec_held << ", failed " << pair.respec_failed << ", taken from the queue "
+                            << pair.respec_stolen << ", waited for in vain " << pair.respec_late << ", reported " << pair.respec_fed);
+    CHECK(pair.respec_blocks == 8);
+    CHECK(pair.predicted > 0);
+    CHECK(pair.mismatches == 0);
+    // Threads that take longer than the serial pass is willing to wait (a millisecond) lose transactions to it: it gave up
+    // waiting for them, or took them off the queue before a thread began, and with the chain mode it says what it did to the
+    // transactions that wait for them. One that takes less is waited for, and loses nothing.
+    if (delay_us > 1'000) {
+        CHECK(pair.respec_stolen + pair.respec_late > 0);
+        if (chain) CHECK(pair.respec_fed > 0);
+    }
+}
+
+TEST_CASE("BlockPipeline: the re-speculation is off unless asked for, and a block it cannot serve runs as if it were", "[node][respec][pipeline]") {
+    SECTION("off") {
+        TxPair pair{kAmple, false, false};
+        std::mt19937_64 rng{6};
+        std::vector<silkworm::Withdrawal> fund;
+        for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+        pair.run(fund, {});
+        for (int blk = 0; blk < 4; ++blk) pair.run({}, pair.chained_txs(rng, 10));
+        CHECK(pair.respec_blocks == 0);
+        CHECK(pair.respec_skipped == 0);
+        CHECK(pair.predicted == 0);
+        CHECK(pair.last.us.respec.mode == 0);
+        CHECK(pair.last.us.respec.run == 0);
+        CHECK(pair.last.us.respec.map_us == 0);
+        CHECK(pair.last.us.respec.wait_us == 0);
+        CHECK(BlockPipeline::Config{}.respec_mode == 0);
+    }
+    SECTION("on, with the first block of the run too small to speculate") {
+        TxPair pair{kAmple, false, false, 0, /*respec=*/1};
+        std::mt19937_64 rng{9};
+        std::vector<silkworm::Withdrawal> fund;
+        for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+        pair.run(fund, {});                          // no transactions: no speculation, no table
+        CHECK(pair.last.us.respec.mode == 0);
+        pair.run({}, pair.chained_txs(rng, 3));      // under 4 transactions: none either
+        CHECK(pair.last.us.respec.mode == 0);
+        pair.run({}, pair.chained_txs(rng, 6));
+        CHECK(pair.last.us.respec.mode == 1);
+    }
 }
 
 namespace {
@@ -2720,4 +2859,73 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
     // The serial pass is inside "exec" of its own run. After a fallback the figures are the first run's and "exec" is the
     // re-run's (no speculation, warm caches: it can be the shorter), so the two are not comparable then.
     if (fallback_every == 0) CHECK(p["ser_block"].get<uint64_t>() <= j["us"]["exec"].get<uint64_t>());
+}
+
+TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figures between the warming's and the serial pass's meter",
+          "[node][respec][pipeline][engine][meter]") {
+    TxPair pair{kAmple, /*key_prefetch=*/false, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/1};
+    std::mt19937_64 rng{17};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});
+    pair.run({}, pair.chained_txs(rng, 9));  // warms the pipelines
+
+    const auto txs = pair.chained_txs(rng, 10);
+    const auto parent = pair.plain.header(pair.number);
+    const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));  // learns the root
+    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+    const silkworm::Block block = make_tx_block(parent, {}, txs, probe.state_root);
+    EngineApi api{*pair.cached.pipe, *pair.cached.db, pair.cached.chain};
+    std::string reply, log;
+    {
+        CoutCapture capture;
+        reply = api.handle(new_payload_request(block).dump());
+        log = capture.text();
+    }
+    INFO("reply " << reply << "\nlog " << log);
+    REQUIRE(nlohmann::json::parse(reply)["result"]["status"] == "VALID");
+    std::string line;
+    std::istringstream lines{log};
+    for (std::string l; std::getline(lines, l);) {
+        if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) line = l;
+    }
+    REQUIRE_FALSE(line.empty());
+    const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
+    auto keys_of = [](const nlohmann::ordered_json& o) {
+        std::vector<std::string> keys;
+        for (auto it = o.begin(); it != o.end(); ++it) keys.push_back(it.key());
+        return keys;
+    };
+    const auto top = keys_of(j);
+    CHECK(top[top.size() - 2] == "us");
+    CHECK(top.back() == "majflt");
+    const auto parts = keys_of(j["us"]["parts"]);
+    // After the speculative warming's figures, in this order, and nothing but the serial pass's meter after them.
+    const std::vector<std::string> respec{"respec_mode",   "respec_chain",  "respec_predicted", "respec_queued", "respec_run",   "respec_held",
+                                          "respec_failed", "respec_missed", "respec_false",     "respec_stolen", "respec_late", "respec_fed",
+                                          "respec_dead",   "respec_map_us", "respec_wait_us",   "respec_check_us"};
+    const auto peak = std::find(parts.begin(), parts.end(), "warm_peak");
+    REQUIRE(peak != parts.end());
+    REQUIRE(static_cast<size_t>(parts.end() - peak) > respec.size() + 1);
+    CHECK(std::vector<std::string>(std::next(peak), std::next(peak, 1 + static_cast<std::ptrdiff_t>(respec.size()))) == respec);
+    const auto first_ser = std::find_if(parts.begin(), parts.end(), [](const std::string& k) { return k.starts_with("ser_"); });
+    REQUIRE(first_ser != parts.end());
+    CHECK(first_ser == std::next(peak, 1 + static_cast<std::ptrdiff_t>(respec.size())));
+    CHECK(*first_ser == "ser_block");
+    CHECK(parts.back() == "ser_mark_ns");
+    for (const auto& k : parts) CHECK(std::count(parts.begin(), parts.end(), k) == 1);
+    const auto& p = j["us"]["parts"];
+    for (const auto& k : respec) CHECK(p[k].is_number_unsigned());
+    // ...and what they say.
+    CHECK(p["respec_mode"] == 1);
+    CHECK(p["respec_chain"] == 1);  // the default
+    CHECK(p["respec_queued"].get<uint64_t>() <= p["respec_predicted"].get<uint64_t>());
+    CHECK(p["respec_run"].get<uint64_t>() <= p["respec_queued"].get<uint64_t>());
+    CHECK(p["respec_held"].get<uint64_t>() + p["respec_failed"].get<uint64_t>() <= p["respec_run"].get<uint64_t>());
+    CHECK(p["respec_held"].get<uint64_t>() <= j["reuse"]["valid"].get<uint64_t>());
+    // A queued transaction is run by a thread or taken from the queue by the serial pass, not both.
+    CHECK(p["respec_stolen"].get<uint64_t>() + p["respec_run"].get<uint64_t>() <= p["respec_queued"].get<uint64_t>());
+    CHECK(p["respec_map_us"].get<uint64_t>() > 0);
+    CHECK(p["ser_reexec_n"] == j["reuse"]["conflict"]);  // a second capture that held is no re-execution
+    CHECK(p["ser_nocap_n"].get<uint64_t>() + j["reuse"]["ready"].get<uint64_t>() == txs.size());
 }

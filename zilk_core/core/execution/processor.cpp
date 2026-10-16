@@ -23,6 +23,7 @@
 
 #ifdef HOST_EXEC
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/execution/capture_check.hpp>
 #endif
 #include <zilk_core/core/protocol/intrinsic_gas.hpp>
 #include <zilk_core/core/protocol/param.hpp>
@@ -226,66 +227,9 @@ void ExecutionProcessor::execute_transaction(const Transaction& txn, Receipt& re
 }
 
 #ifdef HOST_EXEC
-namespace {
-    bool addr_less(const evmc::address& a, const evmc::address& b) noexcept {
-        return std::memcmp(a.bytes, b.bytes, 20) < 0;
-    }
-    //! Orders thresholds by address, and compares one with an address, so that the
-    //! ones of one account are a range of a sorted list.
-    struct ThresholdLess {
-        using Threshold = evmone::state::BalanceThreshold;
-        bool operator()(const Threshold* x, const Threshold* y) const noexcept { return addr_less(x->addr, y->addr); }
-        bool operator()(const Threshold* x, const evmc::address& a) const noexcept { return addr_less(x->addr, a); }
-        bool operator()(const evmc::address& a, const Threshold* y) const noexcept { return addr_less(a, y->addr); }
-    };
-
-    //! The entries of a diff by address: sorted, and a binary search, so that a
-    //! lookup costs O(log n) however the addresses were chosen (a hash table
-    //! would not hold that for addresses made to collide). The order is by the
-    //! first 8 bytes, which tell nearly every pair apart, then by the whole
-    //! address, then by position, so that the first of a repeated address wins
-    //! as it does in a scan from the front.
-    class DiffIndex {
-      public:
-        using Entry = evmone::state::StateDiff::Entry;
-        explicit DiffIndex(const std::vector<Entry>& entries) : first_{entries.data()} {
-            slots_.reserve(entries.size());
-            for (const auto& e : entries) slots_.push_back({key(e.addr), &e});
-            std::sort(slots_.begin(), slots_.end(), [](const Slot& x, const Slot& y) {
-                if (x.key != y.key) return x.key < y.key;
-                if (x.entry->addr != y.entry->addr) return addr_less(x.entry->addr, y.entry->addr);
-                return x.entry < y.entry;
-            });
-        }
-        //! The entry for `a`, or nullptr.
-        const Entry* find(const evmc::address& a) const noexcept {
-            const uint64_t k = key(a);
-            const auto it = std::lower_bound(slots_.begin(), slots_.end(), a, [k](const Slot& s, const evmc::address& v) {
-                return s.key != k ? s.key < k : addr_less(s.entry->addr, v);
-            });
-            return it != slots_.end() && it->entry->addr == a ? it->entry : nullptr;
-        }
-        //! Its position in the vector the index was made from.
-        size_t position(const Entry* e) const noexcept { return static_cast<size_t>(e - first_); }
-
-      private:
-        struct Slot {
-            uint64_t key;
-            const Entry* entry;
-        };
-        static uint64_t key(const evmc::address& a) noexcept {
-            uint64_t k;
-            std::memcpy(&k, a.bytes, sizeof k);
-            return k;
-        }
-        const Entry* first_;
-        std::vector<Slot> slots_;
-    };
-}  // namespace
-
 bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& txn, std::string* why,
-                                       SerialLap* lap) const noexcept {
-    if (reuse_ != nullptr && reuse_->general_deltas) return capture_holds_general(cap, txn, why, lap);
+                                       SerialLap* lap, SerialStats::Id charge_as) const noexcept {
+    if (reuse_ != nullptr && reuse_->general_deltas) return capture_holds_general(cap, txn, why, lap, charge_as);
     auto fail = [&](char kind, const evmc::address& a, const char* field) noexcept {
         if (why != nullptr) {
             try {
@@ -310,7 +254,7 @@ bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& 
     // the beneficiary's: such transactions compare it like any other read.
     bool cb_delta = !cap.coinbase_balance_read && txn.sender() != cb && txn.authorizations.empty();
     bool cb_seen = false;
-    SerialLoops loops{lap};  // charges the loop a return leaves, too
+    SerialLoops loops{lap, charge_as};  // charges the loop a return leaves, too
     loops.enter(SerialStats::kAcc, BackendReads::kAccount);
     for (const auto& r : cap.accounts) {
         loops.key();
@@ -354,7 +298,7 @@ bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& 
 }
 
 bool ExecutionProcessor::capture_holds_general(const TxCapture& cap, const Transaction& txn, std::string* why,
-                                               SerialLap* lap) const noexcept {
+                                               SerialLap* lap, SerialStats::Id charge_as) const noexcept {
     auto fail = [&](char kind, const evmc::address& a, const char* field) noexcept {
         if (why != nullptr) {
             try {
@@ -364,85 +308,17 @@ bool ExecutionProcessor::capture_holds_general(const TxCapture& cap, const Trans
         }
         return false;
     };
-    // Which fields a transaction observed, per account (evmone, Host and
-    // transition; the catalogue is in docs/host-exec/speed-loop.md):
-    //  - a balance is observed exactly by BALANCE/SELFBALANCE and SELFDESTRUCT,
-    //    and as a threshold by the sufficiency checks of a value-carrying call or
-    //    a CREATE endowment; all of these are in balance_reads, and the sender's
-    //    is checked by the transaction itself. Anything else only adds to or
-    //    takes from a balance it never looked at: a delta.
-    //  - a nonce is observed by the sender's own transaction, by an EIP-7702
-    //    authorization, and by CREATE and CREATE2 (Host::get_nonce, in
-    //    nonce_reads): the new address, and the EIP-2681 limit, depend on it.
-    //    The bump that follows is undone with its frame if that reverts, so the
-    //    diff may not show it, and only the recorded read does. Elsewhere only
-    //    "is it zero" matters (collision and emptiness checks).
-    //  - emptiness (nonce 0, balance 0, no code) is observed by the new-account
-    //    gas of a value transfer, EXTCODEHASH, and the EIP-161 deletion of a
-    //    touched account: compared whenever a field is a delta.
-    // Exact means compared for equality; a delta is rebased by rebased_diff.
-    //
-    // The capture's lists are as long as the transaction's gas lets them be, and
-    // each account is asked about them: index them once (sorted, binary search),
-    // so that the work stays O(n log n) in their sizes and not O(n * m).
+    // Which fields a transaction observed, per account, and so which are compared exactly and which are
+    // deltas that rebased_diff moves, is AccountCheck's (capture_check.hpp): the prediction of respec.hpp asks the
+    // same question of the account it expects.
     DirectStateView view{direct_};
-    const bool strict_all = !txn.authorizations.empty();
-    const evmc::address sender = txn.sender().value_or(evmc::address{});
-    std::vector<const evmone::state::BalanceThreshold*> thresholds;  // sorted by address
-    thresholds.reserve(cap.balance_thresholds.size());
-    for (const auto& t : cap.balance_thresholds) thresholds.push_back(&t);
-    std::sort(thresholds.begin(), thresholds.end(), ThresholdLess{});
-    std::optional<DiffIndex> modified;  // made when first needed: most captures never need it
-    auto nonce_changed = [&](const evmc::address& a, uint64_t seen) noexcept {
-        if (!modified) modified.emplace(cap.diff.modified_accounts);
-        const auto* m = modified->find(a);
-        return m != nullptr && m->nonce != seen;
-    };
-    SerialLoops loops{lap};  // charges the loop a return leaves, too
+    const AccountCheck check{cap, txn};
+    SerialLoops loops{lap, charge_as};  // charges the loop a return leaves, too
     loops.enter(SerialStats::kAcc, BackendReads::kAccount);
     for (const auto& r : cap.accounts) {
         loops.key();
         const auto now = view.get_account(r.addr);
-        if (now.has_value() != r.value.has_value()) return fail('A', r.addr, "exists");
-        if (!now) continue;
-        const auto& was = *r.value;
-        if (now->code_hash != was.code_hash) return fail('A', r.addr, "code");
-        const bool codeless = was.code_hash == evmone::state::Account::EMPTY_CODE_HASH;
-        if (codeless && now->nonce == 0 && now->has_storage != was.has_storage) return fail('A', r.addr, "has_storage");
-        const bool balance_exact = strict_all || r.addr == sender || cap.balance_reads.contains(r.addr);
-        // Whether the nonce was changed matters only if today's differs from the
-        // one seen: with equal nonces neither the comparison nor the zero and
-        // emptiness checks below depend on it.
-        const bool nonce_exact = strict_all || r.addr == sender || cap.nonce_reads.contains(r.addr) ||
-                                 (now->nonce != was.nonce && nonce_changed(r.addr, was.nonce));
-        if (balance_exact && now->balance != was.balance) return fail('A', r.addr, "balance");
-        if (!balance_exact) {
-            // Sufficiency checks: the balance the check saw was the pre-tx
-            // balance plus the transaction's own changes so far; the same
-            // changes on today's balance must give the same answer.
-            const auto [first, last] = std::equal_range(thresholds.begin(), thresholds.end(), r.addr, ThresholdLess{});
-            for (auto it = first; it != last; ++it) {
-                const auto& t = **it;
-                intx::uint256 at_check_now;
-                if (t.seen >= was.balance) {
-                    at_check_now = now->balance + (t.seen - was.balance);
-                } else {
-                    const intx::uint256 spent = was.balance - t.seen;
-                    if (now->balance < spent) return fail('A', r.addr, "threshold");
-                    at_check_now = now->balance - spent;
-                }
-                if ((at_check_now >= t.at_least) != (t.seen >= t.at_least)) return fail('A', r.addr, "threshold");
-            }
-        }
-        if (nonce_exact && now->nonce != was.nonce) return fail('A', r.addr, "nonce");
-        if (!balance_exact || !nonce_exact) {
-            if ((now->nonce == 0) != (was.nonce == 0)) return fail('A', r.addr, "nonce0");
-            if (codeless) {
-                const bool empty_now = now->nonce == 0 && now->balance == 0;
-                const bool empty_was = was.nonce == 0 && was.balance == 0;
-                if (empty_now != empty_was) return fail('A', r.addr, "empty");
-            }
-        }
+        if (const char* field = check.mismatch(r, now)) return fail('A', r.addr, field);
     }
     loops.enter(SerialStats::kSlot, BackendReads::kSlot);
     for (const auto& s : cap.slots) {
@@ -578,6 +454,48 @@ void ExecutionProcessor::apply_state_diff(const evmone::state::StateDiff& diff) 
     direct_.apply_state_diff(diff);
 }
 
+#ifdef HOST_EXEC
+bool ExecutionProcessor::use_capture(TxCapture& cap, const Transaction& txn, Receipt& receipt, size_t tx_index,
+                                     SerialLap& lap, std::string* why, SerialStats::Id charge_as, const char* what) {
+    if (!capture_holds(cap, txn, why, &lap, charge_as)) return false;
+    ++reuse_->stats.valid;
+    {
+        auto diff = rebased_diff(cap);
+        lap.mark(SerialStats::kRebase);
+        if (reuse_->mode() == ReuseTable::Mode::kApply) {
+            cumulative_gas_used_ += cap.gas_used;
+            receipt = std::move(cap.receipt);
+            receipt.cumulative_gas_used = cumulative_gas_used_;
+            lap.mark(SerialStats::kReceipt);
+            apply_state_diff(diff);
+            lap.mark(SerialStats::kApply);
+            ++reuse_->stats.applied;
+        } else {
+            // Shadow: execute for real and check the capture would
+            // have produced exactly the same, and would have read
+            // the same keys (what the witness holds).
+            TxCapture real;
+            capture_ = &real;
+            execute_transaction(txn, receipt);
+            const auto differs = compare_results(real, cap, diff);
+            const auto reads = compare_reads(real, cap);
+            if (!reads.empty()) ++reuse_->stats.read_mismatch;
+            if (!differs.empty() || !reads.empty()) {
+                ++reuse_->stats.mismatch;
+                if (reuse_->stats.first_mismatch.empty()) {
+                    reuse_->stats.first_mismatch = "tx " + std::to_string(tx_index) +
+                                                   (what != nullptr ? std::string{" ("} + what + ")" : std::string{}) + ": " +
+                                                   (differs.empty() ? reads : differs);
+                }
+            }
+            lap.mark(SerialStats::kShadow);
+        }
+    }
+    lap.mark(SerialStats::kDrop);  // the rebased diff is gone
+    return true;
+}
+#endif  // HOST_EXEC
+
 ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipts) noexcept {
     const evmc_revision rev{revision()};
 #ifdef HOST_EXEC
@@ -644,54 +562,58 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                           : reuse_->pipelined ? reuse_->await(tx_index, std::chrono::milliseconds(50))
                                               : reuse_->ready(tx_index);
         lap.mark(SerialStats::kWait);
+        // Round two: the transaction's second capture, which the prediction made against the state its predecessors were
+        // expected to leave (ReuseTable::enable_round_two). It is looked for when the transaction has a first one; a
+        // transaction that was predicted to fail and has a second one waits for it, within bounds that never stall the block.
+        TxCapture* spec2 = nullptr;
+        if (reuse_ != nullptr && reuse_->round_two()) {
+            reuse_->serial_reached(tx_index);
+            if (spec != nullptr) {
+                spec2 = reuse_->await2(tx_index, std::chrono::microseconds(reuse_->round_two_limit));
+                lap.mark(SerialStats::kRespecWait);
+            }
+        }
         bool done = false;
         if (spec != nullptr) {
             ++reuse_->stats.ready;
-            std::string why;
-            bool held = false;
-            if (!capture_holds(*spec, txn, &why, &lap)) {
-                ++reuse_->stats.conflict;
-                if (!why.empty()) ++reuse_->stats.conflict_keys[why];
-            } else {
-                held = true;
-                ++reuse_->stats.valid;
-                auto diff = rebased_diff(*spec);
-                lap.mark(SerialStats::kRebase);
-                if (reuse_->mode() == ReuseTable::Mode::kApply) {
-                    cumulative_gas_used_ += spec->gas_used;
-                    *receipt_it = std::move(spec->receipt);
-                    receipt_it->cumulative_gas_used = cumulative_gas_used_;
-                    lap.mark(SerialStats::kReceipt);
-                    apply_state_diff(diff);
-                    lap.mark(SerialStats::kApply);
-                    ++reuse_->stats.applied;
+            if (spec2 != nullptr) {
+                // The second capture goes first: if it holds it is the one applied, and the first capture is never asked.
+                ++reuse_->stats.r2_tried;
+                std::string why2;
+                if (use_capture(*spec2, txn, *receipt_it, tx_index, lap, &why2, SerialStats::kRespec, "round two")) {
+                    ++reuse_->stats.r2_held;
                     done = true;
                 } else {
-                    // Shadow: execute for real and check the capture would
-                    // have produced exactly the same, and would have read
-                    // the same keys (what the witness holds).
-                    TxCapture real;
-                    capture_ = &real;
-                    execute_transaction(txn, *receipt_it);
-                    const auto differs = compare_results(real, *spec, diff);
-                    const auto reads = compare_reads(real, *spec);
-                    if (!reads.empty()) ++reuse_->stats.read_mismatch;
-                    if (!differs.empty() || !reads.empty()) {
-                        ++reuse_->stats.mismatch;
-                        if (reuse_->stats.first_mismatch.empty()) {
-                            reuse_->stats.first_mismatch =
-                                "tx " + std::to_string(tx_index) + ": " + (differs.empty() ? reads : differs);
-                        }
-                    }
-                    lap.mark(SerialStats::kShadow);
-                    done = true;
+                    ++reuse_->stats.r2_failed;
+                    if (!why2.empty()) ++reuse_->stats.conflict_keys["2:" + why2];
                 }
             }
-            if (held) lap.mark(SerialStats::kDrop);  // the rebased diff is gone
+            if (!done) {
+                std::string why;
+                if (use_capture(*spec, txn, *receipt_it, tx_index, lap, &why, SerialStats::kIds, nullptr)) {
+                    done = true;
+                    if (reuse_->predicted(tx_index)) ++reuse_->stats.r2_false;
+                } else {
+                    if (reuse_->stats.conflict++ == 0) reuse_->stats.first_conflict = static_cast<uint32_t>(tx_index);
+                    if (!why.empty()) ++reuse_->stats.conflict_keys[why];
+                    if (reuse_->round_two() && !reuse_->predicted(tx_index)) ++reuse_->stats.r2_missed;
+                }
+            }
         }
         if (!done) {
-            execute_transaction(txn, *receipt_it);
+            if (spec != nullptr && reuse_->wants_fed(tx_index)) {
+                // The transactions that read from this one are waiting for what it does (they run on its result, not on what its
+                // first capture said it would do): record it, and tell the version map.
+                TxCapture real;
+                capture_ = &real;
+                execute_transaction(txn, *receipt_it);
+                reuse_->fed(tx_index, &real);
+            } else {
+                execute_transaction(txn, *receipt_it);
+            }
             lap.mark(spec != nullptr ? SerialStats::kReexec : SerialStats::kNocap);
+        } else if (reuse_ != nullptr && reuse_->round_two()) {
+            reuse_->fed(tx_index, nullptr);  // a capture did it: if the second one was taken from the queue, say it is done
         }
         ++tx_index;
 #else

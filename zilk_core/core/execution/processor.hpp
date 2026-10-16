@@ -69,6 +69,13 @@ class ExecutionProcessor {
 
     //! Captures from the speculative pass, consulted by execute_block.
     void set_reuse(ReuseTable* t) noexcept { reuse_ = t; }
+
+    //! The diff `cap` would apply now: every modified account's nonce and
+    //! balance rebased from what the speculative execution saw onto the
+    //! current state (current + (left - seen)). Where a field was compared
+    //! exactly, current == seen and this changes nothing. Public for the
+    //! tests of the version map (respec.hpp), which must do what this does.
+    evmone::state::StateDiff rebased_diff(const TxCapture& cap) const noexcept;
 #endif
 
   public:
@@ -88,16 +95,18 @@ class ExecutionProcessor {
     //! every answer is unchanged (the beneficiary's balance aside, unless it was
     //! observed); `cb_delta` then says whether its balance is to be rebased.
 #ifdef HOST_EXEC
-    //! `lap`, if given, is the serial pass's meter: the read loops charge themselves to it (SerialStats).
+    //! `lap`, if given, is the serial pass's meter: the read loops charge themselves to it (SerialStats), or all
+    //! to the lap `charge_as` if it names one (the check of a second capture).
     bool capture_holds(const TxCapture& cap, const Transaction& txn, std::string* why = nullptr,
-                       SerialLap* lap = nullptr) const noexcept;
+                       SerialLap* lap = nullptr, SerialStats::Id charge_as = SerialStats::kIds) const noexcept;
     bool capture_holds_general(const TxCapture& cap, const Transaction& txn, std::string* why,
-                               SerialLap* lap) const noexcept;
-    //! The diff `cap` would apply now: every modified account's nonce and
-    //! balance rebased from what the speculative execution saw onto the
-    //! current state (current + (left - seen)). Where a field was compared
-    //! exactly, current == seen and this changes nothing.
-    evmone::state::StateDiff rebased_diff(const TxCapture& cap) const noexcept;
+                               SerialLap* lap, SerialStats::Id charge_as) const noexcept;
+    //! One transaction of the serial pass by one capture of it (a first or a second): the check, and if it holds the
+    //! capture's rebased diff and receipt -- applied, or in shadow mode compared with a real execution of the transaction.
+    //! True if the transaction is done that way; false if the check failed (`why` says which observation). `what`, if
+    //! not null, names the capture in a shadow mismatch (the first capture is the one that is not named).
+    bool use_capture(TxCapture& cap, const Transaction& txn, Receipt& receipt, size_t tx_index, SerialLap& lap,
+                     std::string* why, SerialStats::Id charge_as, const char* what);
     //! Empty if a real execution and a capture (its diff already rebased)
     //! produced the same result, else what differs.
     static std::string compare_results(const TxCapture& real, const TxCapture& spec,

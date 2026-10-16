@@ -48,18 +48,25 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <set>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -70,6 +77,7 @@
 #include <zilk_core/core/common/empty_hashes.hpp>
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/core/execution/processor.hpp>
+#include <zilk_core/core/execution/respec.hpp>
 #include <zilk_core/core/execution/tx_capture.hpp>
 #include <zilk_core/core/protocol/rule_set.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
@@ -92,8 +100,12 @@ using silkworm::Bytes;
 using silkworm::ByteView;
 using silkworm::ExecutionProcessor;
 using silkworm::Receipt;
+using silkworm::RespecOverlay;
+using silkworm::RespecRun;
+using silkworm::RespecWorker;
 using silkworm::ReuseTable;
 using silkworm::SerialStats;
+using silkworm::VersionMap;
 using silkworm::Transaction;
 using silkworm::TxCapture;
 using silkworm::ValidationResult;
@@ -318,6 +330,27 @@ class CountingBackend final : public zilkworm::HostBackend {
     mutable BackendReads reads_;
 };
 
+//! A parent state that has lost the code of some of its contracts: it still gives the account, with its code hash, and not the
+//! bytes under it. (What a version map taken for the parent can be, when it is not: an account it shows with a code hash that
+//! nothing the block or the database holds has the bytes of. The respec overlay must not let a worker run "no code" under that hash.)
+class HidingBackend final : public zilkworm::HostBackend {
+  public:
+    HidingBackend(const zilkworm::HostBackend& inner, std::set<bytes32> hidden) : inner_{inner}, hidden_{std::move(hidden)} {}
+
+    bool get_account(const address& a, zilkworm::Account& out) const noexcept override { return inner_.get_account(a, out); }
+    bool get_storage(const address& a, const bytes32& key, bytes32& out) const noexcept override {
+        return inner_.get_storage(a, key, out);
+    }
+    ByteView get_code(const bytes32& hash) const noexcept override {
+        return hidden_.contains(hash) ? ByteView{} : inner_.get_code(hash);
+    }
+    std::optional<ByteView> get_node(const bytes32& hash) const noexcept override { return inner_.get_node(hash); }
+
+  private:
+    const zilkworm::HostBackend& inner_;
+    std::set<bytes32> hidden_;
+};
+
 //! What an execution asked its backend for: the witness it leaves.
 struct ReadSet final : zilkworm::WitnessSink {
     std::set<address> accounts;  // present
@@ -439,7 +472,7 @@ struct Run {
     BackendReads reads;  //!< what the state asked the backend for, all of execute_block
 };
 
-Run run_block(const MemBackend& backend, const Block& block, silkworm::protocol::RuleSet& rules, ReuseTable* reuse) {
+Run run_block(const zilkworm::HostBackend& backend, const Block& block, silkworm::protocol::RuleSet& rules, ReuseTable* reuse) {
     Run run;
     run.backend = std::make_unique<CountingBackend>(backend);
     run.env = std::make_unique<Env>(*run.backend);
@@ -586,6 +619,11 @@ void compare_states(DirectState& want, DirectState& got, const std::set<address>
     }
 }
 
+//! What the re-speculation of a pass did (RespecRun), when it had one.
+struct RespecFigures {
+    uint32_t predicted{0}, queued{0}, run{0}, invalid{0}, unmodelled{0}, uncertain{0}, stale{0}, late{0};
+};
+
 struct Verdict {
     bool skipped{false};   // the plain run rejected one of the block's own transactions: not a block to compare
     std::string problems;  // empty: the reuse run is indistinguishable from the plain one
@@ -593,7 +631,13 @@ struct Verdict {
     ReuseTable::Stats stats;
     SerialStats ser;   // the meter's figures of the pass
     Captures caps;     // the captures the pass was given, if Pass::keep_captures
+    RespecFigures respec;
+    std::vector<uint8_t> predicted;  // by transaction, if Pass::respec: the prediction marked it
 };
+
+//! Where the second captures come from: none; made by threads that are done before the serial pass starts (every queued
+//! transaction has one, if its state admits it); made by threads that run beside the serial pass, which takes what is there.
+enum class Round2 { kNone, kBefore, kDuring };
 
 //! One serial pass over the captures: its mode, and what is done to the captures first.
 struct Pass {
@@ -602,6 +646,10 @@ struct Pass {
     std::function<void(Captures&)> tamper;  // the self-tests break a capture here
     bool meter{true};           // ReuseTable::serial_meter
     bool keep_captures{false};  // the verdict holds the captures (after `tamper`), to compute what a case expects
+    Round2 respec{Round2::kNone};  // the re-speculation: the version map predicts, threads make second captures (needs general deltas)
+    unsigned respec_threads{3};
+    bool chain{false};             // RespecRun's stronger mode: a transaction that reads what a predicted conflict wrote waits for it
+    bool hide_code{false};         // the second round's parent state has lost the code of every contract of the scenario's parent
 };
 
 //! The result of a block whose every transaction ran (what is left to fail is the sealing of an
@@ -643,10 +691,21 @@ void check_meter(const Pass& pass, const Block& block, const Captures& caps, con
     const bool applying = pass.mode == Mode::kApply;
 
     // Counts against the table's statistics.
+    // With a second round, a second capture that held was applied instead of its transaction's first one, which was not checked
+    // (the check of a second capture has laps of its own); one that failed was followed by the check of the first.
+    const bool r2 = table.round_two();
     expect("validate laps", s[SerialStats::kValidate].n, txs);
     expect("wait laps", s[SerialStats::kWait].n, txs);
-    expect("account loops", s[SerialStats::kAcc].n, st.ready);
-    expect("code loops (every check that held)", s[SerialStats::kCode].n, st.valid);
+    expect("account loops", s[SerialStats::kAcc].n, st.ready - st.r2_held);
+    expect("code loops (every first capture that held)", s[SerialStats::kCode].n, st.valid - st.r2_held);
+    expect("second-capture waits", s[SerialStats::kRespecWait].n, r2 ? st.ready : 0);
+    if (r2) {
+        at_most("second-capture checks' loops", s[SerialStats::kRespec].n, 3 * uint64_t{st.r2_tried});
+        if (s[SerialStats::kRespec].n < st.r2_tried) out.add("meter: fewer loops of second captures than checks of them");
+        expect("second captures checked, held and failed", st.r2_tried, uint64_t{st.r2_held} + st.r2_failed);
+    } else {
+        expect("second-capture checks without a second round", s[SerialStats::kRespec].n, 0);
+    }
     expect("rebases", s[SerialStats::kRebase].n, st.valid);
     expect("drops", s[SerialStats::kDrop].n, st.valid);
     expect("receipt moves", s[SerialStats::kReceipt].n, applying ? st.applied : 0);
@@ -668,10 +727,16 @@ void check_meter(const Pass& pass, const Block& block, const Captures& caps, con
         slots += c->slots.size();
         codes += c->codes.size();
     }
+    for (size_t i = 0; r2 && i < table.size(); ++i) {  // the checks of second captures count their keys too
+        if (table.state2(i) != ReuseTable::kR2Published) continue;
+        accounts += table.slot2(i).accounts.size();
+        slots += table.slot2(i).slots.size();
+        codes += table.slot2(i).codes.size();
+    }
     at_most("account keys", s.keys[BackendReads::kAccount], accounts);
     at_most("slot keys", s.keys[BackendReads::kSlot], slots);
     at_most("code keys", s.keys[BackendReads::kCode], codes);
-    if (st.conflict == 0) {
+    if (st.conflict == 0 && !r2) {
         expect("account keys, no check failed", s.keys[BackendReads::kAccount], accounts);
         expect("slot keys, no check failed", s.keys[BackendReads::kSlot], slots);
         expect("code keys, no check failed", s.keys[BackendReads::kCode], codes);
@@ -747,10 +812,50 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
         Captures caps = captured;
         if (passes[p].tamper) passes[p].tamper(caps);
         const auto table = table_of(caps, passes[p].mode, passes[p].general_deltas, passes[p].meter);
+        // The re-speculation: the plan before the serial pass, the second captures made by threads of their own, before it
+        // (every one of them is there when the serial pass looks) or beside it (it takes what is).
+        std::unique_ptr<RespecRun> respec;
+        std::atomic<bool> cancel{false};
+        std::vector<std::thread> threads;
+        std::set<bytes32> lost;  // the code hashes of the scenario's parent, for a pass whose second round cannot give them
+        if (passes[p].hide_code) {
+            for (const auto& [a, acct] : sc.parent) {
+                if (!acct.code.empty()) lost.insert(code_hash_of(acct.code));
+            }
+        }
+        const HidingBackend hiding{backend, lost};
+        const zilkworm::HostBackend& second_round_parent =
+            passes[p].hide_code ? static_cast<const zilkworm::HostBackend&>(hiding) : static_cast<const zilkworm::HostBackend&>(backend);
+        if (passes[p].respec != Round2::kNone) {
+            respec = std::make_unique<RespecRun>(*table, block, passes[p].chain);
+            respec->plan();
+            for (unsigned t = 0; t < passes[p].respec_threads; ++t) {
+                threads.emplace_back([&] {
+                    RespecWorker worker{block, silkworm::kMainnetConfig, second_round_parent, respec->map(), {}};
+                    respec->work(worker, cancel);
+                });
+            }
+            if (passes[p].respec == Round2::kBefore) {
+                for (auto& t : threads) t.join();
+                threads.clear();
+                respec->finish();
+            }
+        }
         Run run = run_block(backend, block, *rules, table.get());
+        if (!threads.empty()) {
+            cancel.store(true);
+            for (auto& t : threads) t.join();
+            threads.clear();
+            respec->finish();
+        }
         verdicts[p].stats = table->stats;
         verdicts[p].ser = table->ser;
         if (passes[p].keep_captures) verdicts[p].caps = caps;
+        if (respec) {
+            verdicts[p].respec = {respec->predicted(), respec->queued(), respec->run(), respec->invalid(), respec->unmodelled(),
+                                  respec->uncertain(), respec->stale(), respec->late()};
+            for (size_t i = 0; i < caps.size(); ++i) verdicts[p].predicted.push_back(table->predicted(i) ? 1 : 0);
+        }
 
         Problems out;
         if (run.err != ValidationResult::kOk) {
@@ -1895,4 +2000,1096 @@ TEST_CASE("Reuse: random blocks give the plain run's result, state and witness",
             }
         }
     }
+}
+
+// ---- the re-speculation (respec.hpp) ---------------------------------------------------------
+//
+// A transaction whose first capture the serial pass will find stale is run again, on other threads, against the state that the
+// earlier transactions are predicted to leave, and the serial pass tries that second capture first. Nothing about what the serial
+// pass applies depends on how the second capture was made: it is checked like a first one. What these tests hold the machinery to
+// is therefore of two kinds.
+//   Soundness: every block, with second captures made before the serial pass or beside it, in apply mode and in shadow mode, ends
+//   with the plain run's receipts, state and witness (and in shadow mode reports no mismatch: the second capture's diff, receipt and
+//   read set are those of a real execution).
+//   Usefulness: the version map is what applying the first captures one after another gives (the reference is the real
+//   DirectState and the real rebased_diff), the prediction is the serial pass's own check made on that state, and a chain of
+//   transfers to one hot token balance is resolved as far as the second round can know the balance it reads.
+
+namespace {
+
+using silkworm::kEmptyRoot;
+
+bytes32 slot_of_balance(const address& holder) {
+    // keccak256(pad32(holder) . pad32(0)): where the token keeps a holder's balance (a mapping at slot 0)
+    uint8_t buf[64]{};
+    std::memcpy(buf + 12, holder.bytes, sizeof holder.bytes);
+    return std::bit_cast<bytes32>(silkworm::keccak256(ByteView{buf, sizeof buf}));
+}
+
+//! An ERC-20 as the EVM runs it, in two entry points chosen by the calldata's size: transfer(to, amount) of 64 bytes (from the
+//! caller) and pull(from, to, amount) of 96 (from anyone: a test token has no allowances). The sender's balance slot and the
+//! recipient's are read and written (a revert if the sender's is too low), and one log. Nothing else: the hot slot of a block is
+//! the recipient's.
+Bytes token_code() {
+    Asm a;
+    const Asm::Label pull = a.label(), body = a.label(), revert = a.label();
+    a.op(CALLDATASIZE).push(96).op(EQ).jumpi(pull);
+    a.op(0x33).push(0x80).op(MSTORE);                 // from = caller
+    a.push(0).op(CALLDATALOAD).push(0xa0).op(MSTORE);   // to
+    a.push(32).op(CALLDATALOAD).push(0xc0).op(MSTORE);  // amount
+    a.jump(body);
+    a.place(pull);
+    a.push(0).op(CALLDATALOAD).push(0x80).op(MSTORE);
+    a.push(32).op(CALLDATALOAD).push(0xa0).op(MSTORE);
+    a.push(64).op(CALLDATALOAD).push(0xc0).op(MSTORE);
+    a.place(body);
+    a.push(0x80).op(MLOAD).push(0).op(MSTORE);        // memory[0] = from; memory[32] stays 0: the mapping's slot
+    a.push(64).push(0).op(0x20);                      // KECCAK256: the sender's balance slot       [sf]
+    a.op(DUP1).op(SLOAD);                             //                                              [sf, bf]
+    a.push(0xc0).op(MLOAD);                           //                                              [sf, bf, amt]
+    a.op(0x81).op(0x81).op(GT).jumpi(revert);         // revert if amt > bf
+    a.op(SWAP1).op(0x81).op(SWAP1).op(SUB);           //                                              [sf, amt, bf - amt]
+    a.op(0x82).op(SSTORE);                            // balances[from] -= amt                        [sf, amt]
+    a.push(0xa0).op(MLOAD).push(0).op(MSTORE);        // memory[0] = to
+    a.push(64).push(0).op(0x20);                      // the recipient's balance slot                 [sf, amt, st]
+    a.op(DUP1).op(SLOAD);                             //                                              [sf, amt, st, bt]
+    a.op(0x82).op(ADD);                               //                                              [sf, amt, st, bt + amt]
+    a.op(SWAP1).op(SSTORE);                           // balances[to] += amt                          [sf, amt]
+    a.push(0).op(MSTORE);                             // memory[0] = amt                              [sf]
+    a.push(0x77).push(32).push(0).op(LOG1);
+    a.op(STOP);
+    a.place(revert);
+    a.push(0).push(0).op(REVERT);
+    return a.build();
+}
+
+Bytes word_bytes(uint64_t v) {
+    const bytes32 w = word(v);
+    return Bytes{w.bytes, 32};
+}
+
+Bytes transfer_data(const address& to, uint64_t amount) {
+    Bytes d(64, uint8_t{0});
+    std::memcpy(d.data() + 12, to.bytes, sizeof to.bytes);
+    const bytes32 w = word(amount);
+    std::memcpy(d.data() + 32, w.bytes, 32);
+    return d;
+}
+
+constexpr address kToken = addr_of(60);
+constexpr uint64_t kStartBalance = 1'000'000;
+
+//! `senders` holders of the token, each with a balance of its own and its own worker, and a block in which every one of them pays
+//! `amount` to a recipient: recipients[i % recipients.size()] for the i-th sender.
+Scenario token_block(size_t senders, const std::vector<address>& recipients, uint64_t amount = 10, size_t heavy = SIZE_MAX) {
+    Scenario sc;
+    sc.name = "token transfers: " + std::to_string(senders) + " senders, " + std::to_string(recipients.size()) + " recipients";
+    sc.coinbase = addr_of(2);
+    sc.parent[sc.coinbase] = eoa(1'000'000);
+    Acct token = contract(token_code());
+    for (const address& r : recipients) token.storage[slot_of_balance(r)] = word(5);  // non-zero: the same SSTORE gas for all
+    for (size_t i = 0; i < senders; ++i) {
+        const address s = addr_of(static_cast<uint8_t>(100 + i));
+        sc.parent[s] = eoa(rich());
+        token.storage[slot_of_balance(s)] = word(kStartBalance);
+    }
+    sc.parent[kToken] = std::move(token);
+    for (size_t i = 0; i < senders; ++i) {
+        const address s = addr_of(static_cast<uint8_t>(100 + i));
+        // `heavy`: a transaction that declares more gas than a second capture is worth running again for (RespecRun::kMaxJobGas)
+        const uint64_t gas = i == heavy ? 3'500'000 : 200'000;
+        sc.add({.from = s, .to = kToken, .data = transfer_data(recipients[i % recipients.size()], amount + i), .gas_limit = gas, .worker = i});
+    }
+    return sc;
+}
+
+}  // namespace
+
+TEST_CASE("Respec: the token contract the chain cases use moves balances", "[execution][respec][directed]") {
+    // A test of the test: with one worker per transaction and no second round the block must end in the state the transfers imply
+    // (the plain run is the reference of every comparison below, so a contract that did nothing would pass them all).
+    const address recipient = addr_of(200);
+    const Scenario sc = token_block(3, {recipient});
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr);
+    REQUIRE(ran_every_transaction(plain.err));
+    REQUIRE(plain.receipts.size() == 3);
+    for (const auto& r : plain.receipts) {
+        CHECK(r.success);
+        CHECK(r.logs.size() == 1);
+    }
+    CHECK(plain.env->state().read_storage(kToken, slot_of_balance(recipient)) == word(5 + 10 + 11 + 12));
+    CHECK(plain.env->state().read_storage(kToken, slot_of_balance(addr_of(100))) == word(kStartBalance - 10));
+}
+
+TEST_CASE("Respec: a chain of transfers to one hot balance, and the links the second round resolves", "[execution][respec][directed]") {
+    // d senders, each on a worker of its own, pay the same recipient. Every capture read the recipient's balance as the parent has
+    // it, so every one but the first fails its check (d - 1 conflicts without a second round). The second capture of the second
+    // transaction reads the balance the first one left, which the first one's capture knows exactly. The third reads what the
+    // second one left, and the map has that from the second one's first capture, which the serial pass will not apply: the value is
+    // stale in the way the capture itself is. Without the chain mode that run is not made (it would be for nothing): the first
+    // link is resolved and no other. With it the third waits for the second's second capture, which replaces the first one's
+    // versions in the map, and so on down the chain: every link is resolved.
+    const address hot = addr_of(200);
+    for (const size_t depth : {size_t{2}, size_t{3}, size_t{5}}) {
+        DYNAMIC_SECTION("depth " << depth) {
+            const Scenario sc = token_block(depth, {hot});
+            std::vector<Pass> passes;
+            passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kNone});
+            passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore});
+            passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kBefore});
+            passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .chain = true});
+            passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kBefore, .chain = true});
+            passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kDuring, .respec_threads = 4, .chain = true});
+            const auto v = check_all(sc, passes);
+            for (const auto& x : v) {
+                INFO(x.problems << conflicts_of(x.stats));
+                REQUIRE_FALSE(x.skipped);
+                CHECK(x.problems.empty());
+            }
+            const auto& plain = v[0].stats;
+            CHECK(plain.ready == depth);
+            CHECK(plain.conflict == depth - 1);
+            CHECK(plain.applied == 1);
+            CHECK(plain.first_conflict == 1);
+
+            {  // the first link only
+                const auto& r = v[1].respec;
+                const auto& st = v[1].stats;
+                CHECK(r.predicted == depth - 1);  // every one but the first, and exactly those
+                CHECK(r.queued == 1);             // the second: the others depend on a transaction that is predicted to fail
+                CHECK(r.uncertain == depth - 2);
+                CHECK(r.run == 1);
+                CHECK(st.r2_tried == 1);
+                CHECK(st.r2_held == 1);
+                CHECK(st.r2_failed == 0);
+                CHECK(st.ready == depth);
+                CHECK(st.valid + st.conflict == st.ready);
+                CHECK(st.applied == 2);
+                CHECK(st.conflict == depth - 2);
+                CHECK(st.r2_missed == 0);
+                CHECK(st.r2_false == 0);
+                for (size_t i = 0; i < depth; ++i) CHECK(v[1].predicted[i] == (i == 0 ? 0 : 1));
+                CHECK(v[2].stats.r2_held == 1);  // shadow mode: the second capture was compared with a real execution
+                CHECK(v[2].stats.mismatch == 0);
+            }
+            for (const size_t p : {size_t{3}, size_t{4}}) {  // the whole chain, apply and shadow
+                const auto& r = v[p].respec;
+                const auto& st = v[p].stats;
+                INFO("pass " << p);
+                CHECK(r.predicted == depth - 1);
+                CHECK(r.queued == depth - 1);
+                CHECK(r.run == depth - 1);
+                CHECK(r.stale == 0);
+                CHECK(st.r2_tried == depth - 1);
+                CHECK(st.r2_held == depth - 1);
+                CHECK(st.r2_failed == 0);
+                CHECK(st.conflict == 0);
+                CHECK(st.valid == depth);
+                CHECK(st.applied == (p == 3 ? depth : 0));
+                CHECK(st.mismatch == 0);
+            }
+            // The threads beside the serial pass: it takes what is there and executes the rest; nothing differs from the plain run.
+            CHECK(v[5].stats.valid + v[5].stats.conflict == depth);
+        }
+    }
+}
+
+TEST_CASE("Respec: a transaction that declares a lot of gas is left to the serial pass, and so are those that read from it",
+          "[execution][respec][directed]") {
+    // A thread cannot be stopped inside an execution and the engine thread joins them before the fold: a transaction whose gas limit
+    // is above RespecRun::kMaxJobGas is not run again. The one after it in the chain reads what it wrote, which only the serial
+    // pass will know, so it is not run again either; the one before it is.
+    const address hot = addr_of(200);
+    const Scenario sc = token_block(4, {hot}, 10, /*heavy=*/2);
+    for (const bool chain : {false, true}) {
+        DYNAMIC_SECTION("mode: " << (chain ? "chain" : "first link only")) {
+            const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .chain = chain}});
+            INFO(v[0].problems << conflicts_of(v[0].stats));
+            CHECK(v[0].problems.empty());
+            CHECK(v[0].respec.predicted == 3);  // 1, 2 and 3
+            CHECK(v[0].respec.queued == 1);     // 1 only
+            CHECK(v[0].stats.r2_held == 1);
+            CHECK(v[0].stats.conflict == 2);    // 2 and 3, executed by the serial pass
+            CHECK(v[0].stats.valid == 2);       // 0 by its first capture, 1 by its second
+        }
+    }
+}
+
+TEST_CASE("Respec: an account whose code the second round cannot give is not run as one that has none", "[execution][respec][directed]") {
+    // A capture records an account's code hash and the serial pass compares the hash; the bytes the EVM ran under it are not
+    // recorded, and are taken to be the code of that hash. The overlay of a second-round worker is where that can fail: a code
+    // hash that the version map holds as the parent's (the first read of a capture) is only as good as the map's idea of the
+    // parent, and the parent the worker reads may not have the bytes. A run of "no code" under that hash holds against the real
+    // state, applying it skips what the contract does, and the EVM keeps the analysis of the empty code under that hash (in the
+    // shared cache for every thread and block). The overlay shows such an account as absent, and says that it did.
+    const address hot = addr_of(200);
+    const Scenario sc = token_block(4, {hot});
+    for (const bool chain : {false, true}) {
+        DYNAMIC_SECTION("mode: " << (chain ? "chain" : "first link only")) {
+            const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .chain = chain, .hide_code = true},
+                                          Pass{.mode = Mode::kShadow, .respec = Round2::kBefore, .chain = chain, .hide_code = true},
+                                          Pass{.mode = Mode::kApply, .respec = Round2::kDuring, .respec_threads = 4, .chain = chain, .hide_code = true}});
+            for (const auto& x : v) {
+                INFO(x.problems << conflicts_of(x.stats));
+                CHECK(x.problems.empty());
+                CHECK(x.stats.r2_held == 0);  // not one second capture was made and applied: each would have run no code
+                CHECK(x.stats.mismatch == 0);
+            }
+            CHECK(v[0].respec.predicted == 3);
+            CHECK(v[0].respec.run == 0);      // none was kept
+            CHECK(v[0].stats.conflict == 3);  // the chain is left to the serial pass, as without the second round
+        }
+    }
+}
+
+TEST_CASE("Respec: a contract made by a transaction that has no capture is not run as one that has no code", "[execution][respec][directed]") {
+    // The version map takes the first read of an account by its first writer for the parent's value of it. That holds when every
+    // transaction a speculative worker ran has its capture in the table (the node's workers publish what they run). Take one away
+    // (the worker ran it: the transactions after it, on that worker, saw what it made) and the map holds, as the parent's, an
+    // account that exists nowhere but in the block: here a contract, its code hash, and nobody's bytes. A second capture made on
+    // that would run no code and hold against the real state, which has the contract; the overlay does not let it.
+    const address creator = addr_of(100), payer = addr_of(101), caller = addr_of(102);
+    Scenario sc;
+    sc.name = "a contract made by a transaction without a capture";
+    sc.coinbase = addr_of(2);
+    sc.parent[sc.coinbase] = eoa(1'000'000);
+    for (const address& a : {creator, payer, caller}) sc.parent[a] = eoa(rich());
+    Asm counter;  // slot 1 += 1
+    counter.push(1).op(SLOAD).push(1).op(ADD).push(1).op(SSTORE).op(STOP);
+    const Bytes code = counter.build();
+    Asm init;
+    init.mstore_bytes(code, 0).push(code.size()).push(0).op(RETURN);
+    const address made = silkworm::create_address(creator, 0);
+    sc.add({.from = creator, .to = std::nullopt, .data = init.build(), .gas_limit = 300'000, .worker = 0});
+    sc.add({.from = payer, .to = made, .value = 1, .gas_limit = 200'000, .worker = 0});  // runs after the creation, on its worker
+    sc.add({.from = caller, .to = made, .gas_limit = 200'000, .worker = 1});             // the worker that never saw the contract
+    const auto drop_creation = [](Captures& caps) { caps[0].reset(); };
+    for (const bool chain : {false, true}) {
+        DYNAMIC_SECTION("mode: " << (chain ? "chain" : "first link only")) {
+            const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .tamper = drop_creation, .respec = Round2::kBefore, .chain = chain},
+                                          Pass{.mode = Mode::kShadow, .tamper = drop_creation, .respec = Round2::kBefore, .chain = chain},
+                                          Pass{.mode = Mode::kApply, .tamper = drop_creation, .respec = Round2::kDuring, .respec_threads = 4, .chain = chain}});
+            for (const auto& x : v) {
+                INFO(x.problems << conflicts_of(x.stats));
+                CHECK(x.problems.empty());
+                CHECK(x.stats.mismatch == 0);
+                CHECK(x.stats.r2_held == 0);  // the one second capture there could be would have run no code
+            }
+            CHECK(v[0].respec.predicted == 1);  // the call: its capture saw no contract, and the map has one
+            CHECK(v[0].respec.run == 0);        // and what the run made was thrown away
+        }
+    }
+}
+
+TEST_CASE("Respec: the overlay shows no account whose code it cannot give", "[execution][respec][directed]") {
+    World world;
+    world[addr_of(1)] = eoa(rich());
+    world[addr_of(2)] = contract(Bytes{0x00}, 5);  // code: STOP
+    world[addr_of(3)] = contract(Bytes{0x60, 0x00, 0x00}, 5);
+    const MemBackend parent{world};
+    const std::set<bytes32> lost{code_hash_of(world[addr_of(2)].code)};
+    const HidingBackend hiding{parent, lost};
+    VersionMap map;
+    map.reset(4);
+    RespecOverlay overlay{hiding, map};
+    zilkworm::Account out{};
+    overlay.at(0);
+    SECTION("an account with code that can be given") {
+        CHECK(overlay.get_account(addr_of(3), out));
+        CHECK(!overlay.unserved());
+        CHECK(!overlay.get_code(code_hash_of(world[addr_of(3)].code)).empty());
+        CHECK(!overlay.unserved());
+    }
+    SECTION("an account without code") {
+        CHECK(overlay.get_account(addr_of(1), out));
+        CHECK(!overlay.unserved());
+    }
+    SECTION("an account with code that cannot, from the parent") {
+        CHECK(!overlay.get_account(addr_of(2), out));  // absent
+        CHECK(overlay.unserved());
+        overlay.at(1);  // the next transaction starts afresh
+        CHECK(!overlay.unserved());
+    }
+    SECTION("the bytes of a hash it cannot give") {
+        CHECK(overlay.get_code(code_hash_of(world[addr_of(2)].code)).empty());
+        CHECK(overlay.unserved());
+    }
+    SECTION("the empty code is not a code that is missing") {
+        CHECK(overlay.get_code(silkworm::kEmptyHash).empty());
+        CHECK(!overlay.unserved());
+    }
+}
+
+TEST_CASE("Respec: independent hot balances are resolved side by side, and a block without conflicts predicts none",
+          "[execution][respec][directed]") {
+    const address hot_a = addr_of(200), hot_b = addr_of(201);
+    SECTION("two chains of three") {
+        const Scenario sc = token_block(6, {hot_a, hot_b});  // txs 0, 2, 4 pay A and 1, 3, 5 pay B
+        const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .respec = Round2::kBefore},
+                                      Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .chain = true}});
+        INFO(v[0].problems << conflicts_of(v[0].stats));
+        CHECK(v[0].problems.empty());
+        CHECK(v[0].respec.predicted == 4);  // 2, 3, 4, 5
+        CHECK(v[0].respec.queued == 2);     // 2 and 3: the second of each chain
+        CHECK(v[0].stats.r2_held == 2);
+        CHECK(v[0].stats.conflict == 2);    // 4 and 5, executed by the serial pass
+        CHECK(v[0].stats.applied == 4);     // 0 and 1 by their first capture, 2 and 3 by their second
+        // With the chain mode every link: the third of each chain runs after the second, on what it left.
+        INFO(v[1].problems << conflicts_of(v[1].stats));
+        CHECK(v[1].problems.empty());
+        CHECK(v[1].respec.queued == 4);
+        CHECK(v[1].stats.r2_held == 4);
+        CHECK(v[1].stats.conflict == 0);
+        CHECK(v[1].stats.applied == 6);
+    }
+    SECTION("no two senders pay the same recipient") {
+        std::vector<address> recipients;
+        for (uint8_t i = 0; i < 5; ++i) recipients.push_back(addr_of(static_cast<uint8_t>(210 + i)));
+        const Scenario sc = token_block(5, recipients);
+        const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .respec = Round2::kBefore}});
+        INFO(v[0].problems << conflicts_of(v[0].stats));
+        CHECK(v[0].problems.empty());
+        CHECK(v[0].respec.predicted == 0);
+        CHECK(v[0].stats.conflict == 0);
+        CHECK(v[0].stats.applied == 5);
+        CHECK(v[0].stats.r2_tried == 0);
+    }
+}
+
+namespace {
+
+//! What the captures of a scenario did, counted from the captures themselves: that a campaign tests the cases it is for.
+struct MapEvents {
+    uint64_t creations{0};   // an account a transaction saw absent and left there
+    uint64_t deletions{0};   // an account a transaction deleted
+    uint64_t code_sets{0};   // an account that got code (or lost it)
+    uint64_t deltas{0};      // an account whose balance or nonce a transaction moved, having seen it
+    uint64_t slots{0};       // slot writes
+    uint64_t wipes{0};       // an account that got code and had slots written before
+};
+
+void count_events(const Captures& caps, MapEvents& out) {
+    for (const auto& c : caps) {
+        if (!c) continue;
+        for (const auto& m : c->diff.modified_accounts) {
+            const auto first = std::find_if(c->accounts.begin(), c->accounts.end(), [&](const auto& r) { return r.addr == m.addr; });
+            if (first != c->accounts.end() && !first->value) ++out.creations;
+            if (first != c->accounts.end() && first->value && (m.nonce != first->value->nonce || m.balance != first->value->balance)) ++out.deltas;
+            if (m.code) ++out.code_sets;
+            out.slots += m.modified_storage.size();
+        }
+        out.deletions += c->diff.deleted_accounts.size();
+    }
+}
+
+//! Whether the version map, built the way RespecRun builds it, says before every transaction what the serial application of the
+//! same captures leaves: the real DirectState over the same parent, the real rebased_diff and the real apply_state_diff, one
+//! capture after another and whether or not it would hold. Returns what differs ("" for nothing).
+std::string map_against_reference(const Scenario& sc, MapEvents& events, bool& skipped) {
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr);
+    skipped = !ran_every_transaction(plain.err);
+    if (skipped) return {};
+    const Block block = make_block(sc, seal_of(plain.receipts));
+    const Captures caps = speculate(backend, sc, block, *rules);
+    count_events(caps, events);
+
+    VersionMap map;
+    map.reset(sc.txs.size());
+    for (size_t i = 0; i < sc.txs.size(); ++i) {
+        if (!caps[i]) continue;
+        const auto p = map.predict(static_cast<uint32_t>(i), *caps[i], sc.txs[i]);
+        map.add(static_cast<uint32_t>(i), *caps[i], p.conflict);
+    }
+
+    std::set<address> addrs{sc.coinbase};
+    std::set<std::pair<address, bytes32>> keys;
+    for (const auto& [a, acct] : sc.parent) {
+        addrs.insert(a);
+        for (const auto& [k, v] : acct.storage) keys.emplace(a, k);
+    }
+    for (const auto& c : caps) {
+        if (!c) continue;
+        for (const auto& r : c->accounts) addrs.insert(r.addr);
+        for (const auto& r : c->slots) {
+            addrs.insert(r.addr);
+            keys.emplace(r.addr, r.key);
+        }
+        for (const auto& m : c->diff.modified_accounts) {
+            addrs.insert(m.addr);
+            for (const auto& [k, v] : m.modified_storage) keys.emplace(m.addr, k);
+        }
+        for (const auto& a : c->diff.deleted_accounts) addrs.insert(a);
+    }
+    for (const address& a : {kToken, addr_of(10), addr_of(11), addr_of(12), addr_of(13)}) {
+        for (uint64_t k = 0; k <= 8; ++k) keys.emplace(a, word(k));
+    }
+
+    Env ref{backend};
+    ExecutionProcessor proc{block, *rules, ref.state(), silkworm::kMainnetConfig};
+    Problems out;
+    zilkworm::Account parent{};
+    for (uint32_t i = 0; i <= sc.txs.size(); ++i) {
+        const std::string at = "before tx " + std::to_string(i) + ": ";
+        for (const address& a : addrs) {
+            VersionMap::AcctState s;
+            if (!map.account_before(a, i, s)) {
+                // No version: the parent's.
+                s = VersionMap::AcctState{};
+                parent = {};
+                if (backend.get_account(a, parent)) {
+                    s.exists = true;
+                    s.nonce = parent.nonce;
+                    std::memcpy(&s.balance, parent.balance, sizeof parent.balance);
+                    std::memcpy(s.code_hash.bytes, parent.code_hash, sizeof parent.code_hash);
+                }
+            }
+            const auto* pa = ref.state().read_account(a);
+            if ((pa != nullptr) != s.exists) {
+                out.add(at + "account " + hex(a) + (s.exists ? " exists in the map, not in the reference" : " is gone in the map, there in the reference"));
+                continue;
+            }
+            if (pa == nullptr) continue;
+            uint256 balance;
+            std::memcpy(&balance, pa->balance, sizeof pa->balance);
+            if (balance != s.balance) out.add(at + "balance of " + hex(a) + " " + intx::to_string(s.balance) + ", reference " + intx::to_string(balance));
+            if (pa->nonce != s.nonce) out.add(at + "nonce of " + hex(a) + " " + std::to_string(s.nonce) + ", reference " + std::to_string(pa->nonce));
+            if (std::memcmp(pa->code_hash, s.code_hash.bytes, 32) != 0) out.add(at + "code of " + hex(a));
+        }
+        for (const auto& [a, k] : keys) {
+            bytes32 v{};
+            if (!map.slot_before(a, k, i, v)) {
+                v = bytes32{};
+                (void)backend.get_storage(a, k, v);
+            }
+            const bytes32 want = ref.state().read_storage(a, k);
+            if (v != want) out.add(at + "slot " + hex(a) + ":" + hex(k) + " " + hex(v) + ", reference " + hex(want));
+        }
+        if (i < sc.txs.size() && caps[i]) ref.state().apply_state_diff(proc.rebased_diff(*caps[i]));
+    }
+    return out.empty() ? std::string{} : sc.name + out.str();
+}
+
+}  // namespace
+
+TEST_CASE("Respec: the version map says what the serial application of the captures leaves", "[execution][respec][map]") {
+    struct Run1 {
+        const char* name;
+        uint64_t seed, count;
+        GenOptions options;
+    };
+    const Run1 runs[] = {
+        {"structured contracts", 21, 700, {}},
+        {"byte-soup contracts", 22, 300, {.soup = true}},
+        {"before Prague", 23, 300, {.timestamp = kCancun}},
+        {"no system contracts", 24, 200, {.system_contracts = false}},
+    };
+    for (const auto& r : runs) {
+        DYNAMIC_SECTION(r.name << " (seed " << r.seed << ")") {
+            MapEvents events;
+            uint64_t blocks = 0, skipped = 0, bad = 0;
+            std::vector<std::string> failures;
+            for (uint64_t it = 0; it < r.count; ++it) {
+                const Scenario sc = random_block(r.seed, it, r.options);
+                bool skip = false;
+                const std::string diff = map_against_reference(sc, events, skip);
+                ++blocks;
+                if (skip) ++skipped;
+                if (!diff.empty()) {
+                    ++bad;
+                    if (failures.size() < 3) failures.push_back(diff);
+                }
+            }
+            INFO(blocks << " blocks, " << skipped << " rejected by the plain run; events: " << events.creations << " creations, "
+                        << events.deletions << " deletions, " << events.code_sets << " code sets, " << events.deltas << " deltas, "
+                        << events.slots << " slot writes");
+            std::string failure_text;
+            for (const auto& f : failures) failure_text += "\n" + f;
+            INFO(failure_text);
+            CHECK(bad == 0);
+            CHECK(skipped * 10 <= blocks);
+            // The cases the map is for must be in what it was tested on.
+            CHECK(events.deltas > blocks);
+            CHECK(events.creations > 0);
+            CHECK(events.code_sets > 0);
+            CHECK(events.slots > 100);
+            CHECK(events.deletions > 0);
+        }
+    }
+}
+
+TEST_CASE("Respec: the prediction is the serial pass's own check made on the state the map expects", "[execution][respec][prediction]") {
+    // Until the first capture that fails, the state the serial pass holds is exactly what the map holds (every capture that held
+    // was applied as the map applies it), so the prediction is the serial pass's own decision: the first transaction that is
+    // predicted to conflict is the first that does, and a block with no conflict has no prediction. After the first failure the
+    // map holds what that transaction's first capture left, not what executing it leaves, and the prediction is only as good as
+    // that. What it cannot know at all is what the block-start system calls wrote (EIP-4788, EIP-2935), which is why the blocks
+    // here have no contract that reads those.
+    struct Totals {
+        uint64_t blocks{0}, skipped{0}, compared{0}, with_conflict{0}, wrong{0};
+        uint64_t predicted{0}, failed{0}, hit{0}, missed{0}, false_pred{0};
+        std::vector<std::string> failures;
+    };
+    Totals t;
+    const GenOptions options{.system_contracts = false};
+    for (uint64_t it = 0; it < 600; ++it) {
+        const Scenario sc = random_block(31, it, options);
+        const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .keep_captures = true}, Pass{.mode = Mode::kApply, .respec = Round2::kBefore}});
+        ++t.blocks;
+        if (v[0].skipped) {
+            ++t.skipped;
+            continue;
+        }
+        // Transactions with no first capture (the sender is funded by another worker's transaction) are executed by the serial
+        // pass whatever the map says, and the map does not know what they do: judge the prefix before the first of them.
+        size_t horizon = v[0].caps.size();
+        for (size_t i = 0; i < v[0].caps.size(); ++i) {
+            if (!v[0].caps[i]) {
+                horizon = i;
+                break;
+            }
+        }
+        const uint32_t failed_at = v[0].stats.first_conflict;
+        size_t predicted_at = v[1].predicted.size();
+        for (size_t i = 0; i < v[1].predicted.size(); ++i) {
+            if (v[1].predicted[i] != 0) {
+                predicted_at = i;
+                break;
+            }
+        }
+        if (failed_at != UINT32_MAX) ++t.with_conflict;
+        // The whole block: how often is what the prediction marks what fails? (Failures of the pass without a second round.)
+        t.predicted += v[1].respec.predicted;
+        t.failed += v[0].stats.conflict;
+        const bool judged = std::min<size_t>(failed_at, predicted_at) < horizon || (failed_at == UINT32_MAX && predicted_at == v[1].predicted.size());
+        if (!judged) continue;
+        ++t.compared;
+        const bool same = (failed_at == UINT32_MAX && predicted_at == v[1].predicted.size()) || failed_at == predicted_at;
+        if (!same) {
+            ++t.wrong;
+            if (t.failures.size() < 3) {
+                t.failures.push_back(sc.name + ": the first first-capture to fail is " + (failed_at == UINT32_MAX ? std::string{"none"} : std::to_string(failed_at)) +
+                                     ", the first predicted is " + (predicted_at == v[1].predicted.size() ? std::string{"none"} : std::to_string(predicted_at)) +
+                                     "; fails" + conflicts_of(v[0].stats));
+            }
+        }
+    }
+    INFO(t.blocks << " blocks, " << t.skipped << " rejected by the plain run, " << t.compared << " compared, " << t.with_conflict << " with a conflict; "
+                  << t.predicted << " predicted over " << t.failed << " failures");
+    std::string failure_text;
+    for (const auto& f : t.failures) failure_text += "\n" + f;
+    INFO(failure_text);
+    CHECK(t.wrong == 0);
+    CHECK(t.skipped * 10 <= t.blocks);
+    CHECK(t.compared * 2 >= t.blocks);
+    CHECK(t.with_conflict * 3 >= t.blocks);  // a campaign without conflicts tests nothing
+    CHECK(t.predicted > 0);
+}
+
+namespace {
+
+struct RespecReport {
+    uint64_t blocks{0}, skipped{0}, bad{0}, txs{0}, applied{0}, conflicts{0};
+    uint64_t predicted{0}, queued{0}, run{0}, tried{0}, held{0}, failed{0}, missed{0}, false_pred{0}, shadow_held{0};
+    uint64_t chain_held{0}, chain_tried{0}, chain_queued{0}, chain_conflicts{0}, shadow_chain_held{0};  // the same, in the chain mode
+    std::vector<std::string> failures;
+};
+
+//! Every block goes through the apply pass and the shadow pass, each with second captures made before the serial pass and made
+//! beside it (threads that the serial pass may find in the middle of a transaction, or not have started).
+RespecReport run_respec_campaign(uint64_t seed, uint64_t first, uint64_t count, const GenOptions& options) {
+    std::vector<Pass> passes;
+    passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 3});
+    passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kBefore, .respec_threads = 2});
+    passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kDuring, .respec_threads = 4});
+    passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kDuring, .respec_threads = 1});
+    passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 3, .chain = true});
+    passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kBefore, .respec_threads = 2, .chain = true});
+    passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kDuring, .respec_threads = 4, .chain = true});
+    passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kDuring, .respec_threads = 1, .chain = true});
+    RespecReport rep;
+    for (uint64_t it = first; it < first + count; ++it) {
+        const Scenario sc = random_block(seed, it, options);
+        std::vector<Verdict> v = check_all(sc, passes);
+        ++rep.blocks;
+        if (v.front().skipped) {
+            ++rep.skipped;
+            continue;
+        }
+        rep.txs += sc.txs.size();
+        const auto& first_pass = v[0];
+        rep.applied += first_pass.stats.applied;
+        rep.conflicts += first_pass.stats.conflict;
+        rep.predicted += first_pass.respec.predicted;
+        rep.queued += first_pass.respec.queued;
+        rep.run += first_pass.respec.run;
+        rep.tried += first_pass.stats.r2_tried;
+        rep.held += first_pass.stats.r2_held;
+        rep.failed += first_pass.stats.r2_failed;
+        rep.missed += first_pass.stats.r2_missed;
+        rep.false_pred += first_pass.stats.r2_false;
+        rep.shadow_held += v[1].stats.r2_held;
+        rep.chain_held += v[4].stats.r2_held;
+        rep.chain_tried += v[4].stats.r2_tried;
+        rep.chain_queued += v[4].respec.queued;
+        rep.chain_conflicts += v[4].stats.conflict;
+        rep.shadow_chain_held += v[5].stats.r2_held;
+        bool bad = false;
+        for (size_t p = 0; p < v.size(); ++p) {
+            if (v[p].problems.empty()) continue;
+            bad = true;
+            if (rep.failures.size() < 3) {
+                rep.failures.push_back(sc.name + (passes[p].mode == Mode::kShadow ? " in shadow mode" : "") +
+                                       (passes[p].respec == Round2::kDuring ? " beside the threads" : "") + v[p].problems);
+            }
+        }
+        if (bad) ++rep.bad;
+    }
+    return rep;
+}
+
+}  // namespace
+
+TEST_CASE("Respec: random blocks give the plain run's result, state and witness with second captures", "[execution][respec][campaign]") {
+    struct C {
+        const char* name;
+        uint64_t seed, count;
+        GenOptions options;
+    };
+    const C campaigns[] = {
+        {"structured contracts", 41, 800, {}},
+        {"byte-soup contracts", 42, 300, {.soup = true}},
+        {"before Prague", 43, 300, {.timestamp = kCancun}},
+        {"no system contracts", 44, 300, {.system_contracts = false}},
+    };
+    for (const auto& c : campaigns) {
+        DYNAMIC_SECTION(c.name << " (seed " << c.seed << ")") {
+            const RespecReport rep = run_respec_campaign(c.seed, 0, c.count, c.options);
+            if (std::getenv("RESPEC_REPORT") != nullptr) {  // the figures of a campaign, for whoever wants to read them
+                std::fprintf(stderr,
+                             "respec campaign %s: %llu blocks (%llu rejected), %llu txs; first-capture conflicts %llu, applied %llu; predicted %llu, queued %llu, run %llu; "
+                             "second captures tried %llu, held %llu, failed %llu (shadow held %llu); missed %llu, predicted yet held %llu; "
+                             "chain mode: queued %llu, tried %llu, held %llu (shadow %llu), first-capture conflicts left %llu\n",
+                             c.name, static_cast<unsigned long long>(rep.blocks), static_cast<unsigned long long>(rep.skipped),
+                             static_cast<unsigned long long>(rep.txs), static_cast<unsigned long long>(rep.conflicts),
+                             static_cast<unsigned long long>(rep.applied), static_cast<unsigned long long>(rep.predicted),
+                             static_cast<unsigned long long>(rep.queued), static_cast<unsigned long long>(rep.run),
+                             static_cast<unsigned long long>(rep.tried), static_cast<unsigned long long>(rep.held),
+                             static_cast<unsigned long long>(rep.failed), static_cast<unsigned long long>(rep.shadow_held),
+                             static_cast<unsigned long long>(rep.missed), static_cast<unsigned long long>(rep.false_pred),
+                             static_cast<unsigned long long>(rep.chain_queued), static_cast<unsigned long long>(rep.chain_tried),
+                             static_cast<unsigned long long>(rep.chain_held), static_cast<unsigned long long>(rep.shadow_chain_held),
+                             static_cast<unsigned long long>(rep.chain_conflicts));
+            }
+            INFO(rep.blocks << " blocks, " << rep.skipped << " rejected by the plain run, " << rep.txs << " transactions, " << rep.applied
+                            << " applied, " << rep.conflicts << " conflicted; predicted " << rep.predicted << ", queued " << rep.queued
+                            << ", run " << rep.run << ", second captures tried " << rep.tried << ", held " << rep.held << ", failed "
+                            << rep.failed << ", first captures missed " << rep.missed << ", predicted yet held " << rep.false_pred);
+            std::string failures;
+            for (const auto& f : rep.failures) failures += "\n" + f;
+            INFO(failures);
+            CHECK(rep.bad == 0);
+            CHECK(rep.skipped * 10 <= rep.blocks);
+            // A campaign in which no second capture is ever applied, or none ever fails, tests nothing.
+            CHECK(rep.held > 0);
+            CHECK(rep.shadow_held > 0);
+            CHECK(rep.tried == rep.held + rep.failed);
+            CHECK(rep.predicted > rep.txs / 40);
+            // The chain mode runs more of the predicted conflicts again, and resolves more of them.
+            CHECK(rep.chain_held > 0);
+            CHECK(rep.shadow_chain_held > 0);
+            CHECK(rep.chain_queued >= rep.queued);
+            CHECK(rep.chain_held >= rep.held);
+            CHECK(rep.chain_conflicts <= rep.conflicts);
+        }
+    }
+}
+
+// ---- a block shaped like the ones the node runs (a benchmark, not a test: "[.][bench]") -------------------------------------
+//
+// ~260 transactions from as many senders: plain transfers (no conflicts: a balance that is only paid into is a delta), ERC-20
+// transfers to a few hot recipients (a chain through each recipient's balance slot), and swaps through two constant-product pools
+// (a chain through the pool's reserves and its two token balances, through arithmetic that is not a delta), and counters. The
+// speculative workers are 64 buckets of the senders' hashes, as the node's. This measures what the second round does to the
+// serial pass on such a block: how many transactions it executes, what the pass takes, what the prediction costs.
+//
+//   zilkworm.tests "[bench]"      (RESPEC_BENCH_REPS=n, RESPEC_BENCH_LOOP=n, RESPEC_BENCH_THREADS=n)
+
+namespace {
+
+//! swap(amount_in): token0 in, token1 out, through reserves in slots 0 and 1; pulls token0 from the caller and pays token1 to
+//! it by calling the two tokens. `loop` rounds of hashing beforehand stand in for the arithmetic a real router does.
+Bytes pool_code(const address& token0, const address& token1, unsigned loop) {
+    Asm a;
+    const Asm::Label spin = a.label();
+    if (loop != 0) {
+        a.push(loop);
+        a.place(spin);
+        a.op(DUP1).push(0).op(MSTORE).push(32).push(0).op(0x20).op(POP);
+        a.push(1).op(SWAP1).op(SUB).op(DUP1).jumpi(spin);
+        a.op(POP);
+    }
+    a.push(0).op(CALLDATALOAD);                       // [amt]
+    a.push(0).op(SLOAD);                              // [amt, r0]
+    a.push(1).op(SLOAD);                              // [amt, r0, r1]
+    a.op(0x82).push(997).op(0x02);                    // DUP3, MUL: amt * 997                         [amt, r0, r1, a]
+    a.op(DUP1).op(0x82).op(0x02);                     // a * r1                                       [amt, r0, r1, a, num]
+    a.op(SWAP1);                                      //                                              [amt, r0, r1, num, a]
+    a.op(0x84).push(1000).op(0x02);                   // r0 * 1000                                    [amt, r0, r1, num, a, r0k]
+    a.op(ADD);                                        //                                              [amt, r0, r1, num, den]
+    a.op(SWAP1).op(DIV);                              // out = num / den                              [amt, r0, r1, out]
+    a.op(SWAP1).op(0x81).op(SWAP1).op(SUB);           // r1 - out                                     [amt, r0, out, r1 - out]
+    a.push(1).op(SSTORE);                             //                                              [amt, r0, out]
+    a.op(SWAP1).op(0x82).op(ADD);                     // r0 + amt                                     [amt, out, r0 + amt]
+    a.push(0).op(SSTORE);                             //                                              [amt, out]
+    // token0.pull(caller, pool, amt)
+    a.op(0x33).push(0x100).op(MSTORE);
+    a.op(ADDRESS).push(0x120).op(MSTORE);
+    a.op(0x81).push(0x140).op(MSTORE);
+    a.push(0).push(0).push(96).push(0x100).push(0).push_addr(token0).op(GAS).op(CALL).op(POP);
+    // token1.pull(pool, caller, out)
+    a.op(ADDRESS).push(0x100).op(MSTORE);
+    a.op(0x33).push(0x120).op(MSTORE);
+    a.op(DUP1).push(0x140).op(MSTORE);
+    a.push(0).push(0).push(96).push(0x100).push(0).push_addr(token1).op(GAS).op(CALL).op(POP);
+    a.op(STOP);
+    return a.build();
+}
+
+Bytes counter_code() {
+    Asm a;
+    a.push(1).op(SLOAD).push(1).op(ADD).push(1).op(SSTORE).op(STOP);
+    return a.build();
+}
+
+struct Shape {
+    size_t eth{110}, usdt_hot{16}, usdt_cold{14}, usdc_hot{10}, usdc_cold{10}, swaps1{12}, swaps2{4}, counters{8};
+    unsigned loop{200};
+    uint64_t seed{1};
+};
+
+//! The block's worker for a sender, as SpecBuckets gives it: a hash of the address into W buckets.
+size_t bucket_of(const address& sender, size_t buckets) {
+    uint32_t h = 0;
+    std::memcpy(&h, sender.bytes + 16, 4);
+    return h % buckets;
+}
+
+Scenario mainnet_shaped(const Shape& sh) {
+    Scenario sc;
+    sc.name = "mainnet-shaped block";
+    sc.coinbase = addr_of(2);
+    sc.parent[sc.coinbase] = eoa(1'000'000);
+    const address usdt = addr_of(60), usdc = addr_of(61), weth = addr_of(62), pool1 = addr_of(70), pool2 = addr_of(71), counter = addr_of(72);
+    std::vector<address> hot_usdt, hot_usdc;
+    for (uint8_t i = 0; i < 3; ++i) hot_usdt.push_back(addr_of(static_cast<uint8_t>(200 + i)));
+    for (uint8_t i = 0; i < 2; ++i) hot_usdc.push_back(addr_of(static_cast<uint8_t>(210 + i)));
+    Acct t_usdt = contract(token_code()), t_usdc = contract(token_code()), t_weth = contract(token_code());
+    for (const address& h : hot_usdt) t_usdt.storage[slot_of_balance(h)] = word(5);
+    for (const address& h : hot_usdc) t_usdc.storage[slot_of_balance(h)] = word(5);
+    // pools: reserves, and the tokens they hold
+    Acct p1 = contract(pool_code(usdc, weth, sh.loop)), p2 = contract(pool_code(usdt, weth, sh.loop));
+    p1.storage[word(0)] = word(2'000'000'000'000ull);
+    p1.storage[word(1)] = word(1'000'000'000'000ull);
+    p2.storage[word(0)] = word(1'000'000'000'000ull);
+    p2.storage[word(1)] = word(500'000'000'000ull);
+    t_usdc.storage[slot_of_balance(pool1)] = word(2'000'000'000'000ull);
+    t_weth.storage[slot_of_balance(pool1)] = word(1'000'000'000'000ull);
+    t_usdt.storage[slot_of_balance(pool2)] = word(1'000'000'000'000ull);
+    t_weth.storage[slot_of_balance(pool2)] = word(500'000'000'000ull);
+
+    struct Planned {
+        address from;
+        address to;
+        Bytes data;
+        uint64_t value;
+        uint64_t gas;
+    };
+    std::vector<Planned> plan;
+    uint16_t next_sender = 0;
+    auto sender = [&]() {
+        address a{};
+        a.bytes[0] = 0x20;
+        a.bytes[16] = static_cast<uint8_t>(next_sender * 37);  // what the bucket is made of (SpecBuckets: bytes 16..19 mod W)
+        a.bytes[18] = static_cast<uint8_t>(next_sender >> 8);
+        a.bytes[19] = static_cast<uint8_t>(next_sender);
+        ++next_sender;
+        return a;
+    };
+    auto fund = [&](const address& s, uint64_t usdt_bal, uint64_t usdc_bal, uint64_t weth_bal) {
+        sc.parent[s] = eoa(rich());
+        if (usdt_bal != 0) t_usdt.storage[slot_of_balance(s)] = word(usdt_bal);
+        if (usdc_bal != 0) t_usdc.storage[slot_of_balance(s)] = word(usdc_bal);
+        if (weth_bal != 0) t_weth.storage[slot_of_balance(s)] = word(weth_bal);
+    };
+    for (size_t i = 0; i < sh.eth; ++i) {
+        const address s = sender();
+        fund(s, 0, 0, 0);
+        address to{};
+        to.bytes[0] = 0x30;
+        to.bytes[19] = static_cast<uint8_t>(i % 200);
+        plan.push_back({s, to, {}, 1 + i, 21'000});
+    }
+    for (size_t i = 0; i < sh.usdt_hot + sh.usdt_cold; ++i) {
+        const address s = sender();
+        fund(s, 1'000'000, 0, 0);
+        const bool hot = i < sh.usdt_hot;
+        address to = hot ? hot_usdt[i % hot_usdt.size()] : addr_of(static_cast<uint8_t>(100 + i % 90));
+        if (!hot) to.bytes[10] = static_cast<uint8_t>(i);
+        plan.push_back({s, usdt, transfer_data(to, 10 + i), 0, 100'000});
+    }
+    for (size_t i = 0; i < sh.usdc_hot + sh.usdc_cold; ++i) {
+        const address s = sender();
+        fund(s, 0, 1'000'000, 0);
+        const bool hot = i < sh.usdc_hot;
+        address to = hot ? hot_usdc[i % hot_usdc.size()] : addr_of(static_cast<uint8_t>(150 + i % 40));
+        if (!hot) to.bytes[10] = static_cast<uint8_t>(i);
+        plan.push_back({s, usdc, transfer_data(to, 10 + i), 0, 100'000});
+    }
+    for (size_t i = 0; i < sh.swaps1; ++i) {
+        const address s = sender();
+        fund(s, 0, 100'000'000, 0);
+        plan.push_back({s, pool1, word_bytes(1'000'000 + 7 * i), 0, 400'000});
+    }
+    for (size_t i = 0; i < sh.swaps2; ++i) {
+        const address s = sender();
+        fund(s, 100'000'000, 0, 0);
+        plan.push_back({s, pool2, word_bytes(2'000'000 + 11 * i), 0, 400'000});
+    }
+    for (size_t i = 0; i < sh.counters; ++i) {
+        const address s = sender();
+        fund(s, 0, 0, 0);
+        plan.push_back({s, counter, {}, 0, 60'000});
+    }
+    sc.parent[usdt] = std::move(t_usdt);
+    sc.parent[usdc] = std::move(t_usdc);
+    sc.parent[weth] = std::move(t_weth);
+    sc.parent[pool1] = std::move(p1);
+    sc.parent[pool2] = std::move(p2);
+    sc.parent[counter] = contract(counter_code());
+    // a fixed shuffle: the kinds are mixed through the block
+    std::mt19937_64 rng{sh.seed};
+    std::shuffle(plan.begin(), plan.end(), rng);
+    for (const auto& p : plan) {
+        sc.add({.from = p.from, .to = p.to, .value = p.value, .data = p.data, .gas_limit = p.gas, .worker = bucket_of(p.from, std::min<size_t>(64, plan.size()))});
+    }
+    return sc;
+}
+
+//! A backend whose every read takes `ns` nanoseconds (a spin): what a first touch of the database costs, which the in-memory
+//! backend does not.
+class SlowBackend final : public zilkworm::HostBackend {
+  public:
+    SlowBackend(const zilkworm::HostBackend& inner, uint64_t ns) : inner_{inner}, ns_{ns} {}
+    bool get_account(const address& a, zilkworm::Account& out) const noexcept override {
+        spin();
+        return inner_.get_account(a, out);
+    }
+    bool get_storage(const address& a, const bytes32& key, bytes32& out) const noexcept override {
+        spin();
+        return inner_.get_storage(a, key, out);
+    }
+    ByteView get_code(const bytes32& hash) const noexcept override {
+        spin();
+        return inner_.get_code(hash);
+    }
+    std::optional<ByteView> get_node(const bytes32& hash) const noexcept override { return inner_.get_node(hash); }
+
+  private:
+    void spin() const noexcept {
+        if (ns_ == 0) return;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(ns_);
+        while (std::chrono::steady_clock::now() < until) {
+        }
+    }
+    const zilkworm::HostBackend& inner_;
+    uint64_t ns_;
+};
+
+//! A fixed set of threads that each run one function on a signal and say when they are all done: the node's respec pool, which
+//! keeps its threads from block to block.
+class BenchPool {
+  public:
+    explicit BenchPool(unsigned n) {
+        for (unsigned i = 0; i < n; ++i) threads_.emplace_back([this] { loop(); });
+    }
+    ~BenchPool() {
+        {
+            std::lock_guard lk{mu_};
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto& t : threads_) t.join();
+    }
+    void start(std::function<void()> fn) {
+        {
+            std::lock_guard lk{mu_};
+            fn_ = std::move(fn);
+            ++epoch_;
+            running_ = static_cast<unsigned>(threads_.size());
+        }
+        cv_.notify_all();
+    }
+    void wait() {
+        std::unique_lock lk{mu_};
+        done_cv_.wait(lk, [&] { return running_ == 0; });
+    }
+
+  private:
+    void loop() {
+        uint64_t seen = 0;
+        for (;;) {
+            std::function<void()> fn;
+            {
+                std::unique_lock lk{mu_};
+                cv_.wait(lk, [&] { return stop_ || epoch_ != seen; });
+                if (stop_) return;
+                seen = epoch_;
+                fn = fn_;
+            }
+            fn();
+            std::lock_guard lk{mu_};
+            if (--running_ == 0) done_cv_.notify_all();
+        }
+    }
+    std::vector<std::thread> threads_;
+    std::mutex mu_;
+    std::condition_variable cv_, done_cv_;
+    std::function<void()> fn_;
+    uint64_t epoch_{0};
+    unsigned running_{0};
+    bool stop_{false};
+};
+
+double median(std::vector<double> v) {
+    if (v.empty()) return 0;
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+}
+
+//! The lower quartile: what a round looks like when little else runs on the machine.
+double lower_quartile(std::vector<double> v) {
+    if (v.empty()) return 0;
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 4];
+}
+
+}  // namespace
+
+TEST_CASE("Respec: what the second round does to the serial pass of a mainnet-shaped block", "[.][respec][bench]") {
+    const auto env_u = [](const char* name, unsigned dflt) {
+        const char* v = std::getenv(name);
+        return v != nullptr ? static_cast<unsigned>(std::strtoul(v, nullptr, 10)) : dflt;
+    };
+    const unsigned reps = env_u("RESPEC_BENCH_REPS", 15);
+    const unsigned threads = env_u("RESPEC_BENCH_THREADS", 8);
+    Shape shape;
+    shape.loop = env_u("RESPEC_BENCH_LOOP", 200);
+    shape.eth = env_u("RESPEC_BENCH_ETH", 110);
+    shape.swaps1 = env_u("RESPEC_BENCH_SWAPS1", 12);
+    shape.swaps2 = env_u("RESPEC_BENCH_SWAPS2", 4);
+    shape.usdt_hot = env_u("RESPEC_BENCH_USDT_HOT", 16);
+    shape.usdc_hot = env_u("RESPEC_BENCH_USDC_HOT", 10);
+    shape.counters = env_u("RESPEC_BENCH_COUNTERS", 8);
+    shape.seed = env_u("RESPEC_BENCH_SEED", 1);
+    const uint64_t read_ns = env_u("RESPEC_BENCH_READ_NS", 0);                   // a first touch of the serial pass's state
+    const uint64_t worker_read_ns = env_u("RESPEC_BENCH_WORKER_READ_NS", 1500);  // ...of a second-round thread's
+    const Scenario sc = mainnet_shaped(shape);
+    const MemBackend mem{sc.parent};
+    const SlowBackend backend{mem, read_ns};
+    const SlowBackend worker_backend{mem, worker_read_ns};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    Run plain = run_block(mem, make_block(sc, Seal{}), *rules, nullptr);
+    REQUIRE(ran_every_transaction(plain.err));
+    const Block block = make_block(sc, seal_of(plain.receipts));
+    const Captures caps = speculate(mem, sc, block, *rules);
+    size_t ready = 0;
+    for (const auto& c : caps) ready += c ? size_t{1} : size_t{0};
+    std::fprintf(stderr, "\nblock: %zu transactions, %zu first captures, %llu gas, %u respec threads, %u reps, a database read %llu ns (threads: %llu)\n",
+                 sc.txs.size(), ready, static_cast<unsigned long long>(plain.receipts.back().cumulative_gas_used), threads, reps,
+                 static_cast<unsigned long long>(read_ns), static_cast<unsigned long long>(worker_read_ns));
+
+    struct Variant {
+        const char* name;
+        Round2 respec;
+        bool chain;
+        uint64_t budget_us;  // the serial pass's wait budget (0: RESPEC_BENCH_BUDGET_US, which defaults to the node's)
+    };
+    const Variant variants[] = {
+        {"no second round", Round2::kNone, false, 0},
+        {"second round, first link of a chain", Round2::kDuring, false, 0},
+        {"second round, the whole chain", Round2::kDuring, true, 0},
+        {"... with 3 ms to wait in all", Round2::kDuring, true, 3000},
+        {"... with 12 ms to wait in all", Round2::kDuring, true, 12000},
+    };
+    BenchPool pool{threads};
+    constexpr size_t kVariants = std::size(variants);
+    struct Series {
+        std::vector<double> wall, loop, reexec, check, wait_us, plan_us, conflicts, held, tried, run_n, predicted, missed, stolen, fed, late;
+    };
+    Series series[kVariants];
+    // One block of each variant in turn, the order rotating: whatever else the machine is doing (this runs beside a node) touches
+    // all of them alike, and what is compared is a variant against the baseline of the same round.
+    for (unsigned rep = 0; rep < reps + 2; ++rep) {
+        for (size_t k = 0; k < kVariants; ++k) {
+            const size_t vi = (k + rep) % kVariants;
+            const auto& var = variants[vi];
+            const auto table = table_of(caps, Mode::kApply, true, true);
+            table->round_two_limit = env_u("RESPEC_BENCH_WAIT_US", 1000);
+            table->round_two_budget = var.budget_us != 0 ? var.budget_us : env_u("RESPEC_BENCH_BUDGET_US", 6000);
+            std::unique_ptr<RespecRun> respec;
+            std::atomic<bool> cancel{false};
+            if (var.respec != Round2::kNone) {
+                respec = std::make_unique<RespecRun>(*table, block, var.chain);
+                respec->plan();
+                pool.start([&] {
+                    RespecWorker worker{block, silkworm::kMainnetConfig, worker_backend, respec->map(), {}};
+                    respec->work(worker, cancel);
+                });
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            Run run = run_block(backend, block, *rules, table.get());
+            const auto t1 = std::chrono::steady_clock::now();
+            if (respec) {
+                cancel.store(true);
+                pool.wait();
+                respec->finish();
+            }
+            REQUIRE(run.err == ValidationResult::kOk);
+            if (rep < 2) continue;  // warm-up: code analyses, allocator, the pool's threads
+            auto& se = series[vi];
+            const auto& ser = table->ser;
+            se.wall.push_back(static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count()));
+            se.loop.push_back(static_cast<double>(ser[SerialStats::kLoop].ns) / 1000);
+            se.reexec.push_back(static_cast<double>(ser[SerialStats::kReexec].ns) / 1000);
+            se.check.push_back(static_cast<double>(ser[SerialStats::kRespec].ns) / 1000);
+            se.wait_us.push_back(static_cast<double>(ser[SerialStats::kRespecWait].ns) / 1000);
+            se.plan_us.push_back(respec ? static_cast<double>(respec->map_ns()) / 1000 : 0);
+            se.conflicts.push_back(table->stats.conflict);
+            se.held.push_back(table->stats.r2_held);
+            se.tried.push_back(table->stats.r2_tried);
+            se.run_n.push_back(respec ? respec->run() : 0);
+            se.predicted.push_back(respec ? respec->predicted() : 0);
+            se.missed.push_back(table->stats.r2_missed);
+            se.stolen.push_back(table->stats.r2_stolen);
+            se.fed.push_back(table->stats.r2_fed);
+            se.late.push_back(table->stats.r2_late);
+        }
+    }
+    for (size_t vi = 0; vi < kVariants; ++vi) {
+        const auto& se = series[vi];
+        std::vector<double> ratio;  // against the baseline of the same round
+        for (size_t i = 0; i < se.wall.size(); ++i) ratio.push_back(se.wall[i] / series[0].wall[i]);
+        std::fprintf(stderr,
+                     "%-38s serial pass %6.0f us = %.2f (lower quartile %.2f) of the baseline's of its round (loop %6.0f; re-executing %6.0f; checking second captures %5.0f; "
+                     "waiting %5.0f); plan %4.0f us | first captures failed %3.0f, predicted %3.0f, second captures made %3.0f, tried %3.0f, held %3.0f, "
+                     "missed %3.0f; stolen %3.0f, fed %3.0f, late %3.0f\n",
+                     variants[vi].name, median(se.wall), median(ratio), lower_quartile(ratio), median(se.loop), median(se.reexec), median(se.check), median(se.wait_us),
+                     median(se.plan_us), median(se.conflicts), median(se.predicted), median(se.run_n), median(se.tried), median(se.held),
+                     median(se.missed), median(se.stolen), median(se.fed), median(se.late));
+    }
+    SUCCEED();
 }

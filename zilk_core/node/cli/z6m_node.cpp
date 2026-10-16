@@ -392,6 +392,30 @@ void usage() {
         "                         blocks whose number has bit 1 set, static on the others, to\n"
         "                         compare the two in one run (spec_sched on the VALID line; it\n"
         "                         composes with --warm-shared alternate, which splits on bit 0)\n"
+        "  --respec <on|off|alternate>\n"
+        "                         run the transactions whose speculative capture the serial\n"
+        "                         pass is predicted to find stale (a hot token balance, a pool,\n"
+        "                         the fee recipient) again, on threads of their own, against\n"
+        "                         the state the earlier transactions are predicted to leave,\n"
+        "                         and let the serial pass try that second capture first (its\n"
+        "                         checks are the same: only the work moves). off (the\n"
+        "                         default); alternate: on for the blocks whose number has bit\n"
+        "                         2 set, to compare both in one run (respec_mode on the VALID\n"
+        "                         line). Needs --reuse-speculation shadow or on, --reuse-deltas\n"
+        "                         and no --pipeline-walk or --exec-start-frac below 1\n"
+        "  --respec-chain <on|off>\n"
+        "                         on (the default): a transaction that reads what another\n"
+        "                         predicted conflict wrote waits for that one's second capture\n"
+        "                         and runs on it, link by link along a chain (swaps through one\n"
+        "                         pool, transfers to one balance); off: such a transaction is\n"
+        "                         left to the serial pass, and only the first link of a chain\n"
+        "                         is resolved\n"
+        "  --respec-threads <n>   threads for it (default 8), kept for life, each with a reader\n"
+        "                         slot\n"
+        "  --respec-wait-us <n>   the serial pass waits for a second capture that a thread is\n"
+        "                         making at most <n> us (default 1000), and 6 times that in all\n"
+        "                         for a block, then executes the transaction itself; one that no\n"
+        "                         thread has started is not waited for\n"
         "  --exec-start-frac <f>  start the serial execution once this fraction (0 to 1)\n"
         "                         of the speculated transactions has run (default 1.0)\n"
         "  --exec-start-cap-ms <n> ...or after the speculation has run <n> ms\n"
@@ -501,6 +525,12 @@ int main(int argc, char** argv) {
     unsigned warm_width = 24;  // BlockPipeline::Config::warm_width
     bool warm_width_given = false;
     unsigned warm_io_threads = 0;
+    uint8_t respec_mode = 0;  // --respec: 0 off, 1 on, 2 alternate
+    unsigned respec_threads = 8;
+    bool respec_threads_given = false;
+    unsigned respec_wait_us = 1000;
+    bool respec_chain = true;
+    bool respec_chain_given = false;
     unsigned key_prefetch_threads = 0;
     size_t node_cache_mb = 0;
     unsigned parallel_folds = 0;
@@ -631,6 +661,25 @@ int main(int argc, char** argv) {
             else { std::fprintf(stderr, "--spec-schedule: static, chains or alternate\n"); return 2; }
             spec_schedule_given = true;
         }
+        else if (a == "--respec") {
+            const std::string v = next("--respec");
+            if (v == "off") respec_mode = 0;
+            else if (v == "on") respec_mode = 1;
+            else if (v == "alternate") respec_mode = 2;
+            else { std::fprintf(stderr, "--respec: on, off or alternate\n"); return 2; }
+        }
+        else if (a == "--respec-threads") {
+            if (!num("--respec-threads", respec_threads, 0, kMaxThreads)) return 2;
+            respec_threads_given = true;
+        }
+        else if (a == "--respec-chain") {
+            const std::string v = next("--respec-chain");
+            if (v == "on") respec_chain = true;
+            else if (v == "off") respec_chain = false;
+            else { std::fprintf(stderr, "--respec-chain: on or off\n"); return 2; }
+            respec_chain_given = true;
+        }
+        else if (a == "--respec-wait-us") { if (!num("--respec-wait-us", respec_wait_us, 0, 1000000)) return 2; }
         else if (a == "--exec-start-frac") {
             if (!fraction_flag("--exec-start-frac", next("--exec-start-frac"), exec_start_frac)) return 2;
         }
@@ -738,6 +787,26 @@ int main(int argc, char** argv) {
         warn("--warm-io-threads has no effect without --warm-shared on and a speculative pass "
              "(--prewarm-threads above 1)");
     }
+    // The re-speculation needs the captures of every worker before the serial pass starts, and general deltas (it predicts with
+    // the same comparisons the serial pass makes).
+    const bool respec_active = respec_mode != 0 && respec_threads > 0 && reuse_mode != 0 && prewarm_threads > 1;
+    if (respec_mode != 0 && reuse_mode == 0) {
+        warn("--respec has no effect without --reuse-speculation shadow or on");
+    } else if (respec_mode != 0 && prewarm_threads <= 1) {
+        warn("--respec has no effect without a speculative pass (--prewarm-threads above 1)");
+    } else if (respec_mode != 0 && respec_threads == 0) {
+        warn("--respec has no effect with --respec-threads 0");
+    } else if (respec_active) {
+        if (!reuse_general_deltas) warn("--respec runs no block without --reuse-deltas (respec_mode 2 on the VALID line)");
+        if (pipeline_walk) warn("--respec runs no block with --pipeline-walk, whose serial pass starts before the captures exist");
+        if (exec_start_frac < 1.0 || exec_start_cap_ms != 0) {
+            warn("--respec runs only the blocks whose speculative workers have all run when the serial pass starts "
+                 "(--exec-start-frac 1.0 and no --exec-start-cap-ms)");
+        }
+    }
+    if (respec_mode == 0 && (respec_threads_given || respec_wait_us != 1000 || respec_chain_given)) {
+        warn("--respec-threads, --respec-chain and --respec-wait-us have no effect without --respec on or alternate");
+    }
     // The helper pool: the speculative workers and, beside them, the threads that only warm from the shared queue.
     const unsigned warm_helpers = warm_shared && prewarm_threads > 1 ? warm_io_threads : 0u;
     if (parallel_folds > std::max({prewarm_threads + warm_helpers, prefetch_threads, 2u})) {
@@ -779,17 +848,20 @@ int main(int argc, char** argv) {
         // speculative worker drops out, TxPool::add() discards the feeder's batch.
         const uint64_t slots = dbo.max_readers;
         const uint64_t helpers = std::max({prewarm_threads + warm_helpers, prefetch_threads, 2u});
-        const uint64_t held = helpers + workers + (diff_port != 0 ? 2u : 0u) + (txpool_on ? 1u : 0u) + 1u +
+        const uint64_t respec_held = respec_active ? respec_threads : 0u;  // kept for life, like the helper pool's
+        const uint64_t held = helpers + respec_held + workers + (diff_port != 0 ? 2u : 0u) + (txpool_on ? 1u : 0u) + 1u +
                               (catchup_cl.empty() ? 0u : 1u) + (catchup.empty() ? 0u : 1u);
         const uint64_t passing = key_prefetch_threads + (txpool_on ? std::max(2u, pool_prewarm_threads) : 0u) + 1u +
                                  (catchup_erigon.empty() ? 0u : 16u);
         if (held > slots) {
             std::fprintf(stderr,
                          "reader slots: this configuration keeps %llu threads reading the database for "
-                         "life (helper pool %llu, request workers %zu, the rest %llu) but it has %llu "
-                         "slots: lower --prewarm-threads, --warm-io-threads, --prefetch-threads or --workers\n",
+                         "life (helper pool %llu, re-speculation %llu, request workers %zu, the rest %llu) but it has "
+                         "%llu slots: lower --prewarm-threads, --warm-io-threads, --respec-threads, --prefetch-threads "
+                         "or --workers\n",
                          static_cast<unsigned long long>(held), static_cast<unsigned long long>(helpers),
-                         workers, static_cast<unsigned long long>(held - helpers - workers),
+                         static_cast<unsigned long long>(respec_held), workers,
+                         static_cast<unsigned long long>(held - helpers - respec_held - workers),
                          static_cast<unsigned long long>(slots));
             return 2;
         }
@@ -855,6 +927,11 @@ int main(int argc, char** argv) {
     pc.warm_width = warm_width;
     pc.warm_io_threads = warm_io_threads;
     pc.spec_schedule = spec_schedule;
+    pc.respec_mode = respec_mode;
+    pc.respec_threads = respec_threads;
+    pc.respec_chain = respec_chain;
+    pc.respec_wait_limit_us = respec_wait_us;
+    pc.respec_wait_budget_us = 6 * respec_wait_us;
     pc.key_prefetch_threads = key_prefetch_threads;
     pc.key_prefetch_trie = key_prefetch_trie;
     pc.shared_node_cache_bytes = node_cache_mb << 20;

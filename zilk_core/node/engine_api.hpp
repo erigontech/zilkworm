@@ -65,6 +65,11 @@ Result<Block> payload_to_block(const char*, const std::optional<evmc::bytes32>&,
 //! so that a test can parse what it makes.
 std::string serial_parts_json(const BlockPipeline::Outcome& out);
 
+//! The re-speculation's figures (Outcome::Micros::Respec) as members of the VALID line's "us"."parts" object, between the
+//! speculative warming's and the serial pass's meter: a comma, then `"respec_mode":N,"respec_predicted":N,...` and nothing
+//! else; the caller closes the object.
+std::string respec_parts_json(const BlockPipeline::Outcome& out);
+
 class EngineApi {
   public:
     EngineApi(BlockPipeline& pipe, HostDb& db, const ChainConfig& chain)

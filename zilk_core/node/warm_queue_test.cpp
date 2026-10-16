@@ -1421,15 +1421,18 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
                                           "pf_join",     "pf_jobs",      "pf_warm",    "wit_encode", "wit_assemble"};
     REQUIRE(parts.size() >= before.size() + 11);
     CHECK(std::vector<std::string>(parts.begin(), parts.begin() + static_cast<std::ptrdiff_t>(before.size())) == before);
-    // ...and the warming's follow "commit", in their order, and are followed by nothing but the serial pass's meter (the
-    // "ser_*" members, which end "parts": flat_cache_test.cpp).
+    // ...and the warming's follow "commit", in their order, and are followed by nothing but the re-speculation's figures and the
+    // serial pass's meter (the "respec_*" and "ser_*" members, which end "parts": flat_cache_test.cpp).
     const std::vector<std::string> warm{"warm_jobs", "warm_distinct", "warm_done", "warm_threads", "warm_max",  "warm_mean",
                                         "warm_span", "warm_tail",     "warm_mode", "warm_width",   "warm_peak"};
     const auto at = std::find(parts.begin(), parts.end(), "warm_jobs");
     REQUIRE(at != parts.end());
     CHECK(std::vector<std::string>(at, at + static_cast<std::ptrdiff_t>(warm.size())) == warm);
     CHECK(*(at - 1) == "commit");
-    for (auto it = at + static_cast<std::ptrdiff_t>(warm.size()); it != parts.end(); ++it) CHECK(it->starts_with("ser_"));
+    // (the re-speculation's "respec_*" figures come between them: flat_cache_test.cpp)
+    for (auto it = at + static_cast<std::ptrdiff_t>(warm.size()); it != parts.end(); ++it) {
+        CHECK((it->starts_with("ser_") || it->starts_with("respec_")));
+    }
     // What they say: this block's paths, warmed from the shared queue or per worker.
     const auto& p = j["us"]["parts"];
     CHECK(p["warm_mode"] == (shared ? 1 : 0));

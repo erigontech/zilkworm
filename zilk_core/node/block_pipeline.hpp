@@ -164,6 +164,27 @@ class BlockPipeline {
             //! depth the warming added).
             uint32_t warm_jobs{0}, warm_distinct{0}, warm_done{0}, warm_threads{0};
             uint32_t warm_max{0}, warm_mean{0}, warm_span{0}, warm_tail{0}, warm_mode{0}, warm_width{0}, warm_peak{0};
+            //! The re-speculation of the transactions the serial pass would find stale (Config::respec_mode, respec.hpp): "respec_*"
+            //! in "parts" on the VALID line, after the warming's figures and before the serial pass's meter, in none of the
+            //! sums. mode: 0 off for this block, 1 on, 2 on but not started (a first capture not published when the serial
+            //! pass was to start, the pipelined walk, general deltas off); chain: 1 if a transaction that reads what a predicted
+            //! conflict wrote waits for that writer's second capture (Config::respec_chain), 0 if it is left to the serial
+            //! pass; predicted: transactions whose first capture the version map said would fail its check; queued: of them,
+            //! those that were to be run again; run: second captures made; held: second captures the serial pass applied (in
+            //! shadow mode: that held, and were compared with a real execution); failed: second captures it checked that
+            //! failed; missed: first captures that failed their check though the prediction had not marked them; false_pred:
+            //! first captures that held though it had, with no second capture that did; stolen: queued transactions that no thread
+            //! had started when the serial pass reached them (it executed them); late: second captures that a thread was still
+            //! making after the serial pass had waited for them (it executed those too); fed: executions of the serial pass
+            //! that it reported to the transactions waiting for them (chain); dead: queued transactions that were not run
+            //! because a writer they read from made no second capture, or the serial pass was past them; map_us: the
+            //! sweep (map and prediction) before the serial pass starts; wait_us: the serial pass waiting for second
+            //! captures that threads were making (kept with the serial meter off, too); check_us: its checks of the second
+            //! captures it was given (the serial meter's: 0 with the meter off).
+            struct Respec {
+                uint32_t mode{0}, chain{0}, predicted{0}, queued{0}, run{0}, held{0}, failed{0}, missed{0}, false_pred{0}, stolen{0},
+                         late{0}, fed{0}, dead{0}, map_us{0}, wait_us{0}, check_us{0};
+            } respec;
             uint32_t wit_encode{0}, wit_assemble{0};  //!< witness: the genesis and block RLP; the assembler
             //! tail: releasing the snapshot; the head and the staged witness; starting the commit thread.
             uint32_t release{0}, stage{0}, commit{0};
@@ -371,6 +392,34 @@ class BlockPipeline {
         //! key prefetch showed the QLC drive does not always repay: 0 until measured. They count in warm_width, which
         //! they only help to reach sooner: with fewer workers done than the width, they are the threads that warm.
         unsigned warm_io_threads{0};
+        //! Re-speculation (respec.hpp). 0 = off, 1 = on, 2 = alternate: on for the blocks whose number has bit 2 set, so
+        //! that one run measures both under the same drive (it composes with warm_alternate's bit 0). Needs a speculative
+        //! pass with reuse (reuse_mode), general deltas, and the serial pass started only once every worker has run
+        //! (exec_start_frac 1.0, no pipelined walk): else the block gets respec_mode 2 on the VALID line and runs as if off.
+        //! The transactions whose first capture the version map says will fail its check are run again on `respec_threads`
+        //! threads of their own, against the state the earlier ones are predicted to leave, and the serial pass tries that
+        //! second capture first. Every observation of it is validated like a first one's: what is applied does not depend on
+        //! the prediction, which can only be wrong in the way of costing a run.
+        uint8_t respec_mode{0};
+        //! Threads for it, kept for life and each holding a database reader slot (fit_reader_budget). They run only while
+        //! the serial pass does, beside the speculative workers' trie-path warming, which takes no CPU while it waits for the
+        //! drive. 0 = off.
+        unsigned respec_threads{8};
+        //! The stronger mode (respec.hpp): a transaction that reads what another predicted conflict wrote waits for that
+        //! one's second capture and runs on it, link by link along a chain of conflicts (a swap through the pool the last one
+        //! went through, a transfer to the balance the last one paid into), and the serial pass tells the others what it does
+        //! when it executes one of the chain itself. Off, such a transaction is left to the serial pass: the first link of a
+        //! chain is resolved and no other.
+        bool respec_chain{true};
+        //! The serial pass waits for a second capture that a thread is making at most this long (microseconds), and at most
+        //! `respec_wait_budget_us` in all in a block, and then executes the transaction itself (a transaction no thread has
+        //! started is not waited for: the pass takes it off the queue and executes it), so that a run that is behind can never
+        //! stall the block. A wait is worth it because what is left of a run that has begun is never more than the execution
+        //! it saves; the budget is for a thread that is not getting the CPU.
+        uint32_t respec_wait_limit_us{1000};
+        uint32_t respec_wait_budget_us{6000};
+        //! Test only: called on a respec thread before each transaction it runs again, with its index.
+        std::function<void(uint32_t)> respec_probe_for_test;
         //! Test only: called with each path the speculative warming is about to warm, on the thread that warms it (the
         //! second pass, over the serial pass's keys, is not hooked). A test makes it slow to stand in for a cold read.
         std::function<void(const prefetch::PathJob&)> warm_probe_for_test;
@@ -656,6 +705,11 @@ class BlockPipeline {
     //! prefetch), kept across blocks.
     std::unique_ptr<ThreadPool> pool_threads_;
     std::thread prewarm_launcher_;
+    //! The threads of the re-speculation (Config::respec_threads; null when it is off), and the thread that drives them
+    //! for a block, which the engine thread starts and joins, as it does the speculative workers' launcher: the
+    //! pool runs one batch at a time and the engine thread must not be the one to wait for it.
+    std::unique_ptr<ThreadPool> respec_pool_;
+    std::thread respec_launcher_;
     //! Frees what a block held, after its VALID (Config::reap_teardown). Null when that is off or there
     //! is no thread for it. The destructor drains and joins it (after the commit thread), before anything
     //! its items may refer to goes.

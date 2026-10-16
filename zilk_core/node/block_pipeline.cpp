@@ -34,6 +34,7 @@
 #include <zilk_core/core/common/util.hpp>
 
 #include <zilk_core/core/execution/processor.hpp>
+#include <zilk_core/core/execution/respec.hpp>
 #include <zilk_core/core/execution/tx_capture.hpp>
 #include <zilk_core/core/protocol/blockchain.hpp>
 #include <zilk_core/core/protocol/param.hpp>
@@ -228,6 +229,18 @@ BlockPipeline::Outcome::Micros::Serial serial_figures(const silkworm::SerialStat
 //! (Config::warm_io_threads). None without a speculative pass.
 unsigned warm_helpers(const BlockPipeline::Config& c) noexcept {
     return c.warm_shared && c.prewarm_threads > 1 ? c.warm_io_threads : 0u;
+}
+
+//! Whether the pipeline keeps threads for the re-speculation (Config::respec_mode): it needs the speculative pass and its
+//! captures.
+bool respec_enabled(const BlockPipeline::Config& c) noexcept {
+    return c.respec_mode != 0 && c.respec_threads > 0 && c.reuse_mode != 0 && c.prewarm_threads > 1;
+}
+
+//! Whether block `number` is run with it: always when it is on, on the blocks whose bit 2 is set when it alternates (bit 0 is
+//! the warming's, so that the two A/B runs cross).
+bool respec_this_block(const BlockPipeline::Config& c, uint64_t number) noexcept {
+    return respec_enabled(c) && (c.respec_mode == 1 || (number & 4u) != 0);
 }
 
 //! One read of the early key prefetch. Flat reads (accounts, code, slots) run
@@ -741,6 +754,9 @@ struct BlockHeld final : Reapable {
     std::optional<SpecChains> spec_chains;     // the sender chains (also built, for the count, when the buckets are used)
     prefetch::NodeCache node_cache;
     std::optional<silkworm::ReuseTable> reuse_table;
+    // The re-speculation's plan and version map (respec.hpp): its threads read the table, the block and this map, and are
+    // joined before any of it is destroyed (RespecGuard in execute()). After the table, which it refers to.
+    std::optional<silkworm::RespecRun> respec;
     // The speculative workers' trie-path warming (warm_queue.hpp): each holds a set with a node per path, some 3 thousand
     // on a mainnet block. Joined before any of this is destroyed, like the rest.
     std::optional<prefetch::WarmQueue> warm_queue;  // engaged when the warming is shared
@@ -814,11 +830,15 @@ void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
     const unsigned room = slots > kOthers ? slots - kOthers : 0;
     const unsigned asked_io = warm_helpers(cfg);
     const unsigned pool = std::max({cfg.prewarm_threads + asked_io, cfg.prefetch_threads, 2u});
-    if (pool + cfg.key_prefetch_threads + cfg.pool_prewarm_threads <= room) return;
+    // The re-speculation's threads are kept for life too.
+    const unsigned asked_respec = respec_enabled(cfg) ? cfg.respec_threads : 0u;
+    if (pool + cfg.key_prefetch_threads + cfg.pool_prewarm_threads + asked_respec <= room) return;
     const unsigned asked_pool = pool, asked_key = cfg.key_prefetch_threads, asked_rounds = cfg.pool_prewarm_threads;
     cfg.key_prefetch_threads = std::min(cfg.key_prefetch_threads, room / 4);
     cfg.pool_prewarm_threads = std::min(cfg.pool_prewarm_threads, room / 4);
-    const unsigned pool_room = std::max(room - cfg.key_prefetch_threads - cfg.pool_prewarm_threads, 2u);
+    if (asked_respec != 0) cfg.respec_threads = std::min(cfg.respec_threads, room / 8);
+    const unsigned using_respec = respec_enabled(cfg) ? cfg.respec_threads : 0u;
+    const unsigned pool_room = std::max(room - cfg.key_prefetch_threads - cfg.pool_prewarm_threads - using_respec, 2u);
     cfg.prewarm_threads = std::min(cfg.prewarm_threads, pool_room);
     cfg.prefetch_threads = std::min(cfg.prefetch_threads, pool_room);
     // The workers come first; what is left of the pool's room goes to the helpers.
@@ -828,11 +848,13 @@ void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
                 ",\"others\":" + std::to_string(kOthers) + ",\"asked\":{\"pool\":" + std::to_string(asked_pool) +
                 ",\"key_prefetch\":" + std::to_string(asked_key) + ",\"pool_rounds\":" + std::to_string(asked_rounds) +
                 ",\"warm_io\":" + std::to_string(asked_io) +
+                ",\"respec\":" + std::to_string(asked_respec) +
                 "},\"using\":{\"prewarm\":" + std::to_string(cfg.prewarm_threads) +
                 ",\"prefetch\":" + std::to_string(cfg.prefetch_threads) +
                 ",\"key_prefetch\":" + std::to_string(cfg.key_prefetch_threads) +
                 ",\"pool_rounds\":" + std::to_string(cfg.pool_prewarm_threads) +
-                ",\"warm_io\":" + std::to_string(warm_helpers(cfg)) + "}}}");
+                ",\"warm_io\":" + std::to_string(warm_helpers(cfg)) +
+                ",\"respec\":" + std::to_string(using_respec) + "}}}");
 }
 
 }  // namespace
@@ -897,6 +919,27 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         });
     }
 #endif
+    if (respec_enabled(cfg_)) {
+        // The re-speculation's own threads (respec.hpp): the speculative pool runs one batch at a time and its threads are
+        // warming trie paths when the serial pass starts. Tuned like the pool's.
+        const unsigned t = cfg_.respec_threads;
+        respec_pool_ = std::make_unique<ThreadPool>(t);
+#ifdef __linux__
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        const bool pin = !cfg_.pool_cpus.empty() && parse_cpu_list(cfg_.pool_cpus, set);
+        if (pin || cfg_.pool_nice > 0) {
+            std::atomic<unsigned> done{0};
+            const int nice = cfg_.pool_nice;
+            respec_pool_->parallel_for(t, [&](unsigned) {
+                if (pin) (void)sched_setaffinity(0, sizeof(set), &set);
+                if (nice > 0) (void)setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), nice);
+                done.fetch_add(1);
+                while (done.load() < t) std::this_thread::yield();
+            });
+        }
+#endif
+    }
 }
 
 BlockPipeline::~BlockPipeline() {
@@ -908,6 +951,7 @@ BlockPipeline::~BlockPipeline() {
     pool_cv_.notify_all();
     if (pool_thread_.joinable()) pool_thread_.join();
     if (commit_.joinable()) commit_.join();
+    if (respec_launcher_.joinable()) respec_launcher_.join();  // execute() joins it; this is for a throw it did not expect
     reaper_.reset();  // frees whatever blocks still wait there, before anything they refer to goes
 }
 
@@ -1561,6 +1605,23 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 t->join();
             }
         } launcher_guard;
+        // The re-speculation's threads (respec.hpp) read the reuse table, the version map, the block and the ancestors, all of
+        // which outlive this guard (it is declared after them). execute() stops and joins them as soon as the serial pass is
+        // over; this does the same on every other way out, and before a re-run moves the block (rerun_without_reuse).
+        std::atomic<bool> respec_cancel{false};
+        struct RespecGuard {
+            std::thread* t;
+            std::atomic<bool>* cancel;
+            ~RespecGuard() {
+                if (t == nullptr || !t->joinable()) return;
+                cancel->store(true);
+                t->join();
+            }
+        } respec_guard{&respec_launcher_, &respec_cancel};
+        auto stop_respec = [&] {
+            respec_cancel.store(true);
+            if (respec_launcher_.joinable()) respec_launcher_.join();
+        };
         if (speculate) {
             const unsigned W = static_cast<unsigned>(
                 std::min<size_t>(cfg_.prewarm_threads, block.transactions.size()));
@@ -1880,7 +1941,52 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             reuse_table->ser.probe = &serial_backend_reads;
             reuse_table->ser.probe_ctx = &backend;
         }
+        // Re-speculation (respec.hpp): the transactions whose first capture the serial pass would find stale are run again,
+        // on threads of their own, against the state the earlier ones are predicted to leave, while the serial pass goes on
+        // through the ones before them. It needs every first capture (the workers have all run: exec_start_frac 1.0, no
+        // pipelined walk) and general deltas. The sweep that predicts is on this thread, before the serial pass starts.
+        silkworm::RespecRun* respec = nullptr;
+        if (reuse_table && respec_this_block(cfg_, block.header.number)) {
+            const bool all_run = spawned > 0 && exec_done.load() >= spawned;
+            if (respec_pool_ && !reuse_table->pipelined && reuse_table->general_deltas && all_run) {
+                auto& run = held->respec.emplace(*reuse_table, block, cfg_.respec_chain);
+                reuse_table->round_two_limit = cfg_.respec_wait_limit_us;
+                reuse_table->round_two_budget = cfg_.respec_wait_budget_us;
+                run.plan();
+                respec = &run;
+                out.us.respec.mode = 1;
+                out.us.respec.chain = cfg_.respec_chain ? 1 : 0;
+                try {
+                    respec_launcher_ = std::thread([this, &run, &respec_cancel, &block, &anc_set, flat_reader] {
+                        leave_engine_cpu(cfg_.engine_cpu, cfg_.pool_cpus);  // not the engine's pin
+                        respec_pool_->parallel_for(respec_pool_->size(), [&](unsigned) {
+                            try {
+                                auto rt = db_.begin_read();  // the block's snapshot: no commit can land before this joins
+                                if (!rt) return;
+                                DbHostBackend be{db_, *rt};
+                                be.set_flat_cache(flat_reader);
+                                silkworm::RespecWorker worker{block, *cfg_.chain, be, run.map(), anc_set->hashes};
+                                run.work(worker, respec_cancel,
+                                         cfg_.respec_probe_for_test ? &cfg_.respec_probe_for_test : nullptr);
+                            } catch (...) {
+                                // Only a help: a thread that cannot run (no reader slot, no memory) leaves its transactions
+                                // to the others, and to the serial pass.
+                            }
+                        });
+                        run.finish();
+                    });
+                } catch (...) {
+                    run.finish();  // no thread: nothing will run what was queued, and the serial pass must not wait for it
+                }
+            } else {
+                out.us.respec.mode = 2;
+            }
+        }
         const auto err = chain.insert_block(block, /*check_state_root=*/false);
+        // The serial pass is over: what the re-speculation has not run is of no use, and its threads must be gone before
+        // anything they read (the table, the block, which a re-run moves) is touched again.
+        stop_respec();
+        if (respec != nullptr) respec->finish();
         // The serial pass has read what it needed. Whatever the readers still
         // queue is duplicate IO now, running beside the launcher-join wait.
         if (key_pf) key_pf->cancel();
@@ -1903,11 +2009,30 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 if (i) out.reuse_top_conflicts += ' ';
                 out.reuse_top_conflicts += top[i].second + "x" + std::to_string(top[i].first);
             }
+            if (respec != nullptr) {
+                auto& r = out.us.respec;
+                auto us = [](uint64_t ns) { return static_cast<uint32_t>(std::min<uint64_t>(ns / 1000, UINT32_MAX)); };
+                r.predicted = respec->predicted();
+                r.queued = respec->queued();
+                r.run = respec->run();
+                r.held = rs.r2_held;
+                r.failed = rs.r2_failed;
+                r.missed = rs.r2_missed;
+                r.false_pred = rs.r2_false;
+                r.stolen = rs.r2_stolen;
+                r.late = rs.r2_late;
+                r.fed = rs.r2_fed;
+                r.dead = respec->late() + respec->stale() + respec->invalid() + respec->left();
+                r.map_us = us(respec->map_ns());
+                r.wait_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->round_two_waited_us, UINT32_MAX));  // kept without the meter
+                r.check_us = us(reuse_table->ser[silkworm::SerialStats::kRespec].ns);                                // the meter's: 0 without it
+            }
         }
         // A capture applied that should not have been is our bug, never the
         // block's: before any verdict, the block runs again from scratch
         // without reuse, and that run's answer is the answer.
         auto rerun_without_reuse = [&](const std::string& why) -> Outcome {
+            stop_respec();  // before the block moves: its threads read it
             spec_cancel.store(true);  // this run's speculation is moot; the re-run speculates for itself
             if (warm_queue) warm_queue->wake();  // threads waiting for paths stop too
             if (prewarm_launcher_.joinable()) prewarm_launcher_.join();
@@ -1941,6 +2066,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             again.reuse_first_mismatch = out.reuse_first_mismatch;
             again.reuse_top_conflicts = out.reuse_top_conflicts;
             again.us.ser = out.us.ser;  // the serial pass that had the table, like the figures above
+            again.us.respec = out.us.respec;
             return again;
         };
         // A stale flat row has no symptom of its own: it surfaces as a wrong nonce, a fee

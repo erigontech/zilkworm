@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <thread>
 #include <optional>
@@ -158,7 +159,10 @@ struct BackendReads {
 //!   validate -> wait -> acc -> slot -> code -> rebase -> receipt -> apply -> drop      a capture that held, applied
 //!   validate -> wait -> acc [-> slot] -> reexec                                        a capture that failed its check
 //!   validate -> wait -> nocap                                                          no capture
-//! (a capture that held, in shadow mode: ... -> rebase -> shadow -> drop). The three read loops of the check (acc, slot,
+//! (a capture that held, in shadow mode: ... -> rebase -> shadow -> drop). In a block with a second round of captures
+//! (ReuseTable::enable_round_two) a transaction passes through `respec_wait` after `wait` (the bounded wait for its second
+//! capture), and the read loops of the check of a second capture are charged to `respec`, not to acc, slot and code; if that
+//! capture fails its check the first one goes through the rest as above. The three read loops of the check (acc, slot,
 //! code) are charged on every way out of them, so the part of a check that ran before it failed is charged to the loop it
 //! failed in (the string that names the failed observation is built there too). `reexec` includes the tally of that name in
 //! Stats::conflict_keys. `reexec`, `nocap` and `shadow` run a whole transaction, so they include its own apply: `apply` is
@@ -186,6 +190,8 @@ struct alignas(64) SerialStats {
         kReexec,    //!< execute_transaction, the capture having failed its check
         kShadow,    //!< shadow mode: execute_transaction and the comparison with the capture that held
         kNocap,     //!< execute_transaction, no capture to try
+        kRespecWait,  //!< round two only: finding the transaction's second capture, waiting for it if it is still being made
+        kRespec,      //!< round two only: the read-set check of a second capture (its account, slot and code loops)
         kLaps,      //!< how many laps there are; the ids from here on are frames
         kLoop = kLaps,
         kBlock,
@@ -277,17 +283,20 @@ class SerialFrame {
 };
 
 //! The read loops of one check, one after the other: enter() closes the loop that was running (a lap) and opens the next,
-//! and so does the end of the object's life, so that a check that fails inside a loop still charges it.
+//! and so does the end of the object's life, so that a check that fails inside a loop still charges it. `charge_as`, if it
+//! names a lap, takes the time and the reads of every loop instead of the lap that enter() was given (the check of a second
+//! capture, which has a lap of its own); the keys it asked for are counted by kind all the same.
 class SerialLoops {
   public:
-    explicit SerialLoops(SerialLap* lap) noexcept : lap_{lap} {}
+    explicit SerialLoops(SerialLap* lap, SerialStats::Id charge_as = SerialStats::kIds) noexcept
+        : lap_{lap}, charge_as_{charge_as} {}
     ~SerialLoops() { leave(); }
     SerialLoops(const SerialLoops&) = delete;
     SerialLoops& operator=(const SerialLoops&) = delete;
 
     void enter(SerialStats::Id id, unsigned kind) noexcept {
         leave();
-        id_ = id;
+        id_ = charge_as_ < SerialStats::kLaps ? charge_as_ : id;
         kind_ = kind;
         keys_ = 0;
         in_ = true;
@@ -302,6 +311,7 @@ class SerialLoops {
 
   private:
     SerialLap* lap_;
+    SerialStats::Id charge_as_;
     SerialStats::Id id_{SerialStats::kAcc};
     unsigned kind_{BackendReads::kAccount};
     uint32_t keys_{0};
@@ -320,11 +330,23 @@ class ReuseTable {
         uint32_t ready{0};     //!< a capture existed when the serial pass got there
         uint32_t valid{0};     //!< ...and every observation held
         uint32_t conflict{0};  //!< ...and one did not
+        uint32_t first_conflict{UINT32_MAX};  //!< the first transaction whose first capture failed its check (diagnostics)
         uint32_t mismatch{0};  //!< shadow: valid, yet the real execution differed (a bug)
         //! shadow: valid, yet the real execution read other keys than the capture
         //! did (a witness gap); also counted in `mismatch`
         uint32_t read_mismatch{0};
         uint32_t applied{0};   //!< apply: executed by applying the capture
+        //! Round two (enable_round_two). A transaction with a second capture has it checked first; if it fails, the first
+        //! capture goes through the check as it always did, so `ready`, `valid` and `conflict` keep their meaning
+        //! (valid + conflict = ready: a transaction is valid if either of its captures held) and so does `applied`.
+        uint32_t r2_tried{0};    //!< second captures the serial pass checked
+        uint32_t r2_held{0};     //!< ...of which every observation held (also counted in `valid`)
+        uint32_t r2_failed{0};   //!< ...and the ones that did not
+        uint32_t r2_missed{0};   //!< first captures that failed their check although the prediction had not marked them
+        uint32_t r2_false{0};    //!< first captures that held although the prediction had marked them and no second one did
+        uint32_t r2_stolen{0};   //!< second captures nobody had started when the serial pass got there: executed by the pass
+        uint32_t r2_late{0};     //!< second captures still under way after the serial pass had waited for them
+        uint32_t r2_fed{0};      //!< executions of the serial pass that the transactions waiting for them were told of
         std::string first_mismatch;
         //! Which observation failed, by "A:<addr>:<field>" or "S:<addr>" (diagnostics).
         std::map<std::string, uint32_t> conflict_keys;
@@ -372,6 +394,141 @@ class ReuseTable {
         }
         return s == kPublished ? &caps_[i] : nullptr;
     }
+
+    // ---- round two ------------------------------------------------------------------------------------------------
+    //
+    // A transaction whose first capture is predicted to fail its check (respec.hpp) can be run again, on other threads,
+    // against the state its predecessors are expected to leave, before the serial pass gets to it. That second capture is
+    // checked by the serial pass first, exactly as a first capture is (ExecutionProcessor::capture_holds): nothing about
+    // what is applied depends on how the second one was made. One second capture per transaction at most.
+    //
+    // A transaction's second capture is in one of these states, in the low bits of a byte of its own (`r2_`):
+    //   None -> Queued -> Running -> Published         the thread that ran it published it (release)
+    //                  -> Skipped                      nobody will: it could not be run, or it was cancelled
+    //   Queued -> Stolen -> Fed                        the serial pass got to it first and executes it itself (await2): the
+    //                                                  transactions that read from it wait for what the pass did (fed()), which
+    //                                                  the version map takes in place of what the first capture said it would do
+    //   Queued -> Skipped                              as above, where nothing waits for the result (no feed)
+    // and the flag bit says that the prediction marked the transaction, whether it was queued or not. A thread that runs a
+    // transaction claims it first (Queued -> Running, one thread only, and never after the serial pass has taken it), so
+    // the capture slot has one writer, and the serial pass reads it only once it is Published.
+    enum Round2 : uint8_t {
+        kR2None = 0,
+        kR2Queued = 1,
+        kR2Running = 2,
+        kR2Published = 3,
+        kR2Skipped = 4,
+        kR2Stolen = 5,
+        kR2Fed = 6,
+        kR2State = 0x0f,
+        kR2Predicted = 0x80,
+    };
+
+    //! Allocates the second captures. Before any thread uses them; once.
+    void enable_round_two() {
+        caps2_ = std::vector<TxCapture>(caps_.size());
+        r2_ = std::vector<std::atomic<uint8_t>>(caps_.size());
+    }
+    bool round_two() const noexcept { return !r2_.empty(); }
+    //! The prediction marks transaction i as one whose first capture will fail; `queue`: a thread will run it again.
+    void predict(size_t i, bool queue) noexcept {
+        r2_[i].store(static_cast<uint8_t>(kR2Predicted | (queue ? kR2Queued : kR2None)), std::memory_order_release);
+    }
+    bool predicted(size_t i) const noexcept {
+        return i < r2_.size() && (r2_[i].load(std::memory_order_acquire) & kR2Predicted) != 0;
+    }
+    uint8_t state2(size_t i) const noexcept {
+        return i < r2_.size() ? static_cast<uint8_t>(r2_[i].load(std::memory_order_acquire) & kR2State) : uint8_t{kR2None};
+    }
+    //! Thread side: takes transaction i to run it. False if the serial pass took it (or it was never queued).
+    bool claim2(size_t i) noexcept {
+        uint8_t q = kR2Predicted | kR2Queued;
+        return r2_[i].compare_exchange_strong(q, static_cast<uint8_t>(kR2Predicted | kR2Running), std::memory_order_acq_rel);
+    }
+    //! Thread side, after claim2: the slot to fill, then publish2(i), or drop2(i) if nothing was made.
+    TxCapture& slot2(size_t i) noexcept { return caps2_[i]; }
+    const TxCapture& slot2(size_t i) const noexcept { return caps2_[i]; }
+    void publish2(size_t i) noexcept {
+        r2_[i].store(static_cast<uint8_t>(kR2Predicted | kR2Published), std::memory_order_release);
+    }
+    void drop2(size_t i) noexcept {
+        r2_[i].store(static_cast<uint8_t>(kR2Predicted | kR2Skipped), std::memory_order_release);
+    }
+    //! Whoever stops a run: a transaction nobody has started will not be.
+    bool skip2(size_t i) noexcept {
+        uint8_t q = kR2Predicted | kR2Queued;
+        return r2_[i].compare_exchange_strong(q, static_cast<uint8_t>(kR2Predicted | kR2Skipped), std::memory_order_acq_rel);
+    }
+    //! The serial pass is at transaction i: the threads leave alone what is behind it.
+    void serial_reached(size_t i) noexcept { serial_at_.store(i, std::memory_order_relaxed); }
+    size_t serial_cursor() const noexcept { return serial_at_.load(std::memory_order_relaxed); }
+    //! Serial side: transaction i's second capture, if there is one. A run that is under way is waited for -- at most `limit`,
+    //! and at most `round_two_budget` in all for the block, so that a run that is behind (or that never comes) cannot stall
+    //! the block. One that no thread has started is not: the serial pass would only wait for a thread to begin what it can
+    //! do itself, so it takes the transaction off the queue (Stolen if it will say what it did, else Skipped). nullptr:
+    //! none, now or ever (the serial pass goes on with the first capture, or executes the transaction).
+    TxCapture* await2(size_t i, std::chrono::microseconds limit) noexcept {
+        if (i >= r2_.size()) return nullptr;
+        uint8_t s = static_cast<uint8_t>(r2_[i].load(std::memory_order_acquire) & kR2State);
+        if (s == kR2Published) return &caps2_[i];
+        if (s == kR2Queued) {
+            uint8_t q = kR2Predicted | kR2Queued;
+            const uint8_t to = static_cast<uint8_t>(kR2Predicted | (on_executed ? kR2Stolen : kR2Skipped));
+            if (r2_[i].compare_exchange_strong(q, to, std::memory_order_acq_rel)) ++stats.r2_stolen;
+            return nullptr;
+        }
+        if (s != kR2Running) return nullptr;
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto left = std::chrono::microseconds{round_two_budget > round_two_waited_us ? round_two_budget - round_two_waited_us : 0};
+        const auto bound = std::min(limit, left);
+        if (bound.count() > 0) {
+            unsigned spins = 0;
+            while (static_cast<uint8_t>(r2_[i].load(std::memory_order_acquire) & kR2State) == kR2Running) {
+                if (++spins < 64) continue;
+                spins = 0;
+                std::this_thread::yield();
+                if (std::chrono::steady_clock::now() - t0 > bound) break;
+            }
+            round_two_waited_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count());
+        }
+        s = static_cast<uint8_t>(r2_[i].load(std::memory_order_acquire) & kR2State);
+        if (s == kR2Published) return &caps2_[i];
+        ++stats.r2_late;  // still being made: the serial pass goes on without it
+        return nullptr;
+    }
+    //! Serial side: does the serial pass owe the transactions that read from i a report of what it does when it executes
+    //! it? (A run of i that was stolen, is under way, or was made and did not hold.)
+    bool wants_fed(size_t i) const noexcept {
+        if (!on_executed || i >= r2_.size()) return false;
+        const uint8_t s = static_cast<uint8_t>(r2_[i].load(std::memory_order_acquire) & kR2State);
+        return s == kR2Stolen || s == kR2Running || s == kR2Published;
+    }
+    //! Serial side: transaction i is done. If it was executed (`real` is what it did) the version map takes that for what the
+    //! first capture predicted; either way, whatever waits for a transaction that was taken from the queue, or whose run is
+    //! under way, may go on. (A second capture that was made stays where it is: the state says it is there.)
+    void fed(size_t i, const TxCapture* real) noexcept {
+        if (i >= r2_.size()) return;
+        if (real != nullptr && on_executed) {
+            try {
+                on_executed(i, *real);
+            } catch (...) {
+            }
+            ++stats.r2_fed;
+        }
+        uint8_t cur = r2_[i].load(std::memory_order_acquire);
+        while ((cur & kR2State) == kR2Stolen || (cur & kR2State) == kR2Running) {
+            if (r2_[i].compare_exchange_weak(cur, static_cast<uint8_t>(kR2Predicted | kR2Fed), std::memory_order_acq_rel)) return;
+        }
+    }
+    //! Set by the re-speculation when the transactions that read from a predicted conflict wait for its second capture: the
+    //! serial pass reports, through fed(), what it does when it executes one of them itself.
+    std::function<void(size_t, const TxCapture&)> on_executed;
+    //! The longest the serial pass waits for one second capture, and for all of them in a block (microseconds).
+    uint64_t round_two_limit{1000};
+    uint64_t round_two_budget{6000};
+    uint64_t round_two_waited_us{0};  //!< serial side: total time spent in await2
+
     //! The serial pass waits on captures (await) instead of finding them all
     //! published before it starts.
     bool pipelined{false};
@@ -389,6 +546,9 @@ class ReuseTable {
     static constexpr uint8_t kNone = 0, kQueued = 1, kPublished = 2;
     std::vector<TxCapture> caps_;
     std::vector<std::atomic<uint8_t>> ready_;
+    std::vector<TxCapture> caps2_;           //!< round two; empty unless enable_round_two() was called
+    std::vector<std::atomic<uint8_t>> r2_;   //!< ... their states
+    std::atomic<size_t> serial_at_{0};
     Mode mode_;
 };
 
