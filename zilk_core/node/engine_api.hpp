@@ -40,6 +40,13 @@ namespace zilkworm::host {
 //! form parses and forwards. Its parameter is `const std::string&` rather than
 //! `std::string_view`: beside the json form, a string_view parameter would make a
 //! std::string argument ambiguous.
+//!
+//! That pair is a trap for what is not a std::string. A std::string_view
+//! converts to json -- as a JSON string *value*, not as text to parse -- but only
+//! explicitly to std::string, so a call with one would compile, take the json
+//! form, find no object and answer every payload as malformed. A C string is
+//! ambiguous between the two forms. The deleted overloads below make both a
+//! compile error; write std::string{view} to parse text.
 Result<Block> payload_to_block(const nlohmann::json& payload,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
@@ -48,6 +55,10 @@ Result<Block> payload_to_block(const std::string& payload_json,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
                                evmc::bytes32& claimed_hash_out);
+Result<Block> payload_to_block(std::string_view, const std::optional<evmc::bytes32>&,
+                               const std::optional<evmc::bytes32>&, evmc::bytes32&) = delete;
+Result<Block> payload_to_block(const char*, const std::optional<evmc::bytes32>&,
+                               const std::optional<evmc::bytes32>&, evmc::bytes32&) = delete;
 
 class EngineApi {
   public:

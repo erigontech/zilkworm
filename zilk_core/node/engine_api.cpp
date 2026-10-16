@@ -648,9 +648,14 @@ std::string EngineApi::handle(std::string_view body) {
             size_t pool_hits = 0, pool_warmed = 0;
             const size_t tx_count = blk->transactions.size();
             const auto t_note = std::chrono::steady_clock::now();
+            // The pool's senders and pre-execution help this block now, but its
+            // transactions leave the pool only once it is VALID: an invalid block
+            // must not take valid pending transactions with it. The head is
+            // re-read: a shallow reorg above may just have moved it.
+            std::vector<evmc::bytes32> pool_included;
             if (pool_ != nullptr) {
                 std::vector<evmc::bytes32> warmed;
-                pool_hits = pool_->note_block(*blk, head.number, &warmed);
+                pool_hits = pool_->stamp_block(*blk, pipe_.head().number, &warmed, &pool_included);
                 pool_warmed = warmed.size();
                 pipe_.skip_prewarm(std::move(warmed));
             }
@@ -663,6 +668,7 @@ std::string EngineApi::handle(std::string_view body) {
                     ++valid_;
                     const auto exec_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - t_arrive).count();
+                    if (pool_ != nullptr) pool_->forget_included(pool_included);
                     const long long lag = arrival_lag_ms - static_cast<long long>(block_ts) * 1000;
                     sys_println("{\"newPayload\":\"VALID\",\"block\":" +
                                 std::to_string(pipe_.head().number) +

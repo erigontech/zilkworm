@@ -1068,6 +1068,41 @@ TEST_CASE("TxPool note_block drops what a block included and names what was alre
     CHECK(warmed.empty());
 }
 
+TEST_CASE("TxPool stamp_block helps a block without taking its transactions; forget_included does",
+          "[node][txpool]") {
+    Env env;
+    const Key a{1};
+    env.fund(a.addr);
+    TxPool pool{*env.db, TxPool::Config{.chain_id = 1}};
+    REQUIRE(pool.add({sub(a, Spec{.nonce = 0}, 99), sub(a, Spec{.nonce = 1}, 99)}) == 2);
+    std::vector<std::shared_ptr<const TxPool::Entry>> done;
+    for (const auto& e : pool.to_warm(100, 10)) {
+        if (e->nonce == 0) done.push_back(e);
+    }
+    REQUIRE(done.size() == 1);
+    pool.mark_warmed(done, 100);
+
+    silkworm::Block blk;
+    blk.transactions = {tx_of(a, Spec{.nonce = 0}), tx_of(a, Spec{.nonce = 1})};
+    std::vector<evmc::bytes32> warmed, hits;
+    CHECK(pool.stamp_block(blk, 100, &warmed, &hits) == 2);
+    CHECK(hits.size() == 2);
+    REQUIRE(warmed.size() == 1);
+    CHECK(warmed[0] == blk.transactions[0].hash());
+    // The senders are the pool's: no recovery needed by the pipeline.
+    for (const auto& tx : blk.transactions) CHECK(tx.sender() == a.addr);
+    // Until the block is VALID nothing leaves the pool: an invalid block must
+    // not take valid pending transactions with it.
+    CHECK(pool.stats().pending == 2);
+    CHECK(pool.stats().included == 0);
+    pool.forget_included(hits);
+    CHECK(pool.stats().pending == 0);
+    CHECK(pool.stats().included == 2);
+    // A hash that left in between (replaced, evicted) is simply not found.
+    pool.forget_included(hits);
+    CHECK(pool.stats().included == 2);
+}
+
 // ---------------------------------------------------------------------------
 // Persistence.
 // ---------------------------------------------------------------------------

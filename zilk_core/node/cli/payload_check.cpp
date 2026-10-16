@@ -8,6 +8,8 @@
 // A field-mapping bug here makes every newPayload fail, and this catches it
 // against mainnet rather than against a fixture written by the same hand.
 
+#include <charconv>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -25,6 +27,21 @@ using namespace zilkworm::host;
 using nlohmann::json;
 
 namespace {
+
+//! The whole of `v` as an unsigned decimal in [lo, hi]. The std::sto* this replaces
+//! took "12abc" as 12 and threw on anything else, uncaught: std::terminate.
+bool parse_u64(const char* flag, const std::string& v, uint64_t lo, uint64_t hi, uint64_t& out) {
+    uint64_t x = 0;
+    const char* const last = v.data() + v.size();
+    const auto [stop, ec] = std::from_chars(v.data(), last, x);
+    if (ec != std::errc{} || stop != last || x < lo || x > hi) {
+        std::fprintf(stderr, "%s: '%s' is not a whole number from %llu to %llu\n", flag, v.c_str(),
+                     static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi));
+        return false;
+    }
+    out = x;
+    return true;
+}
 
 std::string hexq(uint64_t v) {
     char b[24];
@@ -96,13 +113,19 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--el" && i + 1 < argc) {
             const std::string v = argv[++i];
-            const auto c = v.find(':');
+            const auto c = v.rfind(':');
+            uint64_t p = 0;
+            if (c == std::string::npos || c == 0) {
+                std::fprintf(stderr, "--el: '%s' must be host:port\n", v.c_str());
+                return 2;
+            }
+            if (!parse_u64("--el port", v.substr(c + 1), 1, 65535, p)) return 2;
             host = v.substr(0, c);
-            port = static_cast<uint16_t>(std::stoi(v.substr(c + 1)));
+            port = static_cast<uint16_t>(p);
         } else if (a == "--from" && i + 1 < argc) {
-            from = std::stoull(argv[++i]);
+            if (!parse_u64("--from", argv[++i], 0, UINT64_MAX, from)) return 2;
         } else if (a == "--to" && i + 1 < argc) {
-            to = std::stoull(argv[++i]);
+            if (!parse_u64("--to", argv[++i], 0, UINT64_MAX, to)) return 2;
         } else {
             std::fprintf(stderr, "usage: z6m_payload_check --el host:port --from N [--to N]\n");
             return 2;

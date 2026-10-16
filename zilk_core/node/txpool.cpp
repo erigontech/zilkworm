@@ -339,19 +339,36 @@ void TxPool::evict_locked_() {
 }
 
 size_t TxPool::note_block(silkworm::Block& block, uint64_t head, std::vector<evmc::bytes32>* warmed) {
+    std::vector<evmc::bytes32> hits;
+    const size_t n = stamp_block(block, head, warmed, &hits);
+    forget_included(hits);
+    return n;
+}
+
+size_t TxPool::stamp_block(silkworm::Block& block, uint64_t head, std::vector<evmc::bytes32>* warmed,
+                           std::vector<evmc::bytes32>* hits) {
     std::lock_guard lk{mu_};
-    size_t hits = 0;
+    size_t n = 0;
     for (auto& tx : block.transactions) {
         const auto h = tx.hash();
         if (auto it = by_hash_.find(h); it != by_hash_.end()) {
             tx.set_sender(it->second->sender);
             if (warmed != nullptr && it->second->warmed_at == head) warmed->push_back(h);
-            erase_locked_(h);
-            ++stats_.included;
-            ++hits;
+            if (hits != nullptr) hits->push_back(h);
+            ++n;
         }
     }
-    return hits;
+    return n;
+}
+
+void TxPool::forget_included(const std::vector<evmc::bytes32>& hits) {
+    std::lock_guard lk{mu_};
+    for (const auto& h : hits) {
+        if (by_hash_.contains(h)) {
+            erase_locked_(h);
+            ++stats_.included;
+        }
+    }
 }
 
 void TxPool::note_senders(const silkworm::Block& block) {

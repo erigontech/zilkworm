@@ -6,21 +6,29 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 extern char** environ;
 
@@ -158,6 +166,113 @@ class DumpServer {
     FILE* out_{nullptr};
 };
 
+// Flag values. Every numeric flag goes through these. std::sto* took "512MiB" for
+// 512, turned -1 into 4294967295 threads, wrapped a port past 65535, and on
+// anything else threw out of main(), which has no handler: std::terminate, a core
+// file and no usage text. These take the whole string or nothing, inside the
+// range the flag can hold, and say which flag and why; the caller returns 2.
+
+constexpr uint64_t kAnyValue = std::numeric_limits<uint64_t>::max();
+//! Beyond this a thread count is a typo, not a configuration.
+constexpr uint64_t kMaxThreads = 256;
+//! glibc's CPU_SETSIZE - 1.
+constexpr uint64_t kMaxCpu = 1023;
+
+bool bad_flag(const char* flag, const std::string& v, const char* why) {
+    std::fprintf(stderr, "%s: '%s' %s\n", flag, v.c_str(), why);
+    return false;
+}
+
+//! An unsigned decimal in [lo, hi] (hi is also capped at what T holds).
+template <class T>
+bool uint_flag(const char* flag, const std::string& v, uint64_t lo, uint64_t hi, T& out) {
+    static_assert(std::is_unsigned_v<T>);
+    hi = std::min<uint64_t>(hi, std::numeric_limits<T>::max());
+    if (!v.empty() && v[0] == '-') return bad_flag(flag, v, "must not be negative");
+    uint64_t x = 0;
+    const char* const last = v.data() + v.size();
+    const auto [stop, ec] = std::from_chars(v.data(), last, x);
+    if (ec == std::errc::result_out_of_range) return bad_flag(flag, v, "is too large");
+    if (ec != std::errc{} || stop != last) return bad_flag(flag, v, "is not a whole number");
+    if (x < lo || x > hi) {
+        std::fprintf(stderr, "%s: '%s' is out of range (%llu to %llu)\n", flag, v.c_str(),
+                     static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi));
+        return false;
+    }
+    out = static_cast<T>(x);
+    return true;
+}
+
+//! A number in [0, 1]. "nan" and "inf" parse as doubles, and a NaN would reach a
+//! size_t cast in the pipeline.
+bool fraction_flag(const char* flag, const std::string& v, double& out) {
+    double x = 0;
+    const char* const last = v.data() + v.size();
+    const auto [stop, ec] = std::from_chars(v.data(), last, x);
+    if (ec == std::errc::result_out_of_range) return bad_flag(flag, v, "is out of range (0 to 1)");
+    if (ec != std::errc{} || stop != last || !std::isfinite(x)) return bad_flag(flag, v, "is not a number");
+    if (x < 0.0 || x > 1.0) return bad_flag(flag, v, "is out of range (0 to 1)");
+    out = x;
+    return true;
+}
+
+//! "host:port", the port being what follows the last colon.
+bool endpoint_flag(const char* flag, const std::string& v, std::string& hostname, uint16_t& port) {
+    const auto colon = v.rfind(':');
+    if (colon == std::string::npos || colon == 0) return bad_flag(flag, v, "must be host:port");
+    const std::string label = std::string{flag} + " port";
+    if (!uint_flag(label.c_str(), v.substr(colon + 1), 1, 65535, port)) return false;
+    hostname = v.substr(0, colon);
+    return true;
+}
+
+//! "2-15,17": the CPUs a list names. The pipeline's own parser skips a part it
+//! cannot read and says nothing, so a typo became "no pinning".
+bool cpu_list_flag(const char* flag, const std::string& v, std::vector<unsigned>& cpus) {
+    cpus.clear();
+    size_t pos = 0;
+    for (;;) {
+        size_t comma = v.find(',', pos);
+        if (comma == std::string::npos) comma = v.size();
+        const std::string part = v.substr(pos, comma - pos);
+        const size_t dash = part.find('-');
+        unsigned a = 0, b = 0;
+        if (!uint_flag(flag, part.substr(0, dash), 0, kMaxCpu, a)) return false;
+        if (dash == std::string::npos) b = a;
+        else if (!uint_flag(flag, part.substr(dash + 1), 0, kMaxCpu, b)) return false;
+        if (a > b) return bad_flag(flag, v, "has a range that runs backwards");
+        for (unsigned c = a; c <= b; ++c) cpus.push_back(c);
+        if (comma == v.size()) break;
+        pos = comma + 1;
+    }
+    return true;
+}
+
+#ifdef __linux__
+//! Whether the kernel lets a thread of this process pin itself to one of `cpus`, which
+//! is what the pipeline does and ignores the failure of: --engine-cpu 99 pinned
+//! nothing, on every block, silently. A throwaway thread tries it, so no thread that
+//! lives on inherits a changed mask. The mask this thread started with is not the
+//! answer: taskset narrows it, and a thread can still move itself to any CPU the
+//! cpuset allows.
+bool can_pin_to_any(const std::vector<unsigned>& cpus) {
+    bool ok = false;
+    std::thread probe([&] {
+        for (const unsigned c : cpus) {
+            cpu_set_t one;
+            CPU_ZERO(&one);
+            CPU_SET(static_cast<size_t>(c), &one);
+            if (sched_setaffinity(0, sizeof one, &one) == 0) {
+                ok = true;
+                break;
+            }
+        }
+    });
+    probe.join();
+    return ok;
+}
+#endif
+
 void usage() {
     std::puts(
         "z6m_node --db <path> --jwt-secret <file> [options]\n"
@@ -166,7 +281,7 @@ void usage() {
         "  --jwt-secret <file>    32-byte hex secret shared with the consensus client\n"
         "  --authrpc-port <n>     Engine API port (default 8551)\n"
         "  --authrpc-addr <ip>    bind address (default 127.0.0.1)\n"
-        "  --workers <n>          request workers (default 4)\n"
+        "  --workers <n>          request workers, 1 to 256 (default 4)\n"
         "  --retention <n>        blocks of undo journal, witnesses and headers\n"
         "                         kept (default 512). This is also how far back\n"
         "                         --diff-port can serve: a diff is built from the\n"
@@ -190,6 +305,11 @@ void usage() {
         "  --catchup-el <host:port>\n"
         "                         JSON-RPC of a peer execution client to walk the\n"
         "                         chain forward from, block by block\n"
+        "  --catchup-cl <host:port>\n"
+        "                         beacon API of the consensus client to walk the chain\n"
+        "                         forward from, block by block: needs no second\n"
+        "                         execution client, but reaches back only as far as the\n"
+        "                         CL keeps full payloads\n"
         "  --catchup-erigon <datadir>\n"
         "                         with --catchup-el: when more than twice\n"
         "                         --catchup-threshold behind, replay that Erigon's\n"
@@ -208,6 +328,8 @@ void usage() {
         "                         cannot be unwound (default 64)\n"
         "  --catchup-dir <path>   where ranges are materialised\n"
         "                         (default <db>/../catchup)\n"
+        "  --catchup-log-every <n>\n"
+        "                         blocks between catch-up progress lines (default 50)\n"
         "  --prefetch-threads <n> readers that pull a block's touched trie paths\n"
         "                         into the page cache before the fold (default\n"
         "                         16; 0 = off)\n"
@@ -223,15 +345,18 @@ void usage() {
         "  --prewarm-threads <n>  speculatively execute the block's transactions on\n"
         "                         <n> threads first, to pull its read set into\n"
         "                         memory (default 16; 0 = off)\n"
-        "  --exec-start-frac <f>  start the serial execution once this fraction of\n"
-        "                         the speculated transactions has run (default 1.0)\n"
+        "  --exec-start-frac <f>  start the serial execution once this fraction (0 to 1)\n"
+        "                         of the speculated transactions has run (default 1.0)\n"
         "  --exec-start-cap-ms <n> ...or after the speculation has run <n> ms\n"
         "                         (default 0 = no cap)\n"
         "  --pipeline-walk        with reuse: start the serial pass at once and let\n"
         "                         it wait for each capture (default off)\n"
-        "  --pool-nice <n>        nice value for the shared helper threads\n"
+        "  --pool-nice <n>        nice value (0 to 19) for the shared helper threads\n"
         "                         (default 0 = unchanged)\n"
-        "  --engine-cpu <n>       pin the block-executing thread to CPU <n>\n"
+        "  --engine-cpu <n>       pin the block-executing thread to CPU <n>. That thread\n"
+        "                         is a request worker, which stays pinned, and the\n"
+        "                         txpool's pre-execution is not kept off the CPU: it is\n"
+        "                         not the engine's alone\n"
         "  --reuse-deltas         with reuse: rebase every unobserved balance and\n"
         "                         nonce as a delta, not only the beneficiary's\n"
         "  --shared-code-cache    one code-analysis cache for every EVM, across\n"
@@ -242,6 +367,11 @@ void usage() {
         "                         results; shadow validates and compares them\n"
         "                         against the real execution, on applies them\n"
         "                         (default off)\n"
+        "  --reuse-fallback-every <n>\n"
+        "                         test only: run every <n>th block whose execution\n"
+        "                         applied reuse results (on) or used the node cache\n"
+        "                         again without them, as after a failed check\n"
+        "                         (default 0 = never)\n"
         "  --mdbx-augment-limit <pages>\n"
         "                         how far mdbx scans its free list for a contiguous\n"
         "                         run before growing the file (default 1048576;\n"
@@ -253,8 +383,12 @@ void usage() {
         "                         fed via z6m_pendingTransactions on the diff port,\n"
         "                         serves engine_getBlobs, pre-executes between blocks)\n"
         "  --txpool-max <n>       pool size (default 50000)\n"
+        "  --pool-prewarm-threads <n>\n"
+        "                         threads for the pool's pre-execution between blocks\n"
+        "                         (default 4)\n"
         "  --sync-commit          commit each block before answering VALID, instead\n"
-        "                         of on a background thread (the default)\n"
+        "                         of on a background thread (the default); the txpool's\n"
+        "                         sweep after each commit then runs before VALID too\n"
         "  --verify-account-trie  cross-check every account read against the trie\n"
         "                         (diagnostic, ~7 extra random reads per account)\n"
         "  --diff-port <n>        serve state diffs to other nodes on this port\n"
@@ -262,6 +396,11 @@ void usage() {
         "  --diff-addr <ip>       bind address for the diff API (default 127.0.0.1)\n"
         "  --diff-cache <path>    where prepared diffs are materialised\n"
         "                         (default <db>/../diffcache)\n"
+        "\n"
+        "Numeric flags take a whole number: no sign, no unit (--node-cache-mb is in\n"
+        "MiB), thread counts at most 256. A flag that cannot take effect with the others\n"
+        "is refused (exit 2) when it would change what the node does, and warned about\n"
+        "when it is merely ignored.\n"
         "\n"
         "No TLS. The Engine API is expected on loopback; put a terminator in\n"
         "front of it if it must not be.\n");
@@ -278,6 +417,10 @@ int main(int argc, char** argv) {
     uint32_t retention = 0;  // 0 = the database default
     bool write_hash_nodes = true;
     std::string catchup, catchup_cl, diff_addr{"127.0.0.1"}, diff_cache, blobs_el;
+    // The host:port flags, split once at the command line: the catch-up threads used
+    // to parse theirs with std::stoi, where a throw is std::terminate.
+    std::string blobs_host, catchup_host, catchup_cl_host;
+    uint16_t blobs_port = 0, catchup_port = 0, catchup_cl_port = 0;
     std::string catchup_erigon, catchup_dump_bin{"integration-371"}, catchup_dir;
     uint64_t catchup_range = 2048, catchup_threshold = 64;
     unsigned prefetch_threads = 16;
@@ -294,6 +437,7 @@ int main(int argc, char** argv) {
     int pool_nice = 0;
     int engine_cpu = -1;
     std::string pool_cpus;
+    std::vector<unsigned> pool_cpu_list;  // pool_cpus, parsed
     unsigned pool_prewarm_threads = 4;
     // mdbx defaults. --mdbx-lifo and a small --mdbx-augment-limit were the
     // workaround for a damaged GC record (2026-10-14/15); on a healthy file
@@ -319,46 +463,77 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
+        // A numeric flag: its next argument, checked, into `dst` (see uint_flag).
+        auto num = [&](const char* flag, auto& dst, uint64_t lo, uint64_t hi) {
+            return uint_flag(flag, next(flag), lo, hi, dst);
+        };
         if (a == "--db") db_path = next("--db");
         else if (a == "--jwt-secret") jwt_path = next("--jwt-secret");
-        else if (a == "--authrpc-port") port = static_cast<uint16_t>(std::stoi(next("--authrpc-port")));
+        else if (a == "--authrpc-port") { if (!num("--authrpc-port", port, 0, 65535)) return 2; }
         else if (a == "--authrpc-addr") addr = next("--authrpc-addr");
-        else if (a == "--workers") workers = static_cast<size_t>(std::stoul(next("--workers")));
-        else if (a == "--retention") retention = static_cast<uint32_t>(std::stoul(next("--retention")));
-        else if (a == "--keep-witness") keep_witness = static_cast<size_t>(std::stoul(next("--keep-witness")));
+        else if (a == "--workers") { if (!num("--workers", workers, 1, kMaxThreads)) return 2; }
+        else if (a == "--retention") { if (!num("--retention", retention, 0, kAnyValue)) return 2; }
+        else if (a == "--keep-witness") { if (!num("--keep-witness", keep_witness, 0, kAnyValue)) return 2; }
         else if (a == "--no-witness") emit_witness = false;
         else if (a == "--no-hash-nodes") write_hash_nodes = false;
-        else if (a == "--diff-port") diff_port = static_cast<uint16_t>(std::stoi(next("--diff-port")));
+        else if (a == "--diff-port") { if (!num("--diff-port", diff_port, 0, 65535)) return 2; }
         else if (a == "--diff-addr") diff_addr = next("--diff-addr");
         else if (a == "--diff-cache") diff_cache = next("--diff-cache");
-        else if (a == "--blobs-el") blobs_el = next("--blobs-el");
-        else if (a == "--catchup-el") catchup = next("--catchup-el");
-        else if (a == "--catchup-cl") catchup_cl = next("--catchup-cl");
+        else if (a == "--blobs-el") {
+            blobs_el = next("--blobs-el");
+            if (!blobs_el.empty() && !endpoint_flag("--blobs-el", blobs_el, blobs_host, blobs_port)) return 2;
+        }
+        else if (a == "--catchup-el") {
+            catchup = next("--catchup-el");
+            if (!catchup.empty() && !endpoint_flag("--catchup-el", catchup, catchup_host, catchup_port)) return 2;
+        }
+        else if (a == "--catchup-cl") {
+            catchup_cl = next("--catchup-cl");
+            if (!catchup_cl.empty() &&
+                !endpoint_flag("--catchup-cl", catchup_cl, catchup_cl_host, catchup_cl_port)) return 2;
+        }
         else if (a == "--catchup-erigon") catchup_erigon = next("--catchup-erigon");
         else if (a == "--catchup-dump-bin") catchup_dump_bin = next("--catchup-dump-bin");
-        else if (a == "--catchup-range") catchup_range = std::stoull(next("--catchup-range"));
-        else if (a == "--catchup-threshold") catchup_threshold = std::stoull(next("--catchup-threshold"));
+        else if (a == "--catchup-range") { if (!num("--catchup-range", catchup_range, 0, kAnyValue)) return 2; }
+        else if (a == "--catchup-threshold") { if (!num("--catchup-threshold", catchup_threshold, 0, kAnyValue)) return 2; }
         else if (a == "--catchup-dir") catchup_dir = next("--catchup-dir");
-        else if (a == "--prefetch-threads") prefetch_threads = static_cast<unsigned>(std::stoul(next("--prefetch-threads")));
-        else if (a == "--key-prefetch-threads") key_prefetch_threads = static_cast<unsigned>(std::stoul(next("--key-prefetch-threads")));
+        else if (a == "--prefetch-threads") { if (!num("--prefetch-threads", prefetch_threads, 0, kMaxThreads)) return 2; }
+        else if (a == "--key-prefetch-threads") { if (!num("--key-prefetch-threads", key_prefetch_threads, 0, kMaxThreads)) return 2; }
         else if (a == "--key-prefetch-trie") key_prefetch_trie = true;
-        else if (a == "--node-cache-mb") node_cache_mb = static_cast<size_t>(std::stoul(next("--node-cache-mb")));
+        else if (a == "--node-cache-mb") {
+            // In MiB, and shifted into bytes below: past this the shift wraps.
+            if (!num("--node-cache-mb", node_cache_mb, 0, std::numeric_limits<size_t>::max() >> 20)) return 2;
+        }
         else if (a == "--sync-commit") sync_commit = true;
         else if (a == "--no-txpool") txpool_on = false;
-        else if (a == "--txpool-max") txpool_max = std::stoull(next("--txpool-max"));
-        else if (a == "--mdbx-augment-limit") mdbx_augment_limit = std::stoull(next("--mdbx-augment-limit"));
+        else if (a == "--txpool-max") { if (!num("--txpool-max", txpool_max, 0, kAnyValue)) return 2; }
+        else if (a == "--mdbx-augment-limit") { if (!num("--mdbx-augment-limit", mdbx_augment_limit, 0, kAnyValue)) return 2; }
         else if (a == "--mdbx-fifo") mdbx_lifo = false;
         else if (a == "--mdbx-lifo") mdbx_lifo = true;
-        else if (a == "--prewarm-threads") prewarm_threads = static_cast<unsigned>(std::stoul(next("--prewarm-threads")));
-        else if (a == "--exec-start-frac") exec_start_frac = std::stod(next("--exec-start-frac"));
-        else if (a == "--exec-start-cap-ms") exec_start_cap_ms = static_cast<uint32_t>(std::stoul(next("--exec-start-cap-ms")));
+        else if (a == "--prewarm-threads") { if (!num("--prewarm-threads", prewarm_threads, 0, kMaxThreads)) return 2; }
+        else if (a == "--exec-start-frac") {
+            if (!fraction_flag("--exec-start-frac", next("--exec-start-frac"), exec_start_frac)) return 2;
+        }
+        else if (a == "--exec-start-cap-ms") { if (!num("--exec-start-cap-ms", exec_start_cap_ms, 0, kAnyValue)) return 2; }
         else if (a == "--pipeline-walk") pipeline_walk = true;
         else if (a == "--reuse-deltas") reuse_general_deltas = true;
-        else if (a == "--reuse-fallback-every") reuse_fallback_every = static_cast<uint32_t>(std::stoul(next("--reuse-fallback-every")));
-        else if (a == "--pool-nice") pool_nice = std::stoi(next("--pool-nice"));
-        else if (a == "--engine-cpu") engine_cpu = std::stoi(next("--engine-cpu"));
+        else if (a == "--reuse-fallback-every") { if (!num("--reuse-fallback-every", reuse_fallback_every, 0, kAnyValue)) return 2; }
+        else if (a == "--pool-nice") {
+            // The pipeline applies only a positive value; a negative one would need privileges.
+            unsigned n = 0;
+            if (!num("--pool-nice", n, 0, 19)) return 2;
+            pool_nice = static_cast<int>(n);
+        }
+        else if (a == "--engine-cpu") {
+            unsigned n = 0;
+            if (!num("--engine-cpu", n, 0, kMaxCpu)) return 2;
+            engine_cpu = static_cast<int>(n);
+        }
         else if (a == "--shared-code-cache") silkworm::set_shared_code_cache(true);
-        else if (a == "--pool-cpus") pool_cpus = next("--pool-cpus");
+        else if (a == "--pool-cpus") {
+            pool_cpus = next("--pool-cpus");
+            if (!pool_cpus.empty() && !cpu_list_flag("--pool-cpus", pool_cpus, pool_cpu_list)) return 2;
+        }
         else if (a == "--reuse-speculation") {
             const std::string v = next("--reuse-speculation");
             if (v == "off") reuse_mode = 0;
@@ -366,8 +541,8 @@ int main(int argc, char** argv) {
             else if (v == "on") reuse_mode = 2;
             else { std::fprintf(stderr, "--reuse-speculation: off, shadow or on\n"); return 2; }
         }
-        else if (a == "--pool-prewarm-threads") pool_prewarm_threads = static_cast<unsigned>(std::stoul(next("--pool-prewarm-threads")));
-        else if (a == "--catchup-log-every") catchup_log_every = std::stoull(next("--catchup-log-every"));
+        else if (a == "--pool-prewarm-threads") { if (!num("--pool-prewarm-threads", pool_prewarm_threads, 0, kMaxThreads)) return 2; }
+        else if (a == "--catchup-log-every") { if (!num("--catchup-log-every", catchup_log_every, 0, kAnyValue)) return 2; }
         else if (a == "--verify-account-trie") verify_account_trie = true;
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else {
@@ -392,13 +567,102 @@ int main(int argc, char** argv) {
         catchup_dir = (std::filesystem::path{db_path}.parent_path() / "catchup").string();
     }
 
+    // Flags that cannot take effect with the others. Each of these used to run the
+    // node as something other than what was asked, without a word. What would change
+    // what the node does is refused here, before the database or a port is touched;
+    // a flag that is merely ignored is warned about, so a command line that started
+    // before keeps starting.
+    const auto warn = [](const char* what) { std::fprintf(stderr, "warning: %s\n", what); };
+    if (reuse_mode != 0 && prewarm_threads <= 1) {
+        std::fprintf(stderr,
+                     "--reuse-speculation %s reuses the speculative pass, which --prewarm-threads %u "
+                     "turns off (it needs 2 or more)\n",
+                     reuse_mode == 1 ? "shadow" : "on", prewarm_threads);
+        return 2;
+    }
+    if (reuse_mode == 0) {
+        if (pipeline_walk) warn("--pipeline-walk has no effect without --reuse-speculation shadow or on");
+        if (reuse_general_deltas) warn("--reuse-deltas has no effect without --reuse-speculation shadow or on");
+    }
+    if (reuse_fallback_every != 0 && reuse_mode != 2 && node_cache_mb == 0) {
+        warn("--reuse-fallback-every has no effect without --reuse-speculation on or --node-cache-mb");
+    }
+    if (exec_start_frac < 1.0 || exec_start_cap_ms != 0) {
+        if (prewarm_threads <= 1) {
+            warn("--exec-start-frac and --exec-start-cap-ms have no effect without a speculative "
+                 "pass (--prewarm-threads above 1)");
+        } else if (reuse_mode != 0 && pipeline_walk) {
+            warn("--exec-start-frac and --exec-start-cap-ms have no effect with --pipeline-walk, "
+                 "whose serial pass starts at once");
+        }
+    }
+    if (key_prefetch_trie && key_prefetch_threads == 0) {
+        warn("--key-prefetch-trie has no effect without --key-prefetch-threads");
+    }
+    if (sync_commit && txpool_on) {
+        warn("--sync-commit also runs the txpool's sweep (its nonce re-checks read the database) "
+             "on the engine thread before VALID; --no-txpool measures the commit alone");
+    }
+#ifdef __linux__
+    if (engine_cpu >= 0 && !can_pin_to_any({static_cast<unsigned>(engine_cpu)})) {
+        std::fprintf(stderr, "--engine-cpu %d: this process cannot be pinned to that CPU (not present, offline "
+                             "or outside its cpuset)\n", engine_cpu);
+        return 2;
+    }
+    if (!pool_cpu_list.empty() && !can_pin_to_any(pool_cpu_list)) {
+        std::fprintf(stderr, "--pool-cpus %s: this process cannot be pinned to any of them (not present, offline "
+                             "or outside its cpuset)\n", pool_cpus.c_str());
+        return 2;
+    }
+#endif
+    if (engine_cpu >= 0 &&
+        std::find(pool_cpu_list.begin(), pool_cpu_list.end(), static_cast<unsigned>(engine_cpu)) !=
+            pool_cpu_list.end()) {
+        warn("--pool-cpus includes the --engine-cpu CPU, so the helper threads compete with the "
+             "engine thread for it");
+    }
+    HostDb::Options dbo{};
+    {
+        // Reader slots (HostDb::Options::max_readers). libmdbx binds one to every thread
+        // that has begun a read transaction -- the environment is opened without
+        // MDBX_NOTLS -- and keeps it until the thread exits. The helper pool, the request
+        // workers, the diff API's two, the pool's pre-execution thread, this one and the
+        // catch-up threads hold theirs for life; the per-block and per-round threads (key
+        // prefetch, pool rounds, the commit thread, a range apply's warmers) while they
+        // run. A reader that finds the table full skips its work without a word: a
+        // speculative worker drops out, TxPool::add() discards the feeder's batch.
+        const uint64_t slots = dbo.max_readers;
+        const uint64_t helpers = std::max({prewarm_threads, prefetch_threads, 2u});
+        const uint64_t held = helpers + workers + (diff_port != 0 ? 2u : 0u) + (txpool_on ? 1u : 0u) + 1u +
+                              (catchup_cl.empty() ? 0u : 1u) + (catchup.empty() ? 0u : 1u);
+        const uint64_t passing = key_prefetch_threads + (txpool_on ? std::max(2u, pool_prewarm_threads) : 0u) + 1u +
+                                 (catchup_erigon.empty() ? 0u : 16u);
+        if (held > slots) {
+            std::fprintf(stderr,
+                         "reader slots: this configuration keeps %llu threads reading the database for "
+                         "life (helper pool %llu, request workers %zu, the rest %llu) but it has %llu "
+                         "slots: lower --prewarm-threads, --prefetch-threads or --workers\n",
+                         static_cast<unsigned long long>(held), static_cast<unsigned long long>(helpers),
+                         workers, static_cast<unsigned long long>(held - helpers - workers),
+                         static_cast<unsigned long long>(slots));
+            return 2;
+        }
+        if (held + passing > slots) {
+            std::fprintf(stderr,
+                         "warning: reader slots: up to %llu threads may read the database at once (%llu "
+                         "for life, %llu per block) against %llu slots; a reader that finds none skips "
+                         "its work silently\n",
+                         static_cast<unsigned long long>(held + passing), static_cast<unsigned long long>(held),
+                         static_cast<unsigned long long>(passing), static_cast<unsigned long long>(slots));
+        }
+    }
+
     auto secret = jwt_secret_from_file(jwt_path);
     if (!secret) {
         std::fprintf(stderr, "cannot read a 32-byte hex secret from %s\n", jwt_path.c_str());
         return 1;
     }
 
-    HostDb::Options dbo{};
     if (retention != 0) dbo.retention = retention;
     dbo.write_hash_nodes = write_hash_nodes;
     // A range apply dirties millions of pages in one transaction; past mdbx's
@@ -516,14 +780,7 @@ int main(int argc, char** argv) {
     // its pool. Reuses --jwt-secret, correct where the stack shares one secret
     // (our hoodi/mainnet layout). Off unless --blobs-el is given.
     if (!blobs_el.empty()) {
-        const auto colon = blobs_el.rfind(':');
-        if (colon == std::string::npos) {
-            std::fprintf(stderr, "--blobs-el must be host:port\n");
-            return 2;
-        }
-        engine.set_blob_passthrough(blobs_el.substr(0, colon),
-                                    static_cast<uint16_t>(std::stoi(blobs_el.substr(colon + 1))),
-                                    *secret);
+        engine.set_blob_passthrough(blobs_host, blobs_port, *secret);
         std::printf("getBlobs passthrough -> %s\n", blobs_el.c_str());
     }
 
@@ -584,10 +841,9 @@ int main(int argc, char** argv) {
     std::thread cl_catcher;
     if (!catchup_cl.empty()) {
         cl_catcher = std::thread([&] {
-            const auto colon = catchup_cl.find(':');
             HttpClient::Options ho{};
-            ho.host = catchup_cl.substr(0, colon);
-            ho.port = static_cast<uint16_t>(std::stoi(catchup_cl.substr(colon + 1)));
+            ho.host = catchup_cl_host;
+            ho.port = catchup_cl_port;
             ho.io_timeout_s = 60;
             ClFetch cl{ho};
             uint64_t slot = 0;
@@ -749,10 +1005,9 @@ int main(int argc, char** argv) {
     std::thread catcher;
     if (!catchup.empty()) {
         catcher = std::thread([&] {
-            const auto colon = catchup.find(':');
             HttpClient::Options ho{};
-            ho.host = catchup.substr(0, colon);
-            ho.port = static_cast<uint16_t>(std::stoi(catchup.substr(colon + 1)));
+            ho.host = catchup_host;
+            ho.port = catchup_port;
             ElFetch el{ho};
             uint64_t reported = 0;
             uint64_t path_hits = 0, fallbacks = 0, stale = 0;

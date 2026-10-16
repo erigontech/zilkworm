@@ -146,6 +146,17 @@ class TxPool {
     //! pool had already pre-executed on `head` are appended to `warmed`, so
     //! the pipeline can skip speculating on them.
     size_t note_block(silkworm::Block& block, uint64_t head, std::vector<evmc::bytes32>* warmed);
+
+    //! note_block in two halves, for a block that may still turn out invalid.
+    //! Before executing it: stamp the pool's recovered senders on the block's
+    //! transactions the pool holds (so the pipeline recovers only the others),
+    //! collect into `warmed` those pre-executed on `head`, and into `hits` every
+    //! one the pool holds. Nothing leaves the pool.
+    size_t stamp_block(silkworm::Block& block, uint64_t head, std::vector<evmc::bytes32>* warmed,
+                       std::vector<evmc::bytes32>* hits);
+    //! Once the block is VALID: drop its transactions (stamp_block's `hits`).
+    //! A hash replaced or evicted in between is simply not found.
+    void forget_included(const std::vector<evmc::bytes32>& hits);
     //! Senders of a block's transactions (already recovered by the caller,
     //! in parallel) to sweep after the commit. note_block only reads the
     //! senders it has cached; recovering the rest there cost ~18 ms serially.
