@@ -2028,10 +2028,15 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 r.check_us = us(reuse_table->ser[silkworm::SerialStats::kRespec].ns);                                // the meter's: 0 without it
             }
         }
+        // --witness-overlap: the half of the witness that does not wait for the fold, started below once the serial pass is
+        // done and running beside the root check (bundle_assembler.hpp). Declared before the re-run, which must have its
+        // thread joined before the recorder is written again; every other exit joins it as the object goes.
+        std::optional<PendingWitness> overlap;
         // A capture applied that should not have been is our bug, never the
         // block's: before any verdict, the block runs again from scratch
         // without reuse, and that run's answer is the answer.
         auto rerun_without_reuse = [&](const std::string& why) -> Outcome {
+            overlap.reset();  // its thread reads the recorder and the block, which the re-run resets and moves
             stop_respec();  // before the block moves: its threads read it
             spec_cancel.store(true);  // this run's speculation is moot; the re-run speculates for itself
             if (warm_queue) warm_queue->wake();  // threads waiting for paths stop too
@@ -2118,6 +2123,19 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
 
         const evmc_revision rev =
             cfg_.chain->revision(block.header.number, block.header.timestamp);
+
+        // The serial pass is done, so the recorder's accounts, slots and codes are complete: what the witness's first half
+        // reads (the code store, the pre-state, the ancestors, the two RLPs). The prefetch and the fold that follow only
+        // read the first of them and note trie nodes into a map of the recorder's of its own. So that half starts now, on a
+        // thread of its own, and the fold has only the node store and the envelope left to wait for.
+        const bool overlap_on = ab_mode_on(cfg_.witness_overlap, block.header.number, kWitnessOverlapBit) &&
+                                cfg_.emit_witness && !recorder_.over_budget();
+        if (overlap_on) {
+            overlap.emplace(recorder_, ancestors, cfg_.network, [this, &block](Bytes& genesis_rlp, Bytes& block_rlp) {
+                silkworm::rlp::encode(genesis_rlp, cfg_.genesis);
+                silkworm::rlp::encode(block_rlp, block);
+            });
+        }
 
         // Between execution and the fold, the touched keys are known and the
         // fold's trie reads are not yet issued: pull their paths into the page
@@ -2254,9 +2272,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         const unsigned fold_threads =
             no_reuse_once_ ? 0u : std::min(parallel_folds_setting().load(), pool_threads_->size());
         ::silkworm::cmd::state_transition::ParallelFolds folds_cfg;
+        // --parallel-account-fold: the account trie's fold on the same workers (dev/parallel_folds.hpp).
+        const bool acct_fold_on = ab_mode_on(cfg_.parallel_account_fold, block.header.number, kParallelAccountFoldBit);
         if (fold_threads > 0) {
             folds_cfg = make_parallel_folds(*pool_threads_, db_, node_cache, recorder_, fold_threads,
                                             fold_cache_hits, fold_cache_misses);
+            folds_cfg.account_fold = acct_fold_on;
+            folds_cfg.account_min_updates = cfg_.account_fold_min_updates;
         }
 
         auto& rc = held->rc.emplace(state);
@@ -2266,6 +2288,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // check, which is what computes the storage roots (§8.3).
         rc.retain_journal(true);
         const auto res = rc.check(block.header, rev);
+        // The check is the window the witness's first half was started for: from here the write set's reads (a key the block
+        // never read is noted into the recorder the first time it is) must not meet a thread that reads the recorder, and a
+        // block that is not valid never needs the half at all. Joined; what it built waits for finish().
+        if (overlap) overlap->wait();
         out.missing_nodes = res.missing_nodes;
         out.missing_node_hashes = state.missing_node_hashes();
         out.state_root = res.computed_root;
@@ -2273,7 +2299,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         if (res.ok && cfg_.reuse_fallback_every > 0 && !no_reuse_once_ &&
             block.header.number % cfg_.reuse_fallback_every == 0 &&
             ((reuse_table && reuse_table->stats.applied > 0) || shared_nodes_.enabled() ||
-             flat_cache_.enabled() || res.folds.parallel > 0)) {
+             flat_cache_.enabled() || res.folds.parallel > 0 || res.folds.acct_parts > 0)) {
             if (shared_nodes_.enabled()) shared_nodes_.invalidate();
             out = rerun_without_reuse("forced by --reuse-fallback-every (test)");
             return out;
@@ -2334,6 +2360,16 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         out.majflt.fold = faults_between(mf_prefetch_end, faults.sample());
         out.root_storage_ms = res.storage_ms;
         out.root_account_ms = res.account_ms;
+        // 0: off for this block; 1: the account fold ran on the workers; 2: on, and it ran here (a block too small, a
+        // deleted account, a root that is not a branch, no --parallel-folds, or a part that failed); 3: on, and the root the
+        // workers gave was not the block's own, so the serial fold ran: the split was wrong about a block that is valid,
+        // which must never be seen (the answer is the serial fold's, so the block is not harmed).
+        out.us.acct_fold_mode =
+            !acct_fold_on ? 0u
+            : res.folds.acct_parts > 0 ? 1u
+            : res.folds.acct_why == static_cast<uint8_t>(::silkworm::cmd::state_transition::AccountFoldWhy::kMismatch) ? 3u
+                                                                                                                       : 2u;
+        out.us.acct_fold_parts = res.folds.acct_parts;
         out.node_cache_hits = backend.node_cache_hits() + fold_cache_hits.load();
         out.node_cache_misses = backend.node_cache_misses() + fold_cache_misses.load();
         const auto t_ws = clock::now();
@@ -2373,12 +2409,21 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         auto t_asm = t_wit;  // the assembler starts once the genesis and the block are encoded
         if (cfg_.emit_witness && !recorder_.over_budget()) {
             Bytes genesis_rlp;
-            silkworm::rlp::encode(genesis_rlp, cfg_.genesis);
             Bytes block_rlp;
-            silkworm::rlp::encode(block_rlp, block);
+            if (!overlap) {  // with the overlap the helper has encoded them, beside the fold
+                silkworm::rlp::encode(genesis_rlp, cfg_.genesis);
+                silkworm::rlp::encode(block_rlp, block);
+            }
             t_asm = clock::now();
-            auto built = assemble_from_recorder(recorder_, ByteView{block_rlp},
-                                                ByteView{genesis_rlp}, ancestors, cfg_.network);
+            auto built = overlap ? overlap->finish()
+                                 : assemble_from_recorder(recorder_, ByteView{block_rlp},
+                                                          ByteView{genesis_rlp}, ancestors, cfg_.network);
+            if (overlap) {
+                // 0: off for this block; 1: the first half ran on a helper beside the fold and went into the witness; 2: on, and it
+                // was built here (no thread could be made, or the recorder's read set had grown since the helper began).
+                out.us.wit_overlap_mode = overlap->used() ? 1u : 2u;
+                out.us.wit_overlap_us = overlap->overlap_us();
+            }
             if (built) {
                 out.witness_bytes = built->size();
                 // With a WitnessStore, the MFBD stays out of the commit
@@ -2402,6 +2447,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 out.internal = built.error();
                 return out;
             }
+        } else {
+            overlap.reset();  // the nodes took the recorder over its budget: no witness, and its first half is not wanted
         }
 
         out.witness_ms = ms_since(t_wit);

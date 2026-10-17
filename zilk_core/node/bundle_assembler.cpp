@@ -188,6 +188,38 @@ namespace {
     // recorder is not on the path of the node store.
     using Gather = std::function<void(Material&)>;
 
+    // The recorder's read set as the chain consumes it: the accounts that are present, each with the slots that read
+    // non-zero, and the codes -- moved out (the recorder is reset before the next block anyway), or, with `take` false,
+    // copied and left where they are, for a first half that may have to be built again if the read set grows before the
+    // second begins (PendingWitness).
+    Gather recorder_gather(WitnessRecorder& rec, bool take = true) {
+        return [&rec, take](Material& m) {
+            m.accounts.reserve(rec.accounts().size());
+            for (const auto& [addr, r] : rec.accounts()) {
+                if (!r.present) continue;  // §6.4: omit, do not zero-fill
+                ::zilkworm::DirectState::AccountInfo info{};
+                info.addr = addr;
+                info.account = r.pre;
+                info.storage.reserve(r.slots.size());
+                for (const auto& [k, v] : r.slots) {
+                    // A slot that read zero has no pre-trie leaf; emitting one would
+                    // make check_root insert a leaf that should not exist.
+                    if (evmc::is_zero(v)) continue;
+                    info.storage.emplace_back(k, v);
+                }
+                m.accounts.push_back(std::move(info));
+            }
+            if (take) {
+                auto codes = rec.take_codes();
+                m.codes.reserve(codes.size());
+                for (auto& [h, code] : codes) m.codes.emplace_back(h, std::move(code));
+            } else {
+                m.codes.reserve(rec.codes().size());
+                for (const auto& [h, code] : rec.codes()) m.codes.emplace_back(h, code);
+            }
+        };
+    }
+
     // Everything the witness holds that needs no trie node: the code store and the pre-state (the
     // accounts, their slots, the block hashes, and the code store inside), and the ancestors.
     struct Chain {
@@ -317,6 +349,65 @@ namespace {
         }
     };
 
+    // What the calling thread does of the second half of an assembly beside the helper: the node store, built from `nodes`
+    // (which are freed once it is: nothing reads the bodies any more, the blob has its own copy, and the helper may still
+    // be working).
+    struct NodePhase {
+        NodeStage node;
+        bool has_nodes{false};
+        std::chrono::steady_clock::time_point t_end;
+    };
+    NodePhase run_node_phase(NodeSource&& nodes) {
+        NodePhase np;
+        np.has_nodes = !nodes.map.empty() || !nodes.list.empty();
+        run_node_stage(nodes, np.node);
+        nodes = NodeSource{};
+        np.t_end = std::chrono::steady_clock::now();
+        return np;
+    }
+
+    // The rest, after the node store: the helper's join (if it is still working), the checks in the order they have always
+    // been made, and the envelope, written once. The caller owns `helper`; this joins it.
+    Result<Bytes> finish_envelope(const Fixed& fx, Chain& chain, NodePhase& np, std::thread& helper) {
+        NodeStage& node = np.node;
+        // ---- join the helper ---------------------------------------------------
+        if (helper.joinable()) helper.join();
+        const auto t_joined = std::chrono::steady_clock::now();
+        if (chain.exception) std::rethrow_exception(chain.exception);
+        if (chain.error) return std::unexpected(*chain.error);
+        if (node.error) std::rethrow_exception(node.error);
+        if (np.has_nodes && node.blob.empty()) return std::unexpected(Error::kWitnessIncomplete);
+
+        // ---- the envelope, written once ----------------------------------------
+        // Every step that can fail is behind us, so the buffer is sized exactly and each section goes
+        // where it belongs: no bundle vector to fill and copy, and no zero-fill of either.
+        const size_t bundle_size = ::zilkworm::flat_bundle_size(fx.genesis_rlp.size(), fx.block_rlps, chain.ancestors_rlp.size(),
+                                                                chain.direct_blob.size(), node.blob.size(), fx.network.size(),
+                                                                fx.block_flags.size());
+        Bytes envelope;
+        bool written = false;
+        fill_buffer(envelope, ::zilkworm::kInputHeaderSizeMFBD + bundle_size, [&](uint8_t* p, size_t n) noexcept {
+            const uint32_t magic = ::zilkworm::kInputMagicMFBD;
+            const uint32_t version = ::zilkworm::kInputVersionMFBD;
+            const uint64_t n_bundles = 1;
+            std::memcpy(p + 0, &magic, sizeof magic);
+            std::memcpy(p + 4, &version, sizeof version);
+            std::memcpy(p + 8, &n_bundles, sizeof n_bundles);
+            written = ::zilkworm::write_flat_bundle(
+                std::span<uint8_t>{p + ::zilkworm::kInputHeaderSizeMFBD, n - ::zilkworm::kInputHeaderSizeMFBD},
+                fx.genesis_rlp, fx.block_rlps, ByteView{chain.ancestors_rlp}, chain.direct_blob, node.blob, fx.network,
+                fx.block_flags);
+        });
+        if (!written) return std::unexpected(Error::kWitnessIncomplete);
+        const auto t_end = std::chrono::steady_clock::now();
+        // The code store, the pre-state and the node store are built side by side, so their times
+        // overlap; rest_ms is this thread's wall time after the node store (the wait for the helper,
+        // if it was not done, and the envelope).
+        g_timing = AssemblyTiming{chain.codes_ms, chain.blob_ms, node.ms, ms_between(np.t_end, t_end),
+                                  node.us, chain.us, us_between(np.t_end, t_joined), us_between(t_joined, t_end)};
+        return envelope;
+    }
+
     // The same order of checks as ever -- validation, then the code store and pre-state, then the
     // nodes -- so the same input gets the same error: here that is the helper's result first (it
     // runs the validation), the node store's after.
@@ -353,50 +444,8 @@ namespace {
         if (!helper.joinable()) run_chain(fx, gather, chain);
         const JoinOnExit join_helper{helper};
 
-        NodeStage node;
-        const bool has_nodes = !nodes.map.empty() || !nodes.list.empty();
-        run_node_stage(nodes, node);
-        // Nothing reads the node bodies any more (the blob has its own copy): free them while the
-        // helper may still be working, not after the envelope.
-        nodes = NodeSource{};
-        const auto t_nodes_end = std::chrono::steady_clock::now();
-
-        // ---- join the helper ---------------------------------------------------
-        if (helper.joinable()) helper.join();
-        const auto t_joined = std::chrono::steady_clock::now();
-        if (chain.exception) std::rethrow_exception(chain.exception);
-        if (chain.error) return std::unexpected(*chain.error);
-        if (node.error) std::rethrow_exception(node.error);
-        if (has_nodes && node.blob.empty()) return std::unexpected(Error::kWitnessIncomplete);
-
-        // ---- the envelope, written once ----------------------------------------
-        // Every step that can fail is behind us, so the buffer is sized exactly and each section goes
-        // where it belongs: no bundle vector to fill and copy, and no zero-fill of either.
-        const size_t bundle_size = ::zilkworm::flat_bundle_size(fx.genesis_rlp.size(), fx.block_rlps, chain.ancestors_rlp.size(),
-                                                                chain.direct_blob.size(), node.blob.size(), fx.network.size(),
-                                                                fx.block_flags.size());
-        Bytes envelope;
-        bool written = false;
-        fill_buffer(envelope, ::zilkworm::kInputHeaderSizeMFBD + bundle_size, [&](uint8_t* p, size_t n) noexcept {
-            const uint32_t magic = ::zilkworm::kInputMagicMFBD;
-            const uint32_t version = ::zilkworm::kInputVersionMFBD;
-            const uint64_t n_bundles = 1;
-            std::memcpy(p + 0, &magic, sizeof magic);
-            std::memcpy(p + 4, &version, sizeof version);
-            std::memcpy(p + 8, &n_bundles, sizeof n_bundles);
-            written = ::zilkworm::write_flat_bundle(
-                std::span<uint8_t>{p + ::zilkworm::kInputHeaderSizeMFBD, n - ::zilkworm::kInputHeaderSizeMFBD},
-                fx.genesis_rlp, fx.block_rlps, ByteView{chain.ancestors_rlp}, chain.direct_blob, node.blob, fx.network,
-                fx.block_flags);
-        });
-        if (!written) return std::unexpected(Error::kWitnessIncomplete);
-        const auto t_end = std::chrono::steady_clock::now();
-        // The code store, the pre-state and the node store are built side by side, so their times
-        // overlap; rest_ms is this thread's wall time after the node store (the wait for the helper,
-        // if it was not done, and the envelope).
-        g_timing = AssemblyTiming{chain.codes_ms, chain.blob_ms, node.ms, ms_between(t_nodes_end, t_end),
-                                  node.us, chain.us, us_between(t_nodes_end, t_joined), us_between(t_joined, t_end)};
-        return envelope;
+        auto np = run_node_phase(std::move(nodes));
+        return finish_envelope(fx, chain, np, helper);
     }
 
     // Strictly ascending by number, which is what assemble() wants and what the callers have: then
@@ -459,29 +508,114 @@ Result<Bytes> assemble_from_recorder(WitnessRecorder& rec, ByteView block_rlp,
     // body is moved. This is the one thing taken from the recorder before the helper starts.
     NodeSource nodes;
     nodes.map = rec.take_nodes();
-    return assemble(
-        fx,
-        [&rec](Material& m) {
-            m.accounts.reserve(rec.accounts().size());
-            for (const auto& [addr, r] : rec.accounts()) {
-                if (!r.present) continue;  // §6.4: omit, do not zero-fill
-                ::zilkworm::DirectState::AccountInfo info{};
-                info.addr = addr;
-                info.account = r.pre;
-                info.storage.reserve(r.slots.size());
-                for (const auto& [k, v] : r.slots) {
-                    // A slot that read zero has no pre-trie leaf; emitting one would
-                    // make check_root insert a leaf that should not exist.
-                    if (evmc::is_zero(v)) continue;
-                    info.storage.emplace_back(k, v);
-                }
-                m.accounts.push_back(std::move(info));
-            }
-            auto codes = rec.take_codes();
-            m.codes.reserve(codes.size());
-            for (auto& [h, code] : codes) m.codes.emplace_back(h, std::move(code));
-        },
-        std::move(nodes));
+    return assemble(fx, recorder_gather(rec), std::move(nodes));
+}
+
+// ---- the half of the witness that does not wait for the fold ---------------------------------------------------
+
+struct PendingWitness::State {
+    State(WitnessRecorder& r, std::string_view net, EncodeFn e) : rec{r}, network{net}, encode{std::move(e)} {}
+
+    WitnessRecorder& rec;
+    std::vector<BlockHeader> sorted;                       // the ancestors, as a copy, if they were not in order
+    const std::vector<BlockHeader>* ordered{nullptr};
+    std::string_view network;
+    EncodeFn encode;
+    bool refused{false};                                   // no ancestors: assemble_from_recorder's error
+    uint64_t generation{0};                                // the recorder's read set when the helper began (read_set_generation)
+    Bytes genesis_rlp, block_rlp;                          // written by `encode`
+    ByteView block_view;                                   // block_rlp, once it is
+    Chain chain;
+    std::thread helper;
+    bool threaded{false};                                  // a thread was made for the first half
+    bool used{false};                                      // ...and what it built went into the witness
+    uint32_t us{0};                                        // what the helper's first half took: the two encodes and the chain
+    std::atomic<bool> done{false};
+
+    // The first half, built from the recorder as it is now; the helper's whole body, and what finish() runs inline if no thread
+    // could be made or the read set has grown since. It reads the recorder's accounts, slots and codes and the ancestors, which
+    // nothing writes while it runs (the fold beside it notes trie nodes, into a map of the recorder's of its own, and the pipeline
+    // joins the helper before anything else can note). Returns the microseconds it took.
+    uint32_t build() noexcept {
+        const auto t0 = std::chrono::steady_clock::now();
+        chain = Chain{};
+        genesis_rlp.clear();
+        block_rlp.clear();
+        try {
+            encode(genesis_rlp, block_rlp);
+            block_view = ByteView{block_rlp.data(), block_rlp.size()};
+            const Fixed fx{*ordered, std::span<const ByteView>{&block_view, 1}, ByteView{genesis_rlp.data(), genesis_rlp.size()},
+                           network, {}};
+            run_chain(fx, recorder_gather(rec, /*take=*/false), chain);
+        } catch (...) {
+            chain.exception = std::current_exception();  // rethrown by finish(), as the chain's own is
+        }
+        return us_between(t0, std::chrono::steady_clock::now());
+    }
+};
+
+PendingWitness::PendingWitness(WitnessRecorder& rec, const std::vector<BlockHeader>& ancestors, std::string_view network,
+                               EncodeFn encode)
+    : s_{std::make_unique<State>(rec, network, std::move(encode))} {
+    State& st = *s_;
+    if (ancestors.empty()) {
+        st.refused = true;
+        return;
+    }
+    // The callers pass the ancestors in order; a list that is not is sorted as a copy.
+    st.ordered = &ancestors;
+    if (!strictly_ascending(ancestors)) {
+        st.sorted = ancestors;
+        sort_by_number(st.sorted);
+        st.ordered = &st.sorted;
+    }
+    st.generation = rec.read_set_generation();
+    try {
+        st.helper = std::thread([&st] {
+            // As the assembler's own helper: the caller may be pinned to one CPU, and a thread starts with its mask.
+            cpus::restore_startup();
+            st.us = st.build();
+            st.done.store(true, std::memory_order_release);
+        });
+        st.threaded = true;
+    } catch (const std::system_error&) {
+        // No thread: finish() does the same work, first.
+    }
+}
+
+PendingWitness::~PendingWitness() { wait(); }
+
+void PendingWitness::wait() noexcept {
+    if (s_ && s_->helper.joinable()) s_->helper.join();
+}
+
+bool PendingWitness::on_helper() const noexcept { return s_ && s_->threaded; }
+
+bool PendingWitness::used() const noexcept { return s_ && s_->used; }
+
+uint32_t PendingWitness::overlap_us() const noexcept {
+    return s_ && s_->done.load(std::memory_order_acquire) ? s_->us : 0u;
+}
+
+Result<Bytes> PendingWitness::finish() {
+    State& st = *s_;
+    if (st.refused) return std::unexpected(Error::kBadPayload);
+    // The read set is what the helper read when it began. If an account, a slot or a code has been added since (the write set's
+    // reads, say, of a key the block never read), what it built is of a set that is not the witness's, and is built again here,
+    // from the set as it is: what assemble_from_recorder would have made of it. The helper is joined first, so that nothing
+    // reads the recorder as it is written to. With no thread at all the same work is done here, before the node store, as
+    // assemble() does without a helper.
+    wait();
+    const bool stale = st.threaded && st.rec.read_set_generation() != st.generation;
+    if (!st.threaded || stale) (void)st.build();
+    st.used = st.threaded && !stale;
+    NodeSource nodes;
+    nodes.map = st.rec.take_nodes();
+    std::thread no_helper;  // joined: finish_envelope has nothing to wait for
+    auto np = run_node_phase(std::move(nodes));
+    const Fixed fx{*st.ordered, std::span<const ByteView>{&st.block_view, 1},
+                   ByteView{st.genesis_rlp.data(), st.genesis_rlp.size()}, st.network, {}};
+    return finish_envelope(fx, st.chain, np, no_helper);
 }
 
 }  // namespace zilkworm::host

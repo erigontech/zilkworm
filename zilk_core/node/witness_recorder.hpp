@@ -32,6 +32,7 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
     void note_account(const evmc::address& a, const ::zilkworm::Account& pre) noexcept override {
         auto [it, inserted] = accounts_.try_emplace(a);
         if (!inserted) return;
+        ++read_set_generation_;
         it->second.pre = pre;
         it->second.present = true;
     }
@@ -39,6 +40,7 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
     void note_absent_account(const evmc::address& a) noexcept override {
         auto [it, inserted] = accounts_.try_emplace(a);
         if (!inserted) return;
+        ++read_set_generation_;
         it->second.present = false;  // recorded for the undo journal, omitted from the bundle
     }
 
@@ -48,11 +50,13 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
         for (const auto& [k, _] : rec.slots) {
             if (k == key) return;
         }
+        ++read_set_generation_;
         rec.slots.emplace_back(key, pre_value);
     }
 
     void note_code(const evmc::bytes32& code_hash, ByteView code) noexcept override {
         if (codes_.contains(code_hash)) return;
+        ++read_set_generation_;
         codes_.emplace(code_hash, Bytes{code.data(), code.size()});
         code_bytes_ += code.size();
     }
@@ -64,6 +68,20 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
         nodes_.emplace(hash, Bytes{rlp.data(), rlp.size()});
         node_bytes_ += rlp.size();
     }
+
+    //! The same node, from a copy that is already the recorder's to keep (the parallel folds' workers made it).
+    void adopt_node(const evmc::bytes32& hash, Bytes&& rlp) noexcept override {
+        const size_t n = rlp.size();
+        const auto [it, inserted] = nodes_.try_emplace(hash);
+        if (!inserted) return;
+        it->second = std::move(rlp);
+        node_bytes_ += n;
+    }
+
+    //! How many times an account, a slot or a code has been added to what the witness's first half is built from (everything
+    //! but the nodes), since the recorder was made or last reset. PendingWitness takes it when it starts and compares it when it
+    //! finishes: a witness built from a read set that has grown since is built again.
+    uint64_t read_set_generation() const noexcept { return read_set_generation_; }
 
     // ---- consumption ------------------------------------------------------
     const FlatHashMap<evmc::address, AccRec>& accounts() const noexcept { return accounts_; }
@@ -108,6 +126,7 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
         nodes_.clear();
         node_bytes_ = 0;
         code_bytes_ = 0;
+        read_set_generation_ = 0;
     }
 
   private:
@@ -116,6 +135,7 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
     FlatHashMap<evmc::bytes32, Bytes> nodes_;
     size_t node_bytes_{0};
     size_t code_bytes_{0};
+    uint64_t read_set_generation_{0};
 };
 
 }  // namespace zilkworm::host

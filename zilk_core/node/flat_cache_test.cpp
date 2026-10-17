@@ -58,6 +58,7 @@
 #include <zilk_core/core/protocol/validation.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/core/trie/vector_root.hpp>
+#include <zilk_core/node/pool_fold.hpp>
 #include <zilk_core/core/types/receipt.hpp>
 #include <zilk_core/core/types/transaction.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
@@ -2364,9 +2365,12 @@ struct TxRig {
     std::unique_ptr<BlockPipeline> pipe;
 
     //! `respec_mode`: Config::respec_mode (0 off, 1 on, 2 alternate); `reuse_mode`: 2 apply, 1 shadow.
+    //! `acct_fold`, `overlap`: Config::parallel_account_fold and Config::witness_overlap (0 off, 1 on, 2 alternate); the account
+    //! fold is split whatever the block's size, and needs parallel_folds_setting() above 0 to run at all.
     TxRig(const char* tag, size_t flat_bytes, bool key_prefetch, bool with_pool, bool node_cache, bool serial_meter = true,
           uint32_t fallback_every = 0, uint8_t respec_mode = 0, uint8_t reuse_mode = 2, bool respec_chain = true,
-          uint32_t respec_delay_us = 0, SpecSchedule sched = BlockPipeline::Config{}.spec_schedule)
+          uint32_t respec_delay_us = 0, SpecSchedule sched = BlockPipeline::Config{}.spec_schedule,
+          uint8_t acct_fold = BlockPipeline::Config{}.parallel_account_fold, uint8_t overlap = BlockPipeline::Config{}.witness_overlap)
         : tmp{tag} {
         db = tmp.open();
         auto ws = make_ws(1, evmc::bytes32{}, evmc::bytes32{});
@@ -2399,6 +2403,9 @@ struct TxRig {
         }
         pc.serial_meter = serial_meter;
         pc.spec_schedule = sched;
+        pc.parallel_account_fold = acct_fold;
+        pc.account_fold_min_updates = 0;
+        pc.witness_overlap = overlap;
         pc.reuse_fallback_every = fallback_every;
         pc.key_prefetch_threads = key_prefetch ? 2 : 0;
         pc.flat_cache_bytes = flat_bytes;
@@ -2453,12 +2460,15 @@ struct TxPair {
     //! `cached_fallback_every`: Config::reuse_fallback_every of the cached pipeline (test only; 0 = never). `respec_mode` and
     //! `reuse_mode`: those of the cached pipeline, the plain one having neither the re-speculation nor the reuse's shadow mode.
     //! `sched`: the speculative schedule (Config::spec_schedule) of both.
+    //! `acct_fold`, `overlap`: those of the cached pipeline (the account fold and the witness overlap: 0 off, 1 on, 2 alternate),
+    //! the plain one having neither.
     TxPair(size_t flat_bytes, bool key_prefetch, bool with_pool, uint32_t cached_fallback_every = 0, uint8_t respec_mode = 0,
            uint8_t reuse_mode = 2, bool respec_chain = true, uint32_t respec_delay_us = 0,
-           SpecSchedule sched = BlockPipeline::Config{}.spec_schedule)
+           SpecSchedule sched = BlockPipeline::Config{}.spec_schedule, uint8_t acct_fold = BlockPipeline::Config{}.parallel_account_fold,
+           uint8_t overlap = BlockPipeline::Config{}.witness_overlap)
         : plain{"tx_plain", 0, key_prefetch, with_pool, /*node_cache=*/false, /*serial_meter=*/false, 0, 0, 2, true, 0, sched},
           cached{"tx_cached", flat_bytes, key_prefetch, with_pool, /*node_cache=*/true, /*serial_meter=*/true, cached_fallback_every,
-                 respec_mode, reuse_mode, respec_chain, respec_delay_us, sched} {
+                 respec_mode, reuse_mode, respec_chain, respec_delay_us, sched, acct_fold, overlap} {
         for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
         for (const auto& s : signers) universe.push_back(s.address);
         for (uint64_t i = 0; i < 12; ++i) {
@@ -2928,4 +2938,280 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
     CHECK(p["respec_map_us"].get<uint64_t>() > 0);
     CHECK(p["ser_reexec_n"] == j["reuse"]["conflict"]);  // a second capture that held is no re-execution
     CHECK(p["ser_nocap_n"].get<uint64_t>() + j["reuse"]["ready"].get<uint64_t>() == txs.size());
+}
+
+// ---- the account fold on workers and the witness's first half beside the fold -----------------------------------------
+
+namespace {
+
+//! The node's --parallel-folds, a number the pipeline reads at every block, for the length of a test.
+struct FoldThreads {
+    explicit FoldThreads(unsigned n) : old{zilkworm::host::parallel_folds_setting().exchange(n)} {}
+    ~FoldThreads() { zilkworm::host::parallel_folds_setting().store(old); }
+    FoldThreads(const FoldThreads&) = delete;
+    FoldThreads& operator=(const FoldThreads&) = delete;
+    unsigned old;
+};
+
+std::vector<silkworm::Withdrawal> fund_all(const TxPair& pair) {
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    return fund;
+}
+
+}  // namespace
+
+TEST_CASE("BlockPipeline with the account fold on workers and the witness overlap: the same blocks, the same bytes",
+          "[node][flatcache][pipeline][account-fold][overlap]") {
+    // (account fold, overlap): each alone and both; every block is run on a plain pipeline too, and PairRun compares the state
+    // root, the witness bytes (the MFBD), the stored witness, the accounts and the header.
+    const auto modes = GENERATE(std::pair<uint8_t, uint8_t>{1, 0}, std::pair<uint8_t, uint8_t>{0, 1}, std::pair<uint8_t, uint8_t>{1, 1});
+    const auto sched = GENERATE(SpecSchedule::kStatic, SpecSchedule::kChains);
+    CAPTURE(modes.first, modes.second, sched);
+    const FoldThreads fold_threads{4};
+    TxPair pair{kAmple, /*key_prefetch=*/false, /*with_pool=*/false, /*cached_fallback_every=*/0, 0, 2, true, 0, sched, modes.first,
+                modes.second};
+    std::mt19937_64 rng{7};
+    pair.run(fund_all(pair), {});
+    // The funding block meets an empty trie: no branch root to split.
+    CHECK(pair.last.us.acct_fold_mode == (modes.first != 0 ? 2u : 0u));
+    CHECK(pair.last.us.acct_fold_parts == 0);
+    CHECK(pair.last.us.wit_overlap_mode == (modes.second != 0 ? 1u : 0u));
+    uint32_t split = 0;
+    for (int blk = 0; blk < 8; ++blk) {
+        pair.run({}, pair.random_txs(rng, 5 + rng() % 8));
+        const auto& us = pair.last.us;
+        INFO("block " << pair.number);
+        if (modes.first != 0) {
+            CHECK(us.acct_fold_mode == 1u);
+            CHECK(us.acct_fold_parts >= 1u);
+            CHECK(us.acct_fold_parts <= 16u);
+            ++split;
+        } else {
+            CHECK(us.acct_fold_mode == 0u);
+            CHECK(us.acct_fold_parts == 0u);
+        }
+        if (modes.second != 0) {
+            CHECK(us.wit_overlap_mode == 1u);
+            CHECK(us.wit_overlap_us > 0u);
+        } else {
+            CHECK(us.wit_overlap_mode == 0u);
+            CHECK(us.wit_overlap_us == 0u);
+        }
+    }
+    CHECK(split == (modes.first != 0 ? 8u : 0u));
+}
+
+TEST_CASE("BlockPipeline alternates the account fold on bit 3 and the witness overlap on bit 4 of the block number",
+          "[node][flatcache][pipeline][account-fold][overlap]") {
+    const FoldThreads fold_threads{3};
+    TxPair pair{kAmple, false, false, 0, 0, 2, true, 0, BlockPipeline::Config{}.spec_schedule, /*acct_fold=*/2, /*overlap=*/2};
+    std::mt19937_64 rng{8};
+    pair.run(fund_all(pair), {});
+    uint32_t acct_on = 0, acct_off = 0, wit_on = 0, wit_off = 0;
+    for (int blk = 0; blk < 40; ++blk) {
+        pair.run({}, pair.random_txs(rng, 4 + rng() % 5));
+        const auto n = pair.number;
+        const auto& us = pair.last.us;
+        INFO("block " << n);
+        if ((n & 8u) != 0) {
+            CHECK(us.acct_fold_mode == 1u);
+            CHECK(us.acct_fold_parts >= 1u);
+            ++acct_on;
+        } else {
+            CHECK(us.acct_fold_mode == 0u);
+            CHECK(us.acct_fold_parts == 0u);
+            ++acct_off;
+        }
+        if ((n & 16u) != 0) {
+            CHECK(us.wit_overlap_mode == 1u);
+            CHECK(us.wit_overlap_us > 0u);
+            ++wit_on;
+        } else {
+            CHECK(us.wit_overlap_mode == 0u);
+            CHECK(us.wit_overlap_us == 0u);
+            ++wit_off;
+        }
+    }
+    // 41 blocks (numbers 2 to 42) cross both bits both ways.
+    CHECK(acct_on > 10);
+    CHECK(acct_off > 10);
+    CHECK(wit_on > 5);
+    CHECK(wit_off > 10);
+}
+
+TEST_CASE("BlockPipeline: with no --parallel-folds the account fold has no workers and says so",
+          "[node][flatcache][pipeline][account-fold]") {
+    const FoldThreads fold_threads{0};
+    TxPair pair{kAmple, false, false, 0, 0, 2, true, 0, BlockPipeline::Config{}.spec_schedule, /*acct_fold=*/1, /*overlap=*/0};
+    std::mt19937_64 rng{9};
+    pair.run(fund_all(pair), {});
+    for (int blk = 0; blk < 3; ++blk) {
+        pair.run({}, pair.random_txs(rng, 6));
+        CHECK(pair.last.us.acct_fold_mode == 2u);  // on, and it ran on the engine thread
+        CHECK(pair.last.us.acct_fold_parts == 0u);
+    }
+}
+
+TEST_CASE("BlockPipeline: the witness overlap and the account fold across a fall-back, an invalid block and a failed re-run",
+          "[node][flatcache][pipeline][account-fold][overlap]") {
+    const FoldThreads fold_threads{4};
+    // The funding block is 2 and the block that falls back 3 (Config::reuse_fallback_every 3): its run has begun the witness's
+    // first half on a thread when the check hands it back, and the re-run has to find the recorder as it left it.
+    TxPair pair{kAmple, false, false, /*cached_fallback_every=*/3, 0, 2, true, 0, BlockPipeline::Config{}.spec_schedule, 1, 1};
+    std::mt19937_64 rng{10};
+    pair.run(fund_all(pair), {});
+    for (int blk = 0; blk < 4; ++blk) {
+        const auto txs = pair.random_txs(rng, 5 + rng() % 6);
+        const auto parent = pair.plain.header(pair.number);
+        const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));  // learns the root
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        const auto block_number = parent.number + 1;
+        INFO("block " << block_number);
+        // An invalid block first, on the cached pipeline: the answer is INVALID and its helper is gone with it.
+        const auto bad = pair.cached.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));
+        CHECK(bad.status == BlockPipeline::Outcome::Status::kInvalid);
+        CHECK(bad.validation_error == "state root mismatch");
+        const auto a = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, probe.state_root));
+        REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
+        const auto b = pair.cached.pipe->execute(make_tx_block(parent, {}, txs, probe.state_root));
+        REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+        CHECK(b.reuse_fallback == (block_number % 3 == 0));
+        CHECK(b.state_root == a.state_root);
+        CHECK(b.witness_bytes == a.witness_bytes);
+        CHECK(pair.cached.witness(block_number) == pair.plain.witness(block_number));
+        CHECK_FALSE(pair.cached.witness(block_number).empty());
+        CHECK(pair.cached.state(pair.universe) == pair.plain.state(pair.universe));
+        // The re-run of a block that fell back folds one after another, whatever the flag says; the overlap is on again.
+        if (b.reuse_fallback) {
+            CHECK(b.us.acct_fold_mode == 2u);
+            CHECK(b.us.acct_fold_parts == 0u);
+        } else {
+            CHECK(b.us.acct_fold_mode == 1u);
+        }
+        CHECK(b.us.wit_overlap_mode == 1u);
+        CHECK(b.us.wit_overlap_us > 0u);
+        ++pair.number;
+    }
+}
+
+TEST_CASE("The VALID line carries the account fold's and the witness overlap's figures after the witness's, us and majflt still last",
+          "[node][flatcache][pipeline][engine][account-fold][overlap]") {
+    const FoldThreads fold_threads{4};
+    TxPair pair{kAmple, false, false, 0, 0, 2, true, 0, BlockPipeline::Config{}.spec_schedule, /*acct_fold=*/1, /*overlap=*/1};
+    std::mt19937_64 rng{11};
+    pair.run(fund_all(pair), {});
+    pair.run({}, pair.random_txs(rng, 6));  // a block of the cached pipeline's own: the one under test is the next
+    const auto txs = pair.random_txs(rng, 8);
+    const auto parent = pair.plain.header(pair.number);
+    const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));  // learns the root
+    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+    const silkworm::Block block = make_tx_block(parent, {}, txs, probe.state_root);
+
+    EngineApi api{*pair.cached.pipe, *pair.cached.db, pair.cached.chain};
+    std::string reply, log;
+    {
+        CoutCapture capture;
+        reply = api.handle(new_payload_request(block).dump());
+        log = capture.text();
+    }
+    INFO("reply " << reply << "\nlog " << log);
+    REQUIRE(nlohmann::json::parse(reply)["result"]["status"] == "VALID");
+    std::string line;
+    std::istringstream lines{log};
+    for (std::string l; std::getline(lines, l);) {
+        if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) line = l;
+    }
+    REQUIRE_FALSE(line.empty());
+    const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
+    auto keys_of = [](const nlohmann::ordered_json& o) {
+        std::vector<std::string> keys;
+        for (auto it = o.begin(); it != o.end(); ++it) keys.push_back(it.key());
+        return keys;
+    };
+    const auto top = keys_of(j);
+    REQUIRE(top.size() >= 2);
+    CHECK(top[top.size() - 2] == "us");
+    CHECK(top.back() == "majflt");
+    CHECK(keys_of(j["us"]).back() == "parts");
+    const auto parts = keys_of(j["us"]["parts"]);
+    // After "wit_assemble", in this order, and before the tail's "release".
+    const std::vector<std::string> mine{"acct_fold_mode", "acct_fold_parts", "wit_overlap_mode", "wit_overlap_us"};
+    const auto at = std::find(parts.begin(), parts.end(), "acct_fold_mode");
+    REQUIRE(at != parts.end());
+    REQUIRE(parts.end() - at >= 5);
+    CHECK(std::vector<std::string>(at, at + 4) == mine);
+    CHECK(*(at - 1) == "wit_assemble");
+    CHECK(*(at + 4) == "release");
+    for (const auto& k : parts) CHECK(std::count(parts.begin(), parts.end(), k) == 1);
+    const auto& p = j["us"]["parts"];
+    for (const auto& k : mine) CHECK(p[k].is_number_unsigned());
+    CHECK(p["acct_fold_mode"] == 1);
+    CHECK(p["acct_fold_parts"].get<uint64_t>() >= 1);
+    CHECK(p["wit_overlap_mode"] == 1);
+    CHECK(p["wit_overlap_us"].get<uint64_t>() > 0);
+}
+
+TEST_CASE("BlockPipeline answers INVALID for a block that names another root with the account fold on: the serial fold decides",
+          "[node][flatcache][pipeline][account-fold]") {
+    // No reuse and no caches: nothing else in the pipeline makes a block run again before a verdict. The split's root is compared
+    // with the header's before any of it is applied, so a block that names another root is decided by the serial fold inside the
+    // check, and is answered by the run that executed it -- not by a second one, which only a storage fold on workers (none
+    // here) or a cache would bring.
+    const FoldThreads fold_threads{4};
+    TxRig rig{"acct_invalid", 0, false, false, /*node_cache=*/false, /*serial_meter=*/false, 0, 0, /*reuse_mode=*/0, true, 0,
+              BlockPipeline::Config{}.spec_schedule, /*acct_fold=*/1, /*overlap=*/1};
+    std::vector<Signer> signers;
+    for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
+    const auto run_valid = [&](std::vector<silkworm::Withdrawal> w, std::vector<silkworm::Transaction> txs) {
+        const auto parent = rig.header(rig.pipe->head().number);
+        const auto probe = rig.pipe->execute(make_tx_block(parent, w, txs, evmc::bytes32{}));
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        const auto o = rig.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+        return o;
+    };
+    run_valid(fund, {});
+    std::vector<uint64_t> nonces(signers.size(), 0);
+    std::vector<silkworm::Transaction> txs;
+    for (uint64_t k = 0; k < 8; ++k) {
+        const size_t sdr = k % signers.size();
+        txs.push_back(transfer(signers[sdr], nonces[sdr]++, addr(600 + k), 1 + k));
+    }
+    // The block as it is: its account fold is split.
+    const auto good = run_valid({}, txs);
+    CHECK(good.us.acct_fold_mode == 1u);
+    CHECK(good.us.acct_fold_parts >= 1u);
+    // The same kind of block with a state root that is not its own: INVALID, answered by the run that executed it.
+    std::vector<silkworm::Transaction> more;
+    for (uint64_t k = 0; k < 8; ++k) {
+        const size_t sdr = k % signers.size();
+        more.push_back(transfer(signers[sdr], nonces[sdr]++, addr(700 + k), 1 + k));
+    }
+    const auto parent = rig.header(rig.pipe->head().number);
+    const auto probe = rig.pipe->execute(make_tx_block(parent, {}, more, evmc::bytes32{}));  // learns the root
+    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+    evmc::bytes32 wrong = probe.state_root;
+    wrong.bytes[5] ^= 0x42;
+    std::string log;
+    BlockPipeline::Outcome bad;
+    // (the ancestors the previous block left in the cache would have the block run again first, for their own sake)
+    rig.pipe->ancestor_cache_for_test().clear();
+    {
+        CoutCapture capture;
+        bad = rig.pipe->execute(make_tx_block(parent, {}, more, wrong));
+        log = capture.text();
+    }
+    INFO(log);
+    CHECK(bad.status == BlockPipeline::Outcome::Status::kInvalid);
+    CHECK(bad.validation_error == "state root mismatch");
+    CHECK_FALSE(bad.reuse_fallback);
+    CHECK(bad.state_root == probe.state_root);  // what the serial fold found is the block's true root
+    CHECK(log.find("state root (parallel folds)") == std::string::npos);
+    // and the node goes on: the same block with its own root is valid, and its account fold is split
+    const auto again = rig.pipe->execute(make_tx_block(parent, {}, more, probe.state_root));
+    CHECK(again.status == BlockPipeline::Outcome::Status::kValid);
+    CHECK(again.us.acct_fold_mode == 1u);
 }

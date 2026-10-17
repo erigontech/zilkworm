@@ -38,6 +38,20 @@
 //
 // Behind a flag (--parallel-folds N), off by default; check() does nothing different
 // unless RootChecker::set_parallel_folds() was given a ParallelFolds.
+//
+// THE ACCOUNT TRIE (--parallel-account-fold, below the storage folds in this file). The fold
+// that follows them -- the account trie, from the previous root, ~4 ms of the engine thread's
+// time at the median -- is split over the root's children and folded on the same workers.
+// run_account_fold() has the argument for why that gives the serial fold's root, rows and
+// witness; in short, a fold of sorted updates is a walk down the trie in key order, the 16
+// subtries under a branch root do not see each other, and what does see all of them -- the
+// root -- is rebuilt by the merge from what each part left in it. It is used only where that
+// holds without a condition: a root that is a branch, and a block that deletes no account.
+// Anything else, or a part that fails, is folded serially as before. And before anything of
+// the parts is applied the root they give is compared with the one the block names (check()
+// passes the header's): a block whose root is not its own -- the only kind answered INVALID,
+// and what a bug in the split would look like on a good one -- is folded serially, which then
+// decides.
 
 #pragma once
 
@@ -47,6 +61,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include <evmc/evmc.hpp>
@@ -67,6 +82,15 @@ namespace silkworm::cmd::state_transition {
 //! 128 leaves a margin; a mainnet block has thousands.
 inline constexpr size_t kParallelFoldMinUpdates = 128;
 
+//! Account updates in a block (leaves of the account trie to fold, read-only proofs included) below which its
+//! account fold stays on the calling thread. Measured with 8 workers on 8 efficiency cores over a trie of 400,000
+//! accounts, the serial fold costs ~4.7 us an update (16 updates: 0.09 ms; 32: 0.18; 64: 0.37; 96: 0.51) and the split
+//! (the pool awake) is already faster at 16 (0.07 ms) and 3x at 96 (0.18); with the pool's threads asleep and the caches
+//! cold (a 100 ms pause before each fold, as the node has 12 s) it is 0.28 ms against 0.19 at 32 updates, 0.50 against 0.29
+//! at 64 and 0.71 against 0.34 at 96. Break-even is below 32; 96 leaves a margin that a block this small has no use for. A
+//! mainnet block has ~650.
+inline constexpr size_t kParallelAccountFoldMinUpdates = 96;
+
 //! Where the storage folds of a check() may run besides the calling thread. dev/ cannot
 //! see node/ (tools/lint/check_layering.sh), so the pool and the database arrive as
 //! callables.
@@ -86,6 +110,11 @@ struct ParallelFolds {
     std::function<std::unique_ptr<::zilkworm::HostBackend>()> open_backend;
     //! The recorder the checked DirectState was attached to; DirectState keeps it private.
     ::zilkworm::WitnessSink* recorder{nullptr};
+    //! --parallel-account-fold, for this check: also fold the account trie on the workers (run_account_fold). The
+    //! workers are the ones above: `threads` of them, `run`, `open_backend`.
+    bool account_fold{false};
+    //! Fewer account updates than this in the block and its account fold stays on the calling thread.
+    size_t account_min_updates{kParallelAccountFoldMinUpdates};
 };
 
 //! What the parallel folds did in one check, for the node's log and for tests.
@@ -99,6 +128,27 @@ struct FoldStats {
     uint64_t path_hits{0};  //!< nodes the used workers read by position: DirectState's own counter never sees them
     uint32_t run_us{0};    //!< the workers' wall time, or the folds' when they ran here
     uint32_t merge_us{0};  //!< the merge, including any fold that ran here
+    //! The account trie's fold (run_account_fold). `acct_parts` is the number of subtries of the root folded by
+    //! workers, 0 when the fold ran on the calling thread, and then `acct_why` says why (AccountFoldWhy). The
+    //! workers' node reads are in `path_hits` above, as the storage folds' are.
+    uint32_t acct_parts{0};
+    uint32_t acct_workers{0};   //!< workers that took part
+    uint32_t acct_updates{0};   //!< account updates in the fold
+    uint32_t acct_run_us{0};    //!< the workers' wall time
+    uint32_t acct_merge_us{0};  //!< the merge: the sink, the recorder, the root
+    uint8_t acct_why{0};        //!< AccountFoldWhy; 0 when the fold ran on workers or was not asked for
+};
+
+//! Why an account fold that was asked for ran on the calling thread (FoldStats::acct_why).
+enum class AccountFoldWhy : uint8_t {
+    kNone = 0,
+    kSmall,      //!< fewer updates than ParallelFolds::account_min_updates
+    kNoWorkers,  //!< no threads, no backend, no recorder, a state that is not host-backed, or a sink that cannot fork
+    kRoot,       //!< the root is not a branch with two children and no value (a leaf, an extension, empty, a missing node)
+    kDeletion,   //!< an account is deleted in the block: a branch can lose children, and then fold in a different shape
+    kOrder,      //!< the updates are not sorted by key, or one is not a 64-nibble key
+    kPart,       //!< a part failed or was not clean: its work is thrown away and the whole fold runs here
+    kMismatch,   //!< the parts' root is not the one the block names: nothing of them is used, the serial fold decides
 };
 
 //! The folds of one check(), collected by its walk and run by finish().
@@ -144,6 +194,67 @@ class DeferredFolds {
     explicit DeferredFolds(std::unique_ptr<Impl> m);
     std::unique_ptr<Impl> m_;
 };
+
+//! What an account fold that ran on workers hands back, to be what GridMPT::calc_root_from_updates would have
+//! returned and counted.
+struct AccountFoldOut {
+    evmc::bytes32 root{};
+    unsigned missing_nodes{0};
+    uint64_t path_checks{0}, path_walk_bad{0}, path_consumed_drift{0};
+};
+
+//! The account trie's fold on the workers of `cfg`, if it can be, and with the serial fold's every effect:
+//! the root, the rows and unlinks put into `sink` and their order, the nodes noted into the recorder, and the
+//! path counters. `trie` is the account trie's GridMPT, built on `prev_root` and given no update yet (its
+//! construction read the root, as the serial fold's does, and that is the only read the calling thread makes);
+//! `updates` are sorted by key. `expected_root`, if not null, is the root the block names: the parts' root must be
+//! it, or none of their work is used (AccountFoldWhy::kMismatch). Returns true when it did, with `out` and `stats`
+//! filled in. Returns false when it did not, and then it has touched nothing -- not `sink`, not the recorder, not
+//! `trie` -- so the caller folds serially as it always did; `stats.acct_why` says why.
+//!
+//! WHY THE SPLIT GIVES THE SERIAL FOLD'S RESULT.
+//!  1. GridMPT folds sorted updates in one pass down the trie, a stack of lines from the root to the key it is
+//!     at. The 16 children of a branch root are the 16 first nibbles of the keys, and the sorted updates are 16
+//!     runs of them, in order. A line of the stack that is below the root belongs to the run of the update that
+//!     opened it; nothing in a run reads or writes a line of another run (a seek folds the lines of the run it
+//!     leaves, up to but not including the child of the root, which stays until the end; the stack indexes are
+//!     only offsets of one another). So the lines, the nodes read, and the rows and unlinks a run produces
+//!     are a function of that run, the root's slot for it, and the trie below that slot -- what a GridMPT started
+//!     on the same root and given only that run does, and a part is exactly that.
+//!  2. The order of the rows. Folding the lines of a run below its child of the root happens when the walk leaves
+//!     the run (a part: before it ends); folding the child of the root, which writes its row and unlinks the ref it
+//!     replaced, happens in the closing loop, last run first (a part: its own closing loop, the same row). So the
+//!     serial order is: the runs' rows below the child, run after run; then the children of the root, last run
+//!     first; then the root, written once if no run changed anything and twice if one did (the fold of the root
+//!     and the closing encode). PartSink holds each part's rows of the children of the root apart, and the merge
+//!     writes them in that order.
+//!  3. The root. What the serial walk does with the root is to set the slot of each run's child to the ref that
+//!     fold gave it, in the closing loop, and then to fold the root: nothing else changes it -- UNLESS a branch
+//!     loses children, because then a fold takes a different shape (a branch with one child left becomes an
+//!     extension and merges into its child, an empty one is deleted from its parent, and the order of the runs
+//!     decides when each of these happens; the root itself can become a leaf or an extension, or the trie empty).
+//!     That is why a block that deletes an account (a leaf update that carries the delete mark) is not split, and
+//!     neither is a root that is not a branch of two children or more: with only inserts and changes no branch
+//!     ever has fewer children than it began with, none of that can happen, in a subtrie or across them, and
+//!     the root is the pre-state's with some slots replaced. The merge builds exactly that and encodes it with
+//!     the encoder the fold uses.
+//!  4. Bookkeeping that is per walk and so cannot be just added up is made to come out as one walk's: each part
+//!     reads the root and folds it, which one walk does once. The merge takes the parts' reads of the root off the
+//!     read count (the calling thread's own read, in building `trie`, stands for the walk's) and all but one of
+//!     their folds of the root off the path checks (the merge's own fold of it, not counted, stands for that one);
+//!     every other counter is a sum.
+//! A part whose result is not clean (it failed, a node came by the hash table or from a stale position, a
+//! thread could not read, an exception, a row where the shape above does not have one) throws all the parts
+//! away: the serial fold then runs, and whatever it reads, says and counts is the serial pass's own.
+//!  5. The check against the block's own root. The merged root is computed before anything is written anywhere,
+//!     and compared with `expected_root`. A good block's matches; a block whose root is not its own (it is going to
+//!     be answered INVALID) or a split that gave a wrong root for a good one does not, and then the parts are
+//!     dropped like an unclean one's and the serial fold runs against the real state and sink. So the verdict on
+//!     a block is never that of the split alone, and the pipeline needs no second run of the block for it.
+bool run_account_fold(::zilkworm::DirectState& state, ::zilkworm::NodeSink* sink, const ParallelFolds& cfg,
+                      const ::zilkworm::GridMPT<true>& trie, const evmc::bytes32& prev_root,
+                      const evmc::bytes32* expected_root, std::span<const ::zilkworm::TrieNodeFlat> updates,
+                      FoldStats& stats, AccountFoldOut& out);
 
 }  // namespace silkworm::cmd::state_transition
 

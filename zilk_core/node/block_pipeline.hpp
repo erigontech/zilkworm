@@ -20,6 +20,7 @@
 #include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/core/types/block.hpp>
+#include <zilk_core/dev/parallel_folds.hpp>
 #include <zilk_core/node/ancestor_cache.hpp>
 #include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/node/flat_cache.hpp>
@@ -52,6 +53,16 @@ enum class SpecSchedule : uint8_t {
 //! Whether block `number` is speculated with sender chains under `s`.
 constexpr bool spec_uses_chains(SpecSchedule s, uint64_t number) noexcept {
     return s == SpecSchedule::kChains || (s == SpecSchedule::kAlternate && (number & 2u) != 0);
+}
+
+//! The bits of the block number that the node's A/B flags alternate on, so that every pair of them is seen in one run:
+//! --warm-shared bit 0, --spec-schedule bit 1, --respec bit 2, --parallel-account-fold bit 3, --witness-overlap bit 4.
+inline constexpr uint64_t kParallelAccountFoldBit = 8;
+inline constexpr uint64_t kWitnessOverlapBit = 16;
+
+//! Whether block `number` runs a feature set to `mode` (0 off, 1 on, 2 alternate: on for the blocks whose number has `bit` set).
+constexpr bool ab_mode_on(uint8_t mode, uint64_t number, uint64_t bit) noexcept {
+    return mode == 1 || (mode == 2 && (number & bit) != 0);
 }
 
 class BlockPipeline {
@@ -186,6 +197,21 @@ class BlockPipeline {
                          late{0}, fed{0}, dead{0}, map_us{0}, wait_us{0}, check_us{0};
             } respec;
             uint32_t wit_encode{0}, wit_assemble{0};  //!< witness: the genesis and block RLP; the assembler
+            //! The account trie's fold on the helper pool (Config::parallel_account_fold; dev/parallel_folds.hpp), in "parts"
+            //! on the VALID line after "wit_assemble" and in none of the sums. acct_fold_mode: 0 off for this block, 1 on and
+            //! the fold ran on the workers, 2 on and it ran on the engine thread (a block with too few account updates, an
+            //! account deleted, a root that is not a branch, no --parallel-folds, or a part that failed and was folded again),
+            //! 3 on and the workers' root was not the block's own, so the serial fold ran (never to be seen on a valid block:
+            //! the split was wrong; the block is answered by the serial fold all the same);
+            //! acct_fold_parts: the subtries of the root folded by workers (up to 16), 0 when the fold ran on the engine thread.
+            uint32_t acct_fold_mode{0}, acct_fold_parts{0};
+            //! The first half of the witness beside the fold (Config::witness_overlap; bundle_assembler.hpp PendingWitness).
+            //! wit_overlap_mode: 0 off for this block, 1 on and a helper thread built it, 2 on and it was built in the
+            //! witness stage (no thread could be made, or the recorder's read set had grown since the helper began);
+            //! wit_overlap_us: how long it took on the helper (the genesis and block RLP, the code store, the pre-state and the
+            //! ancestors), 0 when no helper ran. It is inside the root stretch, not added to any sum: what is left in
+            //! "witness" is the node store and the envelope.
+            uint32_t wit_overlap_mode{0}, wit_overlap_us{0};
             //! tail: releasing the snapshot; the head and the staged witness; starting the commit thread.
             uint32_t release{0}, stage{0}, commit{0};
             uint32_t probe{0};  //!< the major-fault samples themselves, inside the stretches around them
@@ -551,6 +577,21 @@ class BlockPipeline {
         //! reads, which ride the VALID line as "ser_*" in "us"."parts". A handful of clock reads per transaction (the
         //! line says what a mark costs: ser_mark_ns), on by default; off, the serial pass reads no clock for it.
         bool serial_meter{true};
+        //! The account trie's fold on the helper pool, split over the root's children (--parallel-account-fold; the argument
+        //! is in dev/parallel_folds.hpp): 0 off, 1 on, 2 alternate: on for the blocks whose number has bit 3 set, so that one
+        //! run measures both under the same drive (bits 0, 1 and 2 are the warming's, the sender-chain schedule's and the
+        //! re-speculation's). It rides the workers of --parallel-folds (parallel_folds_setting): without them it does nothing
+        //! (acct_fold_mode 2 on the VALID line). The root, the rows and their order, the unlinks, the nodes the witness
+        //! gets and every counter are the serial fold's; a block it cannot split that way (a deleted account, a root that
+        //! is not a branch, too few updates) is folded on the engine thread as before.
+        uint8_t parallel_account_fold{0};
+        //! With it: fewer account updates than this in a block and its account fold stays on the engine thread (not a flag of
+        //! the node; the tests set it to 0 so that small blocks are split too).
+        size_t account_fold_min_updates{::silkworm::cmd::state_transition::kParallelAccountFoldMinUpdates};
+        //! The witness's first half -- the code store, the pre-state, the ancestors and the two RLPs, which need no trie
+        //! node -- on a helper thread from the end of the serial pass, beside the root check (--witness-overlap): 0 off, 1 on,
+        //! 2 alternate: on for the blocks whose number has bit 4 set. The MFBD is the same bytes either way.
+        uint8_t witness_overlap{0};
     };
 
     BlockPipeline(HostDb& db, Config cfg);

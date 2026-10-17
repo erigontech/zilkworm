@@ -600,10 +600,28 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     acc_trie.set_node_sink(node_sink_);
     acc_trie.set_trie_label("account");
 #endif
-    auto new_root = acc_trie.calc_root_from_updates({acc_updates.data(), acc_updates.size()});
 #ifdef HOST_EXEC
+    // --parallel-account-fold: the fold split over the root's children, on the workers of --parallel-folds, when
+    // run_account_fold can (a branch root, no deleted account, enough updates) and the root it gives is the one the
+    // header names; the serial fold otherwise, as ever, so that a block whose root is not its own is decided by it.
+    // `acc_trie` has read the root either way, and the parts' own counters are added below beside its.
+    AccountFoldOut on_workers;
+    if (parallel_ != nullptr && parallel_->account_fold) acc_trie.read_root();  // root_view() needs the root line
+    const bool split = parallel_ != nullptr && parallel_->account_fold &&
+                       run_account_fold(direct_state, node_sink_, *parallel_, acc_trie, prev_root, &header.state_root,
+                                        {acc_updates.data(), acc_updates.size()}, out.folds, on_workers);
+    const auto new_root = split ? on_workers.root
+                                : acc_trie.calc_root_from_updates({acc_updates.data(), acc_updates.size()});
+    if (split) {
+        out.missing_nodes += on_workers.missing_nodes;
+        out.path_checks += on_workers.path_checks;
+        out.path_walk_bad += on_workers.path_walk_bad;
+        out.path_consumed_drift += on_workers.path_consumed_drift;
+    }
     out.account_ms = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t_acc0).count());
+#else
+    auto new_root = acc_trie.calc_root_from_updates({acc_updates.data(), acc_updates.size()});
 #endif
     out.missing_nodes += acc_trie.missing_count();
 #ifdef HOST_EXEC

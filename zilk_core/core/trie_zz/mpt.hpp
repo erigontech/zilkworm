@@ -642,6 +642,53 @@ class GridMPT {
 
     const PathStats& path_stats() const noexcept { return path_stats_; }
 
+    //! The root line as it is now, copied out. --parallel-account-fold (dev/parallel_folds.cpp) splits the fold of
+    //! the account trie over the root's children and asks for it twice: of the root as unfolded (is it a branch,
+    //! which slots are taken) and of each part's root after its fold (what slot it set and whether it changed
+    //! anything). A pure reader: no layout change, nothing the fold itself runs.
+    struct RootView {
+        bool present{false};         //!< the grid has a root line
+        bool branch{false};          //!< ...and it is a branch
+        bool modified{false};        //!< a fold has changed it
+        bool has_value{false};       //!< the branch carries a value of its own (never, in a trie of equal-length keys)
+        uint16_t mask{0};            //!< the occupied slots
+        std::array<uint8_t, 16> len{};  //!< per slot, as BranchNode::child_len: 0 empty, 32 a hash, else an embedded node
+        std::array<bytes32, 16> ref{};  //!< per slot: the 32 bytes of a hash, or the embedded node's RLP
+    };
+    //! Reads and unfolds the root now. zilkworm reads it lazily, at a walk's start (root_pending_); the
+    //! account-fold split inspects the root line (root_view()) before any walk, as the constructor once read it.
+    //! No keccak-prefix snapshot: the host reads its nodes from the store, which takes none.
+    void read_root() {
+        if (!root_pending_) return;
+        root_pending_ = false;
+        snap_ = false;
+        init_from_root(prev_root_, kprefix::kNoSlot);
+    }
+    RootView root_view() const noexcept {
+        RootView v;
+        if (grid_.empty()) return v;
+        const GridLine& r = grid_[0];
+        v.present = true;
+        v.modified = r.modified;
+        if (r.kind != kBranch) return v;
+        v.branch = true;
+        v.has_value = !r.branch.value.empty();
+        v.mask = r.branch.mask;
+        for (unsigned i = 0; i < 16; ++i) {
+            const uint8_t n = r.branch.child_len[i];
+            v.len[i] = n;
+            if (n == 0) continue;
+            if (n == 32) {
+                // As child_hash_at: an unfolded node points at the source RLP and leaves child[] stale.
+                const uint8_t* src = r.branch.child_ptr[i] != nullptr ? r.branch.child_ptr[i] : r.branch.child[i].bytes;
+                std::memcpy(v.ref[i].bytes, src, 32);
+            } else {
+                std::memcpy(v.ref[i].bytes, r.branch.child[i].bytes, n);
+            }
+        }
+        return v;
+    }
+
     void set_node_sink(NodeSink* s) noexcept { node_sink_ = s; }
     NodeSink* node_sink() const noexcept { return node_sink_; }
 

@@ -22,8 +22,10 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <zilk_core/core/rlp/encode.hpp>
@@ -1516,8 +1518,13 @@ struct PfRun {
 //! everything the pipeline does after the check: the write set, the undo record, and the
 //! witness the recorder yields. The read transaction is gone when it returns, so another
 //! run can open its own.
+//! `known_root`: the block's state root as the payload carries it, which the header names when it is checked (the account fold
+//! is used only for a block that names the root it finds) and, with `overlap`, which the witness's first half (PendingWitness,
+//! --witness-overlap) is started with -- before the check, as the pipeline starts it, so that it runs beside the fold.
+//! Without it the header names none, as for a block whose root is not known yet: the check says what it found.
 void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const std::vector<PfOp>& ops,
-                  const ParallelFolds* pf, const prefetch::NodeCache* cache, PfRun& r) {
+                  const ParallelFolds* pf, const prefetch::NodeCache* cache, PfRun& r,
+                  const evmc::bytes32* known_root = nullptr, bool overlap = false) {
     r.blob = DirectState::build_blob_from_accounts({}, {}, {});
     r.s = std::make_unique<DirectState>(std::span<uint8_t>{r.blob.data(), r.blob.size()});
     REQUIRE(r.s->sanitize());
@@ -1531,6 +1538,20 @@ void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const
 
     r.block = header_at(n, {});
     r.block.parent_hash = parent.hash();
+    if (known_root != nullptr) r.block.state_root = *known_root;
+    silkworm::Block blk{};
+    const std::vector<BlockHeader> ancestors{parent};
+    std::optional<PendingWitness> pending;
+    if (overlap) {
+        REQUIRE(known_root != nullptr);
+        blk.header = r.block;
+        pending.emplace(r.rec, ancestors, "Mainnet", [&blk](Bytes& genesis_rlp, Bytes& block_rlp) {
+            silkworm::Block gen{};
+            gen.header = header_at(0, silkworm::kEmptyRoot);
+            silkworm::rlp::encode(genesis_rlp, gen);
+            silkworm::rlp::encode(block_rlp, blk);
+        });
+    }
     RootChecker rc{*r.s};
     rc.set_node_sink(&r.sink);
     rc.retain_journal(true);
@@ -1549,16 +1570,20 @@ void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const
     r.ws = collect_write_set(*r.s, r.sink, rc.computed_storage_roots(), r.block, EVMC_PRAGUE);
     r.ws.undo = project_undo(r.rec, r.ws);
 
-    silkworm::Block blk{};
-    blk.header = r.block;
-    Bytes block_rlp;
-    silkworm::rlp::encode(block_rlp, blk);
-    silkworm::Block gen{};
-    gen.header = header_at(0, silkworm::kEmptyRoot);
-    Bytes genesis_rlp;
-    silkworm::rlp::encode(genesis_rlp, gen);
-    auto built = assemble_from_recorder(r.rec, silkworm::ByteView{block_rlp}, silkworm::ByteView{genesis_rlp},
-                                        {parent}, "Mainnet");
+    Result<Bytes> built = std::unexpected(Error::kBadPayload);
+    if (pending) {
+        built = pending->finish();
+    } else {
+        blk.header = r.block;
+        Bytes block_rlp;
+        silkworm::rlp::encode(block_rlp, blk);
+        silkworm::Block gen{};
+        gen.header = header_at(0, silkworm::kEmptyRoot);
+        Bytes genesis_rlp;
+        silkworm::rlp::encode(genesis_rlp, gen);
+        built = assemble_from_recorder(r.rec, silkworm::ByteView{block_rlp}, silkworm::ByteView{genesis_rlp},
+                                       ancestors, "Mainnet");
+    }
     REQUIRE(built.has_value());
     r.witness = std::move(*built);
     rt->abort();
@@ -1628,6 +1653,22 @@ void pf_expect_same(const PfRun& a, const PfRun& b) {
     CHECK(a.ws.nodes_unlink == b.ws.nodes_unlink);
     CHECK(a.ws.undo.accounts == b.ws.undo.accounts);
     CHECK(a.ws.undo.storage == b.ws.undo.storage);
+    // What commit_block is handed, the rows of the trie as the write set carries them (the sink's, in the sink's order) and
+    // the block's identity.
+    REQUIRE(a.ws.nodes_put.size() == b.ws.nodes_put.size());
+    {
+        bool same = true;
+        for (size_t i = 0; i < a.ws.nodes_put.size(); ++i) {
+            const auto& x = a.ws.nodes_put[i];
+            const auto& y = b.ws.nodes_put[i];
+            same = same && x.owner == y.owner && x.hash == y.hash && x.rlp == y.rlp && x.path_len == y.path_len &&
+                   x.path == y.path;
+        }
+        CHECK(same);
+    }
+    CHECK(a.ws.number == b.ws.number);
+    CHECK(a.ws.block_hash == b.ws.block_hash);
+    CHECK(a.ws.state_root == b.ws.state_root);
     // The witness, byte for byte.
     {
         const bool same = a.witness == b.witness;
@@ -1686,6 +1727,8 @@ class PfFaulty final : public ::zilkworm::HostBackend {
 struct PfTotals {
     uint32_t parallel{0}, redo{0}, inlined{0}, tasks{0}, blocks_parallel{0}, workers_max{0};
     size_t puts{0}, nodes{0}, wit_bytes{0};
+    //! The account fold (--parallel-account-fold): blocks it was split in, the parts of them, and blocks it ran serially.
+    uint32_t acct_split{0}, acct_parts{0}, acct_declined{0};
 };
 
 struct PfCfg {
@@ -1702,11 +1745,155 @@ struct PfCfg {
     bool no_hash_nodes{false};
     bool expect_clean{true};    //! compare everything, counters too
     bool expect_workers{true};  //! every fold was done by a worker
+    //! Also fold the account trie on the workers (ParallelFolds::account_fold), from this many updates on.
+    bool account_fold{false};
+    size_t acct_min_updates{0};
+    //! With it on, every block after the first (which meets an empty trie) has the updates and the root to be split, and
+    //! must have been: a decline would pass every comparison, being the serial fold.
+    bool expect_acct_split{false};
+    //! Also build every block's witness with its first half beside the check (PendingWitness): once beside the serial folds,
+    //! and once beside the parallel ones, which note their nodes into the recorder from the thread that runs the check.
+    bool overlap{false};
+    //! Keep a second database: the parallel runs read it and commit THEIR write sets to it, where the serial runs read and commit to
+    //! the first, block after block; at the end the two are compared row for row (pf_expect_same_db).
+    bool two_dbs{false};
+    //! The parallel runs are told the block's state root is NOT the one the serial run found (one bit off): the account fold,
+    //! which is used only for a block that names the root it finds, must decline every block that would have split, say why
+    //! (kMismatch), and everything else must be the serial run's (the check fails, as it does for a block that is INVALID).
+    //! Not with `overlap`: the witness carries the header.
+    bool wrong_root{false};
 };
+
+//! What the blocks of a chain wrote: the positions of the trie rows, and the hashes of the rows put and of those unlinked.
+struct PfWritten {
+    std::set<std::pair<std::string, std::string>> positions;  //!< (owner, the path's nibbles)
+    std::set<std::string> hashes;
+    void add(const PfRun& r) {
+        for (const auto& p : r.puts) {
+            positions.emplace(std::string{reinterpret_cast<const char*>(p.owner.bytes), 32},
+                              std::string{reinterpret_cast<const char*>(p.path.data()), p.path_len});
+            hashes.emplace(reinterpret_cast<const char*>(p.hash.bytes), 32);
+        }
+        for (const auto& h : r.unlinks) hashes.emplace(reinterpret_cast<const char*>(h.bytes), 32);
+    }
+};
+
+//! Two databases that were fed the same blocks, the first the serial runs' write sets and the second the parallel runs', held to
+//! each other row for row. The trie rows at every position any block wrote (the hash and the RLP stored there), the hash-keyed rows
+//! and their reference counts, the flat accounts and slots, per block the undo record, the header, the witness and the canonical
+//! hash, the chain pointers, and the number of rows of every table: a row that one has and the other does not is in no position
+//! above and shows in the counts, and a table that grew differently shows there too. (Not the pages: a reader that is open while a
+//! block commits decides which pages the writer may reuse, and the workers' readers are not the serial run's.)
+void pf_expect_same_db(const HostDb& a, const HostDb& b, const PfWritten& w, uint64_t blocks) {
+    auto ra = a.begin_read();
+    auto rb = b.begin_read();
+    REQUIRE(ra.has_value());
+    REQUIRE(rb.has_value());
+    size_t rows = 0, bad = 0;
+    for (const auto& [owner_s, path_s] : w.positions) {
+        evmc::bytes32 owner{};
+        std::memcpy(owner.bytes, owner_s.data(), 32);
+        const std::span<const uint8_t> path{reinterpret_cast<const uint8_t*>(path_s.data()), path_s.size()};
+        const auto x = a.get_node_at(*ra, owner, path);
+        const auto y = b.get_node_at(*rb, owner, path);
+        if (x.has_value() != y.has_value()) {
+            ++bad;
+            continue;
+        }
+        if (!x) continue;
+        ++rows;
+        if (!(x->first == y->first && x->second == y->second)) ++bad;
+    }
+    CHECK(bad == 0);
+    CHECK(rows > 0);
+    size_t hbad = 0;
+    for (const auto& h_s : w.hashes) {
+        evmc::bytes32 h{};
+        std::memcpy(h.bytes, h_s.data(), 32);
+        const auto x = a.get_node(*ra, h);
+        const auto y = b.get_node(*rb, h);
+        if (x.has_value() != y.has_value() || (x && !(*x == *y))) ++hbad;
+        const auto cx = a.node_refcount(*ra, h);
+        const auto cy = b.node_refcount(*rb, h);
+        if (cx.has_value() != cy.has_value() || (cx && *cx != *cy)) ++hbad;
+    }
+    CHECK(hbad == 0);
+    {
+        std::vector<std::pair<evmc::address, AccountRow>> xa, ya;
+        REQUIRE(a.for_each_account(*ra, [&](const evmc::address& ad, const AccountRow& r) {
+                     xa.emplace_back(ad, r);
+                     return true;
+                 }).has_value());
+        REQUIRE(b.for_each_account(*rb, [&](const evmc::address& ad, const AccountRow& r) {
+                     ya.emplace_back(ad, r);
+                     return true;
+                 }).has_value());
+        const bool same_accounts = xa == ya;
+        CHECK(same_accounts);
+        CHECK(!xa.empty());
+        std::vector<std::tuple<evmc::address, evmc::bytes32, evmc::bytes32>> xs, ys;
+        REQUIRE(a.for_each_storage(*ra, [&](const evmc::address& ad, const evmc::bytes32& k, const evmc::bytes32& v) {
+                     xs.emplace_back(ad, k, v);
+                     return true;
+                 }).has_value());
+        REQUIRE(b.for_each_storage(*rb, [&](const evmc::address& ad, const evmc::bytes32& k, const evmc::bytes32& v) {
+                     ys.emplace_back(ad, k, v);
+                     return true;
+                 }).has_value());
+        const bool same_slots = xs == ys;
+        CHECK(same_slots);
+    }
+    for (uint64_t n = 1; n <= blocks; ++n) {
+        INFO("block " << n);
+        const auto ua = a.get_undo_raw(*ra, n);
+        const auto ub = b.get_undo_raw(*rb, n);
+        CHECK(ua.has_value());
+        const bool same_undo = ua == ub;
+        CHECK(same_undo);
+        const auto ha = a.get_header_rlp(*ra, n);
+        const auto hb = b.get_header_rlp(*rb, n);
+        CHECK(ha.has_value());
+        const bool same_header = ha == hb;
+        CHECK(same_header);
+        const auto wa = a.get_witness(*ra, n);
+        const auto wb = b.get_witness(*rb, n);
+        CHECK(wa.has_value());
+        const bool same_witness = wa == wb;
+        CHECK(same_witness);
+        CHECK(a.get_canonical(*ra, n) == b.get_canonical(*rb, n));
+    }
+    const auto ma = a.get_meta(*ra);
+    const auto mb = b.get_meta(*rb);
+    CHECK(ma.head == mb.head);
+    CHECK(ma.head == blocks);
+    CHECK(ma.head_hash == mb.head_hash);
+    CHECK(ma.state_root == mb.state_root);
+    CHECK(a.node_row_count(*ra) == b.node_row_count(*rb));
+    CHECK(a.gc_candidate_count(*ra) == b.gc_candidate_count(*rb));
+    const auto ta = a.table_stats(*ra);
+    const auto tb = b.table_stats(*rb);
+    REQUIRE(ta.size() == tb.size());
+    for (size_t i = 0; i < ta.size(); ++i) {
+        INFO("table " << ta[i].first);
+        CHECK(ta[i].first == tb[i].first);
+        CHECK(ta[i].second.entries == tb[i].second.entries);
+    }
+    ra->abort();
+    rb->abort();
+}
 
 PfTotals pf_chain(const PfCfg& cfg) {
     TempDb tmp{"pfold"};
     auto db = cfg.no_hash_nodes ? tmp.open_without_hash_nodes() : tmp.open();
+    // With `two_dbs`, the parallel runs have a database of their own.
+    std::optional<TempDb> tmp_b;
+    std::unique_ptr<HostDb> db_b;
+    if (cfg.two_dbs) {
+        tmp_b.emplace("pfold_b");
+        db_b = cfg.no_hash_nodes ? tmp_b->open_without_hash_nodes() : tmp_b->open();
+    }
+    const HostDb& pdb = db_b ? *db_b : *db;
+    PfWritten written;
     ThreadPool pool{cfg.threads};
     PfRng rng{cfg.seed};
     PfModel model;
@@ -1722,19 +1909,32 @@ PfTotals pf_chain(const PfCfg& cfg) {
         REQUIRE(ser.res.computed_root != evmc::bytes32{});
         CHECK(ser.stats.path_hash_bad == 0);
         CHECK(ser.stats.hash_fallbacks == 0);
+        // What the parallel runs are told the block's root is: the one the serial run found, as the payload's is, or one that is not.
+        evmc::bytes32 named = ser.res.computed_root;
+        if (cfg.wrong_root) named.bytes[7] ^= 0x10;
+        if (cfg.overlap) {
+            // The serial check with the witness's first half beside it: every observable, the witness bytes included, the same.
+            PfRun ovl;
+            pf_run_block(*db, parent, n, ops, nullptr, nullptr, ovl, &ser.res.computed_root, true);
+            CHECK(ovl.res.ok);  // the root the payload named is the root the check found
+            pf_expect_same(ser, ovl);
+        }
 
         prefetch::NodeCache cache;
-        pf_warm(*db, ser.rec, rng, cfg.cache_pct, cache);
+        pf_warm(pdb, ser.rec, rng, cfg.cache_pct, cache);
         std::atomic<size_t> hits{0}, misses{0};
         PfRun par;
-        auto pf = zilkworm::host::make_parallel_folds(pool, *db, cache, par.rec, cfg.threads, hits, misses);
+        auto pf = zilkworm::host::make_parallel_folds(pool, pdb, cache, par.rec, cfg.threads, hits, misses);
         pf.min_updates = cfg.min_updates;
+        pf.account_fold = cfg.account_fold;
+        pf.account_min_updates = cfg.acct_min_updates;
         if (cfg.wrap) {
             pf.open_backend = [&] {
-                return cfg.wrap(PoolFoldBackend::open(*db, cache, hits, misses));
+                return cfg.wrap(PoolFoldBackend::open(pdb, cache, hits, misses));
             };
         }
-        pf_run_block(*db, parent, n, ops, &pf, &cache, par);
+        pf_run_block(pdb, parent, n, ops, &pf, &cache, par, &named, cfg.overlap);
+        CHECK(par.res.ok == !cfg.wrong_root);
 
         if (cfg.expect_clean) {
             pf_expect_same(ser, par);
@@ -1762,6 +1962,28 @@ PfTotals pf_chain(const PfCfg& cfg) {
         }
         if (f.parallel > 0) CHECK(f.workers > 0);
         CHECK(f.workers <= cfg.threads);
+        // The account fold: split into at most 16 parts by at most `threads` workers, or declined and said why.
+        CHECK(f.acct_parts <= 16);
+        CHECK(f.acct_workers <= cfg.threads);
+        if (f.acct_parts > 0) {
+            CHECK(f.acct_workers > 0);
+            CHECK(cfg.account_fold);
+            CHECK_FALSE(cfg.wrong_root);
+            CHECK(f.acct_why == 0);
+            ++tot.acct_split;
+            tot.acct_parts += f.acct_parts;
+        } else if (cfg.account_fold) {
+            ++tot.acct_declined;
+        }
+        if (cfg.account_fold && cfg.expect_acct_split && n >= 2) {
+            if (cfg.wrong_root) {
+                CHECK(f.acct_parts == 0);
+                CHECK(f.acct_why == static_cast<uint8_t>(silkworm::cmd::state_transition::AccountFoldWhy::kMismatch));
+            } else {
+                CHECK(f.acct_parts > 0);
+                CHECK(f.acct_why == 0);
+            }
+        }
         tot.parallel += f.parallel;
         tot.redo += f.redo;
         tot.inlined += f.inlined;
@@ -1769,15 +1991,28 @@ PfTotals pf_chain(const PfCfg& cfg) {
         if (f.parallel > 0) ++tot.blocks_parallel;
         tot.workers_max = std::max(tot.workers_max, f.workers);
 
+        if (db_b) {
+            // The witness goes in with the write set, as the pipeline commits it.
+            ser.ws.witness = ser.witness;
+            par.ws.witness = par.witness;
+        }
         auto w = db->begin_write();
         REQUIRE(w.has_value());
         REQUIRE(db->commit_block(*w, ser.ws).has_value());
         REQUIRE(w->commit().has_value());
+        if (db_b) {
+            auto wb = db_b->begin_write();
+            REQUIRE(wb.has_value());
+            REQUIRE(db_b->commit_block(*wb, par.ws).has_value());
+            REQUIRE(wb->commit().has_value());
+            written.add(ser);
+        }
         parent = header_at(n, ser.res.computed_root);
         tot.puts += ser.puts.size();
         tot.nodes += ser.nodes.size();
         tot.wit_bytes += ser.witness.size();
     }
+    if (db_b) pf_expect_same_db(*db, *db_b, written, cfg.blocks);
     return tot;
 }
 
@@ -1791,15 +2026,20 @@ PfShape pf_first_shape() {
 
 void pf_show(const char* what, const PfTotals& t) {
     std::printf("parallel folds, %s: folds %u (parallel %u, inlined %u, redone %u) in %u blocks, at most %u workers; "
-                "%zu rows put, %zu nodes read, %zu witness bytes\n",
+                "%zu rows put, %zu nodes read, %zu witness bytes",
                 what, t.tasks, t.parallel, t.inlined, t.redo, t.blocks_parallel, t.workers_max, t.puts, t.nodes,
                 t.wit_bytes);
+    if (t.acct_split + t.acct_declined > 0) {
+        std::printf("; account fold split in %u blocks (%u parts), serial in %u", t.acct_split, t.acct_parts, t.acct_declined);
+    }
+    std::printf("\n");
 }
 
 }  // namespace
 
 TEST_CASE("parallel storage folds change nothing: random blocks", "[node][chain][parallel-folds]") {
     PfCfg c;
+    c.two_dbs = true;  // the parallel runs commit to a database of their own, compared row for row with the serial runs' at the end
     c.first = pf_first_shape();
     c.shape.write = 30;
     c.shape.max_slots = 120;
@@ -1833,6 +2073,15 @@ TEST_CASE("parallel storage folds change nothing: random blocks", "[node][chain]
     {
         const auto t = pf_chain(c);
         pf_show("1 worker", t);
+        CHECK(t.parallel > 0);
+        CHECK(t.redo == 0);
+    }
+    // The witness's first half beside the check, with the storage folds on workers (their nodes are noted into the recorder
+    // on the thread that checks, while the helper reads the rest of it).
+    c.seed = 8; c.threads = 4; c.cache_pct = 100; c.blocks = 10; c.overlap = true;
+    {
+        const auto t = pf_chain(c);
+        pf_show("4 workers, witness overlap", t);
         CHECK(t.parallel > 0);
         CHECK(t.redo == 0);
     }
@@ -1892,6 +2141,10 @@ TEST_CASE("parallel storage folds change nothing: many chains", "[.][parallel-fo
         c.shape.destruct = shape_rng.below(3);
         c.shape.ephemeral = shape_rng.below(3);
         c.shape.max_slots = 10 + shape_rng.below(300);
+        // Half of them also fold the account trie on the workers: from every update on, or from the default threshold.
+        c.account_fold = seed % 2 == 0;
+        c.acct_min_updates = seed % 4 == 0 ? silkworm::cmd::state_transition::kParallelAccountFoldMinUpdates : 0;
+        c.two_dbs = seed % 4 != 3;
         const auto t = pf_chain(c);
         CHECK(t.redo == 0);
         if (seed % 10 == 0) pf_show("one of many", t);
@@ -1901,6 +2154,7 @@ TEST_CASE("parallel storage folds change nothing: many chains", "[.][parallel-fo
 TEST_CASE("parallel storage folds: a worker that cannot fold is covered by the serial pass",
           "[node][chain][parallel-folds]") {
     PfCfg c;
+    c.two_dbs = true;  // what is committed is the serial pass's whichever way the workers failed
     c.first = pf_first_shape();
     c.shape.write = 30;
     c.shape.max_slots = 100;
@@ -1967,6 +2221,409 @@ TEST_CASE("parallel storage folds: a worker that cannot fold is covered by the s
         pf_show("opening a backend throws", t);
         CHECK(t.parallel == 0);
         CHECK(t.inlined == t.tasks);
+    }
+}
+
+// --parallel-account-fold on the same chains: the account trie's fold split over the root's children, on the
+// workers of --parallel-folds. pf_expect_same holds every observable of the check to the serial one's -- the root, the
+// rows of the sink and their order, the unlinks, the nodes the recorder saw, the witness, the counters -- and with
+// `expect_acct_split` every block after the first, which meets an empty trie, must have been split: a decline would pass
+// all of that, being the serial fold. (account_fold_test.cpp does the same over in-memory tries of every shape of root.)
+TEST_CASE("parallel account fold changes nothing: random blocks", "[node][chain][parallel-folds][account-fold]") {
+    PfCfg c;
+    c.two_dbs = true;  // the split blocks' write sets are committed to a database of their own, compared row for row at the end
+    c.first = pf_first_shape();
+    c.account_fold = true;
+    c.expect_acct_split = true;
+    c.shape.create = 40;
+    c.shape.write = 30;
+    c.shape.read_only = 10;
+    c.shape.balance = 120;
+    c.shape.touch = 250;
+    c.shape.destruct = 0;
+    c.shape.ephemeral = 2;
+    c.shape.max_slots = 100;
+    c.blocks = 10;
+    // Two workers, the whole cache, and the witness's first half beside the check.
+    c.seed = 41; c.threads = 2; c.cache_pct = 100; c.overlap = true;
+    {
+        const auto t = pf_chain(c);
+        pf_show("account fold, 2 workers, full cache, witness overlap", t);
+        CHECK(t.acct_split >= 9);
+        CHECK(t.acct_parts >= 9 * 12);
+        CHECK(t.redo == 0);
+    }
+    // Eight workers, half the cache: the rest is read from mdbx by the workers' own transactions.
+    c.seed = 42; c.threads = 8; c.cache_pct = 50; c.overlap = false;
+    {
+        const auto t = pf_chain(c);
+        pf_show("account fold, 8 workers, half the cache", t);
+        CHECK(t.acct_split >= 9);
+    }
+    // No cache at all.
+    c.seed = 43; c.threads = 4; c.cache_pct = 0; c.overlap = true;
+    {
+        const auto t = pf_chain(c);
+        pf_show("account fold, 4 workers, no cache, witness overlap", t);
+        CHECK(t.acct_split >= 9);
+    }
+    // One worker: the machinery with no concurrency.
+    c.seed = 44; c.threads = 1; c.cache_pct = 100;
+    {
+        const auto t = pf_chain(c);
+        pf_show("account fold, 1 worker", t);
+        CHECK(t.acct_split >= 9);
+    }
+    // More workers than a block has parts.
+    c.seed = 45; c.threads = 32; c.cache_pct = 70; c.overlap = false;
+    {
+        const auto t = pf_chain(c);
+        pf_show("account fold, 32 workers", t);
+        CHECK(t.acct_split >= 9);
+    }
+    // The node's database: no hash-keyed table, so every node comes by its position.
+    c.seed = 46; c.threads = 6; c.cache_pct = 80; c.no_hash_nodes = true; c.overlap = true;
+    {
+        const auto t = pf_chain(c);
+        pf_show("account fold, 6 workers, no hash table, witness overlap", t);
+        CHECK(t.acct_split >= 9);
+    }
+    c.no_hash_nodes = false;
+    c.overlap = false;
+    // The account fold alone: the storage folds stay where they were (a threshold that no block reaches).
+    c.seed = 47; c.threads = 4; c.cache_pct = 100; c.min_updates = SIZE_MAX;
+    {
+        const auto t = pf_chain(c);
+        pf_show("account fold, storage folds on the engine thread", t);
+        CHECK(t.acct_split >= 9);
+        CHECK(t.parallel == 0);
+    }
+    c.min_updates = 0;
+    // The default threshold: a block with few account updates is folded on the engine thread, a large one is split.
+    c.seed = 48; c.threads = 3; c.acct_min_updates = silkworm::cmd::state_transition::kParallelAccountFoldMinUpdates;
+    c.expect_acct_split = false;
+    c.shape.create = 1;
+    c.shape.write = 3;
+    c.shape.read_only = 1;
+    c.shape.balance = 4;
+    c.shape.touch = 40;
+    {
+        const auto t = pf_chain(c);
+        pf_show("account fold, default threshold, small blocks", t);
+        CHECK(t.acct_declined > 0);
+    }
+}
+
+TEST_CASE("parallel account fold: blocks that delete an account are folded on the engine thread",
+          "[node][chain][parallel-folds][account-fold]") {
+    PfCfg c;
+    c.two_dbs = true;
+    c.first = pf_first_shape();
+    c.account_fold = true;
+    c.shape.create = 20;
+    c.shape.write = 20;
+    c.shape.read_only = 5;
+    c.shape.balance = 100;
+    c.shape.touch = 200;
+    c.shape.destruct = 2;
+    c.shape.ephemeral = 1;
+    c.shape.max_slots = 60;
+    c.blocks = 14;
+    c.threads = 4;
+    c.cache_pct = 80;
+    PfTotals all;
+    for (uint64_t seed = 51; seed <= 54; ++seed) {
+        c.seed = seed;
+        const auto t = pf_chain(c);
+        pf_show("account fold with destructs", t);
+        all.acct_split += t.acct_split;
+        all.acct_declined += t.acct_declined;
+    }
+    // Both kinds of block are in the chains (a destruct needs an account without too much storage and not busy), and the
+    // comparison held for each: the ones that delete an account were folded on the engine thread, the rest split.
+    CHECK(all.acct_declined > 0);
+    CHECK(all.acct_split > 0);
+}
+
+TEST_CASE("parallel account fold: a block that names another root is folded on the engine thread, and nothing else changes",
+          "[node][chain][parallel-folds][account-fold]") {
+    // The split's root is compared with the root the header names before any of it is applied: a block that names another (it
+    // would be answered INVALID) gets the serial fold, which decides, and everything it leaves -- rows, unlinks, recorder, write
+    // set, witness, the database it is committed to -- is what the serial run's is. The check fails, as it does for such a block.
+    PfCfg c;
+    c.two_dbs = true;
+    c.first = pf_first_shape();
+    c.account_fold = true;
+    c.expect_acct_split = true;
+    c.wrong_root = true;
+    c.shape.create = 30;
+    c.shape.write = 25;
+    c.shape.balance = 100;
+    c.shape.touch = 150;
+    c.shape.destruct = 0;
+    c.shape.ephemeral = 1;
+    c.shape.max_slots = 60;
+    c.blocks = 8;
+    uint64_t seed = 70;
+    for (const unsigned threads : {1u, 4u, 8u}) {
+        c.seed = seed++;
+        c.threads = threads;
+        c.cache_pct = 70;
+        const auto t = pf_chain(c);
+        pf_show("account fold, the block names another root", t);
+        CHECK(t.acct_split == 0);
+        CHECK(t.acct_declined == c.blocks);
+    }
+}
+
+TEST_CASE("parallel account fold: a worker that cannot fold is covered by the serial pass",
+          "[node][chain][parallel-folds][account-fold]") {
+    PfCfg c;
+    c.two_dbs = true;
+    c.first = pf_first_shape();
+    c.account_fold = true;
+    c.shape.create = 30;
+    c.shape.write = 20;
+    c.shape.balance = 80;
+    c.shape.touch = 150;
+    c.shape.destruct = 0;
+    c.shape.max_slots = 60;
+    c.threads = 4;
+    c.cache_pct = 60;
+    c.blocks = 6;
+    c.expect_clean = false;
+    uint64_t seed = 60;
+    for (const auto mode : {PfFaulty::Mode::kMissing, PfFaulty::Mode::kFallback, PfFaulty::Mode::kStale}) {
+        c.seed = seed++;
+        c.wrap = [mode](std::unique_ptr<::zilkworm::HostBackend> inner) -> std::unique_ptr<::zilkworm::HostBackend> {
+            if (!inner) return nullptr;
+            return std::make_unique<PfFaulty>(std::move(inner), mode, 7);
+        };
+        const auto t = pf_chain(c);
+        pf_show(mode == PfFaulty::Mode::kMissing    ? "account fold, missing nodes"
+                : mode == PfFaulty::Mode::kFallback ? "account fold, hash fallbacks"
+                                                    : "account fold, stale positions",
+                t);
+        // A part that reads a faulty position throws all the parts away: the serial fold ran.
+        CHECK(t.acct_declined > 0);
+    }
+    // No worker can open a backend, or opening one throws: the account fold is serial, everything else as ever.
+    c.expect_clean = true;
+    c.expect_workers = false;
+    for (const bool throws : {false, true}) {
+        c.seed = seed++;
+        c.wrap = [throws](std::unique_ptr<::zilkworm::HostBackend>) -> std::unique_ptr<::zilkworm::HostBackend> {
+            if (throws) throw std::runtime_error{"no backend"};
+            return nullptr;
+        };
+        const auto t = pf_chain(c);
+        pf_show(throws ? "account fold, opening a backend throws" : "account fold, no worker has a backend", t);
+        CHECK(t.acct_split == 0);
+        CHECK(t.acct_declined > 0);
+    }
+}
+
+// ---- what the account fold and the witness overlap buy, end to end (hidden: "[.account-fold-bench]") -------------------
+//
+// A real database (on tmpfs) holding a few thousand accounts with storage, a block shaped like mainnet's (some 650 accounts
+// changed or proved, ~2,000 slots), its per-block node cache warmed as the prefetch leaves it, and the part of execute() that
+// the two flags change: the root check -- the walk, the storage folds, the account fold -- and then the witness stage, run the
+// ways the flags make: none, the storage folds on workers (what the node runs today), and the account fold on workers as
+// well, without and with the witness's first half started beside the check.
+namespace {
+
+struct BenchTimes {
+    double check_ms{0}, rest_ms{0}, wit_ms{0}, helper_ms{0};
+    double total() const { return check_ms + rest_ms + wit_ms; }
+};
+
+BenchTimes pf_time_block(const HostDb& db, ThreadPool& pool, const BlockHeader& parent, uint64_t n, const std::vector<PfOp>& ops,
+                         unsigned threads, bool account_fold, const prefetch::NodeCache& cache, bool overlap,
+                         const evmc::bytes32& known_root) {
+    using Clock = std::chrono::steady_clock;
+    const auto ms = [](Clock::time_point a, Clock::time_point b) {
+        return static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count()) / 1e6;
+    };
+    PfRun r;
+    r.blob = DirectState::build_blob_from_accounts({}, {}, {});
+    r.s = std::make_unique<DirectState>(std::span<uint8_t>{r.blob.data(), r.blob.size()});
+    REQUIRE(r.s->sanitize());
+    auto rt = db.begin_read();
+    REQUIRE(rt.has_value());
+    DbHostBackend backend{db, *rt};
+    backend.set_node_cache(&cache);
+    r.s->attach_host(backend, r.rec);
+    r.s->insert_header(parent);
+    pf_apply(*r.s, ops);  // the serial pass: not timed
+    r.block = header_at(n, {});
+    r.block.parent_hash = parent.hash();
+    r.block.state_root = known_root;
+    silkworm::Block blk{};
+    blk.header = r.block;
+    // a block of the size mainnet's is: 600 transactions of ~150 bytes
+    for (uint64_t i = 0; i < 600; ++i) {
+        silkworm::Transaction tx;
+        tx.type = silkworm::TransactionType::kLegacy;
+        tx.nonce = i;
+        tx.max_priority_fee_per_gas = tx.max_fee_per_gas = 1'000'000'000;
+        tx.gas_limit = 50'000;
+        tx.to = evmc::address{};
+        tx.value = 1;
+        tx.data = Bytes(120, static_cast<uint8_t>(i));
+        tx.r = intx::uint256{i + 1};
+        tx.s = intx::uint256{i + 2};
+        blk.transactions.push_back(std::move(tx));
+    }
+    const std::vector<BlockHeader> ancestors{parent};
+    std::atomic<size_t> hits{0}, misses{0};
+    std::optional<ParallelFolds> pf;
+    if (threads > 0) {
+        pf = zilkworm::host::make_parallel_folds(pool, db, cache, r.rec, threads, hits, misses);
+        pf->account_fold = account_fold;
+        pf->account_min_updates = 0;
+    }
+    BenchTimes t;
+    std::optional<PendingWitness> pending;
+    const auto t0 = Clock::now();
+    if (overlap) {
+        pending.emplace(r.rec, ancestors, "Mainnet", [&blk](Bytes& genesis_rlp, Bytes& block_rlp) {
+            silkworm::Block gen{};
+            gen.header = header_at(0, silkworm::kEmptyRoot);
+            silkworm::rlp::encode(genesis_rlp, gen);
+            silkworm::rlp::encode(block_rlp, blk);
+        });
+    }
+    RootChecker rc{*r.s};
+    rc.set_node_sink(&r.sink);
+    rc.retain_journal(true);
+    if (pf) rc.set_parallel_folds(&*pf);
+    r.res = rc.check(r.block, EVMC_PRAGUE);
+    if (pending) pending->wait();
+    const auto t1 = Clock::now();
+    CHECK(r.res.ok);
+    r.ws = collect_write_set(*r.s, r.sink, rc.computed_storage_roots(), r.block, EVMC_PRAGUE);
+    r.ws.undo = project_undo(r.rec, r.ws);
+    const auto t2 = Clock::now();
+    Result<Bytes> built = std::unexpected(Error::kBadPayload);
+    if (pending) {
+        built = pending->finish();
+        t.helper_ms = static_cast<double>(pending->overlap_us()) / 1000.0;
+    } else {
+        Bytes genesis_rlp, block_rlp;
+        silkworm::Block gen{};
+        gen.header = header_at(0, silkworm::kEmptyRoot);
+        silkworm::rlp::encode(genesis_rlp, gen);
+        silkworm::rlp::encode(block_rlp, blk);
+        built = assemble_from_recorder(r.rec, silkworm::ByteView{block_rlp}, silkworm::ByteView{genesis_rlp}, ancestors, "Mainnet");
+    }
+    const auto t3 = Clock::now();
+    REQUIRE(built.has_value());
+    t.check_ms = ms(t0, t1);
+    t.rest_ms = ms(t1, t2);
+    t.wit_ms = ms(t2, t3);
+    rt->abort();
+    return t;
+}
+
+}  // namespace
+
+TEST_CASE("account fold and witness overlap: the root check and the witness of a block of mainnet's shape", "[.account-fold-bench]") {
+    const unsigned reps = [] {
+        const char* e = std::getenv("Z6M_BENCH_REPS");
+        return e != nullptr ? static_cast<unsigned>(std::strtoul(e, nullptr, 10)) : 15u;
+    }();
+    const uint32_t accounts = [] {
+        const char* e = std::getenv("Z6M_BENCH_ACCOUNTS");
+        return e != nullptr ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 6000u;
+    }();
+    TempDb tmp{"acctbench"};
+    auto db = tmp.open_without_hash_nodes();
+    ThreadPool pool{16};
+    PfRng rng{2026};
+    PfModel model;
+    BlockHeader parent = header_at(0, silkworm::kEmptyRoot);
+    {
+        PfShape first;
+        first.create = accounts;
+        first.write = 0;
+        first.read_only = 0;
+        first.balance = 0;
+        first.touch = 0;
+        first.destruct = 0;
+        first.ephemeral = 0;
+        first.max_slots = 60;
+        const auto ops = pf_gen_block(rng, model, first);
+        PfRun r;
+        pf_run_block(*db, parent, 1, ops, nullptr, nullptr, r);
+        REQUIRE(r.res.missing_nodes == 0);
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->commit_block(*w, r.ws).has_value());
+        REQUIRE(w->commit().has_value());
+        parent = header_at(1, r.res.computed_root);
+        std::printf("pre-state: %u accounts, %zu rows, %zu witness bytes\n", accounts, r.puts.size(), r.witness.size());
+    }
+    PfShape shape;
+    shape.create = 20;
+    shape.write = 220;
+    shape.read_only = 40;
+    shape.balance = 450;
+    shape.touch = 200;
+    shape.destruct = 0;
+    shape.ephemeral = 1;
+    shape.max_slots = 90;
+    const auto ops = pf_gen_block(rng, model, shape);
+    PfRun ref;
+    pf_run_block(*db, parent, 2, ops, nullptr, nullptr, ref);
+    REQUIRE(ref.res.missing_nodes == 0);
+    size_t slots_read = 0;
+    for (const auto& [a, ar] : ref.rec.accounts()) slots_read += ar.slots.size();
+    std::printf("block: %zu accounts and %zu slots in the read set, %zu nodes read, %zu rows put, %zu witness bytes\n",
+                ref.rec.account_count(), slots_read, ref.nodes.size(), ref.puts.size(), ref.witness.size());
+    prefetch::NodeCache cache;
+    pf_warm(*db, ref.rec, rng, 100, cache);
+    const evmc::bytes32 root = ref.res.computed_root;
+    struct Variant {
+        const char* name;
+        unsigned threads;
+        bool account_fold, overlap;
+        std::vector<BenchTimes> t;
+    };
+    std::vector<Variant> variants{
+        {"serial folds", 0, false, false, {}},
+        {"storage folds on 8 workers (today's --parallel-folds 8)", 8, false, false, {}},
+        {"  + account fold on 8 workers", 8, true, false, {}},
+        {"  + account fold on 8 workers + witness first half beside the check", 8, true, true, {}},
+        {"  storage folds on 8 workers + witness first half beside the check", 8, false, true, {}},
+    };
+    // With Z6M_BENCH_SLEEP_MS the thread sleeps that long before every run, so that the pool's threads have gone back to sleep
+    // and the caches are cold (a node runs one block in twelve seconds).
+    const unsigned sleep_ms = [] {
+        const char* e = std::getenv("Z6M_BENCH_SLEEP_MS");
+        return e != nullptr ? static_cast<unsigned>(std::strtoul(e, nullptr, 10)) : 0u;
+    }();
+    for (unsigned r = 0; r < reps + 3; ++r) {
+        for (auto& v : variants) {
+            if (sleep_ms != 0) std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+            const BenchTimes t = pf_time_block(*db, pool, parent, 2, ops, v.threads, v.account_fold, cache, v.overlap, root);
+            if (r >= 3) v.t.push_back(t);
+        }
+    }
+    const auto med = [](std::vector<double> x) {
+        std::sort(x.begin(), x.end());
+        return x.empty() ? 0.0 : x[x.size() / 2];
+    };
+    for (const auto& v : variants) {
+        std::vector<double> chk, rest, wit, tot, help;
+        for (const auto& t : v.t) {
+            chk.push_back(t.check_ms);
+            rest.push_back(t.rest_ms);
+            wit.push_back(t.wit_ms);
+            tot.push_back(t.total());
+            help.push_back(t.helper_ms);
+        }
+        std::printf("%-72s root check %.2f ms | write set, undo %.2f | witness stage %.2f | sum %.2f ms (median of %zu; helper %.2f)\n",
+                    v.name, med(chk), med(rest), med(wit), med(tot), v.t.size(), med(help));
     }
 }
 

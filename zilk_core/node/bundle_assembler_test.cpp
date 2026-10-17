@@ -17,6 +17,7 @@
 #include <atomic>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <random>
@@ -858,4 +859,237 @@ TEST_CASE("assemble_mfbd with the same node or code twice, as the old sort left 
             REQUIRE(same(want, got));
         }
     });
+}
+
+// ---- the witness's first half beside the fold (PendingWitness) -----------------------------------------------------
+
+namespace {
+
+// A PendingWitness over `c`, started with the recorder as the serial pass leaves it -- accounts, slots and codes, no node --
+// and then fed the nodes while its helper runs, as the fold feeds them: from this thread, into the recorder's map of nodes.
+// `pause_us` is how long this thread dawdles before the first node (a fold that starts late) and between nodes.
+Result<Bytes> assemble_overlapped(RecorderCase& c, unsigned pause_us = 0, size_t node_batches = 1) {
+    auto nodes = c.rec.take_nodes();
+    PendingWitness pending{c.rec, c.chain.ancestors, c.network, [&c](Bytes& genesis_rlp, Bytes& block_rlp) {
+                               genesis_rlp = c.genesis_rlp;
+                               block_rlp = c.chain.block_rlp;
+                           }};
+    if (pause_us != 0) std::this_thread::sleep_for(std::chrono::microseconds(pause_us));
+    size_t i = 0;
+    const size_t per = std::max<size_t>(1, nodes.size() / std::max<size_t>(1, node_batches));
+    for (const auto& [h, body] : nodes) {
+        c.rec.note_node(h, ByteView{body.data(), body.size()});
+        if (pause_us != 0 && ++i % per == 0) std::this_thread::sleep_for(std::chrono::microseconds(pause_us));
+    }
+    auto built = pending.finish();
+    if (built) {
+        CHECK(pending.on_helper());
+        CHECK(pending.overlap_us() > 0);
+    }
+    return built;
+}
+
+}  // namespace
+
+TEST_CASE("PendingWitness gives the bytes the assembler gives, with the nodes arriving while its helper runs",
+          "[node][witness][assembler][overlap]") {
+    for (uint64_t seed = 1; seed <= 300; ++seed) {
+        INFO("seed " << seed);
+        RecorderCase a = make_recorder_case(seed);
+        RecorderCase b = make_recorder_case(seed);
+        const auto want = frozen::assemble_from_recorder(a.rec, ByteView{a.chain.block_rlp}, ByteView{a.genesis_rlp},
+                                                         a.chain.ancestors, a.network);
+        const auto got = assemble_overlapped(b);
+        INFO("old " << describe(want) << ", new " << describe(got));
+        REQUIRE(same(want, got));
+        REQUIRE(want.has_value());
+    }
+}
+
+TEST_CASE("PendingWitness: a late fold, and a fold that notes nodes all through the helper's run", "[node][witness][assembler][overlap]") {
+    for (uint64_t seed = 400; seed < 440; ++seed) {
+        INFO("seed " << seed);
+        RecorderCase a = make_recorder_case(seed);
+        RecorderCase b = make_recorder_case(seed);
+        const auto want = frozen::assemble_from_recorder(a.rec, ByteView{a.chain.block_rlp}, ByteView{a.genesis_rlp},
+                                                         a.chain.ancestors, a.network);
+        const auto got = assemble_overlapped(b, /*pause_us=*/seed % 2 == 0 ? 300 : 20, /*node_batches=*/seed % 3 == 0 ? 50 : 4);
+        REQUIRE(same(want, got));
+        REQUIRE(want.has_value());
+    }
+}
+
+TEST_CASE("PendingWitness refuses what the assembler refused, with the same error", "[node][witness][assembler][overlap]") {
+    for (uint64_t seed = 600; seed < 630; ++seed) {
+        INFO("seed " << seed);
+        const auto check = [&](const char* what, auto&& mutate) {
+            INFO(what);
+            RecorderCase a = make_recorder_case(seed);
+            RecorderCase b = make_recorder_case(seed);
+            mutate(a);
+            mutate(b);
+            const auto want = frozen::assemble_from_recorder(a.rec, ByteView{a.chain.block_rlp}, ByteView{a.genesis_rlp},
+                                                             a.chain.ancestors, a.network);
+            const auto got = assemble_overlapped(b);
+            INFO("old " << describe(want) << ", new " << describe(got));
+            REQUIRE(same(want, got));
+            REQUIRE_FALSE(want.has_value());
+        };
+        check("no ancestors", [](RecorderCase& c) { c.chain.ancestors.clear(); });
+        check("a block that does not decode", [](RecorderCase& c) { c.chain.block_rlp = Bytes{0xC1, 0xFF}; });
+        check("an empty block", [](RecorderCase& c) { c.chain.block_rlp.clear(); });
+        check("the parent is missing", [](RecorderCase& c) {
+            if (c.chain.ancestors.size() > 1) c.chain.ancestors.pop_back();
+            else c.chain.ancestors.front().number += 5;  // a parent that is not the block's
+        });
+    }
+}
+
+TEST_CASE("PendingWitness orders ancestors that arrive out of order, as the assembler does", "[node][witness][assembler][overlap]") {
+    for (uint64_t seed = 700; seed < 730; ++seed) {
+        INFO("seed " << seed);
+        RecorderCase a = make_recorder_case(seed);
+        RecorderCase b = make_recorder_case(seed);
+        Gen g{seed};
+        std::shuffle(a.chain.ancestors.begin(), a.chain.ancestors.end(), g.rng);
+        b.chain.ancestors = a.chain.ancestors;
+        const auto want = frozen::assemble_from_recorder(a.rec, ByteView{a.chain.block_rlp}, ByteView{a.genesis_rlp},
+                                                         a.chain.ancestors, a.network);
+        const auto got = assemble_overlapped(b);
+        REQUIRE(same(want, got));
+    }
+}
+
+TEST_CASE("PendingWitness that is waited for or dropped joins its helper and leaves the recorder usable", "[node][witness][assembler][overlap]") {
+    for (uint64_t seed = 800; seed < 830; ++seed) {
+        INFO("seed " << seed);
+        RecorderCase a = make_recorder_case(seed);
+        {
+            PendingWitness pending{a.rec, a.chain.ancestors, a.network, [&a](Bytes& g, Bytes& b) {
+                                       g = a.genesis_rlp;
+                                       b = a.chain.block_rlp;
+                                   }};
+            if (seed % 2 == 0) pending.wait();
+            // dropped here, with the helper at whatever it is doing (or already done)
+        }
+        // The run is begun again, as after a fall-back: the recorder is reset and written by this thread alone.
+        a.rec.reset();
+        a.rec.note_node(evmc::bytes32{}, ByteView{a.genesis_rlp});
+        CHECK(a.rec.node_count() == 1);
+    }
+}
+
+TEST_CASE("PendingWitness as the pipeline uses it: several at once do not share anything", "[node][witness][assembler][overlap]") {
+    std::atomic<int> bad{0};
+    std::vector<std::thread> ts;
+    for (unsigned t = 0; t < 4; ++t) {
+        ts.emplace_back([&bad, t] {
+            for (uint64_t seed = 900 + t * 20; seed < 920 + t * 20; ++seed) {
+                RecorderCase a = make_recorder_case(seed);
+                RecorderCase b = make_recorder_case(seed);
+                const auto want = frozen::assemble_from_recorder(a.rec, ByteView{a.chain.block_rlp}, ByteView{a.genesis_rlp},
+                                                                 a.chain.ancestors, a.network);
+                auto nodes = b.rec.take_nodes();
+                PendingWitness pending{b.rec, b.chain.ancestors, b.network, [&b](Bytes& g, Bytes& blk) {
+                                           g = b.genesis_rlp;
+                                           blk = b.chain.block_rlp;
+                                       }};
+                for (const auto& [h, body] : nodes) b.rec.note_node(h, ByteView{body.data(), body.size()});
+                const auto got = pending.finish();
+                if (!same(want, got)) ++bad;
+            }
+        });
+    }
+    for (auto& t : ts) t.join();
+    CHECK(bad.load() == 0);
+}
+
+TEST_CASE("PendingWitness builds the first half again when the read set has grown since the helper began", "[node][witness][assembler][overlap]") {
+    // The write set's reads can note, after the root check, an account, a slot or a code that the block had not read: the
+    // witness is then of the set as it is at finish(), as the assembler's is (it runs after the write set).
+    for (uint64_t seed = 1000; seed < 1060; ++seed) {
+        INFO("seed " << seed);
+        RecorderCase a = make_recorder_case(seed);
+        RecorderCase b = make_recorder_case(seed);
+        Gen g{seed * 31};
+        const evmc::address late_addr = g.address();
+        const evmc::bytes32 late_slot = g.hash(), late_value = g.hash(), late_code_hash = g.hash();
+        const Bytes late_code = g.bytes(1 + g.below(3000));
+        const auto grow = [&](WitnessRecorder& rec) {
+            switch (seed % 4) {
+                case 0: {
+                    zilkworm::Account pre{};
+                    std::memcpy(pre.addr, late_addr.bytes, 20);
+                    pre.nonce = 9;
+                    std::memcpy(pre.code_hash, silkworm::kEmptyHash.bytes, 32);
+                    std::memcpy(pre.storage_root, silkworm::kEmptyRoot.bytes, 32);
+                    rec.note_account(late_addr, pre);
+                    break;
+                }
+                case 1: rec.note_storage(late_addr, late_slot, late_value); break;
+                case 2: rec.note_code(late_code_hash, ByteView{late_code}); break;
+                default: rec.note_absent_account(late_addr); break;
+            }
+        };
+        grow(a.rec);  // the assembler sees it from the start
+        const auto want = frozen::assemble_from_recorder(a.rec, ByteView{a.chain.block_rlp}, ByteView{a.genesis_rlp},
+                                                         a.chain.ancestors, a.network);
+        auto nodes = b.rec.take_nodes();
+        PendingWitness pending{b.rec, b.chain.ancestors, b.network, [&b](Bytes& g2, Bytes& blk) {
+                                   g2 = b.genesis_rlp;
+                                   blk = b.chain.block_rlp;
+                               }};
+        for (const auto& [h, body] : nodes) b.rec.note_node(h, ByteView{body.data(), body.size()});
+        pending.wait();   // as the pipeline does after the check...
+        grow(b.rec);      // ...and then the write set's read
+        const auto got = pending.finish();
+        REQUIRE(same(want, got));
+        REQUIRE(want.has_value());
+        CHECK_FALSE(pending.used());  // built again
+    }
+    // And with nothing added, what the helper built is what is used.
+    RecorderCase c = make_recorder_case(1100);
+    auto nodes = c.rec.take_nodes();
+    PendingWitness pending{c.rec, c.chain.ancestors, c.network, [&c](Bytes& g2, Bytes& blk) {
+                               g2 = c.genesis_rlp;
+                               blk = c.chain.block_rlp;
+                           }};
+    for (const auto& [h, body] : nodes) c.rec.note_node(h, ByteView{body.data(), body.size()});
+    pending.wait();
+    CHECK(pending.finish().has_value());
+    CHECK(pending.used());
+    CHECK(pending.on_helper());
+}
+
+TEST_CASE("WitnessRecorder::adopt_node keeps a node as note_node does, first write winning", "[node][witness][recorder][overlap]") {
+    Gen g{4242};
+    WitnessRecorder noted, adopted;
+    std::vector<std::pair<evmc::bytes32, Bytes>> nodes;
+    for (size_t i = 0; i < 500; ++i) nodes.emplace_back(g.hash(), g.bytes(g.below(600)));
+    // repeats of a hash with another body: the first is kept, by either
+    for (size_t i = 0; i < 40; ++i) nodes.emplace_back(nodes[g.below(500)].first, g.bytes(1 + g.below(80)));
+    for (const auto& [h, b] : nodes) noted.note_node(h, ByteView{b.data(), b.size()});
+    for (auto& [h, b] : nodes) {
+        Bytes copy = b;
+        adopted.adopt_node(h, std::move(copy));
+    }
+    CHECK(noted.node_count() == adopted.node_count());
+    const bool same_nodes = noted.nodes() == adopted.nodes();
+    CHECK(same_nodes);
+    CHECK(noted.over_budget() == adopted.over_budget());
+    // the budget's bytes agree: a recorder over its budget with one is over it with the other
+    WitnessRecorder big_a, big_b;
+    const Bytes huge(size_t{64} << 20, 7);
+    for (unsigned i = 0; i < 9; ++i) {
+        evmc::bytes32 h{};
+        h.bytes[0] = static_cast<uint8_t>(i + 1);
+        big_a.note_node(h, ByteView{huge.data(), huge.size()});
+        Bytes copy = huge;
+        big_b.adopt_node(h, std::move(copy));
+    }
+    CHECK(big_a.over_budget());
+    CHECK(big_b.over_budget());
+    // and the first half's read set is untouched by it
+    CHECK(noted.read_set_generation() == 0);
+    CHECK(adopted.read_set_generation() == 0);
 }

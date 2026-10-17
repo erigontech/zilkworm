@@ -77,6 +77,10 @@ struct WitnessSink {
                               const evmc::bytes32& pre_value) noexcept = 0;
     virtual void note_code(const evmc::bytes32& code_hash, ByteView) noexcept = 0;
     virtual void note_node(const evmc::bytes32& hash, ByteView rlp) noexcept = 0;
+    //! note_node for bytes the caller has no use for any more: a sink that copies what it is given may keep these instead. The
+    //! parallel folds' workers copy the nodes they read on their own threads and hand them over, so that the one thread that
+    //! merges them does not copy each a second time. Same first-write-wins; the default copies, as note_node does.
+    virtual void adopt_node(const evmc::bytes32& hash, Bytes&& rlp) noexcept { note_node(hash, ByteView{rlp.data(), rlp.size()}); }
 };
 
 }  // namespace zilkworm

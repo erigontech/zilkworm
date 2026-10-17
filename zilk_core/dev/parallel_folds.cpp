@@ -22,6 +22,7 @@
 #include <zilk_core/core/common_zz/inline_vec.hpp>
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/core/trie_zz/mpt.hpp>
+#include <zilk_core/core/trie_zz/rlp_sw.hpp>
 #include <zilk_core/core/types/evmc_bytes32.hpp>
 #include <zilk_core/print.hpp>
 
@@ -47,15 +48,16 @@ namespace {
     //! outlives it.
     class NoteLog final : public ::zilkworm::WitnessSink {
       public:
+        //! One node, copied by the worker that read it, so that the thread that merges can hand the copy to the recorder
+        //! (WitnessSink::adopt_node) instead of copying it again.
         struct Rec {
             evmc::bytes32 hash;
-            size_t off, len;
+            Bytes body;
         };
 
         void note_node(const evmc::bytes32& hash, ByteView rlp) noexcept override {
             try {
-                recs_.push_back(Rec{hash, bytes_.size(), rlp.size()});
-                bytes_.insert(bytes_.end(), rlp.begin(), rlp.end());
+                recs_.push_back(Rec{hash, Bytes{rlp.data(), rlp.size()}});
             } catch (...) {
                 bad_ = true;  // out of memory: the fold that was running is thrown away
             }
@@ -70,13 +72,12 @@ namespace {
         void note_code(const evmc::bytes32&, ByteView) noexcept override { bad_ = true; }
 
         size_t size() const noexcept { return recs_.size(); }
-        const Rec& rec(size_t i) const noexcept { return recs_[i]; }
-        ByteView bytes(const Rec& r) const noexcept { return ByteView{bytes_.data() + r.off, r.len}; }
+        //! Hands note `i` to `sink`, which may keep its bytes: each note is handed over once.
+        void replay(size_t i, ::zilkworm::WitnessSink& sink) noexcept { sink.adopt_node(recs_[i].hash, std::move(recs_[i].body)); }
         bool bad() const noexcept { return bad_; }
 
       private:
         std::vector<Rec> recs_;
-        Bytes bytes_;
         bool bad_{false};
     };
 
@@ -390,11 +391,8 @@ DeferredFolds::Totals DeferredFolds::finish(std::vector<mpt::TrieNodeFlat>& acc_
             // What the fold did to the sink and the recorder, as if it had done it here.
             if (m.sink != nullptr && t.sink) m.sink->join(*t.sink);
             t.sink.reset();
-            const Worker& wk = *workers[t.worker];
-            for (size_t i = t.note_begin; i < t.note_end; ++i) {
-                const auto& r = wk.notes.rec(i);
-                m.cfg.recorder->note_node(r.hash, wk.notes.bytes(r));
-            }
+            Worker& wk = *workers[t.worker];
+            for (size_t i = t.note_begin; i < t.note_end; ++i) wk.notes.replay(i, *m.cfg.recorder);
             tot.path_checks += t.path_checks;
             tot.path_walk_bad += t.path_walk_bad;
             tot.path_consumed_drift += t.path_consumed_drift;
@@ -435,6 +433,327 @@ DeferredFolds::Totals DeferredFolds::finish(std::vector<mpt::TrieNodeFlat>& acc_
                     std::to_string(tot.stats.workers) + "}}");
     }
     return tot;
+}
+
+// ======================================================================================
+// The account trie's fold on the workers. See run_account_fold in the header for why the
+// result is the serial fold's.
+// ======================================================================================
+
+namespace {
+
+    //! A part's view of the sink: what its fold puts below the root's child goes to a fork of the real sink as it
+    //! comes, and the rest is held, because the merge writes it somewhere else in the order: the fold of the root's
+    //! child (a row at a path of one nibble, and the unlink that follows it in the same fold_line), and the part's
+    //! own root (path empty), which is not the real root and is dropped.
+    class PartSink final : public NodeSink {
+      public:
+        explicit PartSink(std::unique_ptr<NodeSink> inner) noexcept : inner_{std::move(inner)} {}
+
+        void put(const evmc::bytes32& owner, std::span<const uint8_t> path, const evmc::bytes32& hash,
+                 ByteView rlp) override {
+            after_child_put_ = false;
+            if (path.size() >= 2) {
+                inner_->put(owner, path, hash, rlp);
+                return;
+            }
+            if (path.empty()) return;  // the part's root, which is only one slot of the real one
+            // The root's child: its fold happens once, so a second row here is not the shape this was made for.
+            if (child_put_) {
+                bad_ = true;
+                return;
+            }
+            child_put_ = true;
+            child_owner_ = owner;
+            child_nib_ = path[0];
+            child_hash_ = hash;
+            child_rlp_.assign(rlp.begin(), rlp.end());
+            after_child_put_ = true;  // fold_line's unlink of the ref it replaced follows at once
+        }
+
+        void unlink(const evmc::bytes32& old_hash) override {
+            if (after_child_put_) {
+                after_child_put_ = false;
+                if (child_unlink_) bad_ = true;
+                child_unlink_ = true;
+                child_old_ = old_hash;
+                return;
+            }
+            inner_->unlink(old_hash);
+        }
+
+        void seal() override { inner_->seal(); }
+
+        NodeSink& inner() noexcept { return *inner_; }
+        bool bad() const noexcept { return bad_; }
+        bool child_put() const noexcept { return child_put_; }
+        bool child_unlink() const noexcept { return child_unlink_; }
+
+        //! The held rows, written to `real` in the order the fold of the root's child writes them.
+        void write_child_rows(NodeSink& real) const {
+            if (child_put_) {
+                const uint8_t nib = child_nib_;
+                real.put(child_owner_, std::span<const uint8_t>{&nib, 1}, child_hash_, ByteView{child_rlp_.data(), child_rlp_.size()});
+            }
+            if (child_unlink_) real.unlink(child_old_);
+        }
+
+      private:
+        std::unique_ptr<NodeSink> inner_;
+        bool after_child_put_{false}, child_put_{false}, child_unlink_{false}, bad_{false};
+        evmc::bytes32 child_owner_{}, child_hash_{}, child_old_{};
+        uint8_t child_nib_{0};
+        Bytes child_rlp_;
+    };
+
+    //! One run of the sorted updates, the ones whose keys begin with `slot`.
+    struct AcctPart {
+        uint8_t slot{0};
+        size_t begin{0}, end{0};  //!< its range in the updates
+        enum class Res : uint8_t { kNone, kClean, kRedo } res{Res::kNone};
+        unsigned worker{0};
+        size_t note_begin{0}, note_end{0};  //!< its range in that worker's NoteLog
+        std::unique_ptr<PartSink> sink;
+        //! The root's slot as the part's fold left it.
+        bool modified{false};
+        uint8_t len{0};
+        evmc::bytes32 ref{};
+        uint64_t path_checks{0}, path_walk_bad{0}, path_consumed_drift{0}, path_hits{0};
+    };
+
+    struct AcctRun {
+        DirectState& state;
+        NodeSink* sink;
+        const ParallelFolds& cfg;
+        evmc::bytes32 prev_root;
+        std::span<const mpt::TrieNodeFlat> updates;
+        mpt::GridMPT<true>::RootView root;  //!< the pre-state root, as the calling thread unfolded it
+        std::vector<AcctPart> parts;
+    };
+
+    bool same_ref(const mpt::GridMPT<true>::RootView& a, const mpt::GridMPT<true>::RootView& b, unsigned i) {
+        return a.len[i] == b.len[i] && std::memcmp(a.ref[i].bytes, b.ref[i].bytes, a.len[i]) == 0;
+    }
+
+    //! One part on a worker thread, against the worker's own state. Sets the part's result; never throws.
+    void fold_part_in_worker(AcctRun& r, Worker& wk, AcctPart& p, unsigned w) noexcept {
+        try {
+            wk.state->reset_for_block();  // the missing-hash list is per fold
+            const auto before = wk.state->node_source_stats();
+            p.worker = w;
+            p.note_begin = wk.notes.size();
+            if (r.sink != nullptr) {
+                auto fork = r.sink->fork();
+                if (!fork) {
+                    p.res = AcctPart::Res::kRedo;
+                    return;
+                }
+                p.sink = std::make_unique<PartSink>(std::move(fork));
+            }
+            wk.trie->set_node_sink(p.sink.get());
+            wk.trie->reset(r.prev_root);  // reads and unfolds the root, as every fold of this trie does
+            (void)wk.trie->calc_root_from_updates(r.updates.subspan(p.begin, p.end - p.begin));
+            p.note_end = wk.notes.size();
+            const auto& after = wk.state->node_source_stats();
+            const auto rv = wk.trie->root_view();
+            const auto& ps = wk.trie->path_stats();
+            bool clean = !wk.trie->failed() && wk.trie->missing_count() == 0 &&
+                         wk.state->missing_node_hashes().empty() && !wk.notes.bad() &&
+                         after.path_hash_bad == before.path_hash_bad && after.hash_fallbacks == before.hash_fallbacks &&
+                         (r.sink == nullptr || (p.sink && !p.sink->bad())) && rv.present && rv.branch && !rv.has_value;
+            if (clean) {
+                // Only its own slot may have moved, and only to a ref: no inserts-only fold deletes one.
+                for (unsigned i = 0; i < 16 && clean; ++i) {
+                    if (i != p.slot) clean = same_ref(rv, r.root, i);
+                }
+                clean = clean && rv.len[p.slot] != 0;
+                // A fold that changed the root's child wrote its row, and one that did not wrote none. (A child
+                // that is embedded has no row, and is a shape the account trie cannot have.)
+                if (clean && p.sink) {
+                    clean = rv.modified == p.sink->child_put() && (!p.sink->child_unlink() || p.sink->child_put());
+                }
+                if (clean && !rv.modified) clean = same_ref(rv, r.root, p.slot);
+            }
+            if (!clean) {
+                p.sink.reset();
+                p.res = AcctPart::Res::kRedo;
+                return;
+            }
+            if (p.sink) p.sink->seal();
+            p.modified = rv.modified;
+            p.len = rv.len[p.slot];
+            p.ref = rv.ref[p.slot];
+            p.path_checks = ps.checks;
+            p.path_walk_bad = ps.walk_bad + ps.bad_walk + ps.key_len_bad;
+            p.path_consumed_drift = ps.consumed_drift;
+            p.path_hits = after.path_hits - before.path_hits;
+            p.res = AcctPart::Res::kClean;
+        } catch (...) {
+            p.sink.reset();
+            p.res = AcctPart::Res::kRedo;
+        }
+    }
+
+    //! Worker `w` of the run: claims parts, largest first, until there are none.
+    void run_acct_worker(AcctRun& r, std::vector<std::unique_ptr<Worker>>& workers, unsigned w,
+                         const std::vector<uint32_t>& order, std::atomic<size_t>& next) noexcept {
+        try {
+            std::unique_ptr<::zilkworm::HostBackend> backend = r.cfg.open_backend();
+            if (!backend) return;  // this worker cannot read: it takes no part
+            auto wk = std::make_unique<Worker>();
+            wk->state->attach_host(*backend, wk->notes);
+            wk->trie->set_trie_label("account");
+            for (;;) {
+                const size_t k = next.fetch_add(1, std::memory_order_relaxed);
+                if (k >= order.size()) break;
+                ++wk->claimed;
+                fold_part_in_worker(r, *wk, r.parts[order[k]], w);
+            }
+            workers[w] = std::move(wk);
+        } catch (...) {
+            // No backend or no memory before this worker had taken a part: it takes none.
+        }
+    }
+
+    //! The delete mark -- 0x80 as an update's current value, which no account's RLP is -- of a leaf that is to leave the trie.
+    bool is_delete_mark(const mpt::TrieNodeFlat& n) noexcept {
+        return n.current_len == 1 && n.buf[n.current_off] == 0x80;
+    }
+
+}  // namespace
+
+bool run_account_fold(DirectState& state, NodeSink* sink, const ParallelFolds& cfg, const mpt::GridMPT<true>& trie,
+                      const evmc::bytes32& prev_root, const evmc::bytes32* expected_root,
+                      std::span<const mpt::TrieNodeFlat> updates, FoldStats& stats, AccountFoldOut& out) {
+    stats.acct_updates = static_cast<uint32_t>(std::min<size_t>(updates.size(), UINT32_MAX));
+    const auto why = [&](AccountFoldWhy y) {
+        stats.acct_why = static_cast<uint8_t>(y);
+        return false;
+    };
+    if (updates.size() < cfg.account_min_updates || updates.empty()) return why(AccountFoldWhy::kSmall);
+    // The workers read through a backend of their own and note into a log: both stand in for what the state is
+    // attached to, so there must be something to stand in for; and a sink that cannot fork cannot be written
+    // from other threads.
+    if (cfg.threads == 0 || !cfg.run || !cfg.open_backend || cfg.recorder == nullptr || !state.host_backed() ||
+        (sink != nullptr && sink->fork() == nullptr)) {
+        return why(AccountFoldWhy::kNoWorkers);
+    }
+    // The root: a branch of two children or more with no value of its own, which the construction of `trie`
+    // unfolded (a root that is missing or malformed made it fail, and a leaf or an extension is not a branch).
+    const auto root = trie.root_view();
+    if (trie.failed() || !root.present || !root.branch || root.has_value || std::popcount(root.mask) < 2) {
+        return why(AccountFoldWhy::kRoot);
+    }
+    // The runs: the updates whose keys begin with each nibble. A delete mark anywhere declines the split.
+    AcctRun run{state, sink, cfg, prev_root, updates, root, {}};
+    {
+        int last = -1;
+        for (size_t i = 0; i < updates.size(); ++i) {
+            const auto& u = updates[i];
+            if (is_delete_mark(u)) return why(AccountFoldWhy::kDeletion);
+            const int slot = u.key.bytes[0] >> 4;
+            if (slot < last) return why(AccountFoldWhy::kOrder);
+            if (slot != last) {
+                run.parts.emplace_back();
+                run.parts.back().slot = static_cast<uint8_t>(slot);
+                run.parts.back().begin = i;
+                last = slot;
+            }
+            run.parts.back().end = i + 1;
+        }
+    }
+    const size_t nparts = run.parts.size();
+
+    // ---- the parts, on the pool ----------------------------------------------------------
+    const auto t_run = clock::now();
+    std::vector<std::unique_ptr<Worker>> workers;
+    {
+        // Largest first: the part that takes longest is what the run waits for.
+        std::vector<uint32_t> order(nparts);
+        std::iota(order.begin(), order.end(), 0u);
+        std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            return run.parts[a].end - run.parts[a].begin > run.parts[b].end - run.parts[b].begin;
+        });
+        const unsigned n = static_cast<unsigned>(std::min<size_t>(cfg.threads, nparts));
+        workers.resize(n);
+        std::atomic<size_t> next{0};
+        cfg.run(n, [&](unsigned w) { run_acct_worker(run, workers, w, order, next); });
+    }
+    stats.acct_run_us = us_since(t_run);
+
+    // Every part clean and from a worker that is still there, or none is used.
+    bool all_clean = true;
+    for (const auto& p : run.parts) {
+        all_clean = all_clean && p.res == AcctPart::Res::kClean && p.worker < workers.size() && workers[p.worker];
+    }
+    if (!all_clean) return why(AccountFoldWhy::kPart);
+    for (const auto& wk : workers) {
+        if (wk && wk->claimed > 0) ++stats.acct_workers;
+    }
+
+    // ---- the merge, in the order the serial walk made its effects --------------------------
+    const auto t_merge = clock::now();
+    // The root: the pre-state's, each part's slot put in it.
+    auto fin = root;
+    bool modified = false;
+    for (const auto& p : run.parts) {
+        fin.len[p.slot] = p.len;
+        fin.ref[p.slot] = p.ref;
+        modified = modified || p.modified;
+    }
+    ::zilkworm::BranchNode b;
+    b.child_ptr.fill(nullptr);
+    for (unsigned i = 0; i < 16; ++i) {
+        b.child_len[i] = fin.len[i];
+        if (fin.len[i] == 0) continue;
+        std::memcpy(b.child[i].bytes, fin.ref[i].bytes, fin.len[i]);
+        b.mask = static_cast<uint16_t>(b.mask | (1u << i));
+    }
+    // The encoder keeps its result in a buffer of its own that the next encode overwrites.
+    const Bytes encoded = ::zilkworm::encode_branch(b);
+    out.root = ::zilkworm::keccak_bytes(encoded);
+    // Nothing of the parts has been written anywhere yet. If their root is not the one the block names, none of it will
+    // be: the serial fold runs, and decides (a block that is going to be INVALID, or a split that is wrong).
+    if (expected_root != nullptr && out.root != *expected_root) return why(AccountFoldWhy::kMismatch);
+
+    // The sink: the rows below the root's children, run after run; the children of the root, last run first; the root.
+    if (sink != nullptr) {
+        for (auto& p : run.parts) {
+            if (p.sink) sink->join(p.sink->inner());
+        }
+        for (auto it = run.parts.rbegin(); it != run.parts.rend(); ++it) {
+            if (it->sink) it->sink->write_child_rows(*sink);
+        }
+        // fold_line(0) writes the root when a fold changed it, and the closing encode writes it again (the
+        // sink keeps the one row); a root of under 32 bytes has no row at all.
+        if (encoded.size() >= 32) {
+            for (int k = modified ? 2 : 1; k > 0; --k) {
+                sink->put(evmc::bytes32{}, std::span<const uint8_t>{}, out.root, ByteView{encoded.data(), encoded.size()});
+            }
+        }
+    }
+    for (auto& p : run.parts) p.sink.reset();
+
+    // The recorder: every node the parts read, as if the walk had read them here.
+    for (const auto& p : run.parts) {
+        Worker& wk = *workers[p.worker];
+        for (size_t i = p.note_begin; i < p.note_end; ++i) wk.notes.replay(i, *cfg.recorder);
+    }
+
+    // The counters: sums, except what one walk does once and each part did: reading the root and folding it.
+    uint64_t checks = 0;
+    for (const auto& p : run.parts) {
+        checks += p.path_checks;
+        out.path_walk_bad += p.path_walk_bad;
+        out.path_consumed_drift += p.path_consumed_drift;
+        stats.path_hits += p.path_hits;
+    }
+    out.path_checks = checks - (nparts - 1);  // each part's fold of its root is the one the serial walk makes once
+    stats.path_hits -= nparts;                // each part's read of the root; the calling thread's own read stands
+    stats.acct_parts = static_cast<uint32_t>(nparts);
+    stats.acct_merge_us = us_since(t_merge);
+    stats.acct_why = static_cast<uint8_t>(AccountFoldWhy::kNone);
+    return true;
 }
 
 }  // namespace silkworm::cmd::state_transition

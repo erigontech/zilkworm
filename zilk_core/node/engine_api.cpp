@@ -921,6 +921,17 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"pf_warm\":" + std::to_string(out.us.pf_warm) +
                                 ",\"wit_encode\":" + std::to_string(out.us.wit_encode) +
                                 ",\"wit_assemble\":" + std::to_string(out.us.wit_assemble) +
+                                // The account trie's fold on the helper pool (--parallel-account-fold), after "wit_assemble":
+                                // "acct_fold_mode" 0 off for the block, 1 on and the fold ran on the workers, 2 on and it ran on
+                                // the engine thread, 3 on and the workers' root was not the block's own, so the serial fold ran (a
+                                // wrong split: never to be seen); "acct_fold_parts" the subtries of the root the workers folded (0: none).
+                                // And the witness's first half beside the fold (--witness-overlap): "wit_overlap_mode" 0 off, 1
+                                // on and a helper built it, 2 on and it was built in the witness stage; "wit_overlap_us" what it took
+                                // on the helper (inside the root stretch, in no sum).
+                                ",\"acct_fold_mode\":" + std::to_string(out.us.acct_fold_mode) +
+                                ",\"acct_fold_parts\":" + std::to_string(out.us.acct_fold_parts) +
+                                ",\"wit_overlap_mode\":" + std::to_string(out.us.wit_overlap_mode) +
+                                ",\"wit_overlap_us\":" + std::to_string(out.us.wit_overlap_us) +
                                 ",\"release\":" + std::to_string(out.us.release) +
                                 ",\"stage\":" + std::to_string(out.us.stage) +
                                 ",\"commit\":" + std::to_string(out.us.commit) +
