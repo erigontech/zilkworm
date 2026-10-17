@@ -356,6 +356,24 @@ void usage() {
         "                         are the same. A block whose root check fails is run\n"
         "                         again with serial folds before any verdict. At most\n"
         "                         the helper pool's size is used\n"
+        "  --parallel-account-fold <on|off|alternate>\n"
+        "                         also fold the account trie on those threads, split\n"
+        "                         over the 16 children of its root: the state root, the\n"
+        "                         rows written and their order, the witness are the\n"
+        "                         same. Needs --parallel-folds. A block with too few\n"
+        "                         account updates, a deleted account or a root that is\n"
+        "                         not a branch is folded on the engine thread as before.\n"
+        "                         off (the default); alternate: on for the blocks whose\n"
+        "                         number has bit 3 set, to compare both in one run\n"
+        "                         (acct_fold_mode, acct_fold_parts on the VALID line)\n"
+        "  --witness-overlap <on|off|alternate>\n"
+        "                         build the part of the witness that needs no trie node\n"
+        "                         (code store, pre-state, ancestors, the block's RLP) on\n"
+        "                         a helper thread from the end of the serial pass, beside\n"
+        "                         the root check, instead of after it; the MFBD is the\n"
+        "                         same bytes. off (the default); alternate: on for the\n"
+        "                         blocks whose number has bit 4 set (wit_overlap_mode,\n"
+        "                         wit_overlap_us on the VALID line)\n"
         "  --prewarm-threads <n>  speculatively execute the block's transactions on\n"
         "                         <n> threads first, to pull its read set into\n"
         "                         memory (default 16; 0 = off)\n"
@@ -388,7 +406,8 @@ void usage() {
         "                         first (by the sum of their gas limits) and each worker takes\n"
         "                         the next that fits its share of the block's gas limit as soon\n"
         "                         as it is free, so the slowest worker ends about when the\n"
-        "                         heaviest chain does; alternate (the default): chains on\n"
+        "                         heaviest chain does (the default: speculation -10 % on\n"
+        "                         mainnet, matched by gas); alternate: chains on\n"
         "                         blocks whose number has bit 1 set, static on the others, to\n"
         "                         compare the two in one run (spec_sched on the VALID line; it\n"
         "                         composes with --warm-shared alternate, which splits on bit 0)\n"
@@ -398,8 +417,9 @@ void usage() {
         "                         the fee recipient) again, on threads of their own, against\n"
         "                         the state the earlier transactions are predicted to leave,\n"
         "                         and let the serial pass try that second capture first (its\n"
-        "                         checks are the same: only the work moves). off (the\n"
-        "                         default); alternate: on for the blocks whose number has bit\n"
+        "                         checks are the same: only the work moves). on (the default:\n"
+        "                         the serial pass -17 % on mainnet, matched by gas); off;\n"
+        "                         alternate: on for the blocks whose number has bit\n"
         "                         2 set, to compare both in one run (respec_mode on the VALID\n"
         "                         line). Needs --reuse-speculation shadow or on, --reuse-deltas\n"
         "                         and no --pipeline-walk or --exec-start-frac below 1\n"
@@ -520,12 +540,13 @@ int main(int argc, char** argv) {
     unsigned prewarm_threads = 16;
     bool warm_shared = true;
     bool warm_alternate = false;  // --warm-shared alternate
-    SpecSchedule spec_schedule = SpecSchedule::kAlternate;  // BlockPipeline::Config::spec_schedule
+    SpecSchedule spec_schedule = SpecSchedule::kChains;  // the node's default; Config's stays kAlternate
     bool spec_schedule_given = false;
     unsigned warm_width = 24;  // BlockPipeline::Config::warm_width
     bool warm_width_given = false;
     unsigned warm_io_threads = 0;
-    uint8_t respec_mode = 0;  // --respec: 0 off, 1 on, 2 alternate
+    uint8_t respec_mode = 1;  // --respec: 0 off, 1 on (the node's default; Config's is off), 2 alternate
+    bool respec_given = false;  // the warnings below are for an explicit --respec only: it is on by default
     unsigned respec_threads = 8;
     bool respec_threads_given = false;
     unsigned respec_wait_us = 1000;
@@ -534,6 +555,8 @@ int main(int argc, char** argv) {
     unsigned key_prefetch_threads = 0;
     size_t node_cache_mb = 0;
     unsigned parallel_folds = 0;
+    uint8_t parallel_account_fold = 0;  // --parallel-account-fold: 0 off, 1 on, 2 alternate
+    uint8_t witness_overlap = 0;        // --witness-overlap: 0 off, 1 on, 2 alternate
     size_t flat_cache_mb = 0;
     bool key_prefetch_trie = false;
     double exec_start_frac = 1.0;
@@ -613,6 +636,20 @@ int main(int argc, char** argv) {
         else if (a == "--key-prefetch-threads") { if (!num("--key-prefetch-threads", key_prefetch_threads, 0, kMaxThreads)) return 2; }
         else if (a == "--key-prefetch-trie") key_prefetch_trie = true;
         else if (a == "--parallel-folds") { if (!num("--parallel-folds", parallel_folds, 0, kMaxThreads)) return 2; }
+        else if (a == "--parallel-account-fold") {
+            const std::string v = next("--parallel-account-fold");
+            if (v == "off") parallel_account_fold = 0;
+            else if (v == "on") parallel_account_fold = 1;
+            else if (v == "alternate") parallel_account_fold = 2;
+            else { std::fprintf(stderr, "--parallel-account-fold: on, off or alternate\n"); return 2; }
+        }
+        else if (a == "--witness-overlap") {
+            const std::string v = next("--witness-overlap");
+            if (v == "off") witness_overlap = 0;
+            else if (v == "on") witness_overlap = 1;
+            else if (v == "alternate") witness_overlap = 2;
+            else { std::fprintf(stderr, "--witness-overlap: on, off or alternate\n"); return 2; }
+        }
         else if (a == "--node-cache-mb") {
             // In MiB, and shifted into bytes below: past this the shift wraps.
             if (!num("--node-cache-mb", node_cache_mb, 0, std::numeric_limits<size_t>::max() >> 20)) return 2;
@@ -667,6 +704,7 @@ int main(int argc, char** argv) {
             else if (v == "on") respec_mode = 1;
             else if (v == "alternate") respec_mode = 2;
             else { std::fprintf(stderr, "--respec: on, off or alternate\n"); return 2; }
+            respec_given = true;
         }
         else if (a == "--respec-threads") {
             if (!num("--respec-threads", respec_threads, 0, kMaxThreads)) return 2;
@@ -790,11 +828,11 @@ int main(int argc, char** argv) {
     // The re-speculation needs the captures of every worker before the serial pass starts, and general deltas (it predicts with
     // the same comparisons the serial pass makes).
     const bool respec_active = respec_mode != 0 && respec_threads > 0 && reuse_mode != 0 && prewarm_threads > 1;
-    if (respec_mode != 0 && reuse_mode == 0) {
+    if (respec_given && respec_mode != 0 && reuse_mode == 0) {
         warn("--respec has no effect without --reuse-speculation shadow or on");
-    } else if (respec_mode != 0 && prewarm_threads <= 1) {
+    } else if (respec_given && respec_mode != 0 && prewarm_threads <= 1) {
         warn("--respec has no effect without a speculative pass (--prewarm-threads above 1)");
-    } else if (respec_mode != 0 && respec_threads == 0) {
+    } else if (respec_mode != 0 && respec_threads == 0 && respec_threads_given) {
         warn("--respec has no effect with --respec-threads 0");
     } else if (respec_active) {
         if (!reuse_general_deltas) warn("--respec runs no block without --reuse-deltas (respec_mode 2 on the VALID line)");
@@ -813,6 +851,11 @@ int main(int argc, char** argv) {
         warn("--parallel-folds is more than the helper pool (the larger of --prewarm-threads, with "
              "--warm-io-threads on top, and --prefetch-threads), which is the most it can use");
     }
+    if (parallel_account_fold != 0 && parallel_folds == 0) {
+        warn("--parallel-account-fold has no effect without --parallel-folds (its workers are those threads): "
+             "acct_fold_mode 2 on the VALID line");
+    }
+    if (witness_overlap != 0 && !emit_witness) warn("--witness-overlap has no effect with --no-witness");
     parallel_folds_setting().store(parallel_folds);
     if (sync_commit && txpool_on) {
         warn("--sync-commit also runs the txpool's sweep (its nonce re-checks read the database) "
@@ -950,6 +993,8 @@ int main(int argc, char** argv) {
     pc.coalesce_meter = coalesce_meter;
     pc.reap_teardown = !no_reaper;
     pc.serial_meter = serial_meter;
+    pc.parallel_account_fold = parallel_account_fold;
+    pc.witness_overlap = witness_overlap;
     std::optional<TxPool> txpool;
     if (txpool_on) {
         txpool.emplace(**db, TxPool::Config{.chain_id = chain_id, .max_txs = txpool_max, .max_per_sender = 64});
