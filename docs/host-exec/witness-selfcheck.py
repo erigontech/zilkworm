@@ -20,6 +20,10 @@ and the scratch directory is created. Environment:
                  block and removed after its replay): off the database's disk,
                  where those writes stall the node's own reads
                                                      /dev/shm/z6m-selfcheck, else the temp dir
+  FAIL_DIR       where a witness that fails its replay is kept, with the replay's
+                 output, so the failure can be studied after the node has
+                 dropped it (it serves only recent witnesses)
+                                                     <dir>/logs/selfcheck-failures
 """
 import json, os, re, subprocess, sys, tempfile, time, urllib.request
 
@@ -36,6 +40,7 @@ LOG = os.environ.get("Z6M_LOG", os.path.join(BASE, "logs", "z6m-node-mainnet.log
 URL = os.environ.get("WITNESS_URL", "http://127.0.0.1:8571/witness/")
 BIN = os.environ.get("REPLAY_BIN", os.path.join(BASE, "bin", "state_transition-selfcheck"))
 TMP = os.environ.get("SELFCHECK_DIR", default_scratch())
+FAIL_DIR = os.environ.get("FAIL_DIR", os.path.join(BASE, "logs", "selfcheck-failures"))
 ROOT_RE = re.compile(r"New Root: ([0-9a-f]{64})")
 
 def wait_for(path):
@@ -63,6 +68,18 @@ def follow(path):
         except FileNotFoundError:
             time.sleep(1)
 
+def keep(block, data, out):
+    """A failing witness is kept (the node will not serve it for long), with the replay's output beside it."""
+    try:
+        os.makedirs(FAIL_DIR, exist_ok=True)
+        with open(os.path.join(FAIL_DIR, f"{block}.mfbd"), "wb") as f:
+            f.write(data)
+        with open(os.path.join(FAIL_DIR, f"{block}.txt"), "w") as f:
+            f.write(out)
+    except OSError:
+        pass  # keeping it is a courtesy: the check's verdict is reported either way
+
+
 def check(block, z6m_root):
     t0 = time.monotonic()
     try:
@@ -82,7 +99,11 @@ def check(block, z6m_root):
             p = subprocess.run([BIN, path], capture_output=True, text=True, timeout=120)
             out, code = p.stdout + p.stderr, p.returncode
         except subprocess.TimeoutExpired:
+            keep(block, data, "replay timeout")
             return {"block": block, "ok": False, "error": "replay timeout", "fetch_ms": fetch_ms}
+        m0 = ROOT_RE.search(out)
+        if code != 0 or m0 is None or m0.group(1) != z6m_root:
+            keep(block, data, out)
     except OSError as e:  # scratch not writable, or the replay binary gone: report, do not die
         return {"block": block, "ok": False, "error": f"replay: {e}", "fetch_ms": fetch_ms}
     finally:
