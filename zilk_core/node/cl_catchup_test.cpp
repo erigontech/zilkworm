@@ -1,0 +1,871 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// --catchup-cl against a fake consensus client (cl_catchup.hpp).
+//
+// What the 2026-10-17 stall was, and what is shown here:
+//   - The node's head was a sibling of a block the CL kept. The loop looked for the fork point by asking the CL for the slot of
+//     the node's own head number, and that search cannot find a block that sits before an empty slot: it stepped forward
+//     over the empty slot, found a later block, corrected back to the same empty slot, and gave up after twelve probes.
+//     Below, the old search is run on the same chain and fails, and the new one finds the block; and the whole loop, on that
+//     chain, walks back by parent root, unwinds to the fork point and follows the CL to its head.
+//   - What the CL could not serve (HTTP 500 for a block it keeps blinded: it asks its execution client for the body, which is
+//     the node asking) was one line, "the CL is not answering", and then fourteen hours of silence. Below, the cause and the
+//     remedy are named, once a minute, with the count of the lines left out; and the loop backs off.
+//   - No wait holds the engine's lock, a head that moves while the CL is being asked is not undone by a decision made about
+//     the head before, and past the CL's head the loop does not ask for slots that cannot exist.
+//
+// The test names say "cl-catchup", not "--catchup-cl" (the flag): catch_discover_tests hands each name to the binary as an
+// argument, and a name that starts with "--" is read by Catch2 as an option ("Unrecognised token"), so ctest failed those tests.
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <future>
+#include <map>
+#include <mutex>
+#include <random>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include <zilk_core/node/cl_catchup.hpp>
+#include <zilk_core/node/cl_fetch.hpp>
+#include <zilk_core/node/fork_test_util.hpp>
+#include <zilk_core/node/http_server.hpp>
+#include <zilk_core/node/rate_limit.hpp>
+
+using namespace zilkworm::host;
+using namespace zilkworm::host::fork_test;
+using nlohmann::json;
+using silkworm::Block;
+using namespace std::chrono_literals;
+
+namespace {
+
+//! The payload of a beacon block, as the catch-up reads it.
+ClPayload cl_payload(const Block& b, uint64_t slot) {
+    ClPayload cp;
+    cp.engine_json = payload_of(b).dump();
+    cp.parent_beacon_block_root = *b.header.parent_beacon_block_root;  // the beacon block's parent root
+    cp.parent_hash = b.header.parent_hash;
+    cp.block_hash = b.header.hash();
+    cp.number = b.header.number;
+    cp.slot = slot;
+    return cp;
+}
+
+//! A consensus client that holds a chain of beacon blocks: the canonical ones by slot, every one it knows by root, and the
+//! failures a real one gives.
+struct FakeCl final : BeaconSource {
+    std::map<uint64_t, ClPayload> slots;             //!< the canonical chain
+    std::map<evmc::bytes32, ClPayload> roots;        //!< every block it holds, orphans too
+    uint64_t head_slot{0};
+    bool down{false};                                //!< connection refused
+    std::set<uint64_t> slot_500;                     //!< HTTP 500 for these slots (blinded, and its EL cannot rebuild them)
+    std::set<evmc::bytes32> root_500;                //!< ... and these roots
+    std::set<evmc::bytes32> root_404;                //!< HTTP 404 for these roots (pruned)
+    std::function<void(const std::string&)> hook;    //!< called at the start of every request
+    std::vector<std::string> requests;               //!< "head", "slot", "root"
+    int status_{0};
+
+    void add(const Block& b, uint64_t slot, bool canonical = true) {
+        const ClPayload cp = cl_payload(b, slot);
+        roots[beacon_root(b.header)] = cp;
+        if (canonical) {
+            slots[slot] = cp;
+            head_slot = std::max(head_slot, slot);
+        }
+    }
+    size_t count(const std::string& what) const { return static_cast<size_t>(std::count(requests.begin(), requests.end(), what)); }
+
+    bool refused(const std::string& what) {
+        requests.push_back(what);
+        if (hook) hook(what);
+        if (down) status_ = 0;
+        return down;
+    }
+
+    Result<std::optional<ClPayload>> head_payload() override {
+        if (refused("head")) return std::unexpected(Error::kUpstream);
+        if (slots.empty()) {
+            status_ = 404;
+            return std::optional<ClPayload>{};
+        }
+        status_ = 200;
+        return std::optional<ClPayload>{slots.at(head_slot)};
+    }
+    Result<std::optional<ClPayload>> payload_at_slot(uint64_t slot) override {
+        if (refused("slot")) return std::unexpected(Error::kUpstream);
+        if (slot_500.contains(slot)) {
+            status_ = 500;
+            return std::unexpected(Error::kUpstream);
+        }
+        const auto it = slots.find(slot);
+        if (it == slots.end()) {  // an empty slot: 404, and not an error, as ClFetch::fetch has it
+            status_ = 404;
+            return std::optional<ClPayload>{};
+        }
+        status_ = 200;
+        return std::optional<ClPayload>{it->second};
+    }
+    Result<std::optional<ClPayload>> payload_by_root(const evmc::bytes32& root) override {
+        if (refused("root")) return std::unexpected(Error::kUpstream);
+        if (root_500.contains(root)) {
+            status_ = 500;
+            return std::unexpected(Error::kUpstream);
+        }
+        const auto it = roots.find(root);
+        if (root_404.contains(root) || it == roots.end()) {
+            status_ = 404;
+            return std::optional<ClPayload>{};
+        }
+        status_ = 200;
+        return std::optional<ClPayload>{it->second};
+    }
+    int last_status() const noexcept override { return status_; }
+};
+
+//! The catch-up's lines and clock, in the test's hands.
+struct Harness {
+    std::vector<std::string> out, err;
+    RateLimiter::Clock::time_point now{RateLimiter::Clock::time_point{} + 1h};
+
+    ClCatchup::Options options(uint32_t retention = 8) {
+        ClCatchup::Options o;
+        o.retention = retention;
+        o.log_every = 1;
+        o.cl_name = "the fake CL";
+        o.out = [this](const std::string& l) { out.push_back(l); };
+        o.err = [this](const std::string& l) { err.push_back(l); };
+        o.now = [this] { return now; };
+        return o;
+    }
+    static size_t with(const std::vector<std::string>& lines, const std::string& needle) {
+        size_t n = 0;
+        for (const auto& l : lines) {
+            if (l.find(needle) != std::string::npos) ++n;
+        }
+        return n;
+    }
+};
+
+//! The old slot_for_block of cl_fetch.cpp, as it was before this change (the lines that were removed): the estimate is
+//! corrected up and down, and an empty slot is stepped over FORWARD.
+Result<std::optional<uint64_t>> old_slot_for_block(BeaconSource& cl, uint64_t number) {
+    auto hs = cl.head_block_and_slot();
+    if (!hs) return std::unexpected(hs.error());
+    const auto [head_num, head_slot] = *hs;
+    if (number > head_num) return std::optional<uint64_t>{};
+    uint64_t slot = head_slot - (head_num - number);
+    for (int probe = 0; probe < 12; ++probe) {
+        auto got = cl.payload_at_slot(slot);
+        if (!got) return std::unexpected(got.error());
+        if (got->has_value()) {
+            const uint64_t n = (*got)->number;
+            if (n == number) return slot;
+            if (n < number) {
+                slot += number - n;
+            } else {
+                if (slot < n - number) return std::optional<uint64_t>{};
+                slot -= n - number;
+            }
+            continue;
+        }
+        ++slot;
+        if (slot > head_slot) return std::optional<uint64_t>{};
+    }
+    return std::unexpected(Error::kUpstream);
+}
+
+}  // namespace
+
+TEST_CASE("RateLimiter: one line per key per interval, and the lines left out are counted", "[node][ratelimit]") {
+    auto t = RateLimiter::Clock::time_point{} + 1h;
+    RateLimiter limiter{30s, [&t] { return t; }};
+    uint64_t dropped = 99;
+    CHECK(limiter.allow("a", &dropped));
+    CHECK(dropped == 0);
+    CHECK_FALSE(limiter.allow("a", &dropped));
+    t += 29s;
+    CHECK_FALSE(limiter.allow("a", &dropped));
+    CHECK(limiter.allow("b", &dropped));  // another kind has its own interval
+    CHECK(dropped == 0);
+    t += 1s;  // 30 s since the first line of "a"
+    CHECK(limiter.allow("a", &dropped));
+    CHECK(dropped == 2);
+    CHECK_FALSE(limiter.allow("a", &dropped));
+    limiter.set_interval(0ms);  // every line
+    CHECK(limiter.allow("a", &dropped));
+    CHECK(dropped == 1);
+    CHECK(limiter.allow("a", &dropped));
+    CHECK(dropped == 0);
+    CHECK(limiter.allow("a"));  // the count is optional
+}
+
+TEST_CASE("slot_for_block finds a block that sits before an empty slot, where the old search gave up",
+          "[node][clcatchup][fork]") {
+    // The chain of the incident: the node's next block (our head + 1) is the CL's head; the block before it is at slot 103, the
+    // slot in between (104, where the sibling was) is empty, and the search's first estimate is that empty slot.
+    const auto common = common_chain();
+    const auto a = build_branch(common, {pay(4, 2, 100)});
+    const auto c = build_branch(cat(common, a), {pay(6, 4, 300)});
+    FakeCl cl;
+    cl.add(common[0], 100);
+    cl.add(common[1], 101);
+    cl.add(common[2], 102);
+    cl.add(a[0], 103);
+    cl.add(c[0], 105);  // 104 is empty
+
+    SECTION("the block before the empty slot") {
+        // number 5: estimate = head_slot - (head - 5) = 105 - 1 = 104, empty
+        const auto before = old_slot_for_block(cl, 5);
+        CHECK_FALSE(before.has_value());  // twelve probes, and it was stepping forward and back over the same empty slot
+        const auto now = cl.slot_for_block(5);
+        REQUIRE(now.has_value());
+        REQUIRE(now->has_value());
+        CHECK(**now == 103);
+    }
+    SECTION("the head, a block behind it with nothing missing, one past it, and one below it") {
+        CHECK(**cl.slot_for_block(6) == 105);
+        CHECK(**cl.slot_for_block(4) == 102);
+        CHECK(**cl.slot_for_block(2) == 100);
+        const auto beyond = cl.slot_for_block(7);
+        REQUIRE(beyond.has_value());
+        CHECK_FALSE(beyond->has_value());  // past the CL's head: nothing yet
+    }
+    SECTION("several empty slots in a row, and in two places") {
+        FakeCl sparse;
+        sparse.add(common[0], 200);
+        sparse.add(common[1], 207);  // six empty slots before it
+        sparse.add(common[2], 208);
+        sparse.add(a[0], 213);       // four empty slots
+        sparse.add(c[0], 214);
+        CHECK(**sparse.slot_for_block(5) == 213);
+        CHECK(**sparse.slot_for_block(4) == 208);
+        CHECK(**sparse.slot_for_block(3) == 207);
+        CHECK(**sparse.slot_for_block(2) == 200);
+    }
+    SECTION("the CL fails") {
+        cl.down = true;
+        const auto r = cl.slot_for_block(5);
+        CHECK_FALSE(r.has_value());
+        cl.down = false;
+        cl.slot_500.insert(103);
+        const auto r2 = cl.slot_for_block(5);
+        CHECK_FALSE(r2.has_value());
+        CHECK(cl.last_status() == 500);
+    }
+}
+
+TEST_CASE("cl-catchup follows the CL across a fork the node is on the wrong side of", "[node][clcatchup][fork]") {
+    const bool async = GENERATE(false, true);
+    CAPTURE(async);
+    const auto common = common_chain();                                 // blocks 2, 3, 4
+    const auto a = build_branch(common, {pay(4, 2, 100)});               // block 5: the CL's
+    const auto b = build_branch(common, {pay(5, 3, 200)});               // block 5': the node's, a sibling
+    const auto c = build_branch(cat(common, a), {pay(6, 4, 300)});       // block 6, on A
+    const Reference ref{cat(cat(common, a), c)};
+
+    Rig node{"cl_fork", 8, async};
+    feed(node, cat(common, b));  // the node followed the sibling
+    REQUIRE(node.head().hash == b[0].header.hash());
+    FakeCl cl;
+    cl.add(common[0], 100);
+    cl.add(common[1], 101);
+    cl.add(common[2], 102);
+    cl.add(a[0], 103);
+    cl.add(b[0], 104, /*canonical=*/false);  // the sibling's slot: empty on the CL's chain
+    cl.add(c[0], 105);
+    Harness h;
+    ClCatchup cc{cl, *node.engine, *node.db, h.options()};
+
+    int steps = 0;
+    for (; steps < 30 && node.head().hash != c[0].header.hash(); ++steps) (void)cc.step();
+    INFO("steps " << steps << ", " << h.out.size() << " lines out, " << h.err.size() << " lines err");
+    REQUIRE(node.head().hash == c[0].header.hash());
+    CHECK(steps <= 8);
+    node.settle();
+    CHECK(*node.canonical(5) == a[0].header.hash());
+    CHECK(*node.canonical(6) == c[0].header.hash());
+    CHECK(node.has_body(a[0].header.hash()));
+    CHECK_FALSE(node.has_body(b[0].header.hash()));
+    CHECK(node.witness_of(5) == a[0].header.hash());
+    CHECK(node.witness_of(6) == c[0].header.hash());
+    CHECK(node.state({addr(1), addr(2), addr(3), addr(4)}) == ref.node.state({addr(1), addr(2), addr(3), addr(4)}));
+    CHECK(h.err.empty());  // nothing to complain of
+    CHECK(Harness::with(h.out, "is at slot 105") == 1);
+    CHECK(Harness::with(h.out, "unwound 1 blocks to 4, replaying 2 from the CL") == 1);
+    // The node's own block went into the side chains when it was unwound: a forkchoiceUpdated back to it needs no payload.
+    CHECK(node.engine->side_chain_blocks() == 1);
+    // One fetch of the parent was all the walk needed.
+    CHECK(cl.count("root") == 1);
+    CHECK(node.engine->shallow_reorgs() == 0);  // the CL's reorg here is not a forkchoiceUpdated's
+}
+
+TEST_CASE("cl-catchup walks back several blocks, over empty slots, to the fork point", "[node][clcatchup][fork]") {
+    const auto common = common_chain();                                                             // blocks 2, 3, 4
+    const auto b = build_branch(common, {pay(5, 3, 200), pay(6, 3, 201), pay(7, 3, 202)});           // the node's: 5', 6', 7'
+    const auto a = build_branch(common, {pay(8, 2, 100), pay(9, 2, 101), pay(10, 2, 102), pay(11, 2, 103)});  // the CL's: 5..8
+    const Reference ref{cat(common, a)};
+    Rig node{"cl_deep", 8, false};
+    feed(node, cat(common, b));
+    REQUIRE(node.head().number == 7);
+    FakeCl cl;
+    for (size_t i = 0; i < common.size(); ++i) cl.add(common[i], 100 + i);
+    cl.add(a[0], 103);
+    cl.add(a[1], 105);  // 104 empty
+    cl.add(a[2], 106);
+    cl.add(a[3], 109);  // 107, 108 empty
+    cl.add(b[0], 104, false);
+    Harness h;
+    ClCatchup cc{cl, *node.engine, *node.db, h.options()};
+    int steps = 0;
+    for (; steps < 40 && node.head().hash != a[3].header.hash(); ++steps) (void)cc.step();
+    INFO("steps " << steps);
+    REQUIRE(node.head().hash == a[3].header.hash());
+    CHECK(Harness::with(h.out, "unwound 3 blocks to 4, replaying 4 from the CL") == 1);
+    CHECK(h.err.empty());
+    // The walk fetched the three blocks above the fork point, once; the replay fetched nothing.
+    CHECK(cl.count("root") == 3);
+    node.settle();
+    CHECK(node.state({addr(1), addr(2), addr(3)}) == ref.node.state({addr(1), addr(2), addr(3)}));
+    for (size_t i = 0; i < a.size(); ++i) CHECK(node.witness_of(5 + i) == a[i].header.hash());
+}
+
+TEST_CASE("cl-catchup: a block the CL cannot serve is named with its remedy, once a minute, and the loop backs off",
+          "[node][clcatchup][fork]") {
+    const auto common = common_chain();
+    const auto a = build_branch(common, {pay(4, 2, 100)});
+    const auto b = build_branch(common, {pay(5, 3, 200)});
+    const auto c = build_branch(cat(common, a), {pay(6, 4, 300)});
+    Rig node{"cl_500", 8, false};
+    feed(node, cat(common, b));
+    FakeCl cl;
+    cl.add(a[0], 103);
+    cl.add(c[0], 105);
+    cl.add(b[0], 104, false);
+    Harness h;
+    ClCatchup cc{cl, *node.engine, *node.db, h.options()};
+
+    SECTION("the parent of the next block is blinded: HTTP 500 for its root") {
+        cl.root_500.insert(beacon_root(a[0].header));
+        // The waits double, from 15 s to the cap of 2 minutes, and never spin.
+        const std::vector<std::chrono::seconds> waits{15s, 30s, 60s, 120s, 120s};
+        for (const auto w : waits) {
+            const auto s = cc.step();
+            CHECK(s.wait == std::chrono::duration_cast<std::chrono::milliseconds>(w));
+            CHECK_FALSE(s.executed);
+            h.now += 1s;
+        }
+        // One line, naming the cause and what to do.
+        REQUIRE(h.err.size() == 1);
+        CHECK(h.err[0].find("HTTP 500") != std::string::npos);
+        CHECK(h.err[0].find("blinded") != std::string::npos);
+        CHECK(h.err[0].find("CATCHUP=el") != std::string::npos);
+        CHECK(h.err[0].find("--catchup-el") != std::string::npos);
+        CHECK(h.err[0].find("block 6") != std::string::npos);  // what it was doing
+        // ...and the node did not move: no unwind on a fork point nobody found.
+        CHECK(node.head().hash == b[0].header.hash());
+        node.settle();
+        CHECK(*node.canonical(5) == b[0].header.hash());
+        // A minute on, the same complaint again, with the number of those left out.
+        h.now += 61s;
+        (void)cc.step();
+        REQUIRE(h.err.size() == 2);
+        CHECK(h.err[1].find("4 like it left out since the last") != std::string::npos);
+        // The CL is back: the loop gets there.
+        cl.root_500.clear();
+        h.now += 1s;
+        for (int i = 0; i < 20 && node.head().hash != c[0].header.hash(); ++i) (void)cc.step();
+        CHECK(node.head().hash == c[0].header.hash());
+    }
+    SECTION("the CL has no such block: HTTP 404 for its root") {
+        cl.root_404.insert(beacon_root(a[0].header));
+        const auto s = cc.step();
+        CHECK(s.wait == 15s);
+        REQUIRE(h.err.size() == 1);
+        CHECK(h.err[0].find("HTTP 404") != std::string::npos);
+        CHECK(h.err[0].find("CATCHUP=el") != std::string::npos);
+        CHECK(node.head().hash == b[0].header.hash());
+    }
+    SECTION("the block at a slot is blinded: HTTP 500 for the slot") {
+        cl.slot_500.insert(105);
+        const auto s = cc.step();
+        CHECK(s.wait == 15s);
+        REQUIRE(h.err.size() == 1);
+        CHECK(h.err[0].find("HTTP 500") != std::string::npos);
+        CHECK(h.err[0].find("CATCHUP=el") != std::string::npos);
+    }
+    SECTION("the CL's blocks do not locate the one wanted: another cause, and no remedy that would not help") {
+        // Its head is block 6 and below it is block 4: there is no block 5 on its chain.
+        Rig behind{"cl_odd", 8, false};
+        feed(behind, common);
+        FakeCl odd;
+        odd.add(common[0], 100);
+        odd.add(common[1], 101);
+        odd.add(common[2], 102);
+        odd.add(c[0], 105);
+        ClCatchup cc2{odd, *behind.engine, *behind.db, h.options()};
+        const auto s = cc2.step();
+        CHECK(s.wait == 4s);
+        REQUIRE(h.err.size() == 1);
+        CHECK(h.err[0].find("do not add up") != std::string::npos);
+        CHECK(h.err[0].find("CATCHUP=el") == std::string::npos);
+        CHECK(h.err[0].find("block 5") != std::string::npos);
+        CHECK(behind.head().number == 4);
+    }
+    SECTION("the CL is down: another cause, another back-off") {
+        cl.down = true;
+        const std::vector<std::chrono::seconds> waits{2s, 4s, 8s, 16s, 30s, 30s};
+        for (const auto w : waits) {
+            CHECK(cc.step().wait == std::chrono::duration_cast<std::chrono::milliseconds>(w));
+            h.now += 1s;
+        }
+        REQUIRE(h.err.size() == 1);
+        CHECK(h.err[0].find("is not answering") != std::string::npos);
+        CHECK(h.err[0].find("the fake CL") != std::string::npos);
+        CHECK(h.err[0].find("CATCHUP=el") == std::string::npos);  // no remedy that would not help
+        // A different cause is reported at once, whatever came before it.
+        cl.down = false;
+        cl.slot_500.insert(105);
+        (void)cc.step();
+        CHECK(h.err.size() == 2);
+        CHECK(h.err[1].find("HTTP 500") != std::string::npos);
+    }
+}
+
+TEST_CASE("cl-catchup: a fork deeper than the undo records is said so, and nothing is unwound", "[node][clcatchup][fork]") {
+    const auto first = build_branch({}, {pay(1, 1, 10)});  // block 2
+    std::vector<std::vector<silkworm::Withdrawal>> ours, theirs;
+    for (uint64_t i = 0; i < 12; ++i) ours.push_back(pay(100 + i, 2, 1 + i));
+    for (uint64_t i = 0; i < 13; ++i) theirs.push_back(pay(200 + i, 3, 1 + i));
+    const auto x = build_branch(first, ours);    // blocks 3..14: the node's
+    const auto y = build_branch(first, theirs);  // blocks 3..15: the CL's
+    Rig node{"cl_far", 8, false};
+    feed(node, cat(first, x));
+    REQUIRE(node.head().number == 14);
+    FakeCl cl;
+    for (size_t i = 0; i < y.size(); ++i) cl.add(y[i], 1000 + i);
+    Harness h;
+    ClCatchup cc{cl, *node.engine, *node.db, h.options(/*retention=*/8)};
+    const auto s = cc.step();
+    CHECK(s.wait == 30s);
+    REQUIRE(h.err.size() == 1);
+    CHECK(h.err[0].find("part ways more than 8 blocks back") != std::string::npos);
+    CHECK(h.err[0].find("CATCHUP=el") != std::string::npos);
+    // The walk stopped as soon as the answer was known: about as many fetches as the window is deep.
+    CHECK(cl.count("root") <= 10);
+    CHECK(node.head().hash == x.back().header.hash());
+    (void)cc.step();
+    CHECK(h.err.size() == 1);  // the same line is not repeated
+}
+
+TEST_CASE("cl-catchup: no wait holds the engine's lock", "[node][clcatchup][fork]") {
+    const auto common = common_chain();
+    const auto a = build_branch(common, {pay(4, 2, 100)});
+    const auto b = build_branch(common, {pay(5, 3, 200)});
+    const auto c = build_branch(cat(common, a), {pay(6, 4, 300)});
+    Rig node{"cl_lock", 8, false};
+    feed(node, cat(common, b));
+    FakeCl cl;
+    cl.add(a[0], 103);
+    cl.add(c[0], 105);
+    cl.add(b[0], 104, false);
+    // Every request to the CL asks, from another thread, for what the engine's lock guards. If this thread held it, the
+    // other would wait for it, and nothing here would release it until the request returned.
+    std::atomic<int> asked{0};
+    cl.hook = [&](const std::string& what) {
+        auto done = std::make_shared<std::promise<void>>();
+        auto ready = done->get_future();
+        std::thread t{[&node, done] {
+            (void)node.engine->head_locked();
+            done->set_value();
+        }};
+        if (ready.wait_for(5s) != std::future_status::ready) {
+            t.detach();
+            FAIL("the engine's lock is held during a request to the CL (" << what << ")");
+        }
+        t.join();
+        ++asked;
+    };
+    Harness h;
+    ClCatchup cc{cl, *node.engine, *node.db, h.options()};
+    cl.root_500.insert(beacon_root(a[0].header));
+    (void)cc.step();  // a failure that waits: the walk's request failed
+    cl.root_500.clear();
+    for (int i = 0; i < 20 && node.head().hash != c[0].header.hash(); ++i) (void)cc.step();
+    CHECK(node.head().hash == c[0].header.hash());
+    CHECK(asked.load() >= 5);  // head, slot and root requests were all made, and all of them were checked
+    CHECK(cl.count("root") >= 2);
+}
+
+TEST_CASE("cl-catchup: a head that moves while the CL is being asked is not unwound by an older decision",
+          "[node][clcatchup][fork]") {
+    const auto common = common_chain();
+    const auto a = build_branch(common, {pay(4, 2, 100)});
+    const auto b = build_branch(common, {pay(5, 3, 200)});
+    const auto c = build_branch(cat(common, a), {pay(6, 4, 300)});
+    Rig node{"cl_moved", 8, false};
+    feed(node, cat(common, b));
+    FakeCl cl;
+    cl.add(a[0], 103);
+    cl.add(c[0], 105);
+    cl.add(b[0], 104, false);
+    // While the walk asks the CL for A, the CL's forkchoiceUpdated puts the node on A (payload, then forkchoice).
+    bool fired = false;
+    cl.hook = [&](const std::string& what) {
+        if (what != "root" || fired) return;
+        fired = true;
+        REQUIRE(node.np(a[0])["status"] == "ACCEPTED");
+        REQUIRE(node.fcu(a[0].header.hash())["status"] == "VALID");
+    };
+    Harness h;
+    ClCatchup cc{cl, *node.engine, *node.db, h.options()};
+    const auto first = cc.step();
+    REQUIRE(fired);
+    // The decision was about B, which is not the head any more: no unwind, and no wait either: look again.
+    CHECK(first.wait == 0ms);
+    CHECK(node.head().hash == a[0].header.hash());
+    CHECK(h.err.empty());
+    for (int i = 0; i < 20 && node.head().hash != c[0].header.hash(); ++i) (void)cc.step();
+    CHECK(node.head().hash == c[0].header.hash());
+    node.settle();
+    CHECK(*node.canonical(5) == a[0].header.hash());  // A was never unwound
+    CHECK(node.engine->shallow_reorgs() == 1);        // the forkchoiceUpdated's, and no other
+    CHECK(h.err.empty());
+}
+
+TEST_CASE("cl-catchup: a block executed under the loop's feet is not a failure", "[node][clcatchup]") {
+    // The head moves between the loop's read of it and its execution of the next block: execute says SYNCING (the parent is
+    // not the head), which used to be "not valid" and ten seconds of sleep.
+    const auto common = common_chain();
+    const auto a = build_branch(common, {pay(4, 2, 100)});
+    const auto c = build_branch(cat(common, a), {pay(6, 4, 300)});
+    Rig node{"cl_race", 8, false};
+    feed(node, common);
+    FakeCl cl;
+    cl.add(a[0], 103);
+    cl.add(c[0], 104);
+    bool fired = false;
+    cl.hook = [&](const std::string& what) {
+        if (what != "slot" || fired) return;
+        fired = true;
+        REQUIRE(node.np(a[0])["status"] == "VALID");  // newPayload gets there first
+    };
+    Harness h;
+    ClCatchup cc{cl, *node.engine, *node.db, h.options()};
+    const auto s = cc.step();
+    REQUIRE(fired);
+    CHECK(s.wait == 0ms);
+    CHECK_FALSE(s.executed);
+    CHECK(h.err.empty());
+    for (int i = 0; i < 10 && node.head().hash != c[0].header.hash(); ++i) (void)cc.step();
+    CHECK(node.head().hash == c[0].header.hash());
+    CHECK(h.err.empty());
+}
+
+TEST_CASE("cl-catchup: run() sleeps its waits in slices, so that a stop is seen at once", "[node][clcatchup]") {
+    // A back-off of minutes must not hold up the node's shutdown for minutes.
+    const auto common = common_chain();
+    Rig node{"cl_stop", 8, false};
+    feed(node, common);
+    FakeCl cl;
+    cl.down = true;  // every step fails and asks to wait 2 s, then 4 s...
+    Harness h;
+    ClCatchup cc{cl, *node.engine, *node.db, h.options()};
+    std::atomic<bool> stop{false};
+    std::thread stopper{[&] {
+        std::this_thread::sleep_for(300ms);
+        stop.store(true);
+    }};
+    const auto t0 = std::chrono::steady_clock::now();
+    cc.run([&] { return stop.load(); });
+    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+    stopper.join();
+    CHECK(took >= 250ms);
+    CHECK(took < 1500ms);  // the first wait alone was 2 s
+    CHECK(cl.count("head") == 1);  // and it did not ask again while it slept
+    CHECK(h.err.size() == 1);
+}
+
+TEST_CASE("cl-catchup: at the CL's head it waits, and does not ask for slots that cannot exist", "[node][clcatchup]") {
+    const auto common = common_chain();
+    const auto a = build_branch(common, {pay(4, 2, 100)});
+    Rig node{"cl_tip", 8, false};
+    feed(node, common);
+    FakeCl cl;
+    for (size_t i = 0; i < common.size(); ++i) cl.add(common[i], 100 + i);
+    cl.add(a[0], 103);
+    Harness h;
+    ClCatchup cc{cl, *node.engine, *node.db, h.options()};
+
+    // It executes the one block it is behind by...
+    const auto s1 = cc.step();
+    CHECK(s1.executed);
+    CHECK(node.head().hash == a[0].header.hash());
+    // ...and then, with the next slot past the CL's head, waits instead of walking on slot after slot. (Before: an HTTP 404
+    // per slot, as fast as the CL said no, for as long as the node ran.)
+    for (int i = 0; i < 50; ++i) {
+        const size_t before = cl.requests.size();
+        const auto s = cc.step();
+        CHECK(s.wait >= 4s);
+        CHECK_FALSE(s.executed);
+        CHECK(cl.requests.size() - before <= 3);
+        h.now += 12s;
+    }
+    CHECK(cl.count("slot") <= 60);
+    // It says so, not once a block but once a minute.
+    CHECK(Harness::with(h.err, "nothing past our head on the CL yet") <= 11);
+    CHECK(Harness::with(h.err, "nothing past our head on the CL yet") >= 1);
+    // A block arrives on the CL: it is followed.
+    const auto d = build_branch(cat(common, a), {pay(6, 4, 300)});
+    cl.add(d[0], 104);
+    for (int i = 0; i < 5 && node.head().hash != d[0].header.hash(); ++i) (void)cc.step();
+    CHECK(node.head().hash == d[0].header.hash());
+}
+
+TEST_CASE("cl-catchup and the Engine API's payloads race on one node, and it ends on the CL's chain",
+          "[node][clcatchup][fork][threads]") {
+    // Two threads are the CL's newPayload and forkchoiceUpdated traffic -- for the CL's branch and for the sibling branch, in any
+    // order, repeated, out of order -- and the catch-up loop runs beside it, each of them taking the engine's lock as it
+    // does in the node. Nothing here may be INVALID (every block is valid), nothing may hang, and when the traffic stops the
+    // catch-up must bring the node to the CL's head, with the database, the witnesses and the state of that chain.
+    const bool async = GENERATE(false, true);
+    CAPTURE(async);
+    const auto common = common_chain();                                                   // blocks 2, 3, 4
+    const auto a = build_branch(common, {pay(4, 2, 100), pay(5, 2, 101), pay(6, 2, 102), pay(7, 2, 103)});  // 5..8: the CL's
+    const auto b = build_branch(common, {pay(8, 3, 200), pay(9, 3, 201), pay(10, 3, 202)});                 // 5'..7': a sibling branch
+    const Reference ref{cat(common, a)};
+    Rig node{"cl_threads", 16, async};
+    feed(node, cat(common, b));  // the node starts on the wrong branch
+    REQUIRE(node.head().hash == b.back().header.hash());
+
+    FakeCl cl;
+    for (size_t i = 0; i < common.size(); ++i) cl.add(common[i], 100 + i);
+    for (size_t i = 0; i < a.size(); ++i) cl.add(a[i], 103 + i);
+    for (size_t i = 0; i < b.size(); ++i) cl.add(b[i], 200 + i, /*canonical=*/false);
+    Harness h;
+    ClCatchup cc{cl, *node.engine, *node.db, h.options(/*retention=*/16)};
+
+    // Two threads of traffic, as the HTTP server has workers: each takes the engine's lock as a request does.
+    std::atomic<int> traffic_running{2};
+    std::mutex bad_mu;
+    std::vector<std::string> bad;  // the answers that should not have been given
+    auto traffic_thread = [&](uint64_t seed) {
+        std::mt19937_64 rng{seed};
+        auto status_of = [&](const json& req, bool fork_choice) -> std::string {
+            const json r = json::parse(node.engine->handle(req.dump()));
+            if (!r.contains("result")) return "error " + r.dump();
+            return fork_choice ? r["result"]["payloadStatus"]["status"].get<std::string>()
+                               : r["result"]["status"].get<std::string>();
+        };
+        for (int i = 0; i < 100; ++i) {
+            const bool on_a = rng() % 3 != 0;
+            const auto& branch = on_a ? a : b;
+            const Block& blk = branch[rng() % branch.size()];
+            const bool fork_choice = rng() % 2 == 0;
+            const std::string s = fork_choice ? status_of(forkchoice_request(blk.header.hash()), true)
+                                              : status_of(new_payload_request(blk), false);
+            if ((s != "VALID" && s != "ACCEPTED" && s != "SYNCING") || (fork_choice && s == "ACCEPTED")) {
+                std::lock_guard lk{bad_mu};
+                bad.push_back(std::string{fork_choice ? "forkchoiceUpdated " : "newPayload "} + s);
+            }
+            if (rng() % 4 == 0) std::this_thread::sleep_for(std::chrono::microseconds(rng() % 800));
+        }
+        traffic_running.fetch_sub(1);
+    };
+    std::thread traffic1{traffic_thread, 0x6c0ffeeULL};
+    std::thread traffic2{traffic_thread, 0xbadc0deULL};
+    auto traffic_done = [&] { return traffic_running.load() == 0; };
+
+    int steps = 0, after = 0;
+    while (steps < 20000 && after < 400) {
+        (void)cc.step();
+        ++steps;
+        if (traffic_done()) {
+            ++after;
+            if (node.head().hash == a.back().header.hash()) break;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(300));
+    }
+    traffic1.join();
+    traffic2.join();
+    INFO("steps " << steps << ", after the traffic " << after);
+    {
+        std::string offenders;
+        for (const auto& s : bad) offenders += s + "; ";
+        INFO("answers that should not have been given: " << offenders);
+        CHECK(bad.empty());
+    }
+    for (const auto& l : h.err) {
+        CHECK(l.find("not valid") == std::string::npos);
+        CHECK(l.find("did not rebuild") == std::string::npos);
+        CHECK(l.find("cannot unwind") == std::string::npos);
+    }
+    REQUIRE(node.head().hash == a.back().header.hash());
+    node.settle();
+    for (size_t i = 0; i < a.size(); ++i) {
+        CHECK(*node.canonical(5 + i) == a[i].header.hash());
+        CHECK(node.witness_of(5 + i) == a[i].header.hash());
+        CHECK(node.has_body(a[i].header.hash()));
+        CHECK(node.indexed(a[i].header.hash()).value_or(0) == 5 + i);
+    }
+    for (const auto& blk : b) CHECK_FALSE(node.has_body(blk.header.hash()));
+    CHECK(node.state({addr(1), addr(2), addr(3)}) == ref.node.state({addr(1), addr(2), addr(3)}));
+    CHECK(node.head().state_root == a.back().header.state_root);
+}
+
+namespace {
+
+//! The beacon API's JSON for a block: decimal strings, snake_case, the payload inside the body.
+std::string beacon_json(const Block& b, uint64_t slot) {
+    const auto& h = b.header;
+    auto data = [](ByteView v) { return "0x" + silkworm::to_hex(v); };
+    json ws = json::array();
+    for (const auto& w : *b.withdrawals) {
+        ws.push_back({{"index", std::to_string(w.index)},
+                      {"validator_index", std::to_string(w.validator_index)},
+                      {"address", data(ByteView{w.address.bytes, 20})},
+                      {"amount", std::to_string(w.amount)}});
+    }
+    json payload{{"parent_hash", hex32(h.parent_hash)},
+                 {"fee_recipient", data(ByteView{h.beneficiary.bytes, 20})},
+                 {"state_root", hex32(h.state_root)},
+                 {"receipts_root", hex32(h.receipts_root)},
+                 {"logs_bloom", data(ByteView{h.logs_bloom.data(), h.logs_bloom.size()})},
+                 {"prev_randao", hex32(h.prev_randao)},
+                 {"block_number", std::to_string(h.number)},
+                 {"gas_limit", std::to_string(h.gas_limit)},
+                 {"gas_used", std::to_string(h.gas_used)},
+                 {"timestamp", std::to_string(h.timestamp)},
+                 {"extra_data", "0x"},
+                 {"base_fee_per_gas", intx::to_string(*h.base_fee_per_gas)},
+                 {"block_hash", hex32(h.hash())},
+                 {"transactions", json::array()},
+                 {"withdrawals", std::move(ws)},
+                 {"blob_gas_used", std::to_string(*h.blob_gas_used)},
+                 {"excess_blob_gas", std::to_string(*h.excess_blob_gas)}};
+    return json{{"data", {{"message", {{"slot", std::to_string(slot)},
+                                       {"parent_root", hex32(*h.parent_beacon_block_root)},
+                                       {"body", {{"execution_payload", std::move(payload)}}}}}}}}
+        .dump();
+}
+
+}  // namespace
+
+TEST_CASE("ClFetch reads blocks by head, slot and root over HTTP, and the catch-up runs on it", "[node][clcatchup][http]") {
+    const auto common = common_chain();
+    const auto a = build_branch(common, {pay(4, 2, 100)});
+    const auto b = build_branch(common, {pay(5, 3, 200)});
+    const auto c = build_branch(cat(common, a), {pay(6, 4, 300)});
+    // A beacon API over HTTP: A at slot 103, slot 104 empty (the sibling's), C at 105; every block is also served by its root.
+    std::map<std::string, std::string> by_id;
+    auto serve = [&](const Block& blk, uint64_t slot, bool canonical) {
+        const std::string body = beacon_json(blk, slot);
+        by_id["0x" + silkworm::to_hex(ByteView{beacon_root(blk.header).bytes, 32})] = body;
+        if (canonical) by_id[std::to_string(slot)] = body;
+    };
+    serve(common[0], 100, true);
+    serve(common[1], 101, true);
+    serve(common[2], 102, true);
+    serve(a[0], 103, true);
+    serve(b[0], 104, false);
+    serve(c[0], 105, true);
+    by_id["head"] = by_id["105"];
+
+    ServerConfig sc{};
+    sc.port = 0;
+    sc.workers = 2;
+    HttpServer server{sc, [](std::string_view) { return std::string{"{}"}; }};
+    server.set_get_handler([&](std::string_view target) -> std::optional<GetReply> {
+        const std::string prefix = "/eth/v2/beacon/blocks/";
+        if (!target.starts_with(prefix)) return std::nullopt;
+        const auto it = by_id.find(std::string{target.substr(prefix.size())});
+        if (it == by_id.end()) return std::nullopt;  // 404: an empty slot, or a root it does not hold
+        return GetReply{"application/json", it->second};
+    });
+    REQUIRE(server.start().has_value());
+
+    HttpClient::Options ho{};
+    ho.port = server.port();
+    ho.io_timeout_s = 10;
+
+    // The client holds its connection open (keep-alive) until it is gone, and stopping the server waits for it: so each
+    // section's client is gone before the server is stopped.
+    SECTION("what it reads") {
+        ClFetch cl{ho};
+        const auto head = cl.head_payload();
+        REQUIRE(head.has_value());
+        REQUIRE(head->has_value());
+        CHECK((*head)->number == 6);
+        CHECK((*head)->slot == 105);
+        CHECK((*head)->block_hash == c[0].header.hash());
+        CHECK((*head)->parent_hash == a[0].header.hash());
+        CHECK((*head)->parent_beacon_block_root == beacon_root(a[0].header));
+        // The payload it hands over rebuilds into the block, hash and all.
+        evmc::bytes32 claimed{};
+        auto blk = payload_to_block((*head)->engine_json, (*head)->parent_beacon_block_root, (*head)->requests_hash, claimed);
+        REQUIRE(blk.has_value());
+        CHECK(claimed == c[0].header.hash());
+        CHECK(blk->header.hash() == c[0].header.hash());
+
+        const auto by_slot = cl.payload_at_slot(103);
+        REQUIRE(by_slot.has_value());
+        REQUIRE(by_slot->has_value());
+        CHECK((*by_slot)->block_hash == a[0].header.hash());
+        const auto empty = cl.payload_at_slot(104);
+        REQUIRE(empty.has_value());  // an empty slot is an answer, not an error
+        CHECK_FALSE(empty->has_value());
+        CHECK(cl.last_status() == 404);
+
+        const auto parent = cl.payload_by_root((*head)->parent_beacon_block_root);
+        REQUIRE(parent.has_value());
+        REQUIRE(parent->has_value());
+        CHECK((*parent)->block_hash == a[0].header.hash());
+        CHECK((*parent)->number == 5);
+        CHECK(cl.last_status() == 200);
+        const auto none = cl.payload_by_root(word(99));
+        REQUIRE(none.has_value());
+        CHECK_FALSE(none->has_value());
+        CHECK(cl.last_status() == 404);
+
+        const auto s5 = cl.slot_for_block(5);  // the block before the empty slot
+        REQUIRE(s5.has_value());
+        REQUIRE(s5->has_value());
+        CHECK(**s5 == 103);
+    }
+    SECTION("a consensus client that has gone away is an error, not another empty slot") {
+        ClFetch cl{ho};
+        const auto empty = cl.payload_at_slot(104);  // 404: an empty slot
+        REQUIRE(empty.has_value());
+        CHECK_FALSE(empty->has_value());
+        CHECK(cl.last_status() == 404);
+        server.stop();  // the 404 closed the connection, so this does not wait for the client
+        const auto gone = cl.payload_at_slot(104);
+        // It used to be an empty slot again (the 404 of the request before was still the "last status"), and a loop that
+        // walks forward over empty slots walked on, as fast as connections were refused.
+        CHECK_FALSE(gone.has_value());
+        CHECK(cl.last_status() == 0);
+        CHECK_FALSE(cl.head_block_and_slot().has_value());
+    }
+    SECTION("the loop on it follows the CL across the fork") {
+        ClFetch cl{ho};
+        Rig node{"cl_http", 8, false};
+        feed(node, cat(common, b));
+        Harness h;
+        ClCatchup cc{cl, *node.engine, *node.db, h.options()};
+        for (int i = 0; i < 30 && node.head().hash != c[0].header.hash(); ++i) (void)cc.step();
+        CHECK(node.head().hash == c[0].header.hash());
+        CHECK(h.err.empty());
+        node.settle();
+        CHECK(node.witness_of(5) == a[0].header.hash());
+    }
+    server.stop();
+}

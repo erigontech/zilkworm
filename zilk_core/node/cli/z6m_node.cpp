@@ -38,6 +38,7 @@ extern char** environ;
 #include <zilk_core/node/diff_api.hpp>
 #include <zilk_core/node/engine_api.hpp>
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/cl_catchup.hpp>
 #include <zilk_core/node/cl_fetch.hpp>
 #include <zilk_core/node/reorg.hpp>
 #include <zilk_core/node/txpool.hpp>
@@ -313,7 +314,11 @@ void usage() {
         "                         beacon API of the consensus client to walk the chain\n"
         "                         forward from, block by block: needs no second\n"
         "                         execution client, but reaches back only as far as the\n"
-        "                         CL keeps full payloads\n"
+        "                         CL keeps full payloads. When our head is not on the\n"
+        "                         CL's chain it finds the fork point in the CL's blocks\n"
+        "                         and unwinds to it; what the CL cannot serve (HTTP\n"
+        "                         500/404 for blocks it has blinded) is reported once a\n"
+        "                         minute with the remedy (CATCHUP=el)\n"
         "  --catchup-erigon <datadir>\n"
         "                         with --catchup-el: when more than twice\n"
         "                         --catchup-threshold behind, replay that Erigon's\n"
@@ -1124,159 +1129,15 @@ int main(int argc, char** argv) {
             ho.port = catchup_cl_port;
             ho.io_timeout_s = 60;
             ClFetch cl{ho};
-            uint64_t slot = 0;
-            uint64_t reported = 0;
-            // Every branch below that waits used to wait silently, and three of
-            // them can wait forever. A backfill that stops has spent two
-            // debugging sessions being mistaken for a backfill that is slow, so
-            // each stall now says what it is waiting for -- once when it starts,
-            // not once per retry.
-            const char* stalled_on = nullptr;
-            uint64_t stall_head = 0;
-            auto stall = [&](const char* why, uint64_t at, int seconds) {
-                if (stalled_on != why || stall_head != at) {
-                    stalled_on = why;
-                    stall_head = at;
-                    std::fprintf(stderr, "cl-catchup: at %llu, waiting: %s\n",
-                                 static_cast<unsigned long long>(at), why);
-                }
-                std::this_thread::sleep_for(std::chrono::seconds(seconds));
-            };
-            auto progressed = [&] { stalled_on = nullptr; };
-
-            while (g_stop == 0) {
-                const auto h = engine.head_locked();
-
-                // Locate our position once, then walk forward. The earlier
-                // design walked back from the CL head every round, which is
-                // O(gap) full-block fetches repeated each time and cannot
-                // converge if the chain outruns the walk -- and it applied
-                // nothing until the whole gap was in memory.
-                if (slot == 0) {
-                    auto s = cl.slot_for_block(h.number + 1);
-                    if (!s) {
-                        stall("the CL is not answering", h.number, 6);
-                        continue;
-                    }
-                    if (!s->has_value()) {
-                        // At or ahead of the CL head: newPayload has it from here.
-                        stall("nothing past our head on the CL yet", h.number, 4);
-                        continue;
-                    }
-                    slot = **s;
-                    std::printf("cl-catchup: block %llu is at slot %llu\n",
-                                static_cast<unsigned long long>(h.number + 1),
-                                static_cast<unsigned long long>(slot));
-                    std::fflush(stdout);
-                }
-
-                auto got = cl.payload_at_slot(slot);
-                if (!got) {
-                    // Not an empty slot -- that is the has_value() case below.
-                    // This is the CL refusing, and the refusal that matters is
-                    // HTTP 500: it rebuilds payloads by asking ITS execution
-                    // client, and when that client is this node the request is
-                    // circular and will never succeed. Say which, and re-locate
-                    // rather than asking the same slot forever.
-                    if (cl.last_status() == 500) {
-                        stall("the CL cannot rebuild that payload (its execution "
-                              "client is us, and we do not have the block)",
-                              h.number, 15);
-                    } else {
-                        stall("the CL request failed", h.number, 4);
-                    }
-                    slot = 0;
-                    continue;
-                }
-                if (!got->has_value()) {
-                    ++slot;  // empty slot, ordinary
-                    continue;
-                }
-                const auto& cp = **got;
-                if (cp.parent_hash != h.hash) {
-                    // Lost our place. One case we can fix ourselves: our head is
-                    // a fork block (newPayload executed a side-chain block the
-                    // CL then dropped). Ask the CL for the canonical block at
-                    // OUR height; if it is not ours and its parent is a block we
-                    // hold, unwind to that parent and let the loop execute the
-                    // canonical one. Without this the node sat on a dropped
-                    // branch until another execution client was brought up.
-                    bool recovered = false;
-                    if (auto s2 = cl.slot_for_block(h.number); s2 && *s2) {
-                        if (auto got2 = cl.payload_at_slot(**s2); got2 && *got2 &&
-                            (*got2)->number == h.number && (*got2)->block_hash != h.hash) {
-                            auto rtxn = (*db)->begin_read();
-                            std::optional<uint64_t> pnum;
-                            if (rtxn) {
-                                pnum = (*db)->block_number_by_hash(*rtxn, (*got2)->parent_hash);
-                                rtxn->abort();
-                            }
-                            if (pnum && *pnum < h.number) {
-                                std::printf("cl-catchup: our %llu is not the CL's; unwinding to %llu\n",
-                                            static_cast<unsigned long long>(h.number),
-                                            static_cast<unsigned long long>(*pnum));
-                                std::fflush(stdout);
-                                if (engine.unwind_locked(*pnum)) recovered = true;
-                            }
-                        }
-                    }
-                    if (!recovered) {
-                        stall("the next block's parent is not our head (reorg, or the "
-                              "Engine API moved us)", h.number, 2);
-                    }
-                    slot = 0;
-                    continue;
-                }
-
-                evmc::bytes32 claimed{};
-                auto blk = payload_to_block(cp.engine_json, cp.parent_beacon_block_root,
-                                            cp.requests_hash, claimed);
-                if (!blk) {
-                    std::fprintf(stderr, "cl-catchup: block %llu did not rebuild\n",
-                                 static_cast<unsigned long long>(cp.number));
-                    std::this_thread::sleep_for(std::chrono::seconds(10));
-                    slot = 0;
-                    continue;
-                }
-                const uint64_t gas_used = blk->header.gas_used;
-                auto out = engine.execute_locked(std::move(*blk));
-                if (out.status != BlockPipeline::Outcome::Status::kValid) {
-                    std::fprintf(stderr, "cl-catchup: block %llu not valid (%s%s)\n",
-                                 static_cast<unsigned long long>(cp.number),
-                                 out.validation_error.c_str(),
-                                 out.status == BlockPipeline::Outcome::Status::kInternalError
-                                     ? to_string(out.internal) : "");
-                    std::this_thread::sleep_for(std::chrono::seconds(10));
-                    slot = 0;
-                    continue;
-                }
-                ++slot;
-                progressed();
-                if (cp.number - reported >= catchup_log_every) {
-                    reported = cp.number;
-                    // Where node reads came from, not just how far we got. A
-                    // fallback is the path store missing a position the fold
-                    // asked for, answered from content instead -- which is the
-                    // one number that says whether the hash-keyed write can go
-                    // (unit 17 §17.12). It was never surfaced here, which is why
-                    // the gap it measures went unnoticed for as long as it did.
-                    const auto nr = engine.node_reads();
-                    std::printf("cl-catchup %llu  reads: %llu by position, %llu stale, "
-                                "%llu by hash  ms: anc=%u snd=%u pre=%u exec=%u pf=%u root=%u wit=%u "
-                                "prev_commit=%u  db: acct=%zu/%ums slot=%zu/%ums code=%zu/%ums "
-                                "gas=%llu\n",
-                                static_cast<unsigned long long>(cp.number),
-                                static_cast<unsigned long long>(nr.path_hits),
-                                static_cast<unsigned long long>(nr.path_bad),
-                                static_cast<unsigned long long>(nr.hash_fallbacks),
-                                out.ancestors_ms, out.senders_ms, out.prewarm_ms, out.exec_ms, out.prefetch_ms,
-                                out.root_ms, out.witness_ms, out.commit_ms, out.db_accounts,
-                                out.db_account_ms, out.db_slots, out.db_slot_ms, out.db_codes,
-                                out.db_code_ms,
-                                static_cast<unsigned long long>(gas_used));
-                    std::fflush(stdout);
-                }
-            }
+            // The loop is ClCatchup's (cl_catchup.hpp): it finds our place on the CL's chain, follows it past a fork by
+            // unwinding to the fork point (through the engine's lock, and only if the head is still the one it decided
+            // about), and names what the CL cannot do for us, once a minute, instead of waiting without a word.
+            ClCatchup::Options co{};
+            co.log_every = catchup_log_every;
+            co.retention = dbo.retention;
+            co.cl_name = catchup_cl;
+            ClCatchup catcher_loop{cl, engine, **db, std::move(co)};
+            catcher_loop.run([] { return g_stop != 0; });
         });
     }
 
@@ -1549,12 +1410,13 @@ int main(int argc, char** argv) {
                             static_cast<unsigned long long>(pp.ms),
                             static_cast<unsigned long long>(pp.interrupted));
             }
-            std::printf("head %llu  valid=%llu invalid=%llu syncing=%llu reorg=%llu "
+            std::printf("head %llu  valid=%llu invalid=%llu syncing=%llu accepted=%llu reorg=%llu "
                         "auth_fail=%llu  reads: %llu by position, %llu stale, %llu by hash\n",
                         static_cast<unsigned long long>(h.number),
                         static_cast<unsigned long long>(v),
                         static_cast<unsigned long long>(engine.payloads_invalid()),
                         static_cast<unsigned long long>(engine.payloads_syncing()),
+                        static_cast<unsigned long long>(engine.payloads_accepted()),
                         static_cast<unsigned long long>(engine.shallow_reorgs()),
                         static_cast<unsigned long long>(server.auth_failures()),
                         static_cast<unsigned long long>(nr.path_hits),

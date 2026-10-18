@@ -220,3 +220,89 @@ it would only need the bodies stored alongside the headers. It would not fix the
 circularity -- the blocks a catching-up node lacks are exactly the ones it could
 not answer for -- but it would let a *synced* z6m serve a CL that is itself
 backfilling, which is the direction that does work.
+
+## 11.9 Forks: newPayload validates, forkchoiceUpdated chooses
+
+z6m keeps one state, so it can execute a block only if the block extends its head. Until 2026-10-18 a `newPayload` whose
+parent was an older canonical block *moved the head*: it unwound to the parent and executed the block. On 2026-10-17 at 10:21
+the node executed block 26210446 (VALID), the CL sent a competing block 26210446 (same parent), the node unwound to 26210445
+(taking the first block's hash index, body, undo record and witness with it) and executed the sibling -- with no
+`forkchoiceUpdated` -- and the CL's chain went on from the first block. The node sat on the orphan for 14 hours: the
+`--catchup-cl` thread could not find the fork point (below) and Lighthouse could not rebuild the blinded blocks it was asked
+for, because the body of the canonical block was gone.
+
+The Engine API does not ask for that. `newPayload` validates; `forkchoiceUpdated` chooses the head. As built:
+
+| call | answer |
+|---|---|
+| `newPayload`, parent is the head | executed; VALID / INVALID, as before |
+| `newPayload`, the block is the head, or already canonical at its height | VALID, nothing touched (a CL re-sends old payloads) |
+| `newPayload`, the block or its parent is known invalid | INVALID, `latestValidHash` = the valid ancestor |
+| `newPayload`, parent is a canonical block inside the undo window, or a kept block that connects to one | **ACCEPTED**, `latestValidHash: null`; the payload is kept |
+| `newPayload`, anything else (unknown parent) | SYNCING; the payload is kept in case its ancestry arrives |
+| `forkchoiceUpdated`, head is ours | VALID, as before |
+| `forkchoiceUpdated`, head is a canonical ancestor of ours | VALID with that hash, the head stays (the spec lets the EL skip such an update; a CL that is behind us sends them) |
+| `forkchoiceUpdated`, head is a kept block whose ancestry reaches our head or a canonical block in the window | the reorg below |
+| `forkchoiceUpdated`, head is known invalid | INVALID, `latestValidHash` = the valid ancestor |
+| `forkchoiceUpdated`, anything else | SYNCING |
+
+**Side chains** (`side_chain.hpp`). Kept payloads are decoded blocks in memory, keyed by hash, bounded by count (128) and
+approximate bytes (256 MB), oldest inserted first out; a block larger than the byte bound alone is answered but not kept.
+Its lock is a leaf, so a payload is kept even while a range apply holds the engine's mutex. The canonical blocks an unwind
+takes off the chain are read back (header and body) and put there first, so that a `forkchoiceUpdated` that goes back to
+them needs no payload to be sent again (best effort: a block with no body is not kept, and the unwind goes on). A payload
+whose number is below the undo window is not kept: no unwind can reach it. `getPayloadBodiesByHashV1` answers for a kept
+block too (a CL that has blinded a block can still be given the body of one we took off the chain). Blocks found invalid are
+remembered (hash -> latest valid hash, 1024 of them, forgotten if the block is later executed VALID), so that a block built
+on one is INVALID, not SYNCING.
+
+**The reorg** (`forkchoice_to_nolock`, engine mutex held): the kept blocks from the head's block down to the first one whose
+parent is our head or one of our canonical blocks within the undo window (the anchor) are the path. If the anchor is behind
+the head, unwind to it (the same `unwind_nolock` as ever: undo records, shared-node and flat-cache invalidation, witness
+store); execute the path in order through the normal pipeline (witnesses, write sets, undo records). A plain extension (the
+anchor is the head) is not counted as a reorg. A path of more than 32 blocks, or an unwind of more than 32, answers SYNCING
+and is left to the catch-up (the call holds the mutex and the CL times it out in seconds). If a block is INVALID the answer
+is INVALID with the latest valid hash on that branch (the block's parent), the block is remembered, and the node is put back
+where the CL last had it: unwind to the anchor, execute the original blocks (the ones the first unwind kept) again. If that
+fails too the node stays where it got to, and the line says which branch that is. An internal error is SYNCING, never INVALID.
+
+**Logs**, one concise line each, 30 s apart per kind (`set_log_interval`) with `"suppressed":N` counting the lines left out:
+`{"newPayload":"ACCEPTED"...}`, `{"newPayload":"SYNCING",...,"why":...}`, `{"forkchoiceUpdated":"SYNCING"...}`,
+`{"forkchoiceUpdated":"VALID",...,"note":"an ancestor of our head: the head stays"}`, `{"forkchoiceUpdated":"extended"...}`,
+`{"reorg":"forkchoice","from":..,"to":..,"anchor":..,"unwound":..,"executed":..,"ms":..}` (one a second at most) and, when a
+branch fails, `{"reorg":"failed",...,"restored":true|false,"head":..,"on":...}`. The blocks a reorg executes are not payloads:
+no `{"newPayload":"VALID",...}` line, so the latency scripts read what they always read. The status line gains `accepted=`;
+`reorg=` counts the reorgs a `forkchoiceUpdated` made (it counted the ones a `newPayload` made), and `syncing=` and `invalid=`
+now count the `forkchoiceUpdated` answers too (they counted `newPayload`'s only: the `syncing=0` of the hoodi soak in ops-log was
+that). `{"newPayload":"known"}` is one of the rate-limited lines now (it was one per repeat).
+
+**Reading the log of a node that is not following the chain.** `{"newPayload":"SYNCING",...,"why":"parent unknown"}` and
+`{"forkchoiceUpdated":"SYNCING",...,"why":"head unknown"}` every 30 s: the node is behind and the CL's blocks do not connect to
+its head -- the catch-up has to bring it forward (`cl-catchup:` lines, or `catchup` lines of `--catchup-el`); with neither
+running nothing will. `"why":"ancestor 0x.. (block N) is not held"`: the CL sent a block whose parent we never saw (a payload
+was dropped, or evicted from the side chains). `{"forkchoiceUpdated":"SYNCING",...,"why":"a reorg of N blocks ... is left to
+the catch-up"}`: the CL wants a branch more than 32 blocks away. `{"reorg":"failed",...,"restored":false,"on":...}`: the branch
+failed and the node could not be put back; `"on"` says where it stands. `{"newPayload":"SYNCING",...,"why":"internal error"}`
+for every block: our data is incomplete, not the blocks bad.
+
+### `--catchup-cl` across a fork (`cl_catchup.hpp`)
+
+The loop is a class driven through `BeaconSource` (`ClFetch` is the HTTP one; the tests have a fake CL). When the CL's next
+block does not extend our head it walks the CL's canonical chain back by parent root (`/eth/v2/beacon/blocks/0x<root>`, at
+most 256 blocks) until a block whose parent is in our canonical index inside the undo window and behind our head, then
+unwinds to it through `EngineApi::unwind_if_head_locked` -- under the engine's mutex, and only if the head is still the one
+the decision was made about, so that a payload that moved it meanwhile is not undone -- and executes the blocks it fetched.
+`execute` answering SYNCING (the head moved under it) is "look again", not a failure.
+
+`slot_for_block` is a monotone search: its estimate is never below the block's slot, an empty slot is skipped *downward*.
+(The old one stepped forward over an empty slot, found a later block, corrected back to the same empty slot and gave up after
+twelve probes: a block that sits before an empty slot -- the slot where a reorged-out sibling was -- could not be found, which
+is the likely reason the recovery of 2026-10-17, which asks for the slot of the node's own head number, never ran; the walk
+above does not ask for it.) Past the CL's head the loop waits; it used to ask for slot after slot that could not exist.
+
+What the CL cannot serve is named, with its remedy, once a minute, and the loop backs off (15 s doubling to 2 min for HTTP
+500 and for a root the CL does not have, 2 s to 30 s for a CL that does not answer, 4 s to 1 min for answers that do not add
+up). HTTP 500 is Lighthouse refusing a block it has blinded (finalized): it
+rebuilds the payload by asking its execution client for the body, which is this node, which does not hold the block. A node
+that is on a branch the CL has finalized past cannot be recovered from the CL: **CATCHUP=el** (`--catchup-el` with an
+execution client that has the blocks, `--catchup-erigon` for a long gap) or another block source.

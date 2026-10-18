@@ -190,49 +190,62 @@ Result<std::optional<ClPayload>> ClFetch::fetch(const std::string& id) {
     return cp;
 }
 
-Result<std::pair<uint64_t, uint64_t>> ClFetch::head_block_and_slot() {
-    auto h = fetch("head");
+Result<std::optional<ClPayload>> ClFetch::head_payload() { return fetch("head"); }
+
+Result<std::optional<ClPayload>> ClFetch::payload_at_slot(uint64_t slot) { return fetch(std::to_string(slot)); }
+
+Result<std::optional<ClPayload>> ClFetch::payload_by_root(const evmc::bytes32& root) {
+    return fetch("0x" + silkworm::to_hex(ByteView{root.bytes, sizeof root.bytes}));
+}
+
+Result<std::pair<uint64_t, uint64_t>> BeaconSource::head_block_and_slot() {
+    auto h = head_payload();
     if (!h) return std::unexpected(h.error());
     if (!h->has_value()) return std::unexpected(Error::kUpstream);
     return std::make_pair((*h)->number, (*h)->slot);
 }
 
-Result<std::optional<uint64_t>> ClFetch::slot_for_block(uint64_t number) {
+Result<std::optional<uint64_t>> BeaconSource::slot_for_block(uint64_t number) {
     auto hs = head_block_and_slot();
     if (!hs) return std::unexpected(hs.error());
     const auto [head_num, head_slot] = *hs;
     if (number > head_num) return std::optional<uint64_t>{};
+    if (number == head_num) return std::optional<uint64_t>{head_slot};
 
-    // slot - block is the count of empty slots so far and moves slowly, so
-    // correcting the estimate converges in a couple of probes.
-    uint64_t slot = head_slot - (head_num - number);
-    for (int probe = 0; probe < 12; ++probe) {
-        auto got = payload_at_slot(slot);
-        if (!got) return std::unexpected(got.error());
-        if (got->has_value()) {
-            const uint64_t n = (*got)->number;
-            if (n == number) return slot;
-            if (n < number) {
-                slot += number - n;
-            } else {
-                if (slot < n - number) return std::optional<uint64_t>{};
-                slot -= n - number;
+    // Every slot holds at most one block and block numbers rise with the slot, so the blocks above `number` each took a slot
+    // of their own: the slot of `number` is at most head_slot - (head_num - number). `hi` is that bound, and the search only
+    // ever lowers it.
+    uint64_t hi = head_slot - (head_num - number);
+    constexpr int kProbes = 32;       // blocks found above the one wanted, each one a correction
+    constexpr uint64_t kEmptyRun = 64;  // empty slots in a row that are walked over, below one probe
+    for (int probe = 0; probe < kProbes; ++probe) {
+        // The nearest block at or below `hi`: an empty slot is skipped downward, since the block wanted cannot be above hi.
+        std::optional<ClPayload> found;
+        uint64_t s = hi;
+        for (uint64_t run = 0; run < kEmptyRun; ++run) {
+            auto got = payload_at_slot(s);
+            if (!got) return std::unexpected(got.error());
+            if (got->has_value()) {
+                found = **got;
+                break;
             }
-            continue;
+            if (s == 0) break;
+            --s;
         }
-        // Empty slot: step forward one and try again. Forward rather than back,
-        // so a run of empties cannot make this oscillate.
-        ++slot;
-        if (slot > head_slot) return std::optional<uint64_t>{};
+        if (!found) return std::unexpected(Error::kUpstream);  // a run of empties longer than any seen: not an answer
+        const uint64_t n = found->number;
+        if (n == number) return std::optional<uint64_t>{found->slot};
+        // A block below the one wanted, with nothing but empty slots between it and `hi`: the CL's canonical chain has no
+        // such block (it changed while we looked). Not "beyond the head", which would have the caller wait; a failure.
+        if (n < number) return std::unexpected(Error::kUpstream);
+        // A block above it: the one wanted is at most (n - number) slots below this one.
+        if (found->slot < n - number) return std::unexpected(Error::kUpstream);
+        hi = found->slot - (n - number);
     }
     // Out of probes. NOT the same as "at or ahead of the head", which is what
     // this used to return -- the caller reads that as "nothing to do" and sleeps
     // in a loop forever. Say we failed instead.
     return std::unexpected(Error::kUpstream);
-}
-
-Result<std::optional<ClPayload>> ClFetch::payload_at_slot(uint64_t slot) {
-    return fetch(std::to_string(slot));
 }
 
 }  // namespace zilkworm::host

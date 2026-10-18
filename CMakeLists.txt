@@ -273,6 +273,9 @@ if(BUILD_TESTING)
       zilk_core/node/jwt_test.cpp
       zilk_core/node/http_server_test.cpp
       zilk_core/node/engine_api_test.cpp
+      zilk_core/node/engine_fork_test.cpp
+      zilk_core/node/engine_fork_review_test.cpp
+      zilk_core/node/cl_catchup_test.cpp
       zilk_core/node/txpool_test.cpp
       zilk_core/node/ancestor_cache_test.cpp
       zilk_core/node/reaper_test.cpp

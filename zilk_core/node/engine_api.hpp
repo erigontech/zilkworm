@@ -9,11 +9,14 @@
 #ifdef HOST_EXEC
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <nlohmann/json_fwd.hpp>
 
@@ -21,6 +24,8 @@
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/rate_limit.hpp>
+#include <zilk_core/node/side_chain.hpp>
 #include <zilk_core/node/state_diff.hpp>
 #include <zilk_core/node/txpool.hpp>
 
@@ -131,7 +136,25 @@ class EngineApi {
 
     //! Roll back to `block`, so the branch the CL wants becomes reachable by
     //! ordinary forward execution. Taken under the pipeline lock.
+    //!
+    //! The canonical blocks above `block` leave the database with their hash index, body and undo record, so they are
+    //! first read back and kept in the side chains (best effort: a block with no body is not kept, and the unwind goes on):
+    //! a forkchoiceUpdated that names them again then needs no payload to be sent a second time.
     Result<void> unwind_locked(uint64_t block);
+
+    enum class UnwindIf {
+        kUnwound,       //!< the chain is at `target` now
+        kHeadMoved,     //!< the head is not the one the caller decided on; nothing was touched
+        kNotCanonical,  //!< `target` is not, or no longer, our canonical block inside the undo window; nothing was touched
+        kFailed,        //!< the unwind itself failed (a block with no undo record, the database); the database is as it was
+    };
+
+    //! unwind_locked for a caller that decided on the unwind from a head it read earlier, with the lock released in
+    //! between (the catch-up thread: it asks the consensus client for the fork point over HTTP, which no lock may be held
+    //! for). The head, the target's hash and the undo window are checked again under the lock, so a payload that moved the
+    //! head meanwhile is not undone by a decision made about the head before it.
+    UnwindIf unwind_if_head_locked(const evmc::bytes32& expected_head, uint64_t target,
+                                   const evmc::bytes32& target_hash);
 
     //! Where trie node reads came from, accumulated over every block this
     //! process executed.
@@ -152,25 +175,81 @@ class EngineApi {
         return reads_;
     }
 
+    //! Test only: behave as while a range is being applied (apply_diff_locked), without one: newPayload and forkchoiceUpdated
+    //! answer SYNCING without taking mu_.
+    void set_catching_up_for_test(bool on) noexcept { catching_up_.store(on); }
+
     uint64_t payloads_valid() const noexcept { return valid_; }
     uint64_t payloads_invalid() const noexcept { return invalid_; }
     uint64_t payloads_syncing() const noexcept { return syncing_; }
+    //! Payloads answered ACCEPTED: valid as to their hash, on a branch we are not on, kept for a forkchoiceUpdated.
+    uint64_t payloads_accepted() const noexcept { return accepted_.load(std::memory_order_relaxed); }
+    //! Reorgs a forkchoiceUpdated made (the head moved to another branch, or on along cached blocks).
     uint64_t shallow_reorgs() const noexcept { return shallow_reorgs_; }
 
-  private:
-    //! The reorg the CL drives itself, done from cache. mu_ must be held.
-    //!
-    //! In a reorg the CL feeds the new branch from its fork point, so a
-    //! newPayload arrives whose parent is not our head but IS a block we recently
-    //! had canonical. If that parent is inside the unwind window, roll back to it
-    //! so the block extends the head and can be executed forward -- no peer EL,
-    //! no network. Returns false when the parent is not a recognised recent
-    //! block, i.e. the divergence is deeper than the cache and belongs to the
-    //! catch-up path.
-    bool reorg_to_parent_nolock(const evmc::bytes32& parent_hash);
+    //! The blocks kept for a forkchoiceUpdated (side_chain.hpp), and their bounds. The bounds are for tests and for a
+    //! node with little memory; the defaults hold some 128 blocks.
+    size_t side_chain_blocks() const { return side_.size(); }
+    size_t side_chain_bytes() const { return side_.bytes(); }
+    void set_side_chain_limits(size_t blocks, size_t bytes) { side_.set_limits(blocks, bytes); }
+    //! How often a line of one kind (SYNCING, ACCEPTED, ...) may be logged; the lines left out in between are counted in
+    //! the next one. Default 30 s, and one a second for the reorg lines. Setting it sets both (a test sets 0: every line).
+    void set_log_interval(std::chrono::milliseconds interval) {
+        limiter_.set_interval(interval);
+        reorg_limiter_.set_interval(interval);
+    }
 
-    //! unwind_locked's body, without taking mu_. For callers already holding it.
-    Result<void> unwind_nolock(uint64_t block);
+  private:
+    using BlockPtr = std::shared_ptr<const Block>;
+
+    //! Where the ancestry of a block kept in the side chains meets the canonical chain (join_nolock).
+    struct Join;
+
+    //! The answer to a newPayload whose parent is not our head. mu_ held; `blk` is consumed.
+    //!
+    //! It NEVER moves the head. A payload that does not extend the canonical chain is not executed (the spec allows
+    //! ACCEPTED for it, and one state cannot execute it anyway): it is kept, and a forkchoiceUpdated that names it
+    //! executes it (forkchoice_to_nolock). A block that is already canonical is VALID and touches nothing; one whose
+    //! ancestry we cannot see is SYNCING (and kept, in case the ancestry arrives).
+    nlohmann::json side_payload_nolock(Block&& blk, const evmc::bytes32& claimed, const BlockPipeline::HeadInfo& head);
+
+    //! The payloadStatus of a forkchoiceUpdated whose head is not ours. mu_ held.
+    //!
+    //! A canonical ancestor of ours: VALID, and the head stays (the spec lets a client skip such an update; a CL that is
+    //! behind us sends them). A block of the side chains whose ancestry reaches our head or a canonical block inside the
+    //! undo window: unwind to that block if it is behind the head, execute the kept blocks above it in order, VALID -- or,
+    //! if one is invalid, INVALID with the latest valid hash above it, and the original chain put back. Anything else:
+    //! SYNCING.
+    nlohmann::json forkchoice_to_nolock(const evmc::bytes32& want, const BlockPipeline::HeadInfo& head);
+
+    //! Walk the kept blocks from `tip` down to the block of the canonical chain they hang from (the head itself, or one of
+    //! our canonical blocks behind it inside the undo window). Reads the database through `rt`.
+    Join join_nolock(const HostDb::Txn& rt, const BlockPipeline::HeadInfo& head, const evmc::bytes32& tip) const;
+
+    //! `hash` is our canonical block `number`, behind the head and inside the undo window (so an unwind can reach it).
+    bool canonical_in_window(const HostDb::Txn& rt, const BlockPipeline::HeadInfo& head, const evmc::bytes32& hash,
+                             uint64_t number) const;
+
+    //! Put the canonical blocks above `target` into the side chains before an unwind takes them (best effort), and, with
+    //! `pinned`, hand them back oldest first so that the caller's copy cannot be pushed out by what is kept later. Nothing
+    //! is kept unless every one of them can be: a chain with a hole connects to nothing.
+    void keep_canonical_nolock(uint64_t target, std::vector<BlockPtr>* pinned);
+
+    //! One block of a reorg: the pool's senders stamped on it, executed, and the pool told if it was VALID. Not a payload:
+    //! no VALID line, no counter (the lines the latency scripts read are of newPayload's).
+    BlockPipeline::Outcome execute_side_nolock(Block&& blk);
+
+    //! A reorg that failed half way: back to `original` (a canonical block above `anchor_number`, or the anchor itself).
+    //! Unwinds what the new branch executed and executes `originals` again. False if it did not get there.
+    bool restore_nolock(const BlockPipeline::HeadInfo& original, uint64_t anchor_number,
+                        const std::vector<BlockPtr>& originals);
+
+    //! One line to the log -- `{` `members` `}`, with `,"suppressed":N` added when N lines of this `kind` were left out --
+    //! if the limiter (`limiter_`, or the one given) lets a line of `kind` through.
+    void log_limited(std::string_view kind, const std::string& members, RateLimiter* limiter = nullptr);
+
+    //! unwind_locked's body, without taking mu_. For callers already holding it. `unwound`: see keep_canonical_nolock.
+    Result<void> unwind_nolock(uint64_t block, std::vector<BlockPtr>* unwound = nullptr);
 
     //! Forward a getBlobs call to the configured authrpc, or return nulls.
     //! Takes no lock: it is a stateless passthrough and must not serialise with
@@ -183,6 +262,14 @@ class EngineApi {
     const ChainConfig& chain_;
     std::mutex mu_;
     uint64_t valid_{0}, invalid_{0}, syncing_{0}, shallow_reorgs_{0};
+    std::atomic<uint64_t> accepted_{0};
+    //! Blocks that are not on the canonical chain (side_chain.hpp). Its own lock: a payload is kept while mu_ is held
+    //! elsewhere (a range apply), and mu_ is taken before it, never after.
+    SideChains side_;
+    //! The SYNCING and ACCEPTED lines, and the reorg lines (log_limited): a stuck node says so once in a while, and a
+    //! reorg is one line, a second apart at the closest.
+    RateLimiter limiter_{std::chrono::seconds{30}};
+    RateLimiter reorg_limiter_{std::chrono::seconds{1}};
     //! Set for the duration of apply_diff_locked. Engine calls that would take
     //! mu_ answer SYNCING instead while it is set.
     std::atomic<bool> catching_up_{false};

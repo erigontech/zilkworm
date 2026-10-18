@@ -5,9 +5,11 @@
 
 #ifdef HOST_EXEC
 
+#include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -445,9 +447,12 @@ void EngineApi::note_reads(const BlockPipeline::Outcome& o) {
 }
 
 BlockPipeline::Outcome EngineApi::execute_locked(Block&& b) {
+    const auto hash = b.header.hash();  // before the block is moved from
     std::lock_guard lk{mu_};
     auto out = pipe_.execute(std::move(b));
     note_reads(out);
+    // Canonical now: a copy kept for a forkchoiceUpdated is of no use (and would be found before the database's).
+    if (out.status == BlockPipeline::Outcome::Status::kValid) side_.settled(hash);
     return out;
 }
 
@@ -476,8 +481,11 @@ Result<DiffReport> EngineApi::apply_diff_locked(const std::filesystem::path& pre
     return r;
 }
 
-Result<void> EngineApi::unwind_nolock(uint64_t block) {
+Result<void> EngineApi::unwind_nolock(uint64_t block, std::vector<BlockPtr>* unwound) {
     if (auto s = pipe_.sync(); !s) return s;
+    // The database is at the head now. What the unwind takes off the chain is read back first (and its read snapshot
+    // closed: the write below needs the thread to hold none).
+    keep_canonical_nolock(block, unwound);
     // unwind_to restores trie positions in place: nothing the shared node cache
     // holds may survive it, whether or not the unwind commits -- nor the flat rows
     // it puts back from the undo records.
@@ -502,25 +510,448 @@ Result<void> EngineApi::unwind_locked(uint64_t block) {
     return unwind_nolock(block);
 }
 
-bool EngineApi::reorg_to_parent_nolock(const evmc::bytes32& parent_hash) {
-    if (!pipe_.sync()) return false;  // hash2num below reads the database
+EngineApi::UnwindIf EngineApi::unwind_if_head_locked(const evmc::bytes32& expected_head, uint64_t target,
+                                                     const evmc::bytes32& target_hash) {
+    std::lock_guard lk{mu_};
+    if (pipe_.head().hash != expected_head) return UnwindIf::kHeadMoved;
+    // The database must be at the head before anything is read from it, and a commit that failed puts the head back.
+    if (auto s = pipe_.sync(); !s) return UnwindIf::kFailed;
     const auto head = pipe_.head();
-    auto rtxn = db_.begin_read();
-    if (!rtxn) return false;
+    if (head.hash != expected_head) return UnwindIf::kHeadMoved;
+    {
+        auto rt = db_.begin_read();
+        if (!rt) return UnwindIf::kFailed;
+        if (!canonical_in_window(*rt, head, target_hash, target)) return UnwindIf::kNotCanonical;
+    }  // the snapshot is closed before the unwind opens its write transaction
+    if (auto r = unwind_nolock(target); !r) return UnwindIf::kFailed;
+    return UnwindIf::kUnwound;
+}
 
-    const auto num = db_.block_number_by_hash(*rtxn, parent_hash);
-    if (!num || *num >= head.number) return false;  // unknown, or not behind us
+//! The number of blocks a forkchoiceUpdated executes, or unwinds, in one call. The call holds the engine's mutex and the
+//! consensus client times it out in seconds; a reorg of this depth does not happen on mainnet, and one beyond it is the
+//! catch-up thread's to follow.
+constexpr size_t kMaxSyncReorgBlocks = 32;
 
-    // The index only holds canonical blocks inside the unwind window, so a hit
-    // is already the guarantee we can reach it -- but re-check both, cheaply,
-    // because a wrong unwind target is far worse than a missed reorg.
-    if (head.number - *num > db_.options().retention) return false;
-    const auto canon = db_.get_canonical(*rtxn, *num);
-    if (!canon || *canon != parent_hash) return false;
-    rtxn->abort();
+struct EngineApi::Join {
+    enum class How {
+        kNoEntry,       //!< the tip is not among the kept blocks
+        kJoined,        //!< `path` hangs from the canonical block (anchor_number, anchor_hash)
+        kBad,           //!< a block of the chain is known to be invalid (bad_hash; bad_lvh is the latest valid hash above it)
+        kMissing,       //!< an ancestor is neither kept nor canonical (missing_hash, block number missing_number)
+        kInconsistent,  //!< the numbers of the chain do not follow each other
+    } how{How::kNoEntry};
+    uint64_t anchor_number{0};
+    evmc::bytes32 anchor_hash{};
+    std::vector<SideChains::Entry> path;  //!< oldest first, the tip last
+    evmc::bytes32 bad_hash{}, bad_lvh{};
+    evmc::bytes32 missing_hash{};
+    uint64_t missing_number{0};
+};
 
-    if (auto r = unwind_nolock(*num); !r) return false;
-    return true;
+bool EngineApi::canonical_in_window(const HostDb::Txn& rt, const BlockPipeline::HeadInfo& head,
+                                    const evmc::bytes32& hash, uint64_t number) const {
+    if (number >= head.number) return false;
+    // The same bound unwind_to enforces: past it the block cannot be reached, whatever the index says.
+    if (head.number - number > db_.options().retention) return false;
+    const auto c = db_.get_canonical(rt, number);
+    return c && *c == hash;
+}
+
+EngineApi::Join EngineApi::join_nolock(const HostDb::Txn& rt, const BlockPipeline::HeadInfo& head,
+                                       const evmc::bytes32& tip) const {
+    Join j;
+    auto cur = side_.find(tip);
+    if (!cur) return j;
+    const size_t limit = side_.max_blocks() + 1;
+    for (;;) {
+        if (const auto lvh = side_.bad(cur->hash)) {
+            j.how = Join::How::kBad;
+            j.bad_hash = cur->hash;
+            j.bad_lvh = *lvh;
+            return j;
+        }
+        j.path.push_back(*cur);
+        if (cur->number == 0 || j.path.size() > limit) {
+            j.how = Join::How::kInconsistent;
+            return j;
+        }
+        // An invalid block is not kept (mark_bad drops it), so a block built on one finds its parent here, not above.
+        if (const auto lvh = side_.bad(cur->parent)) {
+            j.how = Join::How::kBad;
+            j.bad_hash = cur->parent;
+            j.bad_lvh = *lvh;
+            return j;
+        }
+        const uint64_t parent_number = cur->number - 1;
+        if (cur->parent == head.hash) {
+            // On our head: a plain extension, nothing to undo.
+            if (cur->number != head.number + 1) {
+                j.how = Join::How::kInconsistent;
+                return j;
+            }
+            j.anchor_number = head.number;
+            j.anchor_hash = head.hash;
+            break;
+        }
+        if (canonical_in_window(rt, head, cur->parent, parent_number)) {
+            j.anchor_number = parent_number;
+            j.anchor_hash = cur->parent;
+            break;
+        }
+        auto next = side_.find(cur->parent);
+        if (!next) {
+            j.how = Join::How::kMissing;
+            j.missing_hash = cur->parent;
+            j.missing_number = parent_number;
+            return j;
+        }
+        if (next->number != parent_number) {
+            j.how = Join::How::kInconsistent;
+            return j;
+        }
+        cur = std::move(next);
+    }
+    j.how = Join::How::kJoined;
+    std::reverse(j.path.begin(), j.path.end());
+    return j;
+}
+
+void EngineApi::keep_canonical_nolock(uint64_t target, std::vector<BlockPtr>* pinned) {
+    const auto head = pipe_.head();
+    if (target >= head.number) return;  // nothing leaves the chain (and unwind_to refuses a target above the head)
+    // More than the cache can hold: a part of the chain connects to nothing, so none of it is worth the reads.
+    if (head.number - target > side_.max_blocks()) return;
+    auto rt = db_.begin_read();
+    if (!rt) return;
+    std::vector<std::pair<BlockPtr, evmc::bytes32>> got;
+    got.reserve(static_cast<size_t>(head.number - target));
+    size_t bytes = 0;
+    for (uint64_t n = target + 1; n <= head.number; ++n) {
+        const auto hash = db_.get_canonical(*rt, n);
+        const auto header_rlp = db_.get_header_rlp(*rt, n);
+        if (!hash || !header_rlp) return;
+        // The body rides the commit of the block, and a block committed by a range apply, or by a version of the node
+        // from before the bodies, has none: it cannot be executed again from here, and a chain that has a hole cannot.
+        const auto body_rlp = db_.get_body_rlp(*rt, *hash);
+        if (!body_rlp) return;
+        auto blk = std::make_shared<Block>();
+        ByteView hv{*header_rlp};
+        if (!silkworm::rlp::decode(hv, blk->header)) return;
+        silkworm::BlockBody body;
+        ByteView bv{*body_rlp};
+        if (!silkworm::rlp::decode(bv, body)) return;
+        static_cast<silkworm::BlockBody&>(*blk) = std::move(body);
+        if (blk->header.hash() != *hash) return;
+        bytes += SideChains::approx_bytes(*blk);
+        if (bytes > side_.max_bytes()) return;
+        got.emplace_back(std::move(blk), *hash);
+    }
+    rt->abort();
+    for (auto& [b, hash] : got) {
+        side_.put(b, hash);
+        if (pinned != nullptr) pinned->push_back(b);
+    }
+}
+
+BlockPipeline::Outcome EngineApi::execute_side_nolock(Block&& blk) {
+    std::vector<evmc::bytes32> included;
+    if (pool_ != nullptr) {
+        // The senders it has recovered, and what it holds of the block's transactions. What it pre-executed (`warmed`) was
+        // run on another head than this block's parent: not for this block.
+        std::vector<evmc::bytes32> warmed;
+        pool_->stamp_block(blk, pipe_.head().number, &warmed, &included);
+    }
+    auto out = pipe_.execute(std::move(blk));
+    note_reads(out);
+    if (out.status == BlockPipeline::Outcome::Status::kValid && pool_ != nullptr) pool_->forget_included(included);
+    return out;
+}
+
+bool EngineApi::restore_nolock(const BlockPipeline::HeadInfo& original, uint64_t anchor_number,
+                               const std::vector<BlockPtr>& originals) {
+    if (pipe_.head().hash == original.hash) return true;
+    if (pipe_.head().number > anchor_number) {
+        // What the new branch got executed before it failed. (They are kept in the side chains on the way: the CL may go
+        // on to name one of them.)
+        if (auto r = unwind_nolock(anchor_number); !r) return false;
+    }
+    if (pipe_.head().number != anchor_number) return false;
+    for (const auto& b : originals) {
+        Block copy = *b;
+        if (execute_side_nolock(std::move(copy)).status != BlockPipeline::Outcome::Status::kValid) return false;
+    }
+    return pipe_.head().hash == original.hash;
+}
+
+void EngineApi::log_limited(std::string_view kind, const std::string& members, RateLimiter* limiter) {
+    uint64_t dropped = 0;
+    if (!(limiter != nullptr ? *limiter : limiter_).allow(kind, &dropped)) return;
+    std::string line = "{" + members;
+    if (dropped != 0) line += ",\"suppressed\":" + std::to_string(dropped);
+    line += "}";
+    sys_println(line);
+}
+
+json EngineApi::side_payload_nolock(Block&& blk, const evmc::bytes32& claimed, const BlockPipeline::HeadInfo& head) {
+    const uint64_t number = blk.header.number;
+    const evmc::bytes32 parent = blk.header.parent_hash;
+    auto describe = [&](const char* status, const std::string& why) {
+        return "\"newPayload\":\"" + std::string{status} + "\",\"block\":" + std::to_string(number) + ",\"hash\":\"" +
+               hex_of(claimed) + "\",\"parent\":\"" + hex_of(parent) + "\",\"head\":" + std::to_string(head.number) +
+               ",\"side\":" + std::to_string(side_.size()) + (why.empty() ? std::string{} : ",\"why\":\"" + why + "\"");
+    };
+    auto invalid = [&](const std::optional<evmc::bytes32>& lvh, const std::string& why) {
+        ++invalid_;
+        log_limited("np_invalid", describe("INVALID", why));
+        return payload_status("INVALID", lvh, why);
+    };
+
+    // A repeat of our own head: the CL sends again what it has been told is VALID.
+    if (claimed == head.hash) {
+        log_limited("np_known", "\"newPayload\":\"known\",\"block\":" + std::to_string(number));
+        return payload_status("VALID", claimed);
+    }
+    if (const auto lvh = side_.bad(claimed)) return invalid(*lvh, "block is known to be invalid");
+    if (const auto lvh = side_.bad(parent)) {
+        // Built on an invalid block: INVALID with the same latest valid hash, and it is remembered as invalid too.
+        side_.mark_bad(claimed, *lvh);
+        return invalid(*lvh, "ancestor " + hex_of(parent) + " is invalid");
+    }
+
+    // What the database says, from one snapshot that is closed before anything else touches it.
+    bool known = false;
+    bool parent_canonical = false;
+    uint64_t parent_number = 0;
+    Join join;
+    {
+        auto rt = db_.begin_read();
+        if (!rt) {
+            ++syncing_;
+            return payload_status("SYNCING", std::nullopt);
+        }
+        // A payload for a block we already hold as canonical is not a fork, it is a repeat: Lighthouse re-sends old
+        // payloads, and on 2026-10-15 one such repeat for a block 32 behind the head was taken for a fork and unwound 32
+        // valid blocks. VALID, and nothing is touched. (The rows behind the head are all committed: the commit that may
+        // still be running is the head's own.)
+        if (number < head.number) {
+            const auto c = db_.get_canonical(*rt, number);
+            known = c && *c == claimed;
+        }
+        if (!known) {
+            const auto pn = db_.block_number_by_hash(*rt, parent);
+            if (pn && canonical_in_window(*rt, head, parent, *pn)) {
+                parent_canonical = true;
+                parent_number = *pn;
+            } else {
+                join = join_nolock(*rt, head, parent);
+            }
+        }
+    }
+    if (known) {
+        log_limited("np_known", "\"newPayload\":\"known\",\"block\":" + std::to_string(number));
+        return payload_status("VALID", claimed);
+    }
+
+    // Does it extend the canonical chain through blocks we hold? Not a block we can execute -- its parent is not our head
+    // -- so ACCEPTED, which the spec gives a payload that does not extend the canonical chain and has not been validated.
+    bool accepted = false;
+    std::string why;
+    if (parent_canonical) {
+        if (number != parent_number + 1) return invalid(parent, "block number is not its parent's plus one");
+        accepted = true;
+    } else {
+        switch (join.how) {
+            case Join::How::kJoined:
+                if (number != join.path.back().number + 1) {
+                    return invalid(std::nullopt, "block number is not its parent's plus one");
+                }
+                accepted = true;
+                break;
+            case Join::How::kBad:
+                side_.mark_bad(claimed, join.bad_lvh);
+                return invalid(join.bad_lvh, "ancestor " + hex_of(join.bad_hash) + " is invalid");
+            case Join::How::kMissing:
+                why = "ancestor " + hex_of(join.missing_hash) + " (block " + std::to_string(join.missing_number) +
+                      ") is not held";
+                break;
+            case Join::How::kInconsistent: why = "ancestry does not number consistently"; break;
+            case Join::How::kNoEntry: why = "parent unknown"; break;
+        }
+    }
+
+    // Kept either way: ACCEPTED so that a forkchoiceUpdated can execute it, SYNCING in case its ancestry arrives. One
+    // below the undo window can never be reached by an unwind, and is not kept.
+    const bool reachable = number + db_.options().retention >= head.number;
+    if (reachable) {
+        if (side_.put(std::make_shared<const Block>(std::move(blk)), claimed) == SideChains::Put::kTooBig) {
+            log_limited("np_big", "\"newPayload\":\"not kept\",\"block\":" + std::to_string(number) +
+                                      ",\"why\":\"larger than the side-chain bound\"");
+        }
+    }
+    if (accepted) {
+        ++accepted_;
+        log_limited("np_accepted", describe("ACCEPTED", ""));
+        return payload_status("ACCEPTED", std::nullopt);
+    }
+    ++syncing_;
+    log_limited("np_syncing", describe("SYNCING", why));
+    return payload_status("SYNCING", std::nullopt);
+}
+
+json EngineApi::forkchoice_to_nolock(const evmc::bytes32& want, const BlockPipeline::HeadInfo& head) {
+    auto syncing = [&](const std::string& why) {
+        ++syncing_;
+        log_limited("fcu_syncing", "\"forkchoiceUpdated\":\"SYNCING\",\"head_hash\":\"" + hex_of(want) + "\",\"head\":" +
+                                       std::to_string(head.number) + ",\"why\":\"" + why +
+                                       "\",\"side\":" + std::to_string(side_.size()));
+        return payload_status("SYNCING", std::nullopt);
+    };
+
+    // A head that was found invalid (or is built on a block that was) is INVALID whether or not it is kept.
+    if (const auto lvh = side_.bad(want)) {
+        ++invalid_;
+        log_limited("fcu_invalid", "\"forkchoiceUpdated\":\"INVALID\",\"head_hash\":\"" + hex_of(want) +
+                                       "\",\"lvh\":\"" + hex_of(*lvh) + "\"");
+        return payload_status("INVALID", *lvh, "block is known to be invalid");
+    }
+
+    // What the database and the kept blocks say about `want`, from a snapshot that is closed before anything is changed.
+    bool ancestor = false;
+    Join join;
+    {
+        auto rt = db_.begin_read();
+        if (!rt) return syncing("database unavailable");
+        const auto n = db_.block_number_by_hash(*rt, want);
+        if (n && canonical_in_window(*rt, head, want, *n)) {
+            ancestor = true;
+        } else {
+            join = join_nolock(*rt, head, want);
+        }
+    }
+    if (ancestor) {
+        // The spec lets the EL skip the update when the head the CL names is an ancestor of its own, and answer VALID with
+        // that hash: a CL that is behind (it restarted, it re-sends) names exactly such blocks, and unwinding for it would
+        // throw away valid blocks. The head stays; the next payload on the CL's branch is ACCEPTED, and the forkchoice
+        // update that names it moves us.
+        log_limited("fcu_ancestor", "\"forkchoiceUpdated\":\"VALID\",\"head_hash\":\"" + hex_of(want) +
+                                        "\",\"head\":" + std::to_string(head.number) +
+                                        ",\"note\":\"an ancestor of our head: the head stays\"");
+        return payload_status("VALID", want);
+    }
+    switch (join.how) {
+        case Join::How::kNoEntry: return syncing("head unknown");
+        case Join::How::kMissing:
+            return syncing("ancestor " + hex_of(join.missing_hash) + " (block " + std::to_string(join.missing_number) +
+                           ") is not held");
+        case Join::How::kInconsistent: return syncing("ancestry does not number consistently");
+        case Join::How::kBad:
+            ++invalid_;
+            log_limited("fcu_invalid", "\"forkchoiceUpdated\":\"INVALID\",\"head_hash\":\"" + hex_of(want) +
+                                           "\",\"invalid\":\"" + hex_of(join.bad_hash) + "\",\"lvh\":\"" +
+                                           hex_of(join.bad_lvh) + "\"");
+            return payload_status("INVALID", join.bad_lvh, "ancestor " + hex_of(join.bad_hash) + " is invalid");
+        case Join::How::kJoined: break;
+    }
+    const uint64_t unwind_depth = head.number - join.anchor_number;
+    if (join.path.size() > kMaxSyncReorgBlocks || unwind_depth > kMaxSyncReorgBlocks) {
+        return syncing("a reorg of " + std::to_string(join.path.size()) + " blocks from " +
+                       std::to_string(unwind_depth) + " back is left to the catch-up");
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<BlockPtr> originals;  // oldest first: what a failed reorg puts back (and what keeps them alive until then)
+    if (unwind_depth > 0) {
+        if (auto r = unwind_nolock(join.anchor_number, &originals); !r) {
+            // A failed unwind is one aborted transaction: the database is as it was.
+            sys_println("{\"reorg\":\"failed\",\"stage\":\"unwind\",\"to\":" + std::to_string(join.anchor_number) +
+                        ",\"error\":\"" + to_string(r.error()) + "\",\"head\":" + std::to_string(pipe_.head().number) +
+                        "}");
+            return syncing(std::string{"cannot unwind to "} + std::to_string(join.anchor_number) + ": " +
+                           to_string(r.error()));
+        }
+    }
+
+    struct Failure {
+        bool invalid{false};
+        evmc::bytes32 lvh{};
+        evmc::bytes32 hash{};
+        uint64_t number{0};
+        std::string error;
+    };
+    std::optional<Failure> failure;
+    for (const auto& e : join.path) {
+        Block copy = *e.block;  // a copy: the entry stays, so that a reorg back to this branch can use it
+        auto out = execute_side_nolock(std::move(copy));
+        if (out.status == BlockPipeline::Outcome::Status::kValid) {
+            side_.settled(e.hash);  // canonical now
+            continue;
+        }
+        Failure f;
+        f.hash = e.hash;
+        f.number = e.number;
+        if (out.status == BlockPipeline::Outcome::Status::kInvalid) {
+            f.invalid = true;
+            f.lvh = out.latest_valid_hash;  // the block's parent: the last valid block on this branch
+            f.error = out.validation_error;
+            side_.mark_bad(e.hash, f.lvh);
+        } else {
+            // Our own fault (a missing node, the database), or a parent that is not the head: never INVALID.
+            f.error = out.status == BlockPipeline::Outcome::Status::kSyncing
+                          ? std::string{"parent is not the head"}
+                          : std::string{"internal error: "} + to_string(out.internal);
+        }
+        failure = std::move(f);
+        break;
+    }
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+    if (!failure && unwind_depth == 0) {
+        // The kept blocks sat on the head: the node is on, not on another branch (a CL that sent payloads while we were
+        // behind, and names the last). Not a reorg.
+        const auto now = pipe_.head();
+        log_limited("fcu_extended",
+                    "\"forkchoiceUpdated\":\"extended\",\"from\":" + std::to_string(head.number) + ",\"to\":" +
+                        std::to_string(now.number) + ",\"to_hash\":\"" + hex_of(now.hash) + "\",\"executed\":" +
+                        std::to_string(join.path.size()) + ",\"ms\":" + std::to_string(ms));
+        return payload_status("VALID", want);
+    }
+    if (!failure) {
+        ++shallow_reorgs_;
+        const auto now = pipe_.head();
+        log_limited("reorg",
+                    "\"reorg\":\"forkchoice\",\"from\":" + std::to_string(head.number) + ",\"from_hash\":\"" +
+                        hex_of(head.hash) + "\",\"to\":" + std::to_string(now.number) + ",\"to_hash\":\"" +
+                        hex_of(now.hash) + "\",\"anchor\":" + std::to_string(join.anchor_number) +
+                        ",\"unwound\":" + std::to_string(unwind_depth) + ",\"executed\":" +
+                        std::to_string(join.path.size()) + ",\"ms\":" + std::to_string(ms),
+                    &reorg_limiter_);
+        return payload_status("VALID", want);
+    }
+
+    // The branch failed. Put the node back where the CL last had it: the head it was told was VALID.
+    const bool restored = restore_nolock(head, join.anchor_number, originals);
+    const auto now = pipe_.head();
+    std::string on = "the anchor";
+    if (now.hash == head.hash) {
+        on = "the original branch";
+    } else if (now.number > join.anchor_number) {
+        const bool original = std::any_of(originals.begin(), originals.end(), [&](const BlockPtr& b) {
+            return b->header.number == now.number && b->header.hash() == now.hash;
+        });
+        on = original ? "the original branch, behind its head" : "the new branch, short of the block that failed";
+    }
+    sys_println("{\"reorg\":\"failed\",\"block\":" + std::to_string(failure->number) + ",\"hash\":\"" +
+                hex_of(failure->hash) + "\",\"status\":\"" + (failure->invalid ? "INVALID" : "SYNCING") +
+                "\",\"error\":\"" + failure->error + "\",\"lvh\":" +
+                (failure->invalid ? "\"" + hex_of(failure->lvh) + "\"" : std::string{"null"}) + ",\"restored\":" +
+                (restored ? "true" : "false") + ",\"head\":" + std::to_string(now.number) + ",\"head_hash\":\"" +
+                hex_of(now.hash) + "\",\"on\":\"" + on + "\",\"ms\":" + std::to_string(ms) + "}");
+    if (failure->invalid) {
+        ++invalid_;
+        return payload_status("INVALID", failure->lvh, failure->error);
+    }
+    ++syncing_;
+    return payload_status("SYNCING", std::nullopt);
 }
 
 std::string EngineApi::handle(std::string_view body) {
@@ -575,11 +1006,17 @@ std::string EngineApi::handle(std::string_view body) {
             auto rt = db_.begin_read();
             if (!rt) return rpc_error(id, -32000, "database unavailable");
             auto body_json = [&](const evmc::bytes32& h) -> json {
-                auto rlp = db_.get_body_rlp(*rt, h);
-                if (!rlp) return nullptr;
                 silkworm::BlockBody bb;
-                silkworm::ByteView v{*rlp};
-                if (!silkworm::rlp::decode(v, bb)) return nullptr;
+                if (auto rlp = db_.get_body_rlp(*rt, h)) {
+                    silkworm::ByteView v{*rlp};
+                    if (!silkworm::rlp::decode(v, bb)) return nullptr;
+                } else if (const auto kept = side_.find(h)) {
+                    // Not in the database, but kept: a block of a branch we are not on, or one an unwind took off the chain
+                    // (which deleted its body). The CL asks for the body of a block it has blinded.
+                    bb = static_cast<const silkworm::BlockBody&>(*kept->block);
+                } else {
+                    return nullptr;
+                }
                 json txs = json::array();
                 for (const auto& t : bb.transactions) {
                     Bytes b;
@@ -687,44 +1124,30 @@ std::string EngineApi::handle(std::string_view body) {
             }
 
             if (catching_up_.load()) {
+                // mu_ is held by the range apply and the payload cannot be executed: keep it, so that a forkchoiceUpdated
+                // can use it once the head is near. Not counted (as before); one rate-limited line.
+                const uint64_t number = blk->header.number;
+                const auto head_number = pipe_.head().number;
+                side_.put(std::make_shared<const Block>(std::move(*blk)), claimed);
+                log_limited("np_catching_up", "\"newPayload\":\"SYNCING\",\"block\":" + std::to_string(number) +
+                                                  ",\"hash\":\"" + hex_of(claimed) + "\",\"head\":" +
+                                                  std::to_string(head_number) +
+                                                  ",\"why\":\"a range of blocks is being applied\"");
                 return rpc_ok(id, payload_status("SYNCING", std::nullopt));
             }
             std::lock_guard lk{mu_};
             const auto head = pipe_.head();
-            // Only the block that directly extends our head can be executed. A
-            // parent that is not our head is one of two things: a shallow reorg,
-            // where the CL feeds the new branch from a fork point we still hold
-            // and can roll back to (handled from cache, no peer needed); or a
-            // real gap, where the CL is ahead of us and the honest answer is
-            // SYNCING. Claiming VALID for a block we did not execute is the one
-            // thing a node must never do.
+            // Only the block that directly extends our head can be executed, and nothing here moves the head for any
+            // other: a newPayload validates, it does not choose the chain (forkchoiceUpdated does). A parent that is not
+            // our head is a block of another branch, or a gap where the CL is ahead of us. Claiming VALID for a block we
+            // did not execute is the one thing a node must never do, so those are ACCEPTED, SYNCING or -- for a block that
+            // is already canonical, a repeat -- VALID, and the payload is kept (side_payload_nolock).
+            //
+            // This used to unwind to the payload's parent and execute the block: on 2026-10-17 a competing block 26210446
+            // moved the head onto a sibling the CL then dropped, with the first block's hash index and body gone, and the
+            // node was stranded for fourteen hours.
             if (blk->header.parent_hash != head.hash) {
-                // A payload for a block we already hold as canonical is not a
-                // reorg, it is a repeat: Lighthouse re-sends old payloads, and
-                // on 2026-10-15 one such repeat for a block 32 behind the head
-                // was taken for a fork and unwound 32 valid blocks. Answer
-                // VALID for it and touch nothing.
-                if (auto s = pipe_.sync(); s) {
-                    auto rtxn = db_.begin_read();
-                    if (rtxn) {
-                        const auto num = db_.block_number_by_hash(*rtxn, claimed);
-                        if (num) {
-                            const auto canon = db_.get_canonical(*rtxn, *num);
-                            if (canon && *canon == claimed) {
-                                sys_println("{\"newPayload\":\"known\",\"block\":" + std::to_string(*num) + "}");
-                                return rpc_ok(id, payload_status("VALID", claimed));
-                            }
-                        }
-                    }
-                }
-                if (!reorg_to_parent_nolock(blk->header.parent_hash)) {
-                    ++syncing_;
-                    return rpc_ok(id, payload_status("SYNCING", std::nullopt));
-                }
-                ++shallow_reorgs_;
-                sys_println("{\"reorg\":\"shallow\",\"to_parent\":" +
-                            std::to_string(pipe_.head().number) + "}");
-                // head is now the parent; the block extends it.
+                return rpc_ok(id, side_payload_nolock(std::move(*blk), claimed, head));
             }
 
             const uint64_t block_ts = blk->header.timestamp;
@@ -750,6 +1173,7 @@ std::string EngineApi::handle(std::string_view body) {
             switch (out.status) {
                 case BlockPipeline::Outcome::Status::kValid: {
                     ++valid_;
+                    side_.settled(claimed);  // a copy kept earlier (SYNCING, ACCEPTED) is canonical now
                     const auto exec_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - t_arrive).count();
                     // exec_ms and parse are cut to whole milliseconds; the "us" object below keeps the rest.
@@ -988,10 +1412,15 @@ std::string EngineApi::handle(std::string_view body) {
                 }
                 case BlockPipeline::Outcome::Status::kInvalid:
                     ++invalid_;
+                    // A payload built on this block is INVALID as well (the spec's latestValidHash), not SYNCING.
+                    side_.mark_bad(claimed, out.latest_valid_hash);
                     return rpc_ok(id, payload_status("INVALID", out.latest_valid_hash,
                                                      out.validation_error));
                 case BlockPipeline::Outcome::Status::kSyncing:
                     ++syncing_;
+                    log_limited("np_internal", "\"newPayload\":\"SYNCING\",\"block\":" + std::to_string(head.number + 1) +
+                                                   ",\"hash\":\"" + hex_of(claimed) +
+                                                   "\",\"why\":\"the pipeline found the parent is not the head\"");
                     return rpc_ok(id, payload_status("SYNCING", std::nullopt));
                 case BlockPipeline::Outcome::Status::kInternalError:
                 default:
@@ -999,6 +1428,10 @@ std::string EngineApi::handle(std::string_view body) {
                     // Reporting INVALID here would have the CL discard a block
                     // that may well be canonical.
                     ++syncing_;
+                    // And a node that answers this for every block is stuck: it says so.
+                    log_limited("np_internal", "\"newPayload\":\"SYNCING\",\"block\":" + std::to_string(head.number + 1) +
+                                                   ",\"hash\":\"" + hex_of(claimed) + "\",\"why\":\"internal error: " +
+                                                   to_string(out.internal) + " (our data, not the block)\"");
                     return rpc_ok(id, payload_status("SYNCING", std::nullopt));
             }
         }
@@ -1021,6 +1454,9 @@ std::string EngineApi::handle(std::string_view body) {
                 wanted_head_ = *head_hash;
             }
             if (catching_up_.load()) {
+                log_limited("fcu_catching_up", "\"forkchoiceUpdated\":\"SYNCING\",\"head_hash\":\"" + hex_of(*head_hash) +
+                                                   "\",\"head\":" + std::to_string(pipe_.head().number) +
+                                                   ",\"why\":\"a range of blocks is being applied\"");
                 return rpc_ok(id, json{{"payloadStatus", payload_status("SYNCING", std::nullopt)},
                                        {"payloadId", nullptr}});
             }
@@ -1028,7 +1464,7 @@ std::string EngineApi::handle(std::string_view body) {
             const auto head = pipe_.head();
             json res{{"payloadStatus", *head_hash == head.hash
                                            ? payload_status("VALID", head.hash)
-                                           : payload_status("SYNCING", std::nullopt)},
+                                           : forkchoice_to_nolock(*head_hash, head)},
                      {"payloadId", nullptr}};
             if (params.size() >= 2 && params[1].is_object()) {
                 // A payloadAttributes means "start building". We do not build,

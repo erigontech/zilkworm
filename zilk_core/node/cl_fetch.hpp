@@ -46,9 +46,27 @@ struct ClPayload {
     uint64_t slot{0};
 };
 
-class ClFetch {
+//! What the catch-up reads from a consensus client, as an interface so that a test can stand in for the CL (ClFetch is
+//! the beacon API over HTTP).
+class BeaconSource {
   public:
-    explicit ClFetch(HttpClient::Options o) : http_{std::move(o)} {}
+    virtual ~BeaconSource() = default;
+
+    //! The block at the CL's head, nullopt if it carries no execution payload.
+    virtual Result<std::optional<ClPayload>> head_payload() = 0;
+
+    //! The payload at `slot`, or nullopt if that slot is empty. Empty slots are
+    //! normal: the caller steps over them (forward when walking the chain, down when searching it).
+    virtual Result<std::optional<ClPayload>> payload_at_slot(uint64_t slot) = 0;
+
+    //! The payload of the beacon block with this root (a ClPayload::parent_beacon_block_root), or nullopt if the CL does
+    //! not have the block -- which, unlike an empty slot, is a failure for the caller: the root names a block that exists.
+    virtual Result<std::optional<ClPayload>> payload_by_root(const evmc::bytes32& root) = 0;
+
+    //! HTTP status of the last beacon request, 0 if there was none or it did not reach the CL. 404 is an empty slot (or a
+    //! root the CL does not know); 500 on this stack means the CL could not rebuild the payload because its own execution
+    //! client is the node doing the asking.
+    virtual int last_status() const noexcept = 0;
 
     //! Execution block number and slot at the CL's head.
     Result<std::pair<uint64_t, uint64_t>> head_block_and_slot();
@@ -59,17 +77,24 @@ class ClFetch {
     //! Found by estimating from the head and correcting, rather than by binary
     //! search: slot minus execution block number is the number of empty slots so
     //! far, which changes slowly, so the first estimate is usually within a few
-    //! and converges in two or three probes.
+    //! and converges in two or three probes. The estimate is where the block would
+    //! be if no slot between it and the head were empty, so it is never below the
+    //! block's slot, and every correction moves it DOWN: an empty slot is skipped
+    //! downward, to the nearest block below, never forward. (It used to step forward
+    //! over an empty slot, find a later block, correct back to the same empty slot,
+    //! and fail after twelve probes whenever the block sat before an empty slot --
+    //! which is exactly where a reorg leaves one.)
     Result<std::optional<uint64_t>> slot_for_block(uint64_t number);
+};
 
-    //! The payload at `slot`, or nullopt if that slot is empty. Empty slots are
-    //! normal and are skipped by walking forward.
-    Result<std::optional<ClPayload>> payload_at_slot(uint64_t slot);
+class ClFetch final : public BeaconSource {
+  public:
+    explicit ClFetch(HttpClient::Options o) : http_{std::move(o)} {}
 
-    //! HTTP status of the last beacon request. 404 means an empty slot; 500 on
-    //! this stack means the CL could not rebuild the payload because its own
-    //! execution client is the node doing the asking.
-    int last_status() const noexcept { return http_.last_status(); }
+    Result<std::optional<ClPayload>> head_payload() override;
+    Result<std::optional<ClPayload>> payload_at_slot(uint64_t slot) override;
+    Result<std::optional<ClPayload>> payload_by_root(const evmc::bytes32& root) override;
+    int last_status() const noexcept override { return http_.last_status(); }
 
   private:
     Result<std::string> get(const std::string& path);

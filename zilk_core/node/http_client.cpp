@@ -204,6 +204,9 @@ Result<std::string> HttpClient::read_body_chunked() {
 }
 
 Result<std::string> HttpClient::request(std::string_view head, std::string_view body) {
+    // The status of THIS request: a connection that is refused, or a response that never comes, has none. Left from the
+    // request before it, a 404 (an empty slot) was taken for the answer of a consensus client that had gone away.
+    last_status_ = 0;
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (auto r = ensure_connected(); !r) return std::unexpected(r.error());
 

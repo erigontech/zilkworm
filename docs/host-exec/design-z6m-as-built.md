@@ -124,13 +124,22 @@ tries then the account trie (GridMPT) → compare the computed root to the heade
 `commit_block` writes flat state, positions (sorted; mdbx is copy-on-write, so scattered
 writes pay for their ancestors), undo record, header, witness.
 
-Forkchoice never reorgs inline — finding a fork point needs the other branch's headers,
-which means fetches, and an FCU must answer promptly. It records the wanted head; the
-catch-up thread reconciles, binary-searching the fork point when the peer serves
-canonical-at-height.
+`newPayload` never moves the head. A payload whose parent is not the head is ACCEPTED (its
+parent is a canonical block inside the undo window, or a kept block that connects to one),
+SYNCING (unknown ancestry), or VALID without being touched (already canonical); every one but
+the last is kept, decoded, in a bounded in-memory cache. `forkchoiceUpdated` is what moves the
+head: for a head that is one of those kept blocks it unwinds to the fork point and executes the
+kept blocks in order (INVALID, with the latest valid hash, and the original chain put back, if
+one fails); for a head it does not hold it answers SYNCING and records the wanted head, which
+the catch-up reconciles (`--catchup-el` binary-searches the fork point when the peer serves
+canonical-at-height; `--catchup-cl` walks the CL's chain back by parent root). Until
+2026-10-18 `newPayload` unwound to the parent and executed a sibling itself, and on
+2026-10-17 that left the node on an orphan for 14 hours. (impl 11 §11.9.)
 
-Every stall in the catch-up loops names itself once (`cl-catchup: at N, waiting: …`).
-Three silent retry branches cost two debugging sessions; the counter that would have
+Every stall in the catch-up loops names itself, with its cause and the remedy, once a minute,
+and the loop backs off (`cl-catchup: at N: …`). Three silent retry branches cost two
+debugging sessions, and a fourth -- "the CL is not answering", which was Lighthouse refusing
+(HTTP 500/404) blocks it had blinded -- sat unchanged for 14 hours; the counter that would have
 shown §17.9 existed for weeks without being printed. Silence is treated as a defect.
 
 ## 4. Snapshots and diffs

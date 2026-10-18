@@ -49,7 +49,8 @@ class HttpClient {
 
     void close() noexcept;
 
-    //! HTTP status of the last response, or 0 if none was read.
+    //! HTTP status of the last request's response, or 0 if none was read (the connection failed, or the response never
+    //! came): reset at the start of every request, so that it is never the status of an earlier one.
     //!
     //! Every non-200 used to collapse into one error, and a caller then had to
     //! guess which. The beacon API makes that guess expensive: a 404 is an empty
