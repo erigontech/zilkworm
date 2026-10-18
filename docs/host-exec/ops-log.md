@@ -2,6 +2,35 @@
 
 Operational notes for the running z6m stack. Newest first.
 
+## 2026-10-17/18 — 22 h stall after a fork; recovered through Erigon; fork handling fixed
+
+- 2026-10-17 10:21: Lighthouse sent newPayload for a sibling of our head (a
+  second block 26210446, same parent). z6m unwound its head and executed the
+  sibling: a newPayload moved the canonical head. The chain continued on the
+  first 26210446, so z6m sat on an orphan. The --catchup-cl thread could not
+  find the fork point (its slot search failed over the empty slot the
+  reorged-out sibling leaves), and the missing blocks were finalized and
+  blinded on Lighthouse (HTTP 500: it needs the EL's payload bodies), so it
+  polled silently. Lighthouse ran optimistic for ~18 h; nothing alerted.
+- Recovery (2026-10-18 00:40-08:47): stop z6m; `z6m_import --unwind-to
+  26210445` (the binary was from 2026-09-02 and predated chunked undo
+  records: "unwind failed: error 4" until rebuilt -- rebuild the tools with
+  the node); `CL=external ./run-erigon.sh` + `./run-lighthouse.sh` (Erigon 3
+  days behind: ~3 h to validate the head at ~2.4 blocks/s on the slow
+  drive); z6m `CATCHUP=el`: three 2,048-block ranges at 0.5-0.6 blocks/s
+  (58-67 min each, Erigon holding 25 GB and the drive in a slow state), then
+  the tail block by block; at the tip, restart with `CATCHUP=cl` and stop
+  Erigon and Lighthouse-1 by their pid files. A second sibling arrived during
+  the catch-up (26217086); the EL catch-up unwound back by itself.
+- Fix `ce4d8143`: a side-chain newPayload is answered ACCEPTED and kept (no
+  newPayload path unwinds); forkchoiceUpdated reorgs to kept blocks (and
+  back); --catchup-cl walks the CL's chain back by parent root to the fork
+  point and says, once a minute, why it cannot proceed (blinded blocks ->
+  CATCHUP=el). Deployed 08:46.
+- Still open: nothing alerts on a stuck node (Lighthouse optimistic for
+  hours); the self-check log simply stops. Catch-up throughput under memory
+  pressure is far from the 100 blocks/s goal.
+
 ## 2026-10-15 — speed loop and standalone txpool (in progress)
 
 Directive: a 30-iteration loop on execution and witness time, and a
