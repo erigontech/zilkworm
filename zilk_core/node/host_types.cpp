@@ -34,6 +34,7 @@ const char* to_string(Error e) noexcept {
         case Error::kBadSnapshot: return "bad snapshot";
         case Error::kRootMismatch: return "state root mismatch";
         case Error::kWitnessIncomplete: return "witness incomplete";
+        case Error::kWitnessCodeMismatch: return "witness code-hash mismatch";
         case Error::kBadRlp: return "bad rlp";
         case Error::kBadPayload: return "bad payload";
         case Error::kUnauthorized: return "unauthorized";

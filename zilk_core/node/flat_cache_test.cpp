@@ -2692,6 +2692,53 @@ TEST_CASE("BlockPipeline with the re-speculation: threads that are slow, or neve
     }
 }
 
+TEST_CASE("BlockPipeline: a witness whose code entry does not hash to its key is re-run without reuse", "[node][witness][pipeline]") {
+    // The assembler checks every code entry's identity before the witness is served, and the
+    // pipeline answers a failure by running the block again without reuse and without the
+    // re-speculation: the witness that is served is one a plain execution produced. The
+    // corrupted witness itself is what bundle_assembler_test.cpp drives into the check; this
+    // is the pipeline's way out of it, with the test-only fault standing in for the failure.
+    TxPair pair{kAmple, /*key_prefetch=*/false, /*with_pool=*/false};
+    std::mt19937_64 rng{4242};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});
+    REQUIRE(pair.number >= 1);
+
+    // The next block: the cached pipeline is told to fail its witness once.
+    pair.cached.pipe->witness_code_fault_for_test = true;
+    const auto txs = pair.random_txs(rng, 6);
+    const auto parent = pair.plain.header(pair.number);
+    const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));
+    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+    const auto a = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, probe.state_root));
+    REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
+    const auto b = pair.cached.pipe->execute(make_tx_block(parent, {}, txs, probe.state_root));
+    INFO("block " << b.validation_error);
+    REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+    CHECK(b.witness_code_fallbacks == 1);
+    CHECK(b.reuse_fallback);  // the same fallback rerun_without_reuse reports
+    CHECK_FALSE(pair.cached.pipe->witness_code_fault_for_test);  // consumed by the one block
+    // And what is served is the re-run's witness, the same the plain pipeline made.
+    ++pair.number;
+    CHECK(pair.cached.witness(pair.number) == pair.plain.witness(pair.number));
+    CHECK_FALSE(pair.cached.witness(pair.number).empty());
+    CHECK(pair.cached.state(pair.universe) == pair.plain.state(pair.universe));
+
+    // The fault was a one-off: the block after it runs clean, no fallback counted.
+    const auto txs2 = pair.random_txs(rng, 6);
+    const auto parent2 = pair.plain.header(pair.number);
+    const auto probe2 = pair.plain.pipe->execute(make_tx_block(parent2, {}, txs2, evmc::bytes32{}));
+    REQUIRE(probe2.status == BlockPipeline::Outcome::Status::kInvalid);
+    const auto a2 = pair.plain.pipe->execute(make_tx_block(parent2, {}, txs2, probe2.state_root));
+    REQUIRE(a2.status == BlockPipeline::Outcome::Status::kValid);
+    const auto b2 = pair.cached.pipe->execute(make_tx_block(parent2, {}, txs2, probe2.state_root));
+    REQUIRE(b2.status == BlockPipeline::Outcome::Status::kValid);
+    CHECK(b2.witness_code_fallbacks == 0);
+    CHECK_FALSE(b2.reuse_fallback);
+    CHECK(pair.cached.witness(pair.number) == pair.plain.witness(pair.number));
+}
+
 TEST_CASE("BlockPipeline: the re-speculation is off unless asked for, and a block it cannot serve runs as if it were", "[node][respec][pipeline]") {
     SECTION("off") {
         TxPair pair{kAmple, false, false};

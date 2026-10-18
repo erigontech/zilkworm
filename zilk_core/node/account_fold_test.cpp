@@ -1129,8 +1129,9 @@ TEST_CASE("witness overlap: what it saves on a witness of mainnet's size", "[.][
         Rng g{99};
         std::vector<evmc::bytes32> code_hashes;
         for (size_t i = 0; i < n_codes; ++i) {
-            const auto h = random_key(g);
             Bytes code(2000 + g.below(24000), static_cast<uint8_t>(i));
+            // hashed: the code goes through the assembler's identity check
+            const auto h = std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{code.data(), code.size()}));
             rec.note_code(h, ByteView{code.data(), code.size()});
             code_hashes.push_back(h);
         }

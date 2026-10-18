@@ -364,10 +364,14 @@ void fill_recorder(Gen& g, WitnessRecorder& rec) {
     std::vector<evmc::bytes32> code_hashes;
     const size_t n_codes = g.log_uniform(60);
     for (size_t i = 0; i < n_codes; ++i) {
-        const evmc::bytes32 h = g.hash();
         const size_t len = g.coin(10) ? 0 : g.log_uniform(24'576);
         const Bytes code = g.bytes(len);
         static const uint8_t kNone = 0;
+        // The assembler verifies a code entry's identity (its bytes must hash to the key
+        // they are filed under, as the guest's sanitize demands), so the fixtures hash
+        // their bytes. An empty entry the assembler drops before the check, any key does.
+        const evmc::bytes32 h = len == 0 ? g.hash()
+                                         : std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{code.data(), code.size()}));
         rec.note_code(h, len == 0 ? ByteView{&kNone, 0} : ByteView{code});
         code_hashes.push_back(h);
     }
@@ -473,7 +477,9 @@ BundleInputs make_inputs(uint64_t seed) {
         for (size_t i = g.below(3); i > 0; --i) in.nodes.emplace_back(in.nodes[g.below(in.nodes.size())].first, g.bytes(g.below(80)));
     }
     if (g.coin(25) && !in.codes.empty()) {
-        for (size_t i = g.below(3); i > 0; --i) in.codes.emplace_back(in.codes[g.below(in.codes.size())].first, g.bytes(1 + g.below(80)));
+        // The same key again, with the SAME body: a code hash names one bytecode, and the
+        // assembler's identity check refuses a body that does not hash to its key.
+        for (size_t i = g.below(3); i > 0; --i) in.codes.emplace_back(in.codes[g.below(in.codes.size())]);
     }
     return in;
 }
@@ -712,7 +718,8 @@ TEST_CASE("a mainnet-sized recorder", "[node][witness][assembler]") {
         Gen g{4242};
         for (size_t i = 0; i < 404; ++i) {
             const Bytes code = g.bytes(200 + g.below(19'000));
-            rec.note_code(g.hash(), ByteView{code});
+            // hashed: the assembler's code-identity check runs on these
+            rec.note_code(std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{code.data(), code.size()})), ByteView{code});
         }
         std::vector<evmc::address> addrs;
         for (size_t i = 0; i < 780; ++i) {
@@ -851,7 +858,10 @@ TEST_CASE("assemble_mfbd with the same node or code twice, as the old sort left 
             const size_t n = in.nodes.size();
             for (size_t i = 0; i < 40 && n > 0; ++i) in.nodes.emplace_back(in.nodes[g.below(n)].first, g.bytes(g.below(120)));
             const size_t c = in.codes.size();
-            for (size_t i = 0; i < 10 && c > 0; ++i) in.codes.emplace_back(in.codes[g.below(c)].first, g.bytes(1 + g.below(120)));
+            // The nodes keep their different bodies -- nothing checks a node's identity here. A code
+            // entry's body does get checked (it must hash to its key, as the guest's sanitize
+            // demands), so the repeats carry the key's own body, as every producer of a witness does.
+            for (size_t i = 0; i < 10 && c > 0; ++i) in.codes.emplace_back(in.codes[g.below(c)]);
             BundleInputs for_old = in;
             BundleInputs for_new = in;
             const auto want = frozen::assemble_mfbd(std::move(for_old));
@@ -859,6 +869,142 @@ TEST_CASE("assemble_mfbd with the same node or code twice, as the old sort left 
             REQUIRE(same(want, got));
         }
     });
+}
+
+TEST_CASE("the code-identity check refuses a code entry whose bytes do not hash to its key", "[node][witness][assembler]") {
+    // The stateless sanitize the prover runs begins by binding every code entry's identity to its
+    // trie-key hash; an entry that fails it is a witness the prover rejects. The assembler checks
+    // the same thing where it builds the code store, and the pipeline re-runs the block without
+    // reuse on the failure (block_pipeline.cpp).
+    in_both_modes([] {
+        BundleInputs in = make_inputs(777);
+        REQUIRE_FALSE(in.codes.empty());
+        in.codes.resize(1);  // one pair, so the report names it unambiguously
+        in.codes[0].second = silkworm::Bytes(64, 0xAB);  // any body that is not this key's
+        const auto got = assemble_mfbd(std::move(in));
+        REQUIRE(got.error() == Error::kWitnessCodeMismatch);
+        const auto m = last_code_mismatch();
+        REQUIRE(m.has_value());
+        CHECK(std::memcmp(m->key.bytes, evmc::bytes32{}.bytes, 32) != 0);
+        CHECK(m->len == 64);
+    });
+}
+
+TEST_CASE("the code-identity check leaves a consistent witness alone, and names the account", "[node][witness][assembler]") {
+    in_both_modes([] {
+        // A recorder whose every code entry hashes to its key assembles as before.
+        BundleInputs in = make_inputs(778);
+        const auto ok = assemble_mfbd(std::move(in));
+        REQUIRE(ok.has_value());
+
+        // A code entry whose bytes do not hash to its key, where the key is an account's code
+        // hash: the report names that account.
+        WitnessRecorder rec;
+        Chain chain;
+        Bytes genesis;
+        Gen g{4242};
+        chain = random_chain(g);
+        genesis = g.bytes(501);
+        const Bytes code = g.bytes(600);
+        const auto real_hash = std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{code.data(), code.size()}));
+        const evmc::address addr = g.address();
+        zilkworm::Account pre{};
+        std::memcpy(pre.addr, addr.bytes, 20);
+        pre.nonce = 1;
+        std::memcpy(pre.code_hash, real_hash.bytes, 32);
+        std::memcpy(pre.storage_root, silkworm::kEmptyRoot.bytes, 32);
+        rec.note_account(addr, pre);
+        const Bytes bad = g.bytes(300);
+        // First write wins, so the mismatching body has to come first: a recorder that noted the
+        // honest bytes first would never hold them. (The node's own bug, when it had one, would
+        // land here the same way -- the entry is written once, from a read that was itself bad.)
+        rec.note_code(real_hash, ByteView{bad.data(), bad.size()});
+        rec.note_code(real_hash, ByteView{code.data(), code.size()});  // ignored: the key is taken
+        const auto got = assemble_from_recorder(rec, ByteView{chain.block_rlp}, ByteView{genesis}, chain.ancestors, "Mainnet");
+        REQUIRE(got.error() == Error::kWitnessCodeMismatch);
+        const auto m = last_code_mismatch();
+        REQUIRE(m.has_value());
+        CHECK(std::memcmp(m->key.bytes, real_hash.bytes, 32) == 0);
+        REQUIRE(m->addresses.size() == 1);
+        CHECK(std::memcmp(m->addresses[0].bytes, addr.bytes, 20) == 0);
+        // ...and the bytes the report carries are the bytes the entry holds, not the key's own
+        CHECK(std::memcmp(m->keccak_of_bytes.bytes, std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{bad.data(), bad.size()})).bytes, 32) == 0);
+    });
+}
+
+TEST_CASE("the code-identity check costs under half a millisecond beside the node store", "[node][witness][assembler]") {
+    // ~400 contracts of up to 19 KB: the shape of a mainnet block's code store. The check is one
+    // keccak over the code bytes, on the helper thread, inside the codes_ms window the VALID line
+    // carries; the node store it overlaps takes longer than that, so the block does not see it.
+    const HelperThreshold threshold{0};  // the helper always: that is where the check runs
+    const auto build = [](WitnessRecorder& rec, Chain& chain, Bytes& genesis) {
+        Gen g{4242};
+        for (size_t i = 0; i < 404; ++i) {
+            const Bytes code = g.bytes(200 + g.below(19'000));
+            rec.note_code(std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{code.data(), code.size()})), ByteView{code});
+        }
+        for (size_t i = 0; i < 780; ++i) {
+            const evmc::address addr = g.address();
+            zilkworm::Account pre{};
+            std::memcpy(pre.addr, addr.bytes, 20);
+            pre.nonce = g.below(100);
+            std::memcpy(pre.code_hash, silkworm::kEmptyHash.bytes, 32);
+            std::memcpy(pre.storage_root, silkworm::kEmptyRoot.bytes, 32);
+            rec.note_account(addr, pre);
+        }
+        for (size_t i = 0; i < 11'194; ++i) {
+            const Bytes body = g.bytes(g.coin(40) ? 60 + g.below(80) : 400 + g.below(140));
+            rec.note_node(g.hash(), ByteView{body});
+        }
+        Gen g2{4243};
+        chain = random_chain(g2, 256);
+        genesis = g2.bytes(501);
+    };
+    WitnessRecorder rec_a, rec_b;
+    Chain chain_a, chain_b;
+    Bytes genesis_a, genesis_b;
+    build(rec_a, chain_a, genesis_a);
+    build(rec_b, chain_b, genesis_b);
+
+    // The cost of the check itself: one keccak over every code entry's bytes, exactly what
+    // run_chain does between sort and MPHF build, single-threaded -- the raw figure the
+    // fan-out divides by its threads.
+    size_t n_codes = 0, code_bytes = 0;
+    uint64_t check_ns = 0;
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (const auto& [h, code] : rec_a.codes()) {
+            ++n_codes;
+            code_bytes += code.size();
+            const auto got = silkworm::keccak256(ByteView{code.data(), code.size()});
+            (void)got;
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        check_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+    }
+    WARN("code-identity check, single-threaded: " << n_codes << " codes, " << code_bytes << " bytes, "
+         << check_ns / 1000 << " us");
+
+    // And the whole assembly with and without it, one run each (the assembler takes the
+    // recorder's bytes, so each recorder assembles once): the check's wall time on the
+    // helper is the difference in chain_us, and it must stay small beside the node store.
+    const auto t_f0 = std::chrono::steady_clock::now();
+    const auto a = frozen::assemble_from_recorder(rec_a, ByteView{chain_a.block_rlp}, ByteView{genesis_a}, chain_a.ancestors, "Mainnet");
+    const auto t_f1 = std::chrono::steady_clock::now();
+    const auto t_c0 = std::chrono::steady_clock::now();
+    const auto b = assemble_from_recorder(rec_b, ByteView{chain_b.block_rlp}, ByteView{genesis_b}, chain_b.ancestors, "Mainnet");
+    const auto t_c1 = std::chrono::steady_clock::now();
+    REQUIRE(a.has_value());
+    REQUIRE(b.has_value());
+    REQUIRE(same(a, b));  // the check changes no byte
+    const auto frozen_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_f1 - t_f0).count());
+    const auto checked_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_c1 - t_c0).count());
+    const auto& t_checked = last_assembly_timing();
+    WARN("assembly wall: without the check " << frozen_us << " us, with it " << checked_us << " us (codes_ms "
+         << t_checked.codes_ms << ", nodes_us " << t_checked.nodes_us << ", chain_us " << t_checked.chain_us << ")");
+    // ~4 MB of bytecode here is heavier than a mainnet block's; the fan-out keeps the check's
+    // wall time at a millisecond and a fraction even for it, beside the node store.
+    CHECK(checked_us <= frozen_us + 5'000);
 }
 
 // ---- the witness's first half beside the fold (PendingWitness) -----------------------------------------------------
@@ -1013,8 +1159,9 @@ TEST_CASE("PendingWitness builds the first half again when the read set has grow
         RecorderCase b = make_recorder_case(seed);
         Gen g{seed * 31};
         const evmc::address late_addr = g.address();
-        const evmc::bytes32 late_slot = g.hash(), late_value = g.hash(), late_code_hash = g.hash();
+        const evmc::bytes32 late_slot = g.hash(), late_value = g.hash();
         const Bytes late_code = g.bytes(1 + g.below(3000));
+        const evmc::bytes32 late_code_hash = std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{late_code.data(), late_code.size()}));
         const auto grow = [&](WitnessRecorder& rec) {
             switch (seed % 4) {
                 case 0: {

@@ -2062,6 +2062,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             // figures are the ones that led here: they go with the flag.
             again.reuse_used = true;
             again.reuse_fallback = true;
+            again.witness_code_fallbacks = out.witness_code_fallbacks;
             again.reuse_ready = out.reuse_ready;
             again.reuse_valid = out.reuse_valid;
             again.reuse_conflict = out.reuse_conflict;
@@ -2424,7 +2425,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 out.us.wit_overlap_mode = overlap->used() ? 1u : 2u;
                 out.us.wit_overlap_us = overlap->overlap_us();
             }
-            if (built) {
+            // A test-only fault takes the path a real code-identity mismatch takes, so the
+            // fallback is exercised end to end (the corrupted witness itself is what
+            // bundle_assembler_test.cpp drives into the check).
+            const bool code_fault = witness_code_fault_for_test.exchange(false);
+            if (built && !code_fault) {
                 out.witness_bytes = built->size();
                 // With a WitnessStore, the MFBD stays out of the commit
                 // transaction -- it goes to memory once the block is valid, so
@@ -2438,13 +2443,43 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             } else {
                 // The assembler checks the parent it was given against the block's parent hash: a
                 // parent header out of the cache that is not the stored one fails here.
-                if (anc_how == AncestorCache::How::kHit && !no_reuse_once_) {
+                const bool code_mismatch = code_fault || (!built && built.error() == Error::kWitnessCodeMismatch);
+                if (anc_how == AncestorCache::How::kHit && !no_reuse_once_ && !code_mismatch) {
                     out = rerun_without_reuse("witness (ancestors read again)");
                     return out;
                 }
+                // A code entry that does not hash to its key is our bug, never the block's: the
+                // prover would reject the witness (the guest's sanitize begins with exactly this
+                // check). The block runs again without reuse and without re-speculation, and that
+                // run's witness -- checked the same way -- is the one that is served.
+                if (code_mismatch) {
+                    out.witness_code_fallbacks = 1;
+                    std::string detail;
+                    if (const auto m = last_code_mismatch()) {
+                        detail = std::string{"{\"witness_code_mismatch\":{\"block\":"} +
+                                 std::to_string(block.header.number) +
+                                 ",\"key\":\"" + silkworm::to_hex(ByteView{m->key.bytes, 32}) +
+                                 "\",\"keccak_of_bytes\":\"" + silkworm::to_hex(ByteView{m->keccak_of_bytes.bytes, 32}) +
+                                 "\",\"len\":" + std::to_string(m->len);
+                        detail += ",\"addresses\":[";
+                        for (size_t i = 0; i < m->addresses.size(); ++i) {
+                            detail += (i ? ",\"" : "\"") +
+                                      silkworm::to_hex(ByteView{m->addresses[i].bytes, 20}) + "\"";
+                        }
+                        detail += "]}}";
+                    } else {
+                        detail = std::string{"{\"witness_code_mismatch\":{\"block\":"} +
+                                 std::to_string(block.header.number) + "}}";
+                    }
+                    sys_println(detail);
+                    if (!no_reuse_once_) {
+                        out = rerun_without_reuse("witness code identity");
+                        return out;
+                    }
+                }
                 // A witness we cannot assemble is our bug, never a bad block.
                 out.status = Outcome::Status::kInternalError;
-                out.internal = built.error();
+                out.internal = code_fault ? Error::kWitnessCodeMismatch : built.error();
                 return out;
             }
         } else {

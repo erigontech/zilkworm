@@ -19,6 +19,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -64,6 +65,21 @@ void set_helper_min_nodes_for_test(size_t nodes) noexcept;
 //! Build the MFBD envelope. Deterministic: the same logical inputs produce
 //! byte-identical output regardless of the order they arrive in (§7.4).
 Result<Bytes> assemble_mfbd(BundleInputs&& in);
+
+//! What the code-identity check of the last failed assembly found: the key the
+//! entry is filed under, the keccak of the bytes it carries, the length of the
+//! bytes, and the addresses (of the pre-state accounts, if any) whose code hash
+//! is that key. nullopt until a check has failed (the check runs on the
+//! assembler's helper thread; the report crosses back under a mutex, and the
+//! last mismatch is the one kept, the caller's own: helpers are joined before
+//! the caller reads it).
+struct CodeMismatchReport {
+    evmc::bytes32 key{};
+    evmc::bytes32 keccak_of_bytes{};
+    uint32_t len{0};
+    std::vector<evmc::address> addresses;
+};
+std::optional<CodeMismatchReport> last_code_mismatch() noexcept;
 
 //! Project a recorder into BundleInputs and assemble.
 //!

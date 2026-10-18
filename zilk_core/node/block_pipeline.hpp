@@ -295,6 +295,10 @@ class BlockPipeline {
         //! carries the first run's figures and both flags.
         bool reuse_used{false};
         bool reuse_fallback{false};  //!< reuse failed a check; the block was re-run without it
+        //! The witness the run assembled had a code entry whose bytes did not hash to its
+        //! key, and the block was re-run without reuse for it (block_pipeline.cpp). One
+        //! per block; the field sits next to reuse_fallback, which the same fallback sets.
+        uint32_t witness_code_fallbacks{0};
         uint32_t reuse_ready{0}, reuse_valid{0}, reuse_conflict{0}, reuse_mismatch{0}, reuse_applied{0};
         uint32_t reuse_wait_ms{0};  //!< pipelined: time the serial pass waited for captures
         //! Shared code-analysis cache, during this block (all threads).
@@ -675,6 +679,11 @@ class BlockPipeline {
                                 pool_stats_.ms.load(std::memory_order_relaxed),
                                 pool_stats_.interrupted.load(std::memory_order_relaxed)};
     }
+
+    //! Test only: the next execute() treats its witness as if the code-identity check had failed
+    //! in it, which is otherwise reachable only through a corrupted run (flat_cache_test.cpp
+    //! drives the fallback end to end through it). Consumed once, then false again.
+    std::atomic<bool> witness_code_fault_for_test{false};
 
   private:
     HostDb& db_;

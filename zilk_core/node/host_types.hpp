@@ -37,6 +37,11 @@ enum class Error {
     kBadSnapshot,
     kRootMismatch,
     kWitnessIncomplete,
+    //! A code entry of the assembled witness does not hash to its key: the one
+    //! failure mode the stateless sanitize the guest runs rejects a witness
+    //! for. Never seen from a correct run; the pipeline re-runs the block
+    //! without reuse when it happens (block_pipeline.cpp).
+    kWitnessCodeMismatch,
     kBadRlp,
     kBadPayload,
     kUnauthorized,

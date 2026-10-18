@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <system_error>
 #include <thread>
@@ -26,6 +28,121 @@ namespace zilkworm::host {
 namespace {
     thread_local AssemblyTiming g_timing{};
     std::atomic<size_t> g_helper_min_nodes{kHelperMinNodes};
+
+    // ---- the code-identity check (the node's own sanitize of the witness) ----
+    // The stateless sanitize the guest runs over the served witness begins by
+    // binding every code entry's identity to its trie-key hash, and a witness
+    // that fails it is rejected by the prover: a code entry whose bytes do not
+    // hash to its key is our bug, never the block's. The check runs where the
+    // code store is built -- on the assembler's helper thread, inside the
+    // codes_ms window the VALID line already carries -- and costs one keccak
+    // pass over the code bytes the block read, fanned out over short-lived
+    // threads when the store is big so that its wall time stays under half a
+    // millisecond. The last mismatch the process saw is kept for the pipeline's
+    // log, which sends the block through rerun_without_reuse so that the witness
+    // that is served is one a plain execution produced.
+    std::mutex g_mismatch_mu;
+    CodeMismatchReport g_mismatch;
+    bool g_mismatch_set{false};
+
+    void record_code_mismatch(const evmc::bytes32& key, const evmc::bytes32& got, uint32_t len,
+                              const std::vector<::zilkworm::DirectState::AccountInfo>& accounts) noexcept {
+        // The report is best effort: it is built inside a noexcept check on a
+        // helper thread, and a mismatch must fail the assembly, never the process.
+        std::vector<evmc::address> addrs;
+        try {
+            for (const auto& a : accounts) {
+                if (std::memcmp(a.account.code_hash, key.bytes, 32) == 0) addrs.push_back(a.addr);
+            }
+        } catch (...) {
+            addrs.clear();
+        }
+        try {
+            std::lock_guard lk{g_mismatch_mu};
+            // The LAST mismatch is the one to keep: the pipeline reads the report as soon as its own
+            // assembly failed, and helpers are joined before that, so the last is the one it failed on.
+            g_mismatch = CodeMismatchReport{key, got, len, std::move(addrs)};
+            g_mismatch_set = true;
+        } catch (...) {
+        }
+    }
+
+    // One chunk of the check: keccak over every entry's bytes in [from, to). False on the first
+    // mismatch, which is recorded (the accounts that carry the key are named once, by the loser).
+    bool verify_code_identity_chunk(const std::vector<std::pair<evmc::bytes32, Bytes>>& codes,
+                                    const std::vector<::zilkworm::DirectState::AccountInfo>& accounts,
+                                    size_t from, size_t to) noexcept {
+        for (size_t i = from; i < to; ++i) {
+            const auto& [h, code] = codes[i];
+            if (code.empty()) continue;  // dropped before the store, never looked up
+            const auto got = silkworm::keccak256(ByteView{code.data(), code.size()});
+            if (std::memcmp(got.bytes, h.bytes, 32) != 0) [[unlikely]] {
+                record_code_mismatch(h, std::bit_cast<evmc::bytes32>(got),
+                                     static_cast<uint32_t>(code.size()), accounts);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    //! The whole check, fanned out over short-lived threads when the code store is large: one
+    //! keccak pass over the block's code bytes is more than the budget for a big block (a mainnet
+    //! block's ~1-4 MB of bytecode is milliseconds of keccak single-threaded), and the check must
+    //! stay under half a millisecond. Small stores, the common case, run on the calling thread.
+    bool verify_code_identity(const std::vector<std::pair<evmc::bytes32, Bytes>>& codes,
+                              const std::vector<::zilkworm::DirectState::AccountInfo>& accounts) noexcept {
+        if (codes.empty()) return true;
+        uint64_t bytes = 0;
+        for (const auto& [h, code] : codes) bytes += code.size();
+        // ~1.3 ms of keccak per thread measured (770 MB/s); 512 KB per thread keeps the wall time
+        // of the fan-out near the budget. Fewer chunks than entries, and only over a threshold:
+        // a small block is cheaper checked where it stands.
+        const size_t per_chunk = 512u << 10;
+        size_t threads = static_cast<size_t>(std::min<uint64_t>(bytes / per_chunk, 7));
+        if (bytes % per_chunk != 0) ++threads;
+        threads = std::min(threads, codes.size());
+        if (threads <= 1) return verify_code_identity_chunk(codes, accounts, 0, codes.size());
+        const size_t per_thread = (codes.size() + threads - 1) / threads;
+        std::atomic<bool> ok{true};
+        {
+            std::vector<std::thread> pool;
+            pool.reserve(threads - 1);
+            size_t spawned = 1;  // chunk 0 is always the calling thread's
+            for (size_t t = 1; t < threads; ++t) {
+                try {
+                    pool.emplace_back([&, t] {
+                        const size_t from = t * per_thread;
+                        if (from >= codes.size()) return;
+                        if (!verify_code_identity_chunk(codes, accounts, from,
+                                                        std::min(codes.size(), from + per_thread))) {
+                            ok.store(false, std::memory_order_relaxed);
+                        }
+                    });
+                    spawned = t + 1;
+                } catch (...) {
+                    // A thread the process could not give (a live node runs this
+                    // under cgroup limits) is no reason to die inside a noexcept
+                    // check: the chunks without threads are checked here instead,
+                    // after the join, and the check still covers every entry.
+                    break;
+                }
+            }
+            if (!verify_code_identity_chunk(codes, accounts, 0, std::min(codes.size(), per_thread))) {
+                ok.store(false, std::memory_order_relaxed);
+            }
+            for (auto& t : pool) t.join();
+            for (size_t t = spawned; t < threads; ++t) {
+                const size_t from = t * per_thread;
+                if (from >= codes.size()) break;
+                if (!verify_code_identity_chunk(codes, accounts, from,
+                                                std::min(codes.size(), from + per_thread))) {
+                    ok.store(false, std::memory_order_relaxed);
+                }
+            }
+        }
+        return ok.load(std::memory_order_relaxed);
+    }
+
     inline uint32_t ms_between(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
         return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count());
     }
@@ -267,6 +384,14 @@ namespace {
                     // in.codes outlives cb.finalize() below.
                     cb.add_ref(::zilkworm::hash_key8(h), ByteView{h.bytes, 32}, ByteView{code});
                 }
+                // The identity check: every entry's bytes must hash to the key they are filed
+                // under, which is what the guest's sanitize will demand of the bundle. Fanned
+                // out over threads when the store is big; the code store is the helper's, so
+                // the block's thread waits for the node store either way.
+                if (!verify_code_identity(in.codes, in.accounts)) [[unlikely]] {
+                    out.error = Error::kWitnessCodeMismatch;
+                    return;
+                }
                 code_blob = std::move(cb).finalize();
                 if (code_blob.empty()) {
                     out.error = Error::kWitnessIncomplete;
@@ -487,6 +612,12 @@ Result<Bytes> assemble_mfbd(BundleInputs&& in) {
 const AssemblyTiming& last_assembly_timing() noexcept { return g_timing; }
 
 void set_helper_min_nodes_for_test(size_t nodes) noexcept { g_helper_min_nodes.store(nodes, std::memory_order_relaxed); }
+
+std::optional<CodeMismatchReport> last_code_mismatch() noexcept {
+    std::lock_guard lk{g_mismatch_mu};
+    if (!g_mismatch_set) return std::nullopt;
+    return g_mismatch;
+}
 
 Result<Bytes> assemble_from_recorder(WitnessRecorder& rec, ByteView block_rlp,
                                      ByteView genesis_rlp,

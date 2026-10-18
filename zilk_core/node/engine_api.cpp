@@ -1247,6 +1247,7 @@ std::string EngineApi::handle(std::string_view body) {
                                                 : ",\"first_mismatch\":\"" + out.reuse_first_mismatch + "\"") +
                                            "}"
                                      : std::string{}) +
+                                ",\"witness_code_fallback\":" + std::to_string(out.witness_code_fallbacks) +
                                 ",\"node_cache\":" + std::to_string(out.node_cache_size) +
                                 ",\"cache_hits\":" + std::to_string(out.node_cache_hits) +
                                 ",\"cache_misses\":" + std::to_string(out.node_cache_misses) +
