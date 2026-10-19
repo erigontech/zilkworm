@@ -472,7 +472,10 @@ std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head,
         for (const auto& [sender, nonces] : by_sender_) {
             if (nonces.empty()) continue;
             const auto& first = by_hash_.at(nonces.begin()->second);
-            if (first->tx.max_fee_per_gas < base_fee) continue;  // cannot be in the next block
+            if (first->tx.max_fee_per_gas < base_fee) {  // cannot be in the next block
+                ++warm_skip_fee_;  // the whole chain waits (Stats::warm_skip_fee)
+                continue;
+            }
             // Due while any of its transactions is not yet pre-executed on this
             // head. A warmed first nonce does not make the rest done: the chain is
             // warmed as a whole (below). Freshness and tip are those of the cold
@@ -485,7 +488,10 @@ std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head,
                 if (e->warmed_at == head) continue;
                 cold = true;
                 if (e->added_at + kFreshBlocks >= head) fresh = true;
-                if (e->tx.max_fee_per_gas < base_fee) continue;
+                if (e->tx.max_fee_per_gas < base_fee) {
+                    ++warm_skip_fee_;  // cannot pay: not ranked (warmed with its chain all the same)
+                    continue;
+                }
                 const intx::uint256 t = std::min(e->tx.max_priority_fee_per_gas, e->tx.max_fee_per_gas - base_fee);
                 if (t > tip) tip = t;
             }
@@ -514,8 +520,14 @@ std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head,
         for (size_t i = 0; i < chain.size(); ++i) {
             if (chain[i]->warmed_at != head) last = i;
         }
-        if (last + 1 > max) continue;                // would never fit in a round this size
-        if (out.size() + last + 1 > max) return out;  // fits in the next round
+        if (last + 1 > max) {                        // would never fit in a round this size
+            ++warm_skip_fit_;                        // (Stats::warm_skip_fit)
+            continue;
+        }
+        if (out.size() + last + 1 > max) {            // fits in the next round
+            ++warm_skip_fit_;
+            return out;
+        }
         for (size_t i = 0; i <= last; ++i) out.push_back(chain[i]);
         if (out.size() >= max) return out;
     }
@@ -547,6 +559,8 @@ TxPool::Stats TxPool::stats() const {
     s.pending = by_hash_.size();
     s.blobs = blobs_.size();
     s.sidecar_bytes = sidecar_bytes_;
+    s.warm_skip_fit = warm_skip_fit_;
+    s.warm_skip_fee = warm_skip_fee_;
     return s;
 }
 

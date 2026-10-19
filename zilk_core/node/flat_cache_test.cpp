@@ -3182,21 +3182,33 @@ TEST_CASE("The VALID line carries the account fold's and the witness overlap's f
     CHECK(top.back() == "majflt");
     CHECK(keys_of(j["us"]).back() == "parts");
     const auto parts = keys_of(j["us"]["parts"]);
-    // After "wit_assemble", in this order, and before the tail's "release".
+    // Right after "wit_assemble": the assembler's phases and the shared node cache's evictions
+    // (block_pipeline.hpp Micros), then the fold's figures, in this order, and before the tail's
+    // "release".
+    const std::vector<std::string> split{"wit_nodes_us", "wit_chain_us", "wit_wait_us", "wit_tail_us", "cache_evict"};
     const std::vector<std::string> mine{"acct_fold_mode", "acct_fold_parts", "wit_overlap_mode", "wit_overlap_us"};
     const auto at = std::find(parts.begin(), parts.end(), "acct_fold_mode");
     REQUIRE(at != parts.end());
     REQUIRE(parts.end() - at >= 5);
+    REQUIRE(at - parts.begin() >= static_cast<std::ptrdiff_t>(split.size()));
     CHECK(std::vector<std::string>(at, at + 4) == mine);
-    CHECK(*(at - 1) == "wit_assemble");
+    CHECK(std::vector<std::string>(at - static_cast<std::ptrdiff_t>(split.size()), at) == split);
     CHECK(*(at + 4) == "release");
     for (const auto& k : parts) CHECK(std::count(parts.begin(), parts.end(), k) == 1);
     const auto& p = j["us"]["parts"];
     for (const auto& k : mine) CHECK(p[k].is_number_unsigned());
+    for (const auto& k : split) CHECK(p[k].is_number_unsigned());
+    // The node store and the envelope are parts of the assembly on the engine thread: neither can
+    // outlast the wall time it is inside (the helper's "wit_chain_us" can, it runs beside).
+    CHECK(p["wit_nodes_us"] <= p["wit_assemble"]);
+    CHECK(p["wit_tail_us"] <= p["wit_assemble"]);
     CHECK(p["acct_fold_mode"] == 1);
     CHECK(p["acct_fold_parts"].get<uint64_t>() >= 1);
     CHECK(p["wit_overlap_mode"] == 1);
     CHECK(p["wit_overlap_us"].get<uint64_t>() > 0);
+    // The explicit slow-block classifier (the window scripts' prefetch > 100 or prewarm > 150,
+    // the same "ms" figures and thresholds), printed instead of derived.
+    CHECK(j["io_stall"] == (j["ms"]["prefetch"].get<uint64_t>() > 100 || j["ms"]["prewarm"].get<uint64_t>() > 150 ? 1 : 0));
 }
 
 TEST_CASE("BlockPipeline answers INVALID for a block that names another root with the account fold on: the serial fold decides",

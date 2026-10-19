@@ -197,6 +197,16 @@ class BlockPipeline {
                          late{0}, fed{0}, dead{0}, map_us{0}, wait_us{0}, check_us{0};
             } respec;
             uint32_t wit_encode{0}, wit_assemble{0};  //!< witness: the genesis and block RLP; the assembler
+            //! The assembler's own phases, copied from the AssemblyTiming microsecond fields
+            //! (bundle_assembler.hpp) once the block's assembly is done: in "parts" on the VALID
+            //! line right after "wit_assemble" and in none of the sums. wit_nodes_us: the node
+            //! store (the trie nodes listed, ordered and hashed into their MPHF store), which the
+            //! engine thread builds; wit_chain_us: the helper's whole run (the code store's MPHF,
+            //! the pre-state blob, the ancestors RLP); wit_wait_us: the engine thread blocked on
+            //! that helper; wit_tail_us: the envelope, written once. The node store and the
+            //! helper's work run side by side, so wit_nodes_us and wit_chain_us overlap and their
+            //! sum says nothing; wit_assemble is the wall time over all of it.
+            uint32_t wit_nodes_us{0}, wit_chain_us{0}, wit_wait_us{0}, wit_tail_us{0};
             //! The account trie's fold on the helper pool (Config::parallel_account_fold; dev/parallel_folds.hpp), in "parts"
             //! on the VALID line after "wit_assemble" and in none of the sums. acct_fold_mode: 0 off for this block, 1 on and
             //! the fold ran on the workers, 2 on and it ran on the engine thread (a block with too few account updates, an
@@ -313,9 +323,12 @@ class BlockPipeline {
         uint32_t key_prefetch_join_ms{0};
         size_t node_cache_size{0}, node_cache_hits{0}, node_cache_misses{0};
         //! The cross-block node cache (SharedNodeCache) during this block: the
-        //! warming threads' hits and misses, then what it holds after the block.
+        //! warming threads' hits and misses, then what it holds after the block;
+        //! and the entries it evicted for room while the block ran (the clock's
+        //! second pass over an entry; the flat cache's own count is flat_evictions).
         size_t shared_node_hits{0}, shared_node_misses{0};
         size_t shared_node_entries{0}, shared_node_bytes{0};
+        size_t shared_node_evict{0};
         //! The flat-state cache (FlatCache) during this block, all threads: rows it
         //! answered (hits) and rows that went to mdbx and were offered back (misses),
         //! per kind; the hits of the serial pass alone; and what it holds.

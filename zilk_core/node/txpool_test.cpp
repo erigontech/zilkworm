@@ -465,10 +465,41 @@ TEST_CASE("to_warm: a sender whose first transaction cannot pay the base fee is 
                       sub(late, Spec{.nonce = 1, .max_fee = 500, .prio = 5}, 99)}) == 6);
     CHECK(picked(pool.to_warm(100, 10, 10)) ==
           Picks{{ok.addr, 0}, {tail.addr, 0}, {tail.addr, 1}});
+    // The fee skips, counted on the pool's Stats: `low` and `late` whole (their first
+    // transaction cannot pay), `tail`'s second transaction on its own.
+    CHECK(pool.stats().warm_skip_fee == 3);
+    CHECK(pool.stats().warm_skip_fit == 0);
     // With no base fee nobody is filtered: `late` ranks by its best tip (5) and `low` by 9.
     const auto all = picked(pool.to_warm(100, 10, 0));
     CHECK(all.size() == 6);
     CHECK(all.front() == std::make_pair(low.addr, uint64_t{0}));
+    // ...and with base fee 0 nothing new is counted.
+    CHECK(pool.stats().warm_skip_fee == 3);
+}
+
+TEST_CASE("to_warm: chains a round leaves out for room are counted", "[node][txpool][warm]") {
+    Env env;
+    const Key a{1}, b{2};
+    for (const auto* k : {&a, &b}) env.fund(k->addr);
+    TxPool pool{*env.db, TxPool::Config{.chain_id = 1}};
+    // a: a chain of 3, ranked first (the higher tip); b: a chain of 2.
+    REQUIRE(pool.add({sub(a, Spec{.nonce = 0, .max_fee = 100, .prio = 2}, 99),
+                      sub(a, Spec{.nonce = 1, .max_fee = 100, .prio = 2}, 99),
+                      sub(a, Spec{.nonce = 2, .max_fee = 100, .prio = 2}, 99),
+                      sub(b, Spec{.nonce = 0, .max_fee = 100, .prio = 1}, 99),
+                      sub(b, Spec{.nonce = 1, .max_fee = 100, .prio = 1}, 99)}) == 5);
+    // A round of 2: a's chain would never fit; b's does, and the round ends there.
+    CHECK(picked(pool.to_warm(100, 2, 0)) == Picks{{b.addr, 0}, {b.addr, 1}});
+    CHECK(pool.stats().warm_skip_fit == 1);
+    // A round of 4: a fits, and b is what the round ran full on (counted); a round
+    // that ends exactly full on a chain (a round of 3 here) counts nothing for the
+    // chains it never reached.
+    CHECK(picked(pool.to_warm(100, 4, 0)) == Picks{{a.addr, 0}, {a.addr, 1}, {a.addr, 2}});
+    CHECK(pool.stats().warm_skip_fit == 2);
+    // A round that holds both: nothing new to count.
+    CHECK(pool.to_warm(100, 10, 0).size() == 5);
+    CHECK(pool.stats().warm_skip_fit == 2);
+    CHECK(pool.stats().warm_skip_fee == 0);
 }
 
 TEST_CASE("to_warm: a chain is warmed whole, up to its last cold transaction", "[node][txpool][warm]") {

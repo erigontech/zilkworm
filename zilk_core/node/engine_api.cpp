@@ -1221,7 +1221,14 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"pipeline\":" + std::to_string(out.pipeline_ms) +
                                 ",\"senders\":" + std::to_string(out.senders_ms) +
                                 ",\"prewarm\":" + std::to_string(out.prewarm_ms) +
-                                "},\"prefetched\":" + std::to_string(out.prefetched) +
+                                "}," +
+                                // The slow-block classifier the window scripts used to derive
+                                // themselves: IO-stalled is prefetch > 100 or prewarm > 150, the
+                                // same two "ms" figures and the same strict thresholds, printed
+                                // here so the windows stop re-deriving it. 1 = stalled, 0 = clean.
+                                "\"io_stall\":" +
+                                std::to_string(out.prefetch_ms > 100 || out.prewarm_ms > 150 ? 1 : 0) +
+                                ",\"prefetched\":" + std::to_string(out.prefetched) +
                                 ",\"prewarm_keys\":" + std::to_string(out.prewarm_keys) +
                                 ",\"spec_left\":" + std::to_string(out.spec_left) +
                                 ",\"key_prefetch\":" + std::to_string(out.key_prefetched) +
@@ -1346,6 +1353,23 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"pf_warm\":" + std::to_string(out.us.pf_warm) +
                                 ",\"wit_encode\":" + std::to_string(out.us.wit_encode) +
                                 ",\"wit_assemble\":" + std::to_string(out.us.wit_assemble) +
+                                // The assembler's phases in microseconds (bundle_assembler.hpp
+                                // AssemblyTiming, the fields the "wit_*_ms" do not carry), right
+                                // after "wit_assemble" and in none of the sums: "wit_nodes_us" the
+                                // node store (the trie nodes listed, ordered and hashed into their
+                                // MPHF store), "wit_chain_us" the helper's whole run (the code
+                                // store's MPHF, the pre-state blob, the ancestors RLP),
+                                // "wit_wait_us" the engine thread blocked on that helper and
+                                // "wit_tail_us" the envelope, written once. The first two run side
+                                // by side and overlap; wit_assemble is the wall time over all of it.
+                                ",\"wit_nodes_us\":" + std::to_string(out.us.wit_nodes_us) +
+                                ",\"wit_chain_us\":" + std::to_string(out.us.wit_chain_us) +
+                                ",\"wit_wait_us\":" + std::to_string(out.us.wit_wait_us) +
+                                ",\"wit_tail_us\":" + std::to_string(out.us.wit_tail_us) +
+                                // The shared node cache's entries evicted for room while the block
+                                // ran (SharedNodeCache; the flat cache's own count is on the
+                                // flat_cache line, as "evict").
+                                ",\"cache_evict\":" + std::to_string(out.shared_node_evict) +
                                 // The account trie's fold on the helper pool (--parallel-account-fold), after "wit_assemble":
                                 // "acct_fold_mode" 0 off for the block, 1 on and the fold ran on the workers, 2 on and it ran on
                                 // the engine thread, 3 on and the workers' root was not the block's own, so the serial fold ran (a

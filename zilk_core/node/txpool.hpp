@@ -122,6 +122,16 @@ class TxPool {
         //! match its transaction; a blob transaction past its sender's limit.
         uint64_t r_invalid{0}, r_sidecar{0}, r_limit{0};
         size_t sidecar_bytes{0};  //!< held now
+        //! Pre-execution (to_warm) skips since the start, by reason, over all
+        //! rounds. warm_skip_fit: sender chains a round left out for room -- both
+        //! a chain longer than the round ("would never fit in a round this size")
+        //! and one the round reached full on ("fits in the next round").
+        //! warm_skip_fee: what could not pay the head's base fee -- a sender whose
+        //! first pending transaction cannot (the whole chain waits; one per
+        //! sender) and the cold transactions of ranked senders that cannot either
+        //! (one per transaction; they ride the chain warmed all the same, they
+        //! only do not rank it).
+        uint64_t warm_skip_fit{0}, warm_skip_fee{0};
     };
 
     TxPool(const HostDb& db, Config cfg);
@@ -253,6 +263,10 @@ class TxPool {
     uint64_t last_full_sweep_{0};
     uint64_t swept_head_{0};  //!< the newest head a sweep has read
     Stats stats_{};
+    //! to_warm's skip counters (Stats::warm_skip_*), kept beside stats_ so the
+    //! const to_warm can count them. Every write is under mu_ (to_warm holds it
+    //! at both of its counting loops), as stats(), which publishes them, does.
+    mutable uint64_t warm_skip_fit_{0}, warm_skip_fee_{0};
 };
 
 }  // namespace zilkworm::host

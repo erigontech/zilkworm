@@ -1318,6 +1318,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             o.shared_node_misses = static_cast<size_t>(s1.misses - s0.misses);
             o.shared_node_entries = c.entries();
             o.shared_node_bytes = c.bytes();
+            o.shared_node_evict = static_cast<size_t>(s1.evictions - s0.evictions);
         }
     } shared_stats{out, shared_nodes_, shared_nodes_.stats()};
     // What the flat cache has answered so far: the block's share is the difference.
@@ -2500,6 +2501,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.wit_blob_ms = at.blob_ms;
             out.wit_nodes_ms = at.nodes_ms;
             out.wit_rest_ms = at.rest_ms;
+            // The assembler's phases in microseconds, the same reading's finer
+            // half (bundle_assembler.hpp AssemblyTiming): the node store, the
+            // helper's side (code store, pre-state, ancestors), the wait on it,
+            // and the envelope. Log-only: four integer copies.
+            out.us.wit_nodes_us = at.nodes_us;
+            out.us.wit_chain_us = at.chain_us;
+            out.us.wit_wait_us = at.wait_us;
+            out.us.wit_tail_us = at.tail_us;
         }
         const auto t_tail = clock::now();
         out.commit_ms = last_commit_ms_.load();

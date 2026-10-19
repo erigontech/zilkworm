@@ -1421,6 +1421,17 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
                                           "pf_join",     "pf_jobs",      "pf_warm",    "wit_encode", "wit_assemble"};
     REQUIRE(parts.size() >= before.size() + 11);
     CHECK(std::vector<std::string>(parts.begin(), parts.begin() + static_cast<std::ptrdiff_t>(before.size())) == before);
+    // ...and, new after "wit_assemble" and before the fold's figures (flat_cache_test.cpp), the
+    // assembler's phases and the shared node cache's evictions (block_pipeline.hpp Micros), in
+    // this order.
+    const std::vector<std::string> split{"wit_nodes_us", "wit_chain_us", "wit_wait_us", "wit_tail_us", "cache_evict"};
+    REQUIRE(parts.size() >= before.size() + split.size() + 11);
+    CHECK(std::vector<std::string>(parts.begin() + static_cast<std::ptrdiff_t>(before.size()),
+                                   parts.begin() + static_cast<std::ptrdiff_t>(before.size() + split.size())) == split);
+    // The explicit slow-block classifier: the window scripts' prefetch > 100 or prewarm > 150
+    // (the same "ms" figures and the same strict thresholds), printed instead of derived.
+    CHECK(j["io_stall"] ==
+          (j["ms"]["prefetch"].get<uint64_t>() > 100 || j["ms"]["prewarm"].get<uint64_t>() > 150 ? 1 : 0));
     // ...and the warming's follow "commit", in their order, and are followed by nothing but the re-speculation's figures and the
     // serial pass's meter (the "respec_*" and "ser_*" members, which end "parts": flat_cache_test.cpp).
     const std::vector<std::string> warm{"warm_jobs", "warm_distinct", "warm_done", "warm_threads", "warm_max",  "warm_mean",

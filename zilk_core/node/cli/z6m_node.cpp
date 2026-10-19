@@ -1398,7 +1398,8 @@ int main(int argc, char** argv) {
                 const auto ps = txpool->stats();
                 const auto pp = pipe.pool_prewarm_stats();
                 std::printf("txpool pending=%zu blobs=%zu accepted=%llu rejected=%llu included=%llu stale=%llu expired=%llu  "
-                            "prewarm rounds=%llu txs=%llu positions=%llu ms=%llu interrupted=%llu\n",
+                            "prewarm rounds=%llu txs=%llu positions=%llu ms=%llu interrupted=%llu  "
+                            "warm_skip fit=%llu fee=%llu\n",
                             ps.pending, ps.blobs, static_cast<unsigned long long>(ps.accepted),
                             static_cast<unsigned long long>(ps.rejected),
                             static_cast<unsigned long long>(ps.included),
@@ -1408,7 +1409,9 @@ int main(int argc, char** argv) {
                             static_cast<unsigned long long>(pp.txs),
                             static_cast<unsigned long long>(pp.positions),
                             static_cast<unsigned long long>(pp.ms),
-                            static_cast<unsigned long long>(pp.interrupted));
+                            static_cast<unsigned long long>(pp.interrupted),
+                            static_cast<unsigned long long>(ps.warm_skip_fit),
+                            static_cast<unsigned long long>(ps.warm_skip_fee));
             }
             std::printf("head %llu  valid=%llu invalid=%llu syncing=%llu accepted=%llu reorg=%llu "
                         "auth_fail=%llu  reads: %llu by position, %llu stale, %llu by hash\n",
