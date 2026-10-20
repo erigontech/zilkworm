@@ -15,6 +15,7 @@
 #include <zilk_core/core/common_zz/mphf_map.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/node_key.hpp>
 
 using namespace zilkworm::host;
 using zilkworm::Account;
@@ -763,7 +764,7 @@ TEST_CASE("commit_block keeps the last write at a repeated trie position",
     const auto got = db->get_node_at(*r, evmc::bytes32{},
                                      std::span<const uint8_t>{path.data(), path.size()});
     REQUIRE(got.has_value());
-    CHECK(got->first == last);          // the later emission, not the earlier
+    CHECK(node_hash_matches(got->first, last));          // the later emission, not the earlier
     REQUIRE(got->second.size() == 40);
     CHECK(got->second[0] == 0xBB);
 }
@@ -840,7 +841,7 @@ TEST_CASE("unwind_to refuses to leave the trie behind the meta",
     CHECK(m.head == 1);
     auto row = db->get_node_at(*r, evmc::bytes32{}, {});
     REQUIRE(row.has_value());
-    CHECK(row->first == m.state_root);
+    CHECK(node_hash_matches(row->first, m.state_root));
     CHECK(db->verify_head_root(*r).has_value());
 }
 
@@ -932,7 +933,7 @@ TEST_CASE("write_hash_nodes=false writes positions and nothing else",
     const std::array<uint8_t, 2> path{3, 9};
     auto row = db->get_node_at(*r, evmc::bytes32{}, {path.data(), path.size()});
     REQUIRE(row.has_value());
-    CHECK(row->first == np.hash);
+    CHECK(node_hash_matches(row->first, np.hash));
     // ...and there is nothing to fall back to.
     CHECK(db->node_row_count(*r) == 0);
     CHECK_FALSE(db->get_node(*r, np.hash).has_value());

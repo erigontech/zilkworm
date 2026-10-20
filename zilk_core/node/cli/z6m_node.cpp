@@ -56,6 +56,26 @@ namespace {
 volatile std::sig_atomic_t g_stop = 0;
 void on_signal(int) { g_stop = 1; }
 
+// Leaf-stub counters (unit 18): how many leaf writes became stubs, how many
+// reads synthesized a leaf, and the two faults -- a stub whose flat row is
+// gone and, with --verify-stub-reads, a synthesized leaf whose keccak is not
+// the stored hash.
+void print_stub_stats(const zilkworm::host::HostDb& db) {
+    const auto ss = db.stub_stats();
+    std::printf("stubs: written=%llu full=%llu probed=%llu  reads=%llu unresolved=%llu hash_bad=%llu  "
+                "faults by site: other=%llu prefetch=%llu backend=%llu walk=%llu\n",
+                static_cast<unsigned long long>(ss.leaves_stubbed),
+                static_cast<unsigned long long>(ss.leaves_full_no_preimage),
+                static_cast<unsigned long long>(ss.leaves_probed),
+                static_cast<unsigned long long>(ss.stub_reads),
+                static_cast<unsigned long long>(ss.stub_unresolved),
+                static_cast<unsigned long long>(ss.stub_hash_bad),
+                static_cast<unsigned long long>(ss.faults_by_site[0]),
+                static_cast<unsigned long long>(ss.faults_by_site[1]),
+                static_cast<unsigned long long>(ss.faults_by_site[2]),
+                static_cast<unsigned long long>(ss.faults_by_site[3]));
+}
+
 //! Erigon's name for a chain, as its integration tool's --chain wants it.
 const char* erigon_chain_name(uint64_t chain_id) {
     switch (chain_id) {
@@ -302,6 +322,19 @@ void usage() {
         "                         them to disk every <n> blocks (replacing the\n"
         "                         old), instead of writing each into the db on the\n"
         "                         commit path. Default 128 (~1-2 GB); 0 = in-db.\n"
+        "  --stub-storage-leaves  write storage leaves as stubs too (schema 3 stores\n"
+        "                         converted with --storage-stubs run with this on)\n"
+        "  --mdbx-writemap        open mdbx with MDBX_WRITEMAP (dirty pages in the\n"
+        "                         mapping, not malloc'd copies): write-path experiment\n"
+        "  --mdbx-nordahead       open mdbx with MDBX_NORDAHEAD (no kernel readahead)\n"
+        "  --no-extent-prefault   fault a region extent page by page instead of one\n"
+        "                         madvise per lookup (measurement)\n"
+        "  --verify-stub-reads    recompute keccak of every leaf synthesized from a\n"
+        "                         stub row and refuse one that does not match the\n"
+        "                         stored hash (unit 18; counted as stub_hash_bad)\n"
+        "  --extent-dir <dir>     the extent region of a split store (unit 18 §18.5):\n"
+        "                         required for, and only for, a store converted with\n"
+        "                         z6m_dbcopy --extent-dir\n"
         "  --no-hash-nodes        stop writing the hash-keyed node table, so a\n"
         "                         position the path store is missing fails instead\n"
         "                         of being answered from content. Only on a\n"
@@ -526,7 +559,7 @@ void usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string db_path, jwt_path, addr{"127.0.0.1"};
+    std::string db_path, jwt_path, addr{"127.0.0.1"}, extent_dir;
     uint16_t port = 8551;
     size_t workers = 4;
     bool emit_witness = true;
@@ -534,6 +567,10 @@ int main(int argc, char** argv) {
     std::string witness_dir;    // default: <db dir>/witnesses
     uint32_t retention = 0;  // 0 = the database default
     bool write_hash_nodes = true;
+    bool verify_stub_reads = false;
+    bool stub_storage_leaves = false;
+    bool extent_prefault = true;
+    bool mdbx_writemap = false, mdbx_nordahead = false;
     std::string catchup, catchup_cl, diff_addr{"127.0.0.1"}, diff_cache, blobs_el;
     // The host:port flags, split once at the command line: the catch-up threads used
     // to parse theirs with std::stoi, where a throw is std::terminate.
@@ -616,6 +653,12 @@ int main(int argc, char** argv) {
         else if (a == "--witness-dir") witness_dir = next("--witness-dir");
         else if (a == "--no-witness") emit_witness = false;
         else if (a == "--no-hash-nodes") write_hash_nodes = false;
+        else if (a == "--extent-dir") extent_dir = next("--extent-dir");
+        else if (a == "--verify-stub-reads") verify_stub_reads = true;
+        else if (a == "--stub-storage-leaves") stub_storage_leaves = true;
+        else if (a == "--no-extent-prefault") extent_prefault = false;
+        else if (a == "--mdbx-writemap") mdbx_writemap = true;
+        else if (a == "--mdbx-nordahead") mdbx_nordahead = true;
         else if (a == "--diff-port") { if (!num("--diff-port", diff_port, 0, 65535)) return 2; }
         else if (a == "--diff-addr") diff_addr = next("--diff-addr");
         else if (a == "--diff-cache") diff_cache = next("--diff-cache");
@@ -931,6 +974,12 @@ int main(int argc, char** argv) {
 
     if (retention != 0) dbo.retention = retention;
     dbo.write_hash_nodes = write_hash_nodes;
+    dbo.extent_dir = extent_dir;
+    dbo.verify_stub_reads = verify_stub_reads;
+    dbo.stub_storage_leaves = stub_storage_leaves;
+    dbo.extent_prefault = extent_prefault;
+    dbo.mdbx_writemap = mdbx_writemap;
+    dbo.mdbx_nordahead = mdbx_nordahead;
     // A range apply dirties millions of pages in one transaction; past mdbx's
     // default limit (65,536) they spill to disk one at a time. 16 GB of 4 KB
     // pages covers a 2048-block mainnet range in memory.
@@ -1425,6 +1474,7 @@ int main(int argc, char** argv) {
                         static_cast<unsigned long long>(nr.path_hits),
                         static_cast<unsigned long long>(nr.path_bad),
                         static_cast<unsigned long long>(nr.hash_fallbacks));
+            print_stub_stats(**db);
             std::fflush(stdout);
         }
     }
@@ -1437,6 +1487,7 @@ int main(int argc, char** argv) {
     }
     if (catcher.joinable()) catcher.join();
     if (cl_catcher.joinable()) cl_catcher.join();
+    print_stub_stats(**db);
     std::puts("stopped");
     return 0;
 }

@@ -27,6 +27,7 @@ type and interface contracts, and nothing else crosses a unit boundary.
 | [16](16-witness-service.md) | Continuous witness service | `node/cli/service.cpp` | 08, 13 |
 | [14](14-build-and-ci.md) | `ZILK_HOST_EXEC`, dual build, mdbx vendoring | — | all |
 | [15](15-integration.md) | Wiring, sequencing, end-to-end tests | — | all |
+| [18](18-leaf-stubs-and-extent-store.md) | Leaf stubs (stage 3b reversed), prefix-allocated extent store | `node/leaf_stub.hpp`, `node/extent_store.hpp` | 01, 17 |
 | [STATUS](STATUS.md) | What is built, and every wrong turn on the way | — | — |
 
 ## Dependency order

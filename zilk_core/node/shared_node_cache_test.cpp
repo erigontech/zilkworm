@@ -66,8 +66,8 @@ std::span<const uint8_t> nibbles(const Path& p) { return {p.data(), p.size()}; }
 
 //! The row identity: what HostDb keys a node row by.
 std::string row_key(const evmc::bytes32& owner, const Path& path) {
-    uint8_t kb[kNodeKeyMax];
-    const size_t n = encode_node_key(owner, nibbles(path), kb);
+    uint8_t kb[kMemKeyMax];
+    const size_t n = encode_mem_key(owner, nibbles(path), kb);
     return std::string{reinterpret_cast<const char*>(kb), n};
 }
 
@@ -142,7 +142,7 @@ void offer(SharedNodeCache& c, const Pos& p, const Row& r) {
 }
 bool holds(const SharedNodeCache& c, const Pos& p, const Row& r) {
     const auto g = get(c, p);
-    return g && g->first == r.hash && g->second == r.rlp;
+    return g && node_hash_matches(g->first, r.hash) && g->second == r.rlp;
 }
 
 //! Probes every position of `universe` and checks what the cache answers
@@ -161,7 +161,7 @@ Audit audit(const SharedNodeCache& c, const ModelDb& db, const std::vector<Pos>&
         if (!g) continue;
         ++a.hits;
         const Row* row = db.find(p);
-        if (row == nullptr || row->hash != g->first || row->rlp != g->second) ++a.wrong;
+        if (row == nullptr || !node_hash_matches(g->first, row->hash) || row->rlp != g->second) ++a.wrong;
         a.charged += charge(p.key(), g->second.size());
     }
     return a;
@@ -246,7 +246,7 @@ TEST_CASE("SharedNodeCache fills only absent positions, and lookup hands out a c
     auto copy = get(c, p);
     REQUIRE(copy.has_value());
     c.invalidate();  // frees the entry the copy was made from
-    CHECK(copy->first == first.hash);
+    CHECK(node_hash_matches(copy->first, first.hash));
     CHECK(copy->second == first.rlp);
 }
 
@@ -535,7 +535,7 @@ TEST_CASE("SharedNodeCache never serves a row the database does not hold (model-
             const Row* row = db.find(p);
             if (const auto g = get(c, p)) {
                 REQUIRE(row != nullptr);
-                REQUIRE(g->first == row->hash);
+                REQUIRE(node_hash_matches(g->first, row->hash));
                 REQUIRE(g->second == row->rlp);
             } else if (row != nullptr) {
                 offer(c, p, *row);
@@ -627,7 +627,7 @@ TEST_CASE("SharedNodeCache serves concurrent readers that also fill it", "[node]
                 const Pos& p = universe[idx];
                 const Row& row = rows[idx];
                 if (const auto g = get(c, p)) {
-                    if (g->first != row.hash || g->second != row.rlp) ++bad;
+                    if (!node_hash_matches(g->first, row.hash) || g->second != row.rlp) ++bad;
                 } else {
                     offer(c, p, row);
                 }
@@ -710,7 +710,7 @@ void expect_consistent(const HostDb& db, const SharedNodeCache& c, const std::ve
         if (!g) continue;
         const auto row = db_row(db, p);
         REQUIRE(row.has_value());
-        CHECK(g->first == row->hash);
+        CHECK(node_hash_matches(g->first, row->hash));
         CHECK(g->second == row->rlp);
     }
 }
@@ -934,5 +934,5 @@ TEST_CASE("warm_path through the SharedNodeCache reads the same nodes as warm_pa
     CHECK(same(plain2, cached2));
     CHECK_FALSE(same(plain, plain2));
     REQUIRE(cached2.size() == 2);
-    CHECK(cached2[1].hash == h32(0x73));
+    CHECK(node_hash_matches(cached2[1].hash, h32(0x73)));
 }

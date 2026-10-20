@@ -116,8 +116,9 @@ struct UndoRecord {
         uint8_t path_len{0};
         std::array<uint8_t, 64> path{};
         bool present{false};  //!< false = the position was empty; unwind deletes
-        evmc::bytes32 hash{};
-        Bytes rlp;
+        //! The row as stored, fp(8) ‖ payload (node_key.hpp): a stub is
+        //! journaled and restored verbatim, never synthesized.
+        Bytes raw;
     };
     std::vector<NodeUndo> nodes;
 
@@ -176,6 +177,15 @@ struct Meta {
     evmc::bytes32 finalized_hash{};
     uint64_t chain_id{0};
     uint32_t schema_version{0};
+    //! Next owner id to allocate (node_key.hpp); 1 on a fresh store, 0 = the
+    //! account trie. Ids are never reused: an address keeps its id for good.
+    uint64_t next_owner_id{1};
+    //! Extent region (extent_store.hpp): the prefix depth k the account trie
+    //! is split at, 0 when the whole trie is in nodes_p; and the sequence of
+    //! the last region batch this store's commit covered, which recovery
+    //! redoes up to and undoes beyond.
+    uint8_t extent_k{0};
+    uint64_t extent_seq{0};
 };
 
 }  // namespace zilkworm::host

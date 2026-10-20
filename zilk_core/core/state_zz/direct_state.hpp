@@ -823,7 +823,9 @@ DirectState::find_node_at(const evmc::bytes32& owner, std::span<const uint8_t> p
 
     bool row_present = false;
     if (auto row = db_->get_node_at(owner, path)) {
-        if (row->first == node_hash) {
+        // The row carries an 8-byte fingerprint of its hash (schema 3,
+        // node_key.hpp kRowHash); the reference we followed is the full hash.
+        if (std::memcmp(row->first.bytes, node_hash.bytes, 8) == 0) {
             ++node_src_.path_hits;
             if (recorder_ != nullptr) recorder_->note_node(node_hash, row->second);
             return row->second;

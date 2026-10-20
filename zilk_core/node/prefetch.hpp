@@ -42,7 +42,7 @@ namespace zilkworm::host::prefetch {
 
 //! A node the prefetch read: its position key and what the store holds there.
 struct CachedNode {
-    std::string key;  //!< encode_node_key(owner, path)
+    std::string key;  //!< encode_mem_key(owner, path)
     evmc::bytes32 hash{};
     Bytes rlp;
 };
@@ -76,8 +76,8 @@ class NodeCache {
     }
     std::optional<std::pair<evmc::bytes32, ByteView>> get(const evmc::bytes32& owner,
                                                            std::span<const uint8_t> path) const noexcept {
-        uint8_t kb[kNodeKeyMax];
-        const size_t klen = encode_node_key(owner, path, kb);
+        uint8_t kb[kMemKeyMax];
+        const size_t klen = encode_mem_key(owner, path, kb);
         const std::string_view key{reinterpret_cast<const char*>(kb), klen};
         const auto& sh = shards_[shard_of(key)];
         // Read side runs after all inserts (the fold starts once the warming
@@ -164,8 +164,8 @@ class SharedNodeCache {
     std::optional<std::pair<evmc::bytes32, Bytes>> lookup(const evmc::bytes32& owner,
                                                           std::span<const uint8_t> path) const {
         if (!enabled() || !valid_.load(std::memory_order_acquire)) return std::nullopt;
-        uint8_t kb[kNodeKeyMax];
-        const size_t klen = encode_node_key(owner, path, kb);
+        uint8_t kb[kMemKeyMax];
+        const size_t klen = encode_mem_key(owner, path, kb);
         const std::string_view key{reinterpret_cast<const char*>(kb), klen};
         Shard& sh = shards_[shard_of(key)];
         std::lock_guard lk{sh.mu};
@@ -184,8 +184,8 @@ class SharedNodeCache {
     void fill(const evmc::bytes32& owner, std::span<const uint8_t> path, const evmc::bytes32& hash,
               ByteView rlp) {
         if (!enabled() || !valid_.load(std::memory_order_acquire)) return;
-        uint8_t kb[kNodeKeyMax];
-        const size_t klen = encode_node_key(owner, path, kb);
+        uint8_t kb[kMemKeyMax];
+        const size_t klen = encode_mem_key(owner, path, kb);
         std::string key{reinterpret_cast<const char*>(kb), klen};
         Shard& sh = shards_[shard_of(key)];
         std::lock_guard lk{sh.mu};
@@ -331,16 +331,16 @@ class SharedNodeCache {
     //! Overwrites the entry for a position the block wrote, if one is held.
     //! Caller holds tag_mu_.
     void overwrite_locked(const BlockWriteSet::NodePut& np) {
-        uint8_t kb[kNodeKeyMax];
+        uint8_t kb[kMemKeyMax];
         const size_t klen =
-            encode_node_key(np.owner, std::span<const uint8_t>{np.path.data(), np.path_len}, kb);
+            encode_mem_key(np.owner, std::span<const uint8_t>{np.path.data(), np.path_len}, kb);
         const std::string_view key{reinterpret_cast<const char*>(kb), klen};
         Shard& sh = shards_[shard_of(key)];
         std::lock_guard lk{sh.mu};
         const auto it = sh.map.find(key);
         if (it == sh.map.end()) return;  // absent positions are not cached
         sh.bytes -= entry_bytes(it->first.size(), it->second.rlp.size());
-        it->second.hash = np.hash;
+        it->second.hash = node_fp(np.hash);  // what a read from mdbx hands back (schema 3)
         it->second.rlp.assign(np.rlp.begin(), np.rlp.end());
         it->second.used = true;
         sh.bytes += entry_bytes(it->first.size(), it->second.rlp.size());
@@ -439,14 +439,16 @@ inline size_t warm_path(const HostDb& db, const HostDb::Txn& rt, const evmc::byt
         if (held) {
             node.emplace(held->first, ByteView{held->second});
         } else {
+            HostDb::set_read_site(HostDb::kSitePrefetch);
             node = db.get_node_at(rt, owner, pos);
+            HostDb::set_read_site(HostDb::kSiteOther);
             if (!node) return n;
             if (shared != nullptr) shared->fill(owner, pos, node->first, node->second);
         }
         ++n;
         if (capture != nullptr || cache != nullptr) {
-            uint8_t kb[kNodeKeyMax];
-            const size_t klen = encode_node_key(owner, std::span<const uint8_t>{path, plen}, kb);
+            uint8_t kb[kMemKeyMax];
+            const size_t klen = encode_mem_key(owner, std::span<const uint8_t>{path, plen}, kb);
             if (cache != nullptr) {
                 cache->insert(std::string{reinterpret_cast<const char*>(kb), klen}, node->first,
                               Bytes{node->second.begin(), node->second.end()});
@@ -547,14 +549,21 @@ class Prefetcher {
 //! (owner, key) trie path.
 using PathJob = std::pair<evmc::bytes32, evmc::bytes32>;
 inline size_t read_path(const HostDb& db, const HostDb::Txn& rt, const PathJob& j) {
-    return warm_path(db, rt, j.first, j.second);
+    const size_t n = warm_path(db, rt, j.first, j.second);
+    // A stub leaf's RLP is synthesized into the transaction's scratch; the
+    // caches above copied what they wanted, and a warming transaction lives
+    // for a whole range, so give the scratch back per path.
+    rt.reset_scratch();
+    return n;
 }
 using PathPrefetcher = Prefetcher<PathJob, size_t (*)(const HostDb&, const HostDb::Txn&, const PathJob&)>;
 
 //! Exact node position, for a write phase: put_node_at reads the leaf page it
 //! is about to dirty, one random read per position.
 inline size_t read_position(const HostDb& db, const HostDb::Txn& rt, const BlockWriteSet::NodePut* np) {
-    (void)db.get_node_at(rt, np->owner, std::span<const uint8_t>{np->path.data(), np->path_len});
+    // Raw: the point is the page fault, not the node, and a stub must not be
+    // expanded into a transaction that lives for the whole write phase.
+    (void)db.get_node_row_raw(rt, np->owner, std::span<const uint8_t>{np->path.data(), np->path_len});
     return 1;
 }
 using PositionPrefetcher = Prefetcher<const BlockWriteSet::NodePut*,

@@ -188,7 +188,10 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             }
             ++cache_misses_;
         }
-        return db_.get_node_at(txn_, owner, path);
+        HostDb::set_read_site(HostDb::kSiteBackend);
+        auto r = db_.get_node_at(txn_, owner, path);
+        HostDb::set_read_site(HostDb::kSiteOther);
+        return r;
     }
 
     //! Per-block cache of trie nodes the prefetch read, served before mdbx.

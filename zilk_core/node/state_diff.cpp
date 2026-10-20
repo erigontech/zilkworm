@@ -481,24 +481,13 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
         ++rep.codes;
         rep.code_bytes += code.size();
     }
-    for (const auto& [addr, row] : new_accounts) {
-        if (row) {
-            if (auto r = db.put_account(*txn, addr, *row); !r) return std::unexpected(r.error());
-            ++rep.accounts;
-        } else {
-            if (auto r = db.del_account(*txn, addr); !r) return std::unexpected(r.error());
-            ++rep.accounts_gone;
-        }
-    }
-    for (const auto& entry : new_slots) {
-        const auto& addr = std::get<0>(entry);
-        const auto& slot = std::get<1>(entry);
-        const auto& value = std::get<2>(entry);
-        // put_storage treats zero as an erase, so deletions need no separate
-        // encoding.
-        if (auto r = db.put_storage(*txn, addr, slot, value); !r) return std::unexpected(r.error());
-        if (evmc::is_zero(value)) ++rep.slots_gone; else ++rep.slots;
-    }
+    // Account and storage rows are NOT written yet. The fold below reads the
+    // trie as it stood before the range, and a leaf row stored as a stub
+    // (leaf_stub.hpp) rebuilds its RLP from the flat row at read time -- so the
+    // flat rows have to stay the old ones until the fold is done. The final
+    // rows are collected here and land after it, before the node writes.
+    std::map<evmc::address, std::optional<AccountRow>, AddrLess> final_rows;
+    for (const auto& [addr, row] : new_accounts) final_rows.insert_or_assign(addr, row);
     for (const auto& [num, rlp] : new_headers) {
         BlockHeader bh;
         ByteView v{rlp.data(), rlp.size()};
@@ -518,7 +507,7 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
         }
         ++rep.headers;
     }
-    phase("flat", rep.accounts + rep.accounts_gone + rep.slots + rep.slots_gone);
+    phase("codes_headers", rep.codes + rep.headers);
 
     // ---- recompute the root, rather than believing the diff ---------------
     //
@@ -633,7 +622,14 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
                 }
             }
 
-            const auto now = db.get_account(*txn, addr);
+            // The row as the range leaves it: the diff's final row, or the
+            // unchanged one when only storage moved.
+            std::optional<AccountRow> now;
+            if (auto fit = final_rows.find(addr); fit != final_rows.end()) {
+                now = fit->second;
+            } else if (before.existed) {
+                now = before.row;
+            }
             // Absent before, absent after: the same non-leaf deletion hazard as
             // a slot, one level up. An account created and self-destructed
             // inside the range is exactly this.
@@ -654,9 +650,7 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
                 // built, or the NEXT block folds from a root that is not there.
                 AccountRow updated = *now;
                 updated.storage_root = new_sroot;
-                if (auto r = db.put_account(*txn, addr, updated); !r) {
-                    return std::unexpected(r.error());
-                }
+                final_rows.insert_or_assign(addr, updated);
             } else {
                 node.buf[0] = 0x80;  // deletion
                 node.current_off = 0;
@@ -692,6 +686,43 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
 
         phase("folded", sink.puts().size());
 
+        // ---- the flat rows, now that nothing reads the old trie any more ----
+        for (const auto& [addr, row] : final_rows) {
+            if (row) {
+                if (auto r = db.put_account(*txn, addr, *row); !r) return std::unexpected(r.error());
+                ++rep.accounts;
+            } else {
+                if (auto r = db.del_account(*txn, addr); !r) return std::unexpected(r.error());
+                ++rep.accounts_gone;
+            }
+        }
+        for (const auto& entry : new_slots) {
+            const auto& addr = std::get<0>(entry);
+            const auto& slot = std::get<1>(entry);
+            const auto& value = std::get<2>(entry);
+            // put_storage treats zero as an erase, so deletions need no separate
+            // encoding.
+            if (auto r = db.put_storage(*txn, addr, slot, value); !r) return std::unexpected(r.error());
+            if (evmc::is_zero(value)) ++rep.slots_gone; else ++rep.slots;
+        }
+        phase("flat", rep.accounts + rep.accounts_gone + rep.slots + rep.slots_gone);
+
+        // Preimages for the leaf rows: every touched account, every changed
+        // slot, and whatever stub a moved leaf is leaving behind.
+        PreimageMap pre;
+        if (db.options().stub_account_leaves) {
+            for (const auto& [addr, before] : touched) pre.add_account(addr);
+        }
+        if (db.options().stub_storage_leaves) {
+            for (const auto& [addr, changes] : slot_changes) {
+                if (changes.empty()) continue;
+                if (auto r = db.put_owner(*txn, addr); !r) return std::unexpected(r.error());
+                const auto owner = std::bit_cast<evmc::bytes32>(
+                    ::silkworm::keccak256(ByteView{addr.bytes, 20}));
+                for (const auto& [slot, oldnew] : changes) pre.add_slot(owner, slot);
+            }
+        }
+
         // Written in key order, for the same reason commit_block does it: mdbx
         // is copy-on-write, and a range's node set is millions of positions
         // scattered over an 840 GB tree. Sorted, neighbouring positions share
@@ -701,20 +732,12 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
         std::vector<const BlockWriteSet::NodePut*> order;
         order.reserve(sink.puts().size());
         for (const auto& np : sink.puts()) order.push_back(&np);
-        std::stable_sort(order.begin(), order.end(),
-                         [](const BlockWriteSet::NodePut* a, const BlockWriteSet::NodePut* b) {
-                             uint8_t ka[kNodeKeyMax], kb[kNodeKeyMax];
-                             const size_t la = encode_node_key(
-                                 a->owner, std::span<const uint8_t>{a->path.data(), a->path_len}, ka);
-                             const size_t lb = encode_node_key(
-                                 b->owner, std::span<const uint8_t>{b->path.data(), b->path_len}, kb);
-                             const int c = std::memcmp(ka, kb, std::min(la, lb));
-                             return c != 0 ? c < 0 : la < lb;
-                         });
+        if (auto sr = db.sort_node_puts(*txn, order); !sr) return std::unexpected(sr.error());
         // The write phase is read-bound too: each put reads the leaf page it
         // dirties, and the pages the fold's prefetch pulled in are long gone by
         // now (measured: 431 s for 2.69 M sorted positions). Same remedy, in
         // write order, a window ahead of the writer.
+        db.harvest_displaced(*txn, order, pre);
         std::unique_ptr<PositionPrefetcher> wpf;
         if (warm_threads > 1 && !order.empty()) {
             wpf = std::make_unique<PositionPrefetcher>(db, order, warm_threads,
@@ -727,7 +750,7 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
             const ByteView r{np->rlp.data(), np->rlp.size()};
             if (auto x = db.put_node_at(*txn, np->owner,
                                         std::span<const uint8_t>{np->path.data(), np->path_len},
-                                        np->hash, r);
+                                        np->hash, r, pre);
                 !x) {
                 return std::unexpected(x.error());
             }

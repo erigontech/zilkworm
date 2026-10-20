@@ -10,6 +10,7 @@
 // invisible from the outside until a fold several blocks later fails on a
 // missing node far from the cause.
 
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -19,6 +20,7 @@
 
 #include <zilk_core/core/rlp/decode.hpp>
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/node_key.hpp>
 
 using namespace zilkworm::host;
 
@@ -112,7 +114,7 @@ WalkStats walk_stats(const HostDb& db, const HostDb::Txn& txn, const evmc::bytes
             continue;
         }
         ++out.checked;
-        if (row->first != it.expect) {
+        if (!node_hash_matches(row->first, it.expect)) {
             ++out.stale;
             if (db.get_node(txn, it.expect)) ++out.stale_in_hash;
             if (verbose && out.stale <= 400) {
@@ -166,6 +168,9 @@ WalkStats walk_stats(const HostDb& db, const HostDb::Txn& txn, const evmc::bytes
             std::memcpy(child.expect.bytes, items[1].data(), 32);
             queue.push_back(std::move(child));
         }
+        // Stub leaves are expanded into the transaction's scratch; a walk over
+        // hundreds of millions of them must hand it back as it goes.
+        if ((out.checked & 0xFFFF) == 0) txn.reset_scratch();
     }
     return out;
 }
@@ -173,12 +178,15 @@ WalkStats walk_stats(const HostDb& db, const HostDb::Txn& txn, const evmc::bytes
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string db_path, owner_arg, path_arg;
+    std::string db_path, owner_arg, path_arg, extent_dir;
+    uint64_t owner_by_id = 0;
     bool want_node = false;
     uint64_t undo_block = 0;
     bool want_undo = false;
     std::string walk_arg;
     bool want_walk = false;
+    std::string account_arg;
+    std::string find_owner_arg;
     uint64_t walk_sample = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -188,6 +196,14 @@ int main(int argc, char** argv) {
             owner_arg = argv[++i];
             path_arg = argv[++i];
             want_node = true;
+        } else if (a == "--account" && i + 1 < argc) {
+            account_arg = argv[++i];
+        } else if (a == "--extent-dir" && i + 1 < argc) {
+            extent_dir = argv[++i];
+        } else if (a == "--owner-by-id" && i + 1 < argc) {
+            owner_by_id = std::stoull(argv[++i]);
+        } else if (a == "--find-owner" && i + 1 < argc) {
+            find_owner_arg = argv[++i];
         } else if (a == "--walk-sample" && i + 1 < argc) {
             walk_sample = std::stoull(argv[++i]);
         } else if (a == "--walk" && i + 1 < argc) {
@@ -203,6 +219,7 @@ int main(int argc, char** argv) {
 
     HostDb::Options o{};
     o.read_only = true;  // as the usage says: a look, safe next to a running node
+    o.extent_dir = extent_dir;
     auto db = HostDb::open(db_path, o);
     if (!db) {
         std::fprintf(stderr, "cannot open %s: %s\n", db_path.c_str(), to_string(db.error()));
@@ -217,7 +234,8 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(m.head), hex32(m.head_hash).c_str(),
                 hex32(m.state_root).c_str());
 
-    if (!want_node && !want_undo && !want_walk && walk_sample == 0) {
+    if (!want_node && !want_undo && !want_walk && walk_sample == 0 && account_arg.empty() &&
+        find_owner_arg.empty() && owner_by_id == 0) {
         std::printf("\n%-11s %14s %12s %10s\n", "table", "rows", "pages", "MB");
         size_t total = 0;
         for (const auto& [name, st] : (*db)->table_stats(*txn)) {
@@ -226,8 +244,19 @@ int main(int argc, char** argv) {
                         static_cast<double>(st.bytes) / (1024.0 * 1024.0));
             total += st.bytes;
         }
-        std::printf("%-11s %14s %12s %10.1f\n\n", "total", "", "",
+        std::printf("%-11s %14s %12s %10.1f\n", "total", "", "",
                     static_cast<double>(total) / (1024.0 * 1024.0));
+        if (const auto* reg = (*db)->extent_region(); reg != nullptr) {
+            const auto es = reg->stats();
+            std::printf("%-11s %14llu %12s %10.1f   (extent region, k=%u: %llu extents, %.1f MB of records, "
+                        "%llu B of log)\n",
+                        "region", static_cast<unsigned long long>(es.records), "",
+                        static_cast<double>(es.file_bytes) / (1024.0 * 1024.0), (*db)->extent_k(),
+                        static_cast<unsigned long long>(es.extents),
+                        static_cast<double>(es.record_bytes) / (1024.0 * 1024.0),
+                        static_cast<unsigned long long>(es.wal_bytes));
+        }
+        std::printf("\n");
 
         // The account trie's root position against the root the meta names. If
         // these differ, every fold from here descends into a different version
@@ -238,8 +267,9 @@ int main(int argc, char** argv) {
             std::printf("root row   ABSENT -- nothing is stored at the account trie's root\n");
             return 1;
         }
-        std::printf("root row   %s (%zu bytes)\n", hex32(row->first).c_str(), row->second.size());
-        if (row->first == m.state_root) {
+        std::printf("root row   fp %s (%zu bytes)\n", hex32(row->first).c_str(), row->second.size());
+        const auto root_hash = std::bit_cast<evmc::bytes32>(silkworm::keccak256(row->second));
+        if (root_hash == m.state_root) {
             std::printf("           agrees with meta\n");
             return 0;
         }
@@ -287,6 +317,18 @@ int main(int argc, char** argv) {
         return (arc != 0 || stale != 0 || absent != 0) ? 1 : 0;
     }
 
+    if (owner_by_id != 0) {
+        // Resolve an owner id (schema 3) to its keccak and address, and walk it.
+        auto ob = (*db)->owner_by_id(*txn, owner_by_id);
+        if (!ob) {
+            std::fprintf(stderr, "no owner with id %llu\n", static_cast<unsigned long long>(owner_by_id));
+            return 1;
+        }
+        std::printf("owner id %llu: keccak %s address %s\n", static_cast<unsigned long long>(owner_by_id),
+                    hex32(ob->hashed).c_str(),
+                    ob->has_addr ? silkworm::to_hex(ByteView{ob->addr.bytes, 20}).c_str() : "(unknown)");
+        return walk_trie(**db, *txn, ob->hashed);
+    }
     if (want_walk) {
         evmc::bytes32 owner{};
         if (walk_arg != "account") {
@@ -298,6 +340,52 @@ int main(int argc, char** argv) {
             std::memcpy(owner.bytes, b->data(), 32);
         }
         return walk_trie(**db, *txn, owner);
+    }
+
+    if (!find_owner_arg.empty()) {
+        // Which address hashes to this storage-trie owner? A full scan of the
+        // flat accounts table, one keccak per row -- the inverse the `owners`
+        // table (unit 18) keeps for stub stores.
+        const auto b = silkworm::from_hex(find_owner_arg);
+        if (!b || b->size() != 32) { std::fprintf(stderr, "owner must be 32-byte hex\n"); return 2; }
+        evmc::bytes32 want{};
+        std::memcpy(want.bytes, b->data(), 32);
+        uint64_t n = 0;
+        bool found = false;
+        auto r = (*db)->for_each_account(*txn, [&](const evmc::address& addr, const AccountRow& row) {
+            ++n;
+            const auto k = std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{addr.bytes, 20}));
+            if (k == want) {
+                found = true;
+                std::printf("owner %s\n  address %s\n  nonce %llu  code_hash %s  storage_root %s\n",
+                            find_owner_arg.c_str(), silkworm::to_hex(ByteView{addr.bytes, 20}).c_str(),
+                            static_cast<unsigned long long>(row.nonce), hex32(row.code_hash).c_str(),
+                            hex32(row.storage_root).c_str());
+                return false;
+            }
+            return true;
+        });
+        if (!r) { std::fprintf(stderr, "scan failed\n"); return 1; }
+        if (!found) std::printf("owner %s  no account hashes to it (%llu scanned)\n", find_owner_arg.c_str(),
+                                static_cast<unsigned long long>(n));
+    }
+
+    if (!account_arg.empty()) {
+        const auto b = silkworm::from_hex(account_arg);
+        if (!b || b->size() != 20) { std::fprintf(stderr, "address must be 20-byte hex\n"); return 2; }
+        evmc::address addr{};
+        std::memcpy(addr.bytes, b->data(), 20);
+        const auto row = (*db)->get_account(*txn, addr);
+        if (!row) {
+            std::printf("account %s  ABSENT\n", account_arg.c_str());
+        } else {
+            std::printf("account %s\n  nonce %llu\n  balance %s\n  code_hash %s\n  storage_root %s\n",
+                        account_arg.c_str(), static_cast<unsigned long long>(row->nonce),
+                        intx::to_string(row->balance).c_str(), hex32(row->code_hash).c_str(),
+                        hex32(row->storage_root).c_str());
+        }
+        const auto k = std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{addr.bytes, 20}));
+        std::printf("  keccak %s\n", hex32(k).c_str());
     }
 
     if (want_node) {
@@ -343,7 +431,7 @@ int main(int argc, char** argv) {
             if (n.path_len == 0) {
                 ++roots;
                 std::printf("  root position owner %s -> %s\n", hex32(n.owner).c_str(),
-                            n.present ? hex32(n.hash).c_str() : "(was absent)");
+                            n.present ? hex(ByteView{n.raw}.substr(0, kRowHash)).c_str() : "(was absent)");
             }
         }
         std::printf("  %zu root positions journalled\n", roots);

@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <filesystem>
 #include <memory>
 #include <functional>
@@ -17,6 +18,14 @@
 #include <mdbx.h>
 
 #include <zilk_core/node/host_types.hpp>
+#include <zilk_core/node/leaf_stub.hpp>
+
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
+
+#include <zilk_core/node/node_key.hpp>
+#include <zilk_core/node/extent_store.hpp>
 
 namespace zilkworm::host {
 
@@ -68,6 +77,46 @@ class HostDb {
         //! z6m_dbstat --walk is what shows that; it is the gate on this flag,
         //! not a formality.
         bool write_hash_nodes{true};
+        //! Leaf stubs (leaf_stub.hpp). An account leaf row holds
+        //! `hash ‖ 0x01 ‖ address` and its RLP is rebuilt from the flat row on
+        //! read; the flat tables stay authoritative. Written wherever the key's
+        //! preimage is known: the block's write set, the import, or a stub row
+        //! the write displaces. A leaf without one is written in full, counted.
+        bool stub_account_leaves{true};
+        //! Storage leaves as `hash ‖ 0x02 ‖ slot`. Reaching the flat row needs
+        //! the `owners` table (keccak(address) -> address), which this keeps.
+        //! Off until the absence-proof cost is measured (disk report §4).
+        bool stub_storage_leaves{false};
+        //! Recompute keccak over every synthesized leaf and count a mismatch
+        //! in stub_stats().stub_hash_bad. Checks the flat row against the trie
+        //! on every read; for tests and the converter, not the hot path.
+        bool verify_stub_reads{false};
+        //! Extent region for the account trie below depth k (extent_store.hpp,
+        //! disk report §4). Empty: the whole trie lives in nodes_p. A store
+        //! records in its meta whether it was split (Meta::extent_k), and an
+        //! open that disagrees with the meta is refused: the rows are in one
+        //! place or the other, never both.
+        std::filesystem::path extent_dir;
+        uint8_t extent_k{5};
+        //! Region checkpoint (fsync, directory, log truncation) every this
+        //! many committed batches.
+        uint32_t extent_checkpoint_every{64};
+        bool extent_prefault{true};
+        //! mdbx environment flags for the write-path experiment (unit 18
+        //! §18.6): MDBX_WRITEMAP dirties pages in the mapping instead of in
+        //! malloc'd copies; MDBX_NORDAHEAD turns the kernel's readahead off
+        //! for a random-read workload.
+        bool mdbx_writemap{false};
+        bool mdbx_nordahead{false};
+    };
+
+    //! What the `owners` index knows about keccak(address): the 6-byte id its
+    //! trie rows are keyed by (node_key.hpp) and, once some write named it,
+    //! the address itself (needed to rebuild storage leaf stubs).
+    struct OwnerEntry {
+        uint64_t id{0};
+        bool has_addr{false};
+        evmc::address addr{};
     };
 
     //! A transaction. Reads are MVCC snapshots and never block the single
@@ -94,10 +143,34 @@ class HostDb {
         MDBX_txn* raw() const noexcept { return txn_; }
         explicit operator bool() const noexcept { return txn_ != nullptr; }
 
+        //! Scratch for the views get_node_at synthesizes (a stub leaf's RLP).
+        //! Lives as long as the transaction, exactly like a view into the map,
+        //! so the documented lifetime of a node view holds either way. A walk
+        //! over millions of leaves in one transaction should reset_scratch()
+        //! between chunks once it has let go of the views.
+        uint8_t* scratch(size_t n) const;
+        void reset_scratch() const noexcept;
+        size_t scratch_bytes() const noexcept { return arena_used_total_; }
+
       private:
         friend class HostDb;
         MDBX_txn* txn_{nullptr};
         bool read_only_{false};
+        //! Owner ids this write transaction allocated. They reach the shared
+        //! cache only when the transaction commits: an aborted transaction
+        //! must not leave an id in the cache that the table never got, or a
+        //! restart would hand the same id to another address.
+        HostDb* db_{nullptr};
+        std::vector<std::pair<evmc::bytes32, OwnerEntry>> pending_owners_;
+        //! Rows this write transaction put into the extent region, applied
+        //! as one batch when it commits (see HostDb::Txn::commit). Reads in
+        //! the same transaction see them first.
+        std::vector<ExtentRegion::Put> pending_extent_;
+        std::unordered_map<std::string, size_t> pending_extent_index_;
+        mutable std::vector<std::unique_ptr<uint8_t[]>> arena_;
+        mutable size_t arena_cap_{0};         //!< capacity of arena_.back()
+        mutable size_t arena_used_{0};        //!< bytes used in arena_.back()
+        mutable size_t arena_used_total_{0};
     };
 
     static Result<std::unique_ptr<HostDb>> open(const std::filesystem::path&, const Options&);
@@ -127,6 +200,60 @@ class HostDb {
     //! check, and the caller compares it against the reference it followed.
     std::optional<std::pair<evmc::bytes32, ByteView>>
     get_node_at(const Txn&, const evmc::bytes32& owner, std::span<const uint8_t> path) const;
+
+    //! The row at a position as stored: hash(32) ‖ payload, the payload being
+    //! the node's RLP or a stub (leaf_stub.hpp). For the undo journal, unwind
+    //! and converters, which move rows without interpreting them. Inside a
+    //! write transaction that has already updated the flat tables this is the
+    //! only correct read: a synthesized leaf there would be built from the NEW
+    //! flat row and journal a node the previous block never had.
+    std::optional<ByteView> get_node_row_raw(const Txn&, const evmc::bytes32& owner,
+                                             std::span<const uint8_t> path) const;
+
+    //! keccak(address) -> address, from the `owners` index (storage stubs).
+    std::optional<evmc::address> get_owner(const Txn&, const evmc::bytes32& hashed_addr) const;
+    //! The owner id a trie is keyed by, if the owner has one (0 for the account
+    //! trie). An owner without an id has no rows.
+    std::optional<uint64_t> owner_id(const Txn&, const evmc::bytes32& hashed_addr) const;
+    //! The owner an id was allocated to: keccak(address) and, when known, the
+    //! address. From the reverse index (`owners_rev`).
+    struct OwnerById {
+        evmc::bytes32 hashed{};
+        bool has_addr{false};
+        evmc::address addr{};
+    };
+    std::optional<OwnerById> owner_by_id(const Txn&, uint64_t id) const;
+    //! Allocate (or look up) the id of keccak(address), recording the address.
+    Result<uint64_t> ensure_owner(Txn&, const evmc::address&);
+    //! The same for an owner only known by its keccak (tests, converters).
+    Result<uint64_t> ensure_owner_hashed(Txn&, const evmc::bytes32& hashed_addr);
+    //! Ids allocated so far: the next one is this.
+    uint64_t next_owner_id() const noexcept { return next_owner_id_.load(std::memory_order_relaxed); }
+
+    //! The extent region, when the store is split (Options::extent_dir).
+    const ExtentRegion* extent_region() const noexcept { return region_.get(); }
+    uint8_t extent_k() const noexcept { return extent_k_; }
+    //! Whether a position's row lives in the region rather than nodes_p.
+    bool extent_covers(const evmc::bytes32& owner, std::span<const uint8_t> path) const noexcept {
+        return region_ != nullptr && evmc::is_zero(owner) && path.size() >= extent_k_;
+    }
+
+    //! Who is reading: set by a caller around its node reads so a stub fault
+    //! is attributed (kSiteOther = everything else, e.g. the pipeline's fold).
+    enum ReadSite : uint8_t { kSiteOther = 0, kSitePrefetch = 1, kSiteBackend = 2, kSiteWalk = 3 };
+    static void set_read_site(ReadSite s) noexcept { t_site_ = s; }
+    static ReadSite read_site() noexcept { return t_site_; }
+
+    struct StubStats {
+        uint64_t leaves_stubbed{0};           //!< leaf writes that became stubs
+        uint64_t leaves_full_no_preimage{0};  //!< leaf writes stored in full for want of one
+        uint64_t leaves_probed{0};            //!< preimages found by probing the row's children
+        uint64_t stub_reads{0};               //!< get_node_at calls that synthesized
+        uint64_t stub_unresolved{0};          //!< a stub whose flat row is missing: data fault
+        uint64_t stub_hash_bad{0};            //!< verify_stub_reads: synthesized RLP ≠ stored hash
+        uint64_t faults_by_site[4]{};         //!< unresolved + hash_bad, by ReadSite
+    };
+    StubStats stub_stats() const noexcept;
     std::optional<Bytes> get_header_rlp(const Txn&, uint64_t block_num) const;
     //! Body RLP of a block inside the retention window, by block hash.
     std::optional<Bytes> get_body_rlp(const Txn&, const evmc::bytes32& hash) const;
@@ -207,6 +334,86 @@ class HostDb {
     Result<void> put_node_at(Txn&, const evmc::bytes32& owner, std::span<const uint8_t> path,
                              const evmc::bytes32& node_hash, ByteView rlp);
 
+    //! The same write, allowed to store a leaf as a stub when `pre` (or a stub
+    //! row at one of the position's children, which is where a leaf that a
+    //! deletion lifted came from) names the key's preimage. Every path that
+    //! writes trie nodes should come through here; the five-argument form
+    //! always writes the RLP and exists for callers that have no preimages.
+    Result<void> put_node_at(Txn&, const evmc::bytes32& owner, std::span<const uint8_t> path,
+                             const evmc::bytes32& node_hash, ByteView rlp, const PreimageMap& pre);
+
+    //! Before a batch of node writes: for every leaf in `sorted` (key order,
+    //! as commit_block sorts) whose preimage `pre` lacks, look at the rows the
+    //! batch is about to overwrite at that leaf's prefix positions -- where a
+    //! leaf pushed down by a new neighbour used to live -- and harvest a stub
+    //! found there. Reads are raw, so it is safe after the flat tables moved;
+    //! it must run before any of the writes, which destroy what it reads.
+    void harvest_displaced(const Txn&, const std::vector<const BlockWriteSet::NodePut*>& sorted,
+                           PreimageMap& pre) const;
+
+    //! Put a batch of node writes into key order (owner id, then path, as the
+    //! rows are stored), allocating an id for every owner that has none. The
+    //! sort is stable: the sink dedups by hash, not by position, so a block can
+    //! write the same position more than once and the LAST emission is the
+    //! final value. Every batch writer (commit_block, apply_diff) sorts here so
+    //! that harvest_displaced, which binary-searches the batch, agrees on the
+    //! order.
+    Result<void> sort_node_puts(Txn&, std::vector<const BlockWriteSet::NodePut*>& order);
+
+    //! A cursor over the path-keyed rows in key order, for converters and
+    //! scans that must not pay a B-tree descent per row. The row is decoded
+    //! into (owner, path, raw) on each step; replace_payload rewrites the row
+    //! under the cursor in place. Bound to its transaction like any view.
+    class NodeCursor {
+      public:
+        NodeCursor() = default;
+        ~NodeCursor();
+        NodeCursor(const NodeCursor&) = delete;
+        NodeCursor& operator=(const NodeCursor&) = delete;
+        NodeCursor(NodeCursor&&) noexcept;
+        NodeCursor& operator=(NodeCursor&&) noexcept;
+
+        //! Position on the first row at or after (owner, path). False at end.
+        bool seek(const evmc::bytes32& owner, std::span<const uint8_t> path);
+        bool first();
+        bool next();
+        bool valid() const noexcept { return valid_; }
+
+        const evmc::bytes32& owner() const noexcept { return owner_; }
+        std::span<const uint8_t> path() const noexcept { return {path_.data(), path_len_}; }
+        //! fp(8) ‖ payload, as stored.
+        ByteView raw() const noexcept { return raw_; }
+        //! The owner id of the row under the cursor.
+        uint64_t owner_id() const noexcept { return owner_id_; }
+
+        //! Rewrite the row under the cursor as fp(hash) ‖ payload.
+        Result<void> replace_payload(const evmc::bytes32& hash, ByteView payload);
+
+      private:
+        friend class HostDb;
+        bool load_();
+        MDBX_cursor* c_{nullptr};
+        const HostDb* db_{nullptr};
+        const Txn* t_{nullptr};
+        bool valid_{false};
+        uint64_t owner_id_{0};
+        uint64_t memo_id_{0};  //!< owner_ is the resolution of memo_id_ (valid when memo_ok_)
+        bool memo_ok_{false};
+        evmc::bytes32 owner_{};
+        std::array<uint8_t, 64> path_{};
+        size_t path_len_{0};
+        ByteView raw_{};
+    };
+    Result<NodeCursor> node_cursor(const Txn&) const;
+
+    //! Store a row exactly as get_node_row_raw returned it.
+    Result<void> put_node_row_raw(Txn&, const evmc::bytes32& owner, std::span<const uint8_t> path,
+                                  ByteView raw);
+
+    //! Record an address under its keccak, allocating its id if it has none.
+    //! Idempotent.
+    Result<void> put_owner(Txn&, const evmc::address&);
+
     //! Remove the row at a position. Used by unwind to undo a node that this
     //! block created where none existed.
     Result<void> del_node_at(Txn&, const evmc::bytes32& owner, std::span<const uint8_t> path);
@@ -276,6 +483,58 @@ class HostDb {
   private:
     HostDb() = default;
     Result<void> open_dbis();
+    Result<void> put_node_payload_(Txn&, const evmc::bytes32& owner, std::span<const uint8_t> path,
+                                   const evmc::bytes32& node_hash, ByteView payload);
+    //! Expand a stub payload into the leaf's RLP in the transaction's scratch.
+    std::optional<ByteView> synthesize_(const Txn&, const evmc::bytes32& owner,
+                                        std::span<const uint8_t> path, const evmc::bytes32& hash,
+                                        ByteView payload) const;
+
+    mutable std::atomic<uint64_t> st_stubbed_{0}, st_full_{0}, st_probed_{0}, st_reads_{0},
+        st_unresolved_{0}, st_hash_bad_{0};
+    mutable std::atomic<uint64_t> st_site_faults_[4]{};
+    static thread_local ReadSite t_site_;
+
+    // ---- owner index -------------------------------------------------------
+    // keccak(address) -> OwnerEntry, read by every trie access. Sharded so the
+    // prefetch workers and the speculative pass do not serialise on it; a
+    // shard that outgrows its budget is cleared, since the table is the truth.
+    struct OwnerCache {
+        struct Hash {
+            size_t operator()(const evmc::bytes32& h) const noexcept {
+                uint64_t v;
+                std::memcpy(&v, h.bytes, 8);
+                return static_cast<size_t>(v);
+            }
+        };
+        struct Shard {
+            std::mutex m;
+            std::unordered_map<evmc::bytes32, OwnerEntry, Hash> map;
+        };
+        static constexpr size_t kShards = 64;
+        static constexpr size_t kShardCap = 1u << 16;
+        Shard shards[kShards];
+        Shard& shard(const evmc::bytes32& h) noexcept { return shards[h.bytes[31] & (kShards - 1)]; }
+        std::optional<OwnerEntry> get(const evmc::bytes32& h);
+        void put(const evmc::bytes32& h, const OwnerEntry& e);
+    };
+    mutable OwnerCache owner_cache_;
+    std::atomic<uint64_t> next_owner_id_{1};
+
+    // ---- extent region -------------------------------------------------------
+    std::unique_ptr<ExtentRegion> region_;
+    uint8_t extent_k_{0};
+    std::atomic<uint64_t> extent_seq_{0};
+    uint32_t extent_applies_{0};  //!< since the last checkpoint
+    Result<void> extent_put_(Txn&, std::span<const uint8_t> path, ByteView row);
+    std::optional<ByteView> extent_get_(const Txn&, std::span<const uint8_t> path) const;
+    //! pending (write txn) -> cache -> table.
+    std::optional<OwnerEntry> owner_entry_(const Txn&, const evmc::bytes32& hashed) const;
+    std::optional<OwnerEntry> owner_entry_table_(const Txn&, const evmc::bytes32& hashed) const;
+    //! Resolve for a write, allocating when absent; records the address when
+    //! given and not yet known.
+    Result<uint64_t> owner_id_for_write_(Txn&, const evmc::bytes32& hashed, const evmc::address* addr);
+    Result<void> write_owner_rows_(Txn&, const evmc::bytes32& hashed, const OwnerEntry&);
 
     MDBX_env* env_{nullptr};
     Options opts_{};
@@ -285,6 +544,8 @@ class HostDb {
     MDBX_dbi code_{0};
     MDBX_dbi nodes_{0};
     MDBX_dbi nodes_p_{0};  //!< path-keyed, unit 17
+    MDBX_dbi owners_{0};      //!< keccak(address) -> id(6) ‖ [address(20)]
+    MDBX_dbi owners_rev_{0};  //!< id(6) -> keccak(address)(32) ‖ [address(20)]
     MDBX_dbi headers_{0};
     MDBX_dbi bodies_{0};    //!< block hash -> body RLP, retention window
     MDBX_dbi canonical_{0};

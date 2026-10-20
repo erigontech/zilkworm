@@ -41,6 +41,7 @@
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/core/types_zz/account.hpp>
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/node_key.hpp>
 #include <zilk_core/node/snapshot_import.hpp>
 #include <zilk_core/node/trie_test_util.hpp>
 #include <zilk_core/node/witness_recorder.hpp>
@@ -186,7 +187,7 @@ WalkResult walk(const HostDb& db, const evmc::bytes32& owner, const evmc::bytes3
             continue;
         }
         ++out.checked;
-        if (row->first != it.expect) {
+        if (!node_hash_matches(row->first, it.expect)) {
             ++out.stale;
             if (out.notes.size() < 12) out.notes.push_back("STALE /" + ph);
             continue;

@@ -22,6 +22,7 @@
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/core/types_zz/account.hpp>
 #include <zilk_core/node/external_sort.hpp>
+#include <zilk_core/node/leaf_stub.hpp>
 #include <zilk_core/node/trie_builder.hpp>
 #include <zilk_core/print.hpp>
 
@@ -286,7 +287,12 @@ Result<ImportReport> import_dump(HostDb& db, const ImportOptions& opt) {
     }
 
     // ---- storage: flat rows and the hashed sort, in one pass --------------
-    ExternalSorter stor_sort{opt.tmp_dir / "stor", kStorSortRec, kStorSortKey,
+    // Storage stubs need the slot preimage at the leaf write, so the hashed
+    // record grows by the slot (32 B per slot of sort space) only when they
+    // are on; the accounts index (keccak(addr) -> addr) is written alongside.
+    const bool stub_stor = db.options().stub_storage_leaves;
+    const size_t stor_sort_rec = stub_stor ? kStorSortRec + 32 : kStorSortRec;
+    ExternalSorter stor_sort{opt.tmp_dir / "stor", stor_sort_rec, kStorSortKey,
                              opt.sort_buffer_bytes};
     {
         RecordReader rr{opt.dump.stor, kStorRec};
@@ -298,7 +304,7 @@ Result<ImportReport> import_dump(HostDb& db, const ImportOptions& opt) {
         evmc::bytes32 cur_addr_hash{};
         bool have_addr = false;
 
-        uint8_t rec[kStorSortRec];
+        uint8_t rec[kStorSortRec + 32];
         while (const uint8_t* r = rr.next()) {
             evmc::address addr{};
             std::memcpy(addr.bytes, r, 20);
@@ -310,14 +316,15 @@ Result<ImportReport> import_dump(HostDb& db, const ImportOptions& opt) {
                 ++rep.zero_slots;
                 continue;
             }
+            auto t = bt.get();
+            if (!t) return std::unexpected(Error::kDbIo);
             if (!have_addr || std::memcmp(addr.bytes, cur_addr.bytes, 20) != 0) {
                 cur_addr = addr;
                 cur_addr_hash = keccak_of(ByteView{addr.bytes, 20});
                 have_addr = true;
+                if (stub_stor && !db.put_owner(**t, addr)) return std::unexpected(Error::kDbIo);
             }
 
-            auto t = bt.get();
-            if (!t) return std::unexpected(Error::kDbIo);
             if (!db.put_storage(**t, addr, slot, value)) return std::unexpected(Error::kDbIo);
             if (auto x = bt.tick(); !x) return std::unexpected(x.error());
 
@@ -325,6 +332,7 @@ Result<ImportReport> import_dump(HostDb& db, const ImportOptions& opt) {
             std::memcpy(rec, cur_addr_hash.bytes, 32);
             std::memcpy(rec + 32, slot_hash.bytes, 32);
             std::memcpy(rec + 64, value.bytes, 32);
+            if (stub_stor) std::memcpy(rec + 96, slot.bytes, 32);
             if (auto x = stor_sort.add(rec); !x) return std::unexpected(x.error());
             ++rep.slots;
         }
@@ -359,11 +367,21 @@ Result<ImportReport> import_dump(HostDb& db, const ImportOptions& opt) {
     {
         BatchTxn bt{db, opt.txn_batch_rows};
         bool failed = false;
+        // Preimages of the leaves about to be emitted. HashBuilder emits a leaf
+        // when the next key diverges from it, so an account sits here for one
+        // step and the map stays a few entries deep; a storage trie's slots are
+        // all added before its leaves can emit and cleared after.
+        PreimageMap pre;
         auto writer = [&](const evmc::bytes32& owner, std::span<const uint8_t> path,
                           const evmc::bytes32& hash, ByteView rlp) {
             auto t = bt.get();
             if (!t) return false;
-            if (!db.put_node_at(**t, owner, path, hash, rlp)) return false;
+            if (!db.put_node_at(**t, owner, path, hash, rlp, pre)) return false;
+            if (evmc::is_zero(owner)) {
+                LeafView leaf{};
+                evmc::bytes32 key{};
+                if (parse_leaf(rlp, leaf) && leaf_full_key(path, leaf, key)) pre.erase_account(key);
+            }
             if (!bt.tick()) return false;
             return true;
         };
@@ -376,7 +394,10 @@ Result<ImportReport> import_dump(HostDb& db, const ImportOptions& opt) {
         // push-style, so buffer one account's slots at a time: a single
         // account's storage is bounded in practice and the largest known
         // contracts are still far short of memory.
-        std::vector<std::pair<evmc::bytes32, evmc::bytes32>> pending;  // (slot_hash, value)
+        struct PendingSlot {
+            evmc::bytes32 hash, value, slot;  // slot: preimage, only with storage stubs
+        };
+        std::vector<PendingSlot> pending;
         evmc::bytes32 pending_owner{};
         bool pending_valid = false;
 
@@ -384,20 +405,20 @@ Result<ImportReport> import_dump(HostDb& db, const ImportOptions& opt) {
         // back once per account.
         auto for_each_account_storage =
             [&](const std::function<void(const evmc::bytes32& owner,
-                                         const std::vector<std::pair<evmc::bytes32,
-                                                                     evmc::bytes32>>&)>& on_acct) {
+                                         const std::vector<PendingSlot>&)>& on_acct) {
                 auto r = stor_sort.merge([&](const uint8_t* rec) {
-                    evmc::bytes32 ah{}, sh{}, val{};
+                    evmc::bytes32 ah{}, sh{}, val{}, slot{};
                     std::memcpy(ah.bytes, rec, 32);
                     std::memcpy(sh.bytes, rec + 32, 32);
                     std::memcpy(val.bytes, rec + 64, 32);
+                    if (stub_stor) std::memcpy(slot.bytes, rec + 96, 32);
                     if (!pending_valid || ah != pending_owner) {
                         if (pending_valid) on_acct(pending_owner, pending);
                         pending.clear();
                         pending_owner = ah;
                         pending_valid = true;
                     }
-                    pending.emplace_back(sh, val);
+                    pending.push_back(PendingSlot{sh, val, slot});
                 });
                 if (pending_valid) on_acct(pending_owner, pending);
                 return r;
@@ -411,15 +432,16 @@ Result<ImportReport> import_dump(HostDb& db, const ImportOptions& opt) {
         {
             Bytes vbuf;
             auto r = for_each_account_storage([&](const evmc::bytes32& owner,
-                                                 const std::vector<std::pair<evmc::bytes32,
-                                                                             evmc::bytes32>>& kv) {
+                                                 const std::vector<PendingSlot>& kv) {
                 if (failed) return;
                 stor_trie.reset(owner);
-                for (const auto& [sh, val] : kv) {
-                    slot_value_rlp(val.bytes, vbuf);
-                    stor_trie.add_leaf(sh, ByteView{vbuf.data(), vbuf.size()});
+                for (const auto& ps : kv) {
+                    if (stub_stor) pre.add_slot_hashed(owner, ps.hash, ps.slot);
+                    slot_value_rlp(ps.value.bytes, vbuf);
+                    stor_trie.add_leaf(ps.hash, ByteView{vbuf.data(), vbuf.size()});
                 }
                 auto root = stor_trie.finish();
+                pre.clear();
                 if (!root) {
                     failed = true;
                     return;
@@ -477,6 +499,11 @@ Result<ImportReport> import_dump(HostDb& db, const ImportOptions& opt) {
 
             evmc::bytes32 hk{};
             std::memcpy(hk.bytes, h, 32);
+            if (db.options().stub_account_leaves) {
+                evmc::address a{};
+                std::memcpy(a.bytes, addr, 20);
+                pre.add_account_hashed(hk, a);
+            }
             acct_trie.add_leaf(hk, ByteView{leaf.data(), n});
 
             uint8_t flat[kFlatRec];

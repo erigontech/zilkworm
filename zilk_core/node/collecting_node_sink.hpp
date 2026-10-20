@@ -40,8 +40,8 @@ class CollectingNodeSink final : public ::zilkworm::NodeSink {
         // This is the cost the old comment here predicted: the cross-account
         // subtree sharing hash-keying gets for free, path-keying has to pay for
         // in rows.
-        uint8_t kbuf[kNodeKeyMax];
-        const size_t klen = encode_node_key(owner, path, kbuf);
+        uint8_t kbuf[kMemKeyMax];
+        const size_t klen = encode_mem_key(owner, path, kbuf);
         std::string key{reinterpret_cast<const char*>(kbuf), klen};
         ++put_calls_;
 

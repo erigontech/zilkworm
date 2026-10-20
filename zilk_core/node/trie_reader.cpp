@@ -31,7 +31,7 @@ TrieLookup lookup_trie(const HostDb& db, const HostDb::Txn& txn, const evmc::byt
         return out;
     }
     ++out.reads;
-    if (!evmc::is_zero(expected_root) && root->first != expected_root) {
+    if (!evmc::is_zero(expected_root) && !node_hash_matches(root->first, expected_root)) {
         out.status = Status::kMalformed;
         return out;
     }
@@ -80,7 +80,7 @@ TrieLookup lookup_trie(const HostDb& db, const HostDb::Txn& txn, const evmc::byt
                 // The row must be the node the parent referenced. Without this
                 // the walk would happily read whatever happens to sit at the
                 // position, which is how a path bug becomes silent corruption.
-                if (std::memcmp(row->first.bytes, ref, 32) != 0) {
+                if (std::memcmp(row->first.bytes, ref, kRowHash) != 0) {
                     out.status = Status::kMalformed;
                     return out;
                 }
@@ -127,7 +127,7 @@ TrieLookup lookup_trie(const HostDb& db, const HostDb::Txn& txn, const evmc::byt
                 return out;
             }
             ++out.reads;
-            if (std::memcmp(row->first.bytes, second.data(), 32) != 0) {
+            if (std::memcmp(row->first.bytes, second.data(), kRowHash) != 0) {
                 out.status = Status::kMalformed;
                 return out;
             }

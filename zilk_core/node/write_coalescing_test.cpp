@@ -70,8 +70,8 @@ BlockWriteSet::NodePut node(uint64_t owner, const std::vector<uint8_t>& nibbles)
 
 //! What identifies a position for the model: the row's key, as mdbx has it.
 std::string key_of(const BlockWriteSet::NodePut& p) {
-    uint8_t buf[kNodeKeyMax];
-    const size_t n = encode_node_key(p.owner, std::span<const uint8_t>{p.path.data(), p.path_len}, buf);
+    uint8_t buf[kMemKeyMax];
+    const size_t n = encode_mem_key(p.owner, std::span<const uint8_t>{p.path.data(), p.path_len}, buf);
     return std::string{reinterpret_cast<const char*>(buf), n};
 }
 std::string raw(const evmc::address& a) { return std::string{reinterpret_cast<const char*>(a.bytes), 20}; }

@@ -35,6 +35,7 @@
 #include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/node_key.hpp>
 #include <zilk_core/node/pool_fold.hpp>
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/thread_pool.hpp>
@@ -350,7 +351,7 @@ TEST_CASE("a chain of blocks keeps the flat state and the trie in agreement",
         INFO("block " << n << " nodes_put = " << ws.nodes_put.size());
         const auto root_row = db->get_node_at(*check_txn, evmc::bytes32{}, {});
         REQUIRE(root_row.has_value());
-        CHECK(root_row->first == res.computed_root);
+        CHECK(node_hash_matches(root_row->first, res.computed_root));
         CHECK(db->get_node(*check_txn, res.computed_root).has_value());
 
         roots.push_back(res.computed_root);
@@ -736,7 +737,7 @@ TEST_CASE("a churning storage trie keeps the path store self-sufficient",
             INFO("block " << n << " flat storage_root "
                           << silkworm::to_hex(row->storage_root));
             REQUIRE(root_row.has_value());
-            CHECK(root_row->first == row->storage_root);
+            CHECK(node_hash_matches(root_row->first, row->storage_root));
         }
     }
 }
