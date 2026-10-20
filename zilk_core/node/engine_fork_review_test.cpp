@@ -666,6 +666,64 @@ TEST_CASE("review: a sibling at every depth of the undo window, and the first on
     }
 }
 
+TEST_CASE("review: the boundary entry is ignored while the head's commit is in flight", "[node][engine][fork][review][window]") {
+    // The window case's depth 8, pinned. The commit that made block 13 head deletes the index entry of block 5 with its
+    // undo record; while it is still running a snapshot shows the entry, and newPayload read it as a parent inside the
+    // window and said ACCEPTED -- which the settled node, the entry gone, contradicts with SYNCING. Settled, put the entry
+    // back (what that snapshot showed) and the same payload must say the same thing with it as without it, and again once
+    // the commit's phase has moved: the answer is the database's and the head's, not the commit's.
+    const bool async = GENERATE(false, true);
+    CAPTURE(async);
+    std::vector<std::vector<silkworm::Withdrawal>> many;
+    for (uint64_t i = 0; i < 12; ++i) many.push_back(pay(100 + i, 2, 1 + i));
+    const auto chain = build_branch({}, many);  // blocks 2..13
+    REQUIRE(chain.size() == 12);
+    const uint64_t depth = 8;
+    const size_t parent_index = static_cast<size_t>(13 - depth - 2);   // chain[i] is block i + 2: the parent is block 5
+    const std::vector<Block> prefix(chain.begin(), chain.begin() + static_cast<std::ptrdiff_t>(parent_index) + 1);
+    const auto sib = build_branch(prefix, {pay(500, 5, 7)});           // block 6, on block 5: the boundary
+    REQUIRE(sib[0].header.number == 13 - depth + 1);
+    const auto shallow = build_branch(std::vector<Block>(chain.begin(), chain.begin() + 5), {pay(600, 6, 8)});  // 7', on block 6
+    const Reference ref_chain{chain};
+    const Reference ref_sib{cat(prefix, sib)};
+
+    Rig node{"boundary", 8, async};
+    feed(node, chain);
+    REQUIRE(node.head().number == 13);
+    node.settle();
+    // Settled, the entry is gone: the parent is unknown, SYNCING.
+    REQUIRE(node.np(sib[0])["status"] == "SYNCING");
+    // What the pre-commit snapshot showed, restored: the same answer, not the ACCEPTED a raced read gave.
+    {
+        auto w = node.db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(node.db->put_hash2num(*w, chain[3].header.hash(), 5).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    const std::string first = node.np(sib[0])["status"];
+    REQUIRE(first == "SYNCING");
+    node.settle();
+    REQUIRE(node.np(sib[0])["status"] == first);  // the answer the commit's phase cannot move
+    // One block less deep is not the entry the commit deletes: still ACCEPTED, boundary entry back or not.
+    REQUIRE(node.np(shallow[0])["status"] == "ACCEPTED");
+    // The payload is kept, and the forkchoiceUpdated that names it still goes.
+    const json f = node.fcu(sib[0].header.hash());
+    INFO("fcu " << f.dump());
+    REQUIRE(f["status"] == "VALID");
+    CHECK(node.head().hash == sib[0].header.hash());
+    node.settle();
+    CHECK(node.state(universe()) == ref_sib.node.state(universe()));
+    CHECK(node.witness_of(sib[0].header.number) == sib[0].header.hash());
+    // And back, as the window case goes.
+    const json back = node.fcu(chain.back().header.hash());
+    INFO("back " << back.dump());
+    REQUIRE(back["status"] == "VALID");
+    CHECK(node.head().hash == chain.back().header.hash());
+    node.settle();
+    CHECK(node.state(universe()) == ref_chain.node.state(universe()));
+    CHECK(node.witness_of(13) == chain.back().header.hash());
+}
+
 namespace {
 
 //! The same traffic with side chains of one to five blocks that are resized as it goes, so that what a reorg needs is often

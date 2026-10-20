@@ -1,0 +1,22 @@
+blocks 26224480..26224799 (skip 8 after mark 30416)
+all  : n=320 gas 26.0M  TOTAL median 218 p90 4431 max 36293  per M gas 8.29
+clean: n=160 gas 22.7M  TOTAL median 98 p90 201 max 32677  per M gas 4.31
+  IO-stalled blocks (prefetch>100 or prewarm>150): 160
+  parse        median     1  p90     1  max     2
+  decode       median     0  p90     0  max     1
+  senders      median     2  p90     3  max     7
+  prewarm      median    60  p90   124  max   150
+  exec         median    14  p90    31  max   226
+  prefetch     median     3  p90    21  max    99
+  root         median     5  p90    11  max    28
+  root_storage median     2  p90     6  max    22
+  root_account median     1  p90     2  max     9
+  witness      median     6  p90     9  max    31
+  wit_codes    median     2  p90     3  max     7
+  wit_blob     median     1  p90     2  max     3
+  wit_nodes    median     2  p90     4  max     9
+  wit_rest     median     2  p90     4  max    20
+  prev_commit  median   251  p90  1815  max 43204
+  reuse: applied/ready median 96%  wait median 0.0  fallbacks 0
+  pool: 46% in pool, 38% pre-executed; arrival lag median 1980
+done: Mon 19 Oct 10:22:19 +04 2026

@@ -1,0 +1,91 @@
+blocks 26235946..26236265 (skip 8 after mark 41882)
+all  : n=320 gas 29.3M  TOTAL median 108 p90 413 max 9313  per M gas 3.36
+clean: n=248 gas 28.4M  TOTAL median 94 p90 168 max 341  per M gas 3.12
+  IO-stalled blocks (prefetch>100 or prewarm>150): 72
+  parse        median     1  p90     2  max     6
+  decode       median     0  p90     1  max     1
+  senders      median     2  p90     4  max    10
+  prewarm      median    48  p90   106  max   149
+  exec         median    18  p90    35  max   110
+  prefetch     median     3  p90    11  max    88
+  root         median     6  p90     9  max    37
+  root_storage median     2  p90     4  max    23
+  root_account median     1  p90     3  max    14
+  witness      median     6  p90     9  max    22
+  wit_codes    median     2  p90     3  max     7
+  wit_blob     median     1  p90     2  max     7
+  wit_nodes    median     2  p90     4  max    10
+  wit_rest     median     2  p90     4  max     8
+  prev_commit  median   184  p90   388  max  1775
+  reuse: applied/ready median 96%  wait median 0.0  fallbacks 0
+  pool: 40% in pool, 39% pre-executed; arrival lag median 1852
+
+== parity A/B (mask 1 = --warm-barrier alternate, odd blocks capped) ==
+blocks 26235946..26236265: n=320, arm ON (cap bound) 160, arm OFF 160; excluded: no shared queue 0, re-run 0, no warm_barrier field 0
+  (each arm: median  p90     p99      max)
+DECIDES IT -- the block's own time, gas matched, and the wait the change claims to shorten:
+  exec_ms per M gas      OFF     3485   14389    37257   176107   ON     3222   11587    52896   138291   us per M gas; must FALL in ON
+  TOTAL exec_ms          OFF      111     413     1426     9313   ON      104     399     1806     7840   read with the gas above it
+  us.pipeline            OFF   109820  412763  1424666  9311598   ON   103696  397392  1805491  7838585   all of execute()
+  spec_last_ms           OFF       65     296     1248     8357   ON       54     293     1158     6911   the mechanism: must FALL in ON
+WHAT THE CHANGE OWES (a budget stated before the run, NOT a revert line -- the treatment moves these by definition):
+  pf_join                OFF        1       3    45200   647236   ON        1   28204   166773   800133   the join that waits for the drain
+  warm_tail              OFF     4118   18301   123167   802184   ON    13742   84841   304938   835685   warming after the last transaction
+  warm_span              OFF    71581  313867  1257984  9159675   ON    74108  340685  1737127  7746701   
+  warm_mean              OFF    17515   77086   448132  1143522   ON    22916  102037   585374  1355065   
+  prewarm                OFF       64     296     1248     8357   ON       54     293     1158     6911   ms
+  prefetch               OFF        4      19      105      773   ON        4      37      403      855   ms
+INDEPENDENT TRIPWIRES (the change cannot move these by definition; a RISE is evidence of a second variable):
+  majflt.serial          OFF      171     570     1421     4901   ON      494    1429     2772     3255   the serial pass losing the drive
+  us.exec                OFF    19804   40471   113398   156662   ON    21784   48088   110038   152692   us
+  db_slot                OFF     2980    8961    71593    86118   ON     3129   11392    50066    55417   us
+  ser_reexec             OFF     6642   23215   102105   135917   ON     7506   25643    79709   115546   us
+  io_stall_commit        OFF        0       0        0        0   ON        0       0        0        0   this block's sync held by the commit before
+  io_stall               OFF        0       1        1        1   ON        0       1        1        1   prefetch>100 or prewarm>150: the OLD classifier, moved by the change
+THE WORK MUST BE THE SAME in both arms (a rise here, or a fall in one of these, says the arms were not the same block):
+  gas                    OFF    28414   42004    55538    59993   ON    30407   46435    59987    59998   k
+  txs                    OFF      266     421      571      610   ON      272     485      790     1145   
+  spec_chains            OFF      239     368      528      595   ON      244     463      734     1085   
+  spec_left_out          OFF        0       0        0        0   ON        0       0        0        0   
+  warm_jobs              OFF     3256    4741     5817     5888   ON     3432    5026     6654     7080   
+  warm_distinct          OFF     2406    3665     4433     4555   ON     2522    3790     4997     5657   
+  prefetched             OFF    31084   46406    57763    62463   ON    31958   48044    63600    78139   
+  spec_busy_ms           OFF      816    4366    11989    26976   ON      778    5156    12765    22526   worker-ms: a FALL is the change working; only a RISE is a question
+THE ARMS, FROM THE LINE:
+  ON  limit [8], width [32], chunk divisor 16, median paths/block 2522
+  OFF limit [0, 32], width [32], chunk divisor unlimited, 64, median paths/block 2406
+
+== serial pass / cache / warming ==
+blocks 26235946..26236265: n=320 (clean 248, IO-stalled 72), gas median 29.3M, TOTAL median 108 p90 413 max 9313
+SERIAL PASS (what round 3 is meant to shrink):
+  ser_reexec                 total      3943 ms   per block   12.32 ms
+  ser_reexec_n (txns)        total      4677 tx   per block   14.62 tx
+  ser_nocap                  total         0 ms   per block    0.00 ms
+  ser_reexec_db (wait)       total      1510 ms   per block    4.72 ms
+RE-SPECULATION FUNNEL:
+  respec     predicted=14602 run=12833 held=10070 failed=2622 stolen=11 missed=578 late=141
+  respec_wait                total       350 ms   per block    1.10 ms
+  respec_check               total    354081 us   per block 1106.50 us
+  respec_r3  predicted=1171 run=1171 held=434 applied=434 failed=706 clean=9409 skipped=3873 stolen=1387 missed=44 late=27
+  respec_r3_wait             total        46 ms   per block    0.14 ms
+  respec_r3_check            total     12000 us   per block   37.50 us
+REUSE:
+  applied/ready median 96%  fallbacks 0  mismatches 0
+  witness_code_fallback total 0
+NODE CACHE (--node-cache-mb):
+  shared_bytes median 255 MB (max 793) | entries median 540876 | evictions on 0/320 blocks, 0 per block | hit rate 90.2%
+SHARED WARMING (us, the drain the serial pass waits behind):
+  warm_jobs   median    3350  p90    4923  max    7080
+  warm_done   median    2448  p90    3776  max    5657
+  warm_mean   median   20224  p90   89922  max 1355065
+  warm_span   median   72760  p90  329377  max 9159675
+  warm_tail   median    7225  p90   56506  max  835685
+  warm_peak   median      32  p90      32  max      32
+OTHER COLUMNS (clean blocks, ms):
+  prewarm      median    48  p90   106  max   149
+  exec         median    18  p90    35  max   110
+  prefetch     median     3  p90    11  max    88
+  root         median     6  p90     9  max    37
+  witness      median     6  p90     9  max    22
+  prev_commit  median   184  p90   388  max  1775
+done: Wed 21 Oct 00:44:29 +04 2026

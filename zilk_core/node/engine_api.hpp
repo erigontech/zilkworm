@@ -75,6 +75,17 @@ std::string serial_parts_json(const BlockPipeline::Outcome& out);
 //! else; the caller closes the object.
 std::string respec_parts_json(const BlockPipeline::Outcome& out);
 
+//! The previous block's commit thread's phases (Outcome::Micros::commit_*) as members of the VALID
+//! line's "us"."parts" object, after the "commit_wait" that joined that thread: a comma, then
+//! `"commit_begin_write":N,"commit_block":N,...` and nothing else.
+std::string commit_parts_json(const BlockPipeline::Outcome& out);
+
+//! The slow-block classifier as the VALID line's "io_stall" members: a comma, then
+//! `"io_stall":N,"io_stall_prefetch":N,"io_stall_prewarm":N,"io_stall_commit":N` and nothing else.
+//! 1 = stalled by that, 0 = clean; "io_stall" is the OR of the two it always was, and the third
+//! figure is deliberately not in it (BlockPipeline::Outcome::Micros::commit_persist).
+std::string io_stall_json(const BlockPipeline::Outcome& out);
+
 class EngineApi {
   public:
     EngineApi(BlockPipeline& pipe, HostDb& db, const ChainConfig& chain)

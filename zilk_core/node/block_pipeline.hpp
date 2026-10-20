@@ -22,6 +22,7 @@
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/dev/parallel_folds.hpp>
 #include <zilk_core/node/ancestor_cache.hpp>
+#include <zilk_core/node/cache_persist.hpp>
 #include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/thread_pool.hpp>
@@ -56,9 +57,21 @@ constexpr bool spec_uses_chains(SpecSchedule s, uint64_t number) noexcept {
 }
 
 //! The bits of the block number that the node's A/B flags alternate on, so that every pair of them is seen in one run:
-//! --warm-shared bit 0, --spec-schedule bit 1, --respec bit 2, --parallel-account-fold bit 3, --witness-overlap bit 4.
+//! --warm-shared and --warm-barrier bit 0, --spec-schedule bit 1, --respec bit 2, --parallel-account-fold bit 3,
+//! --witness-overlap bit 4. The first two cannot alternate together: the barrier is a cap on the queue that --warm-shared
+//! alternate withholds on half the blocks, so on one bit the treated arm would be a subset of the odd blocks and its
+//! control would contain blocks that warmed nothing shared at all. The CLI refuses the pair.
+//!
+//! The two that decide how much reading the drive is asked to do alternate one block on, one block off; the ones that
+//! decide no IO are free to alternate in runs. The drive's slow state is not a per-block property: it lasts some 60 s
+//! and returns every 7 min or so (docs/host-exec/speed-loop.md, the queue-depth probe and the tail study), which is tens
+//! of consecutive blocks. An arm that is on for 32 blocks at a time is then measured on a different drive from the arm
+//! that is off for those same 32, and which of the two gets the slow stretch is decided by where the window happened to
+//! start. One block at a time pairs each block with its neighbours, so a slow state that spans 40 of them is charged to
+//! both arms. It is how the shared queue itself was settled (F3, --warm-shared alternate).
 inline constexpr uint64_t kParallelAccountFoldBit = 8;
 inline constexpr uint64_t kWitnessOverlapBit = 16;
+inline constexpr uint64_t kWarmBarrierBit = 1;
 
 //! Whether block `number` runs a feature set to `mode` (0 off, 1 on, 2 alternate: on for the blocks whose number has `bit` set).
 constexpr bool ab_mode_on(uint8_t mode, uint64_t number, uint64_t bit) noexcept {
@@ -136,6 +149,32 @@ class BlockPipeline {
             //! Pieces of the stretches above, each inside the one named; none of
             //! them is added to the sum.
             uint32_t commit_wait{0}, refresh_head{0};  //!< sync: joining the last commit; reading the head
+            //! The commit of the block before this one, from the inside: the same thread commit_wait
+            //! joined, cut where its own work changes hands. Not a stretch of this block and in none
+            //! of the sums, like "reap" below -- they are read from the atomics that thread left
+            //! (last_commit_phases_), which is how commit_ms is got, and for the same reason: the
+            //! commit of the block being answered is still running when its VALID goes back, so what
+            //! execute() can report is the one that has finished. The first six are inside the
+            //! commit_ms figure; the last two are outside it, which is the point of the whole set:
+            //! last_commit_ms_ is stamped as soon as the database holds the block, and the witness
+            //! is written to the log after that, so the synchronous ~8 MB write to the witness volume
+            //! has never appeared in any figure -- it spends its time in the next block's commit_wait.
+            //!   commit_begin_write  db_.begin_write(): waiting for the node's one writer
+            //!   commit_block        db_.commit_block(): the write set put into the transaction
+            //!   commit_txn          the transaction's commit: mdbx handing its pages over, and with
+            //!                       --coalesce-meter the two txn_info loads taken just before it
+            //!   commit_shared       shared_nodes_.apply: the trie nodes the block dirtied
+            //!   commit_flat         ancestor_cache_.advance and flat_cache_.apply
+            //!   commit_after        Config::after_commit
+            //!   commit_persist      witness_store_->persist: the block's witness appended to the
+            //!                       active segment, whose sync_file_range asks for WAIT_AFTER -- so
+            //!                       this is the drive's time, and not a copy's
+            //!   commit_flush        witness_store_->flush, the whole resident set dumped at once.
+            //!                       Always 0 as the node runs: the incremental log the pipeline
+            //!                       builds never reports a dump due, so only a store in dump mode
+            //!                       (witness_store.hpp) ever spends time here
+            uint32_t commit_begin_write{0}, commit_block{0}, commit_txn{0}, commit_shared{0}, commit_flat{0},
+                     commit_after{0}, commit_persist{0}, commit_flush{0};
             //! setup: the read snapshot; the early key prefetch's start; resetting the recorder and
             //! the node sink (which frees the last block's); DbHostBackend and DirectState.
             uint32_t begin_read{0}, key_pf{0}, reset{0}, state{0};
@@ -175,6 +214,19 @@ class BlockPipeline {
             //! depth the warming added).
             uint32_t warm_jobs{0}, warm_distinct{0}, warm_done{0}, warm_threads{0};
             uint32_t warm_max{0}, warm_mean{0}, warm_span{0}, warm_tail{0}, warm_mode{0}, warm_width{0}, warm_peak{0};
+            //! What the shared queue held the drain to while the speculative barrier waited (Config::warm_barrier,
+            //! --warm-barrier): the limit the queue was actually running at, its own min of the cap and the width, and so
+            //! the number that says which arm this block was. Not the flag, for two reasons the A/B cannot do without. It
+            //! is the only thing on the line that distinguishes the arms once the run is over -- the block number's bit
+            //! only says what was asked for, and a block that had no shared queue at all asked for nothing. And it says
+            //! whether the cap bound: a cap at or above --warm-width narrows nothing, and the arm that was supposed to be
+            //! treated then reads the same as its own control, which looks like a null result and is not one. It is also
+            //! the divisor a take()'s chunk is cut by (remaining / (2 * limit)), so the size of the reads the two arms
+            //! issued can be worked out rather than argued about. 0 says nothing was limited, which has two causes the
+            //! line tells apart by "warm_mode": no shared queue this block (0), or a queue with no width to narrow -- a
+            //! --warm-width at or above the threads that drain is no width at all (WarmQueue's constructor), and a cap of
+            //! none on top of that is no limit either.
+            uint32_t warm_barrier{0};
             //! The re-speculation of the transactions the serial pass would find stale (Config::respec_mode, respec.hpp): "respec_*"
             //! in "parts" on the VALID line, after the warming's figures and before the serial pass's meter, in none of the
             //! sums. mode: 0 off for this block, 1 on, 2 on but not started (a first capture not published when the serial
@@ -195,6 +247,25 @@ class BlockPipeline {
             struct Respec {
                 uint32_t mode{0}, chain{0}, predicted{0}, queued{0}, run{0}, held{0}, failed{0}, missed{0}, false_pred{0}, stolen{0},
                          late{0}, fed{0}, dead{0}, map_us{0}, wait_us{0}, check_us{0};
+                //! The third round (--respec-rounds 3, respec.hpp), beside the second's figures: the serial pass checks a
+                //! third capture only where the second one failed its check. r3: 1 when the block ran one. r3_predicted:
+                //! second captures the twice-updated map says will fail their check (the candidates it was asked about);
+                //! r3_clean: ones it says will hold, which no third capture was made for -- a later supersede can wake
+                //! such a candidate and have it asked again, so a transaction can be counted here and in r3_queued;
+                //! r3_queued: of the predicted, those run again; r3_run: third captures made; r3_held: third captures
+                //! the serial pass checked and that held (in shadow mode: that held, and were compared with a real
+                //! execution); r3_applied: third captures applied (0 in shadow mode, where nothing is); r3_failed: third
+                //! captures it checked that failed; r3_stolen: candidates nobody had begun when the serial pass got
+                //! there (it executed those transactions); r3_late: third captures still being made after the serial
+                //! pass had waited for them; r3_missed: second captures that failed although the map had said they would
+                //! hold; r3_skipped: candidates not run for another reason -- the prediction would not admit them
+                //! (unmodelled, too much gas), the state refused the run, the serial pass was past them, or nobody ran
+                //! them before the block ended; r3_wait_us: the serial pass waiting for third captures (inside wait_us
+                //! as well: the two rounds' waits spend one budget); r3_check_us: its checks of the third captures it
+                //! was given (the serial meter's: 0 without it).
+                uint32_t r3{0}, r3_predicted{0}, r3_clean{0}, r3_queued{0}, r3_run{0}, r3_held{0}, r3_applied{0},
+                         r3_failed{0}, r3_stolen{0}, r3_late{0}, r3_missed{0}, r3_skipped{0}, r3_wait_us{0},
+                         r3_check_us{0};
             } respec;
             uint32_t wit_encode{0}, wit_assemble{0};  //!< witness: the genesis and block RLP; the assembler
             //! The assembler's own phases, copied from the AssemblyTiming microsecond fields
@@ -435,6 +506,30 @@ class BlockPipeline {
         //! key prefetch showed the QLC drive does not always repay: 0 until measured. They count in warm_width, which
         //! they only help to reach sooner: with fewer workers done than the width, they are the threads that warm.
         unsigned warm_io_threads{0};
+        //! Narrow the shared warm queue's drain while the speculative barrier still waits, and hand the width back when it
+        //! opens (warm_queue.hpp's set_cap; --warm-barrier): 0 off, 1 on, 2 alternate: on for the blocks whose number has
+        //! bit 0 set (see kWarmBarrierBit: one block on, one off, because the drive's slow states span tens of blocks and a
+        //! run of them would land inside one arm), so that one run measures both under the same drive. The barrier is the
+        //! engine thread waiting for the last speculated transaction of the block to publish what it read (ms.prewarm, the
+        //! wait the IO-stalled blocks -- 25-34 percent of them -- are made of), and the warmers are still 32 deep through
+        //! it: a thread that has taken a chunk spends a median 15 ms, p90 90 ms, of that wait on the drive, competing with
+        //! the few workers that are still executing. On, only warm_barrier_width threads warm until the barrier opens.
+        //! This narrows the drain, which is the direction the loop has been hurt by before (docs/host-exec/speed-loop.md
+        //! rows 46-48: a width of 24 cost pf_join p90 45 ms and 48 percent stalled blocks where 32 gave 4 ms and 37), so it
+        //! is measured and not believed. What it is judged on is the block's own time, gas matched: exec_ms and us.pipeline
+        //! p50/p90, with spec_last_ms p50/p90 as the mechanism it claims to move. What it is not judged on is pf_join,
+        //! warm_tail and io_stall, which the change moves by definition -- deferring three quarters of the barrier's
+        //! warming into the window after it is exactly what pf_join (the join that wait is) and warm_tail (the warming that
+        //! ended after the last transaction) measure, and prewarm_ms > 150 is one of io_stall's two terms: read as revert
+        //! lines they undo the change on the arm where it works. They are budgets to state, not tripwires. What can move
+        //! only if something else changed too is the serial pass losing the drive to the deferred drain: majflt.serial,
+        //! us.exec, us.db_slot, ser_reexec and io_stall_commit.
+        uint8_t warm_barrier{0};
+        //! With it: the threads that may hold a chunk of paths while the barrier waits; 0: off. The lift back at the end
+        //! of the barrier is a cap of none rather than this number, so the whole --warm-width is available the moment the
+        //! barrier opens. It has to be few enough that the drive is free for the transactions still running and many
+        //! enough that the paths left to warm are not handed to a single thread.
+        unsigned warm_barrier_width{0};
         //! Re-speculation (respec.hpp). 0 = off, 1 = on, 2 = alternate: on for the blocks whose number has bit 2 set, so
         //! that one run measures both under the same drive (it composes with warm_alternate's bit 0). Needs a speculative
         //! pass with reuse (reuse_mode), general deltas, and the serial pass started only once every worker has run
@@ -461,6 +556,16 @@ class BlockPipeline {
         //! it saves; the budget is for a thread that is not getting the CPU.
         uint32_t respec_wait_limit_us{1000};
         uint32_t respec_wait_budget_us{6000};
+        //! How many rounds the re-speculation runs (respec.hpp). 2 (the default): the predicted conflicts are run once
+        //! more, against the state the first captures are predicted to leave, and the serial pass tries those second
+        //! captures first -- what it has always done. 3: the second captures that the serial pass will find stale are
+        //! run again too, against the state the second captures leave -- the twice-updated overlay -- and the serial
+        //! pass tries that third capture where the second one failed, before it falls back to executing the
+        //! transaction. The third round runs on the same threads as the second, once they have drained it, and its
+        //! waits share the second's budget (`respec_wait_budget_us`), so that all of the re-speculation's waits for a
+        //! block stay inside it and nothing here can stretch the payload beyond that. A third capture is checked like
+        //! any other: whatever it says, the serial pass falls back the way it does without the third round.
+        uint8_t respec_rounds{2};
         //! Test only: called on a respec thread before each transaction it runs again, with its index.
         std::function<void(uint32_t)> respec_probe_for_test;
         //! Test only: called with each path the speculative warming is about to warm, on the thread that warms it (the
@@ -649,6 +754,28 @@ class BlockPipeline {
     //! it with whatever head the database then has.
     void invalidate_shared_nodes() { shared_nodes_.invalidate(); }
 
+    //! The shared node cache across a restart (--cache-persist; cache_persist.hpp).
+    //! A dump is one file per head, tagged with the head the cache was built at;
+    //! a load takes the file of the head this pipeline is at, and only if every
+    //! part of the tag matches.
+    using SharedNodesIo = cache_persist::Report;
+
+    //! Loads <dir>'s dump of the shared node cache, if there is one for the head
+    //! this pipeline is at. Startup only, before the engine can serve a payload:
+    //! the entries go in while no other thread can read the cache, and a load
+    //! that fails part-way leaves it as a cold start left it (empty, tagged).
+    SharedNodesIo load_shared_nodes(const std::filesystem::path& dir);
+
+    //! Streams the shared node cache into <dir>, tagged with the head it is at,
+    //! and deletes the dumps of other heads. Shutdown only, after the engine has
+    //! stopped serving: the shards are read while nothing can fill or move them.
+    //! A background commit is joined first, so the tag the file carries is the
+    //! head the entries are valid at.
+    SharedNodesIo dump_shared_nodes(const std::filesystem::path& dir);
+
+    //! What load_shared_nodes() did, for the VALID line and the log.
+    const SharedNodesIo& shared_nodes_load() const noexcept { return shared_nodes_load_; }
+
     //! Drops every row the flat cache holds. Required before the same writes, from
     //! the same places, as invalidate_shared_nodes(): the cache follows block
     //! commits only. The next refresh_head() tags it with the head the database then
@@ -723,6 +850,8 @@ class BlockPipeline {
     //! by commit_now after a commit lands; tagged by refresh_head; read only by
     //! the warming threads of execute(), which run between the two.
     prefetch::SharedNodeCache shared_nodes_;
+    //! What load_shared_nodes() did at startup, for the first VALID lines.
+    SharedNodesIo shared_nodes_load_{};
     //! The ancestors of the block being executed (BLOCKHASH and the parent's header), kept from one
     //! block to the next. Read by the engine thread and the pool's pre-warm; carried forward by the
     //! commit once a block has landed.
@@ -738,6 +867,13 @@ class BlockPipeline {
     std::thread commit_;
     std::optional<Error> commit_err_;
     std::atomic<uint32_t> last_commit_ms_{0};
+    //! What the phases of that last commit took, in microseconds (Outcome::Micros::commit_*): written
+    //! by the thread that commits, read by the next block's engine thread, which reads them only once
+    //! sync() has joined that thread (as it reads last_commit_ms_) -- so the atomics are the hand-over
+    //! between the two threads and nothing waits on them.
+    struct {
+        std::atomic<uint32_t> begin_write{0}, block{0}, txn{0}, shared{0}, flat{0}, after{0}, persist{0}, flush{0};
+    } last_commit_phases_;
     //! The write-coalescing meter's tables. Written by the thread that commits, after a commit has landed; read by
     //! execute() once it has joined that thread (the report is also under a lock of its own).
     WriteCoalescingMeter coalesce_;
@@ -746,9 +882,24 @@ class BlockPipeline {
 
     //! Commit one write set in the calling thread; records timing.
     Result<void> commit_now(const BlockWriteSet& ws, uint64_t number);
+    //! What settling a block's witness cost the thread that committed it: the witness appended to the
+    //! log and the resident set dumped, both 0 when there was nothing to write -- a block that was
+    //! never staged, or one that did not land and had its witness erased instead.
+    struct WitnessSettle {
+        uint32_t persist_us{0}, flush_us{0};
+    };
     //! Settles the witness staged for a block once its commit has been tried:
     //! erased if the block did not land, and the dump written if one is due.
-    void settle_witness(uint64_t number, bool staged, bool dump_due, bool landed);
+    WitnessSettle settle_witness(uint64_t number, bool staged, bool dump_due, bool landed);
+    //! Hands what settle_witness measured to the figures of the next block's line. Only the caller
+    //! whose block landed has anything to report: the others wrote no witness, and publishing zeros
+    //! for them would say the last commit wrote none when it wrote one.
+    void publish_witness_settle(const WitnessSettle& st) noexcept {
+        last_commit_phases_.persist.store(st.persist_us, std::memory_order_relaxed);
+        last_commit_phases_.flush.store(st.flush_us, std::memory_order_relaxed);
+    }
+    //! The last commit's phases, as the outcome's parts (Outcome::Micros::commit_*).
+    void read_commit_phases(Outcome::Micros& us) const noexcept;
 
     void pool_loop_();
     TxPool* pool_{nullptr};

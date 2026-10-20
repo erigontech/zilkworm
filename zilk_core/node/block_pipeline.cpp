@@ -1164,13 +1164,22 @@ void lower_io_priority() noexcept {
     (void)syscall(SYS_ioprio_set, kIoprioWhoProcess, 0, kIoprioClassIdle << kIoprioClassShift);
 #endif
 }
+
+//! Microseconds between two readings of the commit thread's clock, for the phase figures
+//! (Outcome::Micros::commit_*), which are cut the way execute() cuts its own.
+uint32_t phase_us(const std::chrono::steady_clock::time_point& a, const std::chrono::steady_clock::time_point& b) {
+    return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
+}
 }  // namespace
 
 Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number) {
-    const auto t0 = std::chrono::steady_clock::now();
+    using clock = std::chrono::steady_clock;
+    const auto t0 = clock::now();
     auto w = db_.begin_write();
     if (!w) return std::unexpected(w.error());
+    const auto t_begin_write = clock::now();
     if (auto r = db_.commit_block(*w, ws); !r) return r;
+    const auto t_block = clock::now();
     // What the block dirtied, for the write-coalescing meter. mdbx counts the pages as they are touched, so this is two
     // loads, not a walk; taken before the commit, which is what hands the pages to the disk.
     uint64_t dirty_bytes = 0, retired_bytes = 0;
@@ -1182,16 +1191,20 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
         }
     }
     if (auto r = w->commit(); !r) return std::unexpected(r.error());
+    const auto t_txn = clock::now();
     // The database holds this block now, and only now may the shared node cache and
     // the flat cache follow it. A failed commit returned above and leaves them tagged
     // with the parent head, which is still what the database holds.
     shared_nodes_.apply(ws);
+    const auto t_shared = clock::now();
     // Likewise the ancestors: the next block's window is this one's plus this block.
     ancestor_cache_.advance(ws.header);
     flat_cache_.apply(ws);
+    const auto t_flat = clock::now();
     if (cfg_.after_commit) {
         try { cfg_.after_commit(number); } catch (...) {}
     }
+    const auto t_after = clock::now();
     last_commit_at_ms_.store(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
     {
@@ -1201,23 +1214,53 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
     pool_cv_.notify_one();
     last_commit_ms_.store(static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count()));
+    // Below the commit's own figure, which is what the loop guards on: six relaxed stores is nothing,
+    // but they are not the commit's time either, and a reader cannot see a half-filled set anyway --
+    // it reads them once this thread has been joined.
+    last_commit_phases_.begin_write.store(phase_us(t0, t_begin_write), std::memory_order_relaxed);
+    last_commit_phases_.block.store(phase_us(t_begin_write, t_block), std::memory_order_relaxed);
+    last_commit_phases_.txn.store(phase_us(t_block, t_txn), std::memory_order_relaxed);
+    last_commit_phases_.shared.store(phase_us(t_txn, t_shared), std::memory_order_relaxed);
+    last_commit_phases_.flat.store(phase_us(t_shared, t_flat), std::memory_order_relaxed);
+    last_commit_phases_.after.store(phase_us(t_flat, t_after), std::memory_order_relaxed);
     // After the commit's own figure is taken: the meter's time is not the commit's. Only blocks that landed are
     // metered.
     if (cfg_.coalesce_meter) coalesce_.observe(ws, dirty_bytes, retired_bytes);
     return {};
 }
 
+void BlockPipeline::read_commit_phases(Outcome::Micros& us) const noexcept {
+    us.commit_begin_write = last_commit_phases_.begin_write.load(std::memory_order_relaxed);
+    us.commit_block = last_commit_phases_.block.load(std::memory_order_relaxed);
+    us.commit_txn = last_commit_phases_.txn.load(std::memory_order_relaxed);
+    us.commit_shared = last_commit_phases_.shared.load(std::memory_order_relaxed);
+    us.commit_flat = last_commit_phases_.flat.load(std::memory_order_relaxed);
+    us.commit_after = last_commit_phases_.after.load(std::memory_order_relaxed);
+    us.commit_persist = last_commit_phases_.persist.load(std::memory_order_relaxed);
+    us.commit_flush = last_commit_phases_.flush.load(std::memory_order_relaxed);
+}
+
 //! Runs on whichever thread committed the block, once its commit has been
 //! tried. A witness of a block that did not land goes before any dump, so a
 //! dump written after this cannot hold it.
-void BlockPipeline::settle_witness(uint64_t number, bool staged, bool dump_due, bool landed) {
-    if (!staged) return;
+BlockPipeline::WitnessSettle BlockPipeline::settle_witness(uint64_t number, bool staged, bool dump_due, bool landed) {
+    WitnessSettle st;
+    if (!staged) return st;
     if (!landed) {
         witness_store_->erase(number);
-        return;
+        return st;
     }
+    using clock = std::chrono::steady_clock;
+    const auto t_persist = clock::now();
     witness_store_->persist(number);  // incremental: this block's witness only
+    const auto t_flush = clock::now();
     if (dump_due) witness_store_->flush();
+    const auto t_end = clock::now();
+    // The write that last_commit_ms_ never saw: it is timed here because the commit thread spends it
+    // after that figure is taken, and the next block waits for it in its sync().
+    st.persist_us = phase_us(t_persist, t_flush);
+    st.flush_us = phase_us(t_flush, t_end);
+    return st;
 }
 
 void BlockPipeline::refresh_head() {
@@ -1231,6 +1274,52 @@ void BlockPipeline::refresh_head() {
     // what they hold only if they were built for exactly that head.
     shared_nodes_.bind(m.head, m.head_hash);
     flat_cache_.bind(m.head, m.head_hash);
+}
+
+BlockPipeline::SharedNodesIo BlockPipeline::load_shared_nodes(const std::filesystem::path& dir) {
+    SharedNodesIo rep;
+    rep.attempted = true;
+    if (!shared_nodes_.enabled()) {
+        rep.why = "the shared node cache is off";
+        return rep;
+    }
+    const auto h = head();
+    // The load itself leaves the cache as a cold start left it when its file
+    // fails half-way (cache_persist.hpp); the report says which it was.
+    auto r = cache_persist::load(shared_nodes_, dir, h.number, h.hash, h.state_root);
+    shared_nodes_load_ = r;
+    return r;
+}
+
+BlockPipeline::SharedNodesIo BlockPipeline::dump_shared_nodes(const std::filesystem::path& dir) {
+    SharedNodesIo rep;
+    rep.attempted = true;
+    if (!shared_nodes_.enabled()) {
+        rep.why = "the shared node cache is off";
+        return rep;
+    }
+    // The caller has stopped everything that serves or executes; a background
+    // commit can still be landing, and its apply() moves the tag while the
+    // dump walks the shards. Join it, so the file carries the head its entries
+    // are valid at and nothing moves while they are read.
+    if (auto r = sync(); !r) {
+        rep.why = to_string(r.error());
+        return rep;
+    }
+    const auto tag = shared_nodes_.tag();
+    if (!tag.valid) {
+        rep.why = "the cache holds nothing";
+        return rep;
+    }
+    // The state root is the tag's third part. The head has it when the two
+    // agree on the block -- number and hash, or the root could be one a load
+    // would pair with entries of another state; if they do not (nothing does,
+    // once sync() has run), a zero root is written, which no load can mistake
+    // for a match.
+    evmc::bytes32 state_root{};
+    const auto h = head();
+    if (h.number == tag.number && h.hash == tag.hash) state_root = h.state_root;
+    return cache_persist::dump(shared_nodes_, dir, tag.number, tag.hash, state_root);
 }
 
 BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
@@ -1559,6 +1648,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // The speculative workers' trie-path warming (warm_queue.hpp). Before the guard below, so that the workers that
         // reference these are joined before they go.
         bool shared_warm = false;                    // Config::warm_shared, and every worker can run at once
+        unsigned warm_barrier_limit = 0;             // the threads the drain was held to through the barrier; 0: no queue
         auto& warm_queue = held->warm_queue;         // engaged when shared_warm
         auto& warm_seen_off = held->warm_seen_off;   // not shared: the distinct paths of the lists, only counted
         std::vector<prefetch::WarmSlot> warm_slots;  // each worker's and helper's own times, read after the join
@@ -1684,7 +1774,26 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             const unsigned helpers = shared_warm ? std::min(warm_helpers(cfg_), pool_threads_->size() - W) : 0u;
             warm_slots.resize(W + helpers);
             spec_slots.resize(W + helpers);
-            if (shared_warm) warm_queue.emplace(spawned, W + helpers, &spec_cancel, cfg_.warm_width);
+            // The barrier below sits until the last transaction this block speculated has published what it read, and the
+            // warmers are the whole width deep through that wait: a thread that has taken a chunk of paths spends a
+            // median 15 ms (p90 90 ms) of the wait on the drive, against the few workers still executing. Narrowing them
+            // to warm_barrier_width for the length of the barrier is Config::warm_barrier, A/B-ed by block parity because
+            // narrowing the drain is the direction the loop has been hurt by before (speed-loop.md rows 46-48). Decided
+            // here, with the queue, so that the drain never starts this block at the full width.
+            const bool warm_barrier = cfg_.warm_barrier_width != 0 && shared_warm &&
+                                      ab_mode_on(cfg_.warm_barrier, block.header.number, kWarmBarrierBit);
+            if (shared_warm) {
+                warm_queue.emplace(spawned, W + helpers, &spec_cancel, cfg_.warm_width);
+                // Only the arm that narrows touches the cap at all. A set_cap(0) on the other would be a lock and a
+                // notify_all of every drainer that the treatment does not pay, and the arm that is supposed to be the
+                // control would be the only one to pay it.
+                if (warm_barrier) warm_queue->set_cap(cfg_.warm_barrier_width);
+                // Not the cap that was asked for but the limit the queue runs at, so that the line can tell a drain that
+                // was narrowed from one that was asked to be and was not (a cap at or above --warm-width narrows
+                // nothing), and so that the chunk a take() cuts the queue into -- remaining / (2 * limit) -- can be
+                // worked out from the log rather than guessed at from the flags.
+                warm_barrier_limit = warm_queue->limit();
+            }
             // One launcher thread drives the pool, so the caller can go on to
             // the real execution while the workers are still warming paths.
             //
@@ -1883,17 +1992,21 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                     }
                 }
             };
+            // Armed before the thread exists, not after: the workers reference this frame's locals, so every exit from
+            // this function has to join the launcher -- including the one where the thread is created and then something
+            // throws. Arming afterwards left that throw with a joinable member the guard never saw, which is a
+            // std::terminate at the next block's assignment to it, with the workers already reading frame locals that
+            // unwound. Armed first it costs nothing: `prewarm_launcher_` is not joinable until the line below makes it
+            // so, and the guard's destructor returns early on exactly that.
+            launcher_guard.t = &prewarm_launcher_;
+            launcher_guard.cancel = &spec_cancel;
+            launcher_guard.queue = &warm_queue;
             t_launch0 = clock::now();
             prewarm_launcher_ = std::thread([this, W, helpers, worker] {
                 leave_engine_cpu(cfg_.engine_cpu, cfg_.pool_cpus);  // not the engine's pin
                 pool_threads_->parallel_for(W + helpers, worker);
             });
             t_launch1 = clock::now();
-            // Every exit from this function must join the launcher: the
-            // workers reference this frame's locals.
-            launcher_guard.t = &prewarm_launcher_;
-            launcher_guard.cancel = &spec_cancel;
-            launcher_guard.queue = &warm_queue;
             // Released when every worker has run (the old barrier), or when
             // enough of the speculated transactions have, or at the cap: the
             // slowest worker's chain no longer sets the start of the serial
@@ -1906,6 +2019,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                    (cfg_.exec_start_cap_ms == 0 || ms_since(t_pre) < cfg_.exec_start_cap_ms)) {
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
             }
+            // The barrier opened: the workers it was waiting for are done publishing, so the warming that was held back to
+            // leave the drive to them goes back to the full width -- above the stamp, so that the wait this measures is
+            // not charged with waking the warmers (set_cap() notifies them; none of this is what prewarm_ms is for). The
+            // arm that never narrowed has nothing to hand back, and taking the queue's mutex to say so would be the
+            // control's cost that the treatment does not pay.
+            if (warm_barrier) warm_queue->set_cap(0);
             out.prewarm_ms = ms_since(t_pre);
             {
                 const size_t done_now = spec_tx_done.load(std::memory_order_relaxed);
@@ -1950,7 +2069,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         if (reuse_table && respec_this_block(cfg_, block.header.number)) {
             const bool all_run = spawned > 0 && exec_done.load() >= spawned;
             if (respec_pool_ && !reuse_table->pipelined && reuse_table->general_deltas && all_run) {
-                auto& run = held->respec.emplace(*reuse_table, block, cfg_.respec_chain);
+                auto& run = held->respec.emplace(*reuse_table, block, cfg_.respec_chain, cfg_.respec_rounds >= 3);
                 reuse_table->round_two_limit = cfg_.respec_wait_limit_us;
                 reuse_table->round_two_budget = cfg_.respec_wait_budget_us;
                 run.plan();
@@ -1969,6 +2088,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                                 silkworm::RespecWorker worker{block, *cfg_.chain, be, run.map(), anc_set->hashes};
                                 run.work(worker, respec_cancel,
                                          cfg_.respec_probe_for_test ? &cfg_.respec_probe_for_test : nullptr);
+                                // The third round (--respec-rounds 3) runs on these very threads, once the second has
+                                // drained them: the transactions whose second capture the twice-updated map says will
+                                // fail are run again against it, so that the serial pass can apply a third capture
+                                // where it would have executed the transaction.
+                                if (run.round3()) {
+                                    silkworm::RespecWorker worker3{block, *cfg_.chain, be, run.map3(), anc_set->hashes};
+                                    run.work3(worker3, respec_cancel);
+                                }
                             } catch (...) {
                                 // Only a help: a thread that cannot run (no reader slot, no memory) leaves its transactions
                                 // to the others, and to the serial pass.
@@ -2027,6 +2154,23 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 r.map_us = us(respec->map_ns());
                 r.wait_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->round_two_waited_us, UINT32_MAX));  // kept without the meter
                 r.check_us = us(reuse_table->ser[silkworm::SerialStats::kRespec].ns);                                // the meter's: 0 without it
+                if (respec->round3()) {
+                    // The third round's own figures, beside the second's (the fields say what each counts).
+                    r.r3 = 1;
+                    r.r3_predicted = respec->r3_predicted();
+                    r.r3_clean = respec->r3_clean();
+                    r.r3_queued = respec->r3_queued();
+                    r.r3_run = respec->r3_run();
+                    r.r3_skipped = respec->r3_skipped();
+                    r.r3_held = rs.r3_held;
+                    r.r3_applied = rs.r3_applied;
+                    r.r3_failed = rs.r3_failed;
+                    r.r3_stolen = rs.r3_stolen;
+                    r.r3_late = rs.r3_late;
+                    r.r3_missed = rs.r3_missed;
+                    r.r3_wait_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->round_three_waited_us, UINT32_MAX));
+                    r.r3_check_us = us(reuse_table->ser[silkworm::SerialStats::kRespec3].ns);
+                }
             }
         }
         // --witness-overlap: the half of the witness that does not wait for the fold, started below once the serial pass is
@@ -2173,6 +2317,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             u.warm_tail = sm.tail_us;
             u.warm_mode = shared_warm ? 1u : 0u;
             u.warm_width = shared_warm ? cfg_.warm_width : 0u;
+            u.warm_barrier = warm_barrier_limit;  // 0 unless a queue ran, and then what it held the drain to
             u.warm_peak = warm_peak.load();
         }
         if (t_launch1 != clock::time_point{}) {
@@ -2514,6 +2659,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         out.commit_ms = last_commit_ms_.load();
         // The same way: sync() joined the last commit, so this is the report of the block it landed.
         if (cfg_.coalesce_meter) out.coalesce = coalesce_.report();
+        // And its phases, which is how the witness write that follows that report -- the one the
+        // figure above stops short of -- reaches the line at all.
+        read_commit_phases(out.us);
         w->abort();  // the snapshot is no longer needed; free the reader slot
         const auto t_released = clock::now();
 
@@ -2595,8 +2743,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                     leave_engine_cpu(cfg_.engine_cpu, cfg_.pool_cpus);  // not the engine's pin
                     lower_io_priority();
                     const auto r = commit_now(ws, number);
-                    settle_witness(number, staged, dump_due, r.has_value());
-                    if (!r) {
+                    const auto settled = settle_witness(number, staged, dump_due, r.has_value());
+                    if (r) {
+                        publish_witness_settle(settled);  // the write the next block's sync() waits for
+                    } else {
                         commit_err_ = r.error();
                         sys_println(std::string{"{\"commit_failed\":{\"block\":"} +
                                     std::to_string(number) + ",\"error\":\"" +
@@ -2615,14 +2765,16 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         } else {
             const auto r = commit_now(ws, number);
             staged_guard.armed = false;
-            settle_witness(number, staged, dump_due, r.has_value());
+            const auto settled = settle_witness(number, staged, dump_due, r.has_value());
             if (!r) {
                 refresh_head();
                 out.status = Outcome::Status::kInternalError;
                 out.internal = r.error();
                 return out;
             }
+            publish_witness_settle(settled);
             out.commit_ms = last_commit_ms_.load();
+            read_commit_phases(out.us);  // this block's own, as commit_ms above is
             if (cfg_.coalesce_meter) out.coalesce = coalesce_.report();  // this block's: it has landed
         }
 

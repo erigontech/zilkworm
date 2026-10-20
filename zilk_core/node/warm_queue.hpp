@@ -24,6 +24,15 @@
 // chunk and handed straight on to the next chunk of the same thread, so a thread that has work goes on without waking
 // the ones that have none.
 //
+// set_cap() narrows that limit from outside, for as long as the caller needs the drive for something else: BlockPipeline
+// squeezes the drain to a few threads while the engine thread still waits at the barrier for the last speculated
+// transaction, and hands the width back the moment the barrier opens, so that the warming does not queue reads behind
+// each other for the threads that are still executing. It moves under a running drain, which the width never does: a
+// thread inside a chunk finishes it and gives the place up before it waits for the next, so a cap can no more make a
+// thread wait for a thread that waits for it than the width can. Because the limit now changes while threads hold
+// places, a place is accounted for by the take() that gave it -- which writes the holder's own record of holding one,
+// under the lock that counts them -- and not by whatever the limit happens to be when the holder leaves.
+//
 // Threads: any number may publish, take and drain at once; every field a thread reads is behind the queue's mutex or
 // atomic. A worker's last publish happens-before its producer_done() (one thread, one mutex), so a drainer that sees
 // the queue empty AND every producer done under the mutex has seen every path that was ever published: no path is lost
@@ -42,6 +51,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -213,7 +223,8 @@ class WarmQueue {
             q_.insert(q_.end(), fresh.begin(), fresh.end());
             wake_n = std::min<size_t>(fresh.size(), waiting_);
             // ...and no more than there are places for: the others would find them taken.
-            if (width_ != 0) wake_n = std::min<size_t>(wake_n, active_ < width_ ? width_ - active_ : 0);
+            const unsigned lim = limit();
+            if (lim != 0) wake_n = std::min<size_t>(wake_n, active_ < lim ? lim - active_ : 0);
         }
         // One sleeper per path: more would only find the queue empty.
         for (size_t i = 0; i < wake_n; ++i) cv_.notify_one();
@@ -238,23 +249,64 @@ class WarmQueue {
         cv_.notify_all();
     }
 
-    //! Moves the next chunk of paths into `out`, waiting while there are none and some producer may yet publish, and
-    //! while `width` threads already hold a chunk. False: nothing more will come (the queue is empty and every producer
-    //! done), or the pass was cancelled.
+    //! Narrow the drain to `n` threads while the caller needs the drive for something else, and hand the width back with
+    //! set_cap(0) (BlockPipeline does that around the barrier that waits for its last speculative transaction). Unlike
+    //! `width`, which is fixed when the queue is built, this moves under a drain that is already running: a thread
+    //! inside a chunk finishes it, gives the place back and joins the others waiting for one.
     //!
-    //! With a width, a take() that returns true gives the caller one of the places. The caller says so (`holding`) on
-    //! its next call: the place of the chunk it has finished is free again and goes first to the caller, so that a
-    //! thread that goes straight on to the next chunk does not wake a waiter that would only find the place taken. The
-    //! call that returns false has given the place up. A thread that leaves in between (a throw, a stop) calls release().
-    //! (drain() does all this.)
-    bool take(std::vector<PathJob>& out, bool holding = false) {
+    //! The store is under the mutex for the reason wake() gives (a thread that has looked at the cap but not yet slept
+    //! must not miss the notify), and the notify is unconditional because a RAISED cap is the only thing that will wake
+    //! what a lowered one parked: a waiter for a place is woken by a publish, by a place given up, by the stop flag or by
+    //! the backstop, and none of those is a cap change. Without it the threads the barrier squeezed would restart a
+    //! backstop late -- 5 ms, which is longer than the barrier wait the cap was set to shorten.
+    void set_cap(unsigned n) {
+        {
+            std::lock_guard lk{mu_};
+            cap_.store(n, std::memory_order_relaxed);
+        }
+        cv_.notify_all();
+    }
+
+    //! Moves the next chunk of paths into `out`, waiting while there are none and some producer may yet publish, and
+    //! while as many threads as the limit (the width, or the cap set on it) already hold a chunk. False: nothing more
+    //! will come (the queue is empty and every producer done), or the pass was cancelled.
+    //!
+    //! With a limit, a take() that returns true gives the caller one of the places, and `place` -- the caller's own record
+    //! of whether it holds one -- is how it is told: take() writes it under the same lock that moves the count, so the
+    //! caller never holds an answer that is older or newer than the accounting it describes. That is what a thread leaving
+    //! by a throw needs, since such a thread reaches its guard without executing another line: a report read after the
+    //! call is the one that never arrives, and the guard is left holding the answer to the question the call did not
+    //! answer -- the place it has already given back, which it then gives back a second time. A thread that leaves without
+    //! calling take() again gives back what the flag says it holds and no more; `limit()` is not the answer to that
+    //! question once set_cap() has moved the cap under it. The call that returns false has given the place up, and the
+    //! flag says so. A thread that leaves in between calls release(). A caller that passes no flag takes a place it is
+    //! never told about -- an unlimited queue, or a thread that means to call release() itself, as the harness's do.
+    //! (drain() does all of this.)
+    bool take(std::vector<PathJob>& out, bool* place = nullptr) {
         out.clear();
         std::unique_lock lk{mu_};
-        if (holding && width_ != 0) --active_;
+        // A caller that hands take() its flag has that record written here and at the increment below and nowhere else, so
+        // that it is never out of step with the count it describes. A thread that goes straight on from one chunk to the
+        // next hands its place to itself here rather than giving it up and waking a waiter that would only find it taken;
+        // one the cap has squeezed gives it up and joins the others waiting.
+        if (place != nullptr && *place) {
+            // A thread that says it holds a place when the queue has none counted is giving one up twice, and active_ is
+            // unsigned: it does not go below zero, it becomes the largest unsigned there is, every take() after it finds
+            // the places full of threads that have gone, and no drain on this queue ever ends -- which is also what the
+            // block that is waiting on that drain does, since its join has no timeout.
+            assert(active_ > 0);
+            --active_;
+            *place = false;
+        }
+        unsigned lim = 0;
         for (;;) {
             if (cancelled()) return false;
+            // Read again on every turn: a thread that parked under the barrier's cap has to see the width come back when
+            // set_cap() hands it over, and one that reads the cap once, before it sleeps, would go on finding the places
+            // full for as long as it waits.
+            lim = limit();
             if (!q_.empty()) {
-                if (width_ == 0 || active_ < width_) break;
+                if (lim == 0 || active_ < lim) break;
                 // Paths, but every place is taken. The thread that finishes a chunk keeps its place for the next one; one
                 // that leaves with paths still queued (release()) wakes a waiter; with nothing queued, none has anything to
                 // take.
@@ -266,23 +318,39 @@ class WarmQueue {
             cv_.wait_for(lk, backstop_);
             --waiting_;
         }
-        const size_t n = chunk_for(q_.size());
+        const size_t n = chunk_for(q_.size(), lim);
         for (size_t i = 0; i < n; ++i) {
             out.push_back(q_.front());
             q_.pop_front();
         }
         taken_ += n;
-        if (width_ != 0) ++active_;
+        if (lim != 0) {
+            ++active_;
+            // More threads cannot hold a chunk than there are to hold one: `lim` was read here, under this lock, and is
+            // the number this take() was admitted against, so the count cannot pass it, let alone the threads. Past them
+            // is a place counted and never given back -- the other way the accounting goes wrong, and it ends the same
+            // way, on a drain waiting for a place that is free and reading it as taken.
+            assert(active_ <= drainers_);
+            if (place != nullptr) *place = true;
+        }
         return true;
     }
 
     //! Gives up the place that the caller's last take() gave it, when it will not call take() again (it is leaving: a
-    //! throw, a stop). Nothing without a width.
-    void release() {
-        if (width_ == 0) return;
+    //! throw, a stop). `held` is the caller's place flag as that take() left it, not whether a place is limited now: the
+    //! cap the barrier sets moves under the drain, so a thread that took its place while the queue was squeezed to one can
+    //! be leaving after the width came back, and asking limit() here instead would leave that place counted to a thread
+    //! that has gone -- and the next drain would wait on a house that is full of nobody: the backstop wakes it, it finds
+    //! the places still counted full, and it sleeps again, for as long as the queue lives. A take() that counted nothing
+    //! (no width and no cap) has nothing to give back, which is the case this used to ask the width about. There is no
+    //! default for the argument: only the take() can answer it, and the value it would have defaulted to is the one that
+    //! decrements.
+    void release(bool held) {
+        if (!held) return;
         bool one = false, all = false;
         {
             std::lock_guard lk{mu_};
+            assert(active_ > 0);  // the place this thread was never given: see the decrement in take()
             --active_;
             if (waiting_ > 0) {
                 if (!q_.empty()) one = true;
@@ -302,16 +370,18 @@ class WarmQueue {
         size_t n = 0;
         std::vector<PathJob> chunk;
         chunk.reserve(kMaxChunk);
-        // The place the last take() gave this thread, from then until the next take() or the way out.
+        // The place this thread holds, from the take() that gave it to the next one or the way out. take() writes `held`
+        // and the guard gives up the place it says is held, on every way out -- including the throw out of take() that
+        // reaches the guard without running another line of this loop, which is why the flag is take()'s to write and not
+        // this loop's to copy. What the limit allows is not the question the guard asks: between the take() and this
+        // destructor the barrier's cap can have been set or handed back, and a place this thread was never given must not
+        // be given up (nor one it was given, kept).
         struct Place {
             WarmQueue& q;
             bool held{false};
-            ~Place() {
-                if (held) q.release();
-            }
+            ~Place() { q.release(held); }
         } place{*this};
-        while (take(chunk, place.held)) {
-            place.held = width_ != 0;
+        while (take(chunk, &place.held)) {
             for (const PathJob& j : chunk) {
                 if (cancelled()) return n;
                 const auto t0 = WarmTimes::clock::now();
@@ -319,7 +389,6 @@ class WarmQueue {
                 if (times != nullptr) times->add(t0, WarmTimes::clock::now());
             }
         }
-        place.held = false;  // the take() that said no gave it up
         return n;
     }
 
@@ -332,11 +401,24 @@ class WarmQueue {
     }
     //! The most threads that hold a chunk at once; 0: no limit (none was asked for, or it was no less than the threads).
     unsigned width() const noexcept { return width_; }
+    //! The most threads that may hold a chunk right now: the width, or the cap while one is set, or the smaller of the
+    //! two. 0: nothing is limited. A cap binds on its own where no width was asked for (width_ 0 means no limit was
+    //! wanted, not a limit of none), which is how the barrier's A/B narrows a drain that had no width to narrow.
+    unsigned limit() const noexcept {
+        const unsigned c = cap_.load(std::memory_order_relaxed);
+        if (c == 0) return width_;
+        if (width_ == 0) return c;
+        return std::min(c, width_);
+    }
     //! The chunk a take() hands out when `remaining` paths are queued: a share of what is there for every thread that
     //! may be holding one (so the last paths go one at a time and no thread is left with a long run while the rest are
     //! idle), at most kMaxChunk (a lock per path would be most of the work when the paths are in memory).
-    size_t chunk_for(size_t remaining) const noexcept {
-        return std::clamp<size_t>(remaining / (2 * (width_ != 0 ? width_ : drainers_)), 1, kMaxChunk);
+    size_t chunk_for(size_t remaining) const noexcept { return chunk_for(remaining, limit()); }
+    //! The same, for the limit a caller is working under: take() has to divide the queue among the threads that can hold
+    //! a chunk at that moment (the barrier's cap, say), not among the width the queue was built with -- at a cap of one
+    //! the whole queue would otherwise be split into kMaxChunk runs, one thread deep, while the rest waited.
+    size_t chunk_for(size_t remaining, unsigned lim) const noexcept {
+        return std::clamp<size_t>(remaining / (2 * (lim != 0 ? lim : drainers_)), 1, kMaxChunk);
     }
 
   private:
@@ -346,6 +428,9 @@ class WarmQueue {
     const unsigned drainers_;
     const std::atomic<bool>* const cancel_;
     const unsigned width_;  //!< 0: no limit
+    //! set_cap(): the most threads the caller wants warming at once, while it wants something else; 0: no cap. Read under
+    //! mu_ only (set_cap() stores it there), so a waiter cannot see a cap it has not yet been notified of.
+    std::atomic<unsigned> cap_{0};
     const std::chrono::milliseconds backstop_;
     JobSet seen_;
     std::atomic<size_t> offered_{0};
@@ -354,7 +439,7 @@ class WarmQueue {
     std::deque<PathJob> q_;
     unsigned finished_{0};
     unsigned waiting_{0};
-    unsigned active_{0};  //!< threads that hold a chunk (only counted with a width)
+    unsigned active_{0};  //!< threads that hold a chunk (counted only while a limit is on: the width, or the cap)
     size_t taken_{0};
 };
 

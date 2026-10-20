@@ -192,6 +192,59 @@ std::string respec_parts_json(const BlockPipeline::Outcome& out) {
     put("map_us", r.map_us);
     put("wait_us", r.wait_us);
     put("check_us", r.check_us);
+    if (r.r3 != 0) {  // the third round ran for this block (--respec-rounds 3): its figures beside the second's
+        put("r3", r.r3);
+        put("r3_predicted", r.r3_predicted);
+        put("r3_clean", r.r3_clean);
+        put("r3_queued", r.r3_queued);
+        put("r3_run", r.r3_run);
+        put("r3_held", r.r3_held);
+        put("r3_applied", r.r3_applied);
+        put("r3_failed", r.r3_failed);
+        put("r3_stolen", r.r3_stolen);
+        put("r3_late", r.r3_late);
+        put("r3_missed", r.r3_missed);
+        put("r3_skipped", r.r3_skipped);
+        put("r3_wait_us", r.r3_wait_us);
+        put("r3_check_us", r.r3_check_us);
+    }
+    return j;
+}
+
+std::string commit_parts_json(const BlockPipeline::Outcome& out) {
+    const auto& u = out.us;
+    std::string j;
+    auto put = [&j](const char* name, uint32_t v) {
+        j += ",\"commit_";
+        j += name;
+        j += "\":";
+        j += std::to_string(v);
+    };
+    // The six of the commit itself, in the order commit_now walks them, then the two of the witness
+    // that follows it (Outcome::Micros).
+    put("begin_write", u.commit_begin_write);
+    put("block", u.commit_block);
+    put("txn", u.commit_txn);
+    put("shared", u.commit_shared);
+    put("flat", u.commit_flat);
+    put("after", u.commit_after);
+    put("persist", u.commit_persist);
+    put("flush", u.commit_flush);
+    return j;
+}
+
+std::string io_stall_json(const BlockPipeline::Outcome& out) {
+    auto flag = [](const bool on) { return std::to_string(on ? 1 : 0); };
+    const bool prefetch = out.prefetch_ms > 100, prewarm = out.prewarm_ms > 150;
+    std::string j = ",\"io_stall\":" + flag(prefetch || prewarm);
+    j += ",\"io_stall_prefetch\":" + flag(prefetch);
+    j += ",\"io_stall_prewarm\":" + flag(prewarm);
+    // The third kind of slow block, which is neither of those: this block's sync() waited on the
+    // commit of the one before it, because that thread was still writing its witness to the witness
+    // volume (BlockPipeline::settle_witness, whose figure is "commit_persist"). It is not prefetch or
+    // prewarm and has never shown in "io_stall", which is why it has a name of its own and why the
+    // other one still means only what it meant before.
+    j += ",\"io_stall_commit\":" + flag(out.us.sync > 50'000);
     return j;
 }
 
@@ -738,7 +791,13 @@ json EngineApi::side_payload_nolock(Block&& blk, const evmc::bytes32& claimed, c
             known = c && *c == claimed;
         }
         if (!known) {
-            const auto pn = db_.block_number_by_hash(*rt, parent);
+            auto pn = db_.block_number_by_hash(*rt, parent);
+            // The head's own commit may still be running, and it deletes the index entry at head.number - retention with
+            // the undo record it prunes (commit_block). head is read before that commit lands, so an entry at exactly that
+            // number is one the snapshot below it still shows: past it the entry is gone and the parent is not held either
+            // way. Answer the post-commit one -- SYNCING, with the payload kept, so that the forkchoiceUpdated that names
+            // it (which reads the canonical row, not this index) still goes.
+            if (pn && *pn + db_.options().retention == head.number) pn.reset();
             if (pn && canonical_in_window(*rt, head, parent, *pn)) {
                 parent_canonical = true;
                 parent_number = *pn;
@@ -821,7 +880,11 @@ json EngineApi::forkchoice_to_nolock(const evmc::bytes32& want, const BlockPipel
     {
         auto rt = db_.begin_read();
         if (!rt) return syncing("database unavailable");
-        const auto n = db_.block_number_by_hash(*rt, want);
+        auto n = db_.block_number_by_hash(*rt, want);
+        // The same boundary as side_payload_nolock: the entry at head.number - retention is the one the head's own commit
+        // deletes, and this snapshot may still be from before it. An ancestor the CL names there answers SYNCING in both
+        // phases (past the commit the entry is gone, and the head is then unknown); the head stays either way.
+        if (n && *n + db_.options().retention == head.number) n.reset();
         if (n && canonical_in_window(*rt, head, want, *n)) {
             ancestor = true;
         } else {
@@ -1181,6 +1244,12 @@ std::string EngineApi::handle(std::string_view body) {
                         std::chrono::steady_clock::now() - t_arrive).count();
                     const auto parse_us = std::chrono::duration_cast<std::chrono::microseconds>(
                         t_arrive - t_recv).count();
+                    // The startup reload of the shared node cache (--cache-persist),
+                    // the same figures every VALID line while the flag is on: after a
+                    // restart the loop reads these to see that the run began warm
+                    // (kept near the entries the last shutdown dumped) and how much
+                    // of the cold-start tax the load paid for.
+                    const BlockPipeline::SharedNodesIo& sload = pipe_.shared_nodes_load();
                     // The engine's own stretches around the pipeline, from points already in scope:
                     // arrival to the pool's stamp (the decode, the engine lock, the head check), and
                     // what is left of the payload once that and the pipeline are taken out.
@@ -1221,13 +1290,16 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"pipeline\":" + std::to_string(out.pipeline_ms) +
                                 ",\"senders\":" + std::to_string(out.senders_ms) +
                                 ",\"prewarm\":" + std::to_string(out.prewarm_ms) +
-                                "}," +
+                                "}" +
                                 // The slow-block classifier the window scripts used to derive
                                 // themselves: IO-stalled is prefetch > 100 or prewarm > 150, the
                                 // same two "ms" figures and the same strict thresholds, printed
                                 // here so the windows stop re-deriving it. 1 = stalled, 0 = clean.
-                                "\"io_stall\":" +
-                                std::to_string(out.prefetch_ms > 100 || out.prewarm_ms > 150 ? 1 : 0) +
+                                // "io_stall" is their OR and means exactly what it meant before,
+                                // because a window's revert guard compares it across runs; each of
+                                // the two, and the third kind of stall that neither of them covers,
+                                // has a name of its own beside it.
+                                io_stall_json(out) +
                                 ",\"prefetched\":" + std::to_string(out.prefetched) +
                                 ",\"prewarm_keys\":" + std::to_string(out.prewarm_keys) +
                                 ",\"spec_left\":" + std::to_string(out.spec_left) +
@@ -1262,6 +1334,14 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"shared_misses\":" + std::to_string(out.shared_node_misses) +
                                 ",\"shared_entries\":" + std::to_string(out.shared_node_entries) +
                                 ",\"shared_bytes\":" + std::to_string(out.shared_node_bytes) +
+                                (sload.attempted
+                                     ? ",\"shared_load\":{\"kept\":" + std::to_string(sload.entries) +
+                                           ",\"seen\":" + std::to_string(sload.entries_seen) +
+                                           ",\"bytes\":" + std::to_string(sload.bytes) +
+                                           ",\"ms\":" + std::to_string(sload.ms) +
+                                           ",\"dump_ms\":" + std::to_string(sload.dump_ms) +
+                                           (sload.ok ? std::string{} : ",\"discarded\":true") + "}"
+                                     : std::string{}) +
                                 ",\"txs\":" + std::to_string(tx_count) +
                                 ",\"pool_hits\":" + std::to_string(pool_hits) +
                                 ",\"pool_warmed\":" + std::to_string(pool_warmed) +
@@ -1291,7 +1371,10 @@ std::string EngineApi::handle(std::string_view body) {
                                 // "reap_inline" is 1 if this block's own had to be freed there and then
                                 // because the reaper was still busy; neither is in the sum. "parts" splits
                                 // sync, setup, prewarm, exec (waits on database reads), prefetch,
-                                // witness and tail; none of them is added to the sum. The "ser_*" members that
+                                // witness and tail; none of them is added to the sum. The "commit_*" members
+                                // that follow "commit_wait" are no stretch of this block either: they are the
+                                // previous block's commit thread's own phases, and the witness write that spent
+                                // the time "commit_wait" waited for. The "ser_*" members that
                                 // end it are the serial pass's meter (microseconds, and counts where the name says:
                                 // *_keys, *_first, *_mdbx, *_n, marks, mark_ns): where "exec" went, lap by lap, and what
                                 // each lap asked of the database (Outcome::Micros::Serial). On a block that
@@ -1324,6 +1407,10 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"reap_inline\":" + std::to_string(out.us.reap_inline) +
                                 ",\"parts\":{\"commit_wait\":" + std::to_string(out.us.commit_wait) +
                                 ",\"refresh_head\":" + std::to_string(out.us.refresh_head) +
+                                // The commit this block's "commit_wait" just joined, from the inside,
+                                // and the witness write that ran after its own figure was taken -- the
+                                // time "commit_wait" spent and could not name (Outcome::Micros).
+                                commit_parts_json(out) +
                                 ",\"begin_read\":" + std::to_string(out.us.begin_read) +
                                 ",\"key_pf\":" + std::to_string(out.us.key_pf) +
                                 ",\"reset\":" + std::to_string(out.us.reset) +
@@ -1391,7 +1478,10 @@ std::string EngineApi::handle(std::string_view body) {
                                 // ("warm_mean"), "warm_span" from the start of the pass to the end of the last warm and
                                 // "warm_tail" from the last worker's last transaction to that end (what the join can wait
                                 // for); "warm_mode" 1 = shared queue, "warm_width" its cap on threads warming at once (0:
-                                // none), "warm_peak" the most paths that were being warmed at once.
+                                // none), "warm_barrier" the limit the queue held the drain to while the speculative
+                                // barrier waited (--warm-barrier: the cap and the width, whichever bound, so it is both
+                                // the arm a block ran and the proof that the cap bound; 0: no shared queue), "warm_peak"
+                                // the most paths that were being warmed at once.
                                 ",\"warm_jobs\":" + std::to_string(out.us.warm_jobs) +
                                 ",\"warm_distinct\":" + std::to_string(out.us.warm_distinct) +
                                 ",\"warm_done\":" + std::to_string(out.us.warm_done) +
@@ -1402,6 +1492,7 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"warm_tail\":" + std::to_string(out.us.warm_tail) +
                                 ",\"warm_mode\":" + std::to_string(out.us.warm_mode) +
                                 ",\"warm_width\":" + std::to_string(out.us.warm_width) +
+                                ",\"warm_barrier\":" + std::to_string(out.us.warm_barrier) +
                                 ",\"warm_peak\":" + std::to_string(out.us.warm_peak) +
                                 // The re-speculation (respec.hpp), after the warming's and before the serial pass's meter:
                                 // "respec_mode" 0 off for the block, 1 on, 2 on but not started, "respec_chain" 1 if a
@@ -1416,7 +1507,18 @@ std::string EngineApi::handle(std::string_view body) {
                                 // transactions waiting for them; "respec_dead" queued transactions that were not run (a writer they
                                 // read from made no capture, or the serial pass was past them); "respec_map_us" the sweep before
                                 // the serial pass, "respec_wait_us" the serial pass waiting for second captures and "respec_check_us"
-                                // its checks of them.
+                                // its checks of them. With the third round (--respec-rounds 3) the figures of that round follow,
+                                // prefixed "respec_r3": the second captures the twice-updated map said would fail their check
+                                // ("respec_r3_predicted"; "respec_r3_clean" ones it said would hold), of which "respec_r3_queued"
+                                // were run again and "respec_r3_run" made a third capture; "respec_r3_held" third captures the
+                                // serial pass applied (shadow mode: that held, and were compared), "respec_r3_applied" the
+                                // applied ones (0 in shadow mode), "respec_r3_failed" ones that failed their check;
+                                // "respec_r3_missed" second captures that failed though the map had said they would hold;
+                                // "respec_r3_stolen" candidates no thread had begun when the serial pass got to them,
+                                // "respec_r3_late" ones still being made after it had waited, "respec_r3_skipped" candidates
+                                // not run for another reason; "respec_r3_wait_us" the serial pass waiting for third captures
+                                // (inside "respec_wait_us" as well: the rounds' waits spend one budget) and "respec_r3_check_us"
+                                // its checks of them. None of the r3 members is there when the block ran no third round.
                                 respec_parts_json(out) +
                                 // The serial pass's meter, after the last of the parts: ",\"ser_*\":N" members.
                                 serial_parts_json(out) +

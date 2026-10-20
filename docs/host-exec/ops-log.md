@@ -2,6 +2,62 @@
 
 Operational notes for the running z6m stack. Newest first.
 
+## 2026-10-20 (early) — iteration 6 deployed; 1.63 TB dead data deleted; Erigon HTTP on the LAN
+
+- ~02:03: **iteration 6 (warm-start) deployed**: `--cache-persist /home/somnath/z6m-state/cache-persist`
+  (pid 3141429). Provenance: drafter workflow wedged 3 h → tree salvaged as a5c64b8d; reviewer-fixer
+  ac2b385c (six soundness fixes); independent verifier deploy-ready. Field: dump 68,148 entries /
+  26 MB in 56 ms at SIGTERM; load 68,148/68,148 in 37 ms on the matching head. Window (steady
+  state) the best of the loop (all p50 109 / stalled 21.6 %) but ambient — see speed-loop.md row 49.
+- 23:45-00:15: at the user's OK, deleted ~1.63 TB of dead data: state.damaged.mdbx (1,070 GB),
+  snap/base-26179990.* (224 GB, superseded by z6m-base-26186939.*), hoodi pre-selfheal + stale
+  copies (330 GB), stale NVMe witness logs (1.07 GB), old witnesses.dat. NVMe free 796 GB → 1.8 TB.
+- 23:51-00:14: Erigon HTTP moved to the LAN at the user's request: --http.addr=0.0.0.0,
+  --http.vhosts='*', full API set (eth,net,web3,debug,erigon,trace), authrpc stays localhost.
+  Verified answering from 192.168.1.203:8545. 192.168.2.* reachability is router routing (one NIC
+  on this host). Footgun en route: a # comment inside a backslash-newline continuation silently
+  truncated the erigon command (11 args, no debug/trace) — caught via ss//proc cmdline, script
+  fixed, process replaced; ~23 min Erigon downtime, node unaffected.
+- PRE-EXISTING test failure surfaced by the iteration-6 review — ROOT-CAUSED 2026-10-20 (read-only
+  investigation): engine_fork_review_test.cpp:643 "a sibling at every depth of the undo window",
+  leaf async:=true depth:=8, fails 4/4 in isolation (deterministic, NOT ordering-dependent — the
+  reviewer's full-suite pass was timing luck). Root cause: side_payload_nolock reads hash2num from
+  a snapshot of the LAST COMMITTED state (engine_api.cpp:738-741) while the head block's async
+  commit is in flight; that commit prunes hash2num(head-retention) (host_db.cpp:1146-1162), so a
+  sibling whose parent sits EXACTLY at depth == retention flips ACCEPTED (pre-commit) <-> SYNCING
+  (post-commit). Production risk: real but negligible at tip — hit only when a payload/fcU
+  references exactly head-512 inside the head commit's window (prev_commit p50 76-420 ms, max
+  ~43 s on QLC slow states); status flips only, no corruption (payload kept either way, fcU reorgs
+  correctly in both phases — the failing leaf proves it). Fix DESIGN ready (not applied): a one-line
+  gate in side_payload_nolock treating the boundary entry as absent when
+  pn + retention == head.number (deterministic SYNCING, preserves the pinned design; a sync() join
+  would stall the hot path and is rejected), plus a deterministic pin test injecting the boundary
+  entry via put_hash2num; considered follow-up: prune at s.number - retention - 1 so the index
+  window matches canonical_in_window and the boundary answers ACCEPTED deterministically. QUEUED
+  until the iteration-7 drafter leaves the repo (both touch engine_api.cpp).
+
+## 2026-10-19 (afternoon) — 10-iteration speed loop: iterations 3 and 4 deployed, checkpoint made
+
+- 04:02: full checkpoint copied to SATA (`/mnt/Nodes_Nuc/z6m-state/checkpoint-20261019`,
+  704 GB, CHECKPOINT-OK) during the 77-min stop. This is the fast-restart point for the loop.
+- 07:48: node restarted after the checkpoint stop (see catchup-status for the MEV-blinding
+  strand and the bridge recovery); iteration-1 config deployed. From here the loop runs
+  flag-only deploys: stop node (`kill` + pidfile rm), relaunch with modified `EXTRA_FLAGS`,
+  save the VALID mark to `ethnode/valid_markNN.txt`, and a window waiter runs
+  `window3.py` over 320 blocks after an 8-block skip.
+- 12:33: iteration-3 window done (`logs/iteration45-window.txt`), instrumentation verified.
+- ~15:10: **iteration 3** deployed: `--warm-io-threads 8` (extra IO threads drain the warm
+  queue during the speculative pass). 16:06: window (`logs/iteration46-window.txt`) shows a
+  **regression — DROPPED** (speed-loop.md row 46): warm_tail p50 9.0 -> 14.3 ms, stalled
+  48 % -> 68 %, all p50 210 -> 360. The warm path is drive-latency-bound, not thread-bound.
+- ~16:25: **iteration 4** deployed via `ethnode/deploy-iter4.sh`: `--warm-width 24 -> 32`
+  (warm-io-threads reverted to 0). Node green (pid 1884746), `warm_width:32` confirmed on
+  the VALID line; window waiter `run-window-iter47.sh` (mark 60 = 32582) running into
+  `logs/iteration47-window.txt`.
+- Offline job: a scanner over the SATA checkpoint (nice 19, ionice idle, read-only) is
+  measuring the distinct-node-content ratio of `nodes_p` — the number the key8-ref intern
+  decision hinges on (research/node-storage-dedup-gc-and-keying.md).
+
 ## 2026-10-17/18 — 22 h stall after a fork; recovered through Erigon; fork handling fixed
 
 - 2026-10-17 10:21: Lighthouse sent newPayload for a sibling of our head (a
@@ -602,3 +658,62 @@ mainnet end-to-end median somewhat above hoodi's 0.84 s — the compute becomes
 visible rather than negligible — but still well under a slot. No per-block
 *timing* was recorded in the soak, so an exact mainnet latency needs a live
 mainnet stack (a ~day Erigon resync + multi-hour z6m import).
+
+## 2026-10-20 (afternoon) — iteration 7 to production, the shadow control that was not, iteration 8
+
+Two restarts, both through `ethnode/deploy-*.sh` (never a direct relaunch: the permission
+classifier denies an env-prefixed node start, and the script is also what makes the stop a
+SIGTERM -- the `--cache-persist` dump hangs off the clean-shutdown path, so `-9` silently
+loses the warm start).
+
+- **14:20 `deploy-iter7-ab.sh`** (pid 2371702): `--reuse-speculation shadow -> on`,
+  `--respec-rounds 3`, and the fork-choice boundary gate (`b1bde38b`) bundled on the same
+  restart. Gate went in only after `[window]` 2 cases / 1,854 assertions 3x3 deterministic,
+  `[fork][review]` 22/22, `[reuse]` 10, `[engine]` 43, `[cachepersist]` 30.
+- **15:58 `deploy-iter8.sh`** (pid 2541022, still running): `--node-cache-mb 512 -> 2048`,
+  carrying `55f639ca`. Window: TOTAL median 109, clean 90, IO-stalled 25 % -- the loop's best.
+
+**Restart cost, now measured rather than assumed.** A full-cache shutdown dump is
+1,149,089 entries / 411 MB in **632 ms** (9,599 ms once, with the box busy -- it fsyncs,
+`cache_persist.hpp:387`), and the boot load is **555-573 ms** for all of them. So iteration 6's
+warm start costs about half a second of restart and buys the 537 MB cache that iteration 8 then
+needed. Both deploys loaded every entry they dumped (`loaded N of N`).
+
+**The mistake worth writing down.** The iteration-7 A/B used the shadow campaign as its control.
+`--reuse-speculation shadow` is mode 1 = *validate, execute anyway* (`block_pipeline.hpp:557`):
+captures compared, never applied. So the control measured reuse **off**, and the shadow printout
+had even said so (`reuse: applied/ready 0%`). The comparison that was supposed to isolate 0.5 ms
+of third-round gain instead isolated the whole speculation layer (TOTAL 210 -> 154, exec 39 -> 15
+ms, stalled 45 % -> 34 %) -- a real result, found by an invalid experiment. Check what a mode
+*does*, not what it is called, before letting one window be a control.
+
+## 2026-10-20 (evening): iteration 9 deployed, and what an agent dying mid-write costs
+
+- **23:35 `deploy-iter9.sh`** (pid 3704783): `--warm-barrier alternate --warm-barrier-width 8`
+  (the experiment, A/B by block parity) plus `--coalesce-meter on` (log-only: the window gains
+  `dirty_kb`/`retired_kb` and the `commit_*` phases). Binary `5878dc05`, on top of `867f8165`
+  (the queue cap) and `36492fed` (the commit thread's own phases). Flags read back out of
+  `/proc/<pid>/cmdline` rather than trusted from the script, and the first two blocks answered
+  the experiment: even `warm_barrier 32` (uncapped), odd `warm_barrier 8` (the cap bound).
+- **The full-cache restart probe iteration 6 owed** -- the one that had only ever been measured on
+  a first, nearly-empty dump: **1,623,327 entries / 549.2 MB dumped in 771 ms, and all of them
+  loaded in 864 ms** at the boot that followed. Cost of the warm start at steady state is about a
+  second of restart, and it buys the 549 MB cache iteration 8 then measured the value of.
+- **A workflow agent died mid-write.** The design/review/fix workflow lost its fixer to
+  `API Error: Connection refused` with five files modified and nothing committed. The recovery is
+  the lesson, not the crash: read the two reviewers' reports out of
+  `.../subagents/workflows/<run>/journal.jsonl`, then read the *diff* and decide each finding
+  again, because the dead agent left no account of what it had and had not applied. Row 49's rule
+  (drafters commit at every milestone) applies to fixers too -- one `git commit` before the
+  dangerous part would have turned a 40-minute recovery into a `git diff`.
+- **Two defects the reviews did not catch, caught by running the binary.** `--help` still
+  advertised the barrier as alternating on bit 5 after `kWarmBarrierBit` moved to the low mask,
+  and the only way to find that is to read the text the next operator reads. And the first smoke
+  test of the two new CLI guards was worthless: `z6m_node` without `--jwt-secret` prints the usage
+  banner and exits **2** -- the same exit code as the refusal under test -- so it looked like the
+  refusal had fired when nothing had been checked. When the exit code *is* the assertion, print the
+  output too. Both guards then verified properly against a throwaway `--db`: refusal exits 2 with
+  its message, the not-below-width warning fires at `==` and at `>`.
+- **`z6m/z6m-node-mainnet.pid` is tracked in the repo** and a manual launch from the repo cwd
+  overwrites it; it currently named two dead pids. It was restored, not committed. Deploys read
+  `ethnode/z6m-node-mainnet.pid` -- never kill by the repo's copy.

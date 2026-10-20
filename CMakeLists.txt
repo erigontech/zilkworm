@@ -271,6 +271,7 @@ if(BUILD_TESTING)
       zilk_core/node/extent_store_test.cpp
       zilk_core/node/write_coalescing_test.cpp
       zilk_core/node/shared_node_cache_test.cpp
+      zilk_core/node/cache_persist_test.cpp
       zilk_core/node/flat_cache_test.cpp
       zilk_core/node/jwt_test.cpp
       zilk_core/node/http_server_test.cpp

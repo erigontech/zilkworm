@@ -17,6 +17,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <string>
 #include <vector>
@@ -841,6 +842,90 @@ TEST_CASE("a reorg of blocks with transactions: what an unwind kept executes aga
     node.settle();
     CHECK(node.state(universe) == state_b);
     CHECK(node.witness_of(3) == b[0].header.hash());
+}
+
+TEST_CASE("the VALID line reports the previous block's commit from the inside, and the witness write its figure stops short of",
+          "[node][engine][fork][witness][commit]") {
+    // "ms.prev_commit" is stamped as soon as the database holds the block, and the commit thread then goes on to write
+    // the block's witness to the log on the witness volume -- a synchronous write, and on mainnet ~8 MB of it. Everything
+    // beyond that figure has never appeared in the line, and the next block waits for it in its "sync": these eight figures
+    // are what makes that time nameable. They follow the previous-block convention the commit's own figure uses, so which
+    // block's commit they are of is part of what is being checked here, not just that they are printed.
+    const bool async = GENERATE(false, true);
+    CAPTURE(async);
+    const std::vector<Signer> signers{Signer{1}, Signer{2}, Signer{3}};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
+    std::vector<silkworm::Transaction> txs;
+    std::vector<uint64_t> nonces(signers.size(), 0);
+    for (uint64_t k = 0; k < 9; ++k) {
+        const size_t s = k % signers.size();
+        txs.push_back(transfer(signers[s], nonces[s]++, addr(21 + k), 1 + k));
+    }
+    const auto blocks = build_branch({}, {BlockSpec{fund, {}}, BlockSpec{{}, std::move(txs)}});
+    REQUIRE(blocks.size() == 2);
+
+    Rig node{"commit_phases", 8, async, /*keep_witness=*/8};
+    CoutCapture capture;
+    REQUIRE(node.np(blocks[0])["status"] == "VALID");
+    REQUIRE(node.np(blocks[1])["status"] == "VALID");
+    node.settle();  // before the capture goes away: the commit thread logs nothing, but it must not outlive it
+    const auto lines = capture.lines_with("\"newPayload\":\"VALID\"");
+    REQUIRE(lines.size() == 2);
+
+    const auto line_of = [&](const size_t i) { return nlohmann::ordered_json::parse(lines[i].substr(lines[i].find('{'))); };
+    const auto first = line_of(0), second = line_of(1);
+    // Every block here has a witness, which is what the commit thread has to write.
+    CHECK(first["witness_bytes"].get<uint64_t>() > 0);
+    CHECK(second["witness_bytes"].get<uint64_t>() > 0);
+
+    // The eight of them, in "parts", between the wait that joined the commit and the setup's figures.
+    const std::vector<std::string> mine{"commit_begin_write", "commit_block", "commit_txn", "commit_shared",
+                                        "commit_flat", "commit_after", "commit_persist", "commit_flush"};
+    const auto parts = second["us"]["parts"];
+    std::vector<std::string> keys;
+    for (auto it = parts.begin(); it != parts.end(); ++it) keys.push_back(it.key());
+    const auto at = std::find(keys.begin(), keys.end(), "commit_begin_write");
+    REQUIRE(at != keys.end());
+    REQUIRE(static_cast<size_t>(keys.end() - at) >= mine.size() + 1);
+    CHECK(*(at - 1) == "refresh_head");
+    CHECK(std::vector<std::string>(at, at + static_cast<std::ptrdiff_t>(mine.size())) == mine);
+    CHECK(*(at + static_cast<std::ptrdiff_t>(mine.size())) == "begin_read");
+    for (const auto& k : mine) CHECK(parts[k].is_number_unsigned());
+
+    const auto commit_of = [](const nlohmann::ordered_json& p) {
+        return p["commit_begin_write"].get<uint64_t>() + p["commit_block"].get<uint64_t>() + p["commit_txn"].get<uint64_t>() +
+               p["commit_shared"].get<uint64_t>() + p["commit_flat"].get<uint64_t>() + p["commit_after"].get<uint64_t>();
+    };
+    if (async) {
+        // As the node runs, VALID goes back before the commit has begun: the first block's line has no
+        // finished commit behind it to report, and it is the second block's line that carries the
+        // first's. A block reporting the commit that was still running as it answered -- what reading
+        // these figures after the thread was started would give -- is the mistake to avoid here.
+        for (const auto& k : mine) CHECK(first["us"]["parts"][k] == 0);
+        CHECK(first["ms"]["prev_commit"] == 0);
+    } else {
+        // With the commit in the open there is no earlier one, so the block reports its own, as it reports its own
+        // "prev_commit" in that mode.
+        CHECK(commit_of(first["us"]["parts"]) > 0);
+    }
+    // A commit that wrote a block of nine transactions took some time, however it was cut: the figures are
+    // filled in, not printed from an outcome no one wrote.
+    CHECK(commit_of(parts) > 0);
+    // The six are inside the commit's own figure -- which is whole milliseconds, so the comparison must allow
+    // for what the cut lost -- and the witness write is outside it, which is the reason it has figures of its
+    // own. Appending a witness is a checksum, two writes and a sync_file_range: it is never cut to nothing.
+    CHECK(commit_of(parts) <= (second["ms"]["prev_commit"].get<uint64_t>() + 1) * 1000);
+    CHECK(parts["commit_persist"].get<uint64_t>() > 0);
+    // And the slow-block classifier as the line prints it: the old flag still says only what it said
+    // (a window's revert guard compares it across runs), the commit's wait has its own name, and no
+    // figure of the commit makes either of the old ones fire.
+    CHECK(second["io_stall"] == (second["ms"]["prefetch"].get<uint64_t>() > 100 || second["ms"]["prewarm"].get<uint64_t>() > 150
+                                     ? 1
+                                     : 0));
+    CHECK(second["io_stall"] == std::max(second["io_stall_prefetch"].get<uint64_t>(),
+                                         second["io_stall_prewarm"].get<uint64_t>()));
+    CHECK(second["io_stall_commit"] == (second["us"]["sync"].get<uint64_t>() > 50'000 ? 1 : 0));
 }
 
 TEST_CASE("SYNCING, ACCEPTED and reorgs are logged once each, and a stuck node says so now and then",

@@ -1,0 +1,54 @@
+blocks 26233745..26234064 (skip 8 after mark 39681)
+all  : n=320 gas 29.8M  TOTAL median 109 p90 448 max 5259  per M gas 3.61
+clean: n=240 gas 28.1M  TOTAL median 90 p90 156 max 224  per M gas 3.08
+  IO-stalled blocks (prefetch>100 or prewarm>150): 80
+  parse        median     1  p90     2  max     5
+  decode       median     0  p90     1  max     2
+  senders      median     2  p90     4  max     6
+  prewarm      median    48  p90   102  max   149
+  exec         median    16  p90    31  max    89
+  prefetch     median     3  p90     6  max    64
+  root         median     6  p90    10  max    16
+  root_storage median     2  p90     4  max     8
+  root_account median     1  p90     2  max     9
+  witness      median     6  p90     9  max    14
+  wit_codes    median     2  p90     3  max     4
+  wit_blob     median     1  p90     2  max     3
+  wit_nodes    median     2  p90     4  max     7
+  wit_rest     median     2  p90     4  max     7
+  prev_commit  median   282  p90   562  max  4696
+  reuse: applied/ready median 97%  wait median 0.0  fallbacks 0
+  pool: 41% in pool, 40% pre-executed; arrival lag median 1877
+blocks 26233745..26234064: n=320 (clean 240, IO-stalled 80), gas median 29.8M, TOTAL median 109 p90 448 max 5259
+SERIAL PASS (what round 3 is meant to shrink):
+  ser_reexec                 total      4107 ms   per block   12.83 ms
+  ser_reexec_n (txns)        total      4098 tx   per block   12.81 tx
+  ser_nocap                  total         0 ms   per block    0.00 ms
+  ser_reexec_db (wait)       total      1693 ms   per block    5.29 ms
+RE-SPECULATION FUNNEL:
+  respec     predicted=14251 run=12915 held=10232 failed=2532 stolen=2 missed=536 late=151
+  respec_wait                total       348 ms   per block    1.09 ms
+  respec_check               total    349919 us   per block 1093.50 us
+  respec_r3  predicted=1186 run=1186 held=441 applied=441 failed=726 clean=9572 skipped=3756 stolen=1273 missed=40 late=14
+  respec_r3_wait             total        32 ms   per block    0.10 ms
+  respec_r3_check            total     11639 us   per block   36.37 us
+REUSE:
+  applied/ready median 97%  fallbacks 0  mismatches 0
+  witness_code_fallback total 0
+NODE CACHE (--node-cache-mb):
+  shared_bytes median 715 MB (max 847) | entries median 1566023 | evictions on 0/320 blocks, 0 per block | hit rate 92.0%
+SHARED WARMING (us, the drain the serial pass waits behind):
+  warm_jobs   median    3271  p90    4742  max    7467
+  warm_done   median    2489  p90    3685  max    6089
+  warm_mean   median   15166  p90   90549  max  763234
+  warm_span   median   66427  p90  398614  max 5104648
+  warm_tail   median    4148  p90   31211  max  705369
+  warm_peak   median      32  p90      32  max      32
+OTHER COLUMNS (clean blocks, ms):
+  prewarm      median    48  p90   102  max   149
+  exec         median    16  p90    31  max    89
+  prefetch     median     3  p90     6  max    64
+  root         median     6  p90    10  max    16
+  witness      median     6  p90     9  max    14
+  prev_commit  median   282  p90   562  max  4696
+done: Tue 20 Oct 17:22:25 +04 2026

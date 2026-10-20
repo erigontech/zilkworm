@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>z6m — the machine, one glance</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Sora:wght@600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+  :root {
+    --ground: #0f1216;
+    --panel: #151b22;
+    --panel-2: #1a222b;
+    --line: #242e39;
+    --text: #d7dfe8;
+    --muted: #8291a0;
+    --faint: #5b6875;
+    --amber: #e8a33d;
+    --amber-dim: rgba(232, 163, 61, 0.14);
+    --ok: #5ab37c;
+    --ok-dim: rgba(90, 179, 124, 0.12);
+    --red: #d4645c;
+    --display: 'Sora', 'IBM Plex Sans', sans-serif;
+    --body: 'IBM Plex Sans', sans-serif;
+    --mono: 'IBM Plex Mono', monospace;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--ground); }
+  body {
+    margin: 0;
+    background: var(--ground);
+    color: var(--text);
+    font: 400 15px/1.55 var(--body);
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 56px 28px 72px; }
+
+  .eyebrow {
+    font: 500 11px/1 var(--mono);
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    color: var(--amber);
+    margin: 0 0 14px;
+  }
+  h1 {
+    font: 700 52px/1.05 var(--display);
+    letter-spacing: -0.02em;
+    margin: 0 0 12px;
+    text-wrap: balance;
+  }
+  h1 .z { color: var(--amber); }
+  .lede { max-width: 640px; color: var(--muted); font-size: 16px; margin: 0 0 18px; }
+  .meta {
+    display: flex; flex-wrap: wrap; gap: 8px;
+    font: 400 12px/1 var(--mono); color: var(--muted);
+  }
+  .meta span { border: 1px solid var(--line); border-radius: 4px; padding: 6px 10px; }
+  .meta b { color: var(--text); font-weight: 500; }
+
+  h2 {
+    font: 600 13px/1 var(--mono);
+    letter-spacing: 0.16em; text-transform: uppercase;
+    color: var(--muted);
+    margin: 0 0 16px;
+  }
+  section { margin-top: 52px; }
+
+  /* cast */
+  .cast { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .cast > div {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 6px; padding: 16px;
+  }
+  .cast h3 { font: 600 15px/1.3 var(--display); margin: 0 0 6px; }
+  .cast .role {
+    font: 500 10.5px/1 var(--mono); letter-spacing: 0.12em;
+    text-transform: uppercase; color: var(--amber); display: block; margin-bottom: 8px;
+  }
+  .cast p { margin: 0; color: var(--muted); font-size: 13.5px; }
+
+  /* pipeline */
+  .pipe-scroll { overflow-x: auto; padding-bottom: 4px; }
+  .pipe { display: flex; align-items: stretch; gap: 0; min-width: 980px; }
+  .stage {
+    flex: 1; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 6px; padding: 13px 14px; min-width: 130px;
+  }
+  .stage .n { font: 500 10px/1 var(--mono); color: var(--faint); letter-spacing: 0.14em; }
+  .stage h4 { font: 600 14px/1.25 var(--display); margin: 7px 0 5px; text-wrap: balance; }
+  .stage p { margin: 0; font-size: 12.5px; color: var(--muted); }
+  .arrow {
+    align-self: center; padding: 0 7px;
+    font: 500 15px/1 var(--mono); color: var(--amber); user-select: none;
+  }
+  .stage.hot { border-color: rgba(232, 163, 61, 0.55); background: var(--panel-2); }
+  .stage.valid { border-color: rgba(90, 179, 124, 0.55); }
+  .stage.valid h4 { color: var(--ok); }
+
+  .lanes { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; }
+  .lane {
+    border: 1px dashed var(--line); border-radius: 6px;
+    padding: 12px 16px; display: flex; gap: 14px; align-items: baseline;
+  }
+  .lane .tag {
+    font: 500 10.5px/1.4 var(--mono); letter-spacing: 0.12em;
+    text-transform: uppercase; color: var(--faint); white-space: nowrap;
+  }
+  .lane p { margin: 0; font-size: 13.5px; color: var(--muted); }
+  .lane b { color: var(--text); font-weight: 500; }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+  .chip {
+    font: 400 12.5px/1 var(--mono); color: var(--text);
+    background: var(--amber-dim); border: 1px solid rgba(232, 163, 61, 0.3);
+    border-radius: 4px; padding: 8px 12px;
+    font-variant-numeric: tabular-nums;
+  }
+  .chip.g { background: var(--ok-dim); border-color: rgba(90, 179, 124, 0.3); }
+
+  /* columns */
+  .cols { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
+  .col { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 18px; }
+  .col h3 { font: 600 14px/1.3 var(--display); margin: 0 0 12px; }
+  .col ul { margin: 0; padding: 0; list-style: none; }
+  .col li {
+    padding: 7px 0 7px 16px; position: relative;
+    font-size: 13.5px; color: var(--muted);
+    border-top: 1px solid var(--line);
+  }
+  .col li:first-child { border-top: 0; padding-top: 0; }
+  .col li::before {
+    content: ""; position: absolute; left: 0; top: 14px;
+    width: 6px; height: 6px; border-radius: 1px; background: var(--amber); opacity: 0.7;
+  }
+  .col li:first-child::before { top: 7px; }
+  .col b { color: var(--text); font-weight: 500; }
+  .num { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12.5px; }
+
+  /* ledger */
+  .ledger { border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .row {
+    display: grid; grid-template-columns: 64px 210px 1fr; gap: 16px;
+    padding: 11px 18px; border-top: 1px solid var(--line); align-items: baseline;
+    background: var(--panel);
+  }
+  .row:first-child { border-top: 0; }
+  .row .f { font: 500 13px/1.4 var(--mono); color: var(--amber); }
+  .row .t { font-weight: 500; color: var(--text); font-size: 13.5px; }
+  .row .d { color: var(--muted); font-size: 13.5px; }
+  .row .d .num { color: var(--text); }
+  .row.open { background: var(--panel-2); }
+  .row.open .f { color: var(--muted); }
+  .row.open .t::after {
+    content: "in flight"; margin-left: 10px;
+    font: 500 10px/1 var(--mono); letter-spacing: 0.12em; text-transform: uppercase;
+    color: var(--amber);
+  }
+
+  /* ops */
+  .ops { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .op { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; }
+  .op h4 { font: 600 13px/1.3 var(--display); margin: 0 0 5px; }
+  .op .st { font: 500 10px/1 var(--mono); letter-spacing: 0.12em; text-transform: uppercase; color: var(--ok); display: block; margin-bottom: 7px; }
+  .op p { margin: 0; font-size: 12.5px; color: var(--muted); }
+
+  footer {
+    margin-top: 52px; padding-top: 20px; border-top: 1px solid var(--line);
+    display: grid; grid-template-columns: 1fr 1fr; gap: 8px 40px;
+    font-size: 13px; color: var(--muted);
+  }
+  footer .k { color: var(--faint); font-family: var(--mono); font-size: 12px; }
+  footer div b { color: var(--text); font-weight: 500; }
+
+  @media (max-width: 900px) {
+    .cast, .cols, .ops { grid-template-columns: 1fr 1fr; }
+    .lanes { grid-template-columns: 1fr; }
+    footer { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 560px) {
+    .cast, .cols, .ops { grid-template-columns: 1fr; }
+    h1 { font-size: 38px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <p class="eyebrow">Ethereum mainnet &middot; execution layer</p>
+  <h1><span class="z">z</span>6m</h1>
+  <p class="lede">A zk-native Ethereum execution client. Lighthouse proposes; z6m answers every
+  <span class="num">newPayload</span> with a verdict and a provable witness — in 85&nbsp;ms at tip.
+  Same core code runs on the host and inside the zkVM.</p>
+  <div class="meta">
+    <span>build <b>eb29080a + F8 (ce4d8143)</b></span>
+    <span>state <b>MDBX &asymp;0.7&nbsp;TB</b></span>
+    <span>up <b>since 08:46, 0 invalid</b></span>
+    <span>CL <b>Lighthouse</b></span>
+  </div>
+
+  <section>
+    <h2>Cast</h2>
+    <div class="cast">
+      <div>
+        <span class="role">consensus</span>
+        <h3>Lighthouse</h3>
+        <p>Drives the Engine API: newPayload + forkchoiceUpdated. Keeps finalized payloads blinded — old gaps must come from the EL, not the CL.</p>
+      </div>
+      <div>
+        <span class="role">execution</span>
+        <h3>z6m</h3>
+        <p>Erigon-lineage C++ core (zilkworm) + zilk_core, compiled once for both worlds under <span class="num">#HOST_EXEC</span>. Owns state, txpool, verdicts, witnesses.</p>
+      </div>
+      <div>
+        <span class="role">standby</span>
+        <h3>Erigon</h3>
+        <p>Normally off at tip. Stays warm as the catch-up source: <span class="num">CATCHUP=el</span> replayed history into z6m after the 22&nbsp;h fork stall.</p>
+      </div>
+      <div>
+        <span class="role">proof path</span>
+        <h3>Self-check &rarr; prover</h3>
+        <p>Every served witness is replayed statelessly — the prover's exact path — before it counts. ~95&nbsp;ms per block, 6–7&nbsp;MB each.</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>One block, end to end</h2>
+    <div class="pipe-scroll">
+      <div class="pipe">
+        <div class="stage">
+          <span class="n">01</span>
+          <h4>newPayload</h4>
+          <p>Engine API in. Never moves the canonical head by itself.</p>
+        </div>
+        <span class="arrow">&rarr;</span>
+        <div class="stage">
+          <span class="n">02</span>
+          <h4>Speculative</h4>
+          <p>64 threads, one TxCapture per tx, sender-chain order, ReuseTable.</p>
+        </div>
+        <span class="arrow">&rarr;</span>
+        <div class="stage">
+          <span class="n">03</span>
+          <h4>Serial</h4>
+          <p>Held captures applied; conflicts re-run; round-two re-speculation sweeps strays.</p>
+        </div>
+        <span class="arrow">&rarr;</span>
+        <div class="stage">
+          <span class="n">04</span>
+          <h4>Fold + root</h4>
+          <p>Parallel account folds, GridMPT root check.</p>
+        </div>
+        <span class="arrow">&rarr;</span>
+        <div class="stage hot">
+          <span class="n">05</span>
+          <h4>Witness</h4>
+          <p>MFBD assembled &mdash; the artifact the prover consumes.</p>
+        </div>
+        <span class="arrow">&rarr;</span>
+        <div class="stage valid">
+          <span class="n">06</span>
+          <h4>VALID</h4>
+          <p>Back to Lighthouse. Head only moves on forkchoiceUpdated.</p>
+        </div>
+      </div>
+    </div>
+    <div class="lanes">
+      <div class="lane">
+        <span class="tag">off the hot path</span>
+        <p><b>Commit</b> — a background thread with coalesced writes. The verdict never waits for the disk.</p>
+      </div>
+      <div class="lane">
+        <span class="tag">proof path</span>
+        <p><b>Self-check</b> — the witness is replayed statelessly before it matters; failures are kept, not discarded.</p>
+      </div>
+    </div>
+    <div class="chips">
+      <span class="chip">85 ms &middot; payload &rarr; served witness</span>
+      <span class="chip">captures held 174 / 181 in a 59.9 M-gas block</span>
+      <span class="chip">unwind to any point &middot; 0.136 s</span>
+      <span class="chip g">4,200+ VALID &middot; 0 INVALID since restart</span>
+    </div>
+  </section>
+
+  <section>
+    <h2>The three hard problems</h2>
+    <div class="cols">
+      <div class="col">
+        <h3>State &amp; storage</h3>
+        <ul>
+          <li><b>MDBX</b>, copy-on-write; one read txn per thread, 128 reader slots.</li>
+          <li><b>Undo journal</b> + node journaling &rarr; unwind to any height in <span class="num">0.136&nbsp;s</span>.</li>
+          <li><b>Write coalescing</b> batches the background commit.</li>
+          <li><b>The drive is the enemy</b>: DRAM-less QLC NVMe with slow states every ~7&nbsp;min (reads <span class="num">3.3&nbsp;ms</span>). The answer is parallelism, not patience.</li>
+        </ul>
+      </div>
+      <div class="col">
+        <h3>Warming &amp; reuse</h3>
+        <ul>
+          <li><b>Shared warm queue</b> at width <span class="num">24</span> — 64-shard dedupe, guided chunks — rides out the drive's slow states.</li>
+          <li><b>Txpool prewarm</b>: positions for 1.5&nbsp;M txs staged before blocks arrive.</li>
+          <li><b>Reuse</b>: captures hold ~96%; conflicts fall to the serial pass.</li>
+          <li><b>Round-two re-speculation</b> halved serial re-execution; sender-chain scheduling cut speculative work <span class="num">−10%</span>.</li>
+        </ul>
+      </div>
+      <div class="col">
+        <h3>Engine API contract</h3>
+        <ul>
+          <li><b>newPayload never moves the head</b>; side chains get <span class="num">ACCEPTED</span> (cache: 128 blocks / 256&nbsp;MB).</li>
+          <li><b>forkchoiceUpdated</b> drives reorgs — inline up to 32 blocks, with restore.</li>
+          <li><b>Catch-up</b> walks to the fork point by parent root; fills old gaps from Erigon while Lighthouse keeps finalized blocks blinded.</li>
+          <li><b>Errors rate-limited per cause</b> — a stuck peer cannot flood the log.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Speed ledger</h2>
+    <div class="ledger">
+      <div class="row"><span class="f">F1</span><span class="t">Reaper</span><span class="d">Held blocks reclaimed on a timer — tip memory stays flat.</span></div>
+      <div class="row"><span class="f">F2</span><span class="t">Write coalescing</span><span class="d">Background commits batched instead of scattered.</span></div>
+      <div class="row"><span class="f">F3</span><span class="t">Shared warming</span><span class="d">One queue at width 24 instead of per-block warming. Slow-block mean <span class="num">&divide;2.2</span>.</span></div>
+      <div class="row"><span class="f">F4</span><span class="t">Capture holds</span><span class="d">Serial pass applies captures instead of re-reading state.</span></div>
+      <div class="row"><span class="f">F5</span><span class="t">Sender chains</span><span class="d">Heaviest senders first, atomic cursor. Speculation <span class="num">−10%</span>.</span></div>
+      <div class="row"><span class="f">F6</span><span class="t">Round-two re-speculation</span><span class="d">A second speculative pass against the version map. Serial re-execution <span class="num">&divide;2</span>.</span></div>
+      <div class="row"><span class="f">F7</span><span class="t">Parallel account fold</span><span class="d">Root fold <span class="num">~1.0&nbsp;ms</span>; witness assembler refactored into run_node_phase.</span></div>
+      <div class="row"><span class="f">F8</span><span class="t">Fork correctness</span><span class="d">Side chains, inline reorgs, catch-up by parent root — the 22&nbsp;h stall's root causes, fixed.</span></div>
+      <div class="row open"><span class="f">F9</span><span class="t">Code identity</span><span class="d">Node-side witness check with a no-reuse fallback, after 1 replay failure in 4,200+ blocks.</span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Ops console</h2>
+    <div class="ops">
+      <div class="op">
+        <span class="st">live</span>
+        <h4>Watchdog</h4>
+        <p>Stall &gt;180&nbsp;s, INVALID rise, replay failure, dead process &rarr; desktop alert + log.</p>
+      </div>
+      <div class="op">
+        <span class="st">live</span>
+        <h4>status.sh</h4>
+        <p>One glance: node, payload counters, self-check, last alert, disk.</p>
+      </div>
+      <div class="op">
+        <span class="st">live</span>
+        <h4>Witness self-check</h4>
+        <p>Every witness replayed on the prover's path; failures preserved in <span class="num">selfcheck-failures/</span>.</p>
+      </div>
+      <div class="op">
+        <span class="st">43 iterations</span>
+        <h4>Speed loop</h4>
+        <p>Measured, one change at a time, on live mainnet. <span class="num">docs/host-exec/speed-loop.md</span></p>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <div><span class="k">STACK&nbsp;&nbsp;</span><b>z6m</b> (zilkworm + zilk_core) &middot; <b>Lighthouse</b> CL &middot; <b>Erigon</b> standby &middot; MDBX &middot; zkVM guest via <b>#HOST_EXEC</b></div>
+    <div><span class="k">OPEN&nbsp;&nbsp;</span><b>F9</b> verdict &middot; catch-up <span class="num">0.5–0.6 blk/s</span> vs 100 goal &middot; GridMPT latent bug parked (fix changes guest vkey) &middot; evmone <span class="num">z6m-reuse</span> unpushed</div>
+    <div><span class="k">LOGS&nbsp;&nbsp;</span><span class="num">ethnode/logs/</span> — node, self-check, watchdog</div>
+    <div><span class="k">DEBT&nbsp;&nbsp;</span>damaged state copy <span class="num">(1,070&nbsp;GB)</span> and <span class="num">witnesses.dat</span> awaiting deletion OK</div>
+  </footer>
+
+</div>
+</body>
+</html>

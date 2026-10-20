@@ -2370,7 +2370,8 @@ struct TxRig {
     TxRig(const char* tag, size_t flat_bytes, bool key_prefetch, bool with_pool, bool node_cache, bool serial_meter = true,
           uint32_t fallback_every = 0, uint8_t respec_mode = 0, uint8_t reuse_mode = 2, bool respec_chain = true,
           uint32_t respec_delay_us = 0, SpecSchedule sched = BlockPipeline::Config{}.spec_schedule,
-          uint8_t acct_fold = BlockPipeline::Config{}.parallel_account_fold, uint8_t overlap = BlockPipeline::Config{}.witness_overlap)
+          uint8_t acct_fold = BlockPipeline::Config{}.parallel_account_fold, uint8_t overlap = BlockPipeline::Config{}.witness_overlap,
+          uint8_t respec_rounds = 2)
         : tmp{tag} {
         db = tmp.open();
         auto ws = make_ws(1, evmc::bytes32{}, evmc::bytes32{});
@@ -2390,6 +2391,7 @@ struct TxRig {
         pc.reuse_general_deltas = true;
         pc.respec_mode = respec_mode;
         pc.respec_chain = respec_chain;
+        pc.respec_rounds = respec_rounds;
         pc.respec_threads = 3;
         // A block of a dozen transfers is over in less time than a thread needs to wake: the serial pass waits for a second
         // capture that is queued or being made, so that what the tests say of them does not depend on how quickly it does.
@@ -2465,10 +2467,10 @@ struct TxPair {
     TxPair(size_t flat_bytes, bool key_prefetch, bool with_pool, uint32_t cached_fallback_every = 0, uint8_t respec_mode = 0,
            uint8_t reuse_mode = 2, bool respec_chain = true, uint32_t respec_delay_us = 0,
            SpecSchedule sched = BlockPipeline::Config{}.spec_schedule, uint8_t acct_fold = BlockPipeline::Config{}.parallel_account_fold,
-           uint8_t overlap = BlockPipeline::Config{}.witness_overlap)
+           uint8_t overlap = BlockPipeline::Config{}.witness_overlap, uint8_t respec_rounds = 2)
         : plain{"tx_plain", 0, key_prefetch, with_pool, /*node_cache=*/false, /*serial_meter=*/false, 0, 0, 2, true, 0, sched},
           cached{"tx_cached", flat_bytes, key_prefetch, with_pool, /*node_cache=*/true, /*serial_meter=*/true, cached_fallback_every,
-                 respec_mode, reuse_mode, respec_chain, respec_delay_us, sched, acct_fold, overlap} {
+                 respec_mode, reuse_mode, respec_chain, respec_delay_us, sched, acct_fold, overlap, respec_rounds} {
         for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
         for (const auto& s : signers) universe.push_back(s.address);
         for (uint64_t i = 0; i < 12; ++i) {
@@ -2547,6 +2549,17 @@ struct TxPair {
         respec_stolen += b.us.respec.stolen;
         respec_late += b.us.respec.late;
         respec_fed += b.us.respec.fed;
+        r3_blocks += b.us.respec.r3;
+        r3_predicted += b.us.respec.r3_predicted;
+        r3_clean += b.us.respec.r3_clean;
+        r3_queued += b.us.respec.r3_queued;
+        r3_run += b.us.respec.r3_run;
+        r3_held += b.us.respec.r3_held;
+        r3_applied += b.us.respec.r3_applied;
+        r3_failed += b.us.respec.r3_failed;
+        r3_missed += b.us.respec.r3_missed;
+        r3_stolen += b.us.respec.r3_stolen;
+        r3_skipped += b.us.respec.r3_skipped;
         mismatches += b.reuse_mismatch;
         conflicts += b.reuse_conflict;
     }
@@ -2554,6 +2567,10 @@ struct TxPair {
     BlockPipeline::Outcome last;
     size_t respec_blocks{0}, respec_skipped{0}, predicted{0}, respec_run{0}, respec_held{0}, respec_failed{0}, mismatches{0},
         conflicts{0}, respec_stolen{0}, respec_late{0}, respec_fed{0};
+    //! And of its third round (--respec-rounds 3), when it ran one: the blocks, the candidates asked and what became
+    //! of them, and what the serial pass did with the third captures.
+    size_t r3_blocks{0}, r3_predicted{0}, r3_clean{0}, r3_queued{0}, r3_run{0}, r3_held{0}, r3_applied{0}, r3_failed{0},
+        r3_missed{0}, r3_stolen{0}, r3_skipped{0};
 };
 
 }  // namespace
@@ -2690,6 +2707,36 @@ TEST_CASE("BlockPipeline with the re-speculation: threads that are slow, or neve
         CHECK(pair.respec_stolen + pair.respec_late > 0);
         if (chain) CHECK(pair.respec_fed > 0);
     }
+}
+
+TEST_CASE("BlockPipeline with the re-speculation's third round: the second round's failures run again, and the blocks end as they do without it",
+          "[node][respec][pipeline][round3]") {
+    // --respec-rounds 3: the third round runs on the second round's own threads once they have drained them, the serial
+    // pass tries a third capture exactly where the second one failed its check, and every block ends in the plain run's
+    // state, receipts and witness whatever the third round made of it -- in apply mode and in shadow mode, where nothing
+    // is applied at all. The figures ride the VALID line's us.parts (the respec_r3* members), and what they say of
+    // themselves holds: the pass checked a third capture only where a second one failed, and what it applied, it applied
+    // in apply mode alone. The pipeline runs the third round beside the serial pass, so how many candidates it gets to
+    // ask, and how many third captures it makes, is the machine's to decide; what the counts say of each other is not.
+    const uint8_t reuse_mode = GENERATE(uint8_t{2}, uint8_t{1});  // apply, shadow
+    TxPair pair{kAmple, /*key_prefetch=*/false, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/1, reuse_mode,
+                /*chain=*/true, /*delay=*/0, BlockPipeline::Config{}.spec_schedule,
+                BlockPipeline::Config{}.parallel_account_fold, BlockPipeline::Config{}.witness_overlap, /*respec_rounds=*/3};
+    std::mt19937_64 rng{7};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});
+    for (int blk = 0; blk < 12; ++blk) pair.run({}, pair.chained_txs(rng, 8 + rng() % 8));
+    INFO(pair.r3_blocks << " blocks with a third round; candidates predicted " << pair.r3_predicted << ", cleaned " << pair.r3_clean
+                        << ", queued " << pair.r3_queued << ", third captures made " << pair.r3_run << ", held " << pair.r3_held
+                        << " (applied " << pair.r3_applied << "), failed " << pair.r3_failed << ", missed " << pair.r3_missed
+                        << ", stolen " << pair.r3_stolen << ", skipped " << pair.r3_skipped);
+    CHECK(pair.mismatches == 0);
+    CHECK(pair.r3_blocks > 0);
+    CHECK(pair.r3_predicted + pair.r3_clean > 0);
+    CHECK(pair.r3_held >= pair.r3_applied);  // what was applied was held first; in shadow mode nothing is
+    CHECK(pair.r3_run <= pair.r3_queued);
+    if (reuse_mode == 1) CHECK(pair.r3_applied == 0);  // shadow mode applies nothing, third captures included
 }
 
 TEST_CASE("BlockPipeline: a witness whose code entry does not hash to its key is re-run without reuse", "[node][witness][pipeline]") {

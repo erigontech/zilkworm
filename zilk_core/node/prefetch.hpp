@@ -186,17 +186,7 @@ class SharedNodeCache {
         if (!enabled() || !valid_.load(std::memory_order_acquire)) return;
         uint8_t kb[kMemKeyMax];
         const size_t klen = encode_mem_key(owner, path, kb);
-        std::string key{reinterpret_cast<const char*>(kb), klen};
-        Shard& sh = shards_[shard_of(key)];
-        std::lock_guard lk{sh.mu};
-        if (sh.map.find(key) != sh.map.end()) return;
-        const auto [it, inserted] =
-            sh.map.try_emplace(std::move(key), Entry{hash, Bytes{rlp.begin(), rlp.end()}, true});
-        if (!inserted) return;
-        sh.clock.push_back(&it->first);
-        sh.bytes += entry_bytes(it->first.size(), it->second.rlp.size());
-        fills_.fetch_add(1, std::memory_order_relaxed);
-        evict_locked(sh);
+        insert_new_(std::string{reinterpret_cast<const char*>(kb), klen}, hash, rlp);
     }
 
     //! Brings the cache to the head `ws` committed. Call only after the block's
@@ -245,6 +235,46 @@ class SharedNodeCache {
         std::lock_guard tl{tag_mu_};
         valid_.store(false);
         drop_all_locked();
+    }
+
+    //! Offers a node that a dump of a cache tagged with this head holds
+    //! (cache_persist.hpp). The key is already encoded, which lookup() and
+    //! fill() build from (owner, path) and a dump stores as it is. Everything
+    //! else is fill() exactly: inserted only while the cache is tagged, and
+    //! only if the position is not already held; accounted, the clock's newest
+    //! entry, evicted for room. True if the entry went in.
+    bool restore(std::string_view key, const evmc::bytes32& hash, ByteView rlp) {
+        if (!enabled() || !valid_.load(std::memory_order_acquire)) return false;
+        return insert_new_(std::string{key}, hash, rlp);
+    }
+
+    //! The head the cache is tagged with, and whether it is.
+    struct Tag {
+        bool valid{false};
+        uint64_t number{0};
+        evmc::bytes32 hash{};
+    };
+    Tag tag() const noexcept {
+        std::lock_guard tl{tag_mu_};
+        return Tag{valid_.load(std::memory_order_relaxed), tag_number_, tag_hash_};
+    }
+
+    //! Walks every held entry with `visit(key, hash, rlp)`, shard by shard under
+    //! that shard's lock. Shards are visited one after another, so the walk is
+    //! a snapshot of none of them as a whole: an entry can be filled or evicted
+    //! after its shard was visited. Every entry handed out was valid at the
+    //! tagged head when it was read, which is all a dump needs (cache_persist.hpp)
+    //! -- but a dump that must not mix heads stops the writers first. False if
+    //! a visit said stop.
+    template <typename Visit>
+    bool for_each(Visit&& visit) const {
+        for (const auto& sh : shards_) {
+            std::lock_guard lk{sh.mu};
+            for (const auto& [key, entry] : sh.map) {
+                if (!visit(std::string_view{key}, entry.hash, ByteView{entry.rlp})) return false;
+            }
+        }
+        return true;
     }
 
     Stats stats() const noexcept {
@@ -307,6 +337,22 @@ class SharedNodeCache {
     }
     static size_t entry_bytes(size_t key_len, size_t rlp_len) noexcept {
         return key_len + rlp_len + kEntryOverhead;
+    }
+
+    //! What fill() and restore() share: one new entry, locked. True if it went
+    //! in (the position was absent, and the cache is tagged).
+    bool insert_new_(std::string key, const evmc::bytes32& hash, ByteView rlp) {
+        Shard& sh = shards_[shard_of(key)];
+        std::lock_guard lk{sh.mu};
+        if (sh.map.find(key) != sh.map.end()) return false;
+        const auto [it, inserted] =
+            sh.map.try_emplace(std::move(key), Entry{hash, Bytes{rlp.begin(), rlp.end()}, true});
+        if (!inserted) return false;  // a lost race: the position was filled in between
+        sh.clock.push_back(&it->first);
+        sh.bytes += entry_bytes(it->first.size(), it->second.rlp.size());
+        fills_.fetch_add(1, std::memory_order_relaxed);
+        evict_locked(sh);
+        return true;
     }
 
     //! One clock pass: entries used since the hand last saw them get a second
@@ -395,7 +441,8 @@ class SharedNodeCache {
     //! True while the cache is tagged, i.e. may serve reads and take fills.
     std::atomic<bool> valid_{false};
     //! Guards the tag and every change to valid_ and to the entries as a whole.
-    std::mutex tag_mu_;
+    //! Mutable so tag() can take it on a const cache (a dumper that only reads).
+    mutable std::mutex tag_mu_;
     uint64_t tag_number_{0};
     evmc::bytes32 tag_hash_{};
     mutable std::array<Shard, kShards> shards_;

@@ -382,6 +382,13 @@ void usage() {
         "                         decode on (default 0 = off)\n"
         "  --node-cache-mb <n>    keep trie nodes across blocks, up to <n> MiB\n"
         "                         (default 0 = off)\n"
+        "  --cache-persist <dir>  write the cross-block trie nodes (--node-cache-mb)\n"
+        "                         to <dir> at a clean shutdown and read them back\n"
+        "                         at startup, so a restart that lands on the head\n"
+        "                         the dump was taken at resumes warm. One file per\n"
+        "                         head, older ones deleted; any other head, a bad\n"
+        "                         checksum or a missing file starts cold, as before\n"
+        "                         (default off)\n"
         "  --flat-cache-mb <n>    keep flat state (accounts, storage slots, code)\n"
         "                         across blocks, up to <n> MiB: reads ask it before\n"
         "                         mdbx, each commit updates it, an unwind or a diff\n"
@@ -435,6 +442,20 @@ void usage() {
         "                         run no transaction and only warm from the queue, from\n"
         "                         the first path published (default 0). Each holds a\n"
         "                         reader slot for life; they count in --warm-width\n"
+        "  --warm-barrier <on|off|alternate>\n"
+        "                         with --warm-shared on: while the engine thread still\n"
+        "                         waits for the last speculated transaction of the block to\n"
+        "                         publish what it read (ms.prewarm), narrow the warmers to\n"
+        "                         --warm-barrier-width and hand the whole --warm-width back\n"
+        "                         when that wait ends, so that the drive is left to the\n"
+        "                         transactions still running; alternate: on odd-numbered\n"
+        "                         blocks, off on the others, to compare the two in one run\n"
+        "                         (kWarmBarrierBit: one block on, one off, because the\n"
+        "                         drive's slow states span tens of blocks; the same bit as\n"
+        "                         --warm-shared alternate, which the two cannot share)\n"
+        "  --warm-barrier-width <n>\n"
+        "                         with --warm-barrier on or alternate: how many threads may\n"
+        "                         warm paths during that wait (default 0: off)\n"
         "  --spec-schedule <static|chains|alternate>\n"
         "                         how the speculative workers are given the block's\n"
         "                         transactions: static: each sender's transactions go to the\n"
@@ -474,6 +495,16 @@ void usage() {
         "                         making at most <n> us (default 1000), and 6 times that in all\n"
         "                         for a block, then executes the transaction itself; one that no\n"
         "                         thread has started is not waited for\n"
+        "  --respec-rounds <2|3>  how many rounds the re-speculation runs (default 2, which is\n"
+        "                         what it has always done). 3: the second captures the serial pass\n"
+        "                         is predicted to find stale are run again too, against the state\n"
+        "                         the second captures leave (the twice-updated overlay), and the\n"
+        "                         serial pass tries that third capture where the second one failed,\n"
+        "                         before it falls back to executing the transaction. The third\n"
+        "                         round runs on the same threads as the second, once they have\n"
+        "                         drained it, and its waits share the second's budget, so nothing\n"
+        "                         here can stretch a payload beyond that budget; a third capture\n"
+        "                         that fails or is missing falls back exactly as without it\n"
         "  --exec-start-frac <f>  start the serial execution once this fraction (0 to 1)\n"
         "                         of the speculated transactions has run (default 1.0)\n"
         "  --exec-start-cap-ms <n> ...or after the speculation has run <n> ms\n"
@@ -587,6 +618,8 @@ int main(int argc, char** argv) {
     unsigned warm_width = 24;  // BlockPipeline::Config::warm_width
     bool warm_width_given = false;
     unsigned warm_io_threads = 0;
+    uint8_t warm_barrier = 0;        // --warm-barrier: 0 off, 1 on, 2 alternate
+    unsigned warm_barrier_width = 0;  // --warm-barrier-width: the threads that warm while the barrier waits
     uint8_t respec_mode = 1;  // --respec: 0 off, 1 on (the node's default; Config's is off), 2 alternate
     bool respec_given = false;  // the warnings below are for an explicit --respec only: it is on by default
     unsigned respec_threads = 8;
@@ -594,8 +627,11 @@ int main(int argc, char** argv) {
     unsigned respec_wait_us = 1000;
     bool respec_chain = true;
     bool respec_chain_given = false;
+    unsigned respec_rounds = 2;  // --respec-rounds: how many rounds the re-speculation runs (respec.hpp)
+    bool respec_rounds_given = false;
     unsigned key_prefetch_threads = 0;
     size_t node_cache_mb = 0;
+    std::string cache_persist;  // --cache-persist <dir>; empty = off
     unsigned parallel_folds = 0;
     uint8_t parallel_account_fold = 0;  // --parallel-account-fold: 0 off, 1 on, 2 alternate
     uint8_t witness_overlap = 0;        // --witness-overlap: 0 off, 1 on, 2 alternate
@@ -702,6 +738,7 @@ int main(int argc, char** argv) {
             // In MiB, and shifted into bytes below: past this the shift wraps.
             if (!num("--node-cache-mb", node_cache_mb, 0, std::numeric_limits<size_t>::max() >> 20)) return 2;
         }
+        else if (a == "--cache-persist") cache_persist = next("--cache-persist");
         else if (a == "--flat-cache-mb") {
             // In MiB, and shifted into bytes below: past this the shift wraps.
             if (!num("--flat-cache-mb", flat_cache_mb, 0, std::numeric_limits<size_t>::max() >> 20)) return 2;
@@ -738,6 +775,16 @@ int main(int argc, char** argv) {
             warm_width_given = true;
         }
         else if (a == "--warm-io-threads") { if (!num("--warm-io-threads", warm_io_threads, 0, kMaxThreads)) return 2; }
+        else if (a == "--warm-barrier") {
+            const std::string v = next("--warm-barrier");
+            if (v == "off") warm_barrier = 0;
+            else if (v == "on") warm_barrier = 1;
+            else if (v == "alternate") warm_barrier = 2;
+            else { std::fprintf(stderr, "--warm-barrier: on, off or alternate\n"); return 2; }
+        }
+        else if (a == "--warm-barrier-width") {
+            if (!num("--warm-barrier-width", warm_barrier_width, 0, kMaxThreads)) return 2;
+        }
         else if (a == "--spec-schedule") {
             const std::string v = next("--spec-schedule");
             if (v == "static") spec_schedule = SpecSchedule::kStatic;
@@ -766,6 +813,10 @@ int main(int argc, char** argv) {
             respec_chain_given = true;
         }
         else if (a == "--respec-wait-us") { if (!num("--respec-wait-us", respec_wait_us, 0, 1000000)) return 2; }
+        else if (a == "--respec-rounds") {
+            if (!num("--respec-rounds", respec_rounds, 2, 3)) return 2;
+            respec_rounds_given = true;
+        }
         else if (a == "--exec-start-frac") {
             if (!fraction_flag("--exec-start-frac", next("--exec-start-frac"), exec_start_frac)) return 2;
         }
@@ -873,6 +924,39 @@ int main(int argc, char** argv) {
         warn("--warm-io-threads has no effect without --warm-shared on and a speculative pass "
              "(--prewarm-threads above 1)");
     }
+    // The barrier cap is a cap on the shared warm queue, so it needs the queue: a run of it that is off warms nothing
+    // shared to narrow. The mode and its width are each the other's precondition, and either alone is a silent no-op.
+    if (warm_barrier_width != 0 && (!warm_shared || prewarm_threads <= 1)) {
+        warn("--warm-barrier-width has no effect without --warm-shared on and a speculative pass "
+             "(--prewarm-threads above 1)");
+    } else if (warm_barrier != 0 && warm_barrier_width == 0) {
+        warn("--warm-barrier has no effect without --warm-barrier-width: it says how far to narrow the drain, "
+             "which is --warm-width wide otherwise");
+    } else if (warm_barrier == 0 && warm_barrier_width != 0) {
+        warn("--warm-barrier-width has no effect without --warm-barrier on or alternate");
+    }
+    // WarmQueue::limit() is the smaller of the cap and the width, so a cap that is not below --warm-width narrows nothing
+    // and the arm that was to be treated runs the queue exactly as its control does. The line says so afterwards
+    // (us.parts.warm_barrier is the limit that bound, not the cap that was asked for), but a window that cannot answer its
+    // question should not have to be read to find that out -- "no effect" and "no change" look the same in the figures.
+    if (warm_barrier != 0 && warm_barrier_width != 0 && warm_width != 0 && warm_barrier_width >= warm_width) {
+        warn("--warm-barrier-width is not below --warm-width, so the arm that narrows the drain warms at the width the "
+             "other arm warms at: lower the cap or raise --warm-width, or the A/B measures one arm twice");
+    }
+    // --warm-shared alternate and --warm-barrier alternate both alternate on the block number's bit 0 (kWarmBarrierBit),
+    // and the barrier is a cap on the very queue that withholds on half the blocks: the treated arm would be a subset of
+    // the odd blocks, and the control would contain blocks with no shared queue to narrow at all. That is an A/B of two
+    // things at once, and every figure in it would still look like one. Refused, not warned.
+    if (warm_alternate && warm_barrier == 2) {
+        std::fprintf(stderr,
+                     "--warm-shared alternate and --warm-barrier alternate alternate on the same bit of the block number, "
+                     "and the barrier caps the queue that withholds on half the blocks: run one of the two in alternate "
+                     "and the other on or off\n");
+        return 2;
+    }
+    if (!cache_persist.empty() && node_cache_mb == 0) {
+        warn("--cache-persist has no effect without --node-cache-mb, the cache it persists");
+    }
     // The re-speculation needs the captures of every worker before the serial pass starts, and general deltas (it predicts with
     // the same comparisons the serial pass makes).
     const bool respec_active = respec_mode != 0 && respec_threads > 0 && reuse_mode != 0 && prewarm_threads > 1;
@@ -890,8 +974,11 @@ int main(int argc, char** argv) {
                  "(--exec-start-frac 1.0 and no --exec-start-cap-ms)");
         }
     }
-    if (respec_mode == 0 && (respec_threads_given || respec_wait_us != 1000 || respec_chain_given)) {
-        warn("--respec-threads, --respec-chain and --respec-wait-us have no effect without --respec on or alternate");
+    if (respec_mode == 0 && (respec_threads_given || respec_wait_us != 1000 || respec_chain_given || respec_rounds_given)) {
+        warn("--respec-threads, --respec-chain, --respec-wait-us and --respec-rounds have no effect without --respec on or alternate");
+    } else if (respec_rounds_given && respec_rounds >= 3 && !respec_active) {
+        warn("--respec-rounds 3 has no effect without the re-speculation (--respec on or alternate, --reuse-speculation, "
+             "--reuse-deltas, --prewarm-threads above 1, --respec-threads above 0)");
     }
     // The helper pool: the speculative workers and, beside them, the threads that only warm from the shared queue.
     const unsigned warm_helpers = warm_shared && prewarm_threads > 1 ? warm_io_threads : 0u;
@@ -1023,10 +1110,13 @@ int main(int argc, char** argv) {
     pc.warm_alternate = warm_alternate;
     pc.warm_width = warm_width;
     pc.warm_io_threads = warm_io_threads;
+    pc.warm_barrier = warm_barrier;
+    pc.warm_barrier_width = warm_barrier_width;
     pc.spec_schedule = spec_schedule;
     pc.respec_mode = respec_mode;
     pc.respec_threads = respec_threads;
     pc.respec_chain = respec_chain;
+    pc.respec_rounds = static_cast<uint8_t>(respec_rounds);
     pc.respec_wait_limit_us = respec_wait_us;
     pc.respec_wait_budget_us = 6 * respec_wait_us;
     pc.key_prefetch_threads = key_prefetch_threads;
@@ -1099,6 +1189,25 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(chain_id),
                 static_cast<unsigned long long>(head.number),
                 silkworm::to_hex(silkworm::ByteView{head.state_root.bytes, 32}).c_str());
+
+    // Resume warm: the cross-block trie nodes the last clean shutdown wrote, if
+    // they are for exactly this head. Before the engine exists, so no payload
+    // can be served from a cache that is being filled -- and a load that fails
+    // part-way leaves it empty, the state a cold start has.
+    if (!cache_persist.empty()) {
+        const auto r = pipe.load_shared_nodes(cache_persist);
+        if (r.ok) {
+            std::printf("shared-node-cache: loaded %llu of %llu entries (%.1f MB) in %u ms from %s"
+                        " (its dump took %u ms)\n",
+                        static_cast<unsigned long long>(r.entries),
+                        static_cast<unsigned long long>(r.entries_seen),
+                        static_cast<double>(r.bytes) / (1024.0 * 1024.0), r.ms,
+                        cache_persist.c_str(), r.dump_ms);
+        } else {
+            std::printf("shared-node-cache: %s; starting cold\n", r.why.c_str());
+        }
+        std::fflush(stdout);
+    }
 
     EngineApi engine{pipe, **db, **cfg};
     if (txpool) {
@@ -1487,6 +1596,23 @@ int main(int argc, char** argv) {
     }
     if (catcher.joinable()) catcher.join();
     if (cl_catcher.joinable()) cl_catcher.join();
+    // The engine has stopped serving: nothing executes a block or answers a
+    // payload from here on. The dump point of --cache-persist, the last thing
+    // before exit on this clean-shutdown path (SIGINT, SIGTERM). A node that
+    // dies any other way leaves no dump and starts cold, as before.
+    if (!cache_persist.empty()) {
+        if (diff_server) diff_server->stop();
+        const auto r = pipe.dump_shared_nodes(cache_persist);
+        if (r.ok) {
+            std::printf("shared-node-cache: dumped %llu entries (%.1f MB) in %u ms to %s\n",
+                        static_cast<unsigned long long>(r.entries),
+                        static_cast<double>(r.bytes) / (1024.0 * 1024.0), r.ms,
+                        cache_persist.c_str());
+        } else {
+            std::printf("shared-node-cache: nothing dumped (%s)\n", r.why.c_str());
+        }
+        std::fflush(stdout);
+    }
     print_stub_stats(**db);
     std::puts("stopped");
     return 0;

@@ -586,6 +586,44 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 } else {
                     ++reuse_->stats.r2_failed;
                     if (!why2.empty()) ++reuse_->stats.conflict_keys["2:" + why2];
+                    // Round three (--respec-rounds 3): the transaction's third capture, which the twice-updated map
+                    // predicted would be needed because its second one reads what the pass has since learned to be
+                    // otherwise (respec.hpp). It is looked for exactly where the second one failed: a candidate nobody
+                    // has begun is not waited for (the pass takes it off the queue and executes the transaction, as it
+                    // would have without the third round), and one a thread is making is waited for at most
+                    // `round_two_limit`, within the block's budget, which the second captures' waits share. A third
+                    // capture is checked like any other: if it fails, the first capture goes through the check as it
+                    // always did, and then the transaction is executed, counted as it always was (kReexec, conflict).
+                    TxCapture* spec3 = nullptr;
+                    if (reuse_->round_three()) {
+                        spec3 = reuse_->await3(tx_index, std::chrono::microseconds(reuse_->round_two_limit));
+                        lap.mark(SerialStats::kRespec3Wait);
+                        if (spec3 == nullptr && reuse_->state3(tx_index) == ReuseTable::kR3Clean) {
+                            ++reuse_->stats.r3_missed;  // the map said the second capture would hold, and it did not
+                        }
+                    }
+                    if (spec3 != nullptr) {
+                        ++reuse_->stats.r3_tried;
+                        std::string why3;
+                        if (use_capture(*spec3, txn, *receipt_it, tx_index, lap, &why3, SerialStats::kRespec3, "round three")) {
+                            ++reuse_->stats.r3_held;
+                            if (reuse_->mode() == ReuseTable::Mode::kApply) {
+                                ++reuse_->stats.r3_applied;
+                                // The map of the third round takes what was applied for what the transaction leaves: its
+                                // second capture's versions, which the map held, say what a run that failed would have.
+                                if (reuse_->on_applied3) {
+                                    try {
+                                        reuse_->on_applied3(tx_index, *spec3);
+                                    } catch (...) {
+                                    }
+                                }
+                            }
+                            done = true;
+                        } else {
+                            ++reuse_->stats.r3_failed;
+                            if (!why3.empty()) ++reuse_->stats.conflict_keys["3:" + why3];
+                        }
+                    }
                 }
             }
             if (!done) {
@@ -601,9 +639,12 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             }
         }
         if (!done) {
-            if (spec != nullptr && reuse_->wants_fed(tx_index)) {
+            if (reuse_ != nullptr && (reuse_->round_three() || (spec != nullptr && reuse_->wants_fed(tx_index)))) {
                 // The transactions that read from this one are waiting for what it does (they run on its result, not on what its
-                // first capture said it would do): record it, and tell the version map.
+                // first capture said it would do): record it, and tell the version map. With the third round on, every
+                // transaction the pass executes itself is told to the twice-updated map as well -- the third captures are
+                // made against what the pass has learned, and what a transaction did when its capture failed, or when it
+                // had none, is the first thing they have to be right about.
                 TxCapture real;
                 capture_ = &real;
                 execute_transaction(txn, *receipt_it);

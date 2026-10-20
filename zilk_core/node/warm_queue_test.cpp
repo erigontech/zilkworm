@@ -460,17 +460,20 @@ TEST_CASE("WarmQueue: a thread that goes on from one chunk to the next keeps its
     std::atomic<bool> cancel{false};
     WarmQueue q{1, 2, &cancel, 1};
     std::vector<PathJob> chunk_a, chunk_b;
+    // The two threads' records of whether they hold the one place. take() writes these, which is why the test can hand a
+    // place back without knowing what the live limit says.
+    bool a_holds{false}, b_holds{false};
     q.publish(jobs_of({1, 2}));  // chunk_for(2) = 2 / (2 * 1) = 1: one path at a time
-    REQUIRE(q.take(chunk_a));
+    REQUIRE(q.take(chunk_a, &a_holds));
     CHECK(chunk_a.size() == 1);
     std::atomic<bool> b_has_it{false};
     std::thread b([&] {
-        if (q.take(chunk_b)) b_has_it.store(true);  // waits: the one place is a's
+        if (q.take(chunk_b, &b_holds)) b_has_it.store(true);  // waits: the one place is a's
     });
     std::this_thread::sleep_for(milliseconds{40});
     CHECK_FALSE(b_has_it.load());
     // a finishes its chunk and goes on: the second path is a's, and b has still got nothing.
-    REQUIRE(q.take(chunk_a, /*holding=*/true));
+    REQUIRE(q.take(chunk_a, &a_holds));
     CHECK(number_of(chunk_a.front()) == 2);
     std::this_thread::sleep_for(milliseconds{40});
     CHECK_FALSE(b_has_it.load());
@@ -479,7 +482,7 @@ TEST_CASE("WarmQueue: a thread that goes on from one chunk to the next keeps its
     std::atomic<bool> a_back{false};
     std::vector<PathJob> chunk_a2;
     std::thread a([&] {
-        if (q.take(chunk_a2, /*holding=*/true)) a_back.store(true);
+        if (q.take(chunk_a2, &a_holds)) a_back.store(true);
     });
     std::this_thread::sleep_for(milliseconds{40});
     CHECK_FALSE(a_back.load());
@@ -488,11 +491,13 @@ TEST_CASE("WarmQueue: a thread that goes on from one chunk to the next keeps its
     REQUIRE(eventually([&] { return a_back.load() || b_has_it.load(); }));
     std::this_thread::sleep_for(milliseconds{40});
     CHECK(a_back.load() != b_has_it.load());  // one place, one thread
-    // The one that has it gives it up; the other, which cannot have anything, leaves with the end of the work.
-    q.release();
+    // The one that has it gives it up, as a thread that leaves between two take()s does; the other never held one, and
+    // the one that waits for the end of the work has nothing to give back. Looked at after the joins: the flags are what
+    // the threads' last take() left them.
     q.producer_done();
     a.join();
     b.join();
+    q.release(a_holds || b_holds);
     CHECK(q.taken() == 3);
 }
 
@@ -592,15 +597,16 @@ TEST_CASE("WarmQueue: every wake-up a waiter relies on is sent, so none of them 
     SECTION("a thread that leaves with its place wakes one that waits for it") {
         WarmQueue q{1, 2, &cancel, 1, kLong};
         std::vector<PathJob> mine, theirs;
+        bool mine_holds{false}, theirs_holds{false};
         q.publish(jobs_of({1, 2}));
-        REQUIRE(q.take(mine));  // the one place
+        REQUIRE(q.take(mine, &mine_holds));  // the one place
         std::atomic<bool> got{false};
         std::thread t([&] {
-            if (q.take(theirs)) got.store(true);
+            if (q.take(theirs, &theirs_holds)) got.store(true);
         });
         std::this_thread::sleep_for(milliseconds{40});
         CHECK_FALSE(got.load());  // paths queued, no place
-        q.release();              // the holder leaves, as a throw or a stop would have it
+        q.release(mine_holds);    // the holder leaves, as a throw or a stop would have it
         CHECK(eventually([&] { return got.load(); }, kPrompt));
         t.join();
     }
@@ -655,6 +661,213 @@ TEST_CASE("WarmQueue: a throw out of the warm function gives its place back, and
     for (auto& t : threads) t.join();
     CHECK(seen.sorted() == std::vector<uint64_t>{1, 2, 3});  // the one that threw was the first, and the rest were warmed
     CHECK(q.taken() == 3);
+}
+
+TEST_CASE("WarmQueue: the cap is the limit while it is set, and a lone cap limits a drain that had no width",
+          "[node][warm][queue][cap]") {
+    std::atomic<bool> cancel{false};
+    // The width is what the queue was built to; the cap is what may be held now, and the smaller of the two binds.
+    WarmQueue q{1, 8, &cancel, 4};
+    CHECK(q.limit() == 4);
+    q.set_cap(9);
+    CHECK(q.limit() == 4);  // wider than the width, which still binds
+    q.set_cap(2);
+    CHECK(q.limit() == 2);
+    q.set_cap(0);
+    CHECK(q.limit() == 4);  // the width handed back -- a cap of none, not a limit of none
+    CHECK(q.width() == 4);
+    // With no width there is nothing to narrow, and a cap on its own still limits: that is the --warm-width 0 arm.
+    WarmQueue n{1, 8, &cancel, 0};
+    CHECK(n.limit() == 0);
+    n.set_cap(3);
+    CHECK(n.limit() == 3);
+    CHECK(n.width() == 0);
+    // The chunk is shared out among the threads that may hold one at that moment, not among the width: at a cap of one
+    // the queue is not cut into kMaxChunk runs for one thread while the rest wait for a place.
+    CHECK(WarmQueue{1, 64, &cancel, 0}.chunk_for(480) == 3);
+    WarmQueue c{1, 64, &cancel, 0};
+    c.set_cap(1);
+    CHECK(c.chunk_for(480) == WarmQueue::kMaxChunk);
+    CHECK(c.chunk_for(4) == 2);
+    CHECK(c.chunk_for(4, 64) == 1);
+}
+
+TEST_CASE("WarmQueue: a cap set before the drain holds it to the smaller of the cap and the width",
+          "[node][warm][queue][cap][width]") {
+    struct Case {
+        unsigned width, cap, bound;
+    };
+    const Case c = GENERATE(Case{0, 2, 2}, Case{2, 2, 2}, Case{5, 2, 2}, Case{1, 4, 1});
+    CAPTURE(c.width, c.cap, c.bound);
+    constexpr unsigned kThreads = 8;
+    constexpr uint64_t kPaths = 240;
+    std::atomic<bool> cancel{false};
+    WarmQueue q{1, kThreads, &cancel, c.width};
+    q.set_cap(c.cap);  // before any thread takes a chunk, as the pipeline sets it for a block
+    std::atomic<unsigned> inside{0}, peak{0}, arrivals{0};
+    Seen seen;
+    auto warm = [&](const PathJob& j) {
+        const unsigned level = inside.fetch_add(1) + 1;
+        for (unsigned p = peak.load(); p < level && !peak.compare_exchange_weak(p, level);) {
+        }
+        seen.add(number_of(j));
+        // The first `bound` warm calls wait for each other, so that the limit is seen to be reached and not only kept;
+        // after that they take the time a cold read does, and the threads beyond it queue for a place.
+        if (arrivals.fetch_add(1) < c.bound) {
+            const auto limit = Clock::now() + milliseconds{3000};
+            while (inside.load() < c.bound && Clock::now() < limit) std::this_thread::yield();
+        } else {
+            std::this_thread::sleep_for(microseconds{200});
+        }
+        inside.fetch_sub(1);
+        return size_t{1};
+    };
+    std::vector<PathJob> all;
+    for (uint64_t i = 0; i < kPaths; ++i) all.push_back(job(i));
+    q.publish(all);
+    q.producer_done();
+    std::atomic<unsigned> left{0};
+    std::vector<std::thread> threads;
+    for (unsigned t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&] {
+            q.drain(warm);
+            left.fetch_add(1);
+        });
+    }
+    // Bounded, and lifted before the join: a place the drain counted but never gave back leaves every thread after it
+    // waiting for one, and the backstop only makes it look again to find the places still full. With no cap the places
+    // are not counted at all, so the threads come back and can be joined to report the failure.
+    const bool drained = eventually([&] { return left.load() == kThreads; }, milliseconds{20000});
+    if (!drained) {
+        q.set_cap(0);
+        q.wake();
+    }
+    for (auto& t : threads) t.join();
+    REQUIRE(drained);
+    CHECK(peak.load() == c.bound);  // the smaller of the two bound, and was reached
+    std::vector<uint64_t> want(kPaths);
+    for (uint64_t i = 0; i < kPaths; ++i) want[i] = i;
+    CHECK(seen.sorted() == want);
+    CHECK(q.taken() == kPaths);
+}
+
+TEST_CASE("WarmQueue: a cap set and handed back under a running drain warms every path once and strands nothing",
+          "[node][warm][queue][cap][width]") {
+    // What --warm-barrier gives the pipeline: the drain runs at its width, the caller narrows it to a place or two while
+    // the engine thread waits for the block's last speculated transaction, and hands the width back when the wait ends.
+    // Both moves land on threads already draining, which is where the place accounting can go wrong: a thread that took
+    // its place while the queue was squeezed has to give back that one when it leaves (not the one the limit says now),
+    // and a thread the squeeze parked has to see the width come back. The backstop is 3 s for that reason: a place left
+    // counted to a thread that has gone, or a wake-up nobody sent, leaves the next drain waiting for a place that is
+    // free and finding it full every time the backstop wakes it, so the bug is a round that never ends here rather than
+    // one that passes 5 ms late.
+    const unsigned width = GENERATE(0u, 4u);  // a cap on its own, and a cap under a width (the pipeline's min of two)
+    constexpr unsigned kThreads = 8;
+    constexpr uint64_t kPaths = 300;
+    constexpr milliseconds kPrompt{800};  // a whole round's warming, not the backstop
+    CAPTURE(width);
+    std::atomic<bool> cancel{false};
+    WarmQueue q{1, kThreads, &cancel, width, milliseconds{3000}};
+    Seen seen;
+    std::atomic<unsigned> inside{0}, warmed{0};
+    auto warm = [&](const PathJob& j) {
+        inside.fetch_add(1);
+        seen.add(number_of(j));
+        warmed.fetch_add(1);
+        std::this_thread::sleep_for(microseconds{300});  // the time a cold read takes
+        inside.fetch_sub(1);
+        return size_t{1};
+    };
+    // The one producer has published all it will: a drainer leaves when the queue is empty, which is how a round ends.
+    q.producer_done();
+    uint64_t base = 0;
+
+    // A round that ends however it must: the threads are let out of a stranded wait before they are joined, so that the
+    // failure below is reported instead of hanging the suite on it (with no cap the places are not counted at all).
+    auto let_out = [&](const bool finished) {
+        if (!finished) {
+            q.set_cap(0);
+            q.wake();
+        }
+    };
+
+    // Round 1: the squeeze arrives while the drain runs, and goes while it runs.
+    {
+        std::vector<PathJob> all;
+        for (uint64_t i = 0; i < kPaths; ++i) all.push_back(job(base + i));
+        base += kPaths;
+        q.publish(all);
+        const unsigned before = warmed.load();
+        std::vector<std::thread> threads;
+        for (unsigned t = 0; t < kThreads; ++t) threads.emplace_back([&] { q.drain(warm); });
+        REQUIRE(eventually([&] { return warmed.load() > before; }, kPrompt));  // it is draining
+        q.set_cap(1);                     // ...until the barrier waits for the last transaction of the block
+        // A chunk of 16 paths takes 5 ms at most, so by now every thread that held a place from before the squeeze has
+        // reached a chunk boundary and given it up. Sampled, not looked at once: the one holder that is left is between
+        // two chunks for a microsecond at a time, and a single look could land there.
+        std::this_thread::sleep_for(milliseconds{10});
+        bool capped = true;
+        const auto until = Clock::now() + milliseconds{20};
+        while (Clock::now() < until) {
+            if (inside.load() > 1) capped = false;
+            std::this_thread::sleep_for(microseconds{200});
+        }
+        CHECK(capped);
+        q.set_cap(0);  // the barrier opened: the whole width back, to threads parked on the cap
+        const bool finished = eventually([&] { return warmed.load() == before + kPaths; }, kPrompt);
+        let_out(finished);
+        for (auto& t : threads) t.join();
+        REQUIRE(finished);
+    }
+
+    // Round 2: one place, and a warmer that leaves the way a throw or a stop leaves it -- through release(), holding the
+    // place the cap counted. Give that place back on the live limit rather than on what the take() counted and the round
+    // after this one never starts.
+    {
+        q.set_cap(1);
+        q.publish(jobs_of({base, base + 1, base + 2}));  // chunk_for(3, 1) = 1: one path each, so the throw drops nothing
+        base += 3;
+        std::atomic<unsigned> throws{0}, left{0};
+        auto warm_once_bad = [&](const PathJob& j) {
+            (void)warm(j);
+            if (throws.fetch_add(1) == 0) throw std::runtime_error{"the first path fails"};
+            return size_t{1};
+        };
+        std::vector<std::thread> threads;
+        for (unsigned t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&] {
+                try {
+                    q.drain(warm_once_bad);
+                } catch (const std::runtime_error&) {
+                }
+                left.fetch_add(1);
+            });
+        }
+        const bool all_left = eventually([&] { return left.load() == kThreads; }, kPrompt);
+        let_out(all_left);
+        for (auto& t : threads) t.join();
+        REQUIRE(all_left);
+    }
+
+    // Round 3: the second drain, on the same queue, still narrowed to one place.
+    {
+        std::vector<PathJob> all;
+        for (uint64_t i = 0; i < kPaths; ++i) all.push_back(job(base + i));
+        base += kPaths;
+        q.publish(all);
+        const unsigned before = warmed.load();
+        std::vector<std::thread> threads;
+        for (unsigned t = 0; t < kThreads; ++t) threads.emplace_back([&] { q.drain(warm); });
+        const bool finished = eventually([&] { return warmed.load() == before + kPaths; }, kPrompt);
+        let_out(finished);
+        for (auto& t : threads) t.join();
+        REQUIRE(finished);
+    }
+
+    std::vector<uint64_t> want(base);
+    for (uint64_t i = 0; i < base; ++i) want[i] = i;
+    CHECK(seen.sorted() == want);  // every path of every round, once, whoever held a place when it warmed
+    CHECK(q.taken() == base);
 }
 
 TEST_CASE("JobSet: many threads inserting overlapping paths agree on what is new", "[node][warm][queue][race]") {
@@ -1024,8 +1237,10 @@ struct Rig {
     std::unique_ptr<BlockPipeline> pipe;
 
     //! `width` (if not negative): Config::warm_width; otherwise the node's default. `sched`: Config::spec_schedule.
+    //! `barrier`/`barrier_width`: Config::warm_barrier and its width (--warm-barrier).
     Rig(const char* tag, bool shared, unsigned helpers, unsigned workers, uint32_t max_readers = 0, unsigned reuse = 2,
-        int width = -1, SpecSchedule sched = BlockPipeline::Config{}.spec_schedule)
+        int width = -1, SpecSchedule sched = BlockPipeline::Config{}.spec_schedule, uint8_t barrier = 0,
+        unsigned barrier_width = 0)
         : tmp{tag} {
         db = tmp.open(max_readers);
         auto ws = make_ws(1, evmc::bytes32{}, evmc::bytes32{});
@@ -1046,6 +1261,8 @@ struct Rig {
         pc.shared_node_cache_bytes = size_t{64} << 20;
         pc.warm_shared = shared;
         if (width >= 0) pc.warm_width = static_cast<unsigned>(width);
+        pc.warm_barrier = barrier;
+        pc.warm_barrier_width = barrier_width;
         pc.warm_io_threads = helpers;
         pc.spec_schedule = sched;
         pc.warm_probe_for_test = [p = probe](const PathJob& j) { p->hit(j); };
@@ -1414,11 +1631,16 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
     CHECK(top.front() == "newPayload");
     const auto parts = keys_of(j["us"]["parts"]);
     // Every figure that was there is still there, before the warming's, in its place (the speculative pass's schedule, spec_chains_test.cpp,
-    // follows spec_wait)...
-    const std::vector<std::string> before{"commit_wait", "refresh_head", "begin_read", "key_pf",  "reset",       "state",
-                                          "spec_setup",  "launch",       "spec_wait",  "spec_sched", "spec_chains", "spec_busy_ms",
-                                          "spec_last_ms", "spec_left_out", "db_account", "db_slot",   "db_code",
-                                          "pf_join",     "pf_jobs",      "pf_warm",    "wit_encode", "wit_assemble"};
+    // follows spec_wait). The commit thread's own phases, which the wait above joins, were added after it: they are the
+    // previous block's commit and the witness write that follows it (engine_fork_test.cpp).
+    const std::vector<std::string> before{"commit_wait",    "refresh_head",       "commit_begin_write", "commit_block",
+                                          "commit_txn",     "commit_shared",      "commit_flat",        "commit_after",
+                                          "commit_persist", "commit_flush",       "begin_read",         "key_pf",
+                                          "reset",          "state",              "spec_setup",         "launch",
+                                          "spec_wait",      "spec_sched",         "spec_chains",        "spec_busy_ms",
+                                          "spec_last_ms",   "spec_left_out",      "db_account",         "db_slot",
+                                          "db_code",        "pf_join",            "pf_jobs",            "pf_warm",
+                                          "wit_encode",     "wit_assemble"};
     REQUIRE(parts.size() >= before.size() + 11);
     CHECK(std::vector<std::string>(parts.begin(), parts.begin() + static_cast<std::ptrdiff_t>(before.size())) == before);
     // ...and, new after "wit_assemble" and before the fold's figures (flat_cache_test.cpp), the
@@ -1434,8 +1656,9 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
           (j["ms"]["prefetch"].get<uint64_t>() > 100 || j["ms"]["prewarm"].get<uint64_t>() > 150 ? 1 : 0));
     // ...and the warming's follow "commit", in their order, and are followed by nothing but the re-speculation's figures and the
     // serial pass's meter (the "respec_*" and "ser_*" members, which end "parts": flat_cache_test.cpp).
-    const std::vector<std::string> warm{"warm_jobs", "warm_distinct", "warm_done", "warm_threads", "warm_max",  "warm_mean",
-                                        "warm_span", "warm_tail",     "warm_mode", "warm_width",   "warm_peak"};
+    const std::vector<std::string> warm{"warm_jobs",    "warm_distinct", "warm_done", "warm_threads", "warm_max",
+                                        "warm_mean",     "warm_span",     "warm_tail", "warm_mode",    "warm_width",
+                                        "warm_barrier",  "warm_peak"};
     const auto at = std::find(parts.begin(), parts.end(), "warm_jobs");
     REQUIRE(at != parts.end());
     CHECK(std::vector<std::string>(at, at + static_cast<std::ptrdiff_t>(warm.size())) == warm);
@@ -1448,6 +1671,11 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
     const auto& p = j["us"]["parts"];
     CHECK(p["warm_mode"] == (shared ? 1 : 0));
     CHECK(p["warm_width"] == (shared ? BlockPipeline::Config{}.warm_width : 0u));
+    // The arm field is the limit the queue ran at and not the width the config asked for: this rig has four workers and
+    // the default width of 24, which cannot bind against them (WarmQueue's constructor turns a width at or above the
+    // threads that drain into no limit), so the honest answer is 0 with the queue and without it. Where the width binds,
+    // and where the barrier's cap binds under it, is the pipeline test of the same field.
+    CHECK(p["warm_barrier"] == 0u);
     CHECK(p["warm_peak"].get<uint64_t>() >= 1);
     CHECK(p["warm_peak"].get<uint64_t>() <= p["warm_done"].get<uint64_t>());
     CHECK(p["warm_jobs"] == j["prewarm_keys"]);
@@ -1669,6 +1897,70 @@ TEST_CASE("BlockPipeline: with a width, no more paths are warmed at once than it
     }
     // The limit was not vacuous: with none, more than that were warming at once (in the best of the blocks).
     CHECK(widest_open > static_cast<uint32_t>(width));
+}
+
+TEST_CASE("BlockPipeline: the line says which barrier arm a block ran, as the limit the queue was held to",
+          "[node][warm][pipeline][cap]") {
+    // A width below the workers, so that the queue really is limited and the cap has something to be the smaller of: a
+    // width at or above the threads that drain is no width at all (WarmQueue's constructor says so).
+    constexpr unsigned kWidth = 2;
+    // The barrier is decided per block and is gone from the process by the time the line is written, so the outcome has to
+    // carry what the queue was held to, or a window over a run of it cannot say afterwards which of its blocks were
+    // treated. Not the cap the flags asked for (a cap at or above the width narrows nothing, and then the arm that was to
+    // be treated is its own control, which reads as a null result and is not one) and not the block's bit (which says
+    // what was asked for, and nothing at all about a block that had no shared queue). Four rigs over the same blocks: the
+    // per-worker arm, the shared arm uncapped, the shared arm capped to one thread, and the same capped on alternate
+    // blocks -- which is how the run reads its arms.
+    Rig plain{"b_plain", false, 0, 4, 0, 2, /*width=*/kWidth};
+    Rig control{"b_control", true, 0, 4, 0, 2, /*width=*/kWidth};
+    Rig narrow{"b_narrow", true, 0, 4, 0, 2, /*width=*/kWidth, BlockPipeline::Config{}.spec_schedule, /*barrier=*/1,
+               /*barrier_width=*/1};
+    Rig halves{"b_halves", true, 0, 4, 0, 2, /*width=*/kWidth, BlockPipeline::Config{}.spec_schedule, /*barrier=*/2,
+               /*barrier_width=*/1};
+    std::vector<Signer> signers;
+    for (uint64_t i = 1; i <= 4; ++i) signers.emplace_back(i);
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
+    std::vector<uint64_t> nonces(signers.size(), 0);
+    for (uint64_t blk = 0; blk < 5; ++blk) {  // the funding block, then four of transactions: two of each parity
+        std::vector<silkworm::Transaction> txs;
+        if (blk > 0) {
+            for (uint64_t i = 0; i < 24; ++i) {
+                const size_t s = (i + blk) % signers.size();
+                txs.push_back(transfer(signers[s], nonces[s]++, addr(6000 + 31 * blk + i), 1 + i));
+            }
+        }
+        const std::vector<silkworm::Withdrawal> w = blk == 0 ? fund : std::vector<silkworm::Withdrawal>{};
+        const auto parent = plain.header(blk + 1);
+        const auto probe = plain.run(make_tx_block(parent, w, txs, evmc::bytes32{}));
+        REQUIRE(probe.status == Status::kInvalid);
+        const auto block = make_tx_block(parent, w, txs, probe.state_root);
+        const auto expected = plain.run(block);
+        REQUIRE(expected.status == Status::kValid);
+        const auto open = control.run(block);
+        const auto thin = narrow.run(block);
+        const auto alt = halves.run(block);
+        REQUIRE(open.status == Status::kValid);
+        REQUIRE(thin.status == Status::kValid);
+        REQUIRE(alt.status == Status::kValid);
+        // The cap moves when the paths are warmed and nothing else: the same block, the same root, the same witness.
+        CHECK(thin.state_root == expected.state_root);
+        CHECK(thin.witness_bytes == expected.witness_bytes);
+        CHECK(open.witness_bytes == expected.witness_bytes);
+        CHECK(alt.witness_bytes == expected.witness_bytes);
+        if (blk == 0) continue;  // the funding block has no transactions to speculate
+        CHECK(expected.us.warm_mode == 0u);
+        CHECK(expected.us.warm_barrier == 0u);   // no queue: no arm to report, and no width either
+        CHECK(expected.us.warm_width == 0u);
+        CHECK(open.us.warm_barrier == kWidth);   // never narrowed: it ran at its width, and says its width
+        CHECK(thin.us.warm_barrier == 1u);       // the cap, because the cap bound
+        CHECK(thin.us.warm_width == kWidth);     // ...with the width beside it, so that the two are not confused
+        CHECK(alt.us.warm_barrier == ((block.header.number & kWarmBarrierBit) != 0 ? 1u : kWidth));
+        // What the arm is made to do: hold the drain to one thread, and still warm every path the block published.
+        CHECK(thin.us.warm_done == thin.us.warm_distinct);
+        CHECK(thin.us.warm_distinct == open.us.warm_distinct);
+        CHECK(thin.us.warm_peak >= 1u);
+    }
 }
 
 TEST_CASE("BlockPipeline: a worker publishes after each transaction, so the paths it touched first are warmed while it runs",

@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>z6m — the anatomy of a block</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Sora:wght@600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+  :root {
+    --ground: #0f1216;
+    --panel: #151b22;
+    --panel-2: #1a222b;
+    --line: #242e39;
+    --text: #d7dfe8;
+    --muted: #8291a0;
+    --faint: #5b6875;
+    --amber: #e8a33d;
+    --amber-dim: rgba(232, 163, 61, 0.13);
+    --ok: #5ab37c;
+    --ok-dim: rgba(90, 179, 124, 0.12);
+    --red: #d4645c;
+    --display: 'Sora', 'IBM Plex Sans', sans-serif;
+    --body: 'IBM Plex Sans', sans-serif;
+    --mono: 'IBM Plex Mono', monospace;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--ground); }
+  body {
+    margin: 0; background: var(--ground); color: var(--text);
+    font: 400 15px/1.6 var(--body); -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1060px; margin: 0 auto; padding: 60px 28px 80px; }
+
+  .eyebrow {
+    font: 500 11px/1 var(--mono); letter-spacing: 0.18em;
+    text-transform: uppercase; color: var(--amber); margin: 0 0 14px;
+  }
+  h1 {
+    font: 700 46px/1.08 var(--display); letter-spacing: -0.02em;
+    margin: 0 0 14px; text-wrap: balance;
+  }
+  .lede { max-width: 680px; color: var(--muted); font-size: 16px; margin: 0 0 16px; }
+  .meta { display: flex; flex-wrap: wrap; gap: 8px; font: 400 12px/1 var(--mono); color: var(--muted); margin-bottom: 8px; }
+  .meta span { border: 1px solid var(--line); border-radius: 4px; padding: 6px 10px; }
+  .meta b { color: var(--text); font-weight: 500; }
+
+  h2 {
+    font: 600 13px/1 var(--mono); letter-spacing: 0.16em; text-transform: uppercase;
+    color: var(--muted); margin: 64px 0 18px; padding-top: 20px; border-top: 1px solid var(--line);
+  }
+  h2:first-of-type { border-top: 0; padding-top: 0; margin-top: 52px; }
+
+  /* protocol surface */
+  .surface { display: grid; grid-template-columns: 1fr 40px 1fr; gap: 10px 0; align-items: stretch; }
+  .node { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; }
+  .node h3 { font: 600 15px/1.3 var(--display); margin: 0 0 4px; }
+  .node .role { font: 500 10px/1 var(--mono); letter-spacing: 0.13em; text-transform: uppercase; color: var(--amber); display: block; margin-bottom: 7px; }
+  .node p { margin: 0; font-size: 13px; color: var(--muted); }
+  .wire {
+    display: flex; align-items: center; justify-content: center;
+    font: 500 10.5px/1.4 var(--mono); color: var(--faint); text-align: center; padding: 0 4px;
+  }
+  .wire b { color: var(--amber); font-weight: 500; display: block; }
+  .surface-row { display: contents; }
+  .col-left { grid-column: 1; }
+  .col-mid { grid-column: 2; }
+  .col-right { grid-column: 3; }
+  .span2 { grid-column: 1 / 3; }
+
+  /* pipeline spine */
+  .stage {
+    position: relative; border-left: 2px solid var(--line);
+    padding: 0 0 34px 34px; margin-left: 13px;
+  }
+  .stage:last-of-type { padding-bottom: 6px; }
+  .stage .dot {
+    position: absolute; left: -13px; top: 0; width: 24px; height: 24px;
+    background: var(--ground); border: 2px solid var(--amber); border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font: 500 10px/1 var(--mono); color: var(--amber);
+  }
+  .stage h3 { font: 600 18px/1.3 var(--display); margin: 0 0 8px; }
+  .stage h3 .tag {
+    font: 500 10.5px/1 var(--mono); letter-spacing: 0.12em; text-transform: uppercase;
+    color: var(--faint); margin-left: 10px;
+  }
+  .stage > p.why { margin: 0 0 12px; color: var(--text); max-width: 760px; }
+  .facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .fact { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; }
+  .fact .k { font: 500 9.5px/1 var(--mono); letter-spacing: 0.13em; text-transform: uppercase; color: var(--faint); display: block; margin-bottom: 5px; }
+  .fact .v { font-size: 13px; color: var(--muted); }
+  .fact .v b { color: var(--text); font-weight: 500; }
+  .num, code { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  code { font-size: 12.5px; color: var(--amber); background: var(--amber-dim); padding: 1px 5px; border-radius: 3px; }
+  .fact.g { background: var(--ok-dim); border-color: rgba(90, 179, 124, 0.3); }
+  .fact.g .k { color: var(--ok); }
+
+  /* forces */
+  .forces { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .force { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 18px; }
+  .force h3 { font: 600 15px/1.3 var(--display); margin: 0 0 8px; }
+  .force p { margin: 0; font-size: 13.5px; color: var(--muted); }
+  .force p b { color: var(--text); font-weight: 500; }
+
+  /* safety grid */
+  .safety { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .safe { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; }
+  .safe h4 { font: 600 13.5px/1.3 var(--display); margin: 0 0 5px; }
+  .safe p { margin: 0; font-size: 13px; color: var(--muted); }
+  .safe .num { font-size: 12px; }
+
+  /* ledger */
+  .ledger { border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .row {
+    display: grid; grid-template-columns: 52px 200px 1fr; gap: 14px;
+    padding: 10px 16px; border-top: 1px solid var(--line); align-items: baseline; background: var(--panel);
+  }
+  .row:first-child { border-top: 0; }
+  .row .f { font: 500 13px/1.4 var(--mono); color: var(--amber); }
+  .row .t { font-weight: 500; font-size: 13.5px; }
+  .row .d { color: var(--muted); font-size: 13.5px; }
+  .row.open { background: var(--panel-2); }
+  .row.open .f { color: var(--muted); }
+
+  footer {
+    margin-top: 60px; padding-top: 20px; border-top: 1px solid var(--line);
+    display: grid; grid-template-columns: 1fr 1fr; gap: 8px 40px; font-size: 13px; color: var(--muted);
+  }
+  footer .k { color: var(--faint); font-family: var(--mono); font-size: 12px; }
+  footer b { color: var(--text); font-weight: 500; }
+
+  @media (max-width: 860px) {
+    .forces, .safety { grid-template-columns: 1fr; }
+    .facts { grid-template-columns: 1fr 1fr; }
+    .surface { grid-template-columns: 1fr; }
+    .col-mid { grid-column: 1; padding: 4px 0; }
+    .col-left, .col-right, .span2 { grid-column: 1; }
+    footer { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <p class="eyebrow">Ethereum mainnet &middot; execution layer &middot; architecture, in depth</p>
+  <h1>The anatomy of a block</h1>
+  <p class="lede">How z6m turns a <span class="num">newPayload</span> from the consensus client into a VALID verdict
+  and a provable witness in ~85&nbsp;ms at p50 — and why every stage is shaped by three forces:
+  a slow drive, the cost of reads, and a consensus contract that forbids guessing.</p>
+  <div class="meta">
+    <span>build <b>186a748e (F9 + iteration 2)</b></span>
+    <span>state <b>MDBX 704&nbsp;GB</b></span>
+    <span>slot <b>12&nbsp;s</b></span>
+    <span>cores <b>16</b> &middot; ram <b>62&nbsp;GB</b></span>
+  </div>
+
+  <h2>The protocol surface</h2>
+  <div class="surface">
+    <div class="node col-left">
+      <span class="role">consensus client</span>
+      <h3>Lighthouse</h3>
+      <p>Holds the beacon chain and all the p2p. Two verbs, nothing else: <b>newPayload</b> (validate this block) and <b>forkchoiceUpdated</b> (head is now X). Sends every payload it sees — forks included.</p>
+    </div>
+    <div class="wire col-mid"><span><b>newPayload</b> forkchoiceUpdated &rarr;<br>&larr; VALID / ACCEPTED / SYNCING</span></div>
+    <div class="node col-right">
+      <span class="role">execution client</span>
+      <h3>z6m</h3>
+      <p>One state, one copy of the rules — compiled once for the host and the zkVM guest. Answers verdicts, produces witnesses, never proposes, never moves its head on its own.</p>
+    </div>
+    <div class="node col-left">
+      <span class="role">gossip ear</span>
+      <h3>Erigon sentry + txfeed</h3>
+      <p>A stateless sentry listens to mainnet gossip; the txfeed plays the EL side of eth/68 and pushes raw transactions into the pool. The pool is the speculation oracle.</p>
+    </div>
+    <div class="wire col-mid"><span><b>raw txs</b> &rarr;<br>pre-execute &amp; hold</span></div>
+    <div class="node col-right">
+      <span class="role">txpool</span>
+      <h3>33k pending, 512&nbsp;MB sidecars</h3>
+      <p>Validates everything against z6m's own state, pre-executes 1,024 txs per head (builder order: fresh, then tip), answers engine_getBlobs. 46% of a block is in-pool, 38% already warm.</p>
+    </div>
+    <div class="node col-left">
+      <span class="role">gap filler</span>
+      <h3>bridge &rarr; Erigon</h3>
+      <p>The el fallback for gaps the CL cannot close: z6m &rarr; local HTTP bridge &rarr; a local Erigon's <span class="num">debug_getRawBlock</span>. Lighthouse serves only non-MEV payloads back in time.</p>
+    </div>
+    <div class="wire col-mid"><span><b>witness</b> &rarr;<br>stateless replay</span></div>
+    <div class="node col-right">
+      <span class="role">proof path</span>
+      <h3>Self-check &rarr; prover</h3>
+      <p>Every witness is replayed on the prover's exact path before it counts; the root must match. Failures are preserved on disk, never discarded — that is how the one-in-4,200 got caught.</p>
+    </div>
+  </div>
+
+  <h2>One block, seven stages</h2>
+
+  <div class="stage">
+    <span class="dot">01</span>
+    <h3>newPayload <span class="tag">engine thread</span></h3>
+    <p class="why">The payload arrives and becomes a block: RLP decode, header commitments checked, the EIP-7685 requests hash recomputed rather than trusted. Then the routing decision that the whole Engine API contract hangs on — <b>validation never mutates the canonical chain</b>.</p>
+    <div class="facts">
+      <div class="fact"><span class="k">route</span><span class="v">extends head &rarr; execute &middot; side chain &rarr; <b>ACCEPTED</b>, cached &middot; unknown parent &rarr; <b>SYNCING</b>, kept</span></div>
+      <div class="fact"><span class="k">guard</span><span class="v">side-chain cache: 128 blocks / 256&nbsp;MB, decoded, LRU</span></div>
+      <div class="fact"><span class="k">paid for by</span><span class="v">the 22-hour stall of 10-17 — F8</span></div>
+    </div>
+  </div>
+
+  <div class="stage">
+    <span class="dot">02</span>
+    <h3>Speculative pass <span class="tag">64 workers on 16 cores</span></h3>
+    <p class="why">Each worker claims a transaction — whole sender chains, heaviest first, through an atomic cursor with a per-worker gas cap — and runs it in isolation against the head's state. The output is not a state change: it is a <b>TxCapture</b>, the complete record of every account, storage, code and trie-path read, plus the writes. Speed never guesses: a capture is a claim, and claims are checked.</p>
+    <div class="facts">
+      <div class="fact"><span class="k">the oracle</span><span class="v">the pool pre-executed most of these txs minutes ago — <b>~96% of captures hold</b> and are applied, not executed</span></div>
+      <div class="fact"><span class="k">why threads &gt; cores</span><span class="v">the work is IO-bound; oversubscription is the parallelism the drive needs</span></div>
+      <div class="fact"><span class="k">fails into</span><span class="v">conflicts fall to stage 04, the block never waits on a bad guess</span></div>
+    </div>
+  </div>
+
+  <div class="stage">
+    <span class="dot">03</span>
+    <h3>Warming <span class="tag">same workers, between transactions</span></h3>
+    <p class="why">Every trie path a worker touches is published to a shared queue; workers that run out of transactions drain it at width 24, pulling cold MDBX pages into the sharded in-memory node cache. The serial pass should find everything in RAM — this is the weapon against the drive's slow states.</p>
+    <div class="facts">
+      <div class="fact g"><span class="k">number</span><span class="v">slow-block mean <b>&divide;2.2</b> when the queue replaced per-block warming (F3)</span></div>
+      <div class="fact"><span class="k">live counter</span><span class="v"><code>warm_skip fee=5.8M</code> — the 33k pool is mostly underpriced backlog the rounds examine and skip</span></div>
+      <div class="fact"><span class="k">open lever</span><span class="v">width 24 &rarr; 32 (the cap saturates at p50/p90/p99); drain during the spec pass</span></div>
+    </div>
+  </div>
+
+  <div class="stage">
+    <span class="dot">04</span>
+    <h3>Serial pass <span class="tag">one thread, in order</span></h3>
+    <p class="why">Transactions whose captures conflicted re-run here, in nonce order. Held captures apply their recorded writes. Round-two re-speculation (F6) had already predicted which captures would go stale and re-run them on 8 threads against an overlay — so the serial pass mostly <b>validates</b> instead of executes.</p>
+    <div class="facts">
+      <div class="fact g"><span class="k">number</span><span class="v">re-execution p50 9.6 &rarr; <b>4.5&nbsp;ms</b>, serial pass <b>&minus;17%</b> matched by gas (F6)</span></div>
+      <div class="fact"><span class="k">soundness</span><span class="v">every applied capture is validated against the version map first; the overlay cannot show a contract codeless with a capture that holds</span></div>
+      <div class="fact"><span class="k">next</span><span class="v">round three: re-run round-2 failures against the twice-updated overlay (39% of exec at p50 is re-execution)</span></div>
+    </div>
+  </div>
+
+  <div class="stage">
+    <span class="dot">05</span>
+    <h3>Fold + root <span class="tag">8 fold threads + GridMPT</span></h3>
+    <p class="why">The block's write set folds into the trie: account folds in parallel, storage folds, then GridMPT recomputes the state root. <b>This is the consensus check</b> — the recomputed root must equal the header's <span class="num">stateRoot</span>, or the payload is INVALID and everything speculative is thrown away.</p>
+    <div class="facts">
+      <div class="fact g"><span class="k">number</span><span class="v">root fold <b>~1&nbsp;ms</b> with the parallel account fold (was 4 ms); full root check ~5 ms</span></div>
+      <div class="fact"><span class="k">known debt</span><span class="v">GridMPT dangles GridLine&amp; references past ~40k account updates — parked, the fix changes the guest vkey</span></div>
+      <div class="fact"><span class="k">why it is last</span><span class="v">everything before this is optimization; this is the vote</span></div>
+    </div>
+  </div>
+
+  <div class="stage">
+    <span class="dot">06</span>
+    <h3>Witness <span class="tag">helper thread, overlapping the tail</span></h3>
+    <p class="why">The MFBD witness is what the zkVM consumes: every trie node on every path the block touched (pre-state), every code byte, an MPHF index — the exact difference between what the host knew and what a stateless machine needs. The node-store build runs on the engine thread's critical path; code store, ancestors and the blob go to the helper.</p>
+    <div class="facts">
+      <div class="fact g"><span class="k">number</span><span class="v">assemble ~5&nbsp;ms at p50; witnesses 3&ndash;13&nbsp;MB; served immediately at VALID</span></div>
+      <div class="fact"><span class="k">the gate</span><span class="v">F9: every code entry must hash to its key, checked before staging — a mismatch logs <code>witness_code_mismatch</code> and re-runs the block without reuse</span></div>
+      <div class="fact"><span class="k">next</span><span class="v">split MphfBuilder finalize from emit, move the node stage beside the envelope: 4.2 &rarr; ~2&nbsp;ms</span></div>
+    </div>
+  </div>
+
+  <div class="stage">
+    <span class="dot">07</span>
+    <h3>VALID <span class="tag">and what happens off the critical path</span></h3>
+    <p class="why">The verdict returns to Lighthouse. The head moved only if forkchoiceUpdated said so. Two lanes run behind the verdict and must never block it:</p>
+    <div class="facts">
+      <div class="fact"><span class="k">commit lane</span><span class="v">a background thread persists the write set to MDBX, coalesced; the undo journal written alongside makes any unwind <b>0.136&nbsp;s</b></span></div>
+      <div class="fact"><span class="k">proof lane</span><span class="v">the self-check replays every witness statelessly — the prover's exact path — and compares roots; ~35&ndash;190&nbsp;ms per block, 3&ndash;13&nbsp;MB each</span></div>
+      <div class="fact"><span class="k">the whole budget</span><span class="v">payload &rarr; servable witness: <b>p50 80&ndash;100&nbsp;ms</b> &middot; 2.94&nbsp;ms per M gas &middot; block timestamp &rarr; witness 1.9&nbsp;s</span></div>
+    </div>
+  </div>
+
+  <h2>Why it is shaped this way — three forces</h2>
+  <div class="forces">
+    <div class="force">
+      <h3>A slow drive</h3>
+      <p>700&nbsp;GB of state on a DRAM-less QLC NVMe that enters slow states every ~7&nbsp;min (reads 10&times; worse; write-latency bursts to 800&nbsp;ms). No single read is fast, so <b>everything is parallel and nothing cold is read twice</b>: the pool, the warm queue, the node cache, the reaper. The tail is the drive; the loop is a machine for shrinking cold reads.</p>
+    </div>
+    <div class="force">
+      <h3>Never guess</h3>
+      <p>Speculation is allowed only because every claim is checked: captures validate against a version map, the fold votes on the root, the assembler gates on code identity, and a failed check re-runs the block without reuse before any verdict. <b>Speed is a hypothesis; the root check is the proof.</b></p>
+    </div>
+    <div class="force">
+      <h3>One state</h3>
+      <p>Erigon keeps 8 states; z6m keeps 1 + a 128-block side-chain cache. That is what makes a single 704&nbsp;GB MDBX possible, and what makes the Engine API contract strict: newPayload validates, forkchoiceUpdated rules, catch-up walks by parent root and fills old bodies from the bridge.</p>
+    </div>
+  </div>
+
+  <h2>The safety machinery</h2>
+  <div class="safety">
+    <div class="safe"><h4>Side-chain cache</h4><p>128 blocks / 256&nbsp;MB of decoded non-head payloads, plus every canonical block an unwind removes. Reorgs within it cost nothing; the 22&nbsp;h stall's class of failure is structurally gone.</p></div>
+    <div class="safe"><h4>Undo journal</h4><p>Every commit writes its own inverse. <span class="num">z6m_import --unwind-to</span> reaches any height in 0.136&nbsp;s — retention 512 blocks.</p></div>
+    <div class="safe"><h4>Witness self-check</h4><p>Every served witness replayed statelessly, root-compared, ~1 per slot. Failures keep their witness bytes under <span class="num">selfcheck-failures/</span>. One failure in 4,200+ blocks ever.</p></div>
+    <div class="safe"><h4>F9 code-identity gate</h4><p>Every code entry in a staged witness must hash to its key (<span class="num">keccak(bytes) == key</span>); a mismatch re-runs the block without reuse — the prover never sees a bad witness.</p></div>
+    <div class="safe"><h4>Watchdog + status</h4><p>Stall &gt;180&nbsp;s, INVALID rise, replay failure, dead process &rarr; desktop alert. One glance of EL/CL/z6m in <span class="num">status.sh</span>.</p></div>
+    <div class="safe"><h4>Checkpoint + bridge</h4><p>704&nbsp;GB state copy on SATA (70&nbsp;min to make, ~1&nbsp;h to restore) and the local bridge to a local Erigon for gap-filling the CL cannot serve. Restart from checkpoint beats resync by days.</p></div>
+  </div>
+
+  <h2>The ledger</h2>
+  <div class="ledger">
+    <div class="row"><span class="f">F1</span><span class="t">Reaper</span><span class="d">Held blocks reclaimed on a timer; tip memory flat.</span></div>
+    <div class="row"><span class="f">F2</span><span class="t">Write coalescing</span><span class="d">Background commits batched; measured K=8 saves ~30% of trie rows — revisited when the drive says so.</span></div>
+    <div class="row"><span class="f">F3</span><span class="t">Shared warming</span><span class="d">One queue at width 24. Slow-block mean <span class="num">&divide;2.2</span>; blocks waiting &gt;100&nbsp;ms on warming 150 &rarr; 18.</span></div>
+    <div class="row"><span class="f">F4</span><span class="t">Capture holds</span><span class="d">The serial pass applies captures instead of re-reading state.</span></div>
+    <div class="row"><span class="f">F5</span><span class="t">Sender chains</span><span class="d">Heaviest first, atomic cursor. Speculation <span class="num">&minus;10%</span> gas-matched.</span></div>
+    <div class="row"><span class="f">F6</span><span class="t">Round-two re-speculation</span><span class="d">Serial re-execution <span class="num">&divide;2</span>; serial pass <span class="num">&minus;17%</span>.</span></div>
+    <div class="row"><span class="f">F7</span><span class="t">Parallel fold + assembler refactor</span><span class="d">Root fold ~1&nbsp;ms; A/B verdict: fold on, overlap off.</span></div>
+    <div class="row"><span class="f">F8</span><span class="t">Fork correctness</span><span class="d">Side chains ACCEPTED, fcU reorgs inline, catch-up by parent root — the 22&nbsp;h stall's causes, fixed.</span></div>
+    <div class="row"><span class="f">F9</span><span class="t">Witness code identity</span><span class="d">Per-entry gate before staging + no-reuse fallback; the mechanism of the single failure remains unproven.</span></div>
+    <div class="row open"><span class="f">2&ndash;10</span><span class="t">The live loop</span><span class="d">2 instrumentation (live) &middot; 3 warm-io-threads &middot; 4 warm-width 32 &middot; 5 node-cache 2&nbsp;GB &middot; 6 warm-start across restarts &middot; 7 respec round 3 &middot; 8 join-less fold &middot; 9 witness finish split &middot; 10 consolidation.</span></div>
+  </div>
+
+  <footer>
+    <div><span class="k">PIPELINE&nbsp;&nbsp;</span><b>newPayload</b> &rarr; speculative (64) &rarr; serial &rarr; fold+root (8) &rarr; witness &rarr; <b>VALID</b> &rarr; commit (bg) &middot; self-check</div>
+    <div><span class="k">OPEN&nbsp;&nbsp;</span>catch-up <span class="num">0.5&ndash;0.6 blk/s</span> vs 100 goal &middot; GridMPT latent bug (guest vkey) &middot; drive write bursts &middot; evmone <span class="num">z6m-reuse</span> unpushed</div>
+    <div><span class="k">DOCS&nbsp;&nbsp;</span><span class="num">docs/host-exec/</span> — speed-loop (44 iterations), txpool, design-z6m-as-built, ops-log</div>
+    <div><span class="k">NUMBERS&nbsp;&nbsp;</span>85&ndash;100&nbsp;ms payload &rarr; served witness at p50 &middot; 2.94&nbsp;ms/M gas &middot; 96% capture holds &middot; 0.136&nbsp;s unwind &middot; 1 self-check failure / 4,200+ blocks</div>
+  </footer>
+
+</div>
+</body>
+</html>

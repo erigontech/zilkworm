@@ -27,6 +27,36 @@
 //      queue and executes, since a thread starting it now would do no better. Where a transaction that others wait for is
 //      executed by the serial pass, the pass says what it did (ReuseTable::fed), and they go on from that.
 //
+// The third round (--respec-rounds 3) is the same again, one layer up. A second capture fails its check where the state the
+// serial pass has is not the state the version map predicted for it -- because a first capture it was built from turned out
+// not to hold, or because the pass executed the transaction itself and said so. What the second captures leave is known the
+// way what the first ones leave was known: from the captures themselves.
+//
+//   5. The twice-updated map (map3): built by the very sweep that builds the first map -- the same bases from the first
+//      reads, the same marking of the predicted conflicts -- and then, as each second capture is published, its versions
+//      take their transaction's first capture's place in it (VersionMap::supersede); and where the serial pass executes a
+//      transaction itself, what it did takes the place of both (supersede with real, which no capture replaces). So the
+//      map before transaction i is the state that applying the second captures -- and, where the pass has said what it
+//      did, their outcomes -- leaves on the state the first captures predicted. The version chain is
+//          parent --(first captures, predicted conflicts contributing what their capture says)--> map   [round two]
+//          map   --(each published second capture supersedes its transaction's first-capture versions)----> map3  [round three]
+//          map3  --(what the serial pass executes, reported through fed(), supersedes with real)----------> what a
+//                  third-round worker's overlay answers as of at(index)
+//      and a third-round worker reads it through the very same RespecOverlay, whose discipline of never showing an account
+//      whose code it cannot give (the review's F6) is one piece of code for both rounds: an account whose code hash the
+//      twice-updated map holds and whose bytes neither the map nor the parent has is shown absent, so its capture fails
+//      its check and nothing runs "no code" under that hash.
+//   6. Prediction, again: each candidate -- a transaction whose second capture was published -- is asked, by the check
+//      the serial pass makes (AccountCheck), whether its second capture holds on the twice-updated map. One that does is
+//      left alone (Clean); one that does not is run again on a third-round worker, which records its capture into the
+//      transaction's third slot. A candidate the map has moved under since it was cleaned -- what a later second capture,
+//      or the pass itself, wrote is something its second capture read otherwise -- is queued again and asked once more.
+//   7. The serial pass, where the second capture failed its check, tries the third one (ReuseTable::await3): a candidate
+//      nobody has begun is not waited for, and one a thread is making at most `round_two_limit`, within the block's
+//      budget -- the budget the second captures' waits share, so that all the re-speculation's waits together stay
+//      inside it. If it holds it is applied; if not, the first capture is tried, and then the transaction is executed,
+//      as before, and counted as it always was (SerialStats::kReexec, ReuseTable::Stats::conflict).
+//
 // Soundness. A capture holds only if every answer it recorded is what the serial pass's state gives now; the result of a
 // transaction is a function of its answers (tx_capture.hpp). That is independent of how the capture was made, so nothing in
 // the map has to be right for the block to be right: a wrong prediction costs a run that is thrown away. There are two things
@@ -265,6 +295,25 @@ class VersionMap {
         add_versions(tx, cap, in_c, nullptr);
     }
 
+    //! The prediction of the third round: whether `cap` -- the transaction's SECOND capture -- holds on the state the map
+    //! holds before transaction `tx`, by the very check the serial pass makes (AccountCheck). For a map that holds every
+    //! transaction's versions already -- the twice-updated one, whose candidates are asked after the sweep, and while
+    //! second captures land in it --, where `predict` is for the sweep, which asks before it adds each transaction and so
+    //! reads a map that stops at the one before. Taken under the map's lock, and cannot throw: the check can be out of
+    //! memory (AccountCheck holds its thresholds in a vector, and a nonce it must re-ask holds the diff's entries in
+    //! another), and `work3`, which asks it, is noexcept -- so a prediction that could not be made says `unmodelled`, and
+    //! the candidate is left to the serial pass, which checks the second capture against the real state as it always did.
+    Prediction predict_sync(uint32_t tx, const TxCapture& cap, const Transaction& txn) const {
+        const Guard lk{*this};
+        try {
+            return predict_at(tx, cap, txn);
+        } catch (...) {
+            Prediction p;  // empty: no writer named, nothing to wait for
+            p.unmodelled = true;
+            return p;
+        }
+    }
+
     //! Replaces what transaction `tx` was to write (by its first capture, or by an earlier call) with what `cap` says it
     //! writes: its second capture, which ran on the state the map predicted for it and, if the serial pass applies it, leaves
     //! that; or, if `real`, what the serial pass itself did when it executed it, which is the state. A second capture's
@@ -298,46 +347,14 @@ class VersionMap {
     //! (or its parent value is not known), so it is the parent's.
     bool account_before(const evmc::address& a, uint32_t i, AcctState& out) const {
         const Guard lk{*this};
-        const AcctHist* h = find(a);
-        if (h == nullptr || !h->base_known || h->v.empty() || h->v.front().tx >= i) return false;
-        AcctState s = h->base;
-        for (const auto& v : h->v) {
-            if (v.tx >= i) break;
-            apply(s, v);
-        }
-        out = s;
-        return true;
+        return account_before_u(a, i, out);
     }
 
     //! The slot as the state is expected to hold it before transaction `i`: what the last writer before `i` left, or zero
     //! if the account's storage was wiped after that (or there was no writer). False: the parent's.
     bool slot_before(const evmc::address& a, const evmc::bytes32& key, uint32_t i, evmc::bytes32& out) const {
         const Guard lk{*this};
-        const AcctHist* ah = find(a);
-        uint32_t barrier = kNone;
-        if (ah != nullptr && ah->base_known) {
-            for (const uint32_t b : ah->barriers) {
-                if (b >= i) break;
-                barrier = b;
-            }
-        }
-        const auto it = slots_.find(respec_detail::SlotKey{a, key});
-        if (it != slots_.end()) {
-            const auto& v = it->second.v;
-            const auto last = std::lower_bound(v.begin(), v.end(), i, [](const SlotVersion& e, uint32_t t) { return e.tx < t; });
-            if (last != v.begin()) {
-                const SlotVersion& e = *(last - 1);
-                if (barrier == kNone || e.tx >= barrier) {
-                    out = e.value;
-                    return true;
-                }
-            }
-        }
-        if (barrier != kNone) {
-            out = evmc::bytes32{};
-            return true;
-        }
-        return false;
+        return slot_before_u(a, key, i, out);
     }
 
     //! The code created or set by the block's transactions, by its hash. The bytes stay where they are for as long as
@@ -399,6 +416,82 @@ class VersionMap {
     const AcctHist* find(const evmc::address& a) const {
         const auto it = accts_.find(a);
         return it == accts_.end() ? nullptr : &it->second;
+    }
+
+    //! The body of predict_sync, for a caller that holds the map's lock. The writers before `tx` are the ones its answers
+    //! come from; the prediction does not name them (the third round waits for no writer: a capture made on a map that is
+    //! still moving fails its check, and the run it cost is thrown away, as any wrong prediction's is).
+    Prediction predict_at(uint32_t tx, const TxCapture& cap, const Transaction& txn) const {
+        Prediction p;
+        const AccountCheck check{cap, txn};
+        for (const auto& r : cap.accounts) {
+            AcctState s;
+            if (!account_before_u(r.addr, tx, s)) {
+                // Not written before `tx`: the parent's, which the capture saw -- unless the map does not know the
+                // parent's value of the account at all (no capture recorded a read of it that wrote it).
+                const AcctHist* h = find(r.addr);
+                if (h != nullptr && !h->base_known) p.unmodelled = true;
+                continue;
+            }
+            std::optional<evmone::state::StateView::Account> now;
+            if (s.exists) {
+                now = evmone::state::StateView::Account{
+                    .nonce = s.nonce,
+                    .balance = s.balance,
+                    .code_hash = s.code_hash,
+                    // DirectState's answer depends on which slots happen to be loaded, and the check compares it only
+                    // for a codeless account at nonce 0: not something the map can say.
+                    .has_storage = r.value ? r.value->has_storage : false};
+            }
+            if (check.mismatch(r, now) != nullptr) p.conflict = true;
+        }
+        for (const auto& s : cap.slots) {
+            evmc::bytes32 now;
+            if (!slot_before_u(s.addr, s.key, tx, now)) continue;  // not written, not wiped before `tx`: the parent's
+            if (now != s.value) p.conflict = true;
+        }
+        return p;
+    }
+
+    //! The bodies of account_before and slot_before, for a caller that already holds the map's lock (predict_at).
+    bool account_before_u(const evmc::address& a, uint32_t i, AcctState& out) const {
+        const AcctHist* h = find(a);
+        if (h == nullptr || !h->base_known || h->v.empty() || h->v.front().tx >= i) return false;
+        AcctState s = h->base;
+        for (const auto& v : h->v) {
+            if (v.tx >= i) break;
+            apply(s, v);
+        }
+        out = s;
+        return true;
+    }
+
+    bool slot_before_u(const evmc::address& a, const evmc::bytes32& key, uint32_t i, evmc::bytes32& out) const {
+        const AcctHist* ah = find(a);
+        uint32_t barrier = kNone;
+        if (ah != nullptr && ah->base_known) {
+            for (const uint32_t b : ah->barriers) {
+                if (b >= i) break;
+                barrier = b;
+            }
+        }
+        const auto it = slots_.find(respec_detail::SlotKey{a, key});
+        if (it != slots_.end()) {
+            const auto& v = it->second.v;
+            const auto last = std::lower_bound(v.begin(), v.end(), i, [](const SlotVersion& e, uint32_t t) { return e.tx < t; });
+            if (last != v.begin()) {
+                const SlotVersion& e = *(last - 1);
+                if (barrier == kNone || e.tx >= barrier) {
+                    out = e.value;
+                    return true;
+                }
+            }
+        }
+        if (barrier != kNone) {
+            out = evmc::bytes32{};
+            return true;
+        }
+        return false;
     }
 
     //! The slot's current value (after every transaction added so far), and the transaction that left it: false if
@@ -754,7 +847,7 @@ class RespecWorker {
     std::optional<ExecutionProcessor> proc_;
 };
 
-//! One block's round two: the plan, and the work the threads do.
+//! One block's round two -- and, when `round3`, its third: the plan, and the work the threads do.
 class RespecRun {
   public:
     using Clock = std::chrono::steady_clock;
@@ -768,8 +861,11 @@ class RespecRun {
 
     //! `table`: the block's captures, every first capture published. `block`: its transactions. `chain`: the stronger
     //! mode (see the head of this file): a transaction that reads what a predicted conflict wrote is run again too, after
-    //! that writer's second capture has taken the place of its first one in the map.
-    RespecRun(ReuseTable& table, const Block& block, bool chain = false) : table_{table}, block_{block}, chain_{chain} {}
+    //! that writer's second capture has taken the place of its first one in the map. `round3`: the second captures that
+    //! fail their check are run again too, against the twice-updated map (see the head of this file), and the serial pass
+    //! tries those third captures where the second ones failed.
+    RespecRun(ReuseTable& table, const Block& block, bool chain = false, bool round3 = false)
+        : table_{table}, block_{block}, chain_{chain}, round3_{round3} {}
 
     //! The prediction: one sweep over the first captures, in transaction order, that builds the version map, marks the
     //! transactions that are predicted to conflict (ReuseTable::predict) and queues those that can be run again. Before
@@ -785,10 +881,25 @@ class RespecRun {
         const auto t0 = Clock::now();
         table_.enable_round_two();
         const size_t n = std::min(table_.size(), block_.transactions.size());
+        n_ = static_cast<uint32_t>(n);
         map_.reset(n, chain_);
-        if (chain_) {
-            // The serial pass reports what it does when it executes a transaction that the others wait for.
-            table_.on_executed = [this](size_t tx, const TxCapture& real) { map_.supersede(static_cast<uint32_t>(tx), real, true); };
+        if (round3_) {
+            // The twice-updated map: the same sweep builds it, and it is changed while it is read -- every second
+            // capture lands in it as it is published, and what the serial pass executes lands in it as it is said.
+            table_.enable_round_three();
+            map3_.reset(n, true);
+        }
+        if (chain_ || round3_) {
+            // The serial pass reports what it does when it executes a transaction that the others wait for -- and, with
+            // the third round, what it executes at all: the third captures are made against what the pass has learned.
+            table_.on_executed = [this](size_t tx, const TxCapture& real) {
+                map_.supersede(static_cast<uint32_t>(tx), real, true);
+                if (round3_) supersede3(static_cast<uint32_t>(tx), real, true);
+            };
+        }
+        if (round3_) {
+            // The serial pass applied a third capture: the twice-updated map takes it for what the transaction leaves.
+            table_.on_applied3 = [this](size_t tx, const TxCapture& third) { supersede3(static_cast<uint32_t>(tx), third, true); };
         }
         std::vector<uint8_t> queued(n, 0);
         dep_off_.assign(1, 0);
@@ -821,6 +932,7 @@ class RespecRun {
                 dep_off_.push_back(static_cast<uint32_t>(deps_.size()));
             }
             map_.add(tx, *cap, p.conflict);
+            if (round3_) map3_.add(tx, *cap, p.conflict);  // the same base and the same marking, for the third round
         }
         map_ns_ = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
     }
@@ -832,10 +944,14 @@ class RespecRun {
     //! index before it is run.
     void work(RespecWorker& worker, const std::atomic<bool>& cancel,
               const std::function<void(uint32_t)>* probe = nullptr) noexcept {
-        if (!worker.ok()) return;
+        r2_started_.fetch_add(1, std::memory_order_release);
+        if (!worker.ok()) {
+            r2_done_.fetch_add(1, std::memory_order_release);
+            return;
+        }
         for (;;) {
             const size_t k = pick(cancel);
-            if (k == kNoJob) return;
+            if (k == kNoJob) break;
             const uint32_t tx = jobs_[k];
             bool made = false;
             try {
@@ -848,10 +964,70 @@ class RespecRun {
             }
             if (made) {
                 table_.publish2(tx);
+                // The third round takes what the second leaves: the capture takes its transaction's first capture's
+                // place in the twice-updated map, and the transaction becomes a candidate -- the map is asked whether
+                // its second capture will hold where the serial pass will check it. Only a help: a map that could not
+                // be updated leaves the candidates the map's old answers, which their checks judge.
+                if (round3_) {
+                    try {
+                        supersede3(tx, table_.slot2(tx), false);
+                    } catch (...) {
+                    }
+                    table_.offer3(tx);
+                }
                 run_.fetch_add(1, std::memory_order_relaxed);
             } else {
                 table_.drop2(tx);
                 invalid_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        r2_done_.fetch_add(1, std::memory_order_release);
+    }
+
+    //! A thread's side, once the second round has drained it: takes a candidate -- a transaction whose second capture
+    //! was published --, asks the twice-updated map whether that capture will hold where the serial pass will check it,
+    //! and only for one the map says will not, runs it again on `worker`, a worker over that map, and publishes what it
+    //! made into the transaction's third slot. Until none is left or `cancel` is set. One the map says will hold is
+    //! marked Clean and left alone -- until what the map takes for the state moves under it (supersede3), which queues
+    //! it again. `probe` (tests) is called with a transaction's index before it is run.
+    void work3(RespecWorker& worker, const std::atomic<bool>& cancel,
+               const std::function<void(uint32_t)>* probe = nullptr) noexcept {
+        if (!round3_ || !worker.ok()) return;
+        for (;;) {
+            const uint32_t tx = pick3(cancel);
+            if (tx == kNoTx) return;
+            const VersionMap::Prediction p = map3_.predict_sync(tx, table_.slot2(tx), block_.transactions[tx]);
+            if (!p.conflict) {
+                if (table_.clean3(tx)) r3_clean_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            if (p.unmodelled || block_.transactions[tx].gas_limit > kMaxJobGas) {
+                // Not to be run again, for the same reasons a first capture's is not (the plan): the parent's value of
+                // an account it read is nobody's to give, the run could outlast the serial pass, or the prediction could
+                // not be made at all (out of memory: predict_sync says unmodelled, and the serial pass judges the second
+                // capture against the real state, as it does without the third round).
+                if (table_.skip3(tx)) {
+                    r3_predicted_.fetch_add(1, std::memory_order_relaxed);
+                    r3_gated_.fetch_add(1, std::memory_order_relaxed);
+                }
+                continue;
+            }
+            if (!table_.claim3(tx)) continue;  // the serial pass took it, or another thread was quicker
+            r3_predicted_.fetch_add(1, std::memory_order_relaxed);
+            r3_queued_.fetch_add(1, std::memory_order_relaxed);
+            bool made = false;
+            try {
+                if (probe != nullptr && *probe) (*probe)(tx);
+                made = worker.run(tx, block_.transactions[tx], table_.slot3(tx));
+            } catch (...) {
+                made = false;
+            }
+            if (made) {
+                table_.publish3(tx);
+                r3_run_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                table_.drop3(tx);
+                r3_invalid_.fetch_add(1, std::memory_order_relaxed);
             }
         }
     }
@@ -862,10 +1038,19 @@ class RespecRun {
         for (const uint32_t tx : jobs_) {
             if (table_.skip2(tx)) left_.fetch_add(1, std::memory_order_relaxed);
         }
+        if (round3_) {
+            for (uint32_t tx = 0; tx < n_; ++tx) {
+                if (table_.skip3(tx)) r3_left_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
     }
 
     const VersionMap& map() const noexcept { return map_; }
+    //! The twice-updated map (round three): the first captures' predictions with every published second capture -- and
+    //! whatever the serial pass has said it did -- in their places.
+    const VersionMap& map3() const noexcept { return map3_; }
     bool chain() const noexcept { return chain_; }
+    bool round3() const noexcept { return round3_; }
     uint32_t predicted() const noexcept { return predicted_; }   //!< transactions predicted to conflict
     uint32_t queued() const noexcept { return static_cast<uint32_t>(jobs_.size()); }
     uint32_t unmodelled() const noexcept { return unmodelled_; }
@@ -875,11 +1060,24 @@ class RespecRun {
     uint32_t late() const noexcept { return late_.load(std::memory_order_relaxed); }        //!< the serial pass was past them
     uint32_t stale() const noexcept { return stale_.load(std::memory_order_relaxed); }      //!< a writer they read from made nothing
     uint32_t left() const noexcept { return left_.load(std::memory_order_relaxed); }        //!< nobody ran them
+    //! The third round: predictions that said the second capture will fail; predictions that said it will hold;
+    //! candidates run again; third captures made; and the candidates not run for another reason -- the prediction
+    //! would not admit them (unmodelled, too much gas), the state refused the run, the serial pass was past them, or
+    //! nobody ran them before the block ended.
+    uint32_t r3_predicted() const noexcept { return r3_predicted_.load(std::memory_order_relaxed); }
+    uint32_t r3_clean() const noexcept { return r3_clean_.load(std::memory_order_relaxed); }
+    uint32_t r3_queued() const noexcept { return r3_queued_.load(std::memory_order_relaxed); }
+    uint32_t r3_run() const noexcept { return r3_run_.load(std::memory_order_relaxed); }
+    uint32_t r3_skipped() const noexcept {
+        return r3_gated_.load(std::memory_order_relaxed) + r3_invalid_.load(std::memory_order_relaxed) +
+               r3_late_.load(std::memory_order_relaxed) + r3_left_.load(std::memory_order_relaxed);
+    }
     uint64_t map_ns() const noexcept { return map_ns_; }
     const std::vector<uint32_t>& jobs() const noexcept { return jobs_; }
 
   private:
     static constexpr size_t kNoJob = static_cast<size_t>(-1);
+    static constexpr uint32_t kNoTx = UINT32_MAX;
 
     enum class Ready { kYes, kWait, kStale };
 
@@ -934,14 +1132,102 @@ class RespecRun {
         }
     }
 
+    //! The candidate to predict next: the lowest one there is, that the serial pass has not passed. It is not claimed
+    //! here -- the prediction decides whether it is run at all, and two threads may ask the map about the same
+    //! candidate; the claim settles which of their verdicts stands. Waits while second captures can still be published
+    //! (a thread of the second round is still at work), for one of them may make a candidate. kNoTx: none is left and
+    //! none can come, or `cancel`.
+    uint32_t pick3(const std::atomic<bool>& cancel) noexcept {
+        for (;;) {
+            if (cancel.load(std::memory_order_relaxed)) return kNoTx;
+            for (uint32_t tx = 0; tx < n_; ++tx) {
+                if (table_.state3(tx) != ReuseTable::kR3Queued) continue;
+                if (table_.serial_cursor() > tx) {  // the serial pass is past it: it would only be thrown away
+                    if (table_.skip3(tx)) r3_late_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                return tx;
+            }
+            if (r2_done_.load(std::memory_order_acquire) == r2_started_.load(std::memory_order_acquire)) return kNoTx;
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    }
+
+    //! Puts `cap` in the twice-updated map for `tx` -- its second capture, or what the serial pass did -- and wakes the
+    //! candidates behind it that it can have made stale. `real`: what the serial pass did, which no capture replaces.
+    void supersede3(uint32_t tx, const TxCapture& cap, bool real) {
+        map3_.supersede(tx, cap, real);
+        wake_stale(tx, cap);
+    }
+
+    //! What the map's new versions for `tx` mean to the candidates behind it: one whose second capture the map now
+    //! disagrees with -- because what `cap` writes is not what that capture read -- is predicted to fail its check after
+    //! all, and is queued again to be asked once more. Every caller holds a catch (work's, fed's), so a prediction that
+    //! could not be made leaves the candidate as it was.
+    void wake_stale(uint32_t tx, const TxCapture& cap) {
+        for (uint32_t j = tx + 1; j < n_; ++j) {
+            if (table_.state3(j) != ReuseTable::kR3Clean) continue;
+            if (!touches(table_.slot2(j), block_.transactions[j], cap)) continue;
+            (void)table_.wake3(j);
+        }
+    }
+
+    //! Whether what `made` writes can make the second capture `cand` stale: the check of a capture compares what it
+    //! recorded with the state, and what the state gains here is `made`'s diff. A balance or a nonce the transaction did
+    //! not observe is a delta to the check (rebased_diff moves it onto today's), so only what it observed exactly -- a
+    //! slot it read, the existence or the code of an account, a balance or a nonce it read, a threshold it checked --
+    //! can make it stale. Not noexcept: it can be out of memory (AccountCheck), and every caller holds a catch.
+    bool touches(const TxCapture& cand, const Transaction& cand_txn, const TxCapture& made) const {
+        const AccountCheck check{cand, cand_txn};
+        for (const auto& d : made.diff.deleted_accounts) {
+            for (const auto& r : cand.accounts) {
+                if (r.addr == d) return true;  // existence is always compared
+            }
+            for (const auto& s : cand.slots) {
+                if (s.addr == d) return true;  // its storage went with it
+            }
+        }
+        for (const auto& e : made.diff.modified_accounts) {
+            for (const auto& [key, value] : e.modified_storage) {
+                for (const auto& s : cand.slots) {
+                    if (s.addr == e.addr && s.key == key) return true;  // the slot is compared exactly
+                }
+            }
+            const TxCapture::AccountRead* r = nullptr;
+            for (const auto& x : cand.accounts) {
+                if (x.addr == e.addr) {
+                    r = &x;
+                    break;
+                }
+            }
+            if (r == nullptr) continue;
+            if (!r->value.has_value()) return true;             // it saw the account absent
+            if (e.code) return true;                            // the code hash is always compared; it may wipe storage
+            if (check.balance_exact(e.addr) || check.has_threshold(e.addr)) return true;
+            if (check.nonce_exact(e.addr)) return true;
+            if ((e.nonce == 0) != (r->value->nonce == 0)) return true;  // nonce0 is compared when a field is a delta
+            if (r->value->code_hash == evmone::state::Account::EMPTY_CODE_HASH &&
+                ((e.nonce == 0 && e.balance == 0) != (r->value->nonce == 0 && r->value->balance == 0))) {
+                return true;  // ...and so is the emptiness of a codeless account
+            }
+        }
+        return false;
+    }
+
     ReuseTable& table_;
     const Block& block_;
     const bool chain_;
+    const bool round3_;
     VersionMap map_;
+    VersionMap map3_;                //!< round three: the twice-updated map; empty sweep unless round3_
     std::vector<uint32_t> jobs_;     //!< the queued transactions, ascending
     std::vector<uint32_t> deps_;     //!< chain mode: for job k, the writers deps_[dep_off_[k]..dep_off_[k + 1])
     std::vector<uint32_t> dep_off_;
+    uint32_t n_{0};                  //!< the transactions the plan covers: table_.size() against the block's
     std::atomic<uint32_t> run_{0}, invalid_{0}, late_{0}, stale_{0}, left_{0};
+    std::atomic<uint32_t> r3_run_{0}, r3_invalid_{0}, r3_late_{0}, r3_left_{0}, r3_gated_{0};
+    std::atomic<uint32_t> r3_predicted_{0}, r3_clean_{0}, r3_queued_{0};
+    std::atomic<uint32_t> r2_started_{0}, r2_done_{0};  //!< the second round's threads, for pick3's wait
     uint32_t predicted_{0}, unmodelled_{0}, uncertain_{0};
     uint64_t map_ns_{0};
 };

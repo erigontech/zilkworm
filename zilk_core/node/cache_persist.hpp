@@ -1,0 +1,588 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// The shared node cache (prefetch.hpp SharedNodeCache) across restarts. Every
+// restart used to begin cold: the first 8-12 blocks ran "tainted" while the
+// working set filled the cache again. This streams the cache to one file per
+// head at clean shutdown and loads it back at startup, so a restart that lands
+// on the same head resumes warm.
+//
+// The rule that keeps it correct is the cache's own head-tag invariant, made
+// durable: the file carries the head the cache was tagged with (block number,
+// block hash, state root) and is loaded only if the node resumes at exactly
+// that head. Anything else -- no file, another head, a bad checksum, a format
+// this code did not write -- discards silently and starts cold, which is what
+// a node without this file always did. The equality is exact on purpose: an
+// entry is what the database holds at the tagged head and nothing else, and
+// any weaker rule (an ancestor of the head, a near miss) would have to re-derive
+// which positions the blocks in between wrote -- the work apply() cannot do for
+// a cache it did not hold.
+//
+// The file layout (a 128-byte header, then the records; integers little-endian)
+// follows witness_store's log: a header checksummed on its own, so its fields
+// can be trusted before they size anything, and a checksum over the records, so
+// a torn or stale-by-content file is recognised without loading it.
+//
+//    0   8  magic "Z6MSNC1"
+//    8   2  version (1)
+//   10   2  reserved
+//   12   4  header size (128; a reader refuses any other)
+//   16   8  entry count
+//   24   8  head block number
+//   32  32  head block hash
+//   64  32  head state root
+//   96   8  payload bytes (the records)
+//  104   4  payload CRC-32
+//  108   4  header CRC-32 (of bytes 0..107)
+//  112   4  how long the dump took, milliseconds (a note for the next startup)
+//  116  12  reserved
+//
+// One record is: u16 key length, the key (encode_node_key's bytes), 32 bytes of
+// node hash, u16 rlp length, the rlp. A key or an rlp is at most what the store
+// and one trie node produce, which a u16 holds with room to spare.
+
+#pragma once
+
+#ifdef HOST_EXEC
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <zilk_core/core/common/util.hpp>
+#include <zilk_core/node/host_types.hpp>
+#include <zilk_core/node/node_key.hpp>
+#include <zilk_core/node/prefetch.hpp>
+
+namespace zilkworm::host::cache_persist {
+
+//! What one dump or load did. `attempted` is the flag being on and there being
+//! something to try; `ok` is that a file was written whole or loaded whole.
+//! `why` says what else happened, in words, for the log line.
+struct Report {
+    bool attempted{false};
+    bool ok{false};
+    uint64_t entries{0};       //!< written / inserted
+    uint64_t entries_seen{0};  //!< load only: the entries the file claims
+    size_t bytes{0};           //!< payload bytes written / read
+    uint32_t ms{0};            //!< how long it took
+    uint32_t dump_ms{0};       //!< load only: how long the dump had taken
+    std::string why;           //!< "" when ok
+};
+
+//! Internal: the format, the checksum and the file plumbing. A named namespace,
+//! not an anonymous one: the functions below capture the Fd into lambdas, and a
+//! lambda holding an internal-linkage type inside an inline function is exactly
+//! what -Wsubobject-linkage refuses.
+namespace detail {
+
+    inline constexpr char kMagic[8] = {'Z', '6', 'M', 'S', 'N', 'C', '1', 0};
+    inline constexpr uint16_t kVersion = 1;
+    inline constexpr size_t kHeaderSize = 128;
+    inline constexpr size_t kHeaderCrcAt = 108;  //!< where the header's own CRC sits
+    inline constexpr size_t kMaxKeyLen = kMemKeyMax;  // the cache keys by owner keccak (node_key.hpp encode_mem_key)
+    inline constexpr size_t kMaxRlpLen = 1u << 16;
+    //! A record is at least two u16 lengths and a hash, so a count past this
+    //! cannot fit in the payload the header names.
+    inline constexpr size_t kMinRecord = 2 + 2 + 32;
+    //! Records are buffered a megabyte at a time: a full cache is ~500 MB, and
+    //! building the file in RAM would double the cache's footprint to do it.
+    inline constexpr size_t kIoBuffer = 1u << 20;
+
+    //! A file descriptor that closes itself, and that can be closed early by a
+    //! writer that wants the error -- the destructor's close has no one to tell.
+    struct Fd {
+        int fd;
+        explicit Fd(int f) : fd{f} {}
+        ~Fd() {
+            if (fd >= 0) (void)!::close(fd);
+        }
+        Fd(const Fd&) = delete;
+        Fd& operator=(const Fd&) = delete;
+        int close_now() {
+            if (fd < 0) return 0;
+            const int e = ::close(fd) != 0 ? errno : 0;
+            fd = -1;
+            return e;
+        }
+    };
+
+    // CRC-32 (IEEE), slicing by 8, as witness_store's: the running state starts
+    // at 0xFFFFFFFF and is xored with it on the way out (crc32()).
+    struct CrcTables {
+        uint32_t t[8][256];
+    };
+    inline constexpr CrcTables make_crc_tables() {
+        CrcTables c{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t v = i;
+            for (int k = 0; k < 8; ++k) v = (v & 1u) ? (v >> 1) ^ 0xEDB88320u : v >> 1;
+            c.t[0][i] = v;
+        }
+        for (uint32_t s = 1; s < 8; ++s) {
+            for (uint32_t i = 0; i < 256; ++i)
+                c.t[s][i] = (c.t[s - 1][i] >> 8) ^ c.t[0][c.t[s - 1][i] & 0xFFu];
+        }
+        return c;
+    }
+    inline constexpr CrcTables kCrc = make_crc_tables();
+
+    inline uint32_t crc32_update(uint32_t crc, const uint8_t* p, size_t n) {
+        while (n >= 8) {
+            const uint32_t a =
+                crc ^ (uint32_t{p[0]} | uint32_t{p[1]} << 8 | uint32_t{p[2]} << 16 | uint32_t{p[3]} << 24);
+            crc = kCrc.t[7][a & 0xFFu] ^ kCrc.t[6][(a >> 8) & 0xFFu] ^ kCrc.t[5][(a >> 16) & 0xFFu] ^
+                  kCrc.t[4][a >> 24] ^ kCrc.t[3][p[4]] ^ kCrc.t[2][p[5]] ^ kCrc.t[1][p[6]] ^ kCrc.t[0][p[7]];
+            p += 8;
+            n -= 8;
+        }
+        while (n-- > 0) crc = kCrc.t[0][(crc ^ *p++) & 0xFFu] ^ (crc >> 8);
+        return crc;
+    }
+    inline uint32_t crc32(const uint8_t* p, size_t n) { return crc32_update(0xFFFFFFFFu, p, n) ^ 0xFFFFFFFFu; }
+
+    inline void put_le16(uint8_t* p, uint16_t v) {
+        p[0] = static_cast<uint8_t>(v);
+        p[1] = static_cast<uint8_t>(v >> 8);
+    }
+    inline void put_le32(uint8_t* p, uint32_t v) {
+        for (int i = 0; i < 4; ++i) p[i] = static_cast<uint8_t>(v >> (8 * i));
+    }
+    inline void put_le64(uint8_t* p, uint64_t v) {
+        for (int i = 0; i < 8; ++i) p[i] = static_cast<uint8_t>(v >> (8 * i));
+    }
+    inline uint16_t get_le16(const uint8_t* p) {
+        return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) | static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8));
+    }
+    inline uint32_t get_le32(const uint8_t* p) {
+        return uint32_t{p[0]} | uint32_t{p[1]} << 8 | uint32_t{p[2]} << 16 | uint32_t{p[3]} << 24;
+    }
+    inline uint64_t get_le64(const uint8_t* p) {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) v |= uint64_t{p[i]} << (8 * i);
+        return v;
+    }
+
+    //! The file a head dumps to, and the only one a head loads. The head block
+    //! is in the name so a startup that finds several can take the one it is at
+    //! and delete the rest without reading them.
+    inline std::filesystem::path file_of(const std::filesystem::path& dir, uint64_t head) {
+        return dir / ("shared-nodes-" + std::to_string(head) + ".dat");
+    }
+
+    //! 0, or the errno of the write that failed.
+    inline int write_exact(int fd, const void* buf, size_t n) {
+        const auto* p = static_cast<const uint8_t*>(buf);
+        while (n > 0) {
+            const ssize_t r = ::write(fd, p, n);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return errno;
+            }
+            if (r == 0) return EIO;
+            p += r;
+            n -= static_cast<size_t>(r);
+        }
+        return 0;
+    }
+    //! 0, or the errno of the read that fell short (the file's end is an EIO).
+    inline int read_exact(int fd, void* buf, size_t n) {
+        auto* p = static_cast<uint8_t*>(buf);
+        while (n > 0) {
+            const ssize_t r = ::read(fd, p, n);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return errno;
+            }
+            if (r == 0) return EIO;
+            p += r;
+            n -= static_cast<size_t>(r);
+        }
+        return 0;
+    }
+
+    inline void encode_header(uint8_t* h, uint64_t count, uint64_t head_number, const evmc::bytes32& head_hash,
+                       const evmc::bytes32& state_root, uint64_t payload_bytes, uint32_t payload_crc,
+                       uint32_t dump_ms) {
+        std::memset(h, 0, kHeaderSize);
+        std::memcpy(h, kMagic, sizeof kMagic);
+        put_le16(h + 8, kVersion);
+        put_le32(h + 12, static_cast<uint32_t>(kHeaderSize));
+        put_le64(h + 16, count);
+        put_le64(h + 24, head_number);
+        std::memcpy(h + 32, head_hash.bytes, 32);
+        std::memcpy(h + 64, state_root.bytes, 32);
+        put_le64(h + 96, payload_bytes);
+        put_le32(h + 104, payload_crc);
+        put_le32(h + 112, dump_ms);
+        put_le32(h + kHeaderCrcAt, crc32(h, kHeaderCrcAt));
+    }
+
+    struct Header {
+        uint64_t count{0};
+        uint64_t head_number{0};
+        evmc::bytes32 head_hash{};
+        evmc::bytes32 state_root{};
+        uint64_t payload_bytes{0};
+        uint32_t payload_crc{0};
+        uint32_t dump_ms{0};
+    };
+
+    //! False for anything this code did not write: wrong magic, version or
+    //! header size, a failed header checksum, or a count that cannot fit the
+    //! payload it names. The tag is the caller's to check; it knows the head.
+    inline bool decode_header(const uint8_t* h, Header& r) {
+        if (std::memcmp(h, kMagic, sizeof kMagic) != 0) return false;
+        if (get_le16(h + 8) != kVersion) return false;
+        if (get_le32(h + 12) != kHeaderSize) return false;
+        if (get_le32(h + kHeaderCrcAt) != crc32(h, kHeaderCrcAt)) return false;
+        r.count = get_le64(h + 16);
+        r.head_number = get_le64(h + 24);
+        std::memcpy(r.head_hash.bytes, h + 32, 32);
+        std::memcpy(r.state_root.bytes, h + 64, 32);
+        r.payload_bytes = get_le64(h + 96);
+        r.payload_crc = get_le32(h + 104);
+        r.dump_ms = get_le32(h + 112);
+        return r.payload_bytes / kMinRecord >= r.count;
+    }
+
+    //! Is `name` a file of ours -- a dump, or the temp file of one that died?
+    inline bool ours(const std::string& name) {
+        if (name.rfind("shared-nodes-", 0) != 0) return false;
+        return name.size() > 4 && (name.compare(name.size() - 4, 4, ".dat") == 0 ||
+                                   name.compare(name.size() - 4, 4, ".tmp") == 0);
+    }
+
+    //! Deletes every other dump of this directory, and any temp file a crashed
+    //! dump left. Best effort: an error is ignored, the next startup tries again.
+    inline void remove_other_dumps(const std::filesystem::path& dir, const std::filesystem::path& keep) {
+        std::error_code ec;
+        std::filesystem::directory_iterator it{dir, ec};
+        if (ec) return;
+        for (const auto& e : it) {
+            if (!ours(e.path().filename().string()) || e.path() == keep) continue;
+            std::filesystem::remove(e.path(), ec);
+        }
+    }
+
+}  // namespace detail
+
+//! The dump and the load read the format's own names unqualified.
+using detail::Fd;
+using detail::Header;
+using detail::decode_header;
+using detail::encode_header;
+using detail::file_of;
+using detail::get_le16;
+using detail::kHeaderSize;
+using detail::kIoBuffer;
+using detail::kMaxKeyLen;
+using detail::kMaxRlpLen;
+using detail::kMinRecord;
+using detail::crc32_update;
+using detail::put_le16;
+using detail::read_exact;
+using detail::remove_other_dumps;
+using detail::write_exact;
+
+//! Streams every entry `cache` holds into <dir>/shared-nodes-<head>.dat, tagged
+//! with (head_number, head_hash, state_root), and deletes the dumps of other
+//! heads. Never throws, and never fails the caller: on any error the temp file
+//! is removed and the previous dump, if any, stands.
+//!
+//! The writers of the cache must be stopped. The dump walks the shards one
+//! after another, so an entry filled after its shard was visited would miss the
+//! file -- harmless -- but an entry the tag's next block WROTE would not be,
+//! and a file of mixed heads is a file that must not load. The node dumps after
+//! the engine has stopped serving and any background commit has landed.
+inline Report dump(const prefetch::SharedNodeCache& cache, const std::filesystem::path& dir,
+                   uint64_t head_number, const evmc::bytes32& head_hash,
+                   const evmc::bytes32& state_root) {
+    const auto t0 = std::chrono::steady_clock::now();
+    Report rep;
+    rep.attempted = true;
+    if (!cache.enabled()) {
+        rep.why = "the shared node cache is off";
+        return rep;
+    }
+    const std::filesystem::path file = file_of(dir, head_number);
+    // The temp file carries this process's id, so two nodes sharing a directory
+    // dump into two files: each rename replaces the dump with a whole file of
+    // its own, and whichever lands last is the one a load reads. A stale temp
+    // of a dump that died is another process's name no more, and goes with the
+    // other dumps.
+    const std::filesystem::path tmp =
+        file.string() + "." + std::to_string(::getpid()) + ".tmp";
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);  // best effort: a failure is the open's error below
+    }
+
+    int err = 0;
+    uint64_t count = 0, payload_bytes = 0;
+    {
+        Fd fd{::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)};
+        if (fd.fd < 0) {
+            rep.why = std::string{"cannot create "} + tmp.string() + ": " + std::strerror(errno);
+            return rep;
+        }
+        // The header's place is reserved first and written last: the count and
+        // the payload's size and checksum are only known once the records have
+        // gone out. A crash before that leaves a temp file of zeros and records,
+        // which no load can mistake for a dump (its magic is zeros).
+        uint8_t zero[kHeaderSize] = {};
+        err = write_exact(fd.fd, zero, kHeaderSize);
+        std::vector<uint8_t> buf;
+        buf.reserve(kIoBuffer);
+        uint32_t crc = 0xFFFFFFFFu;
+        const auto flush_buf = [&]() -> bool {
+            if (buf.empty() || err != 0) return err == 0;
+            err = write_exact(fd.fd, buf.data(), buf.size());
+            if (err != 0) return false;
+            crc = crc32_update(crc, buf.data(), buf.size());
+            payload_bytes += buf.size();
+            buf.clear();
+            return true;
+        };
+        bool walked = false;
+        try {
+            walked = err == 0 && cache.for_each([&](std::string_view key, const evmc::bytes32& hash,
+                                                    ByteView rlp) {
+                if (key.size() > kMaxKeyLen || rlp.size() > kMaxRlpLen) return true;  // never one of our records
+                if (buf.size() + 2 + key.size() + 32 + 2 + rlp.size() > kIoBuffer && !flush_buf()) return false;
+                uint8_t len[2];
+                put_le16(len, static_cast<uint16_t>(key.size()));
+                buf.insert(buf.end(), len, len + 2);
+                buf.insert(buf.end(), key.begin(), key.end());
+                buf.insert(buf.end(), hash.bytes, hash.bytes + 32);
+                put_le16(len, static_cast<uint16_t>(rlp.size()));
+                buf.insert(buf.end(), len, len + 2);
+                buf.insert(buf.end(), rlp.begin(), rlp.end());
+                ++count;
+                return true;
+            });
+        } catch (...) {
+            err = ENOMEM;  // no memory for the walk's own buffer: the dump fails, the old file stands
+        }
+        // A walk that stopped early (it only does on a write error) has said so
+        // through `err`; no header goes out for half a file.
+        if (walked && flush_buf()) {
+            uint8_t h[kHeaderSize];
+            encode_header(h, count, head_number, head_hash, state_root, payload_bytes,
+                          crc ^ 0xFFFFFFFFu,
+                          static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                    std::chrono::steady_clock::now() - t0).count()));
+            err = ::pwrite(fd.fd, h, kHeaderSize, 0) != static_cast<ssize_t>(kHeaderSize) ? EIO : 0;
+        }
+        if (err == 0) err = ::fsync(fd.fd) != 0 ? errno : 0;
+        if (const int close_err = fd.close_now(); err == 0) err = close_err;
+    }
+    if (err != 0) {
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+        rep.why = std::string{"dump write failed: "} + std::strerror(err);
+        return rep;
+    }
+    // Atomic replace: a crash before this leaves the previous dump whole.
+    std::error_code ec;
+    std::filesystem::rename(tmp, file, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        rep.why = "dump rename failed: " + ec.message();
+        return rep;
+    }
+    // The rename is only as durable as the directory entry that names the file.
+    {
+        const Fd d{::open(dir.c_str(), O_RDONLY | O_CLOEXEC)};
+        if (d.fd >= 0) (void)!::fsync(d.fd);
+    }
+    remove_other_dumps(dir, file);
+    rep.ok = true;
+    rep.entries = count;
+    rep.bytes = static_cast<size_t>(payload_bytes);
+    rep.ms = static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    return rep;
+}
+
+//! Loads <dir>/shared-nodes-<head_number>.dat into `cache` if it is tagged with
+//! exactly this head -- the number, hash and state root the node resumes at.
+//! Entries go in as fill() would put them (restore()), so the byte budget and
+//! the clock's eviction hold: never more of the cache than --node-cache-mb pays
+//! for. Anything else -- no file, another head, a bad checksum -- leaves the
+//! cache as a cold start left it and says why. Deletes the dumps of other heads
+//! on the way.
+//!
+//! Startup only, before anything can read the cache: the entries go in while no
+//! other thread is looking, and a load that fails part-way -- a damaged record,
+//! a bad checksum -- leaves the cache as a cold start left it: empty, tagged
+//! with the head the load was for.
+inline Report load(prefetch::SharedNodeCache& cache, const std::filesystem::path& dir,
+                   uint64_t head_number, const evmc::bytes32& head_hash,
+                   const evmc::bytes32& state_root) {
+    const auto t0 = std::chrono::steady_clock::now();
+    Report rep;
+    rep.attempted = true;
+    if (!cache.enabled()) {
+        rep.why = "the shared node cache is off";
+        return rep;
+    }
+    const std::filesystem::path file = file_of(dir, head_number);
+    const Fd fd{::open(file.c_str(), O_RDONLY | O_CLOEXEC)};
+    if (fd.fd < 0) {
+        rep.why = "no dump for head " + std::to_string(head_number) + " in " + dir.string();
+        remove_other_dumps(dir, file);
+        return rep;
+    }
+    uint8_t h[kHeaderSize];
+    if (int err = read_exact(fd.fd, h, kHeaderSize); err != 0) {
+        rep.why = std::string{"cannot read the header: "} + std::strerror(err);
+        return rep;
+    }
+    Header hdr{};
+    if (!decode_header(h, hdr)) {
+        rep.why = "not a dump this code wrote (magic, version, size or header checksum)";
+        return rep;
+    }
+    rep.dump_ms = hdr.dump_ms;
+    rep.entries_seen = hdr.count;
+    if (hdr.head_number != head_number || hdr.head_hash != head_hash || hdr.state_root != state_root) {
+        rep.why = "tagged with head " + std::to_string(hdr.head_number) + " hash " +
+                  silkworm::to_hex(ByteView{hdr.head_hash.bytes, sizeof hdr.head_hash.bytes}) +
+                  " root " +
+                  silkworm::to_hex(ByteView{hdr.state_root.bytes, sizeof hdr.state_root.bytes}) +
+                  ", not ours";
+        return rep;
+    }
+
+    // The records, a megabyte of them at a time, each inserted as it is read.
+    // The unread bytes sit at [pos, filled) of the buffer; a record that runs
+    // past the buffer's end is moved to the front and the buffer refilled
+    // behind it, which happens once per megabyte, not once per record. A length
+    // that runs past the payload desyncs the read; the size and the checksum
+    // below catch it.
+    std::vector<uint8_t> buf(kIoBuffer);
+    size_t pos = 0, filled = 0;
+    uint64_t payload_left = hdr.payload_bytes;
+    uint64_t file_bytes = 0;
+    uint32_t crc = 0xFFFFFFFFu;
+    bool corrupt = false;
+    std::vector<uint8_t> rec;
+    rec.reserve(2 + kMaxKeyLen + 32 + 2 + kMaxRlpLen);
+    for (uint64_t i = 0; !corrupt && i < hdr.count; ++i) {
+        // The next n bytes of the payload, contiguously, or null at its end.
+        const auto want = [&](size_t n) -> const uint8_t* {
+            if (filled - pos < n) {
+                std::memmove(buf.data(), buf.data() + pos, filled - pos);
+                filled -= pos;
+                pos = 0;
+                const size_t room = buf.size() - filled;
+                const size_t got =
+                    static_cast<size_t>(std::min<uint64_t>(room, payload_left));
+                if (got > 0) {
+                    if (int err = read_exact(fd.fd, buf.data() + filled, got); err != 0) {
+                        corrupt = true;
+                        return nullptr;
+                    }
+                    payload_left -= got;
+                    filled += got;
+                }
+                if (filled - pos < n) {
+                    corrupt = true;
+                    return nullptr;
+                }
+            }
+            const uint8_t* p = buf.data() + pos;
+            pos += n;
+            return p;
+        };
+        rec.clear();
+        const auto take = [&](size_t n) -> const uint8_t* {
+            const uint8_t* p = want(n);
+            if (p != nullptr) rec.insert(rec.end(), p, p + n);
+            return p;
+        };
+        const uint8_t* p = take(2);
+        if (p == nullptr) break;
+        const size_t klen = get_le16(p);
+        if (klen > kMaxKeyLen) {
+            corrupt = true;
+            break;
+        }
+        p = take(klen);
+        if (p == nullptr) break;
+        p = take(32);
+        if (p == nullptr) break;
+        const size_t hash_at = 2 + klen;
+        p = take(2);
+        if (p == nullptr) break;
+        const size_t rlen = get_le16(rec.data() + hash_at + 32);
+        if (rlen > kMaxRlpLen) {
+            corrupt = true;
+            break;
+        }
+        p = take(rlen);
+        if (p == nullptr) break;
+        crc = crc32_update(crc, rec.data(), rec.size());
+        file_bytes += rec.size();
+        evmc::bytes32 hash{};
+        std::memcpy(hash.bytes, rec.data() + hash_at, 32);
+        // The record's parts: u16 key length, key, hash, u16 rlp length, rlp --
+        // the rlp starts past its own length field, at hash_at + 32 + 2.
+        const size_t rlp_at = hash_at + 32 + 2;
+        try {
+            (void)cache.restore(std::string_view{reinterpret_cast<const char*>(rec.data()) + 2, klen}, hash,
+                                ByteView{rec.data() + rlp_at, rlen});
+        } catch (...) {
+            corrupt = true;  // no memory for the entry: the load fails, and the cache goes back to cold below
+            break;
+        }
+    }
+    if (!corrupt && (payload_left != 0 || pos != filled)) corrupt = true;  // short, or unread payload
+    // The file is the header and exactly the payload it names -- one byte more
+    // is a write past the dump's own end, which no dump of this code leaves:
+    // the reads above stop at payload_bytes, so only the size tells.
+    if (!corrupt) {
+        struct stat st{};
+        corrupt = ::fstat(fd.fd, &st) != 0 || st.st_size < 0 ||
+                  static_cast<uint64_t>(st.st_size) < kHeaderSize ||
+                  static_cast<uint64_t>(st.st_size) - kHeaderSize != hdr.payload_bytes;
+    }
+    if (!corrupt && file_bytes != hdr.payload_bytes) corrupt = true;
+    if (!corrupt && (crc ^ 0xFFFFFFFFu) != hdr.payload_crc) corrupt = true;
+    if (corrupt) {
+        // A load that failed part-way must not leave half of itself behind:
+        // back to the tagged-empty state a cold start has. Nothing can have
+        // read the cache yet (this runs at startup, before the engine is up),
+        // so the drop is safe; the tag is the head this load was for.
+        cache.invalidate();
+        cache.bind(head_number, head_hash);
+        rep.why = "damaged (a record, the size or the checksum is wrong)";
+        rep.entries = 0;
+        return rep;
+    }
+    remove_other_dumps(dir, file);
+    rep.ok = true;
+    // What the cache holds after the load, not what was offered to it: the
+    // budget has evicted, and the dump's own duplicates went in once. At a
+    // startup the cache was empty (bind() before this), so this is the load's.
+    rep.entries = cache.entries();
+    rep.bytes = static_cast<size_t>(file_bytes);
+    rep.ms = static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    return rep;
+}
+
+}  // namespace zilkworm::host::cache_persist
+
+#endif  // HOST_EXEC
