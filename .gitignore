@@ -48,3 +48,7 @@ third_party/*/*/deps/
 .claude/INTENTIONS.md
 test-fixtures-cache/
 __pycache__/
+
+# agent scratch: subagent working dirs, logs and pids. The tooling worth keeping was
+# copied to ../analyzers/ and ../scripts/; this path is not part of the repo.
+docs/host-exec/research/files/2026-10-19/scratchpad/
