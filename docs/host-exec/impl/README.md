@@ -81,3 +81,5 @@ guest must see a null compare it can fold away, not a virtual call.
 **Test tiers.** Each plan ends with `unit` (Catch2, in `zilkworm.tests`), `integration`
 (fixture-driven, real mdbx in a temp dir), and `differential` (host path vs. blob path, or host
 witness vs. third-party witness) where applicable.
+
+See also `docs/host-exec/design-state-checkpoint-format.md`: the checkpoint, export and diff format draft (snap ranges, EIP-7928 lists, `.z6s` v2, the HTTP API on the diff port).

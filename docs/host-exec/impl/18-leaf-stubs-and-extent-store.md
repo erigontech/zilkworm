@@ -492,3 +492,18 @@ Not in this round: a larger page size for latency (the 16 KB store below),
 `MDBX_opt_merge_threshold_16dot16_percent`, `MDBX_opt_prefer_waf_insteadof_balance`,
 `MDBX_opt_txn_dp_initial`, and the batched catch-up commit (§9 of the
 schematics page), which is a pipeline change rather than an mdbx option.
+
+### Merged with the speed loop (2026-10-21)
+
+`host-exec-store` carries host-exec's iterations 6-9 (commit `1c555b50`):
+the shared-node-cache persist, respec round 3, the warm-queue fixes, the
+fork-choice boundary gate, the commit thread's phase counters. Two conflicts:
+the cache keys its entries by owner keccak (`encode_mem_key`, a hash-map key
+that needs no id lookup) while the store keys by owner id, so `cache_persist`
+and the cache take `kMemKeyMax`; and at shutdown the cache dump runs before
+the stub counters print. The persisted cache round-trips the schema-3 rows as
+they are (the fingerprint is what a read returns, so it is what the cache
+holds): 564,063 entries, 202 MB, dumped in 229 ms and loaded in 378 ms at
+the next start. The loop's own finding in iteration 9 -- "the commit's cost
+is the put loop", with the drain-narrowing experiments losing to the drive
+three times -- is the cost the region takes off the commit (§18.5).
