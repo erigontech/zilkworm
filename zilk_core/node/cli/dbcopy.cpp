@@ -261,6 +261,7 @@ class SlotSet {
             if (mm == MAP_FAILED) return false;
             map_ = static_cast<uint8_t*>(mm);
             taken_.assign((n_ + 7) / 8, 0);
+            claimed_.assign((n_ + 7) / 8, 0);
             return reader_->ok();
         }
         std::vector<uint32_t> idx(n_);
@@ -276,6 +277,7 @@ class SlotSet {
         mem_.clear();
         mem_.shrink_to_fit();
         taken_.assign((n_ + 7) / 8, 0);
+        claimed_.assign((n_ + 7) / 8, 0);
         return true;
     }
     //! Binary search by keccak(slot); the record, or nullptr. Random access
@@ -296,16 +298,29 @@ class SlotSet {
         }
         return nullptr;
     }
-    size_t unmatched() const noexcept {
-        size_t u = 0;
-        for (size_t i = 0; i < n_; ++i) u += ((taken_[i >> 3] >> (i & 7)) & 1) == 0;
-        return u;
+    //! A mismatching row claimed this slot: if no row pairs it cleanly, the
+    //! disagreement is an orphan (damage candidate), else a stale duplicate.
+    void claim(const uint8_t* rec) noexcept {
+        const uint8_t* base = reader_ ? map_ : sorted_.data();
+        const size_t i = static_cast<size_t>(rec - base) / kSlotRec;
+        claimed_[i >> 3] |= static_cast<uint8_t>(1u << (i & 7));
+        taken_[i >> 3] &= static_cast<uint8_t>(~(1u << (i & 7)));  // find() marked it; undo
+    }
+    //! (unpaired slots, orphan disagreements): slots no row paired cleanly,
+    //! split by whether a mismatching row claimed them.
+    std::pair<size_t, size_t> unmatched() const noexcept {
+        size_t u = 0, o = 0;
+        for (size_t i = 0; i < n_; ++i) {
+            if (((taken_[i >> 3] >> (i & 7)) & 1) != 0) continue;
+            if (((claimed_[i >> 3] >> (i & 7)) & 1) != 0) ++o; else ++u;
+        }
+        return {u, o};
     }
     size_t size() const noexcept { return n_; }
 
   private:
     std::filesystem::path tmp_, dir_;
-    std::vector<uint8_t> mem_, sorted_, taken_;
+    std::vector<uint8_t> mem_, sorted_, taken_, claimed_;
     size_t n_{0};
     std::unique_ptr<ExternalSorter> sorter_;
     std::unique_ptr<RecordReader> reader_;
@@ -332,7 +347,7 @@ struct ConvertStats {
     unsigned long long rows{0}, acct_rows{0}, stor_rows{0}, owners{0}, owners_with_addr{0},
         owners_no_account{0}, stor_leaves{0}, stubbed{0}, already_stub{0}, leaf_no_slot{0},
         slot_no_leaf{0}, repaired{0}, flat_disagrees{0}, misordered{0}, bytes_in{0}, bytes_out{0},
-        slots_loaded{0}, big_owners{0}, extent_rows{0}, extent_bytes{0}, stale_dup{0};
+        slots_loaded{0}, big_owners{0}, extent_rows{0}, extent_bytes{0}, orphans{0};
     uint64_t next_id{1};
 };
 
@@ -501,7 +516,11 @@ int convert_nodes_p(MDBX_env* se, MDBX_txn* st, MDBX_env* de, const ConvertOpts&
         if (!have_owner || std::memcmp(kb, cur_owner.bytes, 32) != 0) {
             std::memcpy(cur_owner.bytes, kb, 32);
             have_owner = true;
-            if (slots) cs.slot_no_leaf += slots->unmatched();
+            if (slots) {
+                const auto [unpaired, orphan] = slots->unmatched();
+                cs.slot_no_leaf += unpaired;
+                cs.orphans += orphan;
+            }
             slots.reset();
             cur_has_addr = false;
             if (evmc::is_zero(cur_owner)) {
@@ -610,8 +629,9 @@ int convert_nodes_p(MDBX_env* se, MDBX_txn* st, MDBX_env* de, const ConvertOpts&
                             // A row for a key whose slot rebuilds to something
                             // else: a stale row (its live leaf is elsewhere in
                             // this trie and pairs on its own) or damage. Left
-                            // in full either way.
+                            // in full either way; told apart at the owner's end.
                             ++cs.flat_disagrees;
+                            slots->claim(rec);
                         }
                     }
                     if (take) {
@@ -662,7 +682,11 @@ int convert_nodes_p(MDBX_env* se, MDBX_txn* st, MDBX_env* de, const ConvertOpts&
         }
     }
     if (rc != MDBX_NOTFOUND && rc != MDBX_SUCCESS) return die("walk nodes_p", rc);
-    if (slots) cs.slot_no_leaf += slots->unmatched();
+    if (slots) {
+        const auto [unpaired, orphan] = slots->unmatched();
+        cs.slot_no_leaf += unpaired;
+        cs.orphans += orphan;
+    }
     if (warm && rc == MDBX_SUCCESS) warm->stop();  // stopped at --limit: do not read the rest
     if (builder) {
         if (auto x = builder->finish(); !x) return die("extent builder finish", MDBX_PROBLEM);
@@ -681,13 +705,13 @@ int convert_nodes_p(MDBX_env* se, MDBX_txn* st, MDBX_env* de, const ConvertOpts&
     std::printf("table nodes_p: %llu rows -> schema 3 (%llu account-trie, %llu storage-trie), %.1f -> %.1f GB, %.0fs\n"
                 "  owners %llu (%llu with an address, %llu without an account), next id %llu\n"
                 "  storage leaves seen %llu: stubbed %llu (repaired %llu), already stubs %llu, no slot %llu, "
-                "stale duplicates %llu, flat disagrees %llu; slots without a leaf %llu; slots loaded %llu "
-                "(%llu owners external-sorted)\n"
+                "disagreeing rows %llu of which orphans (slot paired by no row) %llu; slots without a leaf %llu; "
+                "slots loaded %llu (%llu owners external-sorted)\n"
                 "  keys refiled %llu\n",
                 cs.rows, cs.acct_rows, cs.stor_rows, static_cast<double>(cs.bytes_in) / 1e9,
                 static_cast<double>(cs.bytes_out) / 1e9, secs(t0), cs.owners, cs.owners_with_addr,
                 cs.owners_no_account, static_cast<unsigned long long>(cs.next_id), cs.stor_leaves, cs.stubbed,
-                cs.repaired, cs.already_stub, cs.leaf_no_slot, cs.stale_dup, cs.flat_disagrees, cs.slot_no_leaf,
+                cs.repaired, cs.already_stub, cs.leaf_no_slot, cs.flat_disagrees, cs.orphans, cs.slot_no_leaf,
                 cs.slots_loaded, cs.big_owners, cs.misordered);
     std::fflush(stdout);
     std::error_code ec;

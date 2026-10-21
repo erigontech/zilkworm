@@ -40,7 +40,11 @@ struct OwnerReport {
     bool has_addr{false};
     uint64_t rows{0}, leaves{0}, stubs{0}, slots{0};
     uint64_t leaf_no_slot{0}, slot_no_leaf{0}, disagree{0}, stub_slot_missing{0};
-    uint64_t bad() const noexcept { return leaf_no_slot + slot_no_leaf + disagree + stub_slot_missing; }
+    //! Of `disagree`: rows whose slot another row paired cleanly (a stale
+    //! duplicate, its value since changed) vs. rows whose slot nobody paired
+    //! (an orphan: the damage candidates).
+    uint64_t stale_dup{0}, orphan{0};
+    uint64_t bad() const noexcept { return leaf_no_slot + slot_no_leaf + orphan + stub_slot_missing; }
 };
 
 }  // namespace
@@ -88,7 +92,8 @@ int main(int argc, char** argv) {
     bool ok = cur->seek(first->hashed, {});
     uint64_t owners = 0, total_rows = 0;
     std::vector<OwnerReport> bad_owners;
-    uint64_t sum_leaf_no_slot = 0, sum_slot_no_leaf = 0, sum_disagree = 0, sum_stub_missing = 0, sum_no_addr = 0;
+    uint64_t sum_leaf_no_slot = 0, sum_slot_no_leaf = 0, sum_disagree = 0, sum_stub_missing = 0, sum_no_addr = 0,
+             sum_stale_dup = 0, sum_orphan = 0;
     uint8_t synth[kLeafRlpMax];
 
     // Per owner: collect (key, kind, rlp) of leaves in key order from the trie,
@@ -123,7 +128,7 @@ int main(int argc, char** argv) {
         // and count both sides as unpaired. A slot no leaf claimed is counted
         // at the end; a slot two rows claim (a stale row and the live one)
         // is paired with whichever rebuilds to the stored RLP.
-        std::vector<uint8_t> taken(hslots.size(), 0);
+        std::vector<uint8_t> taken(hslots.size(), 0), claimed(hslots.size(), 0);
         auto find = [&](const evmc::bytes32& key) -> long {
             size_t lo = 0, hi = hslots.size();
             while (lo < hi) {
@@ -148,14 +153,23 @@ int main(int argc, char** argv) {
             if (n == lf.rlp.size() && std::memcmp(synth, lf.rlp.data(), n) == 0) {
                 taken[static_cast<size_t>(i)] = 1;
             } else {
-                ++rep.disagree;  // a stale row for a key whose live leaf is elsewhere, or damage
+                ++rep.disagree;
+                claimed[static_cast<size_t>(i)] = 1;
             }
         }
-        for (const uint8_t t : taken) rep.slot_no_leaf += t == 0;
+        for (size_t i = 0; i < hslots.size(); ++i) {
+            if (taken[i] == 0) {
+                rep.slot_no_leaf += claimed[i] == 0;
+                rep.orphan += claimed[i] != 0;
+            }
+        }
+        rep.stale_dup = rep.disagree - rep.orphan;
         sum_leaf_no_slot += rep.leaf_no_slot;
         sum_slot_no_leaf += rep.slot_no_leaf;
         sum_disagree += rep.disagree;
         sum_stub_missing += rep.stub_slot_missing;
+        sum_stale_dup += rep.stale_dup;
+        sum_orphan += rep.orphan;
         if (rep.bad() != 0) bad_owners.push_back(rep);
     };
 
@@ -213,20 +227,22 @@ int main(int argc, char** argv) {
     }
     std::sort(bad_owners.begin(), bad_owners.end(), [](const auto& a, const auto& b) { return a.bad() > b.bad(); });
     std::printf("audit: %llu owners, %llu rows, %.0fs\n"
-                "  leaf_no_slot %llu, slot_no_leaf %llu, disagree %llu, stub_slot_missing %llu, owners without address %llu, "
-                "owners with findings %zu\n",
+                "  leaf_no_slot %llu, slot_no_leaf %llu, disagree %llu (stale duplicates %llu, orphans %llu), "
+                "stub_slot_missing %llu, owners without address %llu, owners with findings %zu\n",
                 static_cast<unsigned long long>(owners), static_cast<unsigned long long>(total_rows), secs(),
                 static_cast<unsigned long long>(sum_leaf_no_slot), static_cast<unsigned long long>(sum_slot_no_leaf),
-                static_cast<unsigned long long>(sum_disagree), static_cast<unsigned long long>(sum_stub_missing),
+                static_cast<unsigned long long>(sum_disagree), static_cast<unsigned long long>(sum_stale_dup),
+                static_cast<unsigned long long>(sum_orphan), static_cast<unsigned long long>(sum_stub_missing),
                 static_cast<unsigned long long>(sum_no_addr), bad_owners.size());
     for (size_t i = 0; i < bad_owners.size() && i < top; ++i) {
         const auto& b = bad_owners[i];
-        std::printf("  id %llu %s rows %llu leaves %llu slots %llu: leaf_no_slot %llu slot_no_leaf %llu disagree %llu stub_slot_missing %llu\n",
+        std::printf("  id %llu %s rows %llu leaves %llu slots %llu: leaf_no_slot %llu slot_no_leaf %llu stale_dup %llu "
+                    "orphan %llu stub_slot_missing %llu\n",
                     static_cast<unsigned long long>(b.id), silkworm::to_hex(ByteView{b.addr.bytes, 20}).c_str(),
                     static_cast<unsigned long long>(b.rows), static_cast<unsigned long long>(b.leaves),
                     static_cast<unsigned long long>(b.slots), static_cast<unsigned long long>(b.leaf_no_slot),
-                    static_cast<unsigned long long>(b.slot_no_leaf), static_cast<unsigned long long>(b.disagree),
-                    static_cast<unsigned long long>(b.stub_slot_missing));
+                    static_cast<unsigned long long>(b.slot_no_leaf), static_cast<unsigned long long>(b.stale_dup),
+                    static_cast<unsigned long long>(b.orphan), static_cast<unsigned long long>(b.stub_slot_missing));
     }
     return 0;
 }

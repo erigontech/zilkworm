@@ -500,9 +500,19 @@ load, the audit's idle-priority scan):
 | 4 KB pages, region (control, same hour) | 165 / 403 / 610 | 117 / 256 / 428 | 38 / 76 / 167 | 18 / 52 / 94 | 8 / 12 / 15 |
 
 Five times the commit wait: every copy-on-write page the put loop dirties is
-four times larger, the ~2.7 k pages a block touches become ~44 MB of writes
-instead of ~11, and the one B-tree level saved on the descent does not show
-in the read figures at all. 16 KB pages are out.
+four times larger (by the model: the ~2.7 k pages a block touches would be
+~44 MB of writes instead of ~11), and the one B-tree level saved on the
+descent does not show in the read figures at all. 16 KB pages are out. The
+16 KB p90/p99 include a delivery burst (Lighthouse re-sent the payloads it
+had held while the node was SYNCING; `arrival_lag` p90 was 64 s), so the
+p50 is the figure to quote.
+
+Flag sets differ across the rounds: the three mdbx-flag runs and the first
+baseline ran without `--cache-persist` and at the default node cache; every
+run from the merge on (including the 16 KB pair and its control) carried
+`--cache-persist` and `--node-cache-mb 2048`, and all of them
+`--verify-stub-reads`. A quiet-disk control of the merged binary with and
+without `--verify-stub-reads` is the comparison still owed.
 
 Not in this round:
 `MDBX_opt_merge_threshold_16dot16_percent`, `MDBX_opt_prefer_waf_insteadof_balance`,
