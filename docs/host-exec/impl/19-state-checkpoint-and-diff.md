@@ -499,6 +499,26 @@ A preimage page is two orders cheaper than a range of the same leaf count: one r
 read per node and no flat-row reads. The recorded per-block list is ~30 % larger than
 the journal-derived one it replaced (reads and per-transaction entries).
 
+**The recorder's cost, A/B on the same evening** (`--no-bal` then the default, 120 live
+blocks each, the audit's reader gone for the second run and for the last half of the
+first; p50 ms):
+
+| | recorder off | recorder on |
+|---|---|---|
+| commit wait | 185 | 223 |
+| put loop (`commit_block`) | 126 | 139 |
+| mdbx commit | 53 | 55 |
+| row work on its own thread (`us.bal`) | - | 2.0 |
+| pipeline | 149 | 151 |
+
+So the recorder adds ~2 ms of off-thread work and ~13 ms to the put loop (six 32 KB
+chunks and the journal-side prune), ~40 ms to the commit wait at p50. Both runs sit far
+above the morning's 90 ms quiet-disk control with the same flags minus the recorder;
+the difference is not isolated here. The leading candidate is the page cache: the
+audit's pass over 2.27 B rows and its 11 GB mapped slot file had just evicted the
+node's working set, and the put loop copy-on-writes pages the prefetch no longer finds
+warm. A rerun after a few hours of steady running is what settles it.
+
 A cold 512 KB range costs about 1.3 s: ~7,000 leaves, each a stub whose flat row is
 read to rebuild the leaf RLP, on a page cache the node's own working set owns. The
 envelope's block (`u64` first) was the pinned head, 26,239,954, two blocks past the
