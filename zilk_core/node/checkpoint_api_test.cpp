@@ -34,6 +34,8 @@
 #include <zilk_core/node/bal.hpp>
 #include <zilk_core/node/checkpoint.hpp>
 #include <zilk_core/node/diff_api.hpp>
+#include <zilk_core/node/leaf_stub.hpp>
+#include <zilk_core/node/preimage_walk.hpp>
 #include <zilk_core/node/trie_builder.hpp>
 #include <zilk_core/node/trie_test_util.hpp>
 #include <zilk_core/node/z6s.hpp>
@@ -153,7 +155,11 @@ silkworm::BlockHeader header_of(uint64_t number, const evmc::bytes32& state_root
 }
 
 //! A store at block 1 holding `w` with its trie built the way the importer
-//! builds one (BulkTrieBuilder, full leaf RLP), and the API over it.
+//! builds one (BulkTrieBuilder through put_node_at with the preimages, so
+//! every leaf is a stub, storage leaves included), and the API over it.
+//! `full_leaves` > 0 withholds the preimage of that many accounts (the last
+//! ones in address order), so their leaves are written in full: what a
+//! store without a preimage holds, and what the preimage walk must count.
 struct Store {
     Temp tmp{"store"};
     std::unique_ptr<HostDb> db;
@@ -161,11 +167,18 @@ struct Store {
     evmc::bytes32 root{};
     evmc::bytes32 hash1{};
     std::unique_ptr<DiffApi> api;
+    std::vector<evmc::bytes32> full_leaf_keys;  //!< keccak(address) of the accounts written in full
 
-    explicit Store(DiffApiConfig cfg = {}) {
+    explicit Store(DiffApiConfig cfg = {}, size_t full_leaves = 0) {
         HostDb::Options o{};
         o.map_size = 256ull << 20;
         o.retention = 8;
+        o.stub_storage_leaves = true;  // slot preimages exist only in storage stubs
+        // Every synthesized leaf is checked against its stored hash. After
+        // commit_next the mover's flat row has moved on while its stub has
+        // not (the trie is not folded), so a range reaching that leaf stops
+        // short; the tests that commit read only the envelope's block.
+        o.verify_stub_reads = true;
         auto opened = HostDb::open(tmp.dir / "state.mdbx", o);
         REQUIRE(opened.has_value());
         db = std::move(*opened);
@@ -173,8 +186,15 @@ struct Store {
 
         auto txn = db->begin_write();
         REQUIRE(txn.has_value());
+        // Two maps, as the import keeps them: the storage one is cleared after
+        // every trie, the account one lives until the account trie is built.
+        PreimageMap pre, acct_pre;
+        auto writer = [&](const evmc::bytes32& o2, std::span<const uint8_t> p, const evmc::bytes32& h, ByteView rlp) {
+            return db->put_node_at(*txn, o2, p, h, rlp, evmc::is_zero(o2) ? acct_pre : pre).has_value();
+        };
         // Storage tries and flat rows first; the account trie needs the storage roots.
         std::vector<std::pair<evmc::bytes32, Bytes>> leaves;
+        size_t index = 0;
         for (const auto& [addr, a] : w) {
             evmc::bytes32 sroot = silkworm::kEmptyRoot;
             if (!a.slots.empty()) {
@@ -182,15 +202,23 @@ struct Store {
                 std::vector<std::pair<evmc::bytes32, Bytes>> sl;
                 for (const auto& [slot, val] : a.slots) {
                     REQUIRE(db->put_storage(*txn, addr, slot, val).has_value());
+                    pre.add_slot(kec_addr(addr), slot);
                     sl.emplace_back(kec(ByteView{slot.bytes, 32}), slot_rlp(val));
                 }
                 std::sort(sl.begin(), sl.end(), [](const auto& x, const auto& y) { return less32(x.first, y.first); });
-                BulkTrieBuilder b{*db, *txn, kec_addr(addr)};
+                BulkTrieBuilder b{writer, kec_addr(addr)};
                 for (const auto& [k, v] : sl) b.add_leaf(k, ByteView{v});
                 auto r = b.finish();
                 REQUIRE(r.has_value());
                 sroot = *r;
+                pre.clear();
             }
+            if (index + full_leaves < w.size()) {
+                acct_pre.add_account(addr);
+            } else {
+                full_leaf_keys.push_back(kec_addr(addr));
+            }
+            ++index;
             AccountRow row{};
             row.nonce = a.nonce;
             row.balance = a.balance;
@@ -204,12 +232,14 @@ struct Store {
         }
         std::sort(leaves.begin(), leaves.end(), [](const auto& x, const auto& y) { return less32(x.first, y.first); });
         {
-            BulkTrieBuilder b{*db, *txn, evmc::bytes32{}};
+            BulkTrieBuilder b{writer, evmc::bytes32{}};
             for (const auto& [k, v] : leaves) b.add_leaf(k, ByteView{v});
             auto r = b.finish();
             REQUIRE(r.has_value());
             root = *r;
         }
+        // The builder stubbed exactly the leaves it had a preimage for.
+        CHECK(db->stub_stats().leaves_full_no_preimage == full_leaves);
         const auto h = header_of(1, root, evmc::bytes32{});
         hash1 = h.hash();
         Bytes hrlp;
@@ -382,6 +412,11 @@ TEST_CASE("GET /checkpoint/accounts pages the account trie in key order under on
     CHECK(pages > 1);
     CHECK(seen == expected);  // every account once, ascending, no overlap between pages
     CHECK(s.api->pinned_block() == 1);
+    // Every leaf is a stub, so every proof above was built from synthesized
+    // leaf RLP: a synth that differs from the builder's encoding shows here
+    // by name, not as a proof rejection.
+    CHECK(s.db->stub_stats().stub_hash_bad == 0);
+    CHECK(s.db->stub_stats().stub_reads > 0);
 
     // from=0 and the bare/0x spellings name the first key; a key past the last leaf is an empty, complete range.
     CHECK(range_of(*s.api->get("/checkpoint/accounts?from=0"), false).range.leaves.front().key == expected.front());
@@ -430,7 +465,196 @@ TEST_CASE("GET /checkpoint/storage serves one contract's slots, and /code the by
     CHECK_FALSE(s.api->get("/checkpoint/code?hash=" + hex(be32(12345))).has_value());  // unknown: 404
 }
 
-TEST_CASE("GET /checkpoint/preimages pages the owners index by id", "[node][checkpoint][api]") {
+namespace {
+
+//! One preimage page, decoded:
+//!   u64 block ‖ state_root[32] ‖ u64 reserved(0) ‖ next_key[32] ‖ u8 complete ‖ u32 n
+//!   ‖ n × (keccak[32] ‖ preimage[rec - 32]) ‖ u32 no_preimage
+struct PreimagePageReply {
+    uint64_t block{0};
+    evmc::bytes32 root{};
+    evmc::bytes32 next{};
+    bool complete{false};
+    std::vector<std::pair<evmc::bytes32, Bytes>> records;
+    uint32_t no_preimage{0};
+};
+PreimagePageReply preimage_page_of(const std::optional<GetReply>& reply, size_t rec) {
+    REQUIRE(reply.has_value());
+    REQUIRE(reply->status == 200);
+    REQUIRE(reply->content_type == "application/octet-stream");
+    const auto b = bytes_of(reply->body);
+    REQUIRE(b.size() >= 89);
+    PreimagePageReply out;
+    out.block = z6s::get_u64_le(b.data());
+    std::memcpy(out.root.bytes, b.data() + 8, 32);
+    CHECK(z6s::get_u64_le(b.data() + 40) == 0);  // reserved
+    std::memcpy(out.next.bytes, b.data() + 48, 32);
+    REQUIRE((b[80] == 0 || b[80] == 1));
+    out.complete = b[80] == 1;
+    const uint32_t n = z6s::get_u32_le(b.data() + 81);
+    REQUIRE(b.size() == 89 + static_cast<size_t>(n) * rec);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint8_t* r = b.data() + 85 + i * rec;
+        evmc::bytes32 h{};
+        std::memcpy(h.bytes, r, 32);
+        out.records.emplace_back(h, Bytes{r + 32, r + rec});
+    }
+    out.no_preimage = z6s::get_u32_le(b.data() + 85 + n * rec);
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("GET /checkpoint/preimages?kind=addr pages the account trie's preimages in keccak order",
+          "[node][checkpoint][api]") {
+    Store s;
+    const auto expected = s.hashed_keys();
+
+    std::vector<evmc::bytes32> seen;
+    evmc::bytes32 from{};
+    size_t pages = 0;
+    for (;;) {
+        const auto page = preimage_page_of(s.api->get("/checkpoint/preimages?kind=addr&from=" + hex_bare(from) + "&limit=3"), 52);
+        CHECK(page.block == 1);
+        CHECK(page.root == s.root);
+        CHECK(page.no_preimage == 0);  // every leaf of the fixture is a stub
+        CHECK((page.records.size() == 3 || page.complete));
+        for (const auto& [h, pre] : page.records) {
+            REQUIRE(pre.size() == 20);
+            evmc::address a{};
+            std::memcpy(a.bytes, pre.data(), 20);
+            CHECK(kec_addr(a) == h);  // the record is a real preimage
+            if (!seen.empty()) CHECK(less32(seen.back(), h));  // ascending within and across pages
+            CHECK_FALSE(less32(h, from));
+            seen.push_back(h);
+        }
+        ++pages;
+        if (page.complete) break;
+        // `next` is what the client continues from: the key after the last leaf visited.
+        REQUIRE(less32(page.records.back().first, page.next));
+        from = page.next;
+        REQUIRE(pages < 100);
+    }
+    CHECK(pages > 1);
+    CHECK(seen == expected);  // every account once, ascending, no overlap between pages
+    CHECK(s.api->pinned_block() == 1);
+
+    // The default limit takes the whole fixture in one complete page; `from`
+    // at a key starts there; the spellings of zero all name the first key.
+    const auto all = preimage_page_of(s.api->get("/checkpoint/preimages?kind=addr"), 52);
+    CHECK(all.complete);
+    CHECK(all.records.size() == expected.size());
+    const auto mid = preimage_page_of(s.api->get("/checkpoint/preimages?kind=addr&from=" + hex(expected[7]) + "&limit=1"), 52);
+    REQUIRE(mid.records.size() == 1);
+    CHECK(mid.records[0].first == expected[7]);
+    CHECK_FALSE(mid.complete);
+    CHECK(mid.next == next_key(expected[7]));
+    CHECK(preimage_page_of(s.api->get("/checkpoint/preimages?from=0x0&limit=1"), 52).records[0].first == expected.front());
+    // A `from` past the last leaf is an empty, complete page; so is the key after it.
+    const auto past = preimage_page_of(s.api->get("/checkpoint/preimages?kind=addr&from=0x" + std::string(64, 'f')), 52);
+    CHECK(past.records.empty());
+    CHECK(past.complete);
+    CHECK(past.no_preimage == 0);
+    const auto after = preimage_page_of(s.api->get("/checkpoint/preimages?kind=addr&from=" + hex(next_key(expected.back()))), 52);
+    CHECK(after.records.empty());
+    CHECK(after.complete);
+    // A limit that lands exactly on the last leaf: not complete yet, and the
+    // page after it is empty and complete.
+    const auto exact = preimage_page_of(s.api->get("/checkpoint/preimages?kind=addr&from=" + hex(expected.back()) + "&limit=1"), 52);
+    REQUIRE(exact.records.size() == 1);
+    CHECK_FALSE(exact.complete);
+    CHECK(preimage_page_of(s.api->get("/checkpoint/preimages?kind=addr&from=" + hex(exact.next)), 52).complete);
+}
+
+TEST_CASE("GET /checkpoint/preimages?kind=slot pages one contract's slot preimages", "[node][checkpoint][api]") {
+    Store s;
+    const auto& c = s.contract();
+    const auto& acct = s.w.at(c);
+    std::set<std::string> want;
+    for (const auto& [slot, val] : acct.slots) want.insert(hex_bare(kec(ByteView{slot.bytes, 32})));
+
+    std::set<std::string> got;
+    evmc::bytes32 from{}, last{};
+    size_t pages = 0;
+    for (;;) {
+        const auto page = preimage_page_of(
+            s.api->get("/checkpoint/preimages?kind=slot&account=" + hex(kec_addr(c)) + "&from=" + hex(from) + "&limit=2"), 64);
+        CHECK(page.block == 1);
+        CHECK(page.no_preimage == 0);
+        for (const auto& [h, pre] : page.records) {
+            REQUIRE(pre.size() == 32);
+            CHECK(kec(ByteView{pre.data(), 32}) == h);  // keccak(slot) is the key
+            evmc::bytes32 slot{};
+            std::memcpy(slot.bytes, pre.data(), 32);
+            CHECK(acct.slots.count(slot) == 1);
+            if (!got.empty()) CHECK(less32(last, h));
+            last = h;
+            got.insert(hex_bare(h));
+        }
+        ++pages;
+        if (page.complete) break;
+        from = page.next;
+        REQUIRE(pages < 100);
+    }
+    CHECK(got == want);
+    CHECK(pages > 1);
+
+    // An account without a storage trie (an EOA, or one the store never
+    // wrote) is an empty, complete page, as /checkpoint/storage answers it.
+    const evmc::address* eoa = nullptr;
+    for (const auto& [addr, a] : s.w) {
+        if (a.slots.empty()) { eoa = &addr; break; }
+    }
+    REQUIRE(eoa != nullptr);
+    const auto none = preimage_page_of(s.api->get("/checkpoint/preimages?kind=slot&account=" + hex(kec_addr(*eoa))), 64);
+    CHECK(none.records.empty());
+    CHECK(none.complete);
+    const auto unknown = preimage_page_of(s.api->get("/checkpoint/preimages?kind=slot&account=" + hex(be32(77))), 64);
+    CHECK(unknown.records.empty());
+    CHECK(unknown.complete);
+}
+
+TEST_CASE("a leaf written in full is counted as no_preimage by the walk and the route", "[node][checkpoint][api]") {
+    Store s{{}, 1};
+    REQUIRE(s.full_leaf_keys.size() == 1);
+    const auto& missing = s.full_leaf_keys.front();
+    auto expected = s.hashed_keys();
+    expected.erase(std::find(expected.begin(), expected.end(), missing));
+
+    // The walker itself: the key is reported, the record is not there.
+    auto txn = s.db->begin_read();
+    REQUIRE(txn.has_value());
+    const auto page = walk_preimages(*s.db, *txn, evmc::bytes32{}, evmc::bytes32{}, 1000);
+    REQUIRE(page.has_value());
+    CHECK(page->complete);
+    CHECK(page->no_preimage == 1);
+    REQUIRE(page->no_preimage_keys.size() == 1);
+    CHECK(page->no_preimage_keys[0] == missing);
+    CHECK(page->stopped_at.empty());
+    REQUIRE(page->records.size() == expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) CHECK(page->records[i].keccak == expected[i]);
+    // A full leaf counts toward the limit, so a page that lands on it moves past it.
+    const auto one = walk_preimages(*s.db, *txn, evmc::bytes32{}, missing, 1);
+    REQUIRE(one.has_value());
+    CHECK(one->records.empty());
+    CHECK(one->no_preimage == 1);
+    CHECK_FALSE(one->complete);
+    CHECK(one->next == next_key(missing));
+    txn->abort();
+
+    // Over HTTP: the trailing count says the page is not the whole truth.
+    const auto all = preimage_page_of(s.api->get("/checkpoint/preimages?kind=addr"), 52);
+    CHECK(all.complete);
+    CHECK(all.no_preimage == 1);
+    CHECK(all.records.size() == expected.size());
+    // And the ranges still read the mixed trie: stubs rebuilt, the full leaf as it is.
+    const auto r = range_of(*s.api->get("/checkpoint/accounts?from=0"), false);
+    CHECK(r.range.complete);
+    CHECK(checkpoint::check_range(r.range, s.root, false).ok);
+}
+
+TEST_CASE("GET /checkpoint/preimages?kind=owner pages the owners index by id, and bad params are 400",
+          "[node][checkpoint][api]") {
     Store s;
     std::set<std::string> want;
     for (const auto& [addr, a] : s.w) {
@@ -438,11 +662,12 @@ TEST_CASE("GET /checkpoint/preimages pages the owners index by id", "[node][chec
     }
     REQUIRE_FALSE(want.empty());
 
+    // The by-id form keeps its own envelope:
     // u64 block ‖ root[32] ‖ u64 next ‖ u8 complete ‖ u32 n ‖ n × (keccak[32] ‖ addr[20])
     std::set<std::string> got;
     uint64_t from = 1;
     for (int guard = 0; guard < 50; ++guard) {
-        const auto r = s.api->get("/checkpoint/preimages?kind=addr&from=" + std::to_string(from) + "&limit=2");
+        const auto r = s.api->get("/checkpoint/preimages?kind=owner&from=" + std::to_string(from) + "&limit=2");
         REQUIRE(r.has_value());
         REQUIRE(r->status == 200);
         const auto b = bytes_of(r->body);
@@ -467,17 +692,23 @@ TEST_CASE("GET /checkpoint/preimages pages the owners index by id", "[node][chec
         from = next;
     }
     CHECK(got == want);
+    // The 32-byte spelling of an id is accepted when its value fits.
+    CHECK(status_of(s.api->get("/checkpoint/preimages?kind=owner&from=0x" + std::string(63, '0') + "1")) == 200);
+    CHECK(status_of(s.api->get("/checkpoint/preimages?kind=owner&from=zz")) == 400);
 
-    // The 32-byte spelling of `from` is accepted when its value fits.
-    const auto h32 = s.api->get("/checkpoint/preimages?from=0x" + std::string(63, '0') + "1");
-    REQUIRE(h32.has_value());
-    CHECK(h32->status == 200);
-
-    const auto slot = s.api->get("/checkpoint/preimages?kind=slot&from=0");
-    REQUIRE(slot.has_value());
-    CHECK(slot->status == 501);
     CHECK(status_of(s.api->get("/checkpoint/preimages?kind=nope")) == 400);
     CHECK(status_of(s.api->get("/checkpoint/preimages?limit=0")) == 400);
+    CHECK(status_of(s.api->get("/checkpoint/preimages?limit=x")) == 400);
+    CHECK(status_of(s.api->get("/checkpoint/preimages?kind=addr&from=zz")) == 400);
+    CHECK(status_of(s.api->get("/checkpoint/preimages?kind=addr&from=0x" + std::string(65, '0'))) == 400);
+    CHECK(status_of(s.api->get("/checkpoint/preimages?kind=slot")) == 400);  // account: required
+    CHECK(status_of(s.api->get("/checkpoint/preimages?kind=slot&account=0")) == 400);
+    CHECK(status_of(s.api->get("/checkpoint/preimages?kind=slot&account=zz")) == 400);
+    CHECK(status_of(s.api->get("/checkpoint/preimages?kind=slot&account=12&from=q")) == 400);
+    const auto bad = s.api->get("/checkpoint/preimages?kind=slot");
+    REQUIRE(bad.has_value());
+    CHECK(bad->content_type == "application/json");
+    CHECK(json::parse(bad->body).contains("error"));
 }
 
 TEST_CASE("GET /diff serves a BALX naming what the range touched, and /diff/block one block's list",

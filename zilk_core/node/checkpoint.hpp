@@ -15,10 +15,13 @@
 //                 ‖ u16 n_proof ‖ n_proof × { u16 len ‖ node_rlp } ‖ u8 complete
 //
 // Leaves are in ascending key order. The proof is the trie rows on the path
-// from the root to the first leaf and to the last one (deduplicated, root
-// first), exactly what a snap peer sends; `complete` = 1 says the range runs
-// to the end of the trie. A producer with no trie (a flat-only dump) writes
-// no proof nodes and sets z6s::kFlagUnproven in the header.
+// from the root to the first leaf and to the last one, plus the rows the walk
+// read while descending along `from` (the requested start key: where it
+// diverges from the first leaf's path, they show nothing lies between the
+// two), deduplicated, root first -- what a snap peer sends for its origin
+// and last keys; `complete` = 1 says the range runs to the end of the trie.
+// A producer with no trie (a flat-only dump) writes no proof nodes and sets
+// z6s::kFlagUnproven in the header.
 //
 // Ranges come from an in-order walk of the path-keyed trie (unit 17/18): the
 // leaves of a trie in path order are in keccak order, which is what makes
@@ -81,16 +84,46 @@ struct ProofCheck {
     std::string why;  //!< empty when ok
 };
 
-//! What the importer can check per range without rebuilding it: the proof
-//! chains from a node hashing to `root` down to the first leaf and to the last,
-//! every row hashing to the reference its parent holds; the leaves are strictly
-//! ascending; the first and last leaf are the ones the proof reaches. An
-//! unproven range (no proof nodes) passes only when `allow_unproven`.
+//! The cheap check, O(depth): the proof chains from a node hashing to `root`
+//! down to the first leaf and to the last, every row hashing to the reference
+//! its parent holds; the leaves are strictly ascending; the first and last
+//! leaf are the ones the proof reaches. An unproven range (no proof nodes)
+//! passes only when `allow_unproven`.
 //!
-//! This does NOT prove the range has no gaps: completeness is what the root
-//! recomputed after the import establishes (import_checkpoint), as it does for
-//! a plain dump today. A full snap-style range reconstruction is a later item.
+//! This does NOT prove anything about the leaves between the boundaries, nor
+//! that the trie ends where `complete` says: a dropped, altered or invented
+//! interior leaf passes. verify_range is the check that proves those; this
+//! one is for a consumer that will recompute the root anyway and wants to
+//! reject a wrong page before buffering it.
 ProofCheck check_range(const Range&, const evmc::bytes32& root, bool allow_unproven);
+
+//! The full check, O(leaves): the range is rebuilt as geth's
+//! trie.VerifyRangeProof rebuilds it. The proof nodes are followed from the
+//! root along the first and the last leaf's keys; every sibling reference
+//! left of the first path and right of the last path -- the subtrees OUTSIDE
+//! the range, as 32-byte hashes or embedded nodes -- is kept, every leaf of
+//! the range is inserted by its key, and the trie that results must hash to
+//! `root`. Since every interior node is recomputed from the leaves, a leaf
+//! missing, altered or invented anywhere inside the range changes the root.
+//!
+//! Proves, given `root`:
+//!  - the leaves are exactly the trie's leaves with keys in [first, last];
+//!  - with `complete`, that no key lies right of the last leaf (the last
+//!    path's branches hold no child beyond it);
+//!  - with `from` (the key the range was requested at, which the importer
+//!    knows: 0, then the previous range's last key + 1), that no key lies in
+//!    [from, first), and for an empty range that no key >= from exists at
+//!    all -- the absence case, proven from the rows the walk read along
+//!    `from`. Without `from` an empty range proves only which root it was
+//!    read from, and a non-empty one says nothing about what precedes it.
+//!
+//! A range that is the whole trie needs no proof beyond the root: its leaves
+//! alone must hash to `root`, and do. An unproven range (no proof nodes) is
+//! rejected unless it is such a whole trie or the empty trie; the importer
+//! decides for itself what to do with an unproven file (check_range).
+//!
+//! The reason for a rejection is in `why`, naming the leaf, depth or key.
+ProofCheck verify_range(const Range&, const evmc::bytes32& root, const evmc::bytes32* from = nullptr);
 
 struct ExportOptions {
     std::filesystem::path out;
@@ -133,6 +166,16 @@ struct ImportOptions {
     size_t txn_batch_rows{2'000'000};
     //! Refuse a file whose ranges carry no proofs.
     bool require_proofs{false};
+    //! Build the extent region for the account trie (extent_store.hpp) as
+    //! the trie is rebuilt: rows at depth >= extent_k go to a region built
+    //! in bulk under `extent_dir`, the crown above stays in nodes_p, and the
+    //! meta records extent_k, exactly what `z6m_dbcopy --to-schema 3
+    //! --extent-dir` produces. The HostDb must have been opened WITHOUT
+    //! Options::extent_dir (it would route the same rows a second time,
+    //! through the write-ahead log); the imported store is then opened with
+    //! it. Empty: the whole trie goes to nodes_p.
+    std::filesystem::path extent_dir;
+    uint8_t extent_k{5};
 };
 
 struct ImportReport {
@@ -144,16 +187,20 @@ struct ImportReport {
     uint64_t accounts{0}, slots{0}, codes{0}, code_bytes{0}, headers{0};
     uint64_t ranges_checked{0};
     uint64_t preimages_addr{0}, preimages_slot{0};
-    uint64_t node_rows{0};
+    uint64_t node_rows{0};    //!< trie rows written, nodes_p and region together
+    uint64_t extent_rows{0};  //!< of which went to the extent region
     bool root_ok{false};
     double seconds{0};
 };
 
 //! Load a checkpoint into an empty database: verify the section checksums and
-//! every range's proof (check_range), load codes and preimages, rebuild the
-//! flat tables and the whole trie from the ranges, and refuse to finish unless
-//! the recomputed root is the header's. Writes a schema-3 store with storage
-//! stubs; the region is not built here (z6m_dbcopy --extent-dir does that).
+//! every range by reconstruction (verify_range, each range at the key that
+//! follows the previous one; check_range only for an unproven file the caller
+//! allows), load codes and preimages, rebuild the flat tables and the whole
+//! trie from the ranges, and refuse to finish unless the recomputed root is
+//! the header's -- the per-range proofs cover each range, the recomputed
+//! root covers their sum. Writes a schema-3 store with storage stubs, and
+//! with ImportOptions::extent_dir the account trie's extent region too.
 Result<ImportReport> import_checkpoint(HostDb&, const ImportOptions&);
 
 }  // namespace zilkworm::host::checkpoint

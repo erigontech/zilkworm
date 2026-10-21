@@ -451,6 +451,9 @@ uint64_t ExecutionProcessor::available_gas() const noexcept {
 }
 
 void ExecutionProcessor::apply_state_diff(const evmone::state::StateDiff& diff) {
+#ifdef HOST_EXEC
+    if (observer_ != nullptr) observer_->on_state_diff(access_index_, diff);  // before: the state is as of just before
+#endif
     direct_.apply_state_diff(diff);
 }
 
@@ -508,6 +511,9 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
 
     // Block-start system calls (EIP-4788 beacon roots, EIP-2935 history storage)
     {
+#ifdef HOST_EXEC
+        access_index_ = 0;
+#endif
         ActiveStateView state_view{direct_};
         BlockHashes block_hashes{*this};
         auto diff = evmone::state::system_call_block_start(
@@ -558,6 +564,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         }
 #ifdef HOST_EXEC
         lap.mark(SerialStats::kValidate);
+        access_index_ = static_cast<uint32_t>(tx_index) + 1;
         TxCapture* spec = reuse_ == nullptr ? nullptr
                           : reuse_->pipelined ? reuse_->await(tx_index, std::chrono::milliseconds(50))
                                               : reuse_->ready(tx_index);
@@ -667,6 +674,9 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
 #endif
 
     direct_.clear_touched();
+#ifdef HOST_EXEC
+    access_index_ = static_cast<uint32_t>(block_.transactions.size()) + 1;  // the post-execution work
+#endif
 
     // EIP-7928: the withdrawals and the block-end system calls share the last index.
     const auto post_block_index = static_cast<uint32_t>(block_.transactions.size() + 1);
@@ -733,6 +743,9 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
     if (rev >= EVMC_SPURIOUS_DRAGON) {
         direct_.destruct_dead_among(direct_.touched());
     }
+#ifdef HOST_EXEC
+    if (observer_ != nullptr) observer_->on_finalized(access_index_);  // the withdrawals are in the state now
+#endif
 
     const auto& header{block_.header};
 

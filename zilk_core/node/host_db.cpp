@@ -486,6 +486,7 @@ Result<void> HostDb::open_dbis() {
     if (rc == MDBX_SUCCESS) rc = dbi("hash2num", MDBX_DB_DEFAULTS, hash2num_);
     if (rc == MDBX_SUCCESS) rc = dbi_opt("undo", MDBX_DB_DEFAULTS, undo_);
     if (rc == MDBX_SUCCESS) rc = dbi_opt("witness", MDBX_DB_DEFAULTS, witness_);
+    if (rc == MDBX_SUCCESS) rc = dbi_opt("bal", MDBX_DB_DEFAULTS, bal_);
     if (rc == MDBX_SUCCESS) rc = dbi_opt("gc", MDBX_DUPSORT, gc_);
     if (rc == MDBX_SUCCESS) rc = dbi("meta", MDBX_DB_DEFAULTS, meta_);
     if (rc != MDBX_SUCCESS) {
@@ -763,6 +764,35 @@ std::optional<Bytes> HostDb::get_witness(const Txn& t, uint64_t n) const {
     if (mdbx_get(t.raw(), witness_, &k, &v) != MDBX_SUCCESS) return std::nullopt;
     const ByteView vv = view(v);
     return Bytes{vv.data(), vv.size()};
+}
+
+std::optional<Bytes> HostDb::get_bal(const Txn& t, uint64_t n) const {
+    if (bal_ == 0) return std::nullopt;
+    uint8_t kb[8];
+    put_be64(n, kb);
+    MDBX_val k = val(kb, 8), v{};
+    if (mdbx_get(t.raw(), bal_, &k, &v) != MDBX_SUCCESS) return std::nullopt;
+    const ByteView vv = view(v);
+    return Bytes{vv.data(), vv.size()};
+}
+
+Result<void> HostDb::put_bal(Txn& t, uint64_t n, ByteView row) {
+    if (bal_ == 0) return std::unexpected(Error::kDbIo);  // a read-only open of an older store
+    uint8_t kb[8];
+    put_be64(n, kb);
+    MDBX_val k = val(kb, 8), v = val(row);
+    if (int rc = mdbx_put(t.raw(), bal_, &k, &v, MDBX_UPSERT); rc != MDBX_SUCCESS) {
+        return std::unexpected(map_err(rc));
+    }
+    return {};
+}
+
+void HostDb::del_bal(Txn& t, uint64_t n) {
+    if (bal_ == 0) return;
+    uint8_t kb[8];
+    put_be64(n, kb);
+    MDBX_val k = val(kb, 8);
+    mdbx_del(t.raw(), bal_, &k, nullptr);
 }
 
 Meta HostDb::get_meta(const Txn& t) const {
@@ -1724,7 +1754,7 @@ std::vector<std::pair<std::string, HostDb::TableStat>> HostDb::table_stats(const
         {"owners_rev", owners_rev_},
         {"headers", headers_},
         {"canonical", canonical_}, {"hash2num", hash2num_}, {"undo", undo_}, {"bodies", bodies_},
-        {"witness", witness_},   {"gc", gc_},               {"meta", meta_},
+        {"witness", witness_},   {"bal", bal_},             {"gc", gc_},               {"meta", meta_},
     };
     std::vector<std::pair<std::string, TableStat>> out;
     for (const auto& [name, dbi] : tables) {
@@ -1974,6 +2004,9 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
             return std::unexpected(map_err(rc));
         }
     }
+    if (!s.bal.empty()) {
+        if (auto r = put_bal(t, s.number, ByteView{s.bal}); !r) return r;
+    }
 
     // Prune the retention windows. headers stay: BLOCKHASH reaches back 256 and
     // the witness ancestors need them.
@@ -1993,6 +2026,7 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
         }
         del_undo(t, drop);
         mdbx_del(t.raw(), witness_, &k, nullptr);
+        del_bal(t, drop);  // the same window as the journal: a list is served while its block can be unwound
     }
 
     Meta m = before;
@@ -2124,6 +2158,7 @@ Result<void> HostDb::unwind_to(Txn& t, uint64_t target) {
         }
         del_undo(t, n);
         mdbx_del(t.raw(), witness_, &k, nullptr);
+        del_bal(t, n);  // the list of a block that is no longer canonical must not be served for its number
         mdbx_del(t.raw(), headers_, &k, nullptr);
         mdbx_del(t.raw(), canonical_, &k, nullptr);
         // The hash-keyed `nodes` table is deliberately untouched -- see the

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <span>
@@ -18,6 +19,7 @@
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/node/bal.hpp>
 #include <zilk_core/node/checkpoint.hpp>
+#include <zilk_core/node/preimage_walk.hpp>
 #include <zilk_core/node/z6s.hpp>
 #include <zilk_core/print.hpp>
 
@@ -48,7 +50,7 @@ namespace {
     }
 
     //! Decimal, or 0x-prefixed hex. Leading zeros are fine, so a 32-byte hex
-    //! value whose number fits parses too (the preimage route's `from`).
+    //! value whose number fits parses too (`kind=owner`'s `from`).
     std::optional<uint64_t> parse_u64(std::string_view s) {
         const bool pfx = s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
         if (s.empty() || (pfx && s.size() == 2)) return std::nullopt;
@@ -761,26 +763,81 @@ std::optional<GetReply> DiffApi::get_code(std::string_view query) {
 std::optional<GetReply> DiffApi::get_preimages(std::string_view query) {
     const Query qs = parse_query(query);
     const std::string_view kind = qs.arg("kind").value_or("addr");
-    if (kind == "slot") {
-        // Slot preimages live in storage leaf stubs, which the node writes only
-        // with stub_storage_leaves (off by default) and which nothing exposes
-        // in a seekable order. Said plainly rather than answered with nothing.
-        return error_reply(501, "kind=slot: no seekable source of slot preimages on this node");
-    }
-    if (kind != "addr") return error_reply(400, "kind: addr or slot");
-    const auto from = parse_u64(qs.arg("from").value_or("1"));
-    if (!from) return error_reply(400, "from: expected an owner id (decimal or hex)");
     std::optional<uint64_t> limit = cfg_.preimage_page;
     if (const auto l = qs.arg("limit")) limit = parse_u64(*l);
     if (!limit || *limit == 0) return error_reply(400, "limit: expected a positive count");
-    // The source is the owners index (keccak(address) -> id ‖ [address]),
-    // walked by id through owner_by_id: the only iteration HostDb exposes
-    // over it, and a point lookup per id. The index names an address for an
+    // One request is bounded work whatever `limit` says: the walk counts
+    // every leaf it visits, so a page can never read more rows than this
+    // (plus the path down to it); `next` says where to continue.
+    constexpr uint64_t kMaxVisit = 1u << 16;
+
+    if (kind == "addr" || kind == "slot") {
+        // The keccak-ordered source: the stub rows of the trie itself, walked
+        // in key order from `from` (preimage_walk.hpp). A leaf without a stub
+        // (embedded, or written in full on a store without the preimage) has
+        // none to give; the page counts those in its trailing u32 so a client
+        // knows when it is not the whole truth. Nothing is synthesized, so the
+        // pin thread's scratch reset after the job has nothing to free here.
+        evmc::bytes32 owner{};
+        if (kind == "slot") {
+            const auto account = qs.arg("account");
+            if (!account) return error_reply(400, "account: required (keccak of the address)");
+            const auto o = parse_h32(*account);
+            if (!o || evmc::is_zero(*o)) return error_reply(400, "account: expected a 32-byte hex key");
+            owner = *o;
+        }
+        const auto from = parse_h32(qs.arg("from").value_or("0"));
+        if (!from) return error_reply(400, "from: expected a 32-byte hex key");
+        const size_t rec_len = kind == "slot" ? 64 : 52;
+        std::string body;
+        int status = 200;
+        std::string err;
+        const auto r = with_pin([&](const HostDb::Txn& txn, const PinState& st) {
+            auto page = walk_preimages(db_, txn, owner, *from, static_cast<size_t>(std::min(*limit, kMaxVisit)));
+            if (!page) {
+                status = 503;
+                err = std::string{"preimage walk: "} + to_string(page.error());
+                return;
+            }
+            if (!page->stopped_at.empty()) sys_println("{\"preimages\":\"walk stopped\",\"why\":\"" + page->stopped_at + "\"}");
+            // Offsets: block @0 ‖ state_root @8 ‖ u64 reserved(0) @40 ‖ next_key @48 ‖ u8 complete @80
+            //          ‖ u32 n @81 ‖ n × (keccak[32] ‖ addr[20] | slot[32]) @85 ‖ u32 no_preimage @85+n*rec
+            // The reserved u64 sits where the by-id form (kind=owner) carries
+            // its `u64 next`, so a client reading the wrong kind sees a zero
+            // there, not a fragment of a key.
+            body = range_envelope(st.block, st.state_root);
+            body.reserve(85 + page->records.size() * rec_len + 4);
+            append_u64(body, 0);
+            append_h32(body, page->next);
+            body.push_back(page->complete ? '\x01' : '\x00');
+            uint8_t cnt[4];
+            z6s::put_u32_le(static_cast<uint32_t>(page->records.size()), cnt);
+            body.append(reinterpret_cast<const char*>(cnt), 4);
+            for (const auto& rec : page->records) {
+                append_h32(body, rec.keccak);
+                body.append(reinterpret_cast<const char*>(rec.preimage.data()), rec.preimage_len);
+            }
+            z6s::put_u32_le(static_cast<uint32_t>(std::min<uint64_t>(page->no_preimage, UINT32_MAX)), cnt);
+            body.append(reinterpret_cast<const char*>(cnt), 4);
+        });
+        if (!r) return error_reply(503, "snapshot unavailable");
+        if (status != 200) return error_reply(status, err);
+        return octets(std::move(body));
+    }
+
+    if (kind != "owner") return error_reply(400, "kind: addr, slot or owner");
+    const auto from = parse_u64(qs.arg("from").value_or("1"));
+    if (!from) return error_reply(400, "from: expected an owner id (decimal or hex)");
+    // kind=owner, the by-id form kept from before the walk existed: the owners
+    // index (keccak(address) -> id ‖ [address]), walked by id through
+    // owner_by_id, a point lookup per id. The index names an address for an
     // owner once some write did (put_owner, ensure_owner); an owner known by
     // keccak alone is skipped, as is an id an aborted transaction left unused.
-    // Ids are visited in bounded batches so a request over a stretch with few
-    // addresses stays short; `next` says where to continue.
-    constexpr uint64_t kMaxVisit = 1u << 16;
+    // Not keccak-ordered, and only contracts; what it is good for is listing
+    // the owners a store knows, in the order it learnt them. Ids are visited
+    // in bounded batches so a request over a stretch with few addresses stays
+    // short; `next` says where to continue. Its envelope is the old one, with
+    // no reserved word and no trailing count.
     std::string body;
     const auto r = with_pin([&](const HostDb::Txn& txn, const PinState& st) {
         std::string recs;

@@ -24,7 +24,8 @@
 // backwards or past the end, fixed-item lists are whole multiples, addresses
 // and slots strictly ascend, block_access_index strictly ascends within a
 // change list, and every list is within its bound. Anything else is nullopt.
-// No hash-tree-root is computed: nothing here is checked against a header.
+// hash_tree_root merkleizes the same containers per the SSZ spec (below);
+// rlp_hash is the keccak of the RLP form the EIP carries today.
 //
 // The collapsed form (BALX) is one BlockAccessList for the range, index 0
 // everywhere, with these conventions (from_collapsed enforces them):
@@ -74,8 +75,10 @@
 
 #include <nlohmann/json.hpp>
 
+#include <evmone_precompiles/sha256.hpp>
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/core/rlp/decode.hpp>
+#include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/node/z6s.hpp>
 
 namespace zilkworm::host::bal {
@@ -534,6 +537,216 @@ namespace {
         return out;
     }
 
+
+    // ---- SSZ merkleization ----------------------------------------------------
+    //
+    // Per the SSZ spec: a basic value is one chunk (little-endian, zero-padded);
+    // a Container merkleizes its field roots to the next power of two; a
+    // List[C, N] merkleizes its item roots (ByteList: its packed chunks) padded
+    // with zero subtrees to the depth of N (of N's chunk count for bytes) and
+    // mixes its length in. The padding is virtual: the zero subtree of each
+    // level stands in for the missing right sibling.
+
+    using Chunk = std::array<uint8_t, 32>;
+
+    Chunk sha256_pair(const Chunk& a, const Chunk& b) {
+        std::byte buf[64];
+        std::memcpy(buf, a.data(), 32);
+        std::memcpy(buf + 32, b.data(), 32);
+        Chunk out;
+        evmone::crypto::sha256(reinterpret_cast<std::byte*>(out.data()), buf, sizeof buf);
+        return out;
+    }
+
+    //! zero_hash[0] is the zero chunk, zero_hash[d] the root of 2^d of them.
+    const Chunk& zero_hash(unsigned depth) {
+        static const std::array<Chunk, 40> table = [] {
+            std::array<Chunk, 40> t{};
+            t[0].fill(0);
+            for (size_t i = 1; i < t.size(); ++i) t[i] = sha256_pair(t[i - 1], t[i - 1]);
+            return t;
+        }();
+        return table[depth];
+    }
+
+    //! The depth of a list bound: the smallest d with 2^d >= limit.
+    constexpr unsigned depth_of(uint64_t limit) {
+        unsigned d = 0;
+        while ((uint64_t{1} << d) < limit) ++d;
+        return d;
+    }
+    constexpr unsigned kDepthAccounts = depth_of(kMaxAccounts);                 // 19
+    constexpr unsigned kDepthSlots = depth_of(kMaxSlots);                       // 19
+    constexpr unsigned kDepthTxs = depth_of(kMaxTxs);                           // 15
+    constexpr unsigned kDepthCode = depth_of((kMaxCodeSize + 31) / 32);         // 10
+    constexpr unsigned kDepthCodeChanges = depth_of(kMaxCodeChanges);           // 0
+    static_assert(kDepthAccounts == 19 && kDepthTxs == 15 && kDepthCode == 10 && kDepthCodeChanges == 0);
+
+    //! merkleize(chunks, limit = 2^depth). More chunks than the limit allows
+    //! is not a spec value (the tree is just hashed on up); the encoder's
+    //! bounds keep a per-block list under every limit.
+    Chunk merkleize(std::vector<Chunk> level, unsigned depth) {
+        if (level.empty()) return zero_hash(depth);
+        for (unsigned d = 0; d < depth || level.size() > 1; ++d) {
+            const size_t n = level.size();
+            std::vector<Chunk> next((n + 1) / 2);
+            for (size_t i = 0; i + 1 < n; i += 2) next[i / 2] = sha256_pair(level[i], level[i + 1]);
+            if (n % 2 == 1) next[n / 2] = sha256_pair(level[n - 1], zero_hash(d));
+            level = std::move(next);
+        }
+        return level[0];
+    }
+
+    Chunk mix_in_length(const Chunk& root, uint64_t len) {
+        Chunk l{};
+        for (size_t i = 0; i < 8; ++i) l[i] = static_cast<uint8_t>(len >> (8 * i));
+        return sha256_pair(root, l);
+    }
+
+    Chunk chunk_u16(uint16_t v) {
+        Chunk c{};
+        c[0] = static_cast<uint8_t>(v);
+        c[1] = static_cast<uint8_t>(v >> 8);
+        return c;
+    }
+    Chunk chunk_u64(uint64_t v) {
+        Chunk c{};
+        for (size_t i = 0; i < 8; ++i) c[i] = static_cast<uint8_t>(v >> (8 * i));
+        return c;
+    }
+    Chunk chunk_u128(const intx::uint128& v) {
+        Chunk c{};
+        uint8_t b[16];
+        intx::le::store(b, v);
+        std::memcpy(c.data(), b, 16);
+        return c;
+    }
+    Chunk chunk_bytes32(const evmc::bytes32& v) {
+        Chunk c;
+        std::memcpy(c.data(), v.bytes, 32);
+        return c;
+    }
+    Chunk chunk_address(const evmc::address& a) {
+        Chunk c{};
+        std::memcpy(c.data(), a.bytes, 20);
+        return c;
+    }
+
+    Chunk htr_storage_change(const StorageChange& c) {
+        return merkleize({chunk_u16(c.block_access_index), chunk_bytes32(c.new_value)}, 1);
+    }
+    Chunk htr_slot_changes(const SlotChanges& s) {
+        std::vector<Chunk> items;
+        items.reserve(s.changes.size());
+        for (const auto& c : s.changes) items.push_back(htr_storage_change(c));
+        const Chunk list = mix_in_length(merkleize(std::move(items), kDepthTxs), s.changes.size());
+        return merkleize({chunk_bytes32(s.slot), list}, 1);
+    }
+    Chunk htr_balance_change(const BalanceChange& b) {
+        return merkleize({chunk_u16(b.block_access_index), chunk_u128(b.post_balance)}, 1);
+    }
+    Chunk htr_nonce_change(const NonceChange& n) {
+        return merkleize({chunk_u16(n.block_access_index), chunk_u64(n.new_nonce)}, 1);
+    }
+    Chunk htr_code_change(const CodeChange& c) {
+        std::vector<Chunk> chunks((c.new_code.size() + 31) / 32);
+        for (size_t i = 0; i < chunks.size(); ++i) {
+            chunks[i].fill(0);
+            const size_t n = std::min<size_t>(32, c.new_code.size() - 32 * i);
+            std::memcpy(chunks[i].data(), c.new_code.data() + 32 * i, n);
+        }
+        const Chunk code = mix_in_length(merkleize(std::move(chunks), kDepthCode), c.new_code.size());
+        return merkleize({chunk_u16(c.block_access_index), code}, 1);
+    }
+    Chunk htr_account(const AccountChanges& a) {
+        std::vector<Chunk> fields;
+        fields.reserve(6);
+        fields.push_back(chunk_address(a.address));
+        {
+            std::vector<Chunk> items;
+            items.reserve(a.storage_changes.size());
+            for (const auto& s : a.storage_changes) items.push_back(htr_slot_changes(s));
+            fields.push_back(mix_in_length(merkleize(std::move(items), kDepthSlots), a.storage_changes.size()));
+        }
+        {
+            std::vector<Chunk> items;
+            items.reserve(a.storage_reads.size());
+            for (const auto& r : a.storage_reads) items.push_back(chunk_bytes32(r));
+            fields.push_back(mix_in_length(merkleize(std::move(items), kDepthSlots), a.storage_reads.size()));
+        }
+        {
+            std::vector<Chunk> items;
+            items.reserve(a.balance_changes.size());
+            for (const auto& b : a.balance_changes) items.push_back(htr_balance_change(b));
+            fields.push_back(mix_in_length(merkleize(std::move(items), kDepthTxs), a.balance_changes.size()));
+        }
+        {
+            std::vector<Chunk> items;
+            items.reserve(a.nonce_changes.size());
+            for (const auto& n : a.nonce_changes) items.push_back(htr_nonce_change(n));
+            fields.push_back(mix_in_length(merkleize(std::move(items), kDepthTxs), a.nonce_changes.size()));
+        }
+        {
+            std::vector<Chunk> items;
+            items.reserve(a.code_changes.size());
+            for (const auto& c : a.code_changes) items.push_back(htr_code_change(c));
+            fields.push_back(mix_in_length(merkleize(std::move(items), kDepthCodeChanges), a.code_changes.size()));
+        }
+        return merkleize(std::move(fields), 3);
+    }
+
+    // ---- RLP, the EIP's current form ------------------------------------------
+
+    void rlp_list(Bytes& to, const Bytes& payload) {
+        silkworm::rlp::encode_header(to, {.list = true, .payload_length = payload.size()});
+        to.append(payload);
+    }
+    //! A list of [index, value] pairs, `value` appended by `put`.
+    template <typename T, typename Put>
+    Bytes rlp_changes(const std::vector<T>& items, Put put) {
+        Bytes payload;
+        for (const auto& it : items) {
+            Bytes pair;
+            silkworm::rlp::encode(pair, uint64_t{it.block_access_index});
+            put(pair, it);
+            rlp_list(payload, pair);
+        }
+        Bytes o;
+        rlp_list(o, payload);
+        return o;
+    }
+    void rlp_account(Bytes& to, const AccountChanges& a) {
+        Bytes payload;
+        silkworm::rlp::encode(payload, ByteView{a.address.bytes, 20});
+        {
+            Bytes slots;
+            for (const auto& s : a.storage_changes) {
+                Bytes one;
+                silkworm::rlp::encode(one, intx::be::load<intx::uint256>(s.slot.bytes));
+                one.append(rlp_changes(s.changes, [](Bytes& o, const StorageChange& c) {
+                    silkworm::rlp::encode(o, intx::be::load<intx::uint256>(c.new_value.bytes));
+                }));
+                rlp_list(slots, one);
+            }
+            rlp_list(payload, slots);
+        }
+        {
+            Bytes reads;
+            for (const auto& r : a.storage_reads) silkworm::rlp::encode(reads, intx::be::load<intx::uint256>(r.bytes));
+            rlp_list(payload, reads);
+        }
+        payload.append(rlp_changes(a.balance_changes, [](Bytes& o, const BalanceChange& b) {
+            silkworm::rlp::encode(o, intx::uint256{b.post_balance});
+        }));
+        payload.append(rlp_changes(a.nonce_changes, [](Bytes& o, const NonceChange& n) {
+            silkworm::rlp::encode(o, n.new_nonce);
+        }));
+        payload.append(rlp_changes(a.code_changes, [](Bytes& o, const CodeChange& c) {
+            silkworm::rlp::encode(o, ByteView{c.new_code});
+        }));
+        rlp_list(to, payload);
+    }
+
     std::optional<BlockHeader> decode_header(const Bytes& rlp) {
         BlockHeader h;
         ByteView v{rlp.data(), rlp.size()};
@@ -631,6 +844,61 @@ std::optional<BlockAccessList> decode_ssz_collapsed(std::span<const uint8_t> b) 
     return decode_impl(b, kCollapsedLimits);
 }
 
+evmc::bytes32 hash_tree_root(const BlockAccessList& list) {
+    std::vector<Chunk> items;
+    items.reserve(list.size());
+    for (const auto& a : list) items.push_back(htr_account(a));
+    const Chunk root = mix_in_length(merkleize(std::move(items), kDepthAccounts), list.size());
+    evmc::bytes32 out;
+    std::memcpy(out.bytes, root.data(), 32);
+    return out;
+}
+
+Bytes encode_rlp(const BlockAccessList& list) {
+    Bytes payload;
+    for (const auto& a : list) rlp_account(payload, a);
+    Bytes o;
+    rlp_list(o, payload);
+    return o;
+}
+
+evmc::bytes32 rlp_hash(const BlockAccessList& list) {
+    const Bytes rlp = encode_rlp(list);
+    return std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{rlp}));
+}
+
+Bytes stored_row(const BlockAccessList& list) {
+    const auto h = hash_tree_root(list);
+    Bytes o;
+    o.append(h.bytes, 32);
+    o.append(encode_ssz(list));
+    return o;
+}
+
+std::optional<StoredRow> decode_stored_row(std::span<const uint8_t> row) {
+    if (row.size() < 32) return std::nullopt;
+    StoredRow r;
+    std::memcpy(r.hash_tree_root.bytes, row.data(), 32);
+    r.ssz = row.subspan(32);
+    return r;
+}
+
+std::optional<evmc::bytes32> stored_bal_hash(const HostDb& db, const HostDb::Txn& txn, uint64_t n) {
+    const auto row = db.get_bal(txn, n);
+    if (!row) return std::nullopt;
+    const auto r = decode_stored_row(std::span<const uint8_t>{row->data(), row->size()});
+    if (!r) return std::nullopt;
+    return r->hash_tree_root;
+}
+
+std::optional<Bytes> stored_bal_ssz(const HostDb& db, const HostDb::Txn& txn, uint64_t n) {
+    const auto row = db.get_bal(txn, n);
+    if (!row) return std::nullopt;
+    const auto r = decode_stored_row(std::span<const uint8_t>{row->data(), row->size()});
+    if (!r) return std::nullopt;
+    return Bytes{r->ssz.data(), r->ssz.size()};
+}
+
 // ---------------------------------------------------------------- the diff in memory
 
 Result<DiffSet> collect_diff(const HostDb& db, const HostDb::Txn& txn, uint64_t from, uint64_t to) {
@@ -716,14 +984,27 @@ Result<void> from_collapsed(const BlockAccessList& list, DiffSet& out) {
     return {};
 }
 
-Result<BlockAccessList> block_access_list(const HostDb& db, const HostDb::Txn& txn, uint64_t n) {
+Result<BlockAccessList> block_access_list(const HostDb& db, const HostDb::Txn& txn, uint64_t n,
+                                          ListSource* source) {
     if (n == 0) return std::unexpected(Error::kBadPayload);
+    if (n > db.get_meta(txn).head) return std::unexpected(Error::kNotFound);
+    if (const auto row = db.get_bal(txn, n)) {
+        // Recorded as the block ran: the only source that knows the reads and
+        // the transaction each change belongs to.
+        const auto r = decode_stored_row(std::span<const uint8_t>{row->data(), row->size()});
+        if (!r) return std::unexpected(Error::kBadSnapshot);
+        auto list = decode_ssz(r->ssz);
+        if (!list) return std::unexpected(Error::kBadSnapshot);
+        if (source != nullptr) *source = ListSource::kStored;
+        return std::move(*list);
+    }
     BlockAccessList out;
     auto c = collect(db, txn, n - 1, n, [&](uint64_t block, const BlockAccessList& l) -> Result<void> {
         if (block == n) out = l;
         return {};
     });
     if (!c) return std::unexpected(c.error());
+    if (source != nullptr) *source = ListSource::kJournal;
     return out;
 }
 
@@ -737,11 +1018,20 @@ Result<DiffReport> write_diff(const HostDb& db, const WriteOptions& o) {
     // The walk hands out per-block lists newest first; the section wants
     // them oldest first, so they are held encoded until the walk is done.
     std::vector<Bytes> per_block;
+    size_t per_block_stored = 0, per_block_journal = 0;
     PerBlockFn fn;
     if (o.per_block) {
         per_block.resize(o.to - o.from);
         fn = [&](uint64_t n, const BlockAccessList& l) -> Result<void> {
-            per_block[n - o.from - 1] = encode_ssz(l);
+            // A block this store executed has its recorded list (reads and
+            // indices); the walk's list stands in for the others.
+            if (auto stored = stored_bal_ssz(db, *txn, n)) {
+                per_block[n - o.from - 1] = std::move(*stored);
+                ++per_block_stored;
+            } else {
+                per_block[n - o.from - 1] = encode_ssz(l);
+                ++per_block_journal;
+            }
             return {};
         };
     }
@@ -841,6 +1131,7 @@ Result<DiffReport> write_diff(const HostDb& db, const WriteOptions& o) {
                    {"slots", rep.slots},         {"slots_deleted", rep.slots_gone},
                    {"codes", rep.codes},         {"code_bytes", rep.code_bytes},
                    {"headers", rep.headers},     {"blocks", o.per_block ? per_block.size() : size_t{0}},
+                   {"blocks_stored", per_block_stored}, {"blocks_journal", per_block_journal},
                    {"list_accounts", list.size()}};
     if (auto r = w.close(j.dump()); !r) return std::unexpected(r.error());
     return rep;

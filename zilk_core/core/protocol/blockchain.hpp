@@ -21,6 +21,7 @@ using ::zilkworm::ActiveState;
 #ifdef HOST_EXEC
 namespace silkworm {
 class ReuseTable;
+struct AccessObserver;
 }  // namespace silkworm
 #endif
 
@@ -49,6 +50,8 @@ class Blockchain {
 #ifdef HOST_EXEC
     //! Captures from a speculative pass, for the block's execution to reuse.
     void set_reuse(ReuseTable* t) noexcept { reuse_ = t; }
+    //! Told of every state diff the block's execution applies (ExecutionProcessor::set_access_observer).
+    void set_access_observer(AccessObserver* o) noexcept { observer_ = o; }
 #endif
     inline const ChainConfig& config() { return config_;}
 
@@ -63,6 +66,7 @@ class Blockchain {
     std::vector<Receipt> receipts_;
 #ifdef HOST_EXEC
     ReuseTable* reuse_{nullptr};
+    AccessObserver* observer_{nullptr};
 #endif
 };
 

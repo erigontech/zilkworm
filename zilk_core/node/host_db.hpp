@@ -278,6 +278,14 @@ class HostDb {
     //! The MFBD commit_block stored for this block, while it is still inside the
     //! retention window. This is what debug_executionWitness serves from.
     std::optional<Bytes> get_witness(const Txn&, uint64_t block_num) const;
+    //! The block access list row commit_block stored for this block (the
+    //! `bal` table: number(8, BE) -> hash_tree_root(32) ‖ SSZ, bal.hpp), while
+    //! it is inside the retention window. Pruned with the undo journal and
+    //! deleted by an unwind: a row exists only for a canonical block this
+    //! store executed itself. Nothing for an older store without the table.
+    std::optional<Bytes> get_bal(const Txn&, uint64_t block_num) const;
+    Result<void> put_bal(Txn&, uint64_t block_num, ByteView row);
+    void del_bal(Txn&, uint64_t block_num);
     Meta get_meta(const Txn&) const;
 
     //! Every storage slot of one account, ascending by slot key. Used by the
@@ -552,6 +560,7 @@ class HostDb {
     MDBX_dbi hash2num_{0};  //!< canonical block hash -> height, over the unwind window
     MDBX_dbi undo_{0};
     MDBX_dbi witness_{0};
+    MDBX_dbi bal_{0};  //!< block access lists, retention window; 0 on an older read-only store
     MDBX_dbi gc_{0};
     MDBX_dbi meta_{0};
 

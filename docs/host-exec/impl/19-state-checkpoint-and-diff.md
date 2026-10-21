@@ -96,22 +96,32 @@ each stub), then one point read per row of the subtrees walked, forward-adjacent
 in a path-major table; memory O(depth) plus the range. `export_checkpoint` resets the
 transaction's scratch arena after each range (synthesized stub leaves live there).
 
-### What the verifier checks, and what it does not
+### What the verifier checks
 
-`check_range(range, root, allow_unproven)` proves: the leaves are strictly ascending;
-`proof[0]` keccaks to `root`; following the first and the last leaf's key down from
-`proof[0]`, every 32-byte reference resolves to a proof node with that keccak (embedded
-children are followed in place), and the path ends at a leaf whose remaining path
-completes the key and whose value equals the boundary leaf's `rlp`. Unused proof nodes
-are ignored; an empty proof passes only for an empty trie or with `allow_unproven`.
+Two checks, one cheap and one complete. `check_range(range, root, allow_unproven)` is
+O(depth): the leaves are strictly ascending, `proof[0]` keccaks to `root`, and following
+the first and the last leaf's key down from `proof[0]` every reference resolves to a
+proof node with that keccak (embedded children followed in place) and ends at a leaf
+whose value equals the boundary leaf's `rlp`. It says nothing about the interior; the
+HTTP consumer uses it because it costs no reconstruction.
 
-It does **not** prove anything about the interior: a dropped, altered or invented leaf
-between the boundaries passes (a test pins this), nothing says the trie ends after the
-last leaf when `complete` is set, and nothing binds the range to the owner it names.
-Those are what the root recomputed after the import establishes, as for a plain dump
-(impl/09 §9.3). A snap-style reconstruction of the range from its leaves and proof
-nodes, which would prove completeness per range, is the item still open. Do not read
-"proven" in this unit as more than the paragraph above.
+`verify_range(range, root, from)` is the snap-style reconstruction. `follow()` traces
+both boundary paths and collects the sibling references left of the first path and
+right of the last one (a 32-byte hash, or an embedded node's RLP, copied out); those
+references plus every leaf of the range are sorted by nibble path and rebuilt
+bottom-up with the core trie's `BranchNode` / `ExtensionNode` / `LeafNode` and their
+RLP encoders (child reference = the RLP when under 32 bytes, else its keccak: the MPT
+rule), and the root's keccak must equal `root`. That proves the leaves are exactly the
+trie's leaves in [first, last]: a dropped, altered or invented interior leaf changes the
+root. With `complete` set, a walk of the proof trie right of the last leaf must find
+nothing; with `from` given, the interval [from, first) must be empty, and an empty
+complete range proves nothing exists at or above `from`. To make the absence claims
+provable the walker's proof also carries the rows it read while descending along
+`from`. A whole-trie range needs no proof beyond its leaves. What a single range still
+cannot prove is that the producer's `from` values chain (one range's `from` is the
+previous one's last key + 1) when the producer lies, and that the trie ends when no
+range says `complete`: the importer checks the chaining itself, refuses a range after
+one marked complete, and keeps the recomputed root as the final word.
 
 ### Export
 
@@ -143,10 +153,11 @@ stubs into a store opened that way) and:
 3. `CODE` → `keccak(code)` must equal the key;
 4. `STRR` **before** `ACCR` (the design had it the other way; storage roots are known
    only from account leaves): per owner, the address by binary search in `PREA`, an
-   owner id, `check_range` against the root its own proof claims (all ranges of one
-   owner must claim the same), slots by galloping lookup in `PRES`, stubs through the
-   bulk trie builder; the computed storage root is kept per owner;
-5. `ACCR` → `check_range` against the header's `state_root`, the address from `PREA`,
+   owner id, `verify_range` with `from` chained from the previous range against the root
+   its own proof claims (all ranges of one owner must claim the same), slots by
+   galloping lookup in `PRES`, stubs through the bulk trie builder; the computed storage
+   root is kept per owner;
+5. `ACCR` → `verify_range` against the header's `state_root`, the address from `PREA`,
    the account leaf decoded to a flat row; the binding of storage to accounts happens
    here: the computed storage root must equal the leaf's `storage_root`, an owner with
    rows but no account, an account with a non-empty root but no `STRR`, or a mismatch
@@ -154,7 +165,12 @@ stubs into a store opened that way) and:
 6. `root_ok` = storage bound and computed root == header's; on failure the report is
    returned with no flat rows and no head, as `import_dump` does;
 7. the flat load from the sorters in key order, then meta (head, hash, root, chain,
-   schema 3). The region is not built here (`z6m_dbcopy --extent-dir` does that).
+   schema 3). With `--extent-dir <d> [--extent-k n]` the account-trie rows at depth ≥ k
+   go to an `ExtentRegion::Builder` as the trie is built (the same route and fill as
+   `z6m_dbcopy --extent-dir`, mirrored rather than shared), the region is sealed before
+   the meta is written and `extent_k` / `extent_seq` are stamped; the store must then be
+   reopened with `--extent-dir`. A failed import leaves the region files behind and a
+   retry into the same directory is refused until it is wiped.
 
 Not checked: that every account's code hash has a `CODE` entry.
 
@@ -177,8 +193,24 @@ five parts. The strict decoder refuses any offset that is not monotonic or in bo
 lists out of order or with duplicates, indices not ascending, counts over the EIP's
 bounds (`MAX_ACCOUNTS` 300 k, `MAX_SLOTS` 300 k, `MAX_TXS` 30 k, `MAX_CODE_SIZE`
 24,576, one code change). A hand-laid 136-byte fixture (one account, one slot change,
-one balance change) is the test's anchor. No hash-tree-root: a journal-derived list
-cannot match a header's `block_access_list_hash` anyway (below).
+one balance change) is the test's anchor.
+
+These are the EIP's *draft SSZ* containers. The EIP as it stands (Last Call, deadline
+2026-11-01) carries the list as RLP -- `BlockAccessIndex = uint32`, `Balance = uint256`,
+no `MAX_*` bounds (the size is bounded by `block_gas_limit // ITEM_COST`, `ITEM_COST`
+2000) -- and the header's `block_access_list_hash` is `keccak256(rlp.encode(list))`
+(`0x1dcc4de8…` for an empty list). Both forms are implemented over the same in-memory
+list: `encode_ssz` / `decode_ssz` and `hash_tree_root` for the store's own rows and the
+API, `encode_rlp` / `rlp_hash` for the header's form (the u16 index and u128 balance
+widen into RLP integers without a change of bytes; a balance over u128 cannot be
+recorded at all, see below). `hash_tree_root` merkleizes per the SSZ spec: basic fields
+one little-endian chunk each, a Container the merkleization of its field roots (six
+fields padded to eight), a List padded with zero subtrees to its bound's depth and mixed
+with its length -- `MAX_ACCOUNTS` and `MAX_SLOTS` depth 19, `MAX_TXS` 15,
+`ByteList[MAX_CODE_SIZE]` 10 (768 chunks), `MAX_CODE_CHANGES` 0. The empty list's root
+is `mix_in_length(zero_hash[19], 0)`; `bal_recorder_test` recomputes it, and a
+two-account list with every field populated, from primitives written in the test (a
+full tree of materialized zero leaves).
 
 A collapsed list over 2,048 mainnet blocks has millions of keys and outgrows
 `MAX_ACCOUNTS` / `MAX_SLOTS` by design, so `read_diff` decodes `BALX` with
@@ -206,13 +238,83 @@ touched it. The same walk yields the per-block lists and `block_access_list(n)`;
 in (to, head] are walked for their pre-values only. Memory: one entry per distinct key
 in (from, head].
 
+### The recorded list
+
+A block the node executes has its list recorded as it runs (`bal_recorder.hpp`,
+`bal::BlockRecorder`), and `block_access_list(n)` serves that row when there is one
+(`ListSource::kStored`), the journal-derived list otherwise (`kJournal`: an imported
+block, a block from before the table, an older store). Two observers see the block:
+
+- the `WitnessRecorder` sees every account and slot execution loads from the database,
+  once per block on first use (`DirectState::materialize_absent_account_` and
+  `read_storage` are the only entry points). That is the EIP's accessed set: every
+  address, present or absent, and every slot read;
+- the recorder is the `ExecutionProcessor`'s `AccessObserver` (core, additive: a
+  pointer and four calls). It is handed every `StateDiff` the block applies, tagged
+  with its `block_access_index` -- 0 for the block-start system calls, i + 1 for
+  transaction i (whether executed or applied from a capture: `apply_state_diff` is the
+  one funnel), n + 1 for the block-end system calls -- *before* the diff lands, and
+  compares each field with the state as of just before: a balance a transaction moved
+  and moved back is no change; a slot written with the value it held is a read, and
+  does not remove an earlier change of that slot (the EIP's rule). The post-value is
+  what the diff carries, i.e. what the transaction left. The withdrawals do not travel
+  as a diff (`MergeRuleSet::finalize` adds them to the state directly), so
+  `on_finalized` walks the block's withdrawals at n + 1: every recipient is accessed,
+  an amount is a balance change to what the state then holds. Two events at one
+  (address, field, index) keep the later one (the EIP-7002 contract's block-end diff
+  and a withdrawal to its address both land at n + 1).
+
+The hot path appends to four vectors; `build()` runs once in the write-set phase,
+sorts by address, slot and index, and takes `storage_reads` = the witness's slots of
+the account minus the slots with a change in the block, plus the no-op writes. The row
+goes into the write set (`BlockWriteSet::bal`) and `commit_block` stores it.
+
+**The `bal` table.** `number(8, BE) -> hash_tree_root(32) ‖ SSZ`, opened like the
+other optional tables (`dbi_opt`: an older read-only store has none and every read
+answers "no row"). Pruned where the undo journal is (`commit_block` drops
+`number - retention`), deleted by `unwind_to` for every block it undoes (a reorg's new
+branch writes its own rows as it executes). `stored_bal_hash(n)` reads the 32 bytes
+without decoding. `z6m_diff export --per-block` writes the stored SSZ for a block that
+has a row and the journal-derived list for the others; the metadata counts both.
+`Config::record_bal` (default on) turns the recording off.
+
+**What is faithful now, per block.** The accessed addresses (every account execution
+loaded, changed or not, absent or not); `storage_reads` (slots loaded and never
+changed, no-op writes included, sorted, in one list only); the per-transaction indices
+with the EIP's numbering; the post-values of every change as the transaction left them;
+balance changes that net to zero dropped; withdrawals at n + 1 with zero amounts as
+accesses. The stored row round-trips through the strict decoder and equals
+`block_access_list(n)`.
+
 ### Conformance gaps, stated
 
-A journal-derived list names writes only: `storage_reads` is empty, same-value writes
-are dropped rather than moved to reads, there is no per-transaction attribution
-(index 0), and so the list never hashes to a header's `block_access_list_hash`. Before
-Amsterdam no other producer exists to cross-check against. Balances over `uint128`
-cannot be carried (the export fails); `MAX_CODE_SIZE` is EIP-170's.
+A stored list cannot match a header's `block_access_list_hash` after Amsterdam by its
+`hash_tree_root`: the header hashes the RLP form with keccak (`rlp_hash`). What could
+still make even `rlp_hash` differ, where the recording follows what evmone loads
+rather than what the EIP enumerates:
+
+- **EIP-2930 access-list entries** appear even when nothing touched them (evmone's
+  `transition` calls `access_account` / `access_storage` on every entry to warm it,
+  and `access_account` looks the account up through the view before anything else);
+  the EIP says they must not be included automatically;
+- **the coinbase** appears in every transaction's reach, fee or not (EIP-3651 warms it
+  the same way); the EIP includes it "when accessed (e.g., during fee accounting)";
+- **precompiles** do appear when called, as the EIP wants: the same `access_account`
+  loads the account before it decides the address is a precompile;
+- **system contracts** appear whenever the revision has them, code or not: the
+  block-start call reads the account's code to decide whether to run it (on this
+  chain's test rig the beacon-roots address shows up with empty lists; on mainnet it
+  has code and changes at index 0, which the EIP wants);
+- **pre-Cancun SELFDESTRUCT** and **EIP-158 touched-empty deletions** come as
+  `deleted_accounts`: the address and a balance to zero are recorded, the destroyed
+  contract's slots (the EIP lists them as reads) are not enumerable from the diff;
+- `--preload` / `--preload-storage` reads materialize through the serial state before
+  the pass and count as accesses;
+- the SSZ's **u16 index and u128 balance** against the EIP's u32 and u256: a balance
+  over u128 fails `build()`, and the block gets no row (the journal stands in).
+
+Before Amsterdam no other producer exists to cross-check against; the Rig's blocks in
+`bal_recorder_test` are the reference. `MAX_CODE_SIZE` is EIP-170's.
 
 ### Apply
 
@@ -238,7 +340,9 @@ one-line change to the server.
 | `GET /checkpoint/accounts?from=<h32>` | `u64 block ‖ state_root[32] ‖ ACCR record` |
 | `GET /checkpoint/storage?account=<h32>&from=<h32>` | `u64 block ‖ state_root[32] ‖ STRR record` (expected root = the flat row's `storage_root`) |
 | `GET /checkpoint/code?hash=<h32>` | the bytecode, or 404 |
-| `GET /checkpoint/preimages?from=<id>&kind=addr&limit=<n>` | `u64 block ‖ state_root[32] ‖ u64 next ‖ u8 complete ‖ u32 n ‖ n × PREA record`; `kind=slot` is 501 |
+| `GET /checkpoint/preimages?kind=addr&from=<h32>&limit=<n>` | `u64 block ‖ state_root[32] ‖ u64 0 ‖ next_key[32] ‖ u8 complete ‖ u32 n ‖ n × (keccak[32] ‖ addr[20]) ‖ u32 no_preimage` |
+| `GET /checkpoint/preimages?kind=slot&account=<h32>&from=<h32>&limit=<n>` | the same envelope with `n × (keccak[32] ‖ slot[32])` |
+| `GET /checkpoint/preimages?kind=owner&from=<id>&limit=<n>` | the by-id listing of the owners index: `u64 block ‖ state_root[32] ‖ u64 next_id ‖ u8 complete ‖ u32 n ‖ n × (keccak[32] ‖ addr[20])` |
 | `GET /diff?from=N&to=M` | `u64 from ‖ u64 to ‖ from_root[32] ‖ to_root[32] ‖ SSZ BALX`; 416 below retention or above the head; 400 when wider than the RPC's `max_range` |
 | `GET /diff/block/<n>` | that block's SSZ list; 416 outside retention |
 
@@ -255,12 +359,15 @@ that costs this store (349 → 432 GB on disk under the audits' readers). After 
 the transaction's scratch arena is reset, or a 45 k-range pull would carry the whole
 account table in synthesized stub leaves.
 
-**Preimages over HTTP.** `kind=addr` walks the owners index by id (the only seekable
-iteration the store exposes), so `from` is an owner id and the page covers owners whose
-address a write recorded -- every contract on a stub store, a subset on a store without
-storage stubs. A complete keccak-ordered address source over HTTP wants a cursor the
-store does not expose yet; the file export has it through the stub payloads. Slot
-preimages exist only in storage stubs and nothing seekable exposes them, hence 501.
+**Preimages over HTTP.** `kind=addr` and `kind=slot` page a trie's stubs in keccak
+order with `preimage_walk.cpp`: the same filtered in-order descent as `read_range`, one
+row read per node, no proofs and no leaf synthesis (a stub's payload is the preimage; its
+keccak is checked against the row's position). Leaves without a stub (embedded, or full
+rows on a store that never stubbed them) are skipped and counted in the trailing
+`no_preimage`, so a page is the whole truth exactly when that count is zero. `next` is
+the successor of the last leaf visited, so paging terminates on any store; an
+unresolvable row ends the page with `complete = 0` and a log line. `kind=owner` keeps
+the by-id listing.
 
 ## 19.5 Tests
 
@@ -277,6 +384,16 @@ preimages exist only in storage stubs and nothing seekable exposes them, hence 5
   4 KB ranges, a 16 KB sort buffer and 64-row batches (spills and rotation run): root,
   meta, flat rows, code and raw trie rows identical, stub reads verified; a bounded file
   refused; a flipped byte fails before any write; a diff file and junk refused.
+- `bal_recorder_test`: `hash_tree_root` of the empty list and of a two-account list
+  against primitives written from the spec (and one level more or less is a different
+  root); the RLP form's empty-list hash and a hand-laid 40-byte list; a stored row's
+  layout; a Rig running withdrawals-only, two transfers plus a withdrawal, a contract
+  deployed (SSTORE, nonce, code) and called in the same block, and called again in the
+  next: addresses, indices, post-values against the database, the slot in
+  `storage_changes` in the block that wrote it and in `storage_reads` in the one that
+  only read it, the row's round trip and hash; the journal fallback after the row is
+  deleted (index 0, no reads); `unwind_to` deleting rows (nothing stands in above the
+  head); a forkchoice reorg leaving the new branch's row at the height.
 - `bal_test`: the 136-byte fixture, the decoder's rejection matrix; two store round
   trips -- a world-based one (import at 1000, four committed blocks with a hot
   contract, fresh contracts with code, deletions with storage, slot clears: file ==

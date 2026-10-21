@@ -246,26 +246,45 @@ evmc::bytes32 populate(HostDb& db, const std::vector<SynthAccount>& accts, uint6
     return *root;
 }
 
-//! Every range of a trie, paged with `from` = last key + 1.
+evmc::bytes32 key_after(evmc::bytes32 k) {
+    for (size_t i = 32; i-- > 0;) {
+        if (++k.bytes[i] != 0) break;
+    }
+    return k;
+}
+
+//! Every range of a trie, paged with `from` = last key + 1; `froms`, when
+//! given, receives the key each page was read at.
 std::vector<Range> page_all(const HostDb& db, const HostDb::Txn& txn, const evmc::bytes32& owner,
-                            const evmc::bytes32& root, size_t max_bytes) {
+                            const evmc::bytes32& root, size_t max_bytes,
+                            std::vector<evmc::bytes32>* froms = nullptr) {
     std::vector<Range> out;
     evmc::bytes32 from{};
     for (int guard = 0; guard < 10'000; ++guard) {
         auto r = read_range(db, txn, owner, root, from, max_bytes);
         REQUIRE(r.has_value());
+        if (froms != nullptr) froms->push_back(from);
         const bool done = r->complete;
         if (!done) {
             REQUIRE_FALSE(r->leaves.empty());
-            from = r->leaves.back().key;
-            for (size_t i = 32; i-- > 0;) {
-                if (++from.bytes[i] != 0) break;
-            }
+            from = key_after(r->leaves.back().key);
         }
         out.push_back(std::move(*r));
         if (done) break;
     }
     return out;
+}
+
+//! verify_range, with the reason surfaced on failure.
+bool verified(const Range& r, const evmc::bytes32& root, const evmc::bytes32* from = nullptr) {
+    const auto pc = verify_range(r, root, from);
+    if (!pc.ok) WARN("verify_range: " << pc.why);
+    return pc.ok;
+}
+
+//! The reason verify_range gives, empty when it passes.
+std::string rejected_why(const Range& r, const evmc::bytes32& root, const evmc::bytes32* from = nullptr) {
+    return verify_range(r, root, from).why;
 }
 
 std::vector<evmc::bytes32> keys_of(const std::vector<Range>& ranges) {
@@ -362,8 +381,10 @@ TEST_CASE("checkpoint: read_range walks a trie in key order with boundary proofs
     REQUIRE(txn.has_value());
 
     // ---- the account trie, in 2 KB pages ------------------------------------
-    const auto pages = page_all(**db, *txn, evmc::bytes32{}, root, 2048);
+    std::vector<evmc::bytes32> froms;
+    const auto pages = page_all(**db, *txn, evmc::bytes32{}, root, 2048, &froms);
     REQUIRE(pages.size() > 5);
+    REQUIRE(froms.size() == pages.size());
     const auto keys = keys_of(pages);
     REQUIRE(keys.size() == accts.size());
     for (size_t i = 1; i < keys.size(); ++i) CHECK(cmp32(keys[i - 1], keys[i]) < 0);  // ascending, no overlap
@@ -380,6 +401,8 @@ TEST_CASE("checkpoint: read_range walks a trie in key order with boundary proofs
         const auto pc = check_range(p, root, false);
         CHECK(pc.ok);
         if (!pc.ok) WARN(pc.why);
+        CHECK(verified(p, root, &froms[i]));  // rebuilt at the key it was read from
+        CHECK(verified(p, root));             // and without one
     }
     // Leaf values are the account RLPs the oracle hashed.
     {
@@ -407,7 +430,8 @@ TEST_CASE("checkpoint: read_range walks a trie in key order with boundary proofs
         const auto owner = kec(ByteView{a.addr.bytes, 20});
         const auto row = (*db)->get_account(*txn, a.addr);
         REQUIRE(row.has_value());
-        const auto spages = page_all(**db, *txn, owner, row->storage_root, 1024);
+        std::vector<evmc::bytes32> sfroms;
+        const auto spages = page_all(**db, *txn, owner, row->storage_root, 1024, &sfroms);
         const auto skeys = keys_of(spages);
         REQUIRE(skeys.size() == a.slots.size());
         std::vector<evmc::bytes32> want;
@@ -415,11 +439,13 @@ TEST_CASE("checkpoint: read_range walks a trie in key order with boundary proofs
         std::sort(want.begin(), want.end(), [](const auto& x, const auto& y) { return cmp32(x, y) < 0; });
         CHECK(skeys == want);
         size_t one_byte = 0;
-        for (const auto& p : spages) {
+        for (size_t i = 0; i < spages.size(); ++i) {
+            const auto& p = spages[i];
             CHECK(p.owner == owner);
             const auto pc = check_range(p, row->storage_root, false);
             CHECK(pc.ok);
             if (!pc.ok) WARN(pc.why);
+            CHECK(verified(p, row->storage_root, &sfroms[i]));
             for (const auto& l : p.leaves) one_byte += l.rlp.size() == 1;
         }
         if (a.addr == big_addr) CHECK(spages.size() > 3);
@@ -460,6 +486,7 @@ TEST_CASE("checkpoint: read_range walks a trie in key order with boundary proofs
         CHECK(r->complete);
         CHECK(r->leaves.empty());
         CHECK(check_range(*r, root, false).ok);
+        CHECK(verified(*r, root, &past));
     }
 }
 
@@ -490,10 +517,11 @@ TEST_CASE("checkpoint: check_range accepts a good range and rejects a tampered o
         r2.leaves.back().rlp.back() ^= 1;
         CHECK_FALSE(check_range(r2, root, false).ok);
     }
-    SECTION("an interior leaf is not covered: that is the root check's job") {
+    SECTION("an interior leaf is not covered by the cheap check; verify_range sees it") {
         Range r = *good;
         r.leaves[1].rlp.back() ^= 1;
         CHECK(check_range(r, root, false).ok);
+        CHECK_FALSE(verify_range(r, root).ok);
     }
     SECTION("a dropped proof node") {
         Range r = *good;
@@ -522,6 +550,194 @@ TEST_CASE("checkpoint: check_range accepts a good range and rejects a tampered o
         r.proof.clear();
         CHECK_FALSE(check_range(r, root, false).ok);
         CHECK(check_range(r, root, true).ok);
+    }
+}
+
+TEST_CASE("checkpoint: verify_range rebuilds a range from its leaves and proof", "[node][checkpoint]") {
+    Temp t{"verify"};
+    const auto accts = make_state(300);
+    auto db = HostDb::open(t.dir / "state.mdbx", store_options());
+    REQUIRE(db.has_value());
+    const auto root = populate(**db, accts, 100);
+    auto txn = (*db)->begin_read();
+    REQUIRE(txn.has_value());
+
+    std::vector<evmc::bytes32> froms;
+    const auto pages = page_all(**db, *txn, evmc::bytes32{}, root, 2048, &froms);
+    REQUIRE(pages.size() > 5);
+    // A page in the middle with room for interior tampering, and its successor.
+    const size_t mid = pages.size() / 2;
+    const Range& page = pages[mid];
+    const Range& next = pages[mid + 1];
+    REQUIRE(page.leaves.size() >= 4);
+    REQUIRE(page.proof.size() >= 2);
+    REQUIRE_FALSE(page.complete);
+    REQUIRE(next.leaves.size() >= 3);
+    const evmc::bytes32 from = froms[mid];
+    const evmc::bytes32 next_from = froms[mid + 1];
+    REQUIRE(verified(page, root, &from));
+
+    SECTION("a dropped interior leaf") {
+        Range r = page;
+        r.leaves.erase(r.leaves.begin() + 1);
+        const auto why = rejected_why(r, root, &from);
+        CHECK_FALSE(why.empty());
+        CHECK(why.find("reconstructed root") != std::string::npos);
+        CHECK_FALSE(verify_range(r, root).ok);
+    }
+    SECTION("an altered interior leaf") {
+        Range r = page;
+        r.leaves[2].rlp.back() ^= 1;
+        CHECK(rejected_why(r, root, &from).find("reconstructed root") != std::string::npos);
+    }
+    SECTION("an invented interior leaf") {
+        Range r = page;
+        Leaf fake{};
+        fake.key = key_after(r.leaves[1].key);
+        REQUIRE(cmp32(fake.key, r.leaves[2].key) < 0);
+        fake.rlp = r.leaves[1].rlp;
+        r.leaves.insert(r.leaves.begin() + 2, fake);
+        REQUIRE(check_range(r, root, false).ok);  // the cheap check cannot see it
+        CHECK(rejected_why(r, root, &from).find("reconstructed root") != std::string::npos);
+    }
+    SECTION("the last leaf dropped from a page still marked complete") {
+        Range r = pages.back();
+        REQUIRE(r.complete);
+        REQUIRE(r.leaves.size() >= 2);
+        r.leaves.pop_back();
+        CHECK_FALSE(verify_range(r, root, &froms.back()).ok);
+        CHECK_FALSE(verify_range(r, root).ok);
+        // ...and from a page that is not: the proof no longer reaches its last leaf.
+        Range r2 = page;
+        r2.leaves.pop_back();
+        CHECK_FALSE(verify_range(r2, root, &from).ok);
+    }
+    SECTION("a leaf moved across the boundary between two pages") {
+        // The successor's first leaf appended to this page.
+        Range a = page;
+        a.leaves.push_back(next.leaves.front());
+        CHECK_FALSE(verify_range(a, root, &from).ok);
+        CHECK_FALSE(verify_range(a, root).ok);
+        // The successor without it: a gap below its new first leaf.
+        Range b = next;
+        b.leaves.erase(b.leaves.begin());
+        CHECK_FALSE(verify_range(b, root, &next_from).ok);
+        CHECK_FALSE(verify_range(b, root).ok);
+        // This page's last leaf prepended to the successor: below the key
+        // the successor was read at. (Without that key it can pass: the
+        // successor's proof carries the rows read along its start key, which
+        // reach that leaf, and [that leaf, last] is a range the trie has.)
+        Range c = next;
+        c.leaves.insert(c.leaves.begin(), page.leaves.back());
+        CHECK(rejected_why(c, root, &next_from).find("below the range's start key") != std::string::npos);
+    }
+    SECTION("the start key must be accounted for") {
+        // The page claims to start where an earlier one did: the keys in
+        // between are not in it and the proof cannot say they do not exist.
+        const evmc::bytes32 early = froms[1];
+        CHECK_FALSE(verify_range(page, root, &early).ok);
+        // A start key equal to a leaf's: the walk begins exactly there.
+        const evmc::bytes32 exact = page.leaves[1].key;
+        auto r = read_range(**db, *txn, evmc::bytes32{}, root, exact, 2048);
+        REQUIRE(r.has_value());
+        REQUIRE(r->leaves.front().key == exact);
+        CHECK(verified(*r, root, &exact));
+    }
+    SECTION("an empty range proves there is nothing at or above its start key") {
+        evmc::bytes32 past{};
+        std::memset(past.bytes, 0xff, 32);
+        auto r = read_range(**db, *txn, evmc::bytes32{}, root, past, 4096);
+        REQUIRE(r.has_value());
+        REQUIRE(r->leaves.empty());
+        REQUIRE(r->complete);
+        REQUIRE_FALSE(r->proof.empty());
+        CHECK(verified(*r, root, &past));
+        CHECK(verified(*r, root));  // without a start key it proves only its root
+        // Just above the last leaf: the proof must show the leaf and nothing after.
+        const evmc::bytes32 after_last = key_after(pages.back().leaves.back().key);
+        auto r2 = read_range(**db, *txn, evmc::bytes32{}, root, after_last, 4096);
+        REQUIRE(r2.has_value());
+        REQUIRE(r2->leaves.empty());
+        CHECK(verified(*r2, root, &after_last));
+        // The same proof cannot cover a start key with leaves above it.
+        const evmc::bytes32 zero{};
+        CHECK(rejected_why(*r2, root, &zero).find("not ruled out") != std::string::npos);
+        // A page emptied of its leaves does not become an absence proof.
+        Range e = page;
+        e.leaves.clear();
+        e.complete = true;
+        CHECK_FALSE(verify_range(e, root, &from).ok);
+    }
+    SECTION("a range that is the whole trie") {
+        auto whole = read_range(**db, *txn, evmc::bytes32{}, root, evmc::bytes32{}, 1u << 30);
+        REQUIRE(whole.has_value());
+        REQUIRE(whole->complete);
+        REQUIRE(whole->leaves.size() == accts.size());
+        const evmc::bytes32 zero{};
+        CHECK(verified(*whole, root, &zero));
+        CHECK(verified(*whole, root));
+        // The root alone is proof enough: the leaves hash to it.
+        Range root_only = *whole;
+        root_only.proof.resize(1);
+        CHECK(verified(root_only, root, &zero));
+        // And no proof at all, for a producer with no trie.
+        Range unproven = *whole;
+        unproven.proof.clear();
+        CHECK(verified(unproven, root));
+        unproven.complete = false;
+        CHECK_FALSE(verify_range(unproven, root).ok);
+        // A leaf short, and neither form passes.
+        Range gap = root_only;
+        gap.leaves.erase(gap.leaves.begin() + 7);
+        CHECK_FALSE(verify_range(gap, root, &zero).ok);
+        gap.proof.clear();
+        CHECK_FALSE(verify_range(gap, root).ok);
+    }
+    SECTION("the usual refusals") {
+        evmc::bytes32 wrong = root;
+        wrong.bytes[0] ^= 1;
+        CHECK_FALSE(verify_range(page, wrong, &from).ok);
+        Range r = page;
+        r.proof.clear();
+        CHECK(rejected_why(r, root, &from) == "range carries no proof");
+        Range r2 = page;
+        std::swap(r2.leaves[0], r2.leaves[1]);
+        CHECK_FALSE(verify_range(r2, root, &from).ok);
+        Range r3 = page;
+        r3.proof.erase(r3.proof.begin() + 1);
+        CHECK_FALSE(verify_range(r3, root, &from).ok);
+    }
+    SECTION("storage tries, embedded leaves included") {
+        evmc::address emb_addr{};
+        emb_addr.bytes[19] = 0xe1;
+        size_t tries = 0, embedded = 0;
+        for (const auto& a : accts) {
+            if (a.slots.empty()) continue;
+            const auto owner = kec(ByteView{a.addr.bytes, 20});
+            const auto row = (*db)->get_account(*txn, a.addr);
+            REQUIRE(row.has_value());
+            std::vector<evmc::bytes32> sfroms;
+            const auto spages = page_all(**db, *txn, owner, row->storage_root, 1024, &sfroms);
+            for (size_t i = 0; i < spages.size(); ++i) CHECK(verified(spages[i], row->storage_root, &sfroms[i]));
+            ++tries;
+            if (a.addr != emb_addr) continue;
+            // The colliding pair are leaves their branch holds inline: a
+            // range with them rebuilds the same way, and loses them the same way.
+            REQUIRE(spages.size() == 1);
+            Range r = spages[0];
+            for (size_t i = 0; i < r.leaves.size(); ++i) {
+                if (r.leaves[i].rlp.size() != 1) continue;
+                ++embedded;
+                Range drop = r;
+                drop.leaves.erase(drop.leaves.begin() + static_cast<std::ptrdiff_t>(i));
+                CHECK_FALSE(verify_range(drop, row->storage_root, &sfroms[0]).ok);
+                Range alter = r;
+                alter.leaves[i].rlp[0] ^= 1;
+                CHECK_FALSE(verify_range(alter, row->storage_root, &sfroms[0]).ok);
+            }
+        }
+        CHECK(tries > 10);
+        CHECK(embedded == 2);
     }
 }
 
@@ -600,6 +816,7 @@ TEST_CASE("checkpoint: export and import round-trip to an identical store", "[no
     CHECK(im->ranges_checked == ex->account_ranges + ex->storage_ranges);
     CHECK(im->block_number == 500);
     CHECK(im->chain_id == 1);
+    CHECK(im->extent_rows == 0);
 
     auto t1 = (*db1)->begin_read();
     auto t2 = (*db2)->begin_read();
@@ -687,6 +904,124 @@ TEST_CASE("checkpoint: export and import round-trip to an identical store", "[no
         }
     }
     CHECK((*db2)->stub_stats().stub_hash_bad == 0);
+}
+
+TEST_CASE("checkpoint: the import builds the extent region and the store reads through it", "[node][checkpoint][extent]") {
+    Temp t{"extent"};
+    const auto accts = make_state(300);
+    auto db1 = HostDb::open(t.dir / "one.mdbx", store_options());
+    REQUIRE(db1.has_value());
+    const auto root = populate(**db1, accts, 500);
+    checkpoint::ExportOptions eo{};
+    eo.out = t.dir / "cp.z6s";
+    eo.range_bytes = 4096;
+    auto ex = export_checkpoint(**db1, eo);
+    REQUIRE(ex.has_value());
+
+    const auto edir = t.dir / "region";
+    constexpr uint8_t kK = 2;  // 300 accounts: leaves at depth 2-3, so a split at 2 routes rows
+    uint64_t extent_rows = 0, node_rows = 0;
+    {
+        auto db2 = HostDb::open(t.dir / "two.mdbx", store_options());
+        REQUIRE(db2.has_value());
+        checkpoint::ImportOptions io{};
+        io.in = eo.out;
+        io.tmp_dir = t.dir / "tmp";
+        io.txn_batch_rows = 64;
+        io.extent_dir = edir;
+        io.extent_k = kK;
+        auto im = import_checkpoint(**db2, io);
+        REQUIRE(im.has_value());
+        CHECK(im->root_ok);
+        CHECK(im->computed_root == root);
+        CHECK(im->extent_rows > 0);
+        CHECK(im->node_rows > im->extent_rows);
+        extent_rows = im->extent_rows;
+        node_rows = im->node_rows;
+    }
+    // The meta says the trie is split: an open without the region is refused.
+    CHECK_FALSE(HostDb::open(t.dir / "two.mdbx", store_options()).has_value());
+
+    HostDb::Options o = store_options();
+    o.extent_dir = edir;
+    auto db2 = HostDb::open(t.dir / "two.mdbx", o);
+    REQUIRE(db2.has_value());
+    CHECK((*db2)->extent_k() == kK);
+    REQUIRE((*db2)->extent_region() != nullptr);
+    {
+        // (the record count is not kept across an open; walk for it)
+        size_t records = 0, shallow = 0;
+        const auto walked = (*db2)->extent_region()->for_each([&](std::span<const uint8_t> path, ByteView) {
+            shallow += path.size() < kK;
+            ++records;
+            return true;
+        });
+        REQUIRE(walked.has_value());
+        CHECK(records == extent_rows);
+        CHECK(shallow == 0);
+        CHECK((*db2)->extent_region()->stats().extents > 0);
+        CHECK((*db2)->extent_region()->stats().wal_bytes == 0);  // the builder's finish truncated the log
+    }
+
+    auto t2 = (*db2)->begin_read();
+    REQUIRE(t2.has_value());
+    CHECK((*db2)->get_meta(*t2).extent_k == kK);
+    CHECK((*db2)->get_meta(*t2).state_root == root);
+    CHECK((*db2)->verify_head_root(*t2).has_value());
+    // nodes_p holds the crown of the account trie (depth < k) and the storage
+    // tries; everything else went to the region.
+    {
+        auto cur = (*db2)->node_cursor(*t2);
+        REQUIRE(cur.has_value());
+        size_t rows = 0, crown = 0;
+        for (bool ok = cur->first(); ok; ok = cur->next()) {
+            ++rows;
+            if (cur->owner_id() != 0) continue;
+            ++crown;
+            CHECK(cur->path().size() < kK);
+        }
+        CHECK(rows == node_rows - extent_rows);
+        CHECK(crown > 1);
+    }
+    // Every account read through the trie, which means through the region.
+    {
+        std::vector<evmc::bytes32> froms;
+        const auto pages = page_all(**db2, *t2, evmc::bytes32{}, root, 2048, &froms);
+        std::vector<evmc::bytes32> expected;
+        for (const auto& a : accts) expected.push_back(kec(ByteView{a.addr.bytes, 20}));
+        std::sort(expected.begin(), expected.end(), [](const auto& a, const auto& b) { return cmp32(a, b) < 0; });
+        CHECK(keys_of(pages) == expected);
+        for (size_t i = 0; i < pages.size(); ++i) CHECK(verified(pages[i], root, &froms[i]));
+        for (const auto& a : accts) {
+            const auto row = (*db2)->get_account(*t2, a.addr);
+            REQUIRE(row.has_value());
+            CHECK(row->nonce == a.nonce);
+            for (const auto& [slot, val] : a.slots) {
+                const auto got = (*db2)->get_storage(*t2, a.addr, slot);
+                REQUIRE(got.has_value());
+                CHECK(*got == val);
+            }
+        }
+    }
+    CHECK((*db2)->stub_stats().stub_hash_bad == 0);
+
+    // A store that already routes rows to a region of its own is refused:
+    // the importer would write every deep row twice.
+    {
+        HostDb::Options o3 = store_options();
+        o3.extent_dir = t.dir / "region3";
+        o3.extent_k = kK;
+        auto db3 = HostDb::open(t.dir / "three.mdbx", o3);
+        REQUIRE(db3.has_value());
+        checkpoint::ImportOptions io{};
+        io.in = eo.out;
+        io.tmp_dir = t.dir / "tmp3";
+        io.extent_dir = t.dir / "region3b";
+        io.extent_k = kK;
+        auto im = import_checkpoint(**db3, io);
+        REQUIRE_FALSE(im.has_value());
+        CHECK(im.error() == Error::kBadSnapshot);
+    }
 }
 
 TEST_CASE("checkpoint: a bounded export is refused by the import", "[node][checkpoint]") {

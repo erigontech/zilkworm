@@ -1490,6 +1490,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         const auto t_kp = clock::now();
 
         recorder_.reset();
+        bal_recorder_.reset();
         sink_.reset();
         const auto t_rs = clock::now();
 
@@ -2055,6 +2056,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // Step 5. check_state_root=false: the root check happens below, where
         // the sink is attached and the result is inspectable.
         auto& chain = held->chain.emplace(state, *cfg_.chain, cfg_.genesis);
+        if (cfg_.record_bal) {
+            bal_recorder_.begin(state, block);
+            chain.set_access_observer(&bal_recorder_);
+        }
         if (reuse_table) {
             chain.set_reuse(&*reuse_table);
             reuse_table->serial_meter = cfg_.serial_meter;
@@ -2545,6 +2550,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         ws.undo = project_undo(recorder_, ws);
         out.undo_ms = ms_since(t_undo);
         out.us.undo = us_since(t_undo);
+        if (cfg_.record_bal) {
+            // The block's access list, from the serial pass's diffs and the
+            // witness's read set; stored beside the block (HostDb `bal`). A
+            // list that cannot be built (a balance over the SSZ's uint128)
+            // leaves no row: the journal-derived list stands in for it.
+            if (auto list = bal_recorder_.build(recorder_)) ws.bal = bal::stored_row(*list);
+            bal_recorder_.reset();  // lets go of the state and the block
+        }
         const auto t_body = clock::now();
         silkworm::rlp::encode(ws.body_rlp, static_cast<const silkworm::BlockBody&>(block));
         out.body_ms = ms_since(t_body);

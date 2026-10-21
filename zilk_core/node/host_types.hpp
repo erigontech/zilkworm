@@ -162,6 +162,10 @@ struct BlockWriteSet {
 
     UndoRecord undo;
     Bytes witness;  // assembled MFBD; empty when over budget (unit 06 §6.5)
+    //! The block's EIP-7928 access list as recorded during execution, in the
+    //! `bal` table's row layout (bal.hpp: hash_tree_root[32] ‖ SSZ). Empty
+    //! when nothing was recorded (an imported block, recording off): no row.
+    Bytes bal;
     //! The block body (transactions, ommers, withdrawals) as RLP, kept for
     //! the retention window so the consensus client can reconstruct the
     //! execution payloads it has pruned (engine_getPayloadBodiesBy*).

@@ -96,6 +96,7 @@ ValidationResult Blockchain::execute_block(const Block& block, bool check_state_
     ExecutionProcessor processor{block, *rule_set_, direct_, config_};
 #ifdef HOST_EXEC
     processor.set_reuse(reuse_);
+    processor.set_access_observer(observer_);
 #endif
 
     if (const ValidationResult res = processor.execute_block(receipts_); res != ValidationResult::kOk) {

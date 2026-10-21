@@ -39,6 +39,19 @@ void set_shared_code_cache(bool on) noexcept;
 std::pair<uint64_t, uint64_t> shared_code_cache_stats() noexcept;
 #endif
 
+#ifdef HOST_EXEC
+//! What a block's execution tells about the state it changes, as it changes it (EIP-7928 block access lists,
+//! zilk_core/node/bal_recorder.hpp): every StateDiff the processor applies, tagged with the block_access_index the EIP
+//! gives it -- 0 for the block-start system calls, i + 1 for transaction i, n + 1 for the block-end system calls and the
+//! withdrawals -- and told BEFORE the diff is applied, so that the observer can read the state as of just before that
+//! index. The withdrawals reach the state through the rule set's finalize, not as a diff: on_finalized says they are in.
+struct AccessObserver {
+    virtual ~AccessObserver() = default;
+    virtual void on_state_diff(uint32_t block_access_index, const evmone::state::StateDiff&) noexcept = 0;
+    virtual void on_finalized(uint32_t block_access_index) noexcept = 0;
+};
+#endif
+
 class ExecutionProcessor {
   public:
     ExecutionProcessor(const ExecutionProcessor&) = delete;
@@ -69,6 +82,9 @@ class ExecutionProcessor {
 
     //! Captures from the speculative pass, consulted by execute_block.
     void set_reuse(ReuseTable* t) noexcept { reuse_ = t; }
+
+    //! Told of every state diff this block applies, with its block_access_index. Null: nothing is told.
+    void set_access_observer(AccessObserver* o) noexcept { observer_ = o; }
 
     //! The diff `cap` would apply now: every modified account's nonce and
     //! balance rebased from what the speculative execution saw onto the
@@ -135,6 +151,8 @@ class ExecutionProcessor {
 #ifdef HOST_EXEC
     TxCapture* capture_{nullptr};
     ReuseTable* reuse_{nullptr};
+    AccessObserver* observer_{nullptr};
+    uint32_t access_index_{0};  //!< the EIP-7928 index of the work in progress, for observer_
 #endif
 };
 

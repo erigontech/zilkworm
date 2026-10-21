@@ -19,6 +19,7 @@
 #include <functional>
 #include <unordered_map>
 
+#include <mdbx.h>
 #include <nlohmann/json.hpp>
 
 #include <zilk_core/core/chain/config.hpp>
@@ -29,6 +30,7 @@
 #include <zilk_core/core/trie_zz/rlp_sw.hpp>
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/core/types_zz/account.hpp>
+#include <zilk_core/node/extent_store.hpp>
 #include <zilk_core/node/external_sort.hpp>
 #include <zilk_core/node/leaf_stub.hpp>
 #include <zilk_core/node/node_key.hpp>
@@ -193,17 +195,25 @@ namespace {
             uint8_t path[64];
             const Step s = walk(root->first, path, 0, true, root->second);
             res_.range.complete = s == Step::kGo;
-            // The proof: the rows to the first leaf, then those to the last
-            // leaf that the first path did not already hold. Root first. A
-            // range with no leaves proves only which root it was read from.
-            std::vector<ByteView> proof = first_seen_ ? first_rows_ : rows_;
-            if (first_seen_) {
-                for (const auto& v : last_rows_) {
+            // The proof: the rows to the first leaf, those to the last leaf
+            // the first path did not already hold, then those read along
+            // `from` (the filtered descent) that neither held. Root first. The
+            // `from` rows are what lets a verifier that knows `from` prove
+            // nothing lies in [from, first leaf) -- and, for a range with no
+            // leaves, that nothing lies at or above `from` at all: they are
+            // the rows that showed this walk there was nothing to emit.
+            std::vector<ByteView> proof = first_seen_ ? first_rows_ : from_rows_;
+            auto merge = [&](const std::vector<ByteView>& rows) {
+                for (const auto& v : rows) {
                     const bool dup = std::any_of(proof.begin(), proof.end(), [&](const ByteView& p) {
                         return p.size() == v.size() && std::memcmp(p.data(), v.data(), v.size()) == 0;
                     });
                     if (!dup) proof.push_back(v);
                 }
+            };
+            if (first_seen_) {
+                merge(last_rows_);
+                merge(from_rows_);
             }
             res_.range.proof.reserve(proof.size());
             for (const auto& v : proof) res_.range.proof.emplace_back(v.begin(), v.end());
@@ -250,6 +260,9 @@ namespace {
         //! below `from` may still lie in this subtree. `stub` is the row's
         //! stub payload when the node came from one.
         Step walk(ByteView rlp, uint8_t* path, size_t depth, bool filter, ByteView stub) {
+            // The filtered descent is a single chain (one child per branch
+            // has `from`'s nibble), so the last snapshot is its deepest row.
+            if (filter) from_rows_ = rows_;
             Node n{};
             if (!decode_node(rlp, n)) {
                 stop("malformed node", {path, depth});
@@ -335,6 +348,7 @@ namespace {
         WalkResult res_{};
         std::vector<ByteView> rows_;  //!< the rows on the path to the node being walked
         std::vector<ByteView> first_rows_, last_rows_;
+        std::vector<ByteView> from_rows_;  //!< the rows to the deepest node on `from`'s path
         bool first_seen_{false};
     };
 
@@ -503,6 +517,12 @@ namespace {
     constexpr size_t kSrootRec = 32 + 32;
     //! Sort buffer for the exporter's preimage sections.
     constexpr size_t kExportSortBytes = 128u << 20;
+    //! Fill target of a freshly built extent, z6m_dbcopy's --extent-fill
+    //! default: room to grow before the first move to a larger class.
+    constexpr double kExtentBuildFill = 0.85;
+    //! Depths the region can be split at: 16^k directory entries of 8 bytes,
+    //! 128 MB at k = 6.
+    constexpr uint8_t kExtentKMax = 6;
 
     void log_json(const std::string& s) { sys_println(s); }
 
@@ -578,7 +598,7 @@ std::optional<Range> decode_range(std::span<const uint8_t> rec, bool storage) {
     return r;
 }
 
-// ---------------------------------------------------------------- check_range
+// ---------------------------------------------------------------- check_range / verify_range
 
 namespace {
 
@@ -589,18 +609,62 @@ namespace {
             return v;
         }
     };
+    using ProofIndex = std::unordered_map<evmc::bytes32, size_t, HashKey>;
+
+    ProofIndex index_proof(const std::vector<Bytes>& proof) {
+        ProofIndex by_hash;
+        by_hash.reserve(proof.size());
+        for (size_t i = 0; i < proof.size(); ++i) {
+            by_hash.emplace(keccak_of(ByteView{proof[i].data(), proof[i].size()}), i);
+        }
+        return by_hash;
+    }
+
+    enum class Resolve : uint8_t { kOk, kMissing, kMalformed };
+
+    //! Resolve a child reference against the proof: a 32-byte hash through
+    //! `by_hash` (so the node used is, by construction, the one its parent
+    //! names), an embedded node in place -- copied into `emb`, because it
+    //! lives in a decoded parent the caller is about to discard.
+    Resolve resolve_ref(const std::vector<Bytes>& proof, const ProofIndex& by_hash, ByteView ref,
+                        std::array<uint8_t, 32>& emb, ByteView& node) {
+        if (ref.size() == 32) {
+            evmc::bytes32 h{};
+            std::memcpy(h.bytes, ref.data(), 32);
+            const auto it = by_hash.find(h);
+            if (it == by_hash.end()) return Resolve::kMissing;
+            node = ByteView{proof[it->second].data(), proof[it->second].size()};
+            return Resolve::kOk;
+        }
+        if (ref.empty() || ref.size() > emb.size()) return Resolve::kMalformed;
+        std::memcpy(emb.data(), ref.data(), ref.size());
+        node = ByteView{emb.data(), ref.size()};
+        return Resolve::kOk;
+    }
+
+    //! A sibling reference seen while following a boundary path: the trie
+    //! position it roots and the reference its branch holds for it, a
+    //! 32-byte hash or an embedded node's RLP. It stands for a whole subtree
+    //! outside the range.
+    struct SiblingRef {
+        std::array<uint8_t, 64> path{};
+        uint8_t len{0};
+        Bytes ref;
+    };
+
+    enum class Side : uint8_t { kLeft, kRight };
 
     //! Follow `leaf.key` from proof[0] down, resolving every hash reference
-    //! through `by_hash` (so each node used is, by construction, the one its
-    //! parent's reference names) and the embedded ones in place. Empty on
+    //! through `by_hash` and the embedded ones in place, to a leaf whose path
+    //! completes the key and whose value is the leaf's. With `out`, collect
+    //! the sibling references on `side` of the path: the children of each
+    //! branch at nibbles below (left) or above (right) the key's. Empty on
     //! success; else why the leaf is not reached.
-    std::string follow(const std::vector<Bytes>& proof,
-                       const std::unordered_map<evmc::bytes32, size_t, HashKey>& by_hash, const Leaf& leaf) {
+    std::string follow(const std::vector<Bytes>& proof, const ProofIndex& by_hash, const Leaf& leaf,
+                       Side side = Side::kLeft, std::vector<SiblingRef>* out = nullptr) {
         const auto nibs = ::zilkworm::nibbles64::from_bytes32(leaf.key);
         ByteView node{proof[0].data(), proof[0].size()};
         size_t depth = 0;
-        // An embedded child lives in the decoded parent, which this loop
-        // discards each round: it is copied out before the parent goes.
         std::array<uint8_t, 32> emb{};
         for (unsigned guard = 0; guard <= 66; ++guard) {
             Node n{};
@@ -612,6 +676,19 @@ namespace {
                     const unsigned nib = nibs.nib[depth];
                     if ((n.br.mask & (1u << nib)) == 0 || n.br.child_len[nib] == 0) {
                         return "proof path has no child for the leaf key at depth " + std::to_string(depth);
+                    }
+                    if (out != nullptr) {
+                        for (unsigned c = 0; c < 16; ++c) {
+                            if (side == Side::kLeft ? c >= nib : c <= nib) continue;
+                            if ((n.br.mask & (1u << c)) == 0 || n.br.child_len[c] == 0) continue;
+                            SiblingRef s{};
+                            std::memcpy(s.path.data(), nibs.nib.data(), depth);
+                            s.path[depth] = static_cast<uint8_t>(c);
+                            s.len = static_cast<uint8_t>(depth + 1);
+                            const ByteView ref = branch_child(n.br, c);
+                            s.ref.assign(ref.begin(), ref.end());  // the node goes out of scope below
+                            out->push_back(std::move(s));
+                        }
                     }
                     next = branch_child(n.br, nib);
                     ++depth;
@@ -637,19 +714,278 @@ namespace {
                     return {};
                 }
             }
-            if (next.size() == 32) {
-                evmc::bytes32 h{};
-                std::memcpy(h.bytes, next.data(), 32);
-                const auto it = by_hash.find(h);
-                if (it == by_hash.end()) return "proof node missing at depth " + std::to_string(depth);
-                node = ByteView{proof[it->second].data(), proof[it->second].size()};
-            } else {
-                if (next.empty() || next.size() > emb.size()) return "malformed embedded node";
-                std::memcpy(emb.data(), next.data(), next.size());
-                node = ByteView{emb.data(), next.size()};  // embedded in the node just decoded
+            switch (resolve_ref(proof, by_hash, next, emb, node)) {
+                case Resolve::kOk: break;
+                case Resolve::kMissing: return "proof node missing at depth " + std::to_string(depth);
+                case Resolve::kMalformed: return "malformed embedded node at depth " + std::to_string(depth);
             }
         }
         return "proof path too deep";
+    }
+
+    // ---- the reconstruction ---------------------------------------------------
+    //
+    // What geth's trie.VerifyRangeProof does, on this unit's primitives: the
+    // trie is rebuilt from the range's leaves plus one opaque reference per
+    // subtree outside the range (the sibling references on the two boundary
+    // paths), encoded bottom-up with rlp_sw.hpp's node encoders, and must
+    // hash to the expected root. Every node inside the range is recomputed
+    // from the leaves, so the root pins them all; the references stand in for
+    // what the proof did not carry, exactly as their parents held them.
+
+    //! One item of the rebuilt trie at a nibble path: a leaf of the range
+    //! (its value RLP) or a sibling reference (hash or embedded RLP).
+    struct Item {
+        std::array<uint8_t, 64> path{};
+        uint8_t len{0};
+        bool leaf{false};
+        ByteView data{};  //!< into the Range or a SiblingRef, both of which outlive the build
+    };
+
+    int item_cmp(const Item& a, const Item& b) noexcept {
+        const int c = std::memcmp(a.path.data(), b.path.data(), std::min(a.len, b.len));
+        if (c != 0) return c;
+        return a.len < b.len ? -1 : (a.len > b.len ? 1 : 0);
+    }
+
+    //! A rebuilt node as its parent sees it: the RLP this build encoded, or
+    //! the opaque reference the proof supplied for it.
+    struct Built {
+        Bytes bytes;
+        bool opaque{false};
+    };
+
+    //! The reference a parent holds for a node: the RLP itself when under 32
+    //! bytes (embedded), else its keccak; an opaque reference as given.
+    Bytes ref_of(const Built& b) {
+        if (b.opaque || b.bytes.size() < 32) return b.bytes;
+        const auto h = keccak_of(ByteView{b.bytes.data(), b.bytes.size()});
+        return Bytes{h.bytes, h.bytes + 32};
+    }
+
+    class RangeBuilder {
+      public:
+        //! `items` sorted by item_cmp, no two equal.
+        explicit RangeBuilder(std::span<const Item> items) : items_{items} {}
+
+        //! The node over items [b, e), which all share their first `depth`
+        //! nibbles. False, with why(), on input no trie can hold.
+        bool build(size_t b, size_t e, size_t depth, Built& out) {
+            const Item& first = items_[b];
+            if (e - b == 1) {
+                if (first.leaf) {
+                    ::zilkworm::LeafNode l{};
+                    l.path.len = static_cast<uint8_t>(64 - depth);
+                    std::memcpy(l.path.nib.data(), first.path.data() + depth, l.path.len);
+                    l.value = first.data;
+                    out.bytes = ::zilkworm::encode_leaf(l);
+                    out.opaque = false;
+                    return true;
+                }
+                if (first.len == depth) {
+                    out.bytes.assign(first.data.begin(), first.data.end());
+                    out.opaque = true;
+                    return true;
+                }
+                // A lone reference below a branch position. An honest trie
+                // has no branch with one child, so this is an extension over
+                // it; encoded as such, and the root decides.
+                ::zilkworm::ExtensionNode x{};
+                x.path.len = static_cast<uint8_t>(first.len - depth);
+                std::memcpy(x.path.nib.data(), first.path.data() + depth, x.path.len);
+                x.set_child(first.data);
+                out.bytes = ::zilkworm::encode_ext(x);
+                out.opaque = false;
+                return true;
+            }
+            // The group's common prefix beyond `depth`: in sorted order the
+            // first and last items are the extremes, so theirs is the group's.
+            const Item& last = items_[e - 1];
+            size_t lcp = depth;
+            const size_t lim = std::min(first.len, last.len);
+            while (lcp < lim && first.path[lcp] == last.path[lcp]) ++lcp;
+            if (lcp == first.len || lcp == last.len) {
+                // A reference whose position is a prefix of another item's:
+                // the proof names a subtree the range's own leaves lie in.
+                const Item& r = lcp == first.len ? first : last;
+                why_ = "proof reference at " + nibbles_hex({r.path.data(), r.len}) +
+                       " roots a subtree that holds leaves of the range";
+                return false;
+            }
+            if (lcp > depth) {
+                Built child{};
+                if (!build_branch(b, e, lcp, child)) return false;
+                ::zilkworm::ExtensionNode x{};
+                x.path.len = static_cast<uint8_t>(lcp - depth);
+                std::memcpy(x.path.nib.data(), first.path.data() + depth, x.path.len);
+                const Bytes ref = ref_of(child);
+                x.set_child(ByteView{ref.data(), ref.size()});
+                out.bytes = ::zilkworm::encode_ext(x);
+                out.opaque = false;
+                return true;
+            }
+            return build_branch(b, e, depth, out);
+        }
+        const std::string& why() const noexcept { return why_; }
+
+      private:
+        bool build_branch(size_t b, size_t e, size_t depth, Built& out) {
+            if (depth >= 64) {
+                why_ = "branch below the key length";
+                return false;
+            }
+            BranchNode br{};
+            size_t i = b;
+            while (i < e) {
+                if (items_[i].len <= depth) {  // a prefix of the group: build() rules it out
+                    why_ = "proof reference at " + nibbles_hex({items_[i].path.data(), items_[i].len}) +
+                           " roots a subtree that holds leaves of the range";
+                    return false;
+                }
+                const uint8_t nib = items_[i].path[depth];
+                size_t j = i + 1;
+                while (j < e && items_[j].len > depth && items_[j].path[depth] == nib) ++j;
+                Built child{};
+                if (!build(i, j, depth + 1, child)) return false;
+                const Bytes ref = ref_of(child);
+                br.set_child(nib, ByteView{ref.data(), ref.size()});
+                i = j;
+            }
+            out.bytes = ::zilkworm::encode_branch(br);
+            out.opaque = false;
+            return true;
+        }
+
+        std::span<const Item> items_;
+        std::string why_;
+    };
+
+    //! Rebuild the trie over `items` (sorted in place) and compare its root
+    //! hash with `root`. Empty on a match.
+    std::string rebuild_and_compare(std::vector<Item>& items, const evmc::bytes32& root) {
+        if (items.empty()) {
+            return root == ::silkworm::kEmptyRoot ? std::string{}
+                                                  : "nothing to rebuild, but the expected root is not the empty trie's";
+        }
+        std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return item_cmp(a, b) < 0; });
+        RangeBuilder rb{items};
+        Built top{};
+        if (!rb.build(0, items.size(), 0, top)) return rb.why();
+        evmc::bytes32 got{};
+        if (top.opaque) {
+            if (top.bytes.size() != 32) return "the trie's root is an opaque embedded reference";
+            std::memcpy(got.bytes, top.bytes.data(), 32);
+        } else {
+            got = keccak_of(ByteView{top.bytes.data(), top.bytes.size()});
+        }
+        if (got != root) {
+            return "reconstructed root 0x" + hex32(got) +
+                   " differs from the expected root: a leaf inside the range is missing, altered or invented";
+        }
+        return {};
+    }
+
+    // ---- the gap --------------------------------------------------------------
+
+    //! Prove, from the proof nodes, that no leaf has a key in [lo, hi) (`hi`
+    //! null: no upper bound). Only the subtrees whose prefix can overlap the
+    //! interval are entered; one of them the proof cannot resolve is a
+    //! failure, because the claim is then unproven. The rows a walk read
+    //! along its `from` key are what make the interval below the first leaf
+    //! resolvable.
+    class GapCheck {
+      public:
+        GapCheck(const std::vector<Bytes>& proof, const ProofIndex& by_hash, const evmc::bytes32& lo,
+                 const evmc::bytes32* hi)
+            : proof_{proof}, by_hash_{by_hash}, lo_{::zilkworm::nibbles64::from_bytes32(lo)}, has_hi_{hi != nullptr} {
+            if (hi != nullptr) hi_ = ::zilkworm::nibbles64::from_bytes32(*hi);
+        }
+        std::string run() {
+            uint8_t path[64];
+            return visit(ByteView{proof_[0].data(), proof_[0].size()}, path, 0);
+        }
+
+      private:
+        //! Whether a key with this prefix can lie in [lo, hi).
+        bool overlaps(const uint8_t* path, size_t n) const noexcept {
+            if (std::memcmp(path, lo_.nib.data(), n) < 0) return false;             // every key below lo
+            if (has_hi_ && std::memcmp(path, hi_.nib.data(), n) > 0) return false;  // every key above hi
+            return true;
+        }
+        std::string visit(ByteView rlp, uint8_t* path, size_t depth) {
+            Node n{};
+            if (!decode_node(rlp, n)) return "malformed proof node at " + nibbles_hex({path, depth});
+            switch (n.kind) {
+                case Node::kBranch: {
+                    if (depth >= 64) return "branch below the key length";
+                    for (unsigned c = 0; c < 16; ++c) {
+                        if ((n.br.mask & (1u << c)) == 0 || n.br.child_len[c] == 0) continue;
+                        path[depth] = static_cast<uint8_t>(c);
+                        if (!overlaps(path, depth + 1)) continue;
+                        if (auto why = descend(branch_child(n.br, c), path, depth + 1); !why.empty()) return why;
+                    }
+                    return {};
+                }
+                case Node::kExt: {
+                    if (n.plen == 0 || depth + n.plen > 64) return "extension overruns the key length";
+                    std::memcpy(path + depth, n.path.data(), n.plen);
+                    if (!overlaps(path, depth + n.plen)) return {};
+                    return descend(n.second, path, depth + n.plen);
+                }
+                case Node::kLeaf: {
+                    if (depth + n.plen != 64) return "leaf does not complete a key";
+                    std::memcpy(path + depth, n.path.data(), n.plen);
+                    const bool inside = std::memcmp(path, lo_.nib.data(), 64) >= 0 &&
+                                        (!has_hi_ || std::memcmp(path, hi_.nib.data(), 64) < 0);
+                    if (inside) return "a leaf at " + nibbles_hex({path, 64}) + " lies in the interval";
+                    return {};
+                }
+            }
+            return "malformed proof node";
+        }
+        std::string descend(ByteView ref, uint8_t* path, size_t depth) {
+            std::array<uint8_t, 32> emb{};
+            ByteView node{};
+            switch (resolve_ref(proof_, by_hash_, ref, emb, node)) {
+                case Resolve::kOk: break;
+                case Resolve::kMissing:
+                    return "proof does not reach " + nibbles_hex({path, depth}) + ", a position inside the interval";
+                case Resolve::kMalformed: return "malformed embedded node at " + nibbles_hex({path, depth});
+            }
+            return visit(node, path, depth);
+        }
+
+        const std::vector<Bytes>& proof_;
+        const ProofIndex& by_hash_;
+        ::zilkworm::nibbles64 lo_{}, hi_{};
+        bool has_hi_;
+    };
+
+    Item leaf_item(const Leaf& l) {
+        Item it{};
+        it.path = ::zilkworm::nibbles64::from_bytes32(l.key).nib;
+        it.len = 64;
+        it.leaf = true;
+        it.data = ByteView{l.rlp.data(), l.rlp.size()};
+        return it;
+    }
+
+    Item ref_item(const SiblingRef& s) {
+        Item it{};
+        it.path = s.path;
+        it.len = s.len;
+        it.leaf = false;
+        it.data = ByteView{s.ref.data(), s.ref.size()};
+        return it;
+    }
+
+    std::string ascending(const std::vector<Leaf>& leaves) {
+        for (size_t i = 1; i < leaves.size(); ++i) {
+            if (cmp32(leaves[i - 1].key, leaves[i].key) >= 0) {
+                return "leaves not strictly ascending at index " + std::to_string(i);
+            }
+        }
+        return {};
     }
 
 }  // namespace
@@ -664,14 +1000,12 @@ ProofCheck check_range(const Range& r, const evmc::bytes32& root, bool allow_unp
     // What it does not establish: anything about the leaves strictly between
     // the boundaries (a dropped, altered or invented interior leaf passes),
     // that nothing lies beyond the last leaf when `complete` is set, or that
-    // the range belongs to the trie its owner field names. The root the
-    // import recomputes over every range is what covers those.
+    // the range belongs to the trie its owner field names. verify_range is
+    // the check that covers the first two.
     ProofCheck out{};
-    for (size_t i = 1; i < r.leaves.size(); ++i) {
-        if (cmp32(r.leaves[i - 1].key, r.leaves[i].key) >= 0) {
-            out.why = "leaves not strictly ascending at index " + std::to_string(i);
-            return out;
-        }
+    if (auto why = ascending(r.leaves); !why.empty()) {
+        out.why = std::move(why);
+        return out;
     }
     if (r.proof.empty()) {
         if (r.leaves.empty() && root == ::silkworm::kEmptyRoot) {
@@ -682,11 +1016,7 @@ ProofCheck check_range(const Range& r, const evmc::bytes32& root, bool allow_unp
         if (!out.ok) out.why = "range carries no proof";
         return out;
     }
-    std::unordered_map<evmc::bytes32, size_t, HashKey> by_hash;
-    by_hash.reserve(r.proof.size());
-    for (size_t i = 0; i < r.proof.size(); ++i) {
-        by_hash.emplace(keccak_of(ByteView{r.proof[i].data(), r.proof[i].size()}), i);
-    }
+    const ProofIndex by_hash = index_proof(r.proof);
     if (keccak_of(ByteView{r.proof[0].data(), r.proof[0].size()}) != root) {
         out.why = "proof root does not hash to the expected root";
         return out;
@@ -703,6 +1033,101 @@ ProofCheck check_range(const Range& r, const evmc::bytes32& root, bool allow_unp
         if (auto why = follow(r.proof, by_hash, r.leaves.back()); !why.empty()) {
             out.why = "last leaf: " + why;
             return out;
+        }
+    }
+    out.ok = true;
+    return out;
+}
+
+ProofCheck verify_range(const Range& r, const evmc::bytes32& root, const evmc::bytes32* from) {
+    ProofCheck out{};
+    auto fail = [&](std::string why) {
+        out.ok = false;
+        out.why = std::move(why);
+        return out;
+    };
+    if (auto why = ascending(r.leaves); !why.empty()) return fail(std::move(why));
+    if (from != nullptr && !r.leaves.empty() && cmp32(r.leaves.front().key, *from) < 0) {
+        return fail("first leaf 0x" + hex32(r.leaves.front().key) + " lies below the range's start key 0x" +
+                    hex32(*from));
+    }
+
+    std::vector<Item> items;
+    items.reserve(r.leaves.size() + 2 * 16 * 8);
+    for (const auto& l : r.leaves) items.push_back(leaf_item(l));
+
+    // The whole trie needs no proof: its leaves alone hash to the root, which
+    // leaves nothing missing, altered, invented or beyond them. Tried when the
+    // range says it is complete and carries no proof beyond the root.
+    auto whole_trie = [&]() -> bool {
+        if (!r.complete || r.leaves.empty()) return false;
+        std::vector<Item> only = items;
+        return rebuild_and_compare(only, root).empty();
+    };
+
+    if (r.proof.empty()) {
+        if (r.leaves.empty()) {
+            if (root == ::silkworm::kEmptyRoot) {
+                out.ok = true;  // the empty trie: nothing to prove
+                return out;
+            }
+            return fail("empty range carries no proof against a non-empty root");
+        }
+        if (whole_trie()) {
+            out.ok = true;
+            return out;
+        }
+        return fail("range carries no proof");
+    }
+    const ProofIndex by_hash = index_proof(r.proof);
+    if (keccak_of(ByteView{r.proof[0].data(), r.proof[0].size()}) != root) {
+        return fail("proof root does not hash to the expected root");
+    }
+
+    if (r.leaves.empty()) {
+        // An empty range claims, when complete, that nothing lies at or
+        // above its start key. That is provable only when the start key is
+        // known; without it the proof has shown which root it was read from
+        // and no more.
+        if (!r.complete || from == nullptr) {
+            out.ok = true;
+            return out;
+        }
+        if (auto why = GapCheck{r.proof, by_hash, *from, nullptr}.run(); !why.empty()) {
+            return fail("empty range, but keys at or above its start key are not ruled out: " + why);
+        }
+        out.ok = true;
+        return out;
+    }
+
+    if (r.proof.size() == 1 && whole_trie()) {
+        out.ok = true;
+        return out;
+    }
+
+    // The two boundary paths, with the references to everything outside
+    // the range on their outer sides.
+    std::vector<SiblingRef> left, right;
+    if (auto why = follow(r.proof, by_hash, r.leaves.front(), Side::kLeft, &left); !why.empty()) {
+        return fail("first leaf: " + why);
+    }
+    if (auto why = follow(r.proof, by_hash, r.leaves.back(), Side::kRight, &right); !why.empty()) {
+        return fail("last leaf: " + why);
+    }
+    if (r.complete && !right.empty()) {
+        const auto& s = right.front();
+        return fail("range is marked complete but the trie continues right of the last leaf, at " +
+                    nibbles_hex({s.path.data(), s.len}));
+    }
+    for (const auto& s : left) items.push_back(ref_item(s));
+    for (const auto& s : right) items.push_back(ref_item(s));
+    if (auto why = rebuild_and_compare(items, root); !why.empty()) return fail(std::move(why));
+
+    // Below the first leaf: nothing in [from, first), from the rows the
+    // walk read along `from`.
+    if (from != nullptr) {
+        if (auto why = GapCheck{r.proof, by_hash, *from, &r.leaves.front().key}.run(); !why.empty()) {
+            return fail("keys between the start key and the first leaf are not ruled out: " + why);
         }
     }
     out.ok = true;
@@ -1111,6 +1536,40 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
         if (ec) return std::unexpected(Error::kDbIo);
     }
 
+    // ---- the extent region, when asked for ---------------------------------
+    // Built on the side with the bulk builder, as z6m_dbcopy --extent-dir
+    // builds it: the store's own route into a region (HostDb::Options::
+    // extent_dir) goes through the write-ahead log one batch at a time,
+    // which is the right path for a block and the wrong one for 10^8 rows.
+    // So the HostDb must have been opened without a region, or every row at
+    // depth >= k would be written twice, once by each route.
+    const bool build_region = !opt.extent_dir.empty();
+    std::unique_ptr<ExtentRegion> region;
+    std::unique_ptr<ExtentRegion::Builder> ext_builder;
+    if (build_region) {
+        if (db.extent_region() != nullptr) {
+            log_json("{\"import\":\"refused\",\"why\":\"the store already routes rows to a region; open it without one\"}");
+            return std::unexpected(Error::kBadSnapshot);
+        }
+        if (opt.extent_k == 0 || opt.extent_k > kExtentKMax) {
+            log_json("{\"import\":\"refused\",\"why\":\"extent_k out of range\",\"extent_k\":" +
+                     std::to_string(opt.extent_k) + "}");
+            return std::unexpected(Error::kBadSnapshot);
+        }
+        ExtentRegion::Options eo{};
+        eo.prefix_nibbles = opt.extent_k;
+        eo.build_fill = kExtentBuildFill;
+        auto reg = ExtentRegion::open(opt.extent_dir, "account", eo);
+        if (!reg) return std::unexpected(reg.error());
+        region = std::move(*reg);
+        if (region->stats().extents != 0) {
+            log_json("{\"import\":\"refused\",\"why\":\"extent region is not empty\",\"dir\":\"" +
+                     opt.extent_dir.string() + "\"}");
+            return std::unexpected(Error::kBadSnapshot);
+        }
+        ext_builder = std::make_unique<ExtentRegion::Builder>(*region);
+    }
+
     // ---- headers ----------------------------------------------------------
     {
         BatchTxn bt{db, opt.txn_batch_rows};
@@ -1200,6 +1659,11 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
         evmc::address owner_addr{};
         bool have_claimed = false, have_last = false;
         uint64_t owner_leaves = 0;
+        // Where the owner's next range must start: 0, then the last key + 1.
+        // Verified against each range's proof, so the ranges of one owner
+        // chain without a gap; `owner_done` once a range said the trie ends.
+        evmc::bytes32 from{};
+        bool owner_done = false;
 
         auto finish_owner = [&]() -> Result<bool> {
             if (!have_owner || owner_leaves == 0) return true;
@@ -1230,6 +1694,8 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
                 have_owner = true;
                 have_claimed = have_last = false;
                 owner_leaves = 0;
+                from = evmc::bytes32{};
+                owner_done = false;
                 const uint8_t* pa = prea.find_any(owner);
                 if (pa == nullptr) {
                     log_json("{\"import\":\"owner without address preimage\",\"owner\":\"0x" + hex32(owner) + "\"}");
@@ -1252,12 +1718,27 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
                 have_claimed = true;
                 check_root = h;
             }
-            if (auto pc = check_range(*r, check_root, allow_unproven); !pc.ok) {
+            if (owner_done) {
+                log_json("{\"import\":\"range rejected\",\"section\":\"STRR\",\"owner\":\"0x" + hex32(owner) +
+                         "\",\"why\":\"a range after the one that reached the trie's end\"}");
+                return std::unexpected(Error::kBadSnapshot);
+            }
+            // The full check for a proven range: rebuilt from its leaves and
+            // its proof at the key that follows the previous range. The cheap
+            // one only for an unproven file the caller allowed.
+            const ProofCheck pc = allow_unproven && r->proof.empty() ? check_range(*r, check_root, true)
+                                                                     : verify_range(*r, check_root, &from);
+            if (!pc.ok) {
                 log_json("{\"import\":\"range rejected\",\"section\":\"STRR\",\"owner\":\"0x" + hex32(owner) +
                          "\",\"why\":\"" + pc.why + "\"}");
                 return std::unexpected(Error::kBadSnapshot);
             }
             ++rep.ranges_checked;
+            if (r->complete) owner_done = true;
+            if (!r->leaves.empty()) {
+                from = r->leaves.back().key;
+                if (!next_key(from)) owner_done = true;  // nothing can follow the last possible key
+            }
             for (const auto& l : r->leaves) {
                 if (have_last && cmp32(l.key, last_key) <= 0) return std::unexpected(Error::kBadSnapshot);
                 last_key = l.key;
@@ -1329,14 +1810,41 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
     {
         BatchTxn bt{db, opt.txn_batch_rows};
         PreimageMap pre;
+        Bytes payload, ext_row;
         auto writer = [&](const evmc::bytes32& o, std::span<const uint8_t> p, const evmc::bytes32& h, ByteView rlp) {
-            auto t = bt.get();
-            if (!t) return false;
-            if (!db.put_node_at(**t, o, p, h, rlp, pre)) return false;
             LeafView leaf{};
             evmc::bytes32 key{};
-            if (parse_leaf(rlp, leaf) && leaf_full_key(p, leaf, key)) pre.erase_account(key);
-            return bt.tick().has_value();
+            const bool is_leaf = parse_leaf(rlp, leaf) && leaf_full_key(p, leaf, key);
+            if (ext_builder && p.size() >= opt.extent_k) {
+                // Below the split: the row goes to the region, never to
+                // nodes_p, exactly the row HostDb::put_node_at would have
+                // written -- fp(8) ‖ payload (node_key.hpp), the payload a
+                // stub when the leaf's preimage is known (leaf_stub.hpp),
+                // which here it always is: PREA was required complete.
+                // The builder wants its rows prefix by prefix: HashBuilder
+                // emits every node under a prefix before it reads a leaf of
+                // the next, so they arrive that way; within a prefix the
+                // builder sorts.
+                stub_payload(o, p, rlp, pre, /*allow_storage=*/false, payload);
+                ext_row.clear();
+                ext_row.append(h.bytes, kRowHash);
+                ext_row.append(payload);
+                if (auto x = ext_builder->add(p, ByteView{ext_row.data(), ext_row.size()}); !x) {
+                    // Said here, since the builder's failure reaches the
+                    // caller as the trie builder's bare kDbIo.
+                    log_json(std::string{"{\"import\":\"extent builder failed\",\"error\":\""} + to_string(x.error()) +
+                             "\",\"path\":\"" + nibbles_hex(p) + "\"}");
+                    return false;
+                }
+                ++rep.extent_rows;
+            } else {
+                auto t = bt.get();
+                if (!t) return false;
+                if (!db.put_node_at(**t, o, p, h, rlp, pre)) return false;
+                if (!bt.tick()) return false;
+            }
+            if (is_leaf) pre.erase_account(key);
+            return true;
         };
         BulkTrieBuilder trie{writer, evmc::bytes32{}};
 
@@ -1350,18 +1858,28 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
         };
 
         z6s::RecordCursor cur{in.body(*s_accr)};
-        evmc::bytes32 last_key{};
+        evmc::bytes32 last_key{}, from{};
         bool have_last = false, saw_complete = false;
         uint64_t accounts_no_preimage = 0;
         while (auto rec = cur.next()) {
             auto r = decode_range(*rec, /*storage=*/false);
             if (!r) return std::unexpected(Error::kBadSnapshot);
-            if (auto pc = check_range(*r, hdr.state_root, allow_unproven); !pc.ok) {
+            if (saw_complete) {
+                log_json("{\"import\":\"range rejected\",\"section\":\"ACCR\",\"why\":\"a range after the one that reached the trie's end\"}");
+                return std::unexpected(Error::kBadSnapshot);
+            }
+            const ProofCheck pc = allow_unproven && r->proof.empty() ? check_range(*r, hdr.state_root, true)
+                                                                     : verify_range(*r, hdr.state_root, &from);
+            if (!pc.ok) {
                 log_json("{\"import\":\"range rejected\",\"section\":\"ACCR\",\"why\":\"" + pc.why + "\"}");
                 return std::unexpected(Error::kBadSnapshot);
             }
             ++rep.ranges_checked;
             if (r->complete) saw_complete = true;
+            if (!r->leaves.empty()) {
+                from = r->leaves.back().key;
+                if (!next_key(from)) saw_complete = true;
+            }
             for (const auto& l : r->leaves) {
                 if (have_last && cmp32(l.key, last_key) <= 0) return std::unexpected(Error::kBadSnapshot);
                 last_key = l.key;
@@ -1433,6 +1951,18 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
         if (!root) return std::unexpected(root.error());
         rep.computed_root = *root;
         rep.node_rows += trie.rows_written();
+        if (ext_builder) {
+            // Seal the last extent, fsync, write the directory, truncate the
+            // log: the region is complete and closed before anything says
+            // the store has one, so a reopen recovers nothing.
+            if (auto x = ext_builder->finish(); !x) return std::unexpected(x.error());
+            const auto es = region->stats();
+            log_json("{\"import\":\"extent region built\",\"rows\":" + std::to_string(rep.extent_rows) +
+                     ",\"record_bytes\":" + std::to_string(es.record_bytes) + ",\"extents\":" +
+                     std::to_string(es.extents) + ",\"file_bytes\":" + std::to_string(es.file_bytes) + "}");
+            ext_builder.reset();
+            region.reset();
+        }
         if (auto x = bt.commit(); !x) return std::unexpected(x.error());
         std::error_code ec;
         std::filesystem::remove(sroot_path, ec);
@@ -1488,6 +2018,24 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
         m.chain_id = hdr.chain_id;
         m.schema_version = 3;
         if (auto x = db.put_meta(*txn, m); !x) return std::unexpected(x.error());
+        if (build_region) {
+            // The stamp z6m_dbcopy writes last, when every row is in: the
+            // split depth and a zero region sequence (host_db.cpp reads both
+            // at open; HostDb::put_meta does not carry them, and HostDb only
+            // writes extent_k itself when a fresh store is opened with a
+            // region, which this store was not). Raw, under the names
+            // host_db.cpp uses, through the transaction's own handle. From
+            // here on the store opens only with Options::extent_dir.
+            MDBX_dbi meta_dbi = 0;
+            int rc = mdbx_dbi_open(txn->raw(), "meta", MDBX_DB_ACCEDE, &meta_dbi);
+            const uint8_t ek = opt.extent_k;
+            const uint8_t zero8[8]{};
+            MDBX_val kk{const_cast<char*>("extent_k"), 8}, kv{const_cast<uint8_t*>(&ek), 1};
+            MDBX_val sk{const_cast<char*>("extent_seq"), 10}, sv{const_cast<uint8_t*>(zero8), 8};
+            if (rc == MDBX_SUCCESS) rc = mdbx_put(txn->raw(), meta_dbi, &kk, &kv, MDBX_UPSERT);
+            if (rc == MDBX_SUCCESS) rc = mdbx_put(txn->raw(), meta_dbi, &sk, &sv, MDBX_UPSERT);
+            if (rc != MDBX_SUCCESS) return std::unexpected(Error::kDbIo);
+        }
         if (auto x = txn->commit(); !x) return std::unexpected(x.error());
     }
     rep.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

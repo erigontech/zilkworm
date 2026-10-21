@@ -66,7 +66,8 @@ struct DiffApiConfig {
     //! Leaf bytes per range answered by /checkpoint/accounts and /storage
     //! (checkpoint::kDefaultRangeBytes: snap's convention).
     size_t range_bytes{512 * 1024};
-    //! Records per /checkpoint/preimages page.
+    //! Leaves visited per /checkpoint/preimages page when the request names
+    //! no limit (the walk counts leaves without a preimage too).
     uint64_t preimage_page{4096};
     //! How long the pinned read transaction outlives the last range request
     //! before it is dropped, and how old it may get regardless. A reader pins

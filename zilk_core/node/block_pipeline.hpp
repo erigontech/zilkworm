@@ -22,6 +22,7 @@
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/dev/parallel_folds.hpp>
 #include <zilk_core/node/ancestor_cache.hpp>
+#include <zilk_core/node/bal_recorder.hpp>
 #include <zilk_core/node/cache_persist.hpp>
 #include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/node/flat_cache.hpp>
@@ -426,6 +427,10 @@ class BlockPipeline {
         std::string network{"Mainnet"};  // name in test::kNetworkConfig, for the bundle
         bool verify_witness{false};      // replay every assembled witness (§8.4)
         bool emit_witness{true};
+        //! Record each block's EIP-7928 access list as it runs (bal_recorder.hpp) and store it with the
+        //! block (HostDb `bal`, the undo journal's retention). Cheap: appends on the serial pass, one sort at
+        //! the end.
+        bool record_bal{true};
         uint32_t ancestors{256};         // headers to preload for BLOCKHASH
         //! Keep the decoded ancestors and their hashes from one block to the next (ancestor_cache.hpp):
         //! a block whose parent is the head the cache holds does not read, decode and hash 256 headers
@@ -844,6 +849,7 @@ class BlockPipeline {
         head_.state_root = state_root;
     }
     WitnessRecorder recorder_;
+    bal::BlockRecorder bal_recorder_;  //!< the block access list of the block in hand (Config::record_bal)
     CollectingNodeSink sink_;
     std::unique_ptr<WitnessStore> witness_store_;  //!< set when keep_witness > 0
     //! Trie nodes that outlive a block (prefetch::SharedNodeCache). Written only
