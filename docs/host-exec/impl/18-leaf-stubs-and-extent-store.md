@@ -635,13 +635,15 @@ node, 2026-10-21):
 | finding | count | what it is |
 |---|---|---|
 | leaves without a slot | 1,957,927 | stale full rows the pre-fix converter left (§18.5's one-way pairing); a re-conversion stubs them |
-| slots without a leaf | 30 | was 283,308 before embedded leaves were paired; 22 of the 30 are in `0x06450dee…`, whose six subtrees the flipped keys hide (§18.3); the other 8 sit in owners below the top-40 list, most likely the other three damaged tries (5 positions known unreachable) |
+| slots without a leaf | 30 | was 283,308 before embedded leaves were paired; 24 located in the damaged tries of §18.3 (22 in `0x06450dee…`, 1 each in `0x1a2a1c93…` and `0x5acc84a3…`, the slot whose leaf sits under the flipped key; `0x84ad8ca8…` pairs clean because its displaced rows still exist as rows), 6 in owners below the top-40 list, unlocated |
 | disagreements | 7,762 | 7,760 stale duplicates (a shallow stale row above the live leaf) and **2 orphans** |
 | stubs whose slot is gone | 349,446 | the zeroed-slot residue, up from 264,118 in ~1,400 blocks (~60 a block) |
 
 The two orphans are a flat value and a trie leaf that disagree with no
-row (full, stub or embedded) matching the flat side; they are in owners
-outside the top-40 list, so they are unidentified: either a stale row whose
+row (full, stub or embedded) matching the flat side; they and the 6
+unlocated slots are in owners outside the top-40 list (the per-owner
+lookups above ran `z6m_audit --from-id N --limit-owners 1`, ids from
+`/mnt/nodes_legion/z6m-tools/ownerid`), so they are unidentified: either a stale row whose
 live leaf the audit could not see, or two damaged bytes not in §18.3's
 list. Naming them takes one line in `z6m_audit` (print each orphan as it is
 found) and a 2 h rerun. Not done to the store itself: the
