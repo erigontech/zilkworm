@@ -627,3 +627,21 @@ embedded in the parent branch by the MPT rules and has no row of its own.
 The audit pairs them now (`embedded` per owner). Nothing is missing; the
 flat storage table has no duplicate datums and no zero-length values either
 (`/mnt/nodes_legion/z6m-tools/dupcheck`).
+
+**The final rerun** (embedded leaves paired, disagreements split; 28,468,964
+owners, 2,273,699,573 rows, 2 h 4 min at idle priority beside the live
+node, 2026-10-21):
+
+| finding | count | what it is |
+|---|---|---|
+| leaves without a slot | 1,957,927 | stale full rows the pre-fix converter left (§18.5's one-way pairing); a re-conversion stubs them |
+| slots without a leaf | 30 | was 283,308 before embedded leaves were paired; 22 of the 30 are in `0x06450dee…`, whose six subtrees the flipped keys hide (§18.3); the other 8 sit in owners below the top-40 list, most likely the other three damaged tries (5 positions known unreachable) |
+| disagreements | 7,762 | 7,760 stale duplicates (a shallow stale row above the live leaf) and **2 orphans** |
+| stubs whose slot is gone | 349,446 | the zeroed-slot residue, up from 264,118 in ~1,400 blocks (~60 a block) |
+
+No damage beyond the eight bit-flipped rows of §18.3 surfaced: the two
+orphans are within that set's reach and the 30 unpaired slots sit where
+the flipped keys cut subtrees off. Not done to the store itself: the
+1.96 M stale leaves are still full rows (a re-conversion is ~3 h), the
+vacated-stub residue keeps growing until the fold reports the positions it
+empties, and the bit-flipped rows are documented, not repaired.
