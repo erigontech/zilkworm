@@ -291,9 +291,52 @@ preimages exist only in storage stubs and nothing seekable exposes them, hence 5
   renewed by use, surviving a commit, dropped after idle, re-pinned at the new head;
   twenty concurrent range requests on one pin.
 
-## 19.6 Measured
+## 19.6 Measured (2026-10-21, the live schema-3 store, block 26,239,899)
 
-See the end of this unit once the bounded live run is in (export of the first account
-ranges and a few owners, including a damaged trie and one with embedded leaves, from
-the live schema-3 store read-only beside the node; `/diff` over the last blocks of the
-journal from the node).
+**A bounded export** read-only beside the running node (`--max-account-ranges 5
+--only-owner` USDT, `0x1a2a1c93…` (a damaged trie, §18.3) and `0x958c4118…` (embedded
+leaves)), 512 KB ranges:
+
+| | |
+|---|---|
+| account ranges | 5 ranges, 24,481 accounts |
+| storage | 3 owners, 38,704,173 slots, 3,554 ranges |
+| file | 4.32 GB |
+| wall / CPU | 6 min 55 s / 44 % of one core (the walk is read-bound) |
+| peak RSS | 5.8 GB (mapped pages count; the sorters hold 2 × 128 MiB) |
+| incomplete | 2 owners, both real |
+
+The two stops: `0x1a2a1c93…` at `2e1f38`, "row missing" -- the position the flipped owner
+byte of §18.3 makes unreachable; and USDT (`0xdac17f…`) at `d56624ba`, "row hash
+contradicts its parent" -- **a ninth flipped byte, not previously known**: the row's
+RLP (a leaf holding a max allowance) keccaks to exactly the reference its parent holds,
+`eac7252ef477792b…`, while the stored fingerprint reads `eac7252ef477712b`: byte 7,
+0x79 → 0x71, bit 3 cleared, the same signature as every other flip. The schema-2
+checkpoint copy from nuc-t holds the same wrong 32-byte hash over the same correct
+payload (`/mnt/nodes_legion/z6m-tools/rowat2`), so it is in the production lineage,
+not a conversion artefact. The audit could not see it (the leaf pairs with its slot);
+the walk did, because a walk checks every row against its parent. The repair is to
+rewrite the row's fingerprint from the keccak of its payload. A read of that position
+by the node fails its fingerprint check and reports the row stale; a block touching that
+slot would be answered INVALID under `--no-hash-nodes`.
+
+**The API** on the restarted node, first calls after a cold pin (one range each,
+`curl` on the loopback):
+
+| route | bytes | time |
+|---|---|---|
+| `/checkpoint` | 330 | < 1 ms |
+| `/checkpoint/accounts?from=0` | 529,399 | 1.28 s |
+| `/checkpoint/storage?account=<USDT>&from=0` | 518,260 | 1.51 s |
+| `/checkpoint/code?hash=<USDT code>` | 11,075 | 0.3 ms |
+| `/diff?from=head−50&to=head` (collapsed) | 2,501,686 | 2.95 s |
+| `/diff/block/<head>` | 140,035 | 13 ms |
+| `/diff?from=1&to=2` | 416, `{"error":"from is below the retention window: earliest 26239442"}` | |
+| `/checkpoint/accounts?from=zz` | 400, `{"error":"from: expected a 32-byte hex key"}` | |
+
+A cold 512 KB range costs about 1.3 s: ~7,000 leaves, each a stub whose flat row is
+read to rebuild the leaf RLP, on a page cache the node's own working set owns. The
+envelope's block (`u64` first) was the pinned head, 26,239,954, two blocks past the
+`/checkpoint` reply that preceded it, which is the re-pin the envelope exists to show.
+A full checkpoint of mainnet at this rate (591 M account rows, 2.27 B storage rows)
+is on the order of a day of walking and ~280 GB; it was not run.

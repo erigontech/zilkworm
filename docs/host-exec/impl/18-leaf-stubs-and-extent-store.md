@@ -253,6 +253,14 @@ stored hash is `…bd2666d47c9b8d1c` where the parent references
 `…bd2666d4749b8d1c`, bit 3 of one byte again, this time in the hash column.
 The row's RLP is presumably fine; only the integrity check fails.
 
+A ninth flip, found on 2026-10-21 by the checkpoint walk (unit 19 §19.6): USDT's
+storage trie (`0xdac17f95…`, owner `ab14d688…`) at `d56624ba` holds a leaf whose RLP
+keccaks to exactly the reference its parent carries, while the stored hash has byte 7
+changed 0x79 → 0x71 (bit 3 cleared). The nuc-t checkpoint copy has the same wrong
+hash over the same correct payload, so it is lineage, not conversion. Not repaired:
+the fix is to rewrite that row's fingerprint from the keccak of its payload with the
+node stopped.
+
 With the two single-row flips of §18.1 (the corrupt leaf RLP of
 `0x4c9ac845…`, the corrupt flat row of `0xdfad4074…`), that is eight
 damaged rows in a 705 GB file. Repair: for the key flips, re-insert each
