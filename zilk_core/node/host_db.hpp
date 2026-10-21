@@ -279,10 +279,15 @@ class HostDb {
     //! retention window. This is what debug_executionWitness serves from.
     std::optional<Bytes> get_witness(const Txn&, uint64_t block_num) const;
     //! The block access list row commit_block stored for this block (the
-    //! `bal` table: number(8, BE) -> hash_tree_root(32) ‖ SSZ, bal.hpp), while
-    //! it is inside the retention window. Pruned with the undo journal and
-    //! deleted by an unwind: a row exists only for a canonical block this
-    //! store executed itself. Nothing for an older store without the table.
+    //! `bal` table, the row's layout in bal.hpp), while it is inside the
+    //! retention window. Stored in 32 KB chunks under number(8)||chunk(2) as
+    //! the undo journal is, and for the same reason: a ~180 KB mainnet row as
+    //! one value wants a run of ~45 contiguous pages from the free list, which
+    //! is what made large commits slow (put_undo_chunked); the first rows, one
+    //! value under number(8), still read and delete. Pruned with the undo
+    //! journal and deleted by an unwind: a row exists only for a canonical
+    //! block this store executed itself. Nothing for an older store without
+    //! the table.
     std::optional<Bytes> get_bal(const Txn&, uint64_t block_num) const;
     Result<void> put_bal(Txn&, uint64_t block_num, ByteView row);
     void del_bal(Txn&, uint64_t block_num);

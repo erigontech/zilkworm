@@ -123,18 +123,29 @@ evmc::bytes32 hash_tree_root(const BlockAccessList&);
 Bytes encode_rlp(const BlockAccessList&);
 evmc::bytes32 rlp_hash(const BlockAccessList&);
 
-//! The `bal` table's row for a list: hash_tree_root(32) ‖ SSZ, so the hash is
-//! read without decoding. decode_stored_row splits one.
+//! The `bal` table's row for a list: "BAL" ‖ version(1) ‖ hash(32) ‖ SSZ,
+//! the hash read without decoding. Version 1's hash is rlp_hash: the EIP's
+//! block_access_list_hash, one keccak over the RLP form. (The first rows
+//! had no prefix and carried the SSZ hash_tree_root, which cost ~0.5-1 M
+//! sha256 per mainnet block; decode_stored_row still reads them as version
+//! 0, with the hash they hold.) decode_stored_row splits a row.
+constexpr uint8_t kStoredRowVersion = 1;
 Bytes stored_row(const BlockAccessList&);
 struct StoredRow {
-    evmc::bytes32 hash_tree_root{};
+    uint8_t version{0};    //!< 0: a prefix-less row, `hash` is the SSZ root; 1: `hash` is rlp_hash
+    evmc::bytes32 hash{};
     std::span<const uint8_t> ssz;
 };
 std::optional<StoredRow> decode_stored_row(std::span<const uint8_t> row);
 
-//! The hash_tree_root stored beside block n's list, when the store has a row
-//! for it (the block was executed here, inside retention, not unwound).
+//! The EIP's hash of block n's stored list -- keccak of its RLP form -- when
+//! the store has a row for it (the block was executed here, inside retention,
+//! not unwound): the stored hash of a version-1 row, computed from the SSZ of
+//! a version-0 one.
 std::optional<evmc::bytes32> stored_bal_hash(const HostDb&, const HostDb::Txn&, uint64_t n);
+//! The SSZ hash_tree_root of block n's stored list, computed from the row's
+//! SSZ on demand (a decode and the merkleization: not cheap, not cached).
+std::optional<evmc::bytes32> stored_bal_htr(const HostDb&, const HostDb::Txn&, uint64_t n);
 //! The stored row's SSZ, likewise.
 std::optional<Bytes> stored_bal_ssz(const HostDb&, const HostDb::Txn&, uint64_t n);
 

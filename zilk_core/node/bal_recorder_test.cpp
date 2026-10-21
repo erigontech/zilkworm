@@ -359,17 +359,33 @@ TEST_CASE("bal: the RLP form hashes an empty list to the empty-list hash and lay
     CHECK(bal::rlp_hash({a}) == std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{want})));
 }
 
-TEST_CASE("bal: a stored row is the root and the SSZ", "[node][bal]") {
+TEST_CASE("bal: a stored row is the EIP's hash and the SSZ behind a version; a first-generation row still reads",
+          "[node][bal]") {
     bal::AccountChanges a;
     a.address = fork_test::addr(1);
     a.storage_reads = {fork_test::word(3)};
     const bal::BlockAccessList list{a};
+    const Bytes ssz = bal::encode_ssz(list);
     const Bytes row = bal::stored_row(list);
+    REQUIRE(row.size() == 36 + ssz.size());
+    CHECK(row.substr(0, 4) == Bytes{'B', 'A', 'L', bal::kStoredRowVersion});
     const auto r = bal::decode_stored_row(std::span<const uint8_t>{row.data(), row.size()});
     REQUIRE(r.has_value());
-    CHECK(r->hash_tree_root == bal::hash_tree_root(list));
-    CHECK(Bytes(r->ssz.data(), r->ssz.size()) == bal::encode_ssz(list));
+    CHECK(r->version == bal::kStoredRowVersion);
+    CHECK(r->hash == bal::rlp_hash(list));
+    CHECK(r->hash != bal::hash_tree_root(list));
+    CHECK(Bytes(r->ssz.data(), r->ssz.size()) == ssz);
     CHECK_FALSE(bal::decode_stored_row(std::span<const uint8_t>{row.data(), 31}).has_value());
+
+    // The rows written before the prefix: hash_tree_root(32) ‖ SSZ.
+    Bytes legacy;
+    legacy.append(bal::hash_tree_root(list).bytes, 32);
+    legacy.append(ssz);
+    const auto l = bal::decode_stored_row(std::span<const uint8_t>{legacy.data(), legacy.size()});
+    REQUIRE(l.has_value());
+    CHECK(l->version == 0);
+    CHECK(l->hash == bal::hash_tree_root(list));
+    CHECK(Bytes(l->ssz.data(), l->ssz.size()) == ssz);
 }
 
 // ---------------------------------------------------------------- recorded on the pipeline
@@ -412,7 +428,8 @@ TEST_CASE("bal: the pipeline records each block's list with reads, indices and p
         REQUIRE(again.has_value());
         CHECK(bal::encode_ssz(*again) == *ssz);
         CHECK(bal::encode_ssz(*l) == *ssz);
-        CHECK(bal::stored_bal_hash(*node.db, *rt, n) == bal::hash_tree_root(*l));
+        CHECK(bal::stored_bal_hash(*node.db, *rt, n) == bal::rlp_hash(*l));  // the header's hash, stored
+        CHECK(bal::stored_bal_htr(*node.db, *rt, n) == bal::hash_tree_root(*l));  // the SSZ root, on demand
         return *l;
     };
     auto balance = [&](const evmc::address& a) {
@@ -635,7 +652,46 @@ TEST_CASE("bal: an unwound block loses its row, and a reorg replaces it with the
         CHECK(src == bal::ListSource::kStored);
         CHECK(find(*l, carol) != nullptr);
         CHECK(find(*l, bob) == nullptr);
-        CHECK(bal::stored_bal_hash(*node.db, *rt, 4) == bal::hash_tree_root(*l));
+        CHECK(bal::stored_bal_hash(*node.db, *rt, 4) == bal::rlp_hash(*l));
+    }
+
+    SECTION("a row of any size round-trips through the chunked table, and a shorter one replaces a longer one") {
+        fork_test::Rig node{"bal_chunks", 8};
+        Bytes big(3 * 32 * 1024 + 17, 0);
+        for (size_t i = 0; i < big.size(); ++i) big[i] = static_cast<uint8_t>(i * 7);
+        {
+            auto w = node.db->begin_write();
+            REQUIRE(w.has_value());
+            REQUIRE(node.db->put_bal(*w, 9, ByteView{big}).has_value());
+            REQUIRE(w->commit().has_value());
+        }
+        {
+            auto rt = node.db->begin_read();
+            REQUIRE(rt.has_value());
+            CHECK(node.db->get_bal(*rt, 9) == big);
+            CHECK_FALSE(node.db->get_bal(*rt, 8).has_value());
+        }
+        const Bytes small(10, 1);
+        {
+            auto w = node.db->begin_write();
+            REQUIRE(w.has_value());
+            REQUIRE(node.db->put_bal(*w, 9, ByteView{small}).has_value());
+            REQUIRE(w->commit().has_value());
+        }
+        {
+            auto rt = node.db->begin_read();
+            REQUIRE(rt.has_value());
+            CHECK(node.db->get_bal(*rt, 9) == small);  // no tail chunk of the big row left behind
+        }
+        {
+            auto w = node.db->begin_write();
+            REQUIRE(w.has_value());
+            node.db->del_bal(*w, 9);
+            REQUIRE(w->commit().has_value());
+        }
+        auto rt = node.db->begin_read();
+        REQUIRE(rt.has_value());
+        CHECK_FALSE(node.db->get_bal(*rt, 9).has_value());
     }
 }
 

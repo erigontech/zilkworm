@@ -1392,6 +1392,7 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"root\":" + std::to_string(out.us.root) +
                                 ",\"writeset\":" + std::to_string(out.us.writeset) +
                                 ",\"undo_proj\":" + std::to_string(out.us.undo) +
+                                ",\"bal\":" + std::to_string(out.us.bal) +
                                 ",\"body_enc\":" + std::to_string(out.us.body) +
                                 ",\"witness\":" + std::to_string(out.us.witness) +
                                 ",\"tail\":" + std::to_string(out.us.tail) +

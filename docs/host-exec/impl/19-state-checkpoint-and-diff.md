@@ -264,19 +264,34 @@ block, a block from before the table, an older store). Two observers see the blo
   (address, field, index) keep the later one (the EIP-7002 contract's block-end diff
   and a withdrawal to its address both land at n + 1).
 
-The hot path appends to four vectors; `build()` runs once in the write-set phase,
-sorts by address, slot and index, and takes `storage_reads` = the witness's slots of
-the account minus the slots with a change in the block, plus the no-op writes. The row
-goes into the write set (`BlockWriteSet::bal`) and `commit_block` stores it.
+The hot path appends to four vectors. `build()` sorts by address, slot and index and
+takes `storage_reads` = the witness's slots of the account minus the slots with a
+change in the block, plus the no-op writes; then the row is encoded (SSZ and RLP) and
+hashed. That work runs on a thread of its own, started once the serial pass is done
+(where the witness overlap starts, and for the same reason: both recorders' account
+sets are complete then, and the fold writes only the witness recorder's node map) and
+joined after the root check, before the write set's reads can note into the recorder;
+`Outcome::Micros::bal` is its duration, which is not a stretch of the engine thread
+unless no thread could be made (then it runs inline, inside `prefetch`). The row goes
+into the write set (`BlockWriteSet::bal`) and `commit_block` stores it. Per-block cost
+on mainnet: *(to be measured on the live node)*.
 
-**The `bal` table.** `number(8, BE) -> hash_tree_root(32) ‖ SSZ`, opened like the
-other optional tables (`dbi_opt`: an older read-only store has none and every read
-answers "no row"). Pruned where the undo journal is (`commit_block` drops
-`number - retention`), deleted by `unwind_to` for every block it undoes (a reorg's new
-branch writes its own rows as it executes). `stored_bal_hash(n)` reads the 32 bytes
-without decoding. `z6m_diff export --per-block` writes the stored SSZ for a block that
-has a row and the journal-derived list for the others; the metadata counts both.
-`Config::record_bal` (default on) turns the recording off.
+**The `bal` table.** The row is `"BAL" ‖ version(1) ‖ hash(32) ‖ SSZ`; version 1's hash
+is `rlp_hash`, the EIP's `block_access_list_hash` (one keccak over ~180 KB of RLP on a
+mainnet block). The SSZ `hash_tree_root` is not stored: it costs ~0.5-1 M sha256 per
+mainnet block and nothing checks it; `stored_bal_htr(n)` computes it from the row's SSZ
+on demand. (The first rows written had no prefix and held the SSZ root; they still
+read, as version 0, and `stored_bal_hash` computes the RLP keccak for them.) Stored in
+32 KB chunks under `number(8) ‖ chunk(2)` as the undo journal is, and for the same
+reason: a ~180 KB value as one row wants a run of ~45 contiguous pages from the free
+list, which is what made large commits slow. Opened like the other optional tables
+(`dbi_opt`: an older read-only store has none and every read answers "no row"). Pruned
+where the undo journal is (`commit_block` drops `number - retention`), deleted by
+`unwind_to` for every block it undoes (a reorg's new branch writes its own rows as it
+executes). `stored_bal_hash(n)` reads the 32 bytes without decoding. `z6m_diff export
+--per-block` writes the stored SSZ for a block that has a row and the journal-derived
+list for the others; the metadata counts both. `Config::record_bal` (default on) turns
+the recording off.
 
 **What is faithful now, per block.** The accessed addresses (every account execution
 loaded, changed or not, absent or not); `storage_reads` (slots loaded and never
@@ -288,10 +303,10 @@ accesses. The stored row round-trips through the strict decoder and equals
 
 ### Conformance gaps, stated
 
-A stored list cannot match a header's `block_access_list_hash` after Amsterdam by its
-`hash_tree_root`: the header hashes the RLP form with keccak (`rlp_hash`). What could
-still make even `rlp_hash` differ, where the recording follows what evmone loads
-rather than what the EIP enumerates:
+The stored hash is the header's form (`rlp_hash`, keccak of the RLP); the SSZ
+`hash_tree_root` is the store's own and can never match a header. What could still
+make `rlp_hash` differ, where the recording follows what evmone loads rather than what
+the EIP enumerates:
 
 - **EIP-2930 access-list entries** appear even when nothing touched them (evmone's
   `transition` calls `access_account` / `access_storage` on every entry to warm it,
@@ -391,9 +406,11 @@ the by-id listing.
   deployed (SSTORE, nonce, code) and called in the same block, and called again in the
   next: addresses, indices, post-values against the database, the slot in
   `storage_changes` in the block that wrote it and in `storage_reads` in the one that
-  only read it, the row's round trip and hash; the journal fallback after the row is
-  deleted (index 0, no reads); `unwind_to` deleting rows (nothing stands in above the
-  head); a forkchoice reorg leaving the new branch's row at the height.
+  only read it, the row's round trip, its stored hash (`rlp_hash`) and its on-demand
+  SSZ root; the journal fallback after the row is deleted (index 0, no reads);
+  `unwind_to` deleting rows (nothing stands in above the head); the rows pruned with
+  the journal; a forkchoice reorg leaving the new branch's row at the height; a
+  3-chunk row through the chunked table, replaced by a shorter one, then deleted.
 - `bal_test`: the 136-byte fixture, the decoder's rejection matrix; two store round
   trips -- a world-based one (import at 1000, four committed blocks with a hot
   contract, fresh contracts with code, deletions with storage, slot clears: file ==

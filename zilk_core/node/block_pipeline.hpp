@@ -147,6 +147,11 @@ class BlockPipeline {
                      prefetch{0}, cache_merge{0}, root{0}, writeset{0}, undo{0}, body{0}, witness{0},
                      tail{0}, teardown{0};
             uint32_t pipeline{0};  //!< all of execute(), from sync() to the last destructor
+            //! The block access list's row (bal_recorder.hpp): build + SSZ + RLP + keccak. Not a stretch of the
+            //! engine thread: it runs on a thread of its own beside the prefetch and the fold, started once the
+            //! serial pass is done (where the witness overlap starts) and joined after the root check. Only when
+            //! no thread could be made does it run on the engine thread, inside `prefetch`.
+            uint32_t bal{0};
             //! Pieces of the stretches above, each inside the one named; none of
             //! them is added to the sum.
             uint32_t commit_wait{0}, refresh_head{0};  //!< sync: joining the last commit; reading the head

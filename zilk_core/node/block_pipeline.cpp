@@ -2182,10 +2182,26 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // done and running beside the root check (bundle_assembler.hpp). Declared before the re-run, which must have its
         // thread joined before the recorder is written again; every other exit joins it as the object goes.
         std::optional<PendingWitness> overlap;
+        // The block access list's row (Config::record_bal): built from the bal recorder's events and the witness
+        // recorder's accounts, encoded (SSZ, RLP) and hashed on a thread of its own, started with the overlap and for the
+        // same reason -- once the serial pass is done both recorders' account sets are complete, and the fold writes only
+        // the witness recorder's node map -- and joined where the overlap is, before the write set's reads can note into
+        // the recorder. Declared before the re-run, which joins it before the recorders are reset.
+        struct BalJob {
+            std::thread thread;
+            Bytes row;
+            uint32_t us{0};
+            void join() noexcept {
+                if (thread.joinable()) thread.join();
+            }
+            ~BalJob() { join(); }
+        };
+        std::optional<BalJob> bal_job;
         // A capture applied that should not have been is our bug, never the
         // block's: before any verdict, the block runs again from scratch
         // without reuse, and that run's answer is the answer.
         auto rerun_without_reuse = [&](const std::string& why) -> Outcome {
+            bal_job.reset();  // its thread reads both recorders, which the re-run resets
             overlap.reset();  // its thread reads the recorder and the block, which the re-run resets and moves
             stop_respec();  // before the block moves: its threads read it
             spec_cancel.store(true);  // this run's speculation is moot; the re-run speculates for itself
@@ -2286,6 +2302,29 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 silkworm::rlp::encode(genesis_rlp, cfg_.genesis);
                 silkworm::rlp::encode(block_rlp, block);
             });
+        }
+        if (cfg_.record_bal) {
+            bal_job.emplace();
+            auto work = [this, job = &*bal_job] {
+                const auto t0 = clock::now();
+                try {
+                    // A list that cannot be built (a balance over the SSZ's uint128), or a row that cannot be
+                    // encoded (no memory), leaves no row: the journal-derived list stands in for it.
+                    if (auto list = bal_recorder_.build(recorder_)) job->row = bal::stored_row(*list);
+                } catch (...) {
+                    job->row.clear();
+                }
+                job->us = static_cast<uint32_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - t0).count());
+            };
+            try {
+                bal_job->thread = std::thread([this, work] {
+                    leave_engine_cpu(cfg_.engine_cpu, cfg_.pool_cpus);  // not the engine's pin: beside the fold, not on its core
+                    work();
+                });
+            } catch (...) {
+                work();  // no thread to be had: the engine thread does it here, before the prefetch
+            }
         }
 
         // Between execution and the fold, the touched keys are known and the
@@ -2444,6 +2483,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // never read is noted into the recorder the first time it is) must not meet a thread that reads the recorder, and a
         // block that is not valid never needs the half at all. Joined; what it built waits for finish().
         if (overlap) overlap->wait();
+        if (bal_job) bal_job->join();
         out.missing_nodes = res.missing_nodes;
         out.missing_node_hashes = state.missing_node_hashes();
         out.state_root = res.computed_root;
@@ -2551,11 +2591,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         out.undo_ms = ms_since(t_undo);
         out.us.undo = us_since(t_undo);
         if (cfg_.record_bal) {
-            // The block's access list, from the serial pass's diffs and the
-            // witness's read set; stored beside the block (HostDb `bal`). A
-            // list that cannot be built (a balance over the SSZ's uint128)
-            // leaves no row: the journal-derived list stands in for it.
-            if (auto list = bal_recorder_.build(recorder_)) ws.bal = bal::stored_row(*list);
+            // The row the helper built beside the fold, stored with the block (HostDb `bal`).
+            if (bal_job) {
+                bal_job->join();
+                ws.bal = std::move(bal_job->row);
+                out.us.bal = bal_job->us;
+                bal_job.reset();
+            }
             bal_recorder_.reset();  // lets go of the state and the block
         }
         const auto t_body = clock::now();

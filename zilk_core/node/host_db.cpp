@@ -766,35 +766,6 @@ std::optional<Bytes> HostDb::get_witness(const Txn& t, uint64_t n) const {
     return Bytes{vv.data(), vv.size()};
 }
 
-std::optional<Bytes> HostDb::get_bal(const Txn& t, uint64_t n) const {
-    if (bal_ == 0) return std::nullopt;
-    uint8_t kb[8];
-    put_be64(n, kb);
-    MDBX_val k = val(kb, 8), v{};
-    if (mdbx_get(t.raw(), bal_, &k, &v) != MDBX_SUCCESS) return std::nullopt;
-    const ByteView vv = view(v);
-    return Bytes{vv.data(), vv.size()};
-}
-
-Result<void> HostDb::put_bal(Txn& t, uint64_t n, ByteView row) {
-    if (bal_ == 0) return std::unexpected(Error::kDbIo);  // a read-only open of an older store
-    uint8_t kb[8];
-    put_be64(n, kb);
-    MDBX_val k = val(kb, 8), v = val(row);
-    if (int rc = mdbx_put(t.raw(), bal_, &k, &v, MDBX_UPSERT); rc != MDBX_SUCCESS) {
-        return std::unexpected(map_err(rc));
-    }
-    return {};
-}
-
-void HostDb::del_bal(Txn& t, uint64_t n) {
-    if (bal_ == 0) return;
-    uint8_t kb[8];
-    put_be64(n, kb);
-    MDBX_val k = val(kb, 8);
-    mdbx_del(t.raw(), bal_, &k, nullptr);
-}
-
 Meta HostDb::get_meta(const Txn& t) const {
     Meta m{};
     auto get = [&](const char* name, void* dst, size_t n) {
@@ -2092,6 +2063,60 @@ void HostDb::del_undo(Txn& t, uint64_t n) {
         undo_chunk_key(n, i, kb);
         MDBX_val ck = val(kb, 10);
         if (mdbx_del(t.raw(), undo_, &ck, nullptr) != MDBX_SUCCESS) break;
+    }
+}
+
+// The same chunking for the block access lists (host_db.hpp).
+
+Result<void> HostDb::put_bal(Txn& t, uint64_t n, ByteView row) {
+    if (bal_ == 0) return std::unexpected(Error::kDbIo);  // a read-only open of an older store
+    del_bal(t, n);  // a shorter row must not leave the old one's tail chunks behind
+    for (size_t off = 0, i = 0; off < row.size(); off += kUndoChunk, ++i) {
+        uint8_t kb[10];
+        undo_chunk_key(n, static_cast<uint16_t>(i), kb);
+        const size_t len = std::min(kUndoChunk, row.size() - off);
+        MDBX_val k = val(kb, 10), v = val(row.substr(off, len));
+        if (int rc = mdbx_put(t.raw(), bal_, &k, &v, MDBX_UPSERT); rc != MDBX_SUCCESS) {
+            return std::unexpected(map_err(rc));
+        }
+    }
+    return {};
+}
+
+std::optional<Bytes> HostDb::get_bal(const Txn& t, uint64_t n) const {
+    if (bal_ == 0) return std::nullopt;
+    uint8_t kb[10];
+    put_be64(n, kb);
+    MDBX_val k = val(kb, 8), v{};
+    if (mdbx_get(t.raw(), bal_, &k, &v) == MDBX_SUCCESS) {  // the first rows: one value
+        const ByteView dv = view(v);
+        return Bytes{dv.begin(), dv.end()};
+    }
+    Bytes out;
+    bool any = false;
+    for (uint16_t i = 0;; ++i) {
+        undo_chunk_key(n, i, kb);
+        MDBX_val ck = val(kb, 10), cv{};
+        if (mdbx_get(t.raw(), bal_, &ck, &cv) != MDBX_SUCCESS) break;
+        const ByteView dv = view(cv);
+        out.append(dv.begin(), dv.end());
+        any = true;
+        if (dv.size() < kUndoChunk) break;
+    }
+    if (!any) return std::nullopt;
+    return out;
+}
+
+void HostDb::del_bal(Txn& t, uint64_t n) {
+    if (bal_ == 0) return;
+    uint8_t kb[10];
+    put_be64(n, kb);
+    MDBX_val k = val(kb, 8);
+    mdbx_del(t.raw(), bal_, &k, nullptr);  // the first rows: one value
+    for (uint16_t i = 0;; ++i) {
+        undo_chunk_key(n, i, kb);
+        MDBX_val ck = val(kb, 10);
+        if (mdbx_del(t.raw(), bal_, &ck, nullptr) != MDBX_SUCCESS) break;
     }
 }
 

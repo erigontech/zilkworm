@@ -867,18 +867,34 @@ evmc::bytes32 rlp_hash(const BlockAccessList& list) {
     return std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{rlp}));
 }
 
+namespace {
+    constexpr uint8_t kStoredRowMagic[3] = {'B', 'A', 'L'};
+}  // namespace
+
 Bytes stored_row(const BlockAccessList& list) {
-    const auto h = hash_tree_root(list);
+    const auto h = rlp_hash(list);
     Bytes o;
+    o.append(kStoredRowMagic, 3);
+    o.push_back(kStoredRowVersion);
     o.append(h.bytes, 32);
     o.append(encode_ssz(list));
     return o;
 }
 
 std::optional<StoredRow> decode_stored_row(std::span<const uint8_t> row) {
-    if (row.size() < 32) return std::nullopt;
     StoredRow r;
-    std::memcpy(r.hash_tree_root.bytes, row.data(), 32);
+    if (row.size() >= 36 && std::memcmp(row.data(), kStoredRowMagic, 3) == 0 && row[3] == kStoredRowVersion) {
+        r.version = kStoredRowVersion;
+        std::memcpy(r.hash.bytes, row.data() + 4, 32);
+        r.ssz = row.subspan(36);
+        return r;
+    }
+    // A row from before the prefix: hash_tree_root(32) ‖ SSZ. (A root that
+    // began with the magic would be misread; the odds are 2^-32 a row, and
+    // the misread SSZ then fails the decoder rather than passing.)
+    if (row.size() < 32) return std::nullopt;
+    r.version = 0;
+    std::memcpy(r.hash.bytes, row.data(), 32);
     r.ssz = row.subspan(32);
     return r;
 }
@@ -888,7 +904,21 @@ std::optional<evmc::bytes32> stored_bal_hash(const HostDb& db, const HostDb::Txn
     if (!row) return std::nullopt;
     const auto r = decode_stored_row(std::span<const uint8_t>{row->data(), row->size()});
     if (!r) return std::nullopt;
-    return r->hash_tree_root;
+    if (r->version == kStoredRowVersion) return r->hash;
+    const auto list = decode_ssz(r->ssz);  // a version-0 row holds the SSZ root: the EIP's hash is computed
+    if (!list) return std::nullopt;
+    return rlp_hash(*list);
+}
+
+std::optional<evmc::bytes32> stored_bal_htr(const HostDb& db, const HostDb::Txn& txn, uint64_t n) {
+    const auto row = db.get_bal(txn, n);
+    if (!row) return std::nullopt;
+    const auto r = decode_stored_row(std::span<const uint8_t>{row->data(), row->size()});
+    if (!r) return std::nullopt;
+    if (r->version == 0) return r->hash;
+    const auto list = decode_ssz(r->ssz);
+    if (!list) return std::nullopt;
+    return hash_tree_root(*list);
 }
 
 std::optional<Bytes> stored_bal_ssz(const HostDb& db, const HostDb::Txn& txn, uint64_t n) {
