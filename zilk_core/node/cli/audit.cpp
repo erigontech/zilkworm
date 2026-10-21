@@ -21,6 +21,7 @@
 #include <vector>
 
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/rlp/decode.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/leaf_stub.hpp>
 #include <zilk_core/node/node_key.hpp>
@@ -38,7 +39,7 @@ struct OwnerReport {
     evmc::bytes32 hashed{};
     evmc::address addr{};
     bool has_addr{false};
-    uint64_t rows{0}, leaves{0}, stubs{0}, slots{0};
+    uint64_t rows{0}, leaves{0}, stubs{0}, slots{0}, embedded{0};
     uint64_t leaf_no_slot{0}, slot_no_leaf{0}, disagree{0}, stub_slot_missing{0};
     //! Of `disagree`: rows whose slot another row paired cleanly (a stale
     //! duplicate, its value since changed) vs. rows whose slot nobody paired
@@ -219,6 +220,38 @@ int main(int argc, char** argv) {
         if (parse_leaf(payload, leaf) && leaf_full_key(cur->path(), leaf, key)) {
             leaves.push_back(Leaf{key, false, Bytes{payload.begin(), payload.end()}, cur->path().size()});
             ++rep.leaves;
+            continue;
+        }
+        // A branch may hold leaves inline: a child whose RLP is under 32 bytes
+        // (a deep position with a one-byte value) is embedded in the branch by
+        // the MPT rules and has no row of its own. Pair those too.
+        {
+            silkworm::ByteView v{payload};
+            auto h = silkworm::rlp::decode_header(v);
+            if (!h || !h->list) continue;
+            size_t idx = 0;
+            uint8_t child_path[64];
+            const size_t plen = cur->path().size();
+            std::memcpy(child_path, cur->path().data(), plen);
+            while (!v.empty() && idx < 16) {
+                auto ih = silkworm::rlp::decode_header(v);
+                if (!ih || ih->payload_length > v.size()) break;
+                const silkworm::ByteView item{v.data(), ih->payload_length};
+                v.remove_prefix(ih->payload_length);
+                if (ih->list && plen < 64) {
+                    // the embedded node's whole RLP is the item including its header
+                    const silkworm::ByteView emb{item.data() - (ih->payload_length < 56 ? 1 : 2), ih->payload_length + (ih->payload_length < 56 ? 1 : 2)};
+                    LeafView el{};
+                    evmc::bytes32 ek{};
+                    child_path[plen] = static_cast<uint8_t>(idx);
+                    if (parse_leaf(emb, el) && leaf_full_key({child_path, plen + 1}, el, ek)) {
+                        leaves.push_back(Leaf{ek, false, Bytes{emb.begin(), emb.end()}, plen + 1});
+                        ++rep.leaves;
+                        ++rep.embedded;
+                    }
+                }
+                ++idx;
+            }
         }
     }
     if (have && (limit_owners == 0 || owners < limit_owners)) {

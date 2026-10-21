@@ -561,3 +561,20 @@ the prefetch's unresolved reads land on. Benign for validation (the live
 trie no longer references them; the fold's counter is 0 stale), a few GB a
 year of garbage, and the fix is the one §17.9 left open: have the fold
 report the positions it vacates so commit_block deletes their rows.
+
+The rerun with the lookup (28,466,480 owners, 2 h): leaves without a slot
+1,966,437 (stale rows), stubs whose slot is gone 264,118, disagreements
+7,744 (stale rows whose slot since changed, plus whatever damage there is;
+the split into stale duplicates and orphans is in the tools now and owes a
+rerun), and slots without a leaf **283,308 -- unchanged**, which made it the
+real question. It is answered: walks of the three owners at the top of that
+list (`0x7be8076f…` Wyvern, 21.3 M positions; `0x2a0c0dbe…`, 18.1 M;
+`0x958c4118…`, 2.1 M) are clean -- 0 stale, 0 absent -- and in each the
+references the walk found exceed the rows it checked by exactly the owner's
+count of slots without a leaf (57,165; 24,524; 80). Those references are
+leaves the branch holds *inline*: a deep position whose leaf RLP is under 32
+bytes (a 28-byte hex-prefix path and a one-byte value, 31 bytes in all) is
+embedded in the parent branch by the MPT rules and has no row of its own.
+The audit pairs them now (`embedded` per owner). Nothing is missing; the
+flat storage table has no duplicate datums and no zero-length values either
+(`/mnt/nodes_legion/z6m-tools/dupcheck`).

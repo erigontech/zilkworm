@@ -99,6 +99,7 @@ WalkStats walk_stats(const HostDb& db, const HostDb::Txn& txn, const evmc::bytes
     // hash-keyed table still has? That separates "the node was lost" from "the
     // node exists and the path store has it filed somewhere else".
 
+    size_t embedded_printed = 0;
     while (!queue.empty()) {
         const Item it = std::move(queue.back());
         queue.pop_back();
@@ -144,7 +145,14 @@ WalkStats walk_stats(const HostDb& db, const HostDb::Txn& txn, const evmc::bytes
             for (size_t i = 0; i < 16; ++i) {
                 if (items[i].empty()) continue;
                 ++out.refs;
-                if (items[i].size() != 32) { ++out.inlined; continue; }
+                if (items[i].size() != 32) {
+                    ++out.inlined;
+                    if (++embedded_printed <= 6) {
+                        std::printf("  EMBEDDED /%s child %zu: %zu bytes %s\n", ph.c_str(), i, items[i].size(),
+                                    silkworm::to_hex(items[i]).c_str());
+                    }
+                    continue;
+                }
                 Item child{};
                 child.path = it.path;
                 child.path.push_back(static_cast<uint8_t>(i));
