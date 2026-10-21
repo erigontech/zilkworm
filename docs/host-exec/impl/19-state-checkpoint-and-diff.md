@@ -315,10 +315,11 @@ RLP (a leaf holding a max allowance) keccaks to exactly the reference its parent
 checkpoint copy from nuc-t holds the same wrong 32-byte hash over the same correct
 payload (`/mnt/nodes_legion/z6m-tools/rowat2`), so it is in the production lineage,
 not a conversion artefact. The audit could not see it (the leaf pairs with its slot);
-the walk did, because a walk checks every row against its parent. The repair is to
-rewrite the row's fingerprint from the keccak of its payload. A read of that position
-by the node fails its fingerprint check and reports the row stale; a block touching that
-slot would be answered INVALID under `--no-hash-nodes`.
+the walk did, because a walk checks every row against its parent. Repaired the same day
+(§18.3: the row is a stub; its fingerprint was rewritten to `eac7252ef477792b` with the
+node stopped and verified). Until then a read of that position failed its fingerprint
+check, and a block touching that slot would have been answered INVALID under
+`--no-hash-nodes`.
 
 **The API** on the restarted node, first calls after a cold pin (one range each,
 `curl` on the loopback):
