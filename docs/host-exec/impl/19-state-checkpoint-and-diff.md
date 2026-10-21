@@ -402,6 +402,20 @@ the by-id listing.
   `to < head` gives block-`to` values not the head's, diffs applied out of order are
   refused) and a pipeline one (a Rig executing real blocks with withdrawals and
   transfers; rows equal a reference node stopped at the same block).
+- `checkpoint_test` also: `verify_range` on every page of every trie with and without `from`;
+  the reconstruction's rejection matrix (dropped, altered and invented interior leaves, a
+  dropped last leaf with `complete` set, leaves moved across the boundary, a too-early
+  `from`, empty-range absence, the whole trie with and without a proof, the embedded-leaf
+  contract); the import with `extent_dir` reopened through the region (every key read
+  back, no account row below k in nodes_p, the WAL empty).
+- `checkpoint_api_test` also: `kind=addr` and `kind=slot` pages cover every key exactly
+  once in keccak order with small limits; empty complete pages past the end; a full-leaf
+  account counted in `no_preimage`; `kind=owner`; the 400 matrix.
+- `bal_recorder_test`: the hash tree root against primitives written from the SSZ spec;
+  the RLP form and the empty list's keccak; a Rig executing withdrawals, transfers, a
+  contract deployment and calls, with the stored list's indices, reads and post-values
+  checked per transaction; rows deleted on unwind and pruned with retention; a reorg
+  replacing a row; the journal fallback for a block without a row.
 - `checkpoint_api_test`: every route's fields and envelope on a 40-account store with
   committed blocks; paging covers every account once and ends complete; code 404;
   preimage paging; `/diff` decodes and names the movers; the refusal matrix; the lease
@@ -451,6 +465,19 @@ check, and a block touching that slot would have been answered INVALID under
 | `/diff/block/<head>` | 140,035 | 13 ms |
 | `/diff?from=1&to=2` | 416, `{"error":"from is below the retention window: earliest 26239442"}` | |
 | `/checkpoint/accounts?from=zz` | 400, `{"error":"from: expected a 32-byte hex key"}` | |
+
+**After the gaps were closed** (same store, the node restarted on the new binary, first
+calls):
+
+| route | bytes | time |
+|---|---|---|
+| `/checkpoint/preimages?kind=addr&from=0&limit=1000` | 52,089 (1,000 records, ascending, `no_preimage` 0) | 2.7 ms |
+| `/checkpoint/preimages?kind=slot&account=<USDT>&from=0&limit=1000` | 64,089 (1,000 records, `no_preimage` 0) | 4.3 ms |
+| `/diff/block/<head>` (the recorded list, with reads and indices) | 188,740 | 0.2 ms |
+
+A preimage page is two orders cheaper than a range of the same leaf count: one row
+read per node and no flat-row reads. The recorded per-block list is ~30 % larger than
+the journal-derived one it replaced (reads and per-transaction entries).
 
 A cold 512 KB range costs about 1.3 s: ~7,000 leaves, each a stub whose flat row is
 read to rebuild the leaf RLP, on a page cache the node's own working set owns. The
