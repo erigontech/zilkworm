@@ -488,7 +488,23 @@ round). p50 / p90 / p99 in ms:
   copy streamed the disk, and 214 on schema 2), so what the format change
   bought is intact and the env flags do not add to it.
 
-Not in this round: a larger page size for latency (the 16 KB store below),
+**16 KB pages, measured for latency** (a consistent pair: the region copied
+while the node was stopped at a checkpoint, the 16 KB copy pinned to the same
+mdbx snapshot before the node restarted; then 125 live blocks on the pair
+and a 120-block control back on the 4 KB store under the same background
+load, the audit's idle-priority scan):
+
+| run | commit wait | pipeline | exec | root | witness |
+|---|---|---|---|---|---|
+| 16 KB pages, region | 886 / 1,531 / 2,795 | 185 / 578 / 1,885 | 45 / 93 / 275 | 23 / 53 / 127 | 8 / 12 / 18 |
+| 4 KB pages, region (control, same hour) | 165 / 403 / 610 | 117 / 256 / 428 | 38 / 76 / 167 | 18 / 52 / 94 | 8 / 12 / 15 |
+
+Five times the commit wait: every copy-on-write page the put loop dirties is
+four times larger, the ~2.7 k pages a block touches become ~44 MB of writes
+instead of ~11, and the one B-tree level saved on the descent does not show
+in the read figures at all. 16 KB pages are out.
+
+Not in this round:
 `MDBX_opt_merge_threshold_16dot16_percent`, `MDBX_opt_prefer_waf_insteadof_balance`,
 `MDBX_opt_txn_dp_initial`, and the batched catch-up commit (§9 of the
 schematics page), which is a pipeline change rather than an mdbx option.
