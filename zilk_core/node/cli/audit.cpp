@@ -201,6 +201,22 @@ class SlotSet {
         return {u, o};
     }
 
+    //! Name each unpaired slot (keccak and flat value) for one owner: what a
+    //! walk of the trie and a look at the flat row need to say which side is
+    //! wrong. Bounded by `max` lines so a damaged giant does not flood the log.
+    void print_unpaired(uint64_t owner_id, size_t max) const {
+        size_t printed = 0;
+        for (size_t i = 0; i < n_ && printed < max; ++i) {
+            if (((taken_[i >> 3] >> (i & 7)) & 1) != 0) continue;
+            const bool orphan = ((claimed_[i >> 3] >> (i & 7)) & 1) != 0;
+            const uint8_t* r = at(i);
+            std::printf("{\"audit\":\"%s\",\"id\":%llu,\"keccak\":\"%s\",\"flat_value\":\"%s\"}\n",
+                        orphan ? "orphan_slot" : "slot_no_leaf", static_cast<unsigned long long>(owner_id),
+                        silkworm::to_hex(ByteView{r, 32}).c_str(), silkworm::to_hex(ByteView{r + 32, 32}).c_str());
+            ++printed;
+        }
+    }
+
     //! Drop the set: unmap and delete the merged file, free the vectors.
     void release() noexcept {
         if (map_ != nullptr) ::munmap(map_, map_len_);
@@ -356,6 +372,13 @@ int main(int argc, char** argv) {
         const long i = slots.find(key);
         if (i < 0) {
             if (stub) ++rep.stub_slot_missing; else ++rep.leaf_no_slot;
+            // A full leaf with no slot is the trie's side of a key mismatch; name
+            // the first few so a flipped flat key can be matched against them.
+            if (!stub && rep.leaf_no_slot <= 16) {
+                std::printf("{\"audit\":\"leaf_no_slot\",\"id\":%llu,\"keccak\":\"%s\",\"leaf_rlp\":\"%s\"}\n",
+                            static_cast<unsigned long long>(rep.id), silkworm::to_hex(ByteView{key.bytes, 32}).c_str(),
+                            silkworm::to_hex(rlp).c_str());
+            }
             return;
         }
         const auto idx = static_cast<size_t>(i);
@@ -381,6 +404,7 @@ int main(int argc, char** argv) {
         rp.slot_no_leaf = unpaired;
         rp.orphan = orphan;
         rp.stale_dup = rp.disagree - rp.orphan;
+        if (unpaired + orphan != 0) slots.print_unpaired(rp.id, 64);
         slots.release();
         sum_leaf_no_slot += rp.leaf_no_slot;
         sum_slot_no_leaf += rp.slot_no_leaf;

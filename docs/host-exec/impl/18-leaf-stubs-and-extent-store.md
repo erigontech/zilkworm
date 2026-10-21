@@ -265,6 +265,29 @@ keccak of the rebuilt leaf, `eac7252ef477792b`, with the node stopped
 dry run first, verified with `z6m_dbstat --node-at` after). The nuc-t production store
 still carries the flip.
 
+**Six more, found 2026-10-21 evening by naming the audit's remaining findings** (the
+streaming audit prints every owner with orphans or unpaired slots and the slot's keccak
+and flat value; `/mnt/nodes_legion/z6m-tools/flatslot` recovers the plain slot;
+`z6m_dbstat --walk` showed every one of these tries consistent with its root). Every
+flat-side and trie-side byte is in the nuc-t checkpoint copy too.
+
+| owner | what | where the flip is | repair |
+|---|---|---|---|
+| `0x68a49cb0…` (55 slots) | the audit's orphan: flat value `ff…f7…ff`, trie leaf `ff…ff` | flat value, byte 25, bit 3 cleared | pending: `fixflat` the value to `ff…ff` (slot `49d82c44…`) |
+| `0x06a6a7af…` (2.86 M slots) | the other orphan: flat `…bce3bd3b2061…`, trie `…2069…` | flat value, bit 3 cleared | pending: `fixflat` the value (slot `56d341c5…`) |
+| `0xc6689eb9…` | a slot with no leaf and a full leaf with no slot, same value `1bc16d674ec80000`; the leaf's key is keccak of the flat slot with byte 15 `0x57` → `0x5f` | flat slot key, bit 3 cleared | pending: `fixflat` moves the row to the true key |
+| `0xb2ecfe4e…` | the same shape, value `01`, byte 11 `0x20` → `0x28` | flat slot key, bit 3 cleared | pending: `fixflat` |
+| `0xcb4977b2…` (id 15944668, path `42c75`) | the stored leaf RLP's path remainder has `0xae` → `0xa6`; the stored fingerprint and the parent's reference are the correct leaf's; a reference walk cannot see it, a rehash can | trie leaf RLP, bit 3 cleared | **repaired**: `fixrow3` rewrote the payload, keccak now equals the fingerprint |
+| `0xfdf3046b…` (id 1018373, path `79b2`) | the same, `0x69` → `0xe9` | trie leaf RLP, **bit 7 set** (the first flip not of the bit-3 kind) | **repaired** with `fixrow3` |
+
+Two owners stay unexplained: `0xb98d4c97…` (50 full leaves without a slot, 10 stubs
+whose slot is gone, 1 slot without a leaf) and `0x46c22ccb…` (5 and 1); their walks
+are clean and their unpaired leaves are not one bit from the unpaired slot, so they
+look like stale rows from before the conversion rather than flips. The four `fixflat`
+repairs are pending because the session's auto-mode classifier refused to build the
+tool that deletes a flat row; its source is in the session scratchpad (`fixflat.c`) and
+each invocation is a one-liner with the node stopped.
+
 With the two single-row flips of §18.1 (the corrupt leaf RLP of
 `0x4c9ac845…`, the corrupt flat row of `0xdfad4074…`), that is eight
 damaged rows in a 705 GB file. Repair: for the key flips, re-insert each
