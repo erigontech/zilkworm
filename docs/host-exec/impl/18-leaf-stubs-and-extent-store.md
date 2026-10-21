@@ -544,14 +544,17 @@ the same 25 k hits a block, takes the same faults off the speculative pass
 (2,154), and keeps the put loop at 48 ms. What the two slow runs have and the
 fast one lacks is the cache's bulk: 1.7-1.8 GB resident and 3.7-4.0 M entries,
 most of them loaded at start from the `--cache-persist` dump (3.6 M entries,
-1.26 GB, 1.8 s to load) rather than earned by the blocks since. Whether the
-put loop is paying for the memory (the mapping's page cache is what it
-copy-on-writes from; the box has 60 GB and the cache is 3 % of it, so this
-is a weak candidate) or for the persisted set itself (entries whose rows the
-store has since rewritten, an interaction with the prefetch's warming that
-the counters here do not separate) needs a 2 GiB run without the persist
-dump, which takes ~800 blocks to fill at 2 MB a block and is not in this
-round.
+1.26 GB, 1.8 s to load) rather than earned by the blocks since. It is not
+the drive: `majflt` is process-wide and the previous block's commit overlaps
+this block's execute(), so a put loop faulting cold pages in would *raise*
+the slow runs' fault counts, and they fell; `io_stall_commit` is 0 in every
+run; and the put count is the same (1,080-1,200 stub rows written a block
+in all four merged runs, from the `stubs:` line's deltas), so it is the
+cost per put that doubled: CPU, allocator or lock work on the commit thread
+with the big cache resident. Whether that is the cache's bulk or the
+persisted set itself (entries whose rows the store has since rewritten)
+needs a 2 GiB run without the persist dump, which takes ~800 blocks to fill
+at 2 MB a block, with `perf top` on the commit thread; not in this round.
 
 Verdict for this box: `--node-cache-mb 512` without `--cache-persist` is
 free (90 ms, the baseline's figure, with the cache's full hit rate), and
