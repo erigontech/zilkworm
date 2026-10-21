@@ -512,12 +512,11 @@ first; p50 ms):
 | pipeline | 149 | 151 |
 
 So the recorder adds ~2 ms of off-thread work and ~13 ms to the put loop (six 32 KB
-chunks and the journal-side prune), ~40 ms to the commit wait at p50. Both runs sit far
-above the morning's 90 ms quiet-disk control with the same flags minus the recorder;
-the difference is not isolated here. The leading candidate is the page cache: the
-audit's pass over 2.27 B rows and its 11 GB mapped slot file had just evicted the
-node's working set, and the put loop copy-on-writes pages the prefetch no longer finds
-warm. A rerun after a few hours of steady running is what settles it.
+chunks and the journal-side prune), ~40 ms to the commit wait at p50. The 185 ms of the
+recorder-off run is the day's ordinary figure for this configuration, not an anomaly:
+the morning's 90 ms was the first 120-block window of the same binary and flags, and
+over all 1,410 blocks of that run the commit wait's p50 was 167 ms. The recorder's cost
+is the delta between the two runs, nothing more.
 
 A cold 512 KB range costs about 1.3 s: ~7,000 leaves, each a stub whose flat row is
 read to rebuild the leaf RLP, on a page cache the node's own working set owns. The
