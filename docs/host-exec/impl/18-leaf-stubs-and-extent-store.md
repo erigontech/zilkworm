@@ -639,9 +639,12 @@ node, 2026-10-21):
 | disagreements | 7,762 | 7,760 stale duplicates (a shallow stale row above the live leaf) and **2 orphans** |
 | stubs whose slot is gone | 349,446 | the zeroed-slot residue, up from 264,118 in ~1,400 blocks (~60 a block) |
 
-No damage beyond the eight bit-flipped rows of §18.3 surfaced: the two
-orphans are within that set's reach and the 30 unpaired slots sit where
-the flipped keys cut subtrees off. Not done to the store itself: the
+The two orphans are a flat value and a trie leaf that disagree with no
+row (full, stub or embedded) matching the flat side; they are in owners
+outside the top-40 list, so they are unidentified: either a stale row whose
+live leaf the audit could not see, or two damaged bytes not in §18.3's
+list. Naming them takes one line in `z6m_audit` (print each orphan as it is
+found) and a 2 h rerun. Not done to the store itself: the
 1.96 M stale leaves are still full rows (a re-conversion is ~3 h), the
 vacated-stub residue keeps growing until the fold reports the positions it
 empties, and the bit-flipped rows are documented, not repaired.
