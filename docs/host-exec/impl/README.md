@@ -28,6 +28,7 @@ type and interface contracts, and nothing else crosses a unit boundary.
 | [14](14-build-and-ci.md) | `ZILK_HOST_EXEC`, dual build, mdbx vendoring | — | all |
 | [15](15-integration.md) | Wiring, sequencing, end-to-end tests | — | all |
 | [18](18-leaf-stubs-and-extent-store.md) | Leaf stubs (stage 3b reversed), prefix-allocated extent store | `node/leaf_stub.hpp`, `node/extent_store.hpp` | 01, 17 |
+| [19](19-state-checkpoint-and-diff.md) | State checkpoint and diff: `.z6s` v2 container, keccak-ordered ranges with proofs, EIP-7928 diffs, the checkpoint API | `node/z6s.hpp`, `node/checkpoint.hpp`, `node/bal.hpp`, `node/diff_api.hpp` | 09, 16, 17, 18 |
 | [STATUS](STATUS.md) | What is built, and every wrong turn on the way | — | — |
 
 ## Dependency order
@@ -82,4 +83,4 @@ guest must see a null compare it can fold away, not a virtual call.
 (fixture-driven, real mdbx in a temp dir), and `differential` (host path vs. blob path, or host
 witness vs. third-party witness) where applicable.
 
-See also `docs/host-exec/design-state-checkpoint-format.md`: the checkpoint, export and diff format draft (snap ranges, EIP-7928 lists, `.z6s` v2, the HTTP API on the diff port).
+See also `docs/host-exec/design-state-checkpoint-format.md`: the checkpoint, export and diff format draft; unit 19 is its implementation and records where it departs from the draft.

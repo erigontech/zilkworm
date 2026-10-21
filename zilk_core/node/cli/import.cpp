@@ -1,14 +1,16 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Cold start: turn an Erigon full-state dump into a z6m state database.
-// See docs/host-exec/impl/09.
+// Cold start: turn an Erigon full-state dump, or a z6m state checkpoint, into
+// a z6m state database. See docs/host-exec/impl/09 and
+// design-state-checkpoint-format.md §2.
 
 #include <cstdio>
 #include <cstring>
 #include <string>
 
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/node/checkpoint.hpp>
 #include <zilk_core/node/snapshot_import.hpp>
 
 using namespace zilkworm::host;
@@ -17,24 +19,32 @@ namespace {
 void usage() {
     std::puts(
         "z6m_import --dump <prefix> --db <path> [--tmp <dir>] [--sort-buffer-mb <n>]\n"
+        "z6m_import --checkpoint <file> --db <path> [--tmp <dir>] [--sort-buffer-mb <n>] [--require-proofs]\n"
         "\n"
         "  --dump <prefix>        reads <prefix>.acct/.stor/.code/.hdrs/.meta.json\n"
+        "  --checkpoint <file>    reads a .z6s checkpoint (z6m_export --checkpoint)\n"
         "  --db <path>            state database to create\n"
         "  --tmp <dir>            sort spill directory (default <db>.tmp)\n"
         "  --sort-buffer-mb <n>   per sorter; FOUR are live at once (default 1024)\n"
+        "  --require-proofs       refuse a checkpoint whose ranges carry no proofs\n"
         "  --page-size <n>        mdbx page size, fixed at creation (default 4096)\n"
         "  --unwind-to <block>    roll the database back to <block> and exit\n"
         "\n"
         "Rebuilds every trie from flat state and refuses the import unless the\n"
-        "computed state root equals the one the dump claims.\n");
+        "computed state root equals the one the dump claims. A checkpoint's ranges\n"
+        "are checked against their proofs first, and the store is written with\n"
+        "storage stubs (schema 3).\n");
 }
+
+std::string hex32(const evmc::bytes32& h) { return silkworm::to_hex(silkworm::ByteView{h.bytes, 32}); }
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string prefix, db_path, tmp;
+    std::string prefix, db_path, tmp, checkpoint_file;
     uint64_t unwind_to = 0;
     size_t buf_mb = 1024;
     uint32_t page_size = 0;
+    bool require_proofs = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> std::string {
@@ -45,20 +55,26 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--dump") prefix = next("--dump");
+        else if (a == "--checkpoint") checkpoint_file = next("--checkpoint");
         else if (a == "--db") db_path = next("--db");
         else if (a == "--tmp") tmp = next("--tmp");
         else if (a == "--sort-buffer-mb") buf_mb = std::stoul(next("--sort-buffer-mb"));
         else if (a == "--page-size") page_size = std::stoul(next("--page-size"));
         else if (a == "--unwind-to") unwind_to = std::stoull(next("--unwind-to"));
+        else if (a == "--require-proofs") require_proofs = true;
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown argument: %s\n", a.c_str()); return 2; }
     }
     if (db_path.empty()) { usage(); return 2; }
-    if (prefix.empty() && unwind_to == 0) { usage(); return 2; }
+    if (prefix.empty() && checkpoint_file.empty() && unwind_to == 0) { usage(); return 2; }
+    if (!prefix.empty() && !checkpoint_file.empty()) { usage(); return 2; }
     if (tmp.empty()) tmp = db_path + ".tmp";
 
     HostDb::Options dbo{};
     dbo.page_size = page_size;
+    // A checkpoint carries every slot's preimage, so the store it builds
+    // holds its storage leaves as stubs (impl/18 §18.5).
+    if (!checkpoint_file.empty()) dbo.stub_storage_leaves = true;
     auto db = HostDb::open(db_path, dbo);
     if (!db) {
         std::fprintf(stderr, "cannot open %s\n", db_path.c_str());
@@ -91,6 +107,38 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(m.head),
                     silkworm::to_hex(silkworm::ByteView{m.state_root.bytes, 32}).c_str());
         return 0;
+    }
+
+    if (!checkpoint_file.empty()) {
+        checkpoint::ImportOptions co{};
+        co.in = checkpoint_file;
+        co.tmp_dir = tmp;
+        co.sort_buffer_bytes = buf_mb << 20;
+        co.require_proofs = require_proofs;
+        std::printf("{\"import\":\"checkpoint\",\"in\":\"%s\",\"db\":\"%s\",\"tmp\":\"%s\",\"sort_buffer_mb\":%zu,"
+                    "\"require_proofs\":%s}\n",
+                    checkpoint_file.c_str(), db_path.c_str(), tmp.c_str(), buf_mb, require_proofs ? "true" : "false");
+        std::fflush(stdout);
+        auto rep = checkpoint::import_checkpoint(**db, co);
+        if (!rep) {
+            std::printf("{\"import\":\"failed\",\"error\":\"%s\"}\n", to_string(rep.error()));
+            return 1;
+        }
+        std::printf(
+            "{\"import\":\"done\",\"chain_id\":%llu,\"block\":%llu,\"block_hash\":\"0x%s\",\"expected_root\":\"0x%s\","
+            "\"computed_root\":\"0x%s\",\"root_ok\":%s,\"accounts\":%llu,\"slots\":%llu,\"codes\":%llu,"
+            "\"code_bytes\":%llu,\"headers\":%llu,\"ranges_checked\":%llu,\"preimages_addr\":%llu,"
+            "\"preimages_slot\":%llu,\"node_rows\":%llu,\"seconds\":%.1f}\n",
+            static_cast<unsigned long long>(rep->chain_id), static_cast<unsigned long long>(rep->block_number),
+            hex32(rep->block_hash).c_str(), hex32(rep->expected_root).c_str(), hex32(rep->computed_root).c_str(),
+            rep->root_ok ? "true" : "false", static_cast<unsigned long long>(rep->accounts),
+            static_cast<unsigned long long>(rep->slots), static_cast<unsigned long long>(rep->codes),
+            static_cast<unsigned long long>(rep->code_bytes), static_cast<unsigned long long>(rep->headers),
+            static_cast<unsigned long long>(rep->ranges_checked),
+            static_cast<unsigned long long>(rep->preimages_addr),
+            static_cast<unsigned long long>(rep->preimages_slot), static_cast<unsigned long long>(rep->node_rows),
+            rep->seconds);
+        return rep->root_ok ? 0 : 1;
     }
 
     ImportOptions io{};

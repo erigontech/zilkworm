@@ -223,3 +223,32 @@ TEST_CASE("HttpServer survives a handler that throws", "[node][http]") {
     CHECK(status_of(r2) == 200);
     s.stop();
 }
+
+TEST_CASE("HttpServer answers a GET route with the status the reply names", "[node][http]") {
+    ServerConfig cfg{};
+    cfg.port = 0;
+    cfg.workers = 1;
+    HttpServer s{cfg, [](std::string_view) { return std::string{"{}"}; }};
+    // The target reaches the handler whole, query string included: the
+    // checkpoint routes parse it themselves.
+    s.set_get_handler([](std::string_view target) -> std::optional<GetReply> {
+        if (target == "/ok") return GetReply{"application/octet-stream", "abc"};
+        if (target == "/range?from=0") return GetReply{"application/json", R"({"error":"x"})", 416};
+        if (target == "/bad") return GetReply{"application/json", "{}", 400};
+        return std::nullopt;
+    });
+    REQUIRE(s.start().has_value());
+    const uint16_t p = s.port();
+
+    const auto ok = raw_exchange(p, "GET /ok HTTP/1.1\r\nHost: x\r\n\r\n");
+    CHECK(status_of(ok) == 200);  // the default, as before
+    CHECK(ok.find("Content-Type: application/octet-stream") != std::string::npos);
+    CHECK(ok.ends_with("abc"));
+    const auto r416 = raw_exchange(p, "GET /range?from=0 HTTP/1.1\r\nHost: x\r\n\r\n");
+    CHECK(status_of(r416) == 416);
+    CHECK(r416.starts_with("HTTP/1.1 416 Range Not Satisfiable\r\n"));
+    CHECK(r416.find("Content-Type: application/json") != std::string::npos);
+    CHECK(status_of(raw_exchange(p, "GET /bad HTTP/1.1\r\nHost: x\r\n\r\n")) == 400);
+    CHECK(status_of(raw_exchange(p, "GET /range HTTP/1.1\r\nHost: x\r\n\r\n")) == 404);  // nullopt, as before
+    s.stop();
+}

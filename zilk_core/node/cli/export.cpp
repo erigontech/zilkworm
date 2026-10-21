@@ -1,12 +1,15 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Write a state dump out of a z6m database. See docs/host-exec/impl/09 §9.2.
+// Write a state dump or a state checkpoint out of a z6m database.
+// See docs/host-exec/impl/09 §9.2 and design-state-checkpoint-format.md §2.
 
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/node/checkpoint.hpp>
 #include <zilk_core/node/snapshot_export.hpp>
 
 using namespace zilkworm::host;
@@ -15,19 +18,34 @@ namespace {
 void usage() {
     std::puts(
         "z6m_export --db <path> --out <prefix>\n"
+        "z6m_export --db <path> --checkpoint <file> [--range-bytes <n>] [--max-account-ranges <n>]\n"
+        "           [--only-owner <addr>]... [--no-preimages]\n"
         "\n"
         "  --db <path>       state database to read\n"
-        "  --out <prefix>    writes <prefix>.acct/.stor/.code/.hdrs/.meta.json\n"
+        "  --extent-dir <d>  the extent region of a schema-3 store (impl/18 §18.5)\n"
+        "  --out <prefix>    writes <prefix>.acct/.stor/.code/.hdrs/.meta.json (the flat dump)\n"
+        "  --checkpoint <file>\n"
+        "                    writes one .z6s checkpoint: keccak-ordered account and storage\n"
+        "                    ranges with boundary proofs, codes, preimages, headers\n"
+        "  --range-bytes <n> leaf bytes per range (default 524288, snap's convention)\n"
+        "  --max-account-ranges <n>\n"
+        "                    stop after n account ranges (a bounded file: not importable)\n"
+        "  --only-owner <addr>\n"
+        "                    storage only for this contract; repeatable (bounded)\n"
+        "  --no-preimages    omit PREA/PRES (a trie-only consumer)\n"
         "\n"
-        "Same format the importer reads, so a database can be round-tripped and\n"
-        "the two state roots compared. No trie nodes are written: the receiver\n"
-        "rebuilds them and checks the result, which is what makes the dump\n"
-        "verifiable rather than trusted.\n");
+        "The dump is what the importer's --dump mode reads; the checkpoint is what\n"
+        "its --checkpoint mode reads. Neither carries trie rows: the receiver\n"
+        "rebuilds them and checks the root, and a checkpoint range is checked\n"
+        "against its proof before that.\n");
 }
+
+std::string hex32(const evmc::bytes32& h) { return silkworm::to_hex(silkworm::ByteView{h.bytes, 32}); }
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string db_path, out;
+    std::string db_path, out, checkpoint_file, extent_dir;
+    checkpoint::ExportOptions co{};
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> std::string {
@@ -38,18 +56,66 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--db") db_path = next("--db");
+        else if (a == "--extent-dir") extent_dir = next("--extent-dir");
         else if (a == "--out") out = next("--out");
+        else if (a == "--checkpoint") checkpoint_file = next("--checkpoint");
+        else if (a == "--range-bytes") co.range_bytes = std::stoul(next("--range-bytes"));
+        else if (a == "--max-account-ranges") co.max_account_ranges = std::stoull(next("--max-account-ranges"));
+        else if (a == "--no-preimages") co.preimages = false;
+        else if (a == "--only-owner") {
+            const auto raw = silkworm::from_hex(next("--only-owner"));
+            if (!raw || raw->size() != 20) {
+                std::fprintf(stderr, "--only-owner wants a 20-byte hex address\n");
+                return 2;
+            }
+            evmc::address addr{};
+            std::memcpy(addr.bytes, raw->data(), 20);
+            co.only_owners.push_back(addr);
+        }
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown argument: %s\n", a.c_str()); return 2; }
     }
-    if (db_path.empty() || out.empty()) { usage(); return 2; }
+    if (db_path.empty() || (out.empty() == checkpoint_file.empty())) { usage(); return 2; }
 
     HostDb::Options o{};
-    o.read_ahead = true;  // a full scan reads front to back
+    o.read_ahead = checkpoint_file.empty();  // the dump scans front to back; the walk descends
+    o.extent_dir = extent_dir;
+    o.read_only = true;  // an export never writes, and a live node may own the store
     auto db = HostDb::open(db_path, o);
     if (!db) {
         std::fprintf(stderr, "cannot open %s\n", db_path.c_str());
         return 1;
+    }
+
+    if (!checkpoint_file.empty()) {
+        co.out = checkpoint_file;
+        std::printf("{\"export\":\"checkpoint\",\"db\":\"%s\",\"out\":\"%s\",\"range_bytes\":%zu}\n", db_path.c_str(),
+                    checkpoint_file.c_str(), co.range_bytes);
+        std::fflush(stdout);
+        auto rep = checkpoint::export_checkpoint(**db, co);
+        if (!rep) {
+            std::printf("{\"export\":\"failed\",\"error\":\"%s\"}\n", to_string(rep.error()));
+            return 1;
+        }
+        for (const auto& [owner, why] : rep->incomplete) {
+            std::printf("{\"export\":\"incomplete\",\"owner\":\"0x%s\",\"stopped_at\":\"%s\"}\n", hex32(owner).c_str(),
+                        why.c_str());
+        }
+        std::printf(
+            "{\"export\":\"done\",\"chain_id\":%llu,\"block\":%llu,\"block_hash\":\"0x%s\",\"state_root\":\"0x%s\","
+            "\"accounts\":%llu,\"account_ranges\":%llu,\"owners\":%llu,\"slots\":%llu,\"storage_ranges\":%llu,"
+            "\"codes\":%llu,\"code_bytes\":%llu,\"preimages_addr\":%llu,\"preimages_slot\":%llu,\"headers\":%llu,"
+            "\"proof_nodes\":%llu,\"incomplete\":%zu,\"bytes\":%llu,\"seconds\":%.1f}\n",
+            static_cast<unsigned long long>(rep->chain_id), static_cast<unsigned long long>(rep->block_number),
+            hex32(rep->block_hash).c_str(), hex32(rep->state_root).c_str(),
+            static_cast<unsigned long long>(rep->accounts), static_cast<unsigned long long>(rep->account_ranges),
+            static_cast<unsigned long long>(rep->owners), static_cast<unsigned long long>(rep->slots),
+            static_cast<unsigned long long>(rep->storage_ranges), static_cast<unsigned long long>(rep->codes),
+            static_cast<unsigned long long>(rep->code_bytes), static_cast<unsigned long long>(rep->preimages_addr),
+            static_cast<unsigned long long>(rep->preimages_slot), static_cast<unsigned long long>(rep->headers),
+            static_cast<unsigned long long>(rep->proof_nodes), rep->incomplete.size(),
+            static_cast<unsigned long long>(rep->bytes), rep->seconds);
+        return 0;
     }
 
     ExportOptions eo{};

@@ -14,12 +14,23 @@
 // its section sizes; `chunk` reads byte ranges out of it. A prepared diff is
 // pinned on disk until it is released or evicted, so the bytes a caller pages
 // through cannot shift underneath it.
+//
+// Beside the JSON-RPC body the same port answers GET routes: /witness/<n>, and
+// the checkpoint and diff API of design-state-checkpoint-format.md §4
+// (/checkpoint, /checkpoint/accounts, /checkpoint/storage, /checkpoint/code,
+// /checkpoint/preimages, /diff, /diff/block/<n>). Ranges are served from one
+// read transaction pinned at a block, so a client pulling thousands of ranges
+// sees one state; see DiffApi::with_pin for how the pin is held and why it
+// expires.
 
 #pragma once
 
 #ifdef HOST_EXEC
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -27,6 +38,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/host_types.hpp>
@@ -49,6 +62,21 @@ struct DiffApiConfig {
     //! refused unfetched. The first one always goes through. GET /witness/<n>
     //! has no such cap: it is one witness per request.
     uint64_t max_batch_witness_bytes{32ull << 20};
+
+    //! Leaf bytes per range answered by /checkpoint/accounts and /storage
+    //! (checkpoint::kDefaultRangeBytes: snap's convention).
+    size_t range_bytes{512 * 1024};
+    //! Records per /checkpoint/preimages page.
+    uint64_t preimage_page{4096};
+    //! How long the pinned read transaction outlives the last range request
+    //! before it is dropped, and how old it may get regardless. A reader pins
+    //! the mdbx snapshot it sees, and every page the writer has freed since
+    //! then stays unreclaimable until the reader ends -- the file grows by the
+    //! node's whole write rate for as long as the pin is held. A pull that
+    //! pauses longer than the lease re-pins at the current head and sees it in
+    //! the envelope's block.
+    std::chrono::milliseconds pin_lease{std::chrono::seconds{120}};
+    std::chrono::milliseconds pin_max_age{std::chrono::hours{2}};
 };
 
 class DiffApi {
@@ -70,10 +98,19 @@ class DiffApi {
     using WitnessSource = std::function<std::optional<Bytes>(uint64_t)>;
     void set_witness_source(WitnessSource f) { witness_source_ = std::move(f); }
 
-    //! GET routes on the diff port, beside the JSON-RPC body: /witness/<n>
-    //! returns the raw MFBD. nullopt is a 404. Never throws: it runs outside the
-    //! server's JSON-RPC guard.
+    //! GET routes on the diff port, beside the JSON-RPC body (`target` is the
+    //! request-line target, query string included). /witness/<n> returns the
+    //! raw MFBD; the checkpoint and diff routes are listed in the header
+    //! comment, and their replies carry their own status (GetReply::status).
+    //! nullopt is a 404. Never throws: it runs outside the server's JSON-RPC
+    //! guard.
     std::optional<GetReply> get(std::string_view target);
+
+    //! Drop the pinned read transaction now, if one is held. The next range
+    //! request pins a fresh snapshot at the current head.
+    void release_pin();
+    //! The block the pinned snapshot is at, or nullopt when nothing is pinned.
+    std::optional<uint64_t> pinned_block();
 
     //! One JSON-RPC request body in, one response body out. Handles batches.
     std::string handle(std::string_view body);
@@ -102,6 +139,46 @@ class DiffApi {
     //! be the head's child; anything higher is not a block this node has.
     bool on_canonical_chain(uint64_t n, const WitnessBlock& block) const;
 
+    // ---- the checkpoint and diff routes ----------------------------------------
+
+    //! What the pinned read transaction is at: the meta the snapshot holds,
+    //! read once when the pin was taken. The transaction itself is a local of
+    //! the pin thread (see with_pin); this is the part other threads may read.
+    struct PinState {
+        uint64_t block{0};
+        evmc::bytes32 block_hash{};
+        evmc::bytes32 state_root{};
+        uint64_t chain_id{0};
+        uint64_t next_owner_id{1};
+        std::chrono::steady_clock::time_point pinned_at;
+        std::chrono::steady_clock::time_point last_used;
+    };
+    using PinJob = std::function<void(const HostDb::Txn&, const PinState&)>;
+
+    //! Run `job` under the pinned read transaction, pinning a fresh snapshot
+    //! at the current head first when none is held (or the held one has
+    //! passed pin_max_age). Jobs run one at a time, on the pin thread: mdbx
+    //! binds a transaction to the thread that began it (host_db.hpp), so a
+    //! reader the four HTTP workers share cannot be a member they take turns
+    //! on, and a worker that held it could not begin its own reader for
+    //! /witness beside it. Fails with kDbIo when the snapshot cannot be
+    //! opened or the API is shutting down.
+    Result<void> with_pin(const PinJob& job);
+    void pin_loop();
+
+    std::optional<GetReply> get_checkpoint(std::string_view query);
+    std::optional<GetReply> get_accounts(std::string_view query);
+    std::optional<GetReply> get_storage(std::string_view query);
+    std::optional<GetReply> get_code(std::string_view query);
+    std::optional<GetReply> get_preimages(std::string_view query);
+    std::optional<GetReply> get_diff(std::string_view query);
+    std::optional<GetReply> get_diff_block(std::string_view rest);
+
+    //! The oldest block a diff can start at: where the undo journal, walked
+    //! back from the head, stops being contiguous (see z6m_stateDiffRange).
+    //! Memoised by head, because the walk reads every retained record.
+    uint64_t journal_floor(const HostDb::Txn&, const Meta&);
+
     HostDb& db_;
     DiffApiConfig cfg_;
     TxPool* pool_{nullptr};
@@ -110,6 +187,23 @@ class DiffApi {
     std::map<std::string, Prepared> prepared_diffs_;
     uint64_t seq_{0};
     uint64_t prepared_{0}, chunks_{0}, bytes_{0};
+
+    std::mutex pin_mu_;
+    std::condition_variable pin_cv_;
+    std::thread pin_thread_;
+    bool pin_stop_{false};
+    bool pin_drop_{false};             //!< release_pin asked for the snapshot to go
+    std::optional<PinState> pin_;      //!< set while the pin thread holds a reader
+    struct PinRequest {
+        const PinJob* job{nullptr};
+        bool done{false};
+        Result<void> result;
+    };
+    std::deque<PinRequest*> pin_queue_;
+    //! Its own lock, not mu_: mu_ is held across a whole export in
+    //! z6m_stateDiffPrepare, and a status call must not queue behind one.
+    std::mutex floor_mu_;
+    std::pair<uint64_t, uint64_t> floor_memo_{UINT64_MAX, 0};  //!< (head, floor)
 };
 
 }  // namespace zilkworm::host

@@ -17,6 +17,7 @@
 #include <nlohmann/json.hpp>
 
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/node/bal.hpp>
 #include <zilk_core/node/http_client.hpp>
 #include <zilk_core/node/state_diff.hpp>
 
@@ -34,10 +35,16 @@ void usage() {
         "      .dcode/.dhdrs/.dmeta.json. `from` must be inside the undo\n"
         "      journal's retention window: that is what says which keys moved.\n"
         "\n"
-        "  apply --db <path> --in <prefix> [--warm-threads <n>] [--dirty-pages <n>]\n"
+        "  export --db <path> --from <n> --to <n> --z6s <file> [--per-block]\n"
+        "      The same change as one .z6s container (magic Z6SD): a collapsed\n"
+        "      EIP-7928 access list for the range, new bytecodes and headers;\n"
+        "      with --per-block also one access list per block.\n"
+        "\n"
+        "  apply --db <path> --in <prefix|file.z6s> [--warm-threads <n>] [--dirty-pages <n>]\n"
         "        [--no-hash-nodes]   (use exactly as the node does for this db)\n"
         "      Apply a diff to a database sitting at its from_block. The root is\n"
         "      recomputed and checked, not taken from the diff's word for it.\n"
+        "      A .z6s file is told from a prefix by its magic.\n"
         "\n"
         "  fetch --peer <host:port> --out <prefix> [--from <n>] [--to <n>]\n"
         "      Pull a diff from a node running with --diff-port. Without --from,\n"
@@ -227,6 +234,19 @@ int cmd_range(const std::string& peer) {
     return 0;
 }
 
+//! Whether `p` is a Z6SD container: a regular file starting with the magic.
+//! A prefix names no file of its own, so the two forms cannot be confused.
+bool is_z6s_diff(const std::filesystem::path& p) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(p, ec)) return false;
+    std::FILE* f = std::fopen(p.c_str(), "rb");
+    if (f == nullptr) return false;
+    char magic[4] = {};
+    const bool ok = std::fread(magic, 1, 4, f) == 4;
+    std::fclose(f);
+    return ok && std::memcmp(magic, "Z6SD", 4) == 0;
+}
+
 void report(const DiffReport& d) {
     std::printf(
         "blocks %llu..%llu\n  from_root %s\n  to_root   %s\n"
@@ -246,9 +266,10 @@ int main(int argc, char** argv) {
     const std::string cmd = argv[1];
     if (cmd == "-h" || cmd == "--help") { usage(); return 0; }
 
-    std::string db_path, out, in, peer;
+    std::string db_path, out, in, peer, z6s_out;
     uint64_t from = 0, to = 0;
     unsigned warm_threads = 0;
+    bool per_block = false;
     size_t dirty_pages = 4u << 20;  // 16 GB of 4 KB pages: a 2048-block range stays in memory
     bool write_hash_nodes = true;
     for (int i = 2; i < argc; ++i) {
@@ -263,6 +284,8 @@ int main(int argc, char** argv) {
         if (a == "--db") db_path = next("--db");
         else if (a == "--out") out = next("--out");
         else if (a == "--in") in = next("--in");
+        else if (a == "--z6s") z6s_out = next("--z6s");
+        else if (a == "--per-block") per_block = true;
         else if (a == "--warm-threads") warm_threads = static_cast<unsigned>(std::stoul(next("--warm-threads")));
         else if (a == "--dirty-pages") dirty_pages = std::stoull(next("--dirty-pages"));
         else if (a == "--no-hash-nodes") write_hash_nodes = false;
@@ -296,7 +319,27 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "export") {
-        if (out.empty() || to == 0) { usage(); return 2; }
+        if ((out.empty() && z6s_out.empty()) || to == 0) { usage(); return 2; }
+        if (!z6s_out.empty()) {
+            bal::WriteOptions wo{};
+            wo.out = z6s_out;
+            wo.from = from;
+            wo.to = to;
+            wo.per_block = per_block;
+            auto r = bal::write_diff(**db, wo);
+            if (!r) {
+                std::fprintf(stderr, "write_diff: %s\n", to_string(r.error()));
+                if (r.error() == Error::kNotFound) {
+                    std::fprintf(stderr,
+                                 "  (block %llu may be outside the undo journal's retention)\n",
+                                 static_cast<unsigned long long>(from));
+                }
+                return 1;
+            }
+            report(*r);
+            std::printf("wrote %s%s\n", z6s_out.c_str(), per_block ? " (with per-block lists)" : "");
+            if (out.empty()) return 0;
+        }
         auto r = export_diff(**db, from, to, out);
         if (!r) {
             std::fprintf(stderr, "export_diff: %s\n", to_string(r.error()));
@@ -313,7 +356,8 @@ int main(int argc, char** argv) {
 
     if (cmd == "apply") {
         if (in.empty()) { usage(); return 2; }
-        auto r = apply_diff(**db, in, warm_threads);
+        auto r = is_z6s_diff(in) ? bal::apply_diff(**db, in, warm_threads)
+                                 : apply_diff(**db, in, warm_threads);
         if (!r) {
             std::fprintf(stderr, "apply_diff: %s\n", to_string(r.error()));
             return 1;

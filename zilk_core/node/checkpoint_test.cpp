@@ -1,0 +1,809 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// The state checkpoint (checkpoint.hpp): range records, the trie walk, the
+// proof check, and the export/import round trip on a small schema-3 store.
+
+#ifdef HOST_EXEC
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/rlp/encode.hpp>
+#include <zilk_core/core/types/block.hpp>
+#include <zilk_core/core/types_zz/account.hpp>
+#include <zilk_core/node/checkpoint.hpp>
+#include <zilk_core/node/leaf_stub.hpp>
+#include <zilk_core/node/trie_builder.hpp>
+#include <zilk_core/node/trie_test_util.hpp>
+#include <zilk_core/node/z6s.hpp>
+
+using namespace zilkworm::host;
+using namespace zilkworm::host::checkpoint;
+using silkworm::ByteView;
+using silkworm::Bytes;
+using zilkworm::host::testutil::Bytes32Less;
+using zilkworm::host::testutil::LeafMap;
+
+namespace {
+
+struct Temp {
+    std::filesystem::path dir;
+    explicit Temp(const char* tag) {
+        static std::atomic<int> seq{0};
+        dir = std::filesystem::temp_directory_path() /
+              ("z6m_checkpoint_" + std::string{tag} + "_" + std::to_string(seq++));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+    }
+    ~Temp() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+evmc::bytes32 kec(ByteView v) { return std::bit_cast<evmc::bytes32>(silkworm::keccak256(v)); }
+
+evmc::bytes32 be32(uint64_t v) {
+    evmc::bytes32 o{};
+    for (int i = 0; i < 8; ++i) o.bytes[31 - static_cast<size_t>(i)] = static_cast<uint8_t>(v >> (8 * i));
+    return o;
+}
+
+int cmp32(const evmc::bytes32& a, const evmc::bytes32& b) { return std::memcmp(a.bytes, b.bytes, 32); }
+
+struct SynthAccount {
+    evmc::address addr{};
+    uint64_t nonce{};
+    evmc::bytes32 balance{};  // big-endian
+    Bytes code;
+    std::map<evmc::bytes32, evmc::bytes32, Bytes32Less> slots;  // slot -> value, both as stored
+};
+
+//! Two slots whose keccaks share their first ten nibbles. A storage leaf
+//! under a branch that deep has 54 nibbles of path left, which with a
+//! one-byte value makes a 31-byte leaf: under 32, so the MPT embeds it in
+//! the branch instead of hashing it. That is the only way an embedded leaf
+//! arises in a state trie, and a test that wants one has to find a collision.
+std::pair<evmc::bytes32, evmc::bytes32> colliding_slots() {
+    static const std::pair<evmc::bytes32, evmc::bytes32> found = [] {
+        std::unordered_map<uint64_t, uint64_t> seen;
+        seen.reserve(1u << 21);
+        for (uint64_t i = 1;; ++i) {
+            const auto h = kec(ByteView{be32(i).bytes, 32});
+            uint64_t prefix = 0;
+            for (size_t b = 0; b < 5; ++b) prefix = (prefix << 8) | h.bytes[b];
+            if (const auto it = seen.find(prefix); it != seen.end()) {
+                return std::pair<evmc::bytes32, evmc::bytes32>{be32(it->second), be32(i)};
+            }
+            seen.emplace(prefix, i);
+        }
+    }();
+    return found;
+}
+
+std::vector<SynthAccount> make_state(size_t n) {
+    std::vector<SynthAccount> accts;
+    for (size_t i = 0; i < n; ++i) {
+        SynthAccount a{};
+        const auto seed = kec(ByteView{reinterpret_cast<const uint8_t*>(&i), sizeof i});
+        std::memcpy(a.addr.bytes, seed.bytes, 20);
+        a.nonce = i * 3 + 1;
+        a.balance = be32(0x0123456789abcdefull + i * 977);
+        if (i % 5 == 0) a.code.assign(4 + i % 23, static_cast<uint8_t>(0x60 + (i % 13)));
+        if (i % 4 == 0) {
+            for (size_t s = 0; s < 1 + (i % 7); ++s) a.slots.emplace(be32(s * 31 + 1), be32((i + 3) * (s + 11)));
+        }
+        accts.push_back(std::move(a));
+    }
+    // One contract with enough storage to need several ranges at a small
+    // range budget, and one whose two colliding slots become embedded leaves.
+    {
+        SynthAccount big{};
+        big.addr.bytes[19] = 0xb1;
+        big.nonce = 1;
+        big.balance = be32(1);
+        big.code.assign(40, 0x5b);
+        for (size_t s = 0; s < 400; ++s) big.slots.emplace(be32(1000 + s), be32(0x1000 + s * 3));
+        accts.push_back(std::move(big));
+        SynthAccount emb{};
+        emb.addr.bytes[19] = 0xe1;
+        emb.nonce = 1;
+        emb.balance = be32(2);
+        emb.code.assign(12, 0x5b);
+        const auto [s1, s2] = colliding_slots();
+        emb.slots.emplace(s1, be32(5));
+        emb.slots.emplace(s2, be32(7));
+        emb.slots.emplace(be32(9), be32(0x4242));
+        accts.push_back(std::move(emb));
+    }
+    return accts;
+}
+
+Bytes slot_value_rlp(const evmc::bytes32& v) {
+    Bytes out;
+    silkworm::rlp::encode(out, silkworm::zeroless_view(ByteView{v.bytes, 32}));
+    return out;
+}
+
+Bytes account_rlp(const SynthAccount& a, const evmc::bytes32& sroot) {
+    zilkworm::Account acc{};
+    std::memcpy(acc.addr, a.addr.bytes, 20);
+    acc.nonce = a.nonce;
+    const auto b = intx::be::load<intx::uint256>(a.balance.bytes);
+    std::memcpy(acc.balance, &b, 32);
+    const auto ch = a.code.empty() ? silkworm::kEmptyHash : kec(ByteView{a.code.data(), a.code.size()});
+    std::memcpy(acc.code_hash, ch.bytes, 32);
+    uint8_t buf[zilkworm::kAccRlpBufSize];
+    const uint8_t n = acc.rlp_into(buf, sroot);
+    return Bytes{buf, buf + n};
+}
+
+//! Root by the independent engine, for the whole state.
+evmc::bytes32 oracle_root(const std::vector<SynthAccount>& accts) {
+    LeafMap acct_leaves;
+    for (const auto& a : accts) {
+        LeafMap sl;
+        for (const auto& [slot, val] : a.slots) sl.emplace(kec(ByteView{slot.bytes, 32}), slot_value_rlp(val));
+        bool bad = false;
+        const auto sroot = zilkworm::host::testutil::gridmpt_root(sl, &bad);
+        REQUIRE_FALSE(bad);
+        acct_leaves.emplace(kec(ByteView{a.addr.bytes, 20}), account_rlp(a, sroot));
+    }
+    bool bad = false;
+    const auto root = zilkworm::host::testutil::gridmpt_root(acct_leaves, &bad);
+    REQUIRE_FALSE(bad);
+    return root;
+}
+
+HostDb::Options store_options() {
+    HostDb::Options o{};
+    o.map_size = 1024ull << 20;
+    o.retention = 8;
+    o.stub_storage_leaves = true;  // so storage leaves are stubs and PRES has every slot
+    o.verify_stub_reads = true;
+    return o;
+}
+
+//! Populate a store the way the import does: flat rows, owners, stub leaf
+//! rows via the builder, the anchor header and the meta. Returns the root.
+evmc::bytes32 populate(HostDb& db, const std::vector<SynthAccount>& accts, uint64_t block) {
+    auto txn = db.begin_write();
+    REQUIRE(txn.has_value());
+    LeafMap acct_leaves;
+    // Two maps: the storage one is cleared after every trie (PreimageMap::clear
+    // drops accounts and slots alike), the account one lives to the end.
+    PreimageMap pre, acct_pre;
+    auto writer = [&](const evmc::bytes32& o, std::span<const uint8_t> p, const evmc::bytes32& h, ByteView rlp) {
+        return db.put_node_at(*txn, o, p, h, rlp, evmc::is_zero(o) ? acct_pre : pre).has_value();
+    };
+    BulkTrieBuilder builder{writer, evmc::bytes32{}};
+    for (const auto& a : accts) {
+        evmc::bytes32 sroot = silkworm::kEmptyRoot;
+        if (!a.slots.empty()) {
+            REQUIRE(db.put_owner(*txn, a.addr).has_value());
+            const auto owner = kec(ByteView{a.addr.bytes, 20});
+            LeafMap sl;
+            for (const auto& [slot, val] : a.slots) {
+                REQUIRE(db.put_storage(*txn, a.addr, slot, val).has_value());
+                pre.add_slot(owner, slot);
+                sl.emplace(kec(ByteView{slot.bytes, 32}), slot_value_rlp(val));
+            }
+            builder.reset(owner);
+            for (const auto& [k, v] : sl) builder.add_leaf(k, ByteView{v.data(), v.size()});
+            auto r = builder.finish();
+            REQUIRE(r.has_value());
+            sroot = *r;
+            pre.clear();
+        }
+        AccountRow row{};
+        row.nonce = a.nonce;
+        row.balance = intx::be::load<intx::uint256>(a.balance.bytes);
+        row.code_hash = a.code.empty() ? silkworm::kEmptyHash : kec(ByteView{a.code.data(), a.code.size()});
+        row.storage_root = sroot;
+        REQUIRE(db.put_account(*txn, a.addr, row).has_value());
+        if (!a.code.empty()) REQUIRE(db.put_code(*txn, row.code_hash, ByteView{a.code.data(), a.code.size()}).has_value());
+        acct_leaves.emplace(kec(ByteView{a.addr.bytes, 20}), account_rlp(a, sroot));
+        acct_pre.add_account(a.addr);
+    }
+    builder.reset(evmc::bytes32{});
+    for (const auto& [k, v] : acct_leaves) builder.add_leaf(k, ByteView{v.data(), v.size()});
+    auto root = builder.finish();
+    REQUIRE(root.has_value());
+
+    silkworm::BlockHeader h{};
+    h.number = block;
+    h.state_root = *root;
+    h.gas_limit = 30'000'000;
+    h.timestamp = 1'700'000'000;
+    h.base_fee_per_gas = 7;
+    Bytes rlp;
+    silkworm::rlp::encode(rlp, h);
+    REQUIRE(db.put_header(*txn, block, ByteView{rlp.data(), rlp.size()}).has_value());
+    REQUIRE(db.put_canonical(*txn, block, h.hash()).has_value());
+    Meta m = db.get_meta(*txn);
+    m.head = block;
+    m.head_hash = h.hash();
+    m.state_root = *root;
+    m.chain_id = 1;
+    m.schema_version = 3;
+    REQUIRE(db.put_meta(*txn, m).has_value());
+    REQUIRE(txn->commit().has_value());
+    return *root;
+}
+
+//! Every range of a trie, paged with `from` = last key + 1.
+std::vector<Range> page_all(const HostDb& db, const HostDb::Txn& txn, const evmc::bytes32& owner,
+                            const evmc::bytes32& root, size_t max_bytes) {
+    std::vector<Range> out;
+    evmc::bytes32 from{};
+    for (int guard = 0; guard < 10'000; ++guard) {
+        auto r = read_range(db, txn, owner, root, from, max_bytes);
+        REQUIRE(r.has_value());
+        const bool done = r->complete;
+        if (!done) {
+            REQUIRE_FALSE(r->leaves.empty());
+            from = r->leaves.back().key;
+            for (size_t i = 32; i-- > 0;) {
+                if (++from.bytes[i] != 0) break;
+            }
+        }
+        out.push_back(std::move(*r));
+        if (done) break;
+    }
+    return out;
+}
+
+std::vector<evmc::bytes32> keys_of(const std::vector<Range>& ranges) {
+    std::vector<evmc::bytes32> keys;
+    for (const auto& r : ranges) {
+        for (const auto& l : r.leaves) keys.push_back(l.key);
+    }
+    return keys;
+}
+
+}  // namespace
+
+TEST_CASE("checkpoint: range records round-trip, including empty ranges and tiny values", "[node][checkpoint]") {
+    Range r{};
+    for (size_t i = 0; i < 3; ++i) {
+        Leaf l{};
+        l.key.bytes[0] = static_cast<uint8_t>(i + 1);
+        l.rlp.assign(i == 1 ? 300 : 7 * (i + 1), static_cast<uint8_t>(0xa0 + i));  // one over 255: the u16 width
+        r.leaves.push_back(std::move(l));
+    }
+    r.leaves[2].rlp.clear();  // a zero-length value survives too
+    r.proof.push_back(Bytes(600, 0xc1));
+    r.proof.push_back(Bytes(1, 0x05));
+    r.complete = true;
+
+    Bytes enc;
+    encode_range(r, enc);
+    auto back = decode_range(std::span<const uint8_t>{enc.data(), enc.size()}, /*storage=*/false);
+    REQUIRE(back.has_value());
+    CHECK(back->owner == evmc::bytes32{});
+    REQUIRE(back->leaves.size() == 3);
+    for (size_t i = 0; i < 3; ++i) {
+        CHECK(back->leaves[i].key == r.leaves[i].key);
+        CHECK(back->leaves[i].rlp == r.leaves[i].rlp);
+    }
+    CHECK(back->proof == r.proof);
+    CHECK(back->complete);
+
+    // Storage: the owner leads the record, values are at most 33 bytes and an
+    // embedded leaf's one-byte value is the smallest of them.
+    Range s{};
+    s.owner.bytes[31] = 0x77;
+    Leaf one{};
+    one.key.bytes[5] = 1;
+    one.rlp = Bytes{0x05};
+    Leaf big{};
+    big.key.bytes[5] = 2;
+    big.rlp = Bytes(33, 0xff);
+    big.rlp[0] = 0xa0;
+    s.leaves.push_back(one);
+    s.leaves.push_back(big);
+    s.complete = false;
+    enc.clear();
+    encode_range(s, enc);
+    auto sb = decode_range(std::span<const uint8_t>{enc.data(), enc.size()}, /*storage=*/true);
+    REQUIRE(sb.has_value());
+    CHECK(sb->owner == s.owner);
+    REQUIRE(sb->leaves.size() == 2);
+    CHECK(sb->leaves[0].rlp == Bytes{0x05});
+    CHECK(sb->leaves[1].rlp == big.rlp);
+    CHECK(sb->proof.empty());
+    CHECK_FALSE(sb->complete);
+    // The same bytes read with the wrong flag are not a record.
+    CHECK_FALSE(decode_range(std::span<const uint8_t>{enc.data(), enc.size()}, /*storage=*/false).has_value());
+
+    // Empty range, both flavours.
+    Range e{};
+    e.complete = true;
+    enc.clear();
+    encode_range(e, enc);
+    CHECK(enc.size() == 4 + 2 + 1);
+    auto eb = decode_range(std::span<const uint8_t>{enc.data(), enc.size()}, false);
+    REQUIRE(eb.has_value());
+    CHECK(eb->leaves.empty());
+    CHECK(eb->proof.empty());
+    CHECK(eb->complete);
+
+    // Truncation and trailing bytes are both rejected.
+    CHECK_FALSE(decode_range(std::span<const uint8_t>{enc.data(), enc.size() - 1}, false).has_value());
+    enc.push_back(0);
+    CHECK_FALSE(decode_range(std::span<const uint8_t>{enc.data(), enc.size()}, false).has_value());
+}
+
+TEST_CASE("checkpoint: read_range walks a trie in key order with boundary proofs and pages without overlap",
+          "[node][checkpoint]") {
+    Temp t{"walk"};
+    const auto accts = make_state(300);
+    auto db = HostDb::open(t.dir / "state.mdbx", store_options());
+    REQUIRE(db.has_value());
+    const auto root = populate(**db, accts, 100);
+    CHECK(root == oracle_root(accts));
+
+    auto txn = (*db)->begin_read();
+    REQUIRE(txn.has_value());
+
+    // ---- the account trie, in 2 KB pages ------------------------------------
+    const auto pages = page_all(**db, *txn, evmc::bytes32{}, root, 2048);
+    REQUIRE(pages.size() > 5);
+    const auto keys = keys_of(pages);
+    REQUIRE(keys.size() == accts.size());
+    for (size_t i = 1; i < keys.size(); ++i) CHECK(cmp32(keys[i - 1], keys[i]) < 0);  // ascending, no overlap
+    std::vector<evmc::bytes32> expected;
+    for (const auto& a : accts) expected.push_back(kec(ByteView{a.addr.bytes, 20}));
+    std::sort(expected.begin(), expected.end(), [](const auto& a, const auto& b) { return cmp32(a, b) < 0; });
+    CHECK(keys == expected);
+    for (size_t i = 0; i < pages.size(); ++i) {
+        const auto& p = pages[i];
+        CHECK(p.complete == (i + 1 == pages.size()));
+        CHECK(p.stopped_at.empty());
+        REQUIRE_FALSE(p.proof.empty());
+        CHECK(kec(ByteView{p.proof[0].data(), p.proof[0].size()}) == root);  // root first
+        const auto pc = check_range(p, root, false);
+        CHECK(pc.ok);
+        if (!pc.ok) WARN(pc.why);
+    }
+    // Leaf values are the account RLPs the oracle hashed.
+    {
+        std::map<evmc::bytes32, const SynthAccount*, Bytes32Less> by_hash;
+        for (const auto& a : accts) by_hash.emplace(kec(ByteView{a.addr.bytes, 20}), &a);
+        for (const auto& p : pages) {
+            for (const auto& l : p.leaves) {
+                const auto* a = by_hash.at(l.key);
+                const auto row = (*db)->get_account(*txn, a->addr);
+                REQUIRE(row.has_value());
+                CHECK(l.rlp == account_rlp(*a, row->storage_root));
+            }
+        }
+    }
+
+    // ---- a big storage trie, in 1 KB pages; and the one with embedded leaves --
+    // (the two are named by their whole address: a seeded account can share
+    // their last byte by chance)
+    evmc::address big_addr{}, emb_addr{};
+    big_addr.bytes[19] = 0xb1;
+    emb_addr.bytes[19] = 0xe1;
+    size_t seen_big = 0, seen_emb = 0;
+    for (const auto& a : accts) {
+        if (a.slots.size() < 3) continue;
+        const auto owner = kec(ByteView{a.addr.bytes, 20});
+        const auto row = (*db)->get_account(*txn, a.addr);
+        REQUIRE(row.has_value());
+        const auto spages = page_all(**db, *txn, owner, row->storage_root, 1024);
+        const auto skeys = keys_of(spages);
+        REQUIRE(skeys.size() == a.slots.size());
+        std::vector<evmc::bytes32> want;
+        for (const auto& [slot, val] : a.slots) want.push_back(kec(ByteView{slot.bytes, 32}));
+        std::sort(want.begin(), want.end(), [](const auto& x, const auto& y) { return cmp32(x, y) < 0; });
+        CHECK(skeys == want);
+        size_t one_byte = 0;
+        for (const auto& p : spages) {
+            CHECK(p.owner == owner);
+            const auto pc = check_range(p, row->storage_root, false);
+            CHECK(pc.ok);
+            if (!pc.ok) WARN(pc.why);
+            for (const auto& l : p.leaves) one_byte += l.rlp.size() == 1;
+        }
+        if (a.addr == big_addr) CHECK(spages.size() > 3);
+        if (a.addr == emb_addr) CHECK(one_byte == 2);  // the colliding pair, embedded in their branch
+        seen_big += a.addr == big_addr;
+        seen_emb += a.addr == emb_addr;
+    }
+    CHECK(seen_big == 1);
+    CHECK(seen_emb == 1);
+
+    // ---- faults are reported, not fatal ---------------------------------------
+    {
+        evmc::bytes32 wrong = root;
+        wrong.bytes[0] ^= 1;
+        auto r = read_range(**db, *txn, evmc::bytes32{}, wrong, evmc::bytes32{}, 4096);
+        REQUIRE(r.has_value());
+        CHECK_FALSE(r->complete);
+        CHECK(r->leaves.empty());
+        CHECK_FALSE(r->stopped_at.empty());
+
+        evmc::bytes32 nobody{};
+        nobody.bytes[3] = 0x99;
+        auto e = read_range(**db, *txn, nobody, evmc::bytes32{}, evmc::bytes32{}, 4096);  // no such trie, no expectation
+        REQUIRE(e.has_value());
+        CHECK(e->complete);
+        CHECK(e->leaves.empty());
+        auto f = read_range(**db, *txn, nobody, wrong, evmc::bytes32{}, 4096);  // expected a root, found none
+        REQUIRE(f.has_value());
+        CHECK_FALSE(f->complete);
+        CHECK_FALSE(f->stopped_at.empty());
+    }
+    // A `from` past the last key: an empty, complete range.
+    {
+        evmc::bytes32 past{};
+        std::memset(past.bytes, 0xff, 32);
+        auto r = read_range(**db, *txn, evmc::bytes32{}, root, past, 4096);
+        REQUIRE(r.has_value());
+        CHECK(r->complete);
+        CHECK(r->leaves.empty());
+        CHECK(check_range(*r, root, false).ok);
+    }
+}
+
+TEST_CASE("checkpoint: check_range accepts a good range and rejects a tampered one", "[node][checkpoint]") {
+    Temp t{"check"};
+    const auto accts = make_state(120);
+    auto db = HostDb::open(t.dir / "state.mdbx", store_options());
+    REQUIRE(db.has_value());
+    const auto root = populate(**db, accts, 100);
+    auto txn = (*db)->begin_read();
+    REQUIRE(txn.has_value());
+    auto good = read_range(**db, *txn, evmc::bytes32{}, root, evmc::bytes32{}, 3000);
+    REQUIRE(good.has_value());
+    REQUIRE(good->leaves.size() >= 3);
+    REQUIRE(good->proof.size() >= 2);
+    CHECK(check_range(*good, root, false).ok);
+
+    SECTION("wrong root") {
+        evmc::bytes32 wrong = root;
+        wrong.bytes[31] ^= 1;
+        CHECK_FALSE(check_range(*good, wrong, false).ok);
+    }
+    SECTION("a flipped byte in a boundary leaf") {
+        Range r = *good;
+        r.leaves.front().rlp.back() ^= 1;
+        CHECK_FALSE(check_range(r, root, false).ok);
+        Range r2 = *good;
+        r2.leaves.back().rlp.back() ^= 1;
+        CHECK_FALSE(check_range(r2, root, false).ok);
+    }
+    SECTION("an interior leaf is not covered: that is the root check's job") {
+        Range r = *good;
+        r.leaves[1].rlp.back() ^= 1;
+        CHECK(check_range(r, root, false).ok);
+    }
+    SECTION("a dropped proof node") {
+        Range r = *good;
+        r.proof.pop_back();
+        CHECK_FALSE(check_range(r, root, false).ok);
+        Range r2 = *good;
+        r2.proof.erase(r2.proof.begin());  // the root itself
+        CHECK_FALSE(check_range(r2, root, false).ok);
+    }
+    SECTION("reordered leaves") {
+        Range r = *good;
+        std::swap(r.leaves[0], r.leaves[1]);
+        CHECK_FALSE(check_range(r, root, false).ok);
+        Range r2 = *good;
+        const Leaf dup = r2.leaves.back();
+        r2.leaves.push_back(dup);  // a duplicate is not ascending either
+        CHECK_FALSE(check_range(r2, root, false).ok);
+    }
+    SECTION("a leaf that is not the one the proof reaches") {
+        Range r = *good;
+        r.leaves.back().key.bytes[31] ^= 1;
+        CHECK_FALSE(check_range(r, root, false).ok);
+    }
+    SECTION("unproven ranges pass only when allowed") {
+        Range r = *good;
+        r.proof.clear();
+        CHECK_FALSE(check_range(r, root, false).ok);
+        CHECK(check_range(r, root, true).ok);
+    }
+}
+
+TEST_CASE("checkpoint: export and import round-trip to an identical store", "[node][checkpoint]") {
+    Temp t{"roundtrip"};
+    const auto accts = make_state(300);
+    auto db1 = HostDb::open(t.dir / "one.mdbx", store_options());
+    REQUIRE(db1.has_value());
+    const auto root = populate(**db1, accts, 500);
+    REQUIRE(root == oracle_root(accts));
+
+    checkpoint::ExportOptions eo{};
+    eo.out = t.dir / "cp.z6s";
+    eo.range_bytes = 4096;
+    auto ex = export_checkpoint(**db1, eo);
+    REQUIRE(ex.has_value());
+    CHECK(ex->block_number == 500);
+    CHECK(ex->state_root == root);
+    CHECK(ex->accounts == accts.size());
+    CHECK(ex->account_ranges > 3);
+    size_t owners = 0, slots = 0, codes = 0;
+    std::vector<evmc::bytes32> code_hashes;
+    for (const auto& a : accts) {
+        owners += !a.slots.empty();
+        slots += a.slots.size();
+        if (!a.code.empty()) code_hashes.push_back(kec(ByteView{a.code.data(), a.code.size()}));
+    }
+    std::sort(code_hashes.begin(), code_hashes.end(), [](const auto& a, const auto& b) { return cmp32(a, b) < 0; });
+    codes = static_cast<size_t>(std::unique(code_hashes.begin(), code_hashes.end()) - code_hashes.begin());
+    CHECK(ex->owners == owners);
+    CHECK(ex->slots == slots);
+    CHECK(ex->storage_ranges > owners);  // the 400-slot contract needs several
+    CHECK(ex->codes == codes);
+    CHECK(ex->preimages_addr == accts.size());  // every account leaf is a stub, so every preimage is harvested
+    CHECK(ex->preimages_slot > 0);
+    CHECK(ex->headers == 1);
+    CHECK(ex->incomplete.empty());
+    CHECK(ex->proof_nodes > 0);
+
+    // The container: section order and self-description.
+    {
+        z6s::Reader rd;
+        REQUIRE(rd.open(eo.out).has_value());
+        CHECK(rd.header().is_checkpoint());
+        CHECK(rd.header().block_number == 500);
+        CHECK(rd.header().state_root == root);
+        CHECK((rd.header().flags & z6s::kFlagUnproven) == 0);
+        std::vector<std::string> kinds;
+        for (const auto& s : rd.sections()) kinds.emplace_back(s.kind_view());
+        CHECK(kinds == std::vector<std::string>{"ACCR", "STRR", "CODE", "PREA", "PRES", "HDRS"});
+        CHECK_FALSE(rd.verify_all().has_value());
+        const auto meta = nlohmann::json::parse(rd.metadata());
+        CHECK(meta.value("producer", "") == "z6m export_checkpoint");
+        CHECK_FALSE(meta.value("generated_at", "").empty());
+        CHECK(meta.value("bounded", true) == false);
+        CHECK(meta["options"]["range_bytes"] == 4096);
+        CHECK(rd.find(z6s::kind::kPreimSlot)->len == rd.find(z6s::kind::kPreimSlot)->count * 64);
+    }
+
+    auto db2 = HostDb::open(t.dir / "two.mdbx", store_options());
+    REQUIRE(db2.has_value());
+    checkpoint::ImportOptions io{};
+    io.in = eo.out;
+    io.tmp_dir = t.dir / "tmp";
+    io.sort_buffer_bytes = 16 * 1024;  // tiny, so the spill/merge path runs
+    io.txn_batch_rows = 64;            // tiny, so transaction rotation runs
+    auto im = import_checkpoint(**db2, io);
+    REQUIRE(im.has_value());
+    CHECK(im->root_ok);
+    CHECK(im->computed_root == root);
+    CHECK(im->expected_root == root);
+    CHECK(im->accounts == accts.size());
+    CHECK(im->slots == slots);
+    CHECK(im->codes == codes);
+    CHECK(im->headers == 1);
+    CHECK(im->ranges_checked == ex->account_ranges + ex->storage_ranges);
+    CHECK(im->block_number == 500);
+    CHECK(im->chain_id == 1);
+
+    auto t1 = (*db1)->begin_read();
+    auto t2 = (*db2)->begin_read();
+    REQUIRE(t1.has_value());
+    REQUIRE(t2.has_value());
+    {
+        const auto m1 = (*db1)->get_meta(*t1);
+        const auto m2 = (*db2)->get_meta(*t2);
+        CHECK(m2.head == m1.head);
+        CHECK(m2.head_hash == m1.head_hash);
+        CHECK(m2.state_root == root);
+        CHECK(m2.chain_id == 1);
+        CHECK(m2.schema_version == 3);
+        CHECK(m2.next_owner_id == m1.next_owner_id);
+        CHECK((*db2)->verify_head_root(*t2).has_value());
+    }
+    // Identical flat rows, iterated on both sides.
+    {
+        using Acct = std::pair<evmc::address, AccountRow>;
+        std::vector<Acct> a1, a2;
+        REQUIRE((*db1)->for_each_account(*t1, [&](const evmc::address& a, const AccountRow& r) {
+            a1.emplace_back(a, r);
+            return true;
+        }).has_value());
+        REQUIRE((*db2)->for_each_account(*t2, [&](const evmc::address& a, const AccountRow& r) {
+            a2.emplace_back(a, r);
+            return true;
+        }).has_value());
+        CHECK(a1.size() == accts.size());
+        CHECK(a1 == a2);
+        using Slot = std::tuple<evmc::address, evmc::bytes32, evmc::bytes32>;
+        std::vector<Slot> s1, s2;
+        REQUIRE((*db1)->for_each_storage(*t1, [&](const evmc::address& a, const evmc::bytes32& k,
+                                                  const evmc::bytes32& v) {
+            s1.emplace_back(a, k, v);
+            return true;
+        }).has_value());
+        REQUIRE((*db2)->for_each_storage(*t2, [&](const evmc::address& a, const evmc::bytes32& k,
+                                                  const evmc::bytes32& v) {
+            s2.emplace_back(a, k, v);
+            return true;
+        }).has_value());
+        CHECK(s1.size() == slots);
+        CHECK(s1 == s2);
+        for (const auto& h : code_hashes) {
+            const auto c1 = (*db1)->get_code(*t1, h);
+            const auto c2 = (*db2)->get_code(*t2, h);
+            REQUIRE(c1.has_value());
+            REQUIRE(c2.has_value());
+            CHECK(*c1 == *c2);
+        }
+    }
+    // Identical trie rows: the same stubs at the same positions, under the
+    // same owner ids (the export walks ids in order; the import allocates in
+    // file order).
+    {
+        auto c1 = (*db1)->node_cursor(*t1);
+        auto c2 = (*db2)->node_cursor(*t2);
+        REQUIRE(c1.has_value());
+        REQUIRE(c2.has_value());
+        size_t rows = 0;
+        bool ok1 = c1->first(), ok2 = c2->first();
+        while (ok1 && ok2) {
+            CHECK(c1->owner() == c2->owner());
+            CHECK(c1->owner_id() == c2->owner_id());
+            CHECK(std::equal(c1->path().begin(), c1->path().end(), c2->path().begin(), c2->path().end()));
+            CHECK(c1->raw() == c2->raw());
+            ++rows;
+            ok1 = c1->next();
+            ok2 = c2->next();
+        }
+        CHECK_FALSE(ok1);
+        CHECK_FALSE(ok2);
+        CHECK(rows == im->node_rows);
+        CHECK(rows > 0);
+    }
+    // And the imported trie reads back through the stubs.
+    for (const auto& a : accts) {
+        const auto row = (*db2)->get_account(*t2, a.addr);
+        REQUIRE(row.has_value());
+        for (const auto& [slot, val] : a.slots) {
+            const auto got = (*db2)->get_storage(*t2, a.addr, slot);
+            REQUIRE(got.has_value());
+            CHECK(*got == val);
+        }
+    }
+    CHECK((*db2)->stub_stats().stub_hash_bad == 0);
+}
+
+TEST_CASE("checkpoint: a bounded export is refused by the import", "[node][checkpoint]") {
+    Temp t{"bounded"};
+    const auto accts = make_state(60);
+    auto db1 = HostDb::open(t.dir / "one.mdbx", store_options());
+    REQUIRE(db1.has_value());
+    populate(**db1, accts, 7);
+
+    checkpoint::ExportOptions eo{};
+    eo.out = t.dir / "part.z6s";
+    eo.range_bytes = 1024;
+    eo.max_account_ranges = 1;
+    eo.only_owners.push_back(accts[0].addr);
+    auto ex = export_checkpoint(**db1, eo);
+    REQUIRE(ex.has_value());
+    CHECK(ex->account_ranges == 1);
+    CHECK(ex->accounts < accts.size());
+    CHECK(ex->owners <= 1);
+    {
+        z6s::Reader rd;
+        REQUIRE(rd.open(eo.out).has_value());
+        CHECK(nlohmann::json::parse(rd.metadata()).value("bounded", false));
+    }
+    auto db2 = HostDb::open(t.dir / "two.mdbx", store_options());
+    REQUIRE(db2.has_value());
+    checkpoint::ImportOptions io{};
+    io.in = eo.out;
+    io.tmp_dir = t.dir / "tmp";
+    auto im = import_checkpoint(**db2, io);
+    REQUIRE_FALSE(im.has_value());
+    CHECK(im.error() == Error::kBadSnapshot);
+    auto t2 = (*db2)->begin_read();
+    REQUIRE(t2.has_value());
+    CHECK((*db2)->get_meta(*t2).head == 0);
+}
+
+TEST_CASE("checkpoint: a corrupted section or a wrong magic fails before any import work", "[node][checkpoint]") {
+    Temp t{"corrupt"};
+    const auto accts = make_state(60);
+    auto db1 = HostDb::open(t.dir / "one.mdbx", store_options());
+    REQUIRE(db1.has_value());
+    populate(**db1, accts, 7);
+    checkpoint::ExportOptions eo{};
+    eo.out = t.dir / "good.z6s";
+    auto ex = export_checkpoint(**db1, eo);
+    REQUIRE(ex.has_value());
+
+    const auto code_hash = kec(ByteView{accts[0].code.data(), accts[0].code.size()});
+    REQUIRE_FALSE(accts[0].code.empty());
+
+    SECTION("a flipped byte in the account ranges") {
+        uint64_t off = 0;
+        {
+            z6s::Reader rd;
+            REQUIRE(rd.open(eo.out).has_value());
+            const auto* s = rd.find(z6s::kind::kAcctRange);
+            REQUIRE(s != nullptr);
+            off = s->off + s->len / 2;
+        }
+        {
+            std::FILE* f = std::fopen(eo.out.c_str(), "r+b");
+            REQUIRE(f != nullptr);
+            REQUIRE(std::fseek(f, static_cast<long>(off), SEEK_SET) == 0);
+            int c = std::fgetc(f);
+            REQUIRE(c != EOF);
+            REQUIRE(std::fseek(f, static_cast<long>(off), SEEK_SET) == 0);
+            REQUIRE(std::fputc(c ^ 0x40, f) != EOF);
+            REQUIRE(std::fclose(f) == 0);
+        }
+        auto db2 = HostDb::open(t.dir / "two.mdbx", store_options());
+        REQUIRE(db2.has_value());
+        checkpoint::ImportOptions io{};
+        io.in = eo.out;
+        io.tmp_dir = t.dir / "tmp";
+        auto im = import_checkpoint(**db2, io);
+        REQUIRE_FALSE(im.has_value());
+        CHECK(im.error() == Error::kBadSnapshot);
+        auto t2 = (*db2)->begin_read();
+        REQUIRE(t2.has_value());
+        CHECK((*db2)->get_meta(*t2).head == 0);
+        CHECK_FALSE((*db2)->get_code(*t2, code_hash).has_value());  // nothing was loaded
+        CHECK_FALSE((*db2)->get_header_rlp(*t2, 7).has_value());
+    }
+    SECTION("a diff container is not a checkpoint") {
+        z6s::Header h{};
+        h.magic = {{'Z', '6', 'S', 'D'}};
+        h.chain_id = 1;
+        h.block_number = 7;
+        h.from_block = 6;
+        z6s::Writer w;
+        REQUIRE(w.open(t.dir / "diff.z6s", h).has_value());
+        REQUIRE(w.close("{}").has_value());
+        auto db2 = HostDb::open(t.dir / "three.mdbx", store_options());
+        REQUIRE(db2.has_value());
+        checkpoint::ImportOptions io{};
+        io.in = t.dir / "diff.z6s";
+        io.tmp_dir = t.dir / "tmp";
+        auto im = import_checkpoint(**db2, io);
+        REQUIRE_FALSE(im.has_value());
+        CHECK(im.error() == Error::kBadSnapshot);
+    }
+    SECTION("not a container at all") {
+        std::FILE* f = std::fopen((t.dir / "junk.z6s").c_str(), "wb");
+        REQUIRE(f != nullptr);
+        std::vector<uint8_t> junk(4096, 0x5a);
+        REQUIRE(std::fwrite(junk.data(), 1, junk.size(), f) == junk.size());
+        REQUIRE(std::fclose(f) == 0);
+        auto db2 = HostDb::open(t.dir / "four.mdbx", store_options());
+        REQUIRE(db2.has_value());
+        checkpoint::ImportOptions io{};
+        io.in = t.dir / "junk.z6s";
+        io.tmp_dir = t.dir / "tmp";
+        auto im = import_checkpoint(**db2, io);
+        REQUIRE_FALSE(im.has_value());
+        CHECK(im.error() == Error::kBadSnapshot);
+    }
+}
+
+#endif  // HOST_EXEC

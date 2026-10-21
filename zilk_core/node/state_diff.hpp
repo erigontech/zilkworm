@@ -26,6 +26,10 @@
 
 namespace zilkworm::host {
 
+namespace bal {
+    struct DiffSet;  // bal.hpp: the net change over a range, in memory
+}
+
 struct DiffReport {
     uint64_t chain_id{0};
     uint64_t from_block{0};  //!< state as of this block is the diff's base
@@ -61,6 +65,12 @@ Result<DiffReport> export_diff(const HostDb&, uint64_t from, uint64_t to,
 //! cache. 0 picks a default from the core count; 1 disables the prefetch.
 Result<DiffReport> apply_diff(HostDb&, const std::filesystem::path& in_prefix,
                               unsigned warm_threads = 0);
+
+//! The same apply from a diff already in memory: the fold and the flat writes
+//! that apply_diff runs after reading its files, and that bal::apply_diff
+//! runs after decoding a .z6s. Same refusal rules; the DiffSet's chain_id,
+//! from_block and from_state_root must be the database's.
+Result<DiffReport> apply_diff_set(HostDb&, const bal::DiffSet&, unsigned warm_threads = 0);
 
 }  // namespace zilkworm::host
 

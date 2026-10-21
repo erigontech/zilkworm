@@ -38,10 +38,15 @@ struct ServerConfig {
 //! implementations must be thread-safe or serialise internally.
 using BodyHandler = std::function<std::string(std::string_view body)>;
 
-//! A GET route's answer: its media type and its body.
+//! A GET route's answer: its media type, its body and its status. 200 unless
+//! the route says otherwise (a malformed query is a 400, a block outside the
+//! retention window a 416): a handler that can only answer 200-or-404 has to
+//! lie about one of those, and a client that cannot tell "bad request" from
+//! "not found" retries the wrong thing.
 struct GetReply {
     std::string content_type;
     std::string body;
+    int status{200};
 };
 
 //! Answers GET for a target other than /health. nullopt is a 404.

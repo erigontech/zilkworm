@@ -65,6 +65,19 @@ namespace {
         return out;
     }
 
+    //! The reason phrase for the statuses a GET route can answer with.
+    const char* reason_of(int status) noexcept {
+        switch (status) {
+            case 200: return "OK";
+            case 400: return "Bad Request";
+            case 404: return "Not Found";
+            case 416: return "Range Not Satisfiable";
+            case 501: return "Not Implemented";
+            case 503: return "Service Unavailable";
+            default: return "Error";
+        }
+    }
+
     struct Headers {
         std::string method;
         std::string target;
@@ -280,7 +293,8 @@ void HttpServer::serve(int fd) {
             } else if (auto reply = get_handler_ ? get_handler_(h.target)
                                                  : std::optional<GetReply>{};
                        reply) {
-                write_all(fd, response(200, "OK", reply->body, reply->content_type));
+                write_all(fd, response(reply->status, reason_of(reply->status), reply->body,
+                                       reply->content_type));
             } else {
                 write_all(fd, response(404, "Not Found", R"({"error":"not found"})"));
             }

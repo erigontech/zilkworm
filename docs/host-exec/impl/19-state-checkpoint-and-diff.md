@@ -1,0 +1,299 @@
+# 19. State checkpoint and diff: the `.z6s` v2 container, ranges with proofs, EIP-7928 diffs, the API
+
+Implements `docs/host-exec/design-state-checkpoint-format.md` (2026-10-21). What a z6m
+store hands to another z6m, another client or a prover, and what it takes back: a
+checkpoint of the state at a block, a diff of the state over a block range, and the
+HTTP routes that serve both from a running node. Where the implementation departs
+from the draft, this unit is the record.
+
+Files: `zilk_core/node/z6s.{hpp,cpp}` (container), `checkpoint.{hpp,cpp}` (ranges,
+export, import), `bal.{hpp,cpp}` (EIP-7928 lists, diff files), `state_diff.{hpp,cpp}`
+(the shared apply path), `diff_api.{hpp,cpp}` + `http_server.{hpp,cpp}` (the routes),
+`cli/export.cpp`, `cli/import.cpp`, `cli/diff.cpp`. Tests: `z6s_test.cpp`,
+`checkpoint_test.cpp`, `bal_test.cpp`, `checkpoint_api_test.cpp`, `http_server_test.cpp`.
+
+## 19.1 The container
+
+One file, sections with checksums, a header that names what the sections are claimed
+against. Integers little-endian.
+
+```
++0     magic[4]            "Z6SN" checkpoint | "Z6SD" diff
++4     u32 version         2
++8     u32 flags           bit 0 unproven ranges, bit 1 no preimages
++12    u64 chain_id
++20    u64 block_number    the checkpoint block, or a diff's to_block
++28    u64 from_block      0 for a checkpoint; a diff covers (from, to]
++36    u64 timestamp       the block's
++44    block_hash[32]
++76    state_root[32]      at block_number
++108   u64 meta_off | u32 meta_len     metadata JSON, written last
++120   u32 n_sections
++124   SectionEntry[16]    {kind[4], u64 off, u64 len, u64 count, sha256[32]}
++1088  section bodies, each 8-byte aligned; then the metadata
+```
+
+The writer streams: a section is opened, records appended and hashed as they go (an
+incremental SHA-256 lives in `z6s.cpp`; the evmone one-shot cannot hash a 100 GB
+section), closed with its count; the table and header are patched at `close()`,
+which also fsyncs. A writer destroyed without `close()` removes its file: a file that
+never closed is not a container. The reader maps the file, parses and bounds-checks the
+header and table on `open()`, and verifies a section's SHA-256 only when asked
+(`verify`, `verify_all`): hashing 100 GB is a decision, not a side effect of reading
+a header. `RecordCursor` walks `len:u32 ‖ bytes` framed records; `put_record` writes
+one. The v1 layout in impl/09 §9.1 had the offsets wrong by eight bytes (three u64s
+after the first twelve bytes end at +36, not +28); this table is the one the code
+implements.
+
+Section kinds: `ACCT`, `STOR`, `CODE`, `HDRS` keep impl/09's v1 records (plain key
+order); v2 adds `ACCR` (account ranges), `STRR` (storage ranges), `PREA`
+(`keccak(addr)[32] ‖ addr[20]`, sorted), `PRES` (`keccak(slot)[32] ‖ slot[32]`, sorted,
+deduplicated), `BAL ` and `BALX` (§19.3).
+
+## 19.2 The checkpoint
+
+### Ranges
+
+A range is what a snap peer sends, re-framed as one container record so that a range
+served over HTTP and a range read from a file are the same bytes:
+
+```
+ACCR   u32 n ‖ n × { key[32] ‖ u16 len ‖ account_rlp }
+       ‖ u16 n_proof ‖ n_proof × { u16 len ‖ node_rlp } ‖ u8 complete
+STRR   owner[32] ‖ u32 n ‖ n × { key[32] ‖ u8 len ‖ value_rlp }
+       ‖ u16 n_proof ‖ n_proof × { u16 len ‖ node_rlp } ‖ u8 complete
+```
+
+Leaves ascend by key (keccak of the address or slot); `rlp` is the leaf's value item
+(the account list; `rlp(zeroless value)` for a slot, one byte for small values). The
+proof is the rows on the path from the root to the first leaf and to the last one,
+deduplicated, root first; `complete` says the range reached the trie's end.
+
+**Ranges come from the trie, not from the flat tables.** The leaves of a path-keyed
+trie (unit 17) in path order are in keccak order, which is what makes "the range
+starting at hash h" a descent and not a sort of 426 M rows -- and it is what lets the
+HTTP route answer `from=<h>` at random. `read_range` descends with a `filter` flag that
+tracks whether the path so far equals the prefix of `from` (children below `from`'s
+nibble are skipped; a leaf is emitted iff key ≥ from), then walks subtrees in order until
+`max_bytes` of leaves (32 + 2 + rlp bytes each, snap's 512 KB by default). Every row is
+read through `get_node_row_raw` and its fingerprint checked against the parent's
+reference (node_key.hpp); a stub row is read again through `get_node_at` so the proof
+carries the leaf RLP a verifier will hash, and the stub's payload hands the export its
+preimage for free. The extent region is transparent. Leaves a branch holds inline
+(RLP < 32 bytes: a keccak prefix collision of 9-10 nibbles with a one-byte value,
+~283 k of them in mainnet storage, §18.6) are walked like rows and cost no read.
+
+A row the walk cannot resolve -- missing, a fingerprint that contradicts the parent, a
+stub whose flat row is gone, a node that does not decode -- ends the range with
+`complete = 0` and `stopped_at = "<why> at <owner>/<nibble path>"`. Not an error: the
+export records the owner in `incomplete`, resumes at the first key above the
+unreachable prefix, and the trie is exported as it is. The four storage tries with
+flipped owner bytes (§18.3) land here, which is the correct behaviour for a proven
+export: the file says what the trie says.
+
+Cost: one point read per row on the path to the first leaf (plus the flat row behind
+each stub), then one point read per row of the subtrees walked, forward-adjacent pages
+in a path-major table; memory O(depth) plus the range. `export_checkpoint` resets the
+transaction's scratch arena after each range (synthesized stub leaves live there).
+
+### What the verifier checks, and what it does not
+
+`check_range(range, root, allow_unproven)` proves: the leaves are strictly ascending;
+`proof[0]` keccaks to `root`; following the first and the last leaf's key down from
+`proof[0]`, every 32-byte reference resolves to a proof node with that keccak (embedded
+children are followed in place), and the path ends at a leaf whose remaining path
+completes the key and whose value equals the boundary leaf's `rlp`. Unused proof nodes
+are ignored; an empty proof passes only for an empty trie or with `allow_unproven`.
+
+It does **not** prove anything about the interior: a dropped, altered or invented leaf
+between the boundaries passes (a test pins this), nothing says the trie ends after the
+last leaf when `complete` is set, and nothing binds the range to the owner it names.
+Those are what the root recomputed after the import establishes, as for a plain dump
+(impl/09 §9.3). A snap-style reconstruction of the range from its leaves and proof
+nodes, which would prove completeness per range, is the item still open. Do not read
+"proven" in this unit as more than the paragraph above.
+
+### Export
+
+`z6m_export --db <path> [--extent-dir D] --checkpoint <file> [--range-bytes n]
+[--max-account-ranges n] [--only-owner <addr>]... [--no-preimages]`. One read
+transaction; the head header's hash and state root must equal the meta's. Sections in
+order: `ACCR` (pages from key 0), `STRR` (owner ids 1 .. next_owner_id − 1 through the
+owners index, each walked against its account's storage root; an owner known by hash
+only is walked unchecked), `CODE` (hashes from the account leaves, sorted; a missing
+code refuses the export), `PREA` (account stub payloads, the owners index as fallback,
+the remainder counted as `addr_no_preimage`), `PRES` (storage stub payloads; leaves
+without a stub resolved by hashing the contract's flat slots; remainder
+`slot_no_preimage`), `HDRS` (the 257-header window ending at the head). The two
+preimage sections go through the external sorter (128 MiB buffers, `<out>.tmp`) because
+they come after `CODE` and `PRES` needs global order with deduplication. A bounded run
+(`--max-account-ranges`, `--only-owner`) is marked `"bounded": true` in the metadata and
+the importer refuses it.
+
+### Import
+
+`z6m_import --db <new path> --checkpoint <file> [--tmp <dir>] [--sort-buffer-mb n]
+[--require-proofs]` opens the store with storage stubs on (the importer can only write
+stubs into a store opened that way) and:
+
+1. opens the container (a diff's magic, a bounded file, a file without preimages, an
+   unknown chain, a non-empty store are refused), verifies every section's SHA-256,
+   checks the `PREA`/`PRES` record sizes -- nothing is written before all of this;
+2. `HDRS` → headers, canonical index, hash → number; the anchor must match the header;
+3. `CODE` → `keccak(code)` must equal the key;
+4. `STRR` **before** `ACCR` (the design had it the other way; storage roots are known
+   only from account leaves): per owner, the address by binary search in `PREA`, an
+   owner id, `check_range` against the root its own proof claims (all ranges of one
+   owner must claim the same), slots by galloping lookup in `PRES`, stubs through the
+   bulk trie builder; the computed storage root is kept per owner;
+5. `ACCR` → `check_range` against the header's `state_root`, the address from `PREA`,
+   the account leaf decoded to a flat row; the binding of storage to accounts happens
+   here: the computed storage root must equal the leaf's `storage_root`, an owner with
+   rows but no account, an account with a non-empty root but no `STRR`, or a mismatch
+   sets `root_ok = false`;
+6. `root_ok` = storage bound and computed root == header's; on failure the report is
+   returned with no flat rows and no head, as `import_dump` does;
+7. the flat load from the sorters in key order, then meta (head, hash, root, chain,
+   schema 3). The region is not built here (`z6m_dbcopy --extent-dir` does that).
+
+Not checked: that every account's code hash has a `CODE` entry.
+
+## 19.3 The diff
+
+A `Z6SD` file for (from, to]: `BALX` (one collapsed EIP-7928 `BlockAccessList`, unframed
+SSZ), `BAL` when `--per-block` (framed `u64 block ‖ SSZ`, one per block), `CODE` (new
+bytecodes, v1 layout), `HDRS` (from+1 .. to). The header's `block_number` is `to`,
+`from_block` is `from`, the root is the one at `to`; the root at `from` travels in the
+metadata (the header has no slot for it: same trust as the header, not checksummed).
+
+### SSZ, as implemented
+
+Faithful to EIP-7928: fixed fields inline, variable fields as 4-byte offsets, a list of
+variable items as an offset table (first offset 4n) then the items, lists of fixed
+items packed. `StorageChange` 34 B (`u16 index ‖ value[32]`), `SlotChanges` `slot[32] ‖
+off(=36) ‖ changes`, `BalanceChange` 18 B (`u16 ‖ u128`), `NonceChange` 10 B,
+`CodeChange` `u16 ‖ off(=6) ‖ code`, `AccountChanges` `address[20] ‖ 5 offsets` then the
+five parts. The strict decoder refuses any offset that is not monotonic or in bounds,
+lists out of order or with duplicates, indices not ascending, counts over the EIP's
+bounds (`MAX_ACCOUNTS` 300 k, `MAX_SLOTS` 300 k, `MAX_TXS` 30 k, `MAX_CODE_SIZE`
+24,576, one code change). A hand-laid 136-byte fixture (one account, one slot change,
+one balance change) is the test's anchor. No hash-tree-root: a journal-derived list
+cannot match a header's `block_access_list_hash` anyway (below).
+
+A collapsed list over 2,048 mainnet blocks has millions of keys and outgrows
+`MAX_ACCOUNTS` / `MAX_SLOTS` by design, so `read_diff` decodes `BALX` with
+`decode_ssz_collapsed` (bounds lifted, offsets still 32-bit: one list under 4 GiB).
+
+### Conventions of the collapsed form
+
+Index 0 everywhere. A live account carries exactly one `BalanceChange` and one
+`NonceChange` (so a decoder without a database rebuilds the row); `code_changes` only
+when the code hash changed (new bytecode, or empty code for an account that ended
+without), otherwise the row's code hash is the all-zero sentinel "keep the receiver's",
+resolved by `apply_diff_set` from the pre-state. A deletion is an `AccountChanges` with
+no changes of any kind; its slots are not listed, the deletion implies them. A cleared
+slot is a `StorageChange` with a zero value. Keys touched but left as found are
+dropped. `storage_reads` is always empty. The per-block form renders a deletion as
+balance 0, nonce 0, empty code, slots zeroed.
+
+### Post-values from a journal of pre-values
+
+The undo journal records what a block changed and the value *before*; a BAL carries
+the value *after*. One backward walk from the head to `from + 1` keeps, per key, the
+pre-value of the most recent entry seen: at block n the post-value of a key is that
+(the next later entry's pre-value) or the current database value when nothing later
+touched it. The same walk yields the per-block lists and `block_access_list(n)`; blocks
+in (to, head] are walked for their pre-values only. Memory: one entry per distinct key
+in (from, head].
+
+### Conformance gaps, stated
+
+A journal-derived list names writes only: `storage_reads` is empty, same-value writes
+are dropped rather than moved to reads, there is no per-transaction attribution
+(index 0), and so the list never hashes to a header's `block_access_list_hash`. Before
+Amsterdam no other producer exists to cross-check against. Balances over `uint128`
+cannot be carried (the export fails); `MAX_CODE_SIZE` is EIP-170's.
+
+### Apply
+
+`apply_diff(HostDb&, prefix)` (the `.dacct/.dstor` form) and `bal::apply_diff(HostDb&,
+file)` both read into a `DiffSet` and call `apply_diff_set`, which is the old apply
+body from its refusal check on: chain id, head == `from_block`, root == the root at
+`from`, then the fold, the flat rows, the root at `to` recomputed and compared. One
+fold path, two decoders. `z6m_diff export ... --z6s <file> [--per-block]` writes the
+file (with `--out` the prefix form as well); `z6m_diff apply --in <path>` recognises a
+`Z6SD` file by its magic.
+
+## 19.4 The API
+
+On the diff port beside `/witness/<n>` (impl/16). The query string is part of the
+target; parsed in-house (first `?`, then `&`, `=`; h32 values 0x-prefixed or bare,
+right-aligned; numbers decimal or hex); every bad value is a 400 with a JSON error,
+never a throw. `GetReply` gained a status code (200/400/404/416/501/503) with a
+one-line change to the server.
+
+| route | reply |
+|---|---|
+| `GET /checkpoint[?pin=1]` | JSON `{chain_id, block, block_hash, state_root, pinned, pinned_block, lease_seconds, range_bytes, retention_from, head}` |
+| `GET /checkpoint/accounts?from=<h32>` | `u64 block ‖ state_root[32] ‖ ACCR record` |
+| `GET /checkpoint/storage?account=<h32>&from=<h32>` | `u64 block ‖ state_root[32] ‖ STRR record` (expected root = the flat row's `storage_root`) |
+| `GET /checkpoint/code?hash=<h32>` | the bytecode, or 404 |
+| `GET /checkpoint/preimages?from=<id>&kind=addr&limit=<n>` | `u64 block ‖ state_root[32] ‖ u64 next ‖ u8 complete ‖ u32 n ‖ n × PREA record`; `kind=slot` is 501 |
+| `GET /diff?from=N&to=M` | `u64 from ‖ u64 to ‖ from_root[32] ‖ to_root[32] ‖ SSZ BALX`; 416 below retention or above the head; 400 when wider than the RPC's `max_range` |
+| `GET /diff/block/<n>` | that block's SSZ list; 416 outside retention |
+
+**The pin.** mdbx read transactions here are thread-bound (no `MDBX_NOSTICKYTHREADS`)
+and the server has four workers, so the pinned reader cannot be a member they share. A
+dedicated pin thread, started on the first range request, owns the transaction; range
+handlers post a job to it and wait. The first job (or `?pin=1`) pins: the transaction
+plus the meta it saw; every job renews `last_used`; the thread drops the transaction
+after an idle lease (`pin_lease`, 120 s) or an age cap (`pin_max_age`, 2 h), after which
+the next request pins at the current head. The envelope's block is how a client sees
+that its pull crossed a re-pin. The lease is short on purpose: a pinned reader never
+blocks the writer (MVCC) but stops mdbx reclaiming freed pages, and §18.6 measured what
+that costs this store (349 → 432 GB on disk under the audits' readers). After every job
+the transaction's scratch arena is reset, or a 45 k-range pull would carry the whole
+account table in synthesized stub leaves.
+
+**Preimages over HTTP.** `kind=addr` walks the owners index by id (the only seekable
+iteration the store exposes), so `from` is an owner id and the page covers owners whose
+address a write recorded -- every contract on a stub store, a subset on a store without
+storage stubs. A complete keccak-ordered address source over HTTP wants a cursor the
+store does not expose yet; the file export has it through the stub payloads. Slot
+preimages exist only in storage stubs and nothing seekable exposes them, hence 501.
+
+## 19.5 Tests
+
+- `z6s_test`: FIPS vectors one-shot and streamed in odd pieces; a container round trip
+  with a 3 MB record, an empty section, alignment, metadata; a flipped byte fails
+  exactly its section; a truncated file fails to open; an unclosed writer leaves no
+  file; a frame that overruns its body.
+- `checkpoint_test`: record round trips (embedded-sized values, empty range,
+  truncation/trailing/flag rejections); `read_range` on a 300-account store with a
+  400-slot contract and a contract whose two slots share 10 keccak nibbles (found by a
+  cached birthday search, so two leaves are really embedded): pages ascend, equal the
+  sorted key set, every page's proof passes; `check_range`'s accept/reject matrix
+  including the pinned interior-leaf limitation; a full export → import round trip with
+  4 KB ranges, a 16 KB sort buffer and 64-row batches (spills and rotation run): root,
+  meta, flat rows, code and raw trie rows identical, stub reads verified; a bounded file
+  refused; a flipped byte fails before any write; a diff file and junk refused.
+- `bal_test`: the 136-byte fixture, the decoder's rejection matrix; two store round
+  trips -- a world-based one (import at 1000, four committed blocks with a hot
+  contract, fresh contracts with code, deletions with storage, slot clears: file ==
+  `collect_diff`, keys == what differs between the worlds, per-block lists decode under
+  EIP bounds and equal `block_access_list(n)`, apply lands on the independent root,
+  `to < head` gives block-`to` values not the head's, diffs applied out of order are
+  refused) and a pipeline one (a Rig executing real blocks with withdrawals and
+  transfers; rows equal a reference node stopped at the same block).
+- `checkpoint_api_test`: every route's fields and envelope on a 40-account store with
+  committed blocks; paging covers every account once and ends complete; code 404;
+  preimage paging; `/diff` decodes and names the movers; the refusal matrix; the lease
+  renewed by use, surviving a commit, dropped after idle, re-pinned at the new head;
+  twenty concurrent range requests on one pin.
+
+## 19.6 Measured
+
+See the end of this unit once the bounded live run is in (export of the first account
+ranges and a few owners, including a damaged trie and one with embedded leaves, from
+the live schema-3 store read-only beside the node; `/diff` over the last blocks of the
+journal from the node).

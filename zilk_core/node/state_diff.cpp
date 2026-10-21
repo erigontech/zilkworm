@@ -29,6 +29,7 @@
 #include <zilk_core/core/trie_zz/mpt.hpp>
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/core/types_zz/account.hpp>
+#include <zilk_core/node/bal.hpp>
 #include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/node_key.hpp>
@@ -275,10 +276,108 @@ namespace {
         std::FILE* f_{nullptr};
     };
 
+    //! The .dacct/.dstor/.dcode/.dhdrs/.dmeta.json files of a prefix, as a DiffSet.
+    Result<bal::DiffSet> read_prefix_diff(const std::filesystem::path& in_prefix) {
+        bal::DiffSet ds;
+        const std::string p = in_prefix.string();
+
+        {
+            std::FILE* mf = std::fopen((p + ".dmeta.json").c_str(), "rb");
+            if (mf == nullptr) return std::unexpected(Error::kBadSnapshot);
+            std::string text;
+            char chunk[4096];
+            size_t n;
+            while ((n = std::fread(chunk, 1, sizeof chunk, mf)) > 0) text.append(chunk, n);
+            std::fclose(mf);
+            try {
+                const auto doc = nlohmann::json::parse(text);
+                ds.from_block = doc.value("from_block", 0ull);
+                ds.to_block = doc.value("to_block", 0ull);
+                const auto fr = silkworm::from_hex(doc.value("from_state_root", ""));
+                const auto tr = silkworm::from_hex(doc.value("to_state_root", ""));
+                if (!fr || fr->size() != 32 || !tr || tr->size() != 32) {
+                    return std::unexpected(Error::kBadSnapshot);
+                }
+                std::memcpy(ds.from_state_root.bytes, fr->data(), 32);
+                std::memcpy(ds.to_state_root.bytes, tr->data(), 32);
+                const auto name = doc.value("chain", std::string{});
+                const auto* id = ::silkworm::kKnownChainNameToId.find(name);
+                if (id == nullptr) return std::unexpected(Error::kBadSnapshot);
+                ds.chain_id = *id;
+            } catch (...) {
+                return std::unexpected(Error::kBadSnapshot);
+            }
+        }
+        {
+            In f{p + ".dacct"};
+            if (!f.ok()) return std::unexpected(Error::kBadSnapshot);
+            uint8_t rec[kDAcct];
+            while (f.read(rec, sizeof rec)) {
+                evmc::address a{};
+                std::memcpy(a.bytes, rec, 20);
+                if (rec[20] == 0) {
+                    ds.accounts.insert_or_assign(a, std::nullopt);
+                } else {
+                    AccountRow row{};
+                    row.nonce = get_u64_le(rec + 21);
+                    row.balance = intx::be::load<intx::uint256>(
+                        *reinterpret_cast<const uint8_t(*)[32]>(rec + 29));
+                    std::memcpy(row.code_hash.bytes, rec + 61, 32);
+                    ds.accounts.insert_or_assign(a, row);
+                }
+            }
+        }
+        {
+            In f{p + ".dstor"};
+            if (!f.ok()) return std::unexpected(Error::kBadSnapshot);
+            uint8_t rec[kDStor];
+            while (f.read(rec, sizeof rec)) {
+                evmc::address a{};
+                evmc::bytes32 slot{}, value{};
+                std::memcpy(a.bytes, rec, 20);
+                std::memcpy(slot.bytes, rec + 20, 32);
+                std::memcpy(value.bytes, rec + 52, 32);
+                ds.slots.insert_or_assign(std::pair{a, slot}, value);
+            }
+        }
+        {
+            In f{p + ".dcode"};
+            if (!f.ok()) return std::unexpected(Error::kBadSnapshot);
+            uint8_t hdr[24];
+            while (f.read(hdr, sizeof hdr)) {
+                const uint32_t len = get_u32_le(hdr + 20);
+                Bytes code(len, 0);
+                if (len != 0 && !f.read(code.data(), len)) return std::unexpected(Error::kBadSnapshot);
+                const auto h = std::bit_cast<evmc::bytes32>(
+                    ::silkworm::keccak256(ByteView{code.data(), code.size()}));
+                ds.codes.insert_or_assign(h, std::move(code));
+            }
+        }
+        {
+            In f{p + ".dhdrs"};
+            if (!f.ok()) return std::unexpected(Error::kBadSnapshot);
+            uint8_t hdr[12];
+            while (f.read(hdr, sizeof hdr)) {
+                const uint64_t num = get_u64_le(hdr);
+                const uint32_t len = get_u32_le(hdr + 8);
+                Bytes rlp(len, 0);
+                if (!f.read(rlp.data(), len)) return std::unexpected(Error::kBadSnapshot);
+                ds.headers.emplace_back(num, std::move(rlp));
+            }
+        }
+        return ds;
+    }
+
 }  // namespace
 
 Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix,
                               unsigned warm_threads) {
+    auto ds = read_prefix_diff(in_prefix);
+    if (!ds) return std::unexpected(ds.error());
+    return apply_diff_set(db, *ds, warm_threads);
+}
+
+Result<DiffReport> apply_diff_set(HostDb& db, const bal::DiffSet& ds, unsigned warm_threads) {
     // Phase timings go to the log: a range apply on mainnet runs for minutes,
     // and which phase is slow is the whole question when tuning the range.
     const auto t_start = std::chrono::steady_clock::now();
@@ -290,35 +389,11 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
         sys_println(buf);
     };
     DiffReport rep{};
-    const std::string p = in_prefix.string();
-
-    {
-        std::FILE* mf = std::fopen((p + ".dmeta.json").c_str(), "rb");
-        if (mf == nullptr) return std::unexpected(Error::kBadSnapshot);
-        std::string text;
-        char chunk[4096];
-        size_t n;
-        while ((n = std::fread(chunk, 1, sizeof chunk, mf)) > 0) text.append(chunk, n);
-        std::fclose(mf);
-        try {
-            const auto doc = nlohmann::json::parse(text);
-            rep.from_block = doc.value("from_block", 0ull);
-            rep.to_block = doc.value("to_block", 0ull);
-            const auto fr = silkworm::from_hex(doc.value("from_state_root", ""));
-            const auto tr = silkworm::from_hex(doc.value("to_state_root", ""));
-            if (!fr || fr->size() != 32 || !tr || tr->size() != 32) {
-                return std::unexpected(Error::kBadSnapshot);
-            }
-            std::memcpy(rep.from_state_root.bytes, fr->data(), 32);
-            std::memcpy(rep.to_state_root.bytes, tr->data(), 32);
-            const auto name = doc.value("chain", std::string{});
-            const auto* id = ::silkworm::kKnownChainNameToId.find(name);
-            if (id == nullptr) return std::unexpected(Error::kBadSnapshot);
-            rep.chain_id = *id;
-        } catch (...) {
-            return std::unexpected(Error::kBadSnapshot);
-        }
-    }
+    rep.chain_id = ds.chain_id;
+    rep.from_block = ds.from_block;
+    rep.to_block = ds.to_block;
+    rep.from_state_root = ds.from_state_root;
+    rep.to_state_root = ds.to_state_root;
 
     // The database must be exactly at the diff's base. Applying a diff to any
     // other state produces a state that never existed on any chain, and it would
@@ -332,7 +407,7 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
         if (m.state_root != rep.from_state_root) return std::unexpected(Error::kRootMismatch);
     }
 
-    // Read the diff into memory before touching anything. It is small by
+    // The diff is in memory before anything is touched. It is small by
     // construction -- only what a few thousand blocks changed -- and the fold
     // below needs the values as they are BEFORE the flat writes land, which is
     // impossible once they have.
@@ -346,68 +421,14 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
                                      Bytes32Less>,
              AddrLess>
         slot_changes;
-    std::vector<std::pair<evmc::address, std::optional<AccountRow>>> new_accounts;
+    // Positional vectors for the warm loop below; the maps keep key order.
+    const std::vector<std::pair<evmc::address, std::optional<AccountRow>>> new_accounts(
+        ds.accounts.begin(), ds.accounts.end());
     std::vector<std::tuple<evmc::address, evmc::bytes32, evmc::bytes32>> new_slots;
-    std::vector<std::pair<evmc::bytes32, Bytes>> new_codes;
-    std::vector<std::pair<uint64_t, Bytes>> new_headers;
-
-    {
-        In f{p + ".dacct"};
-        if (!f.ok()) return std::unexpected(Error::kBadSnapshot);
-        uint8_t rec[kDAcct];
-        while (f.read(rec, sizeof rec)) {
-            evmc::address a{};
-            std::memcpy(a.bytes, rec, 20);
-            if (rec[20] == 0) {
-                new_accounts.emplace_back(a, std::nullopt);
-            } else {
-                AccountRow row{};
-                row.nonce = get_u64_le(rec + 21);
-                row.balance = intx::be::load<intx::uint256>(
-                    *reinterpret_cast<const uint8_t(*)[32]>(rec + 29));
-                std::memcpy(row.code_hash.bytes, rec + 61, 32);
-                new_accounts.emplace_back(a, row);
-            }
-        }
-    }
-    {
-        In f{p + ".dstor"};
-        if (!f.ok()) return std::unexpected(Error::kBadSnapshot);
-        uint8_t rec[kDStor];
-        while (f.read(rec, sizeof rec)) {
-            evmc::address a{};
-            evmc::bytes32 slot{}, value{};
-            std::memcpy(a.bytes, rec, 20);
-            std::memcpy(slot.bytes, rec + 20, 32);
-            std::memcpy(value.bytes, rec + 52, 32);
-            new_slots.emplace_back(a, slot, value);
-        }
-    }
-    {
-        In f{p + ".dcode"};
-        if (!f.ok()) return std::unexpected(Error::kBadSnapshot);
-        uint8_t hdr[24];
-        while (f.read(hdr, sizeof hdr)) {
-            const uint32_t len = get_u32_le(hdr + 20);
-            Bytes code(len, 0);
-            if (len != 0 && !f.read(code.data(), len)) return std::unexpected(Error::kBadSnapshot);
-            const auto h = std::bit_cast<evmc::bytes32>(
-                ::silkworm::keccak256(ByteView{code.data(), code.size()}));
-            new_codes.emplace_back(h, std::move(code));
-        }
-    }
-    {
-        In f{p + ".dhdrs"};
-        if (!f.ok()) return std::unexpected(Error::kBadSnapshot);
-        uint8_t hdr[12];
-        while (f.read(hdr, sizeof hdr)) {
-            const uint64_t num = get_u64_le(hdr);
-            const uint32_t len = get_u32_le(hdr + 8);
-            Bytes rlp(len, 0);
-            if (!f.read(rlp.data(), len)) return std::unexpected(Error::kBadSnapshot);
-            new_headers.emplace_back(num, std::move(rlp));
-        }
-    }
+    new_slots.reserve(ds.slots.size());
+    for (const auto& [key, value] : ds.slots) new_slots.emplace_back(key.first, key.second, value);
+    const auto& new_codes = ds.codes;
+    const auto& new_headers = ds.headers;
 
     auto txn = db.begin_write();
     if (!txn) return std::unexpected(txn.error());
@@ -629,6 +650,11 @@ Result<DiffReport> apply_diff(HostDb& db, const std::filesystem::path& in_prefix
                 now = fit->second;
             } else if (before.existed) {
                 now = before.row;
+            }
+            // A zero code_hash is the DiffSet's "kept" sentinel (bal.hpp): the
+            // range did not change the code, so the row keeps what is here.
+            if (now && evmc::is_zero(now->code_hash)) {
+                now->code_hash = before.existed ? before.row.code_hash : silkworm::kEmptyHash;
             }
             // Absent before, absent after: the same non-leaf deletion hazard as
             // a slot, one level up. An account created and self-destructed

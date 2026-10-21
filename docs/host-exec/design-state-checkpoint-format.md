@@ -1,5 +1,11 @@
 # State checkpoint, export and diff format (draft, 2026-10-20)
 
+> Implemented 2026-10-21: see `impl/19-state-checkpoint-and-diff.md` for what was
+> built, the record layouts as they are, and the departures from this draft (the
+> import processes storage ranges before account ranges; the HTTP preimage route
+> pages the owners index by id; range proofs are boundary proofs, with completeness
+> established by the recomputed root; `GET /diff` is capped at the RPC's range).
+
 What a z6m store can hand to another z6m, to another client, or to a prover,
 and what it can take back: a checkpoint of the state at a block, a diff of
 the state between two blocks, and the API shape that serves both. Written
