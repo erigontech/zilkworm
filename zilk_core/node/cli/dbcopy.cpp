@@ -32,6 +32,10 @@
 #include <bit>
 #include <filesystem>
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/node/extent_store.hpp>
 #include <zilk_core/node/external_sort.hpp>
@@ -214,6 +218,8 @@ class SlotSet {
     explicit SlotSet(std::filesystem::path tmp) : tmp_{std::move(tmp)} {}
     ~SlotSet() {
         reader_.reset();
+        if (map_ != nullptr) ::munmap(map_, map_len_);
+        if (map_fd_ >= 0) ::close(map_fd_);
         std::error_code ec;
         if (!dir_.empty()) std::filesystem::remove_all(dir_, ec);
     }
@@ -248,6 +254,13 @@ class SlotSet {
             sorter_.reset();
             if (!m || bad) return false;
             reader_ = std::make_unique<RecordReader>(merged, kSlotRec);
+            map_fd_ = ::open(merged.c_str(), O_RDONLY);
+            if (map_fd_ < 0) return false;
+            map_len_ = n_ * kSlotRec;
+            void* mm = ::mmap(nullptr, map_len_, PROT_READ, MAP_SHARED, map_fd_, 0);
+            if (mm == MAP_FAILED) return false;
+            map_ = static_cast<uint8_t*>(mm);
+            taken_.assign((n_ + 7) / 8, 0);
             return reader_->ok();
         }
         std::vector<uint32_t> idx(n_);
@@ -262,24 +275,43 @@ class SlotSet {
         }
         mem_.clear();
         mem_.shrink_to_fit();
+        taken_.assign((n_ + 7) / 8, 0);
         return true;
     }
-    const uint8_t* peek() {
-        if (reader_) return reader_->peek();
-        return cur_ < n_ ? sorted_.data() + cur_ * kSlotRec : nullptr;
+    //! Binary search by keccak(slot); the record, or nullptr. Random access
+    //! over the in-memory array or the mapped merged file; a hit marks the
+    //! slot as claimed so the unclaimed ones can be counted at the end.
+    const uint8_t* find(const uint8_t* key32) {
+        const uint8_t* base = reader_ ? map_ : sorted_.data();
+        if (base == nullptr) return nullptr;
+        size_t lo = 0, hi = n_;
+        while (lo < hi) {
+            const size_t mid = (lo + hi) / 2;
+            const int c = std::memcmp(base + mid * kSlotRec, key32, 32);
+            if (c == 0) {
+                taken_[mid >> 3] |= static_cast<uint8_t>(1u << (mid & 7));
+                return base + mid * kSlotRec;
+            }
+            if (c < 0) lo = mid + 1; else hi = mid;
+        }
+        return nullptr;
     }
-    void advance() {
-        if (reader_) reader_->advance();
-        else ++cur_;
+    size_t unmatched() const noexcept {
+        size_t u = 0;
+        for (size_t i = 0; i < n_; ++i) u += ((taken_[i >> 3] >> (i & 7)) & 1) == 0;
+        return u;
     }
     size_t size() const noexcept { return n_; }
 
   private:
     std::filesystem::path tmp_, dir_;
-    std::vector<uint8_t> mem_, sorted_;
-    size_t n_{0}, cur_{0};
+    std::vector<uint8_t> mem_, sorted_, taken_;
+    size_t n_{0};
     std::unique_ptr<ExternalSorter> sorter_;
     std::unique_ptr<RecordReader> reader_;
+    uint8_t* map_{nullptr};
+    size_t map_len_{0};
+    int map_fd_{-1};
 };
 
 struct ConvertOpts {
@@ -428,12 +460,6 @@ int convert_nodes_p(MDBX_env* se, MDBX_txn* st, MDBX_env* de, const ConvertOpts&
     uint8_t synth[kLeafRlpMax];
     uint8_t kout[kNodeKeyMax];
     Bytes vout;
-    // A stale leaf row (a garbage position left below a lifted leaf) sorts
-    // before the live leaf of the same key when it is shallower, since `len`
-    // is last in the key. Its rebuild disagrees with the slot, so the slot is
-    // kept for the live leaf and the stale row counted once that pairs.
-    evmc::bytes32 mismatch_key{};
-    bool have_mismatch = false;
 
     auto commit_dst = [&]() -> int {
         int prc = mdbx_txn_commit(dt);
@@ -475,6 +501,7 @@ int convert_nodes_p(MDBX_env* se, MDBX_txn* st, MDBX_env* de, const ConvertOpts&
         if (!have_owner || std::memcmp(kb, cur_owner.bytes, 32) != 0) {
             std::memcpy(cur_owner.bytes, kb, 32);
             have_owner = true;
+            if (slots) cs.slot_no_leaf += slots->unmatched();
             slots.reset();
             cur_has_addr = false;
             if (evmc::is_zero(cur_owner)) {
@@ -560,13 +587,12 @@ int convert_nodes_p(MDBX_env* se, MDBX_txn* st, MDBX_env* de, const ConvertOpts&
             }
             if (parse_leaf(payload, leaf) && leaf_full_key({nibs, len}, leaf, key)) {
                 ++cs.stor_leaves;
-                const uint8_t* rec = slots->peek();
-                while (rec != nullptr && std::memcmp(rec, key.bytes, 32) < 0) {
-                    ++cs.slot_no_leaf;
-                    slots->advance();
-                    rec = slots->peek();
-                }
-                if (rec != nullptr && std::memcmp(rec, key.bytes, 32) == 0) {
+                // A lookup per leaf, not a merge: a stale shallow row sorts in
+                // path order before deeper live leaves while its full key
+                // sorts after them, and a merge pointer advanced past it would
+                // skip those leaves' slots (impl/18 §18.5, the audit).
+                const uint8_t* rec = slots->find(key.bytes);
+                if (rec != nullptr) {
                     evmc::bytes32 value{};
                     std::memcpy(value.bytes, rec + 65, 32);
                     const size_t n = synth_storage_leaf(key, len, value, synth);
@@ -574,7 +600,6 @@ int convert_nodes_p(MDBX_env* se, MDBX_txn* st, MDBX_env* de, const ConvertOpts&
                     evmc::bytes32 h{};
                     std::memcpy(h.bytes, vb, 32);
                     bool take = same;
-                    bool consume = true;
                     if (!same) {
                         const bool stored_ok = keccak_of(payload) == h;
                         const bool rebuilt_ok = keccak_of(ByteView{synth, n}) == h;
@@ -582,23 +607,12 @@ int convert_nodes_p(MDBX_env* se, MDBX_txn* st, MDBX_env* de, const ConvertOpts&
                             ++cs.repaired;
                             take = true;
                         } else {
-                            // Leave the slot: a deeper live leaf for this key
-                            // may follow and pair with it; if none does, this
-                            // row stands as a disagreement.
-                            consume = false;
-                            if (have_mismatch && mismatch_key == key) {
-                                ++cs.stale_dup;  // a second stale row for the key
-                            } else {
-                                ++cs.flat_disagrees;
-                                have_mismatch = true;
-                                mismatch_key = key;
-                            }
+                            // A row for a key whose slot rebuilds to something
+                            // else: a stale row (its live leaf is elsewhere in
+                            // this trie and pairs on its own) or damage. Left
+                            // in full either way.
+                            ++cs.flat_disagrees;
                         }
-                    } else if (have_mismatch && mismatch_key == key) {
-                        // The earlier row for this key was the stale one.
-                        --cs.flat_disagrees;
-                        ++cs.stale_dup;
-                        have_mismatch = false;
                     }
                     if (take) {
                         vout.push_back(kStubStorage);
@@ -606,7 +620,6 @@ int convert_nodes_p(MDBX_env* se, MDBX_txn* st, MDBX_env* de, const ConvertOpts&
                         stub_written = true;
                         ++cs.stubbed;
                     }
-                    if (consume) slots->advance();
                 } else {
                     ++cs.leaf_no_slot;
                 }
@@ -649,6 +662,7 @@ int convert_nodes_p(MDBX_env* se, MDBX_txn* st, MDBX_env* de, const ConvertOpts&
         }
     }
     if (rc != MDBX_NOTFOUND && rc != MDBX_SUCCESS) return die("walk nodes_p", rc);
+    if (slots) cs.slot_no_leaf += slots->unmatched();
     if (warm && rc == MDBX_SUCCESS) warm->stop();  // stopped at --limit: do not read the rest
     if (builder) {
         if (auto x = builder->finish(); !x) return die("extent builder finish", MDBX_PROBLEM);

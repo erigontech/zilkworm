@@ -507,3 +507,31 @@ holds): 564,063 entries, 202 MB, dumped in 229 ms and loaded in 378 ms at
 the next start. The loop's own finding in iteration 9 -- "the commit's cost
 is the put loop", with the drain-narrowing experiments losing to the drive
 three times -- is the cost the region takes off the commit (§18.5).
+
+### The audit, and a flaw it found in the pairing (2026-10-21)
+
+`z6m_audit` pairs every storage trie's leaves with the owner's flat slots on
+the live schema-3 store (28,465,343 owners, 2.27 B rows, 2 h 14 min at idle
+priority). Its first pass counted 2,674,595 leaves without a slot, 283,304
+slots without a leaf, 303,577 stubs whose slot is gone and 292 disagreements
+over 46,940 owners, and the owners at the top of the list -- USDT, USDC,
+`0x06450dee…`, Wyvern, Permit2 -- said what the first two numbers were: the
+pairing was a one-way merge in trie key order, and a stale shallow row (a
+garbage position left above the live leaf of its key by a restructure) sorts
+in *path* order before the deeper live leaves while its *full key* sorts
+after them, so a merge pointer that advanced past it skipped those leaves'
+slots and counted both sides as unpaired. The converter paired the same way,
+which is why it left 2.75 M storage leaves in full. Both now look each leaf
+up with a binary search over the owner's sorted slots (in memory, or the
+mapped merged file for the 67 owners above 2 M slots) and count the slots no
+leaf claimed at the end; the audit is being rerun with that, and a
+re-conversion would stub what the merge missed.
+
+The third number is real and new: **a slot zeroed by a block leaves its stub
+row behind** (nothing deletes a vacated position, as before with full rows),
+so the trie accumulates stubs that resolve to no slot -- 303,577 in the
+~4,300 blocks since the conversion, about 70 per block -- and those are what
+the prefetch's unresolved reads land on. Benign for validation (the live
+trie no longer references them; the fold's counter is 0 stale), a few GB a
+year of garbage, and the fix is the one §17.9 left open: have the fold
+report the positions it vacates so commit_block deletes their rows.

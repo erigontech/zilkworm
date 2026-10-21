@@ -115,31 +115,43 @@ int main(int argc, char** argv) {
             return std::memcmp(a.first.bytes, b.first.bytes, 32) < 0;
         });
         rep.slots = hslots.size();
-        // Leaves are in trie key order, which is full-key order among live
-        // leaves; a stale shallow row can sit before the live leaf of its key,
-        // so a mismatch does not consume the slot.
-        size_t si = 0;
-        for (const auto& lf : leaves) {
-            while (si < hslots.size() && std::memcmp(hslots[si].first.bytes, lf.key.bytes, 32) < 0) {
-                ++rep.slot_no_leaf;
-                ++si;
+        // Each leaf looks its key up in the sorted slots. A one-way merge is
+        // wrong here: a stale shallow row (a garbage position above the live
+        // leaf of the same key, left by a restructure) sorts in path order
+        // before deeper live leaves while its full key sorts after them, and
+        // a merge pointer that advanced past it would skip those leaves' slots
+        // and count both sides as unpaired. A slot no leaf claimed is counted
+        // at the end; a slot two rows claim (a stale row and the live one)
+        // is paired with whichever rebuilds to the stored RLP.
+        std::vector<uint8_t> taken(hslots.size(), 0);
+        auto find = [&](const evmc::bytes32& key) -> long {
+            size_t lo = 0, hi = hslots.size();
+            while (lo < hi) {
+                const size_t mid = (lo + hi) / 2;
+                const int c = std::memcmp(hslots[mid].first.bytes, key.bytes, 32);
+                if (c == 0) return static_cast<long>(mid);
+                if (c < 0) lo = mid + 1; else hi = mid;
             }
-            if (si < hslots.size() && hslots[si].first == lf.key) {
-                if (lf.stub) {
-                    ++si;
-                    continue;
-                }
-                const size_t n = synth_storage_leaf(lf.key, lf.depth, hslots[si].second, synth);
-                if (n == lf.rlp.size() && std::memcmp(synth, lf.rlp.data(), n) == 0) {
-                    ++si;
-                } else {
-                    ++rep.disagree;  // stale row or damage; the slot stays for a later leaf
-                }
-            } else {
+            return -1;
+        };
+        for (const auto& lf : leaves) {
+            const long i = find(lf.key);
+            if (i < 0) {
                 if (lf.stub) ++rep.stub_slot_missing; else ++rep.leaf_no_slot;
+                continue;
+            }
+            if (lf.stub) {
+                taken[static_cast<size_t>(i)] = 1;
+                continue;
+            }
+            const size_t n = synth_storage_leaf(lf.key, lf.depth, hslots[static_cast<size_t>(i)].second, synth);
+            if (n == lf.rlp.size() && std::memcmp(synth, lf.rlp.data(), n) == 0) {
+                taken[static_cast<size_t>(i)] = 1;
+            } else {
+                ++rep.disagree;  // a stale row for a key whose live leaf is elsewhere, or damage
             }
         }
-        rep.slot_no_leaf += hslots.size() - si;
+        for (const uint8_t t : taken) rep.slot_no_leaf += t == 0;
         sum_leaf_no_slot += rep.leaf_no_slot;
         sum_slot_no_leaf += rep.slot_no_leaf;
         sum_disagree += rep.disagree;
