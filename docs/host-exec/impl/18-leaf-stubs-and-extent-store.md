@@ -508,11 +508,57 @@ had held while the node was SYNCING; `arrival_lag` p90 was 64 s), so the
 p50 is the figure to quote.
 
 Flag sets differ across the rounds: the three mdbx-flag runs and the first
-baseline ran without `--cache-persist` and at the default node cache; every
-run from the merge on (including the 16 KB pair and its control) carried
-`--cache-persist` and `--node-cache-mb 2048`, and all of them
-`--verify-stub-reads`. A quiet-disk control of the merged binary with and
-without `--verify-stub-reads` is the comparison still owed.
+baseline ran without a cross-block node cache (`--node-cache-mb` defaults to
+0); every run from the merge on (including the 16 KB pair and its control)
+carried `--cache-persist` and `--node-cache-mb 2048`, and all of them
+`--verify-stub-reads`. That difference turned out to be the whole story of
+the merged binary's slower commit, below.
+
+### The cross-block node cache on NVMe (2026-10-21, merged binary, quiet disk)
+
+The merged binary's commit wait was 156-185 ms against the pre-merge 91,
+with nothing else running. Five 120-block runs, same store, same morning,
+Lighthouse driving, the self-check replaying alongside (0 failures). The
+commit's own phase counters (host-exec iteration 9) split the wait; p50 in
+ms, the cache columns from the block's counters:
+
+| run | commit wait | put loop (`commit_block`) | mdbx commit (`commit_txn`) | cache apply | exec | cache hits / block | cache resident | faults in execute() |
+|---|---|---|---|---|---|---|---|---|
+| pre-merge baseline, no node cache | 91 | - | - | - | 40 | - | - | - |
+| 2 GiB cache + persist, no verify | 156 | 100 | 45 | 5 | 34 | 27,394 | 1.70 GB, 3.7 M entries | 2,112 |
+| 2 GiB cache + persist, verify | 185 | 137 | 45 | 5 | 33 | 26,283 | 1.81 GB, 4.0 M | 2,672 |
+| no node cache, verify | 86 | 45 | 40 | 0 | 31 | 0 | - | 3,445 |
+| 512 MiB cache, no persist, verify | 90 | 48 | 38 | 4 | 30 | 25,350 | 0.26 GB after 120 blocks | 2,154 |
+
+The mdbx commit itself is 38-45 ms in every run, and so are the witness
+persist (5-6 ms), the stub verification (the two fastest runs carry
+`--verify-stub-reads`) and exec (30-34 ms: the cache's hits are reads the
+prefetch had already made cheap, so a cache buys nothing on the execute
+side here). What doubles and triples is the **put loop**, `db_.commit_block`,
+which does no cache work at all, and it does so only with the 2 GiB
+persist-loaded cache. The first explanation -- that the hits keep the
+speculative pass from faulting in the pages the put loop then copy-on-writes
+serially -- fit the two big-cache runs (hits up, faults in execute() down
+from 3.4 k to 2.1-2.7 k) and is **refuted by the 512 MiB run**, which serves
+the same 25 k hits a block, takes the same faults off the speculative pass
+(2,154), and keeps the put loop at 48 ms. What the two slow runs have and the
+fast one lacks is the cache's bulk: 1.7-1.8 GB resident and 3.7-4.0 M entries,
+most of them loaded at start from the `--cache-persist` dump (3.6 M entries,
+1.26 GB, 1.8 s to load) rather than earned by the blocks since. Whether the
+put loop is paying for the memory (the mapping's page cache is what it
+copy-on-writes from; the box has 60 GB and the cache is 3 % of it, so this
+is a weak candidate) or for the persisted set itself (entries whose rows the
+store has since rewritten, an interaction with the prefetch's warming that
+the counters here do not separate) needs a 2 GiB run without the persist
+dump, which takes ~800 blocks to fill at 2 MB a block and is not in this
+round.
+
+Verdict for this box: `--node-cache-mb 512` without `--cache-persist` is
+free (90 ms, the baseline's figure, with the cache's full hit rate), and
+`--node-cache-mb 2048 --cache-persist` -- the setting tuned on nuc-t's SATA
+drive, where every avoided read was worth more -- costs 65-95 ms a block on
+the commit. The speed loop's default should not follow this box's drive
+either way; the two settings are per-machine.
 
 Not in this round:
 `MDBX_opt_merge_threshold_16dot16_percent`, `MDBX_opt_prefer_waf_insteadof_balance`,
