@@ -541,6 +541,8 @@ void usage() {
         "  --mdbx-lifo            reclaim newest-freed pages first (MDBX_LIFORECLAIM);\n"
         "                         with a small augment limit this skirts a damaged\n"
         "                         GC record, but leaks space on a healthy file\n"
+        "  --no-bal               do not record the block access list (unit 19 §19.3;\n"
+        "                         default on: one list per block in the `bal` table)\n"
         "  --no-txpool            do not keep a pending-transaction pool (default on;\n"
         "                         fed via z6m_pendingTransactions on the diff port,\n"
         "                         serves engine_getBlobs, pre-executes between blocks)\n"
@@ -662,6 +664,7 @@ int main(int argc, char** argv) {
     bool no_reaper = false;
     bool serial_meter = true;
     bool txpool_on = true;
+    bool record_bal = true;
     size_t txpool_max = 50000;
     bool verify_account_trie = false;
     uint16_t diff_port = 0;
@@ -758,6 +761,7 @@ int main(int argc, char** argv) {
         else if (a == "--sync-commit") sync_commit = true;
         else if (a == "--no-reaper") no_reaper = true;
         else if (a == "--no-txpool") txpool_on = false;
+        else if (a == "--no-bal") record_bal = false;
         else if (a == "--txpool-max") { if (!num("--txpool-max", txpool_max, 0, kAnyValue)) return 2; }
         else if (a == "--mdbx-augment-limit") { if (!num("--mdbx-augment-limit", mdbx_augment_limit, 0, kAnyValue)) return 2; }
         else if (a == "--mdbx-fifo") mdbx_lifo = false;
@@ -1122,6 +1126,7 @@ int main(int argc, char** argv) {
     pc.key_prefetch_threads = key_prefetch_threads;
     pc.key_prefetch_trie = key_prefetch_trie;
     pc.shared_node_cache_bytes = node_cache_mb << 20;
+    pc.record_bal = record_bal;
     pc.flat_cache_bytes = flat_cache_mb << 20;
     pc.exec_start_frac = exec_start_frac;
     pc.exec_start_cap_ms = exec_start_cap_ms;

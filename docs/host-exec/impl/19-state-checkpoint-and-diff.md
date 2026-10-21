@@ -274,7 +274,10 @@ joined after the root check, before the write set's reads can note into the reco
 `Outcome::Micros::bal` is its duration, which is not a stretch of the engine thread
 unless no thread could be made (then it runs inline, inside `prefetch`). The row goes
 into the write set (`BlockWriteSet::bal`) and `commit_block` stores it. Per-block cost
-on mainnet: *(to be measured on the live node)*.
+on mainnet: the row work (build, SSZ, RLP, keccak) is 2.0 ms at p50 and 3.3 ms at p90 on
+its own thread beside the fold, over 120 live blocks at a 29.8 M gas median; the commit
+thread then writes six 32 KB chunks. Its effect on the commit wait is the quiet-disk A/B
+in §19.6 (`--no-bal` against the default).
 
 **The `bal` table.** The row is `"BAL" ‖ version(1) ‖ hash(32) ‖ SSZ`; version 1's hash
 is `rlp_hash`, the EIP's `block_access_list_hash` (one keccak over ~180 KB of RLP on a
