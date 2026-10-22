@@ -140,6 +140,24 @@ they come after `CODE` and `PRES` needs global order with deduplication. A bound
 (`--max-account-ranges`, `--only-owner`) is marked `"bounded": true` in the metadata and
 the importer refuses it.
 
+Code hashes go through a third sorter (32-byte records, deduplicated on the merge, the
+code read inside the merge callback) rather than a vector: one per contract account, tens
+of millions on mainnet. With `--checkpoint-dir <dir> [--chunk-bytes n]` every section is
+a `SectionOut` over its own `z6s::Writer`, recreated per chunk: the rotation check
+(`bytes_written + record + 4 KiB slack > chunk_bytes`) runs before a write and never on
+an empty chunk, each closed file is re-read for its SHA-256 (the writer patches the
+header last, so the hash cannot stream), logged as `{"export":"chunk",...}` and listed
+in `manifest.json` (design §2) with its record count, bytes and first/last key or owner;
+`CODE` assembles `hash ‖ len ‖ code` into one record so one call carries the key, `PREA`
+and `PRES` write from inside the merge callbacks with a captured failure, `HDRS` never
+rotates. The sort spill is `<dir>.tmp`, a sibling. `ExportReport::files` counts the
+files (1 for a single file), `bytes` sums them. `--at-boundary n` opens the read
+transaction only at a head that is a multiple of `n` -- the node writes its diff files
+for `(k·n, (k+1)·n]`, so a published checkpoint must sit on a boundary for the chain to
+start at it -- polling every 250 ms (a head is held ~12 s) up to
+`ExportOptions::at_boundary_wait_s` (4 h; then `kNotFound`), with one
+`{"export":"waiting for boundary",...}` line.
+
 ### Import
 
 `z6m_import --db <new path> --checkpoint <file> [--tmp <dir>] [--sort-buffer-mb n]
@@ -173,6 +191,30 @@ stubs into a store opened that way) and:
    retry into the same directory is refused until it is wiped.
 
 Not checked: that every account's code hash has a `CODE` entry.
+
+The importer reads through a `Source` -- the header, the metadata object, the readers
+and, per section kind, the bodies in file order -- opened either from one file
+(`open_single`, today's checks, plus a refusal of a file whose metadata carries `chunk`)
+or from a directory (`open_dir`, `--checkpoint-dir`). `open_dir` checks the cheap things
+first: `format` is `z6s-chunks/1`, `meta.bounded` is false, all six kinds are listed,
+indices are contiguous from 0 and every `path` equals `<stem>-NNNN.z6s` (which is also
+the path-escape check), every file exists at the listed size; then per file it opens the
+reader (the fd is closed once mapped, so ~150 mappings hold no descriptors while the
+sorters merge), requires the header fields equal to the first file's, exactly one section
+of the listed kind with the listed count, chunk metadata matching, and
+`Reader::verify_file`, one pass over the mapping in 1 MiB steps feeding the whole-file
+and the section digest together; `PREA`/`PRES` files' first and last records must be
+the manifest's `first_key`/`last_key` (lookups are routed by them, so a tampered manifest
+cannot misroute), account files must ascend (`last_key(i) < first_key(i+1)`), storage
+owner fields are diagnostic only (owner-id order is not keccak order). Lookups go
+through `MultiSorted`, a `SortedSection` per file with a cached file index that advances
+with an ascending key stream and restarts by a search over the last keys when a key falls
+back (`find_any` is that search plus a binary search); the range loops read a
+`ChunkCursor`, a `RecordCursor` that moves to the next body when one ends cleanly, with
+the owner machine, `from`, the trie and `finish_owner` outside it so a file boundary is
+invisible to the gap check; rejection lines carry `"file":N`. Single-file mode is the
+one-body case of both, so the loops are the same code. Logged on open:
+`{"import":"chunks","files":N,"bytes":N}`.
 
 ## 19.3 The diff
 
@@ -344,6 +386,42 @@ fold path, two decoders. `z6m_diff export ... --z6s <file> [--per-block]` writes
 file (with `--out` the prefix form as well); `z6m_diff apply --in <path>` recognises a
 `Z6SD` file by its magic.
 
+**What `read_diff` checks of the headers** (beyond the section checksums, the CODE
+keccaks and the metadata's `to` root). `HDRS` must be exactly from+1 .. to, and it must
+be the chain the container header names: keccak of the last header's RLP equals the
+header's `block_hash` (the file's claim about which block it ends at is the block it
+carries, not a free field), the last header's `state_root` equals the header's
+`state_root` (the root the fold is checked against is the one that block committed to),
+and every header's `parent_hash` is the hash of the one before it (the from+1 .. to
+headers are one chain, so the first header's `parent_hash` names the base block). That
+first `parent_hash` is handed on as `DiffSet::from_block_hash`, and `apply_diff_set`
+refuses (`kBadPayload`, after the head-number check and before the root check) unless the
+store's `head_hash` is it: a store at block N of another chain -- a fork, a header that
+differs only in its timestamp -- has the number, and can have the root, but not the
+hash. The prefix form (`.dhdrs`) carries no chain and leaves the field unset; the check
+is on the `Z6SD` path, which is what `z6m_diff apply` and `z6m_reconcile` use. Each
+refusal logs the block and both hashes.
+
+### Saved as the node runs
+
+`z6m_node --save-diff <dir>` (`diff_saver.hpp`) keeps a trail of these files: for every
+boundary `b` that is a multiple of `--save-diff-every` (default 1000), the collapsed diff
+of (b - every, b] as `dir/diff-<from>-<to>.z6s` (decimal, unpadded), written by
+`write_diff` on a thread of its own once the head is `--save-diff-lag` (default 96)
+blocks past `b` -- `after_commit` only enqueues; the worker takes its own read
+transaction per file, writes to a `.tmp` name and renames. A file is only as canonical
+as the lag makes it: a reorg deeper than the lag can unwind a block the file ends at,
+and when the head re-crosses that boundary the worker rewrites the file (the name is the
+range; a file whose header's block hash is the canonical hash of `to` is left alone).
+The range comes from the undo journal, pruned at head - retention, so the node refuses
+to start unless `--retention >= every + lag + 64`; a range the journal does not cover
+anyway -- blocks landed by a range apply write no undo, and a boundary that was pruned
+before the worker got to it (the node starts with the newest boundary only, no backfill)
+-- is skipped with a `{"diff_saver":"skipped","why":"journal gap",...}` line, every
+other outcome with a `written` or `failed` line; the counts appear in the node's status
+and shutdown lines. `run-z6m-node.sh` turns it on with `SAVE_DIFF_DIR`, which also
+raises retention to `RETENTION` (default 1200).
+
 ## 19.4 The API
 
 On the diff port beside `/witness/<n>` (impl/16). The query string is part of the
@@ -402,6 +480,19 @@ the by-id listing.
   4 KB ranges, a 16 KB sort buffer and 64-row batches (spills and rotation run): root,
   meta, flat rows, code and raw trie rows identical, stub reads verified; a bounded file
   refused; a flipped byte fails before any write; a diff file and junk refused.
+  Chunked: the same store exported as 16 KiB chunks of 4 KiB ranges round-trips through
+  its manifest (accounts, storage and slot preimages each across several files, the
+  400-slot contract straddling two storage files, preimage and account files in key
+  order, every file a one-section container with the first file's header and the
+  manifest's size, count and whole-file SHA-256, `files`/`bytes` as reported, the
+  directory holding nothing else, the tmp sibling gone, a second export into the
+  directory refused) and imports to the identical store (`expect_identical`, shared
+  with the single-file round trip); a sha256 altered in the manifest and a byte flipped
+  in the middle of `storage-0001.z6s` are each refused with the head at 0 and no header
+  written; a removed middle file is refused before any write; a bounded chunk directory
+  is refused; the single-file importer refuses a lone `accounts-0000.z6s`. `at_boundary`:
+  a head on the boundary exports at once, one off it with a zero wait fails `kNotFound`
+  and leaves no file.
 - `bal_recorder_test`: `hash_tree_root` of the empty list and of a two-account list
   against primitives written from the spec (and one level more or less is a different
   root); the RLP form's empty-list hash and a hand-laid 40-byte list; a stored row's
@@ -524,3 +615,94 @@ envelope's block (`u64` first) was the pinned head, 26,239,954, two blocks past 
 `/checkpoint` reply that preceded it, which is the re-pin the envelope exists to show.
 A full checkpoint of mainnet at this rate (591 M account rows, 2.27 B storage rows)
 is on the order of a day of walking and ~280 GB; it was not run.
+
+## 19.7 Reconcile
+
+`z6m_reconcile` (library `reconcile.hpp`) brings a store to the head a directory of
+diff files reaches, from a checkpoint when the store does not exist yet:
+
+```
+z6m_reconcile --db <store> [--checkpoint-dir <dir> | --checkpoint <file>] --diffs <dir>
+              [--extent-dir <dir> --extent-k 5] [--tmp <dir>] [--sort-buffer-mb N]
+              [--to <block>] [--dry-run] [--beacon <url>] [--warm-threads N]
+              [--stub-storage-leaves] [--dirty-pages <n>]
+```
+
+**The store.** Opened exclusively (`HostDb::Options::exclusive`, mdbx's
+`MDBX_EXCLUSIVE`: the open fails with `MDBX_BUSY` if any other process has the
+environment open, and keeps every other process out while this one holds it) and with
+the hash-keyed node write off. `z6m_diff apply` opens the same way. When the `--db` file
+does not exist and a checkpoint is given, it is built first with `import_checkpoint`
+(opened as `z6m_import` opens it: storage stubs on, no extent region on the handle, the
+region built in bulk by the importer when `--extent-dir` is given), then released and
+reopened with `--extent-dir` for the applies. The file's absence is what decides, not the
+meta: a store with a region cannot be opened to read its meta without the region, and a
+fresh store opened with one gets its `extent_k` stamped on open, which the importer's
+bulk build must not find. An existing file is opened as given; a head of 0 is fatal
+(remove the file and give a checkpoint). The resulting store has no hash-keyed node
+rows, like any imported one: the node runs it with `--no-hash-nodes` from its first open.
+New storage leaves are written as stubs in the run that imports the checkpoint and with
+`--stub-storage-leaves` otherwise, as the node's flag of the same name.
+
+**The chaining rule.** `--diffs` is scanned for `diff-<from>-<to>.z6s` (decimal); each
+file's container header is read (no body is read or verified at this point) and must
+agree with its name. Sorted by `from`, the files ending at or below the head are dropped;
+the first remaining must start at the head and each next one where the previous ends. A
+second file from the same base (a re-export) is skipped, not a gap. With `--to` the chain
+must end at a file whose `to` is exactly that block (a `--to` at or below the head is
+nothing to do). A gap anywhere in that chain -- before `--to`, or before the last file
+without it -- refuses the run before anything is applied: one line,
+`{"reconcile":"gap","head","expected_from","found"}` (`found` 0 when no file follows),
+exit 2. Nothing chains first and then stops; the plan is all or nothing, so a store is
+never left at a block the operator did not ask for because a later file was missing.
+
+**The run.** `--dry-run` prints the plan (`{"reconcile":"plan","head",...,"files":[{file,
+from, to, block_hash, state_root}]}`) and exits 0, building nothing: on a store that does
+not exist the plan starts at the checkpoint's own header block. Otherwise each file goes
+through `bal::apply_diff` -- `read_diff`'s checks (§19.3) and `apply_diff_set`'s refusals,
+one transaction per file -- with a line per file,
+`{"reconcile":"applied","from","to","block_hash","state_root","accounts","slots","nodes","seconds"}`,
+and `{"reconcile":"done","head","block_hash","state_root","files","seconds"}` at the end.
+Exit 0 on success (also when there was nothing to do), 1 when the import, the open or an
+apply failed (`{"reconcile":"failed","error",...}`; the store stays at the last good
+block, since each apply is one transaction), 2 on a gap.
+
+**The beacon comparison.** With `--beacon http://host:port`, after the last apply the
+head block's slot is found as `cl_fetch` finds it (`BeaconSource::slot_for_block`: an
+estimate from the CL's head corrected downward, empty slots stepped over) over
+`GET /eth/v1/beacon/blinded_blocks/{slot}` -- the blinded block carries the execution
+payload *header*, which a consensus client keeps for every block it retains, where
+`/eth/v2/beacon/blocks` would have it rebuild a pruned payload from its execution client
+-- and the header's `block_hash` and `state_root` are compared with the store's:
+`{"reconcile":"beacon","ok":bool,"block","slot","block_hash":{store,beacon},"state_root":{store,beacon}}`,
+or `"ok":false` with an `error` when the CL could not answer. It never changes the exit
+code: the applies already proved every root; this says whether the chain they prove is
+the one the consensus client follows, and the operator reads it. No TLS (http_client.hpp):
+a remote CL goes behind a local terminator.
+
+**`z6m_diff info --in <file>`** prints a checkpoint's or diff's container header and
+section table as one JSON line (`kind`, `chain_id`, `from_block`, `block_number`,
+`block_hash`, `state_root`, `timestamp`, `flags`, `sections:[{kind,count,len}]`) without
+reading or checking the bodies. `z6m_diff apply` gained `--extent-dir` (a store with a
+region is opened the way it was written; the trie writes route through the region on
+their own) and the exclusive open.
+
+**Tests** (`reconcile_test`): the chain rule over a sorted list (a duplicate base and an
+overlap are not gaps, a real gap is, `--to` with no file ending there, a head inside a
+file's range, everything below the head, `--to` already reached); a world imported at
+1000 with storage stubs, exported as a single-file checkpoint, advanced twelve blocks with
+chained headers and written as three four-block diff files: a dry run on a store that
+does not exist plans three files and creates nothing; the run imports and applies all
+three and the store's head, hash and root are the source's, the flat state is the final
+world's and the trie verifies; a second run applies nothing; a run to `--to 1004`, then
+`--to 1010` (no file ends there) refused, the middle file removed refused with
+`expected_from` 1004 / `found` 1008 and nothing applied, the file restored and the run
+reaching 1012; `read_diff` on the first file patched behind its checksum -- a flipped
+byte (the checksum refuses it first), the last header's base fee changed with the
+section's SHA-256 repaired (its hash is no longer the file's `block_hash`), a middle
+header's `parent_hash` changed (the chain breaks), the last header's `state_root` changed
+with the file's `block_hash` made to match (the root check) -- each refused with
+`kBadSnapshot`; and `apply_diff` onto a store at the same block with the same root under
+a header differing only in its timestamp refused with `kBadPayload` and nothing written,
+while the same `DiffSet` with `from_block_hash` unset applies (the number and root alone
+would have passed: that is the check's whole point).

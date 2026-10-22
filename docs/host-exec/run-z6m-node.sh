@@ -60,6 +60,13 @@ HASH_FLAG=""
 BLOBS_FLAG=""
 [ -n "$BLOBS_EL" ] && BLOBS_FLAG="--blobs-el $BLOBS_EL"
 
+# SAVE_DIFF_DIR=<dir> keeps a trail of collapsed diffs, one Z6SD file per
+# 1000-block boundary once the head is 96 past it (impl/19 §19.3). The diff
+# is built from the undo journal, so retention has to cover every + lag + 64:
+# the flag raises it to RETENTION (default 1200) from the node's 512.
+SAVE_DIFF_FLAG=""
+[ -n "${SAVE_DIFF_DIR:-}" ] && SAVE_DIFF_FLAG="--save-diff $SAVE_DIFF_DIR --retention ${RETENTION:-1200}"
+
 case "$CATCHUP" in
   cl) CATCHUP_FLAG="--catchup-cl $CL" ;;
   # Far behind, --catchup-erigon replays Erigon's state history in ranges
@@ -82,6 +89,7 @@ setsid nohup "$BIN" \
   $BLOBS_FLAG \
   $HASH_FLAG \
   $CATCHUP_FLAG \
+  $SAVE_DIFF_FLAG \
   ${EXTRA_FLAGS:-} \
   >> "$LOG" 2>&1 &
 

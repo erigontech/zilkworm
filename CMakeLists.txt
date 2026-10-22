@@ -275,8 +275,10 @@ if(BUILD_TESTING)
       zilk_core/node/z6s_test.cpp
       zilk_core/node/checkpoint_api_test.cpp
       zilk_core/node/bal_test.cpp
+      zilk_core/node/diff_saver_test.cpp
       zilk_core/node/bal_recorder_test.cpp
       zilk_core/node/checkpoint_test.cpp
+      zilk_core/node/reconcile_test.cpp
       zilk_core/node/flat_cache_test.cpp
       zilk_core/node/jwt_test.cpp
       zilk_core/node/http_server_test.cpp

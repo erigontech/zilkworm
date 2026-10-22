@@ -36,6 +36,7 @@ extern char** environ;
 #include <zilk_core/core/execution/processor.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/diff_api.hpp>
+#include <zilk_core/node/diff_saver.hpp>
 #include <zilk_core/node/engine_api.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/cl_catchup.hpp>
@@ -310,6 +311,13 @@ void usage() {
         "                         undo journal, so a peer bridging a gap of N\n"
         "                         blocks needs a serving node whose retention\n"
         "                         covers N.\n"
+        "  --save-diff <dir>      write the collapsed diff of every (b - every, b]\n"
+        "                         the head crosses, as dir/diff-<from>-<to>.z6s, once\n"
+        "                         the head is --save-diff-lag past b (unit 19 §19.3);\n"
+        "                         needs --retention >= every + lag + 64. Off by default\n"
+        "  --save-diff-every <n>  the boundary spacing (default 1000)\n"
+        "  --save-diff-lag <n>    blocks past a boundary before its file is written\n"
+        "                         (default 96)\n"
         "  --blobs-el <host:port> authrpc of a node with a txpool (Erigon) to\n"
         "                         answer the CL's engine_getBlobs calls from;\n"
         "                         reuses --jwt-secret. Off by default (z6m then\n"
@@ -599,6 +607,8 @@ int main(int argc, char** argv) {
     size_t keep_witness = 128;  // in-memory witnesses + batched dump; 0 = in-db
     std::string witness_dir;    // default: <db dir>/witnesses
     uint32_t retention = 0;  // 0 = the database default
+    std::string save_diff_dir;  // empty = off
+    uint64_t save_diff_every = 1000, save_diff_lag = 96;
     bool write_hash_nodes = true;
     bool verify_stub_reads = false;
     bool stub_storage_leaves = false;
@@ -688,6 +698,9 @@ int main(int argc, char** argv) {
         else if (a == "--authrpc-addr") addr = next("--authrpc-addr");
         else if (a == "--workers") { if (!num("--workers", workers, 1, kMaxThreads)) return 2; }
         else if (a == "--retention") { if (!num("--retention", retention, 0, kAnyValue)) return 2; }
+        else if (a == "--save-diff") save_diff_dir = next("--save-diff");
+        else if (a == "--save-diff-every") { if (!num("--save-diff-every", save_diff_every, 1, kAnyValue)) return 2; }
+        else if (a == "--save-diff-lag") { if (!num("--save-diff-lag", save_diff_lag, 0, kAnyValue)) return 2; }
         else if (a == "--keep-witness") { if (!num("--keep-witness", keep_witness, 0, kAnyValue)) return 2; }
         else if (a == "--witness-dir") witness_dir = next("--witness-dir");
         else if (a == "--no-witness") emit_witness = false;
@@ -869,6 +882,24 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "--catchup-erigon needs --catchup-el for the peer's tip\n");
         return 2;
     }
+    if (!save_diff_dir.empty()) {
+        // A boundary's diff is built from the undo journal once the head is
+        // `lag` past it, and the journal is pruned at head - retention: the
+        // range's first block must still be there, with room for the worker
+        // to be late.
+        const uint64_t effective_retention = retention != 0 ? retention : HostDb::Options{}.retention;
+        const uint64_t need = save_diff_every + save_diff_lag + 64;
+        if (effective_retention < need) {
+            std::printf("{\"fatal\":\"--save-diff needs --retention >= %llu\"}\n", static_cast<unsigned long long>(need));
+            return 2;
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(save_diff_dir, ec);
+        if (ec) {
+            std::printf("{\"fatal\":\"--save-diff: cannot create %s: %s\"}\n", save_diff_dir.c_str(), ec.message().c_str());
+            return 2;
+        }
+    }
     if (catchup_range == 0 || catchup_threshold == 0) {
         std::fprintf(stderr, "--catchup-range and --catchup-threshold must be positive\n");
         return 2;
@@ -1032,7 +1063,8 @@ int main(int argc, char** argv) {
         const uint64_t helpers = std::max({prewarm_threads + warm_helpers, prefetch_threads, 2u});
         const uint64_t respec_held = respec_active ? respec_threads : 0u;  // kept for life, like the helper pool's
         const uint64_t held = helpers + respec_held + workers + (diff_port != 0 ? 2u : 0u) + (txpool_on ? 1u : 0u) + 1u +
-                              (catchup_cl.empty() ? 0u : 1u) + (catchup.empty() ? 0u : 1u);
+                              (catchup_cl.empty() ? 0u : 1u) + (catchup.empty() ? 0u : 1u) +
+                              (save_diff_dir.empty() ? 0u : 1u);  // the diff saver's worker
         const uint64_t passing = key_prefetch_threads + (txpool_on ? std::max(2u, pool_prewarm_threads) : 0u) + 1u +
                                  (catchup_erigon.empty() ? 0u : 16u);
         if (held > slots) {
@@ -1144,6 +1176,15 @@ int main(int argc, char** argv) {
     pc.serial_meter = serial_meter;
     pc.parallel_account_fold = parallel_account_fold;
     pc.witness_overlap = witness_overlap;
+    // Before the pipeline, so that the commit thread (which calls notify) is
+    // gone before the saver's worker is joined, and the database outlives both.
+    std::optional<DiffSaver> diff_saver;
+    if (!save_diff_dir.empty()) {
+        diff_saver.emplace(**db, DiffSaverOptions{save_diff_dir, save_diff_every, save_diff_lag});
+        std::printf("diff-saver: every %llu blocks, %llu behind the head, into %s\n",
+                    static_cast<unsigned long long>(save_diff_every), static_cast<unsigned long long>(save_diff_lag),
+                    save_diff_dir.c_str());
+    }
     std::optional<TxPool> txpool;
     if (txpool_on) {
         txpool.emplace(**db, TxPool::Config{.chain_id = chain_id, .max_txs = txpool_max, .max_per_sender = 64});
@@ -1154,6 +1195,14 @@ int main(int argc, char** argv) {
         if (const size_t n = txpool->load(pool_file); n > 0) {
             std::printf("txpool: %zu transactions reloaded from %s\n", n, pool_file.string().c_str());
         }
+    }
+    if (diff_saver) {
+        // The saver's notify first (it only enqueues), then whatever was there.
+        auto prev = std::move(pc.after_commit);
+        pc.after_commit = [&diff_saver, prev = std::move(prev)](uint64_t n) {
+            diff_saver->notify(n);
+            if (prev) prev(n);
+        };
     }
     pc.verify_account_trie = verify_account_trie;
     BlockPipeline pipe{**db, pc};
@@ -1588,6 +1637,12 @@ int main(int argc, char** argv) {
                         static_cast<unsigned long long>(nr.path_hits),
                         static_cast<unsigned long long>(nr.path_bad),
                         static_cast<unsigned long long>(nr.hash_fallbacks));
+            if (diff_saver) {
+                const auto ds = diff_saver->stats();
+                std::printf("diff-saver written=%llu skipped=%llu failed=%llu\n",
+                            static_cast<unsigned long long>(ds.written), static_cast<unsigned long long>(ds.skipped),
+                            static_cast<unsigned long long>(ds.failed));
+            }
             print_stub_stats(**db);
             std::fflush(stdout);
         }
@@ -1601,6 +1656,12 @@ int main(int argc, char** argv) {
     }
     if (catcher.joinable()) catcher.join();
     if (cl_catcher.joinable()) cl_catcher.join();
+    if (diff_saver) {
+        diff_saver->stop();
+        const auto ds = diff_saver->stats();
+        std::printf("diff-saver: written=%llu skipped=%llu failed=%llu\n", static_cast<unsigned long long>(ds.written),
+                    static_cast<unsigned long long>(ds.skipped), static_cast<unsigned long long>(ds.failed));
+    }
     // The engine has stopped serving: nothing executes a block or answers a
     // payload from here on. The dump point of --cache-persist, the last thing
     // before exit on this clean-shutdown path (SIGINT, SIGTERM). A node that
