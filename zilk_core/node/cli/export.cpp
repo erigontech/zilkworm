@@ -21,7 +21,7 @@ void usage() {
         "z6m_export --db <path> --out <prefix>\n"
         "z6m_export --db <path> --checkpoint <file> | --checkpoint-dir <dir> [--chunk-bytes <n>]\n"
         "           [--range-bytes <n>] [--max-account-ranges <n>] [--only-owner <addr>]...\n"
-        "           [--no-preimages] [--at-boundary <n>]\n"
+        "           [--no-preimages] [--at-boundary <n> [--at-boundary-wait <seconds>]]\n"
         "\n"
         "  --db <path>       state database to read\n"
         "  --extent-dir <d>  the extent region of a schema-3 store (impl/18 §18.5)\n"
@@ -35,7 +35,7 @@ void usage() {
         "                    manifest.json; refused if the directory holds a manifest already\n"
         "  --chunk-bytes <n> chunk budget in bytes (default 2040109465, under GitHub's 2 GiB;\n"
         "                    floor 1 MiB); a chunk overshoots by at most one record\n"
-        "  --at-boundary <n> wait (polling, up to 4 h) for a head that is a multiple of n, so\n"
+        "  --at-boundary <n> wait (polling, --at-boundary-wait seconds, default 4 h) for a head that is a multiple of n, so\n"
         "                    the checkpoint sits where the node's diff files start\n"
         "  --range-bytes <n> leaf bytes per range (default 524288, snap's convention)\n"
         "  --max-account-ranges <n>\n"
@@ -72,6 +72,7 @@ int main(int argc, char** argv) {
         else if (a == "--checkpoint-dir") checkpoint_dir = next("--checkpoint-dir");
         else if (a == "--chunk-bytes") co.chunk_bytes = std::max<uint64_t>(std::stoull(next("--chunk-bytes")), 1u << 20);
         else if (a == "--at-boundary") co.at_boundary = std::stoull(next("--at-boundary"));
+        else if (a == "--at-boundary-wait") co.at_boundary_wait_s = std::stoull(next("--at-boundary-wait"));
         else if (a == "--range-bytes") co.range_bytes = std::stoul(next("--range-bytes"));
         else if (a == "--max-account-ranges") co.max_account_ranges = std::stoull(next("--max-account-ranges"));
         else if (a == "--no-preimages") co.preimages = false;
