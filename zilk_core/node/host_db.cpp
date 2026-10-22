@@ -396,6 +396,7 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
         if (opts.mdbx_writemap) flags |= MDBX_WRITEMAP;
     }
     if (opts.mdbx_nordahead) flags |= MDBX_NORDAHEAD;
+    if (opts.exclusive) flags |= MDBX_EXCLUSIVE;
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
     rc = mdbx_env_open(db->env_, path.string().c_str(), static_cast<MDBX_env_flags_t>(flags), 0664);

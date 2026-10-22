@@ -226,9 +226,13 @@ evmc::bytes32 world_root(const World& w) {
     return r;
 }
 
-std::pair<Bytes, evmc::bytes32> header_rlp(uint64_t number, const evmc::bytes32& state_root) {
+//! A header whose parent hash chains to `parent` (zero for a world's base
+//! block): read_diff checks that a diff's headers chain, as real ones do.
+std::pair<Bytes, evmc::bytes32> header_rlp(uint64_t number, const evmc::bytes32& state_root,
+                                           const evmc::bytes32& parent = {}) {
     silkworm::BlockHeader h{};
     h.number = number;
+    h.parent_hash = parent;
     h.state_root = state_root;
     h.gas_limit = 30'000'000;
     h.timestamp = 1'700'000'000 + number;
@@ -345,6 +349,12 @@ World advance_blocks(HostDb& db, World w, uint64_t from, uint64_t to, std::vecto
     snapshots.clear();
     snapshots.push_back(w);
     const evmc::address hot = hot_addr(w);
+    evmc::bytes32 parent{};
+    {  // chain from the hash the store holds for `from`
+        auto rt = db.begin_read();
+        REQUIRE(rt.has_value());
+        if (auto h = db.get_canonical(*rt, from)) parent = *h;
+    }
     for (uint64_t n = from + 1; n <= to; ++n) {
         World next = w;
         size_t i = 0;
@@ -375,7 +385,8 @@ World advance_blocks(HostDb& db, World w, uint64_t from, uint64_t to, std::vecto
         BlockWriteSet ws{};
         ws.number = n;
         const auto next_root = world_root(next);
-        const auto [hrlp, hhash] = header_rlp(n, next_root);
+        const auto [hrlp, hhash] = header_rlp(n, next_root, parent);
+        parent = hhash;
         ByteView hv{hrlp};
         REQUIRE(silkworm::rlp::decode(hv, ws.header, silkworm::rlp::Leftover::kProhibit));
         ws.block_hash = hhash;

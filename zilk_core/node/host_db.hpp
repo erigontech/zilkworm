@@ -59,6 +59,11 @@ class HostDb {
         uint32_t retention{512};   // blocks of undo + witness + headers + GC delay
         bool read_ahead{false};    // on only for unit 09's full scans
         bool read_only{false};
+        //! MDBX_EXCLUSIVE: the open fails (MDBX_BUSY) if another process has
+        //! the environment open, and keeps every other process out while this
+        //! one holds it. For the offline tools that rewrite a store
+        //! (z6m_diff apply, z6m_reconcile): never beside a running node.
+        bool exclusive{false};
         //! mdbx page size, fixed at creation. Larger pages mean a shallower
         //! B-tree, and mdbx is copy-on-write -- every modified page rewrites its
         //! whole ancestor chain -- so depth is a direct multiplier on write

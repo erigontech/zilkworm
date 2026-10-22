@@ -20,6 +20,7 @@
 #include <zilk_core/node/bal.hpp>
 #include <zilk_core/node/http_client.hpp>
 #include <zilk_core/node/state_diff.hpp>
+#include <zilk_core/node/z6s.hpp>
 
 using namespace zilkworm::host;
 using nlohmann::json;
@@ -42,10 +43,16 @@ void usage() {
         "      as the block ran where the store has it, the journal's otherwise).\n"
         "\n"
         "  apply --db <path> --in <prefix|file.z6s> [--warm-threads <n>] [--dirty-pages <n>]\n"
-        "        [--no-hash-nodes]   (use exactly as the node does for this db)\n"
+        "        [--no-hash-nodes] [--extent-dir <dir>]   (use exactly as the node does for this db)\n"
         "      Apply a diff to a database sitting at its from_block. The root is\n"
         "      recomputed and checked, not taken from the diff's word for it.\n"
-        "      A .z6s file is told from a prefix by its magic.\n"
+        "      A .z6s file is told from a prefix by its magic. The store is opened\n"
+        "      exclusively: the apply refuses to run beside a node on the same store.\n"
+        "      A store with an extent region must be given its --extent-dir.\n"
+        "\n"
+        "  info --in <file.z6s>\n"
+        "      The header and section table of a checkpoint or diff file as one JSON\n"
+        "      line, without reading or checking the bodies.\n"
         "\n"
         "  fetch --peer <host:port> --out <prefix> [--from <n>] [--to <n>]\n"
         "      Pull a diff from a node running with --diff-port. Without --from,\n"
@@ -248,6 +255,32 @@ bool is_z6s_diff(const std::filesystem::path& p) {
     return ok && std::memcmp(magic, "Z6SD", 4) == 0;
 }
 
+//! `info`: the container header and section table, bodies untouched.
+int cmd_info(const std::filesystem::path& in) {
+    z6s::Reader r;
+    if (auto o = r.open(in); !o) {
+        std::fprintf(stderr, "cannot open %s as a .z6s container: %s\n", in.c_str(), to_string(o.error()));
+        return 1;
+    }
+    const auto& h = r.header();
+    json j;
+    j["kind"] = h.is_checkpoint() ? "checkpoint" : h.is_diff() ? "diff" : std::string{h.magic.data(), 4};
+    j["chain_id"] = h.chain_id;
+    j["from_block"] = h.from_block;
+    j["block_number"] = h.block_number;
+    j["block_hash"] = "0x" + silkworm::to_hex(silkworm::ByteView{h.block_hash.bytes, 32});
+    j["state_root"] = "0x" + silkworm::to_hex(silkworm::ByteView{h.state_root.bytes, 32});
+    j["timestamp"] = h.timestamp;
+    j["flags"] = h.flags;
+    json sections = json::array();
+    for (const auto& s : r.sections()) {
+        sections.push_back(json{{"kind", std::string{s.kind_view()}}, {"count", s.count}, {"len", s.len}});
+    }
+    j["sections"] = sections;
+    std::printf("%s\n", j.dump().c_str());
+    return 0;
+}
+
 void report(const DiffReport& d) {
     std::printf(
         "blocks %llu..%llu\n  from_root %s\n  to_root   %s\n"
@@ -267,7 +300,7 @@ int main(int argc, char** argv) {
     const std::string cmd = argv[1];
     if (cmd == "-h" || cmd == "--help") { usage(); return 0; }
 
-    std::string db_path, out, in, peer, z6s_out;
+    std::string db_path, out, in, peer, z6s_out, extent_dir;
     uint64_t from = 0, to = 0;
     unsigned warm_threads = 0;
     bool per_block = false;
@@ -290,6 +323,7 @@ int main(int argc, char** argv) {
         else if (a == "--warm-threads") warm_threads = static_cast<unsigned>(std::stoul(next("--warm-threads")));
         else if (a == "--dirty-pages") dirty_pages = std::stoull(next("--dirty-pages"));
         else if (a == "--no-hash-nodes") write_hash_nodes = false;
+        else if (a == "--extent-dir") extent_dir = next("--extent-dir");
         else if (a == "--peer") peer = next("--peer");
         else if (a == "--from") from = std::stoull(next("--from"));
         else if (a == "--to") to = std::stoull(next("--to"));
@@ -300,6 +334,10 @@ int main(int argc, char** argv) {
         if (peer.empty()) { usage(); return 2; }
         return cmd_range(peer);
     }
+    if (cmd == "info") {
+        if (in.empty()) { usage(); return 2; }
+        return cmd_info(in);
+    }
     if (cmd == "fetch") {
         if (peer.empty() || out.empty()) { usage(); return 2; }
         return cmd_fetch(peer, out, from, to);
@@ -307,7 +345,15 @@ int main(int argc, char** argv) {
 
     if (db_path.empty()) { usage(); return 2; }
     HostDb::Options dbo{};
-    if (cmd == "apply") dbo.dirty_pages_limit = dirty_pages;
+    if (cmd == "apply") {
+        dbo.dirty_pages_limit = dirty_pages;
+        // One writer, and nobody else: an apply beside a running node would
+        // move the head under it.
+        dbo.exclusive = true;
+    }
+    // A store whose account trie is split (unit 18) is opened the way it was
+    // written; the trie writes route through the region on their own.
+    dbo.extent_dir = extent_dir;
     // Must match how the node runs against this database: with the hash-keyed
     // table off, an apply that writes it grows a table nothing reads (and pays
     // a random read-modify-write per node for it -- measured as a large share
@@ -315,7 +361,8 @@ int main(int argc, char** argv) {
     dbo.write_hash_nodes = write_hash_nodes;
     auto db = HostDb::open(db_path, dbo);
     if (!db) {
-        std::fprintf(stderr, "cannot open %s\n", db_path.c_str());
+        std::fprintf(stderr, "cannot open %s: %s%s\n", db_path.c_str(), to_string(db.error()),
+                     dbo.exclusive ? " (another process holding the store open, or an extent region not given)" : "");
         return 1;
     }
 

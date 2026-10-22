@@ -80,6 +80,7 @@
 #include <zilk_core/core/rlp/decode.hpp>
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/node/z6s.hpp>
+#include <zilk_core/print.hpp>
 
 namespace zilkworm::host::bal {
 
@@ -795,6 +796,7 @@ namespace {
             const auto h = decode_header(*rlp);
             if (!h) return std::unexpected(Error::kBadRlp);
             ds.from_state_root = h->state_root;
+            ds.from_block_hash = h->hash();
         }
         for (uint64_t n = from + 1; n <= to; ++n) {
             auto rlp = db.get_header_rlp(txn, n);
@@ -1206,20 +1208,64 @@ Result<DiffSet> read_diff(const std::filesystem::path& p) {
             ds.codes.insert_or_assign(hash, std::move(code));
         }
     }
-    if (const auto* he = r.find(z6s::kind::kHdrs)) {
+    // HDRS is exactly from+1..to, and it is the chain the container header
+    // names: the last header hashes to block_hash and carries state_root, and
+    // every header's parent_hash is the hash of the one before it. Without
+    // this a file could carry one chain's state under another chain's hash,
+    // and the receiver's own parent-hash check (apply_diff_set) would be
+    // checking a number it had not verified.
+    {
+        const auto* he = r.find(z6s::kind::kHdrs);
+        if (he == nullptr) return std::unexpected(Error::kBadSnapshot);
         const auto body = r.body(*he);
         size_t pos = 0;
         uint64_t prev = ds.from_block;
+        std::optional<evmc::bytes32> prev_hash;
         while (pos < body.size()) {
             if (body.size() - pos < 12) return std::unexpected(Error::kBadSnapshot);
             const uint64_t num = z6s::get_u64_le(body.data() + pos);
             const uint32_t len = z6s::get_u32_le(body.data() + pos + 8);
             pos += 12;
             if (body.size() - pos < len) return std::unexpected(Error::kBadSnapshot);
-            if (num <= prev || num > ds.to_block) return std::unexpected(Error::kBadSnapshot);
-            ds.headers.emplace_back(num, Bytes{body.data() + pos, len});
+            if (num != prev + 1 || num > ds.to_block) {
+                sys_println("{\"read_diff\":\"headers not contiguous\",\"expected\":" + std::to_string(prev + 1) +
+                            ",\"found\":" + std::to_string(num) + "}");
+                return std::unexpected(Error::kBadSnapshot);
+            }
+            Bytes rlp{body.data() + pos, len};
             pos += len;
+            const auto bh = decode_header(rlp);
+            if (!bh || bh->number != num) return std::unexpected(Error::kBadSnapshot);
+            const evmc::bytes32 hash = bh->hash();
+            if (prev_hash && bh->parent_hash != *prev_hash) {
+                sys_println("{\"read_diff\":\"parent hash mismatch\",\"block\":" + std::to_string(num) +
+                            ",\"parent_hash\":\"" + hex32(bh->parent_hash) + "\",\"hash_of_previous\":\"" +
+                            hex32(*prev_hash) + "\"}");
+                return std::unexpected(Error::kBadSnapshot);
+            }
+            if (!prev_hash) ds.from_block_hash = bh->parent_hash;
+            if (num == ds.to_block) {
+                if (hash != r.header().block_hash) {
+                    sys_println("{\"read_diff\":\"block hash mismatch\",\"block\":" + std::to_string(num) +
+                                ",\"header_hash\":\"" + hex32(hash) + "\",\"claimed\":\"" +
+                                hex32(r.header().block_hash) + "\"}");
+                    return std::unexpected(Error::kBadSnapshot);
+                }
+                if (bh->state_root != r.header().state_root) {
+                    sys_println("{\"read_diff\":\"state root mismatch\",\"block\":" + std::to_string(num) +
+                                ",\"header_root\":\"" + hex32(bh->state_root) + "\",\"claimed\":\"" +
+                                hex32(r.header().state_root) + "\"}");
+                    return std::unexpected(Error::kBadSnapshot);
+                }
+            }
+            ds.headers.emplace_back(num, std::move(rlp));
             prev = num;
+            prev_hash = hash;
+        }
+        if (prev != ds.to_block) {
+            sys_println("{\"read_diff\":\"headers end early\",\"last\":" + std::to_string(prev) +
+                        ",\"to\":" + std::to_string(ds.to_block) + "}");
+            return std::unexpected(Error::kBadSnapshot);
         }
     }
 

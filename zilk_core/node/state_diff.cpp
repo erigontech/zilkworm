@@ -404,6 +404,18 @@ Result<DiffReport> apply_diff_set(HostDb& db, const bal::DiffSet& ds, unsigned w
         const Meta m = db.get_meta(*rtxn);
         if (m.chain_id != rep.chain_id) return std::unexpected(Error::kBadSnapshot);
         if (m.head != rep.from_block) return std::unexpected(Error::kBadPayload);
+        // The base's hash, not just its number: a store at block N of another
+        // chain (a fork, a different network's block N) has the number and
+        // can even share the root check's failure mode late. The Z6SD reader
+        // fills this from the first header's parent_hash; the prefix form
+        // carries no chain and leaves it unset.
+        if (ds.from_block_hash && m.head_hash != *ds.from_block_hash) {
+            sys_println(std::string{"{\"apply_diff\":\"base hash mismatch\",\"block\":"} +
+                        std::to_string(rep.from_block) + ",\"store\":\"0x" +
+                        silkworm::to_hex(ByteView{m.head_hash.bytes, 32}) + "\",\"diff\":\"0x" +
+                        silkworm::to_hex(ByteView{ds.from_block_hash->bytes, 32}) + "\"}");
+            return std::unexpected(Error::kBadPayload);
+        }
         if (m.state_root != rep.from_state_root) return std::unexpected(Error::kRootMismatch);
     }
 

@@ -58,7 +58,8 @@ Result<DiffReport> export_diff(const HostDb&, uint64_t from, uint64_t to,
 //!
 //! Refuses unless the database's head and state root are exactly the diff's
 //! base: applying a diff to the wrong state silently produces a state that never
-//! existed on any chain.
+//! existed on any chain. A DiffSet that names its base's hash
+//! (bal::DiffSet::from_block_hash, the Z6SD form) must also match the head hash.
 //!
 //! `warm_threads`: readers that touch the flat rows and trie paths the apply
 //! will read, before it reads them, so the serial fold finds them in the page

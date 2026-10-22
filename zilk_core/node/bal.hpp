@@ -172,6 +172,11 @@ struct DiffSet {
     std::map<std::pair<evmc::address, evmc::bytes32>, evmc::bytes32> slots;
     std::map<evmc::bytes32, Bytes> codes;  //!< by code hash: codes the range introduced
     std::vector<std::pair<uint64_t, Bytes>> headers;  //!< (number, header RLP), from+1..to
+    //! The hash of block `from`: HDRS[from+1].parent_hash, which read_diff
+    //! fills after checking the headers chain. apply_diff_set requires the
+    //! receiver's head hash to be this when it is set; the prefix-form reader
+    //! (state_diff.cpp) leaves it unset, as its fixtures carry no chain.
+    std::optional<evmc::bytes32> from_block_hash;
 };
 
 //! Collect the net change over (from, to] from the undo journal and the
@@ -208,7 +213,11 @@ struct WriteOptions {
 Result<DiffReport> write_diff(const HostDb&, const WriteOptions&);
 
 //! Read a Z6SD file's BALX, CODE and HDRS into a DiffSet after verifying the
-//! section checksums.
+//! section checksums, and that the headers are the chain the container header
+//! claims: HDRS is exactly from+1..to, keccak(HDRS[to]) == header.block_hash,
+//! HDRS[to].state_root == header.state_root, and each header's parent_hash
+//! is the hash of the one before it. A failure is kBadSnapshot with a log
+//! line naming the block and both hashes.
 Result<DiffSet> read_diff(const std::filesystem::path&);
 
 //! Apply a Z6SD file to a database at its from_block (the same refusal rules
