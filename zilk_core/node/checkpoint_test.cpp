@@ -15,6 +15,8 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -293,6 +295,99 @@ std::vector<evmc::bytes32> keys_of(const std::vector<Range>& ranges) {
         for (const auto& l : r.leaves) keys.push_back(l.key);
     }
     return keys;
+}
+
+//! The imported store `db2` is `db1` row for row: meta, flat rows, codes,
+//! raw trie rows under the same owner ids, and every slot read back through
+//! the stubs. `node_rows` is what the import reported writing.
+void expect_identical(HostDb& db1, HostDb& db2, const std::vector<SynthAccount>& accts, const evmc::bytes32& root,
+                      size_t slots, const std::vector<evmc::bytes32>& code_hashes, uint64_t node_rows) {
+    auto t1 = db1.begin_read();
+    auto t2 = db2.begin_read();
+    REQUIRE(t1.has_value());
+    REQUIRE(t2.has_value());
+    {
+        const auto m1 = db1.get_meta(*t1);
+        const auto m2 = db2.get_meta(*t2);
+        CHECK(m2.head == m1.head);
+        CHECK(m2.head_hash == m1.head_hash);
+        CHECK(m2.state_root == root);
+        CHECK(m2.chain_id == 1);
+        CHECK(m2.schema_version == 3);
+        CHECK(m2.next_owner_id == m1.next_owner_id);
+        CHECK(db2.verify_head_root(*t2).has_value());
+    }
+    // Identical flat rows, iterated on both sides.
+    {
+        using Acct = std::pair<evmc::address, AccountRow>;
+        std::vector<Acct> a1, a2;
+        REQUIRE(db1.for_each_account(*t1, [&](const evmc::address& a, const AccountRow& r) {
+            a1.emplace_back(a, r);
+            return true;
+        }).has_value());
+        REQUIRE(db2.for_each_account(*t2, [&](const evmc::address& a, const AccountRow& r) {
+            a2.emplace_back(a, r);
+            return true;
+        }).has_value());
+        CHECK(a1.size() == accts.size());
+        CHECK(a1 == a2);
+        using Slot = std::tuple<evmc::address, evmc::bytes32, evmc::bytes32>;
+        std::vector<Slot> s1, s2;
+        REQUIRE(db1.for_each_storage(*t1, [&](const evmc::address& a, const evmc::bytes32& k,
+                                                  const evmc::bytes32& v) {
+            s1.emplace_back(a, k, v);
+            return true;
+        }).has_value());
+        REQUIRE(db2.for_each_storage(*t2, [&](const evmc::address& a, const evmc::bytes32& k,
+                                                  const evmc::bytes32& v) {
+            s2.emplace_back(a, k, v);
+            return true;
+        }).has_value());
+        CHECK(s1.size() == slots);
+        CHECK(s1 == s2);
+        for (const auto& h : code_hashes) {
+            const auto c1 = db1.get_code(*t1, h);
+            const auto c2 = db2.get_code(*t2, h);
+            REQUIRE(c1.has_value());
+            REQUIRE(c2.has_value());
+            CHECK(*c1 == *c2);
+        }
+    }
+    // Identical trie rows: the same stubs at the same positions, under the
+    // same owner ids (the export walks ids in order; the import allocates in
+    // file order).
+    {
+        auto c1 = db1.node_cursor(*t1);
+        auto c2 = db2.node_cursor(*t2);
+        REQUIRE(c1.has_value());
+        REQUIRE(c2.has_value());
+        size_t rows = 0;
+        bool ok1 = c1->first(), ok2 = c2->first();
+        while (ok1 && ok2) {
+            CHECK(c1->owner() == c2->owner());
+            CHECK(c1->owner_id() == c2->owner_id());
+            CHECK(std::equal(c1->path().begin(), c1->path().end(), c2->path().begin(), c2->path().end()));
+            CHECK(c1->raw() == c2->raw());
+            ++rows;
+            ok1 = c1->next();
+            ok2 = c2->next();
+        }
+        CHECK_FALSE(ok1);
+        CHECK_FALSE(ok2);
+        CHECK(rows == node_rows);
+        CHECK(rows > 0);
+    }
+    // And the imported trie reads back through the stubs.
+    for (const auto& a : accts) {
+        const auto row = db2.get_account(*t2, a.addr);
+        REQUIRE(row.has_value());
+        for (const auto& [slot, val] : a.slots) {
+            const auto got = db2.get_storage(*t2, a.addr, slot);
+            REQUIRE(got.has_value());
+            CHECK(*got == val);
+        }
+    }
+    CHECK(db2.stub_stats().stub_hash_bad == 0);
 }
 
 }  // namespace
@@ -776,6 +871,7 @@ TEST_CASE("checkpoint: export and import round-trip to an identical store", "[no
     CHECK(ex->headers == 1);
     CHECK(ex->incomplete.empty());
     CHECK(ex->proof_nodes > 0);
+    CHECK(ex->files == 1);
 
     // The container: section order and self-description.
     {
@@ -818,92 +914,7 @@ TEST_CASE("checkpoint: export and import round-trip to an identical store", "[no
     CHECK(im->chain_id == 1);
     CHECK(im->extent_rows == 0);
 
-    auto t1 = (*db1)->begin_read();
-    auto t2 = (*db2)->begin_read();
-    REQUIRE(t1.has_value());
-    REQUIRE(t2.has_value());
-    {
-        const auto m1 = (*db1)->get_meta(*t1);
-        const auto m2 = (*db2)->get_meta(*t2);
-        CHECK(m2.head == m1.head);
-        CHECK(m2.head_hash == m1.head_hash);
-        CHECK(m2.state_root == root);
-        CHECK(m2.chain_id == 1);
-        CHECK(m2.schema_version == 3);
-        CHECK(m2.next_owner_id == m1.next_owner_id);
-        CHECK((*db2)->verify_head_root(*t2).has_value());
-    }
-    // Identical flat rows, iterated on both sides.
-    {
-        using Acct = std::pair<evmc::address, AccountRow>;
-        std::vector<Acct> a1, a2;
-        REQUIRE((*db1)->for_each_account(*t1, [&](const evmc::address& a, const AccountRow& r) {
-            a1.emplace_back(a, r);
-            return true;
-        }).has_value());
-        REQUIRE((*db2)->for_each_account(*t2, [&](const evmc::address& a, const AccountRow& r) {
-            a2.emplace_back(a, r);
-            return true;
-        }).has_value());
-        CHECK(a1.size() == accts.size());
-        CHECK(a1 == a2);
-        using Slot = std::tuple<evmc::address, evmc::bytes32, evmc::bytes32>;
-        std::vector<Slot> s1, s2;
-        REQUIRE((*db1)->for_each_storage(*t1, [&](const evmc::address& a, const evmc::bytes32& k,
-                                                  const evmc::bytes32& v) {
-            s1.emplace_back(a, k, v);
-            return true;
-        }).has_value());
-        REQUIRE((*db2)->for_each_storage(*t2, [&](const evmc::address& a, const evmc::bytes32& k,
-                                                  const evmc::bytes32& v) {
-            s2.emplace_back(a, k, v);
-            return true;
-        }).has_value());
-        CHECK(s1.size() == slots);
-        CHECK(s1 == s2);
-        for (const auto& h : code_hashes) {
-            const auto c1 = (*db1)->get_code(*t1, h);
-            const auto c2 = (*db2)->get_code(*t2, h);
-            REQUIRE(c1.has_value());
-            REQUIRE(c2.has_value());
-            CHECK(*c1 == *c2);
-        }
-    }
-    // Identical trie rows: the same stubs at the same positions, under the
-    // same owner ids (the export walks ids in order; the import allocates in
-    // file order).
-    {
-        auto c1 = (*db1)->node_cursor(*t1);
-        auto c2 = (*db2)->node_cursor(*t2);
-        REQUIRE(c1.has_value());
-        REQUIRE(c2.has_value());
-        size_t rows = 0;
-        bool ok1 = c1->first(), ok2 = c2->first();
-        while (ok1 && ok2) {
-            CHECK(c1->owner() == c2->owner());
-            CHECK(c1->owner_id() == c2->owner_id());
-            CHECK(std::equal(c1->path().begin(), c1->path().end(), c2->path().begin(), c2->path().end()));
-            CHECK(c1->raw() == c2->raw());
-            ++rows;
-            ok1 = c1->next();
-            ok2 = c2->next();
-        }
-        CHECK_FALSE(ok1);
-        CHECK_FALSE(ok2);
-        CHECK(rows == im->node_rows);
-        CHECK(rows > 0);
-    }
-    // And the imported trie reads back through the stubs.
-    for (const auto& a : accts) {
-        const auto row = (*db2)->get_account(*t2, a.addr);
-        REQUIRE(row.has_value());
-        for (const auto& [slot, val] : a.slots) {
-            const auto got = (*db2)->get_storage(*t2, a.addr, slot);
-            REQUIRE(got.has_value());
-            CHECK(*got == val);
-        }
-    }
-    CHECK((*db2)->stub_stats().stub_hash_bad == 0);
+    expect_identical(**db1, **db2, accts, root, slots, code_hashes, im->node_rows);
 }
 
 TEST_CASE("checkpoint: the import builds the extent region and the store reads through it", "[node][checkpoint][extent]") {
@@ -1139,6 +1150,314 @@ TEST_CASE("checkpoint: a corrupted section or a wrong magic fails before any imp
         REQUIRE_FALSE(im.has_value());
         CHECK(im.error() == Error::kBadSnapshot);
     }
+}
+
+namespace {
+
+//! The manifest of a chunk directory, parsed, with its files grouped by kind in index order.
+struct Manifest {
+    nlohmann::json doc;
+    std::map<std::string, std::vector<nlohmann::json>> by_kind;
+    explicit Manifest(const std::filesystem::path& dir) {
+        std::FILE* f = std::fopen((dir / "manifest.json").c_str(), "rb");
+        REQUIRE(f != nullptr);
+        std::string text;
+        char buf[4096];
+        for (size_t got; (got = std::fread(buf, 1, sizeof buf, f)) != 0;) text.append(buf, got);
+        std::fclose(f);
+        doc = nlohmann::json::parse(text);
+        for (const auto& e : doc["files"]) by_kind[e["kind"].get<std::string>()].push_back(e);
+        for (auto& [k, v] : by_kind) {
+            std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a["index"] < b["index"]; });
+        }
+    }
+};
+
+evmc::bytes32 key_of(const nlohmann::json& v) {
+    const auto raw = silkworm::from_hex(v.get<std::string>());
+    REQUIRE(raw.has_value());
+    REQUIRE(raw->size() == 32);
+    evmc::bytes32 k{};
+    std::memcpy(k.bytes, raw->data(), 32);
+    return k;
+}
+
+std::vector<uint8_t> read_file(const std::filesystem::path& p) {
+    std::FILE* f = std::fopen(p.c_str(), "rb");
+    REQUIRE(f != nullptr);
+    std::vector<uint8_t> out;
+    uint8_t buf[1 << 16];
+    for (size_t got; (got = std::fread(buf, 1, sizeof buf, f)) != 0;) out.insert(out.end(), buf, buf + got);
+    std::fclose(f);
+    return out;
+}
+
+void flip_byte_at(const std::filesystem::path& p, long off) {
+    std::FILE* f = std::fopen(p.c_str(), "r+b");
+    REQUIRE(f != nullptr);
+    REQUIRE(std::fseek(f, off, SEEK_SET) == 0);
+    int c = std::fgetc(f);
+    REQUIRE(c != EOF);
+    REQUIRE(std::fseek(f, off, SEEK_SET) == 0);
+    REQUIRE(std::fputc(c ^ 0x40, f) != EOF);
+    REQUIRE(std::fclose(f) == 0);
+}
+
+//! A 300-account store exported as 16 KiB chunks of 4 KiB ranges into `dir`.
+struct ChunkedFixture {
+    Temp t;
+    std::vector<SynthAccount> accts;
+    std::optional<std::unique_ptr<HostDb>> db1;
+    evmc::bytes32 root{};
+    checkpoint::ExportOptions eo{};
+    Result<checkpoint::ExportReport> ex{std::unexpected(Error::kDbIo)};
+    explicit ChunkedFixture(const char* tag, size_t n = 300) : t{tag}, accts{make_state(n)} {
+        auto d = HostDb::open(t.dir / "one.mdbx", store_options());
+        REQUIRE(d.has_value());
+        db1 = std::move(*d);
+        root = populate(**db1, accts, 500);
+        eo.out_dir = t.dir / "chunks";
+        eo.range_bytes = 4096;
+        eo.chunk_bytes = 16 * 1024;
+        ex = export_checkpoint(**db1, eo);
+        REQUIRE(ex.has_value());
+    }
+    //! Import into a fresh store; the report, with the head left where it is on refusal.
+    Result<checkpoint::ImportReport> import(const char* name, std::unique_ptr<HostDb>* keep = nullptr) {
+        auto db2 = HostDb::open(t.dir / name, store_options());
+        REQUIRE(db2.has_value());
+        checkpoint::ImportOptions io{};
+        io.in_dir = eo.out_dir;
+        io.tmp_dir = t.dir / "tmp";
+        io.sort_buffer_bytes = 16 * 1024;
+        io.txn_batch_rows = 64;
+        auto im = import_checkpoint(**db2, io);
+        if (keep != nullptr) *keep = std::move(*db2);
+        return im;
+    }
+};
+
+void expect_untouched(HostDb& db) {
+    auto t2 = db.begin_read();
+    REQUIRE(t2.has_value());
+    CHECK(db.get_meta(*t2).head == 0);
+    CHECK_FALSE(db.get_header_rlp(*t2, 500).has_value());
+}
+
+}  // namespace
+
+TEST_CASE("checkpoint: a chunked export round-trips through its manifest", "[node][checkpoint][chunks]") {
+    ChunkedFixture fx{"chunks"};
+    const auto& accts = fx.accts;
+    const auto& ex = fx.ex;
+    const auto dir = fx.eo.out_dir;
+    CHECK(ex->accounts == accts.size());
+    CHECK(ex->files > 6);
+    size_t slots = 0;
+    std::vector<evmc::bytes32> code_hashes;
+    for (const auto& a : accts) {
+        slots += a.slots.size();
+        if (!a.code.empty()) code_hashes.push_back(kec(ByteView{a.code.data(), a.code.size()}));
+    }
+    std::sort(code_hashes.begin(), code_hashes.end(), [](const auto& a, const auto& b) { return cmp32(a, b) < 0; });
+    code_hashes.erase(std::unique(code_hashes.begin(), code_hashes.end()), code_hashes.end());
+
+    const Manifest man{dir};
+    CHECK(man.doc["format"] == "z6s-chunks/1");
+    CHECK(man.doc["chunk_bytes"] == 16 * 1024);
+    CHECK(man.doc["meta"]["bounded"] == false);
+    CHECK(man.doc["meta"]["accounts"] == accts.size());
+    CHECK(man.doc["meta"]["options"]["range_bytes"] == 4096);
+    REQUIRE(man.by_kind.size() == 6);
+    CHECK(man.by_kind.at("ACCR").size() > 1);
+    CHECK(man.by_kind.at("STRR").size() > 1);
+    CHECK(man.by_kind.at("PRES").size() > 1);
+    CHECK(man.by_kind.at("HDRS").size() == 1);
+
+    // The 400-slot contract's ranges straddle storage files.
+    {
+        evmc::address big{};
+        big.bytes[19] = 0xb1;
+        const auto owner = kec(ByteView{big.bytes, 20});
+        bool straddles = false;
+        const auto& files = man.by_kind.at("STRR");
+        for (size_t i = 0; i + 1 < files.size(); ++i) {
+            if (files[i]["last_owner"].is_null() || files[i + 1]["first_owner"].is_null()) continue;
+            if (key_of(files[i]["last_owner"]) == owner && key_of(files[i + 1]["first_owner"]) == owner) straddles = true;
+        }
+        CHECK(straddles);
+    }
+    // Preimage files partition the key space in order.
+    {
+        const auto& files = man.by_kind.at("PRES");
+        for (size_t i = 0; i + 1 < files.size(); ++i) {
+            CHECK(cmp32(key_of(files[i]["last_key"]), key_of(files[i + 1]["first_key"])) < 0);
+        }
+        const auto& af = man.by_kind.at("ACCR");
+        for (size_t i = 0; i + 1 < af.size(); ++i) {
+            CHECK(cmp32(key_of(af[i]["last_key"]), key_of(af[i + 1]["first_key"])) < 0);
+        }
+    }
+    // Every file: one section of its kind, the header of file 0, the
+    // manifest's size, record count and whole-file SHA-256; the file names
+    // are the convention and nothing else lies in the directory.
+    {
+        std::optional<z6s::Header> ref;
+        uint64_t total = 0, n = 0;
+        for (const auto& [kind, files] : man.by_kind) {
+            for (size_t i = 0; i < files.size(); ++i) {
+                const auto& e = files[i];
+                CHECK(e["index"] == i);
+                const auto path = dir / e["path"].get<std::string>();
+                z6s::Reader rd;
+                REQUIRE(rd.open(path).has_value());
+                REQUIRE(rd.sections().size() == 1);
+                CHECK(rd.sections()[0].kind_view() == kind);
+                CHECK(rd.sections()[0].count == e["records"].get<uint64_t>());
+                CHECK(rd.file_size() == e["bytes"].get<uint64_t>());
+                const auto cm = nlohmann::json::parse(rd.metadata());
+                CHECK(cm["chunk"]["format"] == "z6s-chunks/1");
+                CHECK(cm["chunk"]["kind"] == kind);
+                CHECK(cm["chunk"]["index"] == i);
+                if (!ref) ref = rd.header();
+                CHECK(rd.header().chain_id == ref->chain_id);
+                CHECK(rd.header().block_number == ref->block_number);
+                CHECK(rd.header().block_hash == ref->block_hash);
+                CHECK(rd.header().state_root == ref->state_root);
+                CHECK(rd.header().timestamp == ref->timestamp);
+                CHECK(rd.header().flags == ref->flags);
+                const auto bytes = read_file(path);
+                CHECK(silkworm::to_hex(ByteView{z6s::Sha256::of(bytes).data(), 32}) == e["sha256"].get<std::string>());
+                total += bytes.size();
+                ++n;
+            }
+        }
+        CHECK(ex->bytes == total);
+        CHECK(ex->files == n);
+        size_t entries = 0;
+        for (const auto& de : std::filesystem::directory_iterator{dir}) {
+            (void)de;
+            ++entries;
+        }
+        CHECK(entries == n + 1);  // plus manifest.json
+        CHECK_FALSE(std::filesystem::exists(dir.string() + ".tmp"));
+    }
+
+    std::unique_ptr<HostDb> db2;
+    auto im = fx.import("two.mdbx", &db2);
+    REQUIRE(im.has_value());
+    CHECK(im->root_ok);
+    CHECK(im->computed_root == fx.root);
+    CHECK(im->accounts == accts.size());
+    CHECK(im->slots == slots);
+    CHECK(im->codes == code_hashes.size());
+    CHECK(im->headers == 1);
+    CHECK(im->ranges_checked == ex->account_ranges + ex->storage_ranges);
+    expect_identical(**fx.db1, *db2, accts, fx.root, slots, code_hashes, im->node_rows);
+
+    // A second export into the same directory is refused: the manifest is there.
+    auto again = export_checkpoint(**fx.db1, fx.eo);
+    REQUIRE_FALSE(again.has_value());
+    CHECK(again.error() == Error::kBadSnapshot);
+}
+
+TEST_CASE("checkpoint: a chunk directory with a bad hash is refused", "[node][checkpoint][chunks]") {
+    ChunkedFixture fx{"chunkhash"};
+    const auto dir = fx.eo.out_dir;
+    SECTION("a sha256 altered in the manifest") {
+        const auto mp = dir / "manifest.json";
+        auto bytes = read_file(mp);
+        std::string text{bytes.begin(), bytes.end()};
+        const auto at = text.find("\"sha256\": \"");
+        REQUIRE(at != std::string::npos);
+        char& c = text[at + std::strlen("\"sha256\": \"")];
+        c = c == '0' ? '1' : '0';  // still hex: a mismatch, not a parse error
+        std::FILE* f = std::fopen(mp.c_str(), "wb");
+        REQUIRE(f != nullptr);
+        REQUIRE(std::fwrite(text.data(), 1, text.size(), f) == text.size());
+        REQUIRE(std::fclose(f) == 0);
+    }
+    SECTION("a byte flipped in the middle of storage-0001.z6s") {
+        const auto p = dir / "storage-0001.z6s";
+        REQUIRE(std::filesystem::exists(p));
+        flip_byte_at(p, static_cast<long>(std::filesystem::file_size(p) / 2));
+    }
+    std::unique_ptr<HostDb> db2;
+    auto im = fx.import("two.mdbx", &db2);
+    REQUIRE_FALSE(im.has_value());
+    CHECK(im.error() == Error::kBadSnapshot);
+    expect_untouched(*db2);
+}
+
+TEST_CASE("checkpoint: a chunk directory missing a middle file is refused", "[node][checkpoint][chunks]") {
+    ChunkedFixture fx{"chunkmissing"};
+    const auto p = fx.eo.out_dir / "storage-0001.z6s";
+    REQUIRE(std::filesystem::exists(p));
+    REQUIRE(std::filesystem::remove(p));
+    std::unique_ptr<HostDb> db2;
+    auto im = fx.import("two.mdbx", &db2);
+    REQUIRE_FALSE(im.has_value());
+    CHECK(im.error() == Error::kBadSnapshot);
+    expect_untouched(*db2);
+}
+
+TEST_CASE("checkpoint: a bounded chunk directory is refused", "[node][checkpoint][chunks]") {
+    Temp t{"chunkbounded"};
+    const auto accts = make_state(60);
+    auto db1 = HostDb::open(t.dir / "one.mdbx", store_options());
+    REQUIRE(db1.has_value());
+    populate(**db1, accts, 500);
+    checkpoint::ExportOptions eo{};
+    eo.out_dir = t.dir / "chunks";
+    eo.range_bytes = 1024;
+    eo.max_account_ranges = 1;
+    auto ex = export_checkpoint(**db1, eo);
+    REQUIRE(ex.has_value());
+    CHECK(ex->account_ranges == 1);
+    CHECK(Manifest{eo.out_dir}.doc["meta"]["bounded"] == true);
+    auto db2 = HostDb::open(t.dir / "two.mdbx", store_options());
+    REQUIRE(db2.has_value());
+    checkpoint::ImportOptions io{};
+    io.in_dir = eo.out_dir;
+    io.tmp_dir = t.dir / "tmp";
+    auto im = import_checkpoint(**db2, io);
+    REQUIRE_FALSE(im.has_value());
+    CHECK(im.error() == Error::kBadSnapshot);
+    expect_untouched(**db2);
+}
+
+TEST_CASE("checkpoint: the single-file importer refuses a lone chunk", "[node][checkpoint][chunks]") {
+    ChunkedFixture fx{"lonechunk", 60};
+    auto db2 = HostDb::open(fx.t.dir / "two.mdbx", store_options());
+    REQUIRE(db2.has_value());
+    checkpoint::ImportOptions io{};
+    io.in = fx.eo.out_dir / "accounts-0000.z6s";
+    io.tmp_dir = fx.t.dir / "tmp";
+    auto im = import_checkpoint(**db2, io);
+    REQUIRE_FALSE(im.has_value());
+    CHECK(im.error() == Error::kBadSnapshot);
+    expect_untouched(**db2);
+}
+
+TEST_CASE("checkpoint: at_boundary takes a head on the boundary and times out off it", "[node][checkpoint]") {
+    Temp t{"boundary"};
+    const auto accts = make_state(20);
+    auto db1 = HostDb::open(t.dir / "one.mdbx", store_options());
+    REQUIRE(db1.has_value());
+    populate(**db1, accts, 500);
+    checkpoint::ExportOptions eo{};
+    eo.out = t.dir / "cp.z6s";
+    eo.at_boundary = 100;  // 500 is on it
+    eo.at_boundary_wait_s = 0;
+    auto ex = export_checkpoint(**db1, eo);
+    REQUIRE(ex.has_value());
+    CHECK(ex->block_number == 500);
+    eo.out = t.dir / "cp2.z6s";
+    eo.at_boundary = 300;  // 500 is not
+    auto ex2 = export_checkpoint(**db1, eo);
+    REQUIRE_FALSE(ex2.has_value());
+    CHECK(ex2.error() == Error::kNotFound);
+    CHECK_FALSE(std::filesystem::exists(eo.out));
 }
 
 #endif  // HOST_EXEC

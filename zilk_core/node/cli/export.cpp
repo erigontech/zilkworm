@@ -4,6 +4,7 @@
 // Write a state dump or a state checkpoint out of a z6m database.
 // See docs/host-exec/impl/09 §9.2 and design-state-checkpoint-format.md §2.
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -18,8 +19,9 @@ namespace {
 void usage() {
     std::puts(
         "z6m_export --db <path> --out <prefix>\n"
-        "z6m_export --db <path> --checkpoint <file> [--range-bytes <n>] [--max-account-ranges <n>]\n"
-        "           [--only-owner <addr>]... [--no-preimages]\n"
+        "z6m_export --db <path> --checkpoint <file> | --checkpoint-dir <dir> [--chunk-bytes <n>]\n"
+        "           [--range-bytes <n>] [--max-account-ranges <n>] [--only-owner <addr>]...\n"
+        "           [--no-preimages] [--at-boundary <n>]\n"
         "\n"
         "  --db <path>       state database to read\n"
         "  --extent-dir <d>  the extent region of a schema-3 store (impl/18 §18.5)\n"
@@ -27,6 +29,14 @@ void usage() {
         "  --checkpoint <file>\n"
         "                    writes one .z6s checkpoint: keccak-ordered account and storage\n"
         "                    ranges with boundary proofs, codes, preimages, headers\n"
+        "  --checkpoint-dir <dir>\n"
+        "                    the same checkpoint as a directory of one-section files cut at\n"
+        "                    record boundaries (accounts-NNNN.z6s, storage-NNNN.z6s, ...) and a\n"
+        "                    manifest.json; refused if the directory holds a manifest already\n"
+        "  --chunk-bytes <n> chunk budget in bytes (default 2040109465, under GitHub's 2 GiB;\n"
+        "                    floor 1 MiB); a chunk overshoots by at most one record\n"
+        "  --at-boundary <n> wait (polling, up to 4 h) for a head that is a multiple of n, so\n"
+        "                    the checkpoint sits where the node's diff files start\n"
         "  --range-bytes <n> leaf bytes per range (default 524288, snap's convention)\n"
         "  --max-account-ranges <n>\n"
         "                    stop after n account ranges (a bounded file: not importable)\n"
@@ -44,7 +54,7 @@ std::string hex32(const evmc::bytes32& h) { return silkworm::to_hex(silkworm::By
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string db_path, out, checkpoint_file, extent_dir;
+    std::string db_path, out, checkpoint_file, checkpoint_dir, extent_dir;
     checkpoint::ExportOptions co{};
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -59,6 +69,9 @@ int main(int argc, char** argv) {
         else if (a == "--extent-dir") extent_dir = next("--extent-dir");
         else if (a == "--out") out = next("--out");
         else if (a == "--checkpoint") checkpoint_file = next("--checkpoint");
+        else if (a == "--checkpoint-dir") checkpoint_dir = next("--checkpoint-dir");
+        else if (a == "--chunk-bytes") co.chunk_bytes = std::max<uint64_t>(std::stoull(next("--chunk-bytes")), 1u << 20);
+        else if (a == "--at-boundary") co.at_boundary = std::stoull(next("--at-boundary"));
         else if (a == "--range-bytes") co.range_bytes = std::stoul(next("--range-bytes"));
         else if (a == "--max-account-ranges") co.max_account_ranges = std::stoull(next("--max-account-ranges"));
         else if (a == "--no-preimages") co.preimages = false;
@@ -75,10 +88,12 @@ int main(int argc, char** argv) {
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown argument: %s\n", a.c_str()); return 2; }
     }
-    if (db_path.empty() || (out.empty() == checkpoint_file.empty())) { usage(); return 2; }
+    const int modes = !out.empty() + !checkpoint_file.empty() + !checkpoint_dir.empty();
+    if (db_path.empty() || modes != 1) { usage(); return 2; }
+    const bool checkpoint = !checkpoint_file.empty() || !checkpoint_dir.empty();
 
     HostDb::Options o{};
-    o.read_ahead = checkpoint_file.empty();  // the dump scans front to back; the walk descends
+    o.read_ahead = !checkpoint;  // the dump scans front to back; the walk descends
     o.extent_dir = extent_dir;
     o.read_only = true;  // an export never writes, and a live node may own the store
     auto db = HostDb::open(db_path, o);
@@ -87,10 +102,14 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (!checkpoint_file.empty()) {
+    if (checkpoint) {
         co.out = checkpoint_file;
-        std::printf("{\"export\":\"checkpoint\",\"db\":\"%s\",\"out\":\"%s\",\"range_bytes\":%zu}\n", db_path.c_str(),
-                    checkpoint_file.c_str(), co.range_bytes);
+        co.out_dir = checkpoint_dir;
+        std::printf("{\"export\":\"checkpoint\",\"db\":\"%s\",\"out\":\"%s\",\"out_dir\":\"%s\",\"chunk_bytes\":%llu,"
+                    "\"range_bytes\":%zu,\"at_boundary\":%llu}\n",
+                    db_path.c_str(), checkpoint_file.c_str(), checkpoint_dir.c_str(),
+                    static_cast<unsigned long long>(checkpoint_dir.empty() ? 0 : co.chunk_bytes), co.range_bytes,
+                    static_cast<unsigned long long>(co.at_boundary));
         std::fflush(stdout);
         auto rep = checkpoint::export_checkpoint(**db, co);
         if (!rep) {
@@ -105,7 +124,7 @@ int main(int argc, char** argv) {
             "{\"export\":\"done\",\"chain_id\":%llu,\"block\":%llu,\"block_hash\":\"0x%s\",\"state_root\":\"0x%s\","
             "\"accounts\":%llu,\"account_ranges\":%llu,\"owners\":%llu,\"slots\":%llu,\"storage_ranges\":%llu,"
             "\"codes\":%llu,\"code_bytes\":%llu,\"preimages_addr\":%llu,\"preimages_slot\":%llu,\"headers\":%llu,"
-            "\"proof_nodes\":%llu,\"incomplete\":%zu,\"bytes\":%llu,\"seconds\":%.1f}\n",
+            "\"proof_nodes\":%llu,\"incomplete\":%zu,\"files\":%llu,\"bytes\":%llu,\"seconds\":%.1f}\n",
             static_cast<unsigned long long>(rep->chain_id), static_cast<unsigned long long>(rep->block_number),
             hex32(rep->block_hash).c_str(), hex32(rep->state_root).c_str(),
             static_cast<unsigned long long>(rep->accounts), static_cast<unsigned long long>(rep->account_ranges),
@@ -114,7 +133,7 @@ int main(int argc, char** argv) {
             static_cast<unsigned long long>(rep->code_bytes), static_cast<unsigned long long>(rep->preimages_addr),
             static_cast<unsigned long long>(rep->preimages_slot), static_cast<unsigned long long>(rep->headers),
             static_cast<unsigned long long>(rep->proof_nodes), rep->incomplete.size(),
-            static_cast<unsigned long long>(rep->bytes), rep->seconds);
+            static_cast<unsigned long long>(rep->files), static_cast<unsigned long long>(rep->bytes), rep->seconds);
         return 0;
     }
 

@@ -17,7 +17,11 @@
 #include <cstring>
 #include <ctime>
 #include <functional>
+#include <memory>
+#include <thread>
 #include <unordered_map>
+
+#include <unistd.h>
 
 #include <mdbx.h>
 #include <nlohmann/json.hpp>
@@ -525,6 +529,505 @@ namespace {
     constexpr uint8_t kExtentKMax = 6;
 
     void log_json(const std::string& s) { sys_println(s); }
+
+    // ---------------------------------------------------------------- chunked export
+
+    //! One file of a chunked export, as manifest.json lists it.
+    struct ChunkEntry {
+        std::string kind;
+        std::string path;  //!< file name, relative to the directory
+        uint32_t index{0};
+        uint64_t bytes{0};
+        uint64_t records{0};
+        std::array<uint8_t, 32> sha256{};
+        std::optional<evmc::bytes32> first_key, last_key;      //!< first/last leaf key (ACCR/STRR), record key (CODE/PREA/PRES)
+        std::optional<evmc::bytes32> first_owner, last_owner;  //!< STRR only: the owner of the first/last record
+    };
+
+    //! What every section of a chunked export shares.
+    struct ChunkPlan {
+        std::filesystem::path dir;
+        uint64_t chunk_bytes{0};
+        std::vector<ChunkEntry>* manifest{nullptr};
+        z6s::Header hdr{};
+        std::string generated_at;
+    };
+
+    constexpr const char* kChunkFormat = "z6s-chunks/1";
+    //! Room left under the chunk budget for what close() appends after the
+    //! last record: the metadata JSON (~150 bytes) and the 8-byte padding.
+    constexpr uint64_t kChunkSlack = 4096;
+
+    const char* chunk_stem(std::string_view kind) {
+        if (kind == z6s::kind::kAcctRange) return "accounts";
+        if (kind == z6s::kind::kStorRange) return "storage";
+        if (kind == z6s::kind::kCode) return "code";
+        if (kind == z6s::kind::kPreimAddr) return "preimages-addr";
+        if (kind == z6s::kind::kPreimSlot) return "preimages-slot";
+        if (kind == z6s::kind::kHdrs) return "headers";
+        return "section";
+    }
+
+    std::string chunk_name(std::string_view kind, uint32_t index) {
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "%s-%04u.z6s", chunk_stem(kind), index);
+        return buf;
+    }
+
+    //! One section of the export, written either into the shared single-file
+    //! Writer (no rotation) or into a sequence of one-section chunk files
+    //! recreated per chunk. A record is never split: the rotation check runs
+    //! BEFORE a write and never on an empty chunk, so a chunk overshoots the
+    //! budget by at most one record.
+    class SectionOut {
+      public:
+        //! Single-file mode: the section goes into `shared`.
+        SectionOut(z6s::Writer& shared, std::string_view kind) : w_{&shared}, kind_{kind} {}
+        //! Chunk mode: a file per chunk under the plan; `rotate` false means
+        //! one file no matter the size (HDRS).
+        SectionOut(ChunkPlan& plan, std::string_view kind, bool rotate = true)
+            : plan_{&plan}, kind_{kind}, rotate_{rotate} {}
+
+        Result<void> begin() {
+            if (plan_ == nullptr) return w_->begin_section(kind_);
+            return open_chunk_();
+        }
+
+        //! A framed record (RecordCursor's len ‖ bytes); the keys and the
+        //! owner, when given, land in the chunk's manifest entry.
+        Result<void> put_record(std::span<const uint8_t> rec, const evmc::bytes32* first_key,
+                                const evmc::bytes32* last_key, const evmc::bytes32* owner) {
+            if (auto r = before_write_(4 + rec.size()); !r) return r;
+            z6s::put_record(*w_, rec);
+            note_(first_key, last_key, owner);
+            return check_();
+        }
+        //! Raw bytes of a fixed-layout section (CODE, PREA, PRES, HDRS).
+        Result<void> put_raw(std::span<const uint8_t> bytes, const evmc::bytes32* key) {
+            if (auto r = before_write_(bytes.size()); !r) return r;
+            w_->put(bytes);
+            note_(key, key, nullptr);
+            return check_();
+        }
+
+        //! `count` is what the single-file section records (today's count);
+        //! a chunk records its own.
+        Result<void> end(uint64_t count) {
+            if (plan_ == nullptr) return w_->end_section(count);
+            return close_chunk_();
+        }
+        //! Chunk files this section closed; 0 in single-file mode (the one file is the caller's).
+        uint64_t files() const noexcept { return plan_ == nullptr ? 0 : files_; }
+
+      private:
+        Result<void> check_() { return w_->ok() ? Result<void>{} : std::unexpected(Error::kDbIo); }
+
+        void note_(const evmc::bytes32* first_key, const evmc::bytes32* last_key, const evmc::bytes32* owner) {
+            if (plan_ == nullptr) return;
+            if (first_key != nullptr && !cur_.first_key) cur_.first_key = *first_key;
+            if (last_key != nullptr) cur_.last_key = *last_key;
+            if (owner != nullptr) {
+                if (!cur_.first_owner) cur_.first_owner = *owner;
+                cur_.last_owner = *owner;
+            }
+            ++cur_.records;
+        }
+
+        Result<void> before_write_(size_t need) {
+            if (plan_ == nullptr || !rotate_ || cur_.records == 0) return {};
+            if (w_->bytes_written() + need + kChunkSlack <= plan_->chunk_bytes) return {};
+            if (auto r = close_chunk_(); !r) return r;
+            return open_chunk_();
+        }
+
+        Result<void> open_chunk_() {
+            cur_ = ChunkEntry{};
+            cur_.kind = std::string{kind_};
+            cur_.index = next_index_++;
+            cur_.path = chunk_name(kind_, cur_.index);
+            own_ = std::make_unique<z6s::Writer>();
+            w_ = own_.get();
+            if (auto r = w_->open(plan_->dir / cur_.path, plan_->hdr); !r) return r;
+            return w_->begin_section(kind_);
+        }
+
+        Result<void> close_chunk_() {
+            if (auto r = w_->end_section(cur_.records); !r) return r;
+            nlohmann::json j;
+            j["producer"] = "z6m export_checkpoint";
+            j["generated_at"] = plan_->generated_at;
+            j["chunk"] = {{"format", kChunkFormat}, {"kind", cur_.kind}, {"index", cur_.index}};
+            if (auto r = w_->close(j.dump()); !r) return r;
+            cur_.bytes = w_->bytes_written();
+            own_.reset();
+            w_ = nullptr;
+            // Hashed by re-reading: close() patched the header at offset 0 last.
+            auto sha = z6s::sha256_file(plan_->dir / cur_.path);
+            if (!sha) return std::unexpected(sha.error());
+            cur_.sha256 = *sha;
+            log_json("{\"export\":\"chunk\",\"kind\":\"" + cur_.kind + "\",\"index\":" + std::to_string(cur_.index) +
+                     ",\"path\":\"" + cur_.path + "\",\"bytes\":" + std::to_string(cur_.bytes) +
+                     ",\"records\":" + std::to_string(cur_.records) + "}");
+            plan_->manifest->push_back(cur_);
+            ++files_;
+            return {};
+        }
+
+        ChunkPlan* plan_{nullptr};
+        z6s::Writer* w_{nullptr};
+        std::unique_ptr<z6s::Writer> own_;
+        std::string_view kind_;
+        bool rotate_{true};
+        uint32_t next_index_{0};
+        uint64_t files_{0};
+        ChunkEntry cur_;
+    };
+
+    nlohmann::json chunk_entry_json(const ChunkEntry& e) {
+        nlohmann::json f;
+        f["kind"] = e.kind;
+        f["index"] = e.index;
+        f["path"] = e.path;
+        f["bytes"] = e.bytes;
+        f["sha256"] = ::silkworm::to_hex(ByteView{e.sha256.data(), 32});
+        f["records"] = e.records;
+        auto key = [](const std::optional<evmc::bytes32>& k) {
+            return k ? nlohmann::json("0x" + hex32(*k)) : nlohmann::json(nullptr);
+        };
+        f["first_key"] = key(e.first_key);
+        f["last_key"] = key(e.last_key);
+        f["first_owner"] = key(e.first_owner);
+        f["last_owner"] = key(e.last_owner);
+        return f;
+    }
+
+    //! manifest.json, written to a sibling .tmp, synced and renamed into place.
+    Result<void> write_manifest(const std::filesystem::path& dir, const nlohmann::json& j) {
+        const auto tmp = dir / "manifest.json.tmp";
+        const auto text = j.dump(2);
+        std::FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (f == nullptr) return std::unexpected(Error::kDbIo);
+        bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+        ok = ok && std::fputc('\n', f) != EOF;
+        ok = ok && std::fflush(f) == 0 && ::fsync(::fileno(f)) == 0;
+        ok = std::fclose(f) == 0 && ok;
+        if (!ok) return std::unexpected(Error::kDbIo);
+        std::error_code ec;
+        std::filesystem::rename(tmp, dir / "manifest.json", ec);
+        if (ec) return std::unexpected(Error::kDbIo);
+        return {};
+    }
+
+    // ---------------------------------------------------------------- chunked import
+
+    //! The checkpoint as the importer reads it: one container, or a chunk
+    //! directory through its manifest. Either way the six section kinds map
+    //! to their bodies in file order, so the loops below are the same code.
+    struct Source {
+        z6s::Header hdr{};
+        nlohmann::json meta;  //!< the export's metadata object
+        std::vector<std::unique_ptr<z6s::Reader>> readers;
+        std::map<std::string, std::vector<std::span<const uint8_t>>, std::less<>> bodies;
+        uint64_t files{0}, bytes{0};
+
+        const std::vector<std::span<const uint8_t>>& of(std::string_view kind) const {
+            static const std::vector<std::span<const uint8_t>> none;
+            const auto it = bodies.find(kind);
+            return it == bodies.end() ? none : it->second;
+        }
+
+        static Result<Source> open_single(const std::filesystem::path& path);
+        static Result<Source> open_dir(const std::filesystem::path& dir);
+    };
+
+    constexpr std::string_view kSectionKinds[] = {z6s::kind::kAcctRange, z6s::kind::kStorRange, z6s::kind::kCode,
+                                                  z6s::kind::kPreimAddr, z6s::kind::kPreimSlot, z6s::kind::kHdrs};
+
+    Result<Source> Source::open_single(const std::filesystem::path& path) {
+        Source src;
+        auto in = std::make_unique<z6s::Reader>();
+        if (auto r = in->open(path); !r) return std::unexpected(r.error());
+        src.hdr = in->header();
+        if (!src.hdr.is_checkpoint()) return std::unexpected(Error::kBadSnapshot);  // a diff is not a state
+        if (auto bad = in->verify_all()) {
+            log_json("{\"import\":\"section checksum failed\",\"kind\":\"" + *bad + "\"}");
+            return std::unexpected(Error::kBadSnapshot);
+        }
+        try {
+            src.meta = nlohmann::json::parse(in->metadata());
+            if (src.meta.contains("chunk")) {
+                log_json("{\"import\":\"refused\",\"why\":\"a chunk of a chunked export; import its directory\",\"path\":\"" +
+                         path.string() + "\"}");
+                return std::unexpected(Error::kBadSnapshot);
+            }
+            if (src.meta.value("bounded", false)) {
+                log_json("{\"import\":\"refused\",\"why\":\"bounded export\"}");
+                return std::unexpected(Error::kBadSnapshot);
+            }
+        } catch (...) {
+            return std::unexpected(Error::kBadSnapshot);
+        }
+        for (const auto kind : kSectionKinds) {
+            const z6s::SectionEntry* e = in->find(kind);
+            if (e == nullptr) return std::unexpected(Error::kBadSnapshot);
+            src.bodies[std::string{kind}].push_back(in->body(*e));
+        }
+        src.files = 1;
+        src.bytes = in->file_size();
+        src.readers.push_back(std::move(in));
+        return src;
+    }
+
+    std::optional<evmc::bytes32> key_from_json(const nlohmann::json& v, bool& bad) {
+        if (v.is_null()) return std::nullopt;
+        if (!v.is_string()) {
+            bad = true;
+            return std::nullopt;
+        }
+        const auto raw = ::silkworm::from_hex(v.get<std::string>());
+        if (!raw || raw->size() != 32) {
+            bad = true;
+            return std::nullopt;
+        }
+        evmc::bytes32 k{};
+        std::memcpy(k.bytes, raw->data(), 32);
+        return k;
+    }
+
+    bool same_header(const z6s::Header& a, const z6s::Header& b) {
+        return a.magic == b.magic && a.flags == b.flags && a.chain_id == b.chain_id &&
+               a.block_number == b.block_number && a.from_block == b.from_block && a.timestamp == b.timestamp &&
+               a.block_hash == b.block_hash && a.state_root == b.state_root;
+    }
+
+    Result<Source> Source::open_dir(const std::filesystem::path& dir) {
+        auto refuse = [&](const std::string& why, const std::string& path = {}) -> std::unexpected<Error> {
+            log_json("{\"import\":\"refused\",\"why\":\"" + why + "\",\"dir\":\"" + dir.string() + "\"" +
+                     (path.empty() ? std::string{} : ",\"path\":\"" + path + "\"") + "}");
+            return std::unexpected(Error::kBadSnapshot);
+        };
+        // The manifest and the cheap checks first: shape, names, sizes.
+        nlohmann::json man;
+        {
+            std::FILE* f = std::fopen((dir / "manifest.json").c_str(), "rb");
+            if (f == nullptr) return refuse("no manifest.json");
+            std::string text;
+            char buf[1 << 16];
+            for (;;) {
+                const size_t got = std::fread(buf, 1, sizeof buf, f);
+                text.append(buf, got);
+                if (got < sizeof buf) break;
+            }
+            std::fclose(f);
+            try {
+                man = nlohmann::json::parse(text);
+            } catch (...) {
+                return refuse("manifest.json is not JSON");
+            }
+        }
+        Source src;
+        std::map<std::string, std::vector<ChunkEntry>> by_kind;
+        try {
+            if (man.value("format", "") != kChunkFormat) return refuse("not a z6s-chunks/1 manifest");
+            src.meta = man.at("meta");
+            if (!src.meta.is_object()) return refuse("manifest meta is not an object");
+            if (src.meta.value("bounded", false)) return refuse("bounded export");
+            for (const auto& f : man.at("files")) {
+                ChunkEntry e;
+                e.kind = f.at("kind").get<std::string>();
+                e.index = f.at("index").get<uint32_t>();
+                e.path = f.at("path").get<std::string>();
+                e.bytes = f.at("bytes").get<uint64_t>();
+                e.records = f.at("records").get<uint64_t>();
+                const auto sha = ::silkworm::from_hex(f.at("sha256").get<std::string>());
+                if (!sha || sha->size() != 32) return refuse("bad sha256 in manifest", e.path);
+                std::memcpy(e.sha256.data(), sha->data(), 32);
+                bool bad = false;
+                e.first_key = key_from_json(f.value("first_key", nlohmann::json(nullptr)), bad);
+                e.last_key = key_from_json(f.value("last_key", nlohmann::json(nullptr)), bad);
+                e.first_owner = key_from_json(f.value("first_owner", nlohmann::json(nullptr)), bad);
+                e.last_owner = key_from_json(f.value("last_owner", nlohmann::json(nullptr)), bad);
+                if (bad) return refuse("bad key in manifest", e.path);
+                by_kind[e.kind].push_back(std::move(e));
+            }
+        } catch (...) {
+            return refuse("manifest.json is malformed");
+        }
+        for (const auto kind : kSectionKinds) {
+            auto it = by_kind.find(std::string{kind});
+            if (it == by_kind.end() || it->second.empty()) return refuse("section kind missing", std::string{kind});
+            auto& files = it->second;
+            std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.index < b.index; });
+            for (size_t i = 0; i < files.size(); ++i) {
+                const ChunkEntry& e = files[i];
+                // Contiguous from 0 and named exactly: the name check is also
+                // the path check (nothing with a separator passes it).
+                if (e.index != i) return refuse("chunk indices not contiguous", std::string{kind});
+                if (e.path != chunk_name(kind, e.index)) return refuse("chunk path is not its name", e.path);
+                std::error_code ec;
+                const auto size = std::filesystem::file_size(dir / e.path, ec);
+                if (ec) return refuse("chunk file missing", e.path);
+                if (size != e.bytes) return refuse("chunk file size differs from the manifest", e.path);
+            }
+        }
+        if (by_kind.size() != std::size(kSectionKinds)) return refuse("unknown section kind in manifest");
+
+        // Then each file: the header, the one section, the chunk's own
+        // metadata, and one pass that checks the whole-file and the section
+        // hash together.
+        bool have_ref = false;
+        for (const auto kind : kSectionKinds) {
+            const auto& files = by_kind[std::string{kind}];
+            for (size_t i = 0; i < files.size(); ++i) {
+                const ChunkEntry& e = files[i];
+                auto rd = std::make_unique<z6s::Reader>();
+                if (auto r = rd->open(dir / e.path); !r) return refuse("chunk file does not open", e.path);
+                if (!rd->header().is_checkpoint()) return refuse("chunk is not a checkpoint", e.path);
+                if (!have_ref) {
+                    src.hdr = rd->header();
+                    have_ref = true;
+                } else if (!same_header(src.hdr, rd->header())) {
+                    return refuse("chunk header differs from the first file's", e.path);
+                }
+                if (rd->sections().size() != 1 || rd->sections()[0].kind_view() != kind) {
+                    return refuse("chunk does not hold exactly its one section", e.path);
+                }
+                const z6s::SectionEntry& s = rd->sections()[0];
+                if (s.count != e.records) return refuse("chunk record count differs from the manifest", e.path);
+                try {
+                    const auto cm = nlohmann::json::parse(rd->metadata());
+                    const auto& c = cm.at("chunk");
+                    if (c.value("format", "") != kChunkFormat || c.value("kind", "") != kind ||
+                        c.value("index", uint32_t{0xffffffff}) != e.index) {
+                        return refuse("chunk metadata does not match the manifest", e.path);
+                    }
+                } catch (...) {
+                    return refuse("chunk metadata is malformed", e.path);
+                }
+                if (!rd->verify_file(e.sha256)) {
+                    log_json("{\"import\":\"checksum failed\",\"path\":\"" + e.path + "\"}");
+                    return std::unexpected(Error::kBadSnapshot);
+                }
+                const auto body = rd->body(s);
+                if (kind == z6s::kind::kPreimAddr || kind == z6s::kind::kPreimSlot) {
+                    // The lookups are routed by the manifest's first/last
+                    // keys, so they must be the records' own.
+                    const size_t rec = kind == z6s::kind::kPreimAddr ? kPreaRec : kPresRec;
+                    if (body.size() % rec != 0) return refuse("preimage section size is not a record multiple", e.path);
+                    const size_t n = body.size() / rec;
+                    if (n != e.records) return refuse("preimage record count differs from the manifest", e.path);
+                    if (n == 0) {
+                        if (e.first_key || e.last_key) return refuse("keys listed for an empty chunk", e.path);
+                    } else {
+                        if (!e.first_key || !e.last_key || std::memcmp(e.first_key->bytes, body.data(), 32) != 0 ||
+                            std::memcmp(e.last_key->bytes, body.data() + (n - 1) * rec, 32) != 0) {
+                            return refuse("manifest keys are not the chunk's first and last", e.path);
+                        }
+                    }
+                }
+                if (kind == z6s::kind::kAcctRange && i > 0) {
+                    const ChunkEntry& prev = files[i - 1];
+                    if (prev.last_key && e.first_key && cmp32(*prev.last_key, *e.first_key) >= 0) {
+                        return refuse("account chunks out of key order", e.path);
+                    }
+                }
+                src.bodies[std::string{kind}].push_back(body);
+                src.bytes += rd->file_size();
+                ++src.files;
+                src.readers.push_back(std::move(rd));
+            }
+        }
+        log_json("{\"import\":\"chunks\",\"files\":" + std::to_string(src.files) + ",\"bytes\":" + std::to_string(src.bytes) +
+                 "}");
+        return src;
+    }
+
+    //! A sorted fixed-width section split across files (PREA, PRES as
+    //! chunked), each file's key span known from its records. find() keeps a
+    //! file index that advances with an ascending stream of keys and restarts
+    //! by a search over the last keys when a key falls back; find_any() is
+    //! the search plus one binary search. Single-file mode is the one-body
+    //! case, so the import loops are the same in both.
+    class MultiSorted {
+      public:
+        MultiSorted(const std::vector<std::span<const uint8_t>>& bodies, size_t rec) {
+            for (const auto b : bodies) {
+                SortedSection s{b, rec};
+                if (!s.well_formed()) {
+                    ok_ = false;
+                    return;
+                }
+                n_ += s.size();
+                if (s.size() == 0) continue;  // an empty chunk has no span to route by
+                Part p{s, {}, {}};
+                std::memcpy(p.first.bytes, b.data(), 32);
+                std::memcpy(p.last.bytes, b.data() + (s.size() - 1) * rec, 32);
+                parts_.push_back(p);
+            }
+        }
+        bool well_formed() const noexcept { return ok_; }
+        size_t size() const noexcept { return n_; }
+
+        const uint8_t* find(const evmc::bytes32& key) {
+            if (parts_.empty()) return nullptr;
+            if (cmp32(key, parts_[idx_].first) < 0) {
+                idx_ = std::min(seek_(key), parts_.size() - 1);
+            } else {
+                while (idx_ + 1 < parts_.size() && cmp32(key, parts_[idx_].last) > 0) ++idx_;
+            }
+            return parts_[idx_].sec.find(key);
+        }
+        const uint8_t* find_any(const evmc::bytes32& key) const {
+            const size_t i = seek_(key);
+            return i < parts_.size() ? parts_[i].sec.find_any(key) : nullptr;
+        }
+
+      private:
+        struct Part {
+            SortedSection sec;
+            evmc::bytes32 first, last;
+        };
+        //! The first part whose last key is >= key (inclusive: a key that IS
+        //! a part's last key lands in that part).
+        size_t seek_(const evmc::bytes32& key) const {
+            return static_cast<size_t>(
+                std::partition_point(parts_.begin(), parts_.end(),
+                                     [&](const Part& p) { return cmp32(p.last, key) < 0; }) -
+                parts_.begin());
+        }
+        std::vector<Part> parts_;
+        size_t n_{0};
+        size_t idx_{0};
+        bool ok_{true};
+    };
+
+    //! RecordCursor across the bodies of one kind in file order: the next
+    //! body when one ends cleanly, a stop when one is truncated.
+    class ChunkCursor {
+      public:
+        explicit ChunkCursor(const std::vector<std::span<const uint8_t>>& bodies) : bodies_{bodies} {
+            if (!bodies_.empty()) cur_.emplace(bodies_[0]);
+        }
+        std::optional<std::span<const uint8_t>> next() noexcept {
+            while (cur_) {
+                if (auto r = cur_->next()) return r;
+                if (cur_->truncated()) return std::nullopt;
+                if (++idx_ >= bodies_.size()) {
+                    cur_.reset();
+                    return std::nullopt;
+                }
+                cur_.emplace(bodies_[idx_]);
+            }
+            return std::nullopt;
+        }
+        bool truncated() const noexcept { return cur_ && cur_->truncated(); }
+        size_t file() const noexcept { return idx_; }
+
+      private:
+        const std::vector<std::span<const uint8_t>>& bodies_;
+        size_t idx_{0};
+        std::optional<z6s::RecordCursor> cur_;
+    };
 
 }  // namespace
 
@@ -1140,11 +1643,36 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
     const auto t0 = std::chrono::steady_clock::now();
     ExportReport rep{};
 
-    auto txn = db.begin_read();
-    if (!txn) return std::unexpected(txn.error());
-
-    // One read transaction for the whole walk: the file is one state.
-    const Meta m = db.get_meta(*txn);
+    // One read transaction for the whole walk: the file is one state. With
+    // at_boundary the transaction is the one that sees a head on a boundary
+    // of the node's diff files, polled for until it appears.
+    std::optional<HostDb::Txn> txn;
+    Meta m{};
+    {
+        bool said = false;
+        for (;;) {
+            auto t = db.begin_read();
+            if (!t) return std::unexpected(t.error());
+            m = db.get_meta(*t);
+            if (opt.at_boundary == 0 || m.head % opt.at_boundary == 0) {
+                txn.emplace(std::move(*t));
+                break;
+            }
+            if (!said) {
+                log_json("{\"export\":\"waiting for boundary\",\"head\":" + std::to_string(m.head) +
+                         ",\"boundary\":" + std::to_string(opt.at_boundary) + "}");
+                said = true;
+            }
+            const auto waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (waited >= static_cast<double>(opt.at_boundary_wait_s)) {
+                log_json("{\"export\":\"no boundary head within the wait\",\"head\":" + std::to_string(m.head) +
+                         ",\"boundary\":" + std::to_string(opt.at_boundary) +
+                         ",\"wait_s\":" + std::to_string(opt.at_boundary_wait_s) + "}");
+                return std::unexpected(Error::kNotFound);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+    }
     if (m.head == 0) return std::unexpected(Error::kBadSnapshot);
     rep.chain_id = m.chain_id;
     rep.block_number = m.head;
@@ -1176,7 +1704,39 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
     for (const auto& a : opt.only_owners) only.push_back(keccak_of(ByteView{a.bytes, 20}));
     std::sort(only.begin(), only.end(), [](const auto& a, const auto& b) { return cmp32(a, b) < 0; });
 
-    const std::filesystem::path tmp = opt.out.string() + ".tmp";
+    // Chunk mode: a directory of one-section files and a manifest, the
+    // manifest written last as the commit point. A directory that already
+    // holds one is somebody's checkpoint; refused before anything is written.
+    const bool chunked = !opt.out_dir.empty();
+    std::filesystem::path out_dir = opt.out_dir;
+    if (chunked && out_dir.filename().empty()) out_dir = out_dir.parent_path();  // a trailing slash
+    if (chunked) {
+        if (std::filesystem::exists(out_dir / "manifest.json")) {
+            log_json("{\"export\":\"refused\",\"why\":\"manifest.json exists\",\"dir\":\"" + out_dir.string() + "\"}");
+            return std::unexpected(Error::kBadSnapshot);
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(out_dir, ec);
+        if (ec) return std::unexpected(Error::kDbIo);
+    }
+    const std::string generated_at = iso_now();
+    std::vector<ChunkEntry> manifest;
+    ChunkPlan plan{out_dir, opt.chunk_bytes, &manifest, hdr, generated_at};
+    // A failed chunk export leaves the directory as it found it, as the
+    // single-file Writer leaves no file behind.
+    struct ChunkCleanup {
+        const ChunkPlan& plan;
+        bool keep{false};
+        ~ChunkCleanup() {
+            if (keep) return;
+            for (const auto& e : *plan.manifest) {
+                std::error_code ec;
+                std::filesystem::remove(plan.dir / e.path, ec);
+            }
+        }
+    } chunk_cleanup{plan};
+
+    const std::filesystem::path tmp = (chunked ? out_dir : opt.out).string() + ".tmp";
     {
         std::error_code ec;
         std::filesystem::create_directories(tmp, ec);
@@ -1191,30 +1751,38 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
     } cleanup{tmp};
 
     z6s::Writer w;
-    if (auto r = w.open(opt.out, hdr); !r) return std::unexpected(r.error());
+    if (!chunked) {
+        if (auto r = w.open(opt.out, hdr); !r) return std::unexpected(r.error());
+    }
+    auto section = [&](std::string_view kind, bool rotate = true) {
+        return chunked ? SectionOut{plan, kind, rotate} : SectionOut{w, kind};
+    };
 
     // Preimages go through a sort rather than straight out: the walk yields
     // them in keccak order already, but PREA/PRES come after CODE in the
     // file and a 100 GB section cannot wait in memory; and PRES needs a
     // global order with duplicates removed (every contract has a slot 0).
+    // Code hashes likewise: one per contract account, tens of millions on
+    // mainnet, deduplicated on the merge.
     const size_t sort_bytes = std::max<size_t>(kExportSortBytes, 64 * kPresRec);
     ExternalSorter prea{tmp / "prea", kPreaRec, 32, sort_bytes};
     ExternalSorter pres{tmp / "pres", kPresRec, 32, sort_bytes};
+    ExternalSorter codes{tmp / "code", 32, 32, sort_bytes};
     uint64_t addr_no_preimage = 0, slot_no_preimage = 0;
     bool sort_failed = false;
 
-    std::vector<evmc::bytes32> code_hashes;
     Bytes rec;
 
     // ---- ACCR -------------------------------------------------------------
     {
-        if (auto r = w.begin_section(z6s::kind::kAcctRange); !r) return std::unexpected(r.error());
+        SectionOut out = section(z6s::kind::kAcctRange);
+        if (auto r = out.begin(); !r) return std::unexpected(r.error());
         LeafSink sink = [&](const Leaf& l, ByteView stub) {
             ::zilkworm::Account acc{};
             if (decode_trie_account(ByteView{l.rlp.data(), l.rlp.size()}, acc)) {
                 evmc::bytes32 ch{};
                 std::memcpy(ch.bytes, acc.code_hash, 32);
-                if (ch != ::silkworm::kEmptyHash && !evmc::is_zero(ch)) code_hashes.push_back(ch);
+                if (ch != ::silkworm::kEmptyHash && !evmc::is_zero(ch) && !codes.add(ch.bytes)) sort_failed = true;
             }
             if (!opt.preimages) return;
             uint8_t pr[kPreaRec];
@@ -1239,7 +1807,9 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
             if (!r.leaves.empty() || (count == 0 && r.complete)) {
                 rec.clear();
                 encode_range(r, rec);
-                z6s::put_record(w, rec);
+                const evmc::bytes32* first = r.leaves.empty() ? nullptr : &r.leaves.front().key;
+                const evmc::bytes32* last = r.leaves.empty() ? nullptr : &r.leaves.back().key;
+                if (auto x = out.put_record(rec, first, last, nullptr); !x) return std::unexpected(x.error());
                 ++count;
                 rep.accounts += r.leaves.size();
                 rep.proof_nodes += r.proof.size();
@@ -1259,7 +1829,8 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
             if (opt.max_account_ranges != 0 && count >= opt.max_account_ranges) break;
         }
         rep.account_ranges = count;
-        if (auto r = w.end_section(count); !r) return std::unexpected(r.error());
+        if (auto r = out.end(count); !r) return std::unexpected(r.error());
+        rep.files += out.files();
         log_json("{\"export\":\"accounts\",\"n\":" + std::to_string(rep.accounts) +
                  ",\"ranges\":" + std::to_string(count) + "}");
     }
@@ -1267,8 +1838,11 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
     // ---- STRR -------------------------------------------------------------
     // Per owner in id order, so a store whose ids were allocated in keccak
     // order (the import's) writes its rows out in the order they sit on disk.
+    // An owner's ranges may straddle two chunk files; `from` is the owner's
+    // and the chunking never sees it.
     {
-        if (auto r = w.begin_section(z6s::kind::kStorRange); !r) return std::unexpected(r.error());
+        SectionOut out = section(z6s::kind::kStorRange);
+        if (auto r = out.begin(); !r) return std::unexpected(r.error());
         uint64_t count = 0;
         // Leaves without a stub -- a leaf embedded in its parent has no row
         // of its own, and a store may hold full leaves -- are resolved after
@@ -1311,7 +1885,9 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
                 if (!r.leaves.empty()) {
                     rec.clear();
                     encode_range(r, rec);
-                    z6s::put_record(w, rec);
+                    if (auto x = out.put_record(rec, &r.leaves.front().key, &r.leaves.back().key, &r.owner); !x) {
+                        return std::unexpected(x.error());
+                    }
                     ++owner_ranges;
                     rep.slots += r.leaves.size();
                     rep.proof_nodes += r.proof.size();
@@ -1356,77 +1932,122 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
             }
         }
         rep.storage_ranges = count;
-        if (auto r = w.end_section(count); !r) return std::unexpected(r.error());
+        if (auto r = out.end(count); !r) return std::unexpected(r.error());
+        rep.files += out.files();
         log_json("{\"export\":\"storage\",\"owners\":" + std::to_string(rep.owners) +
                  ",\"slots\":" + std::to_string(rep.slots) + ",\"ranges\":" + std::to_string(count) + "}");
     }
 
     // ---- CODE -------------------------------------------------------------
     {
-        std::sort(code_hashes.begin(), code_hashes.end(), [](const auto& a, const auto& b) { return cmp32(a, b) < 0; });
-        code_hashes.erase(std::unique(code_hashes.begin(), code_hashes.end()), code_hashes.end());
-        if (auto r = w.begin_section(z6s::kind::kCode); !r) return std::unexpected(r.error());
-        uint8_t len[4];
-        for (const auto& h : code_hashes) {
+        SectionOut out = section(z6s::kind::kCode);
+        if (auto r = out.begin(); !r) return std::unexpected(r.error());
+        uint8_t last[32];
+        bool have_last = false;
+        std::optional<Error> failed;
+        Bytes crec;
+        auto r1 = codes.merge([&](const uint8_t* p) {
+            if (failed) return;  // the merge cannot be stopped; the rest is skipped
+            if (have_last && std::memcmp(last, p, 32) == 0) return;  // the same code, another account
+            std::memcpy(last, p, 32);
+            have_last = true;
+            evmc::bytes32 h{};
+            std::memcpy(h.bytes, p, 32);
             const auto c = db.get_code(*txn, h);
             if (!c) {
                 // An account commits to code the store does not hold: the
                 // file could not rebuild that account's execution, so refuse,
                 // as export_dump does.
                 log_json("{\"export\":\"code missing\",\"hash\":\"" + hex32(h) + "\"}");
-                return std::unexpected(Error::kBadSnapshot);
+                failed = Error::kBadSnapshot;
+                return;
             }
-            w.put(h.bytes, 32);
-            z6s::put_u32_le(static_cast<uint32_t>(c->size()), len);
-            w.put(len, 4);
-            w.put(c->data(), c->size());
+            // hash ‖ u32 len ‖ code as one record, so one call carries the key.
+            crec.clear();
+            crec.append(h.bytes, 32);
+            put_u32(crec, c->size());
+            crec.append(c->data(), c->size());
+            if (auto x = out.put_raw(crec, &h); !x) {
+                failed = x.error();
+                return;
+            }
             ++rep.codes;
             rep.code_bytes += c->size();
-        }
-        if (auto r = w.end_section(rep.codes); !r) return std::unexpected(r.error());
+        });
+        if (!r1) return std::unexpected(r1.error());
+        if (failed) return std::unexpected(*failed);
+        if (auto r = out.end(rep.codes); !r) return std::unexpected(r.error());
+        rep.files += out.files();
     }
 
     // ---- PREA / PRES ------------------------------------------------------
     if (opt.preimages) {
-        if (auto r = w.begin_section(z6s::kind::kPreimAddr); !r) return std::unexpected(r.error());
-        if (auto r = prea.merge([&](const uint8_t* p) { w.put(p, kPreaRec); }); !r) return std::unexpected(r.error());
-        if (auto r = w.end_section(rep.preimages_addr); !r) return std::unexpected(r.error());
-
-        if (auto r = w.begin_section(z6s::kind::kPreimSlot); !r) return std::unexpected(r.error());
-        uint8_t last[32];
-        bool have_last = false;
-        auto r2 = pres.merge([&](const uint8_t* p) {
-            if (have_last && std::memcmp(last, p, 32) == 0) return;  // the same slot, another contract
-            std::memcpy(last, p, 32);
-            have_last = true;
-            w.put(p, kPresRec);
-            ++rep.preimages_slot;
-        });
-        if (!r2) return std::unexpected(r2.error());
-        if (auto r = w.end_section(rep.preimages_slot); !r) return std::unexpected(r.error());
+        {
+            SectionOut out = section(z6s::kind::kPreimAddr);
+            if (auto r = out.begin(); !r) return std::unexpected(r.error());
+            std::optional<Error> failed;
+            auto r1 = prea.merge([&](const uint8_t* p) {
+                if (failed) return;
+                evmc::bytes32 k{};
+                std::memcpy(k.bytes, p, 32);
+                if (auto x = out.put_raw({p, kPreaRec}, &k); !x) failed = x.error();
+            });
+            if (!r1) return std::unexpected(r1.error());
+            if (failed) return std::unexpected(*failed);
+            if (auto r = out.end(rep.preimages_addr); !r) return std::unexpected(r.error());
+            rep.files += out.files();
+        }
+        {
+            SectionOut out = section(z6s::kind::kPreimSlot);
+            if (auto r = out.begin(); !r) return std::unexpected(r.error());
+            uint8_t last[32];
+            bool have_last = false;
+            std::optional<Error> failed;
+            auto r2 = pres.merge([&](const uint8_t* p) {
+                if (failed) return;
+                if (have_last && std::memcmp(last, p, 32) == 0) return;  // the same slot, another contract
+                std::memcpy(last, p, 32);
+                have_last = true;
+                evmc::bytes32 k{};
+                std::memcpy(k.bytes, p, 32);
+                if (auto x = out.put_raw({p, kPresRec}, &k); !x) {
+                    failed = x.error();
+                    return;
+                }
+                ++rep.preimages_slot;
+            });
+            if (!r2) return std::unexpected(r2.error());
+            if (failed) return std::unexpected(*failed);
+            if (auto r = out.end(rep.preimages_slot); !r) return std::unexpected(r.error());
+            rep.files += out.files();
+        }
     }
 
     // ---- HDRS -------------------------------------------------------------
     {
-        if (auto r = w.begin_section(z6s::kind::kHdrs); !r) return std::unexpected(r.error());
+        SectionOut out = section(z6s::kind::kHdrs, /*rotate=*/false);  // one file: 257 headers
+        if (auto r = out.begin(); !r) return std::unexpected(r.error());
         const uint64_t from = m.head + 1 > opt.header_window ? m.head + 1 - opt.header_window : 0;
-        uint8_t h[12];
+        Bytes hrec;
         for (uint64_t n = from; n <= m.head; ++n) {
             auto rlp = db.get_header_rlp(*txn, n);
             if (!rlp || rlp->empty()) continue;  // pruned; the anchor was checked above
-            z6s::put_u64_le(n, h);
-            z6s::put_u32_le(static_cast<uint32_t>(rlp->size()), h + 8);
-            w.put(h, 12);
-            w.put(rlp->data(), rlp->size());
+            hrec.clear();
+            hrec.resize(12);
+            z6s::put_u64_le(n, hrec.data());
+            z6s::put_u32_le(static_cast<uint32_t>(rlp->size()), hrec.data() + 8);
+            hrec.append(rlp->data(), rlp->size());
+            if (auto x = out.put_raw(hrec, nullptr); !x) return std::unexpected(x.error());
             ++rep.headers;
         }
-        if (auto r = w.end_section(rep.headers); !r) return std::unexpected(r.error());
+        if (auto r = out.end(rep.headers); !r) return std::unexpected(r.error());
+        rep.files += out.files();
     }
 
     // ---- metadata ---------------------------------------------------------
     nlohmann::json j;
     j["producer"] = "z6m export_checkpoint";
-    j["generated_at"] = iso_now();
+    j["generated_at"] = generated_at;
     j["bounded"] = bounded;
     j["chain_id"] = rep.chain_id;
     j["block_number"] = rep.block_number;
@@ -1441,6 +2062,7 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
         o["only_owners"] = owners;
         o["preimages"] = opt.preimages;
         o["header_window"] = opt.header_window;
+        o["at_boundary"] = opt.at_boundary;
         j["options"] = o;
     }
     j["accounts"] = rep.accounts;
@@ -1463,9 +2085,26 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
         }
         j["incomplete"] = inc;
     }
-    if (auto r = w.close(j.dump()); !r) return std::unexpected(r.error());
-
-    rep.bytes = w.bytes_written();
+    if (chunked) {
+        nlohmann::json man;
+        man["format"] = kChunkFormat;
+        man["chunk_bytes"] = opt.chunk_bytes;
+        man["meta"] = j;
+        nlohmann::json files = nlohmann::json::array();
+        for (const auto& e : manifest) {
+            files.push_back(chunk_entry_json(e));
+            rep.bytes += e.bytes;
+        }
+        man["files"] = files;
+        if (auto r = write_manifest(out_dir, man); !r) return std::unexpected(r.error());
+        chunk_cleanup.keep = true;
+        log_json("{\"export\":\"manifest\",\"dir\":\"" + out_dir.string() + "\",\"files\":" + std::to_string(rep.files) +
+                 ",\"bytes\":" + std::to_string(rep.bytes) + "}");
+    } else {
+        if (auto r = w.close(j.dump()); !r) return std::unexpected(r.error());
+        rep.bytes = w.bytes_written();
+        rep.files = 1;
+    }
     rep.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return rep;
 }
@@ -1476,24 +2115,10 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
     const auto t0 = std::chrono::steady_clock::now();
     ImportReport rep{};
 
-    // ---- the file, before anything is written -----------------------------
-    z6s::Reader in;
-    if (auto r = in.open(opt.in); !r) return std::unexpected(r.error());
-    const z6s::Header& hdr = in.header();
-    if (!hdr.is_checkpoint()) return std::unexpected(Error::kBadSnapshot);  // a diff is not a state
-    if (auto bad = in.verify_all()) {
-        log_json("{\"import\":\"section checksum failed\",\"kind\":\"" + *bad + "\"}");
-        return std::unexpected(Error::kBadSnapshot);
-    }
-    try {
-        const auto doc = nlohmann::json::parse(in.metadata());
-        if (doc.value("bounded", false)) {
-            log_json("{\"import\":\"refused\",\"why\":\"bounded export\"}");
-            return std::unexpected(Error::kBadSnapshot);
-        }
-    } catch (...) {
-        return std::unexpected(Error::kBadSnapshot);
-    }
+    // ---- the file(s), before anything is written --------------------------
+    auto src = opt.in_dir.empty() ? Source::open_single(opt.in) : Source::open_dir(opt.in_dir);
+    if (!src) return std::unexpected(src.error());
+    const z6s::Header& hdr = src->hdr;
     if (hdr.block_number == 0) return std::unexpected(Error::kBadSnapshot);
     if (::silkworm::kKnownChainConfigs.find(hdr.chain_id) == nullptr) return std::unexpected(Error::kBadSnapshot);
     if ((hdr.flags & z6s::kFlagNoPreimages) != 0) {
@@ -1506,18 +2131,8 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
     rep.block_hash = hdr.block_hash;
     rep.expected_root = hdr.state_root;
 
-    const z6s::SectionEntry* s_accr = in.find(z6s::kind::kAcctRange);
-    const z6s::SectionEntry* s_strr = in.find(z6s::kind::kStorRange);
-    const z6s::SectionEntry* s_code = in.find(z6s::kind::kCode);
-    const z6s::SectionEntry* s_prea = in.find(z6s::kind::kPreimAddr);
-    const z6s::SectionEntry* s_pres = in.find(z6s::kind::kPreimSlot);
-    const z6s::SectionEntry* s_hdrs = in.find(z6s::kind::kHdrs);
-    if (s_accr == nullptr || s_strr == nullptr || s_code == nullptr || s_prea == nullptr || s_pres == nullptr ||
-        s_hdrs == nullptr) {
-        return std::unexpected(Error::kBadSnapshot);
-    }
-    SortedSection prea{in.body(*s_prea), kPreaRec};
-    SortedSection pres{in.body(*s_pres), kPresRec};
+    MultiSorted prea{src->of(z6s::kind::kPreimAddr), kPreaRec};
+    MultiSorted pres{src->of(z6s::kind::kPreimSlot), kPresRec};
     if (!prea.well_formed() || !pres.well_formed()) return std::unexpected(Error::kBadSnapshot);
     rep.preimages_addr = prea.size();
     rep.preimages_slot = pres.size();
@@ -1573,9 +2188,9 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
     // ---- headers ----------------------------------------------------------
     {
         BatchTxn bt{db, opt.txn_batch_rows};
-        const auto body = in.body(*s_hdrs);
-        size_t pos = 0;
         bool saw_anchor = false;
+        for (const auto body : src->of(z6s::kind::kHdrs)) {
+        size_t pos = 0;
         while (pos < body.size()) {
             if (body.size() - pos < 12) return std::unexpected(Error::kBadSnapshot);
             const uint64_t num = z6s::get_u64_le(body.data() + pos);
@@ -1604,6 +2219,7 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
             }
             if (auto x = bt.tick(); !x) return std::unexpected(x.error());
         }
+        }
         if (!saw_anchor) return std::unexpected(Error::kBadSnapshot);
         if (auto x = bt.commit(); !x) return std::unexpected(x.error());
     }
@@ -1611,7 +2227,7 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
     // ---- code -------------------------------------------------------------
     {
         BatchTxn bt{db, opt.txn_batch_rows};
-        const auto body = in.body(*s_code);
+        for (const auto body : src->of(z6s::kind::kCode)) {
         size_t pos = 0;
         while (pos < body.size()) {
             if (body.size() - pos < 36) return std::unexpected(Error::kBadSnapshot);
@@ -1629,6 +2245,7 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
             ++rep.codes;
             rep.code_bytes += len;
             if (auto x = bt.tick(); !x) return std::unexpected(x.error());
+        }
         }
         if (auto x = bt.commit(); !x) return std::unexpected(x.error());
         log_json("{\"import\":\"code done\",\"n\":" + std::to_string(rep.codes) + "}");
@@ -1653,7 +2270,7 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
         };
         BulkTrieBuilder trie{writer, evmc::bytes32{}};
 
-        z6s::RecordCursor cur{in.body(*s_strr)};
+        ChunkCursor cur{src->of(z6s::kind::kStorRange)};
         bool have_owner = false;
         evmc::bytes32 owner{}, claimed{}, last_key{};
         evmc::address owner_addr{};
@@ -1719,7 +2336,8 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
                 check_root = h;
             }
             if (owner_done) {
-                log_json("{\"import\":\"range rejected\",\"section\":\"STRR\",\"owner\":\"0x" + hex32(owner) +
+                log_json("{\"import\":\"range rejected\",\"section\":\"STRR\",\"file\":" + std::to_string(cur.file()) +
+                         ",\"owner\":\"0x" + hex32(owner) +
                          "\",\"why\":\"a range after the one that reached the trie's end\"}");
                 return std::unexpected(Error::kBadSnapshot);
             }
@@ -1729,8 +2347,8 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
             const ProofCheck pc = allow_unproven && r->proof.empty() ? check_range(*r, check_root, true)
                                                                      : verify_range(*r, check_root, &from);
             if (!pc.ok) {
-                log_json("{\"import\":\"range rejected\",\"section\":\"STRR\",\"owner\":\"0x" + hex32(owner) +
-                         "\",\"why\":\"" + pc.why + "\"}");
+                log_json("{\"import\":\"range rejected\",\"section\":\"STRR\",\"file\":" + std::to_string(cur.file()) +
+                         ",\"owner\":\"0x" + hex32(owner) + "\",\"why\":\"" + pc.why + "\"}");
                 return std::unexpected(Error::kBadSnapshot);
             }
             ++rep.ranges_checked;
@@ -1857,7 +2475,7 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
             storage_bound = false;
         };
 
-        z6s::RecordCursor cur{in.body(*s_accr)};
+        ChunkCursor cur{src->of(z6s::kind::kAcctRange)};
         evmc::bytes32 last_key{}, from{};
         bool have_last = false, saw_complete = false;
         uint64_t accounts_no_preimage = 0;
@@ -1865,13 +2483,15 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
             auto r = decode_range(*rec, /*storage=*/false);
             if (!r) return std::unexpected(Error::kBadSnapshot);
             if (saw_complete) {
-                log_json("{\"import\":\"range rejected\",\"section\":\"ACCR\",\"why\":\"a range after the one that reached the trie's end\"}");
+                log_json("{\"import\":\"range rejected\",\"section\":\"ACCR\",\"file\":" + std::to_string(cur.file()) +
+                         ",\"why\":\"a range after the one that reached the trie's end\"}");
                 return std::unexpected(Error::kBadSnapshot);
             }
             const ProofCheck pc = allow_unproven && r->proof.empty() ? check_range(*r, hdr.state_root, true)
                                                                      : verify_range(*r, hdr.state_root, &from);
             if (!pc.ok) {
-                log_json("{\"import\":\"range rejected\",\"section\":\"ACCR\",\"why\":\"" + pc.why + "\"}");
+                log_json("{\"import\":\"range rejected\",\"section\":\"ACCR\",\"file\":" + std::to_string(cur.file()) +
+                         ",\"why\":\"" + pc.why + "\"}");
                 return std::unexpected(Error::kBadSnapshot);
             }
             ++rep.ranges_checked;

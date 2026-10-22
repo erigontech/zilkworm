@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstring>
 
 namespace zilkworm::host::z6s {
@@ -246,7 +247,7 @@ Reader::~Reader() {
 }
 
 Result<void> Reader::open(const std::filesystem::path& p) {
-    if (fd_ >= 0) return std::unexpected(Error::kDbIo);
+    if (map_ != nullptr || fd_ >= 0) return std::unexpected(Error::kDbIo);
     fd_ = ::open(p.c_str(), O_RDONLY);
     if (fd_ < 0) return std::unexpected(Error::kDbIo);
     struct stat st{};
@@ -257,6 +258,8 @@ Result<void> Reader::open(const std::filesystem::path& p) {
     void* m = ::mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
     if (m == MAP_FAILED) return std::unexpected(Error::kDbIo);
     map_ = static_cast<const uint8_t*>(m);
+    ::close(fd_);  // the mapping stays valid without it
+    fd_ = -1;
 
     const uint8_t* h = map_;
     std::memcpy(header_.magic.data(), h, 4);
@@ -316,6 +319,48 @@ std::optional<std::string> Reader::verify_all() const {
         if (!verify(e)) return std::string{e.kind_view()};
     }
     return std::nullopt;
+}
+
+bool Reader::verify_file(const std::array<uint8_t, 32>& whole) const noexcept {
+    if (map_ == nullptr) return false;
+    Sha256 all;
+    std::vector<Sha256> per(entries_.size());
+    constexpr uint64_t kStep = 1u << 20;
+    for (uint64_t pos = 0; pos < size_; pos += kStep) {
+        const uint64_t end = std::min(size_, pos + kStep);
+        all.update(map_ + pos, static_cast<size_t>(end - pos));
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const uint64_t lo = std::max(pos, entries_[i].off);
+            const uint64_t hi = std::min(end, entries_[i].off + entries_[i].len);
+            if (lo < hi) per[i].update(map_ + lo, static_cast<size_t>(hi - lo));
+        }
+    }
+    std::array<uint8_t, 32> d{};
+    all.finish(d.data());
+    bool ok = d == whole;
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        per[i].finish(d.data());
+        if (d != entries_[i].sha256) ok = false;
+    }
+    return ok;
+}
+
+Result<std::array<uint8_t, 32>> sha256_file(const std::filesystem::path& p) {
+    std::FILE* f = std::fopen(p.c_str(), "rb");
+    if (f == nullptr) return std::unexpected(Error::kDbIo);
+    std::vector<uint8_t> buf(1u << 20);
+    Sha256 h;
+    for (;;) {
+        const size_t got = std::fread(buf.data(), 1, buf.size(), f);
+        if (got != 0) h.update(buf.data(), got);
+        if (got < buf.size()) break;
+    }
+    const bool bad = std::ferror(f) != 0;
+    std::fclose(f);
+    if (bad) return std::unexpected(Error::kDbIo);
+    std::array<uint8_t, 32> out{};
+    h.finish(out.data());
+    return out;
 }
 
 // ---------------------------------------------------------------- records

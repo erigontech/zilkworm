@@ -19,11 +19,13 @@ namespace {
 void usage() {
     std::puts(
         "z6m_import --dump <prefix> --db <path> [--tmp <dir>] [--sort-buffer-mb <n>]\n"
-        "z6m_import --checkpoint <file> --db <path> [--tmp <dir>] [--sort-buffer-mb <n>] [--require-proofs]\n"
-        "           [--extent-dir <dir> [--extent-k <n>]]\n"
+        "z6m_import --checkpoint <file> | --checkpoint-dir <dir> --db <path> [--tmp <dir>]\n"
+        "           [--sort-buffer-mb <n>] [--require-proofs] [--extent-dir <dir> [--extent-k <n>]]\n"
         "\n"
         "  --dump <prefix>        reads <prefix>.acct/.stor/.code/.hdrs/.meta.json\n"
         "  --checkpoint <file>    reads a .z6s checkpoint (z6m_export --checkpoint)\n"
+        "  --checkpoint-dir <dir> reads a chunk directory through its manifest.json\n"
+        "                         (z6m_export --checkpoint-dir); every file's SHA-256 is checked\n"
         "  --db <path>            state database to create\n"
         "  --tmp <dir>            sort spill directory (default <db>.tmp)\n"
         "  --sort-buffer-mb <n>   per sorter; FOUR are live at once (default 1024)\n"
@@ -45,7 +47,7 @@ std::string hex32(const evmc::bytes32& h) { return silkworm::to_hex(silkworm::By
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string prefix, db_path, tmp, checkpoint_file, extent_dir;
+    std::string prefix, db_path, tmp, checkpoint_file, checkpoint_dir, extent_dir;
     uint64_t unwind_to = 0;
     size_t buf_mb = 1024;
     uint32_t page_size = 0;
@@ -62,6 +64,7 @@ int main(int argc, char** argv) {
         };
         if (a == "--dump") prefix = next("--dump");
         else if (a == "--checkpoint") checkpoint_file = next("--checkpoint");
+        else if (a == "--checkpoint-dir") checkpoint_dir = next("--checkpoint-dir");
         else if (a == "--db") db_path = next("--db");
         else if (a == "--tmp") tmp = next("--tmp");
         else if (a == "--sort-buffer-mb") buf_mb = std::stoul(next("--sort-buffer-mb"));
@@ -73,17 +76,18 @@ int main(int argc, char** argv) {
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown argument: %s\n", a.c_str()); return 2; }
     }
+    const bool checkpoint = !checkpoint_file.empty() || !checkpoint_dir.empty();
     if (db_path.empty()) { usage(); return 2; }
-    if (prefix.empty() && checkpoint_file.empty() && unwind_to == 0) { usage(); return 2; }
-    if (!prefix.empty() && !checkpoint_file.empty()) { usage(); return 2; }
-    if (!extent_dir.empty() && (checkpoint_file.empty() || extent_k == 0 || extent_k > 6)) { usage(); return 2; }
+    if (prefix.empty() && !checkpoint && unwind_to == 0) { usage(); return 2; }
+    if ((!prefix.empty() + !checkpoint_file.empty() + !checkpoint_dir.empty()) > 1) { usage(); return 2; }
+    if (!extent_dir.empty() && (!checkpoint || extent_k == 0 || extent_k > 6)) { usage(); return 2; }
     if (tmp.empty()) tmp = db_path + ".tmp";
 
     HostDb::Options dbo{};
     dbo.page_size = page_size;
     // A checkpoint carries every slot's preimage, so the store it builds
     // holds its storage leaves as stubs (impl/18 §18.5).
-    if (!checkpoint_file.empty()) dbo.stub_storage_leaves = true;
+    if (checkpoint) dbo.stub_storage_leaves = true;
     // The store is opened WITHOUT a region even when one is asked for: the
     // importer builds it in bulk on the side (checkpoint.hpp, ImportOptions::
     // extent_dir) and stamps the meta last; HostDb's own route would write
@@ -122,18 +126,19 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (!checkpoint_file.empty()) {
+    if (checkpoint) {
         checkpoint::ImportOptions co{};
         co.in = checkpoint_file;
+        co.in_dir = checkpoint_dir;
         co.tmp_dir = tmp;
         co.sort_buffer_bytes = buf_mb << 20;
         co.require_proofs = require_proofs;
         co.extent_dir = extent_dir;
         co.extent_k = static_cast<uint8_t>(extent_k);
-        std::printf("{\"import\":\"checkpoint\",\"in\":\"%s\",\"db\":\"%s\",\"tmp\":\"%s\",\"sort_buffer_mb\":%zu,"
-                    "\"require_proofs\":%s,\"extent_dir\":\"%s\",\"extent_k\":%u}\n",
-                    checkpoint_file.c_str(), db_path.c_str(), tmp.c_str(), buf_mb, require_proofs ? "true" : "false",
-                    extent_dir.c_str(), extent_dir.empty() ? 0u : extent_k);
+        std::printf("{\"import\":\"checkpoint\",\"in\":\"%s\",\"in_dir\":\"%s\",\"db\":\"%s\",\"tmp\":\"%s\","
+                    "\"sort_buffer_mb\":%zu,\"require_proofs\":%s,\"extent_dir\":\"%s\",\"extent_k\":%u}\n",
+                    checkpoint_file.c_str(), checkpoint_dir.c_str(), db_path.c_str(), tmp.c_str(), buf_mb,
+                    require_proofs ? "true" : "false", extent_dir.c_str(), extent_dir.empty() ? 0u : extent_k);
         std::fflush(stdout);
         auto rep = checkpoint::import_checkpoint(**db, co);
         if (!rep) {

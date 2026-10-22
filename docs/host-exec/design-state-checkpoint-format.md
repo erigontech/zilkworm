@@ -78,6 +78,34 @@ HDRS        the last 257 headers (BLOCKHASH window + the checkpoint's own)
   `state.mdbx` and the region, at a checkpointed region (impl/18 §18.5), and
   stays outside this format on purpose.
 
+- **Chunked directory.** `z6m_export --checkpoint-dir <dir> [--chunk-bytes n]`
+  writes the same six sections as a directory of one-section files --
+  `accounts-NNNN.z6s`, `storage-NNNN.z6s`, `code-NNNN.z6s`,
+  `preimages-addr-NNNN.z6s`, `preimages-slot-NNNN.z6s`, `headers-0000.z6s`,
+  `NNNN` from 0000 -- each a complete container with the single file's header
+  and its own metadata (`"chunk": {format "z6s-chunks/1", kind, index}`), plus
+  `manifest.json`: `format`, `chunk_bytes`, `meta` (the single file's metadata
+  object, `bounded` included) and `files`, one entry per file with `kind`,
+  `index`, `path`, `bytes`, whole-file `sha256`, `records`, `first_key`/`last_key`
+  (the first and last leaf or record key; null when the file holds none) and, for
+  storage, `first_owner`/`last_owner`. A file is cut before the record that would
+  take it past the budget (default 1.9 GiB, under GitHub's 2 GiB asset cap, with
+  4 KiB of slack for the trailer), never on an empty file, so a record is never
+  split and a file overshoots by at most one record; an owner's storage ranges may
+  straddle two files, which the importer never notices since its owner state lives
+  outside the record loop. The cuts are byte budgets rather than nibble prefixes
+  because the walker has no end key (a range runs until its byte budget), `PRES`
+  and `CODE` do not partition by address prefix at all, and one contract's storage
+  can exceed 2 GiB on its own. The manifest is the commit point: it is written
+  last (`.tmp`, fsync, rename), a directory that already holds one is refused
+  before anything is written, and a failed export removes the files it wrote.
+  `z6m_import --checkpoint-dir <dir>` checks the manifest's shape, names and
+  sizes first, then every file in one pass (header equal to the first file's,
+  exactly its section, chunk metadata, whole-file and section SHA-256 together),
+  the preimage files' first/last keys against their records (lookups are routed
+  by them), and account files' key order; a lone chunk handed to `--checkpoint`
+  is refused.
+
 ### Import
 
 `z6m_import --checkpoint <file>`:

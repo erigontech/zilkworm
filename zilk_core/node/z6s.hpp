@@ -196,10 +196,18 @@ class Reader {
     bool verify(const SectionEntry&) const noexcept;
     //! verify() every section; the first failing kind, or nullopt when all pass.
     std::optional<std::string> verify_all() const;
+    //! One pass over the mapping (1 MiB steps) that feeds a whole-file SHA-256
+    //! and, for the bytes inside each section's [off, off+len), that section's
+    //! hash. True only when the whole-file digest equals `whole` AND every
+    //! section's digest equals its entry's: verify_all() and a file checksum
+    //! for one read of the data, for a chunk file listed in a manifest.
+    bool verify_file(const std::array<uint8_t, 32>& whole) const noexcept;
 
     uint64_t file_size() const noexcept { return size_; }
 
   private:
+    //! The descriptor is closed once the file is mapped (the mapping outlives
+    //! it), so a hundred open Readers hold no fds.
     int fd_{-1};
     const uint8_t* map_{nullptr};
     uint64_t size_{0};
@@ -207,6 +215,11 @@ class Reader {
     std::vector<SectionEntry> entries_;
     std::string meta_;
 };
+
+//! SHA-256 of a whole file, read in 1 MiB steps. What a chunk manifest
+//! records per file: it cannot be streamed by the Writer, whose close()
+//! patches the header at offset 0 last.
+Result<std::array<uint8_t, 32>> sha256_file(const std::filesystem::path&);
 
 //! Record helpers shared by producers and consumers of section bodies.
 inline void put_u32_le(uint32_t v, uint8_t* o) noexcept {

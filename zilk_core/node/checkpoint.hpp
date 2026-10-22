@@ -125,8 +125,20 @@ ProofCheck check_range(const Range&, const evmc::bytes32& root, bool allow_unpro
 //! The reason for a rejection is in `why`, naming the leaf, depth or key.
 ProofCheck verify_range(const Range&, const evmc::bytes32& root, const evmc::bytes32* from = nullptr);
 
+//! Chunked export: files of about this many bytes, under GitHub's 2 GiB asset cap.
+constexpr uint64_t kDefaultChunkBytes = (uint64_t{19} << 30) / 10;
+
 struct ExportOptions {
+    //! Single-file export: one .z6s holding every section.
     std::filesystem::path out;
+    //! Chunked export (when non-empty, `out` is ignored): a directory of one-section
+    //! files cut at record boundaries whenever the next record would pass
+    //! `chunk_bytes` -- accounts-NNNN.z6s, storage-NNNN.z6s, code-NNNN.z6s,
+    //! preimages-addr-NNNN.z6s, preimages-slot-NNNN.z6s, headers-0000.z6s -- plus
+    //! manifest.json listing each file's kind, index, bytes, sha256, record count
+    //! and first/last key. See design-state-checkpoint-format.md §2.
+    std::filesystem::path out_dir;
+    uint64_t chunk_bytes{kDefaultChunkBytes};
     size_t range_bytes{kDefaultRangeBytes};
     //! Bounded runs: stop after this many account ranges (0 = all), and
     //! export storage only for these owners (empty = every contract). A
@@ -135,6 +147,13 @@ struct ExportOptions {
     std::vector<evmc::address> only_owners;
     bool preimages{true};
     uint32_t header_window{257};
+    //! Non-zero: open the read transaction only at a head that is a multiple
+    //! of this, polling every 250 ms until one is seen or `at_boundary_wait_s`
+    //! has passed (kNotFound). The node writes its diff files for
+    //! (k·n, (k+1)·n], so a published checkpoint sits exactly on a boundary for
+    //! the diff chain to start at it; a head is held ~12 s, so a poll catches it.
+    uint64_t at_boundary{0};
+    uint64_t at_boundary_wait_s{4 * 3600};
 };
 
 struct ExportReport {
@@ -148,6 +167,7 @@ struct ExportReport {
     uint64_t preimages_addr{0}, preimages_slot{0};
     uint64_t headers{0};
     uint64_t proof_nodes{0};
+    uint64_t files{0};  //!< chunk files written (1 for a single-file export)
     //! Owners whose walk stopped on an unresolvable row (the damaged tries of
     //! unit 18 §18.3 land here), with the position it stopped at.
     std::vector<std::pair<evmc::bytes32, std::string>> incomplete;
@@ -160,7 +180,10 @@ struct ExportReport {
 Result<ExportReport> export_checkpoint(const HostDb&, const ExportOptions&);
 
 struct ImportOptions {
+    //! Single-file checkpoint, or (when `in_dir` is set) the chunk directory
+    //! written by ExportOptions::out_dir, read through its manifest.
     std::filesystem::path in;
+    std::filesystem::path in_dir;
     std::filesystem::path tmp_dir;
     size_t sort_buffer_bytes{1ull << 30};
     size_t txn_batch_rows{2'000'000};
