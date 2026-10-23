@@ -180,7 +180,17 @@ struct ExportOptions {
     //! .tmp directory (one owner's records can run to 12 GB). Test hooks:
     //! small values on a small store exercise the reordering and the spill.
     uint64_t storage_block_ids{4096};
-    size_t storage_spill_bytes{64u << 20};
+    //! A block's output stays in memory up to this many bytes, then continues
+    //! in a spill file under the tmp dir that the writer streams back. Small,
+    //! so the walk can run far ahead of the writer (below) without memory.
+    size_t storage_spill_bytes{1u << 20};
+    //! How many blocks the workers may claim ahead of the one the writer is
+    //! on (0 = no limit). A block holding one huge contract takes a single
+    //! worker tens of minutes; with a small window the other workers run out
+    //! of claimable blocks and idle behind it (measured: 1 of 8 threads busy),
+    //! so by default they continue through the whole id space onto disk and
+    //! the writer catches up at sequential speed.
+    uint64_t storage_window_blocks{0};
 };
 
 struct ExportReport {

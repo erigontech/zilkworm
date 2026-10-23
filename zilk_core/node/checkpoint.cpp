@@ -2602,9 +2602,11 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
             slot_no_preimage += walker.slot_no_preimage;
             count = walker.ranges;
         } else {
-            // In flight at most 2N blocks (each at most storage_spill_bytes in
+            // In flight at most storage_window_blocks blocks (each at most storage_spill_bytes in
             // memory, the rest in its spill file), so the writer bounds the workers.
-            StorageBlocks blocks{next_id, opt.storage_block_ids, 2 * static_cast<uint64_t>(pool->size())};
+            const uint64_t window = opt.storage_window_blocks != 0 ? opt.storage_window_blocks
+                                                                  : std::numeric_limits<uint64_t>::max();
+            StorageBlocks blocks{next_id, opt.storage_block_ids, window};
             pool->start_walk(StoragePool::Job{&opt, &only, tmp, sort_bytes, &blocks});
             std::vector<uint8_t> payload;
             uint8_t tag = 0;
