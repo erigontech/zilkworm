@@ -131,6 +131,19 @@ emit snap ranges with proofs taken from the rows walked, storage tries by
 owner id, codes, preimages from the stubs and the owner index, 257 headers.
 One sequential pass; the same shape the extent builder consumed.
 
+Beside a running node the walk is not snapshot-consistent for the account trie: the
+rows at depth ≥ 5 live in the extent region, which the node patches in place (a seqlock,
+no MVCC), while the crown above comes from the pinned mdbx transaction, so a range stops
+where it first reaches the region ("row hash contradicts its parent"; 148,058 of 153,254
+ranges in the 2026-10-22/23 export). `z6m_export --accounts-from-flat` takes the account
+section from the flat `accounts` table instead -- keccak-sorted through the external
+sorter, each leaf's RLP rebuilt from its flat row by the stub reader's own function, cut
+into ranges at the same budget, without proofs -- and marks the header `kFlagUnproven`;
+the importer then checks each account range only for ascending keys and the recomputed
+root against the header's is their proof, while the storage ranges, walked from
+`nodes_p`, keep their proofs and are verified as before. The flat table is the only
+snapshot-consistent source for the accounts beside a running node with a region.
+
 ## 3. The diff
 
 A diff is the state change over a block range (N, M], as a `.z6s` with

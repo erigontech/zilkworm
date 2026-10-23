@@ -1460,4 +1460,181 @@ TEST_CASE("checkpoint: at_boundary takes a head on the boundary and times out of
     CHECK_FALSE(std::filesystem::exists(eo.out));
 }
 
+namespace {
+
+//! The ranges of one section of a checkpoint: a single file's section, or the
+//! chunk files of that kind in index order.
+std::vector<Range> ranges_of(const std::filesystem::path& out, const std::filesystem::path& out_dir,
+                             std::string_view kind) {
+    std::vector<std::filesystem::path> files;
+    if (out_dir.empty()) {
+        files.push_back(out);
+    } else {
+        const Manifest man{out_dir};
+        for (const auto& e : man.by_kind.at(std::string{kind})) files.push_back(out_dir / e["path"].get<std::string>());
+    }
+    std::vector<Range> out_ranges;
+    for (const auto& f : files) {
+        z6s::Reader rd;
+        REQUIRE(rd.open(f).has_value());
+        const auto* s = rd.find(kind);
+        REQUIRE(s != nullptr);
+        z6s::RecordCursor cur{rd.body(*s)};
+        while (auto rec = cur.next()) {
+            auto r = decode_range(*rec, kind == z6s::kind::kStorRange);
+            REQUIRE(r.has_value());
+            out_ranges.push_back(std::move(*r));
+        }
+        REQUIRE_FALSE(cur.truncated());
+    }
+    return out_ranges;
+}
+
+}  // namespace
+
+TEST_CASE("checkpoint: accounts from the flat table round-trip without proofs", "[node][checkpoint]") {
+    Temp t{"flat"};
+    const auto accts = make_state(300);
+    auto db1 = HostDb::open(t.dir / "one.mdbx", store_options());
+    REQUIRE(db1.has_value());
+    const auto root = populate(**db1, accts, 500);
+    size_t slots = 0;
+    std::vector<evmc::bytes32> code_hashes;
+    for (const auto& a : accts) {
+        slots += a.slots.size();
+        if (!a.code.empty()) code_hashes.push_back(kec(ByteView{a.code.data(), a.code.size()}));
+    }
+    std::sort(code_hashes.begin(), code_hashes.end(), [](const auto& a, const auto& b) { return cmp32(a, b) < 0; });
+    code_hashes.erase(std::unique(code_hashes.begin(), code_hashes.end()), code_hashes.end());
+
+    // The walked export is the oracle for the leaves: same range budget.
+    checkpoint::ExportOptions walked{};
+    walked.range_bytes = 4096;
+    checkpoint::ExportOptions eo{};
+    eo.range_bytes = 4096;
+    eo.accounts_from_flat = true;
+    std::vector<std::filesystem::path> header_files;  // every file whose header must carry the flag
+    SECTION("single file") {
+        walked.out = t.dir / "walked.z6s";
+        eo.out = t.dir / "flat.z6s";
+        header_files.push_back(eo.out);
+    }
+    SECTION("chunk directory") {
+        walked.out_dir = t.dir / "walked";
+        walked.chunk_bytes = 16 * 1024;
+        eo.out_dir = t.dir / "flat";
+        eo.chunk_bytes = 16 * 1024;
+    }
+    auto wx = export_checkpoint(**db1, walked);
+    REQUIRE(wx.has_value());
+    auto ex = export_checkpoint(**db1, eo);
+    REQUIRE(ex.has_value());
+    CHECK(ex->block_number == 500);
+    CHECK(ex->state_root == root);
+    CHECK(ex->accounts == accts.size());
+    CHECK(ex->accounts == wx->accounts);
+    CHECK(ex->account_ranges == wx->account_ranges);
+    REQUIRE(ex->account_ranges > 1);  // a lone complete range would pass verify_range unproven (the whole trie)
+    CHECK(ex->owners == wx->owners);
+    CHECK(ex->slots == wx->slots);
+    CHECK(ex->storage_ranges == wx->storage_ranges);
+    CHECK(ex->codes == code_hashes.size());
+    CHECK(ex->preimages_addr == accts.size());
+    CHECK(ex->preimages_slot == wx->preimages_slot);
+    CHECK(ex->incomplete.empty());
+    CHECK(ex->proof_nodes > 0);  // the storage ranges' proofs
+    CHECK(ex->proof_nodes < wx->proof_nodes);
+
+    if (!eo.out_dir.empty()) {
+        const Manifest man{eo.out_dir};
+        CHECK(man.doc["meta"]["options"]["accounts_from_flat"] == true);
+        CHECK(man.doc["meta"]["addr_no_preimage"] == 0);
+        for (const auto& [kind, files] : man.by_kind) {
+            for (const auto& e : files) header_files.push_back(eo.out_dir / e["path"].get<std::string>());
+        }
+        CHECK(header_files.size() == ex->files);
+    }
+    for (const auto& f : header_files) {
+        z6s::Reader rd;
+        REQUIRE(rd.open(f).has_value());
+        CHECK((rd.header().flags & z6s::kFlagUnproven) != 0);
+        CHECK(rd.header().state_root == root);
+        if (eo.out_dir.empty()) {
+            const auto meta = nlohmann::json::parse(rd.metadata());
+            CHECK(meta["options"]["accounts_from_flat"] == true);
+            CHECK(meta["addr_no_preimage"] == 0);
+            CHECK(meta["bounded"] == false);
+        }
+    }
+
+    // Leaf by leaf against the walk: the same keys, the same RLP bytes, the
+    // same cuts; no proof; complete only on the last range.
+    {
+        const auto flat = ranges_of(eo.out, eo.out_dir, z6s::kind::kAcctRange);
+        const auto walk = ranges_of(walked.out, walked.out_dir, z6s::kind::kAcctRange);
+        REQUIRE(flat.size() == walk.size());
+        REQUIRE(flat.size() == ex->account_ranges);
+        size_t leaves = 0;
+        for (size_t i = 0; i < flat.size(); ++i) {
+            CHECK(flat[i].proof.empty());
+            CHECK_FALSE(walk[i].proof.empty());
+            CHECK(flat[i].complete == (i + 1 == flat.size()));
+            CHECK(flat[i].complete == walk[i].complete);
+            CHECK(evmc::is_zero(flat[i].owner));
+            REQUIRE(flat[i].leaves.size() == walk[i].leaves.size());
+            for (size_t j = 0; j < flat[i].leaves.size(); ++j) {
+                CHECK(flat[i].leaves[j].key == walk[i].leaves[j].key);
+                CHECK(flat[i].leaves[j].rlp == walk[i].leaves[j].rlp);
+            }
+            leaves += flat[i].leaves.size();
+        }
+        CHECK(leaves == accts.size());
+        // Storage ranges keep their proofs.
+        const auto stor = ranges_of(eo.out, eo.out_dir, z6s::kind::kStorRange);
+        CHECK(stor.size() == ex->storage_ranges);
+        for (const auto& r : stor) {
+            CHECK_FALSE(r.proof.empty());
+            CHECK_FALSE(r.leaves.empty());
+        }
+    }
+
+    // The default import accepts the file and the store is the walked one, row for row.
+    {
+        auto db2 = HostDb::open(t.dir / "two.mdbx", store_options());
+        REQUIRE(db2.has_value());
+        checkpoint::ImportOptions io{};
+        io.in = eo.out;
+        io.in_dir = eo.out_dir;
+        io.tmp_dir = t.dir / "tmp";
+        io.sort_buffer_bytes = 16 * 1024;
+        io.txn_batch_rows = 64;
+        auto im = import_checkpoint(**db2, io);
+        REQUIRE(im.has_value());
+        CHECK(im->root_ok);
+        CHECK(im->computed_root == root);
+        CHECK(im->accounts == accts.size());
+        CHECK(im->slots == slots);
+        CHECK(im->codes == code_hashes.size());
+        CHECK(im->ranges_checked == ex->account_ranges + ex->storage_ranges);
+        expect_identical(**db1, **db2, accts, root, slots, code_hashes, im->node_rows);
+    }
+    // require_proofs refuses it: the first account range carries no proof.
+    {
+        auto db3 = HostDb::open(t.dir / "three.mdbx", store_options());
+        REQUIRE(db3.has_value());
+        checkpoint::ImportOptions io{};
+        io.in = eo.out;
+        io.in_dir = eo.out_dir;
+        io.tmp_dir = t.dir / "tmp3";
+        io.require_proofs = true;
+        auto im = import_checkpoint(**db3, io);
+        REQUIRE_FALSE(im.has_value());
+        CHECK(im.error() == Error::kBadSnapshot);
+        // Refused at the account section, after CODE and HDRS went in; no head.
+        auto t3 = (*db3)->begin_read();
+        REQUIRE(t3.has_value());
+        CHECK((*db3)->get_meta(*t3).head == 0);
+    }
+}
+
 #endif  // HOST_EXEC

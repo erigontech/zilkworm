@@ -1685,6 +1685,7 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
     hdr.block_hash = m.head_hash;
     hdr.state_root = m.state_root;
     if (!opt.preimages) hdr.flags |= z6s::kFlagNoPreimages;
+    if (opt.accounts_from_flat) hdr.flags |= z6s::kFlagUnproven;  // fixed here: every chunk file carries this header
     {
         // The head header is the anchor: its hash and root must be what the
         // meta claims, or the file would claim a state against the wrong block.
@@ -1777,56 +1778,171 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
     {
         SectionOut out = section(z6s::kind::kAcctRange);
         if (auto r = out.begin(); !r) return std::unexpected(r.error());
-        LeafSink sink = [&](const Leaf& l, ByteView stub) {
-            ::zilkworm::Account acc{};
-            if (decode_trie_account(ByteView{l.rlp.data(), l.rlp.size()}, acc)) {
-                evmc::bytes32 ch{};
-                std::memcpy(ch.bytes, acc.code_hash, 32);
-                if (ch != ::silkworm::kEmptyHash && !evmc::is_zero(ch) && !codes.add(ch.bytes)) sort_failed = true;
-            }
-            if (!opt.preimages) return;
-            uint8_t pr[kPreaRec];
-            std::memcpy(pr, l.key.bytes, 32);
-            if (stub.size() == 21 && stub[0] == kStubAccount) {
-                std::memcpy(pr + 32, stub.data() + 1, 20);
-            } else if (const auto a = db.get_owner(*txn, l.key)) {
-                std::memcpy(pr + 32, a->bytes, 20);  // a full leaf, but a contract the index knows
-            } else {
-                ++addr_no_preimage;
-                return;
-            }
-            if (!prea.add(pr)) sort_failed = true;
-            ++rep.preimages_addr;
-        };
-        evmc::bytes32 from{};
         uint64_t count = 0;
-        for (;;) {
-            WalkResult wr = walk_range(db, *txn, evmc::bytes32{}, m.state_root, from, opt.range_bytes, &sink);
+        if (opt.accounts_from_flat) {
+            // The account section from the flat table (ExportOptions). The
+            // table is in address order; an external sort puts it in keccak
+            // order, which is the trie's leaf order, and each leaf's RLP is
+            // rebuilt from its flat row by synth_account_leaf -- the function
+            // a stub read rebuilds it with, so the bytes are the trie's own
+            // (AccountRow carries the storage root; nothing is looked up). The
+            // ranges are cut at the walker's budget and carry no proof: the
+            // importer's recomputed root is their check.
+            log_json("{\"export\":\"accounts from flat\",\"why\":\"extent region is patched in place; unproven ranges\"}");
+            // keccak(addr) ‖ addr ‖ nonce (u64 le) ‖ balance (be) ‖ code_hash ‖ storage_root; the
+            // first 52 bytes are a PREA record.
+            constexpr size_t kFlatLeafRec = 32 + 20 + 8 + 32 + 32 + 32;
+            static_assert(kFlatLeafRec >= kPreaRec);
+            ExternalSorter flat{tmp / "flat", kFlatLeafRec, 32, sort_bytes};
+            uint64_t scanned = 0;
+            auto scan = db.for_each_account(*txn, [&](const evmc::address& a, const AccountRow& row) {
+                uint8_t fr[kFlatLeafRec];
+                const auto hashed = keccak_of(ByteView{a.bytes, 20});
+                std::memcpy(fr, hashed.bytes, 32);
+                std::memcpy(fr + 32, a.bytes, 20);
+                z6s::put_u64_le(row.nonce, fr + 52);
+                intx::be::store(*reinterpret_cast<uint8_t(*)[32]>(fr + 60), row.balance);
+                std::memcpy(fr + 92, row.code_hash.bytes, 32);
+                std::memcpy(fr + 124, row.storage_root.bytes, 32);
+                if (!flat.add(fr)) {
+                    sort_failed = true;
+                    return false;
+                }
+                ++scanned;
+                return true;
+            });
+            if (!scan) return std::unexpected(scan.error());
             if (sort_failed) return std::unexpected(Error::kDbIo);
-            Range& r = wr.range;
-            if (!r.leaves.empty() || (count == 0 && r.complete)) {
+            log_json("{\"export\":\"accounts scanned\",\"n\":" + std::to_string(scanned) +
+                     ",\"sort_runs\":" + std::to_string(flat.runs()) + "}");
+
+            // A range is closed after the leaf that reaches the budget, as the
+            // walker closes it, but whether it is the last one is known only
+            // when the next leaf arrives or the stream ends: so a full range
+            // is held, flushed incomplete by the next leaf, or complete at the
+            // end. An empty table gives one empty complete range, as the walk does.
+            Range cur{}, held{};
+            size_t bytes = 0;
+            std::optional<Error> failed;
+            auto flush = [&](Range& r, bool complete) {
+                r.complete = complete;
                 rec.clear();
                 encode_range(r, rec);
                 const evmc::bytes32* first = r.leaves.empty() ? nullptr : &r.leaves.front().key;
                 const evmc::bytes32* last = r.leaves.empty() ? nullptr : &r.leaves.back().key;
-                if (auto x = out.put_record(rec, first, last, nullptr); !x) return std::unexpected(x.error());
+                if (auto x = out.put_record(rec, first, last, nullptr); !x) {
+                    failed = x.error();
+                    return;
+                }
                 ++count;
                 rep.accounts += r.leaves.size();
-                rep.proof_nodes += r.proof.size();
+                r.leaves.clear();
+            };
+            auto r1 = flat.merge([&](const uint8_t* p) {
+                if (failed) return;
+                if (!held.leaves.empty()) {
+                    flush(held, false);
+                    if (failed) return;
+                }
+                // Bounded (max_account_ranges): the leaves past the last range are skipped.
+                if (opt.max_account_ranges != 0 && count >= opt.max_account_ranges) return;
+                AccountRow row{};
+                row.nonce = z6s::get_u64_le(p + 52);
+                row.balance = intx::be::load<intx::uint256>(*reinterpret_cast<const uint8_t(*)[32]>(p + 60));
+                std::memcpy(row.code_hash.bytes, p + 92, 32);
+                std::memcpy(row.storage_root.bytes, p + 124, 32);
+                Leaf l{};
+                std::memcpy(l.key.bytes, p, 32);
+                uint8_t buf[kLeafRlpMax];
+                const size_t n = synth_account_leaf(l.key, 0, row, buf);
+                LeafView lv{};
+                if (!parse_leaf(ByteView{buf, n}, lv)) {
+                    failed = Error::kBadSnapshot;
+                    return;
+                }
+                l.rlp.assign(lv.value.begin(), lv.value.end());
+                // What the walker's sink does per leaf: the code hash and the preimage.
+                if (row.code_hash != ::silkworm::kEmptyHash && !evmc::is_zero(row.code_hash) &&
+                    !codes.add(row.code_hash.bytes)) {
+                    failed = Error::kDbIo;
+                    return;
+                }
+                if (opt.preimages) {
+                    if (!prea.add(p)) {  // keccak ‖ addr: the record's first kPreaRec bytes
+                        failed = Error::kDbIo;
+                        return;
+                    }
+                    ++rep.preimages_addr;
+                }
+                bytes += 32 + 2 + l.rlp.size();
+                cur.leaves.push_back(std::move(l));
+                if (bytes >= opt.range_bytes) {
+                    held = std::move(cur);
+                    cur = Range{};
+                    bytes = 0;
+                }
+            });
+            if (!r1) return std::unexpected(r1.error());
+            if (failed) return std::unexpected(*failed);
+            if (opt.max_account_ranges == 0 || count < opt.max_account_ranges) {
+                flush(held.leaves.empty() ? cur : held, true);
+                if (failed) return std::unexpected(*failed);
             }
-            txn->reset_scratch();  // the range copied everything it needs
-            if (r.complete) break;
-            if (wr.stopped) {
-                rep.incomplete.emplace_back(evmc::bytes32{}, r.stopped_at);
-                log_json("{\"export\":\"account walk stopped\",\"at\":\"" + r.stopped_at + "\"}");
-                // Resume past the unreachable subtree: the trie is exported
-                // as it is, and the importer's root check says the rest.
-                if (!key_after_prefix({wr.stop_path.data(), wr.stop_len}, from)) break;
-            } else {
-                from = r.leaves.back().key;
-                if (!next_key(from)) break;
+        } else {
+            if (db.extent_region() != nullptr) {
+                log_json("{\"export\":\"warning\",\"why\":\"account trie rows below extent_k live in the region and "
+                         "are not snapshot-isolated beside a running node; use --accounts-from-flat\"}");
             }
-            if (opt.max_account_ranges != 0 && count >= opt.max_account_ranges) break;
+            LeafSink sink = [&](const Leaf& l, ByteView stub) {
+                ::zilkworm::Account acc{};
+                if (decode_trie_account(ByteView{l.rlp.data(), l.rlp.size()}, acc)) {
+                    evmc::bytes32 ch{};
+                    std::memcpy(ch.bytes, acc.code_hash, 32);
+                    if (ch != ::silkworm::kEmptyHash && !evmc::is_zero(ch) && !codes.add(ch.bytes)) sort_failed = true;
+                }
+                if (!opt.preimages) return;
+                uint8_t pr[kPreaRec];
+                std::memcpy(pr, l.key.bytes, 32);
+                if (stub.size() == 21 && stub[0] == kStubAccount) {
+                    std::memcpy(pr + 32, stub.data() + 1, 20);
+                } else if (const auto a = db.get_owner(*txn, l.key)) {
+                    std::memcpy(pr + 32, a->bytes, 20);  // a full leaf, but a contract the index knows
+                } else {
+                    ++addr_no_preimage;
+                    return;
+                }
+                if (!prea.add(pr)) sort_failed = true;
+                ++rep.preimages_addr;
+            };
+            evmc::bytes32 from{};
+            for (;;) {
+                WalkResult wr = walk_range(db, *txn, evmc::bytes32{}, m.state_root, from, opt.range_bytes, &sink);
+                if (sort_failed) return std::unexpected(Error::kDbIo);
+                Range& r = wr.range;
+                if (!r.leaves.empty() || (count == 0 && r.complete)) {
+                    rec.clear();
+                    encode_range(r, rec);
+                    const evmc::bytes32* first = r.leaves.empty() ? nullptr : &r.leaves.front().key;
+                    const evmc::bytes32* last = r.leaves.empty() ? nullptr : &r.leaves.back().key;
+                    if (auto x = out.put_record(rec, first, last, nullptr); !x) return std::unexpected(x.error());
+                    ++count;
+                    rep.accounts += r.leaves.size();
+                    rep.proof_nodes += r.proof.size();
+                }
+                txn->reset_scratch();  // the range copied everything it needs
+                if (r.complete) break;
+                if (wr.stopped) {
+                    rep.incomplete.emplace_back(evmc::bytes32{}, r.stopped_at);
+                    log_json("{\"export\":\"account walk stopped\",\"at\":\"" + r.stopped_at + "\"}");
+                    // Resume past the unreachable subtree: the trie is exported
+                    // as it is, and the importer's root check says the rest.
+                    if (!key_after_prefix({wr.stop_path.data(), wr.stop_len}, from)) break;
+                } else {
+                    from = r.leaves.back().key;
+                    if (!next_key(from)) break;
+                }
+                if (opt.max_account_ranges != 0 && count >= opt.max_account_ranges) break;
+            }
         }
         rep.account_ranges = count;
         if (auto r = out.end(count); !r) return std::unexpected(r.error());
@@ -2063,6 +2179,7 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
         o["preimages"] = opt.preimages;
         o["header_window"] = opt.header_window;
         o["at_boundary"] = opt.at_boundary;
+        o["accounts_from_flat"] = opt.accounts_from_flat;
         j["options"] = o;
     }
     j["accounts"] = rep.accounts;

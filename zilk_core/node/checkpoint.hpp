@@ -154,6 +154,19 @@ struct ExportOptions {
     //! the diff chain to start at it; a head is held ~12 s, so a poll catches it.
     uint64_t at_boundary{0};
     uint64_t at_boundary_wait_s{4 * 3600};
+    //! The account ranges from the flat `accounts` table -- keccak-sorted
+    //! through the external sorter, each leaf's RLP rebuilt exactly as a stub
+    //! read rebuilds it (leaf_stub.hpp synth_account_leaf) -- instead of the
+    //! trie walk, and without proofs: the header carries z6s::kFlagUnproven
+    //! and the importer verifies the account section by its recomputed root
+    //! alone (check_range per range, verify_range for the storage ranges,
+    //! which keep their proofs). The only snapshot-consistent source beside a
+    //! running node whose account trie has an extent region
+    //! (extent_store.hpp): the region is patched in place, not MVCC, so a
+    //! pinned read transaction sees the crown of one block over the region of
+    //! another and the walk stops at depth extent_k with "row hash
+    //! contradicts its parent".
+    bool accounts_from_flat{false};
 };
 
 struct ExportReport {

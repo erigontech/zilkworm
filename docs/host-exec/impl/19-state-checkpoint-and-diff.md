@@ -158,6 +158,37 @@ start at it -- polling every 250 ms (a head is held ~12 s) up to
 `ExportOptions::at_boundary_wait_s` (4 h; then `kNotFound`), with one
 `{"export":"waiting for boundary",...}` line.
 
+**Accounts from the flat table** (`--accounts-from-flat`,
+`ExportOptions::accounts_from_flat`). The walk reads the account trie under one pinned
+mdbx read transaction, but the rows at depth ≥ `extent_k` (5) live in the extent region
+(impl/18 §18.5, `extent_store.hpp`), which the node patches in place under a seqlock: no
+MVCC, so beside a running node the walk's parents (depth < 5, from the snapshot)
+contradict the region's current rows. The full export of 2026-10-22/23 stopped 148,058
+of its 153,254 account ranges with "row hash contradicts its parent at
+accounts/<exactly 5 nibbles>" (the walker's `read_row` check) and its account chunks
+were incomplete; the storage tries, wholly in `nodes_p`, walked fine. With the flag the
+account section comes from the flat `accounts` table instead: `for_each_account`
+pushes `keccak(addr) ‖ addr ‖ nonce ‖ balance ‖ code_hash ‖ storage_root` (156 B) into
+an external sorter keyed by the keccak (~92 GB of spill for mainnet's 591 M rows, beside
+the output), and the merge rebuilds every leaf with `synth_account_leaf` -- the function
+a stub read rebuilds it with, so the bytes are the trie's own (`AccountRow` carries the
+storage root: one pass, no join) -- cuts ranges at `range_bytes` as the walker does (a
+full range is held until the next leaf or the end of the stream says whether it is the
+last; `complete` only on the last; an empty table gives one empty complete range),
+writes the preimage from the same record (`addr_no_preimage` is 0 by construction) and
+the code hash into their sorters, and logs `{"export":"accounts from flat",...}`. The
+ranges carry no proof: the header carries `kFlagUnproven` from `Writer::open` on
+(every chunk file's header, the storage files' included, must equal file 0's), the
+metadata's `options.accounts_from_flat` is true, and the importer -- `allow_unproven =
+!require_proofs && (flags & kFlagUnproven)`, per range `proof.empty() ? check_range :
+verify_range` -- runs `check_range` on each account range (ascending keys, nothing
+more) and `verify_range` on the storage ranges, which keep their proofs and are still
+reconstructed; the recomputed account root against the header's is the only proof for
+the accounts. `z6m_import`'s default (`require_proofs` false) accepts the file;
+`require_proofs` refuses it at the first account range ("range carries no proof").
+Without the flag, an export of a store opened with an extent region logs
+`{"export":"warning",...}` before the walk.
+
 ### Import
 
 `z6m_import --db <new path> --checkpoint <file> [--tmp <dir>] [--sort-buffer-mb n]
@@ -453,7 +484,10 @@ that its pull crossed a re-pin. The lease is short on purpose: a pinned reader n
 blocks the writer (MVCC) but stops mdbx reclaiming freed pages, and §18.6 measured what
 that costs this store (349 → 432 GB on disk under the audits' readers). After every job
 the transaction's scratch arena is reset, or a 45 k-range pull would carry the whole
-account table in synthesized stub leaves.
+account table in synthesized stub leaves. The pinned reader has the walk's hazard
+(§19.2, "Accounts from the flat table") for the account ranges that reach the extent
+region: the rows at depth ≥ `extent_k` are patched in place beside the pin, so a deep
+page's rows can contradict the parents the pin saw; not addressed in this round.
 
 **Preimages over HTTP.** `kind=addr` and `kind=slot` page a trie's stubs in keccak
 order with `preimage_walk.cpp`: the same filtered in-order descent as `read_range`, one
@@ -615,6 +649,19 @@ envelope's block (`u64` first) was the pinned head, 26,239,954, two blocks past 
 `/checkpoint` reply that preceded it, which is the re-pin the envelope exists to show.
 A full checkpoint of mainnet at this rate (591 M account rows, 2.27 B storage rows)
 is on the order of a day of walking and ~280 GB; it was not run.
+
+**Finding (2026-10-22/23): the full export's account walk beside the running node.**
+Run read-only with `--extent-dir` against the live store, `--checkpoint-dir`, 512 KB
+ranges. The account walk produced 366,552,293 leaves in 153,254 ranges, 20 chunk files,
+38 GB, in about 8.5 h at the cold rate (~12 k leaves/s) before it was stopped --
+and 148,058 of the 153,254 ranges had ended with "row hash contradicts its parent at
+accounts/<exactly 5 nibbles>", the position where the walk crosses from the `nodes_p`
+crown (the pinned snapshot) into the extent region (patched in place, the node's current
+rows): every such range stopped at its first region row, and the account chunks were
+incomplete. The storage tries, wholly in `nodes_p`, walked without a stop. The fix is
+`--accounts-from-flat` (§19.2): the account section from the flat table, keccak-sorted,
+unproven, the importer's recomputed root its check; the storage ranges keep their
+proofs.
 
 ## 19.7 Reconcile
 
