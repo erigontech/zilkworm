@@ -1637,4 +1637,177 @@ TEST_CASE("checkpoint: accounts from the flat table round-trip without proofs", 
     }
 }
 
+namespace {
+
+//! One section's bytes across a checkpoint: a single file's section body, or
+//! the chunk files of that kind concatenated in index order, with each file's
+//! record count (the cuts must match too).
+struct SectionBytes {
+    std::vector<uint8_t> body;
+    std::vector<uint64_t> counts;
+};
+
+SectionBytes section_bytes(const std::filesystem::path& out, const std::filesystem::path& out_dir,
+                           std::string_view kind) {
+    std::vector<std::filesystem::path> files;
+    if (out_dir.empty()) {
+        files.push_back(out);
+    } else {
+        const Manifest man{out_dir};
+        for (const auto& e : man.by_kind.at(std::string{kind})) files.push_back(out_dir / e["path"].get<std::string>());
+    }
+    SectionBytes sb;
+    for (const auto& f : files) {
+        z6s::Reader rd;
+        REQUIRE(rd.open(f).has_value());
+        const auto* sec = rd.find(kind);
+        REQUIRE(sec != nullptr);
+        const auto body = rd.body(*sec);
+        sb.body.insert(sb.body.end(), body.begin(), body.end());
+        sb.counts.push_back(sec->count);
+    }
+    return sb;
+}
+
+}  // namespace
+
+TEST_CASE("checkpoint: the parallel storage walk writes the same bytes as one thread", "[node][checkpoint]") {
+    Temp t{"parallel"};
+    const auto accts = make_state(300);  // ~77 contracts: with 3 ids per block, ~26 blocks over 4 workers
+    auto db1 = HostDb::open(t.dir / "one.mdbx", store_options());
+    REQUIRE(db1.has_value());
+    const auto root = populate(**db1, accts, 500);
+
+    checkpoint::ExportOptions one{}, four{};
+    one.range_bytes = four.range_bytes = 4096;
+    one.storage_threads = 1;
+    four.storage_threads = 4;
+    four.storage_block_ids = 3;
+    SECTION("single file") {
+        one.out = t.dir / "one.z6s";
+        four.out = t.dir / "four.z6s";
+    }
+    SECTION("chunk directory, blocks straddling chunk files, blocks spilled to disk") {
+        one.out_dir = t.dir / "one";
+        four.out_dir = t.dir / "four";
+        one.chunk_bytes = four.chunk_bytes = 16 * 1024;
+        four.storage_spill_bytes = 4096;  // every block with more than a range or so goes through its spill file
+    }
+    auto ex1 = export_checkpoint(**db1, one);
+    REQUIRE(ex1.has_value());
+    auto ex4 = export_checkpoint(**db1, four);
+    REQUIRE(ex4.has_value());
+    CHECK(ex4->owners == ex1->owners);
+    CHECK(ex4->slots == ex1->slots);
+    CHECK(ex4->storage_ranges == ex1->storage_ranges);
+    CHECK(ex4->proof_nodes == ex1->proof_nodes);
+    CHECK(ex4->preimages_slot == ex1->preimages_slot);
+    CHECK(ex4->preimages_slot > 0);
+    CHECK(ex4->files == ex1->files);
+    CHECK(ex4->incomplete.empty());
+    CHECK(ex1->incomplete.empty());
+    CHECK(ex1->storage_ranges > ex1->owners);
+
+    for (const auto kind : {z6s::kind::kStorRange, z6s::kind::kPreimSlot}) {
+        const auto a = section_bytes(one.out, one.out_dir, kind);
+        const auto b = section_bytes(four.out, four.out_dir, kind);
+        CHECK_FALSE(a.body.empty());
+        CHECK(a.counts == b.counts);
+        CHECK(a.body == b.body);
+    }
+    if (!one.out_dir.empty()) {
+        const Manifest m1{one.out_dir}, m4{four.out_dir};
+        CHECK(m1.by_kind.at("STRR").size() > 2);
+        CHECK(m4.by_kind.at("STRR").size() == m1.by_kind.at("STRR").size());
+        CHECK(m4.doc["meta"]["options"]["storage_threads"] == 4);
+    }
+
+    // The parallel file imports to the same store as any other.
+    size_t slots = 0;
+    std::vector<evmc::bytes32> code_hashes;
+    for (const auto& a : accts) {
+        slots += a.slots.size();
+        if (!a.code.empty()) code_hashes.push_back(kec(ByteView{a.code.data(), a.code.size()}));
+    }
+    std::sort(code_hashes.begin(), code_hashes.end(), [](const auto& a, const auto& b) { return cmp32(a, b) < 0; });
+    code_hashes.erase(std::unique(code_hashes.begin(), code_hashes.end()), code_hashes.end());
+    auto db2 = HostDb::open(t.dir / "two.mdbx", store_options());
+    REQUIRE(db2.has_value());
+    checkpoint::ImportOptions io{};
+    io.in = four.out;
+    io.in_dir = four.out_dir;
+    io.tmp_dir = t.dir / "tmp";
+    io.sort_buffer_bytes = 16 * 1024;
+    io.txn_batch_rows = 64;
+    auto im = import_checkpoint(**db2, io);
+    REQUIRE(im.has_value());
+    CHECK(im->root_ok);
+    CHECK(im->computed_root == root);
+    CHECK(im->slots == slots);
+    CHECK(im->ranges_checked == ex4->account_ranges + ex4->storage_ranges);
+    expect_identical(**db1, **db2, accts, root, slots, code_hashes, im->node_rows);
+}
+
+TEST_CASE("checkpoint: the parallel storage walk reports an unresolvable row as one thread does",
+          "[node][checkpoint]") {
+    Temp t{"parallel_stop"};
+    const auto accts = make_state(60);  // 17 contracts: 6 blocks of 3 ids over 4 workers
+    auto db1 = HostDb::open(t.dir / "one.mdbx", store_options());
+    REQUIRE(db1.has_value());
+    populate(**db1, accts, 500);
+    // The 400-slot contract loses the row under nibble 3 of its root: the
+    // walk stops there ("row missing"), resumes above the subtree, and the
+    // owner is reported incomplete.
+    evmc::address big{};
+    big.bytes[19] = 0xb1;
+    const auto big_owner = kec(ByteView{big.bytes, 20});
+    {
+        auto wt = (*db1)->begin_write();
+        REQUIRE(wt.has_value());
+        const uint8_t path[1] = {0x3};
+        REQUIRE((*db1)->get_node_row_raw(*wt, big_owner, path).has_value());
+        REQUIRE((*db1)->del_node_at(*wt, big_owner, path).has_value());
+        REQUIRE(wt->commit().has_value());
+    }
+
+    checkpoint::ExportOptions one{}, four{};
+    one.range_bytes = four.range_bytes = 4096;
+    one.out = t.dir / "one.z6s";
+    four.out = t.dir / "four.z6s";
+    one.storage_threads = 1;
+    four.storage_threads = 4;
+    four.storage_block_ids = 3;
+    four.storage_spill_bytes = 1;  // every block spilled
+    auto ex1 = export_checkpoint(**db1, one);
+    REQUIRE(ex1.has_value());
+    auto ex4 = export_checkpoint(**db1, four);
+    REQUIRE(ex4.has_value());
+    CHECK_FALSE(std::filesystem::exists(four.out.string() + ".tmp"));  // the spill files went with the .tmp
+    REQUIRE(ex1->incomplete.size() == 1);
+    REQUIRE(ex4->incomplete.size() == 1);
+    CHECK(ex1->incomplete[0].first == big_owner);
+    CHECK(ex4->incomplete[0] == ex1->incomplete[0]);
+    CHECK(ex1->incomplete[0].second.find("row missing") != std::string::npos);
+    CHECK(ex4->slots == ex1->slots);
+    CHECK(ex4->storage_ranges == ex1->storage_ranges);
+    CHECK(ex4->preimages_slot == ex1->preimages_slot);
+    for (const auto kind : {z6s::kind::kStorRange, z6s::kind::kPreimSlot}) {
+        const auto a = section_bytes(one.out, {}, kind);
+        const auto b = section_bytes(four.out, {}, kind);
+        CHECK_FALSE(a.body.empty());
+        CHECK(a.body == b.body);
+    }
+    // The damaged owner's ranges: one ended at the stop, the walk went on past it.
+    const auto stor = ranges_of(one.out, {}, z6s::kind::kStorRange);
+    size_t big_ranges = 0, big_incomplete = 0;
+    for (const auto& r : stor) {
+        if (r.owner != big_owner) continue;
+        ++big_ranges;
+        big_incomplete += !r.complete;
+    }
+    CHECK(big_ranges > 1);
+    CHECK(big_incomplete >= 1);
+    CHECK(stor.back().complete);
+}
+
 #endif  // HOST_EXEC

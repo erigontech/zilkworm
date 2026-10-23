@@ -158,6 +158,48 @@ start at it -- polling every 250 ms (a head is held ~12 s) up to
 `ExportOptions::at_boundary_wait_s` (4 h; then `kNotFound`), with one
 `{"export":"waiting for boundary",...}` line.
 
+**The parallel storage walk** (`--storage-threads n`, `ExportOptions::storage_threads`; 0
+= half the cores capped at 8, 1 = the single-threaded walk). One thread walking the
+storage tries is bound by the latency of its dependent reads, not by the NVMe (§19.6), so
+N worker threads walk the owners in parallel. *The snapshot rule:* inside the same
+attempt that opens the main read transaction (the `at_boundary` loop), every worker
+begins its own read transaction on its own thread (mdbx binds a transaction to the thread
+that began it, so the pool runs begin/read/abort on the worker; a start barrier
+sequences the phases) and reports the head and the mdbx txnid it sees; unless all N+1
+agree -- the same head, the same txnid, on the boundary when one is asked for -- every
+transaction is dropped and the attempt repeats after 250 ms (one `{"export":"snapshot
+moved while opening the workers; retrying"}` line). That check is the correctness
+guarantee; the workers' transactions then stay pinned through the account section.
+*Blocks:* the work unit is the owner; ids are handed out in blocks of
+`storage_block_ids` (4,096) from a counter, and a worker walks its block in id order
+with exactly the single thread's per-owner logic (`StorageWalker::walk_owner`: the
+`--only-owner` filter, gone and empty-root accounts skipped, the `from` chain, the
+unresolvable-row stop and `key_after_prefix` resume, the missing-preimage resolution
+through `storage_of`), on its own transaction (`reset_scratch` per range), so an owner's
+ranges stay contiguous. *Writer order:* a block's output is a stream of entries (`tag ‖
+len ‖ owner ‖ first ‖ last ‖ range record`, or a stop entry with the owner id and the
+reason); the main thread is the writer, consuming blocks strictly in index order through
+a reorder buffer (`StorageBlocks`) into the one `SectionOut`, which also emits the
+`storage walk stopped` lines and `incomplete` entries in id order; a worker may claim
+block k only while k < next-to-write + 2N, so a fast worker cannot run away from a slow
+block (USDT alone is one owner). *Spill rule:* a block past `storage_spill_bytes`
+(64 MiB) in memory continues in `<tmp>/blk-<k>.strr`, which the writer streams back and
+deletes with the block; in-flight memory is thus at most 2N × 64 MiB. *PRES:* each worker
+owns its own `ExternalSorter` (128 MiB each) for the slot preimages; after its last block
+it merges that sorter into `<tmp>/pres-run-<i>.bin`, and the section is one k-way heap
+merge over the N runs (`merge_sorted_runs`) with the existing dedup by slot hash --
+the same ascending stream the single sorter yields, since equal keys carry equal
+payloads. Counters (`owners`, `slots`, `storage_ranges`, `proof_nodes`,
+`slot_no_preimage`) accumulate per worker and are summed; any error in a worker or the
+writer sets an abort flag every wait wakes on, the first error is the export's, and the
+pool joins before the function returns. The phase logs `{"export":"storage
+walk","threads":N,"owners":M}` first and the usual `{"export":"storage",...}` line last;
+`options.storage_threads` is in the metadata. With `storage_threads` 1 nothing of this
+runs: the main thread walks the ids itself through the same `walk_owner`, and the test
+("the parallel storage walk writes the same bytes as one thread") holds the STRR and PRES
+section bodies of 1 and 4 threads byte-identical, single file and 16 KiB chunks alike,
+spills included, and the `incomplete` report identical over a deleted storage row.
+
 **Accounts from the flat table** (`--accounts-from-flat`,
 `ExportOptions::accounts_from_flat`). The walk reads the account trie under one pinned
 mdbx read transaction, but the rows at depth ≥ `extent_k` (5) live in the extent region
@@ -662,6 +704,17 @@ incomplete. The storage tries, wholly in `nodes_p`, walked without a stop. The f
 `--accounts-from-flat` (§19.2): the account section from the flat table, keccak-sorted,
 unproven, the importer's recomputed root its check; the storage ranges keep their
 proofs.
+
+**The storage walk, one thread (2026-10-23, the same store, beside the running node).**
+The STRR phase of the full export (owner ids in order, each a handful of dependent cold
+page reads) ran at 14 % of one core, 33 MB/s from the NVMe with IO pressure under 10 %,
+~1,700 small owners/s and ~5 MB/s of STRR output -- about 6 h for mainnet's owners. The
+big tries walk at 90-125 k slots/s: USDC, 18.2 M slots, 205 s with `--read-ahead`;
+WETH, 7.2 M slots, 58 s without. Readahead is no lever (the reads are dependent, not
+sequential; measured, no gain); one thread simply cannot issue reads fast enough for
+the drive, which has headroom. Hence `--storage-threads` (§19.2).
+
+parallel: <to be measured>
 
 ## 19.7 Reconcile
 

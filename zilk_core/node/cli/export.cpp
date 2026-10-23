@@ -22,7 +22,7 @@ void usage() {
         "z6m_export --db <path> --checkpoint <file> | --checkpoint-dir <dir> [--chunk-bytes <n>]\n"
         "           [--range-bytes <n>] [--max-account-ranges <n>] [--only-owner <addr>]...\n"
         "           [--no-preimages] [--at-boundary <n> [--at-boundary-wait <seconds>]] [--read-ahead]\n"
-        "           [--accounts-from-flat]\n"
+        "           [--accounts-from-flat] [--storage-threads <n>]\n"
         "\n"
         "  --db <path>       state database to read\n"
         "  --extent-dir <d>  the extent region of a schema-3 store (impl/18 §18.5)\n"
@@ -49,6 +49,10 @@ void usage() {
         "                    keccak, without proofs: the only snapshot-consistent source beside\n"
         "                    a running node whose account trie has an extent region; the\n"
         "                    importer recomputes the root\n"
+        "  --storage-threads <n>\n"
+        "                    walk the storage tries on n threads, each on its own read\n"
+        "                    transaction of the same snapshot, written in owner order (the\n"
+        "                    same bytes as one thread); 0 = half the cores, at most 8; 1 = one\n"
         "\n"
         "The dump is what the importer's --dump mode reads; the checkpoint is what\n"
         "its --checkpoint mode reads. Neither carries trie rows: the receiver\n"
@@ -85,6 +89,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-account-ranges") co.max_account_ranges = std::stoull(next("--max-account-ranges"));
         else if (a == "--no-preimages") co.preimages = false;
         else if (a == "--accounts-from-flat") co.accounts_from_flat = true;
+        else if (a == "--storage-threads") co.storage_threads = static_cast<unsigned>(std::stoul(next("--storage-threads")));
         else if (a == "--only-owner") {
             const auto raw = silkworm::from_hex(next("--only-owner"));
             if (!raw || raw->size() != 20) {
@@ -116,10 +121,11 @@ int main(int argc, char** argv) {
         co.out = checkpoint_file;
         co.out_dir = checkpoint_dir;
         std::printf("{\"export\":\"checkpoint\",\"db\":\"%s\",\"out\":\"%s\",\"out_dir\":\"%s\",\"chunk_bytes\":%llu,"
-                    "\"range_bytes\":%zu,\"at_boundary\":%llu,\"accounts_from_flat\":%s}\n",
+                    "\"range_bytes\":%zu,\"at_boundary\":%llu,\"accounts_from_flat\":%s,\"storage_threads\":%u}\n",
                     db_path.c_str(), checkpoint_file.c_str(), checkpoint_dir.c_str(),
                     static_cast<unsigned long long>(checkpoint_dir.empty() ? 0 : co.chunk_bytes), co.range_bytes,
-                    static_cast<unsigned long long>(co.at_boundary), co.accounts_from_flat ? "true" : "false");
+                    static_cast<unsigned long long>(co.at_boundary), co.accounts_from_flat ? "true" : "false",
+                    co.storage_threads);
         std::fflush(stdout);
         auto rep = checkpoint::export_checkpoint(**db, co);
         if (!rep) {

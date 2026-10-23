@@ -11,13 +11,18 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <functional>
+#include <initializer_list>
 #include <memory>
+#include <mutex>
+#include <queue>
 #include <thread>
 #include <unordered_map>
 
@@ -1637,6 +1642,586 @@ ProofCheck verify_range(const Range& r, const evmc::bytes32& root, const evmc::b
     return out;
 }
 
+// ---------------------------------------------------------------- the storage walk
+
+namespace {
+
+    //! One thread's share of export_checkpoint's storage walk: its read
+    //! transaction, its preimage sorter, its counters -- and walk_owner, the
+    //! per-owner logic, the same whether one thread runs it over every owner
+    //! in id order or N threads run it over blocks of ids.
+    class StorageWalker {
+      public:
+        StorageWalker(const HostDb& db, const ExportOptions& opt, const std::vector<evmc::bytes32>& only,
+                      const HostDb::Txn& txn, ExternalSorter& pres)
+            : db_{db}, opt_{opt}, only_{only}, txn_{txn}, pres_{pres} {
+            // Leaves without a stub -- a leaf embedded in its parent has no row
+            // of its own, and a store may hold full leaves -- are resolved after
+            // the owner's walk from its flat storage, by hashing every slot.
+            sink_ = [this](const Leaf& l, ByteView stub) {
+                if (!opt_.preimages) return;
+                if (stub.size() != 33 || stub[0] != kStubStorage) {
+                    missing_keys_.push_back(l.key);
+                    return;
+                }
+                uint8_t pr[kPresRec];
+                std::memcpy(pr, l.key.bytes, 32);
+                std::memcpy(pr + 32, stub.data() + 1, 32);
+                if (!pres_.add(pr)) sort_failed_ = true;
+            };
+        }
+        StorageWalker(const StorageWalker&) = delete;
+        StorageWalker& operator=(const StorageWalker&) = delete;
+
+        uint64_t owners{0}, slots{0}, ranges{0}, proof_nodes{0}, slot_no_preimage{0};
+
+        //! Walk owner `id`: its ranges, contiguous, through `emit(rec, first,
+        //! last, owner)` (a Result<void>; `rec` is the encoded range record,
+        //! unframed); a stop through `stopped(id, owner, at)`; `aborted()`
+        //! polled before every range. The account says which root this trie
+        //! must have. An owner the index knows by hash only is walked
+        //! unchecked; one whose account is gone or has no storage has no trie
+        //! worth a record.
+        template <class Emit, class Stopped, class Aborted>
+        Result<void> walk_owner(uint64_t id, Emit&& emit, Stopped&& stopped, Aborted&& aborted) {
+            const auto ob = db_.owner_by_id(txn_, id);
+            if (!ob) return {};
+            if (!only_.empty() && !std::binary_search(only_.begin(), only_.end(), ob->hashed,
+                                                      [](const auto& a, const auto& b) { return cmp32(a, b) < 0; })) {
+                return {};
+            }
+            evmc::bytes32 expected{};
+            if (ob->has_addr) {
+                const auto row = db_.get_account(txn_, ob->addr);
+                if (!row || row->storage_root == ::silkworm::kEmptyRoot) return {};
+                expected = row->storage_root;
+            }
+            evmc::bytes32 from{};
+            uint64_t owner_ranges = 0;
+            for (;;) {
+                if (aborted()) return std::unexpected(Error::kDbIo);
+                WalkResult wr = walk_range(db_, txn_, ob->hashed, expected, from, opt_.range_bytes, &sink_);
+                if (sort_failed_) return std::unexpected(Error::kDbIo);
+                Range& r = wr.range;
+                if (!r.leaves.empty()) {
+                    rec_.clear();
+                    encode_range(r, rec_);
+                    if (auto x = emit(std::span<const uint8_t>{rec_.data(), rec_.size()}, r.leaves.front().key,
+                                      r.leaves.back().key, r.owner);
+                        !x) {
+                        return x;
+                    }
+                    ++owner_ranges;
+                    slots += r.leaves.size();
+                    proof_nodes += r.proof.size();
+                }
+                txn_.reset_scratch();
+                if (r.complete) break;
+                if (wr.stopped) {
+                    stopped(id, ob->hashed, r.stopped_at);
+                    if (!key_after_prefix({wr.stop_path.data(), wr.stop_len}, from)) break;
+                } else {
+                    from = r.leaves.back().key;
+                    if (!next_key(from)) break;
+                }
+            }
+            if (!missing_keys_.empty()) {
+                std::sort(missing_keys_.begin(), missing_keys_.end(),
+                          [](const auto& a, const auto& b) { return cmp32(a, b) < 0; });
+                size_t resolved = 0;
+                if (ob->has_addr) {
+                    for (const auto& kv : db_.storage_of(txn_, ob->addr)) {
+                        const evmc::bytes32& slot = kv.first;
+                        const auto h = keccak_of(ByteView{slot.bytes, 32});
+                        if (!std::binary_search(missing_keys_.begin(), missing_keys_.end(), h,
+                                                [](const auto& a, const auto& b) { return cmp32(a, b) < 0; })) {
+                            continue;
+                        }
+                        uint8_t pr[kPresRec];
+                        std::memcpy(pr, h.bytes, 32);
+                        std::memcpy(pr + 32, slot.bytes, 32);
+                        if (!pres_.add(pr)) return std::unexpected(Error::kDbIo);
+                        ++resolved;
+                    }
+                }
+                slot_no_preimage += missing_keys_.size() - std::min(resolved, missing_keys_.size());
+                missing_keys_.clear();
+            }
+            if (owner_ranges != 0) {
+                ++owners;
+                ranges += owner_ranges;
+            }
+            return {};
+        }
+
+      private:
+        const HostDb& db_;
+        const ExportOptions& opt_;
+        const std::vector<evmc::bytes32>& only_;
+        const HostDb::Txn& txn_;
+        ExternalSorter& pres_;
+        LeafSink sink_;
+        std::vector<evmc::bytes32> missing_keys_;
+        Bytes rec_;
+        bool sort_failed_{false};
+    };
+
+    //! Threads of the parallel walk: a request is capped well under the
+    //! reader-slot limit (HostDb::Options::max_readers, 128: a live node and
+    //! other readers hold slots too); 0 means half the cores, at most 8.
+    constexpr unsigned kStorageThreadsMax = 64;
+    unsigned resolve_storage_threads(unsigned requested) {
+        if (requested != 0) return std::min(requested, kStorageThreadsMax);
+        return std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
+    }
+
+    //! The parallel walk's unit of output: the records of one block of owner
+    //! ids, as a worker produced them and the writer consumes them. An entry
+    //! is tag u8 ‖ len u32 ‖ payload: kRecord = owner[32] ‖ first[32] ‖
+    //! last[32] ‖ range record (unframed; SectionOut frames it), kStopped =
+    //! id u64 ‖ owner[32] ‖ stopped_at. Past `spill_bytes` in memory
+    //! (ExportOptions::storage_spill_bytes) the block continues in a file the
+    //! writer streams back and deletes (one owner's records can run to 12 GB).
+    struct StorageBlock {
+        enum Tag : uint8_t { kRecord = 1, kStopped = 2 };
+        static constexpr size_t kHeader = 5;
+
+        uint64_t index{0};
+        uint64_t first_id{0}, end_id{0};  //!< the ids [first_id, end_id)
+        std::filesystem::path spill_path;
+        size_t spill_bytes{64u << 20};
+        std::vector<uint8_t> mem;
+        std::FILE* spill{nullptr};
+        bool spilled{false};
+        bool done{false};  //!< set under StorageBlocks' mutex once the worker is through
+
+        ~StorageBlock() {
+            if (spill != nullptr) std::fclose(spill);
+            if (spilled) {
+                std::error_code ec;
+                std::filesystem::remove(spill_path, ec);
+            }
+        }
+
+        Result<void> put(Tag tag, std::initializer_list<std::span<const uint8_t>> parts) {
+            size_t len = 0;
+            for (const auto& p : parts) len += p.size();
+            uint8_t hdr[kHeader];
+            hdr[0] = tag;
+            z6s::put_u32_le(static_cast<uint32_t>(len), hdr + 1);
+            if (!spilled && mem.size() + kHeader + len > spill_bytes) {
+                spill = std::fopen(spill_path.c_str(), "wb");
+                if (spill == nullptr) return std::unexpected(Error::kDbIo);
+                spilled = true;
+                if (!mem.empty() && std::fwrite(mem.data(), 1, mem.size(), spill) != mem.size()) {
+                    return std::unexpected(Error::kDbIo);
+                }
+                mem.clear();
+                mem.shrink_to_fit();
+            }
+            if (spilled) {
+                if (std::fwrite(hdr, 1, kHeader, spill) != kHeader) return std::unexpected(Error::kDbIo);
+                for (const auto& p : parts) {
+                    if (!p.empty() && std::fwrite(p.data(), 1, p.size(), spill) != p.size()) {
+                        return std::unexpected(Error::kDbIo);
+                    }
+                }
+            } else {
+                mem.insert(mem.end(), hdr, hdr + kHeader);
+                for (const auto& p : parts) mem.insert(mem.end(), p.begin(), p.end());
+            }
+            return {};
+        }
+
+        //! The worker is through: a spilled block's file is closed for reading.
+        Result<void> finish() {
+            if (spill == nullptr) return {};
+            const bool ok = std::fclose(spill) == 0;
+            spill = nullptr;
+            return ok ? Result<void>{} : std::unexpected(Error::kDbIo);
+        }
+    };
+
+    //! The writer's pass over a finished block: its entries in order, from
+    //! memory or from the spill file.
+    class StorageBlockReader {
+      public:
+        explicit StorageBlockReader(const StorageBlock& b) : b_{b} {
+            if (b.spilled) f_ = std::fopen(b.spill_path.c_str(), "rb");
+        }
+        ~StorageBlockReader() {
+            if (f_ != nullptr) std::fclose(f_);
+        }
+        bool ok() const noexcept { return !b_.spilled || f_ != nullptr; }
+
+        //! The next entry into `tag` and `payload`; false at the end.
+        Result<bool> next(uint8_t& tag, std::vector<uint8_t>& payload) {
+            uint8_t hdr[StorageBlock::kHeader];
+            if (b_.spilled) {
+                const size_t got = std::fread(hdr, 1, sizeof hdr, f_);
+                if (got == 0) return false;
+                if (got != sizeof hdr) return std::unexpected(Error::kDbIo);
+                const uint32_t len = z6s::get_u32_le(hdr + 1);
+                payload.resize(len);
+                if (len != 0 && std::fread(payload.data(), 1, len, f_) != len) return std::unexpected(Error::kDbIo);
+            } else {
+                if (pos_ >= b_.mem.size()) return false;
+                if (pos_ + sizeof hdr > b_.mem.size()) return std::unexpected(Error::kDbIo);
+                std::memcpy(hdr, b_.mem.data() + pos_, sizeof hdr);
+                const uint32_t len = z6s::get_u32_le(hdr + 1);
+                if (pos_ + sizeof hdr + len > b_.mem.size()) return std::unexpected(Error::kDbIo);
+                payload.assign(b_.mem.begin() + static_cast<std::ptrdiff_t>(pos_ + sizeof hdr),
+                               b_.mem.begin() + static_cast<std::ptrdiff_t>(pos_ + sizeof hdr + len));
+                pos_ += sizeof hdr + len;
+            }
+            tag = hdr[0];
+            return true;
+        }
+
+      private:
+        const StorageBlock& b_;
+        std::FILE* f_{nullptr};
+        size_t pos_{0};
+    };
+
+    //! The reorder buffer between the workers and the writer. Blocks are
+    //! claimed from a counter and consumed strictly in index order; a worker
+    //! may claim block k only while k < (next to write) + cap, so a fast
+    //! worker cannot run away from a slow block. Any failure sets `abort`,
+    //! which every wait wakes on.
+    class StorageBlocks {
+      public:
+        StorageBlocks(uint64_t next_owner_id, uint64_t block_ids, uint64_t cap)
+            : next_id_{next_owner_id}, block_ids_{std::max<uint64_t>(block_ids, 1)}, cap_{std::max<uint64_t>(cap, 1)} {
+            const uint64_t owners = next_owner_id > 1 ? next_owner_id - 1 : 0;
+            n_blocks_ = (owners + block_ids_ - 1) / block_ids_;
+        }
+        uint64_t blocks() const noexcept { return n_blocks_; }
+        bool aborted() const noexcept { return abort_.load(std::memory_order_relaxed); }
+
+        void fail(Error e) {
+            std::lock_guard lk{m_};
+            if (!error_) error_ = e;
+            abort_.store(true, std::memory_order_relaxed);
+            cv_space_.notify_all();
+            cv_ready_.notify_all();
+        }
+        std::optional<Error> error() {
+            std::lock_guard lk{m_};
+            return error_;
+        }
+
+        //! A worker's next block, or null when none is left or the walk aborted.
+        StorageBlock* claim() {
+            std::unique_lock lk{m_};
+            cv_space_.wait(lk, [&] { return aborted() || next_claim_ >= n_blocks_ || next_claim_ < next_write_ + cap_; });
+            if (aborted() || next_claim_ >= n_blocks_) return nullptr;
+            auto b = std::make_unique<StorageBlock>();
+            b->index = next_claim_++;
+            b->first_id = 1 + b->index * block_ids_;
+            b->end_id = std::min(next_id_, b->first_id + block_ids_);
+            StorageBlock* p = b.get();
+            blocks_.emplace(p->index, std::move(b));
+            return p;
+        }
+        void complete(StorageBlock* b) {
+            std::lock_guard lk{m_};
+            b->done = true;
+            cv_ready_.notify_all();
+        }
+
+        //! The writer's next block in index order, once its worker is
+        //! through; null when every block is written or the walk aborted.
+        std::unique_ptr<StorageBlock> take() {
+            std::unique_lock lk{m_};
+            if (next_write_ >= n_blocks_) return nullptr;
+            cv_ready_.wait(lk, [&] {
+                const auto it = blocks_.find(next_write_);
+                return aborted() || (it != blocks_.end() && it->second->done);
+            });
+            if (aborted()) return nullptr;
+            auto b = std::move(blocks_[next_write_]);
+            blocks_.erase(next_write_);
+            ++next_write_;
+            cv_space_.notify_all();
+            return b;
+        }
+
+      private:
+        std::mutex m_;
+        std::condition_variable cv_space_, cv_ready_;
+        uint64_t next_id_, block_ids_, cap_, n_blocks_{0};
+        uint64_t next_claim_{0}, next_write_{0};
+        std::map<uint64_t, std::unique_ptr<StorageBlock>> blocks_;
+        std::atomic<bool> abort_{false};
+        std::optional<Error> error_;
+    };
+
+    //! An ExternalSorter's merge written out as one sorted run file.
+    Result<void> write_sorted_run(ExternalSorter& sorter, size_t rec_len, const std::filesystem::path& path) {
+        std::FILE* f = std::fopen(path.c_str(), "wb");
+        if (f == nullptr) return std::unexpected(Error::kDbIo);
+        std::vector<uint8_t> staging;
+        staging.reserve(4096 * rec_len);
+        bool failed = false;
+        auto r = sorter.merge([&](const uint8_t* p) {
+            if (failed) return;
+            staging.insert(staging.end(), p, p + rec_len);
+            if (staging.size() >= 4096 * rec_len) {
+                if (std::fwrite(staging.data(), 1, staging.size(), f) != staging.size()) failed = true;
+                staging.clear();
+            }
+        });
+        if (!failed && !staging.empty() && std::fwrite(staging.data(), 1, staging.size(), f) != staging.size()) {
+            failed = true;
+        }
+        if (std::fclose(f) != 0) failed = true;
+        if (!r) return r;
+        return failed ? std::unexpected(Error::kDbIo) : Result<void>{};
+    }
+
+    //! k-way merge of sorted run files of fixed-width `key ‖ payload` records
+    //! (the parallel walk's per-worker PRES runs), ascending by key. Equal
+    //! keys come in no defined order, as from ExternalSorter::merge; the
+    //! callers' keys determine their payloads, so the bytes are the same.
+    Result<void> merge_sorted_runs(const std::vector<std::filesystem::path>& runs, size_t rec_len, size_t key_len,
+                                   const std::function<void(const uint8_t*)>& cb) {
+        struct Run {
+            std::FILE* f{nullptr};
+            std::vector<uint8_t> block;
+            size_t rec_len{0}, have{0}, cursor{0};
+            bool eof{false};
+            ~Run() {
+                if (f != nullptr) std::fclose(f);
+            }
+            const uint8_t* peek() {
+                if (cursor >= have) {
+                    if (eof) return nullptr;
+                    const size_t want = block.size() / rec_len;
+                    have = std::fread(block.data(), rec_len, want, f);
+                    cursor = 0;
+                    if (have < want) eof = true;
+                    if (have == 0) return nullptr;
+                }
+                return block.data() + cursor * rec_len;
+            }
+        };
+        std::vector<std::unique_ptr<Run>> readers;
+        for (const auto& p : runs) {
+            auto r = std::make_unique<Run>();
+            r->f = std::fopen(p.c_str(), "rb");
+            if (r->f == nullptr) return std::unexpected(Error::kDbIo);
+            r->rec_len = rec_len;
+            r->block.resize(std::max<size_t>(1, (64 * 1024) / rec_len) * rec_len);
+            readers.push_back(std::move(r));
+        }
+        auto worse = [&](size_t a, size_t b) { return std::memcmp(readers[a]->peek(), readers[b]->peek(), key_len) > 0; };
+        std::priority_queue<size_t, std::vector<size_t>, decltype(worse)> heap{worse};
+        for (size_t i = 0; i < readers.size(); ++i) {
+            if (readers[i]->peek() != nullptr) heap.push(i);
+        }
+        while (!heap.empty()) {
+            const size_t i = heap.top();
+            heap.pop();
+            cb(readers[i]->peek());
+            ++readers[i]->cursor;
+            if (readers[i]->peek() != nullptr) heap.push(i);
+        }
+        return {};
+    }
+
+    //! The worker threads of the parallel storage walk. Each holds its own
+    //! read transaction, begun, used and aborted on its own thread -- mdbx
+    //! binds a transaction to the thread that began it -- and reports the
+    //! head and the mdbx txnid it sees, so export_checkpoint can insist that
+    //! every transaction is one snapshot. The main thread drives the phases
+    //! (open, drop, walk, exit) and is the writer during the walk.
+    class StoragePool {
+      public:
+        struct Job {
+            const ExportOptions* opt{nullptr};
+            const std::vector<evmc::bytes32>* only{nullptr};
+            std::filesystem::path tmp;
+            size_t sort_bytes{0};
+            StorageBlocks* blocks{nullptr};
+        };
+        struct Worker {
+            unsigned index{0};
+            uint64_t head{0}, txnid{0};
+            std::optional<Error> error;
+            std::filesystem::path run_path;  //!< this worker's sorted PRES run; empty when it has none
+            uint64_t owners{0}, slots{0}, ranges{0}, proof_nodes{0}, slot_no_preimage{0};
+            std::thread thread;
+        };
+
+        StoragePool(const HostDb& db, unsigned n) : db_{db}, workers_(n) {
+            for (unsigned i = 0; i < n; ++i) {
+                workers_[i].index = i;
+                workers_[i].thread = std::thread([this, i] { run_(i); });
+            }
+        }
+        ~StoragePool() {
+            issue_(Cmd::kExit);
+            for (auto& w : workers_) w.thread.join();
+        }
+        StoragePool(const StoragePool&) = delete;
+        StoragePool& operator=(const StoragePool&) = delete;
+
+        size_t size() const noexcept { return workers_.size(); }
+        std::vector<Worker>& workers() noexcept { return workers_; }
+
+        //! Begin a read transaction on every worker: true when every one sees
+        //! `head` and `txnid`; an error when one could not begin.
+        Result<bool> open_all(uint64_t head, uint64_t txnid) {
+            issue_(Cmd::kOpen);
+            wait_();
+            bool same = true;
+            for (auto& w : workers_) {
+                if (w.error) return std::unexpected(*w.error);
+                same = same && w.head == head && w.txnid == txnid;
+            }
+            return same;
+        }
+        void drop_all() {
+            issue_(Cmd::kDrop);
+            wait_();
+        }
+        //! Start the walk; the caller is the writer meanwhile, then wait_walk().
+        void start_walk(const Job& job) {
+            job_ = job;
+            issue_(Cmd::kWalk);
+        }
+        void wait_walk() { wait_(); }
+
+      private:
+        enum class Cmd : uint8_t { kNone, kOpen, kDrop, kWalk, kExit };
+
+        void issue_(Cmd c) {
+            std::lock_guard lk{m_};
+            cmd_ = c;
+            ++gen_;
+            acked_ = 0;
+            cv_.notify_all();
+        }
+        void wait_() {
+            std::unique_lock lk{m_};
+            cv_.wait(lk, [&] { return acked_ == workers_.size(); });
+        }
+        Cmd await_(uint64_t& seen) {
+            std::unique_lock lk{m_};
+            cv_.wait(lk, [&] { return gen_ != seen; });
+            seen = gen_;
+            return cmd_;
+        }
+        void ack_() {
+            std::lock_guard lk{m_};
+            ++acked_;
+            cv_.notify_all();
+        }
+
+        void run_(unsigned i) {
+            Worker& w = workers_[i];
+            HostDb::Txn txn;
+            uint64_t seen = 0;
+            for (;;) {
+                switch (await_(seen)) {
+                    case Cmd::kOpen: {
+                        txn.abort();
+                        w.error.reset();
+                        auto t = db_.begin_read();
+                        if (!t) {
+                            w.error = t.error();
+                        } else {
+                            txn = std::move(*t);
+                            w.head = db_.get_meta(txn).head;
+                            w.txnid = mdbx_txn_id(txn.raw());
+                        }
+                        break;
+                    }
+                    case Cmd::kDrop:
+                        txn.abort();
+                        break;
+                    case Cmd::kWalk:
+                        walk_(w, txn);
+                        break;
+                    case Cmd::kExit:
+                    case Cmd::kNone:
+                        txn.abort();
+                        return;
+                }
+                ack_();
+            }
+        }
+
+        void walk_(Worker& w, const HostDb::Txn& txn) {
+            const Job& j = job_;
+            StorageBlocks& blocks = *j.blocks;
+            ExternalSorter pres{j.tmp / ("pres-" + std::to_string(w.index)), kPresRec, 32, j.sort_bytes};
+            StorageWalker walker{db_, *j.opt, *j.only, txn, pres};
+            while (StorageBlock* b = blocks.claim()) {
+                b->spill_path = j.tmp / ("blk-" + std::to_string(b->index) + ".strr");
+                b->spill_bytes = j.opt->storage_spill_bytes;
+                std::optional<Error> failed;
+                for (uint64_t id = b->first_id; id < b->end_id && !failed; ++id) {
+                    auto r = walker.walk_owner(
+                        id,
+                        [&](std::span<const uint8_t> rec, const evmc::bytes32& first, const evmc::bytes32& last,
+                            const evmc::bytes32& owner) -> Result<void> {
+                            return b->put(StorageBlock::kRecord, {std::span<const uint8_t>{owner.bytes, 32},
+                                                                  std::span<const uint8_t>{first.bytes, 32},
+                                                                  std::span<const uint8_t>{last.bytes, 32}, rec});
+                        },
+                        [&](uint64_t sid, const evmc::bytes32& owner, const std::string& at) {
+                            uint8_t idb[8];
+                            z6s::put_u64_le(sid, idb);
+                            auto x = b->put(StorageBlock::kStopped,
+                                            {std::span<const uint8_t>{idb, 8}, std::span<const uint8_t>{owner.bytes, 32},
+                                             std::span<const uint8_t>{reinterpret_cast<const uint8_t*>(at.data()), at.size()}});
+                            if (!x && !failed) failed = x.error();
+                        },
+                        [&] { return blocks.aborted(); });
+                    if (!r && !failed) failed = r.error();
+                }
+                if (!failed) {
+                    if (auto r = b->finish(); !r) failed = r.error();
+                }
+                if (failed) {
+                    w.error = *failed;
+                    blocks.fail(*failed);
+                    blocks.complete(b);
+                    break;
+                }
+                blocks.complete(b);
+            }
+            w.owners = walker.owners;
+            w.slots = walker.slots;
+            w.ranges = walker.ranges;
+            w.proof_nodes = walker.proof_nodes;
+            w.slot_no_preimage = walker.slot_no_preimage;
+            if (w.error || blocks.aborted() || pres.records() == 0) return;
+            // This worker's preimages as one sorted run, for the k-way merge
+            // that writes PRES.
+            const auto path = j.tmp / ("pres-run-" + std::to_string(w.index) + ".bin");
+            if (auto r = write_sorted_run(pres, kPresRec, path); !r) {
+                w.error = r.error();
+                blocks.fail(r.error());
+                return;
+            }
+            w.run_path = path;
+        }
+
+        const HostDb& db_;
+        std::vector<Worker> workers_;
+        Job job_;
+        std::mutex m_;
+        std::condition_variable cv_;
+        Cmd cmd_{Cmd::kNone};
+        uint64_t gen_{0};
+        size_t acked_{0};
+    };
+
+}  // namespace
+
 // ---------------------------------------------------------------- export
 
 Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& opt) {
@@ -1645,20 +2230,42 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
 
     // One read transaction for the whole walk: the file is one state. With
     // at_boundary the transaction is the one that sees a head on a boundary
-    // of the node's diff files, polled for until it appears.
+    // of the node's diff files, polled for until it appears. The parallel
+    // storage walk's workers begin their own transactions in the same
+    // attempt, on their own threads: all N+1 must see the same head and the
+    // same mdbx txnid -- one snapshot -- or every one is dropped and the
+    // attempt repeats. That check is what makes the file one state.
+    const unsigned storage_threads = resolve_storage_threads(opt.storage_threads);
+    std::optional<StoragePool> pool;
+    if (storage_threads > 1) pool.emplace(db, storage_threads);
     std::optional<HostDb::Txn> txn;
     Meta m{};
     {
-        bool said = false;
+        bool said = false, said_moved = false;
         for (;;) {
             auto t = db.begin_read();
             if (!t) return std::unexpected(t.error());
             m = db.get_meta(*t);
             if (opt.at_boundary == 0 || m.head % opt.at_boundary == 0) {
-                txn.emplace(std::move(*t));
-                break;
-            }
-            if (!said) {
+                bool same = true;
+                if (pool) {
+                    auto r = pool->open_all(m.head, mdbx_txn_id(t->raw()));
+                    if (!r) return std::unexpected(r.error());
+                    same = *r;
+                    if (!same) {
+                        pool->drop_all();
+                        if (!said_moved) {
+                            log_json("{\"export\":\"snapshot moved while opening the workers; retrying\",\"head\":" +
+                                     std::to_string(m.head) + ",\"threads\":" + std::to_string(storage_threads) + "}");
+                            said_moved = true;
+                        }
+                    }
+                }
+                if (same) {
+                    txn.emplace(std::move(*t));
+                    break;
+                }
+            } else if (!said) {
                 log_json("{\"export\":\"waiting for boundary\",\"head\":" + std::to_string(m.head) +
                          ",\"boundary\":" + std::to_string(opt.at_boundary) + "}");
                 said = true;
@@ -1767,7 +2374,10 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
     // mainnet, deduplicated on the merge.
     const size_t sort_bytes = std::max<size_t>(kExportSortBytes, 64 * kPresRec);
     ExternalSorter prea{tmp / "prea", kPreaRec, 32, sort_bytes};
-    ExternalSorter pres{tmp / "pres", kPresRec, 32, sort_bytes};
+    // PRES: the single-threaded walk's one sorter; the parallel walk's
+    // workers each own one (StoragePool) and the section is their k-way merge.
+    std::optional<ExternalSorter> pres;
+    if (!pool) pres.emplace(tmp / "pres", kPresRec, 32, sort_bytes);
     ExternalSorter codes{tmp / "code", 32, 32, sort_bytes};
     uint64_t addr_no_preimage = 0, slot_no_preimage = 0;
     bool sort_failed = false;
@@ -1955,96 +2565,94 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
     // Per owner in id order, so a store whose ids were allocated in keccak
     // order (the import's) writes its rows out in the order they sit on disk.
     // An owner's ranges may straddle two chunk files; `from` is the owner's
-    // and the chunking never sees it.
+    // and the chunking never sees it. One thread walks the ids in order;
+    // N threads (StoragePool) walk blocks of storage_block_ids ids, each on
+    // its own transaction of the same snapshot, and this thread writes the
+    // blocks in id order (StorageBlocks), so the bytes are the same.
     {
         SectionOut out = section(z6s::kind::kStorRange);
         if (auto r = out.begin(); !r) return std::unexpected(r.error());
         uint64_t count = 0;
-        // Leaves without a stub -- a leaf embedded in its parent has no row
-        // of its own, and a store may hold full leaves -- are resolved after
-        // the owner's walk from its flat storage, by hashing every slot.
-        std::vector<evmc::bytes32> missing_keys;
-        LeafSink sink = [&](const Leaf& l, ByteView stub) {
-            if (!opt.preimages) return;
-            if (stub.size() != 33 || stub[0] != kStubStorage) {
-                missing_keys.push_back(l.key);
-                return;
-            }
-            uint8_t pr[kPresRec];
-            std::memcpy(pr, l.key.bytes, 32);
-            std::memcpy(pr + 32, stub.data() + 1, 32);
-            if (!pres.add(pr)) sort_failed = true;
-        };
         const uint64_t next_id = db.next_owner_id();
-        for (uint64_t id = 1; id < next_id; ++id) {
-            const auto ob = db.owner_by_id(*txn, id);
-            if (!ob) continue;
-            if (!only.empty() && !std::binary_search(only.begin(), only.end(), ob->hashed,
-                                                     [](const auto& a, const auto& b) { return cmp32(a, b) < 0; })) {
-                continue;
+        log_json("{\"export\":\"storage walk\",\"threads\":" + std::to_string(storage_threads) +
+                 ",\"owners\":" + std::to_string(next_id > 1 ? next_id - 1 : 0) + "}");
+        auto stopped_line = [](uint64_t id, const std::string& at) {
+            log_json("{\"export\":\"storage walk stopped\",\"owner_id\":" + std::to_string(id) + ",\"at\":\"" + at +
+                     "\"}");
+        };
+        if (!pool) {
+            StorageWalker walker{db, opt, only, *txn, *pres};
+            for (uint64_t id = 1; id < next_id; ++id) {
+                auto r = walker.walk_owner(
+                    id,
+                    [&](std::span<const uint8_t> range_rec, const evmc::bytes32& first, const evmc::bytes32& last,
+                        const evmc::bytes32& owner) -> Result<void> {
+                        return out.put_record(range_rec, &first, &last, &owner);
+                    },
+                    [&](uint64_t sid, const evmc::bytes32& owner, const std::string& at) {
+                        rep.incomplete.emplace_back(owner, at);
+                        stopped_line(sid, at);
+                    },
+                    [] { return false; });
+                if (!r) return std::unexpected(r.error());
             }
-            // The account says which root this trie must have. An owner the
-            // index knows by hash only is walked unchecked; one whose account
-            // is gone or has no storage has no trie worth a record.
-            evmc::bytes32 expected{};
-            if (ob->has_addr) {
-                const auto row = db.get_account(*txn, ob->addr);
-                if (!row || row->storage_root == ::silkworm::kEmptyRoot) continue;
-                expected = row->storage_root;
-            }
-            evmc::bytes32 from{};
-            uint64_t owner_ranges = 0;
-            for (;;) {
-                WalkResult wr = walk_range(db, *txn, ob->hashed, expected, from, opt.range_bytes, &sink);
-                if (sort_failed) return std::unexpected(Error::kDbIo);
-                Range& r = wr.range;
-                if (!r.leaves.empty()) {
-                    rec.clear();
-                    encode_range(r, rec);
-                    if (auto x = out.put_record(rec, &r.leaves.front().key, &r.leaves.back().key, &r.owner); !x) {
-                        return std::unexpected(x.error());
+            rep.owners += walker.owners;
+            rep.slots += walker.slots;
+            rep.proof_nodes += walker.proof_nodes;
+            slot_no_preimage += walker.slot_no_preimage;
+            count = walker.ranges;
+        } else {
+            // In flight at most 2N blocks (each at most storage_spill_bytes in
+            // memory, the rest in its spill file), so the writer bounds the workers.
+            StorageBlocks blocks{next_id, opt.storage_block_ids, 2 * static_cast<uint64_t>(pool->size())};
+            pool->start_walk(StoragePool::Job{&opt, &only, tmp, sort_bytes, &blocks});
+            std::vector<uint8_t> payload;
+            uint8_t tag = 0;
+            while (auto b = blocks.take()) {
+                StorageBlockReader rdr{*b};
+                if (!rdr.ok()) {
+                    blocks.fail(Error::kDbIo);
+                    break;
+                }
+                for (;;) {
+                    auto n = rdr.next(tag, payload);
+                    if (!n) {
+                        blocks.fail(n.error());
+                        break;
                     }
-                    ++owner_ranges;
-                    rep.slots += r.leaves.size();
-                    rep.proof_nodes += r.proof.size();
-                }
-                txn->reset_scratch();
-                if (r.complete) break;
-                if (wr.stopped) {
-                    rep.incomplete.emplace_back(ob->hashed, r.stopped_at);
-                    log_json("{\"export\":\"storage walk stopped\",\"owner_id\":" + std::to_string(id) +
-                             ",\"at\":\"" + r.stopped_at + "\"}");
-                    if (!key_after_prefix({wr.stop_path.data(), wr.stop_len}, from)) break;
-                } else {
-                    from = r.leaves.back().key;
-                    if (!next_key(from)) break;
-                }
-            }
-            if (!missing_keys.empty()) {
-                std::sort(missing_keys.begin(), missing_keys.end(),
-                          [](const auto& a, const auto& b) { return cmp32(a, b) < 0; });
-                size_t resolved = 0;
-                if (ob->has_addr) {
-                    for (const auto& kv : db.storage_of(*txn, ob->addr)) {
-                        const evmc::bytes32& slot = kv.first;
-                        const auto h = keccak_of(ByteView{slot.bytes, 32});
-                        if (!std::binary_search(missing_keys.begin(), missing_keys.end(), h,
-                                                [](const auto& a, const auto& b) { return cmp32(a, b) < 0; })) {
-                            continue;
+                    if (!*n) break;
+                    if (tag == StorageBlock::kRecord && payload.size() >= 96) {
+                        evmc::bytes32 owner{}, first{}, last{};
+                        std::memcpy(owner.bytes, payload.data(), 32);
+                        std::memcpy(first.bytes, payload.data() + 32, 32);
+                        std::memcpy(last.bytes, payload.data() + 64, 32);
+                        if (auto x = out.put_record({payload.data() + 96, payload.size() - 96}, &first, &last, &owner);
+                            !x) {
+                            blocks.fail(x.error());
+                            break;
                         }
-                        uint8_t pr[kPresRec];
-                        std::memcpy(pr, h.bytes, 32);
-                        std::memcpy(pr + 32, slot.bytes, 32);
-                        if (!pres.add(pr)) return std::unexpected(Error::kDbIo);
-                        ++resolved;
+                        ++count;
+                    } else if (tag == StorageBlock::kStopped && payload.size() >= 40) {
+                        evmc::bytes32 owner{};
+                        std::memcpy(owner.bytes, payload.data() + 8, 32);
+                        const std::string at{reinterpret_cast<const char*>(payload.data() + 40), payload.size() - 40};
+                        rep.incomplete.emplace_back(owner, at);
+                        stopped_line(z6s::get_u64_le(payload.data()), at);
+                    } else {
+                        blocks.fail(Error::kDbIo);
+                        break;
                     }
                 }
-                slot_no_preimage += missing_keys.size() - std::min(resolved, missing_keys.size());
-                missing_keys.clear();
+                if (blocks.aborted()) break;
             }
-            if (owner_ranges != 0) {
-                ++rep.owners;
-                count += owner_ranges;
+            pool->wait_walk();
+            if (const auto e = blocks.error()) return std::unexpected(*e);
+            for (const auto& wk : pool->workers()) {
+                if (wk.error) return std::unexpected(*wk.error);
+                rep.owners += wk.owners;
+                rep.slots += wk.slots;
+                rep.proof_nodes += wk.proof_nodes;
+                slot_no_preimage += wk.slot_no_preimage;
             }
         }
         rep.storage_ranges = count;
@@ -2119,7 +2727,17 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
             uint8_t last[32];
             bool have_last = false;
             std::optional<Error> failed;
-            auto r2 = pres.merge([&](const uint8_t* p) {
+            // The parallel walk's per-worker runs, k-way merged, are the
+            // same ascending stream the one sorter yields.
+            auto merge_pres = [&](const std::function<void(const uint8_t*)>& cb) -> Result<void> {
+                if (!pool) return pres->merge(cb);
+                std::vector<std::filesystem::path> runs;
+                for (const auto& wk : pool->workers()) {
+                    if (!wk.run_path.empty()) runs.push_back(wk.run_path);
+                }
+                return merge_sorted_runs(runs, kPresRec, 32, cb);
+            };
+            auto r2 = merge_pres([&](const uint8_t* p) {
                 if (failed) return;
                 if (have_last && std::memcmp(last, p, 32) == 0) return;  // the same slot, another contract
                 std::memcpy(last, p, 32);
@@ -2180,6 +2798,7 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
         o["header_window"] = opt.header_window;
         o["at_boundary"] = opt.at_boundary;
         o["accounts_from_flat"] = opt.accounts_from_flat;
+        o["storage_threads"] = storage_threads;
         j["options"] = o;
     }
     j["accounts"] = rep.accounts;

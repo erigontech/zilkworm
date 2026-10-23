@@ -167,6 +167,20 @@ struct ExportOptions {
     //! another and the walk stops at depth extent_k with "row hash
     //! contradicts its parent".
     bool accounts_from_flat{false};
+    //! Threads of the storage walk. The owners are walked in parallel, each
+    //! worker on its own read transaction of the same snapshot (every
+    //! transaction must see the same head and mdbx txnid, or all are
+    //! reopened), in blocks of `storage_block_ids` owner ids handed out from
+    //! a counter; the main thread writes the blocks in id order, so the
+    //! STRR and PRES sections are byte for byte what one thread writes.
+    //! 0 = half the cores, at most 8; 1 = the single-threaded walk.
+    unsigned storage_threads{0};
+    //! Owner ids per block of the parallel walk, and the bytes a block may
+    //! hold in memory before it continues in a spill file under the export's
+    //! .tmp directory (one owner's records can run to 12 GB). Test hooks:
+    //! small values on a small store exercise the reordering and the spill.
+    uint64_t storage_block_ids{4096};
+    size_t storage_spill_bytes{64u << 20};
 };
 
 struct ExportReport {
@@ -189,7 +203,8 @@ struct ExportReport {
 };
 
 //! Write the checkpoint of the database at its head. Read-only; one read
-//! transaction for the whole walk, so the file is one state.
+//! transaction for the whole walk (plus one per storage-walk worker, all
+//! checked to be the same snapshot), so the file is one state.
 Result<ExportReport> export_checkpoint(const HostDb&, const ExportOptions&);
 
 struct ImportOptions {
