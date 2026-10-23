@@ -21,7 +21,7 @@ void usage() {
         "z6m_export --db <path> --out <prefix>\n"
         "z6m_export --db <path> --checkpoint <file> | --checkpoint-dir <dir> [--chunk-bytes <n>]\n"
         "           [--range-bytes <n>] [--max-account-ranges <n>] [--only-owner <addr>]...\n"
-        "           [--no-preimages] [--at-boundary <n> [--at-boundary-wait <seconds>]]\n"
+        "           [--no-preimages] [--at-boundary <n> [--at-boundary-wait <seconds>]] [--read-ahead]\n"
         "           [--accounts-from-flat]\n"
         "\n"
         "  --db <path>       state database to read\n"
@@ -62,6 +62,7 @@ std::string hex32(const evmc::bytes32& h) { return silkworm::to_hex(silkworm::By
 int main(int argc, char** argv) {
     std::string db_path, out, checkpoint_file, checkpoint_dir, extent_dir;
     checkpoint::ExportOptions co{};
+    bool read_ahead_flag = false;  // --read-ahead: kernel readahead on the mapping (the walks are sequential in key space)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> std::string {
@@ -79,6 +80,7 @@ int main(int argc, char** argv) {
         else if (a == "--chunk-bytes") co.chunk_bytes = std::max<uint64_t>(std::stoull(next("--chunk-bytes")), 1u << 20);
         else if (a == "--at-boundary") co.at_boundary = std::stoull(next("--at-boundary"));
         else if (a == "--at-boundary-wait") co.at_boundary_wait_s = std::stoull(next("--at-boundary-wait"));
+        else if (a == "--read-ahead") read_ahead_flag = true;
         else if (a == "--range-bytes") co.range_bytes = std::stoul(next("--range-bytes"));
         else if (a == "--max-account-ranges") co.max_account_ranges = std::stoull(next("--max-account-ranges"));
         else if (a == "--no-preimages") co.preimages = false;
@@ -101,7 +103,7 @@ int main(int argc, char** argv) {
     const bool checkpoint = !checkpoint_file.empty() || !checkpoint_dir.empty();
 
     HostDb::Options o{};
-    o.read_ahead = !checkpoint;  // the dump scans front to back; the walk descends
+    o.read_ahead = read_ahead_flag || !checkpoint;  // the dump scans front to back; the walk descends
     o.extent_dir = extent_dir;
     o.read_only = true;  // an export never writes, and a live node may own the store
     auto db = HostDb::open(db_path, o);
