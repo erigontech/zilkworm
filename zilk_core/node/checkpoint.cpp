@@ -1914,7 +1914,7 @@ namespace {
         //! A worker's next block, or null when none is left or the walk aborted.
         StorageBlock* claim() {
             std::unique_lock lk{m_};
-            cv_space_.wait(lk, [&] { return aborted() || next_claim_ >= n_blocks_ || next_claim_ < next_write_ + cap_; });
+            cv_space_.wait(lk, [&] { return aborted() || next_claim_ >= n_blocks_ || next_claim_ - next_write_ < cap_; });
             if (aborted() || next_claim_ >= n_blocks_) return nullptr;
             auto b = std::make_unique<StorageBlock>();
             b->index = next_claim_++;
