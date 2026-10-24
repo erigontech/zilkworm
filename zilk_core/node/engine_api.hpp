@@ -111,6 +111,15 @@ class EngineApi {
     //! VALID block removes what it included.
     void set_txpool(TxPool* pool) noexcept { pool_ = pool; }
 
+    //! The pipeline's witness store, which statelessInputBytes is answered
+    //! from. The engine does not own it -- the pipeline makes and evicts it --
+    //! so the node hands the pointer over once both exist, as it does the pool
+    //! above. (The unwind reaches stores it does not own without the node, via
+    //! the static WitnessStore::unwound_to.) Null when the node keeps no
+    //! witnesses (--no-witness, or --keep-witness 0: in-db); the method then
+    //! reports that rather than pretending the window is empty.
+    void set_witness_store(WitnessStore* store) noexcept { witness_store_ = store; }
+
     //! One JSON-RPC request body in, one response body out. Handles batches.
     //! Serialised internally: BlockPipeline is a single writer, and a CL will
     //! happily have a forkchoice call in flight while a payload is executing.
@@ -294,6 +303,9 @@ class EngineApi {
     //! getBlobs passthrough target (empty host = disabled).
     std::string blobs_host_;
     TxPool* pool_{nullptr};
+    //! The pipeline's witness store (set_witness_store): what statelessInputBytes is
+    //! answered from, the same retention the diff port serves. Not owned.
+    WitnessStore* witness_store_{nullptr};
     uint16_t blobs_port_{0};
     Bytes blobs_jwt_;
 

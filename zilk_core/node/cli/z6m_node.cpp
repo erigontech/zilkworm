@@ -1279,6 +1279,15 @@ int main(int argc, char** argv) {
         std::printf("getBlobs passthrough -> %s\n", blobs_el.c_str());
     }
 
+    // statelessInputBytes is answered from the pipeline's witness store: the
+    // same retention the diff port's witness source reads. Handed over here,
+    // the one point where the node holds both ends -- the engine does not own
+    // the store (the unwind reaches it without the node, through the static
+    // WitnessStore::unwound_to). Null when witnesses are off or kept in the
+    // database (--keep-witness 0), which the method reports as no witness
+    // source, the way the diff port answers null there.
+    engine.set_witness_store(pipe.witness_store());
+
     ServerConfig sc{};
     sc.host = addr;
     sc.port = port;

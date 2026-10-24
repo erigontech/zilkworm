@@ -8,8 +8,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <atomic>
+#include <cstring>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -17,7 +20,11 @@
 #include <nlohmann/json.hpp>
 
 #include <zilk_core/core/chain/config.hpp>
+#include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/rlp/encode.hpp>
+#include <zilk_core/core/types_zz/flat_bundle.hpp>
 #include <zilk_core/node/engine_api.hpp>
+#include <zilk_core/node/witness_store.hpp>
 
 using namespace zilkworm::host;
 using nlohmann::json;
@@ -235,6 +242,187 @@ TEST_CASE("engine_getPayloadBodies answers nulls for unknown blocks and cuts the
     CHECK(f.call("engine_getPayloadBodiesByRangeV1", json::array({"0x1", "0x0"}))["error"]["code"] == -32602);
     CHECK(f.call("engine_getPayloadBodiesByRangeV1", json::array({"0x1", "0x401"}))["error"]["code"] == -38004);
     CHECK(f.call("engine_getPayloadBodiesByHashV1", json::array())["error"]["code"] == -32602);
+}
+
+// ============================================================================
+// statelessInputBytes -- the stateless input of a block is its witness, served
+// from the store the node hands the engine (set_witness_store)
+// ============================================================================
+
+namespace {
+
+//! A scratch directory for a WitnessStore's files (its dump-mode log).
+struct TmpDir {
+    std::filesystem::path dir;
+    TmpDir() {
+        static std::atomic<int> seq{0};
+        dir = std::filesystem::temp_directory_path() /
+              ("z6m_engine_wit_" + std::to_string(::getpid()) + "_" + std::to_string(seq++));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    ~TmpDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+//! An MFBD envelope as the node stages one, around a block with the given
+//! number and parent. `tag` varies the header, so two witnesses at one height
+//! are two different blocks, as they are on two branches.
+struct StagedWitness {
+    uint64_t number{0};
+    evmc::bytes32 hash{};
+    Bytes mfbd;
+};
+
+StagedWitness make_witness(uint64_t number, const evmc::bytes32& parent, uint8_t tag = 0) {
+    silkworm::Block block;
+    block.header.number = number;
+    block.header.parent_hash = parent;
+    block.header.extra_data = Bytes(1, tag);
+    block.header.timestamp = 1'700'000'000 + number;
+    block.header.gas_limit = 30'000'000;
+    block.header.base_fee_per_gas = 7;
+    Bytes block_rlp, genesis_rlp;
+    silkworm::rlp::encode(block_rlp, block);
+    silkworm::rlp::encode(genesis_rlp, silkworm::Block{});
+    const std::array<silkworm::ByteView, 1> blocks{silkworm::ByteView{block_rlp}};
+    const std::vector<uint8_t> bundle = zilkworm::build_flat_bundle(
+        silkworm::ByteView{genesis_rlp}, std::span<const silkworm::ByteView>{blocks}, silkworm::ByteView{}, {}, {},
+        "Mainnet");
+    StagedWitness w;
+    w.number = number;
+    w.hash = block.header.hash();
+    w.mfbd.resize(zilkworm::kInputHeaderSizeMFBD);
+    const uint32_t magic = zilkworm::kInputMagicMFBD, version = zilkworm::kInputVersionMFBD;
+    const uint64_t n_bundles = 1;
+    std::memcpy(w.mfbd.data(), &magic, 4);
+    std::memcpy(w.mfbd.data() + 4, &version, 4);
+    std::memcpy(w.mfbd.data() + 8, &n_bundles, 8);
+    w.mfbd.append(bundle.data(), bundle.size());
+    return w;
+}
+
+evmc::bytes32 hash_of(uint8_t n) {
+    evmc::bytes32 h{};
+    for (int i = 0; i < 32; ++i) h.bytes[i] = static_cast<uint8_t>(n + i);
+    return h;
+}
+
+std::string hex32(const evmc::bytes32& h) { return silkworm::to_hex(silkworm::ByteView{h.bytes, 32}, true); }
+
+std::string as_hex(const Bytes& b) { return "0x" + silkworm::to_hex(silkworm::ByteView{b}); }
+
+//! The hash index the hash path resolves heights from: the node's pipeline
+//! fills it per commit; a test puts the rows it needs directly.
+void index_hashes(HostDb& db, const std::vector<std::pair<evmc::bytes32, uint64_t>>& by_hash) {
+    auto w = db.begin_write();
+    REQUIRE(w.has_value());
+    for (const auto& [h, n] : by_hash) REQUIRE(db.put_hash2num(*w, h, n).has_value());
+    REQUIRE(w->commit().has_value());
+}
+
+}  // namespace
+
+TEST_CASE("statelessInputBytes answers the staged witness, by number and by hash",
+          "[node][engine][witness]") {
+    Fixture f;
+    TmpDir dir;
+    WitnessStore store{8, dir.dir};
+    const StagedWitness w5 = make_witness(5, hash_of(4));
+    const StagedWitness w6 = make_witness(6, w5.hash);
+    store.put(5, w5.mfbd);
+    store.put(6, w6.mfbd);
+    f.api->set_witness_store(&store);
+    index_hashes(*f.db, {{w5.hash, 5}, {w6.hash, 6}});
+
+    SECTION("by number: the bytes staged, as 0x hex") {
+        const auto r = f.call("statelessInputBytes", json::array({"0x5"}));
+        REQUIRE(r.contains("result"));
+        CHECK(r["result"] == as_hex(w5.mfbd));
+    }
+    SECTION("by hash: only the block the bytes are for") {
+        const auto r = f.call("statelessInputBytes", json::array({hex32(w6.hash)}));
+        REQUIRE(r.contains("result"));
+        CHECK(r["result"] == as_hex(w6.mfbd));
+    }
+}
+
+TEST_CASE("statelessInputBytes answers a hash with the block the witness is for, not the height",
+          "[node][engine][witness]") {
+    Fixture f;
+    TmpDir dir;
+    WitnessStore store{8, dir.dir};
+    // Two blocks at height 5, as a reorg leaves behind: the store keeps the
+    // branch that won at the number, while the database's hash index still
+    // answers for the loser too (it was canonical recently enough).
+    const StagedWitness w5 = make_witness(5, hash_of(4));
+    const StagedWitness w5b = make_witness(5, hash_of(4), 1);
+    store.put(5, w5b.mfbd);
+    f.api->set_witness_store(&store);
+    index_hashes(*f.db, {{w5.hash, 5}, {w5b.hash, 5}});
+
+    // The loser's hash resolves to the height, but the bytes there are the
+    // winner's: a miss, not an answer -- the caller would prove the wrong
+    // block with them.
+    const auto mismatch = f.call("statelessInputBytes", json::array({hex32(w5.hash)}));
+    REQUIRE(mismatch.contains("error"));
+    CHECK(mismatch["error"]["code"] == -32004);
+
+    // The witness the store actually holds is served for its own block.
+    const auto own = f.call("statelessInputBytes", json::array({hex32(w5b.hash)}));
+    REQUIRE(own.contains("result"));
+    CHECK(own["result"] == as_hex(w5b.mfbd));
+
+    // A hash the database does not index at all is a block we do not have.
+    const auto unknown = f.call("statelessInputBytes", json::array({hex32(hash_of(9))}));
+    REQUIRE(unknown.contains("error"));
+    CHECK(unknown["error"]["code"] == -32004);
+}
+
+TEST_CASE("statelessInputBytes refuses what left the window, and malformed calls",
+          "[node][engine][witness]") {
+    Fixture f;
+    // No store wired: a node running --no-witness or --keep-witness 0.
+    const auto no_source = f.call("statelessInputBytes", json::array({"0x1"}));
+    REQUIRE(no_source.contains("error"));
+    CHECK(no_source["error"]["code"] == -32601);
+
+    TmpDir dir;
+    WitnessStore store{8, dir.dir};
+    const StagedWitness w5 = make_witness(5, hash_of(4));
+    const StagedWitness w6 = make_witness(6, w5.hash);
+    store.put(5, w5.mfbd);
+    store.put(6, w6.mfbd);
+    f.api->set_witness_store(&store);
+
+    // An unwind that took block 6 off the chain drops it from the store as
+    // well (unwound_to); the method then answers the way the diff port's GET
+    // routes answer 416: the block exists, it is not servable here.
+    const auto before = f.call("statelessInputBytes", json::array({"0x6"}));
+    REQUIRE(before.contains("result"));
+    store.erase_from(6);
+    const auto gone = f.call("statelessInputBytes", json::array({"0x6"}));
+    REQUIRE(gone.contains("error"));
+    CHECK(gone["error"]["code"] == -32004);
+
+    const auto never = f.call("statelessInputBytes", json::array({"0x30"}));
+    REQUIRE(never.contains("error"));
+    CHECK(never["error"]["code"] == -32004);
+
+    const auto no_params = f.call("statelessInputBytes", json::array());
+    REQUIRE(no_params.contains("error"));
+    CHECK(no_params["error"]["code"] == -32602);
+    const auto not_a_string = f.call("statelessInputBytes", json::array({5}));
+    REQUIRE(not_a_string.contains("error"));
+    CHECK(not_a_string["error"]["code"] == -32602);
+    const auto not_hex = f.call("statelessInputBytes", json::array({"block 5 please"}));
+    REQUIRE(not_hex.contains("error"));
+    CHECK(not_hex["error"]["code"] == -32602);
+    const auto empty = f.call("statelessInputBytes", json::array({"0x"}));
+    REQUIRE(empty.contains("error"));
+    CHECK(empty["error"]["code"] == -32602);
 }
 
 TEST_CASE("The serial pass's meter is written as the tail of the VALID line's parts, each figure under its own name",

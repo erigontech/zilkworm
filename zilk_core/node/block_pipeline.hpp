@@ -808,6 +808,13 @@ class BlockPipeline {
     //! witness table.
     std::optional<Bytes> witness(uint64_t block) const;
 
+    //! The store behind witness(), when witnesses are emitted and kept out of
+    //! the database (keep_witness > 0); null otherwise, which is also when
+    //! witness() answers nothing. The node hands it to the engine
+    //! (EngineApi::set_witness_store) so statelessInputBytes is answered from
+    //! the same window the diff port's witness source reads.
+    WitnessStore* witness_store() const { return witness_store_.get(); }
+
     uint64_t witness_dumps() const noexcept { return witness_store_ ? witness_store_->dumps() : 0; }
 
     //! Pre-execute the pool's pending transactions between blocks, on a

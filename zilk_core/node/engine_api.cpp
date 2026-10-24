@@ -1129,6 +1129,57 @@ std::string EngineApi::handle(std::string_view body) {
             }
             return rpc_ok(id, std::move(result));
         }
+        // The stateless input of a block: its witness -- the MFBD the Airbender
+        // guest runs its stateless sanitize over, ~8 MB on a mainnet block --
+        // out of the same retention window the diff port serves
+        // (witness_store.hpp). A peer bridging a checkpoint up to the next
+        // boundary asks for the block it holds, so it may name a hash; a
+        // number names a height, and after a reorg two witnesses can share
+        // one. Read-only: no pipeline lock, and the store copies outside its
+        // own, so an executing payload is not delayed by one.
+        if (m == "statelessInputBytes") {
+            if (!witness_store_) return rpc_error(id, -32601, "no witness source");
+            if (!params.is_array() || params.size() != 1 || !params[0].is_string()) {
+                return rpc_error(id, -32602, "invalid params");
+            }
+            // One string carries either id: 32 bytes is a block hash, and no
+            // QUANTITY is that wide (hex_u64 reads at most 8), so a number
+            // never lands on the hash path by accident.
+            const auto id_bytes = hex_data(params[0]);
+            std::optional<evmc::bytes32> hash;
+            std::optional<uint64_t> number;
+            if (id_bytes && id_bytes->size() == 32) {
+                hash = hex_hash(params[0]);
+            } else {
+                number = hex_u64(params[0]);
+            }
+            if (!hash && !number) return rpc_error(id, -32602, "invalid params");
+            if (hash) {
+                // The height comes from the database's hash index, which holds
+                // the canonical chain over the unwind window and nothing else:
+                // a hash it does not answer is a block we cannot serve from.
+                auto rt = db_.begin_read();
+                if (!rt) return rpc_error(id, -32000, "database unavailable");
+                number = db_.block_number_by_hash(*rt, *hash);
+                if (!number) return rpc_error(id, -32004, "unknown block");
+            }
+            const auto w = witness_store_->get(*number);
+            if (!w) return rpc_error(id, -32004, "witness not retained");
+            if (hash) {
+                // The bytes kept at that height must be for the block asked
+                // for, not merely at its height (witness_block reads which one
+                // they are for out of the MFBD's first header): the loser of a
+                // reorg leaves its number occupied until evicted, and handing
+                // the caller that witness for the winner's hash would send the
+                // guest a stateless input that does not end at the block it
+                // must prove. A mismatch is the same miss as a hash the index
+                // does not know, and -32004 is the diff API's code for outside
+                // retention -- the 416 the GET routes answer.
+                const auto wb = witness_block(ByteView{w->data(), w->size()});
+                if (!wb || wb->hash != *hash) return rpc_error(id, -32004, "unknown block");
+            }
+            return rpc_ok(id, "0x" + silkworm::to_hex(ByteView{w->data(), w->size()}));
+        }
         if (m == "eth_chainId") return rpc_ok(id, hex_of(chain_.chain_id));
         if (m == "eth_syncing") return rpc_ok(id, false);
         if (m == "eth_blockNumber") {
