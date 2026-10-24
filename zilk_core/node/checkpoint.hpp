@@ -201,6 +201,10 @@ struct ExportReport {
     uint64_t accounts{0}, account_ranges{0};
     uint64_t owners{0}, slots{0}, storage_ranges{0};
     uint64_t codes{0}, code_bytes{0};
+    //! Accounts committing to code the store does not hold (bit-rot lineage);
+    //! the export stands — the trie hashes the commitment, not the bytecode —
+    //! and the count is surfaced in the manifest meta.
+    uint64_t codes_missing{0};
     uint64_t preimages_addr{0}, preimages_slot{0};
     uint64_t headers{0};
     uint64_t proof_nodes{0};

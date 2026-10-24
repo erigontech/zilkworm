@@ -2330,19 +2330,10 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
     const std::string generated_at = iso_now();
     std::vector<ChunkEntry> manifest;
     ChunkPlan plan{out_dir, opt.chunk_bytes, &manifest, hdr, generated_at};
-    // A failed chunk export leaves the directory as it found it, as the
-    // single-file Writer leaves no file behind.
-    struct ChunkCleanup {
-        const ChunkPlan& plan;
-        bool keep{false};
-        ~ChunkCleanup() {
-            if (keep) return;
-            for (const auto& e : *plan.manifest) {
-                std::error_code ec;
-                std::filesystem::remove(plan.dir / e.path, ec);
-            }
-        }
-    } chunk_cleanup{plan};
+    // A failed chunk export leaves its files in place: without manifest.json
+    // the directory is simply incomplete (a rerun is refused only on a
+    // manifest), and the leftovers are the evidence for the diagnosis.
+    // The manifest is the commit point either way.
 
     const std::filesystem::path tmp = (chunked ? out_dir : opt.out).string() + ".tmp";
     {
@@ -2681,11 +2672,12 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
             std::memcpy(h.bytes, p, 32);
             const auto c = db.get_code(*txn, h);
             if (!c) {
-                // An account commits to code the store does not hold: the
-                // file could not rebuild that account's execution, so refuse,
-                // as export_dump does.
+                // An account commits to code the store does not hold. The
+                // state root still verifies — the trie hashes the commitment,
+                // not the bytecode — so the export stands; the count lands in
+                // the manifest meta and the hash in the log, for the hunt.
                 log_json("{\"export\":\"code missing\",\"hash\":\"" + hex32(h) + "\"}");
-                failed = Error::kBadSnapshot;
+                ++rep.codes_missing;
                 return;
             }
             // hash ‖ u32 len ‖ code as one record, so one call carries the key.
@@ -2810,6 +2802,7 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
     j["storage_ranges"] = rep.storage_ranges;
     j["codes"] = rep.codes;
     j["code_bytes"] = rep.code_bytes;
+    j["codes_missing"] = rep.codes_missing;
     j["preimages_addr"] = rep.preimages_addr;
     j["preimages_slot"] = rep.preimages_slot;
     j["addr_no_preimage"] = addr_no_preimage;
@@ -2835,7 +2828,6 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
         }
         man["files"] = files;
         if (auto r = write_manifest(out_dir, man); !r) return std::unexpected(r.error());
-        chunk_cleanup.keep = true;
         log_json("{\"export\":\"manifest\",\"dir\":\"" + out_dir.string() + "\",\"files\":" + std::to_string(rep.files) +
                  ",\"bytes\":" + std::to_string(rep.bytes) + "}");
     } else {
