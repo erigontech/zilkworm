@@ -310,7 +310,10 @@ void usage() {
         "                         --diff-port can serve: a diff is built from the\n"
         "                         undo journal, so a peer bridging a gap of N\n"
         "                         blocks needs a serving node whose retention\n"
-        "                         covers N.\n"
+        "                         covers N. With --save-diff on and no --retention\n"
+        "                         passed, retention is raised to every + lag + 64\n"
+        "                         on its own; a value passed here that is smaller\n"
+        "                         than that is refused (exit 2).\n"
         "  --save-diff <dir>      write the collapsed diff of every (b - every, b]\n"
         "                         the head crosses, as dir/diff-<from>-<to>.z6s, once\n"
         "                         the head is --save-diff-lag past b (unit 19 §19.3);\n"
@@ -606,7 +609,8 @@ int main(int argc, char** argv) {
     bool emit_witness = true;
     size_t keep_witness = 128;  // in-memory witnesses + batched dump; 0 = in-db
     std::string witness_dir;    // default: <db dir>/witnesses
-    uint32_t retention = 0;  // 0 = the database default
+    uint32_t retention = 0;  // 0 = the database default; raised by --save-diff when no value was passed
+    bool retention_given = false;
     std::string save_diff_dir;  // empty = off
     uint64_t save_diff_every = 1000, save_diff_lag = 96;
     bool write_hash_nodes = true;
@@ -697,7 +701,10 @@ int main(int argc, char** argv) {
         else if (a == "--authrpc-port") { if (!num("--authrpc-port", port, 0, 65535)) return 2; }
         else if (a == "--authrpc-addr") addr = next("--authrpc-addr");
         else if (a == "--workers") { if (!num("--workers", workers, 1, kMaxThreads)) return 2; }
-        else if (a == "--retention") { if (!num("--retention", retention, 0, kAnyValue)) return 2; }
+        else if (a == "--retention") {
+            if (!num("--retention", retention, 0, kAnyValue)) return 2;
+            retention_given = true;
+        }
         else if (a == "--save-diff") save_diff_dir = next("--save-diff");
         else if (a == "--save-diff-every") { if (!num("--save-diff-every", save_diff_every, 1, kAnyValue)) return 2; }
         else if (a == "--save-diff-lag") { if (!num("--save-diff-lag", save_diff_lag, 0, kAnyValue)) return 2; }
@@ -887,8 +894,19 @@ int main(int argc, char** argv) {
         // `lag` past it, and the journal is pruned at head - retention: the
         // range's first block must still be there, with room for the worker
         // to be late.
-        const uint64_t effective_retention = retention != 0 ? retention : HostDb::Options{}.retention;
         const uint64_t need = save_diff_every + save_diff_lag + 64;
+        // The diff window is the reason a saving node keeps a journal at all,
+        // so with --save-diff on and --retention never passed the default
+        // window (the database's 512) is raised to what the saver needs rather
+        // than refused here. A value that was passed is the operator's, and
+        // one too small for it stays fatal. A window past 32 bits cannot be
+        // expressed as --retention anyway; it falls to the check below.
+        if (!retention_given && retention == 0 && need <= std::numeric_limits<uint32_t>::max()) {
+            retention = static_cast<uint32_t>(need);
+            std::printf("--save-diff: no --retention given; raising retention to %llu (every + lag + 64)\n",
+                        static_cast<unsigned long long>(retention));
+        }
+        const uint64_t effective_retention = retention != 0 ? retention : HostDb::Options{}.retention;
         if (effective_retention < need) {
             std::printf("{\"fatal\":\"--save-diff needs --retention >= %llu\"}\n", static_cast<unsigned long long>(need));
             return 2;
