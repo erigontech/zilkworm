@@ -1968,4 +1968,65 @@ TEST_CASE("checkpoint: an owner stopped by a missing row is finished from its fl
     }
 }
 
+TEST_CASE("checkpoint: a full leaf whose flat slot lost one bit gets its preimage back", "[node][checkpoint]") {
+    // impl/18 §18.3's flat-key flips: the trie's full leaf is keyed by the
+    // true slot's keccak, the flat row sits under the slot with one bit
+    // changed, so no flat slot hashes to the leaf. The export finds the slot
+    // by hashing every one-bit change of the owner's flat slots, and the
+    // import writes the flat row under the true slot.
+    Temp t{"flip"};
+    const auto accts = make_state(60);
+    auto opts = store_options();
+    opts.stub_storage_leaves = false;  // full leaves: their preimage comes from flat, not the row
+    auto db1 = HostDb::open(t.dir / "one.mdbx", opts);
+    REQUIRE(db1.has_value());
+    const auto root = populate(**db1, accts, 500);
+    evmc::address big{};
+    big.bytes[19] = 0xb1;
+    const auto true_slot = be32(1000);
+    evmc::bytes32 flipped = true_slot;
+    flipped.bytes[15] ^= 0x08;  // bit 3, the lineage's signature
+    evmc::bytes32 value{};
+    {
+        auto wt = (*db1)->begin_write();
+        REQUIRE(wt.has_value());
+        const auto v = (*db1)->get_storage(*wt, big, true_slot);
+        REQUIRE(v.has_value());
+        value = *v;
+        REQUIRE((*db1)->put_storage(*wt, big, true_slot, evmc::bytes32{}).has_value());
+        REQUIRE((*db1)->put_storage(*wt, big, flipped, value).has_value());
+        REQUIRE(wt->commit().has_value());
+    }
+
+    checkpoint::ExportOptions eo{};
+    eo.range_bytes = 4096;
+    eo.accounts_from_flat = true;
+    eo.storage_threads = 1;
+    eo.out = t.dir / "flip.z6s";
+    auto ex = export_checkpoint(**db1, eo);
+    REQUIRE(ex.has_value());
+    CHECK(ex->incomplete.empty());
+    {
+        z6s::Reader rd;
+        REQUIRE(rd.open(eo.out).has_value());
+        CHECK(nlohmann::json::parse(rd.metadata())["slot_no_preimage"] == 0);
+    }
+
+    auto db2 = HostDb::open(t.dir / "two.mdbx", store_options());
+    REQUIRE(db2.has_value());
+    checkpoint::ImportOptions io{};
+    io.in = eo.out;
+    io.tmp_dir = t.dir / "tmp";
+    io.sort_buffer_bytes = 16 * 1024;
+    io.txn_batch_rows = 64;
+    auto im = import_checkpoint(**db2, io);
+    REQUIRE(im.has_value());
+    CHECK(im->root_ok);
+    CHECK(im->computed_root == root);
+    auto rt = (*db2)->begin_read();
+    REQUIRE(rt.has_value());
+    CHECK((*db2)->get_storage(*rt, big, true_slot) == value);
+    CHECK_FALSE((*db2)->get_storage(*rt, big, flipped).has_value());
+}
+
 #endif  // HOST_EXEC

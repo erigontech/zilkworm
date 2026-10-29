@@ -1749,17 +1749,63 @@ namespace {
                 // against every flat slot (finish_from_flat); what is left here
                 // has no slot, and a second scan would find nothing.
                 if (ob->has_addr && !flat_resolved) {
-                    for (const auto& kv : db_.storage_of(txn_, ob->addr)) {
-                        const evmc::bytes32& slot = kv.first;
+                    bool add_failed = false;
+                    auto r = db_.for_each_slot_of(txn_, ob->addr, [&](const evmc::bytes32& slot, const evmc::bytes32&) {
                         const auto h = keccak_of(ByteView{slot.bytes, 32});
                         const auto it = std::lower_bound(missing_keys_.begin(), missing_keys_.end(), h,
                                                          [](const auto& a, const auto& b) { return cmp32(a, b) < 0; });
-                        if (it == missing_keys_.end() || *it != h) continue;
+                        if (it == missing_keys_.end() || *it != h || add_failed) return;
                         uint8_t pr[kPresRec];
                         std::memcpy(pr, h.bytes, 32);
                         std::memcpy(pr + 32, slot.bytes, 32);
-                        if (!pres_.add(pr)) return std::unexpected(Error::kDbIo);
+                        if (!pres_.add(pr)) add_failed = true;
                         found[static_cast<size_t>(it - missing_keys_.begin())] = true;
+                    });
+                    if (!r) return std::unexpected(r.error());
+                    if (add_failed) return std::unexpected(Error::kDbIo);
+                }
+                // A leaf whose key no flat slot hashes to: the §18.3 flat-key
+                // flips (one bit of the stored slot changed) look exactly so.
+                // Every single-bit change of every flat slot is hashed against
+                // what is left; a match is the preimage by construction (its
+                // keccak is the leaf's key), so nothing is guessed. Bounded:
+                // 256 hashes a slot, only for owners of up to kFlipSearchSlots.
+                if (ob->has_addr && std::find(found.begin(), found.end(), false) != found.end()) {
+                    std::vector<std::pair<evmc::bytes32, size_t>> left;  // key, index into missing_keys_ (sorted)
+                    for (size_t i = 0; i < missing_keys_.size(); ++i) {
+                        if (!found[i]) left.emplace_back(missing_keys_[i], i);
+                    }
+                    uint64_t n_slots = 0;
+                    if (auto r = db_.for_each_slot_of(txn_, ob->addr,
+                                                      [&](const evmc::bytes32&, const evmc::bytes32&) { ++n_slots; });
+                        !r) {
+                        return std::unexpected(r.error());
+                    }
+                    if (n_slots > kFlipSearchSlots) {
+                        walk_log("{\"export\":\"preimage flip search skipped\",\"owner_id\":" + std::to_string(id) +
+                                 ",\"slots\":" + std::to_string(n_slots) + "}");
+                    } else {
+                        const auto by_key = [](const auto& a, const evmc::bytes32& b) { return cmp32(a.first, b) < 0; };
+                        bool add_failed = false;
+                        auto r = db_.for_each_slot_of(txn_, ob->addr, [&](const evmc::bytes32& slot, const evmc::bytes32&) {
+                            for (unsigned bit = 0; bit < 256 && !add_failed; ++bit) {
+                                evmc::bytes32 c = slot;
+                                c.bytes[bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
+                                const auto h = keccak_of(ByteView{c.bytes, 32});
+                                const auto it = std::lower_bound(left.begin(), left.end(), h, by_key);
+                                if (it == left.end() || it->first != h || found[it->second]) continue;
+                                uint8_t pr[kPresRec];
+                                std::memcpy(pr, h.bytes, 32);
+                                std::memcpy(pr + 32, c.bytes, 32);
+                                if (!pres_.add(pr)) add_failed = true;
+                                found[it->second] = true;
+                                walk_log("{\"export\":\"preimage recovered\",\"owner_id\":" + std::to_string(id) +
+                                         ",\"key\":\"0x" + hex32(h) + "\",\"flat_slot\":\"0x" + hex32(slot) +
+                                         "\",\"slot\":\"0x" + hex32(c) + "\"}");
+                            }
+                        });
+                        if (!r) return std::unexpected(r.error());
+                        if (add_failed) return std::unexpected(Error::kDbIo);
                     }
                 }
                 // Named, not only counted: the importer refuses a leaf without
@@ -1964,6 +2010,7 @@ namespace {
         }
 
         static constexpr uint64_t kNameNoPreimage = 64;  // per walker; the count is exact regardless
+        static constexpr uint64_t kFlipSearchSlots = 8000000;  // 2 G hashes at most: minutes on one thread
 
         const HostDb& db_;
         const ExportOptions& opt_;
