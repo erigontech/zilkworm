@@ -2086,4 +2086,73 @@ TEST_CASE("checkpoint: a full leaf whose flat slot lost one bit gets its preimag
     CHECK_FALSE((*db2)->get_storage(*rt, big, flipped).has_value());
 }
 
+TEST_CASE("checkpoint: a leaf whose slot nothing holds is imported without a flat row", "[node][checkpoint]") {
+    // impl/18 §18.3's two unexplained owners: a full leaf under a verified
+    // root whose slot no flat row, no one-bit change of one, and no other
+    // client holds. The export declares it (slot_no_preimage); the import
+    // keeps the leaf in the trie so the root comes out and writes no flat row.
+    Temp t{"nopre"};
+    auto accts = make_state(60);
+    // An account of its own with two slots far apart: PRES is one map for
+    // every owner, so a slot another account also holds would be found
+    // through that owner; and neither is a one-bit change of the other.
+    {
+        SynthAccount a{};
+        a.addr.bytes[0] = 0x5e;
+        a.addr.bytes[19] = 0xed;
+        a.nonce = 1;
+        a.balance = be32(7);
+        evmc::bytes32 x{}, y{};
+        for (size_t i = 0; i < 32; ++i) {
+            x.bytes[i] = 0xa5;
+            y.bytes[i] = 0x3c;
+        }
+        a.slots.emplace(x, be32(11));
+        a.slots.emplace(y, be32(22));
+        accts.push_back(std::move(a));
+    }
+    auto opts = store_options();
+    opts.stub_storage_leaves = false;
+    auto db1 = HostDb::open(t.dir / "one.mdbx", opts);
+    REQUIRE(db1.has_value());
+    const auto root = populate(**db1, accts, 500);
+    const SynthAccount* victim = &accts.back();
+    const auto lost = victim->slots.begin()->first;
+    {
+        auto wt = (*db1)->begin_write();
+        REQUIRE(wt.has_value());
+        REQUIRE((*db1)->put_storage(*wt, victim->addr, lost, evmc::bytes32{}).has_value());
+        REQUIRE(wt->commit().has_value());
+    }
+    checkpoint::ExportOptions eo{};
+    eo.range_bytes = 4096;
+    eo.accounts_from_flat = true;
+    eo.storage_threads = 1;
+    eo.out = t.dir / "nopre.z6s";
+    auto ex = export_checkpoint(**db1, eo);
+    REQUIRE(ex.has_value());
+    {
+        z6s::Reader rd;
+        REQUIRE(rd.open(eo.out).has_value());
+        CHECK(nlohmann::json::parse(rd.metadata())["slot_no_preimage"] == 1);
+    }
+    auto db2 = HostDb::open(t.dir / "two.mdbx", store_options());
+    REQUIRE(db2.has_value());
+    checkpoint::ImportOptions io{};
+    io.in = eo.out;
+    io.tmp_dir = t.dir / "tmp";
+    io.sort_buffer_bytes = 16 * 1024;
+    io.txn_batch_rows = 64;
+    auto im = import_checkpoint(**db2, io);
+    REQUIRE(im.has_value());
+    CHECK(im->root_ok);
+    CHECK(im->computed_root == root);
+    auto rt = (*db2)->begin_read();
+    REQUIRE(rt.has_value());
+    CHECK_FALSE((*db2)->get_storage(*rt, victim->addr, lost).has_value());
+    for (const auto& [slot, value] : victim->slots) {
+        if (slot != lost) CHECK((*db2)->get_storage(*rt, victim->addr, slot) == value);
+    }
+}
+
 #endif  // HOST_EXEC

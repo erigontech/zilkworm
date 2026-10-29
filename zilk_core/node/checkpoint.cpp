@@ -3456,6 +3456,12 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
 
         Bytes vbuf;
         uint64_t slots_no_preimage = 0;
+        // Leaves the export walked under a verified root but found no slot
+        // for anywhere (impl/18 §18.3's two unexplained owners; Erigon's state
+        // has no such slot either). The manifest says how many: those keep
+        // their trie leaf -- the root must still come out -- and get no flat
+        // row, which is how the store they came from ran. One more is refused.
+        const uint64_t declared_no_preimage = src->meta.value("slot_no_preimage", uint64_t{0});
         while (auto rec = cur.next()) {
             auto r = decode_range(*rec, /*storage=*/true);
             if (!r) return std::unexpected(Error::kBadSnapshot);
@@ -3521,11 +3527,16 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
                 have_last = true;
                 const uint8_t* ps = pres.find(l.key);
                 if (ps == nullptr) {
-                    // Counted to the end of the section, so one log line says
+                    // Counted to the end of the section, so the refusal says
                     // how incomplete PRES is rather than naming the first hole.
-                    if (slots_no_preimage++ == 0) {
+                    if (++slots_no_preimage <= 64) {
                         log_json("{\"import\":\"slot without preimage\",\"owner\":\"0x" + hex32(owner) +
-                                 "\",\"key\":\"0x" + hex32(l.key) + "\"}");
+                                 "\",\"key\":\"0x" + hex32(l.key) + "\",\"declared\":" +
+                                 std::to_string(declared_no_preimage) + "}");
+                    }
+                    if (slots_no_preimage <= declared_no_preimage) {
+                        trie.add_leaf(l.key, ByteView{l.rlp.data(), l.rlp.size()});
+                        ++owner_leaves;
                     }
                     continue;
                 }
@@ -3552,11 +3563,15 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
             }
         }
         if (cur.truncated()) return std::unexpected(Error::kBadSnapshot);
-        if (slots_no_preimage != 0) {
-            log_json("{\"import\":\"refused\",\"why\":\"slots without preimage\",\"missing\":" +
+        if (slots_no_preimage > declared_no_preimage) {
+            log_json("{\"import\":\"refused\",\"why\":\"slots without preimage\",\"declared\":" +
+                     std::to_string(declared_no_preimage) + ",\"missing\":" +
                      std::to_string(slots_no_preimage) + ",\"slots\":" + std::to_string(rep.slots + slots_no_preimage) +
                      "}");
             return std::unexpected(Error::kBadSnapshot);
+        }
+        if (slots_no_preimage != 0) {
+            log_json("{\"import\":\"leaves kept without a flat row\",\"n\":" + std::to_string(slots_no_preimage) + "}");
         }
         if (auto ok = finish_owner(); !ok) return std::unexpected(ok.error());
         else if (!*ok) return rep;
