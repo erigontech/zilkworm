@@ -146,7 +146,7 @@ int main(int argc, char** argv) {
         std::printf(
             "{\"export\":\"done\",\"chain_id\":%llu,\"block\":%llu,\"block_hash\":\"0x%s\",\"state_root\":\"0x%s\","
             "\"accounts\":%llu,\"account_ranges\":%llu,\"owners\":%llu,\"slots\":%llu,\"storage_ranges\":%llu,"
-            "\"codes\":%llu,\"code_bytes\":%llu,\"codes_missing\":%llu,"
+            "\"codes\":%llu,\"code_bytes\":%llu,\"codes_missing\":%llu,\"code_hashes_repaired\":%llu,"
             "\"preimages_addr\":%llu,\"preimages_slot\":%llu,\"headers\":%llu,"
             "\"proof_nodes\":%llu,\"incomplete\":%zu,\"owners_from_flat\":%llu,\"holes_from_flat\":%llu,\"files\":%llu,\"bytes\":%llu,\"seconds\":%.1f}\n",
             static_cast<unsigned long long>(rep->chain_id), static_cast<unsigned long long>(rep->block_number),
@@ -155,6 +155,7 @@ int main(int argc, char** argv) {
             static_cast<unsigned long long>(rep->owners), static_cast<unsigned long long>(rep->slots),
             static_cast<unsigned long long>(rep->storage_ranges), static_cast<unsigned long long>(rep->codes),
             static_cast<unsigned long long>(rep->code_bytes), static_cast<unsigned long long>(rep->codes_missing),
+            static_cast<unsigned long long>(rep->code_hashes_repaired),
             static_cast<unsigned long long>(rep->preimages_addr),
             static_cast<unsigned long long>(rep->preimages_slot), static_cast<unsigned long long>(rep->headers),
             static_cast<unsigned long long>(rep->proof_nodes), rep->incomplete.size(),

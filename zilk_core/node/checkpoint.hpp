@@ -219,6 +219,9 @@ struct ExportReport {
     //! the export stands — the trie hashes the commitment, not the bytecode —
     //! and the count is surfaced in the manifest meta.
     uint64_t codes_missing{0};
+    //! Flat account rows whose code hash the code table lacked but held with
+    //! exactly one bit changed: the leaf was built with the held hash.
+    uint64_t code_hashes_repaired{0};
     uint64_t preimages_addr{0}, preimages_slot{0};
     uint64_t headers{0};
     uint64_t proof_nodes{0};

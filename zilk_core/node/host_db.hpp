@@ -496,6 +496,8 @@ class HostDb {
     using StorageVisitor = std::function<bool(const evmc::address&, const evmc::bytes32& slot,
                                               const evmc::bytes32& value)>;
     Result<void> for_each_storage(const Txn&, const StorageVisitor&) const;
+    //! Every key of the code table, in order (the bytecodes are not read).
+    Result<void> for_each_code_hash(const Txn&, const std::function<void(const evmc::bytes32&)>&) const;
     size_t gc_candidate_count(const Txn&) const;
 
     //! Delete GC candidates from blocks at or below `horizon` whose refcount is

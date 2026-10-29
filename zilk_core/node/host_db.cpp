@@ -1699,6 +1699,25 @@ Result<void> HostDb::for_each_account(const Txn& t, const AccountVisitor& fn) co
     return {};
 }
 
+Result<void> HostDb::for_each_code_hash(const Txn& t, const std::function<void(const evmc::bytes32&)>& fn) const {
+    MDBX_cursor* c = nullptr;
+    if (mdbx_cursor_open(t.raw(), code_, &c) != MDBX_SUCCESS) return std::unexpected(Error::kDbIo);
+    MDBX_val k{}, d{};
+    int rc = mdbx_cursor_get(c, &k, &d, MDBX_FIRST);
+    while (rc == MDBX_SUCCESS) {
+        const ByteView kv = view(k);
+        if (kv.size() == 32) {
+            evmc::bytes32 h{};
+            std::memcpy(h.bytes, kv.data(), 32);
+            fn(h);
+        }
+        rc = mdbx_cursor_get(c, &k, &d, MDBX_NEXT);
+    }
+    mdbx_cursor_close(c);
+    if (rc != MDBX_NOTFOUND) return std::unexpected(Error::kDbIo);
+    return {};
+}
+
 Result<void> HostDb::for_each_storage(const Txn& t, const StorageVisitor& fn) const {
     MDBX_cursor* c = nullptr;
     if (mdbx_cursor_open(t.raw(), storage_, &c) != MDBX_SUCCESS) {

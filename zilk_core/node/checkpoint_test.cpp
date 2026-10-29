@@ -2155,4 +2155,60 @@ TEST_CASE("checkpoint: a leaf whose slot nothing holds is imported without a fla
     }
 }
 
+TEST_CASE("checkpoint: a flat account row whose code hash lost one bit is exported with the held one",
+          "[node][checkpoint]") {
+    // impl/18 §18.1's 0xdfad4074…: the flat row's code hash differs from the
+    // trie's (and the chain's) in one bit, the code table holds the true one.
+    // A leaf built from the row would break the state root at import.
+    Temp t{"codebit"};
+    const auto accts = make_state(60);
+    auto db1 = HostDb::open(t.dir / "one.mdbx", store_options());
+    REQUIRE(db1.has_value());
+    const auto root = populate(**db1, accts, 500);
+    const SynthAccount* victim = nullptr;
+    for (const auto& a : accts) {
+        if (!a.code.empty()) {
+            victim = &a;
+            break;
+        }
+    }
+    REQUIRE(victim != nullptr);
+    const auto true_hash = kec(ByteView{victim->code.data(), victim->code.size()});
+    {
+        auto wt = (*db1)->begin_write();
+        REQUIRE(wt.has_value());
+        auto row = (*db1)->get_account(*wt, victim->addr);
+        REQUIRE(row.has_value());
+        row->code_hash.bytes[14] ^= 0x08;
+        REQUIRE((*db1)->put_account(*wt, victim->addr, *row).has_value());
+        REQUIRE(wt->commit().has_value());
+    }
+    checkpoint::ExportOptions eo{};
+    eo.range_bytes = 4096;
+    eo.accounts_from_flat = true;
+    eo.storage_threads = 1;
+    eo.out = t.dir / "codebit.z6s";
+    auto ex = export_checkpoint(**db1, eo);
+    REQUIRE(ex.has_value());
+    CHECK(ex->code_hashes_repaired == 1);
+    CHECK(ex->codes_missing == 0);
+    auto db2 = HostDb::open(t.dir / "two.mdbx", store_options());
+    REQUIRE(db2.has_value());
+    checkpoint::ImportOptions io{};
+    io.in = eo.out;
+    io.tmp_dir = t.dir / "tmp";
+    io.sort_buffer_bytes = 16 * 1024;
+    io.txn_batch_rows = 64;
+    auto im = import_checkpoint(**db2, io);
+    REQUIRE(im.has_value());
+    CHECK(im->root_ok);
+    CHECK(im->computed_root == root);
+    auto rt = (*db2)->begin_read();
+    REQUIRE(rt.has_value());
+    const auto got = (*db2)->get_account(*rt, victim->addr);
+    REQUIRE(got.has_value());
+    CHECK(got->code_hash == true_hash);
+    CHECK((*db2)->get_code(*rt, true_hash).has_value());
+}
+
 #endif  // HOST_EXEC

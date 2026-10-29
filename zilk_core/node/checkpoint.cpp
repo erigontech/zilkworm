@@ -2853,6 +2853,20 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
                 rep.accounts += r.leaves.size();
                 r.leaves.clear();
             };
+            // The code table's keys: an account whose flat row names code the
+            // table does not hold is checked against every one-bit change of
+            // that hash (impl/18 §18.1's 0xdfad4074… had bit 3 of byte 14 set
+            // in its flat row; the leaf built from it broke the state root at
+            // import). Exactly one match is the row's true hash, the importer's
+            // recomputed root checks it again; none leaves the row as it is.
+            std::vector<evmc::bytes32> code_keys;
+            if (auto r = db.for_each_code_hash(*txn, [&](const evmc::bytes32& h) { code_keys.push_back(h); }); !r) {
+                return std::unexpected(r.error());
+            }  // already in key order
+            const auto has_code = [&](const evmc::bytes32& h) {
+                return std::binary_search(code_keys.begin(), code_keys.end(), h,
+                                          [](const auto& a, const auto& b) { return cmp32(a, b) < 0; });
+            };
             auto r1 = flat.merge([&](const uint8_t* p) {
                 if (failed) return;
                 if (!held.leaves.empty()) {
@@ -2866,6 +2880,27 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
                 row.balance = intx::be::load<intx::uint256>(*reinterpret_cast<const uint8_t(*)[32]>(p + 60));
                 std::memcpy(row.code_hash.bytes, p + 92, 32);
                 std::memcpy(row.storage_root.bytes, p + 124, 32);
+                if (row.code_hash != ::silkworm::kEmptyHash && !evmc::is_zero(row.code_hash) &&
+                    !has_code(row.code_hash)) {
+                    std::optional<evmc::bytes32> fix;
+                    int found = 0;
+                    for (unsigned bit = 0; bit < 256; ++bit) {
+                        evmc::bytes32 c = row.code_hash;
+                        c.bytes[bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
+                        if (has_code(c)) {
+                            fix = c;
+                            ++found;
+                        }
+                    }
+                    log_json("{\"export\":\"account code hash not in the code table\",\"addr\":\"0x" +
+                             ::silkworm::to_hex(ByteView{p + 32, 20}) + "\",\"code_hash\":\"0x" + hex32(row.code_hash) +
+                             "\",\"one_bit_matches\":" + std::to_string(found) +
+                             (found == 1 ? ",\"repaired_to\":\"0x" + hex32(*fix) + "\"" : std::string{}) + "}");
+                    if (found == 1) {
+                        row.code_hash = *fix;
+                        ++rep.code_hashes_repaired;
+                    }
+                }
                 Leaf l{};
                 std::memcpy(l.key.bytes, p, 32);
                 uint8_t buf[kLeafRlpMax];
@@ -3221,6 +3256,7 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
     j["codes"] = rep.codes;
     j["code_bytes"] = rep.code_bytes;
     j["codes_missing"] = rep.codes_missing;
+    j["code_hashes_repaired"] = rep.code_hashes_repaired;
     j["preimages_addr"] = rep.preimages_addr;
     j["preimages_slot"] = rep.preimages_slot;
     j["addr_no_preimage"] = addr_no_preimage;
