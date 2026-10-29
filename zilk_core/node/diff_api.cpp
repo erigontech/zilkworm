@@ -29,7 +29,10 @@ using nlohmann::json;
 
 namespace {
 
-    const char* const kSections[] = {".dacct", ".dstor", ".dcode", ".dhdrs", ".dmeta.json"};
+    //! The prefix form's files, and the same range as one Z6SD container
+    //! (bal::write_diff), written only when a prepare asks for it ({"z6s":
+    //! true}): the form z6m_reconcile and the published diff files take.
+    const char* const kSections[] = {".dacct", ".dstor", ".dcode", ".dhdrs", ".dmeta.json", ".z6s"};
 
     json rpc_error(const json& id, int code, std::string_view msg) {
         return json{{"jsonrpc", "2.0"},
@@ -321,14 +324,21 @@ std::string DiffApi::handle(std::string_view body) {
             const std::string ident = "d" + std::to_string(seq) + "-" + std::to_string(*from) +
                                       "-" + std::to_string(*to);
             const auto prefix = cfg_.cache_dir / ident;
+            const bool want_z6s = params.size() > 2 && params[2].is_object() && params[2].value("z6s", false);
             auto rep = export_diff(db_, *from, *to, prefix);
-            if (!rep) {
+            // The container is a second read of the same journal range: its
+            // headers chain and its root is checked by whoever applies it, so
+            // a reorg between the two reads cannot make it lie, only differ.
+            Result<DiffReport> zrep = rep;
+            if (rep && want_z6s) zrep = bal::write_diff(db_, bal::WriteOptions{prefix.string() + ".z6s", *from, *to});
+            if (!rep || !zrep) {
                 // kNotFound here means the range is outside retention, which is
                 // the caller's most likely mistake and worth saying plainly.
+                const Error e = !rep ? rep.error() : zrep.error();
                 std::error_code ec;
                 for (const char* s : kSections) std::filesystem::remove(prefix.string() + s, ec);
-                return rpc_error(id, rep.error() == Error::kNotFound ? -32004 : -32603,
-                                 std::string{"export_diff: "} + to_string(rep.error()));
+                return rpc_error(id, e == Error::kNotFound ? -32004 : -32603,
+                                 std::string{!rep ? "export_diff: " : "write_diff: "} + to_string(e));
             }
 
             Prepared p{};

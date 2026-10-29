@@ -54,9 +54,12 @@ void usage() {
         "      The header and section table of a checkpoint or diff file as one JSON\n"
         "      line, without reading or checking the bodies.\n"
         "\n"
-        "  fetch --peer <host:port> --out <prefix> [--from <n>] [--to <n>]\n"
+        "  fetch --peer <host:port> [--out <prefix>] [--z6s <file>] [--from <n>] [--to <n>]\n"
         "      Pull a diff from a node running with --diff-port. Without --from,\n"
-        "      the oldest the peer can serve; without --to, its head.\n"
+        "      the oldest the peer can serve; without --to, its head. --out takes\n"
+        "      the prefix form, --z6s the same range as one Z6SD container (what\n"
+        "      z6m_reconcile and the published diff-<from>-<to>.z6s files are);\n"
+        "      either or both. With --z6s, `from` is never moved to fit the window.\n"
         "\n"
         "  range --peer <host:port>\n"
         "      What range that peer can serve.\n"
@@ -155,7 +158,8 @@ bool write_section(HttpClient& c, const std::string& id, const std::string& sect
     return true;
 }
 
-int cmd_fetch(const std::string& peer, const std::string& out, uint64_t from, uint64_t to) {
+int cmd_fetch(const std::string& peer, const std::string& out, const std::string& z6s_out, uint64_t from,
+              uint64_t to) {
     const auto [host, port] = split_hostport(peer);
     HttpClient::Options o{};
     o.host = host;
@@ -179,7 +183,17 @@ int cmd_fetch(const std::string& peer, const std::string& out, uint64_t from, ui
                 static_cast<unsigned long long>(earliest), static_cast<unsigned long long>(head),
                 static_cast<unsigned long long>(from), static_cast<unsigned long long>(to));
 
-    auto prep = call(c, "z6m_stateDiffPrepare", json::array({hex_u64(from), hex_u64(to)}));
+    // The container is written on the peer only when asked for: it is a
+    // second pass over the same journal range.
+    auto prepare = [&] {
+        json p = json::array({hex_u64(from), hex_u64(to)});
+        if (!z6s_out.empty()) p.push_back(json{{"z6s", true}});
+        return call(c, "z6m_stateDiffPrepare", p);
+    };
+    auto prep = prepare();
+    // A .z6s names its base block and is applied only on a store at that
+    // block's hash: moving `from` would hand back a file for another base.
+    if (!prep && !z6s_out.empty()) return 1;
     if (!prep) {
         // The window moves while we talk to it: a node executing blocks retires
         // undo records from the back, and a range that was servable when we
@@ -194,7 +208,7 @@ int cmd_fetch(const std::string& peer, const std::string& out, uint64_t from, ui
                     static_cast<unsigned long long>(e2), static_cast<unsigned long long>(h2));
         from = e2;
         if (to < from || to > h2) to = h2;
-        prep = call(c, "z6m_stateDiffPrepare", json::array({hex_u64(from), hex_u64(to)}));
+        prep = prepare();
         if (!prep) return 1;
     }
     const std::string id = (*prep)["id"].get<std::string>();
@@ -204,19 +218,45 @@ int cmd_fetch(const std::string& peer, const std::string& out, uint64_t from, ui
 
     int rc = 0;
     uint64_t total = 0;
-    for (const char* sect : {"dacct", "dstor", "dcode", "dhdrs", "dmeta.json"}) {
-        uint64_t n = 0;
-        if (!write_section(c, id, sect, out + "." + sect, n)) { rc = 1; break; }
-        std::printf("  %-10s %llu bytes\n", sect, static_cast<unsigned long long>(n));
-        total += n;
+    if (!out.empty()) {
+        for (const char* sect : {"dacct", "dstor", "dcode", "dhdrs", "dmeta.json"}) {
+            uint64_t n = 0;
+            if (!write_section(c, id, sect, out + "." + sect, n)) { rc = 1; break; }
+            std::printf("  %-10s %llu bytes\n", sect, static_cast<unsigned long long>(n));
+            total += n;
+        }
+    }
+    if (rc == 0 && !z6s_out.empty()) {
+        // A peer that predates the container ignores the request and reports
+        // the section empty (or not at all): refuse rather than write nothing.
+        const auto& secs = (*prep)["sections"];
+        if (!secs.contains("z6s") || from_hex_u64(secs["z6s"]) == 0) {
+            std::fprintf(stderr, "peer did not prepare the .z6s form (a node older than this tool?)\n");
+            rc = 1;
+        } else {
+            uint64_t n = 0;
+            if (!write_section(c, id, "z6s", z6s_out, n)) {
+                rc = 1;
+            } else {
+                z6s::Reader r;
+                if (auto opened = r.open(z6s_out); !opened) {
+                    std::fprintf(stderr, "%s is not a readable .z6s: %s\n", z6s_out.c_str(), to_string(opened.error()));
+                    rc = 1;
+                } else {
+                    std::printf("  %-10s %llu bytes\n", "z6s", static_cast<unsigned long long>(n));
+                    total += n;
+                }
+            }
+        }
     }
     // Release even on failure: a half-pulled diff still pins its bytes on the
     // peer, and the peer has no way to know we gave up.
     (void)call(c, "z6m_stateDiffRelease", json::array({id}));
-    if (rc == 0) {
+    if (rc == 0 && !out.empty()) {
         std::printf("wrote %s.* (%llu bytes)\nnow: z6m_diff apply --db <path> --in %s\n",
                     out.c_str(), static_cast<unsigned long long>(total), out.c_str());
     }
+    if (rc == 0 && !z6s_out.empty()) std::printf("wrote %s\n", z6s_out.c_str());
     return rc;
 }
 
@@ -339,8 +379,8 @@ int main(int argc, char** argv) {
         return cmd_info(in);
     }
     if (cmd == "fetch") {
-        if (peer.empty() || out.empty()) { usage(); return 2; }
-        return cmd_fetch(peer, out, from, to);
+        if (peer.empty() || (out.empty() && z6s_out.empty())) { usage(); return 2; }
+        return cmd_fetch(peer, out, z6s_out, from, to);
     }
 
     if (db_path.empty()) { usage(); return 2; }

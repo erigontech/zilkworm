@@ -30,6 +30,7 @@
 #include <zilk_core/node/snapshot_import.hpp>
 #include <nlohmann/json.hpp>
 
+#include <zilk_core/node/bal.hpp>
 #include <zilk_core/node/diff_api.hpp>
 #include <zilk_core/node/state_diff.hpp>
 #include <zilk_core/node/trie_test_util.hpp>
@@ -139,9 +140,11 @@ evmc::bytes32 world_root(const World& w) {
     return r;
 }
 
-std::pair<Bytes, evmc::bytes32> header_rlp(uint64_t number, const evmc::bytes32& state_root) {
+std::pair<Bytes, evmc::bytes32> header_rlp(uint64_t number, const evmc::bytes32& state_root,
+                                           const evmc::bytes32& parent = {}) {
     silkworm::BlockHeader h{};
     h.number = number;
+    h.parent_hash = parent;
     h.state_root = state_root;
     h.gas_limit = 30'000'000;
     h.timestamp = 1'700'000'000 + number;
@@ -335,7 +338,15 @@ World advance_blocks(HostDb& db, World w, uint64_t from, uint64_t to) {
     // Advance `db` through blocks (from, to]. The trie is not folded here -- export_diff
     // reads flat state, the undo journal and headers, and nothing else -- but the
     // header of each block must carry the root that state really has, because
-    // that is the anchor the receiver checks its own fold against.
+    // that is the anchor the receiver checks its own fold against. Each header
+    // names the one before it, as a chain does: the Z6SD reader refuses a
+    // range whose headers do not link (bal::read_diff).
+    evmc::bytes32 parent{};
+    {
+        auto rt = db.begin_read();
+        REQUIRE(rt.has_value());
+        if (auto h = db.get_canonical(*rt, from)) parent = *h;
+    }
     for (uint64_t n = from + 1; n <= to; ++n) {
         World next = w;
         size_t i = 0;
@@ -364,7 +375,8 @@ World advance_blocks(HostDb& db, World w, uint64_t from, uint64_t to) {
         BlockWriteSet ws{};
         ws.number = n;
         const auto next_root = world_root(next);
-        const auto [hrlp, hhash] = header_rlp(n, next_root);
+        const auto [hrlp, hhash] = header_rlp(n, next_root, parent);
+        parent = hhash;
         ByteView hv{hrlp};
         REQUIRE(silkworm::rlp::decode(hv, ws.header, silkworm::rlp::Leftover::kProhibit));
         ws.block_hash = hhash;
@@ -900,6 +912,54 @@ TEST_CASE("DiffApi serves a diff a peer can apply", "[node][diff][unit17]") {
     REQUIRE(rpc(api, "z6m_stateDiffRelease", json::array({id})).contains("result"));
     const auto after = rpc(api, "z6m_stateDiffChunk", json::array({id, "dacct", 0}));
     CHECK(after.contains("error"));
+}
+
+TEST_CASE("DiffApi serves the range as one .z6s a peer can apply", "[node][diff][unit17]") {
+    // The form z6m_reconcile and the published diff files take: a bridge from
+    // a checkpoint at an arbitrary block to the next boundary is pulled this way.
+    Temp t{"api_z6s"};
+    const World w0 = make_world(150);
+    evmc::bytes32 root0{}, mirror{};
+    auto server_db = import_world(t, "srv", w0, 4000, root0);
+    auto peer_db = import_world(t, "peer", w0, 4000, mirror);
+    REQUIRE(root0 == mirror);
+    const World w = advance_blocks(*server_db, w0, 4000, 4006);
+    const auto root_final = world_root(w);
+
+    DiffApiConfig cfg{};
+    cfg.cache_dir = t.dir / "diffcache";
+    cfg.max_chunk = 700;  // paged, as a real pull is
+    cfg.max_range = 100;
+    DiffApi api{*server_db, cfg};
+
+    // Not asked for, not written: the container is a second pass over the range.
+    {
+        const auto r = rpc(api, "z6m_stateDiffPrepare", json::array({4000, 4006}));
+        REQUIRE(r.contains("result"));
+        CHECK(r["result"]["sections"]["z6s"] == "0x0");
+        const auto plain = r["result"]["id"].get<std::string>();
+        CHECK_FALSE(std::filesystem::exists(cfg.cache_dir / (plain + ".z6s")));
+        REQUIRE(rpc(api, "z6m_stateDiffRelease", json::array({plain})).contains("result"));
+    }
+
+    const auto r = rpc(api, "z6m_stateDiffPrepare", json::array({4000, 4006, json{{"z6s", true}}}));
+    REQUIRE(r.contains("result"));
+    const auto id = r["result"]["id"].get<std::string>();
+    CHECK(r["result"]["sections"]["z6s"] != "0x0");
+    const auto pulled = t.dir / "diff-4000-4006.z6s";
+    write_all(pulled, pull(api, id, "z6s", cfg.max_chunk));
+
+    auto arep = bal::apply_diff(*peer_db, pulled);
+    REQUIRE(arep.has_value());
+    auto rtxn = peer_db->begin_read();
+    REQUIRE(rtxn.has_value());
+    CHECK(peer_db->get_meta(*rtxn).head == 4006);
+    CHECK(peer_db->get_meta(*rtxn).state_root == root_final);
+
+    // Released with the rest of the prepared diff.
+    REQUIRE(std::filesystem::exists(cfg.cache_dir / (id + ".z6s")));
+    REQUIRE(rpc(api, "z6m_stateDiffRelease", json::array({id})).contains("result"));
+    CHECK_FALSE(std::filesystem::exists(cfg.cache_dir / (id + ".z6s")));
 }
 
 TEST_CASE("DiffApi reports the journal's floor, not the retention window",
