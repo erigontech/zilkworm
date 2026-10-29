@@ -164,6 +164,11 @@ namespace {
         bool stopped{false};
         std::array<uint8_t, 64> stop_path{};
         uint8_t stop_len{0};
+        //! The 32-byte reference the parent holds for the row at stop_path,
+        //! when the stop was that row (missing, or not the node it names): what
+        //! a subtree rebuilt from elsewhere must hash to.
+        bool has_stop_ref{false};
+        std::array<uint8_t, 32> stop_ref{};
     };
 
     enum class Step : uint8_t { kGo, kBudget, kStop };
@@ -244,13 +249,20 @@ namespace {
         //! Returns the node's RLP and, for a stub row, the stub payload.
         std::optional<std::pair<ByteView, ByteView>> read_row(std::span<const uint8_t> path, const uint8_t* ref) {
             const auto raw = db_.get_node_row_raw(txn_, owner_, path);
+            const auto keep_ref = [&] {
+                if (ref == nullptr) return;
+                res_.has_stop_ref = true;
+                std::memcpy(res_.stop_ref.data(), ref, 32);
+            };
             if (!raw || raw->size() < kRowHash) {
                 stop("row missing", path);
+                keep_ref();
                 return std::nullopt;
             }
             if (ref != nullptr && std::memcmp(raw->data(), ref, kRowHash) != 0) {
                 stop(path.empty() ? "root row hash differs from the expected root" : "row hash contradicts its parent",
                      path);
+                keep_ref();
                 return std::nullopt;
             }
             const ByteView payload = raw->substr(kRowHash);
@@ -1673,7 +1685,8 @@ namespace {
         StorageWalker(const StorageWalker&) = delete;
         StorageWalker& operator=(const StorageWalker&) = delete;
 
-        uint64_t owners{0}, slots{0}, ranges{0}, proof_nodes{0}, slot_no_preimage{0}, owners_from_flat{0};
+        uint64_t owners{0}, slots{0}, ranges{0}, proof_nodes{0}, slot_no_preimage{0}, owners_from_flat{0},
+            holes_from_flat{0};
 
         //! Walk owner `id`: its ranges, contiguous, through `emit(rec, first,
         //! last, owner)` (a Result<void>; `rec` is the encoded range record,
@@ -1721,9 +1734,22 @@ namespace {
                 txn_.reset_scratch();
                 if (r.complete) break;
                 if (wr.stopped) {
+                    const bool can_fill = ob->has_addr && opt_.storage_flat_fallback && opt_.accounts_from_flat;
+                    // The subtree at the stop, from the flat slots under it,
+                    // checked against the parent's reference; then on past it.
+                    if (can_fill && wr.has_stop_ref && wr.stop_len != 0) {
+                        auto f = fill_hole(id, *ob, {wr.stop_path.data(), wr.stop_len}, wr.stop_ref, emit,
+                                           owner_ranges, last_emitted, emitted_any, r.stopped_at);
+                        if (!f) return std::unexpected(f.error());
+                        if (*f) {
+                            ++holes_from_flat;
+                            if (!key_after_prefix({wr.stop_path.data(), wr.stop_len}, from)) break;
+                            continue;
+                        }
+                    }
                     // Once per owner: the flat slots either prove themselves
                     // whole (and finish the owner) or the walk goes on as before.
-                    if (!tried_flat && ob->has_addr && opt_.storage_flat_fallback && opt_.accounts_from_flat) {
+                    if (!tried_flat && can_fill) {
                         tried_flat = true;
                         auto f = finish_from_flat(id, *ob, expected, emitted_any ? &last_emitted : nullptr, emit,
                                                   owner_ranges, r.stopped_at);
@@ -1831,6 +1857,133 @@ namespace {
         }
 
       private:
+        //! The subtree under `prefix` -- a position the walk could not resolve
+        //! -- from the owner's flat slots whose key starts with it. The node at
+        //! `prefix` is rebuilt from them and must hash to `ref`, the reference
+        //! the parent row holds, before any of its leaves is emitted (unproven
+        //! ranges; the walk then resumes past the prefix). Local: the rest of
+        //! the owner's flat side is not consulted, so a flat row wrong
+        //! elsewhere (0x06450dee… has hundreds) does not refuse it. False, with
+        //! nothing emitted, when the rebuilt node is not the one referenced.
+        template <class Emit>
+        Result<bool> fill_hole(uint64_t id, const HostDb::OwnerById& ob, std::span<const uint8_t> prefix,
+                               const std::array<uint8_t, 32>& ref, Emit& emit, uint64_t& owner_ranges,
+                               evmc::bytes32& last_emitted, bool& emitted_any, const std::string& at) {
+            const size_t d = prefix.size();
+            const auto nib = [](const evmc::bytes32& k, size_t i) {
+                return static_cast<uint8_t>(i % 2 == 0 ? k.bytes[i / 2] >> 4 : k.bytes[i / 2] & 0x0F);
+            };
+            struct Slot {
+                evmc::bytes32 key, slot, value;
+            };
+            std::vector<Slot> under;
+            if (auto r = db_.for_each_slot_of(txn_, ob.addr,
+                                              [&](const evmc::bytes32& slot, const evmc::bytes32& value) {
+                                                  if (evmc::is_zero(value)) return;
+                                                  const auto h = keccak_of(ByteView{slot.bytes, 32});
+                                                  for (size_t i = 0; i < d; ++i) {
+                                                      if (nib(h, i) != prefix[i]) return;
+                                                  }
+                                                  under.push_back({h, slot, value});
+                                              });
+                !r) {
+                return std::unexpected(r.error());
+            }
+            std::sort(under.begin(), under.end(), [](const Slot& a, const Slot& b) { return cmp32(a.key, b.key) < 0; });
+            const std::string who = "\"owner_id\":" + std::to_string(id) + ",\"owner\":\"0x" + hex32(ob.hashed) +
+                                    "\",\"stopped_at\":\"" + at + "\",\"flat_slots_under\":" +
+                                    std::to_string(under.size());
+            const auto refuse = [&](const std::string& why) {
+                walk_log("{\"export\":\"hole fill refused\"," + who + ",\"why\":\"" + why + "\"}");
+                return false;
+            };
+            if (under.empty()) return refuse("no flat slot under the prefix");
+            for (size_t i = 1; i < under.size(); ++i) {
+                if (under[i].key == under[i - 1].key) return refuse("two slots of one keccak");
+            }
+
+            // The node at `prefix`. One leaf: that leaf at depth d. Several:
+            // the branch where they part (at q >= d, their common prefix),
+            // under an extension when q > d -- the branch from the builder's
+            // own rows, which name every node by the path it starts at.
+            uint8_t buf[kLeafRlpMax > 160 ? kLeafRlpMax : 160];
+            evmc::bytes32 node_hash{};
+            if (under.size() == 1) {
+                const size_t n = synth_storage_leaf(under[0].key, d, under[0].value, buf);
+                node_hash = keccak_of(ByteView{buf, n});
+            } else {
+                size_t q = d;
+                while (q < 64 && nib(under.front().key, q) == nib(under.back().key, q)) ++q;
+                std::optional<evmc::bytes32> branch;
+                BulkTrieBuilder hb{[&](const evmc::bytes32&, std::span<const uint8_t> p, const evmc::bytes32& h,
+                                       ByteView) {
+                                       if (p.size() == q) branch = h;
+                                       return true;
+                                   },
+                                   ob.hashed};
+                uint8_t v[1 + 32];
+                for (const auto& sl : under) {
+                    const size_t n = ::silkworm::rlp::encode_into(v, ::silkworm::zeroless_view(ByteView{sl.value.bytes, 32}));
+                    hb.add_leaf(sl.key, ByteView{v, n});
+                }
+                if (auto root = hb.finish(); !root) return std::unexpected(root.error());
+                if (!branch) return refuse("no branch row at the common prefix");
+                if (q == d) {
+                    node_hash = *branch;
+                } else {
+                    nibbles64 qn{};
+                    for (size_t i = 0; i < q; ++i) qn.nib[i] = nib(under.front().key, i);
+                    uint8_t hp[1 + 32];
+                    const uint8_t* hp_end = ::zilkworm::encode_hp_path(hp, qn.nib.data() + d, q - d, /*leaf=*/false);
+                    const ByteView hpv{hp, static_cast<size_t>(hp_end - hp)};
+                    const ByteView child{branch->bytes, 32};
+                    const size_t payload = ::silkworm::rlp::length(hpv) + ::silkworm::rlp::length(child);
+                    Bytes node;
+                    ::silkworm::rlp::encode_header(node, {.list = true, .payload_length = payload});
+                    ::silkworm::rlp::encode(node, hpv);
+                    ::silkworm::rlp::encode(node, child);
+                    node_hash = keccak_of(ByteView{node.data(), node.size()});
+                }
+            }
+            if (std::memcmp(node_hash.bytes, ref.data(), 32) != 0) {
+                return refuse("rebuilt node 0x" + hex32(node_hash) + " is not the referenced 0x" +
+                              ::silkworm::to_hex(ByteView{ref.data(), 32}));
+            }
+
+            Range r;
+            r.owner = ob.hashed;
+            size_t bytes = 0;
+            uint8_t v[1 + 32];
+            for (size_t i = 0; i < under.size(); ++i) {
+                Leaf& l = r.leaves.emplace_back();
+                l.key = under[i].key;
+                const size_t n = ::silkworm::rlp::encode_into(v, ::silkworm::zeroless_view(ByteView{under[i].value.bytes, 32}));
+                l.rlp.assign(v, v + n);
+                bytes += 32 + n;
+                uint8_t pr[kPresRec];
+                std::memcpy(pr, under[i].key.bytes, 32);
+                std::memcpy(pr + 32, under[i].slot.bytes, 32);
+                if (!pres_.add(pr)) return std::unexpected(Error::kDbIo);
+                if (bytes >= opt_.range_bytes || i + 1 == under.size()) {
+                    rec_.clear();
+                    encode_range(r, rec_);
+                    if (auto x = emit(std::span<const uint8_t>{rec_.data(), rec_.size()}, r.leaves.front().key,
+                                      r.leaves.back().key, r.owner);
+                        !x) {
+                        return std::unexpected(x.error());
+                    }
+                    ++owner_ranges;
+                    slots += r.leaves.size();
+                    last_emitted = r.leaves.back().key;
+                    emitted_any = true;
+                    r.leaves.clear();
+                    bytes = 0;
+                }
+            }
+            walk_log("{\"export\":\"hole from flat\"," + who + ",\"depth\":" + std::to_string(d) + "}");
+            return true;
+        }
+
         //! The rest of owner `id` from its flat slots, after the walk stopped
         //! on a row it could not resolve. Every flat slot is sorted by key and
         //! hashed into a root; only when that root is the account's
@@ -2309,7 +2462,7 @@ namespace {
             uint64_t head{0}, txnid{0};
             std::optional<Error> error;
             std::filesystem::path run_path;  //!< this worker's sorted PRES run; empty when it has none
-            uint64_t owners{0}, slots{0}, ranges{0}, proof_nodes{0}, slot_no_preimage{0}, owners_from_flat{0};
+            uint64_t owners{0}, slots{0}, ranges{0}, proof_nodes{0}, slot_no_preimage{0}, owners_from_flat{0}, holes_from_flat{0};
             std::thread thread;
         };
 
@@ -2458,6 +2611,7 @@ namespace {
             w.proof_nodes = walker.proof_nodes;
             w.slot_no_preimage = walker.slot_no_preimage;
             w.owners_from_flat = walker.owners_from_flat;
+            w.holes_from_flat = walker.holes_from_flat;
             if (w.error || blocks.aborted() || pres.records() == 0) return;
             // This worker's preimages as one sorted run, for the k-way merge
             // that writes PRES.
@@ -2852,6 +3006,7 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
             rep.proof_nodes += walker.proof_nodes;
             slot_no_preimage += walker.slot_no_preimage;
             rep.owners_from_flat += walker.owners_from_flat;
+            rep.holes_from_flat += walker.holes_from_flat;
             count = walker.ranges;
         } else {
             // In flight at most storage_window_blocks blocks (each at most storage_spill_bytes in
@@ -2908,6 +3063,7 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
                 rep.proof_nodes += wk.proof_nodes;
                 slot_no_preimage += wk.slot_no_preimage;
                 rep.owners_from_flat += wk.owners_from_flat;
+                rep.holes_from_flat += wk.holes_from_flat;
             }
         }
         rep.storage_ranges = count;
@@ -3070,6 +3226,7 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
     j["addr_no_preimage"] = addr_no_preimage;
     j["slot_no_preimage"] = slot_no_preimage;
     j["owners_from_flat"] = rep.owners_from_flat;
+    j["holes_from_flat"] = rep.holes_from_flat;
     j["headers"] = rep.headers;
     j["proof_nodes"] = rep.proof_nodes;
     {
@@ -3274,6 +3431,11 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
         // chain without a gap; `owner_done` once a range said the trie ends.
         evmc::bytes32 from{};
         bool owner_done = false;
+        // The range before was unproven (a hole or tail the exporter filled
+        // from flat): its proof cannot rule out the keys between that range's
+        // end and this one's start, whose subtree it never held. The owner's
+        // rebuilt root, bound to its account below, covers them instead.
+        bool prev_unproven = false;
 
         auto finish_owner = [&]() -> Result<bool> {
             if (!have_owner || owner_leaves == 0) return true;
@@ -3306,6 +3468,7 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
                 owner_leaves = 0;
                 from = evmc::bytes32{};
                 owner_done = false;
+                prev_unproven = false;
                 const uint8_t* pa = prea.find_any(owner);
                 if (pa == nullptr) {
                     log_json("{\"import\":\"owner without address preimage\",\"owner\":\"0x" + hex32(owner) + "\"}");
@@ -3337,8 +3500,10 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
             // The full check for a proven range: rebuilt from its leaves and
             // its proof at the key that follows the previous range. The cheap
             // one only for an unproven file the caller allowed.
-            const ProofCheck pc = allow_unproven && r->proof.empty() ? check_range(*r, check_root, true)
-                                                                     : verify_range(*r, check_root, &from);
+            const bool unproven = allow_unproven && r->proof.empty();
+            const ProofCheck pc = unproven ? check_range(*r, check_root, true)
+                                           : verify_range(*r, check_root, prev_unproven ? nullptr : &from);
+            prev_unproven = unproven;
             if (!pc.ok) {
                 log_json("{\"import\":\"range rejected\",\"section\":\"STRR\",\"file\":" + std::to_string(cur.file()) +
                          ",\"owner\":\"0x" + hex32(owner) + "\",\"why\":\"" + pc.why + "\"}");

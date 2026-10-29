@@ -229,6 +229,9 @@ struct ExportReport {
     //! Owners that stopped the same way but were finished from their flat
     //! slots (ExportOptions::storage_flat_fallback), root-checked.
     uint64_t owners_from_flat{0};
+    //! Unresolvable positions whose subtree was rebuilt from the flat slots
+    //! under it and matched its parent's reference (the walk went on past it).
+    uint64_t holes_from_flat{0};
     uint64_t bytes{0};
     double seconds{0};
 };

@@ -399,7 +399,14 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
     if (opts.exclusive) flags |= MDBX_EXCLUSIVE;
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
-    rc = mdbx_env_open(db->env_, path.string().c_str(), static_cast<MDBX_env_flags_t>(flags), 0664);
+    if (opts.recovery_meta >= 0) {
+        // Its own flags (MDBX_EXCLUSIVE | MDBX_RDONLY), so only a read can ask.
+        if (!opts.read_only || opts.recovery_meta > 2) return std::unexpected(map_err(MDBX_EINVAL));
+        rc = mdbx_env_open_for_recovery(db->env_, path.string().c_str(), static_cast<unsigned>(opts.recovery_meta),
+                                        /*writeable=*/false);
+    } else {
+        rc = mdbx_env_open(db->env_, path.string().c_str(), static_cast<MDBX_env_flags_t>(flags), 0664);
+    }
     if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
 
     if (auto r = db->open_dbis(); !r) return std::unexpected(r.error());

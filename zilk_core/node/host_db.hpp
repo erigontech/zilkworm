@@ -64,6 +64,13 @@ class HostDb {
         //! one holds it. For the offline tools that rewrite a store
         //! (z6m_diff apply, z6m_reconcile): never beside a running node.
         bool exclusive{false};
+        //! Read-only at this meta page (0..2) instead of the newest steady one,
+        //! through mdbx_env_open_for_recovery, which is how `mdbx_chk -<n>`
+        //! reads a store an unclean shutdown left with a weak head
+        //! (MDBX_WANNA_RECOVERY: the node commits with MDBX_SAFE_NOSYNC). The
+        //! file is not touched -- no rollback, no turn -- and the open is
+        //! exclusive. -1: the ordinary open. Requires read_only.
+        int recovery_meta{-1};
         //! mdbx page size, fixed at creation. Larger pages mean a shallower
         //! B-tree, and mdbx is copy-on-write -- every modified page rewrites its
         //! whole ancestor chain -- so depth is a direct multiplier on write

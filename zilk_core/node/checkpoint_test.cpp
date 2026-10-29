@@ -1860,8 +1860,9 @@ TEST_CASE("checkpoint: an owner stopped by a missing row is finished from its fl
     REQUIRE(ex4.has_value());
     CHECK(ex1->incomplete.empty());
     CHECK(ex4->incomplete.empty());
-    CHECK(ex1->owners_from_flat == 1);
-    CHECK(ex4->owners_from_flat == 1);
+    CHECK(ex1->holes_from_flat == 1);  // the subtree under nibble 3, checked against its parent's reference
+    CHECK(ex4->holes_from_flat == 1);
+    CHECK(ex1->owners_from_flat == 0);
     CHECK(ex1->slots == slots);
     CHECK(ex4->slots == ex1->slots);
     CHECK(ex4->storage_ranges == ex1->storage_ranges);
@@ -1871,7 +1872,7 @@ TEST_CASE("checkpoint: an owner stopped by a missing row is finished from its fl
         z6s::Reader rd;
         REQUIRE(rd.open(one.out).has_value());
         const auto meta = nlohmann::json::parse(rd.metadata());
-        CHECK(meta["owners_from_flat"] == 1);
+        CHECK(meta["holes_from_flat"] == 1);
         CHECK(meta["slot_no_preimage"] == 0);
         CHECK(meta["incomplete"].empty());
     }
@@ -1881,8 +1882,8 @@ TEST_CASE("checkpoint: an owner stopped by a missing row is finished from its fl
         CHECK_FALSE(a.body.empty());
         CHECK(a.body == b.body);
     }
-    // The damaged owner: proven ranges up to the stop, then ranges without a
-    // proof to the trie's end, every leaf once, in key order.
+    // The damaged owner: proven ranges, the hole's leaves without a proof,
+    // proven ranges again past it -- every leaf once, in key order.
     {
         const auto stor = ranges_of(one.out, {}, z6s::kind::kStorRange);
         size_t proven = 0, unproven = 0, leaves = 0;
@@ -1926,11 +1927,18 @@ TEST_CASE("checkpoint: an owner stopped by a missing row is finished from its fl
         REQUIRE(populate(**db3, accts, 500) == root);
         drop_row(**db3);
         {
+            // A slot under the dropped row (keccak's first nibble 3), so the
+            // subtree rebuilt from flat is not the one its parent names.
+            std::optional<evmc::bytes32> under;
+            for (uint64_t s = 0; s < 400 && !under; ++s) {
+                if ((kec(ByteView{be32(1000 + s).bytes, 32}).bytes[0] >> 4) == 0x3) under = be32(1000 + s);
+            }
+            REQUIRE(under.has_value());
             auto wt = (*db3)->begin_write();
             REQUIRE(wt.has_value());
             evmc::bytes32 v{};
             v.bytes[31] = 0x77;  // not what the trie's leaf for this slot holds
-            REQUIRE((*db3)->put_storage(*wt, big, be32(1000), v).has_value());
+            REQUIRE((*db3)->put_storage(*wt, big, *under, v).has_value());
             REQUIRE(wt->commit().has_value());
         }
         checkpoint::ExportOptions eo{};
@@ -1941,11 +1949,9 @@ TEST_CASE("checkpoint: an owner stopped by a missing row is finished from its fl
         auto ex = export_checkpoint(**db3, eo);
         REQUIRE(ex.has_value());
         CHECK(ex->owners_from_flat == 0);
-        // The dropped row, and (the leaves being stubs, read through the
-        // flat row) the leaf whose flat value moved: its rebuilt hash no
-        // longer matches its parent's reference.
-        REQUIRE_FALSE(ex->incomplete.empty());
-        for (const auto& [owner, at] : ex->incomplete) CHECK(owner == big_owner);
+        CHECK(ex->holes_from_flat == 0);
+        REQUIRE(ex->incomplete.size() == 1);
+        CHECK(ex->incomplete[0].first == big_owner);
         CHECK(ex->incomplete[0].second.find("row missing") != std::string::npos);
         // Nothing of the flat side went out: the owner's leaves are the walk's alone.
         size_t leaves = 0;
@@ -1955,6 +1961,57 @@ TEST_CASE("checkpoint: an owner stopped by a missing row is finished from its fl
             leaves += r.leaves.size();
         }
         CHECK(leaves < 400);
+    }
+    SECTION("a flat row wrong outside the hole does not stop the hole's fill") {
+        // 0x06450dee…'s shape: hundreds of flat values the trie disagrees
+        // with, far from its holes. With full leaves the walk never reads
+        // flat, the whole-owner rebuild would be refused, the hole's is not.
+        auto opts = store_options();
+        opts.stub_storage_leaves = false;
+        auto db5 = HostDb::open(t.dir / "full.mdbx", opts);
+        REQUIRE(db5.has_value());
+        REQUIRE(populate(**db5, accts, 500) == root);
+        drop_row(**db5);
+        std::optional<evmc::bytes32> outside;
+        for (uint64_t s = 0; s < 400 && !outside; ++s) {
+            if ((kec(ByteView{be32(1000 + s).bytes, 32}).bytes[0] >> 4) != 0x3) outside = be32(1000 + s);
+        }
+        REQUIRE(outside.has_value());
+        evmc::bytes32 truth{};
+        {
+            auto wt = (*db5)->begin_write();
+            REQUIRE(wt.has_value());
+            truth = *(*db5)->get_storage(*wt, big, *outside);
+            evmc::bytes32 v{};
+            v.bytes[31] = 0x77;
+            REQUIRE((*db5)->put_storage(*wt, big, *outside, v).has_value());
+            REQUIRE(wt->commit().has_value());
+        }
+        checkpoint::ExportOptions eo{};
+        eo.range_bytes = 4096;
+        eo.accounts_from_flat = true;
+        eo.storage_threads = 1;
+        eo.out = t.dir / "full.z6s";
+        auto ex = export_checkpoint(**db5, eo);
+        REQUIRE(ex.has_value());
+        CHECK(ex->incomplete.empty());
+        CHECK(ex->holes_from_flat == 1);
+        CHECK(ex->owners_from_flat == 0);
+        auto db6 = HostDb::open(t.dir / "six.mdbx", store_options());
+        REQUIRE(db6.has_value());
+        checkpoint::ImportOptions io{};
+        io.in = eo.out;
+        io.tmp_dir = t.dir / "tmp6";
+        io.sort_buffer_bytes = 16 * 1024;
+        io.txn_batch_rows = 64;
+        auto im = import_checkpoint(**db6, io);
+        REQUIRE(im.has_value());
+        CHECK(im->root_ok);
+        CHECK(im->computed_root == root);
+        // The import takes the trie's word for the slot, not the wrong flat row.
+        auto rt = (*db6)->begin_read();
+        REQUIRE(rt.has_value());
+        CHECK((*db6)->get_storage(*rt, big, *outside) == truth);
     }
     SECTION("a proven export does not fall back") {
         checkpoint::ExportOptions eo{};

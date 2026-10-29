@@ -44,6 +44,10 @@ void usage() {
         "  --only-owner <addr>\n"
         "                    storage only for this contract; repeatable (bounded)\n"
         "  --no-preimages    omit PREA/PRES (a trie-only consumer)\n"
+        "  --recovery-meta <0|1|2>\n"
+        "                    read the store at that meta page, read-only and exclusive, as\n"
+        "                    `mdbx_chk -<n>` does: for a store an unclean shutdown left with a\n"
+        "                    weak head (MDBX_WANNA_RECOVERY), without rolling it back\n"
         "  --accounts-from-flat\n"
         "                    the account ranges come from the flat accounts table, sorted by\n"
         "                    keccak, without proofs: the only snapshot-consistent source beside\n"
@@ -67,6 +71,7 @@ int main(int argc, char** argv) {
     std::string db_path, out, checkpoint_file, checkpoint_dir, extent_dir;
     checkpoint::ExportOptions co{};
     bool read_ahead_flag = false;  // --read-ahead: kernel readahead on the mapping (the walks are sequential in key space)
+    int recovery_meta = -1;        // --recovery-meta: open at that meta page (HostDb::Options::recovery_meta)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> std::string {
@@ -88,6 +93,7 @@ int main(int argc, char** argv) {
         else if (a == "--range-bytes") co.range_bytes = std::stoul(next("--range-bytes"));
         else if (a == "--max-account-ranges") co.max_account_ranges = std::stoull(next("--max-account-ranges"));
         else if (a == "--no-preimages") co.preimages = false;
+        else if (a == "--recovery-meta") recovery_meta = std::stoi(next("--recovery-meta"));
         else if (a == "--accounts-from-flat") co.accounts_from_flat = true;
         else if (a == "--storage-threads") co.storage_threads = static_cast<unsigned>(std::stoul(next("--storage-threads")));
         else if (a == "--only-owner") {
@@ -111,6 +117,7 @@ int main(int argc, char** argv) {
     o.read_ahead = read_ahead_flag || !checkpoint;  // the dump scans front to back; the walk descends
     o.extent_dir = extent_dir;
     o.read_only = true;  // an export never writes, and a live node may own the store
+    o.recovery_meta = recovery_meta;
     auto db = HostDb::open(db_path, o);
     if (!db) {
         std::fprintf(stderr, "cannot open %s\n", db_path.c_str());
@@ -141,7 +148,7 @@ int main(int argc, char** argv) {
             "\"accounts\":%llu,\"account_ranges\":%llu,\"owners\":%llu,\"slots\":%llu,\"storage_ranges\":%llu,"
             "\"codes\":%llu,\"code_bytes\":%llu,\"codes_missing\":%llu,"
             "\"preimages_addr\":%llu,\"preimages_slot\":%llu,\"headers\":%llu,"
-            "\"proof_nodes\":%llu,\"incomplete\":%zu,\"owners_from_flat\":%llu,\"files\":%llu,\"bytes\":%llu,\"seconds\":%.1f}\n",
+            "\"proof_nodes\":%llu,\"incomplete\":%zu,\"owners_from_flat\":%llu,\"holes_from_flat\":%llu,\"files\":%llu,\"bytes\":%llu,\"seconds\":%.1f}\n",
             static_cast<unsigned long long>(rep->chain_id), static_cast<unsigned long long>(rep->block_number),
             hex32(rep->block_hash).c_str(), hex32(rep->state_root).c_str(),
             static_cast<unsigned long long>(rep->accounts), static_cast<unsigned long long>(rep->account_ranges),
@@ -152,6 +159,7 @@ int main(int argc, char** argv) {
             static_cast<unsigned long long>(rep->preimages_slot), static_cast<unsigned long long>(rep->headers),
             static_cast<unsigned long long>(rep->proof_nodes), rep->incomplete.size(),
             static_cast<unsigned long long>(rep->owners_from_flat),
+            static_cast<unsigned long long>(rep->holes_from_flat),
             static_cast<unsigned long long>(rep->files), static_cast<unsigned long long>(rep->bytes), rep->seconds);
         return 0;
     }
