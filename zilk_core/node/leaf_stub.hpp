@@ -93,7 +93,16 @@ class PreimageMap {
     void harvest(const evmc::bytes32& owner, ByteView payload);
 
     size_t size() const noexcept { return acct_.size() + slot_.size(); }
-    void clear() { acct_.clear(); slot_.clear(); }
+    //! A map one large trie grew keeps its bucket array through clear(), which
+    //! zeroes every bucket (libstdc++: 2.6 ms per clear after 20 M entries).
+    //! The importer clears once per owner, so after 0x06450dee… (172 M slots)
+    //! each of the millions of small owners after it paid for wiping that
+    //! array (measured on nuc-t: 6 MB of STRR a minute, one core at 100%).
+    //! Past kShrinkBuckets the map is replaced instead.
+    void clear() {
+        shrink_clear(acct_);
+        shrink_clear(slot_);
+    }
 
   private:
     struct Hash {
@@ -106,6 +115,16 @@ class PreimageMap {
     };
     std::unordered_map<std::string, evmc::address, Hash> acct_;  // keccak(addr) -> addr
     std::unordered_map<std::string, evmc::bytes32, Hash> slot_;  // owner ‖ keccak(slot) -> slot
+
+    static constexpr size_t kShrinkBuckets = size_t{1} << 20;
+    template <class M>
+    static void shrink_clear(M& m) {
+        if (m.bucket_count() > kShrinkBuckets) {
+            M{}.swap(m);
+        } else {
+            m.clear();
+        }
+    }
 };
 
 enum class StubKind : uint8_t { kNone, kAccount, kStorage };
