@@ -3523,6 +3523,8 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
         if (!slots.ok()) return std::unexpected(Error::kDbIo);
         const uint8_t* pending = nullptr;  // the next joined slot, not yet reached
         uint64_t leaf_seq = 0;
+        uint64_t join_stale = 0, join_wrong = 0, join_fallback = 0;
+        uint8_t fallback_rec[kSeqSlotRec]{};  // a slot found by lookup, in the joined layout
         BatchTxn bt{db, opt.txn_batch_rows};
         PreimageMap pre;
         auto writer = [&](const evmc::bytes32& o, std::span<const uint8_t> p, const evmc::bytes32& h, ByteView rlp) {
@@ -3642,10 +3644,38 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
                 // leaf's position (pass 1 numbered the leaves in this order).
                 const uint64_t seq = leaf_seq++;
                 if (pending == nullptr) pending = slots.next();
+                // A record behind this leaf cannot belong to any later one.
+                // None should exist; one did on nuc-t (run 4 of 26,276,965:
+                // every leaf after one point missed, where run 3 over the same
+                // files had matched them), so they are dropped, not trusted.
+                while (pending != nullptr && get_be64(pending) < seq) {
+                    if (++join_stale <= 8) {
+                        log_json("{\"import\":\"slot join record out of order\",\"seq\":" +
+                                 std::to_string(get_be64(pending)) + ",\"leaf\":" + std::to_string(seq) + "}");
+                    }
+                    pending = slots.next();
+                }
                 const uint8_t* ps = nullptr;
                 if (pending != nullptr && get_be64(pending) == seq) {
                     ps = pending;
                     pending = nullptr;
+                }
+                // Every slot is bound to its key here, so a join that went
+                // wrong costs a lookup rather than a wrong flat row.
+                if (ps != nullptr && keccak_of(ByteView{ps + 8, 32}) != l.key) {
+                    if (++join_wrong <= 8) {
+                        log_json("{\"import\":\"slot join record for another key\",\"leaf\":" + std::to_string(seq) +
+                                 ",\"key\":\"0x" + hex32(l.key) + "\"}");
+                    }
+                    ps = nullptr;
+                }
+                if (ps == nullptr) {
+                    if (const uint8_t* f = pres.find_any(l.key);
+                        f != nullptr && keccak_of(ByteView{f + 32, 32}) == l.key) {
+                        std::memcpy(fallback_rec + 8, f + 32, 32);
+                        ps = fallback_rec;
+                        ++join_fallback;
+                    }
                 }
                 if (ps == nullptr) {
                     // Counted to the end of the section, so the refusal says
@@ -3684,6 +3714,11 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
             }
         }
         if (cur.truncated()) return std::unexpected(Error::kBadSnapshot);
+        if (join_stale != 0 || join_wrong != 0 || join_fallback != 0) {
+            log_json("{\"import\":\"slot join repaired\",\"stale\":" + std::to_string(join_stale) +
+                     ",\"wrong_key\":" + std::to_string(join_wrong) + ",\"by_lookup\":" +
+                     std::to_string(join_fallback) + "}");
+        }
         if (slots_no_preimage > declared_no_preimage) {
             log_json("{\"import\":\"refused\",\"why\":\"slots without preimage\",\"declared\":" +
                      std::to_string(declared_no_preimage) + ",\"missing\":" +
