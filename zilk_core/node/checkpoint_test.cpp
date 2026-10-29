@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <memory>
 #include <optional>
 #include <string>
@@ -2209,6 +2210,317 @@ TEST_CASE("checkpoint: a flat account row whose code hash lost one bit is export
     REQUIRE(got.has_value());
     CHECK(got->code_hash == true_hash);
     CHECK((*db2)->get_code(*rt, true_hash).has_value());
+}
+
+TEST_CASE("diag: the importer's range checks over one owner in one STRR chunk", "[.diag]") {
+    // Every owner when Z6M_DIAG_OWNER is unset: the importer's per-owner state
+    // resets at each owner change, as here.
+    const char* path = std::getenv("Z6M_DIAG_STRR");
+    const char* own = std::getenv("Z6M_DIAG_OWNER");
+    if (path == nullptr) return;
+    std::optional<evmc::bytes32> only;
+    if (own != nullptr) {
+        const auto ob = silkworm::from_hex(own);
+        REQUIRE(ob.has_value());
+        evmc::bytes32 o{};
+        std::memcpy(o.bytes, ob->data(), 32);
+        only = o;
+    }
+    const auto rs = ranges_of(path, {}, z6s::kind::kStorRange);
+    std::optional<evmc::bytes32> claimed;
+    evmc::bytes32 from{}, owner{};
+    bool prev_unproven = false, first = true, have_owner = false;
+    size_t idx = 0, failures = 0;
+    for (const auto& r : rs) {
+        const size_t i = idx++;
+        if (only && r.owner != *only) continue;
+        if (!have_owner || r.owner != owner) {
+            owner = r.owner;
+            have_owner = true;
+            claimed.reset();
+            from = evmc::bytes32{};
+            prev_unproven = false;
+            first = true;
+        }
+        evmc::bytes32 check_root = silkworm::kEmptyRoot;
+        if (!r.proof.empty()) {
+            const auto h = kec(ByteView{r.proof[0].data(), r.proof[0].size()});
+            if (claimed && *claimed != h) std::printf("range %zu: proof root differs from the owner's\n", i);
+            claimed = h;
+            check_root = h;
+        }
+        const bool unproven = r.proof.empty();
+        const auto pc = unproven ? checkpoint::check_range(r, check_root, true)
+                                 : checkpoint::verify_range(r, check_root, (prev_unproven || first) ? nullptr : &from);
+        if (!pc.ok) {
+            ++failures;
+            std::printf("owner %s ", silkworm::to_hex(ByteView{owner.bytes, 32}).c_str());
+            std::printf("range %zu FAILED (%zu leaves, first %s, last %s, proof %zu, prev_unproven %d): %s\n", i,
+                        r.leaves.size(), silkworm::to_hex(ByteView{r.leaves.front().key.bytes, 32}).substr(0, 14).c_str(),
+                        silkworm::to_hex(ByteView{r.leaves.back().key.bytes, 32}).substr(0, 14).c_str(), r.proof.size(),
+                        prev_unproven ? 1 : 0, pc.why.c_str());
+            // and without the gap check, to tell the two apart
+            const auto pc2 = checkpoint::verify_range(r, check_root, nullptr);
+            std::printf("   without the gap check: %s\n", pc2.ok ? "ok" : pc2.why.c_str());
+        }
+        prev_unproven = unproven;
+        first = false;
+        if (!r.leaves.empty()) from = r.leaves.back().key;
+        // the importer's `from` is the last key + 1
+        for (int b = 31; b >= 0; --b) {
+            if (++from.bytes[b] != 0) break;
+        }
+    }
+    std::printf("checked %zu ranges, %zu failed\n", idx, failures);
+}
+
+TEST_CASE("diag: find the one-bit repair of a leaf that breaks its range", "[.diag]") {
+    const char* path = std::getenv("Z6M_DIAG_STRR");
+    const char* keyhex = std::getenv("Z6M_DIAG_KEY");
+    if (path == nullptr || keyhex == nullptr) return;
+    const auto kb = silkworm::from_hex(keyhex);
+    REQUIRE(kb.has_value());
+    evmc::bytes32 bad{};
+    std::memcpy(bad.bytes, kb->data(), 32);
+    const auto rs = ranges_of(path, {}, z6s::kind::kStorRange);
+    for (size_t i = 0; i < rs.size(); ++i) {
+        const auto& r = rs[i];
+        size_t li = r.leaves.size();
+        for (size_t j = 0; j < r.leaves.size(); ++j) {
+            if (r.leaves[j].key == bad) li = j;
+        }
+        if (li == r.leaves.size() || r.proof.empty()) continue;
+        const auto root = kec(ByteView{r.proof[0].data(), r.proof[0].size()});
+        std::printf("range %zu holds the leaf (index %zu of %zu); as stored: %s\n", i, li, r.leaves.size(),
+                    checkpoint::verify_range(r, root, nullptr).ok ? "ok" : "fails");
+        const auto& l = r.leaves[li];
+        std::printf("leaf rlp %s\n", silkworm::to_hex(ByteView{l.rlp.data(), l.rlp.size()}).c_str());
+        auto trial = r;
+        // one bit of the key
+        for (unsigned bit = 0; bit < 256; ++bit) {
+            trial.leaves[li] = l;
+            trial.leaves[li].key.bytes[bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
+            if (li > 0 && !(trial.leaves[li - 1].key < trial.leaves[li].key)) continue;
+            if (li + 1 < trial.leaves.size() && !(trial.leaves[li].key < trial.leaves[li + 1].key)) continue;
+            if (checkpoint::verify_range(trial, root, nullptr).ok) {
+                std::printf("REPAIR key bit %u: key %s\n", bit,
+                            silkworm::to_hex(ByteView{trial.leaves[li].key.bytes, 32}).c_str());
+            }
+        }
+        // one bit of the value RLP
+        for (size_t byte = 0; byte < l.rlp.size(); ++byte) {
+            for (unsigned b = 0; b < 8; ++b) {
+                trial.leaves[li] = l;
+                trial.leaves[li].rlp[byte] ^= static_cast<uint8_t>(1u << b);
+                if (checkpoint::verify_range(trial, root, nullptr).ok) {
+                    std::printf("REPAIR value byte %zu bit %u: rlp %s\n", byte, b,
+                                silkworm::to_hex(ByteView{trial.leaves[li].rlp.data(), trial.leaves[li].rlp.size()}).c_str());
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("diag: find the flat slot whose keccak is a given key", "[.diag]") {
+    // Z6M_DIAG_DB (opened read-only at meta Z6M_DIAG_META, as z6m_export
+    // --recovery-meta), Z6M_DIAG_EXTENT, Z6M_DIAG_FIND = addr:key[,addr:key...]
+    const char* dbp = std::getenv("Z6M_DIAG_DB");
+    const char* find = std::getenv("Z6M_DIAG_FIND");
+    if (dbp == nullptr || find == nullptr) return;
+    HostDb::Options o{};
+    o.read_only = true;
+    if (const char* m = std::getenv("Z6M_DIAG_META")) o.recovery_meta = std::atoi(m);
+    if (const char* e = std::getenv("Z6M_DIAG_EXTENT")) o.extent_dir = e;
+    auto db = HostDb::open(dbp, o);
+    REQUIRE(db.has_value());
+    auto rt = (*db)->begin_read();
+    REQUIRE(rt.has_value());
+    std::string spec{find};
+    size_t pos = 0;
+    while (pos < spec.size()) {
+        const size_t comma = spec.find(',', pos);
+        const std::string item = spec.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        pos = comma == std::string::npos ? spec.size() : comma + 1;
+        const auto colon = item.find(':');
+        const auto ab = silkworm::from_hex(item.substr(0, colon));
+        const auto kb = silkworm::from_hex(item.substr(colon + 1));
+        REQUIRE(ab.has_value());
+        REQUIRE(kb.has_value());
+        evmc::address addr{};
+        std::memcpy(addr.bytes, ab->data(), 20);
+        evmc::bytes32 key{};
+        std::memcpy(key.bytes, kb->data(), 32);
+        uint64_t n = 0;
+        bool found = false;
+        REQUIRE((*db)->for_each_slot_of(*rt, addr, [&](const evmc::bytes32& slot, const evmc::bytes32& value) {
+            ++n;
+            if (kec(ByteView{slot.bytes, 32}) == key) {
+                found = true;
+                std::printf("FOUND %s key %s slot %s value %s\n", item.substr(0, colon).c_str(),
+                            item.substr(colon + 1).c_str(), silkworm::to_hex(ByteView{slot.bytes, 32}).c_str(),
+                            silkworm::to_hex(ByteView{value.bytes, 32}).c_str());
+            }
+        }).has_value());
+        if (!found) std::printf("NOT FOUND %s key %s among %llu slots\n", item.substr(0, colon).c_str(),
+                                item.substr(colon + 1).c_str(), static_cast<unsigned long long>(n));
+    }
+}
+
+TEST_CASE("diag: find the one-bit repair of a proof node that breaks its range", "[.diag]") {
+    const char* path = std::getenv("Z6M_DIAG_STRR");
+    const char* which = std::getenv("Z6M_DIAG_RANGE");
+    if (path == nullptr || which == nullptr) return;
+    const size_t want = std::strtoull(which, nullptr, 10);
+    const auto rs = ranges_of(path, {}, z6s::kind::kStorRange);
+    REQUIRE(want < rs.size());
+    const auto& r = rs[want];
+    const auto root = kec(ByteView{r.proof[0].data(), r.proof[0].size()});
+    std::printf("range %zu: %zu leaves, %zu proof nodes; as stored: %s\n", want, r.leaves.size(), r.proof.size(),
+                checkpoint::verify_range(r, root, nullptr).why.c_str());
+    auto trial = r;
+    for (size_t k = 1; k < r.proof.size(); ++k) {  // the root node is what the account names: not a candidate
+        for (size_t byte = 0; byte < r.proof[k].size(); ++byte) {
+            for (unsigned b = 0; b < 8; ++b) {
+                trial.proof[k] = r.proof[k];
+                trial.proof[k][byte] ^= static_cast<uint8_t>(1u << b);
+                if (checkpoint::verify_range(trial, root, nullptr).ok) {
+                    std::printf("REPAIR proof node %zu byte %zu bit %u: %02x -> %02x, node hash %s -> %s\n", k, byte, b,
+                                r.proof[k][byte], trial.proof[k][byte],
+                                silkworm::to_hex(ByteView{kec(ByteView{r.proof[k].data(), r.proof[k].size()}).bytes, 32}).c_str(),
+                                silkworm::to_hex(ByteView{kec(ByteView{trial.proof[k].data(), trial.proof[k].size()}).bytes, 32}).c_str());
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("diag: a range's proof graph -- missing references and orphan nodes", "[.diag]") {
+    const char* path = std::getenv("Z6M_DIAG_STRR");
+    const char* which = std::getenv("Z6M_DIAG_RANGE");
+    if (path == nullptr || which == nullptr) return;
+    const auto rs = ranges_of(path, {}, z6s::kind::kStorRange);
+    auto r = rs[std::strtoull(which, nullptr, 10)];
+    // Z6M_DIAG_FIX = node:byte:bit[,node:byte:bit...] applied first
+    if (const char* fx = std::getenv("Z6M_DIAG_FIX")) {
+        std::string f{fx};
+        size_t pos = 0;
+        while (pos < f.size()) {
+            size_t c = f.find(',', pos);
+            const std::string it = f.substr(pos, c == std::string::npos ? std::string::npos : c - pos);
+            pos = c == std::string::npos ? f.size() : c + 1;
+            unsigned k = 0, byte = 0, bit = 0;
+            REQUIRE(std::sscanf(it.c_str(), "%u:%u:%u", &k, &byte, &bit) == 3);
+            r.proof[k][byte] ^= static_cast<uint8_t>(1u << bit);
+            std::printf("applied node %u byte %u bit %u\n", k, byte, bit);
+        }
+        const auto root = kec(ByteView{r.proof[0].data(), r.proof[0].size()});
+        std::printf("verify_range after fixes: %s\n", [&] {
+            const auto pc = checkpoint::verify_range(r, root, nullptr);
+            return pc.ok ? std::string{"ok"} : pc.why;
+        }().c_str());
+    }
+    // 32-byte string items of an RLP list (branch children, extension child)
+    auto refs_of = [](const Bytes& n) {
+        std::vector<evmc::bytes32> out;
+        ByteView v{n};
+        auto h = silkworm::rlp::decode_header(v);
+        if (!h || !h->list) return out;
+        ByteView body = v.substr(0, h->payload_length);
+        while (!body.empty()) {
+            auto ih = silkworm::rlp::decode_header(body);
+            if (!ih) break;
+            if (!ih->list && ih->payload_length == 32) {
+                evmc::bytes32 x{};
+                std::memcpy(x.bytes, body.data(), 32);
+                out.push_back(x);
+            }
+            body.remove_prefix(ih->payload_length);
+        }
+        return out;
+    };
+    std::vector<evmc::bytes32> hashes;
+    for (const auto& n : r.proof) hashes.push_back(kec(ByteView{n.data(), n.size()}));
+    std::set<std::string> provided, referenced;
+    for (const auto& h : hashes) provided.insert(silkworm::to_hex(ByteView{h.bytes, 32}));
+    std::vector<evmc::bytes32> all_refs;
+    for (size_t k = 0; k < r.proof.size(); ++k) {
+        for (const auto& x : refs_of(r.proof[k])) {
+            referenced.insert(silkworm::to_hex(ByteView{x.bytes, 32}));
+            all_refs.push_back(x);
+        }
+    }
+    std::vector<evmc::bytes32> missing;  // referenced by a proof node, provided by none, and a hash of no leaf
+    for (size_t k = 0; k < r.proof.size(); ++k) {
+        std::printf("node %zu: %zu bytes, hash %s%s\n", k, r.proof[k].size(),
+                    silkworm::to_hex(ByteView{hashes[k].bytes, 32}).substr(0, 16).c_str(),
+                    k > 0 && !referenced.contains(silkworm::to_hex(ByteView{hashes[k].bytes, 32})) ? "  ORPHAN" : "");
+    }
+    // Only the references on the boundary paths matter; print every unprovided one and let the reader judge.
+    size_t unprovided = 0;
+    for (const auto& x : all_refs) {
+        if (!provided.contains(silkworm::to_hex(ByteView{x.bytes, 32}))) ++unprovided;
+    }
+    std::printf("%zu child references not provided by the proof (subtrees off the paths, normally)\n", unprovided);
+    // Orphans against every unprovided reference: one and two bits.
+    for (size_t k = 1; k < r.proof.size(); ++k) {
+        if (referenced.contains(silkworm::to_hex(ByteView{hashes[k].bytes, 32}))) continue;
+        std::set<std::string> targets;
+        for (const auto& x : all_refs) {
+            if (!provided.contains(silkworm::to_hex(ByteView{x.bytes, 32}))) targets.insert(silkworm::to_hex(ByteView{x.bytes, 32}));
+        }
+        Bytes t = r.proof[k];
+        const size_t bits = t.size() * 8;
+        for (size_t i = 0; i < bits; ++i) {
+            t[i / 8] ^= static_cast<uint8_t>(1u << (i % 8));
+            if (targets.contains(silkworm::to_hex(ByteView{kec(ByteView{t.data(), t.size()}).bytes, 32}))) {
+                std::printf("node %zu repairs with ONE bit: byte %zu bit %zu\n", k, i / 8, i % 8);
+            }
+            for (size_t j = i + 1; j < bits; ++j) {
+                t[j / 8] ^= static_cast<uint8_t>(1u << (j % 8));
+                if (targets.contains(silkworm::to_hex(ByteView{kec(ByteView{t.data(), t.size()}).bytes, 32}))) {
+                    std::printf("node %zu repairs with TWO bits: byte %zu bit %zu, byte %zu bit %zu\n", k, i / 8, i % 8, j / 8, j % 8);
+                }
+                t[j / 8] ^= static_cast<uint8_t>(1u << (j % 8));
+            }
+            t[i / 8] ^= static_cast<uint8_t>(1u << (i % 8));
+        }
+    }
+}
+
+TEST_CASE("diag: the state root of a chunk directory's account section", "[.diag]") {
+    // The importer's last check, ahead of time: every ACCR leaf, streamed in
+    // order into a trie with no rows written; its root against the header's.
+    const char* dir = std::getenv("Z6M_DIAG_DIR");
+    if (dir == nullptr) return;
+    const Manifest man{dir};
+    BulkTrieBuilder hb{[](const evmc::bytes32&, std::span<const uint8_t>, const evmc::bytes32&, ByteView) { return true; },
+                       evmc::bytes32{}};
+    evmc::bytes32 last{}, header_root{};
+    bool have_last = false;
+    uint64_t n = 0;
+    for (const auto& e : man.by_kind.at(std::string{z6s::kind::kAcctRange})) {
+        z6s::Reader rd;
+        REQUIRE(rd.open(std::filesystem::path{dir} / e["path"].get<std::string>()).has_value());
+        header_root = rd.header().state_root;
+        z6s::RecordCursor cur{rd.body(*rd.find(z6s::kind::kAcctRange))};
+        while (auto rec = cur.next()) {
+            auto r = decode_range(*rec, false);
+            REQUIRE(r.has_value());
+            for (const auto& l : r->leaves) {
+                if (have_last) REQUIRE(cmp32(last, l.key) < 0);
+                last = l.key;
+                have_last = true;
+                hb.add_leaf(l.key, ByteView{l.rlp.data(), l.rlp.size()});
+                ++n;
+            }
+        }
+        REQUIRE_FALSE(cur.truncated());
+    }
+    const auto root = hb.finish();
+    REQUIRE(root.has_value());
+    std::printf("accounts %llu, computed root %s, header root %s: %s\n", static_cast<unsigned long long>(n),
+                silkworm::to_hex(ByteView{root->bytes, 32}).c_str(), silkworm::to_hex(ByteView{header_root.bytes, 32}).c_str(),
+                *root == header_root ? "MATCH" : "MISMATCH");
 }
 
 #endif  // HOST_EXEC
