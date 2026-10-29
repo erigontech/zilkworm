@@ -1810,4 +1810,162 @@ TEST_CASE("checkpoint: the parallel storage walk reports an unresolvable row as 
     CHECK(stor.back().complete);
 }
 
+TEST_CASE("checkpoint: an owner stopped by a missing row is finished from its flat slots", "[node][checkpoint]") {
+    // The shape of impl/18 §18.3: a trie row present nowhere a lookup can
+    // find it, the flat slots intact. The unproven export finishes the owner
+    // from flat once the flat root equals the account's storage_root, and the
+    // import of that file is the undamaged store, row for row.
+    Temp t{"flat_fill"};
+    const auto accts = make_state(60);
+    auto db0 = HostDb::open(t.dir / "clean.mdbx", store_options());
+    auto db1 = HostDb::open(t.dir / "damaged.mdbx", store_options());
+    REQUIRE(db0.has_value());
+    REQUIRE(db1.has_value());
+    const auto root = populate(**db0, accts, 500);
+    REQUIRE(populate(**db1, accts, 500) == root);
+    size_t slots = 0;
+    std::vector<evmc::bytes32> code_hashes;
+    for (const auto& a : accts) {
+        slots += a.slots.size();
+        if (!a.code.empty()) code_hashes.push_back(kec(ByteView{a.code.data(), a.code.size()}));
+    }
+    std::sort(code_hashes.begin(), code_hashes.end(), [](const auto& a, const auto& b) { return cmp32(a, b) < 0; });
+    code_hashes.erase(std::unique(code_hashes.begin(), code_hashes.end()), code_hashes.end());
+
+    evmc::address big{};
+    big.bytes[19] = 0xb1;
+    const auto big_owner = kec(ByteView{big.bytes, 20});
+    auto drop_row = [&](HostDb& db) {
+        auto wt = db.begin_write();
+        REQUIRE(wt.has_value());
+        const uint8_t path[1] = {0x3};
+        REQUIRE(db.del_node_at(*wt, big_owner, path).has_value());
+        REQUIRE(wt->commit().has_value());
+    };
+    drop_row(**db1);
+
+    checkpoint::ExportOptions one{}, four{};
+    one.range_bytes = four.range_bytes = 4096;
+    one.accounts_from_flat = four.accounts_from_flat = true;
+    one.out = t.dir / "one.z6s";
+    four.out = t.dir / "four.z6s";
+    one.storage_threads = 1;
+    four.storage_threads = 4;
+    four.storage_block_ids = 3;
+    four.storage_spill_bytes = 1;
+    one.flat_fallback_sort_bytes = four.flat_fallback_sort_bytes = 1024;  // the fallback's sort spills too
+    auto ex1 = export_checkpoint(**db1, one);
+    REQUIRE(ex1.has_value());
+    auto ex4 = export_checkpoint(**db1, four);
+    REQUIRE(ex4.has_value());
+    CHECK(ex1->incomplete.empty());
+    CHECK(ex4->incomplete.empty());
+    CHECK(ex1->owners_from_flat == 1);
+    CHECK(ex4->owners_from_flat == 1);
+    CHECK(ex1->slots == slots);
+    CHECK(ex4->slots == ex1->slots);
+    CHECK(ex4->storage_ranges == ex1->storage_ranges);
+    CHECK(ex4->preimages_slot == ex1->preimages_slot);
+    CHECK_FALSE(std::filesystem::exists(one.out.string() + ".tmp"));  // the fallback's files went with it
+    {
+        z6s::Reader rd;
+        REQUIRE(rd.open(one.out).has_value());
+        const auto meta = nlohmann::json::parse(rd.metadata());
+        CHECK(meta["owners_from_flat"] == 1);
+        CHECK(meta["slot_no_preimage"] == 0);
+        CHECK(meta["incomplete"].empty());
+    }
+    for (const auto kind : {z6s::kind::kStorRange, z6s::kind::kPreimSlot}) {
+        const auto a = section_bytes(one.out, {}, kind);
+        const auto b = section_bytes(four.out, {}, kind);
+        CHECK_FALSE(a.body.empty());
+        CHECK(a.body == b.body);
+    }
+    // The damaged owner: proven ranges up to the stop, then ranges without a
+    // proof to the trie's end, every leaf once, in key order.
+    {
+        const auto stor = ranges_of(one.out, {}, z6s::kind::kStorRange);
+        size_t proven = 0, unproven = 0, leaves = 0;
+        std::optional<evmc::bytes32> last;
+        bool complete_last = false;
+        for (const auto& r : stor) {
+            if (r.owner != big_owner) continue;
+            (r.proof.empty() ? unproven : proven) += 1;
+            for (const auto& l : r.leaves) {
+                if (last) CHECK(cmp32(*last, l.key) < 0);
+                last = l.key;
+                ++leaves;
+            }
+            complete_last = r.complete;
+        }
+        CHECK(proven >= 1);
+        CHECK(unproven >= 1);
+        CHECK(leaves == 400);
+        CHECK(complete_last);
+    }
+    // The import is the clean store, the dropped row rebuilt.
+    {
+        auto db2 = HostDb::open(t.dir / "two.mdbx", store_options());
+        REQUIRE(db2.has_value());
+        checkpoint::ImportOptions io{};
+        io.in = one.out;
+        io.tmp_dir = t.dir / "tmp";
+        io.sort_buffer_bytes = 16 * 1024;
+        io.txn_batch_rows = 64;
+        auto im = import_checkpoint(**db2, io);
+        REQUIRE(im.has_value());
+        CHECK(im->root_ok);
+        CHECK(im->computed_root == root);
+        CHECK(im->slots == slots);
+        expect_identical(**db0, **db2, accts, root, slots, code_hashes, im->node_rows);
+    }
+
+    SECTION("a flat side that disagrees too leaves the owner incomplete") {
+        auto db3 = HostDb::open(t.dir / "both.mdbx", store_options());
+        REQUIRE(db3.has_value());
+        REQUIRE(populate(**db3, accts, 500) == root);
+        drop_row(**db3);
+        {
+            auto wt = (*db3)->begin_write();
+            REQUIRE(wt.has_value());
+            evmc::bytes32 v{};
+            v.bytes[31] = 0x77;  // not what the trie's leaf for this slot holds
+            REQUIRE((*db3)->put_storage(*wt, big, be32(1000), v).has_value());
+            REQUIRE(wt->commit().has_value());
+        }
+        checkpoint::ExportOptions eo{};
+        eo.range_bytes = 4096;
+        eo.accounts_from_flat = true;
+        eo.storage_threads = 1;
+        eo.out = t.dir / "both.z6s";
+        auto ex = export_checkpoint(**db3, eo);
+        REQUIRE(ex.has_value());
+        CHECK(ex->owners_from_flat == 0);
+        // The dropped row, and (the leaves being stubs, read through the
+        // flat row) the leaf whose flat value moved: its rebuilt hash no
+        // longer matches its parent's reference.
+        REQUIRE_FALSE(ex->incomplete.empty());
+        for (const auto& [owner, at] : ex->incomplete) CHECK(owner == big_owner);
+        CHECK(ex->incomplete[0].second.find("row missing") != std::string::npos);
+        // Nothing of the flat side went out: the owner's leaves are the walk's alone.
+        size_t leaves = 0;
+        for (const auto& r : ranges_of(eo.out, {}, z6s::kind::kStorRange)) {
+            if (r.owner != big_owner) continue;
+            CHECK_FALSE(r.proof.empty());
+            leaves += r.leaves.size();
+        }
+        CHECK(leaves < 400);
+    }
+    SECTION("a proven export does not fall back") {
+        checkpoint::ExportOptions eo{};
+        eo.range_bytes = 4096;
+        eo.storage_threads = 1;
+        eo.out = t.dir / "proven.z6s";
+        auto ex = export_checkpoint(**db1, eo);
+        REQUIRE(ex.has_value());
+        CHECK(ex->owners_from_flat == 0);
+        CHECK(ex->incomplete.size() == 1);
+    }
+}
+
 #endif  // HOST_EXEC

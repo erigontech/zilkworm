@@ -1653,8 +1653,8 @@ namespace {
     class StorageWalker {
       public:
         StorageWalker(const HostDb& db, const ExportOptions& opt, const std::vector<evmc::bytes32>& only,
-                      const HostDb::Txn& txn, ExternalSorter& pres)
-            : db_{db}, opt_{opt}, only_{only}, txn_{txn}, pres_{pres} {
+                      const HostDb::Txn& txn, ExternalSorter& pres, std::filesystem::path tmp)
+            : db_{db}, opt_{opt}, only_{only}, txn_{txn}, pres_{pres}, tmp_{std::move(tmp)} {
             // Leaves without a stub -- a leaf embedded in its parent has no row
             // of its own, and a store may hold full leaves -- are resolved after
             // the owner's walk from its flat storage, by hashing every slot.
@@ -1673,7 +1673,7 @@ namespace {
         StorageWalker(const StorageWalker&) = delete;
         StorageWalker& operator=(const StorageWalker&) = delete;
 
-        uint64_t owners{0}, slots{0}, ranges{0}, proof_nodes{0}, slot_no_preimage{0};
+        uint64_t owners{0}, slots{0}, ranges{0}, proof_nodes{0}, slot_no_preimage{0}, owners_from_flat{0};
 
         //! Walk owner `id`: its ranges, contiguous, through `emit(rec, first,
         //! last, owner)` (a Result<void>; `rec` is the encoded range record,
@@ -1696,7 +1696,8 @@ namespace {
                 if (!row || row->storage_root == ::silkworm::kEmptyRoot) return {};
                 expected = row->storage_root;
             }
-            evmc::bytes32 from{};
+            evmc::bytes32 from{}, last_emitted{};
+            bool emitted_any = false, tried_flat = false, flat_resolved = false;
             uint64_t owner_ranges = 0;
             for (;;) {
                 if (aborted()) return std::unexpected(Error::kDbIo);
@@ -1714,10 +1715,25 @@ namespace {
                     ++owner_ranges;
                     slots += r.leaves.size();
                     proof_nodes += r.proof.size();
+                    last_emitted = r.leaves.back().key;
+                    emitted_any = true;
                 }
                 txn_.reset_scratch();
                 if (r.complete) break;
                 if (wr.stopped) {
+                    // Once per owner: the flat slots either prove themselves
+                    // whole (and finish the owner) or the walk goes on as before.
+                    if (!tried_flat && ob->has_addr && opt_.storage_flat_fallback && opt_.accounts_from_flat) {
+                        tried_flat = true;
+                        auto f = finish_from_flat(id, *ob, expected, emitted_any ? &last_emitted : nullptr, emit,
+                                                  owner_ranges, r.stopped_at);
+                        if (!f) return std::unexpected(f.error());
+                        if (*f) {
+                            flat_resolved = true;
+                            ++owners_from_flat;
+                            break;
+                        }
+                    }
                     stopped(id, ob->hashed, r.stopped_at);
                     if (!key_after_prefix({wr.stop_path.data(), wr.stop_len}, from)) break;
                 } else {
@@ -1728,23 +1744,37 @@ namespace {
             if (!missing_keys_.empty()) {
                 std::sort(missing_keys_.begin(), missing_keys_.end(),
                           [](const auto& a, const auto& b) { return cmp32(a, b) < 0; });
-                size_t resolved = 0;
-                if (ob->has_addr) {
+                std::vector<bool> found(missing_keys_.size(), false);
+                // An owner finished from flat already matched its walked leaves
+                // against every flat slot (finish_from_flat); what is left here
+                // has no slot, and a second scan would find nothing.
+                if (ob->has_addr && !flat_resolved) {
                     for (const auto& kv : db_.storage_of(txn_, ob->addr)) {
                         const evmc::bytes32& slot = kv.first;
                         const auto h = keccak_of(ByteView{slot.bytes, 32});
-                        if (!std::binary_search(missing_keys_.begin(), missing_keys_.end(), h,
-                                                [](const auto& a, const auto& b) { return cmp32(a, b) < 0; })) {
-                            continue;
-                        }
+                        const auto it = std::lower_bound(missing_keys_.begin(), missing_keys_.end(), h,
+                                                         [](const auto& a, const auto& b) { return cmp32(a, b) < 0; });
+                        if (it == missing_keys_.end() || *it != h) continue;
                         uint8_t pr[kPresRec];
                         std::memcpy(pr, h.bytes, 32);
                         std::memcpy(pr + 32, slot.bytes, 32);
                         if (!pres_.add(pr)) return std::unexpected(Error::kDbIo);
-                        ++resolved;
+                        found[static_cast<size_t>(it - missing_keys_.begin())] = true;
                     }
                 }
-                slot_no_preimage += missing_keys_.size() - std::min(resolved, missing_keys_.size());
+                // Named, not only counted: the importer refuses a leaf without
+                // a preimage, and the count alone does not say where to look.
+                for (size_t i = 0; i < missing_keys_.size(); ++i) {
+                    if (found[i]) continue;
+                    ++slot_no_preimage;
+                    if (named_no_preimage_++ < kNameNoPreimage) {
+                        walk_log("{\"export\":\"slot without preimage\",\"owner_id\":" + std::to_string(id) +
+                                 ",\"owner\":\"0x" + hex32(ob->hashed) + "\"" +
+                                 (ob->has_addr ? ",\"addr\":\"0x" + ::silkworm::to_hex(ByteView{ob->addr.bytes, 20}) + "\""
+                                               : std::string{}) +
+                                 ",\"key\":\"0x" + hex32(missing_keys_[i]) + "\"}");
+                    }
+                }
                 missing_keys_.clear();
             }
             if (owner_ranges != 0) {
@@ -1755,15 +1785,197 @@ namespace {
         }
 
       private:
+        //! The rest of owner `id` from its flat slots, after the walk stopped
+        //! on a row it could not resolve. Every flat slot is sorted by key and
+        //! hashed into a root; only when that root is the account's
+        //! storage_root are the leaves past `after` (the walked part's last
+        //! key; nullptr when nothing was walked) emitted, as ranges without
+        //! proofs, the last one complete. The same pass resolves the walked
+        //! part's full leaves to their slots. False, with nothing emitted and
+        //! nothing resolved, when the flat root disagrees too.
+        template <class Emit>
+        Result<bool> finish_from_flat(uint64_t id, const HostDb::OwnerById& ob, const evmc::bytes32& expected,
+                                      const evmc::bytes32* after, Emit& emit, uint64_t& owner_ranges,
+                                      const std::string& at) {
+            constexpr size_t kRec = 32 + 32 + 32;  // keccak(slot) ‖ slot ‖ value, so the key sorts it
+            const auto dir = tmp_ / ("flat-" + std::to_string(id));
+            struct Gone {
+                std::filesystem::path p;
+                ~Gone() {
+                    std::error_code ec;
+                    std::filesystem::remove_all(p, ec);
+                }
+            } gone{dir};
+            {
+                std::error_code ec;
+                std::filesystem::create_directories(dir, ec);
+                if (ec) return std::unexpected(Error::kDbIo);
+            }
+            ExternalSorter sorted{dir / "sort", kRec, 32, opt_.flat_fallback_sort_bytes};
+            bool add_failed = false;
+            if (auto r = db_.for_each_slot_of(txn_, ob.addr,
+                                              [&](const evmc::bytes32& slot, const evmc::bytes32& value) {
+                                                  if (add_failed || evmc::is_zero(value)) return;
+                                                  uint8_t rec[kRec];
+                                                  const auto h = keccak_of(ByteView{slot.bytes, 32});
+                                                  std::memcpy(rec, h.bytes, 32);
+                                                  std::memcpy(rec + 32, slot.bytes, 32);
+                                                  std::memcpy(rec + 64, value.bytes, 32);
+                                                  if (!sorted.add(rec)) add_failed = true;
+                                              });
+                !r) {
+                return std::unexpected(r.error());
+            }
+            if (add_failed) return std::unexpected(Error::kDbIo);
+
+            // One pass in key order: the root over every slot, the leaves past
+            // `after` to a file (emitted only once the root has spoken), and
+            // the walked part's full leaves matched to their slots.
+            const auto by_key = [](const auto& a, const auto& b) { return cmp32(a, b) < 0; };
+            std::sort(missing_keys_.begin(), missing_keys_.end(), by_key);
+            std::vector<std::array<uint8_t, kPresRec>> matched;
+            const auto rest_path = dir / "rest.bin";
+            std::FILE* rest = std::fopen(rest_path.c_str(), "wb");
+            if (rest == nullptr) return std::unexpected(Error::kDbIo);
+            BulkTrieBuilder hb{[](const evmc::bytes32&, std::span<const uint8_t>, const evmc::bytes32&, ByteView) {
+                                   return true;  // the root is all this build is for
+                               },
+                               ob.hashed};
+            uint64_t total = 0, kept = 0;
+            bool write_failed = false, duplicate = false, have_prev = false;
+            evmc::bytes32 prev{};
+            uint8_t v[1 + 32];
+            auto m = sorted.merge([&](const uint8_t* rec) {
+                evmc::bytes32 k{};
+                std::memcpy(k.bytes, rec, 32);
+                // Two slots of one keccak: the table is broken, not the trie.
+                if (have_prev && cmp32(k, prev) == 0) {
+                    duplicate = true;
+                    return;
+                }
+                prev = k;
+                have_prev = true;
+                const size_t n = ::silkworm::rlp::encode_into(v, ::silkworm::zeroless_view(ByteView{rec + 64, 32}));
+                hb.add_leaf(k, ByteView{v, n});
+                ++total;
+                if (std::binary_search(missing_keys_.begin(), missing_keys_.end(), k, by_key)) {
+                    auto& pr = matched.emplace_back();
+                    std::memcpy(pr.data(), rec, kPresRec);  // keccak(slot) ‖ slot
+                }
+                if (after == nullptr || cmp32(k, *after) > 0) {
+                    if (std::fwrite(rec, kRec, 1, rest) != 1) write_failed = true;
+                    ++kept;
+                }
+            });
+            const bool closed = std::fclose(rest) == 0;
+            if (!m) return std::unexpected(m.error());
+            if (write_failed || !closed) return std::unexpected(Error::kDbIo);
+            std::optional<evmc::bytes32> flat_root;
+            if (total != 0 && !duplicate) {
+                auto root = hb.finish();
+                if (!root) return std::unexpected(root.error());
+                flat_root = *root;
+            }
+            const std::string who = "\"owner_id\":" + std::to_string(id) + ",\"owner\":\"0x" + hex32(ob.hashed) +
+                                    "\",\"addr\":\"0x" + ::silkworm::to_hex(ByteView{ob.addr.bytes, 20}) + "\"";
+            if (!flat_root || *flat_root != expected) {
+                walk_log("{\"export\":\"flat fallback refused\"," + who + ",\"stopped_at\":\"" + at +
+                         "\",\"flat_slots\":" + std::to_string(total) + ",\"duplicate_keys\":" +
+                         (duplicate ? "true" : "false") + ",\"flat_root\":\"" +
+                         (flat_root ? "0x" + hex32(*flat_root) : std::string{"none"}) + "\",\"storage_root\":\"0x" +
+                         hex32(expected) + "\"}");
+                return false;
+            }
+
+            // The flat side is whole: keep what it resolved of the walked part.
+            for (const auto& pr : matched) {
+                if (!pres_.add(pr.data())) return std::unexpected(Error::kDbIo);
+            }
+            {
+                std::vector<evmc::bytes32> left;
+                size_t j = 0;
+                for (const auto& k : missing_keys_) {
+                    while (j < matched.size() && std::memcmp(matched[j].data(), k.bytes, 32) < 0) ++j;
+                    if (j < matched.size() && std::memcmp(matched[j].data(), k.bytes, 32) == 0) continue;
+                    left.push_back(k);
+                }
+                missing_keys_.swap(left);
+            }
+
+            std::FILE* in = std::fopen(rest_path.c_str(), "rb");
+            if (in == nullptr) return std::unexpected(Error::kDbIo);
+            Range r;
+            r.owner = ob.hashed;
+            size_t bytes = 0;
+            uint64_t emitted = 0, flat_ranges = 0;
+            auto flush = [&](bool last) -> Result<void> {
+                if (r.leaves.empty()) return {};
+                r.complete = last;
+                rec_.clear();
+                encode_range(r, rec_);
+                if (auto x = emit(std::span<const uint8_t>{rec_.data(), rec_.size()}, r.leaves.front().key,
+                                  r.leaves.back().key, r.owner);
+                    !x) {
+                    return x;
+                }
+                ++owner_ranges;
+                ++flat_ranges;
+                slots += r.leaves.size();
+                emitted += r.leaves.size();
+                r.leaves.clear();
+                bytes = 0;
+                return {};
+            };
+            uint8_t rec[kRec];
+            uint64_t left_n = kept;
+            Result<void> fl{};
+            while (left_n > 0 && std::fread(rec, kRec, 1, in) == 1) {
+                --left_n;
+                Leaf& l = r.leaves.emplace_back();
+                std::memcpy(l.key.bytes, rec, 32);
+                const size_t n = ::silkworm::rlp::encode_into(v, ::silkworm::zeroless_view(ByteView{rec + 64, 32}));
+                l.rlp.assign(v, v + n);
+                bytes += 32 + n;
+                if (!pres_.add(rec)) {
+                    std::fclose(in);
+                    return std::unexpected(Error::kDbIo);
+                }
+                if (bytes >= opt_.range_bytes && left_n > 0) {
+                    if (fl = flush(false); !fl) break;
+                }
+            }
+            std::fclose(in);
+            if (!fl) return std::unexpected(fl.error());
+            if (left_n != 0) return std::unexpected(Error::kDbIo);  // the file came back short
+            if (auto x = flush(true); !x) return std::unexpected(x.error());
+            walk_log("{\"export\":\"owner from flat\"," + who + ",\"stopped_at\":\"" + at +
+                     "\",\"after\":\"" + (after ? "0x" + hex32(*after) : std::string{"none"}) +
+                     "\",\"flat_slots\":" + std::to_string(total) + ",\"emitted\":" + std::to_string(emitted) +
+                     ",\"ranges\":" + std::to_string(flat_ranges) + "}");
+            return true;
+        }
+
+        //! The walker's own lines, from any worker: sys_println is three
+        //! stream insertions, which two threads would interleave.
+        static void walk_log(const std::string& line) {
+            static std::mutex mu;
+            std::lock_guard lk{mu};
+            log_json(line);
+        }
+
+        static constexpr uint64_t kNameNoPreimage = 64;  // per walker; the count is exact regardless
+
         const HostDb& db_;
         const ExportOptions& opt_;
         const std::vector<evmc::bytes32>& only_;
         const HostDb::Txn& txn_;
         ExternalSorter& pres_;
+        std::filesystem::path tmp_;
         LeafSink sink_;
         std::vector<evmc::bytes32> missing_keys_;
         Bytes rec_;
         bool sort_failed_{false};
+        uint64_t named_no_preimage_{0};
     };
 
     //! Threads of the parallel walk: a request is capped well under the
@@ -2050,7 +2262,7 @@ namespace {
             uint64_t head{0}, txnid{0};
             std::optional<Error> error;
             std::filesystem::path run_path;  //!< this worker's sorted PRES run; empty when it has none
-            uint64_t owners{0}, slots{0}, ranges{0}, proof_nodes{0}, slot_no_preimage{0};
+            uint64_t owners{0}, slots{0}, ranges{0}, proof_nodes{0}, slot_no_preimage{0}, owners_from_flat{0};
             std::thread thread;
         };
 
@@ -2157,7 +2369,7 @@ namespace {
             const Job& j = job_;
             StorageBlocks& blocks = *j.blocks;
             ExternalSorter pres{j.tmp / ("pres-" + std::to_string(w.index)), kPresRec, 32, j.sort_bytes};
-            StorageWalker walker{db_, *j.opt, *j.only, txn, pres};
+            StorageWalker walker{db_, *j.opt, *j.only, txn, pres, j.tmp};
             while (StorageBlock* b = blocks.claim()) {
                 b->spill_path = j.tmp / ("blk-" + std::to_string(b->index) + ".strr");
                 b->spill_bytes = j.opt->storage_spill_bytes;
@@ -2198,6 +2410,7 @@ namespace {
             w.ranges = walker.ranges;
             w.proof_nodes = walker.proof_nodes;
             w.slot_no_preimage = walker.slot_no_preimage;
+            w.owners_from_flat = walker.owners_from_flat;
             if (w.error || blocks.aborted() || pres.records() == 0) return;
             // This worker's preimages as one sorted run, for the k-way merge
             // that writes PRES.
@@ -2572,7 +2785,7 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
                      "\"}");
         };
         if (!pool) {
-            StorageWalker walker{db, opt, only, *txn, *pres};
+            StorageWalker walker{db, opt, only, *txn, *pres, tmp};
             for (uint64_t id = 1; id < next_id; ++id) {
                 auto r = walker.walk_owner(
                     id,
@@ -2591,6 +2804,7 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
             rep.slots += walker.slots;
             rep.proof_nodes += walker.proof_nodes;
             slot_no_preimage += walker.slot_no_preimage;
+            rep.owners_from_flat += walker.owners_from_flat;
             count = walker.ranges;
         } else {
             // In flight at most storage_window_blocks blocks (each at most storage_spill_bytes in
@@ -2646,6 +2860,7 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
                 rep.slots += wk.slots;
                 rep.proof_nodes += wk.proof_nodes;
                 slot_no_preimage += wk.slot_no_preimage;
+                rep.owners_from_flat += wk.owners_from_flat;
             }
         }
         rep.storage_ranges = count;
@@ -2807,6 +3022,7 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
     j["preimages_slot"] = rep.preimages_slot;
     j["addr_no_preimage"] = addr_no_preimage;
     j["slot_no_preimage"] = slot_no_preimage;
+    j["owners_from_flat"] = rep.owners_from_flat;
     j["headers"] = rep.headers;
     j["proof_nodes"] = rep.proof_nodes;
     {

@@ -191,6 +191,20 @@ struct ExportOptions {
     //! so by default they continue through the whole id space onto disk and
     //! the writer catches up at sequential speed.
     uint64_t storage_window_blocks{0};
+    //! An owner whose trie walk stops on a row it cannot resolve (the
+    //! key-flipped rows of impl/18 §18.3: present under a wrong key, so no
+    //! lookup finds them) is finished from its flat slots instead of being
+    //! reported incomplete -- but only once the root rebuilt from every flat
+    //! slot equals the account's storage_root, so the flat side is proven
+    //! whole before a byte of it is written. The ranges walked before the
+    //! stop keep their proofs; the rest carry none, which only an unproven
+    //! export may hold (accounts_from_flat; the importer rebuilds the owner's
+    //! root and binds it to the account either way). An owner whose flat
+    //! root disagrees as well stays incomplete.
+    bool storage_flat_fallback{true};
+    //! Where an owner finished from flat sorts its slots by key: under the
+    //! export's .tmp directory, with this much memory before the sort spills.
+    size_t flat_fallback_sort_bytes{256u << 20};
 };
 
 struct ExportReport {
@@ -212,6 +226,9 @@ struct ExportReport {
     //! Owners whose walk stopped on an unresolvable row (the damaged tries of
     //! unit 18 §18.3 land here), with the position it stopped at.
     std::vector<std::pair<evmc::bytes32, std::string>> incomplete;
+    //! Owners that stopped the same way but were finished from their flat
+    //! slots (ExportOptions::storage_flat_fallback), root-checked.
+    uint64_t owners_from_flat{0};
     uint64_t bytes{0};
     double seconds{0};
 };

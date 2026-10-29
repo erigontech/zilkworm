@@ -661,8 +661,15 @@ std::optional<evmc::bytes32> HostDb::get_storage(const Txn& t, const evmc::addre
 std::vector<std::pair<evmc::bytes32, evmc::bytes32>>
 HostDb::storage_of(const Txn& t, const evmc::address& a) const {
     std::vector<std::pair<evmc::bytes32, evmc::bytes32>> out;
+    (void)for_each_slot_of(t, a, [&](const evmc::bytes32& slot, const evmc::bytes32& value) {
+        out.emplace_back(slot, value);
+    });
+    return out;
+}
+
+Result<void> HostDb::for_each_slot_of(const Txn& t, const evmc::address& a, const SlotVisitor& visit) const {
     MDBX_cursor* c = nullptr;
-    if (mdbx_cursor_open(t.raw(), storage_, &c) != MDBX_SUCCESS) return out;
+    if (mdbx_cursor_open(t.raw(), storage_, &c) != MDBX_SUCCESS) return std::unexpected(Error::kDbIo);
     MDBX_val k = val(a.bytes, 20), d{};
     int rc = mdbx_cursor_get(c, &k, &d, MDBX_SET_KEY);
     while (rc == MDBX_SUCCESS) {
@@ -670,12 +677,13 @@ HostDb::storage_of(const Txn& t, const evmc::address& a) const {
         if (dv.size() >= 32) {
             evmc::bytes32 slot{};
             std::memcpy(slot.bytes, dv.data(), 32);
-            out.emplace_back(slot, pad_left32(dv.substr(32)));
+            visit(slot, pad_left32(dv.substr(32)));
         }
         rc = mdbx_cursor_get(c, &k, &d, MDBX_NEXT_DUP);
     }
     mdbx_cursor_close(c);
-    return out;
+    if (rc != MDBX_NOTFOUND) return std::unexpected(Error::kDbIo);
+    return {};
 }
 
 std::optional<ByteView> HostDb::get_code(const Txn& t, const evmc::bytes32& h) const {

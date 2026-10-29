@@ -302,6 +302,10 @@ class HostDb {
     //! snapshot export and by tests.
     std::vector<std::pair<evmc::bytes32, evmc::bytes32>>
     storage_of(const Txn&, const evmc::address&) const;
+    //! The same, one call per slot, so an owner of 170 M slots (0x06450dee…:
+    //! 11 GB as a vector) is streamed rather than held.
+    using SlotVisitor = std::function<void(const evmc::bytes32& slot, const evmc::bytes32& value)>;
+    Result<void> for_each_slot_of(const Txn&, const evmc::address&, const SlotVisitor&) const;
 
     // ---- writes ------------------------------------------------------------
     //! One call per block; the whole write set lands in one transaction.

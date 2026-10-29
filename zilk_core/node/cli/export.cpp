@@ -141,7 +141,7 @@ int main(int argc, char** argv) {
             "\"accounts\":%llu,\"account_ranges\":%llu,\"owners\":%llu,\"slots\":%llu,\"storage_ranges\":%llu,"
             "\"codes\":%llu,\"code_bytes\":%llu,\"codes_missing\":%llu,"
             "\"preimages_addr\":%llu,\"preimages_slot\":%llu,\"headers\":%llu,"
-            "\"proof_nodes\":%llu,\"incomplete\":%zu,\"files\":%llu,\"bytes\":%llu,\"seconds\":%.1f}\n",
+            "\"proof_nodes\":%llu,\"incomplete\":%zu,\"owners_from_flat\":%llu,\"files\":%llu,\"bytes\":%llu,\"seconds\":%.1f}\n",
             static_cast<unsigned long long>(rep->chain_id), static_cast<unsigned long long>(rep->block_number),
             hex32(rep->block_hash).c_str(), hex32(rep->state_root).c_str(),
             static_cast<unsigned long long>(rep->accounts), static_cast<unsigned long long>(rep->account_ranges),
@@ -151,6 +151,7 @@ int main(int argc, char** argv) {
             static_cast<unsigned long long>(rep->preimages_addr),
             static_cast<unsigned long long>(rep->preimages_slot), static_cast<unsigned long long>(rep->headers),
             static_cast<unsigned long long>(rep->proof_nodes), rep->incomplete.size(),
+            static_cast<unsigned long long>(rep->owners_from_flat),
             static_cast<unsigned long long>(rep->files), static_cast<unsigned long long>(rep->bytes), rep->seconds);
         return 0;
     }
