@@ -3467,7 +3467,7 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
     };
     const auto slots_path = opt.tmp_dir / "strr-slots.bin";
     {
-        uint64_t n_leaves = 0, n_found = 0;
+        uint64_t n_leaves = 0, n_found = 0, n_missed = 0;
         ExternalSorter by_key{opt.tmp_dir / "strr-keys", kKeySeqRec, 32, opt.sort_buffer_bytes};
         {
             ChunkCursor c1{src->of(z6s::kind::kStorRange)};
@@ -3490,7 +3490,16 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
             evmc::bytes32 k{};
             std::memcpy(k.bytes, p, 32);
             const uint8_t* ps = pres.find(k);
-            if (ps == nullptr) return;
+            if (ps == nullptr) {
+                // Named here, an hour in, rather than when the storage pass
+                // reaches the leaf; whether PRES really lacks it is then a
+                // lookup away.
+                if (++n_missed <= 16) {
+                    log_json("{\"import\":\"leaf key not in PRES\",\"key\":\"0x" + hex32(k) + "\",\"seq\":" +
+                             std::to_string(get_be64(p + 32)) + "}");
+                }
+                return;
+            }
             uint8_t out[kSeqSlotRec];
             std::memcpy(out, p + 32, 8);
             std::memcpy(out + 8, ps + 32, 32);
@@ -3523,7 +3532,8 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
         if (!slots.ok()) return std::unexpected(Error::kDbIo);
         const uint8_t* pending = nullptr;  // the next joined slot, not yet reached
         uint64_t leaf_seq = 0;
-        uint64_t join_stale = 0, join_wrong = 0, join_fallback = 0;
+        uint64_t join_stale = 0, join_wrong = 0, join_fallback = 0, join_lookups = 0;
+        constexpr uint64_t kMaxJoinLookups = 100'000;
         uint8_t fallback_rec[kSeqSlotRec]{};  // a slot found by lookup, in the joined layout
         BatchTxn bt{db, opt.txn_batch_rows};
         PreimageMap pre;
@@ -3670,6 +3680,15 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
                     ps = nullptr;
                 }
                 if (ps == nullptr) {
+                    // A lookup is a random read into PRES: a join that has
+                    // lost its place for good would make every leaf one, run
+                    // 1's days-long pattern. Past this many the join file is
+                    // what is broken; fail and rerun instead.
+                    if (++join_lookups > kMaxJoinLookups) {
+                        log_json("{\"import\":\"failed\",\"why\":\"slot join lost its place\",\"lookups\":" +
+                                 std::to_string(join_lookups) + ",\"leaf\":" + std::to_string(seq) + "}");
+                        return std::unexpected(Error::kDbIo);
+                    }
                     if (const uint8_t* f = pres.find_any(l.key);
                         f != nullptr && keccak_of(ByteView{f + 32, 32}) == l.key) {
                         std::memcpy(fallback_rec + 8, f + 32, 32);
