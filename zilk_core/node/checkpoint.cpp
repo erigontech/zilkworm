@@ -3445,7 +3445,84 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
     // where the computed root must equal the account's storage_root.
     ExternalSorter stor_sort{opt.tmp_dir / "stor", kFlatStorRec, 20 + 32, opt.sort_buffer_bytes};
     ExternalSorter sroot_sort{opt.tmp_dir / "sroot", kSrootRec, 32, opt.sort_buffer_bytes};
+
+    // Every leaf's slot, by sort-merge rather than a PRES lookup per leaf. A
+    // lookup is a random read into a section larger than a mainnet host's
+    // memory (72 GB for 1.13 G slots): measured on nuc-t (62 GB) the storage
+    // pass was still in its first of 42 chunks after 75 min, 908 GiB read,
+    // PRES holding 44 GB of the page cache. Instead each leaf's key and its
+    // position in STRR order are sorted by key and merged against PRES in
+    // one sequential pass (pres.find sees ascending keys, what its galloping
+    // search is built for); the slots, sorted back into STRR order, are read
+    // beside the leaves below. Positions are big-endian, so memcmp orders them.
+    constexpr size_t kKeySeqRec = 32 + 8;
+    constexpr size_t kSeqSlotRec = 8 + 32;
+    const auto put_be64 = [](uint8_t* p, uint64_t v) {
+        for (int i = 7; i >= 0; --i, v >>= 8) p[i] = static_cast<uint8_t>(v);
+    };
+    const auto get_be64 = [](const uint8_t* p) {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) v = (v << 8) | p[i];
+        return v;
+    };
+    const auto slots_path = opt.tmp_dir / "strr-slots.bin";
     {
+        uint64_t n_leaves = 0, n_found = 0;
+        ExternalSorter by_key{opt.tmp_dir / "strr-keys", kKeySeqRec, 32, opt.sort_buffer_bytes};
+        {
+            ChunkCursor c1{src->of(z6s::kind::kStorRange)};
+            uint8_t rec[kKeySeqRec];
+            while (auto body = c1.next()) {
+                auto r = decode_range(*body, /*storage=*/true);
+                if (!r) return std::unexpected(Error::kBadSnapshot);
+                for (const auto& l : r->leaves) {
+                    std::memcpy(rec, l.key.bytes, 32);
+                    put_be64(rec + 32, n_leaves++);
+                    if (!by_key.add(rec)) return std::unexpected(Error::kDbIo);
+                }
+            }
+            if (c1.truncated()) return std::unexpected(Error::kBadSnapshot);
+        }
+        ExternalSorter by_seq{opt.tmp_dir / "strr-seq", kSeqSlotRec, 8, opt.sort_buffer_bytes};
+        bool add_failed = false;
+        auto joined = by_key.merge([&](const uint8_t* p) {
+            if (add_failed) return;
+            evmc::bytes32 k{};
+            std::memcpy(k.bytes, p, 32);
+            const uint8_t* ps = pres.find(k);
+            if (ps == nullptr) return;
+            uint8_t out[kSeqSlotRec];
+            std::memcpy(out, p + 32, 8);
+            std::memcpy(out + 8, ps + 32, 32);
+            if (!by_seq.add(out)) add_failed = true;
+            ++n_found;
+        });
+        if (!joined) return std::unexpected(joined.error());
+        if (add_failed) return std::unexpected(Error::kDbIo);
+        std::FILE* f = std::fopen(slots_path.c_str(), "wb");
+        if (f == nullptr) return std::unexpected(Error::kDbIo);
+        bool write_failed = false;
+        auto ordered = by_seq.merge([&](const uint8_t* p) {
+            if (!write_failed && std::fwrite(p, kSeqSlotRec, 1, f) != 1) write_failed = true;
+        });
+        const bool closed = std::fclose(f) == 0;
+        if (!ordered) return std::unexpected(ordered.error());
+        if (write_failed || !closed) return std::unexpected(Error::kDbIo);
+        log_json("{\"import\":\"slot preimages joined\",\"leaves\":" + std::to_string(n_leaves) +
+                 ",\"with_preimage\":" + std::to_string(n_found) + "}");
+    }
+    struct RemoveSlots {
+        std::filesystem::path p;
+        ~RemoveSlots() {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+        }
+    } remove_slots{slots_path};
+    {
+        RecordReader slots{slots_path, kSeqSlotRec};
+        if (!slots.ok()) return std::unexpected(Error::kDbIo);
+        const uint8_t* pending = nullptr;  // the next joined slot, not yet reached
+        uint64_t leaf_seq = 0;
         BatchTxn bt{db, opt.txn_batch_rows};
         PreimageMap pre;
         auto writer = [&](const evmc::bytes32& o, std::span<const uint8_t> p, const evmc::bytes32& h, ByteView rlp) {
@@ -3561,7 +3638,15 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
                 if (have_last && cmp32(l.key, last_key) <= 0) return std::unexpected(Error::kBadSnapshot);
                 last_key = l.key;
                 have_last = true;
-                const uint8_t* ps = pres.find(l.key);
+                // This leaf's slot: the next joined record, if it is this
+                // leaf's position (pass 1 numbered the leaves in this order).
+                const uint64_t seq = leaf_seq++;
+                if (pending == nullptr) pending = slots.next();
+                const uint8_t* ps = nullptr;
+                if (pending != nullptr && get_be64(pending) == seq) {
+                    ps = pending;
+                    pending = nullptr;
+                }
                 if (ps == nullptr) {
                     // Counted to the end of the section, so the refusal says
                     // how incomplete PRES is rather than naming the first hole.
@@ -3577,7 +3662,7 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
                     continue;
                 }
                 evmc::bytes32 slot{};
-                std::memcpy(slot.bytes, ps + 32, 32);
+                std::memcpy(slot.bytes, ps + 8, 32);  // seq[8] ‖ slot[32]
                 // The leaf value is the RLP string of the zeroless value.
                 ByteView v{l.rlp.data(), l.rlp.size()};
                 vbuf.clear();
