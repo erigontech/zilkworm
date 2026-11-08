@@ -872,3 +872,106 @@ TEST_CASE("GridMPT<true> stops, with a failure, when a collapse needs a node the
     CHECK(missing > 0);
 }
 #endif  // HOST_EXEC
+
+namespace {
+
+struct Change {
+    bytes32 key{};
+    Bytes value;  // the new value's rlp; empty deletes the key
+};
+
+// A block's batch: only the keys it changes, the rest of the trie left folded. Returns whether the root is the canonical
+// one, so that a search over random tries can shrink a failure.
+bool fold_matches_canonical(const Bytes32Map& pre, const std::vector<Change>& changes) {
+    Bytes32Map nodes;
+    const bytes32 pre_root = hashbuilder_root(pre, &nodes);
+    std::vector<uint8_t> prestate =
+        DirectState::build_blob_from_accounts({}, /*block_hashes=*/{}, /*code_store=*/{});
+    std::vector<uint8_t> nodestore = build_node_store(nodes);
+    DirectState direct{std::span<uint8_t>{prestate}, std::span<uint8_t>{nodestore}};
+
+    Bytes32Map post = pre;
+    std::vector<TrieNodeFlat> updates;
+    updates.reserve(changes.size());
+    for (const auto& c : changes) {
+        const Bytes& old = pre.at(c.key);
+        auto& node = updates.emplace_back(c.key);
+        node.self_initial_len = static_cast<uint8_t>(old.size());
+        std::memcpy(node.buf, old.data(), old.size());
+        node.current_off = 40;
+        if (c.value.empty()) {
+            node.buf[40] = 0x80;
+            node.current_len = 1;
+            post.erase(c.key);
+        } else {
+            node.current_len = static_cast<uint8_t>(c.value.size());
+            std::memcpy(node.buf + 40, c.value.data(), c.value.size());
+            post[c.key] = c.value;
+        }
+    }
+    std::ranges::sort(updates, [](const TrieNodeFlat& a, const TrieNodeFlat& b) {
+        return std::memcmp(a.key.bytes, b.key.bytes, 32) < 0;
+    });
+    GridMPT<true> trie{direct, pre_root};
+    const bytes32 got = trie.calc_root_from_updates({updates.data(), updates.size()});
+    return !trie.failed() && trie.missing_count() == 0 && got == hashbuilder_root(post, nullptr);
+}
+
+// A random trie (a small alphabet on the top nibbles, so that branches thin out and collapse) and a batch over part of it.
+void random_batch(uint64_t seed, Bytes32Map& pre, std::vector<Change>& changes) {
+    std::mt19937_64 rng{seed};
+    const size_t n_keys = 8 + rng() % 400;
+    const unsigned alphabet = 2 + static_cast<unsigned>(rng() % 15);
+    const unsigned shared = 1 + static_cast<unsigned>(rng() % 6);
+    for (size_t i = 0; i < n_keys; ++i) {
+        bytes32 k{};
+        for (auto& b : k.bytes) b = static_cast<uint8_t>(rng());
+        for (unsigned j = 0; j < shared; ++j) {
+            const auto nib = static_cast<uint8_t>(rng() % alphabet);
+            if (j % 2 == 0) k.bytes[j / 2] = static_cast<uint8_t>((nib << 4) | (k.bytes[j / 2] & 0x0f));
+            else k.bytes[j / 2] = static_cast<uint8_t>((k.bytes[j / 2] & 0xf0) | nib);
+        }
+        pre[k] = slot_value_rlp(1 + rng() % 1000);
+    }
+    const unsigned delete_pct = 20 + static_cast<unsigned>(rng() % 80);
+    const unsigned touch_pct = 20 + static_cast<unsigned>(rng() % 80);
+    for (const auto& [k, v] : pre) {
+        if (rng() % 100 >= touch_pct) continue;
+        Change c{k, {}};
+        if (rng() % 100 >= delete_pct) c.value = slot_value_rlp(2000 + rng() % 1000);
+        changes.push_back(std::move(c));
+    }
+}
+
+}  // namespace
+
+// The fold lost a line that a phantom came before: a branch collapsed to an extension over a child that is a branch stays on
+// the grid for a later fold, and the walk down the grid popped it for the phantom beneath it. Two of 4000 random tries.
+TEST_CASE("GridMPT<true> keeps a collapsed branch that a phantom line precedes", "[trie][gridmpt]") {
+    for (const uint64_t seed : {63u, 2771u}) {
+        Bytes32Map pre;
+        std::vector<Change> changes;
+        random_batch(seed, pre, changes);
+        CAPTURE(seed);
+        CHECK(fold_matches_canonical(pre, changes));
+    }
+}
+
+TEST_CASE("GridMPT<true> matches the canonical root on random tries with a batch of deletes", "[.fuzz][trie][gridmpt]") {
+    const char* env = std::getenv("GRIDMPT_FUZZ_SEEDS");
+    const uint64_t seeds = env != nullptr ? std::strtoull(env, nullptr, 10) : 2000;
+    uint64_t failures = 0;
+    for (uint64_t seed = 1; seed <= seeds; ++seed) {
+        Bytes32Map pre;
+        std::vector<Change> changes;
+        random_batch(seed, pre, changes);
+        if (changes.empty()) continue;
+        if (!fold_matches_canonical(pre, changes)) {
+            ++failures;
+            UNSCOPED_INFO("seed " << seed << ": " << pre.size() << " keys, " << changes.size() << " changes");
+            if (failures <= 3) CHECK(false);
+        }
+    }
+    CAPTURE(seeds, failures);
+    CHECK(failures == 0);
+}
