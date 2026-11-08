@@ -180,7 +180,8 @@ ClCatchup::Step ClCatchup::advance(const BlockPipeline::HeadInfo& h, ClPayload c
         pending_.clear();
         return fail("invalid", cp.number,
                     "block " + num(cp.number) + " not valid (" + out.validation_error +
-                        (out.status == BlockPipeline::Outcome::Status::kInternalError ? to_string(out.internal) : "") + ")",
+                        (out.status == BlockPipeline::Outcome::Status::kInternalError ? to_string(out.internal) : "") +
+                        ", computed root 0x" + silkworm::to_hex(ByteView{out.state_root.bytes, 32}) + ")",
                     10, 120);
     }
     failures_ = 0;

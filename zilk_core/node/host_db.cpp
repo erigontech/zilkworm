@@ -1437,6 +1437,23 @@ std::optional<ByteView> HostDb::get_node_row_raw(const Txn& t, const evmc::bytes
     return dv;
 }
 
+namespace {
+    // The counters say how many; the first few say which. A prefetch reading ahead of a block may legitimately miss, so
+    // this names the row and the site and decides nothing.
+    void log_stub_fault(const char* what, std::atomic<uint32_t>& logged, const evmc::bytes32& owner,
+                        std::span<const uint8_t> path, ByteView payload, unsigned site) {
+        static constexpr uint32_t kMaxLogged = 32;
+        if (logged.fetch_add(1, std::memory_order_relaxed) >= kMaxLogged) return;
+        static constexpr char kNib[] = "0123456789abcdef";
+        std::string p;
+        for (uint8_t n : path) p.push_back(kNib[n & 0x0f]);
+        sys_println(std::string{"{\"stub_fault\":\""} + what + "\",\"owner\":\"0x" +
+                    ::silkworm::to_hex(ByteView{owner.bytes, 32}) + "\",\"path\":\"" + p + "\",\"site\":" +
+                    std::to_string(site) + ",\"payload\":\"0x" + ::silkworm::to_hex(payload) + "\"}");
+    }
+    std::atomic<uint32_t> g_unresolved_logged{0}, g_hash_bad_logged{0};
+}  // namespace
+
 std::optional<ByteView> HostDb::synthesize_(const Txn& t, const evmc::bytes32& owner,
                                             std::span<const uint8_t> path, const evmc::bytes32& h,
                                             ByteView payload) const {
@@ -1449,6 +1466,7 @@ std::optional<ByteView> HostDb::synthesize_(const Txn& t, const evmc::bytes32& o
         if (!row) {
             ++st_unresolved_;
             ++st_site_faults_[t_site_];
+            log_stub_fault("unresolved", g_unresolved_logged, owner, path, payload, static_cast<unsigned>(t_site_));
             return std::nullopt;
         }
         const auto hashed = std::bit_cast<evmc::bytes32>(::silkworm::keccak256(ByteView{a.bytes, 20}));
@@ -1461,12 +1479,14 @@ std::optional<ByteView> HostDb::synthesize_(const Txn& t, const evmc::bytes32& o
         if (!addr) {
             ++st_unresolved_;
             ++st_site_faults_[t_site_];
+            log_stub_fault("unresolved", g_unresolved_logged, owner, path, payload, static_cast<unsigned>(t_site_));
             return std::nullopt;
         }
         const auto value = get_storage(t, *addr, slot);
         if (!value) {
             ++st_unresolved_;
             ++st_site_faults_[t_site_];
+            log_stub_fault("unresolved", g_unresolved_logged, owner, path, payload, static_cast<unsigned>(t_site_));
             return std::nullopt;
         }
         const auto hashed = std::bit_cast<evmc::bytes32>(::silkworm::keccak256(ByteView{slot.bytes, 32}));
@@ -1482,6 +1502,7 @@ std::optional<ByteView> HostDb::synthesize_(const Txn& t, const evmc::bytes32& o
         if (!node_hash_matches(h, got)) {
             ++st_hash_bad_;
             ++st_site_faults_[t_site_];
+            log_stub_fault("hash_bad", g_hash_bad_logged, owner, path, payload, static_cast<unsigned>(t_site_));
             return std::nullopt;
         }
     }

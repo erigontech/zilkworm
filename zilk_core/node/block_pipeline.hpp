@@ -474,6 +474,8 @@ class BlockPipeline {
         //! correctness one.
         size_t keep_witness{0};
         std::filesystem::path witness_dir;  //!< where the rolling dump lives
+        //! Where a block that fails its root check leaves its write set (root_mismatch.hpp). Empty: nowhere.
+        std::filesystem::path mismatch_dir;
 
         //! Readers that pull the trie paths of the block's touched keys into
         //! the page cache, in parallel, between execution and the root fold.
@@ -846,6 +848,7 @@ class BlockPipeline {
     HostDb& db_;
     Config cfg_;
     bool no_reuse_once_{false};  //!< set for the re-run after a failed reuse
+    evmc::bytes32 mismatch_dumped_{};  //!< the block whose failed root is already in mismatch_dir
     //! The head block's base fee (low 64 bits, ample for mainnet), for the
     //! pool's estimate of what the next block can include.
     std::atomic<uint64_t> head_base_fee_lo_{0};

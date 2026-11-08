@@ -268,6 +268,7 @@ if(BUILD_TESTING)
       zilk_core/node/bundle_assembler_test.cpp
       zilk_core/node/path_store_test.cpp
       zilk_core/node/leaf_stub_test.cpp
+      zilk_core/node/root_mismatch_test.cpp
       zilk_core/node/extent_store_test.cpp
       zilk_core/node/write_coalescing_test.cpp
       zilk_core/node/shared_node_cache_test.cpp

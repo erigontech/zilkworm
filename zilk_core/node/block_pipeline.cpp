@@ -46,6 +46,7 @@
 #include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/pool_fold.hpp>
 #include <zilk_core/node/prefetch.hpp>
+#include <zilk_core/node/root_mismatch.hpp>
 #include <zilk_core/node/spec_chains.hpp>
 #include <zilk_core/node/warm_queue.hpp>
 #include <zilk_core/node/write_set.hpp>
@@ -2533,6 +2534,43 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             if (res.folds.parallel > 0 && !no_reuse_once_) {
                 out = rerun_without_reuse("state root (parallel folds)");
                 return out;
+            }
+            // Nothing above re-runs it: this is the verdict, and the last moment the block's write set exists.
+            if (const auto bh = block.header.hash(); !cfg_.mismatch_dir.empty() && mismatch_dumped_ != bh) {
+                mismatch_dumped_ = bh;
+                auto mws = collect_write_set(state, sink_, rc.computed_storage_roots(), block.header, rev);
+                mws.undo = project_undo(recorder_, mws);
+                RootMismatchInfo mi{};
+                mi.number = block.header.number;
+                mi.block_hash = bh;
+                mi.expected_root = block.header.state_root;
+                mi.computed_root = res.computed_root;
+                mi.prev_root = res.prev_root;
+                mi.prev_root_valid = res.prev_root_valid;
+                mi.missing_nodes = res.missing_nodes;
+                mi.path_checks = res.path_checks;
+                mi.path_walk_bad = res.path_walk_bad;
+                mi.path_consumed_drift = res.path_consumed_drift;
+                mi.path_hash_bad = state.node_source_stats().path_hash_bad;
+                mi.hash_fallbacks = state.node_source_stats().hash_fallbacks;
+                const auto stubs = db_.stub_stats();
+                mi.stub_reads = stubs.stub_reads;
+                mi.stub_unresolved = stubs.stub_unresolved;
+                mi.stub_hash_bad = stubs.stub_hash_bad;
+                mi.reuse_used = reuse_table && reuse_table->stats.applied > 0;
+                mi.flat_served = flat_served();
+                mi.shared_nodes = shared_nodes_.enabled();
+                const auto where = write_root_mismatch(cfg_.mismatch_dir, mi, mws);
+                const auto hex_of = [](const evmc::bytes32& h) { return "0x" + silkworm::to_hex(ByteView{h.bytes, 32}); };
+                sys_println(std::string{"{\"root_mismatch\":"} + std::to_string(mi.number) + ",\"hash\":\"" + hex_of(bh) +
+                            "\",\"expected\":\"" + hex_of(mi.expected_root) + "\",\"computed\":\"" + hex_of(mi.computed_root) +
+                            "\",\"missing_nodes\":" + std::to_string(mi.missing_nodes) +
+                            ",\"path_hash_bad\":" + std::to_string(mi.path_hash_bad) +
+                            ",\"path_walk_bad\":" + std::to_string(mi.path_walk_bad) +
+                            ",\"accounts\":" + std::to_string(mws.accounts.size()) +
+                            ",\"slots\":" + std::to_string(mws.storage.size()) +
+                            ",\"nodes_put\":" + std::to_string(mws.nodes_put.size()) + ",\"dump\":\"" +
+                            (where ? where->string() : std::string{"unwritten"}) + "\"}");
             }
             if (res.missing_nodes > 0) {
                 // Our database is missing data. NOT an invalid block: answering

@@ -1156,6 +1156,7 @@ int main(int argc, char** argv) {
     pc.chain = *cfg;
     pc.emit_witness = emit_witness;
     pc.keep_witness = keep_witness;
+    pc.mismatch_dir = std::filesystem::path{db_path}.parent_path() / "root-mismatch";
     pc.witness_dir = witness_dir.empty() ? std::filesystem::path{db_path}.parent_path() / "witnesses"
                                          : std::filesystem::path{witness_dir};
     pc.prefetch_threads = prefetch_threads;
