@@ -65,6 +65,13 @@ static Bytes wrap_hash(std::span<const uint8_t, kHashLength> hash) {
     return wrapped;
 }
 
+//! The hash a node_ref of a >= 32-byte node carries, after its RLP prefix.
+static evmc::bytes32 ref_hash(const Bytes& ref) {
+    evmc::bytes32 h;
+    std::memcpy(h.bytes, &ref[1], kHashLength);
+    return h;
+}
+
 static Bytes node_ref(ByteView rlp) {
     if (rlp.size() < kHashLength) {
         return Bytes{rlp};
@@ -162,6 +169,9 @@ void HashBuilder::gen_struct_step(ByteView current, const ByteView succeeding) {
                     rlp_collector(current.substr(0, from), leaf_rlp);
                 }
                 stack_.push_back(node_ref(leaf_rlp));
+                if (rlp_hash_collector && leaf_rlp.size() >= kHashLength) [[unlikely]] {
+                    rlp_hash_collector(current.substr(0, from), leaf_rlp, ref_hash(stack_.back()));
+                }
             } else {
                 stack_.push_back(wrap_hash(std::get<evmc::bytes32>(value_).bytes));
                 if (node_collector) {
@@ -195,6 +205,9 @@ void HashBuilder::gen_struct_step(ByteView current, const ByteView succeeding) {
                 rlp_collector(current.substr(0, from), ext_rlp);
             }
             stack_.back() = node_ref(ext_rlp);
+            if (rlp_hash_collector && ext_rlp.size() >= kHashLength) [[unlikely]] {
+                rlp_hash_collector(current.substr(0, from), ext_rlp, ref_hash(stack_.back()));
+            }
 
             hash_masks_.resize(from);
             tree_masks_.resize(from);
@@ -295,6 +308,9 @@ std::vector<Bytes> HashBuilder::branch_ref(ByteView path, uint16_t state_mask,
         rlp_collector(path, rlp_buffer_);
     }
     stack_.back() = node_ref(rlp_buffer_);
+    if (rlp_hash_collector && rlp_buffer_.size() >= kHashLength) [[unlikely]] {
+        rlp_hash_collector(path, rlp_buffer_, ref_hash(stack_.back()));
+    }
 
     return child_hashes;
 }

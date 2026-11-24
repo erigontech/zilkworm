@@ -65,6 +65,13 @@ class HashBuilder {
     using RlpCollector = std::function<void(ByteView path_nibbles, ByteView node_rlp)>;
     RlpCollector rlp_collector{nullptr};
 
+    //! \brief As rlp_collector, with the node's keccak, which the builder
+    //! computes anyway to reference the node: a caller that keys rows by hash
+    //! need not hash every node a second time. Fires after rlp_collector.
+    using RlpHashCollector =
+        std::function<void(ByteView path_nibbles, ByteView node_rlp, const evmc::bytes32& node_hash)>;
+    RlpHashCollector rlp_hash_collector{nullptr};
+
     //! \brief Resets the builder as newly created
     void reset();
 

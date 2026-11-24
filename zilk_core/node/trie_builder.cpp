@@ -27,9 +27,8 @@ BulkTrieBuilder::BulkTrieBuilder(HostDb& db, HostDb::Txn& txn, const evmc::bytes
 }
 
 void BulkTrieBuilder::install_collector_() {
-    hb_.rlp_collector = [this](ByteView path, ByteView node_rlp) {
+    hb_.rlp_hash_collector = [this](ByteView path, ByteView node_rlp, const evmc::bytes32& h) {
         if (write_failed_) return;
-        const auto h = std::bit_cast<evmc::bytes32>(::silkworm::keccak256(node_rlp));
         if (!write_(owner_, path, h, node_rlp)) {
             write_failed_ = true;
             return;
