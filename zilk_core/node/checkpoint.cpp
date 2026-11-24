@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -43,6 +44,7 @@
 #include <zilk_core/node/external_sort.hpp>
 #include <zilk_core/node/leaf_stub.hpp>
 #include <zilk_core/node/node_key.hpp>
+#include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/trie_builder.hpp>
 #include <zilk_core/node/z6s.hpp>
 #include <zilk_core/print.hpp>
@@ -451,6 +453,178 @@ namespace {
         size_t batch_;
         std::optional<HostDb::Txn> txn_;
         size_t n_{0};
+    };
+
+    //! The storage pass's one writer: a thread that owns the write
+    //! transactions (mdbx binds one to the thread that began it) and applies
+    //! what the pass hands it, in order -- an owner's address, then the rows
+    //! of its trie, each already `fp ‖ payload`. The pass hashes, stubs and
+    //! verifies on its own threads meanwhile, and the writer, which is what
+    //! bounds the pass, does nothing but the puts. Batches go through a
+    //! bounded queue, so the rows in flight stay a few MB.
+    class StorageWriter {
+      public:
+        StorageWriter(HostDb& db, size_t txn_batch_rows) : db_{db}, txn_batch_{txn_batch_rows} {
+            cur_.reserve(kBatchBytes + 256);
+            thread_ = std::thread([this] { run_(); });
+        }
+        //! A writer not finished (an early return of the pass) is stopped:
+        //! what it has not applied is dropped and its open transaction
+        //! aborted, as the serial pass's BatchTxn would have been.
+        ~StorageWriter() {
+            if (thread_.joinable()) {
+                {
+                    std::lock_guard lk{m_};
+                    abort_ = true;
+                    closed_ = true;
+                }
+                cv_.notify_all();
+                thread_.join();
+            }
+        }
+        StorageWriter(const StorageWriter&) = delete;
+        StorageWriter& operator=(const StorageWriter&) = delete;
+
+        //! False once the writer has failed: the caller stops producing.
+        bool ok() const noexcept { return !failed_.load(std::memory_order_relaxed); }
+
+        bool owner(const evmc::bytes32& owner, const evmc::address& addr) {
+            cur_.push_back(kOwner);
+            cur_.insert(cur_.end(), owner.bytes, owner.bytes + 32);
+            cur_.insert(cur_.end(), addr.bytes, addr.bytes + 20);
+            return maybe_flush_();
+        }
+        bool row(const evmc::bytes32& owner, std::span<const uint8_t> path, const evmc::bytes32& h, ByteView payload) {
+            cur_.push_back(kRow);
+            cur_.insert(cur_.end(), owner.bytes, owner.bytes + 32);
+            cur_.push_back(static_cast<uint8_t>(path.size()));
+            cur_.insert(cur_.end(), path.begin(), path.end());
+            const uint32_t len = static_cast<uint32_t>(kRowHash + payload.size());
+            cur_.insert(cur_.end(), reinterpret_cast<const uint8_t*>(&len), reinterpret_cast<const uint8_t*>(&len) + 4);
+            cur_.insert(cur_.end(), h.bytes, h.bytes + kRowHash);
+            cur_.insert(cur_.end(), payload.begin(), payload.end());
+            return maybe_flush_();
+        }
+
+        //! Everything handed over applied and committed; the writer's error
+        //! otherwise. The thread is joined either way.
+        Result<void> finish() {
+            if (ok()) push_(std::move(cur_));
+            {
+                std::lock_guard lk{m_};
+                closed_ = true;
+            }
+            cv_.notify_all();
+            thread_.join();
+            if (!ok()) return std::unexpected(error_);
+            return {};
+        }
+
+      private:
+        static constexpr uint8_t kOwner = 1, kRow = 2;
+        static constexpr size_t kBatchBytes = 4u << 20;
+        static constexpr size_t kQueued = 4;
+
+        bool maybe_flush_() {
+            if (cur_.size() >= kBatchBytes) {
+                push_(std::move(cur_));
+                cur_ = take_free_();
+            }
+            return ok();
+        }
+        void push_(std::vector<uint8_t>&& b) {
+            if (b.empty()) return;
+            std::unique_lock lk{m_};
+            cv_.wait(lk, [&] { return q_.size() < kQueued || abort_ || !ok(); });
+            if (abort_ || !ok()) return;
+            q_.push_back(std::move(b));
+            cv_.notify_all();
+        }
+        std::vector<uint8_t> take_free_() {
+            std::lock_guard lk{m_};
+            std::vector<uint8_t> b;
+            if (!free_.empty()) {
+                b = std::move(free_.back());
+                free_.pop_back();
+            }
+            b.clear();
+            b.reserve(kBatchBytes + 256);
+            return b;
+        }
+        void fail_(Error e) {
+            {
+                std::lock_guard lk{m_};
+                error_ = e;
+                failed_.store(true, std::memory_order_relaxed);
+            }
+            cv_.notify_all();
+        }
+
+        Result<void> apply_(BatchTxn& bt, const std::vector<uint8_t>& b) {
+            size_t pos = 0;
+            while (pos < b.size()) {
+                const uint8_t tag = b[pos++];
+                evmc::bytes32 owner{};
+                std::memcpy(owner.bytes, b.data() + pos, 32);
+                pos += 32;
+                auto t = bt.get();
+                if (!t) return std::unexpected(t.error());
+                if (tag == kOwner) {
+                    evmc::address a{};
+                    std::memcpy(a.bytes, b.data() + pos, 20);
+                    pos += 20;
+                    if (!db_.put_owner(**t, a)) return std::unexpected(Error::kDbIo);  // its id, in file order
+                } else {
+                    const size_t plen = b[pos++];
+                    const std::span<const uint8_t> path{b.data() + pos, plen};
+                    pos += plen;
+                    uint32_t len = 0;
+                    std::memcpy(&len, b.data() + pos, 4);
+                    pos += 4;
+                    if (!db_.put_node_row_raw(**t, owner, path, ByteView{b.data() + pos, len})) {
+                        return std::unexpected(Error::kDbIo);
+                    }
+                    pos += len;
+                }
+                if (auto x = bt.tick(); !x) return std::unexpected(x.error());
+            }
+            return {};
+        }
+
+        void run_() {
+            BatchTxn bt{db_, txn_batch_};
+            for (;;) {
+                std::vector<uint8_t> b;
+                {
+                    std::unique_lock lk{m_};
+                    cv_.wait(lk, [&] { return !q_.empty() || closed_; });
+                    if (abort_) return;  // bt aborts what it holds
+                    if (q_.empty()) break;
+                    b = std::move(q_.front());
+                    q_.pop_front();
+                    cv_.notify_all();
+                }
+                if (auto x = apply_(bt, b); !x) {
+                    fail_(x.error());
+                    return;
+                }
+                std::lock_guard lk{m_};
+                if (free_.size() < kQueued) free_.push_back(std::move(b));
+            }
+            if (auto x = bt.commit(); !x) fail_(x.error());
+        }
+
+        HostDb& db_;
+        size_t txn_batch_;
+        std::vector<uint8_t> cur_;
+        std::thread thread_;
+        std::mutex m_;
+        std::condition_variable cv_;
+        std::deque<std::vector<uint8_t>> q_;
+        std::vector<std::vector<uint8_t>> free_;
+        bool closed_{false}, abort_{false};
+        std::atomic<bool> failed_{false};
+        Error error_{Error::kDbIo};
     };
 
     //! A fixed-width section whose records start with a 32-byte key in
@@ -2187,6 +2361,13 @@ namespace {
         return std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
     }
 
+    //! Threads that check the import's storage ranges: 0 means half the
+    //! cores, at most 8 (the single writer bounds the pass well before that).
+    unsigned resolve_import_threads(unsigned requested) {
+        if (requested != 0) return std::min(requested, 64u);
+        return std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
+    }
+
     //! The parallel walk's unit of output: the records of one block of owner
     //! ids, as a worker produced them and the writer consumes them. An entry
     //! is tag u8 ‖ len u32 ‖ payload: kRecord = owner[32] ‖ first[32] ‖
@@ -3534,9 +3715,13 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
         uint64_t leaf_seq = 0;
         uint64_t join_stale = 0, join_wrong = 0, join_fallback = 0, join_lookups = 0;
         constexpr uint64_t kMaxJoinLookups = 100'000;
-        uint8_t fallback_rec[kSeqSlotRec]{};  // a slot found by lookup, in the joined layout
-        BatchTxn bt{db, opt.txn_batch_rows};
+        // The rows go to the writer thread, every mdbx write of this pass
+        // with them; this thread hashes and stubs, and the pool checks the
+        // ranges of a batch ahead of it (the pass is bounded by the writer).
+        StorageWriter out{db, opt.txn_batch_rows};
+        const bool stub_storage = db.options().stub_storage_leaves;
         PreimageMap pre;
+        Bytes payload;
         // HashBuilder writes a leaf as soon as the next key diverges, so its
         // slot preimage is dropped right after: the map stays a few entries
         // deep instead of holding a whole owner (0x06450dee... has 172 M
@@ -3546,30 +3731,86 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
             LeafView leaf{};
             evmc::bytes32 key{};
             const bool is_leaf = parse_leaf(rlp, leaf) && leaf_full_key(p, leaf, key);
-            auto t = bt.get();
-            if (!t) return false;
-            if (!db.put_node_at(**t, o, p, h, rlp, pre)) return false;
+            // The payload HostDb::put_node_at would write: a stub when the
+            // leaf's preimage is known. Its fallback for a miss (the rows one
+            // nibble below) finds nothing in a trie being built: a leaf has none.
+            stub_payload(o, p, rlp, pre, stub_storage, payload);
+            if (!out.row(o, p, h, ByteView{payload.data(), payload.size()})) return false;
             if (is_leaf) pre.erase_slot(o, key);
-            return bt.tick().has_value();
+            return true;
         };
         BulkTrieBuilder trie{writer, evmc::bytes32{}};
 
+        // A batch of ranges in file order, with what the pool computes for
+        // each (pure: the proof check, the slot binding, the value) and what
+        // the join said for each leaf. Bounded by leaves, not ranges: one
+        // owner's ranges carry ~13 k leaves each.
+        struct LeafWork {
+            evmc::bytes32 slot{};
+            bool have_slot{false};  // the join had a record at this leaf's position
+            bool bound{false};      // keccak(slot) == the leaf's key
+            bool value_ok{false};
+            evmc::bytes32 value{};
+        };
+        struct RangeWork {
+            Range r;
+            bool unproven{false};
+            bool gap_check{false};
+            evmc::bytes32 from{};
+            evmc::bytes32 proof_root{};
+            ProofCheck pc{};
+            size_t leaf0{0};
+            size_t file{0};  // the chunk it came from, for the log
+        };
+        constexpr size_t kBatchLeaves = size_t{1} << 18;
+        constexpr size_t kBatchRanges = 4096;
+        std::vector<RangeWork> batch;
+        std::vector<LeafWork> lw;
+        const unsigned threads = resolve_import_threads(opt.threads);
+        std::unique_ptr<ThreadPool> pool;
+        if (threads > 1) pool = std::make_unique<ThreadPool>(threads);
+        const std::function<void(unsigned)> check_one = [&](unsigned i) {
+            RangeWork& w = batch[i];
+            const Range& r = w.r;
+            w.proof_root = r.proof.empty() ? ::silkworm::kEmptyRoot
+                                           : keccak_of(ByteView{r.proof[0].data(), r.proof[0].size()});
+            w.pc = w.unproven ? check_range(r, w.proof_root, true)
+                              : verify_range(r, w.proof_root, w.gap_check ? &w.from : nullptr);
+            Bytes vbuf;
+            for (size_t j = 0; j < r.leaves.size(); ++j) {
+                const Leaf& l = r.leaves[j];
+                LeafWork& x = lw[w.leaf0 + j];
+                if (x.have_slot) x.bound = keccak_of(ByteView{x.slot.bytes, 32}) == l.key;
+                // The leaf value is the RLP string of the zeroless value (an
+                // empty value is a zero slot, which no trie holds).
+                ByteView v{l.rlp.data(), l.rlp.size()};
+                vbuf.clear();
+                x.value_ok = ::silkworm::rlp::decode(v, vbuf, ::silkworm::rlp::Leftover::kProhibit) && !vbuf.empty() &&
+                             vbuf.size() <= 32;
+                if (x.value_ok) x.value = pad_left32(ByteView{vbuf.data(), vbuf.size()});
+            }
+        };
+
         ChunkCursor cur{src->of(z6s::kind::kStorRange)};
+        // The batch's reading side: where each range's proof check starts.
+        // Where the owner's next range must start is 0, then the last key + 1,
+        // verified against each range's proof, so the ranges of one owner
+        // chain without a gap. A range after an unproven one (a hole or tail
+        // the exporter filled from flat) is checked without it: that range's
+        // proof cannot rule out the keys between its end and the next start,
+        // whose subtree it never held; the owner's rebuilt root, bound to its
+        // account below, covers them instead.
+        bool c_have_owner = false, c_prev_unproven = false;
+        evmc::bytes32 c_owner{}, c_from{};
+        bool eof = false;
+
         bool have_owner = false;
         evmc::bytes32 owner{}, claimed{}, last_key{};
         evmc::address owner_addr{};
         bool have_claimed = false, have_last = false;
         uint64_t owner_leaves = 0;
-        // Where the owner's next range must start: 0, then the last key + 1.
-        // Verified against each range's proof, so the ranges of one owner
-        // chain without a gap; `owner_done` once a range said the trie ends.
         evmc::bytes32 from{};
-        bool owner_done = false;
-        // The range before was unproven (a hole or tail the exporter filled
-        // from flat): its proof cannot rule out the keys between that range's
-        // end and this one's start, whose subtree it never held. The owner's
-        // rebuilt root, bound to its account below, covers them instead.
-        bool prev_unproven = false;
+        bool owner_done = false;  // a range said the trie ends
 
         auto finish_owner = [&]() -> Result<bool> {
             if (!have_owner || owner_leaves == 0) return true;
@@ -3588,7 +3829,6 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
             return true;
         };
 
-        Bytes vbuf;
         uint64_t slots_no_preimage = 0;
         // Leaves the export walked under a verified root but found no slot
         // for anywhere (impl/18 §18.3's two unexplained owners; Erigon's state
@@ -3596,158 +3836,189 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
         // their trie leaf -- the root must still come out -- and get no flat
         // row, which is how the store they came from ran. One more is refused.
         const uint64_t declared_no_preimage = src->meta.value("slot_no_preimage", uint64_t{0});
-        while (auto rec = cur.next()) {
-            auto r = decode_range(*rec, /*storage=*/true);
-            if (!r) return std::unexpected(Error::kBadSnapshot);
-            if (!have_owner || r->owner != owner) {
-                if (auto ok = finish_owner(); !ok) return std::unexpected(ok.error());
-                else if (!*ok) return rep;  // root_ok stays false; nothing further is written
-                owner = r->owner;
-                have_owner = true;
-                have_claimed = have_last = false;
-                owner_leaves = 0;
-                from = evmc::bytes32{};
-                owner_done = false;
-                prev_unproven = false;
-                const uint8_t* pa = prea.find_any(owner);
-                if (pa == nullptr) {
-                    log_json("{\"import\":\"owner without address preimage\",\"owner\":\"0x" + hex32(owner) + "\"}");
+        while (!eof) {
+            // ---- read a batch, in order: the ranges and each leaf's joined slot
+            batch.clear();
+            lw.clear();
+            while (batch.size() < kBatchRanges && lw.size() < kBatchLeaves) {
+                auto rec = cur.next();
+                if (!rec) {
+                    eof = true;
+                    break;
+                }
+                auto r = decode_range(*rec, /*storage=*/true);
+                if (!r) return std::unexpected(Error::kBadSnapshot);
+                RangeWork& w = batch.emplace_back();
+                w.r = std::move(*r);
+                w.file = cur.file();
+                if (!c_have_owner || w.r.owner != c_owner) {
+                    c_owner = w.r.owner;
+                    c_have_owner = true;
+                    c_from = evmc::bytes32{};
+                    c_prev_unproven = false;
+                }
+                // The full check for a proven range: rebuilt from its leaves
+                // and its proof at the key that follows the previous range.
+                // The cheap one only for an unproven file the caller allowed.
+                w.unproven = allow_unproven && w.r.proof.empty();
+                w.gap_check = !c_prev_unproven;
+                w.from = c_from;
+                c_prev_unproven = w.unproven;
+                if (!w.r.leaves.empty()) {
+                    c_from = w.r.leaves.back().key;
+                    (void)next_key(c_from);
+                }
+                w.leaf0 = lw.size();
+                for (size_t j = 0; j < w.r.leaves.size(); ++j) {
+                    LeafWork& x = lw.emplace_back();
+                    // This leaf's slot: the next joined record, if it is this
+                    // leaf's position (pass 1 numbered the leaves in this order).
+                    const uint64_t seq = leaf_seq++;
+                    if (pending == nullptr) pending = slots.next();
+                    // A record behind this leaf cannot belong to any later one.
+                    // None should exist; one did on nuc-t (run 4 of 26,276,965:
+                    // every leaf after one point missed, where run 3 over the same
+                    // files had matched them), so they are dropped, not trusted.
+                    while (pending != nullptr && get_be64(pending) < seq) {
+                        if (++join_stale <= 8) {
+                            log_json("{\"import\":\"slot join record out of order\",\"seq\":" +
+                                     std::to_string(get_be64(pending)) + ",\"leaf\":" + std::to_string(seq) + "}");
+                        }
+                        pending = slots.next();
+                    }
+                    if (pending != nullptr && get_be64(pending) == seq) {
+                        std::memcpy(x.slot.bytes, pending + 8, 32);  // seq[8] ‖ slot[32]
+                        x.have_slot = true;
+                        pending = nullptr;
+                    }
+                }
+            }
+            if (cur.truncated()) return std::unexpected(Error::kBadSnapshot);
+
+            // ---- check it, on the pool
+            if (pool) {
+                pool->parallel_for(static_cast<unsigned>(batch.size()), check_one);
+            } else {
+                for (unsigned i = 0; i < batch.size(); ++i) check_one(i);
+            }
+
+            // ---- apply it, in order
+            for (RangeWork& w : batch) {
+                const Range& r = w.r;
+                if (!have_owner || r.owner != owner) {
+                    if (auto ok = finish_owner(); !ok) return std::unexpected(ok.error());
+                    else if (!*ok) return rep;  // root_ok stays false; nothing further is written
+                    owner = r.owner;
+                    have_owner = true;
+                    have_claimed = have_last = false;
+                    owner_leaves = 0;
+                    from = evmc::bytes32{};
+                    owner_done = false;
+                    const uint8_t* pa = prea.find_any(owner);
+                    if (pa == nullptr) {
+                        log_json("{\"import\":\"owner without address preimage\",\"owner\":\"0x" + hex32(owner) + "\"}");
+                        return std::unexpected(Error::kBadSnapshot);
+                    }
+                    std::memcpy(owner_addr.bytes, pa + 32, 20);
+                    if (!out.owner(owner, owner_addr)) return std::unexpected(Error::kDbIo);  // its id, in file order
+                    trie.reset(owner);
+                    pre.clear();
+                }
+                // Proven ranges of one owner must all claim the same root; the
+                // check against that root verifies the chain below it.
+                if (!r.proof.empty()) {
+                    if (have_claimed && w.proof_root != claimed) return std::unexpected(Error::kBadSnapshot);
+                    claimed = w.proof_root;
+                    have_claimed = true;
+                }
+                if (owner_done) {
+                    log_json("{\"import\":\"range rejected\",\"section\":\"STRR\",\"file\":" +
+                             std::to_string(w.file) + ",\"owner\":\"0x" + hex32(owner) +
+                             "\",\"why\":\"a range after the one that reached the trie's end\"}");
                     return std::unexpected(Error::kBadSnapshot);
                 }
-                std::memcpy(owner_addr.bytes, pa + 32, 20);
-                auto t = bt.get();
-                if (!t) return std::unexpected(t.error());
-                if (!db.put_owner(**t, owner_addr)) return std::unexpected(Error::kDbIo);  // its id, in file order
-                trie.reset(owner);
-                pre.clear();
-            }
-            // Proven ranges of one owner must all claim the same root; the
-            // check against that root verifies the chain below it.
-            evmc::bytes32 check_root = ::silkworm::kEmptyRoot;
-            if (!r->proof.empty()) {
-                const auto h = keccak_of(ByteView{r->proof[0].data(), r->proof[0].size()});
-                if (have_claimed && h != claimed) return std::unexpected(Error::kBadSnapshot);
-                claimed = h;
-                have_claimed = true;
-                check_root = h;
-            }
-            if (owner_done) {
-                log_json("{\"import\":\"range rejected\",\"section\":\"STRR\",\"file\":" + std::to_string(cur.file()) +
-                         ",\"owner\":\"0x" + hex32(owner) +
-                         "\",\"why\":\"a range after the one that reached the trie's end\"}");
-                return std::unexpected(Error::kBadSnapshot);
-            }
-            // The full check for a proven range: rebuilt from its leaves and
-            // its proof at the key that follows the previous range. The cheap
-            // one only for an unproven file the caller allowed.
-            const bool unproven = allow_unproven && r->proof.empty();
-            const ProofCheck pc = unproven ? check_range(*r, check_root, true)
-                                           : verify_range(*r, check_root, prev_unproven ? nullptr : &from);
-            prev_unproven = unproven;
-            if (!pc.ok) {
-                log_json("{\"import\":\"range rejected\",\"section\":\"STRR\",\"file\":" + std::to_string(cur.file()) +
-                         ",\"owner\":\"0x" + hex32(owner) + "\",\"why\":\"" + pc.why + "\"}");
-                return std::unexpected(Error::kBadSnapshot);
-            }
-            ++rep.ranges_checked;
-            if (r->complete) owner_done = true;
-            if (!r->leaves.empty()) {
-                from = r->leaves.back().key;
-                if (!next_key(from)) owner_done = true;  // nothing can follow the last possible key
-            }
-            for (const auto& l : r->leaves) {
-                if (have_last && cmp32(l.key, last_key) <= 0) return std::unexpected(Error::kBadSnapshot);
-                last_key = l.key;
-                have_last = true;
-                // This leaf's slot: the next joined record, if it is this
-                // leaf's position (pass 1 numbered the leaves in this order).
-                const uint64_t seq = leaf_seq++;
-                if (pending == nullptr) pending = slots.next();
-                // A record behind this leaf cannot belong to any later one.
-                // None should exist; one did on nuc-t (run 4 of 26,276,965:
-                // every leaf after one point missed, where run 3 over the same
-                // files had matched them), so they are dropped, not trusted.
-                while (pending != nullptr && get_be64(pending) < seq) {
-                    if (++join_stale <= 8) {
-                        log_json("{\"import\":\"slot join record out of order\",\"seq\":" +
-                                 std::to_string(get_be64(pending)) + ",\"leaf\":" + std::to_string(seq) + "}");
-                    }
-                    pending = slots.next();
-                }
-                const uint8_t* ps = nullptr;
-                if (pending != nullptr && get_be64(pending) == seq) {
-                    ps = pending;
-                    pending = nullptr;
-                }
-                // Every slot is bound to its key here, so a join that went
-                // wrong costs a lookup rather than a wrong flat row.
-                if (ps != nullptr && keccak_of(ByteView{ps + 8, 32}) != l.key) {
-                    if (++join_wrong <= 8) {
-                        log_json("{\"import\":\"slot join record for another key\",\"leaf\":" + std::to_string(seq) +
-                                 ",\"key\":\"0x" + hex32(l.key) + "\"}");
-                    }
-                    ps = nullptr;
-                }
-                if (ps == nullptr) {
-                    // A lookup is a random read into PRES: a join that has
-                    // lost its place for good would make every leaf one, run
-                    // 1's days-long pattern. Past this many the join file is
-                    // what is broken; fail and rerun instead.
-                    if (++join_lookups > kMaxJoinLookups) {
-                        log_json("{\"import\":\"failed\",\"why\":\"slot join lost its place\",\"lookups\":" +
-                                 std::to_string(join_lookups) + ",\"leaf\":" + std::to_string(seq) + "}");
-                        return std::unexpected(Error::kDbIo);
-                    }
-                    if (const uint8_t* f = pres.find_any(l.key);
-                        f != nullptr && keccak_of(ByteView{f + 32, 32}) == l.key) {
-                        std::memcpy(fallback_rec + 8, f + 32, 32);
-                        ps = fallback_rec;
-                        ++join_fallback;
-                    }
-                }
-                if (ps == nullptr) {
-                    // Counted to the end of the section, so the refusal says
-                    // how incomplete PRES is rather than naming the first hole.
-                    if (++slots_no_preimage <= 64) {
-                        log_json("{\"import\":\"slot without preimage\",\"owner\":\"0x" + hex32(owner) +
-                                 "\",\"key\":\"0x" + hex32(l.key) + "\",\"declared\":" +
-                                 std::to_string(declared_no_preimage) + "}");
-                    }
-                    if (slots_no_preimage <= declared_no_preimage) {
-                        trie.add_leaf(l.key, ByteView{l.rlp.data(), l.rlp.size()});
-                        ++owner_leaves;
-                    }
-                    continue;
-                }
-                evmc::bytes32 slot{};
-                std::memcpy(slot.bytes, ps + 8, 32);  // seq[8] ‖ slot[32]
-                // The leaf value is the RLP string of the zeroless value.
-                ByteView v{l.rlp.data(), l.rlp.size()};
-                vbuf.clear();
-                if (!::silkworm::rlp::decode(v, vbuf, ::silkworm::rlp::Leftover::kProhibit) || vbuf.empty() ||
-                    vbuf.size() > 32) {
-                    // (an empty value is a zero slot, which no trie holds)
+                if (!w.pc.ok) {
+                    log_json("{\"import\":\"range rejected\",\"section\":\"STRR\",\"file\":" +
+                             std::to_string(w.file) + ",\"owner\":\"0x" + hex32(owner) + "\",\"why\":\"" +
+                             w.pc.why + "\"}");
                     return std::unexpected(Error::kBadSnapshot);
                 }
-                const evmc::bytes32 value = pad_left32(ByteView{vbuf.data(), vbuf.size()});
-                pre.add_slot_hashed(owner, l.key, slot);
-                trie.add_leaf(l.key, ByteView{l.rlp.data(), l.rlp.size()});
-                ++owner_leaves;
-                uint8_t fr[kFlatStorRec];
-                std::memcpy(fr, owner_addr.bytes, 20);
-                std::memcpy(fr + 20, slot.bytes, 32);
-                std::memcpy(fr + 52, value.bytes, 32);
-                if (!stor_sort.add(fr)) return std::unexpected(Error::kDbIo);
-                ++rep.slots;
+                ++rep.ranges_checked;
+                if (r.complete) owner_done = true;
+                if (!r.leaves.empty()) {
+                    from = r.leaves.back().key;
+                    if (!next_key(from)) owner_done = true;  // nothing can follow the last possible key
+                }
+                for (size_t j = 0; j < r.leaves.size(); ++j) {
+                    const Leaf& l = r.leaves[j];
+                    const LeafWork& x = lw[w.leaf0 + j];
+                    if (have_last && cmp32(l.key, last_key) <= 0) return std::unexpected(Error::kBadSnapshot);
+                    last_key = l.key;
+                    have_last = true;
+                    const evmc::bytes32* ps = nullptr;
+                    evmc::bytes32 fallback{};  // a slot found by lookup
+                    // Every slot is bound to its key, so a join that went
+                    // wrong costs a lookup rather than a wrong flat row.
+                    if (x.have_slot && x.bound) {
+                        ps = &x.slot;
+                    } else if (x.have_slot && ++join_wrong <= 8) {
+                        log_json("{\"import\":\"slot join record for another key\",\"leaf\":" +
+                                 std::to_string(leaf_seq - lw.size() + w.leaf0 + j) + ",\"key\":\"0x" + hex32(l.key) +
+                                 "\"}");
+                    }
+                    if (ps == nullptr) {
+                        // A lookup is a random read into PRES: a join that has
+                        // lost its place for good would make every leaf one, run
+                        // 1's days-long pattern. Past this many the join file is
+                        // what is broken; fail and rerun instead.
+                        if (++join_lookups > kMaxJoinLookups) {
+                            log_json("{\"import\":\"failed\",\"why\":\"slot join lost its place\",\"lookups\":" +
+                                     std::to_string(join_lookups) + ",\"leaf\":" +
+                                     std::to_string(leaf_seq - lw.size() + w.leaf0 + j) + "}");
+                            return std::unexpected(Error::kDbIo);
+                        }
+                        if (const uint8_t* f = pres.find_any(l.key);
+                            f != nullptr && keccak_of(ByteView{f + 32, 32}) == l.key) {
+                            std::memcpy(fallback.bytes, f + 32, 32);
+                            ps = &fallback;
+                            ++join_fallback;
+                        }
+                    }
+                    if (ps == nullptr) {
+                        // Counted to the end of the section, so the refusal says
+                        // how incomplete PRES is rather than naming the first hole.
+                        if (++slots_no_preimage <= 64) {
+                            log_json("{\"import\":\"slot without preimage\",\"owner\":\"0x" + hex32(owner) +
+                                     "\",\"key\":\"0x" + hex32(l.key) + "\",\"declared\":" +
+                                     std::to_string(declared_no_preimage) + "}");
+                        }
+                        if (slots_no_preimage <= declared_no_preimage) {
+                            trie.add_leaf(l.key, ByteView{l.rlp.data(), l.rlp.size()});
+                            ++owner_leaves;
+                        }
+                        continue;
+                    }
+                    if (!x.value_ok) return std::unexpected(Error::kBadSnapshot);
+                    pre.add_slot_hashed(owner, l.key, *ps);
+                    trie.add_leaf(l.key, ByteView{l.rlp.data(), l.rlp.size()});
+                    ++owner_leaves;
+                    uint8_t fr[kFlatStorRec];
+                    std::memcpy(fr, owner_addr.bytes, 20);
+                    std::memcpy(fr + 20, ps->bytes, 32);
+                    std::memcpy(fr + 52, x.value.bytes, 32);
+                    if (!stor_sort.add(fr)) return std::unexpected(Error::kDbIo);
+                    ++rep.slots;
+                }
+                if (!out.ok()) break;  // the writer failed: finish() says why
             }
+            if (!out.ok()) break;
         }
-        if (cur.truncated()) return std::unexpected(Error::kBadSnapshot);
         if (join_stale != 0 || join_wrong != 0 || join_fallback != 0) {
             log_json("{\"import\":\"slot join repaired\",\"stale\":" + std::to_string(join_stale) +
                      ",\"wrong_key\":" + std::to_string(join_wrong) + ",\"by_lookup\":" +
                      std::to_string(join_fallback) + "}");
         }
-        if (slots_no_preimage > declared_no_preimage) {
+        if (out.ok() && slots_no_preimage > declared_no_preimage) {
             log_json("{\"import\":\"refused\",\"why\":\"slots without preimage\",\"declared\":" +
                      std::to_string(declared_no_preimage) + ",\"missing\":" +
                      std::to_string(slots_no_preimage) + ",\"slots\":" + std::to_string(rep.slots + slots_no_preimage) +
@@ -3757,12 +4028,14 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
         if (slots_no_preimage != 0) {
             log_json("{\"import\":\"leaves kept without a flat row\",\"n\":" + std::to_string(slots_no_preimage) + "}");
         }
-        if (auto ok = finish_owner(); !ok) return std::unexpected(ok.error());
-        else if (!*ok) return rep;
+        if (out.ok()) {
+            if (auto ok = finish_owner(); !ok) return std::unexpected(ok.error());
+            else if (!*ok) return rep;
+        }
+        if (auto x = out.finish(); !x) return std::unexpected(x.error());
         rep.node_rows += trie.rows_written();
-        if (auto x = bt.commit(); !x) return std::unexpected(x.error());
         log_json("{\"import\":\"storage tries done\",\"slots\":" + std::to_string(rep.slots) +
-                 ",\"rows\":" + std::to_string(trie.rows_written()) + "}");
+                 ",\"rows\":" + std::to_string(trie.rows_written()) + ",\"threads\":" + std::to_string(threads) + "}");
     }
 
     // Storage roots by owner hash, to merge with the account stream (both in

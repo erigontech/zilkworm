@@ -919,6 +919,64 @@ TEST_CASE("checkpoint: export and import round-trip to an identical store", "[no
     expect_identical(**db1, **db2, accts, root, slots, code_hashes, im->node_rows);
 }
 
+TEST_CASE("checkpoint: the import's storage pass writes the same rows with one thread or several", "[node][checkpoint]") {
+    // The ranges are checked on a pool and the rows written by the writer
+    // thread; neither may change a row, its order of arrival (owner ids) or
+    // what is stubbed.
+    Temp t{"import-threads"};
+    const auto accts = make_state(300);
+    auto db1 = HostDb::open(t.dir / "one.mdbx", store_options());
+    REQUIRE(db1.has_value());
+    const auto root = populate(**db1, accts, 500);
+    size_t slots = 0;
+    std::vector<evmc::bytes32> code_hashes;
+    for (const auto& a : accts) {
+        slots += a.slots.size();
+        if (!a.code.empty()) code_hashes.push_back(kec(ByteView{a.code.data(), a.code.size()}));
+    }
+    std::sort(code_hashes.begin(), code_hashes.end(), [](const auto& a, const auto& b) { return cmp32(a, b) < 0; });
+    code_hashes.erase(std::unique(code_hashes.begin(), code_hashes.end()), code_hashes.end());
+    checkpoint::ExportOptions eo{};
+    eo.out = t.dir / "cp.z6s";
+    eo.range_bytes = 1024;  // many ranges per owner, for the pool to split
+    REQUIRE(export_checkpoint(**db1, eo).has_value());
+
+    struct Row {
+        uint64_t owner_id;
+        Bytes path, raw;
+        bool operator==(const Row&) const = default;
+    };
+    auto import_with = [&](unsigned threads, const char* name) {
+        auto db = HostDb::open(t.dir / name, store_options());
+        REQUIRE(db.has_value());
+        checkpoint::ImportOptions io{};
+        io.in = eo.out;
+        io.tmp_dir = t.dir / (std::string{name} + ".tmp");
+        io.sort_buffer_bytes = 16 * 1024;
+        io.txn_batch_rows = 64;
+        io.threads = threads;
+        auto im = import_checkpoint(**db, io);
+        REQUIRE(im.has_value());
+        CHECK(im->root_ok);
+        CHECK(im->computed_root == root);
+        CHECK(im->slots == slots);
+        expect_identical(**db1, **db, accts, root, slots, code_hashes, im->node_rows);
+        std::vector<Row> rows;
+        auto txn = (*db)->begin_read();
+        REQUIRE(txn.has_value());
+        auto c = (*db)->node_cursor(*txn);
+        REQUIRE(c.has_value());
+        for (bool ok = c->first(); ok; ok = c->next()) {
+            rows.push_back(Row{c->owner_id(), Bytes{c->path().begin(), c->path().end()}, Bytes{c->raw()}});
+        }
+        return rows;
+    };
+    const auto serial = import_with(1, "serial.mdbx");
+    const auto pooled = import_with(4, "pooled.mdbx");
+    REQUIRE(serial.size() > 1000);
+    CHECK(serial == pooled);
+}
+
 TEST_CASE("checkpoint: the import builds the extent region and the store reads through it", "[node][checkpoint][extent]") {
     Temp t{"extent"};
     const auto accts = make_state(300);

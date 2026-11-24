@@ -264,6 +264,10 @@ struct ImportOptions {
     //! it. Empty: the whole trie goes to nodes_p.
     std::filesystem::path extent_dir;
     uint8_t extent_k{5};
+    //! Threads that check the storage ranges (proofs, slot bindings) ahead
+    //! of the trie build, beside the one thread that writes its rows. 0:
+    //! half the cores, at most 8. 1: the checks run on the building thread.
+    unsigned threads{0};
 };
 
 struct ImportReport {
