@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -2485,6 +2486,168 @@ TEST_CASE("diag: a range's proof graph -- missing references and orphan nodes", 
             t[i / 8] ^= static_cast<uint8_t>(1u << (i % 8));
         }
     }
+}
+
+TEST_CASE("diag: the storage pass's CPU stages over one STRR chunk", "[.diag]") {
+    // Where the importer's storage pass spends its time, stage by stage, on
+    // one chunk and one core: decode, the range proof check, the keccak that
+    // binds a slot to its leaf (of the key here; the same 32-byte input), the
+    // trie hashing with no row written, and, with Z6M_DIAG_DB naming a scratch
+    // store that does not exist yet, the rows written as the importer writes
+    // them. Which of these a pool of workers could take decides the design.
+    const char* path = std::getenv("Z6M_DIAG_STRR");
+    if (path == nullptr) return;
+    const char* dbp = std::getenv("Z6M_DIAG_DB");
+    using clk = std::chrono::steady_clock;
+    auto secs = [](clk::duration d) { return std::chrono::duration<double>(d).count(); };
+
+    z6s::Reader rd;
+    REQUIRE(rd.open(path).has_value());
+    const auto* sec = rd.find(z6s::kind::kStorRange);
+    REQUIRE(sec != nullptr);
+
+    // Z6M_DIAG_RANGES caps the ranges read, for a short profile.
+    const char* cap = std::getenv("Z6M_DIAG_RANGES");
+    const size_t max_ranges = cap != nullptr ? std::strtoull(cap, nullptr, 10) : SIZE_MAX;
+    std::vector<Range> rs;
+    auto t = clk::now();
+    {
+        z6s::RecordCursor cur{rd.body(*sec)};
+        while (rs.size() < max_ranges) {
+            auto rec = cur.next();
+            if (!rec) break;
+            auto r = decode_range(*rec, true);
+            REQUIRE(r.has_value());
+            rs.push_back(std::move(*r));
+        }
+        REQUIRE_FALSE(cur.truncated());
+    }
+    const double t_decode = secs(clk::now() - t);
+
+    size_t leaves = 0, owners = 0;
+    t = clk::now();
+    {
+        evmc::bytes32 owner{}, from{};
+        bool have_owner = false, prev_unproven = false;
+        for (const auto& r : rs) {
+            if (!have_owner || r.owner != owner) {
+                owner = r.owner;
+                have_owner = true;
+                from = evmc::bytes32{};
+                prev_unproven = false;
+                ++owners;
+            }
+            const evmc::bytes32 root =
+                r.proof.empty() ? silkworm::kEmptyRoot : kec(ByteView{r.proof[0].data(), r.proof[0].size()});
+            const bool unproven = r.proof.empty();
+            // A chunk can begin inside an owner, whose previous key is in the
+            // chunk before: the first range is checked without the gap check.
+            const bool gap_check = !prev_unproven && &r != &rs.front();
+            const auto pc = unproven ? check_range(r, root, true) : verify_range(r, root, gap_check ? &from : nullptr);
+            CHECK(pc.ok);
+            prev_unproven = unproven;
+            if (!r.leaves.empty()) {
+                from = r.leaves.back().key;
+                for (int b = 31; b >= 0; --b) {
+                    if (++from.bytes[b] != 0) break;
+                }
+            }
+            leaves += r.leaves.size();
+        }
+    }
+    const double t_verify = secs(clk::now() - t);
+
+    t = clk::now();
+    uint8_t sink = 0;
+    for (const auto& r : rs) {
+        for (const auto& l : r.leaves) sink ^= kec(ByteView{l.key.bytes, 32}).bytes[0];
+    }
+    const double t_bind = secs(clk::now() - t);
+
+    size_t rows = 0;
+    t = clk::now();
+    {
+        BulkTrieBuilder hb{[&](const evmc::bytes32&, std::span<const uint8_t>, const evmc::bytes32&, ByteView) {
+                               ++rows;
+                               return true;
+                           },
+                           evmc::bytes32{}};
+        evmc::bytes32 owner{};
+        bool have_owner = false;
+        for (const auto& r : rs) {
+            if (!have_owner || r.owner != owner) {
+                if (have_owner) REQUIRE(hb.finish().has_value());
+                owner = r.owner;
+                have_owner = true;
+                hb.reset(owner);
+            }
+            for (const auto& l : r.leaves) hb.add_leaf(l.key, ByteView{l.rlp.data(), l.rlp.size()});
+        }
+        if (have_owner) REQUIRE(hb.finish().has_value());
+    }
+    const double t_hash = secs(clk::now() - t);
+
+    double t_write = 0;
+    if (dbp != nullptr) {
+        REQUIRE_FALSE(std::filesystem::exists(dbp));
+        HostDb::Options o{};
+        o.exclusive = true;
+        o.write_hash_nodes = false;
+        o.stub_storage_leaves = true;
+        auto db = HostDb::open(dbp, o);
+        REQUIRE(db.has_value());
+        HostDb& d = **db;
+        // Each leaf's preimage is a stand-in (its own key): the stub is
+        // written either way, which is the cost being measured.
+        std::optional<HostDb::Txn> txn;
+        size_t n = 0;
+        auto get = [&]() -> HostDb::Txn& {
+            if (!txn) txn.emplace(std::move(*d.begin_write()));
+            return *txn;
+        };
+        PreimageMap pre;
+        t = clk::now();
+        // As the importer's writer: a leaf's preimage is dropped once its row is in.
+        BulkTrieBuilder hb{[&](const evmc::bytes32& o2, std::span<const uint8_t> p, const evmc::bytes32& h, ByteView rlp) {
+                               LeafView leaf{};
+                               evmc::bytes32 key{};
+                               const bool is_leaf = parse_leaf(rlp, leaf) && leaf_full_key(p, leaf, key);
+                               if (!d.put_node_at(get(), o2, p, h, rlp, pre)) return false;
+                               if (is_leaf) pre.erase_slot(o2, key);
+                               if (++n % 2'000'000 == 0) {
+                                   REQUIRE(txn->commit().has_value());
+                                   txn.reset();
+                               }
+                               return true;
+                           },
+                           evmc::bytes32{}};
+        evmc::bytes32 owner{};
+        bool have_owner = false;
+        uint64_t oid = 0;
+        for (const auto& r : rs) {
+            if (!have_owner || r.owner != owner) {
+                if (have_owner) REQUIRE(hb.finish().has_value());
+                pre.clear();
+                owner = r.owner;
+                have_owner = true;
+                evmc::address a{};
+                std::memcpy(a.bytes, &++oid, sizeof(oid));
+                REQUIRE(d.put_owner(get(), a).has_value());
+                hb.reset(owner);
+            }
+            for (const auto& l : r.leaves) {
+                pre.add_slot_hashed(owner, l.key, l.key);
+                hb.add_leaf(l.key, ByteView{l.rlp.data(), l.rlp.size()});
+            }
+        }
+        if (have_owner) REQUIRE(hb.finish().has_value());
+        if (txn) REQUIRE(txn->commit().has_value());
+        t_write = secs(clk::now() - t) - t_hash;  // the hashing again is in there
+    }
+
+    std::printf("ranges %zu, owners %zu, leaves %zu, rows %zu (sink %u)\n", rs.size(), owners, leaves, rows, sink);
+    std::printf("decode %.1f s, verify %.1f s, bind keccak %.1f s, trie hash %.1f s, row writes %.1f s\n", t_decode,
+                t_verify, t_bind, t_hash, t_write);
 }
 
 TEST_CASE("diag: the state root of a chunk directory's account section", "[.diag]") {
