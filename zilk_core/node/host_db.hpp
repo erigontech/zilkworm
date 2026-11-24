@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <functional>
@@ -174,6 +175,34 @@ class HostDb {
         //! restart would hand the same id to another address.
         HostDb* db_{nullptr};
         std::vector<std::pair<evmc::bytes32, OwnerEntry>> pending_owners_;
+        //! Where each of them is in pending_owners_. Every row write asks
+        //! whether its owner is pending; an import's transaction allocates
+        //! tens of thousands, and a scan per row made its storage pass
+        //! quadratic (measured: 95% of one chunk's 25 min in that scan).
+        struct PendingHash {
+            size_t operator()(const evmc::bytes32& h) const noexcept {
+                uint64_t v;
+                std::memcpy(&v, h.bytes, 8);
+                return static_cast<size_t>(v);
+            }
+        };
+        std::unordered_map<evmc::bytes32, size_t, PendingHash> pending_owner_index_;
+        OwnerEntry* pending_owner_(const evmc::bytes32& h) noexcept {
+            auto it = pending_owner_index_.find(h);
+            return it == pending_owner_index_.end() ? nullptr : &pending_owners_[it->second].second;
+        }
+        const OwnerEntry* pending_owner_(const evmc::bytes32& h) const noexcept {
+            auto it = pending_owner_index_.find(h);
+            return it == pending_owner_index_.end() ? nullptr : &pending_owners_[it->second].second;
+        }
+        void add_pending_owner_(const evmc::bytes32& h, const OwnerEntry& e) {
+            pending_owner_index_.emplace(h, pending_owners_.size());
+            pending_owners_.emplace_back(h, e);
+        }
+        void clear_pending_owners_() noexcept {
+            pending_owners_.clear();
+            pending_owner_index_.clear();
+        }
         //! Rows this write transaction put into the extent region, applied
         //! as one batch when it commits (see HostDb::Txn::commit). Reads in
         //! the same transaction see them first.

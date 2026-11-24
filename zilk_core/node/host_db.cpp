@@ -229,6 +229,7 @@ HostDb::Txn::Txn(Txn&& o) noexcept
       read_only_{o.read_only_},
       db_{o.db_},
       pending_owners_{std::move(o.pending_owners_)},
+      pending_owner_index_{std::move(o.pending_owner_index_)},
       pending_extent_{std::move(o.pending_extent_)},
       pending_extent_index_{std::move(o.pending_extent_index_)},
       arena_{std::move(o.arena_)},
@@ -246,6 +247,7 @@ HostDb::Txn& HostDb::Txn::operator=(Txn&& o) noexcept {
         read_only_ = o.read_only_;
         db_ = o.db_;
         pending_owners_ = std::move(o.pending_owners_);
+        pending_owner_index_ = std::move(o.pending_owner_index_);
         pending_extent_ = std::move(o.pending_extent_);
         pending_extent_index_ = std::move(o.pending_extent_index_);
         arena_ = std::move(o.arena_);
@@ -284,7 +286,7 @@ void HostDb::Txn::abort() noexcept {
         mdbx_txn_abort(txn_);
         txn_ = nullptr;
     }
-    pending_owners_.clear();
+    clear_pending_owners_();
     pending_extent_.clear();
     pending_extent_index_.clear();
 }
@@ -317,7 +319,7 @@ Result<void> HostDb::Txn::commit() {
     const int rc = mdbx_txn_commit(txn_);
     txn_ = nullptr;
     if (rc != MDBX_SUCCESS) {
-        pending_owners_.clear();
+        clear_pending_owners_();
         if (seq != 0) (void)db_->region_->undo_last();
         pending_extent_.clear();
         pending_extent_index_.clear();
@@ -327,7 +329,7 @@ Result<void> HostDb::Txn::commit() {
     if (db_ != nullptr) {
         for (const auto& [h, e] : pending_owners_) db_->owner_cache_.put(h, e);
     }
-    pending_owners_.clear();
+    clear_pending_owners_();
     if (seq != 0) {
         db_->extent_seq_.store(seq, std::memory_order_relaxed);
         pending_extent_.clear();
@@ -1234,9 +1236,7 @@ std::optional<HostDb::OwnerEntry> HostDb::owner_entry_table_(const Txn& t,
 }
 
 std::optional<HostDb::OwnerEntry> HostDb::owner_entry_(const Txn& t, const evmc::bytes32& h) const {
-    for (const auto& [ph, pe] : t.pending_owners_) {
-        if (ph == h) return pe;
-    }
+    if (const OwnerEntry* pe = t.pending_owner_(h)) return *pe;
     if (auto c = owner_cache_.get(h)) return c;
     auto e = owner_entry_table_(t, h);
     if (e) owner_cache_.put(h, *e);
@@ -1273,14 +1273,13 @@ Result<uint64_t> HostDb::owner_id_for_write_(Txn& t, const evmc::bytes32& h,
     if (evmc::is_zero(h)) return kAccountTrieId;
     if (t.read_only()) return std::unexpected(Error::kDbIo);
     // Already pending in this transaction?
-    for (auto& [ph, pe] : t.pending_owners_) {
-        if (ph != h) continue;
-        if (addr != nullptr && !pe.has_addr) {
-            pe.has_addr = true;
-            pe.addr = *addr;
-            if (auto r = write_owner_rows_(t, h, pe); !r) return std::unexpected(r.error());
+    if (OwnerEntry* pe = t.pending_owner_(h)) {
+        if (addr != nullptr && !pe->has_addr) {
+            pe->has_addr = true;
+            pe->addr = *addr;
+            if (auto r = write_owner_rows_(t, h, *pe); !r) return std::unexpected(r.error());
         }
-        return pe.id;
+        return pe->id;
     }
     auto e = owner_cache_.get(h);
     if (!e) e = owner_entry_table_(t, h);
@@ -1289,7 +1288,7 @@ Result<uint64_t> HostDb::owner_id_for_write_(Txn& t, const evmc::bytes32& h,
             e->has_addr = true;
             e->addr = *addr;
             if (auto r = write_owner_rows_(t, h, *e); !r) return std::unexpected(r.error());
-            t.pending_owners_.emplace_back(h, *e);  // the cache learns the address at commit
+            t.add_pending_owner_(h, *e);  // the cache learns the address at commit
         } else {
             owner_cache_.put(h, *e);
         }
@@ -1313,7 +1312,7 @@ Result<uint64_t> HostDb::owner_id_for_write_(Txn& t, const evmc::bytes32& h,
     if (const int rc = mdbx_put(t.raw(), meta_, &mk, &mv, MDBX_UPSERT); rc != MDBX_SUCCESS) {
         return std::unexpected(map_err(rc));
     }
-    t.pending_owners_.emplace_back(h, ne);
+    t.add_pending_owner_(h, ne);
     return id;
 }
 
