@@ -21,6 +21,7 @@ void usage() {
         "z6m_import --dump <prefix> --db <path> [--tmp <dir>] [--sort-buffer-mb <n>]\n"
         "z6m_import --checkpoint <file> | --checkpoint-dir <dir> --db <path> [--tmp <dir>]\n"
         "           [--sort-buffer-mb <n>] [--require-proofs] [--extent-dir <dir> [--extent-k <n>]]\n"
+        "           [--import-threads <n>]\n"
         "\n"
         "  --dump <prefix>        reads <prefix>.acct/.stor/.code/.hdrs/.meta.json\n"
         "  --checkpoint <file>    reads a .z6s checkpoint (z6m_export --checkpoint)\n"
@@ -34,6 +35,8 @@ void usage() {
         "                         region there (as z6m_dbcopy --extent-dir does); the\n"
         "                         store must then be opened with --extent-dir\n"
         "  --extent-k <n>         the depth the region starts at (default 5)\n"
+        "  --import-threads <n>   checkpoint only: threads that check the storage ranges\n"
+        "                         beside the one that writes (default 0: half the cores, <= 8)\n"
         "  --page-size <n>        mdbx page size, fixed at creation (default 4096)\n"
         "  --unwind-to <block>    roll the database back to <block> and exit\n"
         "\n"
@@ -52,6 +55,7 @@ int main(int argc, char** argv) {
     size_t buf_mb = 1024;
     uint32_t page_size = 0;
     unsigned extent_k = 5;
+    unsigned import_threads = 0;
     bool require_proofs = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -73,6 +77,7 @@ int main(int argc, char** argv) {
         else if (a == "--require-proofs") require_proofs = true;
         else if (a == "--extent-dir") extent_dir = next("--extent-dir");
         else if (a == "--extent-k") extent_k = static_cast<unsigned>(std::stoul(next("--extent-k")));
+        else if (a == "--import-threads") import_threads = static_cast<unsigned>(std::stoul(next("--import-threads")));
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown argument: %s\n", a.c_str()); return 2; }
     }
@@ -135,6 +140,7 @@ int main(int argc, char** argv) {
         co.require_proofs = require_proofs;
         co.extent_dir = extent_dir;
         co.extent_k = static_cast<uint8_t>(extent_k);
+        co.threads = import_threads;
         std::printf("{\"import\":\"checkpoint\",\"in\":\"%s\",\"in_dir\":\"%s\",\"db\":\"%s\",\"tmp\":\"%s\","
                     "\"sort_buffer_mb\":%zu,\"require_proofs\":%s,\"extent_dir\":\"%s\",\"extent_k\":%u}\n",
                     checkpoint_file.c_str(), checkpoint_dir.c_str(), db_path.c_str(), tmp.c_str(), buf_mb,

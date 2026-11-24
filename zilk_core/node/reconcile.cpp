@@ -344,6 +344,7 @@ int run(const Options& o, Report* out) {
         co.in_dir = o.checkpoint_dir;
         co.tmp_dir = o.tmp_dir.empty() ? std::filesystem::path{o.db.string() + ".tmp"} : o.tmp_dir;
         co.sort_buffer_bytes = o.sort_buffer_bytes;
+        co.threads = o.import_threads;
         co.extent_dir = o.extent_dir;
         co.extent_k = o.extent_k;
         emit(json{{"reconcile", "import"},

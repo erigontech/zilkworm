@@ -18,6 +18,7 @@ void usage() {
     std::puts(
         "z6m_reconcile --db <store> [--checkpoint-dir <dir> | --checkpoint <file>] --diffs <dir>\n"
         "              [--extent-dir <dir> --extent-k 5] [--tmp <dir>] [--sort-buffer-mb N]\n"
+        "              [--import-threads N]\n"
         "              [--to <block>] [--dry-run] [--beacon <url>] [--warm-threads N]\n"
         "              [--stub-storage-leaves] [--dirty-pages <n>]\n"
         "\n"
@@ -29,6 +30,8 @@ void usage() {
         "                         chain from it, or nothing is applied (exit 2)\n"
         "  --extent-dir <dir>     the account trie's extent region: built by the import,\n"
         "                         and the store is opened with it for the applies\n"
+        "  --import-threads N     the import's range-checking threads, beside the one that\n"
+        "                         writes (default 0: half the cores, at most 8)\n"
         "  --to <block>           stop after the file ending exactly there\n"
         "  --dry-run              print the plan, apply nothing\n"
         "  --beacon <url>         after the applies, compare the head's hash and root with\n"
@@ -63,6 +66,7 @@ int main(int argc, char** argv) {
         else if (a == "--extent-k") o.extent_k = static_cast<uint8_t>(std::stoul(next("--extent-k")));
         else if (a == "--tmp") o.tmp_dir = next("--tmp");
         else if (a == "--sort-buffer-mb") buf_mb = std::stoul(next("--sort-buffer-mb"));
+        else if (a == "--import-threads") o.import_threads = static_cast<unsigned>(std::stoul(next("--import-threads")));
         else if (a == "--to") o.to = std::stoull(next("--to"));
         else if (a == "--dry-run") o.dry_run = true;
         else if (a == "--beacon") o.beacon_url = next("--beacon");

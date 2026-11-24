@@ -44,6 +44,8 @@ struct Options {
     uint8_t extent_k{5};
     std::filesystem::path tmp_dir;  //!< import sort spill; default <db>.tmp
     size_t sort_buffer_bytes{1ull << 30};
+    //! The import's range-checking threads (checkpoint::ImportOptions::threads).
+    unsigned import_threads{0};
     //! Stop after the file whose `to` is this; 0 = the last file that chains.
     uint64_t to{0};
     //! Print the plan and apply nothing.
