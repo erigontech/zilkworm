@@ -180,3 +180,16 @@ python3 tools/witness/verify_witness_preimages.py executionWitness25350549.json 
 ```
 
 Requires `pycryptodome` (`pip install pycryptodome`).
+
+## z6m node and checkpoint operations
+
+- [`integrity/`](integrity/README.md): finding bit flips. It checks a chunked checkpoint the way
+  the importer's first stage does (`z6scheck`), finds the single-bit repair of a record
+  (`flipcheck`), and has the RAM, disk and per-CPU tests that located nuc-t's bad memory cell. The
+  store-side repair tool is `z6m_codefix` (`zilk_core/node/cli/codefix.cpp`).
+- [`root-mismatch/`](root-mismatch/README.md): finding what a failed state root got wrong,
+  against archive proofs.
+- `stats/z6m_block_stats.py <log> <n> [from_block]`: per-block timing from `z6m_node`'s `VALID`
+  lines (payload, prewarm, serial pass, commit, database reads, major faults, trie-cache misses),
+  as p50/p90/mean. `stats/z6m_witness_latency.py <log> [n]` gives time to witness: slot start ->
+  payload in -> `VALID` + witness ready, as p50/p90/p99/max.

@@ -67,6 +67,38 @@ The dump can list accounts the proofs do not, because the execution journal incl
 
 Non-zero `missing_nodes`, `path_hash_bad` or `path_walk_bad` in the first line point to the stored trie rather than the fold. The node also logs its first 32 stub faults of each kind as `{"stub_fault":...}`, with owner, path, read site and payload.
 
+## When it is the hardware
+
+The rule above, start from software, held for block 26,309,079. It does not mean hardware never
+fails. In November 2026 the producer host nuc-t was shown to have a weak RAM cell. The
+procedure is in `tools/integrity/README.md`; the timeline is in `docs/host-exec/ops-log.md`
+(2026-11-19..24).
+- **What it did:** writes through the page cache sometimes cleared bit 0x08 of byte 2813 of one
+  4 KiB page (physical `0xa28d50afd`).
+- **How it showed up:** an rsync of the node's data produced 7 files, each with that one flip.
+- **What the store carried:** one bytecode (code hash `0x19835dc8…`, byte 1609 `0x67` instead of
+  `0x6f`). A fresh `z6m_reconcile` therefore rejected every checkpoint exported from the store,
+  with `import: bad snapshot` before `code done`. That flip is also the likely origin of the
+  October "bit-3" repairs.
+
+What made it evidence rather than a guess, and how to check a suspect machine:
+- **The signature repeats exactly:** one bit, 1 -> 0, always 0x08, always at the same offset
+  within a page. A logic bug does not produce that across unrelated files.
+- **Find the single-bit repair:** `flipcheck` tries every single-bit change of a record against
+  its key (keccak). Exactly one restoring change is a flip, and that change is the repair.
+- **Rule out the disks, then the CPUs:**
+  - `diskcheck buffered` (through the page cache) flipped bits on two different drives, while
+    `diskcheck both` (O_DIRECT) was clean. So not the drives.
+  - `copycheck` pinned to each CPU was clean on all 16. So not a core.
+- **Catch the cell:** `trapcheck` held 50 GiB of 0xFF and caught one page flipping every ~2 s.
+  Run as root, it gave the physical address and soft-offlined the page.
+- **Beware clean results:** the kernel's boot-time `memtest=4` and a quick 52 GiB pattern test
+  both passed. A cell that decays within seconds needs a test that waits.
+
+If a fresh import refuses a checkpoint, check its chunks with `z6scheck` before suspecting the
+importer. If a store is suspect, `z6m_codefix scan` reads the whole `code` table (3 M rows,
+about 3 min) safely beside the running node.
+
 ## Case study: mainnet block 26,309,079
 
 **Symptom.** nuc-t's node stopped advancing at 26,309,078 on 2026-10-31. All 12,220 attempts at the next block computed `0x0f554e3b…` against the header's `0x58338a53…`, with speculation on and off. No diffs were published for 8 days.

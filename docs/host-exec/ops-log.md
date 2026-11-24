@@ -717,3 +717,55 @@ ms, stalled 45 % -> 34 %) -- a real result, found by an invalid experiment. Chec
 - **`z6m/z6m-node-mainnet.pid` is tracked in the repo** and a manual launch from the repo cwd
   overwrites it; it currently named two dead pids. It was restored, not committed. Deploys read
   `ethnode/z6m-node-mainnet.pid` -- never kill by the repo's copy.
+
+## 2026-11-19 .. 24 — nuc-t: a bad RAM cell, a flipped bytecode, a new machine, the first fresh import
+
+The producer (nuc-t, which publishes `erigontech/z6m-state`), from a stalled node to a published
+checkpoint that a second machine imports. Day-by-day journal: `z6m-state-ci/STATUS.md` on the
+workstation. Tools: `tools/integrity/`.
+
+- **Recovery (11-19).** Failed exports had filled the disk on 11-10 and the node stalled. After
+  ~2 TB was cleaned up, catch-up crawled at ~20 blocks/min: the root drive is a QLC Crucial P3
+  without online discard. `fstrim` brought it to ~100/min. Two release-repo fixes went in:
+  - the bridge diff is fetched *while* the export runs (z6m-state 67389f7): an 8 h export
+    otherwise outlives the 1536-block retention;
+  - an export only runs with the node at the chain head (57e8a12).
+- **The fault (11-20/21).** The node data was being moved to the SATA 870 QVO. Checksum
+  verification found 7 copies each with one bit wrong: bit 0x08, 1 -> 0, at byte 2813 of a page.
+  The tests then narrowed it to host RAM:
+  - O_DIRECT writes to the QVO: clean.
+  - Writes through the page cache: flips on the QVO and the P3 alike.
+  - Per-CPU copies: clean.
+  - `memtest=4` and a 52 GiB pattern test: both passed.
+  - A 50 GiB 0xFF trap: caught the cell at physical `0xa28d50afd`, re-flipping every ~2 s.
+    `soft_offline_page` fenced it for that boot.
+
+  The copies were repaired from the originals, block by block, with an rsync delta.
+- **New machine (11-22).** `nuc-t` is now a Z890 / Core Ultra 9 285K / 188 GB desktop booting
+  the old OS, cloned file by file onto a Samsung 990 PRO, with the node data at the same paths.
+  - **RAM:** checked first (170 GiB pattern and trap tests, clean).
+  - **Catch-up:** ~200 blocks/min, twice the NUC.
+  - **Export:** 6 h 08 min (NUC: 8.7 h), now written to the spare P3 at `/mnt/Nodes_Nuc`.
+  - **Caches:** raised to `--node-cache-mb 16384 --flat-cache-mb 8192 --shared-code-cache`. The
+    serial pass went 15 -> 11 ms p50 and database reads per block 3,202 -> 3. But every 1-block
+    reorg makes the unwind wipe both caches, so they never fill. Selective invalidation is the
+    open lever.
+  - **Time to witness at the head (300 blocks):** payload in -> `VALID` + witness 42 ms p50,
+    75 ms p90, 225 ms max. From slot start 2.0 s p50, almost all of it propagation.
+- **Release-age gate (11-22).** GitHub's `createdAt` for a release is its tag commit's date, so
+  every release looked days old and each publish was followed by another export. The gate now
+  reads `publishedAt` (z6m-state 8edb485).
+- **First fresh import, on the laptop (11-23/24).** `state-26472353` downloaded at ~73 MB/s with
+  6 parallel downloads (`fetch.sh` alone, one stream: ~12 MB/s), 123/123 sha256 OK. Then:
+  - **`z6m_reconcile` refused it:** `import: bad snapshot` before `code done`. `z6scheck` found
+    exactly one bad record among 3,024,504 bytecodes: code hash `0x19835dc8…`, byte 1609 `0x67`,
+    which `flipcheck` showed must be `0x6f`. That is the RAM signature, in the store itself, so
+    every published checkpoint carried it.
+  - **The import on a repaired copy was OOM-killed** on the 60 GB laptop. The storage phase kept
+    every slot preimage of the current owner in a `PreimageMap` until that owner ended: owner
+    0x06450dee… has 172 M slots, ~31 GB. The account phase already erased each preimage once
+    its leaf was written; the storage writer now does too.
+- **Store repair (11-24).** `z6m_codefix scan` read all 3,031,190 bytecodes beside the running
+  node: one mismatch, the known one. It was fixed in a 32 s node stop (backup kept), and a
+  re-scan found 0. The node came back at its head, all `VALID`. Releases up to `state-26480567`
+  still carry the flip; the next daily export is the first clean one.

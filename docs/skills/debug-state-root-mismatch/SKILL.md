@@ -8,11 +8,12 @@ allowed-tools: Bash, Read, Grep, Edit, Write
 
 Goal: go from "the root is wrong" to the one account, slot or trie node that is wrong, then to the line of code, using an archive node as ground truth. Reference for output formats and a worked example: `docs/state_root_mismatch_debugging.md`.
 
-Each step below rules out a whole layer, so run them in order and stop guessing between them. In the case this was built from, the obvious suspects (store damage, stale cache, bad hardware) were all wrong, and the bug only showed itself after the layers around it were cleared.
+Each step below rules out a whole layer, so run them in order and stop guessing between them. In the case this was built from, the obvious suspects (store damage, stale cache, bad hardware) were all wrong, and the bug only showed itself after the layers around it were cleared. Later, bad hardware did turn out to be real on that host; the ground rules say how to tell the two apart.
 
 ## Ground rules
 
 - Start from a software bug in `zilk_core` or in how state is kept on disk. Do not explain a fault with bit flips or flaky hardware without direct evidence: a repeatable wrong root is logic.
+- Know what direct evidence looks like, because it has happened once. nuc-t's old hardware had a weak RAM cell that cleared **bit 0x08 at byte 2813 of a 4 KiB page**, and the store still carried one such flip (a bytecode) until 2026-11-24. A wrong value that differs from the truth by exactly that one bit, 1 -> 0, is that fault, not logic. `tools/integrity/` checks for it: `flipcheck` finds the single-bit repair of a record, `z6m_codefix scan` checks the whole `code` table, and `trapcheck` tests a machine's RAM. See the reference doc's "When it is the hardware".
 - Never open a production `state.mdbx` with a second writer. Read-only tools are fine beside a running node; anything that writes needs the node stopped.
 - Stop a node with SIGTERM and wait for `stopped` in its log. Find its pid with `pgrep -x z6m_node`, not `pgrep -f`, which can match your own command line.
 - A build beside a running node stays at `-j 6` or less. Build on the machine that holds the store when its glibc is older than yours.
