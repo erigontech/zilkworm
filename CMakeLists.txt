@@ -438,3 +438,8 @@ install(
     ${CMAKE_BINARY_DIR}/_deps/magic_enum-src/include/magic_enum
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
+# GCC 13 raises a false -Wstringop-overread inside std::equal in this test file
+# (zilkworm.tests does not build without it); the test only, nothing shipped.
+if(BUILD_TESTING AND ZILK_HOST_EXEC)
+  set_source_files_properties(zilk_core/node/extent_store_test.cpp PROPERTIES COMPILE_OPTIONS "-Wno-error=stringop-overread")
+endif()

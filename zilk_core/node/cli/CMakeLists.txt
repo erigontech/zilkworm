@@ -80,3 +80,6 @@ target_link_libraries(z6m_audit PRIVATE ${ZILK_REPLAY_LIBS})
 
 add_executable(z6m_extent "extent.cpp")
 target_link_libraries(z6m_extent PRIVATE ${ZILK_REPLAY_LIBS})
+
+add_executable(z6m_codefix "codefix.cpp")
+target_link_libraries(z6m_codefix PRIVATE ${ZILK_REPLAY_LIBS})

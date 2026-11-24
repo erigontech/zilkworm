@@ -3537,10 +3537,19 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
         uint8_t fallback_rec[kSeqSlotRec]{};  // a slot found by lookup, in the joined layout
         BatchTxn bt{db, opt.txn_batch_rows};
         PreimageMap pre;
+        // HashBuilder writes a leaf as soon as the next key diverges, so its
+        // slot preimage is dropped right after: the map stays a few entries
+        // deep instead of holding a whole owner (0x06450dee... has 172 M
+        // slots, ~31 GB). A preimage missing at lookup only costs a full leaf
+        // instead of a stub.
         auto writer = [&](const evmc::bytes32& o, std::span<const uint8_t> p, const evmc::bytes32& h, ByteView rlp) {
+            LeafView leaf{};
+            evmc::bytes32 key{};
+            const bool is_leaf = parse_leaf(rlp, leaf) && leaf_full_key(p, leaf, key);
             auto t = bt.get();
             if (!t) return false;
             if (!db.put_node_at(**t, o, p, h, rlp, pre)) return false;
+            if (is_leaf) pre.erase_slot(o, key);
             return bt.tick().has_value();
         };
         BulkTrieBuilder trie{writer, evmc::bytes32{}};
