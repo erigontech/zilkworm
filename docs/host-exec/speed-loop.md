@@ -339,3 +339,9 @@ above** the number of threads that actually drain into *no limit at all*, so the
 running at 32 was running uncapped on the one block of this window where only 16 threads drained
 (`warm_barrier` 0, `warm_peak` 16, against `warm_barrier` 32 and peak 32 on the other 159). The arm field
 catches that; the flag line never would have, and `warm_threads` is the column to read beside it.
+
+## Continued in sub20-newpayload.md (2026-11-25)
+
+The < 20 ms newPayload → VALID target, the finding that the producer's txpool has been empty
+since ~2026-10-29 (sentry and txfeed not restarted after the move to the s3 store), the cold-state
+measurements and the laptop loop continue in [sub20-newpayload.md](sub20-newpayload.md).
