@@ -430,6 +430,11 @@ void usage() {
         "                         same bytes. off (the default); alternate: on for the\n"
         "                         blocks whose number has bit 4 set (wit_overlap_mode,\n"
         "                         wit_overlap_us on the VALID line)\n"
+        "  --prefetch-skip-warmed <on|off>\n"
+        "                         the trie-path prefetch after the speculative pass skips\n"
+        "                         the paths the shared warming already walked into the\n"
+        "                         node cache (only when it walked every path it was\n"
+        "                         given). off (the default); pf_skip on the VALID line\n"
         "  --witness-defer <on|off>\n"
         "                         reply VALID once the root and receipts are checked and\n"
         "                         build the witness after it, on the commit thread; it is\n"
@@ -633,6 +638,7 @@ int main(int argc, char** argv) {
     std::string catchup_erigon, catchup_dump_bin{"integration-371"}, catchup_dir;
     uint64_t catchup_range = 2048, catchup_threshold = 64;
     unsigned prefetch_threads = 16;
+    bool prefetch_skip_warmed = false;  // --prefetch-skip-warmed: the prefetch leaves out what the warming walked
     unsigned prewarm_threads = 16;
     bool warm_shared = true;
     bool warm_alternate = false;  // --warm-shared alternate
@@ -801,6 +807,12 @@ int main(int argc, char** argv) {
         else if (a == "--mdbx-fifo") mdbx_lifo = false;
         else if (a == "--mdbx-lifo") mdbx_lifo = true;
         else if (a == "--prewarm-threads") { if (!num("--prewarm-threads", prewarm_threads, 0, kMaxThreads)) return 2; }
+        else if (a == "--prefetch-skip-warmed") {
+            const std::string v = next("--prefetch-skip-warmed");
+            if (v == "on") prefetch_skip_warmed = true;
+            else if (v == "off") prefetch_skip_warmed = false;
+            else { std::fprintf(stderr, "--prefetch-skip-warmed: on or off\n"); return 2; }
+        }
         else if (a == "--warm-shared") {
             const std::string v = next("--warm-shared");
             if (v == "on") warm_shared = true;
@@ -1178,6 +1190,7 @@ int main(int argc, char** argv) {
     pc.prefetch_threads = prefetch_threads;
     pc.prewarm_threads = prewarm_threads;
     pc.warm_shared = warm_shared;
+    pc.prefetch_skip_warmed = prefetch_skip_warmed;
     pc.warm_alternate = warm_alternate;
     pc.warm_width = warm_width;
     pc.warm_io_threads = warm_io_threads;

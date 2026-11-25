@@ -1490,6 +1490,7 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"pf_join\":" + std::to_string(out.us.pf_join) +
                                 ",\"pf_jobs\":" + std::to_string(out.us.pf_jobs) +
                                 ",\"pf_warm\":" + std::to_string(out.us.pf_warm) +
+                                ",\"pf_skip\":" + std::to_string(out.us.pf_skip) +
                                 ",\"wit_encode\":" + std::to_string(out.us.wit_encode) +
                                 ",\"wit_assemble\":" + std::to_string(out.us.wit_assemble) +
                                 // The assembler's phases in microseconds (bundle_assembler.hpp

@@ -1240,7 +1240,7 @@ struct Rig {
     //! `barrier`/`barrier_width`: Config::warm_barrier and its width (--warm-barrier).
     Rig(const char* tag, bool shared, unsigned helpers, unsigned workers, uint32_t max_readers = 0, unsigned reuse = 2,
         int width = -1, SpecSchedule sched = BlockPipeline::Config{}.spec_schedule, uint8_t barrier = 0,
-        unsigned barrier_width = 0)
+        unsigned barrier_width = 0, bool skip_warmed = false)
         : tmp{tag} {
         db = tmp.open(max_readers);
         auto ws = make_ws(1, evmc::bytes32{}, evmc::bytes32{});
@@ -1260,6 +1260,7 @@ struct Rig {
         pc.reuse_general_deltas = true;
         pc.shared_node_cache_bytes = size_t{64} << 20;
         pc.warm_shared = shared;
+        pc.prefetch_skip_warmed = skip_warmed;
         if (width >= 0) pc.warm_width = static_cast<unsigned>(width);
         pc.warm_barrier = barrier;
         pc.warm_barrier_width = barrier_width;
@@ -1328,12 +1329,14 @@ struct Twins {
     SpecSchedule sched;  //!< how the rigs' workers are given their transactions
 
     explicit Twins(unsigned workers, size_t senders = 5, size_t helpers_in_last = 3, bool narrow = false,
-                   SpecSchedule sched_ = BlockPipeline::Config{}.spec_schedule)
+                   SpecSchedule sched_ = BlockPipeline::Config{}.spec_schedule, bool with_skip = false)
         : sched{sched_} {
         rigs.push_back(std::make_unique<Rig>("off", false, 0, workers, 0, 2, -1, sched));
         rigs.push_back(std::make_unique<Rig>("on", true, 0, workers, 0, 2, -1, sched));
         rigs.push_back(std::make_unique<Rig>("io", true, static_cast<unsigned>(helpers_in_last), workers, 0, 2, -1, sched));
         if (narrow) rigs.push_back(std::make_unique<Rig>("narrow", true, 0, workers, 0, 2, /*width=*/2, sched));
+        // --prefetch-skip-warmed: the shared warming, and a prefetch that leaves out what it walked.
+        if (with_skip) rigs.push_back(std::make_unique<Rig>("skip", true, 0, workers, 0, 2, -1, sched, 0, 0, true));
         history.resize(rigs.size());
         for (uint64_t i = 1; i <= senders; ++i) signers.emplace_back(i);
         for (const auto& s : signers) universe.push_back(s.address);
@@ -1484,6 +1487,35 @@ TEST_CASE("BlockPipeline: a chain runs the same with the paths warmed per worker
         CHECK(out.us.warm_done > 0);
         CHECK(out.prewarm_keys == out.us.warm_jobs);
     }
+}
+
+TEST_CASE("BlockPipeline: a prefetch that skips the paths the warming walked gives the same blocks",
+          "[node][warm][pipeline][prefetch-skip]") {
+    const auto sched = GENERATE(SpecSchedule::kStatic, SpecSchedule::kChains);
+    CAPTURE(sched);
+    Twins twins{/*workers=*/4, /*senders=*/5, /*helpers_in_last=*/3, /*narrow=*/true, sched, /*with_skip=*/true};
+    std::mt19937_64 rng{43};
+    twins.fund();
+    for (int blk = 0; blk < 8; ++blk) twins.run({}, twins.random_txs(rng, 5 + rng() % 8));
+    // run() held every rig to the same root, receipts, witness and state. The skipping rig left paths out; the others none.
+    const size_t skip = twins.rigs.size() - 1;
+    uint64_t skipped = 0;
+    for (const auto& out : twins.history[skip]) {
+        skipped += out.us.pf_skip;
+        CHECK(out.us.pf_skip <= out.us.warm_distinct);
+    }
+    CHECK(skipped > 0);
+    for (size_t k = 0; k < skip; ++k)
+        for (const auto& out : twins.history[k]) CHECK(out.us.pf_skip == 0u);
+}
+
+TEST_CASE("JobSet and WarmQueue say which paths were published", "[node][warm][prefetch-skip]") {
+    prefetch::WarmQueue q{1, 1, nullptr};
+    const PathJob a{evmc::bytes32{}, evmc::bytes32{1}}, b{evmc::bytes32{1}, evmc::bytes32{2}};
+    CHECK_FALSE(q.published(a));
+    q.publish(std::vector<PathJob>{a});
+    CHECK(q.published(a));
+    CHECK_FALSE(q.published(b));
 }
 
 TEST_CASE("BlockPipeline: the storage slots a worker touches are published by the transaction that touched them, once",
@@ -1640,7 +1672,7 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
                                           "spec_wait",      "spec_sched",         "spec_chains",        "spec_busy_ms",
                                           "spec_last_ms",   "spec_left_out",      "db_account",         "db_slot",
                                           "db_code",        "pf_join",            "pf_jobs",            "pf_warm",
-                                          "wit_encode",     "wit_assemble"};
+                                          "pf_skip",        "wit_encode",         "wit_assemble"};
     REQUIRE(parts.size() >= before.size() + 11);
     CHECK(std::vector<std::string>(parts.begin(), parts.begin() + static_cast<std::ptrdiff_t>(before.size())) == before);
     // ...and, new after "wit_assemble" and before the fold's figures (flat_cache_test.cpp), the

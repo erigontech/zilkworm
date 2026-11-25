@@ -2430,15 +2430,30 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         if (cfg_.prefetch_threads > 1) {
             std::vector<prefetch::PathJob> jobs;
             jobs.reserve(recorder_.accounts().size() * 2);
+            // The paths the shared warming walked are in the node cache already; skip them only if it walked all it
+            // was given (a cancelled or cut drain leaves some unwalked, and which ones is not recorded).
+            const prefetch::WarmQueue* const warmed =
+                cfg_.prefetch_skip_warmed && shared_warm && warm_queue && out.us.warm_done >= out.us.warm_distinct
+                    ? &*warm_queue
+                    : nullptr;
+            uint32_t skipped = 0;
+            auto add = [&](const evmc::bytes32& owner, const evmc::bytes32& key) {
+                const prefetch::PathJob j{owner, key};
+                if (warmed != nullptr && warmed->published(j)) {
+                    ++skipped;
+                    return;
+                }
+                jobs.push_back(j);
+            };
             for (const auto& [addr, rec] : recorder_.accounts()) {
                 const auto owner = std::bit_cast<evmc::bytes32>(
                     ::silkworm::keccak256(ByteView{addr.bytes, 20}));
-                jobs.emplace_back(evmc::bytes32{}, owner);
+                add(evmc::bytes32{}, owner);
                 for (const auto& [slot, pre] : rec.slots) {
-                    jobs.emplace_back(owner, std::bit_cast<evmc::bytes32>(
-                                                 ::silkworm::keccak256(ByteView{slot.bytes, 32})));
+                    add(owner, std::bit_cast<evmc::bytes32>(::silkworm::keccak256(ByteView{slot.bytes, 32})));
                 }
             }
+            out.us.pf_skip = skipped;
             t_pfw = clock::now();
             if (!jobs.empty()) {
                 std::atomic<size_t> next{0}, positions{0};

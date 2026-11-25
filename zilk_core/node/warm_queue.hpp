@@ -80,6 +80,13 @@ class JobSet {
         return true;
     }
     size_t size() const noexcept { return size_.load(std::memory_order_relaxed); }
+    //! True if `j` is in the set.
+    bool contains(const PathJob& j) const {
+        const uint64_t h = hash_of(j);
+        const Shard& sh = shards_[static_cast<size_t>(h >> 58)];
+        std::lock_guard lk{sh.mu};
+        return sh.set.contains(Key{h, j});
+    }
 
   private:
     static constexpr size_t kShards = 64;  // the top six bits of the hash
@@ -92,7 +99,7 @@ class JobSet {
         size_t operator()(const Key& k) const noexcept { return static_cast<size_t>(k.h); }
     };
     struct Shard {
-        std::mutex mu;
+        mutable std::mutex mu;
         std::unordered_set<Key, KeyHash> set;
     };
     //! The paths are keccak outputs in a block, but a test's need not be: all 64 bytes are mixed.
@@ -395,6 +402,8 @@ class WarmQueue {
     //! Paths offered, with repeats; paths queued (each distinct one once); paths taken so far.
     size_t offered() const noexcept { return offered_.load(std::memory_order_relaxed); }
     size_t distinct() const noexcept { return seen_.size(); }
+    //! True if some thread published `j` this block (it was queued once; whether it was warmed is the drain's count).
+    bool published(const PathJob& j) const { return seen_.contains(j); }
     size_t taken() const {
         std::lock_guard lk{mu_};
         return taken_;
