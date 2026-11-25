@@ -111,13 +111,13 @@ the database on failure (`block_pipeline.cpp:2241`, `:2513`).
 | # | change | saves (nuc-t) | risk | effort |
 |---|---|---|---|---|
 | B1 | sender recovery and ECRECOVER with libsecp256k1 on host builds, on all cores (was evmone `evmmax`, ≤16 threads); best available libraries for the other primitives | ~3.5 ms | low; differential test against evmmax | **done**: host-exec 3ef66648, 01cd1c04; senders 2.2 → 0.7 ms on the laptop |
-| B2 | prefetch walks only paths the speculative warmers did not publish, or the fold reads the shared node cache directly (3.0 of its 3.5 ms is a re-walk, `:2392-2422`) | ~2.5–3 ms | none | days |
+| B2 | prefetch walks only paths the speculative warmers did not publish, or the fold reads the shared node cache directly (3.0 of its 3.5 ms is a re-walk, `:2392-2422`) | ~2.5–3 ms | none | **built**: `--prefetch-skip-warmed` (e9041528), loop row 7 |
 | B3 | caches that survive (above) | ~5–8 ms off the speculative pass | medium: a stale row fails the root check and reruns | 1–2 weeks |
 | B4 | bounded between-slots window and lock rework (above) | enables B3/B5 | low | days |
 | B5 | pool-capture reuse: rounds keep captures built on the exact next-block header; a COINBASE or PREVRANDAO read voids a capture | speculative pass → ~4–6 ms | highest: witness completeness rests on the self-check | large |
 | B6 | move the respec plan (1.1 ms, `:2081`) off the engine thread; hand rows over from captures (first-touch reads 2.0 ms) | ~3 ms | low | medium |
 | B7 | `--witness-overlap` once its recorder race is fixed: on 24 cores `wit_chain` 3.7 ms exceeds `wit_nodes` 2.2 ms | ~1.8 ms | low after the fix | small–medium |
-| B8 | reply `VALID` after the root check and build the witness after the reply, like the commit; only if no consumer needs the witness with the reply | ~4–8 ms | low; design decision | small |
+| B8 | reply `VALID` after the root check and build the witness after the reply, like the commit (approved 2026-11-25: nothing needs the witness with the reply) | ~4–8 ms | low; a witness that fails to assemble leaves the block without one instead of re-running it | **built**: `--witness-defer` (85f33bc6), loop row 5 |
 | B9 | serial re-execution of conflicting transactions (~17 per block, 7.7 ms on the laptop): re-run them during the speculative pass against their predecessors' writes, or schedule around them with the block access list | ~4–6 ms | medium | medium |
 
 Projected: 47 → ~30 ms after B1, B2, B3, B7 and a fed pool; ~27 with B6; ~24
@@ -182,6 +182,7 @@ proven itself here.
 | 0 | baseline, no pool (laptop) | 94 mean / 84 p50 (prewarm 47.8, exec 19.7, root 7.6, wit 6.6, senders 3.4, pf 4.5) | 300 blocks 26490599–26490898 |
 | 1 | sentry + txfeed running, pool fed (E1) | 66.5 mean / 61 p50 / 105 p90 (prewarm 21.8, exec 18.0, root 8.8, wit 7.2, senders 1.8, pf 4.1); majflt 1,693 (spec 1,233) | 300 blocks 26492480–26492779; 163 of 308 txs in the pool, 156 pre-executed |
 | 2 | + libsecp256k1 (B1) | 56.1 mean / 51 p50 / 91 p90 (prewarm 15.6, exec 16.5, root 7.4, wit 7.5, senders 0.2, pf 4.0); majflt 1,372 (spec 935) | 300 blocks 26492837–26493136; senders 2,232 → 669 us. Most of the rest of the gain is fewer faults as the cache warmed, so not a clean A/B |
+| 3 | `--prefetch-threads 1` (E2) | 65.1 mean / 54 p50 / 120 p90 (prefetch 2.4, **root 14.7**, fold faults 150 vs 20); rejected | 300 blocks 26493197–26493496, busier (393 txs). The prefetch is what loads the fold's trie paths: without it the root check reads them from disk. Keep 16 threads; cut the re-walk instead (B2) |
 
 ### Micro-steps after iteration 2 (laptop, us counters, mean per block)
 
@@ -219,3 +220,10 @@ over revm shows up here as perhaps 3–4 ms; the rest is data movement.
 Nethermind is fastest on 86.9 % of slots, reth on 11.3 %. Not like-for-like with
 the laptop: other hardware (EIP-7870 reference nodes), timed at the CL, and none
 of them builds a witness before replying (z6m without it: ~48 ms).
+
+### Defects fixed on the way
+
+- `--shared-code-cache` (speed-loop row 25) stored the analysis of whatever the database returned under the code
+  hash, even empty bytes, and the re-run used the same cache. Fixed in zevmone a7263981 / host-exec a3f51226: only code
+  that hashes to its code hash is stored; a byte budget (256 MiB) with least-recently-used eviction. The producer's
+  `start-s3-node.sh` passes the flag; the laptop now runs without it (row 4).
