@@ -165,6 +165,9 @@ Survey of the other primitives (single thread, laptop):
 
 ## The loop (laptop first)
 
+Handover to nuc-t, the loop tools (`tools/loop/`), CL-side numbers comparable to ethPandaOps and benchmarkoor:
+[benchmarking-handover.md](benchmarking-handover.md).
+
 From 2026-11-25 the loop runs on the laptop (thinkpadp1g8, 16 threads, 60 GB,
 store imported from `state-26472353`), not on the producer:
 
@@ -183,6 +186,8 @@ proven itself here.
 | 1 | sentry + txfeed running, pool fed (E1) | 66.5 mean / 61 p50 / 105 p90 (prewarm 21.8, exec 18.0, root 8.8, wit 7.2, senders 1.8, pf 4.1); majflt 1,693 (spec 1,233) | 300 blocks 26492480–26492779; 163 of 308 txs in the pool, 156 pre-executed |
 | 2 | + libsecp256k1 (B1) | 56.1 mean / 51 p50 / 91 p90 (prewarm 15.6, exec 16.5, root 7.4, wit 7.5, senders 0.2, pf 4.0); majflt 1,372 (spec 935) | 300 blocks 26492837–26493136; senders 2,232 → 669 us. Most of the rest of the gain is fewer faults as the cache warmed, so not a clean A/B |
 | 3 | `--prefetch-threads 1` (E2) | 65.1 mean / 54 p50 / 120 p90 (prefetch 2.4, **root 14.7**, fold faults 150 vs 20); rejected | 300 blocks 26493197–26493496, busier (393 txs). The prefetch is what loads the fold's trie paths: without it the root check reads them from disk. Keep 16 threads; cut the re-walk instead (B2) |
+| 4 | `--shared-code-cache` off (new baseline; 16 prefetch threads) | 63.8 mean / 54 p50 / 115 p90 (prewarm 18.6, exec 19.4, root 9.0, wit 7.6, pf 3.9); majflt 1,689 (spec 1,252) | 300 blocks 26493554–26493853, 318 txs. Same binary and flags as row 2 but for a flag that does not change speed: the 7.7 ms gap is window-to-window variance (more txs, 23 % more faults) |
+| 5–7 | `--witness-defer on`; + jemalloc; + `--prefetch-skip-warmed on` | running at handover | see [benchmarking-handover.md](benchmarking-handover.md) |
 
 ### Micro-steps after iteration 2 (laptop, us counters, mean per block)
 
