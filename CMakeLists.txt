@@ -293,7 +293,8 @@ if(BUILD_TESTING)
       # Not a node test, but ReuseTable and the host backend port exist only in this configuration.
       zilk_core/core/execution/reuse_test.cpp
       # libsecp256k1 against evmmax: the host build's recovery backend exists only here.
-      zilk_core/core/crypto/ecdsa_test.cpp)
+      zilk_core/core/crypto/ecdsa_test.cpp
+      zilk_core/core/execution/shared_code_cache_test.cpp)
   endif()
   # addr_hash_orphan_test drives StateTransition::run (silkworm_dev). ld64 resolves the
   # silkworm_core<->types_zz archive cycle globally; --start-group is GNU-ld-only.

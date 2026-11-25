@@ -36,8 +36,9 @@ namespace silkworm {
 #ifdef HOST_EXEC  // node-only machinery; the guest build is unchanged
 namespace {
     // Analysis depends only on code bytes, so it is valid across blocks and
-    // threads. 64 shards x 256 entries; ~1.1 us per KiB of code saved per hit.
-    evmone::SharedCodeCache g_code_cache{256};
+    // threads; ~1.1 us per KiB of code saved per hit. 256 MiB, least recently
+    // used evicted; only code that hashes to its code hash is stored.
+    evmone::SharedCodeCache g_code_cache{size_t{256} << 20};
     std::atomic<bool> g_code_cache_on{false};
 }  // namespace
 
