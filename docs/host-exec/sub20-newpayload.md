@@ -110,13 +110,15 @@ the database on failure (`block_pipeline.cpp:2241`, `:2513`).
 
 | # | change | saves (nuc-t) | risk | effort |
 |---|---|---|---|---|
-| B1 | sender recovery and ECRECOVER with libsecp256k1 on host builds, on all cores (was evmone `evmmax`, ≤16 threads); best available libraries for the other primitives | ~3.5 ms | low; differential test against evmmax | **done**: `host-crypto` c7e9ba75, see below |
+| B1 | sender recovery and ECRECOVER with libsecp256k1 on host builds, on all cores (was evmone `evmmax`, ≤16 threads); best available libraries for the other primitives | ~3.5 ms | low; differential test against evmmax | **done**: host-exec 3ef66648, 01cd1c04; senders 2.2 → 0.7 ms on the laptop |
 | B2 | prefetch walks only paths the speculative warmers did not publish, or the fold reads the shared node cache directly (3.0 of its 3.5 ms is a re-walk, `:2392-2422`) | ~2.5–3 ms | none | days |
 | B3 | caches that survive (above) | ~5–8 ms off the speculative pass | medium: a stale row fails the root check and reruns | 1–2 weeks |
 | B4 | bounded between-slots window and lock rework (above) | enables B3/B5 | low | days |
 | B5 | pool-capture reuse: rounds keep captures built on the exact next-block header; a COINBASE or PREVRANDAO read voids a capture | speculative pass → ~4–6 ms | highest: witness completeness rests on the self-check | large |
 | B6 | move the respec plan (1.1 ms, `:2081`) off the engine thread; hand rows over from captures (first-touch reads 2.0 ms) | ~3 ms | low | medium |
 | B7 | `--witness-overlap` once its recorder race is fixed: on 24 cores `wit_chain` 3.7 ms exceeds `wit_nodes` 2.2 ms | ~1.8 ms | low after the fix | small–medium |
+| B8 | reply `VALID` after the root check and build the witness after the reply, like the commit; only if no consumer needs the witness with the reply | ~4–8 ms | low; design decision | small |
+| B9 | serial re-execution of conflicting transactions (~17 per block, 7.7 ms on the laptop): re-run them during the speculative pass against their predecessors' writes, or schedule around them with the block access list | ~4–6 ms | medium | medium |
 
 Projected: 47 → ~30 ms after B1, B2, B3, B7 and a fed pool; ~27 with B6; ~24
 with B5. Reaching 20 also needs the serial pass overlapped with speculation.
@@ -124,8 +126,8 @@ with B5. Reaching 20 also needs the serial pass overlapped with speculation.
 ## Crypto on host builds
 
 libsecp256k1 v0.8.0 (FetchContent, pinned by SHA-256, recovery module only,
-host builds only) now serves sender recovery and ECRECOVER through
-`silkworm_recover_address` (c7e9ba75). Guest builds keep evmmax.
+host builds only) now serves sender recovery, ECRECOVER and EIP-7702 authority recovery through
+`silkworm_recover_address` (3ef66648; evmone 0109d3d8 via 01cd1c04). Guest builds keep evmmax.
 `ecdsa_test.cpp` runs both backends on the same inputs and requires identical
 results:
 - 2,000 valid signatures;
@@ -149,7 +151,7 @@ Survey of the other primitives (single thread, laptop):
 | modexp | evmmax Montgomery | GMP 2–3× on large inputs only |
 | bn254 mul / pairing | evmmax: 69 us / 1.5 ms for 2 pairs | mcl or gnark-crypto 2–3×; ~1.5 ms per Groth16 verify on the serial path; the next crypto target |
 | P256VERIFY (0x100) | evmmax, 156 us | OpenSSL ~3×; low usage |
-| EIP-7702 authority recovery | evmmax inside the evmone submodule | route through `silkworm_recover_address` with a low-s check |
+| EIP-7702 authority recovery | was evmmax inside the evmone submodule | **done**: `silkworm_recover_address` with the EIP-2 low-s check (zevmone 0109d3d8); 500-tuple differential test |
 
 ## Experiments (flags or operations only)
 
@@ -178,3 +180,42 @@ proven itself here.
 | # | change | result | note |
 |---|---|---|---|
 | 0 | baseline, no pool (laptop) | 94 mean / 84 p50 (prewarm 47.8, exec 19.7, root 7.6, wit 6.6, senders 3.4, pf 4.5) | 300 blocks 26490599–26490898 |
+| 1 | sentry + txfeed running, pool fed (E1) | 66.5 mean / 61 p50 / 105 p90 (prewarm 21.8, exec 18.0, root 8.8, wit 7.2, senders 1.8, pf 4.1); majflt 1,693 (spec 1,233) | 300 blocks 26492480–26492779; 163 of 308 txs in the pool, 156 pre-executed |
+| 2 | + libsecp256k1 (B1) | 56.1 mean / 51 p50 / 91 p90 (prewarm 15.6, exec 16.5, root 7.4, wit 7.5, senders 0.2, pf 4.0); majflt 1,372 (spec 935) | 300 blocks 26492837–26493136; senders 2,232 → 669 us. Most of the rest of the gain is fewer faults as the cache warmed, so not a clean A/B |
+
+### Micro-steps after iteration 2 (laptop, us counters, mean per block)
+
+`loop/micro.py <log> <start1> <start2>` prints every `us.*` / `us.parts.*` counter for two windows.
+
+| stage | ms | inside |
+|---|---|---|
+| parse + decode + note | 2.1 | parse 0.94, decode 0.62, note 0.50 |
+| senders | 0.67 | libsecp256k1 |
+| speculative pass | 16.1 | longest chain 15.8; 903 faults × ~19 us wall each ≈ the whole pass |
+| serial pass | 17.3 | **re-execution of ~17 conflicting txs 7.7** (db reads 1.3); capture check/apply ~6 (slots 1.6, code 0.9, accounts 0.7, validate 0.5, apply 0.4, rebase 0.2); respec map 1.75 + check 0.98 |
+| prefetch | 4.6 | warm 3.5, join 0.5 |
+| root | 7.9 | |
+| block access list | 1.8 | |
+| witness | 8.4 | nodes 4.2, chain 4.6, tail 1.9 |
+
+The interpreter is a small part of this: serial EVM work is the 7.7 ms of
+re-execution, the speculative pass waits on reads. evmone's guest-side lead
+over revm shows up here as perhaps 3–4 ms; the rest is data movement.
+
+### Other clients (ethPandaOps Lab, reference Xatu nodes, 7 days to 2026-11-25)
+
+[lab.ethpandaops.io/ethereum/execution/timings](https://lab.ethpandaops.io/ethereum/execution/timings?range=7days),
+`engine_newPayload` as seen by the CL, ~100,000 observations per client:
+
+| client | avg | p50 | p95 |
+|---|---|---|---|
+| nethermind | 18.8 | 15.7 | 44.7 |
+| reth | 28.0 | 20.6 | 73.1 |
+| ethrex | 42.1 | 35.5 | 89.5 |
+| geth | 50.3 | 44.1 | 101.4 |
+| erigon | 61.3 | 56.1 | 108.9 |
+| besu | 62.3 | 55.2 | 126.3 |
+
+Nethermind is fastest on 86.9 % of slots, reth on 11.3 %. Not like-for-like with
+the laptop: other hardware (EIP-7870 reference nodes), timed at the CL, and none
+of them builds a witness before replying (z6m without it: ~48 ms).
