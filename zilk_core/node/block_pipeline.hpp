@@ -203,6 +203,10 @@ class BlockPipeline {
             //!                  together exceed what a worker may be given, or that no worker had room left for (buckets:
             //!                  the senders the cap left out, from the transaction that did not fit)
             uint32_t spec_sched{0}, spec_chains{0}, spec_busy_ms{0}, spec_last_ms{0}, spec_left_out{0};
+            //! When half (spec_t50_us) and nine tenths (spec_t90_us) of the speculated transactions had published their
+            //! capture, from where spec_last_ms is counted; 0 when none were speculated. The shape of the pass's tail: how
+            //! much an early start of the serial pass could take off it (docs/host-exec/sub20-newpayload.md).
+            uint32_t spec_t50_us{0}, spec_t90_us{0};
             //! exec: waiting on database reads (DirectState dedups, so only the keys the serial pass fetched).
             uint32_t db_account{0}, db_slot{0}, db_code{0};
             //! prefetch: joining the launcher; building the job list (a keccak per account and slot); warming it.

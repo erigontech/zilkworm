@@ -1503,6 +1503,9 @@ TEST_CASE("BlockPipeline: a prefetch that skips the paths the warming walked giv
     for (const auto& out : twins.history[skip]) {
         skipped += out.us.pf_skip;
         CHECK(out.us.pf_skip <= out.us.warm_distinct);
+        // The pass's tail: half the captures no later than nine tenths, and a block that was speculated has both.
+        CHECK(out.us.spec_t50_us <= out.us.spec_t90_us);
+        if (out.us.warm_jobs > 0) CHECK(out.us.spec_t90_us > 0u);
     }
     CHECK(skipped > 0);
     for (size_t k = 0; k < skip; ++k)
@@ -1670,9 +1673,10 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
                                           "commit_persist", "commit_flush",       "begin_read",         "key_pf",
                                           "reset",          "state",              "spec_setup",         "launch",
                                           "spec_wait",      "spec_sched",         "spec_chains",        "spec_busy_ms",
-                                          "spec_last_ms",   "spec_left_out",      "db_account",         "db_slot",
-                                          "db_code",        "pf_join",            "pf_jobs",            "pf_warm",
-                                          "pf_skip",        "wit_encode",         "wit_assemble"};
+                                          "spec_last_ms",   "spec_left_out",      "spec_t50_us",        "spec_t90_us",
+                                          "db_account",     "db_slot",            "db_code",            "pf_join",
+                                          "pf_jobs",        "pf_warm",            "pf_skip",            "wit_encode",
+                                          "wit_assemble"};
     REQUIRE(parts.size() >= before.size() + 11);
     CHECK(std::vector<std::string>(parts.begin(), parts.begin() + static_cast<std::ptrdiff_t>(before.size())) == before);
     // ...and, new after "wit_assemble" and before the fold's figures (flat_cache_test.cpp), the

@@ -1640,6 +1640,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         std::atomic<unsigned> exec_done{0};
         std::atomic<size_t> spec_tx_done{0};
         size_t spec_total = 0;
+        // When half and nine tenths of the speculated transactions had published their capture (steady_clock ns; 0 never).
+        std::atomic<int64_t> spec_t50_ns{0}, spec_t90_ns{0};
         std::atomic<size_t> spec_warmed{0};
         // Set when the block is answered without the rest of the speculation:
         // the workers stop at their next transaction.
@@ -1991,7 +1993,15 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                                 if (reuse_table) proc.set_capture(&reuse_table->slot(i));
                                 proc.execute_transaction(block.transactions[i], r);
                                 if (reuse_table) reuse_table->publish(i);
-                                spec_tx_done.fetch_add(1, std::memory_order_relaxed);
+                                {
+                                    const size_t d = spec_tx_done.fetch_add(1, std::memory_order_relaxed) + 1;
+                                    const size_t n50 = (spec_total + 1) / 2, n90 = (spec_total * 9 + 9) / 10;
+                                    if (d == n50 || d == n90) {
+                                        const int64_t now_ns = clock::now().time_since_epoch().count();
+                                        if (d == n50) spec_t50_ns.store(now_ns, std::memory_order_relaxed);
+                                        if (d == n90) spec_t90_ns.store(now_ns, std::memory_order_relaxed);
+                                    }
+                                }
                                 ++sslot.txs;
                                 unpublished = shared_warm;
                             }
@@ -2423,6 +2433,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             u.spec_busy_ms = ms(busy);
             u.spec_last_ms = last == clock::time_point{} ? 0u : ms(last - t_launch1);
             u.spec_left_out = saturate(by_chains ? spec_chains->left_out_chains() : spec_left_out);
+            auto since_launch = [&](const std::atomic<int64_t>& ns) -> uint32_t {
+                const int64_t v = ns.load(std::memory_order_relaxed);
+                const int64_t t1 = t_launch1.time_since_epoch().count();
+                return v == 0 || v <= t1 ? 0u : saturate(static_cast<uint64_t>((v - t1) / 1000));
+            };
+            u.spec_t50_us = since_launch(spec_t50_ns);
+            u.spec_t90_us = since_launch(spec_t90_ns);
         }
         out.prefetched += spec_warmed.load();
         const auto t_pfj = clock::now();  // the workers and the key readers are done

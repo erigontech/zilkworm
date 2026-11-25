@@ -1484,6 +1484,8 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"spec_busy_ms\":" + std::to_string(out.us.spec_busy_ms) +
                                 ",\"spec_last_ms\":" + std::to_string(out.us.spec_last_ms) +
                                 ",\"spec_left_out\":" + std::to_string(out.us.spec_left_out) +
+                                ",\"spec_t50_us\":" + std::to_string(out.us.spec_t50_us) +
+                                ",\"spec_t90_us\":" + std::to_string(out.us.spec_t90_us) +
                                 ",\"db_account\":" + std::to_string(out.us.db_account) +
                                 ",\"db_slot\":" + std::to_string(out.us.db_slot) +
                                 ",\"db_code\":" + std::to_string(out.us.db_code) +
