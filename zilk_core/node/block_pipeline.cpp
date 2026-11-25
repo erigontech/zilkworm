@@ -1239,6 +1239,44 @@ void BlockPipeline::read_commit_phases(Outcome::Micros& us) const noexcept {
     us.commit_after = last_commit_phases_.after.load(std::memory_order_relaxed);
     us.commit_persist = last_commit_phases_.persist.load(std::memory_order_relaxed);
     us.commit_flush = last_commit_phases_.flush.load(std::memory_order_relaxed);
+    us.wit_defer_mode = last_wit_defer_.mode.load(std::memory_order_relaxed);
+    us.wit_defer_us = last_wit_defer_.us.load(std::memory_order_relaxed);
+    us.wit_defer_bytes = last_wit_defer_.bytes.load(std::memory_order_relaxed);
+}
+
+void BlockPipeline::build_deferred_witness(BlockWriteSet& ws, uint64_t number, const Bytes& block_rlp,
+                                           const std::vector<BlockHeader>& ancestors, bool& staged, bool& dump_due) {
+    const auto t0 = std::chrono::steady_clock::now();
+    Bytes genesis_rlp;
+    silkworm::rlp::encode(genesis_rlp, cfg_.genesis);
+    auto built = assemble_from_recorder(recorder_, ByteView{block_rlp}, ByteView{genesis_rlp}, ancestors, cfg_.network);
+    uint32_t mode = 1, bytes = 0;
+    if (built) {
+        bytes = static_cast<uint32_t>(built->size());
+        if (witness_store_) {
+            staged = true;
+            dump_due = witness_store_->stage(number, std::move(*built));
+        } else {
+            ws.witness = std::move(*built);
+        }
+    } else {
+        // Before the reply this would re-run the block without reuse; after it, the block is VALID (its root and receipts
+        // were checked) and only its witness is missing. Loud, because it is our bug.
+        mode = 3;
+        std::string detail = std::string{"{\"witness_deferred_failed\":{\"block\":"} + std::to_string(number) +
+                             ",\"error\":\"" + to_string(built.error()) + "\"";
+        if (built.error() == Error::kWitnessCodeMismatch) {
+            if (const auto m = last_code_mismatch()) {
+                detail += ",\"key\":\"" + silkworm::to_hex(ByteView{m->key.bytes, 32}) + "\",\"keccak_of_bytes\":\"" +
+                          silkworm::to_hex(ByteView{m->keccak_of_bytes.bytes, 32}) + "\",\"len\":" + std::to_string(m->len);
+            }
+        }
+        sys_println(detail + "}}");
+    }
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    last_wit_defer_.mode.store(mode, std::memory_order_relaxed);
+    last_wit_defer_.us.store(static_cast<uint32_t>(us), std::memory_order_relaxed);
+    last_wit_defer_.bytes.store(bytes, std::memory_order_relaxed);
 }
 
 //! Runs on whichever thread committed the block, once its commit has been
@@ -2647,7 +2685,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
 
         Bytes wit;  // staged once the block is valid; without a store it rides ws
         auto t_asm = t_wit;  // the assembler starts once the genesis and the block are encoded
-        if (cfg_.emit_witness && !recorder_.over_budget()) {
+        // --witness-defer: the commit thread assembles it after the reply, from the block's RLP made here.
+        const bool defer_witness = cfg_.witness_defer && !overlap && cfg_.emit_witness && !recorder_.over_budget();
+        Bytes deferred_block_rlp;
+        if (defer_witness) {
+            silkworm::rlp::encode(deferred_block_rlp, block);
+            out.us.wit_defer = 1;
+        } else if (cfg_.emit_witness && !recorder_.over_budget()) {
             Bytes genesis_rlp;
             Bytes block_rlp;
             if (!overlap) {  // with the overlap the helper has encoded them, beside the fold
@@ -2733,7 +2777,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.us.wit_assemble = us_between(t_asm, t_wit_end);
         }
         out.majflt.witness = faults_between(mf_wit, faults.sample());
-        {
+        if (!defer_witness) {  // deferred: the commit thread's assembly is reported on the next block's line
             const auto& at = last_assembly_timing();
             out.wit_codes_ms = at.codes_ms;
             out.wit_blob_ms = at.blob_ms;
@@ -2832,11 +2876,17 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             // already allows: on restart the head is the parent and the CL
             // sends the block again.
             try {
-                commit_ = std::thread([this, ws = std::move(ws), number, staged, dump_due]() mutable {
+                commit_ = std::thread([this, ws = std::move(ws), number, staged_w = staged, due_w = dump_due, defer_witness,
+                                       block_rlp = std::move(deferred_block_rlp), anc = anc_set]() mutable {
                     leave_engine_cpu(cfg_.engine_cpu, cfg_.pool_cpus);  // not the engine's pin
+                    if (defer_witness) {
+                        build_deferred_witness(ws, number, block_rlp, anc->headers, staged_w, due_w);
+                    } else {
+                        clear_deferred_witness();
+                    }
                     lower_io_priority();
                     const auto r = commit_now(ws, number);
-                    const auto settled = settle_witness(number, staged, dump_due, r.has_value());
+                    const auto settled = settle_witness(number, staged_w, due_w, r.has_value());
                     if (r) {
                         publish_witness_settle(settled);  // the write the next block's sync() waits for
                     } else {
@@ -2856,9 +2906,16 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             }
             staged_guard.armed = false;  // the commit thread settles it
         } else {
+            bool staged_now = staged, dump_now = dump_due;
+            if (defer_witness) {
+                build_deferred_witness(ws, number, deferred_block_rlp, ancestors, staged_now, dump_now);
+                staged_guard.armed = staged_now;  // a throw from the commit takes it back out
+            } else {
+                clear_deferred_witness();
+            }
             const auto r = commit_now(ws, number);
             staged_guard.armed = false;
-            const auto settled = settle_witness(number, staged, dump_due, r.has_value());
+            const auto settled = settle_witness(number, staged_now, dump_now, r.has_value());
             if (!r) {
                 refresh_head();
                 out.status = Outcome::Status::kInternalError;

@@ -1520,6 +1520,12 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"acct_fold_parts\":" + std::to_string(out.us.acct_fold_parts) +
                                 ",\"wit_overlap_mode\":" + std::to_string(out.us.wit_overlap_mode) +
                                 ",\"wit_overlap_us\":" + std::to_string(out.us.wit_overlap_us) +
+                                // --witness-defer: "wit_defer" 1 when this block's witness is built after the reply; the
+                                // previous block's deferred assembly: "wit_defer_mode" (0 none, 1 built, 3 failed), its us and bytes.
+                                ",\"wit_defer\":" + std::to_string(out.us.wit_defer) +
+                                ",\"wit_defer_mode\":" + std::to_string(out.us.wit_defer_mode) +
+                                ",\"wit_defer_us\":" + std::to_string(out.us.wit_defer_us) +
+                                ",\"wit_defer_bytes\":" + std::to_string(out.us.wit_defer_bytes) +
                                 ",\"release\":" + std::to_string(out.us.release) +
                                 ",\"stage\":" + std::to_string(out.us.stage) +
                                 ",\"commit\":" + std::to_string(out.us.commit) +

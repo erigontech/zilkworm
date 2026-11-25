@@ -299,6 +299,12 @@ class BlockPipeline {
             //! ancestors), 0 when no helper ran. It is inside the root stretch, not added to any sum: what is left in
             //! "witness" is the node store and the envelope.
             uint32_t wit_overlap_mode{0}, wit_overlap_us{0};
+            //! The witness built after VALID, on the commit thread (Config::witness_defer). wit_defer: 1 when this block's
+            //! witness was deferred, 0 when it was built before the reply. wit_defer_mode, wit_defer_us and wit_defer_bytes
+            //! are the previous block's, read once sync() joined its commit thread, as commit_* are: 0 not deferred, 1 built
+            //! and stored, 3 assembly failed (the block stays VALID -- its root was checked -- and has no witness); what the
+            //! assembly took on that thread; and the witness's size.
+            uint32_t wit_defer{0}, wit_defer_mode{0}, wit_defer_us{0}, wit_defer_bytes{0};
             //! tail: releasing the snapshot; the head and the staged witness; starting the commit thread.
             uint32_t release{0}, stage{0}, commit{0};
             uint32_t probe{0};  //!< the major-fault samples themselves, inside the stretches around them
@@ -726,6 +732,12 @@ class BlockPipeline {
         //! node -- on a helper thread from the end of the serial pass, beside the root check (--witness-overlap): 0 off, 1 on,
         //! 2 alternate: on for the blocks whose number has bit 4 set. The MFBD is the same bytes either way.
         uint8_t witness_overlap{0};
+        //! The witness assembled after VALID instead of before it (--witness-defer): on the thread that commits the block,
+        //! before the commit, from the recorder (which the next block resets only after sync() has joined that thread). It
+        //! is servable once that thread has staged it, a few ms after the reply. A witness that cannot be assembled then
+        //! cannot send the block to the re-run that the pre-reply path takes (the reply has gone): the block has no witness
+        //! and the line says so (wit_defer_mode 3). Not with --witness-overlap, which keeps its own path.
+        bool witness_defer{false};
     };
 
     BlockPipeline(HostDb& db, Config cfg);
@@ -895,6 +907,20 @@ class BlockPipeline {
     struct {
         std::atomic<uint32_t> begin_write{0}, block{0}, txn{0}, shared{0}, flat{0}, after{0}, persist{0}, flush{0};
     } last_commit_phases_;
+    //! The deferred witness of the last block (Outcome::Micros::wit_defer_*), the same hand-over as last_commit_phases_.
+    struct {
+        std::atomic<uint32_t> mode{0}, us{0}, bytes{0};
+    } last_wit_defer_;
+    //! Assembles a deferred witness on the thread that commits `number` (Config::witness_defer) and stages it (or puts it
+    //! in `ws` without a witness store), setting `staged` and `dump_due` as the pre-reply path would have.
+    void build_deferred_witness(BlockWriteSet& ws, uint64_t number, const Bytes& block_rlp,
+                                const std::vector<BlockHeader>& ancestors, bool& staged, bool& dump_due);
+    //! A block whose witness was not deferred hands over zeros, so the next line does not repeat an older block's.
+    void clear_deferred_witness() noexcept {
+        last_wit_defer_.mode.store(0, std::memory_order_relaxed);
+        last_wit_defer_.us.store(0, std::memory_order_relaxed);
+        last_wit_defer_.bytes.store(0, std::memory_order_relaxed);
+    }
     //! The write-coalescing meter's tables. Written by the thread that commits, after a commit has landed; read by
     //! execute() once it has joined that thread (the report is also under a lock of its own).
     WriteCoalescingMeter coalesce_;

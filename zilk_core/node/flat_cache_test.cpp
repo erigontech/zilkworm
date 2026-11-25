@@ -2363,6 +2363,7 @@ struct TxRig {
     silkworm::ChainConfig chain = test_chain();
     std::unique_ptr<TxPool> pool;  // before the pipeline: the pipeline's pool thread uses it
     std::unique_ptr<BlockPipeline> pipe;
+    bool async{false};  //!< Config::async_commit: the block lands (and a deferred witness is staged) once sync() has run
 
     //! `respec_mode`: Config::respec_mode (0 off, 1 on, 2 alternate); `reuse_mode`: 2 apply, 1 shadow.
     //! `acct_fold`, `overlap`: Config::parallel_account_fold and Config::witness_overlap (0 off, 1 on, 2 alternate); the account
@@ -2371,8 +2372,8 @@ struct TxRig {
           uint32_t fallback_every = 0, uint8_t respec_mode = 0, uint8_t reuse_mode = 2, bool respec_chain = true,
           uint32_t respec_delay_us = 0, SpecSchedule sched = BlockPipeline::Config{}.spec_schedule,
           uint8_t acct_fold = BlockPipeline::Config{}.parallel_account_fold, uint8_t overlap = BlockPipeline::Config{}.witness_overlap,
-          uint8_t respec_rounds = 2)
-        : tmp{tag} {
+          uint8_t respec_rounds = 2, uint8_t witness_defer = 0)
+        : tmp{tag}, async{witness_defer == 2} {
         db = tmp.open();
         auto ws = make_ws(1, evmc::bytes32{}, evmc::bytes32{});
         ws.header = base_header();
@@ -2408,6 +2409,9 @@ struct TxRig {
         pc.parallel_account_fold = acct_fold;
         pc.account_fold_min_updates = 0;
         pc.witness_overlap = overlap;
+        // --witness-defer: 1 with the commit on the engine thread, 2 with the node's own background commit.
+        pc.witness_defer = witness_defer != 0;
+        if (witness_defer == 2) pc.async_commit = true;
         pc.reuse_fallback_every = fallback_every;
         pc.key_prefetch_threads = key_prefetch ? 2 : 0;
         pc.flat_cache_bytes = flat_bytes;
@@ -2467,10 +2471,10 @@ struct TxPair {
     TxPair(size_t flat_bytes, bool key_prefetch, bool with_pool, uint32_t cached_fallback_every = 0, uint8_t respec_mode = 0,
            uint8_t reuse_mode = 2, bool respec_chain = true, uint32_t respec_delay_us = 0,
            SpecSchedule sched = BlockPipeline::Config{}.spec_schedule, uint8_t acct_fold = BlockPipeline::Config{}.parallel_account_fold,
-           uint8_t overlap = BlockPipeline::Config{}.witness_overlap, uint8_t respec_rounds = 2)
+           uint8_t overlap = BlockPipeline::Config{}.witness_overlap, uint8_t respec_rounds = 2, uint8_t witness_defer = 0)
         : plain{"tx_plain", 0, key_prefetch, with_pool, /*node_cache=*/false, /*serial_meter=*/false, 0, 0, 2, true, 0, sched},
           cached{"tx_cached", flat_bytes, key_prefetch, with_pool, /*node_cache=*/true, /*serial_meter=*/true, cached_fallback_every,
-                 respec_mode, reuse_mode, respec_chain, respec_delay_us, sched, acct_fold, overlap, respec_rounds} {
+                 respec_mode, reuse_mode, respec_chain, respec_delay_us, sched, acct_fold, overlap, respec_rounds, witness_defer} {
         for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
         for (const auto& s : signers) universe.push_back(s.address);
         for (uint64_t i = 0; i < 12; ++i) {
@@ -2523,9 +2527,10 @@ struct TxPair {
         const auto b = cached.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
         INFO("block " << number + 1 << ": " << b.validation_error);
         REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+        if (cached.async) REQUIRE(cached.pipe->sync());
         ++number;
         CHECK(b.state_root == a.state_root);
-        CHECK(b.witness_bytes == a.witness_bytes);
+        if (b.us.wit_defer == 0) CHECK(b.witness_bytes == a.witness_bytes);
         CHECK(cached.witness(number) == plain.witness(number));
         CHECK_FALSE(cached.witness(number).empty());
         CHECK(cached.state(universe) == plain.state(universe));
@@ -3233,14 +3238,17 @@ TEST_CASE("The VALID line carries the account fold's and the witness overlap's f
     // (block_pipeline.hpp Micros), then the fold's figures, in this order, and before the tail's
     // "release".
     const std::vector<std::string> split{"wit_nodes_us", "wit_chain_us", "wit_wait_us", "wit_tail_us", "cache_evict"};
-    const std::vector<std::string> mine{"acct_fold_mode", "acct_fold_parts", "wit_overlap_mode", "wit_overlap_us"};
+    // Then the deferred witness's (--witness-defer).
+    const std::vector<std::string> mine{"acct_fold_mode", "acct_fold_parts", "wit_overlap_mode", "wit_overlap_us",
+                                        "wit_defer",      "wit_defer_mode",  "wit_defer_us",     "wit_defer_bytes"};
+    const auto n = static_cast<std::ptrdiff_t>(mine.size());
     const auto at = std::find(parts.begin(), parts.end(), "acct_fold_mode");
     REQUIRE(at != parts.end());
-    REQUIRE(parts.end() - at >= 5);
+    REQUIRE(parts.end() - at >= n + 1);
     REQUIRE(at - parts.begin() >= static_cast<std::ptrdiff_t>(split.size()));
-    CHECK(std::vector<std::string>(at, at + 4) == mine);
+    CHECK(std::vector<std::string>(at, at + n) == mine);
     CHECK(std::vector<std::string>(at - static_cast<std::ptrdiff_t>(split.size()), at) == split);
-    CHECK(*(at + 4) == "release");
+    CHECK(*(at + n) == "release");
     for (const auto& k : parts) CHECK(std::count(parts.begin(), parts.end(), k) == 1);
     const auto& p = j["us"]["parts"];
     for (const auto& k : mine) CHECK(p[k].is_number_unsigned());
@@ -3320,4 +3328,28 @@ TEST_CASE("BlockPipeline answers INVALID for a block that names another root wit
     const auto again = rig.pipe->execute(make_tx_block(parent, {}, more, probe.state_root));
     CHECK(again.status == BlockPipeline::Outcome::Status::kValid);
     CHECK(again.us.acct_fold_mode == 1u);
+}
+
+TEST_CASE("BlockPipeline with the witness built after VALID: the same witness, stored once the commit thread has run",
+          "[node][flatcache][pipeline][witness-defer]") {
+    // 1: the commit (and so the assembly) on the engine thread; 2: on the background commit thread, as the node runs it.
+    const uint8_t defer = GENERATE(uint8_t{1}, uint8_t{2});
+    CAPTURE(defer);
+    TxPair pair{kAmple, /*key_prefetch=*/false, /*with_pool=*/false, /*cached_fallback_every=*/0, 0, 2, true, 0,
+                BlockPipeline::Config{}.spec_schedule, 0, 0, 2, defer};
+    std::mt19937_64 rng{11};
+    pair.run(fund_all(pair), {});
+    CHECK(pair.last.us.wit_defer == 1u);
+    CHECK(pair.last.witness_bytes == 0u);  // nothing was assembled before the reply
+    for (int blk = 0; blk < 8; ++blk) {
+        // run() compares the stored witness of every block with the plain pipeline's, which builds it before the reply.
+        pair.run({}, pair.random_txs(rng, 5 + rng() % 8));
+        const auto& us = pair.last.us;
+        INFO("block " << pair.number);
+        CHECK(us.wit_defer == 1u);
+        // 1: this block's own (the commit ran inside execute(), which read the hand-over after it); 2: the previous
+        // block's, joined by this block's sync(). Either way a witness was built.
+        CHECK(us.wit_defer_mode == 1u);
+        CHECK(us.wit_defer_bytes > 0u);
+    }
 }

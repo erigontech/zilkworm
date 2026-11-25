@@ -430,6 +430,13 @@ void usage() {
         "                         same bytes. off (the default); alternate: on for the\n"
         "                         blocks whose number has bit 4 set (wit_overlap_mode,\n"
         "                         wit_overlap_us on the VALID line)\n"
+        "  --witness-defer <on|off>\n"
+        "                         reply VALID once the root and receipts are checked and\n"
+        "                         build the witness after it, on the commit thread; it is\n"
+        "                         servable a few ms after the reply. A witness that fails\n"
+        "                         to assemble then leaves the block without one. off (the\n"
+        "                         default); not with --witness-overlap on (wit_defer,\n"
+        "                         wit_defer_mode/us/bytes on the VALID line)\n"
         "  --prewarm-threads <n>  speculatively execute the block's transactions on\n"
         "                         <n> threads first, to pull its read set into\n"
         "                         memory (default 16; 0 = off)\n"
@@ -651,6 +658,7 @@ int main(int argc, char** argv) {
     unsigned parallel_folds = 0;
     uint8_t parallel_account_fold = 0;  // --parallel-account-fold: 0 off, 1 on, 2 alternate
     uint8_t witness_overlap = 0;        // --witness-overlap: 0 off, 1 on, 2 alternate
+    bool witness_defer = false;         // --witness-defer: the witness built after VALID, on the commit thread
     size_t flat_cache_mb = 0;
     bool key_prefetch_trie = false;
     double exec_start_frac = 1.0;
@@ -749,6 +757,12 @@ int main(int argc, char** argv) {
             else if (v == "on") parallel_account_fold = 1;
             else if (v == "alternate") parallel_account_fold = 2;
             else { std::fprintf(stderr, "--parallel-account-fold: on, off or alternate\n"); return 2; }
+        }
+        else if (a == "--witness-defer") {
+            const std::string v = next("--witness-defer");
+            if (v == "off") witness_defer = false;
+            else if (v == "on") witness_defer = true;
+            else { std::fprintf(stderr, "--witness-defer: on or off\n"); return 2; }
         }
         else if (a == "--witness-overlap") {
             const std::string v = next("--witness-overlap");
@@ -1044,6 +1058,8 @@ int main(int argc, char** argv) {
              "acct_fold_mode 2 on the VALID line");
     }
     if (witness_overlap != 0 && !emit_witness) warn("--witness-overlap has no effect with --no-witness");
+    if (witness_defer && !emit_witness) warn("--witness-defer has no effect with --no-witness");
+    if (witness_defer && witness_overlap == 1) warn("--witness-defer has no effect with --witness-overlap on");
     parallel_folds_setting().store(parallel_folds);
     if (sync_commit && txpool_on) {
         warn("--sync-commit also runs the txpool's sweep (its nonce re-checks read the database) "
@@ -1195,6 +1211,7 @@ int main(int argc, char** argv) {
     pc.serial_meter = serial_meter;
     pc.parallel_account_fold = parallel_account_fold;
     pc.witness_overlap = witness_overlap;
+    pc.witness_defer = witness_defer;
     // Before the pipeline, so that the commit thread (which calls notify) is
     // gone before the saver's worker is joined, and the database outlives both.
     std::optional<DiffSaver> diff_saver;
