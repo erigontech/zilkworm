@@ -25,6 +25,9 @@
 #include <zilk_core/core/crypto/ecdsa_backends.hpp>
 #include <zilk_core/core/crypto/secp256k1n.hpp>
 #include <zilk_core/core/execution/precompile.hpp>
+#include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/rlp/encode.hpp>
+#include <evmone/test/state/authorization.hpp>
 
 namespace silkworm::crypto {
 namespace {
@@ -289,6 +292,76 @@ TEST_CASE("secp256k1 recovery: libsecp256k1 and evmmax agree on random and edge 
             if (rec) REQUIRE(got == *want);
         }
     }
+}
+
+TEST_CASE("EIP-7702 authority recovery: libsecp256k1 and evmmax strict mode agree", "[crypto][secp256k1][eip7702]") {
+    // recover_authority goes through libsecp256k1 on host builds and checks
+    // EIP-2's low s itself; evmmax's strict mode is the reference.
+    Rng rng;
+    const auto check = [](const evmone::state::Authorization& a, const std::array<uint8_t, 32>& signing_hash) {
+        const auto got = evmone::state::recover_authority(a);
+        const auto r = intx::be::store<evmc::bytes32>(a.r);
+        const auto s = intx::be::store<evmc::bytes32>(a.s);
+        const auto want = a.y_parity > 1 ? std::nullopt
+                                         : evmmax::secp256k1::ecrecover(
+                                               std::span<const uint8_t, 32>{signing_hash.data(), 32},
+                                               std::span<const uint8_t, 32>{r.bytes, 32},
+                                               std::span<const uint8_t, 32>{s.bytes, 32}, a.y_parity == 1,
+                                               evmmax::secp256k1::RecoveryMode::strict);
+        REQUIRE(got.has_value() == want.has_value());
+        if (got) REQUIRE(*got == *want);
+        return got.has_value();
+    };
+    // The signing hash: keccak256(0x05 || rlp([chain_id, address, nonce])).
+    const auto signing_hash = [](const evmone::state::Authorization& a) {
+        Bytes rlp_payload;
+        rlp::encode(rlp_payload, a.chain_id);
+        rlp::encode(rlp_payload, ByteView{a.addr.bytes, 20});
+        rlp::encode(rlp_payload, a.nonce);
+        Bytes enc{0x05};
+        rlp::encode_header(enc, {.list = true, .payload_length = rlp_payload.size()});
+        enc += rlp_payload;
+        const auto h = keccak256(enc);
+        std::array<uint8_t, 32> out{};
+        std::memcpy(out.data(), h.bytes, 32);
+        return out;
+    };
+
+    size_t ok = 0;
+    const uint256 s_edges[] = {0, 1, kSecp256k1Halfn - 1, kSecp256k1Halfn, kSecp256k1Halfn + 1, kN - 1, kN, ~uint256{0}};
+    for (int i = 0; i < 500; ++i) {
+        evmone::state::Authorization a;
+        a.chain_id = i % 3 == 0 ? uint256{0} : uint256{1};
+        const auto ab = rng.b32();
+        std::memcpy(a.addr.bytes, ab.data(), 20);
+        a.nonce = rng.g() % 1000;
+        const auto h = signing_hash(a);
+        const Input in = sign(rng.key(), h);
+        a.r = load(in.sig.data());
+        a.s = load(in.sig.data() + 32);
+        a.y_parity = in.parity ? 1 : 0;
+        ok += check(a, h) ? 1u : 0u;            // a valid low-s signature
+        a.s = kN - a.s;                          // the same signature, high s: strict rejects it
+        a.y_parity ^= 1;
+        REQUIRE_FALSE(check(a, h));
+        a.s = kN - a.s;
+        a.y_parity ^= 1;
+        for (const uint8_t yp : {uint8_t{2}, uint8_t{27}}) {  // out-of-range parity
+            auto b = a;
+            b.y_parity = yp;
+            REQUIRE_FALSE(check(b, h));
+        }
+        for (const auto& s : s_edges) {  // s on and around the bounds, with this r
+            auto b = a;
+            b.s = s;
+            check(b, h);
+        }
+        auto b = a;  // random r and s
+        b.r = rng.u256();
+        b.s = rng.u256() % kN;
+        check(b, h);
+    }
+    CHECK(ok == 500);
 }
 
 TEST_CASE("ECRECOVER precompile: same bytes as the evmmax reference", "[crypto][secp256k1][precompile]") {
