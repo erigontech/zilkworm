@@ -45,6 +45,11 @@ set(SILKWORM_CORE_PRIVATE_LIBS
     blst::blst
     nlohmann_json::nlohmann_json
 )
+# Host builds recover secp256k1 signatures with libsecp256k1 (crypto/ecdsa.cpp);
+# the guest builds keep evmone's evmmax and never see the dependency.
+if(ZILK_HOST_EXEC)
+  list(APPEND SILKWORM_CORE_PRIVATE_LIBS secp256k1)
+endif()
 
 silkworm_library(
   silkworm_core

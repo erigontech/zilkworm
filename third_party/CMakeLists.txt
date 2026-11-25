@@ -221,5 +221,46 @@ if(ZILK_HOST_EXEC)
   endif()
 endif()
 
+# ---- libsecp256k1 (host-execution node only) ------------------------------
+# bitcoin-core/secp256k1 with the recovery module. The host build recovers
+# transaction senders and serves ECRECOVER with it (zilk_core/core/crypto/
+# ecdsa.cpp): ~10x faster than evmone's evmmax recovery, which the guest builds
+# keep (they have SP1 syscalls for it and must not acquire this dependency).
+# Built here, before compiler_warnings.cmake, so the C sources keep their own
+# warning set. Only the static library is built; no tests, benchmarks, install
+# or modules the node does not call.
+if(ZILK_HOST_EXEC)
+  include(FetchContent)
+  FetchContent_Declare(
+    secp256k1
+    URL https://github.com/bitcoin-core/secp256k1/archive/refs/tags/v0.8.0.tar.gz
+    URL_HASH SHA256=eb52b0e9239dff7dc26be5f9623567141b8720ec47da29eb3c1e0a660d17c8bb
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    EXCLUDE_FROM_ALL
+    SYSTEM
+  )
+  block()
+    set(BUILD_SHARED_LIBS OFF)
+    set(SECP256K1_INSTALL OFF)
+    set(SECP256K1_ENABLE_MODULE_RECOVERY ON)
+    set(SECP256K1_ENABLE_MODULE_ECDH OFF)
+    set(SECP256K1_ENABLE_MODULE_EXTRAKEYS OFF)
+    set(SECP256K1_ENABLE_MODULE_SCHNORRSIG OFF)
+    set(SECP256K1_ENABLE_MODULE_MUSIG OFF)
+    set(SECP256K1_ENABLE_MODULE_ELLSWIFT OFF)
+    set(SECP256K1_ENABLE_MODULE_SILENTPAYMENTS OFF)
+    set(SECP256K1_BUILD_BENCHMARK OFF)
+    set(SECP256K1_BUILD_TESTS OFF)
+    set(SECP256K1_BUILD_EXHAUSTIVE_TESTS OFF)
+    set(SECP256K1_BUILD_CTIME_TESTS OFF)
+    set(SECP256K1_BUILD_EXAMPLES OFF)
+    # Its configure summary prints at NOTICE level.
+    if(NOT CMAKE_MESSAGE_LOG_LEVEL)
+      set(CMAKE_MESSAGE_LOG_LEVEL WARNING)
+    endif()
+    FetchContent_MakeAvailable(secp256k1)
+  endblock()
+endif()
+
 # EEST MFBD fixtures root. Populated by `make eest-mfbd-build` or by CI's cache + bulk-convert step.
 set(EEST_MFBD_DIR "" CACHE PATH "EEST MFBD fixtures root")

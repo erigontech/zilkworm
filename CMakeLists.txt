@@ -291,7 +291,9 @@ if(BUILD_TESTING)
       zilk_core/node/ancestor_cache_test.cpp
       zilk_core/node/reaper_test.cpp
       # Not a node test, but ReuseTable and the host backend port exist only in this configuration.
-      zilk_core/core/execution/reuse_test.cpp)
+      zilk_core/core/execution/reuse_test.cpp
+      # libsecp256k1 against evmmax: the host build's recovery backend exists only here.
+      zilk_core/core/crypto/ecdsa_test.cpp)
   endif()
   # addr_hash_orphan_test drives StateTransition::run (silkworm_dev). ld64 resolves the
   # silkworm_core<->types_zz archive cycle globally; --start-group is GNU-ld-only.
@@ -301,7 +303,8 @@ if(BUILD_TESTING)
     set(ZILK_TEST_LIBS -Wl,--start-group silkworm_dev silkworm_core silkworm_types_zz -Wl,--end-group)
   endif()
   if(ZILK_HOST_EXEC)
-    list(APPEND ZILK_TEST_LIBS zilk_node)
+    # secp256k1: ecdsa_test signs with it to make its inputs.
+    list(APPEND ZILK_TEST_LIBS zilk_node secp256k1)
   endif()
   # kzg_pairing_test builds proofs and its reference pairing with blst.
   target_link_libraries(zilkworm.tests PRIVATE ${ZILK_TEST_LIBS} blst::blst Catch2::Catch2WithMain)
