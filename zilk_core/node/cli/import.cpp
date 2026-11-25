@@ -31,14 +31,17 @@ void usage() {
         "  --tmp <dir>            sort spill directory (default <db>.tmp)\n"
         "  --sort-buffer-mb <n>   per sorter; FOUR are live at once (default 1024)\n"
         "  --require-proofs       refuse a checkpoint whose ranges carry no proofs\n"
-        "  --extent-dir <dir>     checkpoint only: also build the account trie's extent\n"
+        "  --extent-dir <dir>     checkpoint: also build the account trie's extent\n"
         "                         region there (as z6m_dbcopy --extent-dir does); the\n"
         "                         store must then be opened with --extent-dir\n"
         "  --extent-k <n>         the depth the region starts at (default 5)\n"
         "  --import-threads <n>   checkpoint only: threads that check the storage ranges\n"
         "                         beside the one that writes (default 0: half the cores, <= 8)\n"
         "  --page-size <n>        mdbx page size, fixed at creation (default 4096)\n"
-        "  --unwind-to <block>    roll the database back to <block> and exit\n"
+        "  --unwind-to <block>    roll the database back to <block> and exit. A store\n"
+        "                         z6m_node runs with --extent-dir / --stub-storage-leaves\n"
+        "                         is unwound with the same two flags\n"
+        "  --stub-storage-leaves  --unwind-to only: the store keeps storage leaves as stubs\n"
         "\n"
         "Rebuilds every trie from flat state and refuses the import unless the\n"
         "computed state root equals the one the dump claims. A checkpoint's ranges\n"
@@ -57,6 +60,7 @@ int main(int argc, char** argv) {
     unsigned extent_k = 5;
     unsigned import_threads = 0;
     bool require_proofs = false;
+    bool stub_storage_leaves = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> std::string {
@@ -75,6 +79,7 @@ int main(int argc, char** argv) {
         else if (a == "--page-size") page_size = std::stoul(next("--page-size"));
         else if (a == "--unwind-to") unwind_to = std::stoull(next("--unwind-to"));
         else if (a == "--require-proofs") require_proofs = true;
+        else if (a == "--stub-storage-leaves") stub_storage_leaves = true;
         else if (a == "--extent-dir") extent_dir = next("--extent-dir");
         else if (a == "--extent-k") extent_k = static_cast<unsigned>(std::stoul(next("--extent-k")));
         else if (a == "--import-threads") import_threads = static_cast<unsigned>(std::stoul(next("--import-threads")));
@@ -85,7 +90,8 @@ int main(int argc, char** argv) {
     if (db_path.empty()) { usage(); return 2; }
     if (prefix.empty() && !checkpoint && unwind_to == 0) { usage(); return 2; }
     if ((!prefix.empty() + !checkpoint_file.empty() + !checkpoint_dir.empty()) > 1) { usage(); return 2; }
-    if (!extent_dir.empty() && (!checkpoint || extent_k == 0 || extent_k > 6)) { usage(); return 2; }
+    if (!extent_dir.empty() && (!(checkpoint || unwind_to != 0) || extent_k == 0 || extent_k > 6)) { usage(); return 2; }
+    if (stub_storage_leaves && unwind_to == 0) { usage(); return 2; }
     if (tmp.empty()) tmp = db_path + ".tmp";
 
     HostDb::Options dbo{};
@@ -93,6 +99,12 @@ int main(int argc, char** argv) {
     // A checkpoint carries every slot's preimage, so the store it builds
     // holds its storage leaves as stubs (impl/18 §18.5).
     if (checkpoint) dbo.stub_storage_leaves = true;
+    // An unwind opens the store as the node does: with its extent region (the
+    // undo journal's trie rows for it are written there) and its storage stubs.
+    if (unwind_to != 0) {
+        dbo.extent_dir = extent_dir;
+        dbo.stub_storage_leaves = stub_storage_leaves;
+    }
     // The store is opened WITHOUT a region even when one is asked for: the
     // importer builds it in bulk on the side (checkpoint.hpp, ImportOptions::
     // extent_dir) and stamps the meta last; HostDb's own route would write
