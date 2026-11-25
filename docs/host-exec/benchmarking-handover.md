@@ -28,17 +28,16 @@ The sub-20 ms work ([sub20-newpayload.md](sub20-newpayload.md)) moves from the l
   | 2 | libsecp256k1 | 56.1 |
   | 3 | one prefetch thread (rejected) | 65.1 |
   | 4 | shared code cache off | 63.8 |
+  | 5 | `--witness-defer on` (94 blocks) | 53.6 (p50 42) |
 
-  Rows 5–7 were running at handover:
-  - 5: `--witness-defer`;
-  - 6: + jemalloc;
-  - 7: + `--prefetch-skip-warmed`.
-
-  Their results go into the loop table in sub20-newpayload.md.
+  The laptop loop was stopped after row 5: jemalloc and `--prefetch-skip-warmed` are not measured yet.
 
 ## The live loop
 
-One change per iteration, measured over 300 live mainnet blocks, after a restart and a 10-minute settle.
+One change per iteration, measured over 300 live mainnet blocks, after a restart and a 10-minute settle: an hour per
+iteration, because a block comes every 12 s. That is too slow for small effects. **Next: a same-blocks replay A/B**
+(a fixed range of stored payloads fed through `engine_newPayload` against one store snapshot, with and without the
+change, compared block by block), which answers in minutes. The live loop then only confirms a change in production.
 
 ### Tools (`tools/loop/`)
 

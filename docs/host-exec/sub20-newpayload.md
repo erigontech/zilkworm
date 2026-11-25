@@ -187,7 +187,8 @@ proven itself here.
 | 2 | + libsecp256k1 (B1) | 56.1 mean / 51 p50 / 91 p90 (prewarm 15.6, exec 16.5, root 7.4, wit 7.5, senders 0.2, pf 4.0); majflt 1,372 (spec 935) | 300 blocks 26492837–26493136; senders 2,232 → 669 us. Most of the rest of the gain is fewer faults as the cache warmed, so not a clean A/B |
 | 3 | `--prefetch-threads 1` (E2) | 65.1 mean / 54 p50 / 120 p90 (prefetch 2.4, **root 14.7**, fold faults 150 vs 20); rejected | 300 blocks 26493197–26493496, busier (393 txs). The prefetch is what loads the fold's trie paths: without it the root check reads them from disk. Keep 16 threads; cut the re-walk instead (B2) |
 | 4 | `--shared-code-cache` off (new baseline; 16 prefetch threads) | 63.8 mean / 54 p50 / 115 p90 (prewarm 18.6, exec 19.4, root 9.0, wit 7.6, pf 3.9); majflt 1,689 (spec 1,252) | 300 blocks 26493554–26493853, 318 txs. Same binary and flags as row 2 but for a flag that does not change speed: the 7.7 ms gap is window-to-window variance (more txs, 23 % more faults) |
-| 5–7 | `--witness-defer on`; + jemalloc; + `--prefetch-skip-warmed on` | running at handover | see [benchmarking-handover.md](benchmarking-handover.md) |
+| 5 | + `--witness-defer on` (B8) | 53.6 mean / 42 p50 / 94 p90 (prewarm 20.8, exec 17.6, root 7.5, **wit 0.0**, pf 3.3); majflt 1,522 | 94 blocks 26493908–26494001 (stopped early: the witness stage is gone from the first block; built 4–22 ms after the reply on the commit thread, 0 failures) |
+| 6–7 | + jemalloc; + `--prefetch-skip-warmed on` | not run: the laptop loop stopped 2026-11-25 18:35 UTC | to be measured on nuc-t with a same-blocks replay A/B ([benchmarking-handover.md](benchmarking-handover.md)) |
 
 ### Micro-steps after iteration 2 (laptop, us counters, mean per block)
 
