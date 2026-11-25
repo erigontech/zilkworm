@@ -1593,7 +1593,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // before two threads can reach the same transaction.
         if (block.transactions.size() >= 2) {
             const unsigned nthreads = std::min<unsigned>(
-                pool_threads_->size(), std::min<unsigned>(16u, static_cast<unsigned>(block.transactions.size())));
+                pool_threads_->size(), std::min<unsigned>(24u, static_cast<unsigned>(block.transactions.size())));
             std::atomic<size_t> next{0};
             pool_threads_->parallel_for(nthreads, [&](unsigned) {
                 for (;;) {
