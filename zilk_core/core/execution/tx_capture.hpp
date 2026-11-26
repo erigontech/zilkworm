@@ -340,6 +340,8 @@ class ReuseTable {
         //! did (a witness gap); also counted in `mismatch`
         uint32_t read_mismatch{0};
         uint32_t applied{0};   //!< apply: executed by applying the capture
+        uint32_t missing{0};   //!< executed for lack of a capture: none was in the table when the serial pass got there
+                               //!< (a chain left out or lost, a worker that failed, or one no worker had begun)
         //! Round two (enable_round_two). A transaction with a second capture has it checked first; if it fails, the first
         //! capture goes through the check as it always did, so `ready`, `valid` and `conflict` keep their meaning
         //! (valid + conflict = ready: a transaction is valid if either of its captures held) and so does `applied`.

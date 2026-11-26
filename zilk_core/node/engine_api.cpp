@@ -1486,6 +1486,16 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"spec_left_out\":" + std::to_string(out.us.spec_left_out) +
                                 ",\"spec_t50_us\":" + std::to_string(out.us.spec_t50_us) +
                                 ",\"spec_t90_us\":" + std::to_string(out.us.spec_t90_us) +
+                                // What the pass had to work through and where its tail comes from (Micros::spec_max_*,
+                                // spec_straggler_ms, spec_last_index), then what the serial pass missed and what it waited
+                                // for a capture that was still being made (--spec-race).
+                                ",\"spec_max_chain_txs\":" + std::to_string(out.us.spec_max_chain_txs) +
+                                ",\"spec_max_chain_gas\":" + std::to_string(out.us.spec_max_chain_gas) +
+                                ",\"spec_max_tx_gas\":" + std::to_string(out.us.spec_max_tx_gas) +
+                                ",\"spec_straggler_ms\":" + std::to_string(out.us.spec_straggler_ms) +
+                                ",\"spec_last_index\":" + std::to_string(out.us.spec_last_index) +
+                                ",\"spec_exec_missing\":" + std::to_string(out.us.spec_exec_missing) +
+                                ",\"spec_await1_us\":" + std::to_string(out.us.spec_await1_us) +
                                 ",\"db_account\":" + std::to_string(out.us.db_account) +
                                 ",\"db_slot\":" + std::to_string(out.us.db_slot) +
                                 ",\"db_code\":" + std::to_string(out.us.db_code) +

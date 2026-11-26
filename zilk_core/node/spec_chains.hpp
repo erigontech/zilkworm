@@ -105,6 +105,10 @@ class SpecChains {
                 over_cap_.push_back(c);  // left out as a whole: no worker could take it
             } else {
                 chains_.push_back(c);
+                // The heaviest chain claimed sets how long the pass can take (the straggler's bound): kept for the
+                // VALID line (Micros::spec_max_chain_*), beside the tail figures that say when it was over.
+                if (c.size() > max_chain_txs_) max_chain_txs_ = c.size();
+                if (c.gas > max_chain_gas_) max_chain_gas_ = c.gas;
             }
         }
         entries_.clear();
@@ -128,6 +132,10 @@ class SpecChains {
     //! The chains a worker may take (their sum is within the cap), in claim order; their transactions.
     size_t claimable_chains() const noexcept { return chains_.size(); }
     size_t claimable_txs() const noexcept { return claimable_txs_; }
+    //! The heaviest chain a worker can take: the most transactions in one, and the sum of its gas limits. The chains over
+    //! the cap are not among them (no worker could take one, so none of it sets the pass's tail).
+    size_t max_chain_txs() const noexcept { return max_chain_txs_; }
+    uint64_t max_chain_gas() const noexcept { return max_chain_gas_; }
     //! The chains whose own sum exceeds the cap: left out as a whole, before any worker starts.
     size_t over_cap_chains() const noexcept { return over_cap_.size(); }
     size_t over_cap_txs() const noexcept { return over_cap_txs_; }
@@ -216,6 +224,8 @@ class SpecChains {
     std::vector<Chain> over_cap_;  // beyond it
     size_t built_{0};
     size_t claimable_txs_{0}, over_cap_txs_{0};
+    size_t max_chain_txs_{0};       //!< the most transactions in one claimable chain
+    uint64_t max_chain_gas_{0};     //!< ...and the greatest sum of gas limits one carries
     std::unique_ptr<std::atomic<uint8_t>[]> taken_;  // one flag per entry of chains_
     std::atomic<size_t> cursor_{0};                    // every chain below it is taken
 };

@@ -1674,9 +1674,11 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
                                           "reset",          "state",              "spec_setup",         "launch",
                                           "spec_wait",      "spec_sched",         "spec_chains",        "spec_busy_ms",
                                           "spec_last_ms",   "spec_left_out",      "spec_t50_us",        "spec_t90_us",
-                                          "db_account",     "db_slot",            "db_code",            "pf_join",
-                                          "pf_jobs",        "pf_warm",            "pf_skip",            "wit_encode",
-                                          "wit_assemble"};
+                                          "spec_max_chain_txs", "spec_max_chain_gas", "spec_max_tx_gas",
+                                          "spec_straggler_ms",  "spec_last_index",    "spec_exec_missing",
+                                          "spec_await1_us", "db_account",         "db_slot",            "db_code",
+                                          "pf_join",        "pf_jobs",            "pf_warm",            "pf_skip",
+                                          "wit_encode",     "wit_assemble"};
     REQUIRE(parts.size() >= before.size() + 11);
     CHECK(std::vector<std::string>(parts.begin(), parts.begin() + static_cast<std::ptrdiff_t>(before.size())) == before);
     // ...and, new after "wit_assemble" and before the fold's figures (flat_cache_test.cpp), the

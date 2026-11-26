@@ -207,6 +207,17 @@ class BlockPipeline {
             //! capture, from where spec_last_ms is counted; 0 when none were speculated. The shape of the pass's tail: how
             //! much an early start of the serial pass could take off it (docs/host-exec/sub20-newpayload.md).
             uint32_t spec_t50_us{0}, spec_t90_us{0};
+            //! What the pass had to work through, and where its tail comes from. spec_max_chain_txs and spec_max_chain_gas:
+            //! the heaviest chain a worker could take (the most transactions in one, and the sum of its gas limits); a chain
+            //! of many small transactions is claimed late and run back to back, and its gas says what its time is bounded
+            //! by. spec_max_tx_gas: the heaviest single transaction any worker ran. spec_straggler_ms: the busiest
+            //! worker's own time inside its transactions -- the wall time the barrier waits for when one of them is slow.
+            //! spec_last_index: the index of the last transaction any worker published (the tail is often the block's last
+            //! transactions when it is not). spec_exec_missing: transactions the serial pass executed because no capture
+            //! was in the table when it got there. spec_await1_us: of the serial pass's time, what it spent waiting for a
+            //! capture that was still being made (--spec-race); 0 until a mode has it wait.
+            uint32_t spec_max_chain_txs{0}, spec_max_chain_gas{0}, spec_max_tx_gas{0}, spec_straggler_ms{0};
+            uint32_t spec_last_index{0}, spec_exec_missing{0}, spec_await1_us{0};
             //! exec: waiting on database reads (DirectState dedups, so only the keys the serial pass fetched).
             uint32_t db_account{0}, db_slot{0}, db_code{0};
             //! prefetch: joining the launcher; building the job list (a keccak per account and slot); warming it.

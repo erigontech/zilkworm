@@ -1547,6 +1547,16 @@ TEST_CASE("BlockPipeline: with one heavy sender, many light ones and every cold 
             CHECK(outs[k].us.spec_last_ms <= (outs[k].us.spec_wait + 500) / 1000);
             CHECK(outs[k].us.spec_last_ms >= 50);
             CHECK(rigs.rigs[k]->probe->cold_reads.load() > kHeavyTxs);
+            // The tail is the heavy chain, and the figures say so: the heaviest chain a worker could take is its
+            // kHeavyTxs transactions of 21,000 gas limits, no transaction is heavier, the busiest worker spent the
+            // chain's time inside its transactions, and the last transaction published is the block's last.
+            CHECK(outs[k].us.spec_max_chain_txs == kHeavyTxs);
+            CHECK(outs[k].us.spec_max_chain_gas == kHeavyTxs * 21'000);
+            CHECK(outs[k].us.spec_max_tx_gas == 21'000);
+            CHECK(outs[k].us.spec_straggler_ms >= 50);
+            CHECK(outs[k].us.spec_last_index == txs.size() - 1);
+            // The barrier waits for every worker, so the pass found a capture for each transaction.
+            CHECK(outs[k].us.spec_exec_missing == 0);
         }
     }
     auto median = [](std::vector<uint32_t> v) {

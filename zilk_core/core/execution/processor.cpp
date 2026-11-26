@@ -674,6 +674,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             }
         }
         if (!done) {
+            if (reuse_ != nullptr && spec == nullptr) ++reuse_->stats.missing;  // no capture to try: the pass runs the transaction itself
             if (reuse_ != nullptr && (reuse_->round_three() || (spec != nullptr && reuse_->wants_fed(tx_index)))) {
                 // The transactions that read from this one are waiting for what it does (they run on its result, not on what its
                 // first capture said it would do): record it, and tell the version map. With the third round on, every

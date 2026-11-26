@@ -512,6 +512,7 @@ struct alignas(64) SpecSlot {
     std::chrono::steady_clock::time_point end{};  //!< when it finished its last run; unset for a thread that ran no transaction
     std::chrono::nanoseconds busy{};              //!< the time inside the runs it was given (a run: a chain, or the bucket)
     uint32_t txs{0};                              //!< transactions it ran
+    uint64_t max_tx_gas{0};                       //!< the heaviest gas limit among them
 };
 
 //! Early reads of the flat state a block is certain to touch, on dedicated
@@ -1642,6 +1643,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         size_t spec_total = 0;
         // When half and nine tenths of the speculated transactions had published their capture (steady_clock ns; 0 never).
         std::atomic<int64_t> spec_t50_ns{0}, spec_t90_ns{0};
+        // The index of the last transaction any worker published, for the tail's place in the block (Micros::spec_last_index).
+        std::atomic<size_t> spec_last_index{0};
         std::atomic<size_t> spec_warmed{0};
         // Set when the block is answered without the rest of the speculation:
         // the workers stop at their next transaction.
@@ -2003,6 +2006,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                                     }
                                 }
                                 ++sslot.txs;
+                                if (block.transactions[i].gas_limit > sslot.max_tx_gas) sslot.max_tx_gas = block.transactions[i].gas_limit;
+                                // The last transaction any worker published: an atomic max, the workers racing (the idiom
+                                // of warm_peak below is the same).
+                                for (size_t cur = spec_last_index.load(std::memory_order_relaxed);
+                                     i > cur && !spec_last_index.compare_exchange_weak(cur, i, std::memory_order_relaxed);) {
+                                }
                                 unpublished = shared_warm;
                             }
                             sslot.end = clock::now();
@@ -2181,6 +2190,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.reuse_mismatch = rs.mismatch;
             out.reuse_applied = rs.applied;
             out.reuse_wait_ms = static_cast<uint32_t>(reuse_table->waited_us / 1000);
+            out.us.spec_exec_missing = reuse_table->stats.missing;
             out.reuse_first_mismatch = rs.first_mismatch;
             out.us.ser = serial_figures(reuse_table->ser);
             out.us.ser.mark_ns = serial_mark_ns_;
@@ -2417,10 +2427,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             // The pass's schedule and how it went (Micros::spec_*). Each worker wrote its own slot and has been joined; the
             // chains' flags are read once the last of them has stopped claiming.
             std::chrono::nanoseconds busy{};
+            std::chrono::nanoseconds straggler{};
+            uint64_t max_tx_gas = 0;
             clock::time_point last{};
             for (const SpecSlot& sl : spec_slots) {
                 busy += sl.busy;
+                if (sl.busy > straggler) straggler = sl.busy;
                 if (sl.txs > 0 && sl.end > last) last = sl.end;
+                if (sl.max_tx_gas > max_tx_gas) max_tx_gas = sl.max_tx_gas;
             }
             auto saturate = [](uint64_t v) { return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX)); };
             auto ms = [&](std::chrono::nanoseconds d) {  // rounded to the nearest millisecond
@@ -2433,6 +2447,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             u.spec_busy_ms = ms(busy);
             u.spec_last_ms = last == clock::time_point{} ? 0u : ms(last - t_launch1);
             u.spec_left_out = saturate(by_chains ? spec_chains->left_out_chains() : spec_left_out);
+            u.spec_max_chain_txs = saturate(spec_chains->max_chain_txs());
+            u.spec_max_chain_gas = saturate(spec_chains->max_chain_gas());
+            u.spec_max_tx_gas = saturate(max_tx_gas);
+            u.spec_straggler_ms = ms(straggler);
+            u.spec_last_index = saturate(spec_last_index.load(std::memory_order_relaxed));
             auto since_launch = [&](const std::atomic<int64_t>& ns) -> uint32_t {
                 const int64_t v = ns.load(std::memory_order_relaxed);
                 const int64_t t1 = t_launch1.time_since_epoch().count();
