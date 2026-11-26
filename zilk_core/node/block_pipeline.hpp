@@ -677,6 +677,18 @@ class BlockPipeline {
         //! each capture as the workers publish it, instead of waiting for
         //! every worker first.
         bool pipeline_walk{false};
+        //! With reuse on (--reuse-speculation on): release the serial pass at the barrier's cap (exec_start_cap_ms,
+        //! 4 ms when it is unset) instead of waiting for every worker, and let it run beside the workers still
+        //! going: it takes each capture as it is published, waits -- at most spec_race_wait_us, and
+        //! spec_race_budget_us in all for a block -- for one that is still being made (ReuseTable::capture_for_serial),
+        //! and executes what no worker has begun. What the workers go on to publish behind it is never read. The
+        //! re-speculation plans on the captures that have published; the runs it starts for the rest are wasted,
+        //! never wrong. Off with pipeline_walk, which already starts the pass at once and waits for every capture.
+        bool spec_race{false};
+        //! The longest the serial pass waits for one capture that a worker is making (microseconds), and at most
+        //! spec_race_budget_us in all for a block, then it executes the transaction itself.
+        uint32_t spec_race_wait_us{2000};
+        uint32_t spec_race_budget_us{6000};
         //! With reuse on: every account's balance and nonce are rebased as
         //! deltas unless the transaction observed them (evmone reports which
         //! balances it read); off: only the block beneficiary's.

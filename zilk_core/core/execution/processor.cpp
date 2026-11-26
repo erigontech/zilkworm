@@ -593,7 +593,11 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
 #ifdef HOST_EXEC
         lap.mark(SerialStats::kValidate);
         access_index_ = static_cast<uint32_t>(tx_index) + 1;
+        // --spec-race: a capture a worker is still making is waited for (within bounds), one nobody has
+        // begun is taken as absent: the pass executes the transaction itself.
         TxCapture* spec = reuse_ == nullptr ? nullptr
+                          : reuse_->race
+                              ? reuse_->capture_for_serial(tx_index, std::chrono::microseconds(reuse_->race_limit_us))
                           : reuse_->pipelined ? reuse_->await(tx_index, std::chrono::milliseconds(50))
                                               : reuse_->ready(tx_index);
         lap.mark(SerialStats::kWait);

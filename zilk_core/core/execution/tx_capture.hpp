@@ -375,14 +375,28 @@ class ReuseTable {
     //! Before the workers start: transaction i will be speculated, so the
     //! serial pass may wait for it (await).
     void queue(size_t i) noexcept { ready_[i].store(kQueued, std::memory_order_relaxed); }
-    //! A worker that will not run i after all (it failed or stopped).
+    //! A worker that will not run i after all (it failed or stopped). One it had begun (start) is cleared too, so that
+    //! the mark it leaves behind cannot be waited for.
     void unqueue(size_t i) noexcept {
         uint8_t q = kQueued;
-        ready_[i].compare_exchange_strong(q, kNone, std::memory_order_release);
+        if (!ready_[i].compare_exchange_strong(q, kNone, std::memory_order_release)) {
+            q = kRunning;
+            ready_[i].compare_exchange_strong(q, kNone, std::memory_order_release);
+        }
     }
 
     //! Worker side: the capture to fill for transaction i, then publish(i).
     TxCapture& slot(size_t i) noexcept { return caps_[i]; }
+    //! Worker side, with the race: transaction i is in flight, so the serial pass may wait for its capture
+    //! (capture_for_serial) where one that no worker has begun it executes itself. Only the worker that runs i calls
+    //! it (a chain is one worker's, a bucket one worker's); false would mean it was given back under it, which no
+    //! worker does while it runs. Without the race nothing is marked: the pass finds the captures published, or
+    //! waits for them queued (await), as it did.
+    bool start(size_t i) noexcept {
+        if (!race) return false;
+        uint8_t q = kQueued;
+        return ready_[i].compare_exchange_strong(q, kRunning, std::memory_order_acq_rel);
+    }
     void publish(size_t i) noexcept { ready_[i].store(kPublished, std::memory_order_release); }
 
     //! Serial side: the capture for transaction i if a worker has published it.
@@ -405,6 +419,34 @@ class ReuseTable {
                 if (std::chrono::steady_clock::now() - t0 > limit) break;
             }
             waited_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count());
+        }
+        return s == kPublished ? &caps_[i] : nullptr;
+    }
+    //! Serial side, with the race: the capture for transaction i, waited for only while a worker is still making it.
+    //! Published: the capture. A worker has it in hand (kRunning): waited for -- at most `limit`, and at most
+    //! `race_budget_us` in all for the block, so that a worker that is behind cannot stall it; what is left of a run
+    //! that has begun is never more than the execution it saves. One that no worker has begun (kQueued) is not: the
+    //! pass would only wait for a thread to begin what it can do itself, so it executes the transaction, and the
+    //! worker goes on to the transactions after it -- a capture published after the pass has passed i is never read.
+    //! nullptr: none, now or ever.
+    TxCapture* capture_for_serial(size_t i, std::chrono::microseconds limit) noexcept {
+        if (i >= caps_.size()) return nullptr;
+        uint8_t s = ready_[i].load(std::memory_order_acquire);
+        if (s == kPublished) return &caps_[i];
+        if (s != kRunning) return nullptr;
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto left = std::chrono::microseconds{race_budget_us > race_waited_us ? race_budget_us - race_waited_us : 0};
+        const auto bound = std::min(limit, left);
+        if (bound.count() > 0) {
+            unsigned spins = 0;
+            while ((s = ready_[i].load(std::memory_order_acquire)) == kRunning) {
+                if (++spins < 64) continue;
+                spins = 0;
+                std::this_thread::yield();
+                if (std::chrono::steady_clock::now() - t0 > bound) break;
+            }
+            race_waited_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count());
         }
         return s == kPublished ? &caps_[i] : nullptr;
@@ -660,10 +702,21 @@ class ReuseTable {
     uint64_t round_two_budget{6000};
     uint64_t round_two_waited_us{0};   //!< serial side: total time spent in await2 and await3 (the budget they share)
     uint64_t round_three_waited_us{0}; //!< serial side: of that, the time spent in await3
+    //! The race (--spec-race): the serial pass starts at the barrier's cap and runs beside the workers still going,
+    //! taking each transaction's capture while it is published (capture_for_serial) and executing what no worker has
+    //! begun. The longest it waits for one capture that a worker is making, and for all of them in a block
+    //! (microseconds), like the second captures' bounds above.
+    uint64_t race_limit_us{2000};
+    uint64_t race_budget_us{6000};
+    uint64_t race_waited_us{0};  //!< serial side: total time spent in capture_for_serial
 
     //! The serial pass waits on captures (await) instead of finding them all
     //! published before it starts.
     bool pipelined{false};
+    //! With the race (--spec-race): it starts at the barrier's cap instead, and the serial side finds its captures
+    //! with capture_for_serial, which waits for one a worker is making and takes none nobody has begun. The worker
+    //! side marks what it has begun (start).
+    bool race{false};
     //! Every account's balance and nonce are deltas unless observed (see
     //! ExecutionProcessor::capture_holds); off: only the beneficiary's.
     bool general_deltas{false};
@@ -675,7 +728,7 @@ class ReuseTable {
     SerialStats ser;  //!< written by the serial pass only, when `serial_meter` is on
 
   private:
-    static constexpr uint8_t kNone = 0, kQueued = 1, kPublished = 2;
+    static constexpr uint8_t kNone = 0, kQueued = 1, kPublished = 2, kRunning = 3;
     std::vector<TxCapture> caps_;
     std::vector<std::atomic<uint8_t>> ready_;
     std::vector<TxCapture> caps2_;           //!< round two; empty unless enable_round_two() was called

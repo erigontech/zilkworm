@@ -815,6 +815,8 @@ struct RigOptions {
     unsigned workers{4};
     unsigned reuse{2};  //!< 0 off, 1 shadow (validated and compared, never applied), 2 apply
     bool pipelined{false};
+    bool race{false};   //!< Config::spec_race: the serial pass released at the cap, running beside the workers
+    uint8_t respec{0};  //!< Config::respec_mode (0 off, 1 on); its threads default to Config's
     bool witness{true};
     bool ancestor_cache{true};
     bool read_probe{false};  //!< Config::spec_read_probe_for_test is set (to Probe::read)
@@ -847,6 +849,8 @@ struct Rig {
         pc.reuse_mode = static_cast<uint8_t>(o.reuse);
         pc.reuse_general_deltas = true;
         pc.pipeline_walk = o.pipelined;
+        pc.spec_race = o.race;
+        pc.respec_mode = o.respec;
         pc.ancestor_cache = o.ancestor_cache;
         pc.spec_schedule = o.sched;
         pc.spec_run_probe_for_test = [p = probe](size_t i) { p->ran(i); };
@@ -1674,4 +1678,170 @@ TEST_CASE("BlockPipeline: with no reader slot for any worker, or a worker that f
         CHECK(next.validation_error == "state root mismatch");
         CHECK(next.reuse_ready == next_txs.size());
     }
+}
+
+TEST_CASE("BlockPipeline: --spec-race releases the serial pass at the cap, and the block it makes is the one the "
+          "waiting pass makes",
+          "[node][spec][pipeline][race]") {
+    // One sender's chain of forty transfers, every first read of a row a cold 1.5 ms: the chain is the pass's
+    // straggler, some sixty milliseconds. Waiting for it, as the control does, holds the serial pass back for all
+    // of it. The race releases the pass at the cap -- 4 ms here, what the flag defaults to when no cap is asked
+    // for -- and it takes the captures as they are published, waits (within its budget) for the one being made,
+    // and runs the rest itself. Whatever it did, the block is the control's: same root, witness, post-state and
+    // header, round after round.
+    Rigs rigs;
+    rigs.add("race_off", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .read_probe = true});
+    rigs.add("race_on", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .race = true, .read_probe = true});
+    const evmc::address heavy = acct(600);
+    std::vector<evmc::address> lights;
+    for (uint64_t n = 601; lights.size() < 8; ++n) lights.push_back(acct(n));
+    std::vector<evmc::address> senders = lights;
+    senders.push_back(heavy);
+    rigs.universe = senders;
+    rigs.fund(senders);
+    for (auto& r : rigs.rigs) r->probe->read_delay_us.store(1500);
+    for (int round = 0; round < 3; ++round) {
+        uint64_t fresh = 20'000 + static_cast<uint64_t>(round) * 200;
+        std::vector<silkworm::Transaction> txs;
+        for (size_t k = 0; k < 40; ++k) txs.push_back(make_tx(heavy, static_cast<uint64_t>(round) * 40 + k, acct(fresh++)));
+        for (const auto& l : lights) {
+            for (size_t k = 0; k < 4; ++k) txs.push_back(make_tx(l, static_cast<uint64_t>(round) * 4 + k, acct(fresh++)));
+        }
+        const auto outs = rigs.run_valid({}, txs);
+        INFO("round " << round << ": control waited " << outs[0].us.spec_wait << " us, raced " << outs[1].us.spec_wait
+                      << " us; the chain ended at " << outs[0].us.spec_last_ms << " ms");
+        // The straggler is real, and the race's pass did not wait for it: it started at the cap, while the control
+        // started when the chain ended (spec_wait is microseconds, spec_last_ms milliseconds).
+        CHECK(outs[0].us.spec_last_ms >= 50);
+        CHECK(outs[1].us.spec_wait < outs[0].us.spec_last_ms * 1000u);
+        CHECK(outs[1].us.spec_wait < outs[1].us.spec_last_ms * 1000u);
+        // Its waits are the budget's, not the chain's: what it spent waiting for captures that were being made
+        // cannot pass the block's 6 ms by more than a yield's overshoot.
+        CHECK(outs[1].us.spec_await1_us <= 10'000);
+        // And the chain was longer than the budget, so the pass ran its tail itself for lack of a capture.
+        CHECK(outs[1].us.spec_exec_missing > 0);
+    }
+}
+
+TEST_CASE("BlockPipeline: --spec-race: a worker that throws mid-transaction leaves nothing for the pass to wait for",
+          "[node][spec][pipeline][race][cancel]") {
+    // A worker marks the transaction it has begun (ReuseTable::start), and the serial pass waits for a capture that
+    // is being made. A mark that outlived its worker would be waited for for the whole limit -- so the mark is
+    // cleared when the worker gives the chain back, which is what a throw at the hook, after the mark, exercises.
+    Rigs rigs;
+    Rig& rig = rigs.add("race_fail", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .race = true});
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 6; ++i) senders.push_back(acct(700 + i));
+    auto funded = senders;
+    funded.push_back(acct(7));
+    rigs.universe = funded;
+    rigs.fund(funded);
+    // Six senders, two transactions each: twelve, the chains {k, k + 6}. Index 8 is the second of {2, 8}.
+    std::vector<silkworm::Transaction> txs;
+    for (size_t k = 0; k < 12; ++k) txs.push_back(make_tx(senders[k % senders.size()], k / senders.size(), acct(7500 + k)));
+    const auto parent = rig.header(rigs.number);
+    const auto probe = rig.run(make_block(parent, {}, txs, evmc::bytes32{}));
+    REQUIRE(probe.validation_error == "state root mismatch");
+    const auto block = make_block(parent, {}, txs, probe.state_root);
+    rig.probe->throw_at.store(8);
+    std::chrono::microseconds took{};
+    const auto out = rig.run(block, &took);
+    rig.probe->throw_at.store(SIZE_MAX);
+    REQUIRE(out.status == Status::kValid);
+    CHECK(rig.probe->threw.load());
+    // Index 8 has no capture and the other eleven do, every one of which holds.
+    CHECK(out.reuse_ready == txs.size() - 1);
+    CHECK(out.reuse_applied == txs.size() - 1);
+    CHECK(out.us.spec_exec_missing == 1);
+    // The pass waited for nothing: the mark the thrower left was gone before it got there. A mark that stayed would
+    // have cost it the limit, 2 ms, for a capture that will never come.
+    CHECK(out.us.spec_await1_us < 1'000);
+    CHECK(took < milliseconds{300});
+    // and the node goes on: the next block (the nonces are on 2 now), with nothing failing, is run in full
+    std::vector<silkworm::Transaction> next_txs;
+    for (size_t k = 0; k < 12; ++k) {
+        next_txs.push_back(make_tx(senders[k % senders.size()], 2 + k / senders.size(), acct(7600 + k)));
+    }
+    const auto next = rig.run(make_block(rig.header(rigs.number + 1), {}, next_txs, evmc::bytes32{}));
+    CHECK(next.validation_error == "state root mismatch");
+    CHECK(next.reuse_ready == next_txs.size());
+}
+
+TEST_CASE("BlockPipeline: --spec-race with the re-speculation plans on what has published, and the block is the one "
+          "the full plan makes",
+          "[node][spec][pipeline][race][respec]") {
+    // The version map is built from the captures that have published when the serial pass is released. With the
+    // race that can be fewer than the workers will publish: the runs the prediction starts for the missing ones
+    // are wasted, never wrong -- every capture is checked against the serial state before it is used, whoever
+    // made it and however late it came. Calls on a shared set of slots make the conflicts the prediction is for;
+    // whatever the map knew, the block is the control's (the same re-speculation without the race), root and
+    // witness and post-state alike.
+    Rigs rigs;
+    rigs.add("plain", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 0, .read_probe = true});
+    rigs.add("respec_off", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .respec = 1, .read_probe = true});
+    rigs.add("respec_race", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .race = true, .respec = 1,
+                             .read_probe = true});
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 8; ++i) senders.push_back(acct(200 + i));
+    const evmc::address contract = silkworm::create_address(senders[0], 0);
+    rigs.universe = senders;
+    rigs.universe.push_back(acct(7));
+    rigs.universe.push_back(contract);
+    rigs.fund(senders);
+    for (auto& r : rigs.rigs) r->probe->read_delay_us.store(300);
+    std::vector<uint64_t> nonces(senders.size(), 0);
+    {
+        // the contract, made by sender 0 in a block that has too few transactions to be speculated
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto creation = [&](const evmc::bytes32& root) {
+            return make_block_using(parent, {create_tx(senders[0], nonces[0])}, {kCreateGas}, root);
+        };
+        const auto probe = rigs.rigs[0]->run(creation(evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        for (auto& r : rigs.rigs) {
+            REQUIRE(r->run(creation(probe.state_root)).status == Status::kValid);
+        }
+        ++nonces[0];
+        ++rigs.number;
+    }
+    std::mt19937_64 rng{11};
+    std::set<uint8_t> set_slots;  // the slots that are 1 by now
+    size_t predicted = 0, run = 0, held = 0;
+    
+    for (int blk = 0; blk < 8; ++blk) {
+        std::vector<silkworm::Transaction> txs;
+        std::vector<uint64_t> used;
+        const size_t n = 16 + rng() % 20;
+        for (size_t i = 0; i < n; ++i) {
+            const size_t s = rng() % senders.size();
+            const auto slot = static_cast<uint8_t>(1 + rng() % 12);
+            txs.push_back(call_tx(senders[s], nonces[s]++, contract, slot));
+            used.push_back(set_slots.insert(slot).second ? kSetGas : kRepeatGas);
+        }
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto probe = rigs.rigs[0]->run(make_block_using(parent, txs, used, evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        const auto block = make_block_using(parent, txs, used, probe.state_root);
+        std::vector<BlockPipeline::Outcome> outs;
+        for (size_t k = 0; k < rigs.rigs.size(); ++k) {
+            outs.push_back(rigs.rigs[k]->run(block));
+            INFO("rig " << k << ", block " << rigs.number + 1 << ": " << n << " calls");
+            REQUIRE(outs.back().status == Status::kValid);
+            if (k == 0) continue;  // plain: it finds the root, the others must make its block
+            CHECK(outs[k].reuse_mismatch == 0);
+            CHECK(outs[k].us.respec.mode == 1);  // the race did not put the re-speculation off
+            CHECK(outs[k].state_root == outs[0].state_root);
+            CHECK(outs[k].witness_bytes == outs[0].witness_bytes);
+            CHECK(rigs.rigs[k]->witness(rigs.number + 1) == rigs.rigs[0]->witness(rigs.number + 1));
+            CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[0]->state(rigs.universe));
+            CHECK(rigs.rigs[k]->header(rigs.number + 1) == rigs.rigs[0]->header(rigs.number + 1));
+        }
+        ++rigs.number;
+        predicted += outs[2].us.respec.predicted;
+        run += outs[2].us.respec.run;
+        held += outs[2].us.respec.held;
+    }
+    INFO("raced: predicted " << predicted << ", second captures made " << run << ", applied or verified " << held);
+    CHECK(predicted > 0);  // the conflicts were real, and the race's plan saw some of them
+    CHECK(held > 0);
 }

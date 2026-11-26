@@ -1690,6 +1690,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             reuse_table.emplace(block.transactions.size(), cfg_.reuse_mode == 2 ? silkworm::ReuseTable::Mode::kApply
                                                                                 : silkworm::ReuseTable::Mode::kShadow);
         }
+        // --spec-race: the barrier releases at the cap and the serial pass runs beside the workers still going,
+        // taking each capture as it is published, waiting (within bounds) for one that is being made, and executing
+        // what no worker has begun. It needs the table; --pipeline-walk already starts the pass at once and waits
+        // for every capture, so with it the race is nothing.
+        const bool spec_race = reuse_table && cfg_.spec_race && !cfg_.pipeline_walk;
         // The speculative workers' trie-path warming (warm_queue.hpp). Before the guard below, so that the workers that
         // reference these are joined before they go.
         bool shared_warm = false;                    // Config::warm_shared, and every worker can run at once
@@ -1808,6 +1813,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             }
             if (reuse_table) {
                 reuse_table->pipelined = cfg_.pipeline_walk;
+                reuse_table->race = spec_race;
+                reuse_table->race_limit_us = cfg_.spec_race_wait_us;
+                reuse_table->race_budget_us = cfg_.spec_race_budget_us;
                 reuse_table->general_deltas = cfg_.reuse_general_deltas;
             }
             // Shared warming has a worker wait for the others to finish publishing, so every worker must be able to
@@ -1991,6 +1999,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                                     publish_new();
                                     unpublished = false;
                                 }
+                                // With the race, the transaction is in flight before anything of it is done -- before
+                                // the probe that stands in for its cost, so that a test's slow transaction is one the
+                                // serial pass waits for, and one a test throws away is one it stops waiting for
+                                // (unqueue clears the mark).
+                                if (reuse_table) reuse_table->start(i);
                                 if (cfg_.spec_run_probe_for_test) cfg_.spec_run_probe_for_test(i);
                                 silkworm::Receipt r;
                                 if (reuse_table) proc.set_capture(&reuse_table->slot(i));
@@ -2069,11 +2082,17 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             // Released when every worker has run (the old barrier), or when
             // enough of the speculated transactions have, or at the cap: the
             // slowest worker's chain no longer sets the start of the serial
-            // pass, which goes on behind the stragglers.
+            // pass, which goes on behind the stragglers. With the race the
+            // cap alone bounds the wait (--exec-start-cap-ms, 4 ms when it is
+            // unset -- the workers' first wave is worth a little of it, no
+            // more): past it the serial pass takes what has published as it
+            // goes and executes what no worker has begun.
+            const uint32_t race_cap_ms = spec_race && cfg_.exec_start_cap_ms == 0 ? 4u : cfg_.exec_start_cap_ms;
             const size_t need = cfg_.exec_start_frac >= 1.0
                                     ? spec_total
                                     : static_cast<size_t>(cfg_.exec_start_frac * static_cast<double>(spec_total) + 0.999);
-            while (!(reuse_table && reuse_table->pipelined) && exec_done.load() < spawned &&
+            while (!(reuse_table && (reuse_table->pipelined || (spec_race && ms_since(t_pre) >= race_cap_ms))) &&
+                   exec_done.load() < spawned &&
                    spec_tx_done.load(std::memory_order_relaxed) < need &&
                    (cfg_.exec_start_cap_ms == 0 || ms_since(t_pre) < cfg_.exec_start_cap_ms)) {
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -2127,10 +2146,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // Re-speculation (respec.hpp): the transactions whose first capture the serial pass would find stale are run again,
         // on threads of their own, against the state the earlier ones are predicted to leave, while the serial pass goes on
         // through the ones before them. It needs every first capture (the workers have all run: exec_start_frac 1.0, no
-        // pipelined walk) and general deltas. The sweep that predicts is on this thread, before the serial pass starts.
+        // pipelined walk; with the race it plans on the ones that have published -- the runs it starts for the rest are
+        // wasted, never wrong) and general deltas. The sweep that predicts is on this thread, before the serial pass starts.
         silkworm::RespecRun* respec = nullptr;
         if (reuse_table && respec_this_block(cfg_, block.header.number)) {
-            const bool all_run = spawned > 0 && exec_done.load() >= spawned;
+            const bool all_run = spawned > 0 && (spec_race || exec_done.load() >= spawned);
             if (respec_pool_ && !reuse_table->pipelined && reuse_table->general_deltas && all_run) {
                 auto& run = held->respec.emplace(*reuse_table, block, cfg_.respec_chain, cfg_.respec_rounds >= 3);
                 reuse_table->round_two_limit = cfg_.respec_wait_limit_us;
@@ -2191,6 +2211,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.reuse_applied = rs.applied;
             out.reuse_wait_ms = static_cast<uint32_t>(reuse_table->waited_us / 1000);
             out.us.spec_exec_missing = reuse_table->stats.missing;
+            out.us.spec_await1_us =
+                static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_waited_us, UINT32_MAX));
             out.reuse_first_mismatch = rs.first_mismatch;
             out.us.ser = serial_figures(reuse_table->ser);
             out.us.ser.mark_ns = serial_mark_ns_;

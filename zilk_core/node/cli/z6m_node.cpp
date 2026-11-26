@@ -534,6 +534,21 @@ void usage() {
         "                         (default 0 = no cap)\n"
         "  --pipeline-walk        with reuse: start the serial pass at once and let\n"
         "                         it wait for each capture (default off)\n"
+        "  --spec-race <on|off>   with --reuse-speculation on: release the serial pass\n"
+        "                         at the cap (--exec-start-cap-ms, 4 ms when unset)\n"
+        "                         and let it run beside the workers still going: it\n"
+        "                         takes each capture as it is published, waits -- at\n"
+        "                         most --spec-race-wait-us, and a budget for the block\n"
+        "                         -- for one that is still being made, and executes\n"
+        "                         what no worker has begun. The re-speculation plans\n"
+        "                         on the captures that have published; the runs it\n"
+        "                         starts for the rest are wasted, never wrong\n"
+        "                         (default off)\n"
+        "  --spec-race-wait-us <n>\n"
+        "                         the most the serial pass waits for one capture that\n"
+        "                         a worker is still making (default 2000), and thrice\n"
+        "                         that in all for a block, then it executes the\n"
+        "                         transaction itself\n"
         "  --pool-nice <n>        nice value (0 to 19) for the shared helper threads\n"
         "                         (default 0 = unchanged)\n"
         "  --engine-cpu <n>       pin the block-executing thread to CPU <n>. That thread\n"
@@ -671,6 +686,8 @@ int main(int argc, char** argv) {
     uint32_t exec_start_cap_ms = 0;
     uint8_t reuse_mode = 0;
     bool pipeline_walk = false;
+    bool spec_race = false;             // --spec-race: the serial pass released at the cap, running beside the workers
+    unsigned spec_race_wait_us = 2000;  // --spec-race-wait-us: its wait for one capture that is being made
     bool reuse_general_deltas = false;
     uint32_t reuse_fallback_every = 0;
     int pool_nice = 0;
@@ -872,6 +889,13 @@ int main(int argc, char** argv) {
         }
         else if (a == "--exec-start-cap-ms") { if (!num("--exec-start-cap-ms", exec_start_cap_ms, 0, kAnyValue)) return 2; }
         else if (a == "--pipeline-walk") pipeline_walk = true;
+        else if (a == "--spec-race") {
+            const std::string v = next("--spec-race");
+            if (v == "on") spec_race = true;
+            else if (v == "off") spec_race = false;
+            else { std::fprintf(stderr, "--spec-race: on or off\n"); return 2; }
+        }
+        else if (a == "--spec-race-wait-us") { if (!num("--spec-race-wait-us", spec_race_wait_us, 0, 1000000)) return 2; }
         else if (a == "--reuse-deltas") reuse_general_deltas = true;
         else if (a == "--reuse-fallback-every") { if (!num("--reuse-fallback-every", reuse_fallback_every, 0, kAnyValue)) return 2; }
         else if (a == "--pool-nice") {
@@ -969,6 +993,17 @@ int main(int argc, char** argv) {
         if (pipeline_walk) warn("--pipeline-walk has no effect without --reuse-speculation shadow or on");
         if (reuse_general_deltas) warn("--reuse-deltas has no effect without --reuse-speculation shadow or on");
     }
+    if (spec_race && reuse_mode != 2) {
+        std::fprintf(stderr,
+                     "--spec-race races the serial pass against the captures the workers publish, which "
+                     "--reuse-speculation %s does not keep: it needs on\n",
+                     reuse_mode == 0 ? "off" : "shadow");
+        return 2;
+    }
+    if (spec_race && pipeline_walk) {
+        warn("--spec-race has no effect with --pipeline-walk, whose serial pass starts at once and waits for "
+             "every capture");
+    }
     if (reuse_fallback_every != 0 && reuse_mode != 2 && node_cache_mb == 0 && parallel_folds == 0 &&
         flat_cache_mb == 0) {
         warn("--reuse-fallback-every has no effect without --reuse-speculation on, --node-cache-mb, "
@@ -987,10 +1022,10 @@ int main(int argc, char** argv) {
         warn("--spec-schedule has no effect without a speculative pass (--prewarm-threads above 1)");
     }
     if (spec_schedule != SpecSchedule::kStatic && prewarm_threads > 1 && reuse_mode != 0 &&
-        (pipeline_walk || exec_start_frac < 1.0 || exec_start_cap_ms != 0)) {
+        (pipeline_walk || exec_start_frac < 1.0 || exec_start_cap_ms != 0 || spec_race)) {
         warn("--spec-schedule chains claims the chains heaviest first, not in index order, while a serial pass "
-             "that starts before every worker is done (--pipeline-walk, --exec-start-frac, --exec-start-cap-ms) "
-             "wants the captures of the first transactions first: --spec-schedule static fits that better");
+             "that starts before every worker is done (--pipeline-walk, --exec-start-frac, --exec-start-cap-ms, "
+             "--spec-race) wants the captures of the first transactions first: --spec-schedule static fits that better");
     }
     if (key_prefetch_trie && key_prefetch_threads == 0) {
         warn("--key-prefetch-trie has no effect without --key-prefetch-threads");
@@ -1048,7 +1083,10 @@ int main(int argc, char** argv) {
     } else if (respec_active) {
         if (!reuse_general_deltas) warn("--respec runs no block without --reuse-deltas (respec_mode 2 on the VALID line)");
         if (pipeline_walk) warn("--respec runs no block with --pipeline-walk, whose serial pass starts before the captures exist");
-        if (exec_start_frac < 1.0 || exec_start_cap_ms != 0) {
+        if (spec_race) {
+            warn("--spec-race releases the serial pass at the cap, so --respec plans on the captures that have "
+                 "published (the runs it starts for the rest are wasted, never wrong)");
+        } else if (exec_start_frac < 1.0 || exec_start_cap_ms != 0) {
             warn("--respec runs only the blocks whose speculative workers have all run when the serial pass starts "
                  "(--exec-start-frac 1.0 and no --exec-start-cap-ms)");
         }
@@ -1212,6 +1250,9 @@ int main(int argc, char** argv) {
     pc.exec_start_cap_ms = exec_start_cap_ms;
     pc.reuse_mode = reuse_mode;
     pc.pipeline_walk = pipeline_walk;
+    pc.spec_race = spec_race;
+    pc.spec_race_wait_us = spec_race_wait_us;
+    pc.spec_race_budget_us = 3 * spec_race_wait_us;  // thrice the limit, as the defaults are
     pc.reuse_general_deltas = reuse_general_deltas;
     pc.reuse_fallback_every = reuse_fallback_every;
     pc.pool_nice = pool_nice;
