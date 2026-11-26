@@ -493,6 +493,15 @@ void usage() {
         "                         blocks whose number has bit 1 set, static on the others, to\n"
         "                         compare the two in one run (spec_sched on the VALID line; it\n"
         "                         composes with --warm-shared alternate, which splits on bit 0)\n"
+        "  --spec-chain-order <gas|weighted>\n"
+        "                         the order the chains are claimed in: gas (the default) by\n"
+        "                         the sum of their gas limits; weighted by the heavier of\n"
+        "                         that and 300,000 a transaction, so that a chain of many\n"
+        "                         small transactions -- whose gas says little of what\n"
+        "                         running it costs, and which is claimed last and run back\n"
+        "                         to back -- is claimed in the first wave. It matters only\n"
+        "                         while the chains are claimed (--spec-schedule chains or\n"
+        "                         alternate)\n"
         "  --respec <on|off|alternate>\n"
         "                         run the transactions whose speculative capture the serial\n"
         "                         pass is predicted to find stale (a hot token balance, a pool,\n"
@@ -659,6 +668,7 @@ int main(int argc, char** argv) {
     bool warm_alternate = false;  // --warm-shared alternate
     SpecSchedule spec_schedule = SpecSchedule::kChains;  // the node's default; Config's stays kAlternate
     bool spec_schedule_given = false;
+    bool spec_chain_weighted = false;  // --spec-chain-order weighted: chains claimed by 300,000 a transaction too
     unsigned warm_width = 24;  // BlockPipeline::Config::warm_width
     bool warm_width_given = false;
     unsigned warm_io_threads = 0;
@@ -860,6 +870,12 @@ int main(int argc, char** argv) {
             else { std::fprintf(stderr, "--spec-schedule: static, chains or alternate\n"); return 2; }
             spec_schedule_given = true;
         }
+        else if (a == "--spec-chain-order") {
+            const std::string v = next("--spec-chain-order");
+            if (v == "gas") spec_chain_weighted = false;
+            else if (v == "weighted") spec_chain_weighted = true;
+            else { std::fprintf(stderr, "--spec-chain-order: gas or weighted\n"); return 2; }
+        }
         else if (a == "--respec") {
             const std::string v = next("--respec");
             if (v == "off") respec_mode = 0;
@@ -1020,6 +1036,11 @@ int main(int argc, char** argv) {
     }
     if (spec_schedule_given && prewarm_threads <= 1) {
         warn("--spec-schedule has no effect without a speculative pass (--prewarm-threads above 1)");
+    }
+    if (spec_chain_weighted && prewarm_threads <= 1) {
+        warn("--spec-chain-order has no effect without a speculative pass (--prewarm-threads above 1)");
+    } else if (spec_chain_weighted && spec_schedule == SpecSchedule::kStatic) {
+        warn("--spec-chain-order has no effect while the chains are not claimed (--spec-schedule static)");
     }
     if (spec_schedule != SpecSchedule::kStatic && prewarm_threads > 1 && reuse_mode != 0 &&
         (pipeline_walk || exec_start_frac < 1.0 || exec_start_cap_ms != 0 || spec_race)) {
@@ -1235,6 +1256,7 @@ int main(int argc, char** argv) {
     pc.warm_barrier = warm_barrier;
     pc.warm_barrier_width = warm_barrier_width;
     pc.spec_schedule = spec_schedule;
+    pc.spec_chain_weighted = spec_chain_weighted;
     pc.respec_mode = respec_mode;
     pc.respec_threads = respec_threads;
     pc.respec_chain = respec_chain;

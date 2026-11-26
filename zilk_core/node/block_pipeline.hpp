@@ -631,6 +631,12 @@ class BlockPipeline {
         //! as the slow ones do, ends when the warming does, however short the pass was. Until one node has run both on the
         //! same blocks (the drive's state drifts, so a before and after proves nothing) neither is taken for granted.
         SpecSchedule spec_schedule{SpecSchedule::kAlternate};
+        //! --spec-chain-order weighted: the chains are claimed by the heavier of the sum of their gas limits and
+        //! 300,000 a transaction (spec_chains.hpp), not by the gas limits alone, so that a chain of many small
+        //! transactions -- whose gas says little of what running it costs -- is claimed in the first wave instead of
+        //! last. It only matters while the chains are claimed (spec_schedule chains or alternate); the buckets are
+        //! given out before the pass starts.
+        bool spec_chain_weighted{false};
         //! Test only: called with the index of each transaction a speculative worker is about to run, on the thread that
         //! runs it. A test makes it slow to stand in for what the transaction costs, and counts what ran.
         std::function<void(size_t)> spec_run_probe_for_test;

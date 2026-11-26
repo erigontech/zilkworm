@@ -107,8 +107,9 @@ Expected expect(const std::vector<Tx>& txs, uint64_t cap) {
 }
 
 //! A plan over `txs`, offered in `order`.
-std::unique_ptr<SpecChains> plan_of(const std::vector<Tx>& txs, uint64_t cap, std::mt19937_64* shuffle = nullptr) {
-    auto p = std::make_unique<SpecChains>(cap);
+std::unique_ptr<SpecChains> plan_of(const std::vector<Tx>& txs, uint64_t cap, std::mt19937_64* shuffle = nullptr,
+                                    bool weighted = false) {
+    auto p = std::make_unique<SpecChains>(cap, weighted);
     std::vector<Tx> offered = txs;
     if (shuffle != nullptr) std::shuffle(offered.begin(), offered.end(), *shuffle);
     for (const Tx& t : offered) p->add(t.index, who(t.sender), t.gas);
@@ -173,6 +174,25 @@ TEST_CASE("SpecChains: a sender's transactions are one chain, in index order, an
         CHECK(p->unclaimed_chains() == 0);
         CHECK(p->left_out_chains() == 0);
     }
+}
+
+TEST_CASE("SpecChains: weighted claims a chain of many small transactions in the first wave", "[node][spec][chains]") {
+    // A: ten transactions of 21,000 (gas 210,000 in all); B: one of 500,000. By gas limits B is the heavier and is
+    // claimed first, and A -- the longer run by far -- is claimed last and done back to back. Weighted, A's ten
+    // transactions weigh 3,000,000 against B's 500,000, and the order turns around.
+    const std::vector<Tx> txs{{0, 0, 21'000},  {1, 0, 21'000},  {2, 0, 21'000},  {3, 0, 21'000},  {4, 0, 21'000},
+                              {5, 0, 21'000},  {6, 0, 21'000},  {7, 0, 21'000},  {8, 0, 21'000},  {9, 0, 21'000},
+                              {10, 1, 500'000}};
+    const auto by_gas = plan_of(txs, 30'000'000);
+    const auto by_weight = plan_of(txs, 30'000'000, nullptr, true);
+    REQUIRE(by_gas->claimable_chains() == 2);
+    CHECK(by_gas->in_claim_order()[0].gas == 500'000);   // the one transaction of 500,000 first
+    CHECK(by_gas->in_claim_order()[1].gas == 210'000);
+    REQUIRE(by_weight->claimable_chains() == 2);
+    CHECK(by_weight->in_claim_order()[0].gas == 210'000);  // the ten small ones first
+    CHECK(to_vec(by_weight->indices(by_weight->in_claim_order()[0])) ==
+          std::vector<size_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+    CHECK(by_weight->in_claim_order()[1].gas == 500'000);
 }
 
 TEST_CASE("SpecChains: the plan is what the plain way of grouping says, for random blocks", "[node][spec][chains]") {

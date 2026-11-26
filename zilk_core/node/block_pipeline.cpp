@@ -1771,7 +1771,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             skip_prewarm_.clear();
             std::sort(skip.begin(), skip.end());
             // The block's sender chains: what the workers claim by chains, and with the buckets only counted (spec_chains).
-            auto& plan = spec_chains.emplace(spec_lim->gas_cap);
+            auto& plan = spec_chains.emplace(spec_lim->gas_cap, cfg_.spec_chain_weighted);
             for (size_t i = 0; i < block.transactions.size(); ++i) {
                 if (!reuse_table && !skip.empty() &&
                     std::binary_search(skip.begin(), skip.end(), block.transactions[i].hash())) {
