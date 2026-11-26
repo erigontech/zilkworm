@@ -1816,6 +1816,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 reuse_table->race = spec_race;
                 reuse_table->race_limit_us = cfg_.spec_race_wait_us;
                 reuse_table->race_budget_us = cfg_.spec_race_budget_us;
+                reuse_table->race_reexec_max_gas = spec_race ? cfg_.spec_race_reexec_max_gas : 0;
+                reuse_table->race_run_cap_us = cfg_.spec_race_run_cap_us;
                 reuse_table->general_deltas = cfg_.reuse_general_deltas;
             }
             // Shared warming has a worker wait for the others to finish publishing, so every worker must be able to
@@ -2213,6 +2215,20 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.us.spec_exec_missing = reuse_table->stats.missing;
             out.us.spec_await1_us =
                 static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_waited_us, UINT32_MAX));
+            // The race's waits beside the budgeted ones (--spec-race-reexec-max-gas): on a capture a worker was
+            // making, on a queued one too heavy to execute at once, and how many of the waits fell back to the
+            // pass's own execution -- with, of the running waits, the ones the safety cap ended (a mark that
+            // outlived its worker: a bug).
+            out.us.spec_race_run_n =
+                static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_run_waits, UINT32_MAX));
+            out.us.spec_race_run_us =
+                static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_run_waited_us, UINT32_MAX));
+            out.us.spec_race_queued_n =
+                static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_queued_waits, UINT32_MAX));
+            out.us.spec_race_fallback_n =
+                static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_fallbacks, UINT32_MAX));
+            out.us.spec_race_run_caps =
+                static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_run_caps, UINT32_MAX));
             out.reuse_first_mismatch = rs.first_mismatch;
             out.us.ser = serial_figures(reuse_table->ser);
             out.us.ser.mark_ns = serial_mark_ns_;

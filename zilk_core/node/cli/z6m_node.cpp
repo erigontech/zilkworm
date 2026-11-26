@@ -558,6 +558,17 @@ void usage() {
         "                         a worker is still making (default 2000), and thrice\n"
         "                         that in all for a block, then it executes the\n"
         "                         transaction itself\n"
+        "  --spec-race-reexec-max-gas <gas>\n"
+        "                         with --spec-race on: from this gas limit up, a\n"
+        "                         transaction nobody has begun is waited for too, and\n"
+        "                         a capture a worker is making is waited for with no\n"
+        "                         limit but a safety cap (200 ms, which a bug alone\n"
+        "                         can reach), none of it charged to the block's\n"
+        "                         budget: the pass's re-execution of what a worker is\n"
+        "                         running or about to run is what made the race cost\n"
+        "                         more than it saved. Lighter transactions nobody has\n"
+        "                         begun are still executed at once (default 0 = the\n"
+        "                         bounded waits above)\n"
         "  --pool-nice <n>        nice value (0 to 19) for the shared helper threads\n"
         "                         (default 0 = unchanged)\n"
         "  --engine-cpu <n>       pin the block-executing thread to CPU <n>. That thread\n"
@@ -698,6 +709,7 @@ int main(int argc, char** argv) {
     bool pipeline_walk = false;
     bool spec_race = false;             // --spec-race: the serial pass released at the cap, running beside the workers
     unsigned spec_race_wait_us = 2000;  // --spec-race-wait-us: its wait for one capture that is being made
+    uint64_t spec_race_reexec_max_gas = 0;  // --spec-race-reexec-max-gas: queued from this gas limit up are waited for
     bool reuse_general_deltas = false;
     uint32_t reuse_fallback_every = 0;
     int pool_nice = 0;
@@ -912,6 +924,9 @@ int main(int argc, char** argv) {
             else { std::fprintf(stderr, "--spec-race: on or off\n"); return 2; }
         }
         else if (a == "--spec-race-wait-us") { if (!num("--spec-race-wait-us", spec_race_wait_us, 0, 1000000)) return 2; }
+        else if (a == "--spec-race-reexec-max-gas") {
+            if (!num("--spec-race-reexec-max-gas", spec_race_reexec_max_gas, 0, kAnyValue)) return 2;
+        }
         else if (a == "--reuse-deltas") reuse_general_deltas = true;
         else if (a == "--reuse-fallback-every") { if (!num("--reuse-fallback-every", reuse_fallback_every, 0, kAnyValue)) return 2; }
         else if (a == "--pool-nice") {
@@ -1019,6 +1034,9 @@ int main(int argc, char** argv) {
     if (spec_race && pipeline_walk) {
         warn("--spec-race has no effect with --pipeline-walk, whose serial pass starts at once and waits for "
              "every capture");
+    }
+    if (spec_race_reexec_max_gas != 0 && !spec_race) {
+        warn("--spec-race-reexec-max-gas has no effect without --spec-race on, whose waits it shapes");
     }
     if (reuse_fallback_every != 0 && reuse_mode != 2 && node_cache_mb == 0 && parallel_folds == 0 &&
         flat_cache_mb == 0) {
@@ -1275,6 +1293,7 @@ int main(int argc, char** argv) {
     pc.spec_race = spec_race;
     pc.spec_race_wait_us = spec_race_wait_us;
     pc.spec_race_budget_us = 3 * spec_race_wait_us;  // thrice the limit, as the defaults are
+    pc.spec_race_reexec_max_gas = spec_race ? spec_race_reexec_max_gas : 0;
     pc.reuse_general_deltas = reuse_general_deltas;
     pc.reuse_fallback_every = reuse_fallback_every;
     pc.pool_nice = pool_nice;

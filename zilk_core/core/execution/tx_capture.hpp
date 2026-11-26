@@ -423,17 +423,54 @@ class ReuseTable {
         }
         return s == kPublished ? &caps_[i] : nullptr;
     }
-    //! Serial side, with the race: the capture for transaction i, waited for only while a worker is still making it.
-    //! Published: the capture. A worker has it in hand (kRunning): waited for -- at most `limit`, and at most
-    //! `race_budget_us` in all for the block, so that a worker that is behind cannot stall it; what is left of a run
-    //! that has begun is never more than the execution it saves. One that no worker has begun (kQueued) is not: the
-    //! pass would only wait for a thread to begin what it can do itself, so it executes the transaction, and the
-    //! worker goes on to the transactions after it -- a capture published after the pass has passed i is never read.
+    //! Serial side, with the race: the capture for transaction i, waited for while a worker is still making it.
+    //! Published: the capture.
+    //!
+    //! With no cap (race_reexec_max_gas 0, today): a capture a worker has in hand (kRunning) is waited for -- at
+    //! most `limit`, and at most `race_budget_us` in all for the block, so that a worker that is behind cannot
+    //! stall it; what is left of a run that has begun is never more than the execution it saves. One that no
+    //! worker has begun (kQueued) is not: the pass would only wait for a thread to begin what it can do itself, so
+    //! it executes the transaction, and the worker goes on to the transactions after it -- a capture published
+    //! after the pass has passed i is never read.
+    //!
+    //! With a cap: a capture being made is waited for with no limit but the safety cap (race_run_cap_us, whose
+    //! firings are counted -- a worker's every exit clears the mark, so only a bug outlasts it), and none of the
+    //! wait is charged to the block's budget: the execution it waits for is one the pass would otherwise repeat.
+    //! A queued one is waited for only when it is heavy (`gas_limit >= race_reexec_max_gas`) -- a light one is
+    //! still cheaper done at once (mean reexec 284 us) -- and then within today's bounds, for a worker to take it;
+    //! taken, it is waited for as one being made. What the worker publishes behind the pass is never read, so a
+    //! wait can only save work.
     //! nullptr: none, now or ever.
-    TxCapture* capture_for_serial(size_t i, std::chrono::microseconds limit) noexcept {
+    TxCapture* capture_for_serial(size_t i, std::chrono::microseconds limit, uint64_t gas_limit) noexcept {
         if (i >= caps_.size()) return nullptr;
         uint8_t s = ready_[i].load(std::memory_order_acquire);
         if (s == kPublished) return &caps_[i];
+        if (race_reexec_max_gas != 0 && s == kRunning) {
+            s = wait_running_counted(i);
+            if (s == kPublished) return &caps_[i];
+            ++race_fallbacks;
+            return nullptr;
+        }
+        if (race_reexec_max_gas != 0 && s == kQueued && gas_limit >= race_reexec_max_gas) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto left = std::chrono::microseconds{race_budget_us > race_waited_us ? race_budget_us - race_waited_us : 0};
+            const auto bound = std::min(limit, left);
+            if (bound.count() == 0) return nullptr;  // no budget left: done at once, as a light one
+            ++race_queued_waits;
+            unsigned spins = 0;
+            while ((s = ready_[i].load(std::memory_order_acquire)) == kQueued) {
+                if (++spins < 64) continue;
+                spins = 0;
+                std::this_thread::yield();
+                if (std::chrono::steady_clock::now() - t0 > bound) break;
+            }
+            race_waited_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count());
+            if (s == kRunning) s = wait_running_counted(i);  // a worker took it under the wait: it is being made now
+            if (s == kPublished) return &caps_[i];
+            ++race_fallbacks;
+            return nullptr;
+        }
         if (s != kRunning) return nullptr;
         const auto t0 = std::chrono::steady_clock::now();
         const auto left = std::chrono::microseconds{race_budget_us > race_waited_us ? race_budget_us - race_waited_us : 0};
@@ -452,6 +489,38 @@ class ReuseTable {
         return s == kPublished ? &caps_[i] : nullptr;
     }
 
+  private:
+    //! Waits for transaction i's mark to leave kRunning, until the safety cap `cap`. The mark is cleared on every
+    //! way a worker leaves (unqueue), so without the cap the wait is finite; the cap is for a bug, and the state
+    //! it returns says which way it ended. Spins and yields for the first millisecond -- a publish wakes it at
+    //! once -- then sleeps a tenth of a millisecond between loads: the wait can now be as long as the transaction
+    //! itself, and a hot loop that long burns the core it sits on for nothing.
+    uint8_t wait_running(size_t i, std::chrono::steady_clock::time_point t0, std::chrono::microseconds cap) noexcept {
+        uint8_t s = kRunning;
+        unsigned spins = 0;
+        while ((s = ready_[i].load(std::memory_order_acquire)) == kRunning) {
+            if (++spins < 64) continue;
+            spins = 0;
+            std::this_thread::yield();
+            const auto now = std::chrono::steady_clock::now();
+            if (now - t0 > cap) break;  // still kRunning: the cap ends it
+            if (now - t0 > std::chrono::milliseconds(1)) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        return s;
+    }
+    //! wait_running, counted: the waits, their time (not in the race budget -- the time is the worker's
+    //! execution, which the pass would otherwise repeat) and how often the cap ended one.
+    uint8_t wait_running_counted(size_t i) noexcept {
+        ++race_run_waits;
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint8_t s = wait_running(i, t0, std::chrono::microseconds(race_run_cap_us));
+        race_run_waited_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+        if (s == kRunning) ++race_run_caps;
+        return s;
+    }
+
+  public:
     // ---- round two ------------------------------------------------------------------------------------------------
     //
     // A transaction whose first capture is predicted to fail its check (respec.hpp) can be run again, on other threads,
@@ -709,6 +778,22 @@ class ReuseTable {
     uint64_t race_limit_us{2000};
     uint64_t race_budget_us{6000};
     uint64_t race_waited_us{0};  //!< serial side: total time spent in capture_for_serial
+    //! The gas limit from which the serial pass waits for a queued transaction instead of executing it at once
+    //! (--spec-race-reexec-max-gas); 0: it never does, and a capture being made is waited for within
+    //! race_limit_us and the block's budget, as before this existed. With it, a capture a worker is making is
+    //! waited for without a limit of its own (the safety cap below is all that bounds it) and none of it is
+    //! charged to the budget: the pass's re-execution of a transaction a worker is running is what made the race
+    //! cost more than it saved -- it redid work the worker was doing and read cold what the worker was reading.
+    uint64_t race_reexec_max_gas{0};
+    //! The safety cap on a wait for a capture being made (microseconds): a worker's every exit clears the mark it
+    //! left (unqueue), so the wait is finite without it -- the cap is for a bug, not a bound on the execution, and
+    //! how often it fires is counted (race_run_caps).
+    uint64_t race_run_cap_us{200'000};
+    uint64_t race_run_waits{0};      //!< serial side: waits on a capture a worker was making (a mark in kRunning)
+    uint64_t race_run_waited_us{0};  //!< ...and the time they took (beside race_waited_us, never in it)
+    uint64_t race_queued_waits{0};   //!< ...waiting for a worker to take a queued one too heavy to execute at once
+    uint64_t race_fallbacks{0};      //!< waits that ended with no capture: the pass executed the transaction
+    uint64_t race_run_caps{0};       //!< waits the safety cap ended: a mark that outlived its worker (a bug)
 
     //! The serial pass waits on captures (await) instead of finding them all
     //! published before it starts.

@@ -594,10 +594,14 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         lap.mark(SerialStats::kValidate);
         access_index_ = static_cast<uint32_t>(tx_index) + 1;
         // --spec-race: a capture a worker is still making is waited for (within bounds), one nobody has
-        // begun is taken as absent: the pass executes the transaction itself.
+        // begun is taken as absent: the pass executes the transaction itself. With
+        // --spec-race-reexec-max-gas the wait for one being made has no limit of its own (the table's
+        // safety cap is all that bounds it), and one queued above the gas limit is waited for too: the
+        // pass's own execution of either would redo what the worker is about to do.
         TxCapture* spec = reuse_ == nullptr ? nullptr
                           : reuse_->race
-                              ? reuse_->capture_for_serial(tx_index, std::chrono::microseconds(reuse_->race_limit_us))
+                              ? reuse_->capture_for_serial(tx_index, std::chrono::microseconds(reuse_->race_limit_us),
+                                                           txn.gas_limit)
                           : reuse_->pipelined ? reuse_->await(tx_index, std::chrono::milliseconds(50))
                                               : reuse_->ready(tx_index);
         lap.mark(SerialStats::kWait);

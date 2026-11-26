@@ -780,6 +780,8 @@ struct Probe {
     std::atomic<uint64_t> reads{0}, cold_reads{0};
     std::atomic<size_t> throw_at{SIZE_MAX};  //!< the hook throws when it is called for this index, once (a worker that fails)
     std::atomic<bool> threw{false};
+    std::atomic<size_t> slow_at{SIZE_MAX};  //!< the hook holds this transaction this long before going on
+    std::atomic<int> slow_us{0};            //!< (a worker's kRunning mark, for the serial pass to wait under)
     std::mutex mu;
     std::set<std::string> cold;
 
@@ -804,6 +806,11 @@ struct Probe {
         times[i].fetch_add(1);
         thread[i].store(std::hash<std::thread::id>{}(std::this_thread::get_id()));
         seq[i].store(next_seq.fetch_add(1));
+        if (i == slow_at.load()) {
+            // Held before the throw check, so a transaction can be slow AND then fail: the pass waits for the
+            // capture being made, and what ends the wait is what the worker does next.
+            std::this_thread::sleep_for(microseconds{slow_us.load()});
+        }
         if (i == throw_at.load() && !threw.exchange(true)) throw std::runtime_error{"the hook was told to fail"};
         int us = run_delay_us.load();
         if (const int jitter = run_jitter_us.load(); jitter > 0) {
@@ -836,6 +843,11 @@ struct RigOptions {
     unsigned reuse{2};  //!< 0 off, 1 shadow (validated and compared, never applied), 2 apply
     bool pipelined{false};
     bool race{false};   //!< Config::spec_race: the serial pass released at the cap, running beside the workers
+    uint64_t race_reexec_max_gas{0};  //!< Config::spec_race_reexec_max_gas (0: the race's bounded waits, as today)
+    uint32_t race_wait_us{0};         //!< Config::spec_race_wait_us (0: the default 2000)
+    uint32_t race_budget_us{0};       //!< Config::spec_race_budget_us (0: the default 6000)
+    uint32_t race_run_cap_us{0};      //!< Config::spec_race_run_cap_us (0: the default 200'000)
+    uint32_t exec_start_cap_ms{0};    //!< Config::exec_start_cap_ms (0: the race's default 4 ms release)
     uint8_t respec{0};  //!< Config::respec_mode (0 off, 1 on); its threads default to Config's
     bool witness{true};
     bool ancestor_cache{true};
@@ -870,6 +882,11 @@ struct Rig {
         pc.reuse_general_deltas = true;
         pc.pipeline_walk = o.pipelined;
         pc.spec_race = o.race;
+        pc.spec_race_reexec_max_gas = o.race_reexec_max_gas;
+        if (o.race_wait_us != 0) pc.spec_race_wait_us = o.race_wait_us;
+        if (o.race_budget_us != 0) pc.spec_race_budget_us = o.race_budget_us;
+        if (o.race_run_cap_us != 0) pc.spec_race_run_cap_us = o.race_run_cap_us;
+        pc.exec_start_cap_ms = o.exec_start_cap_ms;
         pc.respec_mode = o.respec;
         pc.ancestor_cache = o.ancestor_cache;
         pc.spec_schedule = o.sched;
@@ -1864,4 +1881,171 @@ TEST_CASE("BlockPipeline: --spec-race with the re-speculation plans on what has 
     INFO("raced: predicted " << predicted << ", second captures made " << run << ", applied or verified " << held);
     CHECK(predicted > 0);  // the conflicts were real, and the race's plan saw some of them
     CHECK(held > 0);
+}
+
+TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: the pass waits for a monster a worker is running, and the block "
+          "is the one the waiting pass makes",
+          "[node][spec][pipeline][race]") {
+    // One monster transaction, one light one per of three more senders: the monster's single-tx chain is claimed
+    // first (ties by the first index) and its worker holds the mark ReuseTable::start left for as long as the
+    // hook holds the transaction -- 40 ms, far past the race's own bounds (2 ms a transaction, 6 ms a block).
+    // Without the cap (--spec-race-reexec-max-gas 0) the pass times out and executes the monster itself: the
+    // worker runs it a second time beside it, and what the worker publishes behind is never read. With the cap
+    // the pass waits the 40 ms out and applies the capture. With a cap a tenth of the monster, the safety cap
+    // ends the wait and the pass does the transaction itself: the block is the control's all the same.
+    Rigs rigs;
+    rigs.add("reexec_off", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2});
+    rigs.add("reexec_bounded", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .race = true,
+                                .exec_start_cap_ms = 1});
+    rigs.add("reexec_max", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .race = true,
+                            .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1});
+    rigs.add("reexec_capped", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .race = true,
+                               .race_reexec_max_gas = 100'000, .race_run_cap_us = 10'000, .exec_start_cap_ms = 1});
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(900 + i));
+    senders.push_back(acct(7));
+    rigs.universe = senders;
+    rigs.fund(senders);
+    for (auto& r : rigs.rigs) {
+        r->probe->slow_at.store(0);
+        r->probe->slow_us.store(40'000);
+    }
+    // Index 0 the monster (its hook holds it 40 ms); 1 to 3 transfers, run in well under a millisecond.
+    std::vector<silkworm::Transaction> txs;
+    txs.push_back(make_tx(senders[0], 0, acct(9500)));
+    for (size_t k = 1; k < 4; ++k) txs.push_back(make_tx(senders[k], 0, acct(9500 + k)));
+    const auto outs = rigs.run_valid({}, txs);
+    // The control waited for the monster's whole run (the barrier holds it); the raced passes were released at
+    // the cap, a millisecond in.
+    INFO("control spec_wait " << outs[0].us.spec_wait << " us");
+    CHECK(outs[0].us.spec_wait > 30'000);
+    CHECK(outs[1].us.spec_wait < outs[0].us.spec_wait);
+    // Today's bounds: the pass waited its 2 ms for the capture, missed, and ran the monster itself.
+    CHECK(outs[1].us.spec_exec_missing == 1);
+    CHECK(outs[1].us.spec_await1_us >= 1'500);
+    CHECK(outs[1].us.spec_await1_us <= 6'000);
+    CHECK(outs[1].us.spec_race_run_n == 0);
+    // With the cap: the pass waited for the capture the worker went on to publish, and applied it.
+    CHECK(outs[2].us.spec_race_run_n == 1);
+    CHECK(outs[2].us.spec_race_run_us >= 30'000);
+    CHECK(outs[2].us.spec_race_queued_n == 0);
+    CHECK(outs[2].us.spec_race_fallback_n == 0);
+    CHECK(outs[2].us.spec_race_run_caps == 0);
+    CHECK(outs[2].us.spec_await1_us == 0);
+    CHECK(outs[2].us.spec_exec_missing == 0);
+    CHECK(outs[2].reuse_ready == txs.size());
+    CHECK(outs[2].reuse_applied == txs.size());
+    // With the safety cap below the monster: the wait was ended by the cap, the transaction done by the pass.
+    CHECK(outs[3].us.spec_race_run_n == 1);
+    CHECK(outs[3].us.spec_race_run_us >= 9'000);
+    CHECK(outs[3].us.spec_race_run_us < 30'000);
+    CHECK(outs[3].us.spec_race_run_caps == 1);
+    CHECK(outs[3].us.spec_race_fallback_n == 1);
+    CHECK(outs[3].us.spec_exec_missing == 1);
+}
+
+TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: a worker that throws while the pass waits leaves it nothing "
+          "to wait for, and the wait ends when it does",
+          "[node][spec][pipeline][race][cancel]") {
+    // The pass reaches a transaction whose mark a worker holds (kRunning), and waits -- with no limit but the
+    // safety cap. The worker fails mid-transaction (the hook throws, after the hold): its exit unqueues the mark
+    // (kNone), and that, not the cap, is what ends the pass's wait. A mark that outlived its worker would hold
+    // the pass for the cap, 200 ms, on a transaction it could do at once.
+    Rigs rigs;
+    Rig& rig = rigs.add("reexec_throw", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .race = true,
+                                         .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1});
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(960 + i));
+    auto funded = senders;
+    funded.push_back(acct(7));
+    rigs.universe = funded;
+    rigs.fund(funded);
+    // Four senders, three transactions each: twelve, the chains {k, k + 4, k + 8}, every one claimed in the
+    // first wave, so that the pass finds every transaction but index 8 published. Index 8 is the third of
+    // {0, 4, 8}.
+    std::vector<silkworm::Transaction> txs;
+    for (size_t k = 0; k < 12; ++k) txs.push_back(make_tx(senders[k % senders.size()], k / senders.size(), acct(9700 + k)));
+    const auto parent = rig.header(rigs.number);
+    const auto probe = rig.run(make_block(parent, {}, txs, evmc::bytes32{}));
+    REQUIRE(probe.validation_error == "state root mismatch");
+    const auto block = make_block(parent, {}, txs, probe.state_root);
+    rig.probe->slow_at.store(8);
+    rig.probe->slow_us.store(30'000);
+    rig.probe->throw_at.store(8);
+    std::chrono::microseconds took{};
+    const auto out = rig.run(block, &took);
+    rig.probe->slow_at.store(SIZE_MAX);
+    rig.probe->slow_us.store(0);
+    rig.probe->throw_at.store(SIZE_MAX);
+    REQUIRE(out.status == Status::kValid);
+    CHECK(rig.probe->threw.load());
+    // Index 8 has no capture and the other eleven do, every one of which holds: the pass waited for the worker's
+    // exit and then ran the transaction itself.
+    CHECK(out.reuse_ready == txs.size() - 1);
+    CHECK(out.reuse_applied == txs.size() - 1);
+    CHECK(out.us.spec_exec_missing == 1);
+    // The wait was the hold (30 ms), ended by the unqueue -- not by the cap, and never by the budget (which no
+    // running wait spends).
+    CHECK(out.us.spec_race_run_n == 1);
+    CHECK(out.us.spec_race_run_us >= 25'000);
+    CHECK(out.us.spec_race_run_us < 60'000);
+    CHECK(out.us.spec_race_run_caps == 0);
+    CHECK(out.us.spec_race_fallback_n == 1);
+    CHECK(out.us.spec_await1_us == 0);
+    CHECK(took < milliseconds{300});
+    // and the node goes on: the next block (the nonces are on 3 now), with nothing failing, is run in full
+    std::vector<silkworm::Transaction> next_txs;
+    for (size_t k = 0; k < 12; ++k) {
+        next_txs.push_back(make_tx(senders[k % senders.size()], 3 + k / senders.size(), acct(9800 + k)));
+    }
+    const auto next = rig.run(make_block(rig.header(rigs.number + 1), {}, next_txs, evmc::bytes32{}));
+    CHECK(next.validation_error == "state root mismatch");
+    CHECK(next.reuse_ready == next_txs.size());
+}
+
+TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: a heavy transaction nobody has begun is waited for until a "
+          "worker takes it, a light one is done at once, and the block is the control's",
+          "[node][spec][pipeline][race]") {
+    // Four chains of three 60,000-gas transactions each outrank the single 150,000-gas one, so the four workers
+    // claim the heavy chains in the first wave and the 150,000 one sits queued while the serial pass -- released
+    // at a millisecond -- reaches it. At or above --spec-race-reexec-max-gas (100,000) it is waited for: the
+    // worker that frees first takes it within the pass's bound, and the capture it makes is applied. Below it,
+    // today's pass executes it at once -- and the worker's later capture is never read.
+    Rigs rigs;
+    rigs.add("queued_off", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2});
+    rigs.add("queued_bounded", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .race = true,
+                                .exec_start_cap_ms = 1});
+    rigs.add("queued_max", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .race = true,
+                            .race_reexec_max_gas = 100'000, .race_wait_us = 20'000, .race_budget_us = 20'000,
+                            .exec_start_cap_ms = 1});
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 5; ++i) senders.push_back(acct(920 + i));
+    senders.push_back(acct(7));
+    rigs.universe = senders;
+    rigs.fund(senders);
+    for (auto& r : rigs.rigs) r->probe->run_delay_us.store(1'500);  // a worker's transaction, not the pass's
+    std::vector<silkworm::Transaction> txs;
+    txs.push_back(make_tx(senders[0], 0, acct(9500), 1, 150'000));  // heavy: queued for the pass
+    for (size_t k = 1; k < 5; ++k) {
+        for (uint64_t j = 0; j < 3; ++j) txs.push_back(make_tx(senders[k], j, acct(9500 + k), 1, 60'000));
+    }
+    const auto outs = rigs.run_valid({}, txs);
+    // The raced passes were released at the cap, while the heavy transaction sat queued and the workers ran the
+    // chains that outrank it; the control waited for all of them.
+    INFO("control spec_wait " << outs[0].us.spec_wait << " us, raced " << outs[1].us.spec_wait);
+    CHECK(outs[0].us.spec_wait > 4'000);
+    CHECK(outs[1].us.spec_wait < outs[0].us.spec_wait);
+    // Today's bounds: the queued transaction was the pass's to do at once, and much of what the chains ran
+    // behind it with it (its 2 ms waits truncate on a chain that runs longer); its captures were never read.
+    CHECK(outs[1].us.spec_race_queued_n == 0);
+    CHECK(outs[1].us.spec_exec_missing >= 1);
+    // With the cap: the pass waited for a worker to take it, then for the capture, and applied both.
+    CHECK(outs[2].us.spec_race_queued_n == 1);
+    CHECK(outs[2].us.spec_race_run_n == 1);
+    CHECK(outs[2].us.spec_race_run_us > 0);
+    CHECK(outs[2].us.spec_await1_us > 0);  // the wait for the worker to take it is the budgeted one
+    CHECK(outs[2].us.spec_race_fallback_n == 0);
+    CHECK(outs[2].us.spec_exec_missing == 0);
+    CHECK(outs[2].reuse_ready == txs.size());
+    CHECK(outs[2].reuse_applied == txs.size());
 }

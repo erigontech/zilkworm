@@ -1496,6 +1496,17 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"spec_last_index\":" + std::to_string(out.us.spec_last_index) +
                                 ",\"spec_exec_missing\":" + std::to_string(out.us.spec_exec_missing) +
                                 ",\"spec_await1_us\":" + std::to_string(out.us.spec_await1_us) +
+                                // The race's waits beside the budgeted ones (--spec-race-reexec-max-gas): run_n on a
+                                // capture a worker was making, for run_us (not in the budget -- the time is the
+                                // worker's execution, which the pass would otherwise repeat); queued_n on a queued
+                                // one too heavy to execute at once; fallback_n of the waits that ended with no
+                                // capture (the pass executed the transaction); run_caps ended by the safety cap (a
+                                // mark that outlived its worker: a bug).
+                                ",\"spec_race_run_n\":" + std::to_string(out.us.spec_race_run_n) +
+                                ",\"spec_race_run_us\":" + std::to_string(out.us.spec_race_run_us) +
+                                ",\"spec_race_queued_n\":" + std::to_string(out.us.spec_race_queued_n) +
+                                ",\"spec_race_fallback_n\":" + std::to_string(out.us.spec_race_fallback_n) +
+                                ",\"spec_race_run_caps\":" + std::to_string(out.us.spec_race_run_caps) +
                                 ",\"db_account\":" + std::to_string(out.us.db_account) +
                                 ",\"db_slot\":" + std::to_string(out.us.db_slot) +
                                 ",\"db_code\":" + std::to_string(out.us.db_code) +

@@ -215,9 +215,17 @@ class BlockPipeline {
             //! spec_last_index: the index of the last transaction any worker published (the tail is often the block's last
             //! transactions when it is not). spec_exec_missing: transactions the serial pass executed because no capture
             //! was in the table when it got there. spec_await1_us: of the serial pass's time, what it spent waiting for a
-            //! capture that was still being made (--spec-race); 0 until a mode has it wait.
+            //! capture that was still being made (--spec-race) within the block's race budget; the race's other
+            //! waits (--spec-race-reexec-max-gas) are counted beside it: spec_race_run_n of them on a capture a
+            //! worker was making, for spec_race_run_us (never in the budget -- the time is the worker's execution,
+            //! which the pass would otherwise repeat), spec_race_queued_n on a queued one too heavy to execute at
+            //! once, spec_race_fallback_n of all of them that ended with no capture (the pass executed the
+            //! transaction), and spec_race_run_caps ended by the safety cap (a mark that outlived its worker: a
+            //! bug). All 0 until a mode has the pass wait.
             uint32_t spec_max_chain_txs{0}, spec_max_chain_gas{0}, spec_max_tx_gas{0}, spec_straggler_ms{0};
             uint32_t spec_last_index{0}, spec_exec_missing{0}, spec_await1_us{0};
+            uint32_t spec_race_run_n{0}, spec_race_queued_n{0}, spec_race_fallback_n{0}, spec_race_run_caps{0};
+            uint32_t spec_race_run_us{0};
             //! exec: waiting on database reads (DirectState dedups, so only the keys the serial pass fetched).
             uint32_t db_account{0}, db_slot{0}, db_code{0};
             //! prefetch: joining the launcher; building the job list (a keccak per account and slot); warming it.
@@ -695,6 +703,17 @@ class BlockPipeline {
         //! spec_race_budget_us in all for a block, then it executes the transaction itself.
         uint32_t spec_race_wait_us{2000};
         uint32_t spec_race_budget_us{6000};
+        //! With the race on: from this gas limit up, a transaction nobody has begun is waited for too, and a
+        //! capture a worker is making is waited for with no limit but the safety cap, none of it charged to the
+        //! block's budget (--spec-race-reexec-max-gas). 0 = today's bounds: the measured cost of the race was
+        //! the pass's re-execution of transactions the workers were running or about to run -- monsters among
+        //! them, which it redid in full while reading cold what the worker was reading. Below the limit a
+        //! transaction nobody has begun is still executed at once (mean reexec 284 us: cheaper than the wait).
+        uint64_t spec_race_reexec_max_gas{0};
+        //! The safety cap (microseconds) on a wait for a capture being made: a worker's every exit clears the
+        //! mark it left, so the wait is finite without it -- the cap is for a bug, and how often it fires is
+        //! counted on the VALID line (spec_race_run_caps).
+        uint32_t spec_race_run_cap_us{200'000};
         //! With reuse on: every account's balance and nonce are rebased as
         //! deltas unless the transaction observed them (evmone reports which
         //! balances it read); off: only the block beneficiary's.
