@@ -229,7 +229,7 @@ void ExecutionProcessor::execute_transaction(const Transaction& txn, Receipt& re
 
 #ifdef HOST_EXEC
 bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& txn, std::string* why,
-                                       SerialLap* lap, SerialStats::Id charge_as) const noexcept {
+                                       SerialLap* lap, SerialStats::Id charge_as) noexcept {
     if (reuse_ != nullptr && reuse_->general_deltas) return capture_holds_general(cap, txn, why, lap, charge_as);
     auto fail = [&](char kind, const evmc::address& a, const char* field) noexcept {
         if (why != nullptr) {
@@ -240,7 +240,7 @@ bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& 
         }
         return false;
     };
-    DirectStateView view{direct_};
+    direct_.clear_probe_journal();
     const evmc::address& cb = evm1_block_.coinbase;
     // The beneficiary's balance may be rebased only if the code never looked
     // at it, the transaction is not its own (a sender's balance is checked),
@@ -259,7 +259,12 @@ bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& 
     loops.enter(SerialStats::kAcc, BackendReads::kAccount);
     for (const auto& r : cap.accounts) {
         loops.key();
-        const auto now = view.get_account(r.addr);
+        // Peeked, not asked of the recording paths: a probe here must leave
+        // nothing behind, because a check that fails is followed by a real
+        // execution that asks only its own questions (see ProbeJournal).
+        const auto& probe = direct_.peek_account(r.addr);
+        const std::optional<evmone::state::StateView::Account> now =
+            probe.exists ? std::optional{probe.view} : std::nullopt;
         if (now.has_value() != r.value.has_value()) return fail('A', r.addr, "exists");
         if (!now) continue;
         if (now->code_hash != r.value->code_hash) return fail('A', r.addr, "code");
@@ -286,20 +291,22 @@ bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& 
     loops.enter(SerialStats::kSlot, BackendReads::kSlot);
     for (const auto& s : cap.slots) {
         loops.key();
-        if (view.get_storage(s.addr, s.key) != s.value) return fail('S', s.addr, "slot");
+        if (direct_.peek_storage(s.addr, s.key) != s.value) return fail('S', s.addr, "slot");
     }
-    // The bytecode itself follows from the code hash compared above; read it
-    // anyway, so the witness records it exactly as an execution would.
+    // The bytecode itself follows from the code hash compared above; ask for
+    // it anyway, so that a capture that holds records it exactly as an
+    // execution would. This is the check's last loop: from here every probe
+    // in the journal is committed or dropped whole.
     loops.enter(SerialStats::kCode, BackendReads::kCode);
     for (const auto& a : cap.codes) {
         loops.key();
-        (void)direct_.read_code(a);
+        (void)direct_.peek_code(a);
     }
     return true;
 }
 
 bool ExecutionProcessor::capture_holds_general(const TxCapture& cap, const Transaction& txn, std::string* why,
-                                               SerialLap* lap, SerialStats::Id charge_as) const noexcept {
+                                               SerialLap* lap, SerialStats::Id charge_as) noexcept {
     auto fail = [&](char kind, const evmc::address& a, const char* field) noexcept {
         if (why != nullptr) {
             try {
@@ -312,24 +319,30 @@ bool ExecutionProcessor::capture_holds_general(const TxCapture& cap, const Trans
     // Which fields a transaction observed, per account, and so which are compared exactly and which are
     // deltas that rebased_diff moves, is AccountCheck's (capture_check.hpp): the prediction of respec.hpp asks the
     // same question of the account it expects.
-    DirectStateView view{direct_};
+    // The probes go through the state's peek, not the recording paths: a
+    // check that fails is followed by a real execution that asks only its own
+    // questions, and a probe that noted what it loaded would leave those
+    // accounts in the witness and the BAL (see ProbeJournal).
+    direct_.clear_probe_journal();
     const AccountCheck check{cap, txn};
     SerialLoops loops{lap, charge_as};  // charges the loop a return leaves, too
     loops.enter(SerialStats::kAcc, BackendReads::kAccount);
     for (const auto& r : cap.accounts) {
         loops.key();
-        const auto now = view.get_account(r.addr);
+        const auto& probe = direct_.peek_account(r.addr);
+        const std::optional<evmone::state::StateView::Account> now =
+            probe.exists ? std::optional{probe.view} : std::nullopt;
         if (const char* field = check.mismatch(r, now)) return fail('A', r.addr, field);
     }
     loops.enter(SerialStats::kSlot, BackendReads::kSlot);
     for (const auto& s : cap.slots) {
         loops.key();
-        if (view.get_storage(s.addr, s.key) != s.value) return fail('S', s.addr, "slot");
+        if (direct_.peek_storage(s.addr, s.key) != s.value) return fail('S', s.addr, "slot");
     }
     loops.enter(SerialStats::kCode, BackendReads::kCode);
     for (const auto& a : cap.codes) {
         loops.key();
-        (void)direct_.read_code(a);
+        (void)direct_.peek_code(a);
     }
     return true;
 }
@@ -461,8 +474,20 @@ void ExecutionProcessor::apply_state_diff(const evmone::state::StateDiff& diff) 
 #ifdef HOST_EXEC
 bool ExecutionProcessor::use_capture(TxCapture& cap, const Transaction& txn, Receipt& receipt, size_t tx_index,
                                      SerialLap& lap, std::string* why, SerialStats::Id charge_as, const char* what) {
-    if (!capture_holds(cap, txn, why, &lap, charge_as)) return false;
+    if (!capture_holds(cap, txn, why, &lap, charge_as)) {
+        // The check's probes are dropped: nothing they loaded was materialized
+        // or recorded, and the real execution that follows records its own.
+        direct_.clear_probe_journal();
+        return false;
+    }
     ++reuse_->stats.valid;
+    if (reuse_->mode() == ReuseTable::Mode::kApply) {
+        // The capture is applied in place of the execution: what its check
+        // probed is what the execution would have asked for first, so the
+        // probes are materialized and recorded before the rebase reads the
+        // balances and nonces they moved (ProbeJournal).
+        direct_.commit_probe_journal();
+    }
     {
         auto diff = rebased_diff(cap);
         lap.mark(SerialStats::kRebase);
@@ -477,7 +502,9 @@ bool ExecutionProcessor::use_capture(TxCapture& cap, const Transaction& txn, Rec
         } else {
             // Shadow: execute for real and check the capture would
             // have produced exactly the same, and would have read
-            // the same keys (what the witness holds).
+            // the same keys (what the witness holds). The probes are
+            // dropped: the execution records its own reads.
+            direct_.clear_probe_journal();
             TxCapture real;
             capture_ = &real;
             execute_transaction(txn, receipt);

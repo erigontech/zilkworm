@@ -540,6 +540,224 @@ Account* DirectState::materialize_absent_account_(const evmc::address& addr) con
     return &ins->second;
 }
 
+#ifdef HOST_EXEC
+
+// The account as evmone's StateView would answer it, plus whether any slot of
+// it is held in memory -- has_storage's answer, which a materializing read
+// computes exactly this way: from the record, then the overlays. A record from
+// the database carries no inline slots (slot_count 0), and for an account
+// never touched the overlays hold nothing: the answer a first touch would
+// give is the same false.
+static evmone::state::StateView::Account view_of_(const Account& pa, bool has_storage) noexcept {
+    intx::uint256 balance;
+    std::memcpy(&balance, pa.balance, 32);
+    evmc::bytes32 code_hash;
+    std::memcpy(code_hash.bytes, pa.code_hash, 32);
+    return evmone::state::StateView::Account{.nonce = pa.nonce,
+                                  .balance = balance,
+                                  .code_hash = code_hash,
+                                  .has_storage = has_storage};
+}
+
+ProbeJournal::Acc& DirectState::peek_account_ref(const evmc::address& addr) noexcept {
+    ProbeJournal& j = probe_journal_;
+    if (const auto it = j.index.find(addr); it != j.index.end()) return j.accs[it->second];
+    ProbeJournal::Acc acc;
+    acc.addr = addr;
+    const Account* pa = find_pre_account_unchecked(addr);
+    if (pa == nullptr) pa = find_created_account(addr);
+    if (pa != nullptr) {
+        // The state holds it: the answer is the record's, and nothing is
+        // committed -- the account was recorded when it first arrived.
+        acc.known = true;
+        acc.exists = !pa->deleted;
+        // has_storage as the execution's view answers it (zilkworm #53: by the storage root, then what the
+        // block wrote under an empty one), so that the check compares like with like.
+        if (acc.exists) acc.view = view_of_(*pa, has_storage(addr, *pa));
+    } else if (db_ != nullptr) {
+        // The database answers, into the journal: no db_probed_ mark, no
+        // db_resident_, no created record, no recorder note. A read of this
+        // account the real execution makes still goes through
+        // materialize_absent_account_, which records it as it always did.
+        if (db_->get_account(addr, acc.rec)) {
+            acc.exists = true;
+            // A record the block has not touched: has_storage is its storage root's answer (zilkworm #53),
+            // which a first touch would give it too.
+            acc.view = view_of_(acc.rec, !eq_hash32(acc.rec.storage_root, kEmptyRoot.bytes));
+        }
+    }
+    j.accs.push_back(std::move(acc));
+    j.index.emplace(j.accs.back().addr, static_cast<uint32_t>(j.accs.size() - 1));
+    return j.accs.back();
+}
+
+//! The const view of a peek, for the check's comparisons: the same entry, and
+//! (like every reference into the journal) valid only until the next peek.
+const ProbeJournal::Acc& DirectState::peek_account(const evmc::address& addr) noexcept {
+    return peek_account_ref(addr);
+}
+
+//! The position in the journal of the account's entry, for the slot entries.
+uint32_t DirectState::peek_account_at(const evmc::address& addr) noexcept {
+    return static_cast<uint32_t>(probe_journal_.index.find(addr)->second);
+}
+
+evmc::bytes32 DirectState::peek_storage(const evmc::address& addr, const evmc::bytes32& key) noexcept {
+    // read_storage's resolution, minus every write. The account is peeked
+    // first because a first touch of the slot materializes it too
+    // (read_storage's observe_account_), so its record is what the commit
+    // must record beside the slot's.
+    const ProbeJournal::Acc& acc = peek_account(addr);
+    const uint32_t acc_at = peek_account_at(addr);
+    if (!acc.known) {
+        // Loaded (or absent): only the database can answer, and only for an
+        // account it has -- a first touch of an absent account materializes it
+        // as deleted and answers zero without asking for the slot.
+        if (!acc.exists || db_ == nullptr) return {};
+        evmc::bytes32 v{};
+        db_->get_storage(addr, key, v);
+        probe_journal_.slots.push_back(ProbeJournal::Slot{acc_at, key, v, true});
+        return v;
+    }
+    const Account* pa = find_pre_account_unchecked(addr);
+    if (pa == nullptr) pa = find_created_account(addr);
+    if (pa->deleted) [[unlikely]]
+        return {};
+    if (pa->slot_count > 0) {
+        const auto storage_slots = slots_for(*pa);
+        auto it = std::lower_bound(storage_slots.cbegin(), storage_slots.cend(), key,
+                                   [](const Slot& s, const evmc::bytes32& k) {
+                                       return std::memcmp(s.key, k.bytes, 32) < 0;
+                                   });
+        if (it != storage_slots.cend() && eq_hash32(it->key, key.bytes)) {
+            return std::bit_cast<evmc::bytes32>(it->current);
+        }
+    }
+    if (auto it = overflow_slots_.find(addr); it != overflow_slots_.end()) {
+        if (auto kv = it->second.find(key); kv != it->second.end()) {
+            return kv->second;
+        }
+    }
+    if (db_ == nullptr) return {};
+    if (const auto it = db_probed_slots_.find(addr);
+        it != db_probed_slots_.end() && it->second.contains(key)) {
+        // Asked of the database before this block: nothing to record (it was
+        // recorded then), and the value a non-zero answer would have put in
+        // the overlays is answered above. What is left is a zero.
+        return {};
+    }
+    evmc::bytes32 v{};
+    db_->get_storage(addr, key, v);
+    probe_journal_.slots.push_back(ProbeJournal::Slot{acc_at, key, v, true});
+    return v;
+}
+
+ByteView DirectState::peek_code(const evmc::address& addr) noexcept {
+    // read_code's resolution, minus every write. The account is peeked first:
+    // a first touch of the code materializes it too (read_code's
+    // observe_account_), even when the account is reached only through it. The
+    // answer is memoized on the account's journal entry: a capture can ask for
+    // an account's code more than once, and the answer is one read's.
+    ProbeJournal& j = probe_journal_;
+    ProbeJournal::Acc& acc = peek_account_ref(addr);
+    if (acc.code_asked) return acc.code_bytes;
+    acc.code_asked = true;
+    if (!acc.exists) return {};
+    const Account* pa = nullptr;
+    if (acc.known) {
+        pa = find_pre_account_unchecked(addr);
+        if (pa == nullptr) pa = find_created_account(addr);
+    } else {
+        pa = &acc.rec;
+    }
+    if (pa->code_store_len > 0) {
+        if (pa->code_store_offset == kCreatedCodeOffset) [[unlikely]] {
+            const auto& h = *reinterpret_cast<const evmc::bytes32*>(pa->code_hash);
+            const uint64_t k8 = hash_key8(h);
+            if (auto it = created_code_.find(k8); it != created_code_.end() &&
+                                                  std::memcmp(it->second.full_hash.bytes, h.bytes, 32) == 0) [[likely]] {
+                acc.code_bytes = ByteView{it->second.bytes.data(), it->second.bytes.size()};
+                return acc.code_bytes;
+            }
+            if (auto cit = created_code_collisions_.find(h); cit != created_code_collisions_.end()) {
+                acc.code_bytes = ByteView{cit->second.data(), cit->second.size()};
+                return acc.code_bytes;
+            }
+            return {};
+        }
+        acc.code_bytes = code_for(*pa);
+        return acc.code_bytes;
+    }
+    if (eq_hash32(pa->code_hash, kEmptyHash.bytes)) return {};  // read_code: no hash, no code, no database read
+    const auto& ch = *reinterpret_cast<const evmc::bytes32*>(pa->code_hash);
+    acc.code_hash = ch;
+    if (const auto it = j.code_index.find(ch); it != j.code_index.end()) {
+        // Another account of the same bytes was peeked before: the database
+        // answered once, and its answer is what this account's code is.
+        const ProbeJournal::Acc& first = j.accs[it->second];
+        acc.code_from_db = first.code_from_db;
+        acc.code_bytes = first.code_bytes;
+        return acc.code_bytes;
+    }
+    if (const auto it = host_code_cache_.find(ch); it != host_code_cache_.end()) {
+        // Recorded when the cache was filled.
+        acc.code_bytes = ByteView{it->second.data(), it->second.size()};
+        return acc.code_bytes;
+    }
+    if (db_ == nullptr) return {};
+    const ByteView code = db_->get_code(ch);
+    if (!code.empty()) {
+        acc.code_from_db = true;
+        acc.code_bytes = code;
+        j.code_index.emplace(ch, static_cast<uint32_t>(&acc - j.accs.data()));
+    }
+    return code;
+}
+
+void DirectState::commit_probe_journal() noexcept {
+    ProbeJournal& j = probe_journal_;
+    for (const auto& acc : j.accs) {
+        if (acc.known) continue;
+        // Materialized since the probe (nothing does, between the check and
+        // this commit -- but a twin record is as good as the probe's own):
+        // its first touch recorded it.
+        if (!db_probed_.insert(acc.addr).second) continue;
+        if (acc.exists) {
+            if (recorder_ != nullptr) recorder_->note_account(acc.addr, acc.rec);
+            db_resident_.insert(acc.addr);
+            created_accounts_.emplace(acc.addr, acc.rec);
+        } else {
+            if (recorder_ != nullptr) recorder_->note_absent_account(acc.addr);
+            Account fresh{};
+            std::memcpy(fresh.addr, acc.addr.bytes, 20);
+            copy32(fresh.code_hash, kEmptyHash);
+            copy32(fresh.storage_root, kEmptyRoot);
+            fresh.deleted = true;
+            created_accounts_.emplace(acc.addr, fresh);
+        }
+    }
+    for (const auto& s : j.slots) {
+        if (!s.from_db) continue;
+        const evmc::address& addr = j.accs[s.acc].addr;
+        if (!db_probed_slots_[addr].insert(s.key).second) continue;  // recorded on its first touch
+        if (recorder_ != nullptr) recorder_->note_storage(addr, s.key, s.value);
+        // Recorded even when zero: the read still has to be provable, and the
+        // zero-write rule below keys off the pre-block value.
+        db_initial_slots_[addr][s.key] = s.value;
+        if (!evmc::is_zero(s.value)) overflow_slots_[addr][s.key] = s.value;
+    }
+    for (const auto& acc : j.accs) {
+        if (!acc.code_from_db) continue;
+        if (recorder_ != nullptr) recorder_->note_code(acc.code_hash, acc.code_bytes);
+        // Interned: the mdbx view dies with its transaction, and evmone
+        // expects the bytes to outlive the call.
+        host_code_cache_.emplace(acc.code_hash, Bytes{acc.code_bytes.data(), acc.code_bytes.size()});
+    }
+    j.clear();
+}
+
+#endif  // HOST_EXEC
+
 void DirectState::set_account_from_diff(Account& pa, uint64_t nonce,
                                         const intx::uint256& balance) noexcept {
     bool changed = false;

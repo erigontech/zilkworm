@@ -110,13 +110,15 @@ class ExecutionProcessor {
     //! Re-asks every question `cap` recorded against the current state. True if
     //! every answer is unchanged (the beneficiary's balance aside, unless it was
     //! observed); `cb_delta` then says whether its balance is to be rebased.
+    //! Non-const: the check asks through the state's peek (ProbeJournal), which
+    //! journals what the database answered for a later commit.
 #ifdef HOST_EXEC
     //! `lap`, if given, is the serial pass's meter: the read loops charge themselves to it (SerialStats), or all
     //! to the lap `charge_as` if it names one (the check of a second capture).
     bool capture_holds(const TxCapture& cap, const Transaction& txn, std::string* why = nullptr,
-                       SerialLap* lap = nullptr, SerialStats::Id charge_as = SerialStats::kIds) const noexcept;
+                       SerialLap* lap = nullptr, SerialStats::Id charge_as = SerialStats::kIds) noexcept;
     bool capture_holds_general(const TxCapture& cap, const Transaction& txn, std::string* why,
-                               SerialLap* lap, SerialStats::Id charge_as) const noexcept;
+                               SerialLap* lap, SerialStats::Id charge_as) noexcept;
     //! One transaction of the serial pass by one capture of it (a first or a second): the check, and if it holds the
     //! capture's rebased diff and receipt -- applied, or in shadow mode compared with a real execution of the transaction.
     //! True if the transaction is done that way; false if the check failed (`why` says which observation). `what`, if

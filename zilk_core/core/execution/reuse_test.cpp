@@ -20,10 +20,11 @@
 //   - ends in the same result with the same receipts (the header is sealed with the plain run's
 //     gas used, receipts root and bloom, so execute_block checks them itself),
 //   - ends in the same state,
-//   - asked the recorder for everything the plain run asked it for: accounts, absent accounts,
-//     slots and code. The directed cases require the very same set. In general asking for more is
-//     allowed (probing a capture that then conflicts may read what the real execution does not),
-//     so the random campaign requires only that nothing is missing.
+//   - asked the recorder for exactly what the plain run asked it for: accounts, absent
+//     accounts, slots and code -- the directed cases and the BAL account set of both runs;
+//     the random campaign requires that nothing is missing. The hold check asks through the
+//     state's peek (DirectState::ProbeJournal), so a capture that then conflicts leaves
+//     nothing its probes loaded behind, and one that holds and is applied commits them whole.
 // Shadow mode (kShadow) runs over the same captures and must report no mismatch.
 //
 // Directed cases pin what the speed-loop review found (a CREATE in a frame that reverts reads the
@@ -365,6 +366,28 @@ struct ReadSet final : zilkworm::WitnessSink {
     void note_node(const bytes32&, ByteView) noexcept override {}
 };
 
+//! The addresses every diff the processor applies names (what BalRecorder's
+//! touched_ holds, bal_recorder.cpp). With the witness's read set this is the
+//! account set a block access list is built from.
+struct TouchedObserver final : silkworm::AccessObserver {
+    std::set<address> touched;
+    void on_state_diff(uint32_t, const evmone::state::StateDiff& diff) noexcept override {
+        for (const auto& m : diff.modified_accounts) touched.insert(m.addr);
+        for (const auto& a : diff.deleted_accounts) touched.insert(a);
+    }
+    void on_finalized(uint32_t) noexcept override {}
+};
+
+//! The account set BlockRecorder::build starts a BAL from (bal_recorder.cpp:
+//! every account the witness was asked for, present or absent, and touched_).
+//! The blocks of these tests have no withdrawals, so on_finalized adds none.
+std::set<address> bal_account_set(const ReadSet& witness, const std::set<address>& touched) {
+    std::set<address> out = witness.accounts;
+    out.insert(witness.absent.begin(), witness.absent.end());
+    out.insert(touched.begin(), touched.end());
+    return out;
+}
+
 //! One execution environment: a DirectState over the backend, recording into its own ReadSet.
 class Env {
   public:
@@ -472,7 +495,8 @@ struct Run {
     BackendReads reads;  //!< what the state asked the backend for, all of execute_block
 };
 
-Run run_block(const zilkworm::HostBackend& backend, const Block& block, silkworm::protocol::RuleSet& rules, ReuseTable* reuse) {
+Run run_block(const zilkworm::HostBackend& backend, const Block& block, silkworm::protocol::RuleSet& rules, ReuseTable* reuse,
+              silkworm::AccessObserver* observer = nullptr) {
     Run run;
     run.backend = std::make_unique<CountingBackend>(backend);
     run.env = std::make_unique<Env>(*run.backend);
@@ -482,6 +506,7 @@ Run run_block(const zilkworm::HostBackend& backend, const Block& block, silkworm
     }
     ExecutionProcessor proc{block, rules, run.env->state(), silkworm::kMainnetConfig};
     if (reuse != nullptr) proc.set_reuse(reuse);
+    if (observer != nullptr) proc.set_access_observer(observer);
     run.err = proc.execute_block(run.receipts);
     run.reads = run.backend->reads();
     return run;
@@ -638,6 +663,8 @@ struct Verdict {
     Captures caps;     // the captures the pass was given, if Pass::keep_captures
     RespecFigures respec;
     std::vector<uint8_t> predicted;  // by transaction, if Pass::respec: the prediction marked it
+    std::set<address> plain_bal;     //!< the reference run's BAL account set
+    std::set<address> bal;           //!< this pass's
 };
 
 //! Where the second captures come from: none; made by threads that are done before the serial pass starts (every queued
@@ -794,10 +821,27 @@ void check_meter(const Pass& pass, const Block& block, const Captures& caps, con
         expect("first " + kind + " reads of the block", s[SerialStats::kBlock].first[k], run.reads.calls[k]);
         expect("database " + kind + " reads of the block", s[SerialStats::kBlock].db[k], run.reads.db[k]);
     }
-    expect("first account reads against the witness", s[SerialStats::kBlock].first[BackendReads::kAccount],
-           witness.accounts.size() + witness.absent.size());
-    expect("first slot reads against the witness", s[SerialStats::kBlock].first[BackendReads::kSlot], witness.slots.size());
-    expect("first code reads against the witness", s[SerialStats::kBlock].first[BackendReads::kCode], witness.codes.size());
+    // Reads that reached the backend against what the witness holds. A
+    // recording path answers and records its first touches one for one; the
+    // hold check's probes are answered but recorded by nobody when the check
+    // fails (the real execution that follows records its own reads), and in
+    // shadow mode the check's probes are recorded by the execution that
+    // follows. So the witness holds no more than the backend was asked for,
+    // and exactly as much when apply mode checked nothing that failed.
+    const uint64_t acc_notes = witness.accounts.size() + witness.absent.size();
+    const uint64_t slot_notes = witness.slots.size();
+    const uint64_t code_notes = witness.codes.size();
+    const bool every_probe_recorded =
+        applying && st.conflict == 0 && st.r2_failed == 0 && st.r3_failed == 0;
+    if (every_probe_recorded) {
+        expect("first account reads against the witness", s[SerialStats::kBlock].first[BackendReads::kAccount], acc_notes);
+        expect("first slot reads against the witness", s[SerialStats::kBlock].first[BackendReads::kSlot], slot_notes);
+        expect("first code reads against the witness", s[SerialStats::kBlock].first[BackendReads::kCode], code_notes);
+    } else {
+        at_most("account notes against first account reads", acc_notes, s[SerialStats::kBlock].first[BackendReads::kAccount]);
+        at_most("slot notes against first slot reads", slot_notes, s[SerialStats::kBlock].first[BackendReads::kSlot]);
+        at_most("code notes against first code reads", code_notes, s[SerialStats::kBlock].first[BackendReads::kCode]);
+    }
     expect("backend time of the block", s[SerialStats::kBlock].wait_ns, run.reads.wait_ns);
     for (unsigned i = 0; i < SerialStats::kIds; ++i) {
         const auto& p = s.phase[i];
@@ -825,7 +869,8 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
     std::vector<Verdict> verdicts(passes.size());
 
     // The reference. Its header is not sealed yet, so it fails the checks that follow the transactions.
-    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr);
+    TouchedObserver plain_touched;
+    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr, &plain_touched);
     if (!ran_every_transaction(plain.err)) {
         for (auto& v : verdicts) {
             v.skipped = true;
@@ -835,6 +880,7 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
     }
     // The recorder is snapshotted before anything reads the state to compare it.
     const ReadSet plain_reads = plain.env->reads();
+    const std::set<address> plain_bal = bal_account_set(plain_reads, plain_touched.touched);
     const Block block = make_block(sc, seal_of(plain.receipts));
     const Captures captured = speculate(backend, sc, block, *rules);
 
@@ -887,7 +933,8 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
                 respec->finish();
             }
         }
-        Run run = run_block(backend, block, *rules, table.get());
+        TouchedObserver touched;
+        Run run = run_block(backend, block, *rules, table.get(), &touched);
         if (!threads.empty()) {
             cancel.store(true);
             for (auto& t : threads) t.join();
@@ -896,6 +943,7 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
         }
         verdicts[p].stats = table->stats;
         verdicts[p].ser = table->ser;
+        verdicts[p].plain_bal = plain_bal;
         verdicts[p].round_three = respec != nullptr && respec->round3();
         if (passes[p].keep_captures) verdicts[p].caps = caps;
         if (respec) {
@@ -913,15 +961,26 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
         }
 
         Problems out;
+        const ReadSet reuse_reads = run.env->reads();
         if (run.err != ValidationResult::kOk) {
             out.add("the reuse run ends with ValidationResult " + std::to_string(static_cast<int>(run.err)) +
                     ", though the block is sealed with the plain run's outcome");
         }
         compare_receipts(plain.receipts, run.receipts, out);
-        const ReadSet reuse_reads = run.env->reads();
         check_meter(passes[p], block, caps, *table, run, reuse_reads, out);
         for (const auto& k : reads_only_in(plain_reads, reuse_reads)) out.add("witness lacks " + k);
         for (const auto& k : reads_only_in(reuse_reads, plain_reads)) verdicts[p].extra_reads += (verdicts[p].extra_reads.empty() ? "" : ", ") + k;
+        // The BAL is built from the witness's read set and the diffs' addresses
+        // (bal_recorder.cpp). The reuse run must build the plain run's list: a
+        // check that failed must not have left what its probes loaded in the
+        // witness, and an applied capture must have left its whole read set.
+        verdicts[p].bal = bal_account_set(reuse_reads, touched.touched);
+        for (const auto& a : plain_bal) {
+            if (!verdicts[p].bal.contains(a)) out.add("the BAL lacks account " + hex(a));
+        }
+        for (const auto& a : verdicts[p].bal) {
+            if (!plain_bal.contains(a)) out.add("the BAL has account " + hex(a) + ", plain: not");
+        }
 
         std::set<address> addrs{sc.coinbase};
         std::set<bytes32> keys;
@@ -2014,6 +2073,77 @@ TEST_CASE("Reuse: a check that fails in its slot loop charges the loops it went 
     CHECK(s[SerialStats::kSlot].first[BackendReads::kSlot] == s[SerialStats::kSlot].first_total());  // the slot loop read slots
     CHECK(s[SerialStats::kSlot].first[BackendReads::kSlot] >= 1);  // slot 1, first asked for by tx0's check
     CHECK(s[SerialStats::kCode].first[BackendReads::kCode] == 1);  // the counter's code, replayed by tx0's check
+}
+
+// ---- directed case: a refused check's probes leave nothing behind -------------
+//
+// A contract that reads an account only while its slot 0 is non-zero, and a
+// first transaction that clears the slot. The second transaction's capture was
+// made with the slot still one, so its check probes the cold account before
+// the slot comparison refuses the capture -- and what the check's probes once
+// noted there stayed in the witness and the BAL as an account the execution
+// never reads: the BAL/witness nondeterminism of 2026-11-26, whose phantom set
+// varies with which captures conflict. The check asks through the state's
+// peek, and only a capture that holds and is applied commits its probes, so
+// the block's witness and BAL are what the plain run's are.
+
+TEST_CASE("Reuse: a check that fails after probing an account the execution never reads leaves nothing behind",
+          "[execution][reuse][directed]") {
+    const address gated = addr_of(50);
+    const address cold = addr_of(40);
+    Scenario sc;
+    sc.name = "a refused check's probes leave nothing behind";
+    sc.parent[addr_of(1)] = eoa(rich());
+    sc.parent[addr_of(30)] = eoa(rich());
+    sc.parent[sc.coinbase] = eoa(1'000'000);
+    sc.parent[cold] = eoa(123);
+    Acct reader = contract([&] {
+        Asm a;
+        const Asm::Label body = a.label(), end = a.label();
+        a.op(CALLDATASIZE).op(ISZERO).jumpi(body);  // no calldata: the read
+        a.push(0).op(CALLDATALOAD);                 // calldata: slot 0 := its first word
+        a.push(0);
+        a.op(SSTORE);
+        a.jump(end);
+        a.place(body);
+        a.push(0).op(SLOAD).op(ISZERO).jumpi(end);  // read the cold account while slot 0 is non-zero
+        a.push_addr(cold).op(BALANCE).op(POP);
+        a.place(end);
+        a.op(STOP);
+        return a.build();
+    }());
+    reader.storage[word(0)] = word(1);
+    sc.parent[gated] = std::move(reader);
+    sc.add({.from = addr_of(1), .to = gated, .data = bytes_of({0}), .worker = 0});  // slot 0 := 0
+    sc.add({.from = addr_of(30), .to = gated, .data = {}, .worker = 1});            // its capture reads `cold`; its check refuses on the slot
+
+    const Verdict v = check(sc, Pass{.keep_captures = true});
+    REQUIRE_FALSE(v.skipped);
+    CHECK(v.stats.ready == 2);
+    CHECK(v.stats.applied == 1);
+    CHECK(v.stats.conflict == 1);
+    REQUIRE(v.stats.first_conflict == 1);  // the second transaction's
+    {
+        // The refusal came from the slot loop: the account loop, `cold`
+        // included, was already asked for -- the probe that must leave nothing.
+        bool slot_conflict = false;
+        for (const auto& [key, n] : v.stats.conflict_keys) slot_conflict |= key.starts_with("S:");
+        CHECK(slot_conflict);
+    }
+    REQUIRE(v.caps[1].has_value());
+    CHECK(std::any_of(v.caps[1]->accounts.begin(), v.caps[1]->accounts.end(),
+                      [&](const auto& r) { return r.addr == cold; }));  // the check probed it, and refused after
+    INFO(sc.name << ":" << v.problems << conflicts_of(v.stats));
+    CHECK(v.problems.empty());
+    {
+        INFO(sc.name << ": the reuse run also read " << v.extra_reads);
+        CHECK(v.extra_reads.empty());
+    }
+    // The execution that runs never reads `cold`, and the refused check's
+    // probe of it is dropped whole: the block's BAL and witness account sets
+    // are the plain run's.
+    CHECK_FALSE(v.plain_bal.contains(cold));
+    CHECK(v.bal == v.plain_bal);
 }
 
 TEST_CASE("Reuse: random blocks give the plain run's result, state and witness", "[execution][reuse][campaign]") {

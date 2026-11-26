@@ -123,6 +123,66 @@ struct WipedStorage {
     evmc::bytes32 storage_root;
     uint32_t absent_reads;
 };
+#ifdef HOST_EXEC
+//! What the hold check's probes loaded (ExecutionProcessor::capture_holds, DirectState::peek_*).
+//!
+//! The check re-asks a capture's recorded questions to decide whether the
+//! capture still holds. Asked through the recording paths, each probe would
+//! materialize the account it is about and note it into the witness -- and a
+//! capture whose check then fails is followed by a real execution that asks
+//! only its own questions, so the noted accounts of the failed check become
+//! witness and BAL entries of their own, and which ones that is is decided
+//! per run by which captures conflict. So the check asks through peek_*:
+//! answered from the state's memory where it holds it, from the database
+//! otherwise, materializing nothing and recording nothing -- and what the
+//! database answered is kept here. A capture whose check holds and that is
+//! applied commits the journal (DirectState::commit_probe_journal): its
+//! probes are materialized and recorded exactly as a real execution's first
+//! touches of the same keys would have been. A refused one drops it, and in
+//! shadow mode the real execution that follows records its own reads.
+struct ProbeJournal {
+    //! One account the check asked about: `known` says the state's own memory
+    //! answered (nothing to commit; it was recorded when it arrived), else
+    //! `exists` says the database has it (`rec` holds what it answered). The
+    //! code question about the same account, when the check asked for one,
+    //! lives here too -- a capture can ask for an account's code twice, and
+    //! the second ask is the first one's answer again, not a second read.
+    struct Acc {
+        evmc::address addr{};
+        bool known{false};
+        bool exists{false};
+        evmone::state::StateView::Account view{};  //!< the answer, when exists
+        Account rec{};                  //!< the database's record, when !known && exists
+        bool code_asked{false};
+        bool code_from_db{false};       //!< the database answered the code: recorded on commit
+        evmc::bytes32 code_hash{};
+        ByteView code_bytes{};          //!< valid for the block (the backend keeps it alive)
+    };
+    //! One slot: `from_db` says the database answered it (a first touch would
+    //! have recorded it); else the overlays or the record hold it, or the
+    //! account does not exist, and there is nothing to commit. `acc` is the
+    //! position of the account the question was about in `accs`.
+    struct Slot {
+        uint32_t acc{0};
+        evmc::bytes32 key{};
+        evmc::bytes32 value{};
+        bool from_db{false};
+    };
+    std::vector<Acc> accs;  //!< one per distinct address, in probe order
+    std::vector<Slot> slots;
+    FlatHashMap<evmc::address, uint32_t> index;       //!< accs' positions, for a repeat
+    FlatHashMap<evmc::bytes32, uint32_t> code_index;  //!< accs' positions by code hash:
+                                                      //!< two accounts can share one code,
+                                                      //!< and the database answers it once
+
+    void clear() noexcept {
+        accs.clear();
+        slots.clear();
+        index.clear();
+        code_index.clear();
+    }
+};
+#endif
 
 class DirectState : public BlockState {
   private:
@@ -548,8 +608,12 @@ class DirectState : public BlockState {
         db_probed_slots_.clear();
         host_code_cache_.clear();
         missing_node_hashes_.clear();
+        probe_journal_.clear();
         clear_change_journal();
     }
+
+    //! The journal of the hold check in progress, if there is one.
+    ProbeJournal probe_journal_;
 
     bool is_db_resident(const evmc::address& a) const noexcept {
         return db_resident_.contains(a);
@@ -562,6 +626,24 @@ class DirectState : public BlockState {
     }
 
     bool host_backed() const noexcept { return db_ != nullptr; }
+
+    //! The hold check's questions, answered without materializing an account
+    //! or recording a read (ProbeJournal). The journal is cleared by
+    //! clear_probe_journal at the start of a check; repeats of one address
+    //! share its entry, and the account reference is valid until the next
+    //! peek of any kind.
+    void clear_probe_journal() noexcept { probe_journal_.clear(); }
+    const ProbeJournal::Acc& peek_account(const evmc::address& addr) noexcept;
+    ProbeJournal::Acc& peek_account_ref(const evmc::address& addr) noexcept;
+    uint32_t peek_account_at(const evmc::address& addr) noexcept;
+    evmc::bytes32 peek_storage(const evmc::address& addr, const evmc::bytes32& key) noexcept;
+    ByteView peek_code(const evmc::address& addr) noexcept;
+    //! The hold check held and the capture is applied: materialize and record
+    //! what the probes loaded, in the order probed -- exactly what a real
+    //! execution's first touches of the same keys would have -- and clear the
+    //! journal. Anything the state already holds (or that was materialized in
+    //! the meantime) is left alone: it was recorded when it first arrived.
+    void commit_probe_journal() noexcept;
 
     const std::vector<evmc::bytes32>& missing_node_hashes() const noexcept {
         return missing_node_hashes_;
