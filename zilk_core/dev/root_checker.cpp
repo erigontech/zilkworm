@@ -116,11 +116,46 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     std::vector<zilkworm::AddrHashEntry> created_acc_hashes_spill;  // to be used with InlineVec additional cache area
     zilkworm::InlineVec<zilkworm::AddrHashEntry, 32> created_acc_hashes(
         direct_state.created_accounts().size(), created_acc_hashes_spill);
+#ifdef HOST_EXEC
+    // The addresses first, no hashing: one keccak per created account follows,
+    // and a mainnet block creates or touches ~650 of them (~0.2 ms serially,
+    // beside the fold's own hashing). With the fold workers up
+    // (--parallel-folds), the slices are hashed on them; either way the
+    // entries are the same, in the map's order, and sorted below as always.
+    for (auto& [addr, _] : direct_state.created_accounts()) {
+        auto& e = created_acc_hashes.emplace_back();
+        std::memcpy(e.addr, addr.bytes, 20);
+    }
+    {
+        const std::size_t n_created = created_acc_hashes.size();
+        auto hash_slice = [&](std::size_t b, std::size_t e) {
+            for (std::size_t i = b; i < e; ++i) {
+                auto& entry = created_acc_hashes[i];
+                const auto h = keccak_bytes(ByteView{entry.addr, 20});
+                std::memcpy(entry.addr_hash, h.bytes, 32);
+            }
+        };
+        // With the fold workers up (--parallel-folds), the slices are hashed
+        // on them; the result is the same entries in the same order.
+        const unsigned tw = std::min<unsigned>(parallel_ != nullptr ? parallel_->threads : 1u,
+                                               static_cast<unsigned>(n_created));
+        if (tw > 1 && n_created >= 64) [[likely]] {
+            const std::size_t slice = (n_created + tw - 1) / tw;
+            parallel_->run(tw, [&, slice, n_created](unsigned w) {
+                const std::size_t b = std::min<std::size_t>(static_cast<std::size_t>(w) * slice, n_created);
+                hash_slice(b, std::min<std::size_t>(b + slice, n_created));
+            });
+        } else {
+            hash_slice(0, n_created);
+        }
+    }
+#else
     for (auto& [addr, _] : direct_state.created_accounts()) {
         auto& e = created_acc_hashes.emplace_back();
         std::memcpy(e.addr_hash, keccak_bytes(addr.bytes).bytes, 32);
         std::memcpy(e.addr, addr.bytes, 20);
     }
+#endif
     if (created_acc_hashes.size() > 1) [[likely]] {
         auto* const data = created_acc_hashes.data();
         const std::size_t n = created_acc_hashes.size();
@@ -157,7 +192,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     // --parallel-folds: the storage folds below are collected as the walk meets the
     // accounts and run together after it, on other threads (parallel_folds.hpp). Null:
     // they run here, one after another, exactly as written below.
-    const auto deferred = DeferredFolds::make(direct_state, node_sink_, parallel_);
+    const auto deferred = DeferredFolds::make(direct_state, node_sink_, parallel_, writes_only_);
     bool folds_failed = false;
     const auto finish_folds = [&] {
         if (!deferred) return;
@@ -258,6 +293,31 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         // Readonly accounts: pa.modified=false guarantees initial==current.
         const bool acc_modified = has_existing ? pa->modified : true;
 
+        // --root-writes-only: an account the block only read is a proof walk (its leaf
+        // update carries no current value, so it replaces nothing and the root is the
+        // same without it). Its reads and its pre-value check are the second check's,
+        // after the reply; here it takes no update and no fold. Deleted accounts and
+        // absent ones are dealt with above; created-and-destructed ones below.
+#ifdef HOST_EXEC
+        if (writes_only_ && !pa->modified && !has_existing && direct_state.is_db_resident(addr)) {
+            ++it_created_hashes;
+            continue;
+        }
+        if (writes_only_ && has_existing && !pa->modified) {
+            ++it_existing_hashes;
+            continue;
+        }
+#endif
+        // The block's written slots of this account, if it wrote any (writes_only_):
+        // what keeps read-only slot proofs out of the storage fold below.
+        const silkworm::FlatHashSet<evmc::bytes32>* journaled = nullptr;
+#ifdef HOST_EXEC
+        if (writes_only_) {
+            const auto& js = direct_state.changed_storage_journal();
+            if (const auto jit = js.find(addr); jit != js.end()) journaled = &jit->second;
+        }
+#endif
+
         std::span<const zilkworm::Slot> existing_slots;
         if (has_existing && pa->slot_count > 0) {
             existing_slots = direct_state.slots_for(*pa).first(pa->slot_count);
@@ -286,7 +346,8 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         // chain_replay_test.cpp's parallel-folds tests fold random blocks both ways.
         // An account with reads of slots the witness does not carry (absence claims, which
         // the copy does not make) folds here.
-        const bool fold_deferred = deferred && (has_pre_slots || has_created) && !has_absent_reads;
+        const bool fold_deferred = deferred && (has_pre_slots || has_created) && !has_absent_reads &&
+                                   (!writes_only_ || journaled != nullptr);
         if (fold_deferred) {
             deferred->add(addr, pa, has_existing, acc_modified, acc_updates.size());
             storage_root = bytes32{};
@@ -312,6 +373,14 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
 #endif
             zilkworm::InlineVec<mpt::TrieNodeFlat, 32> storage_updates(need, storage_spill);
             for (const auto& slot : existing_slots) {
+                // --root-writes-only: an unchanged slot (the fold proves its pre-value
+                // and replaces nothing) is the second check's work, like a slot the
+                // block never wrote.
+                if (journaled != nullptr &&
+                    (journaled->find(*reinterpret_cast<const evmc::bytes32*>(slot.key)) ==
+                         journaled->end() ||
+                     zilkworm::eq_hash32(slot.initial, slot.current)))
+                    continue;
                 const auto& key = *reinterpret_cast<const bytes32*>(slot.key);
                 auto& node = storage_updates.emplace_back(keccak_bytes32(key));
                 node.self_initial_len = static_cast<uint8_t>(rlp::encode_into_small(
@@ -329,6 +398,12 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
                 // five cases (read-only / changed / zeroed / never-read-written
                 // / read-absent-then-written) are unit 05 §5.3b.
                 for (const auto& [k, init] : *db_init) {
+                    // --root-writes-only: a slot that is not in the journal was only
+                    // read; its current value is its initial one (nothing wrote it),
+                    // so its update is a proof walk, and the check that keeps it runs
+                    // after the reply. A slot in the journal stays however little its
+                    // value moved: it is one of the keys this fold walks.
+                    if (journaled != nullptr && journaled->find(k) == journaled->end()) continue;
                     evmc::bytes32 cur0{};
                     if (created_slots != nullptr) {
                         if (const auto it = created_slots->find(k); it != created_slots->end()) {

@@ -196,6 +196,13 @@ ClCatchup::Step ClCatchup::advance(const BlockPipeline::HeadInfo& h, ClPayload c
         // (unit 17 §17.12). It was never surfaced here, which is why the gap it measures went unnoticed for as long as it
         // did.
         const auto nr = engine_.node_reads();
+        // The pipeline's stretches, in ms (us/1000); the previous commit as the
+        // sum of its six phases, which cover it end to end.
+        const auto commit_ms = [](const BlockPipeline::Outcome& o) {
+            return (o.us.commit_begin_write + o.us.commit_block + o.us.commit_txn + o.us.commit_shared +
+                    o.us.commit_flat + o.us.commit_after) /
+                   1000;
+        }(out);
         char buf[640];
         std::snprintf(buf, sizeof buf,
                       "cl-catchup %llu  reads: %llu by position, %llu stale, "
@@ -204,9 +211,10 @@ ClCatchup::Step ClCatchup::advance(const BlockPipeline::HeadInfo& h, ClPayload c
                       "gas=%llu",
                       static_cast<unsigned long long>(cp.number), static_cast<unsigned long long>(nr.path_hits),
                       static_cast<unsigned long long>(nr.path_bad), static_cast<unsigned long long>(nr.hash_fallbacks),
-                      out.ancestors_ms, out.senders_ms, out.prewarm_ms, out.exec_ms, out.prefetch_ms, out.root_ms,
-                      out.witness_ms, out.commit_ms, out.db_accounts, out.db_account_ms, out.db_slots, out.db_slot_ms,
-                      out.db_codes, out.db_code_ms, static_cast<unsigned long long>(gas_used));
+                      out.us.ancestors / 1000, out.us.senders / 1000, out.us.prewarm / 1000, out.us.exec / 1000,
+                      out.us.prefetch / 1000, out.us.root / 1000, out.us.witness / 1000, commit_ms,
+                      out.db_accounts, out.us.db_account / 1000, out.db_slots, out.us.db_slot / 1000,
+                      out.db_codes, out.us.db_code / 1000, static_cast<unsigned long long>(gas_used));
         say(buf);
     }
     Step s;

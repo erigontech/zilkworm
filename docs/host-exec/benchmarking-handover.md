@@ -71,7 +71,7 @@ Chain several iterations in one script, run as a `systemd-run --user` unit, so t
 - **Window-to-window variance is large.**
   - Rows 2 and 4 used the same binary and flags except the shared code cache (which does not change speed) and were 7.7 ms apart.
   - Row 4 had more transactions per block (318 vs 304) and 23 % more page faults.
-  - A change worth less than ~5 ms needs either several windows, or an A/B inside one window. Some flags already alternate by a bit of the block number: `--witness-overlap alternate`, `--parallel-account-fold alternate`, `--warm-shared alternate`. Giving the new flags an `alternate` mode would make their comparisons exact.
+  - A change worth less than ~5 ms needs either several windows, or an A/B inside one window: interleave the two runs block by block, as the replay rig does (the flags' own `alternate` modes, which did that in-run, were removed).
 - **A restart empties the flat cache.** Windows that start after a restart compare with each other, but not with a window from a long-running node.
 - **The pool must be fed.** On nuc-t the sentry and z6m-txfeed have not run since ~2026-10-29, and `start-s3-node.sh` does not start them. Without them the between-slots pre-execution does nothing. Feeding the pool took the laptop from 94 to 66.5 ms. Start both before measuring anything.
 - **The prefetch stage is what loads the fold's trie paths.** With one prefetch thread, the root check doubled. Cut what it re-walks (B2) rather than its threads.

@@ -1,0 +1,350 @@
+# The VALID line's fields
+
+One line per payload answered VALID, printed by the engine's newPayload
+handler (`zilk_core/node/engine_api.cpp`, `sys_println("{\"newPayload\":...")`),
+as JSON on the node's stdout. This is the field glossary: what each member
+says. The code keeps one line per field; the long explanations live here.
+
+`--log-detail <on|off>` (BlockPipeline::Config::log_detail, default **on**)
+shapes the line:
+
+- **on** (the default; what the production start scripts run, and what the
+  live analysis reads): the full line, every member below.
+- **off**: the short line -- the headline members, the cache hit/miss and
+  reuse totals, the `us` top-level stretches and `majflt`. Everything under
+  "detail" is left out.
+
+The members are printed in the order they appear here. `us` and `majflt`
+come last so that nothing before them moves when a member is added.
+
+Determinism: everything not stripped by `dettest/fingerprint.py`
+(`STRIP_EXACT` / `STRIP_PREFIX` / `TIMING_SUFFIX`) goes into the run's
+`misc_sha256`. Timings are stripped; `io_stall_prefetch`, `io_stall_prewarm`
+and `io_stall_commit` are the only survivors -- they are 0/1 classifiers,
+compared across runs.
+
+## Headline members (both shapes)
+
+| member | meaning |
+|---|---|
+| `newPayload` | always `"VALID"` (the other verdicts have their own, shorter lines) |
+| `block` | the block's number |
+| `arrival_lag_ms` | the payload's arrival against the block's own timestamp: what the CL and the network took to get it here (wall clock; execution is timed separately) |
+| `exec_ms` | from the payload's arrival to the VALID reply, cut to whole milliseconds -- the payload latency; `us.payload` is the same in microseconds |
+| `gas` | the block's gas used |
+| `txs` | the block's transaction count |
+| `witness_bytes` | the size of the block's witness (MFBD), before the log encodes it |
+
+## Cache and reuse totals (both shapes)
+
+| member | meaning |
+|---|---|
+| `code_cache.hits` / `code_cache.misses` | the shared code-analysis cache during the block, all threads; absent when it saw no traffic |
+| `cache_hits` / `cache_misses` | the per-block node cache the block ran against |
+| `shared_hits` / `shared_misses` | the cross-block shared node cache (the warming threads' reads) |
+| `reuse` | the speculative pass's captures (ReuseTable), when one was used: `ready` captures available to the serial pass, `fallback` 1 when a check failed and the block was re-run without the table, `valid` checks that held, `conflict` failed ones (re-executed), `mismatch` shadow mode's count of held captures whose result differed from the real execution's -- a check bug, it must be 0, `applied` diffs applied; `top` the most frequent failed observations and `first_mismatch` the first, when there were any |
+
+## io_stall (detail)
+
+The slow-block classifier the window scripts used to derive themselves
+(prefetch > 100 ms or prewarm > 150 ms, from the `us` stretches at the same
+strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
+0 = clean.
+
+| member | meaning |
+|---|---|
+| `io_stall` | the OR of the two it always was; a window's revert guard compares it across runs, so it means exactly what it meant before |
+| `io_stall_prefetch` | the prefetch stretch went over 100 ms |
+| `io_stall_prewarm` | the prewarm stretch went over 150 ms |
+| `io_stall_commit` | the third kind of slow block, which is neither of those: this block's `sync()` waited on the commit of the one before it, because that thread was still writing its witness to the witness volume (BlockPipeline::settle_witness, whose figure is `commit_persist`). It is not prefetch or prewarm and has never shown in `io_stall`, which is why it has a name of its own and why the other one still means only what it meant before |
+
+## The per-mechanism figures (detail)
+
+| member | meaning |
+|---|---|
+| `prefetched` | trie positions the prefetch touched |
+| `prewarm_keys` | trie paths the speculative pass produced |
+| `spec_left` | speculated transactions not yet run when the serial execution was released (0 = it waited for all of them) |
+| `witness_code_fallback` | the witness the run assembled had a code entry whose bytes did not hash to its key, and the block was re-run without reuse for it (one per block; set next to `reuse.fallback`, which the same fallback sets) |
+| `node_cache` | what the per-block node cache holds after the block |
+| `shared_entries` / `shared_bytes` | what the shared node cache holds after the block |
+| `shared_load` | the startup reload of the shared node cache (`--cache-persist`), the same figures every VALID line while the flag is on: after a restart the loop reads these to see that the run began warm (kept near the entries the last shutdown dumped) and how much of the cold-start tax the load paid for. `kept`/`seen`/`bytes` what it took, `ms` the load's own time, `dump_ms` the previous shutdown's dump replayed, `discarded` 1 when it was thrown away (a head mismatch) |
+| `pool_hits` / `pool_warmed` | transactions served from the node's txpool (stamp_block) and of them pre-warmed ones; the pool's included transactions leave it once the block is VALID |
+| `db` | database reads execution issued: `accounts`/`slots`/`codes`, unique keys (DirectState dedups). With the flat cache on, the reads it answered are not database reads: only the misses count. The time they took is `us.parts.db_account`/`db_slot`/`db_code` |
+| `coalesce` | the write-coalescing meter (write_coalescing.hpp): what share of this node's row writes a commit every K blocks would save. Its "block" is the last whose commit has landed, the previous one while the commit runs in the background; absent until one has |
+
+## us (both shapes): the pipeline's stretches
+
+The pipeline's stretches in microseconds. The sixteen up to `teardown` do
+not overlap: `pipeline` = their sum + `untimed`, the code no timer covers
+(signed: a negative one means two overlap). Each is one stretch of
+execute() with its own start and end; a remainder that does not stay near
+zero is code that still needs a timer. On a block that fell back the
+stretches are the re-run's and `pipeline` covers both runs, so `untimed` is
+mostly the first one.
+
+| member | stretch |
+|---|---|
+| `sync` | joining the last commit; reading the head (`refresh_head`, in parts, is inside it) |
+| `setup` | the read snapshot; resetting the recorder and the node sink (which frees the last block's); DbHostBackend and DirectState |
+| `ancestors` | the ancestors for BLOCKHASH and the root check's prev-root lookup (from the ancestor cache when it has them) |
+| `senders` | sender recovery on every core before execution |
+| `pool_note` | the pool's sender bookkeeping before the speculative pass |
+| `prewarm` | limits, the chains' plan, reuse table; creating the launcher thread; waiting for the workers |
+| `exec` | the serial execution |
+| `prefetch` | the trie-path prefetch beside the serial pass (its parts: `pf_*`) |
+| `cache_merge` | merging what the threads read into the per-block node cache |
+| `root` | the state root check (its fold; `majflt.fold` is its faults) |
+| `writeset` | collecting the write set |
+| `undo_proj` | projecting the undo journal |
+| `bal` | the block access list's row (bal_recorder.hpp): build + SSZ + RLP + keccak. Not a stretch of the engine thread: it runs on a thread of its own beside the prefetch and the fold, started once the serial pass is done and joined after the root check; only when no thread could be made does it run on the engine thread, inside `prefetch` |
+| `body_enc` | the body RLP |
+| `witness` | the witness's assembly (its parts: `wit_*`) |
+| `tail` | releasing the snapshot; the head and the staged witness; starting the commit thread |
+| `teardown` | what runs after the tail, up to the return: the destructors of what the block held (the reuse table, the node cache, the state, ...), which took ~4 ms and had no timer of their own. A block answered VALID hands them to the reaper (reaper.hpp) instead, so what is left here is the hand-over; on a block the reaper could not take (it was behind, or Config::reap_teardown is off) it is all of them |
+| `pipeline` | all of execute(), from sync() to the last destructor |
+| `untimed` | what no stretch covers (signed: a negative one means two overlap) |
+
+The engine's own stretches around the pipeline, from points already in
+scope:
+
+| member | meaning |
+|---|---|
+| `payload` | the top-level `exec_ms` in microseconds, from the payload's arrival |
+| `parse` | what came before the arrival (the request's read and parse) |
+| `decode` | up to the pool's stamp: the decode and the engine lock |
+| `note` | the rest of the payload once the decode and the pipeline are taken out (the pool's stamp) |
+| `probe` | what the fault samples cost, inside the stretches around them |
+| `reap` | the time the reaper thread took over the last block it had finished when this one began (the previous block's objects, which a block answered VALID no longer frees before it returns, so `teardown` is only the hand-over) |
+| `reap_inline` | 1 if this block's own had to be freed there and then because the reaper was still busy with two blocks' worth (that block's `teardown` is then the old cost) |
+
+`probe`, `reap` and `reap_inline` are not in the sum.
+
+## us.parts (detail)
+
+Splits `sync`, `setup`, `prewarm`, `exec` (waits on database reads),
+`prefetch`, `witness` and `tail`; none of them is added to the sum.
+
+### The commit hand-over
+
+`commit_wait` and `refresh_head` are pieces of `sync`, each inside it.
+
+The `commit_*` members that follow are no stretch of this block either:
+they are the previous block's commit thread's own phases, read from the
+atomics that thread left (last_commit_phases_), for the same reason the old
+`prev_commit` total was read there: the commit of the block being answered
+is still running when its VALID goes back, so what execute() can report is
+the one that has finished. The first six are the commit itself, end to end
+(their sum is the old `prev_commit` figure); the last two are outside it,
+which is the point of the whole set: the phases are stamped as soon as the
+database holds the block, and the witness is written to the log after that,
+so the synchronous ~8 MB write to the witness volume has never appeared in
+any figure -- it spends its time in the next block's `commit_wait`.
+
+| member | phase |
+|---|---|
+| `commit_begin_write` | db_.begin_write(): waiting for the node's one writer |
+| `commit_block` | db_.commit_block(): the write set put into the transaction |
+| `commit_txn` | the transaction's commit: mdbx handing its pages over, and with --coalesce-meter the two txn_info loads taken just before it |
+| `commit_shared` | shared_nodes_.apply: the trie nodes the block dirtied |
+| `commit_flat` | ancestor_cache_.advance and flat_cache_.apply |
+| `commit_after` | Config::after_commit |
+| `commit_persist` | witness_store_->persist: the block's witness appended to the active segment, whose sync_file_range asks for WAIT_AFTER -- so this is the drive's time, and not a copy's |
+| `commit_flush` | witness_store_->flush, the whole resident set dumped at once. Always 0 as the node runs: the incremental log the pipeline builds never reports a dump due, so only a store in dump mode (witness_store.hpp) ever spends time here |
+
+### The speculative pass
+
+`spec_setup`, `launch` and `spec_wait` are pieces of `prewarm`. The pass's
+own figures follow, in none of the sums; the only two in milliseconds are
+the two named so.
+
+| member | meaning |
+|---|---|
+| `spec_chains` | the block's sender chains (one per sender with a transaction offered to the pass) |
+| `spec_busy_ms` | the time-integral of the number of workers executing, in worker-milliseconds: the sum, over the workers, of the time each spent inside the transactions it was given (an exact sum of intervals, not a sample). Over the workers and spec_last_ms, how full the pass was |
+| `spec_last_ms` | from the end of the launcher's creation (where spec_wait begins) to the end of the last transaction any worker ran. With the serial pass released before every worker is done (exec_start_cap_ms, or the race at the cap) it can exceed spec_wait; without them it cannot |
+| `spec_left_out` | chains left out of the pass, none of whose transactions has a capture: one whose gas limits together exceed what a worker may be given, or that no worker had room left for |
+| `spec_t50_us` / `spec_t90_us` | when half and nine tenths of the speculated transactions had published their capture, from where spec_last_ms is counted; 0 when none were speculated. The shape of the pass's tail: how much an early start of the serial pass could take off it (docs/host-exec/sub20-newpayload.md) |
+| `spec_max_chain_txs` / `spec_max_chain_gas` | the heaviest chain a worker could take (the most transactions in one, and the sum of its gas limits); a chain of many small transactions is claimed late and run back to back, and its gas says what its time is bounded by |
+| `spec_max_tx_gas` | the heaviest single transaction any worker ran |
+| `spec_straggler_ms` | the busiest worker's own time inside its transactions -- the wall time the barrier waits for when one of them is slow |
+| `spec_last_index` | the index of the last transaction any worker published (the tail is often the block's last transactions when it is not) |
+| `spec_exec_missing` | transactions the serial pass executed because no capture was in the table when it got there |
+| `spec_await1_us` | of the serial pass's time, what it spent waiting for a capture that was still being made (--spec-race) within the block's race budget |
+| `spec_race_run_n` / `spec_race_run_us` | of the race's waits beside the budgeted ones (--spec-race-reexec-max-gas): those on a capture a worker was making, and their time (never in the budget -- the time is the worker's execution, which the pass would otherwise repeat) |
+| `spec_race_queued_n` | waits on a queued capture too heavy to execute at once |
+| `spec_race_fallback_n` | waits that ended with no capture (the pass executed the transaction) |
+| `spec_race_run_caps` | waits ended by the safety cap (a mark that outlived its worker: a bug) |
+
+All of the race figures are 0 until a mode has the pass wait.
+
+### Database reads and the prefetch
+
+| member | meaning |
+|---|---|
+| `db_account` / `db_slot` / `db_code` | the part of `exec` spent waiting on database reads, per kind (DirectState dedups, so only the keys the serial pass fetched) |
+| `pf_join` | prefetch: joining the launcher |
+| `pf_jobs` | building the job list (a keccak per account and slot) |
+| `pf_warm` | warming it |
+| `pf_skip` | Config::prefetch_skip_warmed: the paths the prefetch left out because the speculative warming had walked them into the node cache already (0 when off, or when the warming did not drain every path it was given) |
+
+### The witness's assembly
+
+`wit_encode` and `wit_assemble` are pieces of `witness`: the genesis and
+block RLP, and the assembler.
+
+| member | meaning |
+|---|---|
+| `wit_nodes_us` | the node store (the trie nodes listed, ordered and hashed into their MPHF store), which the engine thread builds |
+| `wit_chain_us` | the helper's whole run (the code store's MPHF, the pre-state blob, the ancestors RLP) |
+| `wit_wait_us` | the engine thread blocked on that helper |
+| `wit_tail_us` | the envelope, written once |
+
+The node store and the helper's work run side by side, so `wit_nodes_us`
+and `wit_chain_us` overlap and their sum says nothing; `wit_assemble` is
+the wall time over all of it. In none of the sums.
+
+### The account fold, the deferred witness, the tail
+
+| member | meaning |
+|---|---|
+| `cache_evict` | the shared node cache's entries evicted for room while the block ran (the clock's second pass over an entry; the flat cache's own count is flat_evictions) |
+| `acct_fold_mode` | the account trie's fold on the helper pool (Config::parallel_account_fold; dev/parallel_folds.hpp): 0 off for this block, 1 on and the fold ran on the workers, 2 on and it ran on the engine thread (a block with too few account updates, an account deleted, a root that is not a branch, no --parallel-folds, or a part that failed and was folded again), 3 on and the workers' root was not the block's own, so the serial fold ran (never to be seen on a valid block: the split was wrong; the block is answered by the serial fold all the same) |
+| `acct_fold_parts` | the subtries of the root folded by workers (up to 16), 0 when the fold ran on the engine thread |
+| `wit_defer` | 1 when this block's witness was deferred (Config::witness_defer), 0 when it was built before the reply |
+| `wit_defer_mode` / `wit_defer_us` / `wit_defer_bytes` | the previous block's, read once sync() joined its commit thread, as commit_* are: 0 not deferred, 1 built and stored, 3 assembly failed (the block stays VALID -- its root was checked -- and has no witness); what the assembly took on that thread; and the witness's size |
+| `release` | tail: releasing the snapshot |
+| `stage` | tail: the head and the staged witness |
+| `commit` | tail: starting the commit thread |
+| `rwo` | --root-writes-only: 1 when this block's pre-reply fold ran on the written keys' paths only (the flag on and the witness deferred) |
+| `rwo_nodes_before` | the node reads the pre-reply fold made (position-served ones, the workers' included -- the same count out.node_path_hits was, before the read-only walks left it) |
+| `rwo_late_us` / `rwo_nodes_after` / `rwo_wit_nodes` / `rwo_root_bad` | the previous block's, read once sync() joined its commit thread, as wit_defer_* are: what the second check -- today's full fold, run on the commit thread for the witness's notes -- took; the node reads it made (position-served); the distinct nodes it noted, the witness's own; and 1 when that check's root was not the block header's (a stale read-only pre-value caught after the reply: logged loudly as root_writes_only_late as it happens) |
+| `rwo_ws_us` / `rwo_undo_us` / `rwo_body_us` / `rwo_ws_put` / `rwo_ws_unlink` | what the write set, its undo journal and the body RLP took in that second check, with the rows they collected |
+
+### The warming (warm_queue.hpp)
+
+The speculative workers' trie-path warming over the whole pass, after
+`commit` and before the re-speculation's figures, in none of the sums.
+
+| member | meaning |
+|---|---|
+| `warm_jobs` | paths the workers published, repeats included (= prewarm_keys) |
+| `warm_distinct` | how many of them differ |
+| `warm_done` | warm calls made (the distinct ones, from the shared queue) |
+| `warm_threads` | threads that made one |
+| `warm_max` / `warm_mean` | the busiest thread's time inside warm calls and the mean over the threads that warmed |
+| `warm_span` | from the pass's start to the end of the last warm anywhere (the critical path of the warming) |
+| `warm_tail` | from the last worker's last transaction to the end of the last warm, 0 if that came first (what the join before the fold can have to wait for) |
+| `warm_width` | Config::warm_width when a queue ran (0: none) |
+| `warm_peak` | the most paths being warmed at the same moment (each one has a read on the drive at most: the queue depth the warming added) |
+
+### The re-speculation (respec.hpp)
+
+`respec_*`, after the warming's and before the serial pass's meter, in none
+of the sums. mode 0 = off for this block, 1 = on, 2 = on but not started (a
+first capture not published when the serial pass was to start).
+
+| member | meaning |
+|---|---|
+| `respec_mode` | the mode above (0 off for this block, 1 on, 2 on but not started) |
+| `respec_predicted` | transactions whose first capture the version map said would fail its check |
+| `respec_queued` | of them, those that were to be run again |
+| `respec_run` | second captures made |
+| `respec_held` | second captures the serial pass applied (in shadow mode: that held, and were compared with a real execution) |
+| `respec_failed` | second captures it checked that failed |
+| `respec_missed` | first captures that failed their check though the prediction had not marked them |
+| `respec_false` | first captures that held though it had, with no second capture that did |
+| `respec_stolen` | queued transactions that no thread had started when the serial pass reached them (it executed them) |
+| `respec_late` | second captures that a thread was still making after the serial pass had waited for them (it executed those too) |
+| `respec_fed` | executions of the serial pass that it reported to the transactions waiting for them (chain) |
+| `respec_dead` | queued transactions that were not run because a writer they read from made no second capture, or the serial pass was past them |
+| `respec_map_us` | the sweep (map and prediction) before the serial pass starts |
+| `respec_wait_us` | the serial pass waiting for second captures that threads were making (kept with the serial meter off, too) |
+| `respec_check_us` | its checks of the second captures it was given (the serial meter's: 0 with the meter off) |
+
+With the plan made during the speculation (--respec-early):
+`respec_early_txs` the transactions the plan's sweep had covered when the
+barrier opened, `respec_early_us` the engine time it spent on them, and
+`respec_after_us` the engine time the rest of it took after the barrier.
+With the plan made after the barrier, as it always ran: 0, 0, map_us.
+
+With the third round (--respec-rounds 3), beside the second's figures (the
+serial pass checks a third capture only where the second one failed its
+check): `respec_r3` 1 when the block ran one; `respec_r3_predicted` second
+captures the twice-updated map says will fail their check (the candidates
+it was asked about); `respec_r3_clean` ones it says will hold, which no
+third capture was made for -- a later supersede can wake such a candidate
+and have it asked again, so a transaction can be counted here and in
+r3_queued; `respec_r3_queued` of the predicted, those run again;
+`respec_r3_run` third captures made; `respec_r3_held` third captures the
+serial pass checked and that held (in shadow mode: that held, and were
+compared with a real execution); `respec_r3_applied` third captures applied
+(0 in shadow mode, where nothing is); `respec_r3_failed` third captures it
+checked that failed; `respec_r3_stolen` candidates nobody had begun when
+the serial pass got there (it executed those transactions); `respec_r3_late`
+third captures still being made after the serial pass had waited for them;
+`respec_r3_missed` second captures that failed although the map had said
+they would hold; `respec_r3_skipped` candidates not run for another reason
+-- the prediction would not admit them (unmodelled, too much gas), the
+state refused the run, the serial pass was past them, or nobody ran them
+before the block ended; `respec_r3_wait_us` the serial pass waiting for
+third captures (inside wait_us as well: the two rounds' waits spend one
+budget); `respec_r3_check_us` its checks of the third captures it was given
+(the serial meter's: 0 without it). None of the r3 members is there when
+the block ran no third round.
+
+### The serial pass's meter (ser_*)
+
+The last of the parts: where the time of `exec` went, lap by lap, and what
+each lap asked of the host backend (ReuseTable::ser, see SerialStats).
+Microseconds, and counts where the name says (`*_keys`, `*_first`,
+`*_mdbx`, `*_n`). Not part of the sum of stretches. All 0 for a block with
+no reuse table (fewer than 4 transactions, no speculation, reuse off) or
+with the meter off; on a block that fell back, the first run's, the one
+that had the table, as the `reuse` figures are.
+
+| member | lap |
+|---|---|
+| `ser_block`, `ser_loop` | execute_block, and its transaction loop; the laps tile the loop |
+| `ser_validate` | protocol::validate_transaction, which reads the sender |
+| `ser_wait` | finding the capture (with the race, waiting for one being made) |
+| `ser_acc` / `ser_slot` / `ser_code` | the capture's read-set check: account loop, slot loop, replay of the code reads |
+| `ser_rebase` | rebased_diff: the diff copied and moved onto the current balances |
+| `ser_receipt` | the capture's receipt moved into the block's |
+| `ser_apply` | apply_state_diff of the diff |
+| `ser_drop` | the rebased diff's destruction |
+| `ser_reexec` | a transaction whose capture failed its check, executed (with the conflict's bookkeeping) |
+| `ser_nocap` | a transaction with no capture, executed |
+| `ser_shadow` | shadow mode: executed and compared |
+
+`*_db` is the part of a lap spent inside the host backend's reads,
+`*_first` the reads that reached the backend (the first touch of an
+account, slot or code by the serial state, which holds every key it has
+seen), `*_mdbx` those of them the database answered (the flat cache missed
+or is off), `*_keys` the keys the checks asked the state for (a failing
+check's up to the observation that failed).
+
+| member | meaning |
+|---|---|
+| `ser_marks` / `ser_mark_ns` | the meter's own cost: laps marked, and what one mark costs on this machine in nanoseconds (measured once, when the pipeline is made: a clock read, the probe and the charge). Each lap holds about one mark's worth of it, which is all a lap as short as `wait` or `receipt` is |
+
+## majflt (both shapes)
+
+Major page faults (ru_majflt) of the whole process during each stretch of
+execute(). The database is read through mmap, so a read that misses the
+page cache is one, and so is a page the kernel evicted and mdbx touches
+again: they are the cold reads that stall a block. (A swapped-out page or
+one of the binary waits for the disk the same way and is counted too.)
+Process-wide, so a stretch also holds what other threads fault meanwhile:
+the speculative workers' path warming runs beside the serial pass and is
+joined in `prefetch`, and the last commit (joined inside `sync`) lands in
+`rest`. One fault is one synchronous read, however many pages the kernel
+brought in with it.
+
+| member | meaning |
+|---|---|
+| `total` | all of execute(), closed when the commit thread is about to start: its page reads are not this block's (a block that falls back is closed at its end) |
+| `spec` | from the speculative pass's start until the serial pass starts |
+| `serial` / `prefetch` / `fold` / `witness` | those stretches' |
+| `engine` | the engine thread's own, over all of execute(): the part of `total` that stalls the serial pass and the fold directly, not a worker |
+| `rest` | outside the five stretches: setup, ancestors, senders, the write set and the tail |

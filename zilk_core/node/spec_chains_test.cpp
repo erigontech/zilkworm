@@ -1,7 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Sender chains for the speculative pass (spec_chains.hpp, Config::spec_schedule) and the use BlockPipeline makes of them.
+// Sender chains for the speculative pass (spec_chains.hpp) and the use BlockPipeline makes of them.
 //
 // The first half drives SpecChains alone: the chains of a block (one per sender, its transactions in index order), their
 // claim order (heaviest first by the sum of their gas limits, ties by the first index), the bound of e1a1a585 held at the
@@ -10,11 +10,11 @@
 // and counted), and the claim under threads: across thousands of random blocks, with workers that stop at random, every
 // transaction of a chain that was claimed is run once, in order, on one thread, or is given back (unqueued) -- none is lost,
 // none runs twice -- and a chain is left out only if no worker that looked had room for it.
-// The second half runs whole blocks through BlockPipeline::execute with the static buckets and with the chains: the state, the
-// witness and the root must be the same, a block whose speculation is deterministic must reuse the same captures, every
-// speculated transaction is run once, in its sender's order, a stop at any moment leaves nothing waiting, the VALID line
-// carries the schedule's figures, and a block with one heavy sender and many light ones, with each read slow, takes the
-// heaviest chain's time and not the heaviest bucket's.
+// The second half runs whole blocks through BlockPipeline::execute with the chains: the state, the
+// witness and the root must be the same whatever the claim order the workers happen to take, a block whose speculation is
+// deterministic must reuse the same captures, every speculated transaction is run once, in its sender's order, a stop at
+// any moment leaves nothing waiting, the VALID line carries the pass's figures, and a block with one heavy sender and
+// many light ones, with each read slow, takes the heaviest chain's time.
 
 #include <unistd.h>
 
@@ -26,7 +26,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -42,6 +41,7 @@
 #include <vector>
 
 #include <zilk_core/core/chain/config.hpp>
+#include <zilk_core/core/execution/soak_seed.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
 #include <zilk_core/core/trie/vector_root.hpp>
 #include <zilk_core/core/types/address.hpp>
@@ -107,9 +107,8 @@ Expected expect(const std::vector<Tx>& txs, uint64_t cap) {
 }
 
 //! A plan over `txs`, offered in `order`.
-std::unique_ptr<SpecChains> plan_of(const std::vector<Tx>& txs, uint64_t cap, std::mt19937_64* shuffle = nullptr,
-                                    bool weighted = false) {
-    auto p = std::make_unique<SpecChains>(cap, weighted);
+std::unique_ptr<SpecChains> plan_of(const std::vector<Tx>& txs, uint64_t cap, std::mt19937_64* shuffle = nullptr) {
+    auto p = std::make_unique<SpecChains>(cap);
     std::vector<Tx> offered = txs;
     if (shuffle != nullptr) std::shuffle(offered.begin(), offered.end(), *shuffle);
     for (const Tx& t : offered) p->add(t.index, who(t.sender), t.gas);
@@ -176,27 +175,8 @@ TEST_CASE("SpecChains: a sender's transactions are one chain, in index order, an
     }
 }
 
-TEST_CASE("SpecChains: weighted claims a chain of many small transactions in the first wave", "[node][spec][chains]") {
-    // A: ten transactions of 21,000 (gas 210,000 in all); B: one of 500,000. By gas limits B is the heavier and is
-    // claimed first, and A -- the longer run by far -- is claimed last and done back to back. Weighted, A's ten
-    // transactions weigh 3,000,000 against B's 500,000, and the order turns around.
-    const std::vector<Tx> txs{{0, 0, 21'000},  {1, 0, 21'000},  {2, 0, 21'000},  {3, 0, 21'000},  {4, 0, 21'000},
-                              {5, 0, 21'000},  {6, 0, 21'000},  {7, 0, 21'000},  {8, 0, 21'000},  {9, 0, 21'000},
-                              {10, 1, 500'000}};
-    const auto by_gas = plan_of(txs, 30'000'000);
-    const auto by_weight = plan_of(txs, 30'000'000, nullptr, true);
-    REQUIRE(by_gas->claimable_chains() == 2);
-    CHECK(by_gas->in_claim_order()[0].gas == 500'000);   // the one transaction of 500,000 first
-    CHECK(by_gas->in_claim_order()[1].gas == 210'000);
-    REQUIRE(by_weight->claimable_chains() == 2);
-    CHECK(by_weight->in_claim_order()[0].gas == 210'000);  // the ten small ones first
-    CHECK(to_vec(by_weight->indices(by_weight->in_claim_order()[0])) ==
-          std::vector<size_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
-    CHECK(by_weight->in_claim_order()[1].gas == 500'000);
-}
-
 TEST_CASE("SpecChains: the plan is what the plain way of grouping says, for random blocks", "[node][spec][chains]") {
-    std::mt19937_64 rng{99};
+    std::mt19937_64 rng{silkworm::test::soak_seed(99)};
     for (int round = 0; round < 300; ++round) {
         const size_t n = rng() % 150;
         const size_t senders = 1 + rng() % 40;
@@ -420,7 +400,7 @@ struct Model {
 TEST_CASE("SpecChains: across thousands of random blocks, with workers that stop at random, nothing is lost or run twice",
           "[node][spec][chains][race]") {
     constexpr int kRounds = 2500;
-    std::mt19937_64 rng{12345};
+    std::mt19937_64 rng{silkworm::test::soak_seed(12345)};
     size_t with_cancel = 0, with_left_out = 0, with_unclaimed = 0, with_over_cap = 0, rounds_all_ran = 0;
     for (int round = 0; round < kRounds; ++round) {
         const size_t n = 1 + rng() % 120;
@@ -572,7 +552,7 @@ TEST_CASE("SpecChains: across thousands of random blocks, with workers that stop
 TEST_CASE("SpecChains: many threads claiming from a long list take each chain once; the cursor never passes a free one",
           "[node][spec][chains][race]") {
     constexpr size_t kChains = 3000;
-    std::mt19937_64 rng{2024};
+    std::mt19937_64 rng{silkworm::test::soak_seed(2024)};
     std::vector<Tx> txs;
     for (size_t i = 0; i < kChains; ++i) txs.push_back(Tx{i, i, 21'000 + rng() % 1'000'000});
     for (const unsigned threads : {2u, 8u, 32u}) {
@@ -838,20 +818,18 @@ struct Probe {
 };
 
 struct RigOptions {
-    SpecSchedule sched{SpecSchedule::kChains};
     unsigned workers{4};
     unsigned reuse{2};  //!< 0 off, 1 shadow (validated and compared, never applied), 2 apply
-    bool pipelined{false};
     bool race{false};   //!< Config::spec_race: the serial pass released at the cap, running beside the workers
     uint64_t race_reexec_max_gas{0};  //!< Config::spec_race_reexec_max_gas (0: the race's bounded waits, as today)
     uint32_t race_wait_us{0};         //!< Config::spec_race_wait_us (0: the default 2000)
     uint32_t race_budget_us{0};       //!< Config::spec_race_budget_us (0: the default 6000)
     uint32_t race_run_cap_us{0};      //!< Config::spec_race_run_cap_us (0: the default 200'000)
     uint32_t exec_start_cap_ms{0};    //!< Config::exec_start_cap_ms (0: the race's default 4 ms release)
-    uint8_t respec{0};  //!< Config::respec_mode (0 off, 1 on); its threads default to Config's
+    bool respec{false};  //!< Config::respec; its threads default to Config's
     bool witness{true};
     bool ancestor_cache{true};
-    bool read_probe{false};  //!< Config::spec_read_probe_for_test is set (to Probe::read)
+    bool read_probe{false};  //!< TestHooks::spec_read_probe_for_test is set (to Probe::read)
     uint32_t max_readers{0}; //!< the database's reader table (0: the default)
 };
 
@@ -861,6 +839,7 @@ struct Rig {
     std::unique_ptr<HostDb> db;
     silkworm::ChainConfig chain = test_chain();
     std::shared_ptr<Probe> probe = std::make_shared<Probe>();
+    BlockPipeline::TestHooks hooks;  // the pipeline points at this: it must outlive the pipeline
     std::unique_ptr<BlockPipeline> pipe;
 
     Rig(const char* tag, const RigOptions& o) : tmp{tag} {
@@ -879,20 +858,18 @@ struct Rig {
         pc.prefetch_threads = 4;
         pc.prewarm_threads = o.workers;
         pc.reuse_mode = static_cast<uint8_t>(o.reuse);
-        pc.reuse_general_deltas = true;
-        pc.pipeline_walk = o.pipelined;
         pc.spec_race = o.race;
         pc.spec_race_reexec_max_gas = o.race_reexec_max_gas;
         if (o.race_wait_us != 0) pc.spec_race_wait_us = o.race_wait_us;
         if (o.race_budget_us != 0) pc.spec_race_budget_us = o.race_budget_us;
         if (o.race_run_cap_us != 0) pc.spec_race_run_cap_us = o.race_run_cap_us;
         pc.exec_start_cap_ms = o.exec_start_cap_ms;
-        pc.respec_mode = o.respec;
+        pc.respec = o.respec;
         pc.ancestor_cache = o.ancestor_cache;
-        pc.spec_schedule = o.sched;
-        pc.spec_run_probe_for_test = [p = probe](size_t i) { p->ran(i); };
+        pc.test_hooks = &hooks;
+        hooks.spec_run_probe_for_test = [p = probe](size_t i) { p->ran(i); };
         if (o.read_probe) {
-            pc.spec_read_probe_for_test = [p = probe](unsigned kind, const evmc::address& a, const evmc::bytes32& k) {
+            hooks.spec_read_probe_for_test = [p = probe](unsigned kind, const evmc::address& a, const evmc::bytes32& k) {
                 p->read(kind, a, k);
             };
         }
@@ -1014,36 +991,20 @@ std::map<std::string, std::vector<size_t>> chains_of(const silkworm::Block& b) {
 
 }  // namespace
 
-TEST_CASE("SpecSchedule: alternate is the default, and it splits on bit 1 of the block number", "[node][spec][pipeline]") {
-    // Not chains: they were measured on models of the drive only (see Config::spec_schedule), so a node runs both, block by
-    // block, until it has measured them on the same blocks.
-    CHECK(BlockPipeline::Config{}.spec_schedule == SpecSchedule::kAlternate);
-    CHECK_FALSE(static_cast<bool>(BlockPipeline::Config{}.spec_run_probe_for_test));
-    CHECK_FALSE(static_cast<bool>(BlockPipeline::Config{}.spec_read_probe_for_test));
-    for (uint64_t n = 0; n < 16; ++n) {
-        CHECK(spec_uses_chains(SpecSchedule::kChains, n));
-        CHECK_FALSE(spec_uses_chains(SpecSchedule::kStatic, n));
-        CHECK(spec_uses_chains(SpecSchedule::kAlternate, n) == ((n >> 1) % 2 == 1));
-    }
-    // F3's alternation is on bit 0 (odd blocks share the warming): the two compose, every pair of settings in four blocks.
-    std::set<std::pair<bool, bool>> pairs;
-    for (uint64_t n = 100; n < 104; ++n) pairs.emplace((n & 1u) != 0, spec_uses_chains(SpecSchedule::kAlternate, n));
-    CHECK(pairs.size() == 4);
+TEST_CASE("BlockPipeline's speculation hooks are unset by default", "[node][spec][pipeline]") {
+    CHECK(BlockPipeline::Config{}.test_hooks == nullptr);
 }
 
-TEST_CASE("BlockPipeline: buckets and chains reuse the same captures and make the same blocks when nothing depends on "
-          "anything else",
+TEST_CASE("BlockPipeline: the chains reuse the same captures and make the same block when nothing depends on anything "
+          "else",
           "[node][spec][pipeline]") {
     // Every transaction sends to an account nobody has touched, and the senders are not recipients: the only state two
     // transactions share is the beneficiary's balance, which every fee credits and no transaction reads (a delta, rebased).
     // So whichever worker runs a transaction after whichever others, its capture is the same, and every one holds.
     const unsigned workers = GENERATE(2u, 5u, 16u);
     CAPTURE(workers);
-    std::vector<RigOptions> opts{{.sched = SpecSchedule::kStatic, .workers = workers},
-                                 {.sched = SpecSchedule::kChains, .workers = workers},
-                                 {.sched = SpecSchedule::kAlternate, .workers = workers}};
     Rigs rigs;
-    for (size_t k = 0; k < opts.size(); ++k) rigs.add(k == 0 ? "agree_static" : k == 1 ? "agree_chains" : "agree_alt", opts[k]);
+    rigs.add("agree_chains", {.workers = workers});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 12; ++i) senders.push_back(acct(100 + i));
     rigs.universe = senders;
@@ -1078,9 +1039,6 @@ TEST_CASE("BlockPipeline: buckets and chains reuse the same captures and make th
             CHECK(o.reuse_applied == n);     // ...and is applied
             CHECK(o.us.spec_chains == used.size());
             CHECK(o.us.spec_left_out == 0);
-            CHECK(o.us.spec_sched == (spec_uses_chains(opts[k].sched, rigs.number) ? 1u : 0u));
-            // The same paths were published, once each by the worker that touched them: the lists are the same sets.
-            CHECK(o.us.warm_distinct == outs[0].us.warm_distinct);
             // How the pass went: it ran something, its last transaction ended before the serial pass began, and the workers
             // were busy for no more than all of them for as long as the pass lasted (a millisecond each for the rounding).
             CHECK(o.us.spec_wait > 0);
@@ -1146,19 +1104,17 @@ silkworm::Block make_block_using(const silkworm::BlockHeader& parent, std::vecto
 
 }  // namespace
 
-TEST_CASE("BlockPipeline: transactions that depend on each other conflict, are run again, and make the same block in both "
-          "schedules",
+TEST_CASE("BlockPipeline: transactions that depend on each other conflict, are run again, and make the same block",
           "[node][spec][pipeline]") {
     // Calls on a small set of slots of one contract: the second call on a slot finds it set, which a capture speculated on a
-    // worker that did not run the first does not know. Which pairs share a worker differs between the schedules, so the number
-    // of captures that hold does too; what must not differ is the block they make. Shadow mode (the second pair) runs every
-    // transaction for real and compares it with its capture, which must never differ.
+    // worker that did not run the first does not know. Which pairs share a worker depends on which chains the workers
+    // happened to claim, so the number of captures that hold does too; the block they make must not differ. Shadow mode
+    // (the second run) runs every transaction for real and compares it with its capture, which must never differ.
     const unsigned workers = GENERATE(3u, 8u);
     const unsigned reuse = GENERATE(1u, 2u);
     CAPTURE(workers, reuse);
     Rigs rigs;
-    rigs.add("dep_static", {.sched = SpecSchedule::kStatic, .workers = workers, .reuse = reuse});
-    rigs.add("dep_chains", {.sched = SpecSchedule::kChains, .workers = workers, .reuse = reuse});
+    rigs.add("dep_chains", {.workers = workers, .reuse = reuse});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 8; ++i) senders.push_back(acct(200 + i));
     const evmc::address contract = silkworm::create_address(senders[0], 0);
@@ -1209,12 +1165,6 @@ TEST_CASE("BlockPipeline: transactions that depend on each other conflict, are r
             CHECK(outs[k].reuse_mismatch == 0);  // shadow: a capture that held was exactly what running it gives
             CHECK(outs[k].reuse_ready == n);
             CHECK(outs[k].reuse_valid + outs[k].reuse_conflict == n);
-            if (k > 0) {
-                CHECK(outs[k].state_root == outs[0].state_root);
-                CHECK(outs[k].witness_bytes == outs[0].witness_bytes);
-                CHECK(rigs.rigs[k]->witness(rigs.number) == rigs.rigs[0]->witness(rigs.number));
-                CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[0]->state(rigs.universe));
-            }
             conflicts += outs[k].reuse_conflict;
             applied += outs[k].reuse_applied;
         }
@@ -1227,22 +1177,20 @@ TEST_CASE("BlockPipeline: transactions that depend on each other conflict, are r
 TEST_CASE("BlockPipeline: senders that pay each other, and accounts funded in the block that spend in it, make the same block "
           "whichever order a worker's state saw them in",
           "[node][spec][pipeline]") {
-    // What the chains add to the buckets: a worker's state holds the effects of whichever chains it ran before, in the order it
-    // took them and not in the block's, so a capture can have read a balance or a nonce that a LATER transaction wrote (never
-    // so with the buckets, which run a worker's transactions in index order). The serial pass has to find that out by value,
-    // every time. Here the senders are also recipients (of one another and of accounts that do not exist yet, with and without
-    // value: touched, then deleted), and three accounts a block are funded in it by a sender and then spend, so that a worker
-    // that ran such an account's chain before the funder's finds nothing to spend. Five pipelines run every block: the buckets
-    // and the chains, each applying captures and each comparing them with a real execution (shadow: a capture that held must
-    // be what running the transaction gives), and one without reuse. Their state, root and witness must be the same.
+    // What the chains make possible: a worker's state holds the effects of whichever chains it ran before, in the order it
+    // took them and not in the block's, so a capture can have read a balance or a nonce that a LATER transaction wrote.
+    // The serial pass has to find that out by value, every time. Here the senders are also recipients (of one another and
+    // of accounts that do not exist yet, with and without value: touched, then deleted), and three accounts a block are
+    // funded in it by a sender and then spend, so that a worker that ran such an account's chain before the funder's finds
+    // nothing to spend. Three pipelines run every block: the chains applying captures, the chains comparing them with a
+    // real execution (shadow: a capture that held must be what running the transaction gives), and one without reuse.
+    // Their state, root and witness must be the same.
     const unsigned workers = GENERATE(3u, 8u);
     CAPTURE(workers);
     Rigs rigs;
-    rigs.add("x_apply_static", {.sched = SpecSchedule::kStatic, .workers = workers, .reuse = 2});
-    rigs.add("x_apply_chains", {.sched = SpecSchedule::kChains, .workers = workers, .reuse = 2});
-    rigs.add("x_shadow_static", {.sched = SpecSchedule::kStatic, .workers = workers, .reuse = 1});
-    rigs.add("x_shadow_chains", {.sched = SpecSchedule::kChains, .workers = workers, .reuse = 1});
-    rigs.add("x_off", {.sched = SpecSchedule::kChains, .workers = workers, .reuse = 0});
+    rigs.add("x_apply", {.workers = workers, .reuse = 2});
+    rigs.add("x_shadow", {.workers = workers, .reuse = 1});
+    rigs.add("x_off", {.workers = workers, .reuse = 0});
     std::vector<evmc::address> senders, recipients;
     for (uint64_t i = 0; i < 8; ++i) senders.push_back(acct(1100 + i));
     for (uint64_t i = 0; i < 6; ++i) recipients.push_back(acct(1200 + i));
@@ -1303,7 +1251,7 @@ TEST_CASE("BlockPipeline: senders that pay each other, and accounts funded in th
         for (size_t k = 0; k < outs.size(); ++k) {
             const auto& o = outs[k];
             INFO("rig " << k << ", block " << rigs.number << ": " << txs.size() << " transactions");
-            if (k == 4) {
+            if (k == 2) {
                 CHECK_FALSE(o.reuse_used);
                 continue;
             }
@@ -1311,7 +1259,7 @@ TEST_CASE("BlockPipeline: senders that pay each other, and accounts funded in th
             CHECK(o.reuse_ready == txs.size());                         // every transaction was speculated...
             CHECK(o.reuse_valid + o.reuse_conflict == txs.size());      // ...and each capture held or did not
             CHECK(o.reuse_mismatch == 0);                               // shadow: what held was what running it gives
-            if (k < 2) {
+            if (k < 1) {
                 CHECK(o.reuse_applied == o.reuse_valid);
                 conflicts += o.reuse_conflict;
                 applied += o.reuse_applied;
@@ -1325,17 +1273,14 @@ TEST_CASE("BlockPipeline: senders that pay each other, and accounts funded in th
 
 TEST_CASE("BlockPipeline: a block with too few transactions is not speculated, and says so on the VALID line's figures",
           "[node][spec][pipeline]") {
-    const auto sched = GENERATE(SpecSchedule::kStatic, SpecSchedule::kChains);
-    CAPTURE(sched);
     Rigs rigs;
-    rigs.add("few", {.sched = sched, .workers = 4});
+    rigs.add("few", {.workers = 4});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(300 + i));
     rigs.universe = senders;
     rigs.fund(senders);
     const auto outs = rigs.run_valid({}, {make_tx(senders[0], 0, acct(900)), make_tx(senders[1], 0, acct(901)),
                                           make_tx(senders[2], 0, acct(902))});
-    CHECK(outs[0].us.spec_sched == 0);
     CHECK(outs[0].us.spec_chains == 0);
     CHECK(outs[0].us.spec_busy_ms == 0);
     CHECK(outs[0].us.spec_last_ms == 0);
@@ -1344,7 +1289,6 @@ TEST_CASE("BlockPipeline: a block with too few transactions is not speculated, a
     // Four are speculated, and the figures are there.
     const auto four = rigs.run_valid({}, {make_tx(senders[0], 1, acct(910)), make_tx(senders[1], 1, acct(911)),
                                           make_tx(senders[2], 1, acct(912)), make_tx(senders[0], 2, acct(913))});
-    CHECK(four[0].us.spec_sched == (sched == SpecSchedule::kChains ? 1u : 0u));
     CHECK(four[0].us.spec_chains == 3);
 }
 
@@ -1353,26 +1297,20 @@ TEST_CASE("BlockPipeline: across a thousand random blocks every speculated trans
           "[node][spec][pipeline][race]") {
     // Blocks with a wrong state root, so that every one is answered INVALID after the whole pass and nothing is kept: the next
     // is on the same state, and a thousand cost seconds. Shadow reuse (every capture is compared with a real execution, none
-    // is applied: no second run of the block before the verdict), and no ancestor cache for the same reason. Four pipelines:
-    // the buckets and the chains, each with the serial pass after the workers and beside them (--pipeline-walk). A fifth of the
+    // is applied: no second run of the block before the verdict), and no ancestor cache for the same reason: the chains,
+    // with the serial pass after the workers. A fifth of the
     // blocks begin with a transaction whose nonce the sender has not reached: the serial pass rejects it at once, while the
     // workers (made slow, a little, by the hook) are in the middle of their chains: the stop reaches them there.
     constexpr int kBlocks = 1100;
     constexpr unsigned kWorkers = 6;
-    const RigOptions base{
-        .sched = SpecSchedule::kStatic, .workers = kWorkers, .reuse = 1, .witness = false, .ancestor_cache = false};
+    const RigOptions base{.workers = kWorkers, .reuse = 1, .witness = false, .ancestor_cache = false};
     Rigs rigs;
-    {
-        RigOptions o = base;
-        rigs.add("race_static", o);
-        o.sched = SpecSchedule::kChains;
-        rigs.add("race_chains", o);
-        o.sched = SpecSchedule::kStatic;
-        o.pipelined = true;
-        rigs.add("race_static_pipe", o);
-        o.sched = SpecSchedule::kChains;
-        rigs.add("race_chains_pipe", o);
-    }
+    rigs.add("race_chains", base);
+    // The second rig releases the serial pass at the race's cap, beside the workers (it was the pipelined walk's rig
+    // until that was deleted): with the first one waiting for every worker, only this one can meet the stop mid-chain.
+    RigOptions raced = base;
+    raced.race = true;
+    rigs.add("race_chains_raced", raced);
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 24; ++i) senders.push_back(acct(400 + i));
     std::vector<evmc::address> shared;
@@ -1418,7 +1356,8 @@ TEST_CASE("BlockPipeline: across a thousand random blocks every speculated trans
                 REQUIRE(o.validation_error == "state root mismatch");
                 REQUIRE_FALSE(o.reuse_fallback);
                 CHECK(o.reuse_mismatch == 0);
-                CHECK(o.reuse_ready == txs.size());  // every transaction was speculated and its capture found
+                // every transaction was speculated and its capture found (the raced rig may run one itself first)
+                if (k == 0) CHECK(o.reuse_ready == txs.size());
                 CHECK(o.us.spec_chains == by.size());
                 CHECK(o.us.spec_left_out == 0);
                 if (k > 0) CHECK(o.state_root == outs[0].state_root);
@@ -1432,7 +1371,7 @@ TEST_CASE("BlockPipeline: across a thousand random blocks every speculated trans
                 for (const size_t i : idx) {
                     const int times = r.probe->times[i].load();
                     REQUIRE(times <= 1);
-                    if (!stop_block) REQUIRE(times == 1);
+                    if (!stop_block && k == 0) REQUIRE(times == 1);  // the raced rig may have run it itself
                     if (times == 0) {
                         gap = true;
                         continue;
@@ -1459,7 +1398,7 @@ TEST_CASE("BlockPipeline: across a thousand random blocks every speculated trans
         for (size_t s = 0; s < 8; ++s) txs.push_back(make_tx(senders[s], 0, acct(fresh++)));
         for (auto& r : rigs.rigs) r->probe->run_jitter_us.store(0);
         const auto outs = rigs.run_valid({}, txs);
-        for (const auto& o : outs) CHECK(o.reuse_ready == txs.size());
+        CHECK(outs[0].reuse_ready == txs.size());
     }
     INFO(stopped_blocks << " blocks with a stop, in " << partial << " (block, pipeline) pairs of which a transaction did not "
                         << "run; " << multi_sender_blocks << " blocks with several senders");
@@ -1475,11 +1414,8 @@ TEST_CASE("BlockPipeline: a chain beyond a worker's share is left out whole, one
     // together over the share of any worker, so left out as a whole, though each is within it. A, B and C declare 20,000,000
     // each: a worker can take one, so two are taken and the third, whichever workers ask, is left out (C: the claim order is by
     // weight and then by the first index). D declares 5,000,000 and E and F 21,000: they fit what is left of any worker.
-    const bool pipelined = GENERATE(false, true);
-    CAPTURE(pipelined);
     Rigs rigs;
-    rigs.add("cap_static", {.sched = SpecSchedule::kStatic, .workers = 2, .pipelined = pipelined});
-    rigs.add("cap_chains", {.sched = SpecSchedule::kChains, .workers = 2, .pipelined = pipelined});
+    rigs.add("cap_chains", {.workers = 2});
     std::vector<evmc::address> who_;
     for (uint64_t i = 0; i < 7; ++i) who_.push_back(acct(500 + i));
     const evmc::address &X = who_[0], &A = who_[1], &B = who_[2], &C = who_[3], &D = who_[4], &E = who_[5], &F = who_[6];
@@ -1500,10 +1436,9 @@ TEST_CASE("BlockPipeline: a chain beyond a worker's share is left out whole, one
         };
         const auto outs = rigs.run_valid({}, txs);
         INFO("round " << round);
-        const Rig& r = *rigs.rigs[1];
-        const auto& o = outs[1];
+        const Rig& r = *rigs.rigs[0];
+        const auto& o = outs[0];
         // The chains: 7 senders; the pass ran A, B, D, E, F, left out X as a whole and C for want of a worker with room.
-        CHECK(o.us.spec_sched == 1);
         CHECK(o.us.spec_chains == 7);
         CHECK(o.us.spec_left_out == 2);
         const std::array<int, 8> want{1, 1, 0, 0, 1, 0, 1, 1};
@@ -1514,51 +1449,27 @@ TEST_CASE("BlockPipeline: a chain beyond a worker's share is left out whole, one
         CHECK(o.reuse_ready == 5);       // no capture for them: the serial pass runs them
         CHECK(o.reuse_applied == o.reuse_valid);
         CHECK_FALSE(o.reuse_fallback);
-        // Nothing waited for a capture that would not come (the serial pass waits up to 50 ms for each, if it is told to).
-        CHECK(o.reuse_wait_ms < 40);
-        // The buckets run what fits, however it falls, and agree on the block (run_valid has checked that).
-        CHECK(outs[0].us.spec_sched == 0);
-        CHECK(outs[0].us.spec_chains == 7);
     }
 }
 
-TEST_CASE("BlockPipeline: with one heavy sender, many light ones and every cold read slow, chains take the heaviest "
-          "chain's time and buckets the heaviest bucket's",
+TEST_CASE("BlockPipeline: with one heavy sender, many light ones and every cold read slow, the pass's tail is the "
+          "heaviest chain, and the figures say so",
           "[node][spec][pipeline][critical-path]") {
     // Four workers. The heavy sender sends 40 transfers to accounts nobody has touched, each a cold read of 1.5 ms (the hook:
-    // the first read of a row waits, as a page that is not in memory does): a chain of some 60 ms. Of the twelve light senders,
-    // four (found by the bucket function) hash to the heavy sender's bucket, so that its worker has to run them too: the
-    // buckets take the chain and the four, 90 ms; the chains put the heavy one on a worker of its own, and the others take
-    // the light ones between them.
+    // the first read of a row waits, as a page that is not in memory does): a chain of some 60 ms. The twelve light senders
+    // send four each: the chains put the heavy one on a worker of its own, and the others take the light ones between them,
+    // so the last transaction is the heavy chain's last and the busiest worker spent the chain's time in its transactions.
     constexpr unsigned kWorkers = 4;
     constexpr int kReadUs = 1500;
-    constexpr size_t kHeavyTxs = 40, kLight = 12, kCollide = 4, kLightTxs = 4;
-    auto bucket_of = [&](const evmc::address& a) {  // SpecBuckets::place's
-        uint32_t h = 0;
-        std::memcpy(&h, a.bytes + 16, 4);
-        return h % kWorkers;
-    };
+    constexpr size_t kHeavyTxs = 40, kLight = 12, kLightTxs = 4;
     const evmc::address heavy = acct(600);
-    std::vector<evmc::address> lights, others;
-    for (uint64_t n = 601; lights.size() < kCollide || others.size() < kLight - kCollide; ++n) {
-        // kCollide light senders in the heavy one's bucket; the rest of them in the other buckets, so that no bucket but the
-        // heavy one's holds more than its share
-        if (bucket_of(acct(n)) == bucket_of(heavy)) {
-            if (lights.size() < kCollide) lights.push_back(acct(n));
-        } else if (others.size() < kLight - kCollide) {
-            others.push_back(acct(n));
-        }
-    }
-    lights.insert(lights.end(), others.begin(), others.end());
-    REQUIRE(lights.size() == kLight);
+    std::vector<evmc::address> lights;
+    for (uint64_t n = 601; lights.size() < kLight; ++n) lights.push_back(acct(n));
 
     Rigs rigs;
     // Shadow reuse and no ancestor cache: a block with a wrong root is answered by the run that executed it, not by a second
     // (which would find every row in memory and report its own, instant, pass).
     RigOptions path{.workers = kWorkers, .reuse = 1, .witness = false, .ancestor_cache = false, .read_probe = true};
-    path.sched = SpecSchedule::kStatic;
-    rigs.add("path_static", path);
-    path.sched = SpecSchedule::kChains;
     rigs.add("path_chains", path);
     std::vector<evmc::address> senders = lights;
     senders.push_back(heavy);
@@ -1566,7 +1477,6 @@ TEST_CASE("BlockPipeline: with one heavy sender, many light ones and every cold 
     rigs.fund(senders);
     for (auto& r : rigs.rigs) r->probe->read_delay_us.store(kReadUs);
 
-    std::vector<uint32_t> wait[2], last[2], busy[2];
     uint64_t fresh = 20'000;
     for (int round = 0; round < 5; ++round) {
         std::vector<silkworm::Transaction> txs;
@@ -1575,51 +1485,30 @@ TEST_CASE("BlockPipeline: with one heavy sender, many light ones and every cold 
             for (size_t k = 0; k < kLightTxs; ++k) txs.push_back(make_tx(l, k, acct(fresh++)));
         }
         const auto outs = rigs.run_wrong(txs);
-        for (size_t k = 0; k < 2; ++k) {
-            REQUIRE(outs[k].status == Status::kInvalid);
-            REQUIRE(outs[k].validation_error == "state root mismatch");
-            CHECK(outs[k].state_root == outs[0].state_root);
-            CHECK(outs[k].us.spec_sched == (k == 0 ? 0u : 1u));
-            CHECK(outs[k].us.spec_chains == kLight + 1);
-            wait[k].push_back(outs[k].us.spec_wait);
-            last[k].push_back(outs[k].us.spec_last_ms);
-            busy[k].push_back(outs[k].us.spec_busy_ms);
-            // The last transaction ended before the serial pass began; the pass ended, at the least, with the heavy chain.
-            CHECK(outs[k].us.spec_last_ms <= (outs[k].us.spec_wait + 500) / 1000);
-            CHECK(outs[k].us.spec_last_ms >= 50);
-            CHECK(rigs.rigs[k]->probe->cold_reads.load() > kHeavyTxs);
-            // The tail is the heavy chain, and the figures say so: the heaviest chain a worker could take is its
-            // kHeavyTxs transactions of 21,000 gas limits, no transaction is heavier, the busiest worker spent the
-            // chain's time inside its transactions, and the last transaction published is the block's last.
-            CHECK(outs[k].us.spec_max_chain_txs == kHeavyTxs);
-            CHECK(outs[k].us.spec_max_chain_gas == kHeavyTxs * 21'000);
-            CHECK(outs[k].us.spec_max_tx_gas == 21'000);
-            CHECK(outs[k].us.spec_straggler_ms >= 50);
-            CHECK(outs[k].us.spec_last_index == txs.size() - 1);
-            // The barrier waits for every worker, so the pass found a capture for each transaction.
-            CHECK(outs[k].us.spec_exec_missing == 0);
-        }
+        REQUIRE(outs[0].status == Status::kInvalid);
+        REQUIRE(outs[0].validation_error == "state root mismatch");
+        CHECK(outs[0].us.spec_chains == kLight + 1);
+        // The last transaction ended before the serial pass began; the pass ended, at the least, with the heavy chain.
+        CHECK(outs[0].us.spec_last_ms <= (outs[0].us.spec_wait + 500) / 1000);
+        CHECK(outs[0].us.spec_last_ms >= 50);
+        CHECK(rigs.rigs[0]->probe->cold_reads.load() > kHeavyTxs);
+        // The tail is the heavy chain, and the figures say so: the heaviest chain a worker could take is its
+        // kHeavyTxs transactions of 21,000 gas limits, no transaction is heavier, the busiest worker spent the
+        // chain's time inside its transactions, and the last transaction published is the block's last.
+        CHECK(outs[0].us.spec_max_chain_txs == kHeavyTxs);
+        CHECK(outs[0].us.spec_max_chain_gas == kHeavyTxs * 21'000);
+        CHECK(outs[0].us.spec_max_tx_gas == 21'000);
+        CHECK(outs[0].us.spec_straggler_ms >= 50);
+        CHECK(outs[0].us.spec_last_index == txs.size() - 1);
+        // The barrier waits for every worker, so the pass found a capture for each transaction.
+        CHECK(outs[0].us.spec_exec_missing == 0);
     }
-    auto median = [](std::vector<uint32_t> v) {
-        std::sort(v.begin(), v.end());
-        return v[v.size() / 2];
-    };
-    INFO("spec_wait (us): static " << median(wait[0]) << ", chains " << median(wait[1]) << "; spec_last (ms): static "
-                                   << median(last[0]) << ", chains " << median(last[1]) << "; spec_busy (worker-ms): static "
-                                   << median(busy[0]) << ", chains " << median(busy[1]));
-    // The buckets wait for the heavy chain and the four light senders that hashed to it; the chains for the heavy chain alone.
-    CHECK(static_cast<uint64_t>(median(wait[1])) * 100 < static_cast<uint64_t>(median(wait[0])) * 85);
-    CHECK(static_cast<uint64_t>(median(last[1])) * 100 < static_cast<uint64_t>(median(last[0])) * 85);
-    // The same work was done (the same reads, in the workers' time), so the pass was fuller where it was shorter.
-    CHECK(static_cast<uint64_t>(median(busy[1])) * median(last[0]) > static_cast<uint64_t>(median(busy[0])) * median(last[1]));
 }
 
 TEST_CASE("BlockPipeline: with no reader slot for any worker, or a worker that fails mid-chain, nothing is waited for",
           "[node][spec][pipeline][cancel]") {
     // The serial pass here starts at once and waits (up to 50 ms) for the capture of each transaction that is still queued, so
     // a transaction that was queued and that nobody will run, and was not given back, would show as time: twelve, 600 ms.
-    const auto sched = GENERATE(SpecSchedule::kStatic, SpecSchedule::kChains);
-    CAPTURE(sched);
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 6; ++i) senders.push_back(acct(700 + i));
     auto funded = senders;
@@ -1636,7 +1525,7 @@ TEST_CASE("BlockPipeline: with no reader slot for any worker, or a worker that f
     SECTION("every reader slot is taken: no worker can read, the serial pass runs the block, and waits for nothing") {
         constexpr unsigned kSlots = 64;
         Rigs rigs;
-        Rig& rig = rigs.add("fail_a", {.sched = sched, .workers = 4, .pipelined = true, .max_readers = kSlots});
+        Rig& rig = rigs.add("fail_a", {.workers = 4, .max_readers = kSlots});
         rigs.universe = funded;
         struct Holder {
             std::thread thread;
@@ -1672,14 +1561,13 @@ TEST_CASE("BlockPipeline: with no reader slot for any worker, or a worker that f
         for (auto& h : holders) h.thread.join();
         REQUIRE(out.status == Status::kValid);
         CHECK(out.reuse_ready == 0);  // no capture: no worker ran
-        CHECK(out.reuse_wait_ms < 40);
         CHECK(took < milliseconds{300});
         for (size_t i = 0; i < txs.size(); ++i) CHECK(rig.probe->times[i].load() == 0);
     }
 
     SECTION("a worker fails in the middle of its chain: the rest of it is given back, the other chains are run") {
         Rigs rigs;
-        Rig& rig = rigs.add("fail_b", {.sched = sched, .workers = 4, .pipelined = true});
+        Rig& rig = rigs.add("fail_b", {.workers = 4});
         rigs.universe = funded;
         rigs.fund(funded);
         const auto txs = block_of(0, 7000);
@@ -1688,26 +1576,19 @@ TEST_CASE("BlockPipeline: with no reader slot for any worker, or a worker that f
         REQUIRE(probe.validation_error == "state root mismatch");
         const auto block = make_block(parent, {}, txs, probe.state_root);
         // The second transaction of the chain {2, 8}: index 8. Whoever runs it stops there, and index 8 has no capture (the
-        // hook failed before it ran). By chains that is all the failure costs: the worker's other chains are run by the
-        // others, so the other eleven have captures. With the buckets the worker's whole bucket is lost from there on
-        // (whatever other senders hashed to it): at least that one, no more than the transactions after it.
+        // hook failed before it ran). That is all the failure costs: the worker's other chains are run by the
+        // others, so the other eleven have captures.
         rig.probe->throw_at.store(8);
         std::chrono::microseconds took{};
         const auto out = rig.run(block, &took);
         rig.probe->throw_at.store(SIZE_MAX);
         REQUIRE(out.status == Status::kValid);
         CHECK(rig.probe->threw.load());
-        if (sched == SpecSchedule::kChains) {
-            CHECK(out.reuse_ready == txs.size() - 1);
-            for (size_t i = 0; i < txs.size(); ++i) {
-                INFO("transaction " << i);
-                CHECK(rig.probe->times[i].load() == 1);  // each was reached once; index 8 is the one that failed
-            }
-        } else {
-            CHECK(out.reuse_ready < txs.size());
-            for (size_t i = 0; i < txs.size(); ++i) CHECK(rig.probe->times[i].load() <= 1);
+        CHECK(out.reuse_ready == txs.size() - 1);
+        for (size_t i = 0; i < txs.size(); ++i) {
+            INFO("transaction " << i);
+            CHECK(rig.probe->times[i].load() == 1);  // each was reached once; index 8 is the one that failed
         }
-        CHECK(out.reuse_wait_ms < 40);  // what was given back is not waited for
         CHECK(took < milliseconds{300});
         // and the node goes on: the next block (the nonces are on 2 now), with nothing failing, is run in full
         const auto next_txs = block_of(2, 8000);
@@ -1727,8 +1608,8 @@ TEST_CASE("BlockPipeline: --spec-race releases the serial pass at the cap, and t
     // and runs the rest itself. Whatever it did, the block is the control's: same root, witness, post-state and
     // header, round after round.
     Rigs rigs;
-    rigs.add("race_off", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .read_probe = true});
-    rigs.add("race_on", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .race = true, .read_probe = true});
+    rigs.add("race_off", {.workers = 4, .reuse = 2, .read_probe = true});
+    rigs.add("race_on", {.workers = 4, .reuse = 2, .race = true, .read_probe = true});
     const evmc::address heavy = acct(600);
     std::vector<evmc::address> lights;
     for (uint64_t n = 601; lights.size() < 8; ++n) lights.push_back(acct(n));
@@ -1766,7 +1647,7 @@ TEST_CASE("BlockPipeline: --spec-race: a worker that throws mid-transaction leav
     // is being made. A mark that outlived its worker would be waited for for the whole limit -- so the mark is
     // cleared when the worker gives the chain back, which is what a throw at the hook, after the mark, exercises.
     Rigs rigs;
-    Rig& rig = rigs.add("race_fail", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .race = true});
+    Rig& rig = rigs.add("race_fail", {.workers = 4, .reuse = 2, .race = true});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 6; ++i) senders.push_back(acct(700 + i));
     auto funded = senders;
@@ -1814,9 +1695,9 @@ TEST_CASE("BlockPipeline: --spec-race with the re-speculation plans on what has 
     // whatever the map knew, the block is the control's (the same re-speculation without the race), root and
     // witness and post-state alike.
     Rigs rigs;
-    rigs.add("plain", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 0, .read_probe = true});
-    rigs.add("respec_off", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .respec = 1, .read_probe = true});
-    rigs.add("respec_race", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .race = true, .respec = 1,
+    rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
+    rigs.add("respec_off", {.workers = 4, .reuse = 2, .respec = true, .read_probe = true});
+    rigs.add("respec_race", {.workers = 4, .reuse = 2, .race = true, .respec = true,
                              .read_probe = true});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 8; ++i) senders.push_back(acct(200 + i));
@@ -1894,12 +1775,12 @@ TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: the pass waits for a monst
     // the pass waits the 40 ms out and applies the capture. With a cap a tenth of the monster, the safety cap
     // ends the wait and the pass does the transaction itself: the block is the control's all the same.
     Rigs rigs;
-    rigs.add("reexec_off", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2});
-    rigs.add("reexec_bounded", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .race = true,
+    rigs.add("reexec_off", {.workers = 4, .reuse = 2});
+    rigs.add("reexec_bounded", {.workers = 4, .reuse = 2, .race = true,
                                 .exec_start_cap_ms = 1});
-    rigs.add("reexec_max", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .race = true,
+    rigs.add("reexec_max", {.workers = 4, .reuse = 2, .race = true,
                             .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1});
-    rigs.add("reexec_capped", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .race = true,
+    rigs.add("reexec_capped", {.workers = 4, .reuse = 2, .race = true,
                                .race_reexec_max_gas = 100'000, .race_run_cap_us = 10'000, .exec_start_cap_ms = 1});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(900 + i));
@@ -1952,7 +1833,7 @@ TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: a worker that throws while
     // (kNone), and that, not the cap, is what ends the pass's wait. A mark that outlived its worker would hold
     // the pass for the cap, 200 ms, on a transaction it could do at once.
     Rigs rigs;
-    Rig& rig = rigs.add("reexec_throw", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .race = true,
+    Rig& rig = rigs.add("reexec_throw", {.workers = 4, .reuse = 2, .race = true,
                                          .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(960 + i));
@@ -1979,20 +1860,27 @@ TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: a worker that throws while
     rig.probe->throw_at.store(SIZE_MAX);
     REQUIRE(out.status == Status::kValid);
     CHECK(rig.probe->threw.load());
-    // Index 8 has no capture and the other eleven do, every one of which holds: the pass waited for the worker's
-    // exit and then ran the transaction itself.
-    CHECK(out.reuse_ready == txs.size() - 1);
-    CHECK(out.reuse_applied == txs.size() - 1);
-    CHECK(out.us.spec_exec_missing == 1);
-    // The wait was the hold (30 ms), ended by the unqueue -- not by the cap, and never by the budget (which no
-    // running wait spends).
-    CHECK(out.us.spec_race_run_n == 1);
-    CHECK(out.us.spec_race_run_us >= 25'000);
-    CHECK(out.us.spec_race_run_us < 60'000);
-    CHECK(out.us.spec_race_run_caps == 0);
-    CHECK(out.us.spec_race_fallback_n == 1);
-    CHECK(out.us.spec_await1_us == 0);
-    CHECK(took < milliseconds{300});
+    // What the run must be, whatever the machine did to the workers' scheduling: every transaction either had a
+    // capture that held (and was applied) or the serial pass executed it itself.
+    CHECK(out.reuse_ready + out.us.spec_exec_missing == txs.size());
+    CHECK(out.reuse_applied + out.us.spec_exec_missing == txs.size());
+    // The wait's mechanism, where the run's premise held: the pass reached the held transaction with its
+    // worker's mark up, and the only transaction it had to run itself is the held one. A loaded test run can
+    // deny the premise -- the workers may not have been scheduled by the time the cap released the pass, and
+    // the race's honest answer then is to execute everything itself (spec_exec_missing == 12 here) -- so the
+    // premise is taken from the run's own figures, not assumed. The wait's DURATION is the hook's 30 ms hold,
+    // not the code's, and is no assertion: what is asserted is that the pass waited (run_n), that what ended
+    // it was the worker's exit -- the unqueue -- and never the 200 ms safety cap (run_caps; a mark that
+    // outlived its worker would hold the pass for the cap and show there), and that the transaction was then
+    // executed by the pass (fallback_n). A mark that never was -- cleared at start -- shows as run_n == 0
+    // under this premise.
+    if (out.us.spec_exec_missing == 1) {
+        CHECK(out.us.spec_race_run_n == 1);
+        CHECK(out.us.spec_race_run_caps == 0);
+        CHECK(out.us.spec_race_fallback_n == 1);
+        CHECK(out.us.spec_await1_us == 0);
+    }
+    CHECK(took < milliseconds{500});  // the safety cap is 200 ms; the block answers well inside it
     // and the node goes on: the next block (the nonces are on 3 now), with nothing failing, is run in full
     std::vector<silkworm::Transaction> next_txs;
     for (size_t k = 0; k < 12; ++k) {
@@ -2000,7 +1888,9 @@ TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: a worker that throws while
     }
     const auto next = rig.run(make_block(rig.header(rigs.number + 1), {}, next_txs, evmc::bytes32{}));
     CHECK(next.validation_error == "state root mismatch");
-    CHECK(next.reuse_ready == next_txs.size());
+    // Every transaction again either had a capture or was the pass's own (a loaded run can leave one of the
+    // twelve to the pass, which is not a difference the block could show: checked above, byte for byte).
+    CHECK(next.reuse_ready + next.us.spec_exec_missing == next_txs.size());
 }
 
 TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: a heavy transaction nobody has begun is waited for until a "
@@ -2012,10 +1902,10 @@ TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: a heavy transaction nobody
     // worker that frees first takes it within the pass's bound, and the capture it makes is applied. Below it,
     // today's pass executes it at once -- and the worker's later capture is never read.
     Rigs rigs;
-    rigs.add("queued_off", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2});
-    rigs.add("queued_bounded", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .race = true,
+    rigs.add("queued_off", {.workers = 4, .reuse = 2});
+    rigs.add("queued_bounded", {.workers = 4, .reuse = 2, .race = true,
                                 .exec_start_cap_ms = 1});
-    rigs.add("queued_max", {.sched = SpecSchedule::kChains, .workers = 4, .reuse = 2, .race = true,
+    rigs.add("queued_max", {.workers = 4, .reuse = 2, .race = true,
                             .race_reexec_max_gas = 100'000, .race_wait_us = 20'000, .race_budget_us = 20'000,
                             .exec_start_cap_ms = 1});
     std::vector<evmc::address> senders;

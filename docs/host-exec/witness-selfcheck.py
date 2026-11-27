@@ -138,7 +138,7 @@ def main():
             rec = json.loads(line.split("stdout: ", 1)[1])
         except Exception:
             continue
-        if "pipeline" not in rec.get("ms", {}):
+        if "pipeline" not in rec.get("us", {}):
             continue  # an already-canonical answer: nothing was executed
         out = check(rec["block"], last_root)
         out["t"] = time.strftime("%H:%M:%S")

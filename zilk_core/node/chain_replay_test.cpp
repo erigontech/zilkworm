@@ -1513,19 +1513,28 @@ struct PfRun {
     ::silkworm::FlatHashMap<evmc::bytes32, Bytes> nodes;
     BlockWriteSet ws;
     Bytes witness;
+    //! --root-writes-only: what the pre-reply fold and the after-reply one each did.
+    RootCheckResult pre_res;
+    size_t pre_nodes_before{0}, late_nodes_after{0};
+    size_t late_wit_nodes{0};
 };
 
 //! Folds `ops` on the database as `parent` left it, serially or with `pf`, through
 //! everything the pipeline does after the check: the write set, the undo record, and the
 //! witness the recorder yields. The read transaction is gone when it returns, so another
 //! run can open its own.
+//! `writes_only` runs it as --root-writes-only does: the first check takes the written keys'
+//! updates only (journal-filtered, no read-only proofs) and notes no nodes, and the second
+//! check -- the same one with the flag off, serial, on a fresh read of its own over the same
+//! node cache -- runs where the commit thread would, keeping its notes for the witness. The
+//! write set is the first check's sink's, its root the first check's: the comparison against
+//! the normal run says whether the split changed anything a byte saw.
 //! `known_root`: the block's state root as the payload carries it, which the header names when it is checked (the account fold
-//! is used only for a block that names the root it finds) and, with `overlap`, which the witness's first half (PendingWitness,
-//! --witness-overlap) is started with -- before the check, as the pipeline starts it, so that it runs beside the fold.
-//! Without it the header names none, as for a block whose root is not known yet: the check says what it found.
+//! is used only for a block that names the root it finds). Without it the header names none, as for a block whose root is not
+//! known yet: the check says what it found.
 void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const std::vector<PfOp>& ops,
                   const ParallelFolds* pf, const prefetch::NodeCache* cache, PfRun& r,
-                  const evmc::bytes32* known_root = nullptr, bool overlap = false) {
+                  const evmc::bytes32* known_root = nullptr, bool writes_only = false) {
     r.blob = DirectState::build_blob_from_accounts({}, {}, {});
     r.s = std::make_unique<DirectState>(std::span<uint8_t>{r.blob.data(), r.blob.size()});
     REQUIRE(r.s->sanitize());
@@ -1542,22 +1551,57 @@ void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const
     if (known_root != nullptr) r.block.state_root = *known_root;
     silkworm::Block blk{};
     const std::vector<BlockHeader> ancestors{parent};
-    std::optional<PendingWitness> pending;
-    if (overlap) {
-        REQUIRE(known_root != nullptr);
-        blk.header = r.block;
-        pending.emplace(r.rec, ancestors, "Mainnet", [&blk](Bytes& genesis_rlp, Bytes& block_rlp) {
-            silkworm::Block gen{};
-            gen.header = header_at(0, silkworm::kEmptyRoot);
-            silkworm::rlp::encode(genesis_rlp, gen);
-            silkworm::rlp::encode(block_rlp, blk);
-        });
-    }
     RootChecker rc{*r.s};
     rc.set_node_sink(&r.sink);
     rc.retain_journal(true);
     if (pf != nullptr) rc.set_parallel_folds(pf);
-    r.res = rc.check(r.block, EVMC_PRAGUE);
+    if (writes_only) {
+        // The pre-reply check: the written keys' updates, no node notes.
+        ParallelFolds none{};  // serial either way; the caller's `pf` stays out of it
+        if (pf != nullptr) {
+            none = *pf;
+            none.notes = false;
+        }
+        if (pf != nullptr) rc.set_parallel_folds(&none);
+        rc.set_writes_only(true);
+        r.s->note_nodes(false);
+        r.s->snapshot_acc_rlp();
+        const auto ns0 = r.s->node_source_stats();
+        r.pre_res = rc.check(r.block, EVMC_PRAGUE);
+        const auto& ns1 = r.s->node_source_stats();
+        r.pre_nodes_before = ns1.path_hits - ns0.path_hits + r.pre_res.folds.path_hits;
+        r.s->note_nodes(false);  // nothing between; the late check turns it on
+        rc.set_writes_only(false);
+        rc.set_node_sink(nullptr);  // the rows are the pre-reply sink's; a second check must not add to them
+        rc.set_parallel_folds(nullptr);  // serial, as the pipeline's after-reply check is
+        // The after-reply check, where the commit thread would run it: serial, on a read of
+        // its own over the same node cache, notes on. This thread holds the run's read
+        // transaction until now -- a thread may hold only one -- so it goes first.
+        rt->abort();
+        std::atomic<size_t> hits{0}, misses{0};
+        std::optional<prefetch::NodeCache> own_cache;
+        const prefetch::NodeCache* late_cache = cache;
+        if (late_cache == nullptr) {
+            own_cache.emplace();
+            late_cache = &*own_cache;
+        }
+        auto fb = PoolFoldBackend::open(db, *late_cache, hits, misses);
+        REQUIRE(fb != nullptr);
+        // The first check stamped the cached leaf RLPs post-block; the pre-block
+        // leaves come back for this one.
+        r.s->restore_acc_rlp();
+        r.s->note_nodes(true);
+        r.s->attach_host(*fb, r.rec);
+        const auto ns2 = r.s->node_source_stats();
+        r.res = rc.check(r.block, EVMC_PRAGUE);
+        const auto& ns3 = r.s->node_source_stats();
+        r.late_nodes_after = ns3.path_hits - ns2.path_hits;
+        r.late_wit_nodes = r.rec.node_count();
+        r.s->note_nodes(false);
+        r.s->attach_host(backend, r.rec);
+    } else {
+        r.res = rc.check(r.block, EVMC_PRAGUE);
+    }
     r.block.state_root = r.res.computed_root;
     r.roots = rc.computed_storage_roots();
     // Before the write set takes the sink's rows and the witness the recorder's nodes.
@@ -1572,19 +1616,15 @@ void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const
     r.ws.undo = project_undo(r.rec, r.ws);
 
     Result<Bytes> built = std::unexpected(Error::kBadPayload);
-    if (pending) {
-        built = pending->finish();
-    } else {
-        blk.header = r.block;
-        Bytes block_rlp;
-        silkworm::rlp::encode(block_rlp, blk);
-        silkworm::Block gen{};
-        gen.header = header_at(0, silkworm::kEmptyRoot);
-        Bytes genesis_rlp;
-        silkworm::rlp::encode(genesis_rlp, gen);
-        built = assemble_from_recorder(r.rec, silkworm::ByteView{block_rlp}, silkworm::ByteView{genesis_rlp},
-                                       ancestors, "Mainnet");
-    }
+    blk.header = r.block;
+    Bytes block_rlp;
+    silkworm::rlp::encode(block_rlp, blk);
+    silkworm::Block gen{};
+    gen.header = header_at(0, silkworm::kEmptyRoot);
+    Bytes genesis_rlp;
+    silkworm::rlp::encode(genesis_rlp, gen);
+    built = assemble_from_recorder(r.rec, silkworm::ByteView{block_rlp}, silkworm::ByteView{genesis_rlp},
+                                   ancestors, "Mainnet");
     REQUIRE(built.has_value());
     r.witness = std::move(*built);
     rt->abort();
@@ -1606,6 +1646,28 @@ void pf_warm(const HostDb& db, const WitnessRecorder& rec, PfRng& rng, uint32_t 
             prefetch::warm_path(db, *rt, owner, hk, nullptr, &cache, nullptr);
         }
     }
+    rt->abort();
+}
+
+//! The writes-only prefetch: every written key's path (the change journal's), as the
+//! pipeline builds its job list with --root-writes-only on.
+void pf_warm_written(const HostDb& db, const PfModel& model, const std::vector<PfOp>& ops, PfRng&,
+                     prefetch::NodeCache& cache) {
+    auto rt = db.begin_read();
+    REQUIRE(rt.has_value());
+    for (const auto& op : ops) {
+        if (op.kind != PfOp::kBalance && op.kind != PfOp::kCreate && op.kind != PfOp::kWrite &&
+            op.kind != PfOp::kWriteBlind && op.kind != PfOp::kDestruct)
+            continue;
+        const auto owner = std::bit_cast<evmc::bytes32>(silkworm::keccak256(silkworm::ByteView{op.a.bytes, 20}));
+        prefetch::warm_path(db, *rt, evmc::bytes32{}, owner, nullptr, &cache, nullptr);
+        if (op.kind == PfOp::kWrite || op.kind == PfOp::kWriteBlind) {
+            const auto hk =
+                std::bit_cast<evmc::bytes32>(silkworm::keccak256(silkworm::ByteView{op.key.bytes, 32}));
+            prefetch::warm_path(db, *rt, owner, hk, nullptr, &cache, nullptr);
+        }
+    }
+    (void)model;
     rt->abort();
 }
 
@@ -1752,16 +1814,12 @@ struct PfCfg {
     //! With it on, every block after the first (which meets an empty trie) has the updates and the root to be split, and
     //! must have been: a decline would pass every comparison, being the serial fold.
     bool expect_acct_split{false};
-    //! Also build every block's witness with its first half beside the check (PendingWitness): once beside the serial folds,
-    //! and once beside the parallel ones, which note their nodes into the recorder from the thread that runs the check.
-    bool overlap{false};
     //! Keep a second database: the parallel runs read it and commit THEIR write sets to it, where the serial runs read and commit to
     //! the first, block after block; at the end the two are compared row for row (pf_expect_same_db).
     bool two_dbs{false};
     //! The parallel runs are told the block's state root is NOT the one the serial run found (one bit off): the account fold,
     //! which is used only for a block that names the root it finds, must decline every block that would have split, say why
     //! (kMismatch), and everything else must be the serial run's (the check fails, as it does for a block that is INVALID).
-    //! Not with `overlap`: the witness carries the header.
     bool wrong_root{false};
 };
 
@@ -1913,13 +1971,6 @@ PfTotals pf_chain(const PfCfg& cfg) {
         // What the parallel runs are told the block's root is: the one the serial run found, as the payload's is, or one that is not.
         evmc::bytes32 named = ser.res.computed_root;
         if (cfg.wrong_root) named.bytes[7] ^= 0x10;
-        if (cfg.overlap) {
-            // The serial check with the witness's first half beside it: every observable, the witness bytes included, the same.
-            PfRun ovl;
-            pf_run_block(*db, parent, n, ops, nullptr, nullptr, ovl, &ser.res.computed_root, true);
-            CHECK(ovl.res.ok);  // the root the payload named is the root the check found
-            pf_expect_same(ser, ovl);
-        }
 
         prefetch::NodeCache cache;
         pf_warm(pdb, ser.rec, rng, cfg.cache_pct, cache);
@@ -1934,7 +1985,7 @@ PfTotals pf_chain(const PfCfg& cfg) {
                 return cfg.wrap(PoolFoldBackend::open(pdb, cache, hits, misses));
             };
         }
-        pf_run_block(pdb, parent, n, ops, &pf, &cache, par, &named, cfg.overlap);
+        pf_run_block(pdb, parent, n, ops, &pf, &cache, par, &named);
         CHECK(par.res.ok == !cfg.wrong_root);
 
         if (cfg.expect_clean) {
@@ -2077,12 +2128,11 @@ TEST_CASE("parallel storage folds change nothing: random blocks", "[node][chain]
         CHECK(t.parallel > 0);
         CHECK(t.redo == 0);
     }
-    // The witness's first half beside the check, with the storage folds on workers (their nodes are noted into the recorder
-    // on the thread that checks, while the helper reads the rest of it).
-    c.seed = 8; c.threads = 4; c.cache_pct = 100; c.blocks = 10; c.overlap = true;
+    // Four workers on the whole cache: every node a worker reads is the cache's.
+    c.seed = 8; c.threads = 4; c.cache_pct = 100; c.blocks = 10;
     {
         const auto t = pf_chain(c);
-        pf_show("4 workers, witness overlap", t);
+        pf_show("4 workers, full cache", t);
         CHECK(t.parallel > 0);
         CHECK(t.redo == 0);
     }
@@ -2114,6 +2164,186 @@ TEST_CASE("parallel storage folds change nothing: random blocks", "[node][chain]
         pf_show("3 workers, default threshold, small blocks", t);
         CHECK(t.inlined > 0);
         CHECK(t.redo == 0);
+    }
+}
+
+// --root-writes-only: the block folded on its written keys' paths only (the read-only
+// proofs and the notes left for the after-reply check) against the same block folded as
+// always. The root, every row the fold puts and the write set must be the same byte for
+// byte; the after-reply check -- the same check with the flag off, run where the commit
+// thread would -- must note exactly the nodes the always-fold noted, so the witness from
+// its recorder is the witness from the other's. One chain of random blocks, then some
+// shapes that stress the split: reads that change nothing, a destructed account, slots
+// written blind and to zero.
+TEST_CASE("root writes-only changes nothing: random blocks", "[node][chain][root-writes-only]") {
+    PfCfg c;
+    c.seed = 1;
+    c.shape.write = 30;
+    c.shape.max_slots = 120;
+    c.blocks = 12;
+    const auto shape = c.shape;
+
+    TempDb tmp{"rwo"};
+    auto db = tmp.open();
+    ThreadPool pool{4};
+    PfRng rng{c.seed};
+    PfModel model;
+    BlockHeader parent = header_at(0, silkworm::kEmptyRoot);
+    for (uint64_t n = 1; n <= c.blocks; ++n) {
+        INFO("block " << n);
+        const auto ops = pf_gen_block(rng, model, n == 1 ? pf_first_shape() : shape);
+
+        PfRun ser;
+        pf_run_block(*db, parent, n, ops, nullptr, nullptr, ser);
+        REQUIRE(ser.res.missing_nodes == 0);
+        REQUIRE(ser.res.computed_root != evmc::bytes32{});
+        CHECK(ser.stats.path_hash_bad == 0);
+        CHECK(ser.stats.hash_fallbacks == 0);
+
+        // The writes-only run, on its own state from the same parent, with the parallel
+        // folds as the node runs them (their notes off) and the block's node cache warm
+        // for the written paths only, as the writes-only prefetch leaves it.
+        PfRun rwo;
+        prefetch::NodeCache cache;
+        pf_warm_written(*db, model, ops, rng, cache);
+        std::atomic<size_t> hits{0}, misses{0};
+        auto pf = make_parallel_folds(pool, *db, cache, rwo.rec, 4, hits, misses);
+        pf_run_block(*db, parent, n, ops, &pf, &cache, rwo, nullptr, /*writes_only=*/true);
+        INFO("ser root " << silkworm::to_hex(ser.res.computed_root) << " rwo pre "
+                         << silkworm::to_hex(rwo.pre_res.computed_root) << " rwo late "
+                         << silkworm::to_hex(rwo.res.computed_root) << " ser missing "
+                         << ser.res.missing_nodes << " rwo pre missing " << rwo.pre_res.missing_nodes
+                         << " ser hash_fb " << ser.stats.hash_fallbacks << " rwo hash_fb "
+                         << rwo.stats.hash_fallbacks);
+        // The checks are not told the block's root (the payload's root is what names a
+        // block), so ok is not the thing to compare: the computed roots are.
+        CHECK(rwo.pre_res.computed_root == ser.res.computed_root);
+        CHECK(rwo.res.computed_root == ser.res.computed_root);
+        CHECK(rwo.pre_res.missing_nodes == 0);
+        CHECK(rwo.res.missing_nodes == 0);
+        // The rows the pre-reply fold put: the serial fold's, less the root rows of the
+        // accounts it did not fold (a read-only account's serial fold re-emits its
+        // unchanged root row, which the database holds already; the writes-only run
+        // leaves the account alone). Same values per position otherwise: the commit
+        // sorts the rows by position, so the order the folds emitted them in, which the
+        // removed proofs move, does not reach the database.
+        {
+            auto key_of = [](const BlockWriteSet::NodePut& p) {
+                return std::make_pair(std::string{reinterpret_cast<const char*>(p.owner.bytes), 32},
+                                      std::string{reinterpret_cast<const char*>(p.path.data()), p.path_len});
+            };
+            auto val_of = [](const BlockWriteSet::NodePut& p) {
+                return std::make_pair(std::string{reinterpret_cast<const char*>(p.hash.bytes), 32},
+                                      std::string{reinterpret_cast<const char*>(p.rlp.data()), p.rlp.size()});
+            };
+            std::map<std::pair<std::string, std::string>, std::pair<std::string, std::string>> a, b;
+            for (const auto& p : ser.puts) a.emplace(key_of(p), val_of(p));
+            for (const auto& p : rwo.puts) b.emplace(key_of(p), val_of(p));
+            bool subset_same = true, extra_are_roots = true;
+            for (const auto& [k, v] : a) {
+                const auto it = b.find(k);
+                if (it == b.end()) {
+                    extra_are_roots = extra_are_roots && k.second.empty();
+                } else {
+                    subset_same = subset_same && it->second == v;
+                }
+            }
+            INFO("sink rows: ser " << ser.puts.size() << " rwo " << rwo.puts.size());
+            CHECK(subset_same);
+            CHECK(extra_are_roots);
+        }
+        CHECK(rwo.unlinks == ser.unlinks);
+        CHECK(rwo.distinct <= ser.distinct);  // fewer: the root rows of the accounts not folded
+        // The roots per account, and the write set built from them.
+        {
+            const bool same = rwo.roots == ser.roots;
+            CHECK(same);
+        }
+        CHECK(rwo.ws.accounts == ser.ws.accounts);
+        CHECK(rwo.ws.storage == ser.ws.storage);
+        CHECK(rwo.ws.nodes_put.size() <= ser.ws.nodes_put.size());
+        // The committed result of the two write sets is the same: every position the
+        // writes-only set lacks is a root row (the empty path) the database holds with
+        // that value already.
+        {
+            std::map<std::pair<std::string, std::string>, std::pair<std::string, std::string>> a, b;
+            const auto key_of = [](const BlockWriteSet::NodePut& p) {
+                return std::make_pair(std::string{reinterpret_cast<const char*>(p.owner.bytes), 32},
+                                      std::string{reinterpret_cast<const char*>(p.path.data()), p.path_len});
+            };
+            const auto val_of = [](const BlockWriteSet::NodePut& p) {
+                return std::make_pair(std::string{reinterpret_cast<const char*>(p.hash.bytes), 32},
+                                      std::string{reinterpret_cast<const char*>(p.rlp.data()), p.rlp.size()});
+            };
+            for (const auto& p : ser.ws.nodes_put) a.emplace(key_of(p), val_of(p));
+            for (const auto& p : rwo.ws.nodes_put) b.emplace(key_of(p), val_of(p));
+            bool subset_same = true, extra_are_roots = true;
+            for (const auto& [k, v] : a) {
+                const auto it = b.find(k);
+                if (it == b.end()) {
+                    extra_are_roots = extra_are_roots && k.second.empty();
+                } else {
+                    subset_same = subset_same && it->second == v;
+                }
+            }
+            CHECK(subset_same);
+            CHECK(extra_are_roots);
+            CHECK(a.size() >= b.size());
+        }
+        // The after-reply check noted what the always-fold noted -- the witness's nodes --
+        // and the witness from them is byte for byte the other's.
+        {
+            size_t only_ser = 0, only_rwo = 0, diff_val = 0;
+            const evmc::bytes32* first_bad = nullptr;
+            const char* why = "";
+            for (const auto& [h, b] : ser.nodes) {
+                const auto it = rwo.nodes.find(h);
+                if (it == rwo.nodes.end()) {
+                    ++only_ser;
+                    if (first_bad == nullptr) { first_bad = &h; why = "only in the serial run"; }
+                } else if (it->second != b) {
+                    ++diff_val;
+                    if (first_bad == nullptr) { first_bad = &h; why = "same hash, other bytes"; }
+                }
+            }
+            for (const auto& [h, b] : rwo.nodes) {
+                if (!ser.nodes.contains(h)) {
+                    ++only_rwo;
+                    if (first_bad == nullptr) { first_bad = &h; why = "only in the writes-only run"; }
+                }
+            }
+            INFO("node sets: ser " << ser.nodes.size() << " rwo " << rwo.nodes.size()
+                                   << " only_ser " << only_ser << " only_rwo " << only_rwo
+                                   << " diff_val " << diff_val
+                                   << (first_bad != nullptr
+                                           ? std::string{" first: "} + why + " " +
+                                                 silkworm::to_hex(*first_bad)
+                                           : std::string{}));
+            CHECK(only_ser == 0);
+            CHECK(only_rwo == 0);
+            CHECK(diff_val == 0);
+            CHECK(rwo.late_wit_nodes == ser.nodes.size());
+        }
+        {
+            const bool same = rwo.witness == ser.witness;
+            INFO("witness bytes ser " << ser.witness.size() << " rwo " << rwo.witness.size());
+            CHECK(same);
+        }
+        CHECK(rwo.ws.undo.accounts == ser.ws.undo.accounts);
+        CHECK(rwo.ws.undo.storage == ser.ws.undo.storage);
+        // The pre-reply fold read less than the serial one: the written keys' paths
+        // against all of them. (Not an equality to keep: it is what the flag buys.)
+        CHECK(rwo.pre_nodes_before <= ser.stats.path_hits + ser.res.folds.path_hits);
+        CHECK(rwo.late_nodes_after + rwo.pre_nodes_before >= rwo.pre_nodes_before);
+
+        // What the serial run committed, the writes-only run commits too: the same
+        // write set (the sink's rows carry the same positions), so the chain continues
+        // on the same state either way.
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->commit_block(*w, ser.ws).has_value());
+        REQUIRE(w->commit().has_value());
+        parent = header_at(n, ser.res.computed_root);
     }
 }
 
@@ -2245,27 +2475,27 @@ TEST_CASE("parallel account fold changes nothing: random blocks", "[node][chain]
     c.shape.ephemeral = 2;
     c.shape.max_slots = 100;
     c.blocks = 10;
-    // Two workers, the whole cache, and the witness's first half beside the check.
-    c.seed = 41; c.threads = 2; c.cache_pct = 100; c.overlap = true;
+    // Two workers, the whole cache: every node a worker reads is the cache's.
+    c.seed = 41; c.threads = 2; c.cache_pct = 100;
     {
         const auto t = pf_chain(c);
-        pf_show("account fold, 2 workers, full cache, witness overlap", t);
+        pf_show("account fold, 2 workers, full cache", t);
         CHECK(t.acct_split >= 9);
         CHECK(t.acct_parts >= 9 * 12);
         CHECK(t.redo == 0);
     }
     // Eight workers, half the cache: the rest is read from mdbx by the workers' own transactions.
-    c.seed = 42; c.threads = 8; c.cache_pct = 50; c.overlap = false;
+    c.seed = 42; c.threads = 8; c.cache_pct = 50;
     {
         const auto t = pf_chain(c);
         pf_show("account fold, 8 workers, half the cache", t);
         CHECK(t.acct_split >= 9);
     }
     // No cache at all.
-    c.seed = 43; c.threads = 4; c.cache_pct = 0; c.overlap = true;
+    c.seed = 43; c.threads = 4; c.cache_pct = 0;
     {
         const auto t = pf_chain(c);
-        pf_show("account fold, 4 workers, no cache, witness overlap", t);
+        pf_show("account fold, 4 workers, no cache", t);
         CHECK(t.acct_split >= 9);
     }
     // One worker: the machinery with no concurrency.
@@ -2276,21 +2506,20 @@ TEST_CASE("parallel account fold changes nothing: random blocks", "[node][chain]
         CHECK(t.acct_split >= 9);
     }
     // More workers than a block has parts.
-    c.seed = 45; c.threads = 32; c.cache_pct = 70; c.overlap = false;
+    c.seed = 45; c.threads = 32; c.cache_pct = 70;
     {
         const auto t = pf_chain(c);
         pf_show("account fold, 32 workers", t);
         CHECK(t.acct_split >= 9);
     }
     // The node's database: no hash-keyed table, so every node comes by its position.
-    c.seed = 46; c.threads = 6; c.cache_pct = 80; c.no_hash_nodes = true; c.overlap = true;
+    c.seed = 46; c.threads = 6; c.cache_pct = 80; c.no_hash_nodes = true;
     {
         const auto t = pf_chain(c);
-        pf_show("account fold, 6 workers, no hash table, witness overlap", t);
+        pf_show("account fold, 6 workers, no hash table", t);
         CHECK(t.acct_split >= 9);
     }
     c.no_hash_nodes = false;
-    c.overlap = false;
     // The account fold alone: the storage folds stay where they were (a threshold that no block reaches).
     c.seed = 47; c.threads = 4; c.cache_pct = 100; c.min_updates = SIZE_MAX;
     {
@@ -2424,22 +2653,22 @@ TEST_CASE("parallel account fold: a worker that cannot fold is covered by the se
     }
 }
 
-// ---- what the account fold and the witness overlap buy, end to end (hidden: "[.account-fold-bench]") -------------------
+// ---- what the account fold buys, end to end (hidden: "[.account-fold-bench]") ------------------------------------------
 //
 // A real database (on tmpfs) holding a few thousand accounts with storage, a block shaped like mainnet's (some 650 accounts
 // changed or proved, ~2,000 slots), its per-block node cache warmed as the prefetch leaves it, and the part of execute() that
-// the two flags change: the root check -- the walk, the storage folds, the account fold -- and then the witness stage, run the
-// ways the flags make: none, the storage folds on workers (what the node runs today), and the account fold on workers as
-// well, without and with the witness's first half started beside the check.
+// the flag changes: the root check -- the walk, the storage folds, the account fold -- and then the witness stage, run the
+// ways the flag makes: none, the storage folds on workers (what the node runs today), and the account fold on workers as
+// well.
 namespace {
 
 struct BenchTimes {
-    double check_ms{0}, rest_ms{0}, wit_ms{0}, helper_ms{0};
+    double check_ms{0}, rest_ms{0}, wit_ms{0};
     double total() const { return check_ms + rest_ms + wit_ms; }
 };
 
 BenchTimes pf_time_block(const HostDb& db, ThreadPool& pool, const BlockHeader& parent, uint64_t n, const std::vector<PfOp>& ops,
-                         unsigned threads, bool account_fold, const prefetch::NodeCache& cache, bool overlap,
+                         unsigned threads, bool account_fold, const prefetch::NodeCache& cache,
                          const evmc::bytes32& known_root) {
     using Clock = std::chrono::steady_clock;
     const auto ms = [](Clock::time_point a, Clock::time_point b) {
@@ -2484,39 +2713,24 @@ BenchTimes pf_time_block(const HostDb& db, ThreadPool& pool, const BlockHeader& 
         pf->account_min_updates = 0;
     }
     BenchTimes t;
-    std::optional<PendingWitness> pending;
     const auto t0 = Clock::now();
-    if (overlap) {
-        pending.emplace(r.rec, ancestors, "Mainnet", [&blk](Bytes& genesis_rlp, Bytes& block_rlp) {
-            silkworm::Block gen{};
-            gen.header = header_at(0, silkworm::kEmptyRoot);
-            silkworm::rlp::encode(genesis_rlp, gen);
-            silkworm::rlp::encode(block_rlp, blk);
-        });
-    }
     RootChecker rc{*r.s};
     rc.set_node_sink(&r.sink);
     rc.retain_journal(true);
     if (pf) rc.set_parallel_folds(&*pf);
     r.res = rc.check(r.block, EVMC_PRAGUE);
-    if (pending) pending->wait();
     const auto t1 = Clock::now();
     CHECK(r.res.ok);
     r.ws = collect_write_set(*r.s, r.sink, rc.computed_storage_roots(), r.block, EVMC_PRAGUE);
     r.ws.undo = project_undo(r.rec, r.ws);
     const auto t2 = Clock::now();
     Result<Bytes> built = std::unexpected(Error::kBadPayload);
-    if (pending) {
-        built = pending->finish();
-        t.helper_ms = static_cast<double>(pending->overlap_us()) / 1000.0;
-    } else {
-        Bytes genesis_rlp, block_rlp;
-        silkworm::Block gen{};
-        gen.header = header_at(0, silkworm::kEmptyRoot);
-        silkworm::rlp::encode(genesis_rlp, gen);
-        silkworm::rlp::encode(block_rlp, blk);
-        built = assemble_from_recorder(r.rec, silkworm::ByteView{block_rlp}, silkworm::ByteView{genesis_rlp}, ancestors, "Mainnet");
-    }
+    Bytes genesis_rlp, block_rlp;
+    silkworm::Block gen{};
+    gen.header = header_at(0, silkworm::kEmptyRoot);
+    silkworm::rlp::encode(genesis_rlp, gen);
+    silkworm::rlp::encode(block_rlp, blk);
+    built = assemble_from_recorder(r.rec, silkworm::ByteView{block_rlp}, silkworm::ByteView{genesis_rlp}, ancestors, "Mainnet");
     const auto t3 = Clock::now();
     REQUIRE(built.has_value());
     t.check_ms = ms(t0, t1);
@@ -2528,7 +2742,7 @@ BenchTimes pf_time_block(const HostDb& db, ThreadPool& pool, const BlockHeader& 
 
 }  // namespace
 
-TEST_CASE("account fold and witness overlap: the root check and the witness of a block of mainnet's shape", "[.account-fold-bench]") {
+TEST_CASE("account fold: the root check and the witness of a block of mainnet's shape", "[.account-fold-bench]") {
     const unsigned reps = [] {
         const char* e = std::getenv("Z6M_BENCH_REPS");
         return e != nullptr ? static_cast<unsigned>(std::strtoul(e, nullptr, 10)) : 15u;
@@ -2587,15 +2801,13 @@ TEST_CASE("account fold and witness overlap: the root check and the witness of a
     struct Variant {
         const char* name;
         unsigned threads;
-        bool account_fold, overlap;
+        bool account_fold;
         std::vector<BenchTimes> t;
     };
     std::vector<Variant> variants{
-        {"serial folds", 0, false, false, {}},
-        {"storage folds on 8 workers (today's --parallel-folds 8)", 8, false, false, {}},
-        {"  + account fold on 8 workers", 8, true, false, {}},
-        {"  + account fold on 8 workers + witness first half beside the check", 8, true, true, {}},
-        {"  storage folds on 8 workers + witness first half beside the check", 8, false, true, {}},
+        {"serial folds", 0, false, {}},
+        {"storage folds on 8 workers (today's --parallel-folds 8)", 8, false, {}},
+        {"  + account fold on 8 workers", 8, true, {}},
     };
     // With Z6M_BENCH_SLEEP_MS the thread sleeps that long before every run, so that the pool's threads have gone back to sleep
     // and the caches are cold (a node runs one block in twelve seconds).
@@ -2606,7 +2818,7 @@ TEST_CASE("account fold and witness overlap: the root check and the witness of a
     for (unsigned r = 0; r < reps + 3; ++r) {
         for (auto& v : variants) {
             if (sleep_ms != 0) std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
-            const BenchTimes t = pf_time_block(*db, pool, parent, 2, ops, v.threads, v.account_fold, cache, v.overlap, root);
+            const BenchTimes t = pf_time_block(*db, pool, parent, 2, ops, v.threads, v.account_fold, cache, root);
             if (r >= 3) v.t.push_back(t);
         }
     }
@@ -2615,16 +2827,15 @@ TEST_CASE("account fold and witness overlap: the root check and the witness of a
         return x.empty() ? 0.0 : x[x.size() / 2];
     };
     for (const auto& v : variants) {
-        std::vector<double> chk, rest, wit, tot, help;
+        std::vector<double> chk, rest, wit, tot;
         for (const auto& t : v.t) {
             chk.push_back(t.check_ms);
             rest.push_back(t.rest_ms);
             wit.push_back(t.wit_ms);
             tot.push_back(t.total());
-            help.push_back(t.helper_ms);
         }
-        std::printf("%-72s root check %.2f ms | write set, undo %.2f | witness stage %.2f | sum %.2f ms (median of %zu; helper %.2f)\n",
-                    v.name, med(chk), med(rest), med(wit), med(tot), v.t.size(), med(help));
+        std::printf("%-72s root check %.2f ms | write set, undo %.2f | witness stage %.2f | sum %.2f ms (median of %zu)\n",
+                    v.name, med(chk), med(rest), med(wit), med(tot), v.t.size());
     }
 }
 

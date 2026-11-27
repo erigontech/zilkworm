@@ -110,6 +110,13 @@ struct ParallelFolds {
     std::function<std::unique_ptr<::zilkworm::HostBackend>()> open_backend;
     //! The recorder the checked DirectState was attached to; DirectState keeps it private.
     ::zilkworm::WitnessSink* recorder{nullptr};
+    //! --root-writes-only: the fold that computes the root before the reply notes no
+    //! nodes (the witness gets them from the second check, after the reply), so the
+    //! workers need not copy what they read into their logs either. Off means: the
+    //! logs stay empty, the merge replays nothing, and the DirectState's own note
+    //! switch (DirectState::note_nodes) is what keeps the calling thread's reads out
+    //! of the recorder. The write set still flows (the sink is untouched by this).
+    bool notes{true};
     //! --parallel-account-fold, for this check: also fold the account trie on the workers (run_account_fold). The
     //! workers are the ones above: `threads` of them, `run`, `open_backend`.
     bool account_fold{false};
@@ -156,10 +163,13 @@ class DeferredFolds {
   public:
     //! Null unless `cfg` asks for parallel folds and this state and sink can have them:
     //! the state must be host-backed (the workers read through a backend) and a sink,
-    //! if there is one, must fork.
+    //! if there is one, must fork. `writes_only` -- the check's -- keeps the workers
+    //! from copying the nodes they read into their logs (cfg.notes says the same thing
+    //! of the account fold) and leaves read-only slot proofs out of each fold.
     static std::unique_ptr<DeferredFolds> make(::zilkworm::DirectState& state,
                                                ::zilkworm::NodeSink* sink,
-                                               const ParallelFolds* cfg);
+                                               const ParallelFolds* cfg,
+                                               bool writes_only = false);
     ~DeferredFolds();
     DeferredFolds(const DeferredFolds&) = delete;
     DeferredFolds& operator=(const DeferredFolds&) = delete;

@@ -97,11 +97,15 @@ ValidationResult Blockchain::execute_block(const Block& block, bool check_state_
 #ifdef HOST_EXEC
     processor.set_reuse(reuse_);
     processor.set_access_observer(observer_);
+    processor.set_deferred(deferred_, &deferred_err_);
 #endif
 
     if (const ValidationResult res = processor.execute_block(receipts_); res != ValidationResult::kOk) {
         return res;
     }
+#ifdef HOST_EXEC
+    deferred_pending_ = processor.deferred_pending();
+#endif
 
     if (check_state_root) {
         // DirectState-backed Yellow-Paper state root.
@@ -113,6 +117,15 @@ ValidationResult Blockchain::execute_block(const Block& block, bool check_state_
 
     return ValidationResult::kOk;
 }
+
+#ifdef HOST_EXEC
+ValidationResult Blockchain::finish_deferred_checks() noexcept {
+    if (!deferred_pending_) return ValidationResult::kOk;
+    deferred_pending_ = false;
+    if (deferred_ != nullptr) deferred_->wait();  // joins what execute_block posted
+    return deferred_err_.load(std::memory_order_relaxed);
+}
+#endif
 
 void Blockchain::prime_state_with_genesis(const Block& genesis_block) {
     direct_.insert_header(genesis_block.header);

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // What a capture's observation of one account tolerates (the account half of
-// ExecutionProcessor::capture_holds_general), apart from the state it is asked of. The serial pass asks it of the
+// ExecutionProcessor::capture_holds), apart from the state it is asked of. The serial pass asks it of the
 // account the real state holds; the prediction of respec.hpp asks it of the account the version map says the real
 // state will hold. One definition, so that the two make the same comparisons.
 
@@ -19,6 +19,7 @@
 #include <evmc/evmc.hpp>
 #include <evmone/test/state/account.hpp>
 #include <evmone/test/state/state_view.hpp>
+#include <intx/intx.hpp>
 #include <zilk_core/core/execution/tx_capture.hpp>
 #include <zilk_core/core/types/transaction.hpp>
 
@@ -105,16 +106,56 @@ class DiffIndex {
 //! so that the work stays O(n log n) in their sizes and not O(n * m).
 class AccountCheck {
   public:
-    AccountCheck(const TxCapture& cap, const Transaction& txn)
-        : cap_{cap}, strict_all_{!txn.authorizations.empty()}, sender_{txn.sender().value_or(evmc::address{})} {
-        thresholds_.reserve(cap.balance_thresholds.size());
+    //! `per_field`: compare a field only where the transaction observed it (the node's
+    //! --reuse-per-field). Without it a transaction with EIP-7702 authorizations compares every
+    //! field of every account exactly (the authorities are not known here -- they are recovered
+    //! inside the execution -- so it goes strict for all of them), and the sender's balance is
+    //! always compared exactly. With it:
+    //!  - a balance is compared exactly only where the code observed it (balance_reads: BALANCE,
+    //!    SELFBALANCE, a SELFDESTRUCT's recipient); every other balance is a delta,
+    //!  - the sender's balance carries the one precondition the execution cannot do without and
+    //!    does not observe: its own validation. The transaction ran because its balance covered
+    //!    gas_limit * max_fee_per_gas + value (+ the blob fees) -- the very maximum
+    //!    protocol::validate_transaction refuses a block on (validation.cpp) and evmone's
+    //!    INSUFFICIENT_ACCOUNT_FUNDS checks. That is a sufficiency question, so it is added as a
+    //!    BalanceThreshold with `seen` the balance the validation saw -- the sender's first
+    //!    recorded read, which is the pre-deduction one -- and the threshold re-check below asks
+    //!    today's balance the same question. A cost of 2^256 or more never validates
+    //!    (pre_validate_transaction refuses it, and no balance covers it): such a capture is not
+    //!    one of a validated transaction, and the exact comparison is kept for it.
+    //!  - the EIP-7702 authorities' nonces stay exact (strict_all_): whether an authorization
+    //!    applies turns on the authority's nonce, and only the execution knows which addresses
+    //!    were recovered. Their balances matter only through the refund's emptiness check
+    //!    (EXISTING_AUTHORITY_REFUND iff the authority is not empty), and the delta path below
+    //!    answers emptiness and nonce0 wherever a field is a delta.
+    AccountCheck(const TxCapture& cap, const Transaction& txn, bool per_field = false)
+        : cap_{cap}, per_field_{per_field},
+          strict_all_{!txn.authorizations.empty()}, sender_{txn.sender().value_or(evmc::address{})} {
+        thresholds_.reserve(cap.balance_thresholds.size() + 1);
         for (const auto& t : cap.balance_thresholds) thresholds_.push_back(&t);
+        if (per_field_) {
+            const intx::uint512 need = intx::uint512{txn.maximum_gas_cost()} + intx::uint512{txn.value};
+            if (intx::count_significant_bytes(need) <= 32) {  // it validates against a uint256 balance
+                const intx::uint256 at_least{need};
+                for (const auto& r : cap_.accounts) {
+                    if (r.addr != sender_ || !r.value.has_value()) continue;
+                    sender_threshold_.emplace(evmone::state::BalanceThreshold{sender_, r.value->balance, at_least});
+                    thresholds_.push_back(&*sender_threshold_);
+                    break;
+                }
+            }
+        }
         std::sort(thresholds_.begin(), thresholds_.end(), ThresholdLess{});
     }
 
     //! Whether the transaction compared the account's balance, and its nonce, exactly (or, for the balance, by a
     //! threshold, which is re-checked on today's balance).
     bool balance_exact(const evmc::address& a) const noexcept {
+        if (per_field_) {
+            // The sender without its threshold (no recorded validation read, or a cost no
+            // uint256 balance covers) keeps the exact comparison, as do the exact reads.
+            return (a == sender_ && !sender_threshold_.has_value()) || cap_.balance_reads.contains(a);
+        }
         return strict_all_ || a == sender_ || cap_.balance_reads.contains(a);
     }
     bool nonce_exact(const evmc::address& a) const noexcept {
@@ -180,9 +221,11 @@ class AccountCheck {
     }
 
     const TxCapture& cap_;
+    const bool per_field_;
     const bool strict_all_;
     const evmc::address sender_;
     std::vector<const evmone::state::BalanceThreshold*> thresholds_;  // sorted by address
+    std::optional<evmone::state::BalanceThreshold> sender_threshold_;  //!< per_field: the validation's own
     mutable std::optional<DiffIndex> modified_;                       // made when first needed: most captures never need it
 };
 

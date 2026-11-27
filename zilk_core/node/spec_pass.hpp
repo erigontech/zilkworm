@@ -1,0 +1,269 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+//! The speculative pass: a block's transactions run on the pool's workers before
+//! the serial pass has validated the payload, and the re-speculation run beside
+//! it (block_pipeline.cpp executes the serial pass; execute() drives the pass
+//! through this object). One SpecPass per execute() call, the last member of the
+//! block's BlockHeld: its destructor joins the workers and the re-speculation's
+//! threads before anything they read goes -- the order the LauncherGuard and
+//! RespecGuard used to enforce by declaration order in execute() (step 16b), now
+//! by member order. SpecLimits (what a transaction must pass before a worker may
+//! run it) moved here from pipeline_internal.hpp; pool_prewarm.cpp reads them
+//! for its rounds.
+
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include <evmc/evmc.hpp>
+#include <intx/intx.hpp>
+
+#include <zilk_core/core/chain/config.hpp>
+#include <zilk_core/core/execution/processor.hpp>  // ExecutionProcessor, Receipt
+#include <zilk_core/core/execution/respec.hpp>  // RespecRun
+#include <zilk_core/core/execution/tx_capture.hpp>  // ReuseTable
+#include <zilk_core/core/protocol/param.hpp>  // kElasticityMultiplier, kMaxGasLimit
+#include <zilk_core/core/protocol/rule_set.hpp>  // rule_set_factory
+#include <zilk_core/core/protocol/validation.hpp>  // pre_validate_transaction
+#include <zilk_core/core/types/block.hpp>
+#include <zilk_core/core/types/transaction.hpp>
+#include <zilk_core/node/block_pipeline.hpp>  // BlockPipeline (Config, TestHooks, Outcome), AncestorSet
+#include <zilk_core/node/host_backend_db.hpp>  // DbHostBackend
+#include <zilk_core/node/spec_chains.hpp>  // SpecChains
+#include <zilk_core/node/warm_queue.hpp>  // WarmQueue, WarmSlot, summarize
+
+namespace zilkworm::host {
+
+//! What the speculative pass may assume about a transaction before its payload
+//! has been validated. The workers execute with nothing between them and the
+//! EVM, but evmone only asserts its preconditions (compiled out of a release
+//! build): a transaction whose gas limit is below its intrinsic gas starts with
+//! an allowance that wrapped around, and one that declares 2^62 gas runs until
+//! it has burnt it, with memory that grows as the gas allows and no way to stop
+//! it from outside. Any proposer can send such a payload, and a pool
+//! transaction needs only a balance. So a transaction is speculated only if it
+//! passes what the serial pass applies to every transaction before it executes
+//! one (pre_validate_transaction, via pre_validate_block_body) and declares no
+//! more gas than a valid block of this height could allow.
+struct SpecLimits {
+    evmc_revision rev{EVMC_FRONTIER};
+    uint64_t chain_id{0};
+    std::optional<intx::uint256> base_fee;
+    std::optional<intx::uint256> blob_gas_price;
+    //! The most gas one transaction may declare, and the most that the
+    //! transactions one worker is given may declare together.
+    uint64_t gas_cap{0};
+
+    bool admits(const silkworm::Transaction& tx) const {
+        return tx.gas_limit <= gas_cap &&
+               silkworm::protocol::pre_validate_transaction(tx, rev, chain_id, base_fee, blob_gas_price) ==
+                   silkworm::ValidationResult::kOk;
+    }
+};
+
+//! The limits for a block on top of a parent of `parent_gas_limit`. The cap is
+//! the header's gas limit, held to what a valid header could carry (within 1/1024
+//! of its parent's, twice the parent's at the London fork). `h` must be a header
+//! that has passed validate_block_header, or one read from the database: the blob
+//! price below is a series whose length the excess blob gas sets, and a crafted
+//! one does not end in any useful time.
+inline SpecLimits spec_limits(const BlockHeader& h, uint64_t parent_gas_limit, const ChainConfig& chain) {
+    SpecLimits l;
+    l.rev = chain.revision(h.number, h.timestamp);
+    l.chain_id = chain.chain_id;
+    l.base_fee = h.base_fee_per_gas;
+    l.blob_gas_price = h.blob_gas_price(chain);
+    uint64_t base = parent_gas_limit;
+    if (chain.london_block && h.number == *chain.london_block) base *= silkworm::protocol::kElasticityMultiplier;
+    const uint64_t step = base / 1024;
+    const uint64_t legal = base > UINT64_MAX - step ? UINT64_MAX : base + step;
+    l.gas_cap = std::min({h.gas_limit, legal, silkworm::protocol::kMaxGasLimit});
+    return l;
+}
+
+//! What one speculative worker did with the transactions it ran, for the VALID line (Micros::spec_*): a cache line of its own,
+//! written by that thread alone and read after the workers have been joined.
+struct alignas(64) SpecSlot {
+    std::chrono::steady_clock::time_point end{};  //!< when it finished its last run; unset for a thread that ran no transaction
+    std::chrono::nanoseconds busy{};              //!< the time inside the chains it was given
+    uint32_t txs{0};                              //!< transactions it ran
+    uint64_t max_tx_gas{0};                       //!< the heaviest gas limit among them
+};
+
+//! Whether the pipeline keeps threads for the re-speculation (Config::respec): it needs the speculative pass and its
+//! captures.
+inline bool respec_enabled(const BlockPipeline::Config& c) noexcept {
+    return c.respec && c.respec_threads > 0 && c.reuse_mode != 0 && c.prewarm_threads > 1;
+}
+
+//! One block's speculative pass, owned by the block (BlockHeld's last member, so its destructor joins the
+//! pass's threads before any other BlockHeld member goes). The members are the locals execute() used to
+//! hold for the pass (step 16b); execute() binds nothing to them, it calls the methods and reads the
+//! figures off them. The references it holds all outlive it: the block is execute()'s parameter,
+//! flat_reader is declared before BlockHeld, and the BlockHeld members the threads read go after it in
+//! BlockHeld's own member order.
+struct SpecPass {
+    using clock = std::chrono::steady_clock;
+
+    SpecPass(std::thread* launcher, std::thread* respec_thread, const BlockPipeline::Config& conf, HostDb& db_ref,
+             ThreadPool& pool, ThreadPool* respec_threads, Block& blk, const FlatCache::Reader& flat,
+             BlockPipeline::Outcome& outcome, prefetch::SharedNodeCache* cross_cache,
+             std::vector<evmc::bytes32>& skip_source, std::vector<prefetch::PathJob>& jobs,
+             std::optional<SpecChains>& chains, prefetch::NodeCache& cache, std::optional<silkworm::ReuseTable>& table,
+             std::optional<prefetch::WarmQueue>& queue, std::optional<silkworm::RespecRun>& rerun,
+             const std::shared_ptr<const AncestorSet>& ancestors)
+        : prewarm_launcher{launcher},
+          respec_launcher{respec_thread},
+          cfg{conf},
+          db{db_ref},
+          pool_threads{pool},
+          respec_pool{respec_threads},
+          block{blk},
+          flat_reader{flat},
+          out{outcome},
+          shared{cross_cache},
+          skip_prewarm{skip_source},
+          spec_jobs{jobs},
+          spec_chains{chains},
+          node_cache{cache},
+          reuse_table{table},
+          warm_queue{queue},
+          respec{rerun},
+          anc_set{ancestors} {}
+
+    //! Joins the pass's threads on every way out of the block. execute() declared two guards for this
+    //! (LauncherGuard, and RespecGuard after it -- so destroyed first); the pass is now the last member of
+    //! BlockHeld, which execute()'s frame outlives, so the join happens before anything the threads read is
+    //! destroyed. An exit that finds them still running has no use for the rest of what they do: they are
+    //! told to stop, rather than waited out.
+    //!
+    //! A hand-over (HeldBlock::defer/hand_off) settles the pass first: both joins have happened by then
+    //! (the re-speculation at the serial pass's end, the workers' launcher before the fold), and the
+    //! destructor may run later, on a reaper or commit thread, beside the NEXT block's engine thread --
+    //! which is setting these very pipeline thread members. A join there would touch another block's
+    //! thread; the settled flag leaves the members alone.
+    ~SpecPass() {
+        if (settled_) return;
+        if (respec_launcher->joinable()) {
+            respec_cancel.store(true);
+            respec_launcher->join();
+        }
+        if (prewarm_launcher->joinable()) {
+            spec_cancel.store(true);
+            if (warm_queue) warm_queue->wake();  // threads waiting for paths stop too
+            prewarm_launcher->join();
+        }
+    }
+
+    SpecPass(const SpecPass&) = delete;
+    SpecPass& operator=(const SpecPass&) = delete;
+
+    //! The pass: the block's sender chains and what the workers are given (spec_chains.hpp), the launcher
+    //! thread that sets the pool on them, and the barrier wait -- released when every worker has run, or at
+    //! the cap (the race: --exec-start-cap-ms, --spec-race). The caller judged the block worth speculating
+    //! (`lim`); the re-speculation's early plan (--respec-early) is made and possibly launched inside the
+    //! wait.
+    void launch(const SpecLimits& lim, clock::time_point t_pre);
+
+    //! Stops and joins the re-speculation's threads, as execute() did wherever the block moved on without
+    //! them (and as the dtor does on every way out).
+    void stop_respec() {
+        respec_cancel.store(true);
+        if (respec_launcher->joinable()) respec_launcher->join();
+    }
+
+    //! The block has been answered and both joins have happened (the re-speculation's at the serial
+    //! pass's end, the workers' launcher's before the fold): the destructor has nothing left to do.
+    //! HeldBlock calls this before every hand-over (to the reaper on VALID, to the commit thread with
+    //! --root-writes-only), so that the destructor never runs later -- on a reaper thread, beside the
+    //! next block's engine thread setting these very pipeline thread members.
+    void settle() noexcept { settled_ = true; }
+
+    //! Joins the workers' launcher when it is still running: the fold does this before its own prefetch;
+    //! the dtor does it on every other way out, after telling the workers to stop.
+    void join_launcher() {
+        if (prewarm_launcher->joinable()) prewarm_launcher->join();
+    }
+
+    //! The re-speculation's plan and its threads (respec.hpp): execute() calls this where the serial pass is
+    //! about to start, with every first capture in. Returns the run, or null when there is none (the mode it
+    //! stood the plan down with is on the line).
+    silkworm::RespecRun* respec_plan();
+
+    // The pipeline's pieces the pass runs on. They are the pipeline's own members, bound for one block: the
+    // pipeline outlives it, and the two launcher threads are the pipeline's (joined here, and by the
+    // pipeline's destructor on the way out). The references into the block's BlockHeld all outlive this
+    // object: the block is execute()'s parameter, flat_reader is declared before BlockHeld, and the BlockHeld
+    // members the threads read go after it in BlockHeld's own member order.
+    std::thread* const prewarm_launcher;  //!< the pipeline's launcher thread for the workers
+    std::thread* const respec_launcher;   //!< the pipeline's thread that drives the re-speculation's pool
+    const BlockPipeline::Config& cfg;
+    HostDb& db;
+    ThreadPool& pool_threads;
+    ThreadPool* respec_pool;  //!< null when the re-speculation is off (Config::respec)
+    Block& block;
+    const FlatCache::Reader& flat_reader;
+    BlockPipeline::Outcome& out;
+    prefetch::SharedNodeCache* shared{nullptr};  //!< the cross-block cache, or null (the warming reads it, so does the prefetch)
+    std::vector<evmc::bytes32>& skip_prewarm;  //!< the pipeline's queue of heads already warmed (the launch consumes it)
+    std::vector<prefetch::PathJob>& spec_jobs;  //!< the workers' read set (prefetch consumes it after the join)
+    std::optional<SpecChains>& spec_chains;     //!< the block's sender chains, claimed by the workers
+    prefetch::NodeCache& node_cache;            //!< the per-block node cache the warming fills
+    std::optional<silkworm::ReuseTable>& reuse_table;
+    std::optional<prefetch::WarmQueue>& warm_queue;  //!< engaged when the warming is shared
+    std::optional<silkworm::RespecRun>& respec;
+    const std::shared_ptr<const AncestorSet>& anc_set;
+
+    // What execute()'s frame used to hold for the pass (step 16b), in the order it declared it.
+    clock::time_point t_launch0{}, t_launch1{};  //!< around the launcher thread's creation
+    std::mutex jobs_mu;
+    std::atomic<unsigned> exec_done{0};
+    std::atomic<size_t> spec_tx_done{0};
+    size_t spec_total = 0;
+    //! The count of speculated transactions the barrier wants published before it releases the
+    //! serial pass (all of them: the cap, or the race at the cap, can release it early); set in the
+    //! barrier, read again at the re-speculation's plan.
+    size_t spec_need = 0;
+    //! When half and nine tenths of the speculated transactions had published their capture (steady_clock ns; 0 never).
+    std::atomic<int64_t> spec_t50_ns{0}, spec_t90_ns{0};
+    //! The index of the last transaction any worker published, for the tail's place in the block (Micros::spec_last_index).
+    std::atomic<size_t> spec_last_index{0};
+    std::atomic<size_t> spec_warmed{0};
+    //! Set when the block is answered without the rest of the speculation: the workers stop at their next transaction.
+    std::atomic<bool> spec_cancel{false};
+    unsigned spawned = 0;
+    bool spec_race{false};                       //!< the barrier releases at the cap and the serial pass runs beside the workers
+    bool shared_warm{false};                     //!< the shared queue runs, and every worker can warm from it at once
+    std::vector<prefetch::WarmSlot> warm_slots;  //!< each worker's own times, read after the join
+    std::vector<SpecSlot> spec_slots;            //!< each worker's own figures, read after the join
+    unsigned claimers = 0;
+    std::atomic<unsigned> claimers_left{0};
+    //! How many paths are being warmed at this moment, and the most there were (Micros::warm_peak): each is a read on
+    //! the drive at most, so this is the queue depth the warming added.
+    std::atomic<unsigned> warm_inflight{0}, warm_peak{0};
+    std::atomic<bool> respec_cancel{false};
+    //! The re-speculation's plan made early (--respec-early): the run it is being made on, and whether the
+    //! second round's threads are up already, or the early plan stood down. All of it stays null while the
+    //! plan is made the way it always ran, after the barrier.
+    silkworm::RespecRun* respec_early_run = nullptr;
+    bool respec_early_launched = false;
+    bool respec_early_broken = false;
+    bool settled_{false};  //!< both joins done before a hand-over: the destructor has nothing to do (see settle)
+
+    // The pass's own code (spec_pass.cpp): the workers, the warming, the re-speculation's threads.
+  private:
+    bool launch_respec(silkworm::RespecRun& run);
+    void worker(unsigned t);
+};
+
+}  // namespace zilkworm::host

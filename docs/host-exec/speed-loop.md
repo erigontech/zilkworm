@@ -134,7 +134,7 @@ cover").
 
 ## Reuse: what counts as observed (as of fc679159)
 
-The catalogue `ExecutionProcessor::capture_holds_general` (processor.cpp) refers to.
+The catalogue `ExecutionProcessor::capture_holds` (processor.cpp) refers to.
 A transaction's capture is applied only if everything it recorded still holds; a field
 is compared exactly only if something observed it, and is otherwise rebased as a delta.
 
@@ -150,7 +150,7 @@ is compared exactly only if something observed it, and is otherwise rebased as a
 | any other nonce | nothing | only "is it zero" |
 | emptiness (nonce 0, balance 0, no code): new-account gas, EXTCODEHASH, EIP-161 deletion | nothing | compared whenever a balance or nonce is a delta |
 
-The list lives in two places, evmone's `Host` and `capture_holds_general`, and is kept by
+The list lives in two places, evmone's `Host` and `capture_holds`, and is kept by
 hand; a read it misses is invisible to every check the node has (see
 `design-parallel-execution.md`).
 

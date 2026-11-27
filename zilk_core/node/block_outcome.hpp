@@ -1,0 +1,236 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+//! How one block went, as execute() reports it to the engine API and the VALID line prints it
+//! (engine_api.cpp): the status and its evidence, the timing (Micros) and the major page faults
+//! (MajFlt) of each stretch. Moved out of block_pipeline.hpp so the outcome has a file of its own.
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include <evmc/evmc.hpp>
+
+#include <zilk_core/node/host_types.hpp>  // Error
+#include <zilk_core/node/write_coalescing.hpp>  // CoalesceReport
+
+namespace zilkworm::host {
+
+struct Outcome {
+    enum class Status { kValid, kInvalid, kSyncing, kInternalError };
+    Status status{Status::kInternalError};
+    evmc::bytes32 latest_valid_hash{};
+    evmc::bytes32 state_root{};
+    std::string validation_error;   // populated for kInvalid
+    Error internal{Error::kDbIo};   // populated for kInternalError
+    size_t witness_bytes{0};
+    unsigned missing_nodes{0};
+    std::vector<evmc::bytes32> missing_node_hashes;
+    //! Trie-node churn for this block: nodes the fold created, and 32-byte
+    //! child refs it replaced. The difference is what a hash-keyed store
+    //! grows by if every replaced ref is reclaimed.
+    size_t nodes_put{0};
+    size_t nodes_unlinked{0};
+    //! Unit 17 stage 1: path-reconstruction cross-checks and failures.
+    uint64_t path_checks{0};
+    uint64_t path_bad{0};
+    uint64_t consumed_drift{0};
+    //! Where trie-node reads were served from (unit 17 stage 2).
+    size_t node_path_hits{0};
+    size_t node_hash_fallbacks{0};
+    size_t node_path_bad{0};
+    size_t nodes_imported_at{0};
+    //! Unit 17 stage 3a: flat account row vs the same account read out of the
+    //! trie. Any nonzero disagreement blocks making the leaf authoritative.
+    size_t acc_trie_agree{0};
+    size_t acc_trie_disagree{0};
+    size_t acc_trie_unresolved{0};
+    //! Rows a path-keyed store writes (one per position) vs distinct hashes.
+    size_t node_positions{0};
+    //! The write-coalescing meter's latest reading (write_coalescing.hpp). It is of the last block whose commit has
+    //! landed -- the previous one, unless the commit is synchronous -- and says which. valid = false when the meter
+    //! is off, or nothing has landed since the start.
+    CoalesceReport coalesce;
+    //! Where the block's wall time went, in microseconds: Outcome::Micros,
+    //! the stretches execute() is cut into, printed as the VALID line's "us".
+    struct Micros {
+        //! The stretches, in order (sync includes refresh_head); the glossary for
+        //! every member, in the line's order: docs/host-exec/valid-line.md.
+        uint32_t sync{0}, setup{0}, ancestors{0}, senders{0}, pool_note{0}, prewarm{0}, exec{0},
+                 prefetch{0}, cache_merge{0}, root{0}, writeset{0}, undo{0}, body{0}, witness{0},
+                 tail{0}, teardown{0};
+        uint32_t pipeline{0};  //!< all of execute(), from sync() to the last destructor
+        //! The block access list's row (bal_recorder.hpp): build + SSZ + RLP + keccak. Not a stretch of the
+        //! engine thread: it runs on a thread of its own beside the prefetch and the fold, started once the
+        //! serial pass is done and joined after the root check. Only when
+        //! no thread could be made does it run on the engine thread, inside `prefetch`.
+        uint32_t bal{0};
+        //! Pieces of the stretches above, each inside the one named; none of
+        //! them is added to the sum.
+        uint32_t commit_wait{0}, refresh_head{0};  //!< sync: joining the last commit; reading the head
+        //! The previous block's commit, from the inside (the first six end to end; the
+        //! witness write is outside them). Glossary: docs/host-exec/valid-line.md.
+        uint32_t commit_begin_write{0}, commit_block{0}, commit_txn{0}, commit_shared{0}, commit_flat{0},
+                 commit_after{0}, commit_persist{0}, commit_flush{0};
+        //! setup: the read snapshot; resetting the recorder and
+        //! the node sink (which frees the last block's); DbHostBackend and DirectState.
+        uint32_t begin_read{0}, reset{0}, state{0};
+        //! prewarm: limits, the chains' plan, reuse table; creating the launcher thread; waiting for the workers.
+        uint32_t spec_setup{0}, launch{0}, spec_wait{0};
+        //! The speculative pass and how it went; the only two figures in milliseconds are
+        //! the two named so. Glossary: docs/host-exec/valid-line.md.
+        uint32_t spec_chains{0}, spec_busy_ms{0}, spec_last_ms{0}, spec_left_out{0};
+        //! The pass's tail: when half and nine tenths of the captures had published (spec_t50_us/spec_t90_us).
+        uint32_t spec_t50_us{0}, spec_t90_us{0};
+        //! What the pass had to work through, its tail, the misses and the race's waits
+        //! (--spec-race, --spec-race-reexec-max-gas). Glossary: docs/host-exec/valid-line.md.
+        uint32_t spec_max_chain_txs{0}, spec_max_chain_gas{0}, spec_max_tx_gas{0}, spec_straggler_ms{0};
+        uint32_t spec_last_index{0}, spec_exec_missing{0}, spec_await1_us{0};
+        uint32_t spec_race_run_n{0}, spec_race_queued_n{0}, spec_race_fallback_n{0}, spec_race_run_caps{0};
+        uint32_t spec_race_run_us{0};
+        //! exec: waiting on database reads (DirectState dedups, so only the keys the serial pass fetched).
+        uint32_t db_account{0}, db_slot{0}, db_code{0};
+        //! prefetch: joining the launcher; building the job list (a keccak per account and slot); warming it.
+        uint32_t pf_join{0}, pf_jobs{0}, pf_warm{0};
+        //! Config::prefetch_skip_warmed: the paths the prefetch left out because the speculative warming had walked them
+        //! into the node cache already (0 when off, or when the warming did not drain every path it was given).
+        uint32_t pf_skip{0};
+        //! The speculative workers' trie-path warming over the whole pass (warm_queue.hpp),
+        //! in none of the sums. Glossary: docs/host-exec/valid-line.md.
+        uint32_t warm_jobs{0}, warm_distinct{0}, warm_done{0}, warm_threads{0};
+        uint32_t warm_max{0}, warm_mean{0}, warm_span{0}, warm_tail{0}, warm_width{0}, warm_peak{0};
+        //! The re-speculation of the transactions the serial pass would find stale
+        //! (Config::respec, respec.hpp), in none of the sums.
+        //! Glossary: docs/host-exec/valid-line.md.
+        struct Respec {
+            uint32_t mode{0}, predicted{0}, queued{0}, run{0}, held{0}, failed{0}, missed{0}, false_pred{0}, stolen{0},
+                     late{0}, fed{0}, dead{0}, map_us{0}, wait_us{0}, check_us{0};
+            //! The plan made during the speculation (--respec-early): the sweep's covered
+            //! transactions and the engine time it and the rest of the plan took (0, 0,
+            //! map_us with the plan made after the barrier, as it always ran).
+            uint32_t early_txs{0}, early_us{0}, after_us{0};
+            //! The third round (--respec-rounds 3), beside the second's figures: the serial
+            //! pass checks a third capture only where the second one failed its check.
+            //! Glossary: docs/host-exec/valid-line.md.
+            uint32_t r3{0}, r3_predicted{0}, r3_clean{0}, r3_queued{0}, r3_run{0}, r3_held{0}, r3_applied{0},
+                     r3_failed{0}, r3_stolen{0}, r3_late{0}, r3_missed{0}, r3_skipped{0}, r3_wait_us{0},
+                     r3_check_us{0};
+        } respec;
+        uint32_t wit_encode{0}, wit_assemble{0};  //!< witness: the genesis and block RLP; the assembler
+        //! The assembler's own phases, copied from the AssemblyTiming microsecond fields
+        //! (bundle_assembler.hpp): the node store, the helper's run, the wait on it, the
+        //! envelope. The first two run side by side; wit_assemble is the wall time over all of it.
+        uint32_t wit_nodes_us{0}, wit_chain_us{0}, wit_wait_us{0}, wit_tail_us{0};
+        //! The account trie's fold on the helper pool (Config::parallel_account_fold;
+        //! dev/parallel_folds.hpp), in none of the sums: mode 0 off / 1 workers / 2 engine
+        //! thread / 3 the serial fold ran (a wrong split, never on a valid block);
+        //! parts the subtries the workers folded.
+        uint32_t acct_fold_mode{0}, acct_fold_parts{0};
+        //! The witness built after VALID, on the commit thread (Config::witness_defer):
+        //! wit_defer 1 for this block's; wit_defer_mode/us/bytes the previous block's
+        //! deferred assembly (mode 3 = it failed; the block stays VALID without a witness).
+        uint32_t wit_defer{0}, wit_defer_mode{0}, wit_defer_us{0}, wit_defer_bytes{0};
+        //! --root-writes-only: this block's pre-reply fold on the written keys' paths
+        //! (rwo, rwo_nodes_before), then the previous block's after-reply check (read once
+        //! sync() joined its commit thread, as wit_defer_* are).
+        //! Glossary: docs/host-exec/valid-line.md.
+        uint32_t rwo{0}, rwo_nodes_before{0}, rwo_late_us{0}, rwo_nodes_after{0}, rwo_wit_nodes{0}, rwo_root_bad{0},
+                 rwo_ws_us{0}, rwo_undo_us{0}, rwo_body_us{0}, rwo_ws_put{0}, rwo_ws_unlink{0};
+        //! tail: releasing the snapshot; the head and the staged witness; starting the commit thread.
+        uint32_t release{0}, stage{0}, commit{0};
+        uint32_t probe{0};  //!< the major-fault samples themselves, inside the stretches around them
+        //! The reaper's side, neither stretches of this block nor part of the sum:
+        //! its time over the last block it had finished when this one began, and 1 if
+        //! this block's own had to be freed on the spot (the reaper was still busy).
+        uint32_t reap{0}, reap_inline{0};
+        //! The serial pass's meter (ReuseTable::ser, see SerialStats): where the time of
+        //! "exec" went, lap by lap, and what each lap asked of the host backend. Not part
+        //! of the sum of stretches. Glossary: docs/host-exec/valid-line.md.
+        struct Serial {
+            uint32_t block{0}, loop{0};
+            uint32_t validate{0}, wait{0}, acc{0}, slot{0}, code{0}, rebase{0}, receipt{0}, apply{0}, drop{0},
+                     reexec{0}, shadow{0}, nocap{0};
+            uint32_t validate_db{0}, acc_db{0}, slot_db{0}, code_db{0}, reexec_db{0}, nocap_db{0};
+            uint32_t acc_keys{0}, acc_first{0}, acc_mdbx{0};
+            uint32_t slot_keys{0}, slot_first{0}, slot_mdbx{0};
+            uint32_t code_keys{0}, code_first{0}, code_mdbx{0};
+            uint32_t validate_first{0}, validate_mdbx{0};
+            uint32_t reexec_n{0}, reexec_first{0}, reexec_mdbx{0};
+            uint32_t nocap_n{0}, nocap_first{0}, nocap_mdbx{0};
+            //! The meter's own cost: laps marked, and what one mark costs (measured once,
+            //! when the pipeline is made).
+            uint32_t marks{0}, mark_ns{0};
+        } ser;
+
+        uint64_t phases() const noexcept {
+            return uint64_t{sync} + setup + ancestors + senders + pool_note + prewarm + exec + prefetch +
+                   cache_merge + root + writeset + undo + body + witness + tail + teardown;
+        }
+        //! What no stretch covers. Signed on purpose: a negative one means two overlap.
+        int64_t untimed() const noexcept { return int64_t{pipeline} - static_cast<int64_t>(phases()); }
+    } us;
+    //! Major page faults (ru_majflt) of the whole process during each stretch of
+    //! execute(): the cold reads of the mmap'd database. Process-wide, so a stretch
+    //! also holds what other threads fault meanwhile. Glossary: docs/host-exec/valid-line.md.
+    struct MajFlt {
+        //! All of execute(), closed when the commit thread is about to start.
+        uint32_t total{0};
+        uint32_t spec{0};   //!< from the speculative pass's start until the serial pass starts
+        uint32_t serial{0}, prefetch{0}, fold{0}, witness{0};
+        //! The engine thread's own, over all of execute().
+        uint32_t engine{0};
+        //! Outside the five stretches (setup, ancestors, senders, write set, tail).
+        int64_t rest() const noexcept {
+            return int64_t{total} - (int64_t{spec} + serial + prefetch + fold + witness);
+        }
+    } majflt;
+    size_t prewarm_keys{0};  //!< trie paths the speculative pass produced
+    //! Speculated transactions not yet run when the serial execution was
+    //! released (0 = it waited for all of them).
+    size_t spec_left{0};
+    //! Reuse of the speculative pass (ReuseTable::Stats); used = a table existed
+    //! -- or, after a fallback, did: the re-run has none of its own, so it
+    //! carries the first run's figures and both flags.
+    bool reuse_used{false};
+    bool reuse_fallback{false};  //!< reuse failed a check; the block was re-run without it
+    //! The witness the run assembled had a code entry whose bytes did not hash to its
+    //! key, and the block was re-run without reuse for it (block_pipeline.cpp). One
+    //! per block; the field sits next to reuse_fallback, which the same fallback sets.
+    uint32_t witness_code_fallbacks{0};
+    uint32_t reuse_ready{0}, reuse_valid{0}, reuse_conflict{0}, reuse_mismatch{0}, reuse_applied{0};
+    //! Shared code-analysis cache, during this block (all threads).
+    uint64_t code_hits{0}, code_misses{0};
+    std::string reuse_first_mismatch;
+    std::string reuse_top_conflicts;  //!< the most frequent failed observations
+    size_t prefetched{0};  //!< trie positions the prefetch touched
+    size_t node_cache_size{0}, node_cache_hits{0}, node_cache_misses{0};
+    //! The cross-block node cache (SharedNodeCache) during this block: the
+    //! warming threads' hits and misses, then what it holds after the block;
+    //! and the entries it evicted for room while the block ran (the clock's
+    //! second pass over an entry; the flat cache's own count is flat_evictions).
+    size_t shared_node_hits{0}, shared_node_misses{0};
+    size_t shared_node_entries{0}, shared_node_bytes{0};
+    size_t shared_node_evict{0};
+    //! The flat-state cache (FlatCache) during this block, all threads: rows it
+    //! answered (hits) and rows that went to mdbx and were offered back (misses),
+    //! per kind; the hits of the serial pass alone; and what it holds.
+    size_t flat_acc_hits{0}, flat_acc_misses{0}, flat_slot_hits{0}, flat_slot_misses{0};
+    size_t flat_code_hits{0}, flat_code_misses{0};
+    size_t flat_main_acc_hits{0}, flat_main_slot_hits{0}, flat_main_code_hits{0};
+    size_t flat_entries{0}, flat_bytes{0};
+    //! Rows evicted for room during the block; and, over the process's life, the scans
+    //! of the slot table that a deleted account made necessary, and the times the whole
+    //! cache was dropped (a reorg, a diff, a failed block).
+    size_t flat_evictions{0};
+    uint64_t flat_wipes{0}, flat_clears{0};
+    //! Database reads execution issued (unique keys, DirectState dedups)
+    //! and the time spent waiting for them (Micros::db_account/db_slot/db_code).
+    //! With the flat cache on,
+    //! the reads it answered are not database reads: only the misses count.
+    size_t db_accounts{0}, db_slots{0}, db_codes{0};
+};
+
+}  // namespace zilkworm::host

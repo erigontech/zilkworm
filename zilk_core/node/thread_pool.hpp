@@ -12,9 +12,13 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
+#include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef __linux__
@@ -66,6 +70,7 @@ class ThreadPool {
         }
         cv_.notify_all();
         for (auto& w : workers_) w.join();
+        stop_errand_();
     }
     ThreadPool(const ThreadPool&) = delete;
     ThreadPool& operator=(const ThreadPool&) = delete;
@@ -73,12 +78,14 @@ class ThreadPool {
     unsigned size() const noexcept { return static_cast<unsigned>(workers_.size()); }
 
     //! Run fn(i) for i in [0, n) on the pool and return when all have run.
-    //! Tasks are claimed in order; fn must not throw.
+    //! Tasks are claimed in order; fn must not throw. The batch owns a copy of
+    //! its function, so a caller's temporary lambda is fine.
     void parallel_for(unsigned n, const std::function<void(unsigned)>& fn) {
         if (n == 0) return;
         Batch b;
         b.n = n;
-        b.fn = &fn;
+        b.fn_owned = fn;  // the batch's own copy
+        b.fn = &b.fn_owned;
         {
             std::lock_guard lk{mu_};
             batch_ = &b;
@@ -96,10 +103,65 @@ class ThreadPool {
         done_cv_.wait(lk, [&] { return b.active == 0; });
     }
 
+    //! A job submit() handed to the errand thread. wait() joins it, and so
+    //! does the destructor.
+    struct Errand {
+        void wait() noexcept {
+            if (done.load(std::memory_order_acquire)) return;
+            std::unique_lock lk{pool_->errand_mu_};
+            pool_->errand_done_cv_.wait(lk, [this] { return done.load(std::memory_order_acquire); });
+        }
+        ~Errand() { wait(); }
+
+        friend class ThreadPool;
+        std::atomic<bool> done{false};
+        ThreadPool* pool_{nullptr};
+    };
+
+    using ErrandHandle = std::unique_ptr<Errand>;
+
+    //! Runs `fn` on the pool's errand thread -- one persistent thread of its
+    //! own, not one of the workers, so a caller that must not block (the
+    //! engine thread between the serial pass and the fold) can hand one
+    //! closure off without starting a thread per block. Jobs run one at a
+    //! time, in order. Without a thread (std::thread threw), fn runs on the
+    //! calling thread, as the per-block thread that could not be made always
+    //! was: the handle then waits for nothing.
+    ErrandHandle submit(std::function<void()> fn) {
+        auto e = std::make_unique<Errand>();
+        e->pool_ = this;
+        {
+            std::lock_guard lk{errand_mu_};
+            if (!errand_started_) {
+                try {
+                    // Created here, mid-block, the errand thread would carry
+                    // the engine's one-CPU mask (see cpus above): it gives it
+                    // back for good before it takes its first job.
+                    errand_ = std::thread([this] {
+                        cpus::restore_startup();
+                        errand_run_();
+                    });
+                    errand_started_ = true;
+                } catch (...) {
+                    errand_started_ = false;
+                }
+            }
+            if (errand_started_) {
+                errand_queue_.emplace_back(std::move(fn), e.get());
+                errand_cv_.notify_one();
+                return e;
+            }
+        }
+        fn();
+        e->done.store(true, std::memory_order_release);
+        return e;
+    }
+
   private:
     struct Batch {
         unsigned n{0};
-        const std::function<void(unsigned)>* fn{nullptr};
+        std::function<void(unsigned)> fn_owned;            //!< the batch's own copy of the caller's function
+        const std::function<void(unsigned)>* fn{nullptr};  //!< points at fn_owned
         std::atomic<unsigned> next{0};
         std::atomic<unsigned> done{0};
         std::atomic<unsigned> active{0};  //!< workers currently inside work()
@@ -139,12 +201,55 @@ class ThreadPool {
         }
     }
 
+    using ErrandJob = std::pair<std::function<void()>, Errand*>;
+
+    void errand_run_() {
+        for (;;) {
+            ErrandJob job;
+            {
+                std::unique_lock lk{errand_mu_};
+                errand_cv_.wait(lk, [&] { return errand_stop_ || !errand_queue_.empty(); });
+                if (errand_queue_.empty()) return;  // stop, and nothing left to run
+                job = std::move(errand_queue_.front());
+                errand_queue_.pop_front();
+            }
+            job.first();
+            job.second->done.store(true, std::memory_order_release);
+            {
+                std::lock_guard lk{errand_mu_};
+                errand_done_cv_.notify_all();
+            }
+        }
+    }
+
+    //! Runs what is still queued (a caller may be waiting for one), then
+    //! joins the errand thread.
+    void stop_errand_() {
+        std::thread t;
+        {
+            std::lock_guard lk{errand_mu_};
+            if (!errand_started_) return;
+            errand_stop_ = true;
+            errand_cv_.notify_all();
+            t = std::move(errand_);
+            errand_started_ = false;
+        }
+        if (t.joinable()) t.join();
+    }
+
     std::vector<std::thread> workers_;
     std::mutex mu_;
     std::condition_variable cv_, done_cv_;
     Batch* batch_{nullptr};
     uint64_t generation_{0};
     bool stop_{false};
+
+    std::mutex errand_mu_;
+    std::condition_variable errand_cv_, errand_done_cv_;
+    std::deque<ErrandJob> errand_queue_;
+    std::thread errand_;
+    bool errand_started_{false};
+    bool errand_stop_{false};
 };
 
 }  // namespace zilkworm::host

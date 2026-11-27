@@ -1,15 +1,17 @@
-# The account fold on workers, and the witness's first half beside it
+# The account fold on workers
 
-Two A/B flags (default off, each alternating on one bit of the block number, so one live run measures both
-under the same drive; bits 0-2 are the warming's, the sender-chain schedule's and the re-speculation's):
+The flag (Config's default off; the node runs `--parallel-account-fold on`):
 
-| flag | alternate = on when | VALID line, `us.parts` (after `wit_assemble`, before `release`) |
-|---|---|---|
-| `--parallel-account-fold <on\|off\|alternate>` | bit 3 of the block number is set | `acct_fold_mode` (0 off for the block, 1 the fold ran on workers, 2 on but it ran on the engine thread, 3 on and the workers' root was not the block's own so the serial fold answered -- a wrong split, never to be seen on a valid block), `acct_fold_parts` (subtries of the root folded by workers, 0 when none) |
-| `--witness-overlap <on\|off\|alternate>` | bit 4 is set | `wit_overlap_mode` (0 off, 1 the helper's half went into the witness, 2 on but it was built in the witness stage), `wit_overlap_us` (what the helper's half took) |
+| flag | VALID line, `us.parts` (after `wit_assemble`, before `release`) |
+|---|---|
+| `--parallel-account-fold <on\|off>` | `acct_fold_mode` (0 off for the block, 1 the fold ran on workers, 2 on but it ran on the engine thread, 3 on and the workers' root was not the block's own so the serial fold answered -- a wrong split, never to be seen on a valid block), `acct_fold_parts` (subtries of the root folded by workers, 0 when none) |
 
 `--parallel-account-fold` rides the workers of `--parallel-folds N` (the same pool threads, the same per-block node
 cache, one read transaction per worker); with `--parallel-folds 0` it does nothing and says mode 2.
+
+(The witness's first half beside the fold, `--witness-overlap` / `PendingWitness`, was measured here and later
+removed as a net harm -- speed-loop.md row 43, simplification plan §1.3 -- and the overlap parts of this doc's
+measurements refer to that removed mechanism.)
 
 ## 1. The account trie's fold, split over the root's children
 
@@ -71,27 +73,6 @@ flag, `run_account_fold` (dev/parallel_folds.cpp) splits that fold over the 16 c
 (`kParallelAccountFoldMinUpdates`, 96), no workers, root not a branch, a deletion, unsorted updates, a part failed, the parts'
 root is not the block's own.
 
-## 2. The witness's first half beside the fold (`PendingWitness`)
-
-`assemble_from_recorder` builds the node store on the calling thread and the code store, the pre-state (accounts, slots,
-block hashes) and the ancestors on a helper -- all after the fold. Nothing in the second group depends on a trie node:
-the read set is complete when the serial pass ends and the fold only adds nodes. `PendingWitness`
-(bundle_assembler.hpp) starts that group, with the two RLPs (genesis, block), on a helper thread when the serial pass has
-ended, beside the prefetch and the root check; `finish()` has the node store and the envelope left. The MFBD is the same
-bytes: the functions are the same ones (`run_chain`, `run_node_stage`, the envelope writer), and the tests compare with the
-frozen previous assembler.
-
-Rules that make it safe:
-
-* While the helper reads the recorder's accounts, slots and codes nothing writes them: the fold notes trie nodes into a map
-  of its own, and the pipeline joins the helper (`wait()`) as soon as the check returns, before the write set is collected --
-  that is the one place that can note a key for the first time (a read of a slot the block never read).
-* The recorder counts additions to that read set (`read_set_generation`); `finish()` compares it with the count when the
-  helper began and, if it grew, builds the first half again from the set as it is (the helper copies the codes, so the
-  recorder is whole for that). So the witness is always of the read set the assembler would have seen.
-* A block that is run again (a fall-back, or any of the reasons the pipeline has for a second run before a verdict) joins the
-  helper first (the re-run resets the recorder and moves the block); every exit joins it as the object goes.
-
 ## 3. Tests
 
 * `account_fold_test.cpp`: in-memory tries of every shape of root, blocks of changes, inserts, read-only proofs and deletes,
@@ -103,7 +84,7 @@ Rules that make it safe:
   the trie's previous root: nothing of the parts is used, every observable is the serial fold's). 40 random chains. Hidden
   benchmarks (`[.account-fold-bench]`).
 * `chain_replay_test.cpp`: the parallel-folds harness on a real HostDb (workers' own read transactions, the per-block node
-  cache, the write set, the undo record, the witness) with `account_fold` and `overlap` on: random blocks, destructs, faulty
+  cache, the write set, the undo record, the witness) with `account_fold` on: random blocks, destructs, faulty
   backends, no backend, the node's database (no hash table), blocks that name another root (declined as `kMismatch`, all else the
   serial run's); the hidden long fuzz mixes the account fold in. The parallel runs
   read and commit to a database of their own (`two_dbs`), block after block, where the serial runs commit to the first, and at
@@ -112,17 +93,16 @@ Rules that make it safe:
   canonical hash, the chain pointers, and the row count of every table -- the committed write set, byte for byte. (Each of nine
   mutations of what is committed to the second database -- a byte of the witness, of the undo record, of the header; a code; an
   account row; a slot; a trie row's RLP; an extra trie row; a dropped unlink -- fails all five chains that use it.)
-* `bundle_assembler_test.cpp`: `PendingWitness` against the frozen assembler on random recorders, with the nodes arriving
-  while the helper runs; the same errors for the same refusals; ancestors out of order; waited-for and dropped; several at once;
-  a read set that grows after the helper began.
-* `flat_cache_test.cpp`: the pipeline end to end: a plain pipeline and one with the account fold and the overlap give the same
-  roots, witnesses and state; alternate on bits 3 and 4; no `--parallel-folds`; a fall-back, an INVALID block and a re-run;
+* `bundle_assembler_test.cpp`: the assembler against the frozen previous assembler, with the same errors for the same
+  refusals (a record of the refusals the deleted overlap tests also held it to) and ancestors out of order.
+* `flat_cache_test.cpp`: the pipeline end to end: a plain pipeline and one with the account fold give the same
+  roots, witnesses and state; the fold on and off; no `--parallel-folds`; a fall-back, an INVALID block and a re-run;
   a block that names another root is INVALID, decided inside the check by the serial fold, with no second run; the VALID
   line's keys, in place, with `us` and `majflt` still the last two.
 * The existing suites, in both modes: built from the tree as it is, and from two copies with the node's defaults flipped on
-  (account fold on, overlap on, `--parallel-folds 4`) -- one at the shipped threshold, one with the threshold at 0 so that
+  (account fold on, `--parallel-folds 4`) -- one at the shipped threshold, one with the threshold at 0 so that
   every block with a branch root is split -- every test case passes (233 of 233); under ASan+UBSan and TSan the new and changed
-  binaries (account_fold_test, chain_replay_test, the account-fold and overlap cases of flat_cache_test, bundle_assembler_test)
+  binaries (account_fold_test, chain_replay_test, the account-fold cases of flat_cache_test, bundle_assembler_test)
   are clean. (Under ASan one existing test, the re-speculation's "blocks whose senders pay each other", fails about one run in
   three, with this change and at the base commit alike: it needs every speculative worker to be done before the serial pass starts.)
 * Mutation checks (a test that cannot fail proves nothing), each on a copy of the final tree. Of eleven mutations of the merge and
@@ -173,27 +153,20 @@ the parts of `execute()` the flags touch, as the pipeline orders them:
 | serial folds | 6.31 | 0.25 | 1.67 | 8.26 ms |
 | storage folds on 8 workers (what the node runs today) | 5.70 | 0.26 | 1.67 | 7.63 |
 | + account fold on 8 workers | **3.14** | 0.27 | 1.68 | **5.15** |
-| + witness first half beside the check | 3.55 | 0.28 | **1.32** | 5.22 |
 
 (Final tree, medians of 25. With the pool's threads asleep and the caches cold, a 100 ms pause before each run: 8.56 -> 7.63 -> 5.07
 -> 5.02 ms; an earlier run of the same: 4.96 -> 4.88.) So the account fold takes 2.5 ms off the root check and 2.5 ms off the sum.
-The overlap takes 0.35 ms off the witness stage, but on this harness the helper has to share the eight cores with the eight workers
-of the account fold, and the root check grows by 0.15-0.4 ms: its net effect is zero within the noise of the runs (+0.07, -0.05,
--0.08 ms). It is a gain only where a core is spare while the check runs; the live node has sixteen threads, and the A/B decides.
-
-**The witness overlap in isolation** (`account_fold_test.cpp`): a witness of mainnet's size (10 k nodes of ~440 bytes, 650 accounts,
-2,300 slots, 45-250 codes): after the fold today 4.9-5.8 ms = node store 3.4-3.8 + envelope 0.55-0.9, the helper's half (1.7-2.8 ms)
-already hidden behind the node store, so the overlap saves what is left to move, the encode of the genesis and the block (~0.3 ms).
-Where the helper's half is the longer (small witnesses, big code store) it saves up to the whole wait: 0.9 ms at 1 MB.
+(A fourth row of the same run, the witness's first half beside the check, is left out: that mechanism -- the removed
+`--witness-overlap` -- measured a net harm there and was deleted; speed-loop.md row 43 has its verdict.)
 
 **Expected on the live node**, as a model and not a measurement: the account stage (`root_account`, 4 ms at the median) to ~1.2 ms,
-i.e. 2-3 ms off `us.root`; the witness overlap 0 to 0.5 ms off the witness stage (0.35 ms in the harness, before the helper's
-cost to the check; its wait on the helper is not logged, but `wit_rest` 2 ms holds the envelope and the wait); together 2 to 3.5 ms
-of the ~85 ms from payload to servable witness, 2.5-4 %, almost all of it the account fold, a little more at p90 where blocks
+i.e. 2-3 ms off `us.root`; together with the reply and the commit that is 2 to 3 ms
+of the ~85 ms from payload to servable witness, 2.5-4 %, a little more at p90 where blocks
 have more updates. The rest of what the root and witness stages hold is not this change's: the storage walk and folds (2 ms), the
-node store (2 ms) and the envelope (1-1.5 ms), and the closing loop of `check()` (below). `acct_fold_mode`, `acct_fold_parts`,
-`wit_overlap_mode` and `wit_overlap_us` on the VALID line, with `--parallel-account-fold alternate --witness-overlap alternate`,
-are the A/B: medians of `us.root`, `us.witness` and `us.payload` by bit 3 and by bit 4 of the block number.
+node store (2 ms) and the envelope (1-1.5 ms), and the closing loop of `check()` (below). `acct_fold_mode` and
+`acct_fold_parts` on the VALID line were the A/B: medians of `us.root`, `us.witness` and `us.payload` by bit 3 of
+the block number, while the flag still alternated on it (that in-run alternation is removed; the rig's interleaved
+runs compare now).
 
 **Not done, found on the way:** the closing loop of `RootChecker::check()` (`account_storage_root` + `rlp_into_cache` for every
 changed address, ~0.55 ms for ~550 addresses on these cores) fills a cache of the account's RLP that nothing reads on the host path

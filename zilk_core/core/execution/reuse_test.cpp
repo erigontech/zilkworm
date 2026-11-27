@@ -72,13 +72,17 @@
 #include <vector>
 
 #include <evmc/evmc.hpp>
+#include <evmone_precompiles/secp256k1.hpp>
 #include <intx/intx.hpp>
+#include <secp256k1.h>
+#include <secp256k1_recovery.h>
 
 #include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/common/empty_hashes.hpp>
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/core/execution/processor.hpp>
 #include <zilk_core/core/execution/respec.hpp>
+#include <zilk_core/core/execution/soak_seed.hpp>
 #include <zilk_core/core/execution/tx_capture.hpp>
 #include <zilk_core/core/protocol/rule_set.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
@@ -430,11 +434,13 @@ struct Scenario {
     };
 
     //! Appends a transaction; its nonce follows the sender's earlier ones in the block.
-    Scenario& add(const Call& c) {
+    //! `authorizations`: an EIP-7702 transaction (type 4), which needs a `to`.
+    Scenario& add(const Call& c, std::vector<silkworm::Authorization> authorizations = {}) {
         const auto it = parent.find(c.from);
         auto [slot, fresh] = next_nonce_.try_emplace(c.from, it == parent.end() ? 0 : it->second.nonce);
         Transaction t{};
-        t.type = silkworm::TransactionType::kDynamicFee;
+        t.type = authorizations.empty() ? silkworm::TransactionType::kDynamicFee
+                                        : silkworm::TransactionType::kSetCode;
         t.chain_id = uint256{1};
         t.nonce = slot->second++;
         t.max_priority_fee_per_gas = uint256{c.priority_fee};
@@ -443,6 +449,7 @@ struct Scenario {
         t.to = c.to;
         t.value = uint256{c.value};
         t.data = c.data;
+        t.authorizations = std::move(authorizations);
         t.set_sender(c.from);
         txs.push_back(std::move(t));
         worker.push_back(c.worker);
@@ -545,14 +552,14 @@ Captures speculate(const MemBackend& backend, const Scenario& sc, const Block& b
     return out;
 }
 
-std::unique_ptr<ReuseTable> table_of(const Captures& caps, Mode mode, bool general_deltas, bool meter = true) {
+std::unique_ptr<ReuseTable> table_of(const Captures& caps, Mode mode, bool meter = true,
+                                     bool publish = true) {
     auto table = std::make_unique<ReuseTable>(caps.size(), mode);
-    table->general_deltas = general_deltas;
     table->serial_meter = meter;
     for (size_t i = 0; i < caps.size(); ++i) {
         if (!caps[i]) continue;
         table->slot(i) = *caps[i];
-        table->publish(i);
+        if (publish) table->publish(i);  // the plan made early publishes them itself, as the speculation does
     }
     return table;
 }
@@ -651,6 +658,14 @@ struct RespecFigures {
     //! hold (r3_clean), candidates run again (r3_queued), third captures made (r3_run), and the candidates not run for
     //! another reason (r3_skipped: not admitted, refused, the serial pass past them, nobody ran them).
     uint32_t r3_predicted{0}, r3_clean{0}, r3_queued{0}, r3_run{0}, r3_skipped{0};
+    //! The plan made early (Pass::early, respec.hpp): the transactions the sweep had covered when it was finished --
+    //! all of them here, the captures being published while it ran -- and the time the resume after them took.
+    uint32_t swept{0}, after_us{0};
+    std::vector<uint32_t> jobs;  //!< the queued transactions, in the plan's order: the early plan's against the sync one's
+    //! A second capture was superseded into the map while the sweep ran (the second round's threads begin under the
+    //! plan): the sweep's later predictions then read a fresher map than the synchronous plan's, and the two plans may
+    //! differ by design (respec.hpp) -- the twin comparison holds them equal only where this never happened.
+    bool mid_sweep{false};
 };
 
 struct Verdict {
@@ -674,17 +689,25 @@ enum class Round2 { kNone, kBefore, kDuring };
 //! One serial pass over the captures: its mode, and what is done to the captures first.
 struct Pass {
     Mode mode{Mode::kApply};
-    bool general_deltas{true};  // --reuse-deltas
+    bool per_field{false};      // --reuse-per-field
     std::function<void(Captures&)> tamper;  // the self-tests break a capture here
     bool meter{true};           // ReuseTable::serial_meter
     bool keep_captures{false};  // the verdict holds the captures (after `tamper`), to compute what a case expects
-    Round2 respec{Round2::kNone};  // the re-speculation: the version map predicts, threads make second captures (needs general deltas)
+    Round2 respec{Round2::kNone};  // the re-speculation: the version map predicts, threads make second captures
     unsigned respec_threads{3};
-    bool chain{false};             // RespecRun's stronger mode: a transaction that reads what a predicted conflict wrote waits for it
     bool hide_code{false};         // the second round's parent state has lost the code of every contract of the scenario's parent
     bool round3{false};            // --respec-rounds 3: the second round's failures are run again on the twice-updated overlay
     bool hide_code3{false};        // ...and the third round's parent state alone has lost them: its overlay must fail
                                    // the run cleanly, never as an account that has no code (the review's F6)
+    bool early{false};             // the plan made while the captures are still being published (--respec-early,
+                                   // respec.hpp): the sweep in steps over the published prefix, the threads of the
+                                   // second round begun with the plan's set-up and running beside the serial pass
+    bool early_stop{false};        // ...with the captures published only up to a third of the block before the plan is
+                                   // finished: the sweep stops at an unpublished transaction, and its resume after
+                                   // the last of them is the one that covers the rest
+    bool early_join{false};        // ...with the threads joined once the plan is finished, before the serial pass: what
+                                   // they made (the second round whole, the third round's questions answered) is
+                                   // settled when the pass starts, not a race with it
 };
 
 //! The result of a block whose every transaction ran (what is left to fail is the sealing of an
@@ -887,7 +910,10 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
     for (size_t p = 0; p < passes.size(); ++p) {
         Captures caps = captured;
         if (passes[p].tamper) passes[p].tamper(caps);
-        const auto table = table_of(caps, passes[p].mode, passes[p].general_deltas, passes[p].meter);
+// The plan made early publishes the captures itself, one at a time, as the speculative workers do; the other
+        // passes find them all published, as the table has always been built.
+        const auto table = table_of(caps, passes[p].mode, passes[p].meter, !passes[p].early);
+        table->per_field = passes[p].per_field;
         // The re-speculation: the plan before the serial pass, the second captures made by threads of their own, before it
         // (every one of them is there when the serial pass looks) or beside it (it takes what is). With the third round,
         // the same threads go on to it once the second has drained them: the candidates -- the transactions whose second
@@ -915,22 +941,75 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
         const zilkworm::HostBackend& third_round_parent =
             passes[p].hide_code3 ? static_cast<const zilkworm::HostBackend&>(hiding3) : second_round_parent;
         if (passes[p].respec != Round2::kNone) {
-            respec = std::make_unique<RespecRun>(*table, block, passes[p].chain, passes[p].round3);
-            respec->plan();
-            for (unsigned t = 0; t < passes[p].respec_threads; ++t) {
-                threads.emplace_back([&] {
-                    RespecWorker worker{block, silkworm::kMainnetConfig, second_round_parent, respec->map(), {}};
-                    respec->work(worker, cancel);
-                    if (passes[p].round3) {
-                        RespecWorker worker3{block, silkworm::kMainnetConfig, third_round_parent, respec->map3(), {}};
-                        respec->work3(worker3, cancel);
+            respec = std::make_unique<RespecRun>(*table, block, passes[p].round3, passes[p].early);
+            if (passes[p].early) {
+                // The plan made while the captures are still being published (--respec-early, respec.hpp): the plan's
+                // set-up first, then the sweep in steps -- each over the contiguous published prefix of first captures,
+                // stopping at the first capture that is not there yet and resumed when the next is published -- while
+                // the threads of the second round, begun with the set-up, take the jobs queued so far. The pass below
+                // starts with the whole plan made, as the node's does at its barrier.
+                respec->plan_begin();
+                for (unsigned t = 0; t < passes[p].respec_threads; ++t) {
+                    threads.emplace_back([&] {
+                        RespecWorker worker{block, silkworm::kMainnetConfig, second_round_parent, respec->map(), {}};
+                        respec->work(worker, cancel);
+                        if (passes[p].round3) {
+                            RespecWorker worker3{block, silkworm::kMainnetConfig, third_round_parent, respec->map3(), {}};
+                            respec->work3(worker3, cancel);
+                        }
+                    });
+                }
+                if (passes[p].early_stop) {
+                    // Published up to a third of the block: the prefix swept, and the sweep held where the captures
+                    // stop -- a second step finds nothing new -- until the rest are published, which the finish then
+                    // covers in one resume.
+                    const size_t stop = caps.size() / 3;
+                    for (size_t i = 0; i < stop; ++i) {
+                        if (caps[i]) {
+                            table->slot(i) = *caps[i];
+                            table->publish(i);
+                        }
                     }
-                });
-            }
-            if (passes[p].respec == Round2::kBefore) {
-                for (auto& t : threads) t.join();
-                threads.clear();
-                respec->finish();
+                    respec->plan_step();
+                    respec->plan_step();
+                    for (size_t i = stop; i < caps.size(); ++i) {
+                        if (caps[i]) {
+                            table->slot(i) = *caps[i];
+                            table->publish(i);
+                        }
+                    }
+                } else {
+                    for (size_t i = 0; i < caps.size(); ++i) {
+                        if (caps[i]) {
+                            table->slot(i) = *caps[i];
+                            table->publish(i);
+                        }
+                        respec->plan_step();  // one capture at a time: the sweep stops and resumes at each
+                    }
+                }
+                respec->plan_finish();
+                if (passes[p].early_join) {
+                    for (auto& t : threads) t.join();
+                    threads.clear();
+                    respec->finish();
+                }
+            } else {
+                respec->plan();
+                for (unsigned t = 0; t < passes[p].respec_threads; ++t) {
+                    threads.emplace_back([&] {
+                        RespecWorker worker{block, silkworm::kMainnetConfig, second_round_parent, respec->map(), {}};
+                        respec->work(worker, cancel);
+                        if (passes[p].round3) {
+                            RespecWorker worker3{block, silkworm::kMainnetConfig, third_round_parent, respec->map3(), {}};
+                            respec->work3(worker3, cancel);
+                        }
+                    });
+                }
+                if (passes[p].respec == Round2::kBefore) {
+                    for (auto& t : threads) t.join();
+                    threads.clear();
+                    respec->finish();
+                }
             }
         }
         TouchedObserver touched;
@@ -949,6 +1028,10 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
         if (respec) {
             verdicts[p].respec = {respec->predicted(), respec->queued(), respec->run(), respec->invalid(), respec->unmodelled(),
                                   respec->uncertain(), respec->stale(), respec->late()};
+            verdicts[p].respec.swept = respec->early_txs();
+            verdicts[p].respec.after_us = static_cast<uint32_t>(respec->after_ns() / 1000);
+            verdicts[p].respec.jobs = respec->jobs();
+            verdicts[p].respec.mid_sweep = respec->mid_sweep_supersede();
             if (respec->round3()) {
                 auto& r3 = verdicts[p].respec;
                 r3.r3_predicted = respec->r3_predicted();
@@ -1496,7 +1579,7 @@ struct Campaign {
     uint64_t first;
     uint64_t count;
     GenOptions options{};
-    bool general_deltas{true};
+    bool per_field{false};
     uint64_t txs{0};  // a pinned block: how many transactions it has, to notice a generator that no longer makes it
 };
 
@@ -1505,16 +1588,16 @@ struct Report {
     std::vector<std::string> failures;  // the first few, each with the seed and iteration to replay it
 };
 
-//! Every block goes through the apply pass and, unless the campaign tests the legacy rules, a
-//! shadow pass over the same captures, and through the apply pass again with the meter off.
+//! Every block goes through the apply pass and a shadow pass over the same captures, and through the apply pass again
+//! with the meter off.
 Report run_campaign(const Campaign& c) {
     std::vector<Pass> passes;
-    passes.push_back(Pass{.mode = Mode::kApply, .general_deltas = c.general_deltas});
-    if (c.general_deltas) passes.push_back(Pass{.mode = Mode::kShadow});
+    passes.push_back(Pass{.mode = Mode::kApply, .per_field = c.per_field});
+    passes.push_back(Pass{.mode = Mode::kShadow, .per_field = c.per_field});
     // The same pass with the meter off: the same results (check_all holds it to the plain run like the others), and the same
     // statistics as the first.
     const size_t unmetered = passes.size();
-    passes.push_back(Pass{.mode = Mode::kApply, .general_deltas = c.general_deltas, .meter = false});
+    passes.push_back(Pass{.mode = Mode::kApply, .per_field = c.per_field, .meter = false});
     Report rep;
     for (uint64_t it = c.first; it < c.first + c.count; ++it) {
         const Scenario sc = random_block(c.seed, it, c.options);
@@ -1527,7 +1610,7 @@ Report run_campaign(const Campaign& c) {
         rep.txs += sc.txs.size();
         rep.applied += verdicts.front().stats.applied;
         rep.conflicts += verdicts.front().stats.conflict;
-        if (c.general_deltas) rep.shadow_valid += verdicts[1].stats.valid;
+        rep.shadow_valid += verdicts[1].stats.valid;
         bool bad = false;
         {
             const auto& on = verdicts.front().stats;
@@ -1722,6 +1805,244 @@ Scenario coinbase_case(CoinbaseCase k, const char* name) {
     return sc;
 }
 
+// ---- directed cases: what the transaction observed (--reuse-per-field) ----------------------
+//
+// The beneficiary's balance is the key every transaction of a block writes (its tip), and the
+// exact comparisons made false dependencies of two of its readers: an EIP-7702 transaction went
+// strict for every field of every account (its authorities are recovered inside the execution),
+// and a transaction from the beneficiary itself -- builders send at the end of their blocks --
+// compared its own balance exactly, though the one thing its execution asks of that balance is
+// its validation's sufficiency question. --reuse-per-field compares a balance only where the
+// code observed it (BALANCE, SELFBALANCE, a SELFDESTRUCT's recipient) and asks the sender's
+// balance the validation's question (did it cover gas_limit * max fee + value, + the blob fees?)
+// instead; the EIP-7702 authority nonces and every exact read stay exact.
+
+secp256k1_context* signing_ctx() {
+    static secp256k1_context* ctx = secp256k1_context_create(SECP256K1_CONTEXT_NONE);
+    return ctx;
+}
+
+//! Signs `hash` with `key` (test-only: the node itself never signs).
+struct AuthSig {
+    uint8_t y_parity{0};
+    intx::uint256 r{};
+    intx::uint256 s{};
+};
+
+AuthSig sign_hash(const std::array<uint8_t, 32>& key, const bytes32& hash) {
+    secp256k1_ecdsa_recoverable_signature sig;
+    REQUIRE(secp256k1_ecdsa_sign_recoverable(signing_ctx(), &sig, hash.bytes, key.data(), nullptr, nullptr) == 1);
+    std::array<uint8_t, 64> raw{};
+    int recid = 0;
+    REQUIRE(secp256k1_ecdsa_recoverable_signature_serialize_compact(signing_ctx(), raw.data(), &recid, &sig) == 1);
+    REQUIRE((recid == 0 || recid == 1));
+    return AuthSig{recid == 1 ? uint8_t{1} : uint8_t{0},
+                   intx::be::unsafe::load<uint256>(raw.data()),
+                   intx::be::unsafe::load<uint256>(raw.data() + 32)};
+}
+
+//! The address `key` signs for: the authority of an authorization signed with it.
+address authority_of(const std::array<uint8_t, 32>& key) {
+    secp256k1_pubkey pk;
+    REQUIRE(secp256k1_ec_pubkey_create(signing_ctx(), &pk, key.data()) == 1);
+    uint8_t ser[65];
+    size_t len = sizeof ser;
+    REQUIRE(secp256k1_ec_pubkey_serialize(signing_ctx(), ser, &len, &pk, SECP256K1_EC_UNCOMPRESSED) == 1);
+    const auto a = evmmax::secp256k1::to_address(std::span<const uint8_t, 64>{&ser[1], 64});
+    address out{};
+    std::memcpy(out.bytes, a.bytes, sizeof out.bytes);
+    return out;
+}
+
+//! keccak256(0x05 || rlp([chain_id, address, nonce])): what an EIP-7702 authorization is signed over.
+//! The scalars are RLP'd as evmone's encoder writes them (leading zeros trimmed; a zero is the
+//! empty string), so the signature made over this hash recovers to `authority_of(authority_key)`.
+bytes32 auth_signing_hash(intx::uint256 chain_id, const address& addr, uint64_t nonce) {
+    Bytes body;
+    const auto scalar = [&body](const intx::uint256& v) {
+        uint8_t tmp[32];
+        intx::be::unsafe::store(tmp, v);
+        uint8_t* first = tmp;
+        while (first < tmp + 32 && *first == 0) ++first;  // the leading zeros are trimmed
+        const size_t n = static_cast<size_t>(tmp + 32 - first);
+        if (n == 0) {
+            body.push_back(0x80);  // a zero is the empty string
+        } else if (n == 1 && *first < 0x80) {
+            body.push_back(*first);
+        } else {
+            body.push_back(static_cast<uint8_t>(0x80 + n));
+            body.insert(body.end(), first, tmp + 32);
+        }
+    };
+    scalar(chain_id);
+    body.push_back(static_cast<uint8_t>(0x80 + sizeof(addr.bytes)));
+    body.insert(body.end(), addr.bytes, addr.bytes + sizeof(addr.bytes));
+    scalar(uint256{nonce});
+    Bytes preimage{uint8_t{0x05}};
+    preimage.push_back(static_cast<uint8_t>(0xc0 + body.size()));
+    preimage.insert(preimage.end(), body.begin(), body.end());
+    return std::bit_cast<bytes32>(silkworm::keccak256(preimage));
+}
+
+//! An authorization whose signature recovers to nobody: the transaction carries it (the gas is
+//! charged) and the execution skips it, as a mainnet one does when its signer is unknown here.
+silkworm::Authorization unusable_authorization() {
+    return silkworm::Authorization{.chain_id = uint256{1}, .address = addr_of(12), .nonce = 0,
+                                   .y_parity = 0, .r = uint256{0}, .s = uint256{1}};
+}
+
+//! A signed authorization: from its `nonce` on, `authority` may run the code of `addr`.
+silkworm::Authorization signed_authorization(const std::array<uint8_t, 32>& authority_key, const address& addr,
+                                             uint64_t nonce) {
+    const AuthSig sig = sign_hash(authority_key, auth_signing_hash(uint256{1}, addr, nonce));
+    return silkworm::Authorization{.chain_id = uint256{1}, .address = addr, .nonce = nonce,
+                                   .y_parity = sig.y_parity, .r = sig.r, .s = sig.s};
+}
+
+//! The block the per-field flag is about: tx0 tips the beneficiary (its fee and a payment),
+//! tx1 is the reader whose comparisons are being asked about.
+enum class ObservedCase { kType4NoRead, kType4BalanceRead, kSenderBalanceRead, kSelfBalanceRead };
+
+Scenario observed_case(ObservedCase k, const char* name) {
+    Scenario sc;
+    sc.name = std::string{"observed only: "} + name;
+    const address s0 = addr_of(1), s1 = addr_of(30), e1 = eoa_addr(1), observer = addr_of(10),
+                  watcher = addr_of(11), selfer = addr_of(13);
+    sc.parent[s0] = eoa(rich());
+    sc.parent[s1] = eoa(rich());
+    sc.parent[sc.coinbase] = eoa(1'000);
+    sc.parent[e1] = eoa(1);
+    if (k == ObservedCase::kType4BalanceRead)
+        sc.parent[observer] = contract(Asm{}.op(COINBASE).op(BALANCE).push(1).op(SSTORE).op(STOP).build());
+    if (k == ObservedCase::kSenderBalanceRead)
+        sc.parent[watcher] = contract(Asm{}.push_addr(s1).op(BALANCE).push(1).op(SSTORE).op(STOP).build());
+    if (k == ObservedCase::kSelfBalanceRead)
+        sc.parent[selfer] = contract(Asm{}.op(SELFBALANCE).push(1).op(SSTORE).op(STOP).build(), uint256{100});
+    switch (k) {
+        case ObservedCase::kType4NoRead:
+            sc.add({.from = s0, .to = sc.coinbase, .value = 5, .worker = 0});
+            sc.add({.from = s1, .to = e1, .value = 1, .worker = 1}, {unusable_authorization()});
+            break;
+        case ObservedCase::kType4BalanceRead:
+            sc.add({.from = s0, .to = sc.coinbase, .value = 5, .worker = 0});
+            sc.add({.from = s1, .to = observer, .worker = 1}, {unusable_authorization()});
+            break;
+        case ObservedCase::kSenderBalanceRead:
+            sc.add({.from = s0, .to = s1, .value = 7, .worker = 0});  // s1's balance moves before tx1
+            sc.add({.from = s1, .to = watcher, .worker = 1});
+            break;
+        case ObservedCase::kSelfBalanceRead:
+            sc.add({.from = s0, .to = selfer, .value = 7, .worker = 0});
+            sc.add({.from = s1, .to = selfer, .worker = 1});
+            break;
+    }
+    return sc;
+}
+
+TEST_CASE("Reuse: a field is compared only where the transaction observed it", "[execution][reuse][directed]") {
+    struct Case {
+        ObservedCase kind;
+        const char* name;
+        Expect on;  // under --reuse-per-field; off, the rules are as they were
+    };
+    const Case cases[] = {
+        // The EIP-7702 transaction reads no balance: per-field rebases the beneficiary's
+        // balance (with the tips of the transaction before it) and thresholds the sender's.
+        {ObservedCase::kType4NoRead, "an EIP-7702 transaction reads no balance", {2, 2, 0}},
+        // ...and the ones the code reads exactly stay exact, whoever holds the balance.
+        {ObservedCase::kType4BalanceRead, "an EIP-7702 transaction BALANCE-reads the beneficiary", {2, 1, 1}},
+        {ObservedCase::kSenderBalanceRead, "the code BALANCE-reads the sender, which was paid", {2, 1, 1}},
+        {ObservedCase::kSelfBalanceRead, "the code SELFBALANCEs, and was paid", {2, 1, 1}},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.name) {
+            const Scenario sc = observed_case(c.kind, c.name);
+            const Verdict off = check(sc);
+            require_sound(sc, off, Expect{2, 1, 1});  // the exact rules conflict on the tips
+            const Verdict on = check(sc, Pass{.per_field = true});
+            require_sound(sc, on, c.on);
+        }
+    }
+
+    // The authority's nonce stays exact under per-field: whether an authorization applies turns
+    // on it, and the second transaction's was made for the nonce the first had already used. The
+    // authority is delegated already, so its code is the same designation the second
+    // authorization would write and the nonce is the field that moved.
+    DYNAMIC_SECTION("an EIP-7702 authority's nonce is still exact") {
+        const std::array<uint8_t, 32> auth_key{0xa1, 0x01, 0x12, 0x7a, 0x33, 0x91, 0x0c, 0x2b,
+                                               0x44, 0x5d, 0x6e, 0x08, 0x79, 0x8a, 0x9b, 0xac,
+                                               0xbd, 0xce, 0xdf, 0xe0, 0xf1, 0x02, 0x13, 0x24,
+                                               0x35, 0x46, 0x57, 0x68, 0x79, 0x8a, 0x9b, 0x71};
+        const address authority = authority_of(auth_key);
+        const address delegate = addr_of(14);
+        Scenario sc;
+        sc.name = "observed only: the authority's nonce";
+        const address s0 = addr_of(1), s1 = addr_of(30), e0 = eoa_addr(0), e1 = eoa_addr(1);
+        sc.parent[s0] = eoa(rich());
+        sc.parent[s1] = eoa(rich());
+        sc.parent[sc.coinbase] = eoa(1'000);
+        sc.parent[e0] = eoa(1);
+        sc.parent[e1] = eoa(1);
+        sc.parent[authority] = delegated_to(delegate);  // designated, at its nonce 1
+        sc.add({.from = s0, .to = e0, .value = 1, .worker = 0}, {signed_authorization(auth_key, delegate, 1)});
+        sc.add({.from = s1, .to = e1, .value = 1, .worker = 1}, {signed_authorization(auth_key, delegate, 1)});
+        const Verdict v = check(sc, Pass{.per_field = true});
+        require_sound(sc, v, Expect{2, 1, 1});
+        // The second transaction's capture was made for the authority at its nonce 1; the first
+        // transaction left it at 2. What conflicted is the nonce, not a relaxed field.
+        INFO("conflicts:" << conflicts_of(v.stats));
+        bool nonce_conflict = false;
+        for (const auto& [key, n] : v.stats.conflict_keys) {
+            if (key.find(":nonce") != std::string::npos) nonce_conflict = true;
+        }
+        CHECK(nonce_conflict);
+    }
+
+    // The prediction asks the same question of the version map's state: an EIP-7702 transaction
+    // whose only stale field was the beneficiary's balance is no longer a predicted conflict,
+    // and the second round does not run it.
+    DYNAMIC_SECTION("the prediction marks none of it") {
+        const Scenario sc = observed_case(ObservedCase::kType4NoRead, "prediction");
+        const Verdict off = check(sc, Pass{.respec = Round2::kBefore});
+        REQUIRE(off.respec.predicted == 1);  // strict: the tips predict it
+        REQUIRE(off.stats.conflict == 0);    // ...and the second capture it runs holds
+        const Verdict on = check(sc, Pass{.per_field = true, .respec = Round2::kBefore});
+        REQUIRE(on.respec.predicted == 0);
+        REQUIRE(on.respec.run == 0);
+        require_sound(sc, on, Expect{2, 2, 0});
+    }
+
+    // The beneficiary's own cases through the per-field flag: what the code observed stays as it
+    // was, and the beneficiary's own transaction -- its sender's balance grew by the earlier
+    // tips -- is now asked the validation's question, which the tips only answer more.
+    DYNAMIC_SECTION("the beneficiary's cases under the flag") {
+        const struct {
+            CoinbaseCase kind;
+            const char* name;
+            Expect expect;  // per-field, instead of the {2, 1, 1} the exact rules give kSends
+        } cases2[] = {
+            {CoinbaseCase::kFeesOnly, "only fees and a payment", {6, 6, 0}},
+            {CoinbaseCase::kObservedAfterFees, "BALANCE(COINBASE) after another transaction's fee", {2, 1, 1}},
+            {CoinbaseCase::kObservedFirst, "BALANCE(COINBASE) before any fee", {2, 2, 0}},
+            {CoinbaseCase::kSends, "the beneficiary sends a transaction", {2, 2, 0}},
+            {CoinbaseCase::kAbsent, "the beneficiary is created by the first fee", {3, 1, 2}},
+        };
+        for (const auto& c : cases2) {
+            DYNAMIC_SECTION(c.name) {
+                const Scenario sc = coinbase_case(c.kind, c.name);
+                const Verdict v = check(sc, Pass{.per_field = true});
+                require_sound(sc, v, c.expect);
+                // In shadow mode the pass executes for real whatever the check applies: a
+                // capture held by the relaxed rules must have produced the same execution.
+                const Verdict sh = check(sc, Pass{.mode = Mode::kShadow, .per_field = true});
+                INFO(sc.name << " in shadow mode:" << sh.problems);
+                CHECK(sh.problems.empty());
+                CHECK(sh.stats.valid == c.expect.applied);
+            }
+        }
+    }
+}
+
 // ---- directed cases: value thresholds --------------------------------------------------------
 //
 // A value-carrying CALL asks whether the caller's balance covers the value, not what it is: the
@@ -1858,7 +2179,7 @@ TEST_CASE("Reuse: the beneficiary's balance is a delta unless the transaction ob
     struct Case {
         CoinbaseCase kind;
         const char* name;
-        Expect expect;  // under reuse-deltas
+        Expect expect;
     };
     const Case cases[] = {
         {CoinbaseCase::kFeesOnly, "only fees and a payment: every capture is rebased", {6, 6, 0}},
@@ -1870,14 +2191,12 @@ TEST_CASE("Reuse: the beneficiary's balance is a delta unless the transaction ob
     for (const auto& c : cases) {
         DYNAMIC_SECTION(c.name) {
             const Scenario sc = coinbase_case(c.kind, c.name);
-            // The same captures through the rules before reuse-deltas (only the beneficiary is a delta) and through shadow mode.
-            const auto v = check_all(sc, {Pass{}, Pass{.general_deltas = false}, Pass{.mode = Mode::kShadow}});
+            // The same captures through the apply pass and through shadow mode.
+            const auto v = check_all(sc, {Pass{}, Pass{.mode = Mode::kShadow}});
             require_sound(sc, v[0], c.expect);
-            INFO(sc.name << " without reuse-deltas:" << v[1].problems);
+            INFO(sc.name << " in shadow mode:" << v[1].problems);
             CHECK(v[1].problems.empty());
-            INFO(sc.name << " in shadow mode:" << v[2].problems);
-            CHECK(v[2].problems.empty());
-            CHECK(v[2].stats.valid == c.expect.applied);
+            CHECK(v[1].stats.valid == c.expect.applied);
         }
     }
 }
@@ -1965,58 +2284,56 @@ TEST_CASE("Reuse: the serial pass's meter counts what each lap did", "[execution
     // tx2 loses its capture: it is executed without one.
     const auto drop_tx2 = [](Captures& caps) { caps[2].reset(); };
 
-    for (const bool general_deltas : {true, false}) {
-        DYNAMIC_SECTION("applying captures, " << (general_deltas ? "general deltas" : "the beneficiary's delta alone")) {
-            const Verdict v = check(sc, Pass{.general_deltas = general_deltas, .tamper = drop_tx2, .keep_captures = true});
-            require_sound(sc, v, Expect{2, 1, 1});  // and every figure agrees with check_meter
-            const SerialStats& s = v.ser;
-            // A lap per transaction up to the capture, then the path each took.
-            CHECK(s[SerialStats::kValidate].n == 3);
-            CHECK(s[SerialStats::kWait].n == 3);
-            CHECK(s[SerialStats::kAcc].n == 2);   // tx0 and tx1 were checked; tx1 failed in the account loop, so
-            CHECK(s[SerialStats::kSlot].n == 1);  // only tx0 went on to the slot loop
-            CHECK(s[SerialStats::kCode].n == 1);  // and to the code reads, and was applied:
-            CHECK(s[SerialStats::kRebase].n == 1);
-            CHECK(s[SerialStats::kReceipt].n == 1);
-            CHECK(s[SerialStats::kApply].n == 1);
-            CHECK(s[SerialStats::kDrop].n == 1);
-            CHECK(s[SerialStats::kReexec].n == 1);  // tx1 was executed again, tx2 (no capture) for the first time
-            CHECK(s[SerialStats::kNocap].n == 1);
-            CHECK(s[SerialStats::kShadow].n == 0);
+    DYNAMIC_SECTION("applying captures") {
+        const Verdict v = check(sc, Pass{.tamper = drop_tx2, .keep_captures = true});
+        require_sound(sc, v, Expect{2, 1, 1});  // and every figure agrees with check_meter
+        const SerialStats& s = v.ser;
+        // A lap per transaction up to the capture, then the path each took.
+        CHECK(s[SerialStats::kValidate].n == 3);
+        CHECK(s[SerialStats::kWait].n == 3);
+        CHECK(s[SerialStats::kAcc].n == 2);   // tx0 and tx1 were checked; tx1 failed in the account loop, so
+        CHECK(s[SerialStats::kSlot].n == 1);  // only tx0 went on to the slot loop
+        CHECK(s[SerialStats::kCode].n == 1);  // and to the code reads, and was applied:
+        CHECK(s[SerialStats::kRebase].n == 1);
+        CHECK(s[SerialStats::kReceipt].n == 1);
+        CHECK(s[SerialStats::kApply].n == 1);
+        CHECK(s[SerialStats::kDrop].n == 1);
+        CHECK(s[SerialStats::kReexec].n == 1);  // tx1 was executed again, tx2 (no capture) for the first time
+        CHECK(s[SerialStats::kNocap].n == 1);
+        CHECK(s[SerialStats::kShadow].n == 0);
 
-            // The keys the checks asked for: all of tx0's, and tx1's up to the account that is not absent any more.
-            REQUIRE(v.caps[0].has_value());
-            REQUIRE(v.caps[1].has_value());
-            CHECK_FALSE(v.caps[2].has_value());
-            const TxCapture& c0 = *v.caps[0];
-            const TxCapture& c1 = *v.caps[1];
-            const auto failed = std::find_if(c1.accounts.begin(), c1.accounts.end(), [&](const auto& r) { return r.addr == target; });
-            REQUIRE(failed != c1.accounts.end());
-            const size_t failed_at = static_cast<size_t>(failed - c1.accounts.begin()) + 1;
-            CHECK(s.keys[BackendReads::kAccount] == c0.accounts.size() + failed_at);
-            CHECK(s.keys[BackendReads::kSlot] == c0.slots.size());
-            CHECK(s.keys[BackendReads::kCode] == c0.codes.size());
+        // The keys the checks asked for: all of tx0's, and tx1's up to the account that is not absent any more.
+        REQUIRE(v.caps[0].has_value());
+        REQUIRE(v.caps[1].has_value());
+        CHECK_FALSE(v.caps[2].has_value());
+        const TxCapture& c0 = *v.caps[0];
+        const TxCapture& c1 = *v.caps[1];
+        const auto failed = std::find_if(c1.accounts.begin(), c1.accounts.end(), [&](const auto& r) { return r.addr == target; });
+        REQUIRE(failed != c1.accounts.end());
+        const size_t failed_at = static_cast<size_t>(failed - c1.accounts.begin()) + 1;
+        CHECK(s.keys[BackendReads::kAccount] == c0.accounts.size() + failed_at);
+        CHECK(s.keys[BackendReads::kSlot] == c0.slots.size());
+        CHECK(s.keys[BackendReads::kCode] == c0.codes.size());
 
-            // The first touches: validate_transaction reads each sender, which no check asks for again; the loop
-            // finds what is not in the state yet, once each.
-            CHECK(s[SerialStats::kValidate].first_total() == 3);
-            std::set<address> seen{s0};
-            size_t first = 0;
-            for (const auto& r : c0.accounts) {
-                if (seen.insert(r.addr).second) ++first;
-            }
-            seen.insert(s1);
-            for (size_t i = 0; i < failed_at; ++i) {
-                if (seen.insert(c1.accounts[i].addr).second) ++first;
-            }
-            CHECK(s[SerialStats::kAcc].first[BackendReads::kAccount] == first);
-            CHECK(s[SerialStats::kAcc].first_total() == first);
-            CHECK(s[SerialStats::kNocap].first[BackendReads::kAccount] >= 1);  // tx2's recipient: nothing has read it
-            // ...and the meter priced each read at what the backend said.
-            CHECK(s[SerialStats::kValidate].wait_ns == 3 * CountingBackend::kReadNs);
-            CHECK(s[SerialStats::kAcc].wait_ns == first * CountingBackend::kReadNs);
-            CHECK(s[SerialStats::kLoop].first_total() <= s[SerialStats::kBlock].first_total());
+        // The first touches: validate_transaction reads each sender, which no check asks for again; the loop
+        // finds what is not in the state yet, once each.
+        CHECK(s[SerialStats::kValidate].first_total() == 3);
+        std::set<address> seen{s0};
+        size_t first = 0;
+        for (const auto& r : c0.accounts) {
+            if (seen.insert(r.addr).second) ++first;
         }
+        seen.insert(s1);
+        for (size_t i = 0; i < failed_at; ++i) {
+            if (seen.insert(c1.accounts[i].addr).second) ++first;
+        }
+        CHECK(s[SerialStats::kAcc].first[BackendReads::kAccount] == first);
+        CHECK(s[SerialStats::kAcc].first_total() == first);
+        CHECK(s[SerialStats::kNocap].first[BackendReads::kAccount] >= 1);  // tx2's recipient: nothing has read it
+        // ...and the meter priced each read at what the backend said.
+        CHECK(s[SerialStats::kValidate].wait_ns == 3 * CountingBackend::kReadNs);
+        CHECK(s[SerialStats::kAcc].wait_ns == first * CountingBackend::kReadNs);
+        CHECK(s[SerialStats::kLoop].first_total() <= s[SerialStats::kBlock].first_total());
     }
 
     SECTION("shadow mode runs the transaction beside the capture that held") {
@@ -2164,11 +2481,12 @@ TEST_CASE("Reuse: random blocks give the plain run's result, state and witness",
         {.name = "byte-soup contracts", .seed = 12, .first = 0, .count = 500, .options = {.soup = true}},
         {.name = "before Prague", .seed = 15, .first = 0, .count = 600, .options = {.timestamp = kCancun}},
         {.name = "no system contracts", .seed = 13, .first = 0, .count = 300, .options = {.system_contracts = false}},
-        {.name = "without reuse-deltas", .seed = 14, .first = 0, .count = 300, .general_deltas = false},
+        {.name = "per-field", .seed = 16, .first = 0, .count = 400, .per_field = true},
     };
     campaigns.insert(campaigns.end(), std::begin(pinned), std::end(pinned));
 
-    for (const auto& c : campaigns) {
+    for (auto c : campaigns) {
+        if (!silkworm::test::soak_entry(c.seed, c.first, c.count, c.txs != 0)) continue;  // a replay skips the pinned
         DYNAMIC_SECTION(c.name << " (seed " << c.seed << ", from " << c.first << ")") {
             const Report rep = run_campaign(c);
             INFO(rep.blocks << " blocks, " << rep.skipped << " rejected by the plain run, " << rep.txs << " transactions, " << rep.applied
@@ -2176,12 +2494,12 @@ TEST_CASE("Reuse: random blocks give the plain run's result, state and witness",
             for (const auto& f : rep.failures) INFO(f);
             CHECK(rep.bad == 0);
             // Blocks that never reach the comparison, or reuse that never applies or never conflicts, test nothing.
-            CHECK(rep.skipped * 10 <= rep.blocks);
+            if (!silkworm::test::soak().replay) CHECK(rep.skipped * 10 <= rep.blocks);
             if (c.txs != 0) CHECK(rep.txs == c.txs);  // else the generator has drifted: re-pin
             if (c.count > 1) {
                 CHECK(rep.applied > rep.txs / 4);
                 CHECK(rep.conflicts > rep.txs / 20);
-                if (c.general_deltas) CHECK(rep.shadow_valid > 0);
+                CHECK(rep.shadow_valid > 0);
             }
         }
     }
@@ -2313,9 +2631,8 @@ TEST_CASE("Respec: a chain of transfers to one hot balance, and the links the se
     // it, so every one but the first fails its check (d - 1 conflicts without a second round). The second capture of the second
     // transaction reads the balance the first one left, which the first one's capture knows exactly. The third reads what the
     // second one left, and the map has that from the second one's first capture, which the serial pass will not apply: the value is
-    // stale in the way the capture itself is. Without the chain mode that run is not made (it would be for nothing): the first
-    // link is resolved and no other. With it the third waits for the second's second capture, which replaces the first one's
-    // versions in the map, and so on down the chain: every link is resolved.
+    // stale in the way the capture itself is, so that run would be for nothing. It waits for the second's second capture instead,
+    // which replaces the first one's versions in the map, and so on down the chain: every link is resolved.
     const address hot = addr_of(200);
     for (const size_t depth : {size_t{2}, size_t{3}, size_t{5}}) {
         DYNAMIC_SECTION("depth " << depth) {
@@ -2324,9 +2641,7 @@ TEST_CASE("Respec: a chain of transfers to one hot balance, and the links the se
             passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kNone});
             passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore});
             passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kBefore});
-            passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .chain = true});
-            passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kBefore, .chain = true});
-            passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kDuring, .respec_threads = 4, .chain = true});
+            passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kDuring, .respec_threads = 4});
             const auto v = check_all(sc, passes);
             for (const auto& x : v) {
                 INFO(x.problems << conflicts_of(x.stats));
@@ -2339,32 +2654,13 @@ TEST_CASE("Respec: a chain of transfers to one hot balance, and the links the se
             CHECK(plain.applied == 1);
             CHECK(plain.first_conflict == 1);
 
-            {  // the first link only
-                const auto& r = v[1].respec;
-                const auto& st = v[1].stats;
-                CHECK(r.predicted == depth - 1);  // every one but the first, and exactly those
-                CHECK(r.queued == 1);             // the second: the others depend on a transaction that is predicted to fail
-                CHECK(r.uncertain == depth - 2);
-                CHECK(r.run == 1);
-                CHECK(st.r2_tried == 1);
-                CHECK(st.r2_held == 1);
-                CHECK(st.r2_failed == 0);
-                CHECK(st.ready == depth);
-                CHECK(st.valid + st.conflict == st.ready);
-                CHECK(st.applied == 2);
-                CHECK(st.conflict == depth - 2);
-                CHECK(st.r2_missed == 0);
-                CHECK(st.r2_false == 0);
-                for (size_t i = 0; i < depth; ++i) CHECK(v[1].predicted[i] == (i == 0 ? 0 : 1));
-                CHECK(v[2].stats.r2_held == 1);  // shadow mode: the second capture was compared with a real execution
-                CHECK(v[2].stats.mismatch == 0);
-            }
-            for (const size_t p : {size_t{3}, size_t{4}}) {  // the whole chain, apply and shadow
+            for (const size_t p : {size_t{1}, size_t{2}}) {  // apply and shadow, the second captures made before the pass
                 const auto& r = v[p].respec;
                 const auto& st = v[p].stats;
                 INFO("pass " << p);
                 CHECK(r.predicted == depth - 1);
                 CHECK(r.queued == depth - 1);
+                CHECK(r.uncertain == depth - 2);
                 CHECK(r.run == depth - 1);
                 CHECK(r.stale == 0);
                 CHECK(st.r2_tried == depth - 1);
@@ -2372,11 +2668,12 @@ TEST_CASE("Respec: a chain of transfers to one hot balance, and the links the se
                 CHECK(st.r2_failed == 0);
                 CHECK(st.conflict == 0);
                 CHECK(st.valid == depth);
-                CHECK(st.applied == (p == 3 ? depth : 0));
+                CHECK(st.applied == (p == 1 ? depth : 0));
                 CHECK(st.mismatch == 0);
+                for (size_t i = 0; i < depth; ++i) CHECK(v[p].predicted[i] == (i == 0 ? 0 : 1));
             }
             // The threads beside the serial pass: it takes what is there and executes the rest; nothing differs from the plain run.
-            CHECK(v[5].stats.valid + v[5].stats.conflict == depth);
+            CHECK(v[3].stats.valid + v[3].stats.conflict == depth);
         }
     }
 }
@@ -2388,18 +2685,14 @@ TEST_CASE("Respec: a transaction that declares a lot of gas is left to the seria
     // pass will know, so it is not run again either; the one before it is.
     const address hot = addr_of(200);
     const Scenario sc = token_block(4, {hot}, 10, /*heavy=*/2);
-    for (const bool chain : {false, true}) {
-        DYNAMIC_SECTION("mode: " << (chain ? "chain" : "first link only")) {
-            const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .chain = chain}});
-            INFO(v[0].problems << conflicts_of(v[0].stats));
-            CHECK(v[0].problems.empty());
-            CHECK(v[0].respec.predicted == 3);  // 1, 2 and 3
-            CHECK(v[0].respec.queued == 1);     // 1 only
-            CHECK(v[0].stats.r2_held == 1);
-            CHECK(v[0].stats.conflict == 2);    // 2 and 3, executed by the serial pass
-            CHECK(v[0].stats.valid == 2);       // 0 by its first capture, 1 by its second
-        }
-    }
+    const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .respec = Round2::kBefore}});
+    INFO(v[0].problems << conflicts_of(v[0].stats));
+    CHECK(v[0].problems.empty());
+    CHECK(v[0].respec.predicted == 3);  // 1, 2 and 3
+    CHECK(v[0].respec.queued == 1);     // 1 only
+    CHECK(v[0].stats.r2_held == 1);
+    CHECK(v[0].stats.conflict == 2);    // 2 and 3, executed by the serial pass
+    CHECK(v[0].stats.valid == 2);       // 0 by its first capture, 1 by its second
 }
 
 TEST_CASE("Respec: an account whose code the second round cannot give is not run as one that has none", "[execution][respec][directed]") {
@@ -2411,22 +2704,18 @@ TEST_CASE("Respec: an account whose code the second round cannot give is not run
     // shared cache for every thread and block). The overlay shows such an account as absent, and says that it did.
     const address hot = addr_of(200);
     const Scenario sc = token_block(4, {hot});
-    for (const bool chain : {false, true}) {
-        DYNAMIC_SECTION("mode: " << (chain ? "chain" : "first link only")) {
-            const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .chain = chain, .hide_code = true},
-                                          Pass{.mode = Mode::kShadow, .respec = Round2::kBefore, .chain = chain, .hide_code = true},
-                                          Pass{.mode = Mode::kApply, .respec = Round2::kDuring, .respec_threads = 4, .chain = chain, .hide_code = true}});
-            for (const auto& x : v) {
-                INFO(x.problems << conflicts_of(x.stats));
-                CHECK(x.problems.empty());
-                CHECK(x.stats.r2_held == 0);  // not one second capture was made and applied: each would have run no code
-                CHECK(x.stats.mismatch == 0);
-            }
-            CHECK(v[0].respec.predicted == 3);
-            CHECK(v[0].respec.run == 0);      // none was kept
-            CHECK(v[0].stats.conflict == 3);  // the chain is left to the serial pass, as without the second round
-        }
+    const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .hide_code = true},
+                                  Pass{.mode = Mode::kShadow, .respec = Round2::kBefore, .hide_code = true},
+                                  Pass{.mode = Mode::kApply, .respec = Round2::kDuring, .respec_threads = 4, .hide_code = true}});
+    for (const auto& x : v) {
+        INFO(x.problems << conflicts_of(x.stats));
+        CHECK(x.problems.empty());
+        CHECK(x.stats.r2_held == 0);  // not one second capture was made and applied: each would have run no code
+        CHECK(x.stats.mismatch == 0);
     }
+    CHECK(v[0].respec.predicted == 3);
+    CHECK(v[0].respec.run == 0);      // none was kept
+    CHECK(v[0].stats.conflict == 3);  // the chain is left to the serial pass, as without the second round
 }
 
 TEST_CASE("Respec: a contract made by a transaction that has no capture is not run as one that has no code", "[execution][respec][directed]") {
@@ -2451,21 +2740,17 @@ TEST_CASE("Respec: a contract made by a transaction that has no capture is not r
     sc.add({.from = payer, .to = made, .value = 1, .gas_limit = 200'000, .worker = 0});  // runs after the creation, on its worker
     sc.add({.from = caller, .to = made, .gas_limit = 200'000, .worker = 1});             // the worker that never saw the contract
     const auto drop_creation = [](Captures& caps) { caps[0].reset(); };
-    for (const bool chain : {false, true}) {
-        DYNAMIC_SECTION("mode: " << (chain ? "chain" : "first link only")) {
-            const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .tamper = drop_creation, .respec = Round2::kBefore, .chain = chain},
-                                          Pass{.mode = Mode::kShadow, .tamper = drop_creation, .respec = Round2::kBefore, .chain = chain},
-                                          Pass{.mode = Mode::kApply, .tamper = drop_creation, .respec = Round2::kDuring, .respec_threads = 4, .chain = chain}});
-            for (const auto& x : v) {
-                INFO(x.problems << conflicts_of(x.stats));
-                CHECK(x.problems.empty());
-                CHECK(x.stats.mismatch == 0);
-                CHECK(x.stats.r2_held == 0);  // the one second capture there could be would have run no code
-            }
-            CHECK(v[0].respec.predicted == 1);  // the call: its capture saw no contract, and the map has one
-            CHECK(v[0].respec.run == 0);        // and what the run made was thrown away
-        }
+    const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .tamper = drop_creation, .respec = Round2::kBefore},
+                                  Pass{.mode = Mode::kShadow, .tamper = drop_creation, .respec = Round2::kBefore},
+                                  Pass{.mode = Mode::kApply, .tamper = drop_creation, .respec = Round2::kDuring, .respec_threads = 4}});
+    for (const auto& x : v) {
+        INFO(x.problems << conflicts_of(x.stats));
+        CHECK(x.problems.empty());
+        CHECK(x.stats.mismatch == 0);
+        CHECK(x.stats.r2_held == 0);  // the one second capture there could be would have run no code
     }
+    CHECK(v[0].respec.predicted == 1);  // the call: its capture saw no contract, and the map has one
+    CHECK(v[0].respec.run == 0);        // and what the run made was thrown away
 }
 
 TEST_CASE("Respec: the overlay shows no account whose code it cannot give", "[execution][respec][directed]") {
@@ -2631,9 +2916,9 @@ Round3Driven drive_round3(const Scenario& sc, Mode mode, const zilkworm::HostBac
     }
     const Block block = make_block(sc, seal_of(plain.receipts));
     const Captures caps = speculate(backend, sc, block, *rules);
-    const auto table = table_of(caps, mode, /*general_deltas=*/true);
+    const auto table = table_of(caps, mode);
     out.table_round_three = false;
-    silkworm::RespecRun run{*table, block, /*chain=*/true, /*round3=*/true};
+    silkworm::RespecRun run{*table, block, /*round3=*/true};
     run.plan();
     out.table_round_three = table->round_three();
     std::atomic<bool> cancel{false};
@@ -2792,8 +3077,8 @@ TEST_CASE("Respec: without --respec-rounds 3 there is no third round", "[executi
     // on one where the map would have had something to say.
     const address hot = addr_of(200);
     const Scenario sc = token_block(3, {hot});
-    const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .chain = true},
-                                  Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .chain = true, .round3 = true}});
+    const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .respec = Round2::kBefore},
+                                  Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .round3 = true}});
     for (const auto& x : v) {
         INFO(x.problems << conflicts_of(x.stats));
         REQUIRE_FALSE(x.skipped);
@@ -2822,22 +3107,14 @@ TEST_CASE("Respec: independent hot balances are resolved side by side, and a blo
     const address hot_a = addr_of(200), hot_b = addr_of(201);
     SECTION("two chains of three") {
         const Scenario sc = token_block(6, {hot_a, hot_b});  // txs 0, 2, 4 pay A and 1, 3, 5 pay B
-        const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .respec = Round2::kBefore},
-                                      Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .chain = true}});
+        const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .respec = Round2::kBefore}});
         INFO(v[0].problems << conflicts_of(v[0].stats));
         CHECK(v[0].problems.empty());
         CHECK(v[0].respec.predicted == 4);  // 2, 3, 4, 5
-        CHECK(v[0].respec.queued == 2);     // 2 and 3: the second of each chain
-        CHECK(v[0].stats.r2_held == 2);
-        CHECK(v[0].stats.conflict == 2);    // 4 and 5, executed by the serial pass
-        CHECK(v[0].stats.applied == 4);     // 0 and 1 by their first capture, 2 and 3 by their second
-        // With the chain mode every link: the third of each chain runs after the second, on what it left.
-        INFO(v[1].problems << conflicts_of(v[1].stats));
-        CHECK(v[1].problems.empty());
-        CHECK(v[1].respec.queued == 4);
-        CHECK(v[1].stats.r2_held == 4);
-        CHECK(v[1].stats.conflict == 0);
-        CHECK(v[1].stats.applied == 6);
+        CHECK(v[0].respec.queued == 4);     // every link of both chains: the third runs after the second, on what it left
+        CHECK(v[0].stats.r2_held == 4);
+        CHECK(v[0].stats.conflict == 0);
+        CHECK(v[0].stats.applied == 6);
     }
     SECTION("no two senders pay the same recipient") {
         std::vector<address> recipients;
@@ -2850,6 +3127,86 @@ TEST_CASE("Respec: independent hot balances are resolved side by side, and a blo
         CHECK(v[0].stats.conflict == 0);
         CHECK(v[0].stats.applied == 5);
         CHECK(v[0].stats.r2_tried == 0);
+    }
+}
+
+TEST_CASE("Respec: the plan made while the captures are still being published (--respec-early)",
+          "[execution][respec][directed][early]") {
+    // The plan's sweep in steps over the published prefix of first captures, the threads of the second round begun with
+    // the plan's set-up (respec.hpp): what it predicts and queues must be what the synchronous plan predicts and queues
+    // -- the same sweep, in the same order, on the same inputs, made earlier -- and the block must end in the plain
+    // run's, byte for byte, as it does with the plan made before the serial pass.
+    const address hot = addr_of(200);
+    const Scenario sc = token_block(6, {hot});  // a chain of six transfers to one balance: conflicts all the way
+    SECTION("one capture at a time, the threads running beside the sweep") {
+        const auto v = check_all(sc,
+                                 {Pass{.mode = Mode::kApply, .respec = Round2::kBefore},
+                                  Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .early = true},
+                                  Pass{.mode = Mode::kShadow, .respec = Round2::kBefore, .early = true},
+                                  Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .round3 = true, .early = true}});
+        CHECK(v[0].respec.predicted == 5);  // the chain, all but the first
+        CHECK(v[0].stats.applied == 6);
+        for (const size_t p : {size_t{1}, size_t{2}, size_t{3}}) {
+            INFO("pass " << p << ": " << v[p].problems << conflicts_of(v[p].stats));
+            CHECK(v[p].problems.empty());                       // receipts, post-state, witness and BAL of the plain run
+            CHECK(v[p].stats.valid + v[p].stats.conflict == 6);  // and every transaction ended in one of its results
+            CHECK(v[p].respec.predicted == v[0].respec.predicted);  // the same predictions, made earlier
+            CHECK(v[p].respec.queued == v[0].respec.queued);
+            CHECK(v[p].respec.jobs == v[0].respec.jobs);
+            CHECK(v[p].respec.swept == 6);  // the whole block swept before the plan was finished
+        }
+        CHECK(v[0].stats.valid == 6);
+    }
+    SECTION("the sweep stops at an unpublished transaction and resumes") {
+        // The captures are published only up to a third of the block before the plan is finished: the prefix swept,
+        // a second step finding nothing new at the first unpublished transaction, and the finish -- which stands for
+        // the barrier's opening -- covering the rest in one resume. The predictions are still the sync plan's.
+        const auto v = check_all(sc,
+                                 {Pass{.mode = Mode::kApply, .respec = Round2::kBefore},
+                                  Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .early = true, .early_stop = true},
+                                  Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .round3 = true, .early = true,
+                                       .early_stop = true}});
+        CHECK(v[0].respec.predicted == 5);
+        for (const size_t p : {size_t{1}, size_t{2}}) {
+            INFO("pass " << p << ": " << v[p].problems << conflicts_of(v[p].stats));
+            CHECK(v[p].problems.empty());
+            CHECK(v[p].stats.valid + v[p].stats.conflict == 6);
+            CHECK(v[p].respec.predicted == v[0].respec.predicted);
+            CHECK(v[p].respec.queued == v[0].respec.queued);
+            CHECK(v[p].respec.jobs == v[0].respec.jobs);
+            CHECK(v[p].respec.swept == 2);   // two of six covered before the finish
+            CHECK(v[p].respec.after_us > 0);  // ...and the rest covered by it
+        }
+    }
+    SECTION("the third round's candidates asked under the early plan") {
+        // With the threads joined before the serial pass, what they made is settled: every second capture of the chain
+        // is published, every candidate is asked, and the twice-updated map -- which nothing has moved yet -- agrees
+        // with all of them. The pass checks no third capture, and the block is the plain run's.
+        const auto v = check_all(sc,
+                                 {Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .round3 = true},
+                                  Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .round3 = true, .early = true,
+                                       .early_join = true}});
+        CHECK(v[0].respec.predicted == 5);
+        INFO(v[1].problems << conflicts_of(v[1].stats));
+        CHECK(v[1].problems.empty());
+        CHECK(v[1].stats.valid + v[1].stats.conflict == 6);
+        CHECK(v[1].respec.predicted == 5);
+        CHECK(v[1].respec.jobs == v[0].respec.jobs);
+        CHECK(v[1].respec.r3_clean == 5);
+        CHECK(v[1].respec.r3_run == 0);
+        CHECK(v[1].stats.r3_tried == 0);
+        CHECK(v[1].stats.r2_held == 5);
+    }
+    SECTION("a block without conflicts: the early plan queues nothing, and stands") {
+        std::vector<address> recipients;
+        for (uint8_t i = 0; i < 5; ++i) recipients.push_back(addr_of(static_cast<uint8_t>(210 + i)));
+        const Scenario sc2 = token_block(5, recipients);
+        const auto v = check_all(sc2, {Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .early = true}});
+        INFO(v[0].problems << conflicts_of(v[0].stats));
+        CHECK(v[0].problems.empty());
+        CHECK(v[0].respec.predicted == 0);
+        CHECK(v[0].respec.swept == 5);
+        CHECK(v[0].stats.applied == 5);
     }
 }
 
@@ -2982,12 +3339,14 @@ TEST_CASE("Respec: the version map says what the serial application of the captu
         {"before Prague", 23, 300, {.timestamp = kCancun}},
         {"no system contracts", 24, 200, {.system_contracts = false}},
     };
-    for (const auto& r : runs) {
+    for (auto r : runs) {
+        uint64_t first = 0;
+        if (!silkworm::test::soak_entry(r.seed, first, r.count)) continue;
         DYNAMIC_SECTION(r.name << " (seed " << r.seed << ")") {
             MapEvents events;
             uint64_t blocks = 0, skipped = 0, bad = 0;
             std::vector<std::string> failures;
-            for (uint64_t it = 0; it < r.count; ++it) {
+            for (uint64_t it = first; it < first + r.count; ++it) {
                 const Scenario sc = random_block(r.seed, it, r.options);
                 bool skip = false;
                 const std::string diff = map_against_reference(sc, events, skip);
@@ -3005,13 +3364,15 @@ TEST_CASE("Respec: the version map says what the serial application of the captu
             for (const auto& f : failures) failure_text += "\n" + f;
             INFO(failure_text);
             CHECK(bad == 0);
-            CHECK(skipped * 10 <= blocks);
-            // The cases the map is for must be in what it was tested on.
-            CHECK(events.deltas > blocks);
-            CHECK(events.creations > 0);
-            CHECK(events.code_sets > 0);
-            CHECK(events.slots > 100);
-            CHECK(events.deletions > 0);
+            if (!silkworm::test::soak().replay) {
+                CHECK(skipped * 10 <= blocks);
+                // The cases the map is for must be in what it was tested on.
+                CHECK(events.deltas > blocks);
+                CHECK(events.creations > 0);
+                CHECK(events.code_sets > 0);
+                CHECK(events.slots > 100);
+                CHECK(events.deletions > 0);
+            }
         }
     }
 }
@@ -3030,8 +3391,10 @@ TEST_CASE("Respec: the prediction is the serial pass's own check made on the sta
     };
     Totals t;
     const GenOptions options{.system_contracts = false};
-    for (uint64_t it = 0; it < 600; ++it) {
-        const Scenario sc = random_block(31, it, options);
+    uint64_t seed = 31, first = 0, count = 600;
+    (void)silkworm::test::soak_entry(seed, first, count);
+    for (uint64_t it = first; it < first + count; ++it) {
+        const Scenario sc = random_block(seed, it, options);
         const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .keep_captures = true}, Pass{.mode = Mode::kApply, .respec = Round2::kBefore}});
         ++t.blocks;
         if (v[0].skipped) {
@@ -3078,10 +3441,12 @@ TEST_CASE("Respec: the prediction is the serial pass's own check made on the sta
     for (const auto& f : t.failures) failure_text += "\n" + f;
     INFO(failure_text);
     CHECK(t.wrong == 0);
-    CHECK(t.skipped * 10 <= t.blocks);
-    CHECK(t.compared * 2 >= t.blocks);
-    CHECK(t.with_conflict * 3 >= t.blocks);  // a campaign without conflicts tests nothing
-    CHECK(t.predicted > 0);
+    if (!silkworm::test::soak().replay) {
+        CHECK(t.skipped * 10 <= t.blocks);
+        CHECK(t.compared * 2 >= t.blocks);
+        CHECK(t.with_conflict * 3 >= t.blocks);  // a campaign without conflicts tests nothing
+        CHECK(t.predicted > 0);
+    }
 }
 
 namespace {
@@ -3089,36 +3454,35 @@ namespace {
 struct RespecReport {
     uint64_t blocks{0}, skipped{0}, bad{0}, txs{0}, applied{0}, conflicts{0};
     uint64_t predicted{0}, queued{0}, run{0}, tried{0}, held{0}, failed{0}, missed{0}, false_pred{0}, shadow_held{0};
-    uint64_t chain_held{0}, chain_tried{0}, chain_queued{0}, chain_conflicts{0}, shadow_chain_held{0};  // the same, in the chain mode
     uint64_t r3_predicted{0}, r3_clean{0}, r3_queued{0}, r3_run{0}, r3_tried{0}, r3_held{0}, r3_applied{0}, r3_failed{0},
         r3_missed{0}, r3_stolen{0}, r3_late{0}, r3_skipped{0};  // the third round's, over its apply and shadow passes
     std::vector<std::string> failures;
 };
 
 //! Every block goes through the apply pass and the shadow pass, each with second captures made before the serial pass and made
-//! beside it (threads that the serial pass may find in the middle of a transaction, or not have started) -- with the chain mode
-//! and without it, and, in each of the four, with a third round on the same threads once the second has drained them: the
+//! beside it (threads that the serial pass may find in the middle of a transaction, or not have started) -- and each of the
+//! two with a third round on the same threads once the second has drained them: the
 //! second round's failures run against the twice-updated overlay, tried by the serial pass exactly where the second failed,
 //! applied in the apply pass and only compared in the shadow one.
-RespecReport run_respec_campaign(uint64_t seed, uint64_t first, uint64_t count, const GenOptions& options) {
+RespecReport run_respec_campaign(uint64_t seed, uint64_t first, uint64_t count, const GenOptions& options,
+                                 bool per_field = false) {
     std::vector<Pass> passes;
     passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 3});
     passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kBefore, .respec_threads = 2});
     passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kDuring, .respec_threads = 4});
     passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kDuring, .respec_threads = 1});
-    passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 3, .chain = true});
-    passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kBefore, .respec_threads = 2, .chain = true});
-    passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kDuring, .respec_threads = 4, .chain = true});
-    passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kDuring, .respec_threads = 1, .chain = true});
-    passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 3, .chain = true, .round3 = true});
-    passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kBefore, .respec_threads = 2, .chain = true, .round3 = true});
-    passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kDuring, .respec_threads = 4, .chain = true, .round3 = true});
-    passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kDuring, .respec_threads = 1, .chain = true, .round3 = true});
+    passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 3, .round3 = true});
+    passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kBefore, .respec_threads = 2, .round3 = true});
+    passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kDuring, .respec_threads = 4, .round3 = true});
+    passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kDuring, .respec_threads = 1, .round3 = true});
     // The review's F6, over random blocks: the third round's parent state alone has lost the code of every contract of the
     // scenario's parent, so a third-round run that would need it is refused (the overlay shows the account absent, never as
     // one that has no code), the candidate is skipped, and the block still ends in the plain run's.
     passes.push_back(
-        Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 2, .chain = true, .round3 = true, .hide_code3 = true});
+        Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 2, .round3 = true, .hide_code3 = true});
+    if (per_field) {
+        for (auto& p : passes) p.per_field = true;
+    }
     RespecReport rep;
     for (uint64_t it = first; it < first + count; ++it) {
         const Scenario sc = random_block(seed, it, options);
@@ -3141,12 +3505,7 @@ RespecReport run_respec_campaign(uint64_t seed, uint64_t first, uint64_t count, 
         rep.missed += first_pass.stats.r2_missed;
         rep.false_pred += first_pass.stats.r2_false;
         rep.shadow_held += v[1].stats.r2_held;
-        rep.chain_held += v[4].stats.r2_held;
-        rep.chain_tried += v[4].stats.r2_tried;
-        rep.chain_queued += v[4].respec.queued;
-        rep.chain_conflicts += v[4].stats.conflict;
-        rep.shadow_chain_held += v[5].stats.r2_held;
-        for (const size_t p : {size_t{8}, size_t{9}, size_t{10}, size_t{11}, size_t{12}}) {
+        for (const size_t p : {size_t{4}, size_t{5}, size_t{6}, size_t{7}, size_t{8}}) {
             const auto& x = v[p];
             rep.r3_predicted += x.respec.r3_predicted;
             rep.r3_clean += x.respec.r3_clean;
@@ -3183,21 +3542,24 @@ TEST_CASE("Respec: random blocks give the plain run's result, state and witness 
         const char* name;
         uint64_t seed, count;
         GenOptions options;
+        bool per_field{false};
     };
     const C campaigns[] = {
         {"structured contracts", 41, 800, {}},
         {"byte-soup contracts", 42, 300, {.soup = true}},
         {"before Prague", 43, 300, {.timestamp = kCancun}},
         {"no system contracts", 44, 300, {.system_contracts = false}},
+        {"per-field", 45, 300, {}, true},
     };
-    for (const auto& c : campaigns) {
+    for (auto c : campaigns) {
+        uint64_t first = 0;
+        if (!silkworm::test::soak_entry(c.seed, first, c.count)) continue;
         DYNAMIC_SECTION(c.name << " (seed " << c.seed << ")") {
-            const RespecReport rep = run_respec_campaign(c.seed, 0, c.count, c.options);
+            const RespecReport rep = run_respec_campaign(c.seed, first, c.count, c.options, c.per_field);
             if (std::getenv("RESPEC_REPORT") != nullptr) {  // the figures of a campaign, for whoever wants to read them
                 std::fprintf(stderr,
                              "respec campaign %s: %llu blocks (%llu rejected), %llu txs; first-capture conflicts %llu, applied %llu; predicted %llu, queued %llu, run %llu; "
                              "second captures tried %llu, held %llu, failed %llu (shadow held %llu); missed %llu, predicted yet held %llu; "
-                             "chain mode: queued %llu, tried %llu, held %llu (shadow %llu), first-capture conflicts left %llu; "
                              "third round: predicted %llu, cleaned %llu, queued %llu, run %llu, tried %llu, held %llu (applied %llu in the apply passes), failed %llu, "
                              "missed %llu, stolen %llu, late %llu, skipped %llu\n",
                              c.name, static_cast<unsigned long long>(rep.blocks), static_cast<unsigned long long>(rep.skipped),
@@ -3207,9 +3569,6 @@ TEST_CASE("Respec: random blocks give the plain run's result, state and witness 
                              static_cast<unsigned long long>(rep.tried), static_cast<unsigned long long>(rep.held),
                              static_cast<unsigned long long>(rep.failed), static_cast<unsigned long long>(rep.shadow_held),
                              static_cast<unsigned long long>(rep.missed), static_cast<unsigned long long>(rep.false_pred),
-                             static_cast<unsigned long long>(rep.chain_queued), static_cast<unsigned long long>(rep.chain_tried),
-                             static_cast<unsigned long long>(rep.chain_held), static_cast<unsigned long long>(rep.shadow_chain_held),
-                             static_cast<unsigned long long>(rep.chain_conflicts),
                              static_cast<unsigned long long>(rep.r3_predicted), static_cast<unsigned long long>(rep.r3_clean),
                              static_cast<unsigned long long>(rep.r3_queued), static_cast<unsigned long long>(rep.r3_run),
                              static_cast<unsigned long long>(rep.r3_tried), static_cast<unsigned long long>(rep.r3_held),
@@ -3228,24 +3587,181 @@ TEST_CASE("Respec: random blocks give the plain run's result, state and witness 
             for (const auto& f : rep.failures) failures += "\n" + f;
             INFO(failures);
             CHECK(rep.bad == 0);
-            CHECK(rep.skipped * 10 <= rep.blocks);
-            // A campaign in which no second capture is ever applied, or none ever fails, tests nothing.
-            CHECK(rep.held > 0);
-            CHECK(rep.shadow_held > 0);
-            CHECK(rep.tried == rep.held + rep.failed);
-            CHECK(rep.predicted > rep.txs / 40);
-            // The chain mode runs more of the predicted conflicts again, and resolves more of them.
-            CHECK(rep.chain_held > 0);
-            CHECK(rep.shadow_chain_held > 0);
-            CHECK(rep.chain_queued >= rep.queued);
-            CHECK(rep.chain_held >= rep.held);
-            CHECK(rep.chain_conflicts <= rep.conflicts);
-            // The third round: candidates are asked (the published second captures, each once at least), the serial pass
-            // tries a third capture only where a second one failed, and what it applied it applied in the apply pass alone.
-            CHECK(rep.r3_predicted + rep.r3_clean > 0);
-            CHECK(rep.r3_tried == rep.r3_held + rep.r3_failed);
-            CHECK(rep.r3_applied <= rep.r3_held);
-            CHECK(rep.r3_run <= rep.r3_queued);
+            if (!silkworm::test::soak().replay) {
+                CHECK(rep.skipped * 10 <= rep.blocks);
+                // A campaign in which no second capture is ever applied, or none ever fails, tests nothing.
+                CHECK(rep.held > 0);
+                CHECK(rep.shadow_held > 0);
+                CHECK(rep.tried == rep.held + rep.failed);
+                CHECK(rep.predicted > rep.txs / 40);
+                // The third round: candidates are asked (the published second captures, each once at least), the serial pass
+                // tries a third capture only where a second one failed, and what it applied it applied in the apply pass alone.
+                CHECK(rep.r3_predicted + rep.r3_clean > 0);
+                CHECK(rep.r3_tried == rep.r3_held + rep.r3_failed);
+                CHECK(rep.r3_applied <= rep.r3_held);
+                CHECK(rep.r3_run <= rep.r3_queued);
+            }
+        }
+    }
+}
+
+namespace {
+
+//! The early plan's campaign (--respec-early, Pass::early): the plan made while the captures are being published, the
+//! threads of the second round begun with it and running beside the serial pass. Every block goes through the
+//! synchronous plan first, whose predictions and queue the early passes' must be, and then through the early ones --
+//! apply and shadow, one with a third round, and one whose captures are published
+//! only up to a third of the block before the plan is finished (the sweep stops at an unpublished transaction and its
+//! resume covers the rest). The byte-identity against the plain run is the same as ever: receipts, post-state, witness
+//! and BAL.
+struct EarlyReport {
+    uint64_t blocks{0}, skipped{0}, bad{0}, txs{0}, conflicts{0};
+    uint64_t predicted{0}, queued{0}, run{0}, held{0}, failed{0}, shadow_held{0};  // the early apply and shadow passes
+    uint64_t sync_held{0}, sync_shadow_held{0};  // the same, on the synchronous twins: the plan made after the barrier
+    uint64_t r3_held{0}, r3_run{0};
+    //! Compared passes whose early plan ran beside a second-capture supersede (RespecRun::mid_sweep_supersede):
+    //! their plan may differ from the twin's by design, and is not held to it (the twin loop below).
+    uint64_t mid_sweep{0};
+    uint64_t swept_all{0}, swept_stopped{0}, stopped{0};  //!< the blocks whose stopped-prefix sweep covered the whole
+                                                         //!< first part, and how far it got, over those blocks
+    std::vector<std::string> failures;
+};
+
+EarlyReport run_respec_early_campaign(uint64_t seed, uint64_t first, uint64_t count, const GenOptions& options) {
+    std::vector<Pass> passes;
+    // Each early pass is preceded by its synchronous twin -- the same plan made in one sweep -- whose predictions and
+    // queue it must be, made earlier. The pairs: (0, 1) apply, (2, 3) shadow, (4, 5) apply with a third round; 6 is the
+    // stopped-prefix pass, held to 0's twin.
+    passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 3});
+    passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 3, .early = true});
+    passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kBefore, .respec_threads = 2});
+    passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kBefore, .respec_threads = 2, .early = true});
+    passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 3, .round3 = true});
+    passes.push_back(
+        Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 3, .round3 = true, .early = true});
+    passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 3, .early = true,
+                          .early_stop = true});
+    const std::vector<std::pair<size_t, size_t>> twins{{0, 1}, {2, 3}, {4, 5}, {0, 6}};
+    EarlyReport rep;
+    for (uint64_t it = first; it < first + count; ++it) {
+        const Scenario sc = random_block(seed, it, options);
+        std::vector<Verdict> v = check_all(sc, passes);
+        ++rep.blocks;
+        if (v.front().skipped) {
+            ++rep.skipped;
+            continue;
+        }
+        rep.txs += sc.txs.size();
+        rep.conflicts += v[0].stats.conflict;
+        // The early plan is its twin's, made earlier: the same predictions, the same queue, transaction for transaction --
+        // while no second capture was superseded into the map under the sweep. One that is (the second round's threads
+        // begin under the plan, which is the feature) gives the sweep's later predictions a fresher map than the twin's,
+        // whose sweep ran before any second capture existed, so the plans may differ by design; what is still claimed is
+        // the runs' soundness, checked above (respec.hpp, mid_sweep_supersede).
+        for (const auto& [sync_p, early_p] : twins) {
+            if (v[early_p].respec.mid_sweep) {
+                ++rep.mid_sweep;
+                continue;
+            }
+            if (v[early_p].respec.predicted != v[sync_p].respec.predicted || v[early_p].respec.queued != v[sync_p].respec.queued ||
+                v[early_p].respec.jobs != v[sync_p].respec.jobs) {
+                ++rep.bad;
+                if (rep.failures.size() < 3) {
+                    rep.failures.push_back(sc.name + ": pass " + std::to_string(early_p) + " predicted " +
+                                           std::to_string(v[early_p].respec.predicted) + "/" +
+                                           std::to_string(v[sync_p].respec.predicted) + ", queued " +
+                                           std::to_string(v[early_p].respec.queued) + "/" +
+                                           std::to_string(v[sync_p].respec.queued) + ", jobs differ");
+                }
+            }
+        }
+        rep.predicted += v[1].respec.predicted;
+        rep.queued += v[1].respec.queued;
+        rep.run += v[1].respec.run;
+        rep.held += v[1].stats.r2_held;
+        rep.failed += v[1].stats.r2_failed;
+        rep.shadow_held += v[3].stats.r2_held;
+        rep.sync_held += v[0].stats.r2_held;
+        rep.sync_shadow_held += v[2].stats.r2_held;
+        rep.r3_held += v[5].stats.r3_held;
+        rep.r3_run += v[5].respec.r3_run;
+        if (v[6].respec.swept == sc.txs.size()) ++rep.swept_all;  // every capture was there before the prefix stopped
+        rep.swept_stopped += v[6].respec.swept;
+        if (v[6].respec.swept > 0) ++rep.stopped;
+        bool bad = rep.bad > 0;
+        for (size_t p = 0; p < v.size(); ++p) {
+            if (v[p].problems.empty()) continue;
+            bad = true;
+            if (rep.failures.size() < 3) {
+                rep.failures.push_back(sc.name + (passes[p].mode == Mode::kShadow ? " in shadow mode" : "") +
+                                       (passes[p].round3 ? " with a third round" : "") +
+                                       (passes[p].early_stop ? " with the sweep stopped" : "") + v[p].problems);
+            }
+        }
+        if (bad) ++rep.bad;
+    }
+    return rep;
+}
+
+}  // namespace
+
+TEST_CASE("Respec: random blocks give the plain run's result, state and witness with the plan made while the captures are still published",
+          "[execution][respec][campaign][early]") {
+    struct C {
+        const char* name;
+        uint64_t seed, count;
+        GenOptions options;
+    };
+    const C campaigns[] = {
+        {"structured contracts", 61, 250, {}},
+        {"byte-soup contracts", 62, 120, {.soup = true}},
+        {"no system contracts", 63, 120, {.system_contracts = false}},
+    };
+    for (auto c : campaigns) {
+        uint64_t first = 0;
+        if (!silkworm::test::soak_entry(c.seed, first, c.count)) continue;
+        DYNAMIC_SECTION(c.name << " (seed " << c.seed << ")") {
+            const EarlyReport rep = run_respec_early_campaign(c.seed, first, c.count, c.options);
+            if (std::getenv("RESPEC_REPORT") != nullptr) {
+                std::fprintf(stderr,
+                             "respec-early campaign %s: %llu blocks (%llu rejected), %llu txs; conflicts %llu; predicted %llu, queued %llu, "
+                             "run %llu; second captures held %llu, failed %llu (shadow held %llu; the sync twins held %llu, shadow %llu); third round held %llu, run %llu; "
+                             "the stopped-prefix pass swept %llu of them in all over %llu blocks (%llu swept the whole block early); the early plan ran beside a second-capture supersede on %llu of the compared passes\n",
+                             c.name, static_cast<unsigned long long>(rep.blocks), static_cast<unsigned long long>(rep.skipped),
+                             static_cast<unsigned long long>(rep.txs), static_cast<unsigned long long>(rep.conflicts),
+                             static_cast<unsigned long long>(rep.predicted), static_cast<unsigned long long>(rep.queued),
+                             static_cast<unsigned long long>(rep.run), static_cast<unsigned long long>(rep.held),
+                             static_cast<unsigned long long>(rep.failed), static_cast<unsigned long long>(rep.shadow_held),
+                             static_cast<unsigned long long>(rep.sync_held), static_cast<unsigned long long>(rep.sync_shadow_held),
+                             static_cast<unsigned long long>(rep.r3_held), static_cast<unsigned long long>(rep.r3_run),
+                             static_cast<unsigned long long>(rep.swept_stopped), static_cast<unsigned long long>(rep.stopped),
+                             static_cast<unsigned long long>(rep.swept_all), static_cast<unsigned long long>(rep.mid_sweep));
+            }
+            INFO(rep.blocks << " blocks, " << rep.skipped << " rejected by the plain run, " << rep.txs << " transactions, "
+                            << rep.conflicts << " conflicted; predicted " << rep.predicted << ", queued " << rep.queued
+                            << ", run " << rep.run << ", second captures held " << rep.held << ", failed " << rep.failed
+                            << ", shadow held " << rep.shadow_held << "; third round held " << rep.r3_held << ", run " << rep.r3_run
+                            << "; the stopped-prefix pass swept " << rep.swept_stopped << " over " << rep.stopped
+                            << " blocks (" << rep.swept_all << " whole blocks early); the early plan ran beside a second-capture"
+                            << " supersede on " << rep.mid_sweep << " of the compared passes");
+            std::string failure_text;
+            for (const auto& f : rep.failures) failure_text += "\n" + f;
+            INFO(failure_text);
+            CHECK(rep.bad == 0);
+            if (!silkworm::test::soak().replay) {
+                CHECK(rep.skipped * 10 <= rep.blocks);
+                // The early plan predicts and queues what the synchronous one does, and the second round still runs.
+                CHECK(rep.predicted > rep.txs / 40);
+                CHECK(rep.queued > 0);
+                CHECK(rep.held + rep.shadow_held > 0);
+                // The third round runs beside a pass that a toy block is over before (its questions and its runs are the
+                // machine's to decide); what is not is that the blocks it ran ended in the plain run's, checked above.
+                // The stopped-prefix pass really did stop: it never swept a whole block before the finish, and it swept
+                // something.
+                CHECK(rep.swept_all == 0);
+                CHECK(rep.stopped == rep.blocks - rep.skipped);
+                CHECK(rep.swept_stopped > 0);
+            }
         }
     }
 }
@@ -3255,7 +3771,8 @@ TEST_CASE("Respec: random blocks give the plain run's result, state and witness 
 // ~260 transactions from as many senders: plain transfers (no conflicts: a balance that is only paid into is a delta), ERC-20
 // transfers to a few hot recipients (a chain through each recipient's balance slot), and swaps through two constant-product pools
 // (a chain through the pool's reserves and its two token balances, through arithmetic that is not a delta), and counters. The
-// speculative workers are 64 buckets of the senders' hashes, as the node's. This measures what the second round does to the
+// speculative workers' split is a hash of the senders' addresses into 64 buckets, a stand-in for the node's sender chains
+// (one sender's transactions one worker; several senders to a worker, as with the chains). This measures what the second round does to the
 // serial pass on such a block: how many transactions it executes, what the pass takes, what the prediction costs.
 //
 //   zilkworm.tests "[bench]"      (RESPEC_BENCH_REPS=n, RESPEC_BENCH_LOOP=n, RESPEC_BENCH_THREADS=n)
@@ -3313,7 +3830,8 @@ struct Shape {
     uint64_t seed{1};
 };
 
-//! The block's worker for a sender, as SpecBuckets gives it: a hash of the address into W buckets.
+//! The block's worker for a transaction: a hash of the sender's address into W buckets, a stand-in for the
+//! chains' claim (one sender's transactions one worker; several senders to a worker).
 size_t bucket_of(const address& sender, size_t buckets) {
     uint32_t h = 0;
     std::memcpy(&h, sender.bytes + 16, 4);
@@ -3355,7 +3873,7 @@ Scenario mainnet_shaped(const Shape& sh) {
     auto sender = [&]() {
         address a{};
         a.bytes[0] = 0x20;
-        a.bytes[16] = static_cast<uint8_t>(next_sender * 37);  // what the bucket is made of (SpecBuckets: bytes 16..19 mod W)
+        a.bytes[16] = static_cast<uint8_t>(next_sender * 37);  // what the bucket is made of (bytes 16..19 mod W)
         a.bytes[18] = static_cast<uint8_t>(next_sender >> 8);
         a.bytes[19] = static_cast<uint8_t>(next_sender);
         ++next_sender;
@@ -3557,15 +4075,13 @@ TEST_CASE("Respec: what the second round does to the serial pass of a mainnet-sh
     struct Variant {
         const char* name;
         Round2 respec;
-        bool chain;
         uint64_t budget_us;  // the serial pass's wait budget (0: RESPEC_BENCH_BUDGET_US, which defaults to the node's)
     };
     const Variant variants[] = {
-        {"no second round", Round2::kNone, false, 0},
-        {"second round, first link of a chain", Round2::kDuring, false, 0},
-        {"second round, the whole chain", Round2::kDuring, true, 0},
-        {"... with 3 ms to wait in all", Round2::kDuring, true, 3000},
-        {"... with 12 ms to wait in all", Round2::kDuring, true, 12000},
+        {"no second round", Round2::kNone, 0},
+        {"second round", Round2::kDuring, 0},
+        {"... with 3 ms to wait in all", Round2::kDuring, 3000},
+        {"... with 12 ms to wait in all", Round2::kDuring, 12000},
     };
     BenchPool pool{threads};
     constexpr size_t kVariants = std::size(variants);
@@ -3585,7 +4101,7 @@ TEST_CASE("Respec: what the second round does to the serial pass of a mainnet-sh
             std::unique_ptr<RespecRun> respec;
             std::atomic<bool> cancel{false};
             if (var.respec != Round2::kNone) {
-                respec = std::make_unique<RespecRun>(*table, block, var.chain);
+                respec = std::make_unique<RespecRun>(*table, block);
                 respec->plan();
                 pool.start([&] {
                     RespecWorker worker{block, silkworm::kMainnetConfig, worker_backend, respec->map(), {}};

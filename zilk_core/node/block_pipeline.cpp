@@ -8,15 +8,11 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <cstring>
-#include <deque>
-#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -26,13 +22,11 @@
 
 #ifdef __linux__
 #include <sched.h>
-#include <sys/resource.h>
-#include <sys/syscall.h>
-#include <unistd.h>
 #endif
 
 #include <zilk_core/core/common/util.hpp>
 
+#include <zilk_core/core/execution/defer.hpp>
 #include <zilk_core/core/execution/processor.hpp>
 #include <zilk_core/core/execution/respec.hpp>
 #include <zilk_core/core/execution/tx_capture.hpp>
@@ -44,10 +38,12 @@
 #include <zilk_core/dev/root_checker.hpp>
 #include <zilk_core/node/bundle_assembler.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
+#include <zilk_core/node/pipeline_util.hpp>  // leave_engine_cpu, the major-fault readers, lower_io_priority
 #include <zilk_core/node/pool_fold.hpp>
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/root_mismatch.hpp>
 #include <zilk_core/node/spec_chains.hpp>
+#include <zilk_core/node/spec_pass.hpp>
 #include <zilk_core/node/warm_queue.hpp>
 #include <zilk_core/node/write_set.hpp>
 #include <zilk_core/print.hpp>
@@ -57,81 +53,6 @@ namespace zilkworm::host {
 using ::silkworm::cmd::state_transition::RootChecker;
 
 namespace {
-
-#ifdef __linux__
-//! "a-b,c,d-e" into `set`; false when it names no CPU.
-bool parse_cpu_list(const std::string& l, cpu_set_t& set) {
-    CPU_ZERO(&set);
-    size_t pos = 0;
-    while (pos < l.size()) {
-        size_t end = l.find(',', pos);
-        if (end == std::string::npos) end = l.size();
-        const std::string part = l.substr(pos, end - pos);
-        const size_t dash = part.find('-');
-        try {
-            const int a = std::stoi(part.substr(0, dash));
-            const int b = dash == std::string::npos ? a : std::stoi(part.substr(dash + 1));
-            for (int c = a; c <= b && c < CPU_SETSIZE; ++c) CPU_SET(static_cast<size_t>(c), &set);
-        } catch (...) {
-        }
-        pos = end + 1;
-    }
-    return CPU_COUNT(&set) > 0;
-}
-
-//! The CPUs for a thread that must not share the engine thread's core: the
-//! pool's when `pool_cpus` names any, else the ones the process was started
-//! with, less the engine's (every online CPU would step outside a taskset).
-cpu_set_t helper_cpus(const std::string& pool_cpus, int engine_cpu) {
-    cpu_set_t set;
-    if (pool_cpus.empty() || !parse_cpu_list(pool_cpus, set)) {
-        set = cpus::startup();
-        if (CPU_COUNT(&set) == 0) {  // the kernel would not say: every online CPU
-            const long n = sysconf(_SC_NPROCESSORS_ONLN);
-            for (long c = 0; c < n && c < CPU_SETSIZE; ++c) CPU_SET(static_cast<size_t>(c), &set);
-        }
-        if (engine_cpu >= 0 && CPU_COUNT(&set) > 1) CPU_CLR(static_cast<size_t>(engine_cpu), &set);
-    }
-    return set;
-}
-
-//! A thread the engine thread started has the engine's one-CPU mask (see
-//! thread_pool.hpp): the commit and the speculation launcher move off it.
-void leave_engine_cpu(int engine_cpu, const std::string& pool_cpus) noexcept {
-    if (engine_cpu < 0) return;
-    try {
-        const cpu_set_t set = helper_cpus(pool_cpus, engine_cpu);
-        (void)sched_setaffinity(0, sizeof(set), &set);
-    } catch (...) {
-    }
-}
-#else
-void leave_engine_cpu(int, const std::string&) noexcept {}
-#endif
-
-//! Major page faults (ru_majflt) taken so far by the whole process, or by the
-//! calling thread alone. The database is read through mmap, so a read that
-//! misses the page cache is one of these: it is what a cold read costs a block
-//! (~0.3 ms, ~3 ms while the QLC drive is in a slow state). RUSAGE_SELF adds up
-//! every thread (~1 us with the node's 75, 3.5 us with 160), so a block takes a
-//! handful of samples and never one per transaction. 0 where it is not counted.
-uint64_t major_faults(bool whole_process) noexcept {
-#ifdef __linux__
-    struct rusage ru;
-    if (getrusage(whole_process ? RUSAGE_SELF : RUSAGE_THREAD, &ru) == 0 && ru.ru_majflt > 0) {
-        return static_cast<uint64_t>(ru.ru_majflt);
-    }
-#else
-    (void)whole_process;
-#endif
-    return 0;
-}
-
-//! The faults between two samples. The counter only grows (a thread's count joins the
-//! process's when it exits), but a figure on the VALID line must never wrap.
-uint32_t faults_between(uint64_t from, uint64_t to) noexcept {
-    return static_cast<uint32_t>(std::min<uint64_t>(to >= from ? to - from : 0, UINT32_MAX));
-}
 
 //! The process-wide samples of one execute(), timing their own calls: the VALID
 //! line then shows what the probes cost, so "negligible" is not a claim to take on faith.
@@ -226,488 +147,6 @@ BlockPipeline::Outcome::Micros::Serial serial_figures(const silkworm::SerialStat
     return f;
 }
 
-//! Threads the helper pool holds beyond the speculative workers: the helpers that only warm from the shared queue
-//! (Config::warm_io_threads). None without a speculative pass.
-unsigned warm_helpers(const BlockPipeline::Config& c) noexcept {
-    return c.warm_shared && c.prewarm_threads > 1 ? c.warm_io_threads : 0u;
-}
-
-//! Whether the pipeline keeps threads for the re-speculation (Config::respec_mode): it needs the speculative pass and its
-//! captures.
-bool respec_enabled(const BlockPipeline::Config& c) noexcept {
-    return c.respec_mode != 0 && c.respec_threads > 0 && c.reuse_mode != 0 && c.prewarm_threads > 1;
-}
-
-//! Whether block `number` is run with it: always when it is on, on the blocks whose bit 2 is set when it alternates (bit 0 is
-//! the warming's, so that the two A/B runs cross).
-bool respec_this_block(const BlockPipeline::Config& c, uint64_t number) noexcept {
-    return respec_enabled(c) && (c.respec_mode == 1 || (number & 4u) != 0);
-}
-
-//! One read of the early key prefetch. Flat reads (accounts, code, slots) run
-//! before any trie walk, each queue in `order`: the transaction that needs the
-//! key first (block-wide keys first), so the earliest reads the speculative
-//! workers will make are the first in flight.
-struct KeyRead {
-    enum class Kind : uint8_t { kAccount, kAccountCode, kSlot, kTrieAccount, kTrieSlot };
-    Kind kind{Kind::kAccount};
-    evmc::address addr{};
-    evmc::bytes32 slot{};
-    uint32_t order{0};
-};
-
-evmc::bytes32 hash_address(const evmc::address& a) noexcept {
-    return std::bit_cast<evmc::bytes32>(::silkworm::keccak256(ByteView{a.bytes, 20}));
-}
-
-evmc::bytes32 hash_slot(const evmc::bytes32& s) noexcept {
-    return std::bit_cast<evmc::bytes32>(::silkworm::keccak256(ByteView{s.bytes, 32}));
-}
-
-//! Touches one byte per page of a value the database returned (a view into the
-//! mapped file), so every page it spans is in memory afterwards.
-void touch_pages(ByteView v) noexcept {
-    const volatile uint8_t* p = v.data();
-    for (size_t i = 0; i < v.size(); i += 4096) (void)p[i];
-    if (!v.empty()) (void)p[v.size() - 1];
-}
-
-evmc::address address_from_hex(std::string_view hex) noexcept {
-    evmc::address a{};
-    if (const auto b = silkworm::from_hex(hex); b && b->size() == sizeof(a.bytes)) {
-        std::memcpy(a.bytes, b->data(), sizeof(a.bytes));
-    }
-    return a;
-}
-
-//! A slot index as the EVM keys it: a big-endian 32-byte word.
-evmc::bytes32 slot_key(uint64_t i) noexcept {
-    evmc::bytes32 k{};
-    for (size_t b = 0; b < 8; ++b) k.bytes[31 - b] = static_cast<uint8_t>(i >> (8 * b));
-    return k;
-}
-
-//! The flat-state keys a block touches whatever its transactions do, known from
-//! the decoded block alone (no sender recovery): the block-start system contracts
-//! (EIP-4788 and EIP-2935; the serial pass runs them, the speculative workers
-//! never do), the coinbase (credited with every fee), withdrawal recipients
-//! (credited last), and each transaction's recipient, whose code a call runs,
-//! and its access-list entries.
-std::vector<KeyRead> early_flat_keys(const Block& block, evmc_revision rev) {
-    constexpr uint32_t kLast = 0xFFFFFFFFu;
-    std::vector<KeyRead> out;
-    auto acc = [&out](const evmc::address& a, bool code, uint32_t order) {
-        out.push_back(KeyRead{code ? KeyRead::Kind::kAccountCode : KeyRead::Kind::kAccount, a, {}, order});
-    };
-    auto sl = [&out](const evmc::address& a, const evmc::bytes32& s, uint32_t order) {
-        out.push_back(KeyRead{KeyRead::Kind::kSlot, a, s, order});
-    };
-    // EIP-4788 keeps the beacon root at timestamp % 8191 and the timestamp 8191
-    // later; EIP-2935 keeps the parent hash at (number - 1) % 8191.
-    if (rev >= EVMC_CANCUN) {
-        const evmc::address beacon = address_from_hex("000F3df6D732807Ef1319fB7B8bB8522d0Beac02");
-        const uint64_t i = block.header.timestamp % 8191;
-        acc(beacon, true, 0);
-        sl(beacon, slot_key(i), 0);
-        sl(beacon, slot_key(i + 8191), 0);
-    }
-    if (rev >= EVMC_PRAGUE) {
-        const evmc::address history = address_from_hex("0000F90827F1C53A10CB7A02335B175320002935");
-        acc(history, true, 0);
-        sl(history, slot_key((block.header.number - 1) % 8191), 0);
-    }
-    acc(block.header.beneficiary, false, 0);
-    if (block.withdrawals) {
-        for (const auto& w : *block.withdrawals) acc(w.address, false, kLast);
-    }
-    for (size_t i = 0; i < block.transactions.size(); ++i) {
-        const auto& tx = block.transactions[i];
-        const auto order = static_cast<uint32_t>(2 * i + 1);
-        if (tx.to) acc(*tx.to, true, order);
-        for (const auto& e : tx.access_list) {
-            acc(e.account, false, order);
-            for (const auto& k : e.storage_keys) sl(e.account, k, order);
-        }
-    }
-    return out;
-}
-
-//! The senders, once recovered: each transaction's first read in the workers.
-std::vector<KeyRead> sender_keys(const Block& block) {
-    std::vector<KeyRead> out;
-    out.reserve(block.transactions.size());
-    for (size_t i = 0; i < block.transactions.size(); ++i) {
-        if (const auto s = block.transactions[i].sender()) {
-            out.push_back(KeyRead{KeyRead::Kind::kAccount, *s, {}, static_cast<uint32_t>(2 * i)});
-        }
-    }
-    return out;
-}
-
-//! Sorts by `order` and drops repeats, keeping the first (the earliest need). An
-//! account that any repeat reads with code is read with code.
-void normalize(std::vector<KeyRead>& v) {
-    std::stable_sort(v.begin(), v.end(),
-                     [](const KeyRead& a, const KeyRead& b) { return a.order < b.order; });
-    using Key = std::array<uint8_t, 53>;
-    auto key_of = [](const KeyRead& r) {
-        Key k{};
-        k[0] = static_cast<uint8_t>(r.kind == KeyRead::Kind::kSlot ? 1 : 0);
-        std::memcpy(k.data() + 1, r.addr.bytes, 20);
-        std::memcpy(k.data() + 21, r.slot.bytes, 32);
-        return k;
-    };
-    std::set<Key> with_code;
-    for (const auto& r : v) {
-        if (r.kind == KeyRead::Kind::kAccountCode) with_code.insert(key_of(r));
-    }
-    std::set<Key> seen;
-    std::vector<KeyRead> out;
-    out.reserve(v.size());
-    for (auto r : v) {
-        const Key k = key_of(r);
-        if (!seen.insert(k).second) continue;
-        if (r.kind == KeyRead::Kind::kAccount && with_code.count(k) != 0) r.kind = KeyRead::Kind::kAccountCode;
-        out.push_back(r);
-    }
-    v.swap(out);
-}
-
-//! The trie walks for the same keys, in the same order.
-std::vector<KeyRead> trie_of(const std::vector<KeyRead>& flat) {
-    std::vector<KeyRead> out;
-    out.reserve(flat.size());
-    for (const auto& r : flat) {
-        KeyRead t = r;
-        t.kind = r.kind == KeyRead::Kind::kSlot ? KeyRead::Kind::kTrieSlot : KeyRead::Kind::kTrieAccount;
-        out.push_back(t);
-    }
-    return out;
-}
-
-//! What the speculative pass may assume about a transaction before its payload
-//! has been validated. The workers execute with nothing between them and the
-//! EVM, but evmone only asserts its preconditions (compiled out of a release
-//! build): a transaction whose gas limit is below its intrinsic gas starts with
-//! an allowance that wrapped around, and one that declares 2^62 gas runs until
-//! it has burnt it, with memory that grows as the gas allows and no way to stop
-//! it from outside. Any proposer can send such a payload, and a pool
-//! transaction needs only a balance. So a transaction is speculated only if it
-//! passes what the serial pass applies to every transaction before it executes
-//! one (pre_validate_transaction, via pre_validate_block_body) and declares no
-//! more gas than a valid block of this height could allow.
-struct SpecLimits {
-    evmc_revision rev{EVMC_FRONTIER};
-    uint64_t chain_id{0};
-    std::optional<intx::uint256> base_fee;
-    std::optional<intx::uint256> blob_gas_price;
-    //! The most gas one transaction may declare, and the most that the
-    //! transactions one worker is given may declare together.
-    uint64_t gas_cap{0};
-
-    bool admits(const silkworm::Transaction& tx) const {
-        return tx.gas_limit <= gas_cap &&
-               silkworm::protocol::pre_validate_transaction(tx, rev, chain_id, base_fee, blob_gas_price) ==
-                   silkworm::ValidationResult::kOk;
-    }
-};
-
-//! The limits for a block on top of a parent of `parent_gas_limit`. The cap is
-//! the header's gas limit, held to what a valid header could carry (within 1/1024
-//! of its parent's, twice the parent's at the London fork). `h` must be a header
-//! that has passed validate_block_header, or one read from the database: the blob
-//! price below is a series whose length the excess blob gas sets, and a crafted
-//! one does not end in any useful time.
-SpecLimits spec_limits(const BlockHeader& h, uint64_t parent_gas_limit, const ChainConfig& chain) {
-    SpecLimits l;
-    l.rev = chain.revision(h.number, h.timestamp);
-    l.chain_id = chain.chain_id;
-    l.base_fee = h.base_fee_per_gas;
-    l.blob_gas_price = h.blob_gas_price(chain);
-    uint64_t base = parent_gas_limit;
-    if (chain.london_block && h.number == *chain.london_block) base *= silkworm::protocol::kElasticityMultiplier;
-    const uint64_t step = base / 1024;
-    const uint64_t legal = base > UINT64_MAX - step ? UINT64_MAX : base + step;
-    l.gas_cap = std::min({h.gas_limit, legal, silkworm::protocol::kMaxGasLimit});
-    return l;
-}
-
-//! Gives the speculative workers their transactions: all of a sender's go to
-//! one bucket, in order (so their nonces chain and a later one is not rejected
-//! before it has read anything), chosen by its address. A bucket takes at most
-//! `cap` of gas limits in total: that bounds what one worker can burn at
-//! `cap` gas however the payload is built (a valid block's transactions fit
-//! the block's gas together, and a bucket holds only some of them). A
-//! transaction left out has no capture, and with it every later one of its
-//! sender, which could not execute without it; the serial pass executes them
-//! or rejects the block.
-class SpecBuckets {
-  public:
-    SpecBuckets(unsigned buckets, uint64_t cap) : of_(buckets), used_(buckets, 0), cap_{cap} {}
-
-    //! Whether transaction i, which carries `tx`, was given to a worker.
-    bool place(size_t i, const silkworm::Transaction& tx) {
-        const auto& snd = tx.sender();
-        if (!snd || left_out_.count(*snd) != 0) return false;
-        uint32_t h = 0;
-        std::memcpy(&h, snd->bytes + 16, 4);
-        const size_t b = h % of_.size();
-        if (tx.gas_limit > cap_ - used_[b]) {
-            left_out_.insert(*snd);
-            return false;
-        }
-        used_[b] += tx.gas_limit;
-        of_[b].push_back(i);
-        return true;
-    }
-    //! A transaction speculation refuses to run at all (SpecLimits::admits).
-    void leave_out(const silkworm::Transaction& tx) {
-        if (const auto& snd = tx.sender()) left_out_.insert(*snd);
-    }
-    std::vector<std::vector<size_t>> take() { return std::move(of_); }
-    //! The senders left out so far (for the VALID line: Micros::spec_left_out).
-    size_t left_out() const noexcept { return left_out_.size(); }
-
-  private:
-    std::vector<std::vector<size_t>> of_;
-    std::vector<uint64_t> used_;  //!< gas limits given to each bucket; never above cap_
-    const uint64_t cap_;
-    std::unordered_set<evmc::address> left_out_;
-};
-
-//! What the speculative pass's workers run on when a test or a harness has set Config::spec_read_probe_for_test: the
-//! database backend, behind a call to the probe before every read that reaches it (so one that a cache would have answered
-//! pays too: the test runs without one). Never made otherwise, so the node's reads are the backend's own.
-class ProbedBackend final : public ::zilkworm::HostBackend {
-  public:
-    using Probe = std::function<void(unsigned, const evmc::address&, const evmc::bytes32&)>;
-    ProbedBackend(const ::zilkworm::HostBackend& inner, const Probe& probe) noexcept : inner_{inner}, probe_{probe} {}
-
-    bool get_account(const evmc::address& a, ::zilkworm::Account& out) const noexcept override {
-        probe_(0, a, evmc::bytes32{});
-        return inner_.get_account(a, out);
-    }
-    bool get_storage(const evmc::address& a, const evmc::bytes32& key, evmc::bytes32& out) const noexcept override {
-        probe_(1, a, key);
-        return inner_.get_storage(a, key, out);
-    }
-    ByteView get_code(const evmc::bytes32& code_hash) const noexcept override {
-        probe_(2, evmc::address{}, code_hash);
-        return inner_.get_code(code_hash);
-    }
-    std::optional<ByteView> get_node(const evmc::bytes32& h) const noexcept override { return inner_.get_node(h); }
-    std::optional<std::pair<evmc::bytes32, ByteView>> get_node_at(const evmc::bytes32& owner,
-                                                                  std::span<const uint8_t> path) const noexcept override {
-        return inner_.get_node_at(owner, path);
-    }
-
-  private:
-    const ::zilkworm::HostBackend& inner_;
-    const Probe& probe_;
-};
-
-//! What one speculative worker did with the transactions it ran, for the VALID line (Micros::spec_*): a cache line of its own,
-//! written by that thread alone and read after the workers have been joined.
-struct alignas(64) SpecSlot {
-    std::chrono::steady_clock::time_point end{};  //!< when it finished its last run; unset for a thread that ran no transaction
-    std::chrono::nanoseconds busy{};              //!< the time inside the runs it was given (a run: a chain, or the bucket)
-    uint32_t txs{0};                              //!< transactions it ran
-    uint64_t max_tx_gas{0};                       //!< the heaviest gas limit among them
-};
-
-//! Early reads of the flat state a block is certain to touch, on dedicated
-//! reader threads, one read transaction each. The engine thread queues reads
-//! twice -- the block-wide keys at decode, the senders once recovered -- and
-//! seals the queue; a launcher thread creates the readers, so the engine thread
-//! pays for one thread creation. prefetch::Prefetcher is not used: it takes its
-//! jobs at construction, its readers wait for a first advance(), and its
-//! finish() runs every job to the end, where this one stops at once on cancel().
-class KeyPrefetch {
-  public:
-    //! `flat`: the flat cache's reader, noted before the readers' transactions are
-    //! begun. A row it holds is not read again; one it lacks is read and offered to it,
-    //! so that the speculative workers find it there.
-    KeyPrefetch(const HostDb& db, unsigned threads, int nice, std::string pool_cpus, int engine_cpu,
-                FlatCache::Reader flat = {})
-        : db_{db}, nice_{nice}, pool_cpus_{std::move(pool_cpus)}, engine_cpu_{engine_cpu}, flat_{flat} {
-        try {
-            launcher_ = std::thread([this, threads] {
-                tune_thread();  // before any clone: the engine thread's pin is inherited
-                std::vector<std::thread> readers;
-                try {
-                    for (unsigned t = 0; t < std::max(1u, threads); ++t) readers.emplace_back([this] { run(); });
-                } catch (...) {
-                    // Fewer readers than asked for; those that started still read.
-                }
-                for (auto& r : readers) r.join();
-            });
-        } catch (...) {
-            // No thread, no prefetch: speculation only, the block is unaffected.
-        }
-    }
-    ~KeyPrefetch() {
-        cancel();
-        join();
-    }
-    KeyPrefetch(const KeyPrefetch&) = delete;
-    KeyPrefetch& operator=(const KeyPrefetch&) = delete;
-
-    //! Queue reads, each list sorted by `order`; merged in after what is queued.
-    void add(std::vector<KeyRead> flat, std::vector<KeyRead> trie) {
-        {
-            std::lock_guard lk{mu_};
-            merge_into(flat_q_, std::move(flat));
-            merge_into(trie_q_, std::move(trie));
-        }
-        cv_.notify_all();
-    }
-    //! No more reads will be queued: the readers finish the queue and exit.
-    void seal() {
-        {
-            std::lock_guard lk{mu_};
-            sealed_ = true;
-        }
-        cv_.notify_all();
-    }
-    //! The readers stop after the read each has in hand; what is queued is dropped.
-    void cancel() {
-        {
-            std::lock_guard lk{mu_};
-            stop_ = true;
-        }
-        cv_.notify_all();
-    }
-    //! Waits for every reader: after cancel(), or after seal() once the queue drains.
-    void join() {
-        if (launcher_.joinable()) launcher_.join();
-    }
-    size_t keys() const noexcept { return keys_.load(); }
-    size_t positions() const noexcept { return positions_.load(); }
-
-  private:
-    static void merge_into(std::deque<KeyRead>& q, std::vector<KeyRead> more) {
-        auto by_order = [](const KeyRead& a, const KeyRead& b) { return a.order < b.order; };
-        std::deque<KeyRead> out;
-        std::merge(q.begin(), q.end(), more.begin(), more.end(), std::back_inserter(out), by_order);
-        q.swap(out);
-    }
-
-    void run() {
-        tune_thread();
-        auto rt = db_.begin_read();
-        if (!rt) return;
-        for (;;) {
-            KeyRead r;
-            {
-                std::unique_lock lk{mu_};
-                cv_.wait(lk, [&] { return stop_ || sealed_ || !flat_q_.empty() || !trie_q_.empty(); });
-                if (stop_ || (flat_q_.empty() && trie_q_.empty())) break;
-                auto& q = flat_q_.empty() ? trie_q_ : flat_q_;
-                r = q.front();
-                q.pop_front();
-            }
-            try {
-                read_one(*rt, r);
-            } catch (...) {
-                // Speculation only: a read that fails is one the workers make themselves.
-            }
-        }
-    }
-
-    void read_one(const HostDb::Txn& rt, const KeyRead& r) {
-        switch (r.kind) {
-            case KeyRead::Kind::kSlot: {
-                evmc::bytes32 held{};
-                if (flat_.storage(r.addr, r.slot, held) == FlatCache::Hit::kMiss) {
-                    flat_.fill_storage(r.addr, r.slot, db_.get_storage(rt, r.addr, r.slot));
-                }
-                keys_.fetch_add(1, std::memory_order_relaxed);
-                break;
-            }
-            case KeyRead::Kind::kAccount:
-            case KeyRead::Kind::kAccountCode: {
-                const auto acc = read_account(rt, r.addr);
-                if (acc && r.kind == KeyRead::Kind::kAccountCode && !acc->is_eoa()) read_code(rt, acc->code_hash);
-                keys_.fetch_add(1, std::memory_order_relaxed);
-                break;
-            }
-            case KeyRead::Kind::kTrieAccount:
-                positions_.fetch_add(prefetch::warm_path(db_, rt, evmc::bytes32{}, hash_address(r.addr)),
-                                     std::memory_order_relaxed);
-                break;
-            case KeyRead::Kind::kTrieSlot:
-                positions_.fetch_add(prefetch::warm_path(db_, rt, hash_address(r.addr), hash_slot(r.slot)),
-                                     std::memory_order_relaxed);
-                break;
-        }
-    }
-
-    //! The account as the flat cache holds it, else from mdbx (and offered to it).
-    std::optional<AccountRow> read_account(const HostDb::Txn& rt, const evmc::address& a) {
-        AccountRow held;
-        switch (flat_.account(a, held)) {
-            case FlatCache::Hit::kPresent: return held;
-            case FlatCache::Hit::kAbsent: return std::nullopt;
-            case FlatCache::Hit::kMiss: break;
-        }
-        auto row = db_.get_account(rt, a);
-        flat_.fill_account(a, row);
-        return row;
-    }
-
-    //! Reads the code of `code_hash` into the page cache and the flat cache, and
-    //! hands back what it read (empty if there is none), owned by `keep`.
-    ByteView read_code_body(const HostDb::Txn& rt, const evmc::bytes32& code_hash,
-                            std::shared_ptr<const Bytes>& keep) {
-        keep = flat_.code(code_hash);
-        if (keep) return ByteView{keep->data(), keep->size()};
-        const auto code = db_.get_code(rt, code_hash);
-        if (!code) return {};
-        touch_pages(*code);
-        flat_.fill_code(code_hash, *code);
-        return *code;
-    }
-
-    void read_code(const HostDb::Txn& rt, const evmc::bytes32& code_hash) {
-        std::shared_ptr<const Bytes> keep;
-        const ByteView c = read_code_body(rt, code_hash, keep);
-        // An EIP-7702 delegation (0xef0100 || target) runs the target's code.
-        if (c.size() == 23 && c[0] == 0xef && c[1] == 0x01 && c[2] == 0x00) {
-            evmc::address target{};
-            std::memcpy(target.bytes, c.data() + 3, sizeof(target.bytes));
-            const auto t = read_account(rt, target);
-            if (t && !t->is_eoa()) {
-                std::shared_ptr<const Bytes> keep_target;
-                (void)read_code_body(rt, t->code_hash, keep_target);
-            }
-        }
-    }
-
-    //! A thread inherits its creator's CPU mask, and the engine thread is pinned
-    //! when engine_cpu is set: the readers take the pool's CPUs (the CPUs the
-    //! process was given, less the engine's, when none are named) instead, so
-    //! they never share the engine's core.
-    void tune_thread() const {
-#ifdef __linux__
-        const cpu_set_t set = helper_cpus(pool_cpus_, engine_cpu_);
-        (void)sched_setaffinity(0, sizeof(set), &set);
-        if (nice_ > 0) (void)setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), nice_);
-#endif
-    }
-
-    const HostDb& db_;
-    const int nice_;
-    const std::string pool_cpus_;
-    const int engine_cpu_;
-    const FlatCache::Reader flat_;
-    std::thread launcher_;
-    std::mutex mu_;
-    std::condition_variable cv_;
-    std::deque<KeyRead> flat_q_, trie_q_;
-    bool sealed_{false}, stop_{false};
-    std::atomic<size_t> keys_{0}, positions_{0};
-};
-
 //! The reaper holds at most this many blocks' worth (queued and being freed together); a block that finds
 //! it so busy frees its own on the spot. Two: one being freed while the next block has just been answered.
 constexpr size_t kReaperMaxPending = 2;
@@ -745,47 +184,37 @@ struct BlockHeld final : Reapable {
     //! The block's read snapshot. It belongs to the thread that began it, which must end it: an open one
     //! is never handed on (deferrable()).
     Result<HostDb::Txn> w;
-    std::optional<KeyPrefetch> key_pf;
     std::optional<DbHostBackend> backend;
     std::vector<uint8_t> empty_blob;  //!< what `state` is over
     std::optional<::zilkworm::DirectState> state;
     std::shared_ptr<const AncestorSet> anc_set;
-    // What the speculative workers fill and read, joined before any of this is destroyed (see LauncherGuard).
+    // What the speculative workers fill and read, joined before any of this is destroyed (see SpecPass).
     std::vector<prefetch::PathJob> spec_jobs;
-    std::vector<std::vector<size_t>> assign;  // static buckets
-    std::optional<SpecChains> spec_chains;     // the sender chains (also built, for the count, when the buckets are used)
+    std::optional<SpecChains> spec_chains;     // the block's sender chains, claimed by the workers
     prefetch::NodeCache node_cache;
     std::optional<silkworm::ReuseTable> reuse_table;
     // The re-speculation's plan and version map (respec.hpp): its threads read the table, the block and this map, and are
-    // joined before any of it is destroyed (RespecGuard in execute()). After the table, which it refers to.
+    // joined before any of it is destroyed (SpecPass's destructor). After the table, which it refers to.
     std::optional<silkworm::RespecRun> respec;
     // The speculative workers' trie-path warming (warm_queue.hpp): each holds a set with a node per path, some 3 thousand
     // on a mainnet block. Joined before any of this is destroyed, like the rest.
     std::optional<prefetch::WarmQueue> warm_queue;  // engaged when the warming is shared
-    prefetch::JobSet warm_seen_off;                 // not shared: the distinct paths of the lists, only counted
     std::optional<silkworm::protocol::Blockchain> chain;
     std::optional<RootChecker> rc;
+    // The speculative pass (spec_pass.hpp): the workers, their bookkeeping and the re-speculation's threads.
+    // The LAST member, so the first one destroyed: its destructor joins the pass's threads before any member
+    // above is -- the order execute()'s LauncherGuard/RespecGuard enforced by declaration (step 16b).
+    std::optional<SpecPass> spec_pass;
 
     //! Whether it may be destroyed on another thread: no read transaction is open.
     bool deferrable() const noexcept { return !w.has_value() || !*w; }
-    //! Whatever thread of the block's still runs against it stops and is joined (they have been: the early
-    //! key prefetch is joined before the fold). Idempotent.
-    void quiesce() noexcept {
-        try {
-            if (key_pf) {
-                key_pf->cancel();
-                key_pf->join();
-            }
-        } catch (...) {
-        }
-    }
 };
 
-//! The owner of execute()'s BlockHeld. It is declared before every local that refers to what it holds -- the
-//! launcher's guard, which joins the workers, among them -- so it goes out of scope after them all, which is
-//! where the members of BlockHeld used to be destroyed. If defer() was called (the block is answered VALID) and
-//! nothing of the block is still tied to this thread, it hands the objects to the reaper there; otherwise, and
-//! when the reaper would not take them, they are destroyed there and then, in the same order as before.
+//! The owner of execute()'s BlockHeld. It is declared before every local that refers to what it holds, so it
+//! goes out of scope after them all, which is where the members of BlockHeld used to be destroyed. If defer()
+//! was called (the block is answered VALID) and nothing of the block is still tied to this thread, it hands the
+//! objects to the reaper there; otherwise, and when the reaper would not take them, they are destroyed there and
+//! then, in the same order as before. The pass's own joining is member order now (its dtor, first of BlockHeld's).
 class HeldBlock {
   public:
     //! `reaper` may be null (nothing is deferred). `inlined` is set to 1 when the reaper was there but would
@@ -795,27 +224,45 @@ class HeldBlock {
     HeldBlock(const HeldBlock&) = delete;
     HeldBlock& operator=(const HeldBlock&) = delete;
     ~HeldBlock() {
-        if (!deferred_ || reaper_ == nullptr || !held_ || !held_->deferrable()) return;  // freed below, here
-        held_->quiesce();
+        if (handed_ || !deferred_ || reaper_ == nullptr || !held_ || !held_->deferrable()) return;  // freed below, here
         if (reaper_->submit(std::move(held_)) == Reaper::Took::kFull) inlined_ = 1;
     }
 
     BlockHeld* operator->() const noexcept { return held_.get(); }
+    //! Both joins (SpecPass::settle) before every hand-over: the destructor of what is handed over may
+    //! run later, on another thread, beside the next block's engine thread.
+    void settle_pass() noexcept {
+        if (held_ && held_->spec_pass) held_->spec_pass->settle();
+    }
     //! The block was answered VALID and everything it held has been joined: free it on the reaper's thread.
-    void defer() noexcept { deferred_ = true; }
+    void defer() noexcept {
+        settle_pass();
+        deferred_ = true;
+    }
+    //! --root-writes-only: what the block held is what the after-reply work runs against, so the
+    //! commit thread owns it now: this gives the objects up (the destructor does nothing after
+    //! it), and the thread hands them to the reaper -- or frees them there -- when it is done.
+    //! Should the thread fail to start, its lambda's captures are destroyed and the objects
+    //! with them, on the spot: the read transaction was released before the reply, so that
+    //! is safe on this thread too.
+    std::unique_ptr<BlockHeld> hand_off() noexcept {
+        settle_pass();
+        handed_ = true;
+        return std::move(held_);
+    }
 
   private:
     std::unique_ptr<BlockHeld> held_;
     Reaper* const reaper_;
     uint32_t& inlined_;
     bool deferred_{false};
+    bool handed_{false};
 };
 
 //! Every thread that begins a read transaction keeps a slot in libmdbx's reader
 //! table until it exits (the environment is opened without MDBX_NOTLS). The
 //! pool's threads each take one on their first read and keep it for life, and
-//! the readers of the early key prefetch and of the pool's rounds are alive
-//! beside them. When the table is full begin_read() fails in whichever thread
+//! the pool's rounds' readers are alive beside them. When the table is full begin_read() fails in whichever thread
 //! comes last: a worker skips its work without a word, and an engine thread
 //! answers SYNCING. So thread counts the table cannot hold are cut to ones it
 //! can, and the cut is logged, instead of failing block after block.
@@ -830,32 +277,24 @@ void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
     // transient ones (a commit's, a pool round's).
     constexpr unsigned kOthers = 32;
     const unsigned room = slots > kOthers ? slots - kOthers : 0;
-    const unsigned asked_io = warm_helpers(cfg);
-    const unsigned pool = std::max({cfg.prewarm_threads + asked_io, cfg.prefetch_threads, 2u});
+    const unsigned pool = std::max({cfg.prewarm_threads, cfg.prefetch_threads, 2u});
     // The re-speculation's threads are kept for life too.
     const unsigned asked_respec = respec_enabled(cfg) ? cfg.respec_threads : 0u;
-    if (pool + cfg.key_prefetch_threads + cfg.pool_prewarm_threads + asked_respec <= room) return;
-    const unsigned asked_pool = pool, asked_key = cfg.key_prefetch_threads, asked_rounds = cfg.pool_prewarm_threads;
-    cfg.key_prefetch_threads = std::min(cfg.key_prefetch_threads, room / 4);
+    if (pool + cfg.pool_prewarm_threads + asked_respec <= room) return;
+    const unsigned asked_pool = pool, asked_rounds = cfg.pool_prewarm_threads;
     cfg.pool_prewarm_threads = std::min(cfg.pool_prewarm_threads, room / 4);
     if (asked_respec != 0) cfg.respec_threads = std::min(cfg.respec_threads, room / 8);
     const unsigned using_respec = respec_enabled(cfg) ? cfg.respec_threads : 0u;
-    const unsigned pool_room = std::max(room - cfg.key_prefetch_threads - cfg.pool_prewarm_threads - using_respec, 2u);
+    const unsigned pool_room = std::max(room - cfg.pool_prewarm_threads - using_respec, 2u);
     cfg.prewarm_threads = std::min(cfg.prewarm_threads, pool_room);
     cfg.prefetch_threads = std::min(cfg.prefetch_threads, pool_room);
-    // The workers come first; what is left of the pool's room goes to the helpers.
-    cfg.warm_io_threads =
-        std::min(cfg.warm_io_threads, pool_room > cfg.prewarm_threads ? pool_room - cfg.prewarm_threads : 0u);
     sys_println(std::string{"{\"reader_budget\":{\"slots\":"} + std::to_string(slots) +
                 ",\"others\":" + std::to_string(kOthers) + ",\"asked\":{\"pool\":" + std::to_string(asked_pool) +
-                ",\"key_prefetch\":" + std::to_string(asked_key) + ",\"pool_rounds\":" + std::to_string(asked_rounds) +
-                ",\"warm_io\":" + std::to_string(asked_io) +
+                ",\"pool_rounds\":" + std::to_string(asked_rounds) +
                 ",\"respec\":" + std::to_string(asked_respec) +
                 "},\"using\":{\"prewarm\":" + std::to_string(cfg.prewarm_threads) +
                 ",\"prefetch\":" + std::to_string(cfg.prefetch_threads) +
-                ",\"key_prefetch\":" + std::to_string(cfg.key_prefetch_threads) +
                 ",\"pool_rounds\":" + std::to_string(cfg.pool_prewarm_threads) +
-                ",\"warm_io\":" + std::to_string(warm_helpers(cfg)) +
                 ",\"respec\":" + std::to_string(using_respec) + "}}}");
 }
 
@@ -878,9 +317,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         // spot always cost, and memory stays bounded. Its thread keeps off the engine's CPU, like the commit's.
         try {
             auto r = std::make_unique<Reaper>(kReaperMaxPending, kReaperNice,
-                                              [engine_cpu = cfg_.engine_cpu, pool_cpus = cfg_.pool_cpus] {
-                                                  leave_engine_cpu(engine_cpu, pool_cpus);
-                                              },
+                                              [engine_cpu = cfg_.engine_cpu] { leave_engine_cpu(engine_cpu); },
                                               kReaperStartDelay);
             if (r->live()) reaper_ = std::move(r);
         } catch (...) {
@@ -892,55 +329,14 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         witness_store_ = std::make_unique<WitnessStore>(cfg_.keep_witness, cfg_.witness_dir,
                                                         /*incremental=*/true);
     }
-    // The speculative workers, and beside them the helpers that only warm from the shared queue (none unless asked for).
-    const unsigned n = std::max({cfg_.prewarm_threads + warm_helpers(cfg_), cfg_.prefetch_threads, 2u});
+    // The speculative workers.
+    const unsigned n = std::max({cfg_.prewarm_threads, cfg_.prefetch_threads, 2u});
     pool_threads_ = std::make_unique<ThreadPool>(n);
-#ifdef __linux__
-    if (!cfg_.pool_cpus.empty()) {
-        cpu_set_t set;
-        if (parse_cpu_list(cfg_.pool_cpus, set)) {
-            std::atomic<unsigned> done{0};
-            pool_threads_->parallel_for(n, [&](unsigned) {
-                (void)sched_setaffinity(0, sizeof(set), &set);
-                done.fetch_add(1);
-                while (done.load() < n) std::this_thread::yield();
-            });
-        }
-    }
-    if (cfg_.pool_nice > 0) {
-        // Every pool thread lowers its own priority once (a thread's nice is
-        // its own on Linux). Raising it back would need privileges: these
-        // threads only ever help the engine thread, so they stay lowered.
-        std::atomic<unsigned> done{0};
-        const int nice = cfg_.pool_nice;
-        pool_threads_->parallel_for(n, [&](unsigned) {
-            (void)setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), nice);
-            done.fetch_add(1);
-            // Hold until every thread has taken one task, so each sets its own.
-            while (done.load() < n) std::this_thread::yield();
-        });
-    }
-#endif
     if (respec_enabled(cfg_)) {
         // The re-speculation's own threads (respec.hpp): the speculative pool runs one batch at a time and its threads are
-        // warming trie paths when the serial pass starts. Tuned like the pool's.
+        // warming trie paths when the serial pass starts.
         const unsigned t = cfg_.respec_threads;
         respec_pool_ = std::make_unique<ThreadPool>(t);
-#ifdef __linux__
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        const bool pin = !cfg_.pool_cpus.empty() && parse_cpu_list(cfg_.pool_cpus, set);
-        if (pin || cfg_.pool_nice > 0) {
-            std::atomic<unsigned> done{0};
-            const int nice = cfg_.pool_nice;
-            respec_pool_->parallel_for(t, [&](unsigned) {
-                if (pin) (void)sched_setaffinity(0, sizeof(set), &set);
-                if (nice > 0) (void)setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), nice);
-                done.fetch_add(1);
-                while (done.load() < t) std::this_thread::yield();
-            });
-        }
-#endif
     }
 }
 
@@ -964,180 +360,6 @@ void BlockPipeline::set_txpool(TxPool* pool) {
     }
 }
 
-void BlockPipeline::pool_loop_() {
-    using clock = std::chrono::steady_clock;
-    auto window_open = [this] {
-        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            clock::now().time_since_epoch()).count();
-        return now_ms - last_commit_at_ms_.load() <= static_cast<int64_t>(cfg_.pool_prewarm_window_ms);
-    };
-    bool budget_set = false;
-    uint64_t budget_head = 0;
-    size_t budget_left = 0;
-    bool again = false;  // the last round filled its batch: run the next one without waiting
-    while (!stop_.load()) {
-        if (!again) {
-            // Open window: poll every pool_prewarm_idle_ms, so a transaction accepted
-            // mid-window is warmed within a poll (a fixed 2 s timer left most of the
-            // window idle). Closed: the long timer.
-            std::unique_lock lk{pool_mu_};
-            const auto wait = window_open() ? std::chrono::milliseconds(cfg_.pool_prewarm_idle_ms)
-                                            : std::chrono::milliseconds(2000);
-            pool_cv_.wait_for(lk, wait, [&] { return pool_kick_ || stop_.load(); });
-            pool_kick_ = false;
-        }
-        again = false;
-        if (stop_.load()) break;
-        if (executing_.load() || pool_ == nullptr || cfg_.chain == nullptr) continue;
-        if (!window_open()) continue;
-        const HeadInfo head = this->head();
-        if (!budget_set || budget_head != head.number) {
-            budget_set = true;
-            budget_head = head.number;
-            budget_left = cfg_.pool_prewarm_budget;  // entries per head: bounds the reads it adds
-        }
-        if (budget_left == 0) continue;
-        // Small rounds: one must end before the next payload arrives, or its
-        // reads compete with the critical path (measured: 2,048-transaction
-        // rounds on a backlog were interrupted 29 times in 50).
-        const size_t round_cap = std::min<size_t>(256, budget_left);
-        auto entries = pool_->to_warm(head.number, round_cap, intx::uint256{head_base_fee_lo_.load()});
-        if (entries.empty()) continue;
-        const auto t0 = clock::now();
-        try {
-            // A template for the next block: the head's header carried
-            // forward. Base fee and gas limit are the head's; a transaction
-            // the next block would reject on them is one it would not include.
-            // One reader for the round, noted before any transaction of it is begun: a round
-            // that spans a commit is simply no longer served (FlatCache).
-            const FlatCache::Reader round_flat = flat_cache_.reader();
-            Block tmpl;
-            // What BLOCKHASH answers in the workers' states, hashed once for all of them.
-            std::vector<::zilkworm::BlockHashEntry> window;
-            const auto kept = ancestor_cache_.get();
-            if (kept && kept->head_number == head.number && kept->head_hash == head.hash && !kept->headers.empty()) {
-                // The cache moves to a head only once its block has landed in the database, so a
-                // match is also what the read of the head's row proves in the other branch: the
-                // round runs on the head's state, not on its parent's while the commit is going.
-                tmpl.header = kept->headers.back();
-                window = kept->hashes;
-            } else {
-                auto rt0 = db_.begin_read();
-                if (!rt0) continue;
-                auto hrlp = db_.get_header_rlp(*rt0, head.number);
-                if (!hrlp) continue;
-                {
-                    ByteView v{*hrlp};
-                    if (!silkworm::rlp::decode(v, tmpl.header)) continue;
-                }
-                const uint64_t first = head.number > cfg_.ancestors ? head.number - cfg_.ancestors : 1;
-                for (uint64_t n = first; n <= head.number; ++n) {
-                    auto rlp = db_.get_header_rlp(*rt0, n);
-                    if (!rlp) continue;
-                    BlockHeader h;
-                    ByteView v{*rlp};
-                    if (silkworm::rlp::decode(v, h)) window.push_back(block_hash_entry(h.number, h.hash()));
-                }
-                rt0->abort();
-            }
-            tmpl.header.parent_hash = head.hash;
-            tmpl.header.number = head.number + 1;
-            tmpl.header.timestamp += 12;
-            tmpl.header.gas_used = 0;
-            tmpl.transactions.reserve(entries.size());
-            for (const auto& e : entries) tmpl.transactions.push_back(e->tx);
-
-            const unsigned W = std::max(2u, std::min<unsigned>(cfg_.pool_prewarm_threads,
-                                                               static_cast<unsigned>(tmpl.transactions.size())));
-            // The pool admits a transaction for what its sender can pay, not for
-            // what a block can hold, and a round cannot be interrupted inside a
-            // transaction: one that declares more gas than the head's limit is
-            // not run (the next block could not include it), and no worker is
-            // given more than that in all.
-            const SpecLimits lim = spec_limits(tmpl.header, tmpl.header.gas_limit, *cfg_.chain);
-            SpecBuckets buckets{W, lim.gas_cap};
-            for (size_t i = 0; i < tmpl.transactions.size(); ++i) {
-                const auto& tx = tmpl.transactions[i];
-                if (lim.admits(tx)) {
-                    buckets.place(i, tx);
-                } else {
-                    buckets.leave_out(tx);
-                }
-            }
-            const std::vector<std::vector<size_t>> assign = buckets.take();
-            std::atomic<size_t> positions{0};
-            std::vector<std::thread> workers;
-            // The workers reference this frame's locals, so whatever started is
-            // joined on every way out of here -- a failed thread creation
-            // included, which would otherwise destroy joinable threads.
-            struct Joiner {
-                std::vector<std::thread>& v;
-                ~Joiner() {
-                    for (auto& w : v) {
-                        if (w.joinable()) w.join();
-                    }
-                }
-            } joiner{workers};
-            workers.reserve(W);
-            for (unsigned t = 0; t < W; ++t) {
-                if (assign[t].empty()) continue;
-                workers.emplace_back([&, t] {
-                    try {
-                        auto rt = db_.begin_read();
-                        if (!rt) return;
-                        auto blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
-                        ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
-                        if (!st.sanitize()) return;
-                        DbHostBackend be{db_, *rt};
-                        be.set_flat_cache(round_flat);
-                        WitnessRecorder rec;
-                        st.attach_host(be, rec);
-                        st.insert_block_hashes(window);
-                        auto rs = silkworm::protocol::rule_set_factory(*cfg_.chain);
-                        if (!rs) return;
-                        silkworm::ExecutionProcessor proc{tmpl, *rs, st, *cfg_.chain};
-                        for (const size_t i : assign[t]) {
-                            if (executing_.load() || stop_.load()) break;  // a payload arrived
-                            silkworm::Receipt r;
-                            proc.execute_transaction(tmpl.transactions[i], r);
-                        }
-                        size_t n = 0;
-                        for (const auto& [addr, ar] : rec.accounts()) {
-                            if (executing_.load() || stop_.load()) break;
-                            const auto owner = std::bit_cast<evmc::bytes32>(
-                                ::silkworm::keccak256(ByteView{addr.bytes, 20}));
-                            n += prefetch::warm_path(db_, *rt, evmc::bytes32{}, owner);
-                            for (const auto& [slot, pre] : ar.slots) {
-                                n += prefetch::warm_path(db_, *rt, owner, std::bit_cast<evmc::bytes32>(
-                                                                              ::silkworm::keccak256(ByteView{slot.bytes, 32})));
-                            }
-                        }
-                        positions.fetch_add(n);
-                    } catch (...) {
-                    }
-                });
-            }
-            for (auto& w : workers) w.join();
-            // Only a round that ran to the end has warmed what it was given;
-            // an interrupted one leaves the entries for the next round.
-            if (executing_.load() || stop_.load()) {
-                pool_stats_.interrupted.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
-            pool_->mark_warmed(entries, head.number);
-            budget_left -= std::min(budget_left, entries.size());
-            again = entries.size() == round_cap;
-            pool_stats_.rounds.fetch_add(1, std::memory_order_relaxed);
-            pool_stats_.txs.fetch_add(entries.size(), std::memory_order_relaxed);
-            pool_stats_.positions.fetch_add(positions.load(), std::memory_order_relaxed);
-            pool_stats_.ms.fetch_add(static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t0).count()),
-                std::memory_order_relaxed);
-        } catch (...) {
-        }
-    }
-}
-
 std::optional<Bytes> BlockPipeline::witness(uint64_t block) const {
     return witness_store_ ? witness_store_->get(block) : std::nullopt;
 }
@@ -1151,215 +373,6 @@ Result<void> BlockPipeline::sync() {
         return std::unexpected(e);
     }
     return {};
-}
-
-namespace {
-//! Put the calling thread's IO in the idle class, so the kernel serves the
-//! critical path's reads (speculation, prefetch) before the commit's page
-//! writes. Every window showed prefetch outliers of 1-2 s coinciding with
-//! the previous block's commit. Best effort: ignored where unsupported.
-void lower_io_priority() noexcept {
-#ifdef __linux__
-    constexpr int kIoprioWhoProcess = 1;
-    constexpr int kIoprioClassIdle = 3;
-    constexpr int kIoprioClassShift = 13;
-    (void)syscall(SYS_ioprio_set, kIoprioWhoProcess, 0, kIoprioClassIdle << kIoprioClassShift);
-#endif
-}
-
-//! Microseconds between two readings of the commit thread's clock, for the phase figures
-//! (Outcome::Micros::commit_*), which are cut the way execute() cuts its own.
-uint32_t phase_us(const std::chrono::steady_clock::time_point& a, const std::chrono::steady_clock::time_point& b) {
-    return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
-}
-}  // namespace
-
-Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number) {
-    using clock = std::chrono::steady_clock;
-    const auto t0 = clock::now();
-    auto w = db_.begin_write();
-    if (!w) return std::unexpected(w.error());
-    const auto t_begin_write = clock::now();
-    if (auto r = db_.commit_block(*w, ws); !r) return r;
-    const auto t_block = clock::now();
-    // What the block dirtied, for the write-coalescing meter. mdbx counts the pages as they are touched, so this is two
-    // loads, not a walk; taken before the commit, which is what hands the pages to the disk.
-    uint64_t dirty_bytes = 0, retired_bytes = 0;
-    if (cfg_.coalesce_meter) {
-        MDBX_txn_info info{};
-        if (mdbx_txn_info(w->raw(), &info, /*scan_rlt=*/false) == MDBX_SUCCESS) {
-            dirty_bytes = info.txn_space_dirty;
-            retired_bytes = info.txn_space_retired;
-        }
-    }
-    if (auto r = w->commit(); !r) return std::unexpected(r.error());
-    const auto t_txn = clock::now();
-    // The database holds this block now, and only now may the shared node cache and
-    // the flat cache follow it. A failed commit returned above and leaves them tagged
-    // with the parent head, which is still what the database holds.
-    shared_nodes_.apply(ws);
-    const auto t_shared = clock::now();
-    // Likewise the ancestors: the next block's window is this one's plus this block.
-    ancestor_cache_.advance(ws.header);
-    flat_cache_.apply(ws);
-    const auto t_flat = clock::now();
-    if (cfg_.after_commit) {
-        try { cfg_.after_commit(number); } catch (...) {}
-    }
-    const auto t_after = clock::now();
-    last_commit_at_ms_.store(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count());
-    {
-        std::lock_guard lk{pool_mu_};
-        pool_kick_ = true;
-    }
-    pool_cv_.notify_one();
-    last_commit_ms_.store(static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - t0).count()));
-    // Below the commit's own figure, which is what the loop guards on: six relaxed stores is nothing,
-    // but they are not the commit's time either, and a reader cannot see a half-filled set anyway --
-    // it reads them once this thread has been joined.
-    last_commit_phases_.begin_write.store(phase_us(t0, t_begin_write), std::memory_order_relaxed);
-    last_commit_phases_.block.store(phase_us(t_begin_write, t_block), std::memory_order_relaxed);
-    last_commit_phases_.txn.store(phase_us(t_block, t_txn), std::memory_order_relaxed);
-    last_commit_phases_.shared.store(phase_us(t_txn, t_shared), std::memory_order_relaxed);
-    last_commit_phases_.flat.store(phase_us(t_shared, t_flat), std::memory_order_relaxed);
-    last_commit_phases_.after.store(phase_us(t_flat, t_after), std::memory_order_relaxed);
-    // After the commit's own figure is taken: the meter's time is not the commit's. Only blocks that landed are
-    // metered.
-    if (cfg_.coalesce_meter) coalesce_.observe(ws, dirty_bytes, retired_bytes);
-    return {};
-}
-
-void BlockPipeline::read_commit_phases(Outcome::Micros& us) const noexcept {
-    us.commit_begin_write = last_commit_phases_.begin_write.load(std::memory_order_relaxed);
-    us.commit_block = last_commit_phases_.block.load(std::memory_order_relaxed);
-    us.commit_txn = last_commit_phases_.txn.load(std::memory_order_relaxed);
-    us.commit_shared = last_commit_phases_.shared.load(std::memory_order_relaxed);
-    us.commit_flat = last_commit_phases_.flat.load(std::memory_order_relaxed);
-    us.commit_after = last_commit_phases_.after.load(std::memory_order_relaxed);
-    us.commit_persist = last_commit_phases_.persist.load(std::memory_order_relaxed);
-    us.commit_flush = last_commit_phases_.flush.load(std::memory_order_relaxed);
-    us.wit_defer_mode = last_wit_defer_.mode.load(std::memory_order_relaxed);
-    us.wit_defer_us = last_wit_defer_.us.load(std::memory_order_relaxed);
-    us.wit_defer_bytes = last_wit_defer_.bytes.load(std::memory_order_relaxed);
-}
-
-void BlockPipeline::build_deferred_witness(BlockWriteSet& ws, uint64_t number, const Bytes& block_rlp,
-                                           const std::vector<BlockHeader>& ancestors, bool& staged, bool& dump_due) {
-    const auto t0 = std::chrono::steady_clock::now();
-    Bytes genesis_rlp;
-    silkworm::rlp::encode(genesis_rlp, cfg_.genesis);
-    auto built = assemble_from_recorder(recorder_, ByteView{block_rlp}, ByteView{genesis_rlp}, ancestors, cfg_.network);
-    uint32_t mode = 1, bytes = 0;
-    if (built) {
-        bytes = static_cast<uint32_t>(built->size());
-        if (witness_store_) {
-            staged = true;
-            dump_due = witness_store_->stage(number, std::move(*built));
-        } else {
-            ws.witness = std::move(*built);
-        }
-    } else {
-        // Before the reply this would re-run the block without reuse; after it, the block is VALID (its root and receipts
-        // were checked) and only its witness is missing. Loud, because it is our bug.
-        mode = 3;
-        std::string detail = std::string{"{\"witness_deferred_failed\":{\"block\":"} + std::to_string(number) +
-                             ",\"error\":\"" + to_string(built.error()) + "\"";
-        if (built.error() == Error::kWitnessCodeMismatch) {
-            if (const auto m = last_code_mismatch()) {
-                detail += ",\"key\":\"" + silkworm::to_hex(ByteView{m->key.bytes, 32}) + "\",\"keccak_of_bytes\":\"" +
-                          silkworm::to_hex(ByteView{m->keccak_of_bytes.bytes, 32}) + "\",\"len\":" + std::to_string(m->len);
-            }
-        }
-        sys_println(detail + "}}");
-    }
-    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
-    last_wit_defer_.mode.store(mode, std::memory_order_relaxed);
-    last_wit_defer_.us.store(static_cast<uint32_t>(us), std::memory_order_relaxed);
-    last_wit_defer_.bytes.store(bytes, std::memory_order_relaxed);
-}
-
-//! Runs on whichever thread committed the block, once its commit has been
-//! tried. A witness of a block that did not land goes before any dump, so a
-//! dump written after this cannot hold it.
-BlockPipeline::WitnessSettle BlockPipeline::settle_witness(uint64_t number, bool staged, bool dump_due, bool landed) {
-    WitnessSettle st;
-    if (!staged) return st;
-    if (!landed) {
-        witness_store_->erase(number);
-        return st;
-    }
-    using clock = std::chrono::steady_clock;
-    const auto t_persist = clock::now();
-    witness_store_->persist(number);  // incremental: this block's witness only
-    const auto t_flush = clock::now();
-    if (dump_due) witness_store_->flush();
-    const auto t_end = clock::now();
-    // The write that last_commit_ms_ never saw: it is timed here because the commit thread spends it
-    // after that figure is taken, and the next block waits for it in its sync().
-    st.persist_us = phase_us(t_persist, t_flush);
-    st.flush_us = phase_us(t_flush, t_end);
-    return st;
-}
-
-void BlockPipeline::refresh_head() {
-    auto r = db_.begin_read();
-    if (!r) return;
-    const Meta m = db_.get_meta(*r);
-    set_head_(m.head, m.head_hash, m.state_root);
-    // Every caller reaches here with no write in flight (sync() has joined the
-    // commit thread, and the engine holds its mutex across unwind and apply), so
-    // the head read here is the head this block will execute on. The caches keep
-    // what they hold only if they were built for exactly that head.
-    shared_nodes_.bind(m.head, m.head_hash);
-    flat_cache_.bind(m.head, m.head_hash);
-}
-
-BlockPipeline::SharedNodesIo BlockPipeline::load_shared_nodes(const std::filesystem::path& dir) {
-    SharedNodesIo rep;
-    rep.attempted = true;
-    if (!shared_nodes_.enabled()) {
-        rep.why = "the shared node cache is off";
-        return rep;
-    }
-    const auto h = head();
-    // The load itself leaves the cache as a cold start left it when its file
-    // fails half-way (cache_persist.hpp); the report says which it was.
-    auto r = cache_persist::load(shared_nodes_, dir, h.number, h.hash, h.state_root);
-    shared_nodes_load_ = r;
-    return r;
-}
-
-BlockPipeline::SharedNodesIo BlockPipeline::dump_shared_nodes(const std::filesystem::path& dir) {
-    SharedNodesIo rep;
-    rep.attempted = true;
-    if (!shared_nodes_.enabled()) {
-        rep.why = "the shared node cache is off";
-        return rep;
-    }
-    // The caller has stopped everything that serves or executes; a background
-    // commit can still be landing, and its apply() moves the tag while the
-    // dump walks the shards. Join it, so the file carries the head its entries
-    // are valid at and nothing moves while they are read.
-    if (auto r = sync(); !r) {
-        rep.why = to_string(r.error());
-        return rep;
-    }
-    const auto tag = shared_nodes_.tag();
-    if (!tag.valid) {
-        rep.why = "the cache holds nothing";
-        return rep;
-    }
-    // The state root is the tag's third part. The head has it when the two
-    // agree on the block -- number and hash, or the root could be one a load
-    // would pair with entries of another state; if they do not (nothing does,
-    // once sync() has run), a zero root is written, which no load can mistake
-    // for a match.
-    evmc::bytes32 state_root{};
-    const auto h = head();
-    if (h.number == tag.number && h.hash == tag.hash) state_root = h.state_root;
-    return cache_persist::dump(shared_nodes_, dir, tag.number, tag.hash, state_root);
 }
 
 BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
@@ -1398,8 +411,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
     // this block's snapshot is taken (the snapshot has to include it) and
     // before any write transaction can begin (mdbx has one writer).
     using clock = std::chrono::steady_clock;
-    // Microseconds, for Outcome::Micros: the *_ms fields below are cut to whole
-    // milliseconds, and the stretches between them were not timed at all.
+    // Microseconds, for Outcome::Micros: the stretches the line's "us" object prints.
     auto us_between = [](clock::time_point a, clock::time_point b) {
         return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
     };
@@ -1410,7 +422,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
     const uint64_t mf_start = faults.sample();
     const uint64_t mf_thread_start = major_faults(false);
     // Set just before the success return: what runs after it is the destructors of
-    // everything this block held, and TotalMs times them (Micros::teardown).
+    // everything this block held, and TotalUs times them (Micros::teardown).
     clock::time_point t_leave{};
     bool faults_closed = false;
     const auto t_sync = clock::now();
@@ -1421,8 +433,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
     }
     const auto t_refresh = clock::now();
     refresh_head();
-    out.sync_ms = static_cast<uint32_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t_sync).count());
     const auto t_setup = clock::now();
     out.us.commit_wait = us_between(t_sync, t_refresh);
     out.us.refresh_head = us_between(t_refresh, t_setup);
@@ -1452,22 +462,20 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
     } shared_stats{out, shared_nodes_, shared_nodes_.stats()};
     // What the flat cache has answered so far: the block's share is the difference.
     const FlatCache::Stats flat0 = flat_cache_.enabled() ? flat_cache_.stats() : FlatCache::Stats{};
-    struct TotalMs {
+    struct TotalUs {
         Outcome& o;
         clock::time_point t0;
         const clock::time_point& leaving;  //!< see t_leave
         FaultProbe& faults;
         uint64_t faults0, thread_faults0;
         const bool& faults_closed;  //!< the success path has written the fault totals already
-        ~TotalMs() {
+        ~TotalUs() {
             const auto t1 = clock::now();
-            o.pipeline_ms = static_cast<uint32_t>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
             o.us.pipeline = static_cast<uint32_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
             // Only a block that reached its success return has a teardown to report. One
             // that fell back keeps the re-run's (it was assigned into `out`), and the
-            // totals here cover both runs, as pipeline_ms always has.
+            // total here covers both runs, as it always has.
             if (leaving != clock::time_point{}) {
                 o.us.teardown = static_cast<uint32_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(t1 - leaving).count());
@@ -1478,11 +486,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             }
             o.us.probe = faults.spent_us();
         }
-    } total_ms{out, t_sync, t_leave, faults, mf_start, mf_thread_start, faults_closed};
-    auto ms_since = [](clock::time_point t) {
-        return static_cast<uint32_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t).count());
-    };
+    } total_us{out, t_sync, t_leave, faults, mf_start, mf_thread_start, faults_closed};
 
     // Step 1. The Engine API contract, not an optimisation: a payload whose
     // parent we do not have is SYNCING, which is exactly what a consensus
@@ -1514,21 +518,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         }
         const auto t_rd = clock::now();
 
-        // Early key prefetch. The keys the block touches whatever its transactions
-        // do go out now, before sender recovery; the senders follow once recovered
-        // (below). Speculation only: nothing is recorded or written. Off unless
-        // configured, and not for tiny blocks.
-        auto& key_pf = held->key_pf;
-        if (cfg_.key_prefetch_threads > 0 && block.transactions.size() >= 4) {
-            key_pf.emplace(db_, cfg_.key_prefetch_threads, cfg_.pool_nice, cfg_.pool_cpus, cfg_.engine_cpu,
-                           flat_reader);
-            auto flat = early_flat_keys(block, cfg_.chain->revision(block.header.number, block.header.timestamp));
-            normalize(flat);
-            auto trie = cfg_.key_prefetch_trie ? trie_of(flat) : std::vector<KeyRead>{};
-            key_pf->add(std::move(flat), std::move(trie));
-        }
-        const auto t_kp = clock::now();
-
         recorder_.reset();
         bal_recorder_.reset();
         sink_.reset();
@@ -1548,14 +537,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         }
         state.attach_host(backend, recorder_);
 
-        out.setup_ms = ms_since(t_setup);
         // Ancestors, for BLOCKHASH and for check_root's prev-root lookup. The cache has them from the
         // previous block when its head is this block's parent (ancestor_cache.hpp); otherwise they
         // are read, decoded and hashed here, as they always were.
         const auto t_anc = clock::now();
         out.us.begin_read = us_between(t_setup, t_rd);
-        out.us.key_pf = us_between(t_rd, t_kp);
-        out.us.reset = us_between(t_kp, t_rs);
+        out.us.reset = us_between(t_rd, t_rs);
         out.us.state = us_between(t_rs, t_anc);
         out.us.setup = us_between(t_setup, t_anc);
         AncestorCache::How anc_how{};
@@ -1571,7 +558,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // answerable by read_header (the header check asks for the parent, the root check for its
         // state root) and BLOCKHASH has its entry. `headers` and `hashes` are parallel.
         for (size_t i = 0; i < ancestors.size(); ++i) state.insert_header(ancestors[i], entry_hash(anc_set->hashes[i]));
-        out.ancestors_ms = ms_since(t_anc);
         if (cfg_.ancestor_cache && anc_how == AncestorCache::How::kRebuilt) {
             // Once at start, and after an unwind, a reorg or a catch-up: the only trace of the cache in
             // the log, since a hit takes no time to speak of.
@@ -1604,20 +590,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 }
             });
         }
-        out.senders_ms = ms_since(t_snd);
         const auto t_note = clock::now();
         out.us.senders = us_between(t_snd, t_note);
-        // The pool takes its mutex here and the early key prefetch queues its second
-        // batch: no *_ms field covered either (Micros::pool_note).
+        // The pool takes its mutex here: no Micros stretch covers it (Micros::pool_note).
         if (pool_ != nullptr) pool_->note_senders(block);
-        if (key_pf) {
-            // Phase two: each sender is its transaction's first read in the workers.
-            auto senders = sender_keys(block);
-            normalize(senders);
-            auto trie = cfg_.key_prefetch_trie ? trie_of(senders) : std::vector<KeyRead>{};
-            key_pf->add(std::move(senders), std::move(trie));
-            key_pf->seal();
-        }
 
         // Speculative pre-execution. The serial execution below was measured
         // at ~70 % waiting on mdbx: ~2,700 flat-state lookups per block, each
@@ -1632,32 +608,21 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         const uint64_t mf_pre = faults.sample();
         const auto t_pre = clock::now();
         out.us.pool_note = us_between(t_note, t_pre);
-        clock::time_point t_launch0{}, t_launch1{};  // around the launcher thread's creation
-        // These outlive the block below: the workers reference them and are
-        // joined only before the fold. (The two vectors and the node cache are in `held`.)
-        auto& spec_jobs = held->spec_jobs;
-        auto& assign = held->assign;
-        std::mutex jobs_mu;
-        std::atomic<unsigned> exec_done{0};
-        std::atomic<size_t> spec_tx_done{0};
-        size_t spec_total = 0;
-        // When half and nine tenths of the speculated transactions had published their capture (steady_clock ns; 0 never).
-        std::atomic<int64_t> spec_t50_ns{0}, spec_t90_ns{0};
-        // The index of the last transaction any worker published, for the tail's place in the block (Micros::spec_last_index).
-        std::atomic<size_t> spec_last_index{0};
-        std::atomic<size_t> spec_warmed{0};
-        // Set when the block is answered without the rest of the speculation:
-        // the workers stop at their next transaction.
-        std::atomic<bool> spec_cancel{false};
-        unsigned spawned = 0;
+        // The pass itself (spec_pass.hpp): the workers, their launcher, the barrier and the re-speculation's
+        // threads are all members of it, and it is `held`'s last member -- its destructor joins the threads
+        // before anything they read is destroyed, which execute()'s LauncherGuard/RespecGuard used to enforce
+        // by declaration order (step 16b). What it reads of the pipeline is bound here, at the same spot the
+        // locals used to be declared.
+        auto& sp = held->spec_pass.emplace(&prewarm_launcher_, &respec_launcher_, cfg_, db_, *pool_threads_,
+                                           respec_pool_.get(), block, flat_reader, out,
+                                           shared_nodes_.enabled() ? &shared_nodes_ : nullptr, skip_prewarm_,
+                                           held->spec_jobs, held->spec_chains, held->node_cache, held->reuse_table,
+                                           held->warm_queue, held->respec, held->anc_set);
+        auto& spec_jobs = held->spec_jobs;  // the workers' read set, consumed by the prefetch below
         // Nodes the warming threads read go straight into the per-block
         // cache (sharded; no merge).
         auto& node_cache = held->node_cache;
         node_cache.reserve(16384);
-        // The cross-block cache, for the warming threads below. refresh_head()
-        // tagged it with the head this block executes on, and every reader here
-        // opens its snapshot after that, so what they read and fill is that head.
-        prefetch::SharedNodeCache* const shared = shared_nodes_.enabled() ? &shared_nodes_ : nullptr;
         // The workers run before the payload has been validated, so only a block
         // that can still be valid is speculated. Its header is judged first, by
         // the check the serial pass makes before anything else: the workers build
@@ -1690,439 +655,24 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             reuse_table.emplace(block.transactions.size(), cfg_.reuse_mode == 2 ? silkworm::ReuseTable::Mode::kApply
                                                                                 : silkworm::ReuseTable::Mode::kShadow);
         }
-        // --spec-race: the barrier releases at the cap and the serial pass runs beside the workers still going,
-        // taking each capture as it is published, waiting (within bounds) for one that is being made, and executing
-        // what no worker has begun. It needs the table; --pipeline-walk already starts the pass at once and waits
-        // for every capture, so with it the race is nothing.
-        const bool spec_race = reuse_table && cfg_.spec_race && !cfg_.pipeline_walk;
-        // The speculative workers' trie-path warming (warm_queue.hpp). Before the guard below, so that the workers that
-        // reference these are joined before they go.
-        bool shared_warm = false;                    // Config::warm_shared, and every worker can run at once
-        unsigned warm_barrier_limit = 0;             // the threads the drain was held to through the barrier; 0: no queue
-        auto& warm_queue = held->warm_queue;         // engaged when shared_warm
-        auto& warm_seen_off = held->warm_seen_off;   // not shared: the distinct paths of the lists, only counted
-        std::vector<prefetch::WarmSlot> warm_slots;  // each worker's and helper's own times, read after the join
-        // How the transactions are given to the workers (Config::spec_schedule; spec_chains.hpp). By chains, the tasks 0 to
-        // `claimers` - 1 each claim the next chain they can take until none is left, and `claimers_left` of them have not
-        // yet stopped claiming; else each worker has a bucket (`assign`). `spec_chains` holds the block's chains either
-        // way, for their number on the VALID line. Before the guard below, like the rest the workers read.
-        const bool by_chains = spec_uses_chains(cfg_.spec_schedule, block.header.number);
+        auto& warm_queue = held->warm_queue;  // engaged when the warming is shared (SpecPass::launch)
         auto& spec_chains = held->spec_chains;
-        unsigned claimers = 0;
-        std::atomic<unsigned> claimers_left{0};
-        size_t spec_left_out = 0;              // buckets: the senders the cap left out (chains: counted after the join)
-        std::vector<SpecSlot> spec_slots;      // each worker's own figures, read after the join
-        // How many paths are being warmed at this moment, and the most there were (Micros::warm_peak): each is a read on
-        // the drive at most, so this is the queue depth the warming added.
-        std::atomic<unsigned> warm_inflight{0}, warm_peak{0};
-        // One path warmed, on the calling thread's own snapshot: what every worker and helper does with a path.
-        auto warm_on = [&](const HostDb::Txn& txn) {
-            const HostDb::Txn* const snap = &txn;
-            return [&, snap](const prefetch::PathJob& j) -> size_t {
-                const unsigned level = warm_inflight.fetch_add(1, std::memory_order_relaxed) + 1;
-                struct InFlight {
-                    std::atomic<unsigned>& n;
-                    ~InFlight() { n.fetch_sub(1, std::memory_order_relaxed); }
-                } in_flight{warm_inflight};
-                for (unsigned peak = warm_peak.load(std::memory_order_relaxed);
-                     peak < level && !warm_peak.compare_exchange_weak(peak, level, std::memory_order_relaxed);) {
-                }
-                if (cfg_.warm_probe_for_test) cfg_.warm_probe_for_test(j);
-                return prefetch::warm_path(db_, *snap, j.first, j.second, nullptr, &node_cache, shared);
-            };
-        };
-        // Declared after every local the workers touch (`held`, which owns most of them, included),
-        // so that on any early exit it is destroyed -- joining them -- before those locals are. An
-        // exit that finds them still running has no use for the rest of what
-        // they do: they are told to stop, rather than waited out.
-        struct LauncherGuard {
-            std::thread* t{nullptr};
-            std::atomic<bool>* cancel{nullptr};
-            std::optional<prefetch::WarmQueue>* queue{nullptr};
-            ~LauncherGuard() {
-                if (t == nullptr || !t->joinable()) return;
-                if (cancel != nullptr) cancel->store(true);
-                if (queue != nullptr && queue->has_value()) (*queue)->wake();  // threads waiting for paths stop too
-                t->join();
-            }
-        } launcher_guard;
-        // The re-speculation's threads (respec.hpp) read the reuse table, the version map, the block and the ancestors, all of
-        // which outlive this guard (it is declared after them). execute() stops and joins them as soon as the serial pass is
-        // over; this does the same on every other way out, and before a re-run moves the block (rerun_without_reuse).
-        std::atomic<bool> respec_cancel{false};
-        struct RespecGuard {
-            std::thread* t;
-            std::atomic<bool>* cancel;
-            ~RespecGuard() {
-                if (t == nullptr || !t->joinable()) return;
-                cancel->store(true);
-                t->join();
-            }
-        } respec_guard{&respec_launcher_, &respec_cancel};
-        auto stop_respec = [&] {
-            respec_cancel.store(true);
-            if (respec_launcher_.joinable()) respec_launcher_.join();
-        };
         if (speculate) {
-            const unsigned W = static_cast<unsigned>(
-                std::min<size_t>(cfg_.prewarm_threads, block.transactions.size()));
-            SpecBuckets buckets{W, spec_lim->gas_cap};
-            std::vector<evmc::bytes32> skip = std::move(skip_prewarm_);
-            skip_prewarm_.clear();
-            std::sort(skip.begin(), skip.end());
-            // The block's sender chains: what the workers claim by chains, and with the buckets only counted (spec_chains).
-            auto& plan = spec_chains.emplace(spec_lim->gas_cap, cfg_.spec_chain_weighted);
-            for (size_t i = 0; i < block.transactions.size(); ++i) {
-                if (!reuse_table && !skip.empty() &&
-                    std::binary_search(skip.begin(), skip.end(), block.transactions[i].hash())) {
-                    continue;  // the pool already ran it on this head (and nothing is to be reused)
-                }
-                if (!by_chains) buckets.place(i, block.transactions[i]);
-                if (const auto& snd = block.transactions[i].sender()) plan.add(i, *snd, block.transactions[i].gas_limit);
-            }
-            plan.seal();
-            if (by_chains) {
-                // The first `claimers` tasks claim chains (the pool starts the tasks in order, so these are the threads awake
-                // first; one that wakes late finds fewer left and is not waited for beyond that). No more of them than there
-                // are chains to take. A chain over the cap is left out as a whole: it is not queued, so no capture is awaited.
-                claimers = static_cast<unsigned>(std::min<size_t>(W, plan.claimable_chains()));
-                claimers_left.store(claimers);
-                spawned = claimers;
-                spec_total = plan.claimable_txs();
-                spec_left_out = plan.over_cap_chains();
-                if (reuse_table) {
-                    for (const auto& c : plan.in_claim_order()) {
-                        for (const size_t i : plan.indices(c)) reuse_table->queue(i);
-                    }
-                }
-            } else {
-                assign = buckets.take();
-                spec_left_out = buckets.left_out();
-            }
-            // Iteration 1 of the speed loop: a worker signals when its
-            // transactions have run, then goes on to warm the trie paths of
-            // what it touched. The real execution starts as soon as every
-            // worker has run (its rows are in memory by then) and overlaps
-            // the path warming; the workers are joined only before the fold.
-            for (unsigned t = 0; t < assign.size(); ++t) {  // (the buckets; none by chains)
-                if (!assign[t].empty()) ++spawned;
-                spec_total += assign[t].size();
-                if (reuse_table) {
-                    for (const size_t i : assign[t]) reuse_table->queue(i);
-                }
-            }
-            if (reuse_table) {
-                reuse_table->pipelined = cfg_.pipeline_walk;
-                reuse_table->race = spec_race;
-                reuse_table->race_limit_us = cfg_.spec_race_wait_us;
-                reuse_table->race_budget_us = cfg_.spec_race_budget_us;
-                reuse_table->race_reexec_max_gas = spec_race ? cfg_.spec_race_reexec_max_gas : 0;
-                reuse_table->race_run_cap_us = cfg_.spec_race_run_cap_us;
-                reuse_table->general_deltas = cfg_.reuse_general_deltas;
-            }
-            // Shared warming has a worker wait for the others to finish publishing, so every worker must be able to
-            // run at once: none may wait for a pool thread that a waiting one holds. The pool holds at least
-            // prewarm_threads. With no worker to publish there is nothing to share. Config::warm_alternate: odd
-            // blocks only.
-            shared_warm = cfg_.warm_shared && (!cfg_.warm_alternate || (block.header.number & 1u) != 0) &&
-                          spawned > 0 && W <= pool_threads_->size();
-            const unsigned helpers = shared_warm ? std::min(warm_helpers(cfg_), pool_threads_->size() - W) : 0u;
-            warm_slots.resize(W + helpers);
-            spec_slots.resize(W + helpers);
-            // The barrier below sits until the last transaction this block speculated has published what it read, and the
-            // warmers are the whole width deep through that wait: a thread that has taken a chunk of paths spends a
-            // median 15 ms (p90 90 ms) of the wait on the drive, against the few workers still executing. Narrowing them
-            // to warm_barrier_width for the length of the barrier is Config::warm_barrier, A/B-ed by block parity because
-            // narrowing the drain is the direction the loop has been hurt by before (speed-loop.md rows 46-48). Decided
-            // here, with the queue, so that the drain never starts this block at the full width.
-            const bool warm_barrier = cfg_.warm_barrier_width != 0 && shared_warm &&
-                                      ab_mode_on(cfg_.warm_barrier, block.header.number, kWarmBarrierBit);
-            if (shared_warm) {
-                warm_queue.emplace(spawned, W + helpers, &spec_cancel, cfg_.warm_width);
-                // Only the arm that narrows touches the cap at all. A set_cap(0) on the other would be a lock and a
-                // notify_all of every drainer that the treatment does not pay, and the arm that is supposed to be the
-                // control would be the only one to pay it.
-                if (warm_barrier) warm_queue->set_cap(cfg_.warm_barrier_width);
-                // Not the cap that was asked for but the limit the queue runs at, so that the line can tell a drain that
-                // was narrowed from one that was asked to be and was not (a cap at or above --warm-width narrows
-                // nothing), and so that the chunk a take() cuts the queue into -- remaining / (2 * limit) -- can be
-                // worked out from the log rather than guessed at from the flags.
-                warm_barrier_limit = warm_queue->limit();
-            }
-            // One launcher thread drives the pool, so the caller can go on to
-            // the real execution while the workers are still warming paths.
-            //
-            // Config::warm_shared (warm_queue.hpp): after each transaction a worker publishes the paths of what it
-            // first touched there, a path two workers touched is queued once, and a thread that is done -- a worker
-            // that has run its transactions or was given none, or one of the `helpers` (tasks W and up) -- warms from
-            // the queue until it is empty and every worker has finished publishing, at most Config::warm_width of them
-            // at a time (the others wait for a place). Off: each worker warms its own list, alone, after its last
-            // transaction.
-            auto worker = [&](unsigned t) {
-                prefetch::WarmSlot& wslot = warm_slots[t];
-                SpecSlot& sslot = spec_slots[t];
-                // Whether this task runs transactions: by chains, the first `claimers` do; else the workers with a bucket.
-                const bool runs = by_chains ? t < claimers : t < assign.size() && !assign[t].empty();
-                if (!runs) {
-                    // Nothing to run (a helper, task W or more, or a worker given no transaction). Shared, it warms
-                    // like any worker that is done; otherwise it has nothing to do.
-                    if (!shared_warm) return;
-                    try {
-                        auto rt = db_.begin_read();
-                        if (!rt) return;
-                        spec_warmed.fetch_add(warm_queue->drain(warm_on(*rt), &wslot.warm));
-                    } catch (...) {
-                        // Speculation only; nothing to recover.
-                    }
-                    return;
-                }
-                {
-                    struct Done {
-                        std::atomic<unsigned>& c;
-                        bool fired{false};
-                        void fire() { if (!fired) { fired = true; c.fetch_add(1); } }
-                        ~Done() { fire(); }
-                    } done{exec_done};
-                    // Whatever this worker leaves unrun (an early return, a throw) must not keep the serial pass waiting for
-                    // it: its bucket (given from the start), or the chain it holds (from the moment it takes one; the earlier
-                    // ones have run, and a transaction that has published is not touched).
-                    struct Unqueue {
-                        silkworm::ReuseTable* t;
-                        std::span<const size_t> mine;
-                        ~Unqueue() {
-                            if (t != nullptr) for (const size_t i : mine) t->unqueue(i);
-                        }
-                    } unqueue{reuse_table ? &*reuse_table : nullptr,
-                              by_chains ? std::span<const size_t>{} : std::span<const size_t>{assign[t]}};
-                    // By chains, whatever way this worker stops claiming, once: the last to stop gives back the chains that no
-                    // worker took (none will run them), so that the serial pass is not released with them still awaited.
-                    struct ClaimEnd {
-                        std::atomic<unsigned>* left;  // null: buckets
-                        const SpecChains* plan;
-                        silkworm::ReuseTable* table;
-                        bool fired{false};
-                        void fire() noexcept {
-                            if (fired) return;
-                            fired = true;
-                            if (left == nullptr) return;
-                            if (left->fetch_sub(1, std::memory_order_acq_rel) != 1 || table == nullptr) return;
-                            plan->for_each_unclaimed([this](const SpecChains::Chain& c) {
-                                for (const size_t i : plan->indices(c)) table->unqueue(i);
-                            });
-                        }
-                        ~ClaimEnd() { fire(); }
-                    } claim_end{by_chains ? &claimers_left : nullptr, &*spec_chains, reuse_table ? &*reuse_table : nullptr};
-                    // Whatever way this worker leaves, the queue is told, once, that it publishes no more: a thread that
-                    // is done waits for every worker, and one that never said so would be waited for for ever.
-                    struct Publishing {
-                        prefetch::WarmQueue* q;
-                        bool fired{false};
-                        void fire() {
-                            if (q != nullptr && !fired) {
-                                fired = true;
-                                q->producer_done();
-                            }
-                        }
-                        ~Publishing() { fire(); }
-                    } publishing{shared_warm ? &*warm_queue : nullptr};
-                    try {
-                        auto rt = db_.begin_read();
-                        if (!rt) return;
-                        auto blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
-                        ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
-                        if (!st.sanitize()) return;
-                        DbHostBackend be{db_, *rt};
-                        be.set_flat_cache(flat_reader);
-                        // A test's or a harness's probe before every read that reaches the database, if there is one.
-                        std::optional<ProbedBackend> probed;
-                        if (cfg_.spec_read_probe_for_test) probed.emplace(be, cfg_.spec_read_probe_for_test);
-                        WitnessRecorder rec;
-                        if (probed) st.attach_host(*probed, rec); else st.attach_host(be, rec);
-                        // BLOCKHASH only: a worker executes transactions and never asks for a header.
-                        st.insert_block_hashes(anc_set->hashes);
-                        auto rs = silkworm::protocol::rule_set_factory(*cfg_.chain);
-                        if (!rs) return;
-                        silkworm::ExecutionProcessor proc{block, *rs, st, *cfg_.chain};
-                        // Shared: for each account this worker has published, its hash and how many of its slots (the
-                        // recorder only ever appends to those), so that a transaction publishes what it added, no more.
-                        struct Published {
-                            evmc::bytes32 owner{};
-                            size_t slots{0};
-                        };
-                        std::unordered_map<evmc::address, Published> published;
-                        std::vector<prefetch::PathJob> fresh;
-                        auto publish_new = [&] {
-                            fresh.clear();
-                            for (const auto& [addr, ar] : rec.accounts()) {
-                                const auto [it, first] = published.try_emplace(addr);
-                                Published& p = it->second;
-                                if (first) {
-                                    p.owner = hash_address(addr);
-                                    fresh.emplace_back(evmc::bytes32{}, p.owner);
-                                }
-                                for (; p.slots < ar.slots.size(); ++p.slots) {
-                                    fresh.emplace_back(p.owner, hash_slot(ar.slots[p.slots].first));
-                                }
-                            }
-                            if (fresh.empty()) return;
-                            {
-                                std::lock_guard lk{jobs_mu};
-                                spec_jobs.insert(spec_jobs.end(), fresh.begin(), fresh.end());
-                            }
-                            warm_queue->publish(fresh);
-                        };
-                        // What it runs, a run at a time: the bucket, once; or, by chains, the chains it takes one after
-                        // another, each the first that is free and fits what is left of its cap, until none is (or a stop).
-                        SpecChains::Claimer me;
-                        bool bucket_given = false;
-                        auto next_run = [&]() -> std::span<const size_t> {
-                            if (spec_cancel.load(std::memory_order_relaxed)) return {};
-                            if (by_chains) {
-                                const SpecChains::Chain* c = spec_chains->claim(me);
-                                return c != nullptr ? spec_chains->indices(*c) : std::span<const size_t>{};
-                            }
-                            if (std::exchange(bucket_given, true)) return {};
-                            return assign[t];
-                        };
-                        bool unpublished = false;  // the paths of the last transaction run are not on the queue yet
-                        bool stopped = false;
-                        for (std::span<const size_t> run = next_run(); !run.empty() && !stopped; run = next_run()) {
-                            if (by_chains) unqueue.mine = run;
-                            const auto t_run = clock::now();
-                            for (const size_t i : run) {
-                                if (spec_cancel.load(std::memory_order_relaxed)) {
-                                    stopped = true;
-                                    break;
-                                }
-                                // All but the last transaction publish here, before the next one begins; the last one's
-                                // paths go after the serial pass has been released (done.fire(), below), as the whole
-                                // list always did.
-                                if (unpublished) {
-                                    publish_new();
-                                    unpublished = false;
-                                }
-                                // With the race, the transaction is in flight before anything of it is done -- before
-                                // the probe that stands in for its cost, so that a test's slow transaction is one the
-                                // serial pass waits for, and one a test throws away is one it stops waiting for
-                                // (unqueue clears the mark).
-                                if (reuse_table) reuse_table->start(i);
-                                if (cfg_.spec_run_probe_for_test) cfg_.spec_run_probe_for_test(i);
-                                silkworm::Receipt r;
-                                if (reuse_table) proc.set_capture(&reuse_table->slot(i));
-                                proc.execute_transaction(block.transactions[i], r);
-                                if (reuse_table) reuse_table->publish(i);
-                                {
-                                    const size_t d = spec_tx_done.fetch_add(1, std::memory_order_relaxed) + 1;
-                                    const size_t n50 = (spec_total + 1) / 2, n90 = (spec_total * 9 + 9) / 10;
-                                    if (d == n50 || d == n90) {
-                                        const int64_t now_ns = clock::now().time_since_epoch().count();
-                                        if (d == n50) spec_t50_ns.store(now_ns, std::memory_order_relaxed);
-                                        if (d == n90) spec_t90_ns.store(now_ns, std::memory_order_relaxed);
-                                    }
-                                }
-                                ++sslot.txs;
-                                if (block.transactions[i].gas_limit > sslot.max_tx_gas) sslot.max_tx_gas = block.transactions[i].gas_limit;
-                                // The last transaction any worker published: an atomic max, the workers racing (the idiom
-                                // of warm_peak below is the same).
-                                for (size_t cur = spec_last_index.load(std::memory_order_relaxed);
-                                     i > cur && !spec_last_index.compare_exchange_weak(cur, i, std::memory_order_relaxed);) {
-                                }
-                                unpublished = shared_warm;
-                            }
-                            sslot.end = clock::now();
-                            sslot.busy += sslot.end - t_run;
-                        }
-                        if (sslot.txs > 0) wslot.exec_end = sslot.end;
-                        claim_end.fire();
-                        done.fire();
-                        if (spec_cancel.load(std::memory_order_relaxed)) return;
-                        if (shared_warm) {
-                            publish_new();
-                            publishing.fire();
-                            spec_warmed.fetch_add(warm_queue->drain(warm_on(*rt), &wslot.warm));
-                            return;
-                        }
-                        std::vector<prefetch::PathJob> mine;
-                        mine.reserve(rec.accounts().size() * 2);
-                        for (const auto& [addr, ar] : rec.accounts()) {
-                            const auto owner = std::bit_cast<evmc::bytes32>(
-                                ::silkworm::keccak256(ByteView{addr.bytes, 20}));
-                            mine.emplace_back(evmc::bytes32{}, owner);
-                            for (const auto& [slot, pre] : ar.slots) {
-                                mine.emplace_back(owner, std::bit_cast<evmc::bytes32>(
-                                                             ::silkworm::keccak256(
-                                                                 ByteView{slot.bytes, 32})));
-                            }
-                        }
-                        {
-                            std::lock_guard lk{jobs_mu};
-                            spec_jobs.insert(spec_jobs.end(), mine.begin(), mine.end());
-                        }
-                        // Only to count the distinct paths (Micros::warm_distinct): what is warmed is the list as it was.
-                        for (const auto& j : mine) (void)warm_seen_off.insert(j);
-                        spec_warmed.fetch_add(prefetch::warm_each(mine, warm_on(*rt), spec_cancel, wslot.warm));
-                    } catch (...) {
-                        // Speculation only; nothing to recover.
-                    }
-                }
-            };
-            // Armed before the thread exists, not after: the workers reference this frame's locals, so every exit from
-            // this function has to join the launcher -- including the one where the thread is created and then something
-            // throws. Arming afterwards left that throw with a joinable member the guard never saw, which is a
-            // std::terminate at the next block's assignment to it, with the workers already reading frame locals that
-            // unwound. Armed first it costs nothing: `prewarm_launcher_` is not joinable until the line below makes it
-            // so, and the guard's destructor returns early on exactly that.
-            launcher_guard.t = &prewarm_launcher_;
-            launcher_guard.cancel = &spec_cancel;
-            launcher_guard.queue = &warm_queue;
-            t_launch0 = clock::now();
-            prewarm_launcher_ = std::thread([this, W, helpers, worker] {
-                leave_engine_cpu(cfg_.engine_cpu, cfg_.pool_cpus);  // not the engine's pin
-                pool_threads_->parallel_for(W + helpers, worker);
-            });
-            t_launch1 = clock::now();
-            // Released when every worker has run (the old barrier), or when
-            // enough of the speculated transactions have, or at the cap: the
-            // slowest worker's chain no longer sets the start of the serial
-            // pass, which goes on behind the stragglers. With the race the
-            // cap alone bounds the wait (--exec-start-cap-ms, 4 ms when it is
-            // unset -- the workers' first wave is worth a little of it, no
-            // more): past it the serial pass takes what has published as it
-            // goes and executes what no worker has begun.
-            const uint32_t race_cap_ms = spec_race && cfg_.exec_start_cap_ms == 0 ? 4u : cfg_.exec_start_cap_ms;
-            const size_t need = cfg_.exec_start_frac >= 1.0
-                                    ? spec_total
-                                    : static_cast<size_t>(cfg_.exec_start_frac * static_cast<double>(spec_total) + 0.999);
-            while (!(reuse_table && (reuse_table->pipelined || (spec_race && ms_since(t_pre) >= race_cap_ms))) &&
-                   exec_done.load() < spawned &&
-                   spec_tx_done.load(std::memory_order_relaxed) < need &&
-                   (cfg_.exec_start_cap_ms == 0 || ms_since(t_pre) < cfg_.exec_start_cap_ms)) {
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
-            }
-            // The barrier opened: the workers it was waiting for are done publishing, so the warming that was held back to
-            // leave the drive to them goes back to the full width -- above the stamp, so that the wait this measures is
-            // not charged with waking the warmers (set_cap() notifies them; none of this is what prewarm_ms is for). The
-            // arm that never narrowed has nothing to hand back, and taking the queue's mutex to say so would be the
-            // control's cost that the treatment does not pay.
-            if (warm_barrier) warm_queue->set_cap(0);
-            out.prewarm_ms = ms_since(t_pre);
-            {
-                const size_t done_now = spec_tx_done.load(std::memory_order_relaxed);
-                out.spec_left = exec_done.load() < spawned && done_now < spec_total ? spec_total - done_now : 0;
-            }
+            // The pass: the block's sender chains, the workers set on the pool by the launcher thread, and
+            // the barrier wait -- released when every worker has run, or at the cap (the race).
+            sp.launch(*spec_lim, t_pre);
         }
-        if (out.prewarm_ms == 0) out.prewarm_ms = ms_since(t_pre);
         // The speculative read set's trie paths are prefetched while the real
         // execution runs; the fold's own prefetch below then only has the
         // difference left to pull.
         const uint64_t mf_run = faults.sample();
         const auto t_run = clock::now();
         {
-            const bool launched = t_launch1 != clock::time_point{};
+            const bool launched = sp.t_launch1 != clock::time_point{};
             out.us.prewarm = us_between(t_pre, t_run);
-            out.us.spec_setup = us_between(t_pre, launched ? t_launch0 : t_run);
-            out.us.launch = launched ? us_between(t_launch0, t_launch1) : uint32_t{0};
-            out.us.spec_wait = launched ? us_between(t_launch1, t_run) : uint32_t{0};
+            out.us.spec_setup = us_between(t_pre, launched ? sp.t_launch0 : t_run);
+            out.us.launch = launched ? us_between(sp.t_launch0, sp.t_launch1) : uint32_t{0};
+            out.us.spec_wait = launched ? us_between(sp.t_launch1, t_run) : uint32_t{0};
             out.majflt.spec = faults_between(mf_pre, mf_run);
         }
         for (const auto& a : cfg_.preload) {
@@ -2145,64 +695,54 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             reuse_table->ser.probe = &serial_backend_reads;
             reuse_table->ser.probe_ctx = &backend;
         }
-        // Re-speculation (respec.hpp): the transactions whose first capture the serial pass would find stale are run again,
-        // on threads of their own, against the state the earlier ones are predicted to leave, while the serial pass goes on
-        // through the ones before them. It needs every first capture (the workers have all run: exec_start_frac 1.0, no
-        // pipelined walk; with the race it plans on the ones that have published -- the runs it starts for the rest are
-        // wasted, never wrong) and general deltas. The sweep that predicts is on this thread, before the serial pass starts.
-        silkworm::RespecRun* respec = nullptr;
-        if (reuse_table && respec_this_block(cfg_, block.header.number)) {
-            const bool all_run = spawned > 0 && (spec_race || exec_done.load() >= spawned);
-            if (respec_pool_ && !reuse_table->pipelined && reuse_table->general_deltas && all_run) {
-                auto& run = held->respec.emplace(*reuse_table, block, cfg_.respec_chain, cfg_.respec_rounds >= 3);
-                reuse_table->round_two_limit = cfg_.respec_wait_limit_us;
-                reuse_table->round_two_budget = cfg_.respec_wait_budget_us;
-                run.plan();
-                respec = &run;
-                out.us.respec.mode = 1;
-                out.us.respec.chain = cfg_.respec_chain ? 1 : 0;
-                try {
-                    respec_launcher_ = std::thread([this, &run, &respec_cancel, &block, &anc_set, flat_reader] {
-                        leave_engine_cpu(cfg_.engine_cpu, cfg_.pool_cpus);  // not the engine's pin
-                        respec_pool_->parallel_for(respec_pool_->size(), [&](unsigned) {
-                            try {
-                                auto rt = db_.begin_read();  // the block's snapshot: no commit can land before this joins
-                                if (!rt) return;
-                                DbHostBackend be{db_, *rt};
-                                be.set_flat_cache(flat_reader);
-                                silkworm::RespecWorker worker{block, *cfg_.chain, be, run.map(), anc_set->hashes};
-                                run.work(worker, respec_cancel,
-                                         cfg_.respec_probe_for_test ? &cfg_.respec_probe_for_test : nullptr);
-                                // The third round (--respec-rounds 3) runs on these very threads, once the second has
-                                // drained them: the transactions whose second capture the twice-updated map says will
-                                // fail are run again against it, so that the serial pass can apply a third capture
-                                // where it would have executed the transaction.
-                                if (run.round3()) {
-                                    silkworm::RespecWorker worker3{block, *cfg_.chain, be, run.map3(), anc_set->hashes};
-                                    run.work3(worker3, respec_cancel);
-                                }
-                            } catch (...) {
-                                // Only a help: a thread that cannot run (no reader slot, no memory) leaves its transactions
-                                // to the others, and to the serial pass.
-                            }
-                        });
-                        run.finish();
-                    });
-                } catch (...) {
-                    run.finish();  // no thread: nothing will run what was queued, and the serial pass must not wait for it
+        // The receipts root and the logs bloom, computed off this thread
+        // (core/execution/defer.hpp): the serial pass posts them at its very
+        // end, and they run here on the pool's errand thread while the engine
+        // prefetches and folds -- ~0.5 ms of RLP and hashing that used to sit
+        // on the engine thread between the serial pass and the root check.
+        // finish_deferred() joins them and answers what they found; a guard
+        // joins on every other way out, before `held` (which owns the chain
+        // and its receipts) goes. Declared after `held` so that it dies
+        // first.
+        struct DeferredChecks final : silkworm::DeferredJobs {
+            ThreadPool& pool;
+            std::vector<ThreadPool::ErrandHandle> jobs;
+            explicit DeferredChecks(ThreadPool& p) : pool{p} {}
+            void post(std::function<void()> fn) override { jobs.push_back(pool.submit(std::move(fn))); }
+            void wait() noexcept override {
+                for (auto& j : jobs) {
+                    if (j != nullptr) j->wait();
                 }
-            } else {
-                out.us.respec.mode = 2;
+                jobs.clear();
             }
-        }
+        } deferred_checks{*pool_threads_};
+        chain.set_deferred(&deferred_checks);
+        // Joins the posted checks on every way out, and once explicitly where
+        // the answer depends on them: before the root check (the checks'
+        // order as execute_block ran them is kept -- a receipts-root failure
+        // is found before the state root's), and before a re-run resets what
+        // they read.
+        auto finish_deferred = [&chain, &deferred_checks]() noexcept {
+            if (const auto derr = chain.finish_deferred_checks(); derr != silkworm::ValidationResult::kOk) {
+                return derr;
+            }
+            deferred_checks.wait();
+            return silkworm::ValidationResult::kOk;
+        };
+        // Re-speculation (respec.hpp, SpecPass::respec_plan): the transactions whose first capture the serial pass
+        // would find stale are run again, on threads of their own, against the state the earlier ones are predicted
+        // to leave, while the serial pass goes on through the ones before them. It needs every first capture (the
+        // workers have all run; with the race it plans on the ones that have published -- the runs it starts for the
+        // rest are wasted, never wrong). The sweep that predicts is on this thread, before the serial pass starts --
+        // or, with --respec-early, it began during the barrier wait and only the rest of it runs there (plan_finish,
+        // respec.hpp), the second round's threads possibly having begun under it. Either way the serial pass starts
+        // with the whole plan made: a prediction is never late, and round two never waits for one.
+        silkworm::RespecRun* respec = sp.respec_plan();
         const auto err = chain.insert_block(block, /*check_state_root=*/false);
         // The serial pass is over: what the re-speculation has not run is of no use, and its threads must be gone before
         // anything they read (the table, the block, which a re-run moves) is touched again.
-        stop_respec();
+        sp.stop_respec();
         if (respec != nullptr) respec->finish();
-        // The serial pass has read what it needed. Whatever the readers still
-        // queue is duplicate IO now, running beside the launcher-join wait.
-        if (key_pf) key_pf->cancel();
         if (reuse_table) {
             const auto& rs = reuse_table->stats;
             out.reuse_used = true;
@@ -2211,7 +751,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.reuse_conflict = rs.conflict;
             out.reuse_mismatch = rs.mismatch;
             out.reuse_applied = rs.applied;
-            out.reuse_wait_ms = static_cast<uint32_t>(reuse_table->waited_us / 1000);
             out.us.spec_exec_missing = reuse_table->stats.missing;
             out.us.spec_await1_us =
                 static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_waited_us, UINT32_MAX));
@@ -2254,6 +793,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 r.fed = rs.r2_fed;
                 r.dead = respec->late() + respec->stale() + respec->invalid() + respec->left();
                 r.map_us = us(respec->map_ns());
+                r.early_txs = respec->early_txs();
+                r.early_us = us(respec->early_ns());
+                r.after_us = us(respec->after_ns());
                 r.wait_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->round_two_waited_us, UINT32_MAX));  // kept without the meter
                 r.check_us = us(reuse_table->ser[silkworm::SerialStats::kRespec].ns);                                // the meter's: 0 without it
                 if (respec->round3()) {
@@ -2275,15 +817,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 }
             }
         }
-        // --witness-overlap: the half of the witness that does not wait for the fold, started below once the serial pass is
-        // done and running beside the root check (bundle_assembler.hpp). Declared before the re-run, which must have its
-        // thread joined before the recorder is written again; every other exit joins it as the object goes.
-        std::optional<PendingWitness> overlap;
         // The block access list's row (Config::record_bal): built from the bal recorder's events and the witness
-        // recorder's accounts, encoded (SSZ, RLP) and hashed on a thread of its own, started with the overlap and for the
-        // same reason -- once the serial pass is done both recorders' account sets are complete, and the fold writes only
-        // the witness recorder's node map -- and joined where the overlap is, before the write set's reads can note into
-        // the recorder. Declared before the re-run, which joins it before the recorders are reset.
+        // recorder's accounts, encoded (SSZ, RLP) and hashed on a thread of its own, started here for the same reason
+        // the fold's parts are -- once the serial pass is done both recorders' account sets are complete, and the fold
+        // writes only the witness recorder's node map -- and joined after the check, before the write set's reads can
+        // note into the recorder. Declared before the re-run, which joins it before the recorders are reset.
         struct BalJob {
             std::thread thread;
             Bytes row;
@@ -2298,16 +836,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // block's: before any verdict, the block runs again from scratch
         // without reuse, and that run's answer is the answer.
         auto rerun_without_reuse = [&](const std::string& why) -> Outcome {
+            (void)finish_deferred();  // its jobs read the receipts, which the re-run refills
             bal_job.reset();  // its thread reads both recorders, which the re-run resets
-            overlap.reset();  // its thread reads the recorder and the block, which the re-run resets and moves
-            stop_respec();  // before the block moves: its threads read it
-            spec_cancel.store(true);  // this run's speculation is moot; the re-run speculates for itself
-            if (warm_queue) warm_queue->wake();  // threads waiting for paths stop too
-            if (prewarm_launcher_.joinable()) prewarm_launcher_.join();
-            if (key_pf) {
-                key_pf->cancel();
-                key_pf->join();
-            }
+            sp.stop_respec();  // before the block moves: its threads read it
+            sp.spec_cancel.store(true);  // this run's speculation is moot; the re-run speculates for itself
+            if (sp.warm_queue) sp.warm_queue->wake();  // threads waiting for paths stop too
+            sp.join_launcher();
             w->abort();  // one read transaction per thread; the re-run opens its own
             ancestor_cache_.clear();  // ...and reads its ancestors from the database, whoever cached them
             // Whatever the flat cache holds may be what went wrong, and a re-run that
@@ -2331,7 +865,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             again.reuse_conflict = out.reuse_conflict;
             again.reuse_mismatch = out.reuse_mismatch;
             again.reuse_applied = out.reuse_applied;
-            again.reuse_wait_ms = out.reuse_wait_ms;
             again.reuse_first_mismatch = out.reuse_first_mismatch;
             again.reuse_top_conflicts = out.reuse_top_conflicts;
             again.us.ser = out.us.ser;  // the serial pass that had the table, like the figures above
@@ -2348,6 +881,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // What the re-run line says besides the failure: that the cache was dropped for it.
         const std::string flat_note = flat_cache_.enabled() ? " (flat cache cleared)" : "";
         if (err != silkworm::ValidationResult::kOk) {
+            // The deferred receipts-root and bloom checks may still be
+            // running: they read only what they were given, but the re-run
+            // below resets and moves what else they touch, and the exit must
+            // not leave them reading it. Joined here, before anything moves.
+            (void)finish_deferred();
             if ((reuse_table && reuse_table->stats.applied > 0) || flat_served()) {
                 // Assigned, not returned: every exit returns `out` itself, so the
                 // guards that finish its timings on the way out write into the
@@ -2367,7 +905,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             return out;  // the write txn rolls back on destruction
         }
 
-        out.exec_ms = ms_since(t_run);
         out.us.exec = us_since(t_run);
         {
             const auto& rs = backend.read_stats();
@@ -2377,9 +914,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.flat_main_acc_hits = rs.account_hits;
             out.flat_main_slot_hits = rs.slot_hits;
             out.flat_main_code_hits = rs.code_hits;
-            out.db_account_ms = static_cast<uint32_t>(rs.account_ns / 1000000);
-            out.db_slot_ms = static_cast<uint32_t>(rs.slot_ns / 1000000);
-            out.db_code_ms = static_cast<uint32_t>(rs.code_ns / 1000000);
             out.us.db_account = static_cast<uint32_t>(rs.account_ns / 1000);
             out.us.db_slot = static_cast<uint32_t>(rs.slot_ns / 1000);
             out.us.db_code = static_cast<uint32_t>(rs.code_ns / 1000);
@@ -2388,18 +922,16 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         const evmc_revision rev =
             cfg_.chain->revision(block.header.number, block.header.timestamp);
 
-        // The serial pass is done, so the recorder's accounts, slots and codes are complete: what the witness's first half
-        // reads (the code store, the pre-state, the ancestors, the two RLPs). The prefetch and the fold that follow only
-        // read the first of them and note trie nodes into a map of the recorder's of its own. So that half starts now, on a
-        // thread of its own, and the fold has only the node store and the envelope left to wait for.
-        const bool overlap_on = ab_mode_on(cfg_.witness_overlap, block.header.number, kWitnessOverlapBit) &&
-                                cfg_.emit_witness && !recorder_.over_budget();
-        if (overlap_on) {
-            overlap.emplace(recorder_, ancestors, cfg_.network, [this, &block](Bytes& genesis_rlp, Bytes& block_rlp) {
-                silkworm::rlp::encode(genesis_rlp, cfg_.genesis);
-                silkworm::rlp::encode(block_rlp, block);
-            });
-        }
+        // --root-writes-only: with the witness deferred, the reply needs only the root,
+        // so the prefetch and the fold before it walk the written keys' paths only and
+        // the fold notes no nodes. What the witness needs -- the read-only proof walks
+        // and the node notes -- runs after the reply, on the commit thread, in a second
+        // check (finish_root_writes_only below); so do the write set, its undo journal
+        // and the body RLP, which the root does not need either. Nothing between here
+        // and the fold can change any of the three conditions: the recorder's node
+        // notes are what over_budget reads, and with the flag on the fold makes none.
+        const bool root_writes_only = cfg_.root_writes_only && cfg_.witness_defer && cfg_.emit_witness &&
+                                      !recorder_.over_budget();
         if (cfg_.record_bal) {
             bal_job.emplace();
             auto work = [this, job = &*bal_job] {
@@ -2416,7 +948,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             };
             try {
                 bal_job->thread = std::thread([this, work] {
-                    leave_engine_cpu(cfg_.engine_cpu, cfg_.pool_cpus);  // not the engine's pin: beside the fold, not on its core
+                    leave_engine_cpu(cfg_.engine_cpu);  // not the engine's pin: beside the fold, not on its core
                     work();
                 });
             } catch (...) {
@@ -2431,44 +963,32 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         const uint64_t mf_pf = faults.sample();
         const auto t_pf = clock::now();
         out.majflt.serial = faults_between(mf_run, mf_pf);
-        if (prewarm_launcher_.joinable()) prewarm_launcher_.join();
-        if (key_pf) {
-            // The serial pass has run, so the flat state it needed has been read:
-            // stop the readers, and wait only for the read each has in hand.
-            const auto t_kj = clock::now();
-            key_pf->cancel();
-            key_pf->join();
-            out.key_prefetch_join_ms = ms_since(t_kj);
-            out.key_prefetched = key_pf->keys();
-            out.key_prefetch_positions = key_pf->positions();
-        }
+        sp.join_launcher();
         out.prewarm_keys = spec_jobs.size();  // after the join: workers append under jobs_mu
         {
             // The speculative warming's figures. Each thread wrote its own slot and has been joined.
-            const auto sm = prefetch::summarize(warm_slots, t_launch0);
+            const auto sm = prefetch::summarize(sp.warm_slots, sp.t_launch0);
             auto& u = out.us;
             u.warm_jobs = static_cast<uint32_t>(std::min<size_t>(spec_jobs.size(), UINT32_MAX));
             u.warm_distinct = static_cast<uint32_t>(
-                std::min<size_t>(shared_warm ? warm_queue->distinct() : warm_seen_off.size(), UINT32_MAX));
+                std::min<size_t>(sp.shared_warm ? warm_queue->distinct() : 0, UINT32_MAX));
             u.warm_done = sm.done;
             u.warm_threads = sm.threads;
             u.warm_max = sm.max_us;
             u.warm_mean = sm.mean_us;
             u.warm_span = sm.span_us;
             u.warm_tail = sm.tail_us;
-            u.warm_mode = shared_warm ? 1u : 0u;
-            u.warm_width = shared_warm ? cfg_.warm_width : 0u;
-            u.warm_barrier = warm_barrier_limit;  // 0 unless a queue ran, and then what it held the drain to
-            u.warm_peak = warm_peak.load();
+            u.warm_width = sp.shared_warm ? cfg_.warm_width : 0u;
+            u.warm_peak = sp.warm_peak.load();
         }
-        if (t_launch1 != clock::time_point{}) {
-            // The pass's schedule and how it went (Micros::spec_*). Each worker wrote its own slot and has been joined; the
+        if (sp.t_launch1 != clock::time_point{}) {
+            // The pass and how it went (Micros::spec_*). Each worker wrote its own slot and has been joined; the
             // chains' flags are read once the last of them has stopped claiming.
             std::chrono::nanoseconds busy{};
             std::chrono::nanoseconds straggler{};
             uint64_t max_tx_gas = 0;
             clock::time_point last{};
-            for (const SpecSlot& sl : spec_slots) {
+            for (const SpecSlot& sl : sp.spec_slots) {
                 busy += sl.busy;
                 if (sl.busy > straggler) straggler = sl.busy;
                 if (sl.txs > 0 && sl.end > last) last = sl.end;
@@ -2480,75 +1000,127 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 return saturate(static_cast<uint64_t>(ns / std::chrono::milliseconds{1}));
             };
             auto& u = out.us;
-            u.spec_sched = by_chains ? 1u : 0u;
             u.spec_chains = saturate(spec_chains->chains());
             u.spec_busy_ms = ms(busy);
-            u.spec_last_ms = last == clock::time_point{} ? 0u : ms(last - t_launch1);
-            u.spec_left_out = saturate(by_chains ? spec_chains->left_out_chains() : spec_left_out);
+            u.spec_last_ms = last == clock::time_point{} ? 0u : ms(last - sp.t_launch1);
+            u.spec_left_out = saturate(spec_chains->left_out_chains());
             u.spec_max_chain_txs = saturate(spec_chains->max_chain_txs());
             u.spec_max_chain_gas = saturate(spec_chains->max_chain_gas());
             u.spec_max_tx_gas = saturate(max_tx_gas);
             u.spec_straggler_ms = ms(straggler);
-            u.spec_last_index = saturate(spec_last_index.load(std::memory_order_relaxed));
+            u.spec_last_index = saturate(sp.spec_last_index.load(std::memory_order_relaxed));
             auto since_launch = [&](const std::atomic<int64_t>& ns) -> uint32_t {
                 const int64_t v = ns.load(std::memory_order_relaxed);
-                const int64_t t1 = t_launch1.time_since_epoch().count();
+                const int64_t t1 = sp.t_launch1.time_since_epoch().count();
                 return v == 0 || v <= t1 ? 0u : saturate(static_cast<uint64_t>((v - t1) / 1000));
             };
-            u.spec_t50_us = since_launch(spec_t50_ns);
-            u.spec_t90_us = since_launch(spec_t90_ns);
+            u.spec_t50_us = since_launch(sp.spec_t50_ns);
+            u.spec_t90_us = since_launch(sp.spec_t90_ns);
         }
-        out.prefetched += spec_warmed.load();
-        const auto t_pfj = clock::now();  // the workers and the key readers are done
+        out.prefetched += sp.spec_warmed.load();
+        const auto t_pfj = clock::now();  // the speculative workers are done
         auto t_pfw = t_pfj;               // the job list is built
         if (cfg_.prefetch_threads > 1) {
-            std::vector<prefetch::PathJob> jobs;
-            jobs.reserve(recorder_.accounts().size() * 2);
+            // The keys themselves, raw: a keccak per account and slot (~0.5 ms
+            // of serial hashing for a mainnet block) used to run here, before
+            // the warming could start. The warming threads hash their own
+            // jobs -- each address once per thread-chunk, in the chunk-local
+            // memo below -- and the engine thread only lists the raw keys.
+            struct RawJob {
+                evmc::address addr;
+                bool is_slot{false};
+                evmc::bytes32 slot{};
+            };
+            std::vector<RawJob> raw;
             // The paths the shared warming walked are in the node cache already; skip them only if it walked all it
             // was given (a cancelled or cut drain leaves some unwalked, and which ones is not recorded).
             const prefetch::WarmQueue* const warmed =
-                cfg_.prefetch_skip_warmed && shared_warm && warm_queue && out.us.warm_done >= out.us.warm_distinct
+                cfg_.prefetch_skip_warmed && sp.shared_warm && warm_queue && out.us.warm_done >= out.us.warm_distinct
                     ? &*warm_queue
                     : nullptr;
-            uint32_t skipped = 0;
-            auto add = [&](const evmc::bytes32& owner, const evmc::bytes32& key) {
-                const prefetch::PathJob j{owner, key};
-                if (warmed != nullptr && warmed->published(j)) {
-                    ++skipped;
-                    return;
+            if (root_writes_only) {
+                // The fold ahead reads only the written keys' paths (the read-only
+                // proofs are the after-reply check's), so the prefetch warms those
+                // and only those: the keys in the change journal, an account for
+                // each changed one and a slot for each of its changed slots.
+                const auto& changed = state.changed_storage_journal();
+                const auto& changed_addrs = state.changed_addresses_journal();
+                size_t n = 0;
+                for (const auto& addr : changed_addrs) {
+                    n += 1;
+                    if (const auto js = changed.find(addr); js != changed.end()) n += js->second.size();
                 }
-                jobs.push_back(j);
-            };
-            for (const auto& [addr, rec] : recorder_.accounts()) {
-                const auto owner = std::bit_cast<evmc::bytes32>(
-                    ::silkworm::keccak256(ByteView{addr.bytes, 20}));
-                add(evmc::bytes32{}, owner);
-                for (const auto& [slot, pre] : rec.slots) {
-                    add(owner, std::bit_cast<evmc::bytes32>(::silkworm::keccak256(ByteView{slot.bytes, 32})));
+                raw.reserve(n);
+                for (const auto& addr : changed_addrs) {
+                    raw.push_back(RawJob{addr, false, {}});
+                    if (const auto js = changed.find(addr); js != changed.end()) {
+                        for (const auto& slot : js->second) {
+                            raw.push_back(RawJob{addr, true, slot});
+                        }
+                    }
+                }
+            } else {
+                const auto& accounts = recorder_.accounts();
+                size_t n = 0;
+                for (const auto& [addr, rec] : accounts) n += 1 + rec.slots.size();
+                raw.reserve(n);
+                for (const auto& [addr, rec] : accounts) {
+                    raw.push_back(RawJob{addr, false, {}});
+                    for (const auto& [slot, pre] : rec.slots) {
+                        (void)pre;
+                        raw.push_back(RawJob{addr, true, slot});
+                    }
                 }
             }
-            out.us.pf_skip = skipped;
             t_pfw = clock::now();
-            if (!jobs.empty()) {
+            if (!raw.empty()) {
                 std::atomic<size_t> next{0}, positions{0};
+                std::atomic<uint32_t> skipped{0};
                 const unsigned nt = std::min<unsigned>(pool_threads_->size(), cfg_.prefetch_threads);
                 pool_threads_->parallel_for(nt, [&](unsigned) {
                     auto rt = db_.begin_read();
                     if (!rt) return;
                     size_t mine = 0;
+                    uint32_t mine_skipped = 0;
+                    // The address this thread hashed last, and its hash: the
+                    // raw jobs of one account are adjacent, so a chunk of 64
+                    // asks for it a few times before the next account comes.
+                    // The all-zero address has a hash of its own, and the
+                    // memo starts empty -- a flag says whether last_addr is
+                    // one the thread has hashed.
+                    evmc::address last_addr{};
+                    evmc::bytes32 last_owner{};
+                    bool have_last{false};
+                    auto owner_of = [&](const evmc::address& a) {
+                        if (have_last && a == last_addr) return last_owner;
+                        last_addr = a;
+                        have_last = true;
+                        last_owner = std::bit_cast<evmc::bytes32>(::silkworm::keccak256(ByteView{a.bytes, 20}));
+                        return last_owner;
+                    };
                     for (;;) {
                         const size_t i = next.fetch_add(64);
-                        if (i >= jobs.size()) break;
-                        for (size_t j = i; j < std::min(i + 64, jobs.size()); ++j) {
-                            mine += prefetch::warm_path(db_, *rt, jobs[j].first, jobs[j].second, nullptr, &node_cache, shared);
+                        if (i >= raw.size()) break;
+                        for (size_t j = i; j < std::min(i + 64, raw.size()); ++j) {
+                            const RawJob& r = raw[j];
+                            const evmc::bytes32 key =
+                                r.is_slot ? std::bit_cast<evmc::bytes32>(::silkworm::keccak256(ByteView{r.slot.bytes, 32}))
+                                          : owner_of(r.addr);
+                            const prefetch::PathJob j2{r.is_slot ? owner_of(r.addr) : evmc::bytes32{}, key};
+                            if (warmed != nullptr && warmed->published(j2)) {
+                                ++mine_skipped;
+                                continue;
+                            }
+                            mine += prefetch::warm_path(db_, *rt, j2.first, j2.second, nullptr, &node_cache, sp.shared);
                         }
                     }
                     positions.fetch_add(mine);
+                    if (mine_skipped != 0) skipped.fetch_add(mine_skipped, std::memory_order_relaxed);
                 });
                 out.prefetched += positions.load();
+                out.us.pf_skip = skipped.load();
             }
         }
-        out.prefetch_ms = ms_since(t_pf);
         {
             const auto t_pfe = clock::now();
             out.us.prefetch = us_between(t_pf, t_pfe);
@@ -2564,7 +1136,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         const auto t_merge = clock::now();
         backend.set_node_cache(&node_cache);
         out.node_cache_size = node_cache.size();
-        out.cache_merge_ms = ms_since(t_merge);
         out.us.cache_merge = us_since(t_merge);
         const auto t_root = clock::now();
 
@@ -2592,12 +1163,36 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             no_reuse_once_ ? 0u : std::min(parallel_folds_setting().load(), pool_threads_->size());
         ::silkworm::cmd::state_transition::ParallelFolds folds_cfg;
         // --parallel-account-fold: the account trie's fold on the same workers (dev/parallel_folds.hpp).
-        const bool acct_fold_on = ab_mode_on(cfg_.parallel_account_fold, block.header.number, kParallelAccountFoldBit);
+        const bool acct_fold_on = cfg_.parallel_account_fold;
         if (fold_threads > 0) {
             folds_cfg = make_parallel_folds(*pool_threads_, db_, node_cache, recorder_, fold_threads,
                                             fold_cache_hits, fold_cache_misses);
             folds_cfg.account_fold = acct_fold_on;
             folds_cfg.account_min_updates = cfg_.account_fold_min_updates;
+            // --root-writes-only: the workers copy no nodes and the merge replays none;
+            // the witness gets them from the after-reply check.
+            folds_cfg.notes = !root_writes_only;
+        }
+
+        // The receipts root and the logs bloom, computed beside the prefetch
+        // (above), are joined before the fold, so that their answer -- the
+        // same error the serial pass would have returned -- is decided before
+        // the state root's check runs, as the checks are ordered, and before
+        // the reply. A failure here takes the path the insert_block error
+        // took above, on the same terms.
+        if (const auto derr = finish_deferred(); derr != silkworm::ValidationResult::kOk) {
+            if ((reuse_table && reuse_table->stats.applied > 0) || flat_served()) {
+                out = rerun_without_reuse(std::string{magic_enum::enum_name(derr)} + flat_note);
+                return out;
+            }
+            if (anc_how == AncestorCache::How::kHit && !no_reuse_once_) {
+                out = rerun_without_reuse(std::string{"ancestors: "} + std::string{magic_enum::enum_name(derr)});
+                return out;
+            }
+            out.status = Outcome::Status::kInvalid;
+            out.latest_valid_hash = head_.hash;
+            out.validation_error = std::string{magic_enum::enum_name(derr)};
+            return out;
         }
 
         auto& rc = held->rc.emplace(state);
@@ -2606,22 +1201,58 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // collect_write_set reads the change journal and must run after the
         // check, which is what computes the storage roots (§8.3).
         rc.retain_journal(true);
+        if (root_writes_only) {
+            // The fold's node reads do not feed the witness: they are made again,
+            // with the proofs, after the reply. The workers' own note switch is
+            // folds_cfg.notes above. The cached leaf RLPs are taken too: the check
+            // stamps them with the post-block encoding when it ends, and the
+            // after-reply check must see the pre-block leaves this one saw.
+            rc.set_writes_only(true);
+            state.note_nodes(false);
+            state.snapshot_acc_rlp();
+        }
+        const auto ns_fold0 = state.node_source_stats();
         const auto res = rc.check(block.header, rev);
-        // The check is the window the witness's first half was started for: from here the write set's reads (a key the block
-        // never read is noted into the recorder the first time it is) must not meet a thread that reads the recorder, and a
-        // block that is not valid never needs the half at all. Joined; what it built waits for finish().
-        if (overlap) overlap->wait();
+        if (root_writes_only) {
+            // What the pre-reply fold read: position-served node reads, the
+            // workers' included -- the count out.node_path_hits would have been.
+            const auto& ns = state.node_source_stats();
+            out.us.rwo = 1;
+            out.us.rwo_nodes_before = static_cast<uint32_t>(
+                std::min<uint64_t>((ns.path_hits - ns_fold0.path_hits) + res.folds.path_hits, UINT32_MAX));
+        }
+        // The same reads and counters the VALID line has always carried, read before
+        // the after-reply check runs (with the flag on it is the only check whose
+        // figures this line keeps: the later one's go to the next block's).
+        out.path_checks = res.path_checks;
+        out.path_bad = res.path_walk_bad;
+        out.consumed_drift = res.path_consumed_drift;
+        {
+            const auto& ns = state.node_source_stats();
+            out.node_path_hits = ns.path_hits + res.folds.path_hits;
+            out.node_hash_fallbacks = ns.hash_fallbacks;
+            out.node_path_bad = ns.path_hash_bad;
+        }
+        {
+            const auto& ta = backend.trie_agreement();
+            out.acc_trie_agree = ta.agree + ta.absent_agree;
+            out.acc_trie_disagree = ta.value_disagree + ta.presence_disagree;
+            out.acc_trie_unresolved = ta.missing_node + ta.malformed;
+        }
+        // The check is over: from here the write set's reads (a key the block
+        // never read is noted into the recorder the first time it is) must not meet a thread that reads the recorder.
         if (bal_job) bal_job->join();
         out.missing_nodes = res.missing_nodes;
         out.missing_node_hashes = state.missing_node_hashes();
         out.state_root = res.computed_root;
 
-        if (res.ok && cfg_.reuse_fallback_every > 0 && !no_reuse_once_ &&
-            block.header.number % cfg_.reuse_fallback_every == 0 &&
+        const TestHooks* const th = cfg_.test_hooks;
+        if (res.ok && th && th->reuse_fallback_every > 0 && !no_reuse_once_ &&
+            block.header.number % th->reuse_fallback_every == 0 &&
             ((reuse_table && reuse_table->stats.applied > 0) || shared_nodes_.enabled() ||
              flat_cache_.enabled() || res.folds.parallel > 0 || res.folds.acct_parts > 0)) {
             if (shared_nodes_.enabled()) shared_nodes_.invalidate();
-            out = rerun_without_reuse("forced by --reuse-fallback-every (test)");
+            out = rerun_without_reuse("forced by the test hook reuse_fallback_every");
             return out;
         }
         if (!res.ok) {
@@ -2712,11 +1343,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             return out;
         }
 
-        out.root_ms = ms_since(t_root);
         out.us.root = us_since(t_root);
         out.majflt.fold = faults_between(mf_prefetch_end, faults.sample());
-        out.root_storage_ms = res.storage_ms;
-        out.root_account_ms = res.account_ms;
         // 0: off for this block; 1: the account fold ran on the workers; 2: on, and it ran here (a block too small, a
         // deleted account, a root that is not a branch, no --parallel-folds, or a part that failed); 3: on, and the root the
         // workers gave was not the block's own, so the serial fold ran: the split was wrong about a block that is valid,
@@ -2729,74 +1357,68 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         out.us.acct_fold_parts = res.folds.acct_parts;
         out.node_cache_hits = backend.node_cache_hits() + fold_cache_hits.load();
         out.node_cache_misses = backend.node_cache_misses() + fold_cache_misses.load();
-        const auto t_ws = clock::now();
-        auto ws = collect_write_set(state, sink_, rc.computed_storage_roots(), block.header, rev);
-        out.nodes_put = ws.nodes_put.size();
-        out.nodes_unlinked = ws.nodes_unlink.size();
         out.node_positions = sink_.distinct_positions();
-        out.path_checks = res.path_checks;
-        out.path_bad = res.path_walk_bad;
-        out.consumed_drift = res.path_consumed_drift;
-        {
-            const auto& ns = state.node_source_stats();
-            out.node_path_hits = ns.path_hits + res.folds.path_hits;
-            out.node_hash_fallbacks = ns.hash_fallbacks;
-            out.node_path_bad = ns.path_hash_bad;
-        }
-        {
-            const auto& ta = backend.trie_agreement();
-            out.acc_trie_agree = ta.agree + ta.absent_agree;
-            out.acc_trie_disagree = ta.value_disagree + ta.presence_disagree;
-            out.acc_trie_unresolved = ta.missing_node + ta.malformed;
-        }
-        out.writeset_ms = ms_since(t_ws);
-        out.us.writeset = us_since(t_ws);
-        const auto t_undo = clock::now();
-        ws.undo = project_undo(recorder_, ws);
-        out.undo_ms = ms_since(t_undo);
-        out.us.undo = us_since(t_undo);
-        if (cfg_.record_bal) {
-            // The row the helper built beside the fold, stored with the block (HostDb `bal`).
-            if (bal_job) {
-                bal_job->join();
-                ws.bal = std::move(bal_job->row);
-                out.us.bal = bal_job->us;
-                bal_job.reset();
+        const auto t_ws = clock::now();
+        BlockWriteSet ws{};
+        Bytes deferred_bal_row;  // --root-writes-only: the row the helper built, into the write set after the reply
+        if (root_writes_only) {
+            // The write set needs no part of the root: it is collected on the commit
+            // thread, beside the fold that gives the witness its notes, together with
+            // its undo journal and the body RLP. The row the access list's helper
+            // built goes with it; the journal it reads is kept by rc until then.
+            if (cfg_.record_bal) {
+                if (bal_job) {
+                    bal_job->join();
+                    deferred_bal_row = std::move(bal_job->row);
+                    out.us.bal = bal_job->us;
+                    bal_job.reset();
+                }
+                bal_recorder_.reset();  // lets go of the state and the block
             }
-            bal_recorder_.reset();  // lets go of the state and the block
+        } else {
+            ws = collect_write_set(state, sink_, rc.computed_storage_roots(), block.header, rev);
+            out.nodes_put = ws.nodes_put.size();
+            out.nodes_unlinked = ws.nodes_unlink.size();
+            out.us.writeset = us_since(t_ws);
+            const auto t_undo = clock::now();
+            ws.undo = project_undo(recorder_, ws);
+            out.us.undo = us_since(t_undo);
+            if (cfg_.record_bal) {
+                // The row the helper built beside the fold, stored with the block (HostDb `bal`).
+                if (bal_job) {
+                    bal_job->join();
+                    ws.bal = std::move(bal_job->row);
+                    out.us.bal = bal_job->us;
+                    bal_job.reset();
+                }
+                bal_recorder_.reset();  // lets go of the state and the block
+            }
+            const auto t_body = clock::now();
+            silkworm::rlp::encode(ws.body_rlp, static_cast<const silkworm::BlockBody&>(block));
+            out.us.body = us_since(t_body);
         }
-        const auto t_body = clock::now();
-        silkworm::rlp::encode(ws.body_rlp, static_cast<const silkworm::BlockBody&>(block));
-        out.body_ms = ms_since(t_body);
-        out.us.body = us_since(t_body);
         const uint64_t mf_wit = faults.sample();
         const auto t_wit = clock::now();
 
         Bytes wit;  // staged once the block is valid; without a store it rides ws
         auto t_asm = t_wit;  // the assembler starts once the genesis and the block are encoded
-        // --witness-defer: the commit thread assembles it after the reply, from the block's RLP made here.
-        const bool defer_witness = cfg_.witness_defer && !overlap && cfg_.emit_witness && !recorder_.over_budget();
+        // --witness-defer: the commit thread assembles it after the reply, from the block's RLP made here. With
+        // --root-writes-only the same thread runs the after-reply check first and collects the write set, so it takes
+        // the block itself and encodes both RLPs there; none of that is on the reply's path.
+        const bool defer_witness = root_writes_only ||
+                                   (cfg_.witness_defer && cfg_.emit_witness && !recorder_.over_budget());
         Bytes deferred_block_rlp;
         if (defer_witness) {
-            silkworm::rlp::encode(deferred_block_rlp, block);
+            if (!root_writes_only) silkworm::rlp::encode(deferred_block_rlp, block);
             out.us.wit_defer = 1;
         } else if (cfg_.emit_witness && !recorder_.over_budget()) {
             Bytes genesis_rlp;
             Bytes block_rlp;
-            if (!overlap) {  // with the overlap the helper has encoded them, beside the fold
-                silkworm::rlp::encode(genesis_rlp, cfg_.genesis);
-                silkworm::rlp::encode(block_rlp, block);
-            }
+            silkworm::rlp::encode(genesis_rlp, cfg_.genesis);
+            silkworm::rlp::encode(block_rlp, block);
             t_asm = clock::now();
-            auto built = overlap ? overlap->finish()
-                                 : assemble_from_recorder(recorder_, ByteView{block_rlp},
-                                                          ByteView{genesis_rlp}, ancestors, cfg_.network);
-            if (overlap) {
-                // 0: off for this block; 1: the first half ran on a helper beside the fold and went into the witness; 2: on, and it
-                // was built here (no thread could be made, or the recorder's read set had grown since the helper began).
-                out.us.wit_overlap_mode = overlap->used() ? 1u : 2u;
-                out.us.wit_overlap_us = overlap->overlap_us();
-            }
+            auto built = assemble_from_recorder(recorder_, ByteView{block_rlp},
+                                                ByteView{genesis_rlp}, ancestors, cfg_.network);
             // A test-only fault takes the path a real code-identity mismatch takes, so the
             // fallback is exercised end to end (the corrupted witness itself is what
             // bundle_assembler_test.cpp drives into the check).
@@ -2854,11 +1476,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 out.internal = code_fault ? Error::kWitnessCodeMismatch : built.error();
                 return out;
             }
-        } else {
-            overlap.reset();  // the nodes took the recorder over its budget: no witness, and its first half is not wanted
         }
 
-        out.witness_ms = ms_since(t_wit);
         {
             const auto t_wit_end = clock::now();
             out.us.witness = us_between(t_wit, t_wit_end);
@@ -2868,12 +1487,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         out.majflt.witness = faults_between(mf_wit, faults.sample());
         if (!defer_witness) {  // deferred: the commit thread's assembly is reported on the next block's line
             const auto& at = last_assembly_timing();
-            out.wit_codes_ms = at.codes_ms;
-            out.wit_blob_ms = at.blob_ms;
-            out.wit_nodes_ms = at.nodes_ms;
-            out.wit_rest_ms = at.rest_ms;
-            // The assembler's phases in microseconds, the same reading's finer
-            // half (bundle_assembler.hpp AssemblyTiming): the node store, the
+            // The assembler's phases in microseconds (bundle_assembler.hpp
+            // AssemblyTiming): the node store, the
             // helper's side (code store, pre-state, ancestors), the wait on it,
             // and the envelope. Log-only: four integer copies.
             out.us.wit_nodes_us = at.nodes_us;
@@ -2882,11 +1497,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.us.wit_tail_us = at.tail_us;
         }
         const auto t_tail = clock::now();
-        out.commit_ms = last_commit_ms_.load();
         // The same way: sync() joined the last commit, so this is the report of the block it landed.
         if (cfg_.coalesce_meter) out.coalesce = coalesce_.report();
-        // And its phases, which is how the witness write that follows that report -- the one the
-        // figure above stops short of -- reaches the line at all.
+        // And its phases, which is how the witness write that follows the commit's own figures --
+        // the time the figures stop short of -- reaches the line at all.
         read_commit_phases(out.us);
         w->abort();  // the snapshot is no longer needed; free the reader slot
         const auto t_released = clock::now();
@@ -2959,35 +1573,167 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             }
         } staged_guard{*this, number, staged};
 
+        // --root-writes-only: what the reply no longer waits for, run by whichever thread commits the block (the
+        // commit thread when there is one), before the deferred witness. The second check is today's full fold --
+        // every update, the read-only proof walks included, node notes on -- run for the notes it makes: its root is
+        // the one the reply gave (a disagreement is logged loudly and counted on the next line: a read-only pre-value
+        // the flat state got wrong, caught late -- the trade the flag accepts). The write set, its undo journal and
+        // the body RLP need no part of the root and are collected here too. `h` is the block's BlockHeld: the fold
+        // reads its state, its node cache and the write set's sink; the caller keeps it alive until this returns.
+        auto late_work = [this](BlockHeld& h, Block& blk, evmc_revision rev2,
+                                Bytes bal_row) -> BlockWriteSet {
+            auto& state2 = *h.state;
+            auto& rc2 = *h.rc;
+            const auto t_fold = std::chrono::steady_clock::now();
+            uint32_t nodes_after = 0, wit_nodes = 0;
+            {
+                std::atomic<size_t> late_hits{0}, late_misses{0};
+                // The engine thread's read snapshot was released before the reply; the fold reads the parent's trie
+                // through a transaction of its own, which sees the same state -- this block's commit starts below, and
+                // no other block can land meanwhile (the next execute() syncs this thread first). The node cache is
+                // the block's, shared read-only from here on.
+                auto fb = PoolFoldBackend::open(db_, h.node_cache, late_hits, late_misses);
+                if (fb) {
+                    const auto ns0 = state2.node_source_stats();
+                    // The first check stamped the cached leaf RLPs with the post-block
+                    // encoding when it ended; the pre-block leaves it walked with come
+                    // back for this one (its updates' initial values point into them).
+                    state2.restore_acc_rlp();
+                    state2.note_nodes(true);
+                    state2.attach_host(*fb, recorder_);
+                    rc2.set_node_sink(nullptr);       // the write set's rows are the pre-reply fold's
+                    rc2.set_parallel_folds(nullptr);  // serial: nothing on this thread waits for a worker
+                    rc2.set_writes_only(false);
+                    const auto res2 = rc2.check(blk.header, rev2);
+                    state2.note_nodes(false);  // nothing reads through the state after this; keep the switch as it was
+                    state2.attach_host(*h.backend, recorder_);  // the fresh backend's transaction ends with it below
+                    const auto& ns = state2.node_source_stats();
+                    nodes_after = static_cast<uint32_t>(std::min<uint64_t>(ns.path_hits - ns0.path_hits, UINT32_MAX));
+                    wit_nodes = static_cast<uint32_t>(std::min<size_t>(recorder_.node_count(), UINT32_MAX));
+                    if (!res2.ok) {
+                        sys_println(std::string{"{\"root_writes_only_late\":{\"block\":"} +
+                                    std::to_string(blk.header.number) +
+                                    ",\"why\":\"state root\",\"missing_nodes\":" + std::to_string(res2.missing_nodes) +
+                                    ",\"computed\":\"0x" + silkworm::to_hex(ByteView{res2.computed_root.bytes, 32}) +
+                                    "\",\"expected\":\"0x" +
+                                    silkworm::to_hex(ByteView{blk.header.state_root.bytes, 32}) + "\"}}");
+                        last_rwo_.root_bad.store(1, std::memory_order_relaxed);
+                    }
+                } else {
+                    // No reader slot for the fold: the witness would carry no node notes and cannot be assembled.
+                    // The deferred assembly says so on its own line (wit_deferred_failed); the write set below is
+                    // still the pre-reply fold's.
+                    sys_println(std::string{"{\"root_writes_only_late\":{\"block\":"} +
+                                std::to_string(blk.header.number) + ",\"why\":\"no_backend\"}}");
+                    last_rwo_.root_bad.store(1, std::memory_order_relaxed);
+                }
+            }
+            auto us_of = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+                return static_cast<uint32_t>(std::min<uint64_t>(
+                    static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(b - a).count()),
+                    UINT32_MAX));
+            };
+            last_rwo_.late_us.store(us_of(t_fold, std::chrono::steady_clock::now()), std::memory_order_relaxed);
+            last_rwo_.nodes_after.store(nodes_after, std::memory_order_relaxed);
+            last_rwo_.wit_nodes.store(wit_nodes, std::memory_order_relaxed);
+            const auto t_ws2 = std::chrono::steady_clock::now();
+            BlockWriteSet ws2 = collect_write_set(state2, sink_, rc2.computed_storage_roots(), blk.header, rev2);
+            const uint32_t ws_us = us_of(t_ws2, std::chrono::steady_clock::now());
+            const auto t_undo2 = std::chrono::steady_clock::now();
+            ws2.undo = project_undo(recorder_, ws2);
+            const uint32_t undo_us = us_of(t_undo2, std::chrono::steady_clock::now());
+            if (cfg_.record_bal) ws2.bal = std::move(bal_row);
+            const auto t_body2 = std::chrono::steady_clock::now();
+            silkworm::rlp::encode(ws2.body_rlp, static_cast<const silkworm::BlockBody&>(blk));
+            last_rwo_.ws_us.store(ws_us, std::memory_order_relaxed);
+            last_rwo_.undo_us.store(undo_us, std::memory_order_relaxed);
+            last_rwo_.body_us.store(us_of(t_body2, std::chrono::steady_clock::now()), std::memory_order_relaxed);
+            last_rwo_.ws_put.store(
+                static_cast<uint32_t>(std::min<size_t>(ws2.nodes_put.size(), UINT32_MAX)), std::memory_order_relaxed);
+            last_rwo_.ws_unlink.store(
+                static_cast<uint32_t>(std::min<size_t>(ws2.nodes_unlink.size(), UINT32_MAX)), std::memory_order_relaxed);
+            return ws2;
+        };
+
         if (cfg_.async_commit) {
             // VALID goes back now; the write set lands in the background. A
             // crash in between loses this block, which is what SAFE_NOSYNC
             // already allows: on restart the head is the parent and the CL
             // sends the block again.
             try {
-                commit_ = std::thread([this, ws = std::move(ws), number, staged_w = staged, due_w = dump_due, defer_witness,
-                                       block_rlp = std::move(deferred_block_rlp), anc = anc_set]() mutable {
-                    leave_engine_cpu(cfg_.engine_cpu, cfg_.pool_cpus);  // not the engine's pin
-                    if (defer_witness) {
-                        build_deferred_witness(ws, number, block_rlp, anc->headers, staged_w, due_w);
-                    } else {
-                        clear_deferred_witness();
-                    }
-                    lower_io_priority();
-                    const auto r = commit_now(ws, number);
-                    const auto settled = settle_witness(number, staged_w, due_w, r.has_value());
-                    if (r) {
-                        publish_witness_settle(settled);  // the write the next block's sync() waits for
-                    } else {
-                        commit_err_ = r.error();
-                        sys_println(std::string{"{\"commit_failed\":{\"block\":"} +
-                                    std::to_string(number) + ",\"error\":\"" +
-                                    to_string(r.error()) + "\"}}");
-                    }
-                });
+                if (root_writes_only) {
+                    // The after-reply work reads the block's state, its node cache and the
+                    // write set's sink: the commit thread owns what the block held until it
+                    // is done with them, and hands it to the reaper -- or frees it -- then.
+                    // The reply has long gone by then, so nothing waits for the freeing.
+                    commit_ = std::thread([this, heldb = held.hand_off(), blk = std::move(block), rev, number,
+                                           bal_row = std::move(deferred_bal_row), staged_w = staged, due_w = dump_due,
+                                           anc = anc_set, late_work]() mutable {
+                        leave_engine_cpu(cfg_.engine_cpu);  // not the engine's pin
+                        BlockWriteSet ws2{};
+                        try {
+                            ws2 = late_work(*heldb, blk, rev, std::move(bal_row));
+                        } catch (...) {
+                            // The fold or the write set ran out of memory: the block is not in the database and
+                            // its witness is not built. sync() reports it as a failed commit; the CL sends the
+                            // block again. (No thread was made instead: nothing here runs.)
+                            sys_println(std::string{"{\"root_writes_only_late\":{\"block\":"} +
+                                        std::to_string(number) + ",\"why\":\"exception\"}}");
+                            last_rwo_.root_bad.store(1, std::memory_order_relaxed);
+                            commit_err_ = Error::kDbIo;
+                            return;
+                        }
+                        Bytes block_rlp;
+                        silkworm::rlp::encode(block_rlp, blk);
+                        build_deferred_witness(ws2, number, block_rlp, anc->headers, staged_w, due_w);
+                        lower_io_priority();
+                        const auto r = commit_now(ws2, number);
+                        const auto settled = settle_witness(number, staged_w, due_w, r.has_value());
+                        if (r) {
+                            publish_witness_settle(settled);  // the write the next block's sync() waits for
+                        } else {
+                            commit_err_ = r.error();
+                            sys_println(std::string{"{\"commit_failed\":{\"block\":"} +
+                                        std::to_string(number) + ",\"error\":\"" +
+                                        to_string(r.error()) + "\"}}");
+                        }
+                        // What the block held is done with: the read transaction was released before the reply, so
+                        // it may be destroyed on any thread. The reaper takes it when it can; this thread pays when
+                        // it cannot, as it would have paid in execute() without the flag.
+                        if (reaper_ != nullptr && heldb->deferrable()) {
+                            (void)reaper_->submit(std::move(heldb));
+                        }
+                    });
+                } else {
+                    commit_ = std::thread([this, ws = std::move(ws), number, staged_w = staged, due_w = dump_due, defer_witness,
+                                           block_rlp = std::move(deferred_block_rlp), anc = anc_set]() mutable {
+                        leave_engine_cpu(cfg_.engine_cpu);  // not the engine's pin
+                        if (defer_witness) {
+                            build_deferred_witness(ws, number, block_rlp, anc->headers, staged_w, due_w);
+                            clear_root_writes_only();  // this block ran none; the next line must not repeat an older one's
+                        } else {
+                            clear_deferred_witness();
+                            clear_root_writes_only();
+                        }
+                        lower_io_priority();
+                        const auto r = commit_now(ws, number);
+                        const auto settled = settle_witness(number, staged_w, due_w, r.has_value());
+                        if (r) {
+                            publish_witness_settle(settled);  // the write the next block's sync() waits for
+                        } else {
+                            commit_err_ = r.error();
+                            sys_println(std::string{"{\"commit_failed\":{\"block\":"} +
+                                        std::to_string(number) + ",\"error\":\"" +
+                                        to_string(r.error()) + "\"}}");
+                        }
+                    });
+                }
             } catch (...) {
                 // No thread, so no commit: the block is not in the database, and
-                // head_ (moved on above) must say so. The CL sends it again.
+                // head_ (moved on above) must say so. The CL sends it again. A hand-off
+                // that never started a thread freed what it held with the lambda's
+                // captures, so there is nothing to give back.
                 refresh_head();
                 out.status = Outcome::Status::kInternalError;
                 out.internal = Error::kDbIo;
@@ -2997,10 +1743,25 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         } else {
             bool staged_now = staged, dump_now = dump_due;
             if (defer_witness) {
+                if (root_writes_only) {
+                    // No commit thread: the after-reply work runs here, still before the reply.
+                    try {
+                        ws = late_work(*held.operator->(), block, rev, std::move(deferred_bal_row));
+                    } catch (...) {
+                        refresh_head();
+                        out.status = Outcome::Status::kInternalError;
+                        out.internal = Error::kDbIo;
+                        return out;
+                    }
+                    silkworm::rlp::encode(deferred_block_rlp, block);
+                } else {
+                    clear_root_writes_only();
+                }
                 build_deferred_witness(ws, number, deferred_block_rlp, ancestors, staged_now, dump_now);
                 staged_guard.armed = staged_now;  // a throw from the commit takes it back out
             } else {
                 clear_deferred_witness();
+                clear_root_writes_only();
             }
             const auto r = commit_now(ws, number);
             staged_guard.armed = false;
@@ -3012,15 +1773,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
                 return out;
             }
             publish_witness_settle(settled);
-            out.commit_ms = last_commit_ms_.load();
-            read_commit_phases(out.us);  // this block's own, as commit_ms above is
+            read_commit_phases(out.us);  // this block's own (they landed with its commit)
             if (cfg_.coalesce_meter) out.coalesce = coalesce_.report();  // this block's: it has landed
         }
 
         out.status = Outcome::Status::kValid;
         out.latest_valid_hash = head_.hash;
-        out.tail_ms = ms_since(t_tail);
-        // The tail ends here; what runs next is the teardown, timed by TotalMs, which reads this point
+        // The tail ends here; what runs next is the teardown, timed by TotalUs, which reads this point
         // (Micros::teardown): the locals below `held` go out of scope, and then `held` itself -- which is handed
         // to the reaper rather than freed. Every thread of this block has been joined by now (the launcher
         // before the fold, in its guard otherwise; the commit thread holds the write set, which is
@@ -3030,6 +1789,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         out.us.release = us_between(t_tail, t_released);
         out.us.stage = us_between(t_released, t_staged);
         out.us.commit = us_between(t_staged, t_leave);
+        // Handed off to the commit thread with --root-writes-only (the after-reply work owns
+        // what the block held); a no-op there, as it is on every other exit.
         held.defer();
         return out;
     } catch (...) {

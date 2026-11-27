@@ -306,11 +306,9 @@ namespace {
     using Gather = std::function<void(Material&)>;
 
     // The recorder's read set as the chain consumes it: the accounts that are present, each with the slots that read
-    // non-zero, and the codes -- moved out (the recorder is reset before the next block anyway), or, with `take` false,
-    // copied and left where they are, for a first half that may have to be built again if the read set grows before the
-    // second begins (PendingWitness).
-    Gather recorder_gather(WitnessRecorder& rec, bool take = true) {
-        return [&rec, take](Material& m) {
+    // non-zero, and the codes -- moved out (the recorder is reset before the next block anyway).
+    Gather recorder_gather(WitnessRecorder& rec) {
+        return [&rec](Material& m) {
             m.accounts.reserve(rec.accounts().size());
             for (const auto& [addr, r] : rec.accounts()) {
                 if (!r.present) continue;  // §6.4: omit, do not zero-fill
@@ -326,14 +324,9 @@ namespace {
                 }
                 m.accounts.push_back(std::move(info));
             }
-            if (take) {
-                auto codes = rec.take_codes();
-                m.codes.reserve(codes.size());
-                for (auto& [h, code] : codes) m.codes.emplace_back(h, std::move(code));
-            } else {
-                m.codes.reserve(rec.codes().size());
-                for (const auto& [h, code] : rec.codes()) m.codes.emplace_back(h, code);
-            }
+            auto codes = rec.take_codes();
+            m.codes.reserve(codes.size());
+            for (auto& [h, code] : codes) m.codes.emplace_back(h, std::move(code));
         };
     }
 
@@ -640,113 +633,6 @@ Result<Bytes> assemble_from_recorder(WitnessRecorder& rec, ByteView block_rlp,
     NodeSource nodes;
     nodes.map = rec.take_nodes();
     return assemble(fx, recorder_gather(rec), std::move(nodes));
-}
-
-// ---- the half of the witness that does not wait for the fold ---------------------------------------------------
-
-struct PendingWitness::State {
-    State(WitnessRecorder& r, std::string_view net, EncodeFn e) : rec{r}, network{net}, encode{std::move(e)} {}
-
-    WitnessRecorder& rec;
-    std::vector<BlockHeader> sorted;                       // the ancestors, as a copy, if they were not in order
-    const std::vector<BlockHeader>* ordered{nullptr};
-    std::string_view network;
-    EncodeFn encode;
-    bool refused{false};                                   // no ancestors: assemble_from_recorder's error
-    uint64_t generation{0};                                // the recorder's read set when the helper began (read_set_generation)
-    Bytes genesis_rlp, block_rlp;                          // written by `encode`
-    ByteView block_view;                                   // block_rlp, once it is
-    Chain chain;
-    std::thread helper;
-    bool threaded{false};                                  // a thread was made for the first half
-    bool used{false};                                      // ...and what it built went into the witness
-    uint32_t us{0};                                        // what the helper's first half took: the two encodes and the chain
-    std::atomic<bool> done{false};
-
-    // The first half, built from the recorder as it is now; the helper's whole body, and what finish() runs inline if no thread
-    // could be made or the read set has grown since. It reads the recorder's accounts, slots and codes and the ancestors, which
-    // nothing writes while it runs (the fold beside it notes trie nodes, into a map of the recorder's of its own, and the pipeline
-    // joins the helper before anything else can note). Returns the microseconds it took.
-    uint32_t build() noexcept {
-        const auto t0 = std::chrono::steady_clock::now();
-        chain = Chain{};
-        genesis_rlp.clear();
-        block_rlp.clear();
-        try {
-            encode(genesis_rlp, block_rlp);
-            block_view = ByteView{block_rlp.data(), block_rlp.size()};
-            const Fixed fx{*ordered, std::span<const ByteView>{&block_view, 1}, ByteView{genesis_rlp.data(), genesis_rlp.size()},
-                           network, {}};
-            run_chain(fx, recorder_gather(rec, /*take=*/false), chain);
-        } catch (...) {
-            chain.exception = std::current_exception();  // rethrown by finish(), as the chain's own is
-        }
-        return us_between(t0, std::chrono::steady_clock::now());
-    }
-};
-
-PendingWitness::PendingWitness(WitnessRecorder& rec, const std::vector<BlockHeader>& ancestors, std::string_view network,
-                               EncodeFn encode)
-    : s_{std::make_unique<State>(rec, network, std::move(encode))} {
-    State& st = *s_;
-    if (ancestors.empty()) {
-        st.refused = true;
-        return;
-    }
-    // The callers pass the ancestors in order; a list that is not is sorted as a copy.
-    st.ordered = &ancestors;
-    if (!strictly_ascending(ancestors)) {
-        st.sorted = ancestors;
-        sort_by_number(st.sorted);
-        st.ordered = &st.sorted;
-    }
-    st.generation = rec.read_set_generation();
-    try {
-        st.helper = std::thread([&st] {
-            // As the assembler's own helper: the caller may be pinned to one CPU, and a thread starts with its mask.
-            cpus::restore_startup();
-            st.us = st.build();
-            st.done.store(true, std::memory_order_release);
-        });
-        st.threaded = true;
-    } catch (const std::system_error&) {
-        // No thread: finish() does the same work, first.
-    }
-}
-
-PendingWitness::~PendingWitness() { wait(); }
-
-void PendingWitness::wait() noexcept {
-    if (s_ && s_->helper.joinable()) s_->helper.join();
-}
-
-bool PendingWitness::on_helper() const noexcept { return s_ && s_->threaded; }
-
-bool PendingWitness::used() const noexcept { return s_ && s_->used; }
-
-uint32_t PendingWitness::overlap_us() const noexcept {
-    return s_ && s_->done.load(std::memory_order_acquire) ? s_->us : 0u;
-}
-
-Result<Bytes> PendingWitness::finish() {
-    State& st = *s_;
-    if (st.refused) return std::unexpected(Error::kBadPayload);
-    // The read set is what the helper read when it began. If an account, a slot or a code has been added since (the write set's
-    // reads, say, of a key the block never read), what it built is of a set that is not the witness's, and is built again here,
-    // from the set as it is: what assemble_from_recorder would have made of it. The helper is joined first, so that nothing
-    // reads the recorder as it is written to. With no thread at all the same work is done here, before the node store, as
-    // assemble() does without a helper.
-    wait();
-    const bool stale = st.threaded && st.rec.read_set_generation() != st.generation;
-    if (!st.threaded || stale) (void)st.build();
-    st.used = st.threaded && !stale;
-    NodeSource nodes;
-    nodes.map = st.rec.take_nodes();
-    std::thread no_helper;  // joined: finish_envelope has nothing to wait for
-    auto np = run_node_phase(std::move(nodes));
-    const Fixed fx{*st.ordered, std::span<const ByteView>{&st.block_view, 1},
-                   ByteView{st.genesis_rlp.data(), st.genesis_rlp.size()}, st.network, {}};
-    return finish_envelope(fx, st.chain, np, no_helper);
 }
 
 }  // namespace zilkworm::host

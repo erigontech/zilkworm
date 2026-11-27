@@ -14,7 +14,7 @@
 //   - what the pipeline produces does not depend on the reaper being there;
 //   - a pipeline that is destroyed while the reaper holds blocks frees them (and does not hang).
 // The first half drives the Reaper alone; the second a BlockPipeline over a small database, with
-// transactions (speculative workers, reuse, the early key prefetch, the node cache: what a block's
+// transactions (speculative workers, reuse, the node cache: what a block's
 // objects are made of), and the counters of the reaper itself.
 
 #include <unistd.h>
@@ -413,12 +413,13 @@ struct TempDb {
 };
 
 //! A database holding only the header of block 1, and a pipeline over it as the node runs one: speculative workers
-//! with reuse (and deltas), the early key prefetch, the trie-node cache, the witness.
+//! with reuse (and deltas), the trie-node cache, the witness.
 struct Rig {
     using Outcome = BlockPipeline::Outcome;
     TempDb tmp;
     std::unique_ptr<HostDb> db;
     silkworm::ChainConfig chain = test_chain();
+    BlockPipeline::TestHooks hooks;  // the pipeline points at this: it must outlive the pipeline
     std::unique_ptr<BlockPipeline> pipe;
     std::vector<Signer> signers;
     std::vector<uint64_t> nonces;
@@ -444,10 +445,9 @@ struct Rig {
         pc.prefetch_threads = 4;
         pc.prewarm_threads = 4;
         pc.reuse_mode = 2;
-        pc.reuse_general_deltas = true;
-        pc.key_prefetch_threads = 2;
         pc.shared_node_cache_bytes = size_t{16} << 20;
-        pc.reuse_fallback_every = fallback_every;
+        pc.test_hooks = &hooks;
+        hooks.reuse_fallback_every = fallback_every;
         pc.reap_teardown = reap;
         pipe = std::make_unique<BlockPipeline>(*db, pc);
         pipe->refresh_head();

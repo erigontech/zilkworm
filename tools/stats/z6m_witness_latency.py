@@ -17,7 +17,7 @@ def q(v, p): v = sorted(v); return v[min(len(v) - 1, int(p * len(v)))]
 for name, f in [("slot start -> payload in", lambda j: j["arrival_lag_ms"]),
                 ("payload in -> VALID + witness", lambda j: j["exec_ms"]),
                 ("slot start -> witness ready", lambda j: j["arrival_lag_ms"] + j["exec_ms"]),
-                ("witness assembly (ms)", lambda j: j["ms"]["witness"]),
+                ("witness assembly (ms)", lambda j: j["us"]["witness"] / 1000),
                 ("witness size (MB)", lambda j: j["witness_bytes"] / 1e6),
                 ("gas (M)", lambda j: j["gas"] / 1e6)]:
     v = [f(j) for j in last]

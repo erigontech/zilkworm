@@ -903,24 +903,23 @@ TEST_CASE("the VALID line reports the previous block's commit from the inside, a
         // first's. A block reporting the commit that was still running as it answered -- what reading
         // these figures after the thread was started would give -- is the mistake to avoid here.
         for (const auto& k : mine) CHECK(first["us"]["parts"][k] == 0);
-        CHECK(first["ms"]["prev_commit"] == 0);
+        CHECK(commit_of(first["us"]["parts"]) == 0);
     } else {
-        // With the commit in the open there is no earlier one, so the block reports its own, as it reports its own
-        // "prev_commit" in that mode.
+        // With the commit in the open there is no earlier one, so the block reports its own, as it
+        // reported the old "prev_commit" member in that mode.
         CHECK(commit_of(first["us"]["parts"]) > 0);
     }
     // A commit that wrote a block of nine transactions took some time, however it was cut: the figures are
     // filled in, not printed from an outcome no one wrote.
     CHECK(commit_of(parts) > 0);
-    // The six are inside the commit's own figure -- which is whole milliseconds, so the comparison must allow
-    // for what the cut lost -- and the witness write is outside it, which is the reason it has figures of its
+    // The witness write is outside the commit's own figure, which is the reason it has figures of its
     // own. Appending a witness is a checksum, two writes and a sync_file_range: it is never cut to nothing.
-    CHECK(commit_of(parts) <= (second["ms"]["prev_commit"].get<uint64_t>() + 1) * 1000);
     CHECK(parts["commit_persist"].get<uint64_t>() > 0);
     // And the slow-block classifier as the line prints it: the old flag still says only what it said
     // (a window's revert guard compares it across runs), the commit's wait has its own name, and no
     // figure of the commit makes either of the old ones fire.
-    CHECK(second["io_stall"] == (second["ms"]["prefetch"].get<uint64_t>() > 100 || second["ms"]["prewarm"].get<uint64_t>() > 150
+    CHECK(second["io_stall"] == (second["us"]["prefetch"].get<uint64_t>() / 1000 > 100 ||
+                                         second["us"]["prewarm"].get<uint64_t>() / 1000 > 150
                                      ? 1
                                      : 0));
     CHECK(second["io_stall"] == std::max(second["io_stall_prefetch"].get<uint64_t>(),

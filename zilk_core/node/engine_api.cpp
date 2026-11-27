@@ -177,7 +177,6 @@ std::string respec_parts_json(const BlockPipeline::Outcome& out) {
         j += std::to_string(v);
     };
     put("mode", r.mode);
-    put("chain", r.chain);
     put("predicted", r.predicted);
     put("queued", r.queued);
     put("run", r.run);
@@ -192,6 +191,9 @@ std::string respec_parts_json(const BlockPipeline::Outcome& out) {
     put("map_us", r.map_us);
     put("wait_us", r.wait_us);
     put("check_us", r.check_us);
+    put("early_txs", r.early_txs);
+    put("early_us", r.early_us);
+    put("after_us", r.after_us);
     if (r.r3 != 0) {  // the third round ran for this block (--respec-rounds 3): its figures beside the second's
         put("r3", r.r3);
         put("r3_predicted", r.r3_predicted);
@@ -235,15 +237,14 @@ std::string commit_parts_json(const BlockPipeline::Outcome& out) {
 
 std::string io_stall_json(const BlockPipeline::Outcome& out) {
     auto flag = [](const bool on) { return std::to_string(on ? 1 : 0); };
-    const bool prefetch = out.prefetch_ms > 100, prewarm = out.prewarm_ms > 150;
+    // The same strict thresholds the windows were built on, in us/1000: the old
+    // ms members were these two stretches cut to whole milliseconds.
+    const bool prefetch = out.us.prefetch / 1000 > 100, prewarm = out.us.prewarm / 1000 > 150;
     std::string j = ",\"io_stall\":" + flag(prefetch || prewarm);
     j += ",\"io_stall_prefetch\":" + flag(prefetch);
     j += ",\"io_stall_prewarm\":" + flag(prewarm);
-    // The third kind of slow block, which is neither of those: this block's sync() waited on the
-    // commit of the one before it, because that thread was still writing its witness to the witness
-    // volume (BlockPipeline::settle_witness, whose figure is "commit_persist"). It is not prefetch or
-    // prewarm and has never shown in "io_stall", which is why it has a name of its own and why the
-    // other one still means only what it meant before.
+    // io_stall_commit: the third kind of slow block, which is neither of those
+    // (glossary: docs/host-exec/valid-line.md).
     j += ",\"io_stall_commit\":" + flag(out.us.sync > 50'000);
     return j;
 }
@@ -1220,14 +1221,11 @@ std::string EngineApi::handle(std::string_view body) {
             // network took to get the payload here. Execution is timed
             // separately below. Together they split the witness latency.
             const auto t_arrive = std::chrono::steady_clock::now();
-            const auto parse_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_arrive - t_recv).count();
             const auto arrival_lag_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
 
             evmc::bytes32 claimed{};
             auto blk = payload_to_block(params[0], pbbr, req_hash, claimed);
-            const auto decode_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - t_arrive).count();
             if (!blk) {
                 std::lock_guard lk{mu_};
                 ++invalid_;
@@ -1280,8 +1278,6 @@ std::string EngineApi::handle(std::string_view body) {
                 pool_warmed = warmed.size();
                 pipe_.skip_prewarm(std::move(warmed));
             }
-            const auto note_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - t_note).count();
             auto out = pipe_.execute(std::move(*blk));
             note_reads(out);
             switch (out.status) {
@@ -1290,7 +1286,7 @@ std::string EngineApi::handle(std::string_view body) {
                     side_.settled(claimed);  // a copy kept earlier (SYNCING, ACCEPTED) is canonical now
                     const auto exec_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - t_arrive).count();
-                    // exec_ms and parse are cut to whole milliseconds; the "us" object below keeps the rest.
+                    // exec_ms is cut to whole milliseconds; the "us" object below keeps the rest.
                     const auto payload_us = std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - t_arrive).count();
                     const auto parse_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1310,53 +1306,25 @@ std::string EngineApi::handle(std::string_view body) {
                                               static_cast<long long>(out.us.pipeline);
                     if (pool_ != nullptr) pool_->forget_included(pool_included);
                     const long long lag = arrival_lag_ms - static_cast<long long>(block_ts) * 1000;
+                    // --log-detail (BlockPipeline::Config::log_detail, default on): on, the
+                    // full line the analysis reads; off, the short line -- the verdict's
+                    // headline figures, the cache hit/miss and reuse totals, the us stretches
+                    // and majflt, with the per-mechanism meters left out
+                    // (docs/host-exec/valid-line.md lists both shapes).
+                    const bool detail = pipe_.config().log_detail;
                     sys_println("{\"newPayload\":\"VALID\",\"block\":" +
                                 std::to_string(pipe_.head().number) +
                                 ",\"arrival_lag_ms\":" + std::to_string(lag) +
                                 ",\"exec_ms\":" + std::to_string(exec_ms) +
                                 ",\"gas\":" + std::to_string(gas_used) +
                                 ",\"witness_bytes\":" + std::to_string(out.witness_bytes) +
-                                ",\"ms\":{\"exec\":" + std::to_string(out.exec_ms) +
-                                ",\"prefetch\":" + std::to_string(out.prefetch_ms) +
-                                ",\"root\":" + std::to_string(out.root_ms) +
-                                ",\"root_storage\":" + std::to_string(out.root_storage_ms) +
-                                ",\"cache_merge\":" + std::to_string(out.cache_merge_ms) +
-                                ",\"root_account\":" + std::to_string(out.root_account_ms) +
-                                ",\"writeset\":" + std::to_string(out.writeset_ms) +
-                                ",\"undo_proj\":" + std::to_string(out.undo_ms) +
-                                ",\"body_enc\":" + std::to_string(out.body_ms) +
-                                ",\"witness\":" + std::to_string(out.witness_ms) +
-                                ",\"wit_codes\":" + std::to_string(out.wit_codes_ms) +
-                                ",\"wit_blob\":" + std::to_string(out.wit_blob_ms) +
-                                ",\"wit_nodes\":" + std::to_string(out.wit_nodes_ms) +
-                                ",\"wit_rest\":" + std::to_string(out.wit_rest_ms) +
-                                ",\"prev_commit\":" + std::to_string(out.commit_ms) +
-                                ",\"ancestors\":" + std::to_string(out.ancestors_ms) +
-                                ",\"decode\":" + std::to_string(decode_ms) +
-                                ",\"parse\":" + std::to_string(parse_ms) +
-                                ",\"sync\":" + std::to_string(out.sync_ms) +
-                                ",\"note\":" + std::to_string(note_ms) +
-                                ",\"setup\":" + std::to_string(out.setup_ms) +
-                                ",\"tail\":" + std::to_string(out.tail_ms) +
-                                ",\"pipeline\":" + std::to_string(out.pipeline_ms) +
-                                ",\"senders\":" + std::to_string(out.senders_ms) +
-                                ",\"prewarm\":" + std::to_string(out.prewarm_ms) +
-                                "}" +
-                                // The slow-block classifier the window scripts used to derive
-                                // themselves: IO-stalled is prefetch > 100 or prewarm > 150, the
-                                // same two "ms" figures and the same strict thresholds, printed
-                                // here so the windows stop re-deriving it. 1 = stalled, 0 = clean.
-                                // "io_stall" is their OR and means exactly what it meant before,
-                                // because a window's revert guard compares it across runs; each of
-                                // the two, and the third kind of stall that neither of them covers,
-                                // has a name of its own beside it.
-                                io_stall_json(out) +
-                                ",\"prefetched\":" + std::to_string(out.prefetched) +
-                                ",\"prewarm_keys\":" + std::to_string(out.prewarm_keys) +
-                                ",\"spec_left\":" + std::to_string(out.spec_left) +
-                                ",\"key_prefetch\":" + std::to_string(out.key_prefetched) +
-                                ",\"key_prefetch_pos\":" + std::to_string(out.key_prefetch_positions) +
-                                ",\"key_prefetch_join\":" + std::to_string(out.key_prefetch_join_ms) +
+                                // io_stall: the slow-block classifier (glossary: docs/host-exec/valid-line.md).
+                                (detail ? io_stall_json(out) : std::string{}) +
+                                (detail
+                                     ? ",\"prefetched\":" + std::to_string(out.prefetched) +
+                                           ",\"prewarm_keys\":" + std::to_string(out.prewarm_keys) +
+                                           ",\"spec_left\":" + std::to_string(out.spec_left)
+                                     : std::string{}) +
                                 (out.code_hits + out.code_misses > 0
                                      ? ",\"code_cache\":{\"hits\":" + std::to_string(out.code_hits) +
                                            ",\"misses\":" + std::to_string(out.code_misses) + "}"
@@ -1364,7 +1332,6 @@ std::string EngineApi::handle(std::string_view body) {
                                 (out.reuse_used
                                      ? ",\"reuse\":{\"ready\":" + std::to_string(out.reuse_ready) +
                                            (out.reuse_fallback ? ",\"fallback\":true" : "") +
-                                           ",\"wait\":" + std::to_string(out.reuse_wait_ms) +
                                            ",\"valid\":" + std::to_string(out.reuse_valid) +
                                            ",\"conflict\":" + std::to_string(out.reuse_conflict) +
                                            ",\"mismatch\":" + std::to_string(out.reuse_mismatch) +
@@ -1377,15 +1344,19 @@ std::string EngineApi::handle(std::string_view body) {
                                                 : ",\"first_mismatch\":\"" + out.reuse_first_mismatch + "\"") +
                                            "}"
                                      : std::string{}) +
-                                ",\"witness_code_fallback\":" + std::to_string(out.witness_code_fallbacks) +
-                                ",\"node_cache\":" + std::to_string(out.node_cache_size) +
+                                (detail
+                                     ? ",\"witness_code_fallback\":" + std::to_string(out.witness_code_fallbacks) +
+                                           ",\"node_cache\":" + std::to_string(out.node_cache_size)
+                                     : std::string{}) +
                                 ",\"cache_hits\":" + std::to_string(out.node_cache_hits) +
                                 ",\"cache_misses\":" + std::to_string(out.node_cache_misses) +
                                 ",\"shared_hits\":" + std::to_string(out.shared_node_hits) +
                                 ",\"shared_misses\":" + std::to_string(out.shared_node_misses) +
-                                ",\"shared_entries\":" + std::to_string(out.shared_node_entries) +
-                                ",\"shared_bytes\":" + std::to_string(out.shared_node_bytes) +
-                                (sload.attempted
+                                (detail
+                                     ? ",\"shared_entries\":" + std::to_string(out.shared_node_entries) +
+                                           ",\"shared_bytes\":" + std::to_string(out.shared_node_bytes)
+                                     : std::string{}) +
+                                (detail && sload.attempted
                                      ? ",\"shared_load\":{\"kept\":" + std::to_string(sload.entries) +
                                            ",\"seen\":" + std::to_string(sload.entries_seen) +
                                            ",\"bytes\":" + std::to_string(sload.bytes) +
@@ -1394,43 +1365,21 @@ std::string EngineApi::handle(std::string_view body) {
                                            (sload.ok ? std::string{} : ",\"discarded\":true") + "}"
                                      : std::string{}) +
                                 ",\"txs\":" + std::to_string(tx_count) +
-                                ",\"pool_hits\":" + std::to_string(pool_hits) +
-                                ",\"pool_warmed\":" + std::to_string(pool_warmed) +
-                                ",\"db\":{\"accounts\":" + std::to_string(out.db_accounts) +
-                                ",\"slots\":" + std::to_string(out.db_slots) +
-                                ",\"codes\":" + std::to_string(out.db_codes) +
-                                ",\"account_ms\":" + std::to_string(out.db_account_ms) +
-                                ",\"slot_ms\":" + std::to_string(out.db_slot_ms) +
-                                ",\"code_ms\":" + std::to_string(out.db_code_ms) + "}" +
-                                // The write-coalescing meter (write_coalescing.hpp): what share of this node's row
-                                // writes a commit every K blocks would save. Its "block" is the last whose commit has
-                                // landed, the previous one while the commit runs in the background; absent until one
-                                // has.
-                                (out.coalesce.valid ? ",\"coalesce\":" + out.coalesce.json() : std::string{}) +
-                                // The two objects below come last, so that nothing before them moves.
-                                // "us": the pipeline's stretches in microseconds. The sixteen up to
-                                // "teardown" do not overlap: pipeline = their sum + untimed, the code
-                                // no timer covers (signed: a negative one means two overlap). "payload"
-                                // is exec_ms from the payload's arrival and splits into "decode" (up to the
-                                // pool's stamp: the decode and the engine lock), the pipeline, and "note" (the
-                                // rest: the pool's stamp); "parse" is what came before the arrival (the
-                                // request's read and parse). "probe" is what the
-                                // fault samples cost, inside the stretches around them. "reap" is the
-                                // time the reaper thread took over the last block it had finished when this
-                                // one began (the previous block's objects, which a block answered VALID no
-                                // longer frees before it returns, so "teardown" is only the hand-over), and
-                                // "reap_inline" is 1 if this block's own had to be freed there and then
-                                // because the reaper was still busy; neither is in the sum. "parts" splits
-                                // sync, setup, prewarm, exec (waits on database reads), prefetch,
-                                // witness and tail; none of them is added to the sum. The "commit_*" members
-                                // that follow "commit_wait" are no stretch of this block either: they are the
-                                // previous block's commit thread's own phases, and the witness write that spent
-                                // the time "commit_wait" waited for. The "ser_*" members that
-                                // end it are the serial pass's meter (microseconds, and counts where the name says:
-                                // *_keys, *_first, *_mdbx, *_n, marks, mark_ns): where "exec" went, lap by lap, and what
-                                // each lap asked of the database (Outcome::Micros::Serial). On a block that
-                                // fell back the stretches are the re-run's and pipeline covers both runs;
-                                // the "ser_*" are those of the run that had the table.
+                                (detail
+                                     ? ",\"pool_hits\":" + std::to_string(pool_hits) +
+                                           ",\"pool_warmed\":" + std::to_string(pool_warmed) +
+                                           ",\"db\":{\"accounts\":" + std::to_string(out.db_accounts) +
+                                           ",\"slots\":" + std::to_string(out.db_slots) +
+                                           ",\"codes\":" + std::to_string(out.db_codes) + "}"
+                                     : std::string{}) +
+                                // coalesce: the write-coalescing meter's latest reading (glossary: docs/host-exec/valid-line.md).
+                                (detail && out.coalesce.valid ? ",\"coalesce\":" + out.coalesce.json()
+                                                              : std::string{}) +
+                                // "us" and "majflt" come last, so that nothing before them moves. "us":
+                                // the pipeline's stretches in microseconds (pipeline = their sum + untimed);
+                                // "parts" splits sync, setup, prewarm, exec, prefetch, witness and tail, and
+                                // carries the previous block's commit phases and the serial pass's meter.
+                                // The glossary for every member: docs/host-exec/valid-line.md.
                                 ",\"us\":{\"sync\":" + std::to_string(out.us.sync) +
                                 ",\"setup\":" + std::to_string(out.us.setup) +
                                 ",\"ancestors\":" + std::to_string(out.us.ancestors) +
@@ -1457,38 +1406,26 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"probe\":" + std::to_string(out.us.probe) +
                                 ",\"reap\":" + std::to_string(out.us.reap) +
                                 ",\"reap_inline\":" + std::to_string(out.us.reap_inline) +
-                                ",\"parts\":{\"commit_wait\":" + std::to_string(out.us.commit_wait) +
+                                (detail
+                                     ? ",\"parts\":{\"commit_wait\":" + std::to_string(out.us.commit_wait) +
                                 ",\"refresh_head\":" + std::to_string(out.us.refresh_head) +
-                                // The commit this block's "commit_wait" just joined, from the inside,
-                                // and the witness write that ran after its own figure was taken -- the
-                                // time "commit_wait" spent and could not name (Outcome::Micros).
+                                // commit_*: the previous block's commit thread's own phases.
                                 commit_parts_json(out) +
                                 ",\"begin_read\":" + std::to_string(out.us.begin_read) +
-                                ",\"key_pf\":" + std::to_string(out.us.key_pf) +
                                 ",\"reset\":" + std::to_string(out.us.reset) +
                                 ",\"state\":" + std::to_string(out.us.state) +
                                 ",\"spec_setup\":" + std::to_string(out.us.spec_setup) +
                                 ",\"launch\":" + std::to_string(out.us.launch) +
                                 ",\"spec_wait\":" + std::to_string(out.us.spec_wait) +
-                                // The speculative pass's schedule and how it went (spec_chains.hpp), after "spec_wait" and
-                                // before the database reads: "spec_sched" 1 = the transactions were claimed as sender
-                                // chains, 0 = given out in fixed buckets (0 too if the block was not speculated);
-                                // "spec_chains" the block's sender chains, either way; "spec_busy_ms" the time-integral of
-                                // the number of workers executing, in worker-milliseconds (the sum over the workers of the
-                                // time each spent in the transactions it was given), and "spec_last_ms" from the end of the
-                                // launcher's creation to the last transaction any worker ran, in milliseconds (these two are
-                                // the only figures of "parts" that are, as the names say); "spec_left_out" the chains (buckets:
-                                // senders) the pass left out, which have no capture.
-                                ",\"spec_sched\":" + std::to_string(out.us.spec_sched) +
+                                // The speculative pass and how it went (spec_chains.hpp); the only
+                                // "parts" figures in milliseconds are the two named so.
                                 ",\"spec_chains\":" + std::to_string(out.us.spec_chains) +
                                 ",\"spec_busy_ms\":" + std::to_string(out.us.spec_busy_ms) +
                                 ",\"spec_last_ms\":" + std::to_string(out.us.spec_last_ms) +
                                 ",\"spec_left_out\":" + std::to_string(out.us.spec_left_out) +
                                 ",\"spec_t50_us\":" + std::to_string(out.us.spec_t50_us) +
                                 ",\"spec_t90_us\":" + std::to_string(out.us.spec_t90_us) +
-                                // What the pass had to work through and where its tail comes from (Micros::spec_max_*,
-                                // spec_straggler_ms, spec_last_index), then what the serial pass missed and what it waited
-                                // for a capture that was still being made (--spec-race).
+                                // What the pass had to work through, its tail, and the misses.
                                 ",\"spec_max_chain_txs\":" + std::to_string(out.us.spec_max_chain_txs) +
                                 ",\"spec_max_chain_gas\":" + std::to_string(out.us.spec_max_chain_gas) +
                                 ",\"spec_max_tx_gas\":" + std::to_string(out.us.spec_max_tx_gas) +
@@ -1496,12 +1433,7 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"spec_last_index\":" + std::to_string(out.us.spec_last_index) +
                                 ",\"spec_exec_missing\":" + std::to_string(out.us.spec_exec_missing) +
                                 ",\"spec_await1_us\":" + std::to_string(out.us.spec_await1_us) +
-                                // The race's waits beside the budgeted ones (--spec-race-reexec-max-gas): run_n on a
-                                // capture a worker was making, for run_us (not in the budget -- the time is the
-                                // worker's execution, which the pass would otherwise repeat); queued_n on a queued
-                                // one too heavy to execute at once; fallback_n of the waits that ended with no
-                                // capture (the pass executed the transaction); run_caps ended by the safety cap (a
-                                // mark that outlived its worker: a bug).
+                                // The race's waits beside the budgeted ones (--spec-race-reexec-max-gas).
                                 ",\"spec_race_run_n\":" + std::to_string(out.us.spec_race_run_n) +
                                 ",\"spec_race_run_us\":" + std::to_string(out.us.spec_race_run_us) +
                                 ",\"spec_race_queued_n\":" + std::to_string(out.us.spec_race_queued_n) +
@@ -1516,34 +1448,17 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"pf_skip\":" + std::to_string(out.us.pf_skip) +
                                 ",\"wit_encode\":" + std::to_string(out.us.wit_encode) +
                                 ",\"wit_assemble\":" + std::to_string(out.us.wit_assemble) +
-                                // The assembler's phases in microseconds (bundle_assembler.hpp
-                                // AssemblyTiming, the fields the "wit_*_ms" do not carry), right
-                                // after "wit_assemble" and in none of the sums: "wit_nodes_us" the
-                                // node store (the trie nodes listed, ordered and hashed into their
-                                // MPHF store), "wit_chain_us" the helper's whole run (the code
-                                // store's MPHF, the pre-state blob, the ancestors RLP),
-                                // "wit_wait_us" the engine thread blocked on that helper and
-                                // "wit_tail_us" the envelope, written once. The first two run side
-                                // by side and overlap; wit_assemble is the wall time over all of it.
+                                // The assembler's own phases (bundle_assembler.hpp AssemblyTiming); the
+                                // first two run side by side, wit_assemble is the wall time over all of it.
                                 ",\"wit_nodes_us\":" + std::to_string(out.us.wit_nodes_us) +
                                 ",\"wit_chain_us\":" + std::to_string(out.us.wit_chain_us) +
                                 ",\"wit_wait_us\":" + std::to_string(out.us.wit_wait_us) +
                                 ",\"wit_tail_us\":" + std::to_string(out.us.wit_tail_us) +
-                                // The shared node cache's entries evicted for room while the block
-                                // ran (SharedNodeCache; the flat cache's own count is on the
-                                // flat_cache line, as "evict").
+                                // The shared node cache's entries evicted for room while the block ran.
                                 ",\"cache_evict\":" + std::to_string(out.shared_node_evict) +
-                                // The account trie's fold on the helper pool (--parallel-account-fold), after "wit_assemble":
-                                // "acct_fold_mode" 0 off for the block, 1 on and the fold ran on the workers, 2 on and it ran on
-                                // the engine thread, 3 on and the workers' root was not the block's own, so the serial fold ran (a
-                                // wrong split: never to be seen); "acct_fold_parts" the subtries of the root the workers folded (0: none).
-                                // And the witness's first half beside the fold (--witness-overlap): "wit_overlap_mode" 0 off, 1
-                                // on and a helper built it, 2 on and it was built in the witness stage; "wit_overlap_us" what it took
-                                // on the helper (inside the root stretch, in no sum).
+                                // The account trie's fold on the helper pool (--parallel-account-fold).
                                 ",\"acct_fold_mode\":" + std::to_string(out.us.acct_fold_mode) +
                                 ",\"acct_fold_parts\":" + std::to_string(out.us.acct_fold_parts) +
-                                ",\"wit_overlap_mode\":" + std::to_string(out.us.wit_overlap_mode) +
-                                ",\"wit_overlap_us\":" + std::to_string(out.us.wit_overlap_us) +
                                 // --witness-defer: "wit_defer" 1 when this block's witness is built after the reply; the
                                 // previous block's deferred assembly: "wit_defer_mode" (0 none, 1 built, 3 failed), its us and bytes.
                                 ",\"wit_defer\":" + std::to_string(out.us.wit_defer) +
@@ -1552,18 +1467,22 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"wit_defer_bytes\":" + std::to_string(out.us.wit_defer_bytes) +
                                 ",\"release\":" + std::to_string(out.us.release) +
                                 ",\"stage\":" + std::to_string(out.us.stage) +
+                                // --root-writes-only: this block's pre-reply fold, then the previous
+                                // block's after-reply check (once its commit thread was joined).
+                                ",\"rwo\":" + std::to_string(out.us.rwo) +
+                                ",\"rwo_nodes_before\":" + std::to_string(out.us.rwo_nodes_before) +
+                                ",\"rwo_late_us\":" + std::to_string(out.us.rwo_late_us) +
+                                ",\"rwo_nodes_after\":" + std::to_string(out.us.rwo_nodes_after) +
+                                ",\"rwo_wit_nodes\":" + std::to_string(out.us.rwo_wit_nodes) +
+                                ",\"rwo_root_bad\":" + std::to_string(out.us.rwo_root_bad) +
+                                ",\"rwo_ws_us\":" + std::to_string(out.us.rwo_ws_us) +
+                                ",\"rwo_undo_us\":" + std::to_string(out.us.rwo_undo_us) +
+                                ",\"rwo_body_us\":" + std::to_string(out.us.rwo_body_us) +
+                                ",\"rwo_ws_put\":" + std::to_string(out.us.rwo_ws_put) +
+                                ",\"rwo_ws_unlink\":" + std::to_string(out.us.rwo_ws_unlink) +
                                 ",\"commit\":" + std::to_string(out.us.commit) +
-                                // The speculative workers' trie-path warming (warm_queue.hpp), after "commit" and before the
-                                // serial pass's meter, which ends "parts": "warm_jobs" paths published (repeats included,
-                                // = prewarm_keys) of which "warm_distinct" differ, "warm_done" warm calls made by
-                                // "warm_threads" threads, the busiest thread's time in them ("warm_max") and the mean
-                                // ("warm_mean"), "warm_span" from the start of the pass to the end of the last warm and
-                                // "warm_tail" from the last worker's last transaction to that end (what the join can wait
-                                // for); "warm_mode" 1 = shared queue, "warm_width" its cap on threads warming at once (0:
-                                // none), "warm_barrier" the limit the queue held the drain to while the speculative
-                                // barrier waited (--warm-barrier: the cap and the width, whichever bound, so it is both
-                                // the arm a block ran and the proof that the cap bound; 0: no shared queue), "warm_peak"
-                                // the most paths that were being warmed at once.
+                                // The speculative workers' trie-path warming (warm_queue.hpp), which ends before
+                                // the re-speculation's and the serial pass's figures.
                                 ",\"warm_jobs\":" + std::to_string(out.us.warm_jobs) +
                                 ",\"warm_distinct\":" + std::to_string(out.us.warm_distinct) +
                                 ",\"warm_done\":" + std::to_string(out.us.warm_done) +
@@ -1572,43 +1491,17 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"warm_mean\":" + std::to_string(out.us.warm_mean) +
                                 ",\"warm_span\":" + std::to_string(out.us.warm_span) +
                                 ",\"warm_tail\":" + std::to_string(out.us.warm_tail) +
-                                ",\"warm_mode\":" + std::to_string(out.us.warm_mode) +
                                 ",\"warm_width\":" + std::to_string(out.us.warm_width) +
-                                ",\"warm_barrier\":" + std::to_string(out.us.warm_barrier) +
                                 ",\"warm_peak\":" + std::to_string(out.us.warm_peak) +
-                                // The re-speculation (respec.hpp), after the warming's and before the serial pass's meter:
-                                // "respec_mode" 0 off for the block, 1 on, 2 on but not started, "respec_chain" 1 if a
-                                // transaction that reads what a predicted conflict wrote waits for it; "respec_predicted"
-                                // transactions whose first capture the version map said would fail its check, of which
-                                // "respec_queued" were to be run again and "respec_run" made a second capture; "respec_held" second
-                                // captures the serial pass applied (shadow mode: that held), "respec_failed" ones that failed
-                                // their check; "respec_missed" first captures that failed though they were not predicted, and
-                                // "respec_false" ones that held though they were (and no second capture did); "respec_stolen"
-                                // queued transactions that no thread had begun when the serial pass got to them, "respec_late" ones
-                                // that a thread was still at after it had waited, "respec_fed" executions it reported to the
-                                // transactions waiting for them; "respec_dead" queued transactions that were not run (a writer they
-                                // read from made no capture, or the serial pass was past them); "respec_map_us" the sweep before
-                                // the serial pass, "respec_wait_us" the serial pass waiting for second captures and "respec_check_us"
-                                // its checks of them. With the third round (--respec-rounds 3) the figures of that round follow,
-                                // prefixed "respec_r3": the second captures the twice-updated map said would fail their check
-                                // ("respec_r3_predicted"; "respec_r3_clean" ones it said would hold), of which "respec_r3_queued"
-                                // were run again and "respec_r3_run" made a third capture; "respec_r3_held" third captures the
-                                // serial pass applied (shadow mode: that held, and were compared), "respec_r3_applied" the
-                                // applied ones (0 in shadow mode), "respec_r3_failed" ones that failed their check;
-                                // "respec_r3_missed" second captures that failed though the map had said they would hold;
-                                // "respec_r3_stolen" candidates no thread had begun when the serial pass got to them,
-                                // "respec_r3_late" ones still being made after it had waited, "respec_r3_skipped" candidates
-                                // not run for another reason; "respec_r3_wait_us" the serial pass waiting for third captures
-                                // (inside "respec_wait_us" as well: the rounds' waits spend one budget) and "respec_r3_check_us"
-                                // its checks of them. None of the r3 members is there when the block ran no third round.
+                                // The re-speculation (respec.hpp); its r3 members are there only when the
+                                // block ran a third round.
                                 respec_parts_json(out) +
                                 // The serial pass's meter, after the last of the parts: ",\"ser_*\":N" members.
-                                serial_parts_json(out) +
-                                "}}" +
-                                // "majflt": major page faults (ru_majflt) of the whole process in each
-                                // stretch, the cold reads of the mmap'd database. "rest" is what the
-                                // five stretches do not cover (setup, write set, tail);
-                                // "engine" is the engine thread's own, a part of the total.
+                                serial_parts_json(out) + "}"
+                                     : std::string{}) +
+                                "}" +
+                                // "majflt": the process's major page faults per stretch (the cold
+                                // reads of the mmap'd database).
                                 ",\"majflt\":{\"total\":" + std::to_string(out.majflt.total) +
                                 ",\"spec\":" + std::to_string(out.majflt.spec) +
                                 ",\"serial\":" + std::to_string(out.majflt.serial) +

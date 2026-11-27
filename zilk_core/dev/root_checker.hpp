@@ -113,6 +113,23 @@ class RootChecker {
     //! the default, runs them one after another here, as before. Same root, same write
     //! set, same witness either way; `p` must outlive the check.
     void set_parallel_folds(const ParallelFolds* p) noexcept { parallel_ = p; }
+
+    //! --root-writes-only: fold only the keys the block writes, and note no nodes.
+    //!
+    //! The walk leaves out every update that changes nothing -- a read-only
+    //! account's leaf (a db-resident, unmodified account) and a read-only
+    //! slot's (a slot the block read and did not write: not in the change
+    //! journal) -- and the storage fold of an account with no written slot.
+    //! Those updates exist to prove pre-values and to make the fold read the
+    //! nodes the witness will carry; they replace nothing, so the root, and
+    //! every row the fold puts (fold_line emits only for a modified line), are
+    //! exactly what they were. What the witness needs of them -- the node
+    //! reads and the checks they make -- runs after the reply instead, in a
+    //! second check with the flag off (block_pipeline.cpp); a read-only
+    //! pre-value the flat state got wrong is then caught there rather than
+    //! before the reply. The DirectState's own note switch (note_nodes) must
+    //! be off for the first check and on for the second.
+    void set_writes_only(bool v) noexcept { writes_only_ = v; }
 #endif
 
     RootChecker(const RootChecker&) = delete;
@@ -134,6 +151,7 @@ class RootChecker {
     bool retain_journal_{false};
     ::silkworm::FlatHashMap<evmc::address, evmc::bytes32> storage_roots_;
     const ParallelFolds* parallel_{nullptr};
+    bool writes_only_{false};
 #endif
 };
 

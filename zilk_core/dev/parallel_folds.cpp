@@ -55,7 +55,14 @@ namespace {
             Bytes body;
         };
 
+        //! --root-writes-only: the fold that computes the root before the reply notes no
+        //! nodes, so the copies are not made either. The rest of the log stands: the
+        //! clean check reads it (a fold that notes an account did something it was not
+        //! made for), and the counters around it do not move.
+        void set_record(bool v) noexcept { record_ = v; }
+
         void note_node(const evmc::bytes32& hash, ByteView rlp) noexcept override {
+            if (!record_) return;
             try {
                 recs_.push_back(Rec{hash, Bytes{rlp.data(), rlp.size()}});
             } catch (...) {
@@ -78,6 +85,7 @@ namespace {
 
       private:
         std::vector<Rec> recs_;
+        bool record_{true};
         bool bad_{false};
     };
 
@@ -104,6 +112,11 @@ namespace {
         bool has_existing{false}, acc_modified{false}, readonly{false};
         size_t entry{0};  //!< where the account's leaf sits in acc_updates
         size_t need{0};   //!< slot updates, the cost estimate
+        //! --root-writes-only: the block's written keys of this account, or null when the
+        //! check did not run writes-only. A slot the block only read has its pre-value
+        //! proven by the second check, after the reply; its update changes nothing, so
+        //! the fold leaves it out.
+        const ::silkworm::FlatHashSet<evmc::bytes32>* journaled{nullptr};
 
         enum class Res : uint8_t {
             kNone,   //!< no worker ran it
@@ -151,6 +164,13 @@ namespace {
                                                               : 0);
         zilkworm::InlineVec<mpt::TrieNodeFlat, 32> storage_updates(need, storage_spill);
         for (const auto& slot : existing_slots) {
+            // --root-writes-only: an unchanged slot (its pre-value is what the fold
+            // proves) is the second check's work, like a slot the block never wrote.
+            if (t.journaled != nullptr &&
+                (t.journaled->find(*reinterpret_cast<const evmc::bytes32*>(slot.key)) ==
+                     t.journaled->end() ||
+                 zilkworm::eq_hash32(slot.initial, slot.current)))
+                continue;
             const auto& key = *reinterpret_cast<const bytes32*>(slot.key);
             auto& node = storage_updates.emplace_back(keccak_bytes32(key));
             node.self_initial_len = static_cast<uint8_t>(rlp::encode_into_small(
@@ -166,6 +186,10 @@ namespace {
             // Every slot the block READ, carrying its pre-block value (check() has the
             // reasoning; unit 05 §5.3b).
             for (const auto& [k, init] : *db_init) {
+                // --root-writes-only: a slot that is not in the journal was only read:
+                // its current value is its initial one (nothing wrote it), so its update
+                // is a proof walk, and the check that keeps it runs after the reply.
+                if (t.journaled != nullptr && t.journaled->find(k) == t.journaled->end()) continue;
                 evmc::bytes32 cur0{};
                 if (created_slots != nullptr) {
                     if (const auto it = created_slots->find(k); it != created_slots->end()) {
@@ -247,6 +271,7 @@ struct DeferredFolds::Impl {
     const ParallelFolds& cfg;
     std::vector<Task> tasks;
     size_t total_need{0};
+    bool writes_only{false};  //!< the check's: read-only slot proofs stay out of the folds
 };
 
 namespace {
@@ -301,6 +326,7 @@ namespace {
             if (!backend) return;  // this worker cannot read: it takes no fold
             auto wk = std::make_unique<Worker>();
             wk->state->attach_host(*backend, wk->notes);
+            wk->notes.set_record(m.cfg.notes);  // --root-writes-only: the notes are the second check's
             for (;;) {
                 const size_t k = next.fetch_add(1, std::memory_order_relaxed);
                 if (k >= order.size()) break;
@@ -319,7 +345,7 @@ DeferredFolds::DeferredFolds(std::unique_ptr<Impl> m) : m_{std::move(m)} {}
 DeferredFolds::~DeferredFolds() = default;
 
 std::unique_ptr<DeferredFolds> DeferredFolds::make(DirectState& state, NodeSink* sink,
-                                                   const ParallelFolds* cfg) {
+                                                   const ParallelFolds* cfg, bool writes_only) {
     if (cfg == nullptr || cfg->threads == 0 || !cfg->run || !cfg->open_backend ||
         cfg->recorder == nullptr) {
         return nullptr;
@@ -329,7 +355,8 @@ std::unique_ptr<DeferredFolds> DeferredFolds::make(DirectState& state, NodeSink*
     if (!state.host_backed()) return nullptr;
     // A sink that cannot fork keeps the folds where they were.
     if (sink != nullptr && sink->fork() == nullptr) return nullptr;
-    return std::unique_ptr<DeferredFolds>(new DeferredFolds(std::unique_ptr<Impl>(new Impl{state, sink, *cfg, {}, 0})));
+    return std::unique_ptr<DeferredFolds>(
+        new DeferredFolds(std::unique_ptr<Impl>(new Impl{state, sink, *cfg, {}, 0, writes_only})));
 }
 
 void DeferredFolds::add(const evmc::address& addr, const Account* pa, bool has_existing, bool acc_modified,
@@ -342,6 +369,13 @@ void DeferredFolds::add(const evmc::address& addr, const Account* pa, bool has_e
     t.entry = entry;
     const auto* created = m_->state.overflow_slots_for(addr);
     t.need = (has_existing ? pa->slot_count : 0u) + (created != nullptr ? created->size() : 0u);
+    if (m_->writes_only) {
+        // The block's written slots of this account, if it wrote any: what keeps the
+        // read-only proofs out of the fold (fold_account). An account whose journal
+        // holds no slot wrote none, and its check's caller has not deferred one at all.
+        const auto& journals = m_->state.changed_storage_journal();
+        if (const auto js = journals.find(addr); js != journals.end()) t.journaled = &js->second;
+    }
     m_->total_need += t.need;
     m_->tasks.push_back(std::move(t));
 }
@@ -392,7 +426,9 @@ DeferredFolds::Totals DeferredFolds::finish(std::vector<mpt::TrieNodeFlat>& acc_
             if (m.sink != nullptr && t.sink) m.sink->join(*t.sink);
             t.sink.reset();
             Worker& wk = *workers[t.worker];
-            for (size_t i = t.note_begin; i < t.note_end; ++i) wk.notes.replay(i, *m.cfg.recorder);
+            if (m.cfg.notes) {
+                for (size_t i = t.note_begin; i < t.note_end; ++i) wk.notes.replay(i, *m.cfg.recorder);
+            }
             tot.path_checks += t.path_checks;
             tot.path_walk_bad += t.path_walk_bad;
             tot.path_consumed_drift += t.path_consumed_drift;
@@ -602,6 +638,7 @@ namespace {
             if (!backend) return;  // this worker cannot read: it takes no part
             auto wk = std::make_unique<Worker>();
             wk->state->attach_host(*backend, wk->notes);
+            wk->notes.set_record(r.cfg.notes);  // --root-writes-only: the notes are the second check's
             wk->trie->set_trie_label("account");
             for (;;) {
                 const size_t k = next.fetch_add(1, std::memory_order_relaxed);
@@ -734,10 +771,13 @@ bool run_account_fold(DirectState& state, NodeSink* sink, const ParallelFolds& c
     }
     for (auto& p : run.parts) p.sink.reset();
 
-    // The recorder: every node the parts read, as if the walk had read them here.
-    for (const auto& p : run.parts) {
-        Worker& wk = *workers[p.worker];
-        for (size_t i = p.note_begin; i < p.note_end; ++i) wk.notes.replay(i, *cfg.recorder);
+    // The recorder: every node the parts read, as if the walk had read them here. --root-writes-only
+    // keeps none: the second check, after the reply, is what notes for the witness.
+    if (cfg.notes) {
+        for (const auto& p : run.parts) {
+            Worker& wk = *workers[p.worker];
+            for (size_t i = p.note_begin; i < p.note_end; ++i) wk.notes.replay(i, *cfg.recorder);
+        }
     }
 
     // The counters: sums, except what one walk does once and each part did: reading the root and folding it.

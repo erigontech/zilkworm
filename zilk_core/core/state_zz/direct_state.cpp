@@ -1141,6 +1141,32 @@ std::optional<evmc::bytes32> DirectState::state_root_hash() const {
     return hb.root_hash();
 }
 
+#ifdef HOST_EXEC
+void DirectState::snapshot_acc_rlp() {
+    acc_rlp_snapshot_.clear();
+    for (const auto& addr : changed_addresses_journal_) {
+        Account* pa = lookup_account_(addr);
+        if (pa == nullptr) pa = find_created_account(addr);
+        if (pa == nullptr) continue;
+        auto& s = acc_rlp_snapshot_[addr];
+        std::memcpy(s.buf, pa->acc_rlp_buf, kAccRlpBufSize);
+        s.len = pa->acc_rlp_len;
+        s.sroot_off = pa->acc_rlp_sroot_off;
+    }
+}
+
+void DirectState::restore_acc_rlp() {
+    for (const auto& [addr, s] : acc_rlp_snapshot_) {
+        Account* pa = lookup_account_(addr);
+        if (pa == nullptr) pa = find_created_account(addr);
+        if (pa == nullptr) continue;
+        std::memcpy(pa->acc_rlp_buf, s.buf, kAccRlpBufSize);
+        pa->acc_rlp_len = s.len;
+        pa->acc_rlp_sroot_off = s.sroot_off;
+    }
+}
+#endif  // HOST_EXEC
+
 void DirectState::apply_state_diff(const evmone::state::StateDiff& diff) {
     for (const auto& m : diff.modified_accounts) {
         // The handle is the record of get_account(), which find_or_create_account() would return.

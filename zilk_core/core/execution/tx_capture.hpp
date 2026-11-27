@@ -59,8 +59,8 @@ class AddressSet {
 //! serial pass can apply them instead. One exception is made on purpose: the
 //! block beneficiary's balance is read by every transaction (EIP-3651 warms
 //! it, the fee credit loads it) but observed by almost none, so unless the
-//! code read it (`coinbase_balance_read`) it is treated as a commutative
-//! delta and rebased onto the current balance.
+//! code read it (it is in `balance_reads` then) it is treated as a
+//! commutative delta and rebased onto the current balance.
 //!
 //! The same argument covers what the execution reads, which is what the
 //! witness holds: with every answer equal it asks the same questions, so
@@ -87,7 +87,6 @@ struct TxCapture {
     evmone::state::StateDiff diff;
     Receipt receipt;  //!< cumulative_gas_used is the serial pass's to set
     uint64_t gas_used{0};
-    bool coinbase_balance_read{false};
     //! Addresses whose balance the code observed (evmone Host::take_balance_reads).
     AddressSet balance_reads;
     //! Addresses whose nonce the code read (evmone Host::take_nonce_reads): a
@@ -104,7 +103,6 @@ struct TxCapture {
         diff = {};
         receipt = {};
         gas_used = 0;
-        coinbase_balance_read = false;
         balance_reads.clear();
         nonce_reads.clear();
         balance_thresholds.clear();
@@ -181,7 +179,7 @@ struct BackendReads {
 struct alignas(64) SerialStats {
     enum Id : unsigned {
         kValidate,  //!< protocol::validate_transaction: reads the sender
-        kWait,      //!< finding the transaction's capture; in a pipelined pass, waiting for it
+        kWait,      //!< finding the transaction's capture (with the race, waiting for one being made)
         kAcc,       //!< the check's account loop (with its set-up)
         kSlot,      //!< ... its slot loop
         kCode,      //!< ... and the code reads it replays for the witness
@@ -372,8 +370,7 @@ class ReuseTable {
     Mode mode() const noexcept { return mode_; }
     size_t size() const noexcept { return caps_.size(); }
 
-    //! Before the workers start: transaction i will be speculated, so the
-    //! serial pass may wait for it (await).
+    //! Before the workers start: transaction i will be speculated.
     void queue(size_t i) noexcept { ready_[i].store(kQueued, std::memory_order_relaxed); }
     //! A worker that will not run i after all (it failed or stopped). One it had begun (start) is cleared too, so that
     //! the mark it leaves behind cannot be waited for.
@@ -389,9 +386,8 @@ class ReuseTable {
     TxCapture& slot(size_t i) noexcept { return caps_[i]; }
     //! Worker side, with the race: transaction i is in flight, so the serial pass may wait for its capture
     //! (capture_for_serial) where one that no worker has begun it executes itself. Only the worker that runs i calls
-    //! it (a chain is one worker's, a bucket one worker's); false would mean it was given back under it, which no
-    //! worker does while it runs. Without the race nothing is marked: the pass finds the captures published, or
-    //! waits for them queued (await), as it did.
+    //! it (a chain is one worker's: its transactions never split); false would mean it was given back under it, which no
+    //! worker does while it runs. Without the race nothing is marked: the pass finds the captures published.
     bool start(size_t i) noexcept {
         if (!race) return false;
         uint8_t q = kQueued;
@@ -402,26 +398,6 @@ class ReuseTable {
     //! Serial side: the capture for transaction i if a worker has published it.
     TxCapture* ready(size_t i) noexcept {
         return i < caps_.size() && ready_[i].load(std::memory_order_acquire) == kPublished ? &caps_[i] : nullptr;
-    }
-    //! Serial side, when it runs alongside the workers: the capture for i,
-    //! waiting while i is still queued. nullptr if i is not speculated, or
-    //! after `limit` (a stalled worker must not stall the block).
-    TxCapture* await(size_t i, std::chrono::microseconds limit) noexcept {
-        if (i >= caps_.size()) return nullptr;
-        uint8_t s = ready_[i].load(std::memory_order_acquire);
-        if (s == kQueued) {
-            const auto t0 = std::chrono::steady_clock::now();
-            unsigned spins = 0;
-            while ((s = ready_[i].load(std::memory_order_acquire)) == kQueued) {
-                if (++spins < 64) continue;
-                spins = 0;
-                std::this_thread::yield();
-                if (std::chrono::steady_clock::now() - t0 > limit) break;
-            }
-            waited_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - t0).count());
-        }
-        return s == kPublished ? &caps_[i] : nullptr;
     }
     //! Serial side, with the race: the capture for transaction i, waited for while a worker is still making it.
     //! Published: the capture.
@@ -795,17 +771,15 @@ class ReuseTable {
     uint64_t race_fallbacks{0};      //!< waits that ended with no capture: the pass executed the transaction
     uint64_t race_run_caps{0};       //!< waits the safety cap ended: a mark that outlived its worker (a bug)
 
-    //! The serial pass waits on captures (await) instead of finding them all
-    //! published before it starts.
-    bool pipelined{false};
-    //! With the race (--spec-race): it starts at the barrier's cap instead, and the serial side finds its captures
+    //! With the race (--spec-race): the barrier releases at its cap and the serial side finds its captures
     //! with capture_for_serial, which waits for one a worker is making and takes none nobody has begun. The worker
     //! side marks what it has begun (start).
     bool race{false};
-    //! Every account's balance and nonce are deltas unless observed (see
-    //! ExecutionProcessor::capture_holds); off: only the beneficiary's.
-    bool general_deltas{false};
-    uint64_t waited_us{0};  //!< serial side: total time spent in await
+    //! A field is compared only where the transaction observed it: with EIP-7702
+    //! authorizations the balances are no longer all exact (their nonces are -- whether
+    //! an authorization applies turns on the authority's nonce), and the sender's
+    //! balance is the validation threshold (AccountCheck, capture_check.hpp).
+    bool per_field{false};
 
     Stats stats;  //!< written by the serial pass only
     //! Meter the serial pass into `ser`. Off, execute_block reads no clock and no counter for it.

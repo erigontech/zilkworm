@@ -482,10 +482,10 @@ TEST_CASE("The re-speculation's figures are written as members of the VALID line
     auto& r = out.us.respec;
     // Every figure gets a value of its own, so that one written under another's name, or twice, or not at all, shows.
     const std::vector<std::pair<std::string, uint32_t*>> fields = {
-        {"mode", &r.mode},     {"chain", &r.chain},         {"predicted", &r.predicted}, {"queued", &r.queued}, {"run", &r.run},
-        {"held", &r.held},     {"failed", &r.failed},       {"missed", &r.missed},       {"false", &r.false_pred}, {"stolen", &r.stolen},
-        {"late", &r.late},     {"fed", &r.fed},             {"dead", &r.dead},           {"map_us", &r.map_us},    {"wait_us", &r.wait_us},
-        {"check_us", &r.check_us},
+        {"mode", &r.mode},     {"predicted", &r.predicted}, {"queued", &r.queued},      {"run", &r.run},
+        {"held", &r.held},     {"failed", &r.failed},       {"missed", &r.missed},      {"false", &r.false_pred}, {"stolen", &r.stolen},
+        {"late", &r.late},     {"fed", &r.fed},             {"dead", &r.dead},          {"map_us", &r.map_us},    {"wait_us", &r.wait_us},
+        {"check_us", &r.check_us}, {"early_txs", &r.early_txs}, {"early_us", &r.early_us}, {"after_us", &r.after_us},
     };
     SECTION("an empty outcome: every member there, all zero") {
         const std::string tail = respec_parts_json(out);
@@ -517,7 +517,7 @@ TEST_CASE("The re-speculation's figures are written as members of the VALID line
             REQUIRE(parts.contains("respec_" + name));
             CHECK(parts["respec_" + name] == *field);
         }
-        CHECK(tail.ends_with("\"respec_check_us\":" + std::to_string(r.check_us)));
+        CHECK(tail.ends_with("\"respec_after_us\":" + std::to_string(r.after_us)));  // the early plan's figures are the last
         // In a line they sit between the last of the warming's and the first of the meter's: the caller's commas.
         const std::string meter = serial_parts_json(out);
         const json whole = json::parse("{\"parts\":{\"warm_peak\":7" + tail + meter + "}}");
@@ -614,19 +614,19 @@ TEST_CASE("The io_stall figures name the three kinds of slow block, and the old 
         CHECK(j["io_stall_commit"] == 0);
     }
     SECTION("the two it always had, at the same strict thresholds the windows were built on") {
-        out.prefetch_ms = 101;
+        out.us.prefetch = 101'000;
         CHECK(flags()["io_stall"] == 1);
         CHECK(flags()["io_stall_prefetch"] == 1);
         CHECK(flags()["io_stall_prewarm"] == 0);
-        out.prefetch_ms = 100;  // the threshold itself is not stalled
+        out.us.prefetch = 100'000;  // the threshold itself is not stalled
         CHECK(flags()["io_stall"] == 0);
-        out.prewarm_ms = 151;
+        out.us.prewarm = 151'000;
         CHECK(flags()["io_stall"] == 1);
         CHECK(flags()["io_stall_prewarm"] == 1);
         CHECK(flags()["io_stall_prefetch"] == 0);
-        out.prewarm_ms = 150;
+        out.us.prewarm = 150'000;
         CHECK(flags()["io_stall"] == 0);
-        out.prefetch_ms = 101;
+        out.us.prefetch = 101'000;
         CHECK(flags()["io_stall"] == 1);  // either one alone
     }
     SECTION("a block held up by the last commit is stalled, but not by the old name") {
@@ -640,7 +640,7 @@ TEST_CASE("The io_stall figures name the three kinds of slow block, and the old 
         out.us.sync = 50'000;  // the threshold itself is not stalled
         CHECK(flags()["io_stall_commit"] == 0);
         out.us.sync = 50'001;
-        out.prefetch_ms = 101;
+        out.us.prefetch = 101'000;
         const json both = flags();
         CHECK(both["io_stall"] == 1);  // the two kinds at once: both named, the old flag as it was
         CHECK(both["io_stall_prefetch"] == 1);

@@ -4,7 +4,7 @@
 // Sender chains for the speculative pass, claimed by its workers as they free up.
 //
 // The speculative workers used to be given their transactions before they started: all of a sender's went to the bucket its
-// address hashes to, in index order (SpecBuckets, block_pipeline.cpp), so that a later transaction's nonce and balance
+// address hashes to, in index order (SpecBuckets, spec_buckets.hpp -- now the txpool prewarm's split), so that a later transaction's nonce and balance
 // follow the earlier ones. A block has ~150 senders for 64 workers, and the buckets are as even as hashing makes them: the
 // one that holds the sender with the most sequential cold reads also holds whatever else hashed to it, and the engine
 // thread waits for the slowest (docs/host-exec/speed-loop.md: speculation p50 27 ms, p90 133 ms, and in the drive's slow
@@ -68,9 +68,8 @@ class SpecChains {
         size_t pos{0};
     };
 
-    //! `cap`: the most gas limits one worker may be given in all. `weighted`: the chains are claimed by the heavier
-    //! of their gas limits and 300,000 a transaction (kPerTxGas), not by the gas limits alone.
-    explicit SpecChains(uint64_t cap, bool weighted = false) noexcept : cap_{cap}, weighted_{weighted} {}
+    //! `cap`: the most gas limits one worker may be given in all.
+    explicit SpecChains(uint64_t cap) noexcept : cap_{cap} {}
     SpecChains(const SpecChains&) = delete;
     SpecChains& operator=(const SpecChains&) = delete;
 
@@ -114,13 +113,9 @@ class SpecChains {
         }
         entries_.clear();
         entries_.shrink_to_fit();
-        // Heaviest first; the first index breaks a tie, so that the order is the same on every run. Weighted: the
-        // gas limits of a chain of many small transactions say little of what running it costs -- ten 21,000s take
-        // longer than one 200,000 -- so such a chain is claimed last and run back to back, and it is the straggler.
-        // The weight is the heavier of the two sums, which puts it in the first wave.
-        std::sort(chains_.begin(), chains_.end(), [this](const Chain& a, const Chain& b) {
-            const uint64_t wa = weight_(a), wb = weight_(b);
-            return wa != wb ? wa > wb : a.first < b.first;
+        // Heaviest first; the first index breaks a tie, so that the order is the same on every run.
+        std::sort(chains_.begin(), chains_.end(), [](const Chain& a, const Chain& b) {
+            return a.gas != b.gas ? a.gas > b.gas : a.first < b.first;
         });
         for (const Chain& c : chains_) claimable_txs_ += c.size();
         for (const Chain& c : over_cap_) over_cap_txs_ += c.size();
@@ -202,13 +197,6 @@ class SpecChains {
     size_t left_out_chains() const noexcept { return over_cap_.size() + unclaimed_chains(); }
 
   private:
-    //! What running one transaction is taken to cost, when the chains are claimed weighted: a gas limit of its own
-    //! (300,000 is about where a transaction stops being cheap), not measured.
-    static constexpr uint64_t kPerTxGas = 300'000;
-    uint64_t weight_(const Chain& c) const noexcept {
-        return weighted_ ? std::max(c.gas, static_cast<uint64_t>(c.size()) * kPerTxGas) : c.gas;
-    }
-
     struct Entry {
         evmc::address sender;
         size_t index;
@@ -229,7 +217,6 @@ class SpecChains {
     }
 
     const uint64_t cap_;
-    bool weighted_{false};
     bool sealed_{false};
     std::vector<Entry> entries_;  // until seal()
     std::vector<size_t> indices_;  // the chains' transactions, one chain after another

@@ -218,7 +218,6 @@ void ExecutionProcessor::execute_transaction(const Transaction& txn, Receipt& re
         cap->diff = evm1_receipt.state_diff;
         cap->receipt = receipt;
         cap->gas_used = gas_used;
-        cap->coinbase_balance_read = evm1_receipt.coinbase_balance_read;
         cap->balance_reads = AddressSet{std::move(evm1_receipt.balance_reads)};
         cap->nonce_reads = AddressSet{std::move(evm1_receipt.nonce_reads)};
         cap->balance_thresholds = std::move(evm1_receipt.balance_thresholds);
@@ -230,83 +229,6 @@ void ExecutionProcessor::execute_transaction(const Transaction& txn, Receipt& re
 #ifdef HOST_EXEC
 bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& txn, std::string* why,
                                        SerialLap* lap, SerialStats::Id charge_as) noexcept {
-    if (reuse_ != nullptr && reuse_->general_deltas) return capture_holds_general(cap, txn, why, lap, charge_as);
-    auto fail = [&](char kind, const evmc::address& a, const char* field) noexcept {
-        if (why != nullptr) {
-            try {
-                *why = std::string(1, kind) + ":" + silkworm::to_hex(ByteView{a.bytes, 20}) + ":" + field;
-            } catch (...) {
-            }
-        }
-        return false;
-    };
-    direct_.clear_probe_journal();
-    const evmc::address& cb = evm1_block_.coinbase;
-    // The beneficiary's balance may be rebased only if the code never looked
-    // at it, the transaction is not its own (a sender's balance is checked),
-    // it runs no code of its own (SELFBALANCE, value sent from it), and it is
-    // not empty (an empty account turns non-empty, which EXTCODEHASH and the
-    // new-account gas see). Anything else is compared like any other read.
-    //
-    // Its nonce likewise: no opcode reads a nonce; the beneficiary's own
-    // transactions bump it, and only its own transactions (strict, above) or
-    // its own code (excluded) would observe that.
-    // An EIP-7702 authorization checks its authority's nonce, which could be
-    // the beneficiary's: such transactions compare it like any other read.
-    bool cb_delta = !cap.coinbase_balance_read && txn.sender() != cb && txn.authorizations.empty();
-    bool cb_seen = false;
-    SerialLoops loops{lap, charge_as};  // charges the loop a return leaves, too
-    loops.enter(SerialStats::kAcc, BackendReads::kAccount);
-    for (const auto& r : cap.accounts) {
-        loops.key();
-        // Peeked, not asked of the recording paths: a probe here must leave
-        // nothing behind, because a check that fails is followed by a real
-        // execution that asks only its own questions (see ProbeJournal).
-        const auto& probe = direct_.peek_account(r.addr);
-        const std::optional<evmone::state::StateView::Account> now =
-            probe.exists ? std::optional{probe.view} : std::nullopt;
-        if (now.has_value() != r.value.has_value()) return fail('A', r.addr, "exists");
-        if (!now) continue;
-        if (now->code_hash != r.value->code_hash) return fail('A', r.addr, "code");
-        // has_storage feeds only the EIP-7610 create-collision check, which a
-        // nonce or code already decides; DirectState's answer also depends on
-        // which slots happen to be loaded, so compare it only where it counts.
-        if (now->nonce == 0 && now->code_hash == evmone::state::Account::EMPTY_CODE_HASH &&
-            now->has_storage != r.value->has_storage) {
-            return fail('A', r.addr, "has_storage");
-        }
-        if (r.addr == cb) {
-            if (!cb_seen) {
-                cb_seen = true;
-                if (r.value->code_hash != evmone::state::Account::EMPTY_CODE_HASH ||
-                    (r.value->nonce == 0 && r.value->balance == 0)) {
-                    cb_delta = false;
-                }
-            }
-            if (cb_delta) continue;
-        }
-        if (now->nonce != r.value->nonce) return fail('A', r.addr, r.addr == cb ? "nonce(cb)" : "nonce");
-        if (now->balance != r.value->balance) return fail('A', r.addr, r.addr == cb ? "balance(cb)" : "balance");
-    }
-    loops.enter(SerialStats::kSlot, BackendReads::kSlot);
-    for (const auto& s : cap.slots) {
-        loops.key();
-        if (direct_.peek_storage(s.addr, s.key) != s.value) return fail('S', s.addr, "slot");
-    }
-    // The bytecode itself follows from the code hash compared above; ask for
-    // it anyway, so that a capture that holds records it exactly as an
-    // execution would. This is the check's last loop: from here every probe
-    // in the journal is committed or dropped whole.
-    loops.enter(SerialStats::kCode, BackendReads::kCode);
-    for (const auto& a : cap.codes) {
-        loops.key();
-        (void)direct_.peek_code(a);
-    }
-    return true;
-}
-
-bool ExecutionProcessor::capture_holds_general(const TxCapture& cap, const Transaction& txn, std::string* why,
-                                               SerialLap* lap, SerialStats::Id charge_as) noexcept {
     auto fail = [&](char kind, const evmc::address& a, const char* field) noexcept {
         if (why != nullptr) {
             try {
@@ -324,7 +246,9 @@ bool ExecutionProcessor::capture_holds_general(const TxCapture& cap, const Trans
     // questions, and a probe that noted what it loaded would leave those
     // accounts in the witness and the BAL (see ProbeJournal).
     direct_.clear_probe_journal();
-    const AccountCheck check{cap, txn};
+    // reuse_ may be null (the check is public, and the guest-side callers of old ran it without one):
+    // no table, no per-field reads to gate the comparison on.
+    const AccountCheck check{cap, txn, reuse_ != nullptr && reuse_->per_field};
     SerialLoops loops{lap, charge_as};  // charges the loop a return leaves, too
     loops.enter(SerialStats::kAcc, BackendReads::kAccount);
     for (const auto& r : cap.accounts) {
@@ -602,8 +526,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                           : reuse_->race
                               ? reuse_->capture_for_serial(tx_index, std::chrono::microseconds(reuse_->race_limit_us),
                                                            txn.gas_limit)
-                          : reuse_->pipelined ? reuse_->await(tx_index, std::chrono::milliseconds(50))
-                                              : reuse_->ready(tx_index);
+                              : reuse_->ready(tx_index);
         lap.mark(SerialStats::kWait);
         // Round two: the transaction's second capture, which the prediction made against the state its predecessors were
         // expected to leave (ReuseTable::enable_round_two). It is looked for when the transaction has a first one; a
@@ -795,6 +718,39 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         return ValidationResult::kWrongBlockGas;
     }
 
+#ifdef HOST_EXEC
+    // Not on Amsterdam: the block-level access list check (EIP-7928) follows the bloom, and the deferred
+    // jobs would answer kOk before it ran.
+    if (deferred_ != nullptr && rev >= EVMC_BYZANTIUM && rev < EVMC_AMSTERDAM) {
+        // The check's last two -- the receipts root, then the logs bloom --
+        // computed off this thread, beside the caller's prefetch and fold,
+        // and joined before the block's answer
+        // (Blockchain::finish_deferred_checks). Posted after the gas check:
+        // every failure before this still comes back from execute_block as
+        // it did. The receipts are complete and only read from here on. The
+        // root is checked before the bloom, as the checks are ordered here,
+        // and a mismatch is answered by the caller exactly as this
+        // function's own return would have been.
+        const auto& receipts_view{receipts};
+        const evmc::bytes32 expected_root{header.receipts_root};
+        const Bloom expected_bloom{header.logs_bloom};
+        deferred_receipts_->store(ValidationResult::kOk, std::memory_order_relaxed);
+        deferred_->post([&receipts_view, expected_root, expected_bloom, out = deferred_receipts_] {
+            static constexpr auto kEncoder = [](Bytes& to, const Receipt& r) { rlp::encode(to, r); };
+            if (trie::root_hash(receipts_view, kEncoder) != expected_root) {
+                out->store(ValidationResult::kWrongReceiptsRoot, std::memory_order_relaxed);
+                return;
+            }
+            Bloom bloom{};  // zero initialization
+            for (const Receipt& receipt : receipts_view) {
+                join(bloom, receipt.bloom);
+            }
+            if (bloom != expected_bloom) out->store(ValidationResult::kWrongLogsBloom, std::memory_order_relaxed);
+        });
+        deferred_pending_ = true;
+        return ValidationResult::kOk;
+    }
+#endif
     if (rev >= EVMC_BYZANTIUM) {
         // Prior to Byzantium (EIP-658), receipts contained the root of the state after each individual transaction.
         // We don't calculate such intermediate state roots and thus can't verify the receipt root before Byzantium.

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <unordered_map>
 #include <vector>
 
@@ -22,6 +23,7 @@ using ::zilkworm::ActiveState;
 namespace silkworm {
 class ReuseTable;
 struct AccessObserver;
+class DeferredJobs;
 }  // namespace silkworm
 #endif
 
@@ -52,6 +54,18 @@ class Blockchain {
     void set_reuse(ReuseTable* t) noexcept { reuse_ = t; }
     //! Told of every state diff the block's execution applies (ExecutionProcessor::set_access_observer).
     void set_access_observer(AccessObserver* o) noexcept { observer_ = o; }
+    //! Where the block's receipts-root and logs-bloom checks are computed when
+    //! they are deferred (ExecutionProcessor::set_deferred): null, the checks
+    //! run on the executing thread as they always did. With one set,
+    //! execute_block posts them and returns kOk without them; the caller
+    //! joins with finish_deferred_checks() before it decides anything the
+    //! checks would have decided, and re-runs the block first if it must join
+    //! before touching what the jobs read.
+    void set_deferred(DeferredJobs* d) noexcept { deferred_ = d; }
+    //! Joins the posted checks and answers what they found: kOk, or the error
+    //! execute_block would have returned (kWrongReceiptsRoot before
+    //! kWrongLogsBloom, as the checks are ordered). Idempotent.
+    ValidationResult finish_deferred_checks() noexcept;
 #endif
     inline const ChainConfig& config() { return config_;}
 
@@ -67,6 +81,12 @@ class Blockchain {
 #ifdef HOST_EXEC
     ReuseTable* reuse_{nullptr};
     AccessObserver* observer_{nullptr};
+    DeferredJobs* deferred_{nullptr};
+    //! What the deferred checks found (ExecutionProcessor writes it from its
+    //! helper before the caller's wait; read after finish_deferred_checks()
+    //! joined). kOk until then.
+    std::atomic<ValidationResult> deferred_err_{ValidationResult::kOk};
+    bool deferred_pending_{false};
 #endif
 };
 

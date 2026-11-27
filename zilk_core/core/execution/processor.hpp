@@ -13,6 +13,8 @@
 #include <evmone/test/state/state_diff.hpp>
 #include <zilk_core/core/chain/config.hpp>
 #ifdef HOST_EXEC
+#include <atomic>
+#include <zilk_core/core/execution/defer.hpp>
 #include <zilk_core/core/execution/tx_capture.hpp>
 #endif
 #include <zilk_core/core/protocol/rule_set.hpp>
@@ -86,6 +88,23 @@ class ExecutionProcessor {
     //! Told of every state diff this block applies, with its block_access_index. Null: nothing is told.
     void set_access_observer(AccessObserver* o) noexcept { observer_ = o; }
 
+    //! Where the block's last two checks (the receipts root and the logs
+    //! bloom) are computed when the caller wants them off the executing
+    //! thread: execute_block posts them here -- after the gas check, so every
+    //! earlier failure still comes back the way it did -- returns kOk without
+    //! them, and the caller joins with Blockchain::finish_deferred_checks(),
+    //! which answers what they found. Null: the checks run here, as they
+    //! always did. The slot is the caller's cell for the result (one block at
+    //! a time).
+    void set_deferred(DeferredJobs* d, std::atomic<ValidationResult>* slot) noexcept {
+        deferred_ = d;
+        deferred_receipts_ = slot;
+    }
+
+    //! True when the last execute_block posted its receipts-root and bloom
+    //! checks instead of running them (Blockchain::finish_deferred_checks).
+    bool deferred_pending() const noexcept { return deferred_pending_; }
+
     //! The diff `cap` would apply now: every modified account's nonce and
     //! balance rebased from what the speculative execution saw onto the
     //! current state (current + (left - seen)). Where a field was compared
@@ -108,8 +127,8 @@ class ExecutionProcessor {
     ValidationResult execute_block_no_post_validation(std::vector<Receipt>& receipts) noexcept;
 
     //! Re-asks every question `cap` recorded against the current state. True if
-    //! every answer is unchanged (the beneficiary's balance aside, unless it was
-    //! observed); `cb_delta` then says whether its balance is to be rebased.
+    //! every answer is unchanged; a field the transaction did not observe is
+    //! rebased as a delta instead (AccountCheck, capture_check.hpp).
     //! Non-const: the check asks through the state's peek (ProbeJournal), which
     //! journals what the database answered for a later commit.
 #ifdef HOST_EXEC
@@ -117,8 +136,6 @@ class ExecutionProcessor {
     //! to the lap `charge_as` if it names one (the check of a second capture).
     bool capture_holds(const TxCapture& cap, const Transaction& txn, std::string* why = nullptr,
                        SerialLap* lap = nullptr, SerialStats::Id charge_as = SerialStats::kIds) noexcept;
-    bool capture_holds_general(const TxCapture& cap, const Transaction& txn, std::string* why,
-                               SerialLap* lap, SerialStats::Id charge_as) noexcept;
     //! One transaction of the serial pass by one capture of it (a first or a second): the check, and if it holds the
     //! capture's rebased diff and receipt -- applied, or in shadow mode compared with a real execution of the transaction.
     //! True if the transaction is done that way; false if the check failed (`why` says which observation). `what`, if
@@ -155,6 +172,11 @@ class ExecutionProcessor {
     ReuseTable* reuse_{nullptr};
     AccessObserver* observer_{nullptr};
     uint32_t access_index_{0};  //!< the EIP-7928 index of the work in progress, for observer_
+    DeferredJobs* deferred_{nullptr};
+    std::atomic<ValidationResult>* deferred_receipts_{nullptr};
+    //! Set when the last execute_block posted its receipts-root and bloom
+    //! checks (Blockchain::finish_deferred_checks joins and answers).
+    bool deferred_pending_{false};
 #endif
 };
 

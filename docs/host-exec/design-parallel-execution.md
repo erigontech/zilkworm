@@ -1,6 +1,6 @@
 # Design note — optimistic parallel execution from the speculative pass
 
-**Status:** implemented, and on in production (`--reuse-speculation on --reuse-deltas`).
+**Status:** implemented, and on in production (`--reuse-speculation on`).
 Shadow mode landed in iteration 20, applying with a block-level fallback in 21, general
 deltas in 26, threshold records in 29 (`speed-loop.md`). The note was written on
 2026-10-15, after iteration 18 and before any of this existed, and rewritten on
@@ -30,10 +30,10 @@ parent state, so a later transaction of the same sender sees the earlier one's w
 `CapturingStateView`, which records every question the EVM asks the state: each account
 (the answer, or that it is absent), each storage slot with its value, and which
 accounts' code was read. evmone's `Host` adds the balances the code *observed*:
-`balance_reads` (BALANCE, SELFBALANCE, SELFDESTRUCT), `balance_thresholds` (the
+`balance_reads` (BALANCE, SELFBALANCE, SELFDESTRUCT) and `balance_thresholds` (the
 sufficiency checks of value-carrying CALL/CALLCODE and CREATE endowments, recorded as
-"balance was at least v", not as a value) and `coinbase_balance_read`. The capture also
-keeps the transaction's diff, receipt and gas used. Host builds only.
+"balance was at least v", not as a value). The capture also keeps the transaction's
+diff, receipt and gas used. Host builds only.
 
 **Validate and apply** (`ExecutionProcessor::execute_block`, the serial pass). For
 transaction *i* with a published capture, `capture_holds` compares every recorded
@@ -46,13 +46,9 @@ checks that the capture would have produced the same gas, status, logs and diff.
 
 **What counts as observed.** The design's two problems both came out as "a field is
 compared exactly only if something observed it; otherwise it is a delta".
-1. *The beneficiary.* Every transaction credits the fee recipient, so its balance (and
-   the nonce its own transactions bump) cannot be read-modify-write. Iterations 20-21
-   rebase them as deltas unless the code read the balance (`coinbase_balance_read`), the
-   transaction is the beneficiary's own or carries EIP-7702 authorizations, or the
-   beneficiary runs code or is empty.
-2. *Everything else.* From iteration 26 (`--reuse-deltas`) every account's balance and
-   nonce is a delta unless observed: a balance by `balance_reads` or as the transaction's
+Every account's balance and nonce is a delta unless observed (iteration 26's
+   general deltas, then the only rule; the beneficiary's old one-off rule of iterations
+   20-21 is gone with it): a balance by `balance_reads` or as the transaction's
    sender; a nonce as the sender's or one the diff shows changed (a CREATE bumps its
    creator's). Every field of every account a type-4 transaction (EIP-7702
    authorizations) touches is compared exactly. Emptiness (nonce 0, balance 0, no code)
@@ -72,8 +68,9 @@ transaction does not execute there, so its reads reach the recorder only because
 `get_storage`, and `read_code` for every recorded code read) and `apply_state_diff` then
 touches what the diff changes. What the capture did not record is not in the witness.
 
-**Modes and flags.** `--reuse-speculation off|shadow|on`, `--reuse-deltas`, and the test
-flag `--reuse-fallback-every N`, which forces the fallback below on every N-th block. A
+**Modes and flags.** `--reuse-speculation off|shadow|on`. Forcing the
+fallback below on every N-th block is a test hook (`TestHooks::reuse_fallback_every`,
+set by the tests only): the flag of the same name was removed. A
 block with fewer than four transactions, or `--prewarm-threads 1`, runs without reuse.
 
 ## The fallback: a wrong reuse never becomes a verdict
@@ -89,7 +86,8 @@ the root check fails (the cache is cleared first). The re-run's answer is the an
 The original text of this note said a wrong reuse "produces a wrong root and the block
 is rejected": on mainnet that is INVALID for a valid block, which a consensus client
 must never be told. The fallback is what replaced it. It has been exercised by hand with
-`--reuse-fallback-every` (mainnet blocks 26198616 and 26198618: 138 and 140 applied
+the fallback test hook (the removed `--reuse-fallback-every` flag; mainnet blocks
+26198616 and 26198618: 138 and 140 applied
 captures discarded, the block re-run, answered VALID, witnesses replayed with matching
 roots); no automated test covers it.
 
@@ -110,7 +108,7 @@ The original sentence "anything missed is caught by the root check" is true of v
 false of reads.
 
 So the list of observations is the weak point: it is maintained by hand, in evmone's
-`Host` and in `capture_holds_general`, and a read that is neither recorded as an
+`Host` and in `capture_holds`, and a read that is neither recorded as an
 observation nor compared exactly is invisible to every check the node has.
 
 ## Known limits
@@ -124,7 +122,7 @@ property of the design, and the commit that fixes one should delete its line.
 - **The per-VM code-analysis cache** fetches code only on a miss, so a later transaction
   of the same worker executing the same code leaves no code read in its capture, and the
   bytecode (an EIP-7702 delegate's, for one) can be missing from the witness.
-- **Cost.** `balance_reads` is not deduplicated and `capture_holds_general` scans it, and
+- **Cost.** `balance_reads` is not deduplicated and `capture_holds` scans it, and
   the diff and the reads, once per touched account: a transaction that does many BALANCE
   calls and touches many accounts makes the validation quadratic (measured: about 0.5 to
   1.7 s of serial pass for one gas-bounded transaction, against milliseconds to execute

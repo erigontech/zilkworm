@@ -1,0 +1,204 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+//! The txpool prewarm: BlockPipeline::pool_loop_, its round (a template block,
+//! the buckets its transactions are split into) and its thread. Moved out of
+//! block_pipeline.cpp (pure move); the redesign turns it into pool_session.
+
+#include "block_pipeline.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <cstring>
+#include <span>
+#include <thread>
+#include <unordered_set>
+#include <utility>
+
+#include <zilk_core/core/common/util.hpp>  // keccak256, ByteView
+#include <zilk_core/core/execution/processor.hpp>  // ExecutionProcessor, Receipt
+#include <zilk_core/core/protocol/rule_set.hpp>  // rule_set_factory
+#include <zilk_core/core/rlp/decode.hpp>
+#include <zilk_core/node/host_backend_db.hpp>  // DbHostBackend
+#include <zilk_core/node/spec_buckets.hpp>  // SpecBuckets, the round's split
+#include <zilk_core/node/spec_pass.hpp>  // SpecLimits, spec_limits (the speculative pass shares them)
+
+namespace zilkworm::host {
+
+void BlockPipeline::pool_loop_() {
+    using clock = std::chrono::steady_clock;
+    auto window_open = [this] {
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            clock::now().time_since_epoch()).count();
+        return now_ms - last_commit_at_ms_.load() <= static_cast<int64_t>(cfg_.pool_prewarm_window_ms);
+    };
+    bool budget_set = false;
+    uint64_t budget_head = 0;
+    size_t budget_left = 0;
+    bool again = false;  // the last round filled its batch: run the next one without waiting
+    while (!stop_.load()) {
+        if (!again) {
+            // Open window: poll every pool_prewarm_idle_ms, so a transaction accepted
+            // mid-window is warmed within a poll (a fixed 2 s timer left most of the
+            // window idle). Closed: the long timer.
+            std::unique_lock lk{pool_mu_};
+            const auto wait = window_open() ? std::chrono::milliseconds(cfg_.pool_prewarm_idle_ms)
+                                            : std::chrono::milliseconds(2000);
+            pool_cv_.wait_for(lk, wait, [&] { return pool_kick_ || stop_.load(); });
+            pool_kick_ = false;
+        }
+        again = false;
+        if (stop_.load()) break;
+        if (executing_.load() || pool_ == nullptr || cfg_.chain == nullptr) continue;
+        if (!window_open()) continue;
+        const HeadInfo head = this->head();
+        if (!budget_set || budget_head != head.number) {
+            budget_set = true;
+            budget_head = head.number;
+            budget_left = cfg_.pool_prewarm_budget;  // entries per head: bounds the reads it adds
+        }
+        if (budget_left == 0) continue;
+        // Small rounds: one must end before the next payload arrives, or its
+        // reads compete with the critical path (measured: 2,048-transaction
+        // rounds on a backlog were interrupted 29 times in 50).
+        const size_t round_cap = std::min<size_t>(256, budget_left);
+        auto entries = pool_->to_warm(head.number, round_cap, intx::uint256{head_base_fee_lo_.load()});
+        if (entries.empty()) continue;
+        const auto t0 = clock::now();
+        try {
+            // A template for the next block: the head's header carried
+            // forward. Base fee and gas limit are the head's; a transaction
+            // the next block would reject on them is one it would not include.
+            // One reader for the round, noted before any transaction of it is begun: a round
+            // that spans a commit is simply no longer served (FlatCache).
+            const FlatCache::Reader round_flat = flat_cache_.reader();
+            Block tmpl;
+            // What BLOCKHASH answers in the workers' states, hashed once for all of them.
+            std::vector<::zilkworm::BlockHashEntry> window;
+            const auto kept = ancestor_cache_.get();
+            if (kept && kept->head_number == head.number && kept->head_hash == head.hash && !kept->headers.empty()) {
+                // The cache moves to a head only once its block has landed in the database, so a
+                // match is also what the read of the head's row proves in the other branch: the
+                // round runs on the head's state, not on its parent's while the commit is going.
+                tmpl.header = kept->headers.back();
+                window = kept->hashes;
+            } else {
+                auto rt0 = db_.begin_read();
+                if (!rt0) continue;
+                auto hrlp = db_.get_header_rlp(*rt0, head.number);
+                if (!hrlp) continue;
+                {
+                    ByteView v{*hrlp};
+                    if (!silkworm::rlp::decode(v, tmpl.header)) continue;
+                }
+                const uint64_t first = head.number > cfg_.ancestors ? head.number - cfg_.ancestors : 1;
+                for (uint64_t n = first; n <= head.number; ++n) {
+                    auto rlp = db_.get_header_rlp(*rt0, n);
+                    if (!rlp) continue;
+                    BlockHeader h;
+                    ByteView v{*rlp};
+                    if (silkworm::rlp::decode(v, h)) window.push_back(block_hash_entry(h.number, h.hash()));
+                }
+                rt0->abort();
+            }
+            tmpl.header.parent_hash = head.hash;
+            tmpl.header.number = head.number + 1;
+            tmpl.header.timestamp += 12;
+            tmpl.header.gas_used = 0;
+            tmpl.transactions.reserve(entries.size());
+            for (const auto& e : entries) tmpl.transactions.push_back(e->tx);
+
+            const unsigned W = std::max(2u, std::min<unsigned>(cfg_.pool_prewarm_threads,
+                                                               static_cast<unsigned>(tmpl.transactions.size())));
+            // The pool admits a transaction for what its sender can pay, not for
+            // what a block can hold, and a round cannot be interrupted inside a
+            // transaction: one that declares more gas than the head's limit is
+            // not run (the next block could not include it), and no worker is
+            // given more than that in all.
+            const SpecLimits lim = spec_limits(tmpl.header, tmpl.header.gas_limit, *cfg_.chain);
+            SpecBuckets buckets{W, lim.gas_cap};
+            for (size_t i = 0; i < tmpl.transactions.size(); ++i) {
+                const auto& tx = tmpl.transactions[i];
+                if (lim.admits(tx)) {
+                    buckets.place(i, tx);
+                } else {
+                    buckets.leave_out(tx);
+                }
+            }
+            const std::vector<std::vector<size_t>> assign = buckets.take();
+            std::atomic<size_t> positions{0};
+            std::vector<std::thread> workers;
+            // The workers reference this frame's locals, so whatever started is
+            // joined on every way out of here -- a failed thread creation
+            // included, which would otherwise destroy joinable threads.
+            struct Joiner {
+                std::vector<std::thread>& v;
+                ~Joiner() {
+                    for (auto& w : v) {
+                        if (w.joinable()) w.join();
+                    }
+                }
+            } joiner{workers};
+            workers.reserve(W);
+            for (unsigned t = 0; t < W; ++t) {
+                if (assign[t].empty()) continue;
+                workers.emplace_back([&, t] {
+                    try {
+                        auto rt = db_.begin_read();
+                        if (!rt) return;
+                        auto blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
+                        ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
+                        if (!st.sanitize()) return;
+                        DbHostBackend be{db_, *rt};
+                        be.set_flat_cache(round_flat);
+                        WitnessRecorder rec;
+                        st.attach_host(be, rec);
+                        st.insert_block_hashes(window);
+                        auto rs = silkworm::protocol::rule_set_factory(*cfg_.chain);
+                        if (!rs) return;
+                        silkworm::ExecutionProcessor proc{tmpl, *rs, st, *cfg_.chain};
+                        for (const size_t i : assign[t]) {
+                            if (executing_.load() || stop_.load()) break;  // a payload arrived
+                            silkworm::Receipt r;
+                            proc.execute_transaction(tmpl.transactions[i], r);
+                        }
+                        size_t n = 0;
+                        for (const auto& [addr, ar] : rec.accounts()) {
+                            if (executing_.load() || stop_.load()) break;
+                            const auto owner = std::bit_cast<evmc::bytes32>(
+                                ::silkworm::keccak256(ByteView{addr.bytes, 20}));
+                            n += prefetch::warm_path(db_, *rt, evmc::bytes32{}, owner);
+                            for (const auto& [slot, pre] : ar.slots) {
+                                n += prefetch::warm_path(db_, *rt, owner, std::bit_cast<evmc::bytes32>(
+                                                                              ::silkworm::keccak256(ByteView{slot.bytes, 32})));
+                            }
+                        }
+                        positions.fetch_add(n);
+                    } catch (...) {
+                    }
+                });
+            }
+            for (auto& w : workers) w.join();
+            // Only a round that ran to the end has warmed what it was given;
+            // an interrupted one leaves the entries for the next round.
+            if (executing_.load() || stop_.load()) {
+                pool_stats_.interrupted.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            pool_->mark_warmed(entries, head.number);
+            budget_left -= std::min(budget_left, entries.size());
+            again = entries.size() == round_cap;
+            pool_stats_.rounds.fetch_add(1, std::memory_order_relaxed);
+            pool_stats_.txs.fetch_add(entries.size(), std::memory_order_relaxed);
+            pool_stats_.positions.fetch_add(positions.load(), std::memory_order_relaxed);
+            pool_stats_.ms.fetch_add(static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t0).count()),
+                std::memory_order_relaxed);
+        } catch (...) {
+        }
+    }
+}
+
+}  // namespace zilkworm::host

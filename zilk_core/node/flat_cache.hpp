@@ -3,7 +3,7 @@
 //
 // Flat state (accounts, storage slots, bytecode) kept across blocks: the flat
 // counterpart of prefetch::SharedNodeCache. A block's speculative workers, its
-// serial pass, the pool's rounds between blocks and the early key prefetch each
+// serial pass and the pool's rounds between blocks each
 // ask mdbx for the rows they need -- a row several workers share is read once
 // per worker -- and the busy contracts, routers and wallets are the same rows
 // block after block. A row held here costs one hash lookup under one of 64

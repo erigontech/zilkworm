@@ -79,8 +79,8 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
     }
 
     //! How many times an account, a slot or a code has been added to what the witness's first half is built from (everything
-    //! but the nodes), since the recorder was made or last reset. PendingWitness takes it when it starts and compares it when it
-    //! finishes: a witness built from a read set that has grown since is built again.
+    //! but the nodes), since the recorder was made or last reset. Read by the tests only: PendingWitness, which compared
+    //! it across its build, is gone.
     uint64_t read_set_generation() const noexcept { return read_set_generation_; }
 
     // ---- consumption ------------------------------------------------------

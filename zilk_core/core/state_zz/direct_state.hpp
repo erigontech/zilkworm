@@ -609,6 +609,7 @@ class DirectState : public BlockState {
         host_code_cache_.clear();
         missing_node_hashes_.clear();
         probe_journal_.clear();
+        acc_rlp_snapshot_.clear();
         clear_change_journal();
     }
 
@@ -771,11 +772,42 @@ class DirectState : public BlockState {
         size_t path_hash_bad{0};
         //! Served by the legacy hash-keyed table because the position had no row.
         size_t hash_fallbacks{0};
+        //! Every db-backed node read that succeeded, by position or by hash:
+        //! what the fold read, whether or not it was noted into the recorder.
+        //! The recorder's own map dedups by hash, so this is the read count
+        //! where node_count() is the distinct-node count.
+        size_t node_serves{0};
     };
     const NodeSourceStats& node_source_stats() const noexcept { return node_src_; }
 
+    //! --root-writes-only: the fold that computes the root before the reply does
+    //! not serve the witness, so its node reads must not enter the recorder.
+    //! find_node_at and find_node_rlp note nothing while this is false; the
+    //! counter above keeps counting. The caller sets it back before the fold
+    //! that collects the notes (block_pipeline.cpp).
+    void note_nodes(bool v) noexcept { note_nodes_ = v; }
+    bool note_nodes() const noexcept { return note_nodes_; }
+
+    //! --root-writes-only: check() ends by stamping every journaled account's
+    //! cached leaf RLP (Account::rlp_into_cache) with the post-block encoding,
+    //! and a second check on this state -- the one that runs after the reply for
+    //! the witness's notes -- must see the pre-block leaves the first one saw:
+    //! they are what its updates' initial values point into. Take the cached
+    //! encoding of every journaled account before the first check, put it back
+    //! before the second.
+    void snapshot_acc_rlp();
+    void restore_acc_rlp();
+
   private:
     mutable NodeSourceStats node_src_{};
+    bool note_nodes_{true};
+    //! The cached leaf RLPs snapshot_acc_rlp() took (the account's, with the buffer).
+    struct AccRlp {
+        uint8_t buf[kAccRlpBufSize];
+        uint8_t len;
+        uint8_t sroot_off;
+    };
+    FlatHashMap<evmc::address, AccRlp> acc_rlp_snapshot_;
 #endif
 };
 
@@ -871,7 +903,8 @@ DirectState::find_node_rlp_impl(const uint8_t (&node_hash)[32], [[maybe_unused]]
     if (db_ != nullptr) {
         const auto& nh = *reinterpret_cast<const evmc::bytes32*>(node_hash);
         if (auto v = db_->get_node(nh)) {
-            if (recorder_ != nullptr) recorder_->note_node(nh, *v);
+            ++node_src_.node_serves;
+            if (recorder_ != nullptr && note_nodes_) recorder_->note_node(nh, *v);
             return v;
         }
         report_missing_node_(nh);
@@ -909,7 +942,8 @@ DirectState::find_node_at(const evmc::bytes32& owner, std::span<const uint8_t> p
         // node_key.hpp kRowHash); the reference we followed is the full hash.
         if (std::memcmp(row->first.bytes, node_hash.bytes, 8) == 0) {
             ++node_src_.path_hits;
-            if (recorder_ != nullptr) recorder_->note_node(node_hash, row->second);
+            ++node_src_.node_serves;
+            if (recorder_ != nullptr && note_nodes_) recorder_->note_node(node_hash, row->second);
             return row->second;
         }
         // The position holds something else. Counted, not returned: serving it
@@ -949,7 +983,8 @@ DirectState::find_node_at(const evmc::bytes32& owner, std::span<const uint8_t> p
 
     if (auto v = db_->get_node(node_hash)) {
         ++node_src_.hash_fallbacks;
-        if (recorder_ != nullptr) recorder_->note_node(node_hash, *v);
+        ++node_src_.node_serves;
+        if (recorder_ != nullptr && note_nodes_) recorder_->note_node(node_hash, *v);
         return v;
     }
 

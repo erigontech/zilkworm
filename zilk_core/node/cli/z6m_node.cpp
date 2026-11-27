@@ -201,6 +201,48 @@ constexpr uint64_t kMaxThreads = 256;
 //! glibc's CPU_SETSIZE - 1.
 constexpr uint64_t kMaxCpu = 1023;
 
+//! A flag that was removed. Start scripts written for an older node still pass it: given with the value production
+//! ran (`accepted`, or `also` for another spelling of the same value the old help wrote -- "1.0" where the value
+//! is "1"; nullptr for a switch that takes no value), it is warned about once and ignored, because the node
+//! now does exactly that; given with any other value the node refuses to start (exit 2), because that behaviour no
+//! longer exists. Every flag a simplification step deletes gets a row here in the same commit.
+struct RetiredFlag {
+    const char* name;
+    const char* accepted;  // the value that still starts the node, or nullptr for a valueless switch
+    const char* also;      // another spelling of `accepted` an old script may pass, or nullptr
+    const char* why;       // one line: what the node does now
+};
+constexpr RetiredFlag kRetiredFlags[] = {
+    {"--spec-pcore-lane", "0", nullptr, "the P-core lane was measured neutral and removed"},
+    {"--witness-overlap", "off", nullptr,
+     "the witness's first half beside the fold was measured a net harm and removed; the witness is built after the fold, deferred with --witness-defer"},
+    {"--spec-schedule", "chains", nullptr,
+     "chains are the only schedule: static and alternate measured worse, and are removed"},
+    {"--spec-chain-order", "gas", nullptr,
+     "chains are claimed by their gas limits alone: weighted measured neutral, and is removed"},
+    {"--warm-shared", "on", nullptr, "the shared warm list is the only one"},
+    {"--warm-barrier", "off", nullptr, "the warm barrier was measured a loser and removed"},
+    {"--warm-barrier-width", "0", nullptr, "the warm barrier was removed"},
+    {"--warm-io-threads", "0", nullptr, "measured a loser and removed"},
+    {"--reuse-deltas", nullptr, nullptr, "the general-deltas capture check is the only one"},
+    {"--key-prefetch-threads", "0", nullptr,
+     "the early flat-state readers were measured to add queue depth on the drive without saving time and removed; the speculative workers and the fold's prefetch read the same keys"},
+    {"--exec-start-frac", "1", "1.0",
+     "the serial pass waits for all the speculated transactions again (--exec-start-cap-ms and --spec-race release it early)"},
+    {"--reuse-fallback-every", "0", nullptr, "a test hook, set by the tests only"},
+    {"--respec-chain", "on", nullptr,
+     "chain mode is the only one: a transaction that reads what a predicted conflict wrote waits for that writer's second capture"},
+    {"--pool-nice", "0", nullptr, "the helper threads keep their default priority (measured no gain)"},
+    {"--pool-cpus", "", nullptr,
+     "the pool's workers keep the startup mask; only the launcher, commit, reaper and BAL threads leave the engine's CPU (--engine-cpu)"},
+};
+
+const RetiredFlag* retired_flag(const std::string& a) {
+    for (const auto& r : kRetiredFlags)
+        if (a == r.name) return &r;
+    return nullptr;
+}
+
 bool bad_flag(const char* flag, const std::string& v, const char* why) {
     std::fprintf(stderr, "%s: '%s' %s\n", flag, v.c_str(), why);
     return false;
@@ -226,19 +268,6 @@ bool uint_flag(const char* flag, const std::string& v, uint64_t lo, uint64_t hi,
     return true;
 }
 
-//! A number in [0, 1]. "nan" and "inf" parse as doubles, and a NaN would reach a
-//! size_t cast in the pipeline.
-bool fraction_flag(const char* flag, const std::string& v, double& out) {
-    double x = 0;
-    const char* const last = v.data() + v.size();
-    const auto [stop, ec] = std::from_chars(v.data(), last, x);
-    if (ec == std::errc::result_out_of_range) return bad_flag(flag, v, "is out of range (0 to 1)");
-    if (ec != std::errc{} || stop != last || !std::isfinite(x)) return bad_flag(flag, v, "is not a number");
-    if (x < 0.0 || x > 1.0) return bad_flag(flag, v, "is out of range (0 to 1)");
-    out = x;
-    return true;
-}
-
 //! "host:port", the port being what follows the last colon.
 bool endpoint_flag(const char* flag, const std::string& v, std::string& hostname, uint16_t& port) {
     const auto colon = v.rfind(':');
@@ -246,28 +275,6 @@ bool endpoint_flag(const char* flag, const std::string& v, std::string& hostname
     const std::string label = std::string{flag} + " port";
     if (!uint_flag(label.c_str(), v.substr(colon + 1), 1, 65535, port)) return false;
     hostname = v.substr(0, colon);
-    return true;
-}
-
-//! "2-15,17": the CPUs a list names. The pipeline's own parser skips a part it
-//! cannot read and says nothing, so a typo became "no pinning".
-bool cpu_list_flag(const char* flag, const std::string& v, std::vector<unsigned>& cpus) {
-    cpus.clear();
-    size_t pos = 0;
-    for (;;) {
-        size_t comma = v.find(',', pos);
-        if (comma == std::string::npos) comma = v.size();
-        const std::string part = v.substr(pos, comma - pos);
-        const size_t dash = part.find('-');
-        unsigned a = 0, b = 0;
-        if (!uint_flag(flag, part.substr(0, dash), 0, kMaxCpu, a)) return false;
-        if (dash == std::string::npos) b = a;
-        else if (!uint_flag(flag, part.substr(dash + 1), 0, kMaxCpu, b)) return false;
-        if (a > b) return bad_flag(flag, v, "has a range that runs backwards");
-        for (unsigned c = a; c <= b; ++c) cpus.push_back(c);
-        if (comma == v.size()) break;
-        pos = comma + 1;
-    }
     return true;
 }
 
@@ -385,14 +392,9 @@ void usage() {
         "                         blocks between catch-up progress lines (default 50)\n"
         "  --prefetch-threads <n> readers that pull a block's touched trie paths\n"
         "                         into the page cache before the fold (default\n"
-        "                         16; 0 = off)\n"
-        "  --key-prefetch-threads <n>\n"
-        "                         readers that pull the flat state a block is certain\n"
-        "                         to touch (recipients and their code, withdrawals, the\n"
-        "                         system contracts, senders) into the page cache from\n"
-        "                         decode on (default 0 = off)\n"
+        "                         32; 0 = off)\n"
         "  --node-cache-mb <n>    keep trie nodes across blocks, up to <n> MiB\n"
-        "                         (default 0 = off)\n"
+        "                         (default 16384; 0 = off)\n"
         "  --cache-persist <dir>  write the cross-block trie nodes (--node-cache-mb)\n"
         "                         to <dir> at a clean shutdown and read them back\n"
         "                         at startup, so a restart that lands on the head\n"
@@ -403,33 +405,22 @@ void usage() {
         "  --flat-cache-mb <n>    keep flat state (accounts, storage slots, code)\n"
         "                         across blocks, up to <n> MiB: reads ask it before\n"
         "                         mdbx, each commit updates it, an unwind or a diff\n"
-        "                         drops it (default 0 = off)\n"
-        "  --key-prefetch-trie    also walk each key's trie path (off: the workers\n"
-        "                         and the fold already walk them)\n"
+        "                         drops it (default 8192; 0 = off)\n"
         "  --parallel-folds <n>   fold the storage tries of a block on <n> helper\n"
-        "                         threads instead of one after another (default 0 =\n"
-        "                         off); the state root, the write set and the witness\n"
+        "                         threads instead of one after another (default 8;\n"
+        "                         0 = off); the state root, the write set and the witness\n"
         "                         are the same. A block whose root check fails is run\n"
         "                         again with serial folds before any verdict. At most\n"
         "                         the helper pool's size is used\n"
-        "  --parallel-account-fold <on|off|alternate>\n"
+        "  --parallel-account-fold <on|off>\n"
         "                         also fold the account trie on those threads, split\n"
         "                         over the 16 children of its root: the state root, the\n"
         "                         rows written and their order, the witness are the\n"
         "                         same. Needs --parallel-folds. A block with too few\n"
         "                         account updates, a deleted account or a root that is\n"
         "                         not a branch is folded on the engine thread as before.\n"
-        "                         off (the default); alternate: on for the blocks whose\n"
-        "                         number has bit 3 set, to compare both in one run\n"
-        "                         (acct_fold_mode, acct_fold_parts on the VALID line)\n"
-        "  --witness-overlap <on|off|alternate>\n"
-        "                         build the part of the witness that needs no trie node\n"
-        "                         (code store, pre-state, ancestors, the block's RLP) on\n"
-        "                         a helper thread from the end of the serial pass, beside\n"
-        "                         the root check, instead of after it; the MFBD is the\n"
-        "                         same bytes. off (the default); alternate: on for the\n"
-        "                         blocks whose number has bit 4 set (wit_overlap_mode,\n"
-        "                         wit_overlap_us on the VALID line)\n"
+        "                         on (the default); off. The fold's figures ride the\n"
+        "                         VALID line (acct_fold_mode, acct_fold_parts)\n"
         "  --prefetch-skip-warmed <on|off>\n"
         "                         the trie-path prefetch after the speculative pass skips\n"
         "                         the paths the shared warming already walked into the\n"
@@ -439,96 +430,53 @@ void usage() {
         "                         reply VALID once the root and receipts are checked and\n"
         "                         build the witness after it, on the commit thread; it is\n"
         "                         servable a few ms after the reply. A witness that fails\n"
-        "                         to assemble then leaves the block without one. off (the\n"
-        "                         default); not with --witness-overlap on (wit_defer,\n"
-        "                         wit_defer_mode/us/bytes on the VALID line)\n"
+        "                         to assemble then leaves the block without one. on (the\n"
+        "                         default); wit_defer,\n"
+        "                         wit_defer_mode/us/bytes on the VALID line\n"
+        "  --root-writes-only <on|off>\n"
+        "                         with --witness-defer on: before the reply, prefetch and\n"
+        "                         fold only the keys the block writes, with no node\n"
+        "                         notes; after the reply, on the commit thread before\n"
+        "                         the witness, run the full fold again for its notes and\n"
+        "                         collect the write set, the undo journal and the body\n"
+        "                         RLP there. The root before the reply is the same; the\n"
+        "                         read-only pre-values are proven after it instead of\n"
+        "                         before, so a stale flat row that changes no written\n"
+        "                         value is caught late (logged as root_writes_only_late,\n"
+        "                         and rwo_root_bad on the next VALID line) instead of\n"
+        "                         forcing a re-run. off (the default); needs\n"
+        "                         --witness-defer on (rwo, rwo_nodes_before,\n"
+        "                         rwo_late_us, rwo_nodes_after, rwo_wit_nodes,\n"
+        "                         rwo_root_bad, rwo_ws_us, rwo_undo_us, rwo_body_us on\n"
+        "                         the VALID line)\n"
         "  --prewarm-threads <n>  speculatively execute the block's transactions on\n"
         "                         <n> threads first, to pull its read set into\n"
-        "                         memory (default 16; 0 = off)\n"
-        "  --warm-shared <on|off|alternate>\n"
-        "                         how the speculative workers warm the trie paths of\n"
-        "                         what they touched: on (the default) puts them on one\n"
-        "                         queue, each published as soon as the transaction that\n"
-        "                         touched it has run, a path two workers touched warmed\n"
-        "                         once, and every worker that is done (or had no\n"
-        "                         transaction) warms from it until it is empty; off: each\n"
-        "                         worker warms its own list, alone, after its last\n"
-        "                         transaction; alternate: on for odd-numbered blocks, off\n"
-        "                         for even ones, to compare the two in one run (warm_mode\n"
-        "                         on the VALID line)\n"
-        "  --warm-width <n>       with --warm-shared on: at most <n> threads warm paths at\n"
-        "                         the same moment, the others that are done wait (default\n"
-        "                         24; 0 = all of them). Each has a read on the drive: the\n"
-        "                         NVMe answers at its usual latency to some 16-32 reads in\n"
-        "                         flight and slowly past that (docs/host-exec/speed-loop.md)\n"
-        "  --warm-io-threads <n>  with --warm-shared on: <n> more helper-pool threads that\n"
-        "                         run no transaction and only warm from the queue, from\n"
-        "                         the first path published (default 0). Each holds a\n"
-        "                         reader slot for life; they count in --warm-width\n"
-        "  --warm-barrier <on|off|alternate>\n"
-        "                         with --warm-shared on: while the engine thread still\n"
-        "                         waits for the last speculated transaction of the block to\n"
-        "                         publish what it read (ms.prewarm), narrow the warmers to\n"
-        "                         --warm-barrier-width and hand the whole --warm-width back\n"
-        "                         when that wait ends, so that the drive is left to the\n"
-        "                         transactions still running; alternate: on odd-numbered\n"
-        "                         blocks, off on the others, to compare the two in one run\n"
-        "                         (kWarmBarrierBit: one block on, one off, because the\n"
-        "                         drive's slow states span tens of blocks; the same bit as\n"
-        "                         --warm-shared alternate, which the two cannot share)\n"
-        "  --warm-barrier-width <n>\n"
-        "                         with --warm-barrier on or alternate: how many threads may\n"
-        "                         warm paths during that wait (default 0: off)\n"
-        "  --spec-schedule <static|chains|alternate>\n"
-        "                         how the speculative workers are given the block's\n"
-        "                         transactions: static: each sender's transactions go to the\n"
-        "                         bucket its address hashes to, with whatever else hashed\n"
-        "                         there, before the workers start; chains: each sender's\n"
-        "                         transactions are a chain, the chains are sorted heaviest\n"
-        "                         first (by the sum of their gas limits) and each worker takes\n"
-        "                         the next that fits its share of the block's gas limit as soon\n"
-        "                         as it is free, so the slowest worker ends about when the\n"
-        "                         heaviest chain does (the default: speculation -10 % on\n"
-        "                         mainnet, matched by gas); alternate: chains on\n"
-        "                         blocks whose number has bit 1 set, static on the others, to\n"
-        "                         compare the two in one run (spec_sched on the VALID line; it\n"
-        "                         composes with --warm-shared alternate, which splits on bit 0)\n"
-        "  --spec-chain-order <gas|weighted>\n"
-        "                         the order the chains are claimed in: gas (the default) by\n"
-        "                         the sum of their gas limits; weighted by the heavier of\n"
-        "                         that and 300,000 a transaction, so that a chain of many\n"
-        "                         small transactions -- whose gas says little of what\n"
-        "                         running it costs, and which is claimed last and run back\n"
-        "                         to back -- is claimed in the first wave. It matters only\n"
-        "                         while the chains are claimed (--spec-schedule chains or\n"
-        "                         alternate)\n"
-        "  --respec <on|off|alternate>\n"
+        "                         memory (default 64; 0 = off)\n"
+        "  --warm-width <n>       at most <n> threads warm the speculative workers' paths\n"
+        "                         at the same moment, the others that are done wait\n"
+        "                         (default 32; 0 = all of them). Each has a read on the\n"
+        "                         drive: the NVMe answers at its usual latency to some\n"
+        "                         16-32 reads in flight and slowly past that\n"
+        "                         (docs/host-exec/speed-loop.md)\n"
+        "  --respec <on|off>\n"
         "                         run the transactions whose speculative capture the serial\n"
         "                         pass is predicted to find stale (a hot token balance, a pool,\n"
         "                         the fee recipient) again, on threads of their own, against\n"
         "                         the state the earlier transactions are predicted to leave,\n"
         "                         and let the serial pass try that second capture first (its\n"
         "                         checks are the same: only the work moves). on (the default:\n"
-        "                         the serial pass -17 % on mainnet, matched by gas); off;\n"
-        "                         alternate: on for the blocks whose number has bit\n"
-        "                         2 set, to compare both in one run (respec_mode on the VALID\n"
-        "                         line). Needs --reuse-speculation shadow or on, --reuse-deltas\n"
-        "                         and no --pipeline-walk or --exec-start-frac below 1\n"
-        "  --respec-chain <on|off>\n"
-        "                         on (the default): a transaction that reads what another\n"
-        "                         predicted conflict wrote waits for that one's second capture\n"
-        "                         and runs on it, link by link along a chain (swaps through one\n"
-        "                         pool, transfers to one balance); off: such a transaction is\n"
-        "                         left to the serial pass, and only the first link of a chain\n"
-        "                         is resolved\n"
+        "                         the serial pass -17 % on mainnet, matched by gas); off.\n"
+        "                         Needs --reuse-speculation shadow or on and\n"
+        "                         no --exec-start-cap-ms\n"
         "  --respec-threads <n>   threads for it (default 8), kept for life, each with a reader\n"
         "                         slot\n"
         "  --respec-wait-us <n>   the serial pass waits for a second capture that a thread is\n"
         "                         making at most <n> us (default 1000), and 6 times that in all\n"
         "                         for a block, then executes the transaction itself; one that no\n"
         "                         thread has started is not waited for\n"
-        "  --respec-rounds <2|3>  how many rounds the re-speculation runs (default 2, which is\n"
-        "                         what it has always done). 3: the second captures the serial pass\n"
+        "  --respec-rounds <2|3>  how many rounds the re-speculation runs (default 3, which\n"
+        "                         production runs; 2-vs-3 is a later measured step). 3: the\n"
+        "                         second captures the serial pass\n"
         "                         is predicted to find stale are run again too, against the state\n"
         "                         the second captures leave (the twice-updated overlay), and the\n"
         "                         serial pass tries that third capture where the second one failed,\n"
@@ -537,12 +485,26 @@ void usage() {
         "                         drained it, and its waits share the second's budget, so nothing\n"
         "                         here can stretch a payload beyond that budget; a third capture\n"
         "                         that fails or is missing falls back exactly as without it\n"
-        "  --exec-start-frac <f>  start the serial execution once this fraction (0 to 1)\n"
-        "                         of the speculated transactions has run (default 1.0)\n"
-        "  --exec-start-cap-ms <n> ...or after the speculation has run <n> ms\n"
+        "  --respec-early <on|off>\n"
+        "                         EXPERIMENTAL, off by default: the early plan is not always the\n"
+        "                         plan the synchronous one makes -- the second round's threads\n"
+        "                         begin under it (by design), and a second capture they put in\n"
+        "                         the map while its sweep still runs gives the sweep's later\n"
+        "                         predictions a fresher map than the synchronous sweep had, so\n"
+        "                         its figures are not the synchronous ones and need\n"
+        "                         re-measuring. off: the re-speculation's plan -- the pass over\n"
+        "                         the first captures that predicts the conflicts and queues the\n"
+        "                         second round -- runs on the engine thread after the speculation\n"
+        "                         has released it (respec_map_us on the VALID line). on: the plan\n"
+        "                         begins under the speculation -- the engine thread sweeps the\n"
+        "                         published prefix of first captures while it waits at the barrier\n"
+        "                         (respec_early_txs of them, respec_early_us) -- and the second\n"
+        "                         round's threads start on the jobs queued so far when only one\n"
+        "                         worker is left; what the sweep has not covered when the barrier\n"
+        "                         opens it finishes then (respec_after_us), and the serial pass\n"
+        "                         starts with the plan complete, as always\n"
+        "  --exec-start-cap-ms <n> release the serial execution once the speculation has run <n> ms\n"
         "                         (default 0 = no cap)\n"
-        "  --pipeline-walk        with reuse: start the serial pass at once and let\n"
-        "                         it wait for each capture (default off)\n"
         "  --spec-race <on|off>   with --reuse-speculation on: release the serial pass\n"
         "                         at the cap (--exec-start-cap-ms, 4 ms when unset)\n"
         "                         and let it run beside the workers still going: it\n"
@@ -552,7 +514,7 @@ void usage() {
         "                         what no worker has begun. The re-speculation plans\n"
         "                         on the captures that have published; the runs it\n"
         "                         starts for the rest are wasted, never wrong\n"
-        "                         (default off)\n"
+        "                         (default on)\n"
         "  --spec-race-wait-us <n>\n"
         "                         the most the serial pass waits for one capture that\n"
         "                         a worker is still making (default 2000), and thrice\n"
@@ -567,31 +529,28 @@ void usage() {
         "                         budget: the pass's re-execution of what a worker is\n"
         "                         running or about to run is what made the race cost\n"
         "                         more than it saved. Lighter transactions nobody has\n"
-        "                         begun are still executed at once (default 0 = the\n"
-        "                         bounded waits above)\n"
-        "  --pool-nice <n>        nice value (0 to 19) for the shared helper threads\n"
-        "                         (default 0 = unchanged)\n"
+        "                         begun are still executed at once (default 500000;\n"
+        "                         0 = the bounded waits above)\n"
         "  --engine-cpu <n>       pin the block-executing thread to CPU <n>. That thread\n"
         "                         is a request worker, which stays pinned, and the\n"
         "                         txpool's pre-execution is not kept off the CPU: it is\n"
         "                         not the engine's alone\n"
-        "  --reuse-deltas         with reuse: rebase every unobserved balance and\n"
-        "                         nonce as a delta, not only the beneficiary's\n"
+        "  --reuse-per-field      compare a field only where the transaction\n"
+        "                         observed it. EIP-7702 authorizations\n"
+        "                         no longer make every field of every account exact\n"
+        "                         (their nonces still are: an authorization applies\n"
+        "                         only on the authority's nonce), and the sender's\n"
+        "                         balance is its validation threshold (gas_limit *\n"
+        "                         max fee + value, + the blob fees) instead of a read.\n"
+        "                         What the code read exactly (BALANCE, SELFBALANCE,\n"
+        "                         a SELFDESTRUCT's recipient) is still exact\n"
         "  --shared-code-cache    one code-analysis cache for every EVM, across\n"
         "                         blocks and threads (default: per block)\n"
-        "  --pool-cpus <list>     keep the helper threads on these CPUs (\"2-15\")\n"
         "  --reuse-speculation <off|shadow|on>\n"
         "                         keep the speculative pass's per-transaction\n"
         "                         results; shadow validates and compares them\n"
         "                         against the real execution, on applies them\n"
-        "                         (default off)\n"
-        "  --reuse-fallback-every <n>\n"
-        "                         test only: run every <n>th block whose execution\n"
-        "                         applied reuse results (on), used the node cache,\n"
-        "                         the flat cache, or folded on the helper threads\n"
-        "                         (--parallel-folds) again without them, as after a\n"
-        "                         failed check\n"
-        "                         (default 0 = never)\n"
+        "                         (default on)\n"
         "  --mdbx-augment-limit <pages>\n"
         "                         how far mdbx scans its free list for a contiguous\n"
         "                         run before growing the file (default 1048576;\n"
@@ -607,7 +566,7 @@ void usage() {
         "  --txpool-max <n>       pool size (default 50000)\n"
         "  --pool-prewarm-threads <n>\n"
         "                         threads for the pool's pre-execution between blocks\n"
-        "                         (default 4)\n"
+        "                         (default 16)\n"
         "  --coalesce-meter <on|off>\n"
         "                         meter, for every block that lands, how many of its\n"
         "                         trie-node, account and slot row writes the 8 and the 32\n"
@@ -624,6 +583,14 @@ void usage() {
         "                         each lap read from the database, as \"ser_*\" in\n"
         "                         \"us\".\"parts\" on the VALID line. A few clock reads per\n"
         "                         transaction (default on)\n"
+        "  --log-detail <on|off>  how much of the VALID line to print: on (the\n"
+        "                         default), the full line -- the per-mechanism meters\n"
+        "                         the analysis reads (us.parts with its ser_*, respec_*\n"
+        "                         and commit_*, coalesce, shared_load, db, and the\n"
+        "                         rest; docs/host-exec/valid-line.md lists them member\n"
+        "                         by member); off, the short line -- verdict, block,\n"
+        "                         arrival/exec, gas, witness bytes, txs, the cache\n"
+        "                         hit/miss and reuse totals, the us stretches, majflt\n"
         "  --sync-commit          commit each block before answering VALID, instead\n"
         "                         of on a background thread (the default); the txpool's\n"
         "                         sweep after each commit then runs before VALID too\n"
@@ -642,6 +609,13 @@ void usage() {
         "--flat-cache-mb are in MiB), thread counts at most 256. A flag that cannot take effect with the others\n"
         "is refused (exit 2) when it would change what the node does, and warned about\n"
         "when it is merely ignored.\n"
+        "\n"
+        "Flags not listed with a default keep their old one: --engine-cpu\n"
+        "(machine-specific), --cache-persist (a path), --shared-code-cache,\n"
+        "--coalesce-meter (owner decision pending), --prefetch-skip-warmed (pending\n"
+        "measurement), the experiments (--reuse-per-field, --respec-early,\n"
+        "--root-writes-only) and the store-layout flags (--retention, --extent-dir,\n"
+        "--stub-storage-leaves, --no-hash-nodes, --verify-stub-reads).\n"
         "\n"
         "No TLS. The Engine API is expected on loopback; put a terminator in\n"
         "front of it if it must not be.\n");
@@ -672,51 +646,40 @@ int main(int argc, char** argv) {
     uint16_t blobs_port = 0, catchup_port = 0, catchup_cl_port = 0;
     std::string catchup_erigon, catchup_dump_bin{"integration-371"}, catchup_dir;
     uint64_t catchup_range = 2048, catchup_threshold = 64;
-    unsigned prefetch_threads = 16;
+    unsigned prefetch_threads = 32;
     bool prefetch_skip_warmed = false;  // --prefetch-skip-warmed: the prefetch leaves out what the warming walked
-    unsigned prewarm_threads = 16;
-    bool warm_shared = true;
-    bool warm_alternate = false;  // --warm-shared alternate
-    SpecSchedule spec_schedule = SpecSchedule::kChains;  // the node's default; Config's stays kAlternate
-    bool spec_schedule_given = false;
-    bool spec_chain_weighted = false;  // --spec-chain-order weighted: chains claimed by 300,000 a transaction too
-    unsigned warm_width = 24;  // BlockPipeline::Config::warm_width
+    unsigned prewarm_threads = 64;
+    unsigned warm_width = 32;  // BlockPipeline::Config::warm_width stays 24
     bool warm_width_given = false;
-    unsigned warm_io_threads = 0;
-    uint8_t warm_barrier = 0;        // --warm-barrier: 0 off, 1 on, 2 alternate
-    unsigned warm_barrier_width = 0;  // --warm-barrier-width: the threads that warm while the barrier waits
-    uint8_t respec_mode = 1;  // --respec: 0 off, 1 on (the node's default; Config's is off), 2 alternate
+    bool respec = true;  // --respec: the node's default on (Config's is off)
     bool respec_given = false;  // the warnings below are for an explicit --respec only: it is on by default
     unsigned respec_threads = 8;
     bool respec_threads_given = false;
     unsigned respec_wait_us = 1000;
-    bool respec_chain = true;
-    bool respec_chain_given = false;
-    unsigned respec_rounds = 2;  // --respec-rounds: how many rounds the re-speculation runs (respec.hpp)
+    unsigned respec_rounds = 3;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
     bool respec_rounds_given = false;
-    unsigned key_prefetch_threads = 0;
-    size_t node_cache_mb = 0;
+    bool respec_early = false;  // --respec-early: the plan's sweep begun under the speculation (respec.hpp)
+    bool respec_early_given = false;
+    size_t node_cache_mb = 16384;
     std::string cache_persist;  // --cache-persist <dir>; empty = off
-    unsigned parallel_folds = 0;
-    uint8_t parallel_account_fold = 0;  // --parallel-account-fold: 0 off, 1 on, 2 alternate
-    uint8_t witness_overlap = 0;        // --witness-overlap: 0 off, 1 on, 2 alternate
-    bool witness_defer = false;         // --witness-defer: the witness built after VALID, on the commit thread
-    size_t flat_cache_mb = 0;
-    bool key_prefetch_trie = false;
-    double exec_start_frac = 1.0;
+    unsigned parallel_folds = 8;
+    bool parallel_account_fold_given = false;
+    bool parallel_account_fold = true;  // --parallel-account-fold: the node's default on (Config's is off)
+    bool witness_defer = true;          // --witness-defer: the witness built after VALID, on the commit thread
+    bool witness_defer_given = false;
+    bool root_writes_only = false;      // --root-writes-only: the pre-reply fold on the written keys' paths only
+    size_t flat_cache_mb = 8192;
     uint32_t exec_start_cap_ms = 0;
-    uint8_t reuse_mode = 0;
-    bool pipeline_walk = false;
-    bool spec_race = false;             // --spec-race: the serial pass released at the cap, running beside the workers
+    uint8_t reuse_mode = 2;
+    bool reuse_given = false;           // --reuse-speculation was given
+    bool spec_race = true;              // --spec-race: the serial pass released at the cap, running beside the workers
+    bool spec_race_given = false;       // --spec-race was given
     unsigned spec_race_wait_us = 2000;  // --spec-race-wait-us: its wait for one capture that is being made
-    uint64_t spec_race_reexec_max_gas = 0;  // --spec-race-reexec-max-gas: queued from this gas limit up are waited for
-    bool reuse_general_deltas = false;
-    uint32_t reuse_fallback_every = 0;
-    int pool_nice = 0;
+    uint64_t spec_race_reexec_max_gas = 500000;  // --spec-race-reexec-max-gas: queued from this gas limit up are waited for
+    bool spec_race_reexec_max_gas_given = false;
+    bool reuse_per_field = false;
     int engine_cpu = -1;
-    std::string pool_cpus;
-    std::vector<unsigned> pool_cpu_list;  // pool_cpus, parsed
-    unsigned pool_prewarm_threads = 4;
+    unsigned pool_prewarm_threads = 16;
     // mdbx defaults. --mdbx-lifo and a small --mdbx-augment-limit were the
     // workaround for a damaged GC record (2026-10-14/15); on a healthy file
     // they stop free pages from being reused and the file grew 16 GB/h.
@@ -730,6 +693,7 @@ int main(int argc, char** argv) {
     bool coalesce_meter = false;
     bool no_reaper = false;
     bool serial_meter = true;
+    bool log_detail = true;
     bool txpool_on = true;
     bool record_bal = true;
     size_t txpool_max = 50000;
@@ -793,28 +757,26 @@ int main(int argc, char** argv) {
         else if (a == "--catchup-threshold") { if (!num("--catchup-threshold", catchup_threshold, 0, kAnyValue)) return 2; }
         else if (a == "--catchup-dir") catchup_dir = next("--catchup-dir");
         else if (a == "--prefetch-threads") { if (!num("--prefetch-threads", prefetch_threads, 0, kMaxThreads)) return 2; }
-        else if (a == "--key-prefetch-threads") { if (!num("--key-prefetch-threads", key_prefetch_threads, 0, kMaxThreads)) return 2; }
-        else if (a == "--key-prefetch-trie") key_prefetch_trie = true;
         else if (a == "--parallel-folds") { if (!num("--parallel-folds", parallel_folds, 0, kMaxThreads)) return 2; }
         else if (a == "--parallel-account-fold") {
+            parallel_account_fold_given = true;
             const std::string v = next("--parallel-account-fold");
-            if (v == "off") parallel_account_fold = 0;
-            else if (v == "on") parallel_account_fold = 1;
-            else if (v == "alternate") parallel_account_fold = 2;
-            else { std::fprintf(stderr, "--parallel-account-fold: on, off or alternate\n"); return 2; }
+            if (v == "off") parallel_account_fold = false;
+            else if (v == "on") parallel_account_fold = true;
+            else { std::fprintf(stderr, "--parallel-account-fold: on or off\n"); return 2; }
         }
         else if (a == "--witness-defer") {
+            witness_defer_given = true;
             const std::string v = next("--witness-defer");
             if (v == "off") witness_defer = false;
             else if (v == "on") witness_defer = true;
             else { std::fprintf(stderr, "--witness-defer: on or off\n"); return 2; }
         }
-        else if (a == "--witness-overlap") {
-            const std::string v = next("--witness-overlap");
-            if (v == "off") witness_overlap = 0;
-            else if (v == "on") witness_overlap = 1;
-            else if (v == "alternate") witness_overlap = 2;
-            else { std::fprintf(stderr, "--witness-overlap: on, off or alternate\n"); return 2; }
+        else if (a == "--root-writes-only") {
+            const std::string v = next("--root-writes-only");
+            if (v == "off") root_writes_only = false;
+            else if (v == "on") root_writes_only = true;
+            else { std::fprintf(stderr, "--root-writes-only: on or off\n"); return 2; }
         }
         else if (a == "--node-cache-mb") {
             // In MiB, and shifted into bytes below: past this the shift wraps.
@@ -837,6 +799,12 @@ int main(int argc, char** argv) {
             else if (v == "off") serial_meter = false;
             else { std::fprintf(stderr, "--serial-meter: on or off\n"); return 2; }
         }
+        else if (a == "--log-detail") {
+            const std::string v = next("--log-detail");
+            if (v == "on") log_detail = true;
+            else if (v == "off") log_detail = false;
+            else { std::fprintf(stderr, "--log-detail: on or off\n"); return 2; }
+        }
         else if (a == "--sync-commit") sync_commit = true;
         else if (a == "--no-reaper") no_reaper = true;
         else if (a == "--no-txpool") txpool_on = false;
@@ -852,72 +820,36 @@ int main(int argc, char** argv) {
             else if (v == "off") prefetch_skip_warmed = false;
             else { std::fprintf(stderr, "--prefetch-skip-warmed: on or off\n"); return 2; }
         }
-        else if (a == "--warm-shared") {
-            const std::string v = next("--warm-shared");
-            if (v == "on") warm_shared = true;
-            else if (v == "off") warm_shared = false;
-            else if (v == "alternate") warm_shared = warm_alternate = true;
-            else { std::fprintf(stderr, "--warm-shared: on, off or alternate\n"); return 2; }
-        }
         else if (a == "--warm-width") {
             if (!num("--warm-width", warm_width, 0, kMaxThreads)) return 2;
             warm_width_given = true;
         }
-        else if (a == "--warm-io-threads") { if (!num("--warm-io-threads", warm_io_threads, 0, kMaxThreads)) return 2; }
-        else if (a == "--warm-barrier") {
-            const std::string v = next("--warm-barrier");
-            if (v == "off") warm_barrier = 0;
-            else if (v == "on") warm_barrier = 1;
-            else if (v == "alternate") warm_barrier = 2;
-            else { std::fprintf(stderr, "--warm-barrier: on, off or alternate\n"); return 2; }
-        }
-        else if (a == "--warm-barrier-width") {
-            if (!num("--warm-barrier-width", warm_barrier_width, 0, kMaxThreads)) return 2;
-        }
-        else if (a == "--spec-schedule") {
-            const std::string v = next("--spec-schedule");
-            if (v == "static") spec_schedule = SpecSchedule::kStatic;
-            else if (v == "chains") spec_schedule = SpecSchedule::kChains;
-            else if (v == "alternate") spec_schedule = SpecSchedule::kAlternate;
-            else { std::fprintf(stderr, "--spec-schedule: static, chains or alternate\n"); return 2; }
-            spec_schedule_given = true;
-        }
-        else if (a == "--spec-chain-order") {
-            const std::string v = next("--spec-chain-order");
-            if (v == "gas") spec_chain_weighted = false;
-            else if (v == "weighted") spec_chain_weighted = true;
-            else { std::fprintf(stderr, "--spec-chain-order: gas or weighted\n"); return 2; }
-        }
         else if (a == "--respec") {
             const std::string v = next("--respec");
-            if (v == "off") respec_mode = 0;
-            else if (v == "on") respec_mode = 1;
-            else if (v == "alternate") respec_mode = 2;
-            else { std::fprintf(stderr, "--respec: on, off or alternate\n"); return 2; }
+            if (v == "off") respec = false;
+            else if (v == "on") respec = true;
+            else { std::fprintf(stderr, "--respec: on or off\n"); return 2; }
             respec_given = true;
         }
         else if (a == "--respec-threads") {
             if (!num("--respec-threads", respec_threads, 0, kMaxThreads)) return 2;
             respec_threads_given = true;
         }
-        else if (a == "--respec-chain") {
-            const std::string v = next("--respec-chain");
-            if (v == "on") respec_chain = true;
-            else if (v == "off") respec_chain = false;
-            else { std::fprintf(stderr, "--respec-chain: on or off\n"); return 2; }
-            respec_chain_given = true;
-        }
         else if (a == "--respec-wait-us") { if (!num("--respec-wait-us", respec_wait_us, 0, 1000000)) return 2; }
         else if (a == "--respec-rounds") {
             if (!num("--respec-rounds", respec_rounds, 2, 3)) return 2;
             respec_rounds_given = true;
         }
-        else if (a == "--exec-start-frac") {
-            if (!fraction_flag("--exec-start-frac", next("--exec-start-frac"), exec_start_frac)) return 2;
+        else if (a == "--respec-early") {
+            const std::string v = next("--respec-early");
+            if (v == "on") respec_early = true;
+            else if (v == "off") respec_early = false;
+            else { std::fprintf(stderr, "--respec-early: on or off\n"); return 2; }
+            respec_early_given = true;
         }
         else if (a == "--exec-start-cap-ms") { if (!num("--exec-start-cap-ms", exec_start_cap_ms, 0, kAnyValue)) return 2; }
-        else if (a == "--pipeline-walk") pipeline_walk = true;
         else if (a == "--spec-race") {
+            spec_race_given = true;
             const std::string v = next("--spec-race");
             if (v == "on") spec_race = true;
             else if (v == "off") spec_race = false;
@@ -926,26 +858,17 @@ int main(int argc, char** argv) {
         else if (a == "--spec-race-wait-us") { if (!num("--spec-race-wait-us", spec_race_wait_us, 0, 1000000)) return 2; }
         else if (a == "--spec-race-reexec-max-gas") {
             if (!num("--spec-race-reexec-max-gas", spec_race_reexec_max_gas, 0, kAnyValue)) return 2;
+            spec_race_reexec_max_gas_given = true;
         }
-        else if (a == "--reuse-deltas") reuse_general_deltas = true;
-        else if (a == "--reuse-fallback-every") { if (!num("--reuse-fallback-every", reuse_fallback_every, 0, kAnyValue)) return 2; }
-        else if (a == "--pool-nice") {
-            // The pipeline applies only a positive value; a negative one would need privileges.
-            unsigned n = 0;
-            if (!num("--pool-nice", n, 0, 19)) return 2;
-            pool_nice = static_cast<int>(n);
-        }
+        else if (a == "--reuse-per-field") reuse_per_field = true;
         else if (a == "--engine-cpu") {
             unsigned n = 0;
             if (!num("--engine-cpu", n, 0, kMaxCpu)) return 2;
             engine_cpu = static_cast<int>(n);
         }
         else if (a == "--shared-code-cache") silkworm::set_shared_code_cache(true);
-        else if (a == "--pool-cpus") {
-            pool_cpus = next("--pool-cpus");
-            if (!pool_cpus.empty() && !cpu_list_flag("--pool-cpus", pool_cpus, pool_cpu_list)) return 2;
-        }
         else if (a == "--reuse-speculation") {
+            reuse_given = true;
             const std::string v = next("--reuse-speculation");
             if (v == "off") reuse_mode = 0;
             else if (v == "shadow") reuse_mode = 1;
@@ -956,6 +879,20 @@ int main(int argc, char** argv) {
         else if (a == "--catchup-log-every") { if (!num("--catchup-log-every", catchup_log_every, 0, kAnyValue)) return 2; }
         else if (a == "--verify-account-trie") verify_account_trie = true;
         else if (a == "-h" || a == "--help") { usage(); return 0; }
+        else if (const RetiredFlag* r = retired_flag(a)) {
+            if (r->accepted != nullptr) {
+                const std::string v = next(r->name);
+                if (v != r->accepted && (r->also == nullptr || v != r->also)) {
+                    std::fprintf(stderr, "%s was removed (%s); only '%s'%s is still accepted, got '%s'\n", r->name,
+                                 r->why, r->accepted, r->also == nullptr ? "" : (std::string{"' or '"} + r->also).c_str(),
+                                 v.c_str());
+                    return 2;
+                }
+                std::fprintf(stderr, "warning: %s %s is ignored: %s\n", r->name, v.c_str(), r->why);
+            } else {
+                std::fprintf(stderr, "warning: %s is ignored: %s\n", r->name, r->why);
+            }
+        }
         else {
             std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
             usage();
@@ -1014,141 +951,97 @@ int main(int argc, char** argv) {
     // before keeps starting.
     const auto warn = [](const char* what) { std::fprintf(stderr, "warning: %s\n", what); };
     if (reuse_mode != 0 && prewarm_threads <= 1) {
-        std::fprintf(stderr,
-                     "--reuse-speculation %s reuses the speculative pass, which --prewarm-threads %u "
-                     "turns off (it needs 2 or more)\n",
-                     reuse_mode == 1 ? "shadow" : "on", prewarm_threads);
-        return 2;
-    }
-    if (reuse_mode == 0) {
-        if (pipeline_walk) warn("--pipeline-walk has no effect without --reuse-speculation shadow or on");
-        if (reuse_general_deltas) warn("--reuse-deltas has no effect without --reuse-speculation shadow or on");
-    }
-    if (spec_race && reuse_mode != 2) {
-        std::fprintf(stderr,
-                     "--spec-race races the serial pass against the captures the workers publish, which "
-                     "--reuse-speculation %s does not keep: it needs on\n",
-                     reuse_mode == 0 ? "off" : "shadow");
-        return 2;
-    }
-    if (spec_race && pipeline_walk) {
-        warn("--spec-race has no effect with --pipeline-walk, whose serial pass starts at once and waits for "
-             "every capture");
-    }
-    if (spec_race_reexec_max_gas != 0 && !spec_race) {
-        warn("--spec-race-reexec-max-gas has no effect without --spec-race on, whose waits it shapes");
-    }
-    if (reuse_fallback_every != 0 && reuse_mode != 2 && node_cache_mb == 0 && parallel_folds == 0 &&
-        flat_cache_mb == 0) {
-        warn("--reuse-fallback-every has no effect without --reuse-speculation on, --node-cache-mb, "
-             "--flat-cache-mb or --parallel-folds");
-    }
-    if (exec_start_frac < 1.0 || exec_start_cap_ms != 0) {
-        if (prewarm_threads <= 1) {
-            warn("--exec-start-frac and --exec-start-cap-ms have no effect without a speculative "
-                 "pass (--prewarm-threads above 1)");
-        } else if (reuse_mode != 0 && pipeline_walk) {
-            warn("--exec-start-frac and --exec-start-cap-ms have no effect with --pipeline-walk, "
-                 "whose serial pass starts at once");
+        if (!reuse_given) {  // the default wants a pass; the command line says the run has none
+            std::fprintf(stderr,
+                         "warning: --reuse-speculation %s reuses the speculative pass, which --prewarm-threads %u "
+                         "turns off (it needs 2 or more); running without reuse\n",
+                         reuse_mode == 1 ? "shadow" : "on", prewarm_threads);
+            reuse_mode = 0;
+        } else {
+            std::fprintf(stderr,
+                         "--reuse-speculation %s reuses the speculative pass, which --prewarm-threads %u "
+                         "turns off (it needs 2 or more)\n",
+                         reuse_mode == 1 ? "shadow" : "on", prewarm_threads);
+            return 2;
         }
     }
-    if (spec_schedule_given && prewarm_threads <= 1) {
-        warn("--spec-schedule has no effect without a speculative pass (--prewarm-threads above 1)");
+    if (spec_race && reuse_mode != 2) {
+        if (!spec_race_given) {  // the default's race needs reuse; a demoted reuse demotes it too
+            std::fprintf(stderr,
+                         "warning: --spec-race on races the serial pass against the captures the workers publish, "
+                         "which --reuse-speculation %s does not keep: the race is off for this run\n",
+                         reuse_mode == 0 ? "off" : "shadow");
+            spec_race = false;
+        } else {
+            std::fprintf(stderr,
+                         "--spec-race races the serial pass against the captures the workers publish, which "
+                         "--reuse-speculation %s does not keep: it needs on\n",
+                         reuse_mode == 0 ? "off" : "shadow");
+            return 2;
+        }
     }
-    if (spec_chain_weighted && prewarm_threads <= 1) {
-        warn("--spec-chain-order has no effect without a speculative pass (--prewarm-threads above 1)");
-    } else if (spec_chain_weighted && spec_schedule == SpecSchedule::kStatic) {
-        warn("--spec-chain-order has no effect while the chains are not claimed (--spec-schedule static)");
+    if (spec_race_reexec_max_gas_given && !spec_race) {
+        warn("--spec-race-reexec-max-gas has no effect without --spec-race on, whose waits it shapes");
     }
-    if (spec_schedule != SpecSchedule::kStatic && prewarm_threads > 1 && reuse_mode != 0 &&
-        (pipeline_walk || exec_start_frac < 1.0 || exec_start_cap_ms != 0 || spec_race)) {
-        warn("--spec-schedule chains claims the chains heaviest first, not in index order, while a serial pass "
-             "that starts before every worker is done (--pipeline-walk, --exec-start-frac, --exec-start-cap-ms, "
-             "--spec-race) wants the captures of the first transactions first: --spec-schedule static fits that better");
+    if (exec_start_cap_ms != 0 && prewarm_threads <= 1) {
+        warn("--exec-start-cap-ms has no effect without a speculative pass (--prewarm-threads above 1)");
     }
-    if (key_prefetch_trie && key_prefetch_threads == 0) {
-        warn("--key-prefetch-trie has no effect without --key-prefetch-threads");
-    }
-    if (warm_width_given && (!warm_shared || prewarm_threads <= 1)) {
-        warn("--warm-width has no effect without --warm-shared on and a speculative pass "
-             "(--prewarm-threads above 1)");
-    }
-    if (warm_io_threads != 0 && (!warm_shared || prewarm_threads <= 1)) {
-        warn("--warm-io-threads has no effect without --warm-shared on and a speculative pass "
-             "(--prewarm-threads above 1)");
-    }
-    // The barrier cap is a cap on the shared warm queue, so it needs the queue: a run of it that is off warms nothing
-    // shared to narrow. The mode and its width are each the other's precondition, and either alone is a silent no-op.
-    if (warm_barrier_width != 0 && (!warm_shared || prewarm_threads <= 1)) {
-        warn("--warm-barrier-width has no effect without --warm-shared on and a speculative pass "
-             "(--prewarm-threads above 1)");
-    } else if (warm_barrier != 0 && warm_barrier_width == 0) {
-        warn("--warm-barrier has no effect without --warm-barrier-width: it says how far to narrow the drain, "
-             "which is --warm-width wide otherwise");
-    } else if (warm_barrier == 0 && warm_barrier_width != 0) {
-        warn("--warm-barrier-width has no effect without --warm-barrier on or alternate");
-    }
-    // WarmQueue::limit() is the smaller of the cap and the width, so a cap that is not below --warm-width narrows nothing
-    // and the arm that was to be treated runs the queue exactly as its control does. The line says so afterwards
-    // (us.parts.warm_barrier is the limit that bound, not the cap that was asked for), but a window that cannot answer its
-    // question should not have to be read to find that out -- "no effect" and "no change" look the same in the figures.
-    if (warm_barrier != 0 && warm_barrier_width != 0 && warm_width != 0 && warm_barrier_width >= warm_width) {
-        warn("--warm-barrier-width is not below --warm-width, so the arm that narrows the drain warms at the width the "
-             "other arm warms at: lower the cap or raise --warm-width, or the A/B measures one arm twice");
-    }
-    // --warm-shared alternate and --warm-barrier alternate both alternate on the block number's bit 0 (kWarmBarrierBit),
-    // and the barrier is a cap on the very queue that withholds on half the blocks: the treated arm would be a subset of
-    // the odd blocks, and the control would contain blocks with no shared queue to narrow at all. That is an A/B of two
-    // things at once, and every figure in it would still look like one. Refused, not warned.
-    if (warm_alternate && warm_barrier == 2) {
-        std::fprintf(stderr,
-                     "--warm-shared alternate and --warm-barrier alternate alternate on the same bit of the block number, "
-                     "and the barrier caps the queue that withholds on half the blocks: run one of the two in alternate "
-                     "and the other on or off\n");
-        return 2;
+    if (warm_width_given && prewarm_threads <= 1) {
+        warn("--warm-width has no effect without a speculative pass (--prewarm-threads above 1)");
     }
     if (!cache_persist.empty() && node_cache_mb == 0) {
         warn("--cache-persist has no effect without --node-cache-mb, the cache it persists");
     }
-    // The re-speculation needs the captures of every worker before the serial pass starts, and general deltas (it predicts with
+    // The re-speculation needs the captures of every worker before the serial pass starts (it predicts with
     // the same comparisons the serial pass makes).
-    const bool respec_active = respec_mode != 0 && respec_threads > 0 && reuse_mode != 0 && prewarm_threads > 1;
-    if (respec_given && respec_mode != 0 && reuse_mode == 0) {
+    const bool respec_active = respec && respec_threads > 0 && reuse_mode != 0 && prewarm_threads > 1;
+    if (respec_given && respec && reuse_mode == 0) {
         warn("--respec has no effect without --reuse-speculation shadow or on");
-    } else if (respec_given && respec_mode != 0 && prewarm_threads <= 1) {
+    } else if (respec_given && respec && prewarm_threads <= 1) {
         warn("--respec has no effect without a speculative pass (--prewarm-threads above 1)");
-    } else if (respec_mode != 0 && respec_threads == 0 && respec_threads_given) {
+    } else if (respec && respec_threads == 0 && respec_threads_given) {
         warn("--respec has no effect with --respec-threads 0");
     } else if (respec_active) {
-        if (!reuse_general_deltas) warn("--respec runs no block without --reuse-deltas (respec_mode 2 on the VALID line)");
-        if (pipeline_walk) warn("--respec runs no block with --pipeline-walk, whose serial pass starts before the captures exist");
-        if (spec_race) {
+        if (spec_race && (respec_given || spec_race_given)) {
             warn("--spec-race releases the serial pass at the cap, so --respec plans on the captures that have "
                  "published (the runs it starts for the rest are wasted, never wrong)");
-        } else if (exec_start_frac < 1.0 || exec_start_cap_ms != 0) {
+        } else if (exec_start_cap_ms != 0) {
             warn("--respec runs only the blocks whose speculative workers have all run when the serial pass starts "
-                 "(--exec-start-frac 1.0 and no --exec-start-cap-ms)");
+                 "(--exec-start-cap-ms releases it early)");
         }
     }
-    if (respec_mode == 0 && (respec_threads_given || respec_wait_us != 1000 || respec_chain_given || respec_rounds_given)) {
-        warn("--respec-threads, --respec-chain, --respec-wait-us and --respec-rounds have no effect without --respec on or alternate");
+    if (!respec &&
+        (respec_threads_given || respec_wait_us != 1000 || respec_rounds_given || respec_early_given)) {
+        warn("--respec-threads, --respec-wait-us, --respec-rounds and --respec-early have no effect without "
+             "--respec on");
     } else if (respec_rounds_given && respec_rounds >= 3 && !respec_active) {
-        warn("--respec-rounds 3 has no effect without the re-speculation (--respec on or alternate, --reuse-speculation, "
-             "--reuse-deltas, --prewarm-threads above 1, --respec-threads above 0)");
+        warn("--respec-rounds 3 has no effect without the re-speculation (--respec on, --reuse-speculation, "
+             "--prewarm-threads above 1, --respec-threads above 0)");
     }
-    // The helper pool: the speculative workers and, beside them, the threads that only warm from the shared queue.
-    const unsigned warm_helpers = warm_shared && prewarm_threads > 1 ? warm_io_threads : 0u;
-    if (parallel_folds > std::max({prewarm_threads + warm_helpers, prefetch_threads, 2u})) {
-        warn("--parallel-folds is more than the helper pool (the larger of --prewarm-threads, with "
-             "--warm-io-threads on top, and --prefetch-threads), which is the most it can use");
+    if (respec_early && respec_active && spec_race) {
+        warn("--respec-early plans during the barrier wait, which --spec-race opens at the cap with workers "
+             "still running: a worker outlasting the cap by more than a millisecond stands the early plan "
+             "down for the block (respec mode 2 on the VALID line) -- the early figures predate the race and "
+             "need re-measuring under it");
     }
-    if (parallel_account_fold != 0 && parallel_folds == 0) {
-        warn("--parallel-account-fold has no effect without --parallel-folds (its workers are those threads): "
-             "acct_fold_mode 2 on the VALID line");
+    // The helper pool: the speculative workers and the other threads that serve the pass.
+    if (parallel_folds > std::max({prewarm_threads, prefetch_threads, 2u})) {
+        warn("--parallel-folds is more than the helper pool (the larger of --prewarm-threads and "
+             "--prefetch-threads), which is the most it can use");
     }
-    if (witness_overlap != 0 && !emit_witness) warn("--witness-overlap has no effect with --no-witness");
-    if (witness_defer && !emit_witness) warn("--witness-defer has no effect with --no-witness");
-    if (witness_defer && witness_overlap == 1) warn("--witness-defer has no effect with --witness-overlap on");
+    if (parallel_account_fold && parallel_folds == 0) {
+        if (!parallel_account_fold_given) {  // the default folds beside the storage folds; this run folds none
+            warn("--parallel-account-fold on folds the account trie on the --parallel-folds threads, which are "
+                 "0 here: off for this run");
+            parallel_account_fold = false;
+        } else {
+            warn("--parallel-account-fold has no effect without --parallel-folds (its workers are those threads): "
+                 "acct_fold_mode 2 on the VALID line");
+        }
+    }
+    if (witness_defer && witness_defer_given && !emit_witness)
+        warn("--witness-defer has no effect with --no-witness");
+    if (root_writes_only && !witness_defer) warn("--root-writes-only has no effect without --witness-defer on");
     parallel_folds_setting().store(parallel_folds);
     if (sync_commit && txpool_on) {
         warn("--sync-commit also runs the txpool's sweep (its nonce re-checks read the database) "
@@ -1160,41 +1053,30 @@ int main(int argc, char** argv) {
                              "or outside its cpuset)\n", engine_cpu);
         return 2;
     }
-    if (!pool_cpu_list.empty() && !can_pin_to_any(pool_cpu_list)) {
-        std::fprintf(stderr, "--pool-cpus %s: this process cannot be pinned to any of them (not present, offline "
-                             "or outside its cpuset)\n", pool_cpus.c_str());
-        return 2;
-    }
 #endif
-    if (engine_cpu >= 0 &&
-        std::find(pool_cpu_list.begin(), pool_cpu_list.end(), static_cast<unsigned>(engine_cpu)) !=
-            pool_cpu_list.end()) {
-        warn("--pool-cpus includes the --engine-cpu CPU, so the helper threads compete with the "
-             "engine thread for it");
-    }
     HostDb::Options dbo{};
     {
         // Reader slots (HostDb::Options::max_readers). libmdbx binds one to every thread
         // that has begun a read transaction -- the environment is opened without
         // MDBX_NOTLS -- and keeps it until the thread exits. The helper pool, the request
         // workers, the diff API's two, the pool's pre-execution thread, this one and the
-        // catch-up threads hold theirs for life; the per-block and per-round threads (key
-        // prefetch, pool rounds, the commit thread, a range apply's warmers) while they
+        // catch-up threads hold theirs for life; the per-block and per-round threads (pool
+        // rounds, the commit thread, a range apply's warmers) while they
         // run. A reader that finds the table full skips its work without a word: a
         // speculative worker drops out, TxPool::add() discards the feeder's batch.
         const uint64_t slots = dbo.max_readers;
-        const uint64_t helpers = std::max({prewarm_threads + warm_helpers, prefetch_threads, 2u});
+        const uint64_t helpers = std::max({prewarm_threads, prefetch_threads, 2u});
         const uint64_t respec_held = respec_active ? respec_threads : 0u;  // kept for life, like the helper pool's
         const uint64_t held = helpers + respec_held + workers + (diff_port != 0 ? 2u : 0u) + (txpool_on ? 1u : 0u) + 1u +
                               (catchup_cl.empty() ? 0u : 1u) + (catchup.empty() ? 0u : 1u) +
                               (save_diff_dir.empty() ? 0u : 1u);  // the diff saver's worker
-        const uint64_t passing = key_prefetch_threads + (txpool_on ? std::max(2u, pool_prewarm_threads) : 0u) + 1u +
+        const uint64_t passing = (txpool_on ? std::max(2u, pool_prewarm_threads) : 0u) + 1u +
                                  (catchup_erigon.empty() ? 0u : 16u);
         if (held > slots) {
             std::fprintf(stderr,
                          "reader slots: this configuration keeps %llu threads reading the database for "
                          "life (helper pool %llu, re-speculation %llu, request workers %zu, the rest %llu) but it has "
-                         "%llu slots: lower --prewarm-threads, --warm-io-threads, --respec-threads, --prefetch-threads "
+                         "%llu slots: lower --prewarm-threads, --respec-threads, --prefetch-threads "
                          "or --workers\n",
                          static_cast<unsigned long long>(held), static_cast<unsigned long long>(helpers),
                          static_cast<unsigned long long>(respec_held), workers,
@@ -1266,47 +1148,34 @@ int main(int argc, char** argv) {
                                          : std::filesystem::path{witness_dir};
     pc.prefetch_threads = prefetch_threads;
     pc.prewarm_threads = prewarm_threads;
-    pc.warm_shared = warm_shared;
     pc.prefetch_skip_warmed = prefetch_skip_warmed;
-    pc.warm_alternate = warm_alternate;
     pc.warm_width = warm_width;
-    pc.warm_io_threads = warm_io_threads;
-    pc.warm_barrier = warm_barrier;
-    pc.warm_barrier_width = warm_barrier_width;
-    pc.spec_schedule = spec_schedule;
-    pc.spec_chain_weighted = spec_chain_weighted;
-    pc.respec_mode = respec_mode;
+    pc.respec = respec;
     pc.respec_threads = respec_threads;
-    pc.respec_chain = respec_chain;
     pc.respec_rounds = static_cast<uint8_t>(respec_rounds);
+    pc.respec_early = respec_early;
     pc.respec_wait_limit_us = respec_wait_us;
     pc.respec_wait_budget_us = 6 * respec_wait_us;
-    pc.key_prefetch_threads = key_prefetch_threads;
-    pc.key_prefetch_trie = key_prefetch_trie;
     pc.shared_node_cache_bytes = node_cache_mb << 20;
     pc.record_bal = record_bal;
     pc.flat_cache_bytes = flat_cache_mb << 20;
-    pc.exec_start_frac = exec_start_frac;
     pc.exec_start_cap_ms = exec_start_cap_ms;
     pc.reuse_mode = reuse_mode;
-    pc.pipeline_walk = pipeline_walk;
     pc.spec_race = spec_race;
     pc.spec_race_wait_us = spec_race_wait_us;
     pc.spec_race_budget_us = 3 * spec_race_wait_us;  // thrice the limit, as the defaults are
     pc.spec_race_reexec_max_gas = spec_race ? spec_race_reexec_max_gas : 0;
-    pc.reuse_general_deltas = reuse_general_deltas;
-    pc.reuse_fallback_every = reuse_fallback_every;
-    pc.pool_nice = pool_nice;
+    pc.reuse_per_field = reuse_per_field;
     pc.engine_cpu = engine_cpu;
-    pc.pool_cpus = pool_cpus;
     pc.pool_prewarm_threads = pool_prewarm_threads;
     pc.async_commit = !sync_commit;
     pc.coalesce_meter = coalesce_meter;
     pc.reap_teardown = !no_reaper;
     pc.serial_meter = serial_meter;
+    pc.log_detail = log_detail;
     pc.parallel_account_fold = parallel_account_fold;
-    pc.witness_overlap = witness_overlap;
     pc.witness_defer = witness_defer;
+    pc.root_writes_only = root_writes_only;
     // Before the pipeline, so that the commit thread (which calls notify) is
     // gone before the saver's worker is joined, and the database outlives both.
     std::optional<DiffSaver> diff_saver;
@@ -1714,6 +1583,12 @@ int main(int argc, char** argv) {
                 stale += out.node_path_bad;
                 if (next_n - reported >= catchup_log_every || *peer - next_n < 4) {
                     reported = next_n;
+                    // The pipeline's stretches, in ms (us/1000); the previous
+                    // commit as the sum of its six phases, which cover it end to end.
+                    const auto commit_ms =
+                        (out.us.commit_begin_write + out.us.commit_block + out.us.commit_txn +
+                         out.us.commit_shared + out.us.commit_flat + out.us.commit_after) /
+                        1000;
                     std::printf("catchup %llu / %llu  path=%llu stale=%llu fallback=%llu"
                                 "  ms: anc=%u snd=%u pre=%u exec=%u pf=%u root=%u wit=%u "
                                 "prev_commit=%u  db: acct=%zu/%ums slot=%zu/%ums code=%zu/%ums "
@@ -1723,10 +1598,11 @@ int main(int argc, char** argv) {
                                 static_cast<unsigned long long>(path_hits),
                                 static_cast<unsigned long long>(stale),
                                 static_cast<unsigned long long>(fallbacks),
-                                out.ancestors_ms, out.senders_ms, out.prewarm_ms, out.exec_ms,
-                                out.prefetch_ms, out.root_ms, out.witness_ms, out.commit_ms,
-                                out.db_accounts, out.db_account_ms, out.db_slots, out.db_slot_ms,
-                                out.db_codes, out.db_code_ms,
+                                out.us.ancestors / 1000, out.us.senders / 1000, out.us.prewarm / 1000,
+                                out.us.exec / 1000, out.us.prefetch / 1000, out.us.root / 1000,
+                                out.us.witness / 1000, commit_ms,
+                                out.db_accounts, out.us.db_account / 1000, out.db_slots, out.us.db_slot / 1000,
+                                out.db_codes, out.us.db_code / 1000,
                                 static_cast<unsigned long long>(gas_used));
                     std::fflush(stdout);
                 }
