@@ -1194,6 +1194,12 @@ class DirectStateView final : public evmone::state::StateView {
     /// Borrowed from the code store, which lives for the whole block, so the EVM can read the
     /// EIP-7702 delegation prefix without materializing the contract.
     evmc::bytes_view get_account_code(const evmc::address& addr) const noexcept override {
+        // On the host the view also reaches host_code_cache_ (db-served code, interned) and
+        // created_code_ / created_code_collisions_ (code created this block). The maps are
+        // std::unordered_map-backed (FlatHashMap), which keeps element REFERENCES stable across a
+        // rehash -- inserting is safe while a view is live -- but ERASURE destroys the element:
+        // whoever erases from them while a frame's code view is live dangles every view handed out
+        // before it (today nobody does; they are cleared only at the block boundary).
         return state_.read_code(addr);  // ByteView derives from evmc::bytes_view.
     }
 

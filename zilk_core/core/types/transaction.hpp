@@ -158,6 +158,19 @@ class Transaction : public UnsignedTransaction {
     //! If recovery fails std::nullopt is returned.
     std::optional<evmc::address> sender() const;
 
+    //! \brief Recovers and caches the senders of txs[0..n) that do not have
+    //! one yet; a sender the pool already stamped is left exactly as it is.
+    //! The signing RLPs are hashed in 4-way batches of equal length (AVX2
+    //! where the CPU has it; four scalar hashes where it does not, and for
+    //! unequal lengths, which pad a batch and hash slower than scalar). The
+    //! recoveries themselves are the scalar libsecp256k1 calls sender()
+    //! makes; same results as per-tx sender(), and each tx keeps its cached
+    //! sender_ / sender_recovered_ state. Host-only (HOST_EXEC): the caller
+    //! is the node's sender pass, behind --sender-batch-hash.
+#ifdef HOST_EXEC
+    static void recover_senders(Transaction* const* txs, size_t n);
+#endif
+
     void set_sender(const evmc::address& sender);
 
     /// Recovers, as one batch, the senders of the transactions not recovered yet: afterwards

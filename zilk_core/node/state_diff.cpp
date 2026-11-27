@@ -23,6 +23,7 @@
 #include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/common/empty_hashes.hpp>
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/common_zz/keccak_memo.hpp>
 #include <zilk_core/core/rlp/decode.hpp>
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
@@ -573,21 +574,42 @@ Result<DiffReport> apply_diff_set(HostDb& db, const bal::DiffSet& ds, unsigned w
         // Storage-trie paths, in exactly the order the loop below folds them,
         // warmed a window ahead of it. Account-trie paths are warmed in one go
         // just before the account fold (they are few enough to stay cached).
+        // The keys are hashed batched (4-way AVX2 where the CPU has it),
+        // memoized: addresses, then all slot keys flattened in the same order.
         std::vector<PathJob> sjobs;
         std::vector<size_t> sjob_start;  // first job of each touched account
         std::vector<PathJob> ajobs;
         sjob_start.reserve(touched.size());
         ajobs.reserve(touched.size());
-        for (const auto& [addr, before] : touched) {
-            const auto owner = std::bit_cast<evmc::bytes32>(
-                ::silkworm::keccak256(ByteView{addr.bytes, 20}));
-            sjob_start.push_back(sjobs.size());
-            ajobs.emplace_back(evmc::bytes32{}, owner);
-            if (auto sit = slot_changes.find(addr); sit != slot_changes.end()) {
-                for (const auto& [slot, oldnew] : sit->second) {
-                    if (oldnew.first == oldnew.second) continue;
-                    sjobs.emplace_back(owner, std::bit_cast<evmc::bytes32>(
-                                                  ::silkworm::keccak256(ByteView{slot.bytes, 32})));
+        {
+            std::vector<const uint8_t*> akeys, skeys;
+            std::vector<size_t> asizes, ssizes;
+            akeys.reserve(touched.size());
+            asizes.reserve(touched.size());
+            for (const auto& [addr, before] : touched) {
+                akeys.push_back(addr.bytes);
+                asizes.push_back(20);
+                if (auto sit = slot_changes.find(addr); sit != slot_changes.end()) {
+                    for (const auto& [slot, oldnew] : sit->second) {
+                        if (oldnew.first == oldnew.second) continue;
+                        skeys.push_back(slot.bytes);
+                        ssizes.push_back(32);
+                    }
+                }
+            }
+            std::vector<ethash::hash256> ahash(akeys.size()), shash(skeys.size());
+            zilkworm::keccak256_memo_batch(akeys.data(), asizes.data(), ahash.data(), akeys.size());
+            zilkworm::keccak256_memo_batch(skeys.data(), ssizes.data(), shash.data(), skeys.size());
+            size_t ai = 0, si = 0;
+            for (const auto& [addr, before] : touched) {
+                const auto owner = std::bit_cast<evmc::bytes32>(ahash[ai++].bytes);
+                sjob_start.push_back(sjobs.size());
+                ajobs.emplace_back(evmc::bytes32{}, owner);
+                if (auto sit = slot_changes.find(addr); sit != slot_changes.end()) {
+                    for (const auto& [slot, oldnew] : sit->second) {
+                        if (oldnew.first == oldnew.second) continue;
+                        sjobs.emplace_back(owner, std::bit_cast<evmc::bytes32>(shash[si++].bytes));
+                    }
                 }
             }
         }

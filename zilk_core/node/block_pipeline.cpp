@@ -582,13 +582,34 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             const unsigned nthreads = std::min<unsigned>(
                 pool_threads_->size(), std::min<unsigned>(24u, static_cast<unsigned>(block.transactions.size())));
             std::atomic<size_t> next{0};
-            pool_threads_->parallel_for(nthreads, [&](unsigned) {
-                for (;;) {
-                    const size_t i = next.fetch_add(1);
-                    if (i >= block.transactions.size()) break;
-                    (void)block.transactions[i].sender();
-                }
-            });
+            if (cfg_.sender_batch_hash) {
+                pool_threads_->parallel_for(nthreads, [&](unsigned) {
+                    // --sender-batch-hash: the signing RLPs are hashed in
+                    // 4-way batches of equal-length lanes (the AVX2 keccak;
+                    // recover_senders hashes unequal lanes scalar), the
+                    // recoveries stay the scalar libsecp256k1 calls; each
+                    // thread claims a chunk of four at a time, and a chunk
+                    // whose senders the pool already stamped contributes less.
+                    for (;;) {
+                        const size_t i = next.fetch_add(4);
+                        if (i >= block.transactions.size()) break;
+                        const size_t n = std::min<size_t>(4, block.transactions.size() - i);
+                        silkworm::Transaction* txs[4];
+                        for (size_t k = 0; k < n; ++k) txs[k] = &block.transactions[i + k];
+                        silkworm::Transaction::recover_senders(txs, n);
+                    }
+                });
+            } else {
+                pool_threads_->parallel_for(nthreads, [&](unsigned) {
+                    // The default: one transaction per claim, one sender()
+                    // call each.
+                    for (;;) {
+                        const size_t i = next.fetch_add(1);
+                        if (i >= block.transactions.size()) break;
+                        (void)block.transactions[i].sender();
+                    }
+                });
+            }
         }
         const auto t_note = clock::now();
         out.us.senders = us_between(t_snd, t_note);
@@ -1380,6 +1401,22 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             out.nodes_put = ws.nodes_put.size();
             out.nodes_unlinked = ws.nodes_unlink.size();
             out.us.writeset = us_since(t_ws);
+            // Z6M_DEBUG_FOLD (anything but empty or "0"): one line per block
+            // with the fold's shape -- the nodes hashed (each write-set node is
+            // one keccak >= 32B in the fold), the bytes the fold encoded, and
+            // the refs it replaced. Off by default; nothing on the VALID line
+            // changes. Its loop and print sit between the two time takes that
+            // surround it, so us.writeset and us.undo do not charge for it. The
+            // commit thread's --root-writes-only collection prints the same
+            // shape of its own write set.
+            if (fold_debug_) {
+                size_t encoded_bytes = 0;
+                for (const auto& n : ws.nodes_put) encoded_bytes += n.rlp.size();
+                sys_println(std::string{"{\"fold_stat\":{\"block\":"} + std::to_string(block.header.number) +
+                            ",\"nodes_put\":" + std::to_string(out.nodes_put) +
+                            ",\"nodes_unlinked\":" + std::to_string(out.nodes_unlinked) +
+                            ",\"encoded_bytes\":" + std::to_string(encoded_bytes) + "}}");
+            }
             const auto t_undo = clock::now();
             ws.undo = project_undo(recorder_, ws);
             out.us.undo = us_since(t_undo);
@@ -1640,6 +1677,17 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             const auto t_ws2 = std::chrono::steady_clock::now();
             BlockWriteSet ws2 = collect_write_set(state2, sink_, rc2.computed_storage_roots(), blk.header, rev2);
             const uint32_t ws_us = us_of(t_ws2, std::chrono::steady_clock::now());
+            // The fold-stat line of this collection (Z6M_DEBUG_FOLD): its loop
+            // and print sit between the two time takes that surround it, so
+            // ws_us and undo_us do not charge for it.
+            if (fold_debug_) {
+                size_t encoded_bytes = 0;
+                for (const auto& n : ws2.nodes_put) encoded_bytes += n.rlp.size();
+                sys_println(std::string{"{\"fold_stat\":{\"block\":"} + std::to_string(blk.header.number) +
+                            ",\"nodes_put\":" + std::to_string(ws2.nodes_put.size()) +
+                            ",\"nodes_unlinked\":" + std::to_string(ws2.nodes_unlink.size()) +
+                            ",\"encoded_bytes\":" + std::to_string(encoded_bytes) + "}}");
+            }
             const auto t_undo2 = std::chrono::steady_clock::now();
             ws2.undo = project_undo(recorder_, ws2);
             const uint32_t undo_us = us_of(t_undo2, std::chrono::steady_clock::now());

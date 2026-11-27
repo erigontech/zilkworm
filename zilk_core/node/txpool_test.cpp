@@ -73,11 +73,11 @@ Bytes signed_tx(uint64_t nonce, uint64_t max_fee) {
 // ---- deterministic nonce, not RFC 6979), so the pool's own recovery finds the
 // ---- sender it would find on the wire.
 
-using Curve = evmmax::secp256k1::Curve;
+using Curve = evmone::crypto::secp256k1::Curve;
 using Fr = Curve::Fr;
 
-const evmmax::secp256k1::AffinePoint& generator() {
-    static const evmmax::secp256k1::AffinePoint G{
+const evmone::crypto::secp256k1::AffinePoint& generator() {
+    static const evmone::crypto::secp256k1::AffinePoint G{
         Curve::Fp{0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798_u256},
         Curve::Fp{0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8_u256}};
     return G;
@@ -93,7 +93,7 @@ struct Key {
         const auto h = silkworm::keccak256(
             silkworm::ByteView{reinterpret_cast<const uint8_t*>(tag.data()), tag.size()});
         d = intx::be::load<intx::uint256>(h.bytes) % (Curve::ORDER - 1) + 1;
-        addr = evmmax::secp256k1::to_address(evmmax::ecc::to_affine(evmmax::ecc::mul(generator(), d)));
+        addr = evmone::crypto::secp256k1::to_address(evmone::crypto::ecc::to_affine(evmone::crypto::ecc::mul(generator(), d)));
     }
 
     void sign(silkworm::Transaction& tx) const {
@@ -109,7 +109,7 @@ struct Key {
             std::memcpy(seed + 64, &attempt, 8);
             const auto kh = silkworm::keccak256(silkworm::ByteView{seed, sizeof seed});
             const intx::uint256 k = intx::be::load<intx::uint256>(kh.bytes) % (n - 1) + 1;
-            const auto R = evmmax::ecc::to_affine(evmmax::ecc::mul(generator(), k));
+            const auto R = evmone::crypto::ecc::to_affine(evmone::crypto::ecc::mul(generator(), k));
             const intx::uint256 rx = R.x.value();
             if (rx == 0 || rx >= n) continue;
             const Fr s = Fr{k}.inv() * (Fr{z} + Fr{rx} * Fr{d});

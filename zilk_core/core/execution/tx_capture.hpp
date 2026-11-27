@@ -121,8 +121,21 @@ class CapturingStateView final : public evmone::state::StateView {
         cap_.accounts.push_back({addr, v});
         return v;
     }
-    evmc::bytes get_account_code(const evmc::address& addr) const noexcept override {
-        cap_.codes.push_back(addr);
+    evmc::bytes_view get_account_code(const evmc::address& addr) const noexcept override {
+        // Once per address: a CALL frame asks twice (the EIP-7702 delegation
+        // probe for the 23-byte prefix, then the code itself), and the same
+        // address answers the same bytes within one transaction. The check
+        // probes every distinct read either way -- the journal memoizes the
+        // answer per address -- so a repeat only grew the capture and the
+        // check's loop.
+        auto it = std::lower_bound(code_seen_.begin(), code_seen_.end(), addr,
+                                   [](const evmc::address& a, const evmc::address& b) noexcept {
+                                       return std::memcmp(a.bytes, b.bytes, sizeof a.bytes) < 0;
+                                   });
+        if (it == code_seen_.end() || std::memcmp(it->bytes, addr.bytes, sizeof addr.bytes) != 0) {
+            code_seen_.insert(it, addr);
+            cap_.codes.push_back(addr);
+        }
         return inner_.get_account_code(addr);
     }
     evmc::bytes32 get_storage(const evmc::address& addr, const evmc::bytes32& key) const noexcept override {
@@ -134,6 +147,9 @@ class CapturingStateView final : public evmone::state::StateView {
   private:
     const evmone::state::StateView& inner_;
     TxCapture& cap_;
+    //! The addresses already in cap_.codes, sorted: get_account_code records
+    //! each of them once (the view lives for one transaction's capture).
+    mutable std::vector<evmc::address> code_seen_;
 };
 
 //! What the host backend (the database, behind the flat cache if there is one) has been asked so far, as the serial pass's

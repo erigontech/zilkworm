@@ -1848,7 +1848,7 @@ address authority_of(const std::array<uint8_t, 32>& key) {
     uint8_t ser[65];
     size_t len = sizeof ser;
     REQUIRE(secp256k1_ec_pubkey_serialize(signing_ctx(), ser, &len, &pk, SECP256K1_EC_UNCOMPRESSED) == 1);
-    const auto a = evmmax::secp256k1::to_address(std::span<const uint8_t, 64>{&ser[1], 64});
+    const auto a = evmone::crypto::secp256k1::to_address(std::span<const uint8_t, 64>{&ser[1], 64});
     address out{};
     std::memcpy(out.bytes, a.bytes, sizeof out.bytes);
     return out;

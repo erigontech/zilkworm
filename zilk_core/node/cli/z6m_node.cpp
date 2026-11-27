@@ -567,6 +567,14 @@ void usage() {
         "  --pool-prewarm-threads <n>\n"
         "                         threads for the pool's pre-execution between blocks\n"
         "                         (default 16)\n"
+        "  --sender-batch-hash <on|off>\n"
+        "                         the pool's sender pass hashes each transaction's\n"
+        "                         signing RLP in a 4-way batch of equal-length lanes\n"
+        "                         (the AVX2 keccak; unequal lanes and a chunk whose\n"
+        "                         senders the pool stamped already hash or skip scalar)\n"
+        "                         instead of one scalar sender() call per claimed\n"
+        "                         transaction. Not measured at block level (default\n"
+        "                         off; off is the per-transaction claiming)\n"
         "  --coalesce-meter <on|off>\n"
         "                         meter, for every block that lands, how many of its\n"
         "                         trie-node, account and slot row writes the 8 and the 32\n"
@@ -691,6 +699,7 @@ int main(int argc, char** argv) {
     uint64_t catchup_log_every = 50;
     bool sync_commit = false;
     bool coalesce_meter = false;
+    bool sender_batch_hash = false;  // --sender-batch-hash: unmeasured at block level, off by default
     bool no_reaper = false;
     bool serial_meter = true;
     bool log_detail = true;
@@ -792,6 +801,12 @@ int main(int argc, char** argv) {
             if (v == "on") coalesce_meter = true;
             else if (v == "off") coalesce_meter = false;
             else { std::fprintf(stderr, "--coalesce-meter: on or off\n"); return 2; }
+        }
+        else if (a == "--sender-batch-hash") {
+            const std::string v = next("--sender-batch-hash");
+            if (v == "on") sender_batch_hash = true;
+            else if (v == "off") sender_batch_hash = false;
+            else { std::fprintf(stderr, "--sender-batch-hash: on or off\n"); return 2; }
         }
         else if (a == "--serial-meter") {
             const std::string v = next("--serial-meter");
@@ -1170,6 +1185,7 @@ int main(int argc, char** argv) {
     pc.pool_prewarm_threads = pool_prewarm_threads;
     pc.async_commit = !sync_commit;
     pc.coalesce_meter = coalesce_meter;
+    pc.sender_batch_hash = sender_batch_hash;
     pc.reap_teardown = !no_reaper;
     pc.serial_meter = serial_meter;
     pc.log_detail = log_detail;

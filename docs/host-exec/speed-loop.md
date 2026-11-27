@@ -154,25 +154,33 @@ The list lives in two places, evmone's `Host` and `capture_holds`, and is kept b
 hand; a read it misses is invisible to every check the node has (see
 `design-parallel-execution.md`).
 
-## Before this branch is pushed (state at fc679159)
+## Before this branch is pushed (OWNER ACTION REQUIRED, state at merge-zvm1)
 
 - **The evmone gitlink points at commits that exist only on this machine.**
-  `third_party/evmone` is pinned to `038a5f2d`, the tip of the submodule's local branch
-  `z6m-reuse`: four commits (`63b9fd90`, `3da96173`, `923e1ec8`, `038a5f2d`) on top of
-  `152ce4d0`, the public commit the base (`8e0d9ef2`) pinned. No remote has them
-  (`git -C third_party/evmone branch -r --contains 038a5f2d` prints nothing), and no
-  remote has the z6m commits above them either. Push `host-exec` first and `git submodule
+  `third_party/evmone` is pinned to `f8962f04`, the tip of the submodule's local branch
+  `z6m-on-zvm1` = erigontech/zvm1 `main` `d4829f22` (2026-11-26) + the 13 z6m commits
+  (7 host-recording + 6 keccak4) cherry-picked on top. No remote has them:
+  `git ls-remote https://github.com/erigontech/zvm1.git z6m-on-zvm1` prints nothing
+  (zvm1's `main` is `d4829f22`). Push the superproject first and `git submodule
   update --init` fails in every fresh clone (CI, the prover team, a reviewer) with
-  `not our ref 038a5f2d`. The order: (1) push `z6m-reuse` to `erigontech/zevmone`, the
-  submodule's `origin`; (2) check that
-  `git -C third_party/evmone branch -r --contains $(git rev-parse HEAD:third_party/evmone)`
-  now prints a branch; (3) push `host-exec`. `.gitmodules` tracks `hyper1`, not
-  `z6m-reuse`, so a later `git submodule update --remote` would not select these
-  commits: merge `z6m-reuse` into `hyper1`, or change the tracked branch, on purpose.
+  `not our ref f8962f04`. The order: (1) push the local submodule branch
+  `z6m-on-zvm1` (at `f8962f04`) to `erigontech/zvm1`, the submodule's `origin`;
+  (2) check it landed, then (3) push the superproject. `.gitmodules` tracks
+  `z6m-on-zvm1`, so a later `git submodule update --remote` selects exactly this
+  branch, not zvm1's `main`.
   CI does initialise submodules on a fresh checkout (`init-submodules` in
   `unit-tests.yml`), but only for pushes and pull requests to `main`/`master`: nothing
   exercises it for this branch, so the first failure would come when it is proposed.
   Nothing has been pushed.
+- **How to check the push landed.** Do NOT trust
+  `git -C third_party/evmone branch -r --contains f8962f04`: it reads the local
+  `origin/z6m-on-zvm1` remote-tracking ref, which still holds `f8962f04` from the
+  rebase even though no remote has the branch, so it passes falsely. The remote is
+  the only source of truth:
+  `git ls-remote https://github.com/erigontech/zvm1.git z6m-on-zvm1`
+  must print `f8962f041cd6b46f9746cdcb104b9a8efb20f94f`. Empty output means the
+  branch is not on the remote; run the check from any clone with network access,
+  including a fresh one.
 - **The guest build.** `guest-build.md` has the check (`check-guest-build.sh`, which
   compiles and links the non-HOST_EXEC configuration without the RISC-V toolchain),
   what it found at fc679159 (the guest configuration did not compile or link), and the
@@ -186,6 +194,31 @@ hand; a read it misses is invisible to every check the node has (see
   by hand with `--reuse-fallback-every`), evmone's balance observations, the MFBD loader's
   ancestor decoding, and the MPHF builder's byte-identity with its predecessor (the
   2,000-case differential that justified iteration 27 lives only in a scratch directory).
+
+## The zvm1 rebase's BAL/witness byte changes (2026-11-27, in-tree summary)
+
+The `merge-zvm1`/`idea-zvm1` line rebased the evmone submodule onto erigontech/zvm1
+(`main` `d4829f22` + the 13 z6m commits, pin `f8962f04`). On the 98-block windserver rig
+the state diff, state root, gas and status are identical on all blocks; the BAL differs
+on 50 blocks and the witness on 78 (run `zvm1-final` vs the old reference `d-fix1`).
+Both shapes come from upstream zvm1 aligning with EIP-7928 / execution-specs, not from
+the port:
+
+1. **A slot whose SLOAD out-of-gases on the cold cost is no longer loaded.** Upstream's
+   sload charges the cold cost *before* `load_storage` ("a witness may omit a slot that
+   is never read"), so the slot never reaches the journal, the witness or the BAL.
+2. **A pre-state code body whose hash the transaction also wrote is no longer read.**
+   Upstream `State::get_code` scans what the tx wrote (`m_changed_code_addresses`,
+   EIP-7928: "a stateless witness may omit a body this transaction already wrote") and
+   serves the written bytes, so z6m's recording read never runs and the witness omits
+   the pre-state body.
+
+Both stay inside z6m's witness contract: the guest replays the same execution over the
+same witness and resolves the same bytes itself (its own changed-code scan, or another
+tx's read keeping the slot). Full write-up with the debug-build pinning and the
+per-block examples: the harness note `harness/notes/evmone-rebase.md` (and the
+98/98 state-transition replay proof on windserver `~/st-selfcheck/`). The old
+`d-fix1` reference predates this and needs a re-cut if the zvm1 witness is adopted.
 
 
 ## Review of iterations 19-33 and the fixes (2026-10-16)

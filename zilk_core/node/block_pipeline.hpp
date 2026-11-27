@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -285,6 +286,13 @@ class BlockPipeline {
         //! figures ride the next VALID line. The next block's execute() joins that thread, so with blocks back to back
         //! (a catch-up) the ms is on the way, which is why it is off unless asked for.
         bool coalesce_meter{false};
+        //! The pool's sender pass (the parallel_for before the speculative
+        //! pre-execution) hashes each transaction's signing RLP in a 4-way
+        //! batch of equal-length lanes (Transaction::recover_senders) instead
+        //! of the per-transaction scalar sender() call (--sender-batch-hash).
+        //! Not measured at block level, so it is off by default; off is the
+        //! per-transaction claiming the pass always ran.
+        bool sender_batch_hash{false};
         //! Free what a block held (its state, its node cache, its reuse table, ...) on a background
         //! thread once the block has been answered VALID, instead of before execute() returns
         //! (reaper.hpp; ~4 ms of every block on mainnet). A block that is not answered VALID, one that
@@ -454,6 +462,17 @@ class BlockPipeline {
     Config cfg_;
     bool no_reuse_once_{false};  //!< set for the re-run after a failed reuse
     evmc::bytes32 mismatch_dumped_{};  //!< the block whose failed root is already in mismatch_dir
+    //! Z6M_DEBUG_FOLD set to anything but empty or "0" at construction: the
+    //! per-block {"fold_stat":...} line (nodes hashed, encoded bytes) next to
+    //! the write-set collection, on the engine thread and on the commit
+    //! thread's --root-writes-only collection. Off by default; nothing on the
+    //! VALID line changes; the line's own work sits between the two time takes
+    //! that surround it, so us.writeset and us.undo do not charge for it.
+    static bool fold_debug_env() noexcept {
+        const char* v = std::getenv("Z6M_DEBUG_FOLD");
+        return v != nullptr && *v != '\0' && !(v[0] == '0' && v[1] == '\0');
+    }
+    bool fold_debug_{fold_debug_env()};
     //! The head block's base fee (low 64 bits, ample for mainnet), for the
     //! pool's estimate of what the next block can include.
     std::atomic<uint64_t> head_base_fee_lo_{0};

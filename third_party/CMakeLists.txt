@@ -62,6 +62,7 @@ add_library(
   evmone/lib/evmone/vm.cpp
   evmone/lib/evmone/vm.hpp
   evmone/lib/evmone_precompiles/keccak.c
+  evmone/lib/evmone_precompiles/keccak4.cpp
   evmone/lib/evmone_precompiles/blake2b.cpp
   evmone/lib/evmone_precompiles/ripemd160.cpp
   evmone/lib/evmone_precompiles/sha256.cpp

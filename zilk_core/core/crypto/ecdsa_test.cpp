@@ -102,7 +102,7 @@ namespace {
         uint8_t ser[65];
         size_t len = sizeof(ser);
         secp256k1_ec_pubkey_serialize(signing_ctx(), ser, &len, &pk, SECP256K1_EC_UNCOMPRESSED);
-        const auto addr = evmmax::secp256k1::to_address(std::span<const uint8_t, 64>{&ser[1], 64});
+        const auto addr = evmone::crypto::secp256k1::to_address(std::span<const uint8_t, 64>{&ser[1], 64});
         Address a{};
         std::memcpy(a.data(), addr.bytes, 20);
         return a;
@@ -242,8 +242,8 @@ TEST_CASE("secp256k1 recovery: libsecp256k1 and evmmax agree on random and edge 
         for (int i = 0; i < 2000 && off_curve < 200; ++i) {
             uint256 r = rng.u256() % kN;
             if (r == 0) continue;
-            const auto x = evmmax::secp256k1::Curve::Fp{r};
-            if (evmmax::secp256k1::calculate_y(x, false).has_value()) continue;
+            const auto x = evmone::crypto::secp256k1::Curve::Fp{r};
+            if (evmone::crypto::secp256k1::calculate_y(x, false).has_value()) continue;
             ++off_curve;
             for (const bool parity : {false, true}) {
                 const Input in = make(rng.u256(), r, rng.u256() % (kN - 1) + 1, parity);
@@ -303,11 +303,11 @@ TEST_CASE("EIP-7702 authority recovery: libsecp256k1 and evmmax strict mode agre
         const auto r = intx::be::store<evmc::bytes32>(a.r);
         const auto s = intx::be::store<evmc::bytes32>(a.s);
         const auto want = a.y_parity > 1 ? std::nullopt
-                                         : evmmax::secp256k1::ecrecover(
+                                         : evmone::crypto::secp256k1::ecrecover(
                                                std::span<const uint8_t, 32>{signing_hash.data(), 32},
                                                std::span<const uint8_t, 32>{r.bytes, 32},
                                                std::span<const uint8_t, 32>{s.bytes, 32}, a.y_parity == 1,
-                                               evmmax::secp256k1::RecoveryMode::strict);
+                                               evmone::crypto::secp256k1::RecoveryMode::strict);
         REQUIRE(got.has_value() == want.has_value());
         if (got) REQUIRE(*got == *want);
         return got.has_value();

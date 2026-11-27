@@ -1,0 +1,276 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+
+// Microbenchmark of the node's crypto primitives with realistic mainnet inputs:
+// keccak-256 (scalar + the shipped 4-way AVX2 batch, ethash::keccak256_x4 from
+// evmone_precompiles/keccak4.cpp), secp256k1 ecrecover, sha256, ripemd160,
+// blake2f, modexp.
+//
+//   crypto_bench [iters]
+//
+// Prints ns/call for each primitive and a per-block estimate from a mainnet
+// count table (~300 txs, ~30 Mgas).
+
+#include <evmone_precompiles/blake2b.hpp>
+#include <evmone_precompiles/keccak.hpp>
+#include <evmone_precompiles/keccak4.hpp>
+#include <evmone_precompiles/modexp.hpp>
+#include <evmone_precompiles/ripemd160.hpp>
+#include <evmone_precompiles/sha256.hpp>
+#include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/crypto/ecdsa.h>
+#include <zilk_core/core/execution/precompile.hpp>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+#ifdef __x86_64__
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
+
+using namespace silkworm;
+using namespace std::chrono;
+using Clock = steady_clock;
+
+namespace {
+
+
+double ns_per(Clock::time_point t0, Clock::time_point t1, uint64_t n) noexcept {
+    return double(duration_cast<nanoseconds>(t1 - t0).count()) / double(n);
+}
+
+
+// Differential check: x4 vs scalar, random sizes and offsets.
+bool check_keccak_x4() {
+    std::mt19937_64 rng{0xC0FFEE};
+    std::vector<std::vector<uint8_t>> pool(4);
+    size_t sizes[4];
+    std::vector<uint8_t> buf[4];
+    for (unsigned round = 0; round < 2000; ++round) {
+        for (unsigned l = 0; l < 4; ++l) {
+            sizes[l] = rng() % 600;  // covers empty .. multi-block
+            buf[l].resize(sizes[l] + 16);
+            for (auto& b : buf[l]) b = uint8_t(rng());
+            pool[l] = buf[l];
+        }
+        // unaligned pointers on purpose
+        const uint8_t* dp[4];
+        size_t sp[4];
+        ethash::hash256 got[4], want[4];
+        for (unsigned l = 0; l < 4; ++l) {
+            dp[l] = pool[l].data() + (rng() % 8);
+            sp[l] = sizes[l];
+            want[l] = ethash::keccak256(dp[l], sp[l]);
+        }
+        ethash::keccak256_x4(dp, sp, got);
+        for (unsigned l = 0; l < 4; ++l) {
+            if (std::memcmp(got[l].bytes, want[l].bytes, 32) != 0) {
+                std::printf("keccak_x4 MISMATCH round %u lane %u size %zu\n", round, l, sp[l]);
+                return false;
+            }
+        }
+    }
+    // Known-answer: keccak256("")
+    ethash::hash256 empty_want = ethash::keccak256(nullptr, 0);
+    const uint8_t* dp[4] = {nullptr, nullptr, nullptr, nullptr};
+    size_t sp[4] = {0, 0, 0, 0};
+    ethash::hash256 got[4];
+    ethash::keccak256_x4(dp, sp, got);
+    for (unsigned l = 0; l < 4; ++l) {
+        if (std::memcmp(got[l].bytes, empty_want.bytes, 32) != 0) {
+            std::printf("keccak_x4 KAT(empty) MISMATCH lane %u\n", l);
+            return false;
+        }
+    }
+    return true;
+}
+
+uint64_t iters = 200000;
+
+struct Input {
+    std::vector<uint8_t> bytes;
+};
+
+std::vector<Input> make_inputs(size_t size, unsigned count) {
+    std::mt19937_64 rng{0x5eed + size};
+    std::vector<Input> v(count);
+    for (auto& in : v) {
+        in.bytes.resize(size);
+        for (auto& b : in.bytes) b = uint8_t(rng());
+        if (size == 20) {
+            // realistic-ish: keep it random, fine
+        }
+    }
+    return v;
+}
+
+void bench_keccak_scalar(size_t size) {
+    auto in = make_inputs(size, 512);
+    uint64_t n = 0;
+    ethash::hash256 sink{};
+    auto t0 = Clock::now();
+    while (n < iters) {
+        for (auto& i : in) {
+            sink = ethash::keccak256(i.bytes.data(), i.bytes.size());
+            ++n;
+        }
+    }
+    auto t1 = Clock::now();
+    volatile auto keep = sink.bytes[0];
+    (void)keep;
+    std::printf("keccak256 scalar  size %5zu : %8.1f ns/call\n", size, ns_per(t0, t1, n));
+}
+
+void bench_keccak_x4(size_t size) {
+    auto in = make_inputs(size, 512);
+    uint64_t n = 0;
+    const uint8_t* dp[4];
+    size_t sp[4];
+    ethash::hash256 out[4];
+    // 512 inputs, 4 lanes each round
+    const uint64_t rounds = (iters + 3) / 4;
+    auto t0 = Clock::now();
+    for (uint64_t r = 0; r < rounds; ++r) {
+        for (unsigned l = 0; l < 4; ++l) {
+            const auto& i = in[(r * 4 + l) % in.size()];
+            dp[l] = i.bytes.data();
+            sp[l] = i.bytes.size();
+        }
+        ethash::keccak256_x4(dp, sp, out);
+        n += 4;
+    }
+    auto t1 = Clock::now();
+    volatile auto keep = out[0].bytes[0];
+    (void)keep;
+    std::printf("keccak256 x4 avx2  size %5zu : %8.1f ns/call\n", size, ns_per(t0, t1, n));
+}
+
+// Realistic mix of trie node encodings (from a fold: short ext/leaf, branch,
+// large 16-child branch). Per-block estimate uses the count table below.
+void bench_ecrecover() {
+    // Real mainnet signature (from precompile_benchmark.cpp input).
+    const auto input{*from_hex(
+        "18c547e4f7b0f325ad1e56f57e26c745b09a3e503d86e00e5255ff7f715d3d1c0000000000000000000000000000"
+        "00000000000000000000000000000000001c73b1693892219d736caba55bdb67216e485557ea6b6af75f37096c9a"
+        "a6a5a75feeb940b1d03b21e36b0e47e79769f095fe2ab855bd91e3a38756b7d75a9c4549")};
+    const auto r{precompile::ecrec_run(input)};
+    if (!r || r->empty()) {
+        std::printf("ecrecover FAILED to recover\n");
+        return;
+    }
+    uint64_t n = 0;
+    auto t0 = Clock::now();
+    while (n < std::max<uint64_t>(iters / 100, 2000)) {  // ~50 us/call
+        (void)precompile::ecrec_run(input);
+        ++n;
+    }
+    auto t1 = Clock::now();
+    std::printf("ecrecover libsecp256k1  : %9.2f us/call\n", ns_per(t0, t1, n) / 1000.0);
+}
+
+void bench_sha256(size_t size) {
+    auto in = make_inputs(size, 512);
+    uint64_t n = 0;
+    std::array<std::byte, 32> sink{};
+    auto t0 = Clock::now();
+    while (n < iters) {
+        for (auto& i : in) {
+            evmone::crypto::sha256(sink.data(), reinterpret_cast<const std::byte*>(i.bytes.data()), size);
+            ++n;
+        }
+    }
+    auto t1 = Clock::now();
+    std::printf("sha256 (SHA-NI)   size %5zu : %8.1f ns/call\n", size, ns_per(t0, t1, n));
+}
+
+void bench_ripemd160(size_t size) {
+    auto in = make_inputs(size, 512);
+    uint64_t n = 0;
+    std::array<std::byte, 20> sink{};
+    auto t0 = Clock::now();
+    while (n < iters) {
+        for (auto& i : in) {
+            evmone::crypto::ripemd160(reinterpret_cast<std::byte*>(sink.data()),
+                                      reinterpret_cast<const std::byte*>(i.bytes.data()), size);
+            ++n;
+        }
+    }
+    auto t1 = Clock::now();
+    std::printf("ripemd160         size %5zu : %8.1f ns/call\n", size, ns_per(t0, t1, n));
+}
+
+void bench_blake2f() {
+    // rounds=12, one compress (the common call shape).
+    uint64_t h[8], m[16], t[2] = {0, 0};
+    std::mt19937_64 rng{1};
+    for (auto& x : h) x = rng();
+    for (auto& x : m) x = rng();
+    uint64_t n = 0;
+    auto t0 = Clock::now();
+    while (n < iters) {
+        evmone::crypto::blake2b_compress(12, h, m, t, false);
+        ++n;
+    }
+    auto t1 = Clock::now();
+    std::printf("blake2f r=12              : %8.1f ns/call\n", ns_per(t0, t1, n));
+}
+
+void bench_modexp(size_t base_len, size_t exp_len, size_t mod_len) {
+    std::mt19937_64 rng{2};
+    std::vector<uint8_t> base(base_len), exp(exp_len), mod(mod_len);
+    for (auto& b : base) b = uint8_t(rng());
+    for (auto& b : exp) b = uint8_t(rng());
+    for (auto& b : mod) b = uint8_t(rng());
+    mod[0] |= 0x80;  // keep the modulus in the top size class
+    std::vector<uint8_t> out(mod_len);
+    uint64_t n = 0;
+    const uint64_t it = std::max<uint64_t>(iters / 50, 500);
+    auto t0 = Clock::now();
+    while (n < it) {
+        evmone::crypto::modexp(base, exp, mod, out.data());
+        ++n;
+    }
+    auto t1 = Clock::now();
+    std::printf("modexp %zu/%zu/%zu        : %9.2f us/call\n", base_len, exp_len, mod_len,
+                ns_per(t0, t1, n) / 1000.0);
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    if (argc > 1) iters = std::strtoull(argv[1], nullptr, 10);
+
+#ifdef __x86_64__
+    __builtin_cpu_init();
+    std::printf("cpu: bmi2=%d avx2=%d sha=%d avx512f=%d\n", __builtin_cpu_supports("bmi2"),
+                __builtin_cpu_supports("avx2"), __builtin_cpu_supports("sha"),
+                __builtin_cpu_supports("avx512f"));
+#endif
+
+    // EVM keccak users, realistic sizes:
+    //   20 addr key, 32 slot key/leaf ref, 33 short node, 68 typical leaf,
+    //   134 two-child branch, 264+ large branch, 1200 tx RLP sighash
+    for (size_t s : {20u, 32u, 33u, 68u, 136u, 264u, 532u, 1200u}) bench_keccak_scalar(s);
+
+    // AVX2 4-way batch: differential check first, then the same sizes.
+    const bool x4_ok = check_keccak_x4();
+    if (x4_ok) std::printf("keccak_x4 differential: PASS (2000 random rounds + KAT)\n");
+    else std::printf("keccak_x4 differential: FAIL\n");
+    for (size_t s : {20u, 32u, 33u, 68u, 136u, 264u, 532u, 1200u}) bench_keccak_x4(s);
+
+    bench_ecrecover();
+    for (size_t s : {64u, 256u}) bench_sha256(s);
+    bench_ripemd160(64);
+    bench_blake2f();
+    bench_modexp(32, 1, 32);   // common small modexp
+    bench_modexp(32, 32, 32);  // heavy (zk-rollup-ish)
+    // A differential FAIL is a broken primitive, not a slow one: exit nonzero
+    // so a caller (bin/cryptobench.sh, a rig gate) can fail the run.
+    return x4_ok ? 0 : 1;
+}

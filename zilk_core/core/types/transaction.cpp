@@ -4,10 +4,12 @@
 
 #include "transaction.hpp"
 
+#include <algorithm>
 #include <bit>
 
 #include <evmone_precompiles/keccak.hpp>
 #include <evmone_precompiles/secp256k1.hpp>
+#include <evmone_precompiles/keccak4.hpp>
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/core/crypto/ecdsa.h>
 #include <zilk_core/core/protocol/param.hpp>
@@ -584,6 +586,66 @@ void Transaction::set_sender(const evmc::address& sender) {
     sender_recovered_ = true;
     sender_ = sender;
 }
+
+#ifdef HOST_EXEC
+void Transaction::recover_senders(Transaction* const* txs, size_t n) {
+    // The signing RLPs of the transactions that still need a sender are hashed
+    // in 4-way batches (ethash::keccak256_x4; four scalar hashes where the CPU
+    // has no AVX2). Only transactions whose sender is unset are taken: the
+    // pool may have stamped some already, and re-recovering a cached sender
+    // would redo a signature for the same value. A batch forms only from four
+    // unrecovered transactions whose signing RLPs came out the same length --
+    // the same keccak block count; in a mixed batch the short lanes finish
+    // their own input early yet ride the shared permutations until the
+    // longest lane is done, and that measured 1.7-2x slower than scalar, so
+    // unequal lanes hash separately (their RLPs are already encoded for the
+    // check). The
+    // recoveries are the scalar calls sender() makes, one per transaction;
+    // same results, and each tx keeps its cached sender_ / sender_recovered_
+    // state.
+    size_t i = 0;
+    while (i < n) {
+        // The stamped transactions are skipped where they sit, and the
+        // unrecovered runs between them are taken in batches of four; a run's
+        // tail goes to the scalar calls, as per-tx sender() would.
+        while (i < n && txs[i]->sender_recovered_) ++i;
+        if (i >= n) break;
+        size_t j = i;
+        while (j < n && !txs[j]->sender_recovered_) ++j;
+        size_t k = i;
+        for (; k + 4 <= j; k += 4) {
+            Bytes rlp[4];
+            const uint8_t* data[4];
+            size_t size[4];
+            ethash::hash256 hash[4];
+            uint8_t signature[4][kHashLength * 2];
+            for (size_t l = 0; l < 4; ++l) {
+                txs[k + l]->encode_for_signing(rlp[l]);
+                data[l] = rlp[l].data();
+                size[l] = rlp[l].size();
+                intx::be::unsafe::store(signature[l], txs[k + l]->r);
+                intx::be::unsafe::store(signature[l] + kHashLength, txs[k + l]->s);
+            }
+            if (size[0] == size[1] && size[1] == size[2] && size[2] == size[3]) {
+                ethash::keccak256_x4(data, size, hash);
+            } else {
+                for (size_t l = 0; l < 4; ++l) hash[l] = ethash::keccak256(data[l], size[l]);
+            }
+            for (size_t l = 0; l < 4; ++l) {
+                Transaction& tx{*txs[k + l]};
+                tx.sender_recovered_ = true;
+                tx.sender_ = evmc::address{};
+                if (!silkworm_recover_address(tx.sender_->bytes, hash[l].bytes, signature[l],
+                                              tx.odd_y_parity)) {
+                    tx.sender_ = std::nullopt;
+                }
+            }
+        }
+        for (; k < j; ++k) (void)txs[k]->sender();
+        i = j;
+    }
+}
+#endif  // HOST_EXEC
 
 void Transaction::reset() {
     sender_recovered_ = false;

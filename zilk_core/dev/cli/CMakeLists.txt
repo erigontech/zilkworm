@@ -21,6 +21,11 @@ endif()
 add_executable(json_witness_to_flat_bundle "json_witness_to_flat_bundle.cpp")
 target_link_libraries(json_witness_to_flat_bundle PRIVATE ${ZILK_CLI_TRIE_LIBS})
 
+# Crypto microbenchmark: keccak (scalar + the shipped 4-way AVX2 batch), ecrecover,
+# sha256, ripemd160, blake2f, modexp. Standalone; not part of any test run.
+add_executable(crypto_bench "crypto_bench.cpp")
+target_link_libraries(crypto_bench PRIVATE ${ZILK_CLI_TRIE_LIBS})
+
 # One-shot converter: legacy unifiedBlockAndStateRlp → flatWitnessBundle.
 add_executable(legacy_to_flat_bundle "legacy_to_flat_bundle.cpp")
 target_link_libraries(legacy_to_flat_bundle PRIVATE ${ZILK_CLI_TRIE_LIBS})

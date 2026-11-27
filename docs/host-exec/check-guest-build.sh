@@ -193,8 +193,11 @@ inc() {  # inc <relative dir>...   ("." is the repository root)
     printf -- '-I%s ' "$p"
   done
 }
-CORE_INC=$(inc . third_party/evmone/evmc/include third_party/evmone/include third_party/evmone/lib third_party third_party/intx/include)
-EVM_INC=$(inc third_party/evmone/include third_party/evmone/lib . third_party/evmone third_party/evmone/evmc/include third_party/intx/include)
+# intx is evmone's vendored snapshot (third_party/evmone/third_party/intx), the
+# one the build compiles (third_party/CMakeLists.txt); the plain third_party/intx
+# submodule is unused and lacks the RISC-V additions the guest's evmone needs.
+CORE_INC=$(inc . third_party/evmone/evmc/include third_party/evmone/include third_party/evmone/lib third_party third_party/evmone/third_party/intx/include)
+EVM_INC=$(inc third_party/evmone/include third_party/evmone/lib . third_party/evmone third_party/evmone/evmc/include third_party/evmone/third_party/intx/include)
 
 WERROR=-Werror; [ "${GUEST_CHECK_WERROR:-1}" = 0 ] && WERROR=-Wno-error
 # cmake/compiler_warnings.cmake (GNU), without the Clang-only part.

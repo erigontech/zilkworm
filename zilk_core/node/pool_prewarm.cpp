@@ -18,6 +18,7 @@
 #include <utility>
 
 #include <zilk_core/core/common/util.hpp>  // keccak256, ByteView
+#include <zilk_core/core/common_zz/keccak_memo.hpp>  // keccak256_memo_batch
 #include <zilk_core/core/execution/processor.hpp>  // ExecutionProcessor, Receipt
 #include <zilk_core/core/protocol/rule_set.hpp>  // rule_set_factory
 #include <zilk_core/core/rlp/decode.hpp>
@@ -165,14 +166,39 @@ void BlockPipeline::pool_loop_() {
                             proc.execute_transaction(tmpl.transactions[i], r);
                         }
                         size_t n = 0;
+                        // A payload may have arrived while the transactions
+                        // ran: test it before the next chunk of work, the
+                        // batched hashing (the warm loop's per-account
+                        // cancellation checks keep their place).
+                        if (executing_.load() || stop_.load()) return;
+                        // The entry's keys hashed batched (4-way AVX2 where
+                        // available), memoized.
+                        std::vector<const uint8_t*> akeys, skeys;
+                        std::vector<size_t> asizes, ssizes;
+                        asizes.reserve(rec.accounts().size());
+                        for (const auto& [addr, ar] : rec.accounts()) {
+                            akeys.push_back(addr.bytes);
+                            asizes.push_back(20);
+                            for (const auto& [slot, pre] : ar.slots) {
+                                (void)pre;
+                                skeys.push_back(slot.bytes);
+                                ssizes.push_back(32);
+                            }
+                        }
+                        std::vector<ethash::hash256> ahash(akeys.size()), shash(skeys.size());
+                        zilkworm::keccak256_memo_batch(akeys.data(), asizes.data(), ahash.data(),
+                                                       akeys.size());
+                        zilkworm::keccak256_memo_batch(skeys.data(), ssizes.data(), shash.data(),
+                                                       skeys.size());
+                        size_t ai = 0, si = 0;
                         for (const auto& [addr, ar] : rec.accounts()) {
                             if (executing_.load() || stop_.load()) break;
-                            const auto owner = std::bit_cast<evmc::bytes32>(
-                                ::silkworm::keccak256(ByteView{addr.bytes, 20}));
+                            const auto owner = std::bit_cast<evmc::bytes32>(ahash[ai].bytes);
+                            ++ai;
                             n += prefetch::warm_path(db_, *rt, evmc::bytes32{}, owner);
-                            for (const auto& [slot, pre] : ar.slots) {
-                                n += prefetch::warm_path(db_, *rt, owner, std::bit_cast<evmc::bytes32>(
-                                                                              ::silkworm::keccak256(ByteView{slot.bytes, 32})));
+                            for (size_t k = 0; k < ar.slots.size(); ++k) {
+                                n += prefetch::warm_path(db_, *rt, owner,
+                                                         std::bit_cast<evmc::bytes32>(shash[si++].bytes));
                             }
                         }
                         positions.fetch_add(n);
