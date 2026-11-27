@@ -603,6 +603,18 @@ Result<void> ExtentRegion::apply(const std::vector<Put>& puts, uint64_t tag) {
     uint64_t sectors_logged = 0;
     const uint64_t file_len_before = file_len_;
 
+    // The log record's length field is a u32 (stamped just before the append).
+    // Its exact size is known before the record is built: the fixed fields, one
+    // entry per put, one per patched extent, one pre-image sector per dirty
+    // sector (counted in the loop below). A batch whose record would not fit
+    // cannot be committed atomically, so it is refused before anything is
+    // logged or patched: the caller fails its transaction and the store stays
+    // where it was. Normal node use is nowhere near -- one block's batch logs
+    // a few MB -- it took replaying a long unwind as a single batch to
+    // approach 4 GiB.
+    uint64_t rec_bytes = 52;  // magic+len+lsn+tag+file_len, nputs, ndir, nsect, fnv
+    for (const auto& p : puts) rec_bytes += 3 + p.path_len + p.row.size();
+
     for (auto& [prefix, list] : groups) {
         Patched w{};
         w.prefix = prefix;
@@ -684,6 +696,12 @@ Result<void> ExtentRegion::apply(const std::vector<Put>& puts, uint64_t tag) {
         work.push_back(std::move(w));
     }
 
+    rec_bytes += 25 * work.size() + (8 + kSector) * sectors_logged;
+    if (rec_bytes > UINT32_MAX) {
+        sys_println("{\"extent\":\"wal_record_too_large\",\"bytes\":" + std::to_string(rec_bytes) + "}");
+        return std::unexpected(Error::kDbFull);
+    }
+
     // ---- the log record -----------------------------------------------------
     // [magic u32][len u32][lsn u64][tag u64][file_len_before u64]
     // [nputs u32]{len u8, path[len], rowlen u16, row}
@@ -723,6 +741,9 @@ Result<void> ExtentRegion::apply(const std::vector<Put>& puts, uint64_t tag) {
             rec.append(ext + s * kSector, ext + (s + 1) * kSector);
         }
     }
+    // The size estimate above made this unreachable; it stands so a drifted
+    // encoding can never stamp a wrapped length either.
+    if (rec.size() > UINT32_MAX - 8) return std::unexpected(Error::kDbFull);
     st32(rec.data() + 4, static_cast<uint32_t>(rec.size() + 8));
     put64(fnv1a(rec.data(), rec.size()));
     if (auto x = wal_append_(ByteView{rec}); !x) return x;

@@ -47,10 +47,13 @@ extern char** environ;
 #include <zilk_core/node/http_server.hpp>
 #include <zilk_core/node/jwt.hpp>
 #include <zilk_core/node/pool_fold.hpp>
+#include <zilk_core/node/cli/uint_flag.hpp>
 
 #include <zilk_core/core/rlp/decode.hpp>
 
 using namespace zilkworm::host;
+using zilkworm::host::cli::bad_flag;
+using zilkworm::host::cli::uint_flag;
 
 namespace {
 
@@ -243,30 +246,7 @@ const RetiredFlag* retired_flag(const std::string& a) {
     return nullptr;
 }
 
-bool bad_flag(const char* flag, const std::string& v, const char* why) {
-    std::fprintf(stderr, "%s: '%s' %s\n", flag, v.c_str(), why);
-    return false;
-}
-
-//! An unsigned decimal in [lo, hi] (hi is also capped at what T holds).
-template <class T>
-bool uint_flag(const char* flag, const std::string& v, uint64_t lo, uint64_t hi, T& out) {
-    static_assert(std::is_unsigned_v<T>);
-    hi = std::min<uint64_t>(hi, std::numeric_limits<T>::max());
-    if (!v.empty() && v[0] == '-') return bad_flag(flag, v, "must not be negative");
-    uint64_t x = 0;
-    const char* const last = v.data() + v.size();
-    const auto [stop, ec] = std::from_chars(v.data(), last, x);
-    if (ec == std::errc::result_out_of_range) return bad_flag(flag, v, "is too large");
-    if (ec != std::errc{} || stop != last) return bad_flag(flag, v, "is not a whole number");
-    if (x < lo || x > hi) {
-        std::fprintf(stderr, "%s: '%s' is out of range (%llu to %llu)\n", flag, v.c_str(),
-                     static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi));
-        return false;
-    }
-    out = static_cast<T>(x);
-    return true;
-}
+// bad_flag and uint_flag moved to cli/uint_flag.hpp, shared with z6m_import.
 
 //! "host:port", the port being what follows the last colon.
 bool endpoint_flag(const char* flag, const std::string& v, std::string& hostname, uint16_t& port) {

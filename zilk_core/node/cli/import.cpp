@@ -5,6 +5,7 @@
 // a z6m state database. See docs/host-exec/impl/09 and
 // design-state-checkpoint-format.md §2.
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -12,8 +13,10 @@
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/node/checkpoint.hpp>
 #include <zilk_core/node/snapshot_import.hpp>
+#include <zilk_core/node/cli/uint_flag.hpp>
 
 using namespace zilkworm::host;
+using zilkworm::host::cli::uint_flag;
 
 namespace {
 void usage() {
@@ -22,6 +25,8 @@ void usage() {
         "z6m_import --checkpoint <file> | --checkpoint-dir <dir> --db <path> [--tmp <dir>]\n"
         "           [--sort-buffer-mb <n>] [--require-proofs] [--extent-dir <dir> [--extent-k <n>]]\n"
         "           [--import-threads <n>]\n"
+        "z6m_import --db <path> --unwind-to <block> [--retention <n>]\n"
+        "           [--extent-dir <dir>] [--stub-storage-leaves]\n"
         "\n"
         "  --dump <prefix>        reads <prefix>.acct/.stor/.code/.hdrs/.meta.json\n"
         "  --checkpoint <file>    reads a .z6s checkpoint (z6m_export --checkpoint)\n"
@@ -40,8 +45,15 @@ void usage() {
         "  --page-size <n>        mdbx page size, fixed at creation (default 4096)\n"
         "  --unwind-to <block>    roll the database back to <block> and exit. A store\n"
         "                         z6m_node runs with --extent-dir / --stub-storage-leaves\n"
-        "                         is unwound with the same two flags\n"
+        "                         is unwound with the same two flags; the unwind commits\n"
+        "                         in slices, so a killed run loses one slice, not the work\n"
         "  --stub-storage-leaves  --unwind-to only: the store keeps storage leaves as stubs\n"
+        "  --retention <n>        --unwind-to only: the undo window the store was run with\n"
+        "                         (z6m_node's --retention; default 512). The window is not\n"
+        "                         recorded in the store, so it must be told here, and it is\n"
+        "                         a ceiling: anything at or above the window the node ran\n"
+        "                         with behaves the same. --save-diff raises that window on\n"
+        "                         its own (run-z6m-node.sh runs it at 1200)\n"
         "\n"
         "Rebuilds every trie from flat state and refuses the import unless the\n"
         "computed state root equals the one the dump claims. A checkpoint's ranges\n"
@@ -61,6 +73,7 @@ int main(int argc, char** argv) {
     unsigned import_threads = 0;
     bool require_proofs = false;
     bool stub_storage_leaves = false;
+    uint32_t retention = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> std::string {
@@ -75,15 +88,23 @@ int main(int argc, char** argv) {
         else if (a == "--checkpoint-dir") checkpoint_dir = next("--checkpoint-dir");
         else if (a == "--db") db_path = next("--db");
         else if (a == "--tmp") tmp = next("--tmp");
-        else if (a == "--sort-buffer-mb") buf_mb = std::stoul(next("--sort-buffer-mb"));
-        else if (a == "--page-size") page_size = std::stoul(next("--page-size"));
-        else if (a == "--unwind-to") unwind_to = std::stoull(next("--unwind-to"));
-        else if (a == "--require-proofs") require_proofs = true;
+        else if (a == "--sort-buffer-mb") {
+            // Capped so the MB -> bytes shift below cannot wrap.
+            if (!uint_flag("--sort-buffer-mb", next("--sort-buffer-mb"), 0, UINT64_MAX >> 20, buf_mb)) return 2;
+        } else if (a == "--page-size") {
+            if (!uint_flag("--page-size", next("--page-size"), 0, UINT32_MAX, page_size)) return 2;
+        } else if (a == "--unwind-to") {
+            if (!uint_flag("--unwind-to", next("--unwind-to"), 1, UINT64_MAX, unwind_to)) return 2;
+        } else if (a == "--require-proofs") require_proofs = true;
         else if (a == "--stub-storage-leaves") stub_storage_leaves = true;
-        else if (a == "--extent-dir") extent_dir = next("--extent-dir");
-        else if (a == "--extent-k") extent_k = static_cast<unsigned>(std::stoul(next("--extent-k")));
-        else if (a == "--import-threads") import_threads = static_cast<unsigned>(std::stoul(next("--import-threads")));
-        else if (a == "-h" || a == "--help") { usage(); return 0; }
+        else if (a == "--retention") {
+            if (!uint_flag("--retention", next("--retention"), 1, UINT32_MAX, retention)) return 2;
+        } else if (a == "--extent-dir") extent_dir = next("--extent-dir");
+        else if (a == "--extent-k") {
+            if (!uint_flag("--extent-k", next("--extent-k"), 0, UINT32_MAX, extent_k)) return 2;
+        } else if (a == "--import-threads") {
+            if (!uint_flag("--import-threads", next("--import-threads"), 0, UINT32_MAX, import_threads)) return 2;
+        } else if (a == "-h" || a == "--help") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown argument: %s\n", a.c_str()); return 2; }
     }
     const bool checkpoint = !checkpoint_file.empty() || !checkpoint_dir.empty();
@@ -91,7 +112,7 @@ int main(int argc, char** argv) {
     if (prefix.empty() && !checkpoint && unwind_to == 0) { usage(); return 2; }
     if ((!prefix.empty() + !checkpoint_file.empty() + !checkpoint_dir.empty()) > 1) { usage(); return 2; }
     if (!extent_dir.empty() && (!(checkpoint || unwind_to != 0) || extent_k == 0 || extent_k > 6)) { usage(); return 2; }
-    if (stub_storage_leaves && unwind_to == 0) { usage(); return 2; }
+    if ((stub_storage_leaves || retention != 0) && unwind_to == 0) { usage(); return 2; }
     if (tmp.empty()) tmp = db_path + ".tmp";
 
     HostDb::Options dbo{};
@@ -104,6 +125,7 @@ int main(int argc, char** argv) {
     if (unwind_to != 0) {
         dbo.extent_dir = extent_dir;
         dbo.stub_storage_leaves = stub_storage_leaves;
+        if (retention != 0) dbo.retention = retention;
     }
     // The store is opened WITHOUT a region even when one is asked for: the
     // importer builds it in bulk on the side (checkpoint.hpp, ImportOptions::
@@ -126,16 +148,66 @@ int main(int argc, char** argv) {
             return 1;
         }
         const auto before = (*db)->get_meta(*txn).head;
-        if (auto r = (*db)->unwind_to(*txn, unwind_to); !r) {
-            std::fprintf(stderr, "unwind failed: error %d (retention is %u blocks)\n",
-                         static_cast<int>(r.error()), dbo.retention);
+        // Pre-flight, before any work: the journal must hold a record for every
+        // block in (target, head]. Walk it down from the head while records
+        // exist -- a gap ends it, the way DiffApi::journal_floor walks it -- so
+        // a --retention above what the store actually kept (or a store that
+        // never journalled, like a fresh import) reports where the journal
+        // really ends here instead of "error 4" after the whole unwind had
+        // already been applied in a transaction.
+        if (unwind_to < before) {
+            uint64_t floor = before;
+            while (floor > unwind_to && (*db)->has_undo(*txn, floor - 1)) --floor;
+            if (floor > unwind_to + 1) {
+                std::fprintf(stderr,
+                             "the undo journal covers blocks %llu..%llu (%llu of the %llu blocks "
+                             "needed); cannot unwind to %llu, deepest reachable is %llu\n",
+                             static_cast<unsigned long long>(floor),
+                             static_cast<unsigned long long>(before),
+                             static_cast<unsigned long long>(before - floor + 1),
+                             static_cast<unsigned long long>(before - unwind_to),
+                             static_cast<unsigned long long>(unwind_to),
+                             static_cast<unsigned long long>(floor - 1));
+                return 1;
+            }
+        }
+        // In committed slices: each slice is its own transaction, and its own
+        // extent-WAL record, so no single record carries a whole deep unwind --
+        // one batch of 1536 blocks was estimated at 3-6 GB, past the u32 length
+        // its record header holds -- and a killed run loses one slice, not the
+        // work. The pre-flight proved every record the slices will touch
+        // exists; a slice that still fails leaves the store valid at the head
+        // it started from, and re-running continues from there.
+        const uint64_t slice = std::min<uint64_t>(dbo.retention, 256);
+        uint64_t head = before;
+        while (true) {
+            const uint64_t slice_to =
+                head > unwind_to ? (head - unwind_to > slice ? head - slice : unwind_to) : unwind_to;
+            if (auto r = (*db)->unwind_to(*txn, slice_to); !r) {
+                std::fprintf(stderr, "unwind to %llu failed at head %llu: error %d (%s)\n",
+                             static_cast<unsigned long long>(slice_to),
+                             static_cast<unsigned long long>(head), static_cast<int>(r.error()),
+                             to_string(r.error()));
+                return 1;
+            }
+            if (auto r = txn->commit(); !r) {
+                std::fprintf(stderr, "commit failed at head %llu\n", static_cast<unsigned long long>(head));
+                return 1;
+            }
+            if (slice_to == unwind_to) break;
+            head = slice_to;
+            txn = (*db)->begin_write();
+            if (!txn) {
+                std::fprintf(stderr, "cannot open a write transaction\n");
+                return 1;
+            }
+        }
+        auto rtxn = (*db)->begin_read();
+        if (!rtxn) {
+            std::fprintf(stderr, "cannot open a read transaction\n");
             return 1;
         }
-        const auto m = (*db)->get_meta(*txn);
-        if (auto r = txn->commit(); !r) {
-            std::fprintf(stderr, "commit failed\n");
-            return 1;
-        }
+        const auto m = (*db)->get_meta(*rtxn);
         std::printf("unwound %llu -> %llu\nstate_root %s\n",
                     static_cast<unsigned long long>(before),
                     static_cast<unsigned long long>(m.head),

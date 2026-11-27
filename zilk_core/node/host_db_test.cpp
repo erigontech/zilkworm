@@ -650,6 +650,124 @@ TEST_CASE("unwind_to refuses to go deeper than retention", "[node][hostdb]") {
     CHECK_FALSE(db->unwind_to(*w, 2).has_value());
 }
 
+namespace {
+
+//! The commits carry a correct undo chain (block n's journal holds block n-1's
+//! values), so an unwind lands on the state the block numbers claim.
+auto commit_chain(HostDb& db, const evmc::address& a, uint64_t n) {
+    AccountRow cur{};
+    cur.nonce = n;
+    std::optional<AccountRow> pre;
+    if (n > 1) {
+        AccountRow p{};
+        p.nonce = n - 1;
+        pre = p;
+    }
+    const auto pre_val = n == 1 ? evmc::bytes32{} : h32(static_cast<uint8_t>(n - 1));
+    auto w = db.begin_write();
+    REQUIRE(w.has_value());
+    auto s = make_block(n, a, cur, h32(1), h32(static_cast<uint8_t>(n)), pre, pre_val);
+    REQUIRE(db.commit_block(*w, s).has_value());
+    REQUIRE(w->commit().has_value());
+}
+
+//! Open with a stated window (TempDb::open fixes 8; --unwind-to is told the
+//! window the store actually ran with).
+auto open_with_window(const TempDb& tmp, uint32_t window) {
+    HostDb::Options o{};
+    o.map_size = 256ull << 20;
+    o.retention = window;
+    auto db = HostDb::open(tmp.path, o);
+    REQUIRE(db.has_value());
+    return std::move(*db);
+}
+
+}  // namespace
+
+TEST_CASE("a store kept with a larger window unwinds past 512 when told the window",
+          "[node][hostdb][reorg]") {
+    // The window is not recorded in the store: z6m_import --unwind-to must be
+    // told it. The same store and the same target succeed or refuse on nothing
+    // but the window the reopened handle claims.
+    TempDb tmp{"unwind-window"};
+    const auto a = addr_of(11);
+    {
+        auto db = open_with_window(tmp, 600);
+        for (uint64_t n = 1; n <= 600; ++n) commit_chain(*db, a, n);
+    }
+    {
+        // Told the 512 default: the 550-block distance is past it, refused, and
+        // the store stays where it was.
+        auto db = open_with_window(tmp, 512);
+        {
+            auto w = db->begin_write();
+            REQUIRE(w.has_value());
+            CHECK_FALSE(db->unwind_to(*w, 50).has_value());
+            w->abort();
+        }
+        auto r = db->begin_read();
+        REQUIRE(r.has_value());
+        CHECK(db->get_meta(*r).head == 600);
+    }
+    {
+        // Told the window the store kept: the same target unwinds.
+        auto db = open_with_window(tmp, 600);
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->unwind_to(*w, 50).has_value());
+        REQUIRE(w->commit().has_value());
+        auto r = db->begin_read();
+        REQUIRE(r.has_value());
+        CHECK(db->get_meta(*r).head == 50);
+        AccountRow at50{};
+        at50.nonce = 50;
+        CHECK(db->get_account(*r, a) == at50);
+        CHECK(db->get_storage(*r, a, h32(1)) == h32(50));
+        CHECK(db->get_canonical(*r, 50) == h32(50));
+    }
+}
+
+TEST_CASE("an over-claimed window leaves the store unchanged", "[node][hostdb][reorg]") {
+    // Telling --unwind-to a window above what the store kept walks until the
+    // journal actually ends, which is deep into the transaction's work -- the
+    // failure must still leave the store exactly as it was (the caller drops
+    // the transaction), and z6m_import probes the journal first so the operator
+    // is told where it ends rather than "error 4, retention is N blocks".
+    TempDb tmp{"unwind-overclaim"};
+    const auto a = addr_of(12);
+    {
+        auto db = open_with_window(tmp, 512);
+        for (uint64_t n = 1; n <= 600; ++n) commit_chain(*db, a, n);
+        // Commit 600 pruned block 88's record: the journal holds 89..600.
+    }
+    auto db = open_with_window(tmp, 1000);  // over-claims what the store kept
+    {
+        auto r = db->begin_read();
+        REQUIRE(r.has_value());
+        CHECK(db->get_undo(*r, 89).has_value());
+        CHECK_FALSE(db->get_undo(*r, 88).has_value());
+        AccountRow at600{};
+        at600.nonce = 600;
+        CHECK(db->get_account(*r, a) == at600);
+    }
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        CHECK_FALSE(db->unwind_to(*w, 1).has_value());
+        // w dies uncommitted; nothing it did in the transaction survives.
+    }
+    auto r = db->begin_read();
+    REQUIRE(r.has_value());
+    CHECK(db->get_meta(*r).head == 600);
+    AccountRow at600{};
+    at600.nonce = 600;
+    CHECK(db->get_account(*r, a) == at600);
+    CHECK(db->get_storage(*r, a, h32(1)) == h32(static_cast<uint8_t>(600)));
+    CHECK(db->get_canonical(*r, 600).has_value());
+    CHECK(db->get_undo(*r, 600).has_value());  // the journal is untouched
+    CHECK(db->verify_head_root(*r).has_value());
+}
+
 TEST_CASE("readers see a consistent snapshot across a concurrent write",
           "[node][hostdb]") {
     // MDBX binds a transaction to its thread (sticky threads), so a reader and

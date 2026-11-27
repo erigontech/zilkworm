@@ -593,17 +593,26 @@ Result<void> HostDb::open_dbis() {
         }
     }
     if (!opts_.read_only && hash2num_empty) {
+        // The window is the operator's, and a claim far above any journal a
+        // store can hold is still legal as a ceiling (--unwind-to is told it).
+        // The backfill walks the canonical table one row per window block, so
+        // it is capped: past this many entries the index refills itself as
+        // blocks land, and no undo journal reaches this deep (a record is
+        // ~3.5 MB; 65536 of them would not fit a store).
+        constexpr uint64_t kBackfillMax = 65536;
         MDBX_cursor* c = nullptr;
         if (mdbx_cursor_open(t, canonical_, &c) == MDBX_SUCCESS) {
             MDBX_val k{}, v{};
             if (mdbx_cursor_get(c, &k, &v, MDBX_LAST) == MDBX_SUCCESS && k.iov_len == 8) {
                 const uint64_t head = get_be64(static_cast<const uint8_t*>(k.iov_base));
                 const uint64_t floor = head > opts_.retention ? head - opts_.retention : 0;
+                uint64_t backfilled = 0;
                 int rc2 = MDBX_SUCCESS;
                 do {
                     if (k.iov_len != 8 || v.iov_len != 32) break;
                     const uint64_t n = get_be64(static_cast<const uint8_t*>(k.iov_base));
-                    if (n < floor) break;
+                    if (n < floor || backfilled >= kBackfillMax) break;
+                    ++backfilled;
                     uint8_t nb[8];
                     put_be64(n, nb);
                     MDBX_val hk = v, nv = val(nb, 8);
@@ -2119,6 +2128,17 @@ void HostDb::del_undo(Txn& t, uint64_t n) {
         MDBX_val ck = val(kb, 10);
         if (mdbx_del(t.raw(), undo_, &ck, nullptr) != MDBX_SUCCESS) break;
     }
+}
+
+bool HostDb::has_undo(const Txn& t, uint64_t n) const {
+    if (undo_ == 0) return false;
+    uint8_t kb[10];
+    put_be64(n, kb);
+    MDBX_val k = val(kb, 8), v{};
+    if (mdbx_get(t.raw(), undo_, &k, &v) == MDBX_SUCCESS) return true;  // legacy single value
+    undo_chunk_key(n, 0, kb);
+    MDBX_val ck = val(kb, 10);
+    return mdbx_get(t.raw(), undo_, &ck, &v) == MDBX_SUCCESS;
 }
 
 // The same chunking for the block access lists (host_db.hpp).

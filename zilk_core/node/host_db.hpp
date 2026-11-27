@@ -489,6 +489,11 @@ class HostDb {
     Result<void> put_undo_chunked(Txn&, uint64_t block_num, ByteView encoded);
     std::optional<Bytes> get_undo_raw(const Txn&, uint64_t block_num) const;
     void del_undo(Txn&, uint64_t block_num);
+    //! Whether an undo record exists for the block, without reading it: a
+    //! legacy one-value probe, then the first chunk. The journal probe a deep
+    //! --unwind-to walks (z6m_import) pays this per block instead of the
+    //! record's ~3.5 MB.
+    bool has_undo(const Txn&, uint64_t block_num) const;
     Result<void> put_meta(Txn&, const Meta&);
 
     //! Node-store refcounting (unit 02). link inserts or increments; unlink
