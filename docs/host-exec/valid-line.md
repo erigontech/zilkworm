@@ -31,6 +31,7 @@ compared across runs.
 | `block` | the block's number |
 | `arrival_lag_ms` | the payload's arrival against the block's own timestamp: what the CL and the network took to get it here (wall clock; execution is timed separately) |
 | `exec_ms` | from the payload's arrival to the VALID reply, cut to whole milliseconds -- the payload latency; `us.payload` is the same in microseconds |
+| `sax` | 1 when this payload's request was parsed by the single-pass SAX parse (`--payload-sax` on, and a body shape it read whole; `EngineApi::payloads_sax_fast()` counts them), 0 the DOM parse -- the flag off, or a shape the pass gave up on (a batch, another method, no method, a repeated key, a value where a string should be) |
 | `gas` | the block's gas used |
 | `txs` | the block's transaction count |
 | `witness_bytes` | the size of the block's witness (MFBD), before the log encodes it |
@@ -81,14 +82,18 @@ not overlap: `pipeline` = their sum + `untimed`, the code no timer covers
 execute() with its own start and end; a remainder that does not stay near
 zero is code that still needs a timer. On a block that fell back the
 stretches are the re-run's and `pipeline` covers both runs, so `untimed` is
-mostly the first one.
+mostly the first one. Two members run parallel to the engine thread and are
+in none of the sums: `front` (--front-overlap's pass) and `hdr` when the
+pass ran the header check beside the senders.
 
 | member | stretch |
 |---|---|
 | `sync` | joining the last commit; reading the head (`refresh_head`, in parts, is inside it) |
 | `setup` | the read snapshot; resetting the recorder and the node sink (which frees the last block's); DbHostBackend and DirectState |
 | `ancestors` | the ancestors for BLOCKHASH and the root check's prev-root lookup (from the ancestor cache when it has them) |
-| `senders` | sender recovery on every core before execution |
+| `senders` | sender recovery on every core before execution; with --front-overlap on, the engine thread's wait for what of the front pass was still running |
+| `front` | --front-overlap: the pass the payload dispatched at arrival (its decode, transaction hash and sender recovery), from dispatch to its last sender. Parallel to the engine thread -- in none of the sums; 0 with the flag off |
+| `hdr` | the speculation's header check: beside the senders' wait with --front-overlap on, inline where the pass plans otherwise. Parallel in the first case, a stretch inside `prewarm` in the second; in none of the sums |
 | `pool_note` | the pool's sender bookkeeping before the speculative pass |
 | `prewarm` | limits, the chains' plan, reuse table; creating the launcher thread; waiting for the workers |
 | `exec` | the serial execution |

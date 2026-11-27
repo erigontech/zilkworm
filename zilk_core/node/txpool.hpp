@@ -164,6 +164,13 @@ class TxPool {
     //! one the pool holds. Nothing leaves the pool.
     size_t stamp_block(silkworm::Block& block, uint64_t head, std::vector<evmc::bytes32>* warmed,
                        std::vector<evmc::bytes32>* hits);
+    //! stamp_block for --front-overlap: the pass has already hashed every
+    //! transaction (keccak of its own bytes) and recovered every sender, so
+    //! the stamp is a lookup by hash. It does not set senders: the one writer
+    //! each transaction has is the pass, and the pool's sender for a hash it
+    //! holds is the value that recovery produced anyway (same bytes).
+    size_t stamp_hashes(const std::vector<evmc::bytes32>& hashes, uint64_t head,
+                        std::vector<evmc::bytes32>* warmed, std::vector<evmc::bytes32>* hits);
     //! Once the block is VALID: drop its transactions (stamp_block's `hits`).
     //! A hash replaced or evicted in between is simply not found.
     void forget_included(const std::vector<evmc::bytes32>& hits);

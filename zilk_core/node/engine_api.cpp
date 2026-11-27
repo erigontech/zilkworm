@@ -96,6 +96,307 @@ namespace {
         return "0x" + silkworm::to_hex(ByteView{h.bytes, 32});
     }
 
+    //! One pass over a request body, taking only what the newPayload branch
+    //! reads: the method, the id, the payload's string fields, the
+    //! transactions, the withdrawals and the V4 request list. nlohmann's own
+    //! parser walks it (same lexer, same strictness, same acceptance), so a
+    //! body it accepts is a body json::parse would have accepted; what the
+    //! handler does with the events is the only new thing, and it is built to
+    //! give up: any shape the branch does not read -- a batch, another method,
+    //! a value where a string should be, a nesting this does not know --
+    //! returns false, the parse stops, and the caller falls back to the DOM.
+    struct NewPayloadSax {
+        using number_integer_t = json::number_integer_t;
+        using number_unsigned_t = json::number_unsigned_t;
+        using number_float_t = json::number_float_t;
+        using string_t = json::string_t;
+        using binary_t = json::binary_t;
+
+        //! The shape matched end to end.
+        bool ok{true};
+        json id = nullptr;  // =, not {: braced would make it [null]
+        std::string method;
+        //! How many params elements were seen: the rebuild lays out exactly
+        //! those, so an empty params stays empty (the branch answers -32602
+        //! for it, not the payload's malformed).
+        size_t n_params{0};
+        //! The payload's string fields, in the order payload_to_block reads
+        //! them; absent means the key was absent, which is what the DOM would
+        //! have said too.
+        std::optional<std::string> f[15];
+        std::vector<std::string> txs;
+        bool have_txs{false};
+        std::vector<std::array<std::optional<std::string>, 4>> wds;  // index, validatorIndex, address, amount
+        bool have_wds{false};
+        std::optional<std::string> pbbr;  // params[2], when it is a string
+        std::vector<std::string> requests;
+        bool have_requests{false};
+
+        enum Where { kRoot, kTop, kParams, kPayload, kTxs, kWdArray, kWd, kRequests, kSkip };
+        Where where{kRoot};
+        std::vector<Where> saved;   // what a skip returns to
+        unsigned skip_depth{0};
+        std::string top_key, pay_key, wd_key;
+        size_t pidx{0};             // the params element being read
+        std::vector<std::string> seen_top_, seen_payload_, seen_wd_;  // their keys, for the repeat check
+
+        bool give_up() {
+            ok = false;
+            return false;
+        }
+
+        //! True when k was already seen in v (a repeated key), else records it.
+        //! The DOM keeps the last value of a repeated key everywhere; what this
+        //! state keeps is not always the last (an array read into txs or
+        //! wds cannot be replaced), so any repeat falls back to the DOM.
+        static bool key_seen_(std::vector<std::string>& v, const std::string& k) {
+            for (const auto& s : v) {
+                if (s == k) return true;
+            }
+            v.push_back(k);
+            return false;
+        }
+
+        static std::optional<int> payload_field(const std::string& k) {
+            static const std::array<std::pair<std::string_view, int>, 15> names{{
+                {"parentHash", 0}, {"stateRoot", 1}, {"receiptsRoot", 2}, {"prevRandao", 3},
+                {"blockNumber", 4}, {"gasLimit", 5}, {"gasUsed", 6}, {"timestamp", 7},
+                {"feeRecipient", 8}, {"logsBloom", 9}, {"extraData", 10}, {"baseFeePerGas", 11},
+                {"blobGasUsed", 12}, {"excessBlobGas", 13}, {"blockHash", 14}}};
+            for (const auto& [name, id] : names) {
+                if (k == name) return id;
+            }
+            return std::nullopt;
+        }
+
+        //! A scalar value, wherever it lands. Strings are taken by string().
+        //! `idval` is what the id would be: null, a bool or a number, exactly
+        //! as the DOM would have kept it.
+        bool scalar_nonstring(json&& idval) {
+            switch (where) {
+                case kTop:
+                    if (top_key == "id") { id = std::move(idval); return true; }
+                    if (top_key == "method") return give_up();            // the method is a string or nothing we read
+                    return true;                                          // jsonrpc and friends
+                case kPayload:
+                    return payload_field(pay_key).has_value() ? give_up() : true;  // a known field must be a string
+                case kWd:
+                    if (wd_key == "index" || wd_key == "validatorIndex" || wd_key == "address" ||
+                        wd_key == "amount") return give_up();
+                    return true;
+                case kParams:            // a scalar params element: the branch reads none
+                    if (pidx == 1 || pidx >= 4) {  // params[1] is unread; beyond is unread
+                        ++pidx;                    // the scalar completes as soon as it is read
+                        return true;
+                    }
+                    return give_up();
+                case kTxs:
+                case kRequests:
+                case kWdArray:
+                    return give_up();    // their elements are strings
+                default:
+                    return true;         // inside a skipped subtree, or at the root (give up below)
+            }
+        }
+
+        bool null() { return scalar_nonstring(json(nullptr)); }
+        bool boolean(bool v) { return scalar_nonstring(json(v)); }
+        bool number_integer(number_integer_t v) { return scalar_nonstring(json(v)); }
+        bool number_unsigned(number_unsigned_t v) { return scalar_nonstring(json(v)); }
+        bool number_float(number_float_t v, const string_t&) { return scalar_nonstring(json(v)); }
+        bool binary(binary_t&) { return give_up(); }
+
+        bool string(string_t& val) {
+            switch (where) {
+                case kTop:
+                    if (top_key == "method") {
+                        if (!method.empty()) return give_up();  // a repeat: the DOM keeps the last, this is not worth the state
+                        method = std::move(val);
+                        // Only the two methods this reads make the fast path
+                        // worth anything; anything else re-parses whole.
+                        if (method != "engine_newPayloadV3" && method != "engine_newPayloadV4") return give_up();
+                        return true;
+                    }
+                    if (top_key == "id") {
+                        id = json(std::move(val));
+                        return true;
+                    }
+                    return true;
+                case kPayload: {
+                    const auto i = payload_field(pay_key);
+                    if (i.has_value()) {
+                        f[*i] = std::move(val);  // a repeat gave up at the key already
+                        return true;
+                    }
+                    return true;
+                }
+                case kWd:
+                    if (wd_key == "index") { wds.back()[0] = std::move(val); return true; }
+                    if (wd_key == "validatorIndex") { wds.back()[1] = std::move(val); return true; }
+                    if (wd_key == "address") { wds.back()[2] = std::move(val); return true; }
+                    if (wd_key == "amount") { wds.back()[3] = std::move(val); return true; }
+                    return true;
+                case kParams:
+                    if (pidx == 2) {
+                        pbbr = std::move(val);
+                        ++pidx;  // the scalar completes as soon as it is read
+                        return true;
+                    }
+                    return give_up();  // a string anywhere else in params is not a shape the branch reads
+                case kTxs:
+                    txs.push_back(std::move(val));
+                    return true;
+                case kRequests:
+                    requests.push_back(std::move(val));
+                    return true;
+                case kSkip:
+                    return true;  // a string inside a skipped subtree (params[1]'s versioned hashes)
+                default:
+                    return give_up();
+            }
+        }
+
+        bool start_object(std::size_t) {
+            switch (where) {
+                case kRoot:
+                    where = kTop;
+                    return true;
+                case kTop:
+                    if (top_key == "id") return give_up();  // the DOM would keep it; not worth a builder
+                    if (top_key == "params") return give_up();  // params is an array or nothing the branch reads
+                    saved.push_back(where);
+                    where = kSkip;
+                    skip_depth = 1;
+                    return true;
+                case kParams:
+                    if (pidx == 0) { where = kPayload; return true; }
+                    if (pidx == 1 || pidx >= 4) { saved.push_back(kParams); where = kSkip; skip_depth = 1; return true; }
+                    return give_up();  // an object at params[2] or params[3]: the DOM answers no better
+                case kWdArray:
+                    wds.emplace_back();
+                    seen_wd_.clear();  // the next withdrawal's keys are its own
+                    where = kWd;
+                    return true;
+                case kPayload:
+                    if (payload_field(pay_key).has_value()) return give_up();
+                    saved.push_back(where);
+                    where = kSkip;
+                    skip_depth = 1;
+                    return true;
+                case kSkip:
+                    ++skip_depth;
+                    return true;
+                default:
+                    return give_up();
+            }
+        }
+
+        bool key(string_t& val) {
+            switch (where) {
+                case kTop:
+                    if (key_seen_(seen_top_, val)) return give_up();
+                    top_key = std::move(val);
+                    return true;
+                case kPayload:
+                    if (key_seen_(seen_payload_, val)) return give_up();
+                    pay_key = std::move(val);
+                    return true;
+                case kWd:
+                    if (key_seen_(seen_wd_, val)) return give_up();
+                    wd_key = std::move(val);
+                    return true;
+                case kSkip:
+                    return true;
+                default:
+                    return give_up();  // no other context holds an object
+            }
+        }
+
+        bool end_object() {
+            switch (where) {
+                case kPayload:
+                    where = kParams;
+                    ++pidx;
+                    return true;
+                case kWd:
+                    where = kWdArray;
+                    return true;
+                case kTop:
+                    where = kRoot;
+                    return true;
+                case kSkip:
+                    if (--skip_depth == 0) {
+                        where = saved.back(), saved.pop_back();
+                        if (where == kParams) ++pidx;  // a skipped params element is done
+                    }
+                    return true;
+                default:
+                    return give_up();
+            }
+        }
+
+        bool start_array(std::size_t) {
+            switch (where) {
+                case kRoot:
+                    return give_up();  // a batch: parsed as always
+                case kTop:
+                    if (top_key != "params") return give_up();  // an array value the branch does not read
+                    // The only params array there can be: a repeat of the key
+                    // gave up at the key already (the DOM keeps the last value,
+                    // and what this state keeps is not always the last).
+                    where = kParams;
+                    pidx = 0;
+                    return true;
+                case kPayload:
+                    if (pay_key == "transactions") { have_txs = true; where = kTxs; return true; }
+                    if (pay_key == "withdrawals") { have_wds = true; where = kWdArray; return true; }
+                    if (payload_field(pay_key).has_value()) return give_up();
+                    saved.push_back(where);
+                    where = kSkip;
+                    skip_depth = 1;
+                    return true;
+                case kParams:
+                    if (pidx == 1) { saved.push_back(kParams); where = kSkip; skip_depth = 1; return true; }
+                    if (pidx == 3) { have_requests = true; where = kRequests; return true; }
+                    return give_up();
+                case kSkip:
+                    ++skip_depth;
+                    return true;
+                default:
+                    return give_up();
+            }
+        }
+
+        bool end_array() {
+            switch (where) {
+                case kTxs:
+                case kWdArray:
+                    where = kPayload;
+                    return true;
+                case kRequests:
+                    where = kParams;
+                    ++pidx;
+                    return true;
+                case kParams:
+                    n_params = pidx;
+                    where = kTop;
+                    return true;
+                case kSkip:
+                    if (--skip_depth == 0) {
+                        where = saved.back(), saved.pop_back();
+                        if (where == kParams) ++pidx;  // a skipped params element is done
+                    }
+                    return true;
+                default:
+                    return give_up();
+            }
+        }
+
+        bool parse_error(std::size_t, const std::string&, const json::exception&) {
+            return give_up();
+        }
+    };
+
     json rpc_error(const json& id, int code, std::string_view msg) {
         return json{{"jsonrpc", "2.0"},
                     {"id", id},
@@ -252,7 +553,8 @@ std::string io_stall_json(const BlockPipeline::Outcome& out) {
 Result<Block> payload_to_block(const json& p,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
-                               evmc::bytes32& claimed_hash_out) {
+                               evmc::bytes32& claimed_hash_out,
+                               BlockPipeline* pipe, FrontPass* front) {
     if (!p.is_object()) return std::unexpected(Error::kBadSnapshot);
 
     Block block{};
@@ -321,16 +623,43 @@ Result<Block> payload_to_block(const json& p,
             raw_txs.push_back(std::move(*b));
         }
     }
-    for (const auto& raw : raw_txs) {
-        ByteView v{raw.data(), raw.size()};
-        silkworm::Transaction tx;
-        if (!silkworm::rlp::decode_transaction(v, tx, silkworm::rlp::Eip2718Wrapping::kNone)) {
-            return std::unexpected(Error::kBadSnapshot);
+    // --front-overlap: the per-transaction front work -- the RLP decode, the
+    // transaction hash (keccak of the raw bytes, which stamp_block reads
+    // instead of re-encoding) and the sender recovery -- goes to the front
+    // pool here, while this thread goes on to the withdrawals, the root, the
+    // header hash and the engine lock. The bytes the pass reads are the ones
+    // below (FrontPass owns them from here; they are never written again), so
+    // the root is computed beside the pass from the same vector. The pass's
+    // decode is joined before the blockHash is judged: a payload with a bad
+    // transaction is malformed, and must say so even when its blockHash is
+    // wrong too -- the order of the answers stays as it was. Without the pass,
+    // the transactions decode here, as they always did, and the block carries
+    // them; with it, execute() takes them out of the pass at the senders.
+    const std::vector<Bytes>* root_source = &raw_txs;
+    bool passed_off = false;
+    if (front != nullptr && pipe != nullptr) {
+        // The bytes move into the pass only when the pipeline runs one; the
+        // root below reads them from wherever they landed.
+        FrontPass pass = pipe->front_begin(&raw_txs);
+        if (pass.active()) {
+            *front = std::move(pass);
+            raw_txs.clear();
+            root_source = &front->raw();
+            passed_off = true;
         }
-        block.transactions.push_back(std::move(tx));
+    }
+    if (!passed_off) {
+        for (const auto& raw : raw_txs) {
+            ByteView v{raw.data(), raw.size()};
+            silkworm::Transaction tx;
+            if (!silkworm::rlp::decode_transaction(v, tx, silkworm::rlp::Eip2718Wrapping::kNone)) {
+                return std::unexpected(Error::kBadSnapshot);
+            }
+            block.transactions.push_back(std::move(tx));
+        }
     }
     h.transactions_root = silkworm::trie::root_hash(
-        raw_txs, [](Bytes& to, const Bytes& from) { to.assign(from.begin(), from.end()); });
+        *root_source, [](Bytes& to, const Bytes& from) { to.assign(from.begin(), from.end()); });
 
     // Withdrawals (Shanghai). Absent means pre-Shanghai, which is not a shape
     // this node ever sees, but an absent field must stay absent rather than
@@ -373,6 +702,15 @@ Result<Block> payload_to_block(const json& p,
     if (!claimed) return std::unexpected(Error::kBadSnapshot);
     claimed_hash_out = *claimed;
 
+    // --front-overlap: the pass's decode is joined here, so that a payload
+    // with a bad transaction stays malformed whatever its blockHash says --
+    // the decode was judged before the hash when the engine thread decoded
+    // inline, and the answers must not change with the flag.
+    if (front != nullptr && front->active()) {
+        front->wait_hashes();
+        if (front->failed()) return std::unexpected(Error::kBadSnapshot);
+    }
+
     // The payload's own hash must match what its contents hash to. Skipping this
     // would let the CL name a block whose contents we never agreed to.
     if (h.hash() != *claimed) return std::unexpected(Error::kRootMismatch);
@@ -382,14 +720,15 @@ Result<Block> payload_to_block(const json& p,
 Result<Block> payload_to_block(const std::string& payload_json,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
-                               evmc::bytes32& claimed_hash_out) {
+                               evmc::bytes32& claimed_hash_out,
+                               BlockPipeline* pipe, FrontPass* front) {
     json p;
     try {
         p = json::parse(payload_json);
     } catch (...) {
         return std::unexpected(Error::kBadSnapshot);
     }
-    return payload_to_block(p, parent_beacon_block_root, requests_hash, claimed_hash_out);
+    return payload_to_block(p, parent_beacon_block_root, requests_hash, claimed_hash_out, pipe, front);
 }
 
 namespace {
@@ -1020,11 +1359,32 @@ json EngineApi::forkchoice_to_nolock(const evmc::bytes32& want, const BlockPipel
 
 std::string EngineApi::handle(std::string_view body) {
     const auto t_recv = std::chrono::steady_clock::now();
+    // The fast parse (--payload-sax): one pass over the body, taking only what
+    // the newPayload branch reads, so the body is never parsed whole into a DOM
+    // (what the branch runs on is rebuilt from the strings the pass took -- a
+    // request of a few members, not the payload's every hex field). Anything
+    // else -- a batch, another method, no method, a repeated key, a shape this
+    // does not expect, a value where a string should be -- gives up (sax_parse
+    // answers false), and the body is parsed as it always was: the answers stay
+    // the parser's own either way. The sniff is on the raw text, and only ever
+    // widens what takes the slow path: a body that hides the method in an
+    // escape sequence simply re-parses.
+    NewPayloadSax sax;
+    bool fast = false;
+    if (payload_sax_ && body.find("engine_newPayloadV") != std::string_view::npos) {
+        // The method must be present: a body without one answers -32600 from
+        // the DOM's own check, and the rebuilt request would say -32601.
+        fast = json::sax_parse(body.begin(), body.end(), &sax) && sax.ok && !sax.method.empty();
+    }
+    if (fast) ++sax_fast_;
+
     json req;
-    try {
-        req = json::parse(body);
-    } catch (...) {
-        return rpc_error(nullptr, -32700, "parse error").dump();
+    if (!fast) {
+        try {
+            req = json::parse(body);
+        } catch (...) {
+            return rpc_error(nullptr, -32700, "parse error").dump();
+        }
     }
 
     auto one = [&](const json& r) -> json {
@@ -1225,8 +1585,13 @@ std::string EngineApi::handle(std::string_view body) {
                 std::chrono::system_clock::now().time_since_epoch()).count();
 
             evmc::bytes32 claimed{};
-            auto blk = payload_to_block(params[0], pbbr, req_hash, claimed);
+            FrontPass front;  // --front-overlap: filled by the decode when the pipeline runs it
+            auto blk = payload_to_block(params[0], pbbr, req_hash, claimed, &pipe_, &front);
             if (!blk) {
+                // The payload is answered INVALID without executing it: nothing
+                // downstream wants the senders, so the pass stops recovering
+                // them (a failed decode has already skipped phase B).
+                front.cancel();
                 std::lock_guard lk{mu_};
                 ++invalid_;
                 return rpc_ok(id, payload_status("INVALID", std::nullopt,
@@ -1240,6 +1605,10 @@ std::string EngineApi::handle(std::string_view body) {
                 // can use it once the head is near. Not counted (as before); one rate-limited line.
                 const uint64_t number = blk->header.number;
                 const auto head_number = pipe_.head().number;
+                if (front.active()) {
+                    front.cancel();  // the senders are nobody's business: execution recovers them when it runs
+                    blk->transactions = front.take_txs();
+                }
                 side_.put(std::make_shared<const Block>(std::move(*blk)), claimed);
                 log_limited("np_catching_up", "\"newPayload\":\"SYNCING\",\"block\":" + std::to_string(number) +
                                                   ",\"hash\":\"" + hex_of(claimed) + "\",\"head\":" +
@@ -1259,13 +1628,17 @@ std::string EngineApi::handle(std::string_view body) {
             // moved the head onto a sibling the CL then dropped, with the first block's hash index and body gone, and the
             // node was stranded for fourteen hours.
             if (blk->header.parent_hash != head.hash) {
+                if (front.active()) {
+                    front.cancel();  // the senders are nobody's business: execution recovers them when it runs
+                    blk->transactions = front.take_txs();
+                }
                 return rpc_ok(id, side_payload_nolock(std::move(*blk), claimed, head));
             }
 
             const uint64_t block_ts = blk->header.timestamp;
             const uint64_t gas_used = blk->header.gas_used;
             size_t pool_hits = 0, pool_warmed = 0;
-            const size_t tx_count = blk->transactions.size();
+            const size_t tx_count = front.active() ? front.n() : blk->transactions.size();
             const auto t_note = std::chrono::steady_clock::now();
             // The pool's senders and pre-execution help this block now, but its
             // transactions leave the pool only once it is VALID: an invalid block
@@ -1274,11 +1647,20 @@ std::string EngineApi::handle(std::string_view body) {
             std::vector<evmc::bytes32> pool_included;
             if (pool_ != nullptr) {
                 std::vector<evmc::bytes32> warmed;
-                pool_hits = pool_->stamp_block(*blk, pipe_.head().number, &warmed, &pool_included);
+                if (front.active()) {
+                    // The pass hashed every transaction; the stamp is a lookup
+                    // by hash. It does not set senders: the pass recovered
+                    // them (the pool's value for a hash it holds is the same
+                    // recovery), and a transaction has exactly one writer.
+                    front.wait_hashes();
+                    pool_hits = pool_->stamp_hashes(front.hashes(), pipe_.head().number, &warmed, &pool_included);
+                } else {
+                    pool_hits = pool_->stamp_block(*blk, pipe_.head().number, &warmed, &pool_included);
+                }
                 pool_warmed = warmed.size();
                 pipe_.skip_prewarm(std::move(warmed));
             }
-            auto out = pipe_.execute(std::move(*blk));
+            auto out = pipe_.execute(std::move(*blk), front.active() ? &front : nullptr);
             note_reads(out);
             switch (out.status) {
                 case BlockPipeline::Outcome::Status::kValid: {
@@ -1318,6 +1700,10 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"exec_ms\":" + std::to_string(exec_ms) +
                                 ",\"gas\":" + std::to_string(gas_used) +
                                 ",\"witness_bytes\":" + std::to_string(out.witness_bytes) +
+                                // Whether this payload's request was parsed by the
+                                // single-pass SAX parse (--payload-sax): 1 taken,
+                                // 0 the DOM parse (or the flag off).
+                                ",\"sax\":" + std::to_string(fast ? 1 : 0) +
                                 // io_stall: the slow-block classifier (glossary: docs/host-exec/valid-line.md).
                                 (detail ? io_stall_json(out) : std::string{}) +
                                 (detail
@@ -1384,6 +1770,15 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"setup\":" + std::to_string(out.us.setup) +
                                 ",\"ancestors\":" + std::to_string(out.us.ancestors) +
                                 ",\"senders\":" + std::to_string(out.us.senders) +
+                                // --front-overlap, in no stretch's sum (both parallel to the engine thread):
+                                // "front" the pass's own wall, dispatch to its last sender -- the
+                                // payload's decode, hash and sender recovery, which used to be "decode"'s
+                                // transaction half plus all of "senders"; "senders" above is then the
+                                // engine thread's wait for what of it was still running. "hdr" the
+                                // speculation's header check, run beside that wait; with the flag off
+                                // the check is inline and "front" is 0.
+                                ",\"front\":" + std::to_string(out.us.front) +
+                                ",\"hdr\":" + std::to_string(out.us.hdr) +
                                 ",\"pool_note\":" + std::to_string(out.us.pool_note) +
                                 ",\"prewarm\":" + std::to_string(out.us.prewarm) +
                                 ",\"exec\":" + std::to_string(out.us.exec) +
@@ -1579,6 +1974,72 @@ std::string EngineApi::handle(std::string_view body) {
 
         return rpc_error(id, -32601, "method not found: " + m);
     };
+
+    // The branch runs on a request rebuilt from exactly the strings the pass
+    // took: absent fields stay absent, and the branch's own checks do the rest.
+    // The params array keeps the original's arity: an element the branch never
+    // reads (the versioned hashes, anything beyond requests) comes back as
+    // null, which every check it gets behaves the same for.
+    if (fast) {
+        json payload = json::object();
+        auto put = [&payload](const char* k, std::optional<std::string>& v) {
+            if (v.has_value()) payload[k] = std::move(*v);
+        };
+        put("parentHash", sax.f[0]);
+        put("stateRoot", sax.f[1]);
+        put("receiptsRoot", sax.f[2]);
+        put("prevRandao", sax.f[3]);
+        put("blockNumber", sax.f[4]);
+        put("gasLimit", sax.f[5]);
+        put("gasUsed", sax.f[6]);
+        put("timestamp", sax.f[7]);
+        put("feeRecipient", sax.f[8]);
+        put("logsBloom", sax.f[9]);
+        put("extraData", sax.f[10]);
+        put("baseFeePerGas", sax.f[11]);
+        put("blobGasUsed", sax.f[12]);
+        put("excessBlobGas", sax.f[13]);
+        put("blockHash", sax.f[14]);
+        if (sax.have_txs) {
+            json arr = json::array();
+            for (auto& t : sax.txs) arr.push_back(std::move(t));
+            payload["transactions"] = std::move(arr);
+        }
+        if (sax.have_wds) {
+            json arr = json::array();
+            for (auto& w : sax.wds) {
+                json o = json::object();
+                auto wput = [&o](const char* k, std::optional<std::string>& v) {
+                    if (v.has_value()) o[k] = std::move(*v);
+                };
+                wput("index", w[0]);
+                wput("validatorIndex", w[1]);
+                wput("address", w[2]);
+                wput("amount", w[3]);
+                arr.push_back(std::move(o));
+            }
+            payload["withdrawals"] = std::move(arr);
+        }
+        json params = json::array();
+        for (size_t i = 0; i < sax.n_params; ++i) {
+            if (i == 0) {
+                params.push_back(std::move(payload));
+            } else if (i == 2 && sax.pbbr.has_value()) {
+                params.push_back(std::move(*sax.pbbr));
+            } else if (i == 3 && sax.have_requests) {
+                json arr = json::array();
+                for (auto& r : sax.requests) arr.push_back(std::move(r));
+                params.push_back(std::move(arr));
+            } else {
+                params.push_back(nullptr);  // params[1]: the branch never reads it
+            }
+        }
+        json fastreq{{"jsonrpc", "2.0"},
+                     {"id", std::move(sax.id)},
+                     {"method", std::move(sax.method)},
+                     {"params", std::move(params)}};
+        return one(fastreq).dump();
+    }
 
     if (req.is_array()) {
         json out = json::array();

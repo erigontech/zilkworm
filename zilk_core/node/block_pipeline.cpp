@@ -332,6 +332,13 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
     // The speculative workers.
     const unsigned n = std::max({cfg_.prewarm_threads, cfg_.prefetch_threads, 2u});
     pool_threads_ = std::make_unique<ThreadPool>(n);
+    if (cfg_.front_overlap) {
+        // The front pass's own workers (front_begin): decode, raw-byte hash and
+        // senders of one payload while the engine thread goes on. Its size
+        // follows the pool's, whose sender pass it takes over -- the same work
+        // wants the same width.
+        front_pool_ = std::make_unique<ThreadPool>(n);
+    }
     if (respec_enabled(cfg_)) {
         // The re-speculation's own threads (respec.hpp): the speculative pool runs one batch at a time and its threads are
         // warming trie paths when the serial pass starts.
@@ -375,7 +382,126 @@ Result<void> BlockPipeline::sync() {
     return {};
 }
 
-BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
+// --front-overlap: the pass engine_newPayload dispatched, and the front work
+// it runs. The driver is a thread of its own so that the engine thread never
+// waits on the pool for a batch it published (the caller of parallel_for
+// waits), and the gate keeps one pass on the front pool at a time -- the pool
+// runs one batch, as the other two do.
+FrontPass::~FrontPass() {
+    if (driver_.joinable()) driver_.join();
+}
+FrontPass::FrontPass(FrontPass&& o) noexcept : st_{std::move(o.st_)}, driver_{std::move(o.driver_)} {}
+FrontPass& FrontPass::operator=(FrontPass&& o) noexcept {
+    if (this == &o) return *this;
+    if (driver_.joinable()) driver_.join();
+    st_ = std::move(o.st_);
+    driver_ = std::move(o.driver_);
+    return *this;
+}
+void FrontPass::wait_hashes() noexcept {
+    if (st_ == nullptr) return;
+    st_->wait_flag(st_->hashes_ready);
+}
+void FrontPass::wait() noexcept {
+    if (st_ == nullptr) return;
+    st_->wait_flag(st_->done);
+}
+std::vector<silkworm::Transaction> FrontPass::take_txs() noexcept {
+    if (st_ == nullptr) return {};
+    wait();
+    return std::move(st_->txs);
+}
+
+FrontPass BlockPipeline::front_begin(std::vector<silkworm::Bytes>* raw_txs) {
+    if (front_pool_ == nullptr) return FrontPass{};  // --front-overlap off: the caller's bytes stay its own
+    auto st = std::make_shared<FrontPass::State>();
+    st->n = raw_txs->size();
+    st->raw = std::move(*raw_txs);
+    st->txs.resize(st->n);
+    st->hashes.resize(st->n);
+    st->born_ns.store(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count(),
+        std::memory_order_relaxed);
+    FrontPass p;
+    p.st_ = st;
+    try {
+        p.driver_ = std::thread([this, st] { front_run_(*st); });
+    } catch (...) {
+        // No thread to be had: run the same work here, before the engine
+        // thread moves on -- the pass waits never wait for anything then, and
+        // the results are the ones the pass would have brought.
+        front_run_(*st);
+    }
+    return p;
+}
+
+void BlockPipeline::front_run_(FrontPass::State& st) {
+    std::lock_guard gate{front_gate_mu_};
+    const size_t n = st.n;
+    const unsigned width = std::min<unsigned>(
+        front_pool_->size(), std::min<unsigned>(24u, static_cast<unsigned>(std::max<size_t>(n, 1))));
+    // Phase A: decode and hash, one transaction per task. A task that fails
+    // marks the pass (the payload is malformed, as if the engine thread had
+    // hit the bytes itself) and lets the others run on.
+    {
+        std::atomic<size_t> next{0};
+        front_pool_->parallel_for(width, [&](unsigned) {
+            for (;;) {
+                const size_t i = next.fetch_add(1);
+                if (i >= n) break;
+                try {
+                    ByteView v{st.raw[i].data(), st.raw[i].size()};
+                    if (!silkworm::rlp::decode_transaction(v, st.txs[i], silkworm::rlp::Eip2718Wrapping::kNone)) {
+                        st.failed.store(true, std::memory_order_release);
+                        continue;
+                    }
+                    // The hash the pool stamps by, and everything downstream
+                    // reads, is keccak of the transaction's own bytes -- for a
+                    // canonical encoding the hash a re-encode would give, and
+                    // the value the trie commits to verbatim. Typed and legacy
+                    // alike: re-encode is the type byte plus the list, exactly
+                    // the envelope that arrived (the test pins the equality).
+                    st.hashes[i] = std::bit_cast<evmc::bytes32>(silkworm::keccak256(st.raw[i]));
+                    st.txs[i].seed_hash(st.hashes[i]);
+                } catch (...) {
+                    st.failed.store(true, std::memory_order_release);
+                }
+            }
+        });
+    }
+    st.flag(st.hashes_ready);
+    // Phase B: the senders. The signatures are independent; recovery here is
+    // what the serial pass used to do at its start, moved beside the engine
+    // thread's header work, so that the workers find every sender cached. A
+    // throw leaves that transaction's sender lazy -- the serial pass recovers
+    // it as it reaches it, as it always could. A payload answered without
+    // executing (a decode that failed, an early INVALID, a block kept for a
+    // forkchoice) sets cancel: the senders are nobody's business then, and the
+    // recovery stops taking more of them the moment it sees the flag.
+    if (!st.failed.load(std::memory_order_acquire)) {
+        std::atomic<size_t> next{0};
+        front_pool_->parallel_for(width, [&](unsigned) {
+            for (;;) {
+                const size_t i = next.fetch_add(1);
+                if (i >= n) break;
+                if (st.cancel.load(std::memory_order_relaxed)) break;
+                try {
+                    (void)st.txs[i].sender();
+                } catch (...) {
+                    // the sender stays lazy: the serial pass recovers it, as above
+                }
+            }
+        });
+    }
+    st.end_ns.store(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count(),
+        std::memory_order_release);
+    st.flag(st.done);
+}
+
+BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front) {
     Outcome out{};
     if (reaper_) out.us.reap = reaper_->last_us();
 #ifdef __linux__
@@ -497,6 +623,21 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
     }
 
     try {
+        // --front-overlap: the pass joins its decode here (the transactions
+        // move into the block where the senders used to be recovered, below).
+        // Nothing before the join touches a transaction but the count.
+        const size_t tx_count = front != nullptr ? front->n() : block.transactions.size();
+        if (front != nullptr) {
+            front->wait_hashes();
+            if (front->failed()) {
+                // Unreachable from the engine API (a failed decode is answered
+                // before the block reaches here); kInternalError keeps a caller
+                // that skips that check from executing a half-decoded block.
+                out.status = Outcome::Status::kInternalError;
+                out.internal = Error::kBadSnapshot;
+                return out;
+            }
+        }
         // The flat cache's reader for everything this block reads, noted BEFORE the
         // snapshot is opened (see FlatCache): refresh_head() has tagged the cache with
         // the head this block executes on, and no commit can land until the block is done.
@@ -574,11 +715,76 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // every core; execution then finds the senders cached.
         const auto t_snd = clock::now();
         out.us.ancestors = us_between(t_anc, t_snd);
-        // Always, not only for large blocks: the serial execution can now
-        // start while speculative workers still run, and Transaction::sender()
-        // caches its result without a lock -- every sender must be cached
-        // before two threads can reach the same transaction.
-        if (block.transactions.size() >= 2) {
+        // The speculation's header check, taken out of the guard below so that
+        // --front-overlap can run it beside the senders' wait: it reads the
+        // state and the parent's gas limit and writes nothing the serial pass
+        // would see, and nothing between here and the guard touches either
+        // (the workers start after the guard). Its limits come with it, for
+        // the same reason. Joined at the guard; the destructor joins on any
+        // other way out. Without the pass the check runs where it always did,
+        // inline, and this job stays empty.
+        const bool spec_possible = cfg_.prewarm_threads > 1 && tx_count >= 4 &&
+                                   ancestors.back().number + 1 == block.header.number;
+        const bool hdr_async = front != nullptr && spec_possible;
+        const auto t_hdr = clock::now();
+        struct HeaderJob {
+            std::thread t;
+            bool ok{false};  //!< rules found and the header passed
+            bool threw{false};  //!< the check threw: kInternalError, as the inline check's throw answers
+            std::optional<SpecLimits> lim;
+            std::atomic<int64_t> wall_ns{0};
+            void join() {
+                if (t.joinable()) t.join();
+            }
+            ~HeaderJob() { join(); }
+        } hdr_job;
+        if (hdr_async) {
+            const uint64_t parent_gas_limit = ancestors.back().gas_limit;
+            auto work = [this, &hdr_job, &block, &state, parent_gas_limit, t_hdr] {
+                try {
+                    const auto rules = silkworm::protocol::rule_set_factory(*cfg_.chain);
+                    hdr_job.ok = rules != nullptr &&
+                                 rules->validate_block_header(block.header, state,
+                                                              /*with_future_timestamp_check=*/false) ==
+                                     silkworm::ValidationResult::kOk;
+                    if (hdr_job.ok) hdr_job.lim = spec_limits(block.header, parent_gas_limit, *cfg_.chain);
+                } catch (...) {
+                    // The inline check's throw reaches execute()'s catch, which
+                    // answers kInternalError (kDbIo); a thread's cannot, so it
+                    // is mapped to the same answer where the job is joined.
+                    hdr_job.ok = false;
+                    hdr_job.threw = true;
+                }
+                hdr_job.wall_ns.store(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t_hdr).count(),
+                    std::memory_order_release);
+            };
+            try {
+                hdr_job.t = std::thread([this, work] {
+                    leave_engine_cpu(cfg_.engine_cpu);  // not the engine's pin: beside the senders, not on its core
+                    work();
+                });
+            } catch (...) {
+                work();  // no thread to be had: the engine thread checks here, as it always did
+            }
+        }
+        // --front-overlap: the pass has had the senders since arrival -- the
+        // whole front decode ran beside the header work above (and before that,
+        // beside the payload's parse). This wait is what is left of it: a
+        // serial pass that starts as soon as the senders are in. Every sender
+        // is cached here, as the loop below would have left them, and exactly
+        // one task ever wrote one (FrontPass): the same single-writer rule the
+        // loop below exists for. With no pass, recover them here, on the pool,
+        // as always. Always, not only for large blocks: the serial execution
+        // can now start while speculative workers still run, and
+        // Transaction::sender() caches its result without a lock -- every
+        // sender must be cached before two threads can reach the same
+        // transaction.
+        if (front != nullptr) {
+            front->wait();
+            block.transactions = front->take_txs();
+            out.us.front = static_cast<uint32_t>(std::max<int64_t>(0, front->wall_us()));
+        } else if (block.transactions.size() >= 2) {
             const unsigned nthreads = std::min<unsigned>(
                 pool_threads_->size(), std::min<unsigned>(24u, static_cast<unsigned>(block.transactions.size())));
             std::atomic<size_t> next{0};
@@ -654,17 +860,34 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
         // would reject before executing anything gets the serial pass alone, at
         // once. The limits come from the parent's header, which must be the one
         // stored for the block's parent.
-        bool speculate = cfg_.prewarm_threads > 1 && block.transactions.size() >= 4 &&
-                         ancestors.back().number + 1 == block.header.number;
-        if (speculate) {
-            const auto header_rules = silkworm::protocol::rule_set_factory(*cfg_.chain);
-            speculate = header_rules != nullptr &&
-                        header_rules->validate_block_header(block.header, state, /*with_future_timestamp_check=*/false) ==
-                            silkworm::ValidationResult::kOk;
-        }
+        bool speculate = spec_possible;
         std::optional<SpecLimits> spec_lim;
         if (speculate) {
-            spec_lim = spec_limits(block.header, ancestors.back().gas_limit, *cfg_.chain);
+            if (hdr_async) {
+                // The check ran beside the senders' wait; what is left here is
+                // the join, and what the transaction admission below makes of
+                // the result. (hdr_job.lim is present exactly when ok.)
+                hdr_job.join();
+                out.us.hdr = static_cast<uint32_t>(hdr_job.wall_ns.load(std::memory_order_acquire) / 1000);
+                if (hdr_job.threw) {
+                    out.status = Outcome::Status::kInternalError;
+                    out.internal = Error::kDbIo;
+                    return out;
+                }
+                speculate = hdr_job.ok;
+                spec_lim = std::move(hdr_job.lim);
+            } else {
+                const auto t_hdr_in = clock::now();
+                const auto header_rules = silkworm::protocol::rule_set_factory(*cfg_.chain);
+                speculate = header_rules != nullptr &&
+                            header_rules->validate_block_header(block.header, state,
+                                                                /*with_future_timestamp_check=*/false) ==
+                                silkworm::ValidationResult::kOk;
+                if (speculate) {
+                    spec_lim = spec_limits(block.header, ancestors.back().gas_limit, *cfg_.chain);
+                }
+                out.us.hdr = us_between(t_hdr_in, clock::now());
+            }
             for (size_t i = 0; speculate && i < block.transactions.size(); ++i) {
                 speculate = spec_lim->admits(block.transactions[i]);
             }
@@ -890,6 +1113,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block) {
             again.reuse_top_conflicts = out.reuse_top_conflicts;
             again.us.ser = out.us.ser;  // the serial pass that had the table, like the figures above
             again.us.respec = out.us.respec;
+            // The re-run ran without the pass (execute() takes no FrontPass),
+            // so its own us.front is 0: the first run's is the one the VALID
+            // line's "front" should carry, like the figures above.
+            again.us.front = out.us.front;
             return again;
         };
         // A stale flat row has no symptom of its own: it surfaces as a wrong nonce, a fee

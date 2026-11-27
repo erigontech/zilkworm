@@ -63,6 +63,13 @@ struct Outcome {
                  prefetch{0}, cache_merge{0}, root{0}, writeset{0}, undo{0}, body{0}, witness{0},
                  tail{0}, teardown{0};
         uint32_t pipeline{0};  //!< all of execute(), from sync() to the last destructor
+        //! --front-overlap, in none of the sums (parallel stretches, not the engine thread's):
+        //!   front  the pass engine_newPayload dispatched at arrival, from its dispatch to its
+        //!          last sender; with the flag off, 0. The engine thread's wait for it is
+        //!          `senders` (and the stamp's share of `note` before that).
+        //!   hdr    the speculation's header check: run beside the senders when the pass is on,
+        //!          inline where the pass plans, when it is off -- measured either way.
+        uint32_t front{0}, hdr{0};
         //! The block access list's row (bal_recorder.hpp): build + SSZ + RLP + keccak. Not a stretch of the
         //! engine thread: it runs on a thread of its own beside the prefetch and the fold, started once the
         //! serial pass is done and joined after the root check. Only when

@@ -187,6 +187,18 @@ class Transaction : public UnsignedTransaction {
     //! \pre set_data_non_zero_bytes() has run, i.e. pre_validate_block_body returned kOk.
     size_t data_non_zero_bytes() const noexcept { return data_non_zero_bytes_; }
     void set_data_non_zero_bytes(size_t n) const noexcept { data_non_zero_bytes_ = n; }
+#ifdef HOST_EXEC
+    //! The hash, already known: keccak of the transaction's own bytes as they
+    //! arrived (the payload's, verbatim -- the same bytes the transactions
+    //! root commits to, and for a canonical encoding what hash() itself
+    //! re-encodes to). The node's front pass (--front-overlap) computes it in
+    //! the pass that decodes, and every later consumer reads the cache instead
+    //! of re-encoding. Host-only: the guest has no writer for it.
+    void seed_hash(const evmc::bytes32& h) noexcept {
+        cached_hash_ = h;
+        hash_computed_.call_once([] {});
+    }
+#endif
 
     //! Reset the computed values
     void reset();

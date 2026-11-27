@@ -531,6 +531,28 @@ void usage() {
         "                         more than it saved. Lighter transactions nobody has\n"
         "                         begun are still executed at once (default 500000;\n"
         "                         0 = the bounded waits above)\n"
+        "  --front-overlap <on|off>\n"
+        "                         run a newPayload's per-transaction front work --\n"
+        "                         the RLP decode, the transaction hash and the\n"
+        "                         sender recovery -- on a pool of its own while\n"
+        "                         the engine thread goes on to the withdrawals,\n"
+        "                         the transactions root, the header hash, the\n"
+        "                         engine lock and the ancestors; the serial pass\n"
+        "                         then starts as soon as the senders are in\n"
+        "                         (speculation's header check runs beside them).\n"
+        "                         The answers are the same bytes either way: every\n"
+        "                         side effect stays behind the blockHash check\n"
+        "                         (default off)\n"
+        "  --payload-sax <on|off>\n"
+        "                         parse an engine_newPayload body in one pass,\n"
+        "                         taking only what the branch reads, instead of\n"
+        "                         parsing it whole into a DOM; any shape the pass\n"
+        "                         does not read (a batch, another method, no\n"
+        "                         method, a repeated key, a value where a string\n"
+        "                         should be) falls back to the DOM parse, which\n"
+        "                         answers as it always did. The VALID line's\n"
+        "                         \"sax\" says per payload whether it was taken\n"
+        "                         (default off)\n"
         "  --engine-cpu <n>       pin the block-executing thread to CPU <n>. That thread\n"
         "                         is a request worker, which stays pinned, and the\n"
         "                         txpool's pre-execution is not kept off the CPU: it is\n"
@@ -685,6 +707,8 @@ int main(int argc, char** argv) {
     unsigned spec_race_wait_us = 2000;  // --spec-race-wait-us: its wait for one capture that is being made
     uint64_t spec_race_reexec_max_gas = 500000;  // --spec-race-reexec-max-gas: queued from this gas limit up are waited for
     bool spec_race_reexec_max_gas_given = false;
+    bool front_overlap = false;         // --front-overlap: the payload's decode, hash and senders beside the engine thread
+    bool payload_sax = false;           // --payload-sax: the newPayload body parsed in one pass (default off)
     bool reuse_per_field = false;
     int engine_cpu = -1;
     unsigned pool_prewarm_threads = 16;
@@ -871,6 +895,18 @@ int main(int argc, char** argv) {
             else { std::fprintf(stderr, "--spec-race: on or off\n"); return 2; }
         }
         else if (a == "--spec-race-wait-us") { if (!num("--spec-race-wait-us", spec_race_wait_us, 0, 1000000)) return 2; }
+        else if (a == "--front-overlap") {
+            const std::string v = next("--front-overlap");
+            if (v == "on") front_overlap = true;
+            else if (v == "off") front_overlap = false;
+            else { std::fprintf(stderr, "--front-overlap: on or off\n"); return 2; }
+        }
+        else if (a == "--payload-sax") {
+            const std::string v = next("--payload-sax");
+            if (v == "on") payload_sax = true;
+            else if (v == "off") payload_sax = false;
+            else { std::fprintf(stderr, "--payload-sax: on or off\n"); return 2; }
+        }
         else if (a == "--spec-race-reexec-max-gas") {
             if (!num("--spec-race-reexec-max-gas", spec_race_reexec_max_gas, 0, kAnyValue)) return 2;
             spec_race_reexec_max_gas_given = true;
@@ -1180,6 +1216,7 @@ int main(int argc, char** argv) {
     pc.spec_race_wait_us = spec_race_wait_us;
     pc.spec_race_budget_us = 3 * spec_race_wait_us;  // thrice the limit, as the defaults are
     pc.spec_race_reexec_max_gas = spec_race ? spec_race_reexec_max_gas : 0;
+    pc.front_overlap = front_overlap;
     pc.reuse_per_field = reuse_per_field;
     pc.engine_cpu = engine_cpu;
     pc.pool_prewarm_threads = pool_prewarm_threads;
@@ -1303,6 +1340,7 @@ int main(int argc, char** argv) {
     // database (--keep-witness 0), which the method reports as no witness
     // source, the way the diff port answers null there.
     engine.set_witness_store(pipe.witness_store());
+    engine.set_payload_sax(payload_sax);  // --payload-sax (default off)
 
     ServerConfig sc{};
     sc.host = addr;

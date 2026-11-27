@@ -361,6 +361,20 @@ size_t TxPool::stamp_block(silkworm::Block& block, uint64_t head, std::vector<ev
     return n;
 }
 
+size_t TxPool::stamp_hashes(const std::vector<evmc::bytes32>& hashes, uint64_t head,
+                            std::vector<evmc::bytes32>* warmed, std::vector<evmc::bytes32>* hits) {
+    std::lock_guard lk{mu_};
+    size_t n = 0;
+    for (const auto& h : hashes) {
+        if (auto it = by_hash_.find(h); it != by_hash_.end()) {
+            if (warmed != nullptr && it->second->warmed_at == head) warmed->push_back(h);
+            if (hits != nullptr) hits->push_back(h);
+            ++n;
+        }
+    }
+    return n;
+}
+
 void TxPool::forget_included(const std::vector<evmc::bytes32>& hits) {
     std::lock_guard lk{mu_};
     for (const auto& h : hits) {

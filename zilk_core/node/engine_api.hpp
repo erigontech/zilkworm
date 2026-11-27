@@ -55,11 +55,13 @@ namespace zilkworm::host {
 Result<Block> payload_to_block(const nlohmann::json& payload,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
-                               evmc::bytes32& claimed_hash_out);
+                               evmc::bytes32& claimed_hash_out,
+                               BlockPipeline* pipe = nullptr, FrontPass* front = nullptr);
 Result<Block> payload_to_block(const std::string& payload_json,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
-                               evmc::bytes32& claimed_hash_out);
+                               evmc::bytes32& claimed_hash_out,
+                               BlockPipeline* pipe = nullptr, FrontPass* front = nullptr);
 Result<Block> payload_to_block(std::string_view, const std::optional<evmc::bytes32>&,
                                const std::optional<evmc::bytes32>&, evmc::bytes32&) = delete;
 Result<Block> payload_to_block(const char*, const std::optional<evmc::bytes32>&,
@@ -207,6 +209,16 @@ class EngineApi {
     uint64_t payloads_accepted() const noexcept { return accepted_.load(std::memory_order_relaxed); }
     //! Reorgs a forkchoiceUpdated made (the head moved to another branch, or on along cached blocks).
     uint64_t shallow_reorgs() const noexcept { return shallow_reorgs_; }
+    //! Requests the single-pass parse took (set_payload_sax on, and a body whose
+    //! shape it read whole). A shape it gave up on stays uncounted: the DOM
+    //! parsed that one.
+    uint64_t payloads_sax_fast() const noexcept { return sax_fast_.load(std::memory_order_relaxed); }
+
+    //! --payload-sax: parse an engine_newPayload body in one pass, taking only
+    //! what the branch reads, and rebuild the request from that; any other
+    //! shape falls back to the DOM parse, which answers as it always did.
+    //! Default off: a parse the CL never sees the cost of.
+    void set_payload_sax(bool on) noexcept { payload_sax_ = on; }
 
     //! The blocks kept for a forkchoiceUpdated (side_chain.hpp), and their bounds. The bounds are for tests and for a
     //! node with little memory; the defaults hold some 128 blocks.
@@ -284,6 +296,9 @@ class EngineApi {
     std::mutex mu_;
     uint64_t valid_{0}, invalid_{0}, syncing_{0}, shallow_reorgs_{0};
     std::atomic<uint64_t> accepted_{0};
+    //! --payload-sax (set_payload_sax), and the requests its fast parse took.
+    bool payload_sax_{false};
+    std::atomic<uint64_t> sax_fast_{0};
     //! Blocks that are not on the canonical chain (side_chain.hpp). Its own lock: a payload is kept while mu_ is held
     //! elsewhere (a range apply), and mu_ is taken before it, never after.
     SideChains side_;

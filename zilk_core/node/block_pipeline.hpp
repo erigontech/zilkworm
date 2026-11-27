@@ -29,6 +29,7 @@
 #include <zilk_core/node/cache_persist.hpp>
 #include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/node/flat_cache.hpp>
+#include <zilk_core/node/front_pass.hpp>
 #include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/txpool.hpp>
 #include <zilk_core/node/host_db.hpp>
@@ -146,6 +147,15 @@ class BlockPipeline {
         //! valid is speculated, and no thread is given more transactions than
         //! the block's gas limit could hold (SpecLimits, spec_pass.hpp).
         unsigned prewarm_threads{16};
+        //! --front-overlap: the per-transaction front work of an engine_newPayload
+        //! (RLP decode, the raw-byte transaction hash, sender recovery) runs on a
+        //! pool of its own while the engine thread goes on to the withdrawals, the
+        //! transactions root, the header hash, the engine lock and the ancestors;
+        //! execute() joins the pass where the senders used to be recovered, so
+        //! speculation starts as soon as they are in. Nothing the payload answers
+        //! changes: every side effect stays gated on the blockHash check, which the
+        //! engine thread still makes itself, and the results are the same bytes.
+        bool front_overlap{false};
         //! The trie-path prefetch after the speculative pass walks only the paths the shared warming did not walk
         //! (--prefetch-skip-warmed): it re-walked ~3,000 of ~3,600 per block, every one a node-cache hit. Only when the
         //! warming drained every path it was given; otherwise the whole list, as before. Warming only: no answer changes.
@@ -358,7 +368,21 @@ class BlockPipeline {
     //! only. Never throws: anything escaping execution becomes
     //! kInternalError with the transaction rolled back, because a thrown
     //! exception must not take the node down.
-    Outcome execute(Block&& block);
+    //! With --front-overlap, `front` is the pass engine_newPayload dispatched at
+    //! arrival: execute() joins it where the senders used to be recovered (its
+    //! transactions move into the block there), and its header check runs on the
+    //! front pool beside the senders. Null (or an empty pass): everything
+    //! happens here, as it always did.
+    Outcome execute(Block&& block, FrontPass* front = nullptr);
+
+    //! --front-overlap: hand one payload's decoded transaction bytes to the
+    //! front pool. Returns a pass the engine thread waits on where it needs the
+    //! results; empty (and nothing started, and *raw_txs untouched) when the
+    //! flag is off. One at a time: a second dispatch queues behind the first
+    //! on the driver's gate, in the background, not on the calling thread --
+    //! except when the driver thread cannot be created: then the pass runs
+    //! inline and may wait on that gate behind a previous pass.
+    FrontPass front_begin(std::vector<silkworm::Bytes>* raw_txs);
 
     struct HeadInfo {
         uint64_t number{0};
@@ -598,6 +622,15 @@ class BlockPipeline {
     //! prefetch), kept across blocks.
     std::unique_ptr<ThreadPool> pool_threads_;
     std::thread prewarm_launcher_;
+    //! --front-overlap: the workers the front pass runs on, and the gate that
+    //! keeps one pass on them at a time. A second dispatch's driver queues on
+    //! the gate in the background; the pool runs one batch at a time, and the
+    //! passes are the only thing that runs here. Kept apart from pool_threads_
+    //! so that a pass dispatched beside another request's execute() -- its
+    //! launcher holds a batch of that pool -- can run all the same.
+    std::unique_ptr<ThreadPool> front_pool_;
+    std::mutex front_gate_mu_;
+    void front_run_(FrontPass::State& st);
     //! The threads of the re-speculation (Config::respec_threads; null when it is off), and the thread that drives them
     //! for a block, which the engine thread starts and joins, as it does the speculative workers' launcher: the
     //! pool runs one batch at a time and the engine thread must not be the one to wait for it.
