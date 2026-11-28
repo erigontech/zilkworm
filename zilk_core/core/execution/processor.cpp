@@ -273,6 +273,9 @@ bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& 
 
 evmone::state::StateDiff ExecutionProcessor::rebased_diff(const TxCapture& cap) const noexcept {
     evmone::state::StateDiff d = cap.diff;
+    // The capture ran on a speculative worker's state, and its account handles (zilkworm's StateView::Account::handle)
+    // are that state's records: the state the rebased diff is applied to looks up its own (DirectState::apply_state_diff).
+    for (auto& m : d.modified_accounts) m.view_handle = nullptr;
     // What the speculative execution saw first for each modified account, found
     // in one pass over its reads instead of one pass per account.
     const DiffIndex modified{d.modified_accounts};
