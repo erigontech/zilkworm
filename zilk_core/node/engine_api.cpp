@@ -125,7 +125,7 @@ namespace {
         //! The payload's string fields, in the order payload_to_block reads
         //! them; absent means the key was absent, which is what the DOM would
         //! have said too.
-        std::optional<std::string> f[15];
+        std::optional<std::string> f[17];
         std::vector<std::string> txs;
         bool have_txs{false};
         std::vector<std::array<std::optional<std::string>, 4>> wds;  // index, validatorIndex, address, amount
@@ -162,11 +162,14 @@ namespace {
         }
 
         static std::optional<int> payload_field(const std::string& k) {
-            static const std::array<std::pair<std::string_view, int>, 15> names{{
+            // 15/16 are Amsterdam's payload additions (ExecutionPayloadV4):
+            // both string-valued, both read by payload_to_block.
+            static const std::array<std::pair<std::string_view, int>, 17> names{{
                 {"parentHash", 0}, {"stateRoot", 1}, {"receiptsRoot", 2}, {"prevRandao", 3},
                 {"blockNumber", 4}, {"gasLimit", 5}, {"gasUsed", 6}, {"timestamp", 7},
                 {"feeRecipient", 8}, {"logsBloom", 9}, {"extraData", 10}, {"baseFeePerGas", 11},
-                {"blobGasUsed", 12}, {"excessBlobGas", 13}, {"blockHash", 14}}};
+                {"blobGasUsed", 12}, {"excessBlobGas", 13}, {"blockHash", 14},
+                {"slotNumber", 15}, {"blockAccessList", 16}}};
             for (const auto& [name, id] : names) {
                 if (k == name) return id;
             }
@@ -217,9 +220,10 @@ namespace {
                     if (top_key == "method") {
                         if (!method.empty()) return give_up();  // a repeat: the DOM keeps the last, this is not worth the state
                         method = std::move(val);
-                        // Only the two methods this reads make the fast path
+                        // Only the methods this reads make the fast path
                         // worth anything; anything else re-parses whole.
-                        if (method != "engine_newPayloadV3" && method != "engine_newPayloadV4") return give_up();
+                        if (method != "engine_newPayloadV3" && method != "engine_newPayloadV4" &&
+                            method != "engine_newPayloadV5") return give_up();
                         return true;
                     }
                     if (top_key == "id") {
@@ -741,6 +745,25 @@ Result<Block> payload_to_block(const json& p,
         if (!v) return std::unexpected(Error::kBadSnapshot);
         h.excess_blob_gas = *v;
     }
+
+    // Amsterdam (ExecutionPayloadV4, engine/amsterdam.md): the payload carries
+    // the block access list bytes (EIP-7928) and the slot number (EIP-7843).
+    // block_access_list_hash is the keccak of the bytes the payload brought --
+    // the EIP's step 1 -- so the blockHash verdict below commits to exactly
+    // what the CL sent, and the executed block's own rebuilt BAL is judged
+    // against it by the processor (EVMC_AMSTERDAM's tail check). Both fields
+    // stay absent for the earlier versions: their headers have neither.
+    if (p.contains("slotNumber")) {
+        auto v = hex_u64(p["slotNumber"]);
+        if (!v) return std::unexpected(Error::kBadSnapshot);
+        h.slot_number = *v;
+    }
+    if (p.contains("blockAccessList")) {
+        auto b = hex_data(p["blockAccessList"]);
+        if (!b) return std::unexpected(Error::kBadSnapshot);
+        h.block_access_list_hash = std::bit_cast<evmc::bytes32>(silkworm::keccak256(*b));
+    }
+
     h.parent_beacon_block_root = parent_beacon_block_root;
     h.requests_hash = requests_hash;
 
@@ -1507,7 +1530,8 @@ std::string EngineApi::handle(std::string_view body) {
             // historical /eth/v2/beacon/blocks/{slot} request failed with a 500
             // instead of returning a block. A capability list is a promise.
             json caps = json::array({"engine_newPayloadV3", "engine_newPayloadV4",
-                                     "engine_forkchoiceUpdatedV3",
+                                     "engine_newPayloadV5",
+                                     "engine_forkchoiceUpdatedV3", "engine_forkchoiceUpdatedV4",
                                      "engine_getPayloadBodiesByHashV1",
                                      "engine_getPayloadBodiesByRangeV1"});
             // getBlobs is a promise we can keep only when a passthrough target is
@@ -1662,17 +1686,20 @@ std::string EngineApi::handle(std::string_view body) {
         // forks and a node that cannot answer what it can execute is the less
         // honest answer.
         if (m == "engine_newPayloadV1" || m == "engine_newPayloadV2" ||
-            m == "engine_newPayloadV3" || m == "engine_newPayloadV4") {
+            m == "engine_newPayloadV3" || m == "engine_newPayloadV4" ||
+            m == "engine_newPayloadV5") {
             if (!params.is_array() || params.empty()) {
                 return rpc_error(id, -32602, "invalid params");
             }
             const int version = m.back() - '0';
             // The parameters the version defines: V1/V2 take the payload alone,
             // V3 adds the expected blob versioned hashes and the parent beacon
-            // block root, V4 the execution request list (execution-apis
-            // cancun/prague.md; "any field having null value MUST be considered
-            // as not provided"). A missing one is invalid params before any
-            // fork or payload question is asked.
+            // block root, V4 the execution request list, V5 the Amsterdam
+            // payload structure (the same four parameters; the new fields ride
+            // inside the payload) (execution-apis cancun/prague/amsterdam.md;
+            // "any field having null value MUST be considered as not provided").
+            // A missing one is invalid params before any fork or payload
+            // question is asked.
             const size_t need = version >= 4 ? 4 : version >= 3 ? 3 : 1;
             if (params.size() < need) {
                 return rpc_error(id, -32602, "invalid params");
@@ -1740,7 +1767,8 @@ std::string EngineApi::handle(std::string_view body) {
             // fork when the payload's timestamp is outside it). V1 predates the
             // rule -- paris.md binds it by structure alone -- and V2's upper
             // bound is cancun.md's update of the earlier methods; V3 is
-            // Cancun-only once prague.md moves it on, and V4 is Prague and
+            // Cancun-only once prague.md moves it on; V4 is Prague through
+            // Osaka (amsterdam.md moves it on again), and V5 is Amsterdam and
             // later. The payload's own fork decides, from its timestamp; a
             // timestamp that does not parse is left to the decode below, which
             // answers the malformed-payload INVALID for it.
@@ -1759,7 +1787,9 @@ std::string EngineApi::handle(std::string_view body) {
                                                        ? rev < EVMC_CANCUN
                                                        : version == 3
                                                              ? rev >= EVMC_CANCUN && rev < EVMC_PRAGUE
-                                                             : rev >= EVMC_PRAGUE;
+                                                             : version == 4
+                                                                   ? rev >= EVMC_PRAGUE && rev < EVMC_AMSTERDAM
+                                                                   : rev >= EVMC_AMSTERDAM;
                         if (!fork_ok) return rpc_error(id, -38005, "Unsupported fork");
                     }
                 }
@@ -1820,7 +1850,14 @@ std::string EngineApi::handle(std::string_view body) {
                 (rev < EVMC_CANCUN && (bh.blob_gas_used || bh.excess_blob_gas || pbbr)) ||
                 (rev >= EVMC_CANCUN && (!bh.blob_gas_used || !bh.excess_blob_gas || !pbbr)) ||
                 (rev < EVMC_PRAGUE && bh.requests_hash) ||
-                (rev >= EVMC_PRAGUE && !bh.requests_hash);
+                (rev >= EVMC_PRAGUE && !bh.requests_hash) ||
+                // Amsterdam's payload structure adds slotNumber and
+                // blockAccessList (engine/amsterdam.md); V5's missing
+                // blockAccessList is the spec's -32602, and both are absent
+                // before the fork (the headers of earlier versions carry
+                // neither field).
+                (rev >= EVMC_AMSTERDAM && (!bh.slot_number || !bh.block_access_list_hash)) ||
+                (rev < EVMC_AMSTERDAM && (bh.slot_number || bh.block_access_list_hash));
             if (fork_fields_bad) {
                 front.cancel();
                 return rpc_error(id, -32602, "invalid params");
@@ -2267,9 +2304,18 @@ std::string EngineApi::handle(std::string_view body) {
         }
 
         if (m == "engine_forkchoiceUpdatedV1" || m == "engine_forkchoiceUpdatedV2" ||
-            m == "engine_forkchoiceUpdatedV3") {
+            m == "engine_forkchoiceUpdatedV3" || m == "engine_forkchoiceUpdatedV4") {
             if (!params.is_array() || params.empty() || !params[0].is_object()) {
                 return rpc_error(id, -32602, "invalid params");
+            }
+            // Amsterdam's third parameter (engine/amsterdam.md): custodyColumns,
+            // null when the CL does not provide custody services, else a 16-byte
+            // bitarray over the blob cell indices. A validating node adopts no
+            // custody set (it samples nothing), but a malformed one is a bad
+            // request before any fork-choice question is asked.
+            if (params.size() >= 3 && !params[2].is_null()) {
+                auto c = params[2].is_string() ? hex_data(params[2]) : std::nullopt;
+                if (!c || c->size() != 16) return rpc_error(id, -32602, "invalid params");
             }
             const auto& fcs = params[0];
             auto head_hash = fcs.contains("headBlockHash") ? hex_hash(fcs["headBlockHash"])
@@ -2350,6 +2396,8 @@ std::string EngineApi::handle(std::string_view body) {
         put("blobGasUsed", sax.f[12]);
         put("excessBlobGas", sax.f[13]);
         put("blockHash", sax.f[14]);
+        put("slotNumber", sax.f[15]);
+        put("blockAccessList", sax.f[16]);
         if (sax.have_txs) {
             json arr = json::array();
             for (auto& t : sax.txs) arr.push_back(std::move(t));

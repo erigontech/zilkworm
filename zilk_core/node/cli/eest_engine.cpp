@@ -24,7 +24,7 @@
 // (src/pytest_plugins/consume/simulators/simulator_logic/test_via_engine.py).
 // Fixtures a node that advertises only these directives cannot receive are
 // skipped, not failed: a subtest whose network is not one of ours, and any
-// engine directive version outside 1..4 (payload) or 1..3 (forkchoice) is
+// engine directive version outside 1..5 (payload) or 1..4 (forkchoice) is
 // skipped with the reason on its line.
 //
 // Exit codes, for ctest (SKIP_RETURN_CODE 2): 0 all subtests passed (skips
@@ -338,6 +338,11 @@ std::optional<silkworm::BlockHeader> parse_genesis_header(const json& g) {
     if (g.contains("parentBeaconBlockRoot"))
         h.parent_beacon_block_root = hex_hash(g["parentBeaconBlockRoot"].get<std::string>());
     if (g.contains("requestsHash")) h.requests_hash = hex_hash(g["requestsHash"].get<std::string>());
+    // Amsterdam (EIP-7928/7843): the genesis header carries both fields; a
+    // genesis without them is a pre-Amsterdam header and its hash check says so.
+    if (g.contains("blockAccessListHash"))
+        h.block_access_list_hash = hex_hash(g["blockAccessListHash"].get<std::string>());
+    if (g.contains("slotNumber")) h.slot_number = hex_u64(g["slotNumber"].get<std::string>());
     return h;
 }
 
@@ -516,7 +521,7 @@ SubResult run_subtest([[maybe_unused]] const std::string& name, const json& test
         const auto& np = nps[np_i];
         const int np_v = json_int(np["newPayloadVersion"], 3);
         const int fcu_v = json_int(np["forkchoiceUpdatedVersion"], 3);
-        if (np_v < 1 || np_v > 4 || fcu_v < 1 || fcu_v > 3)
+        if (np_v < 1 || np_v > 5 || fcu_v < 1 || fcu_v > 4)
             return {Sub::kSkip, "engine directive version " + std::to_string(np_v) + "/" +
                                     std::to_string(fcu_v)};
 
