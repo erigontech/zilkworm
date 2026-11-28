@@ -449,7 +449,8 @@ void usage() {
         "                         flat_cache line count them. Measured\n"
         "                         2026-11-27: +3.4 ms per payload median with\n"
         "                         s3fifo and owner-cap 20; off stays the\n"
-        "                         default\n"
+        "                         default. On turns the default --root-writes-only\n"
+        "                         off (it collects the write set after the reply)\n"
         "  --cache-targeted-unwind <on|off>\n"
         "                         an unwind or a reorg brings the keys the rolled-\n"
         "                         back blocks' undo records name back to what the\n"
@@ -497,7 +498,9 @@ void usage() {
         "                         before, so a stale flat row that changes no written\n"
         "                         value is caught late (logged as root_writes_only_late,\n"
         "                         and rwo_root_bad on the next VALID line) instead of\n"
-        "                         forcing a re-run. off (the default); needs\n"
+        "                         forcing a re-run. on (the default; off with\n"
+        "                         --cache-write-through, --sync-commit or\n"
+        "                         --witness-defer off); needs\n"
         "                         --witness-defer on (rwo, rwo_nodes_before,\n"
         "                         rwo_late_us, rwo_nodes_after, rwo_wit_nodes,\n"
         "                         rwo_root_bad, rwo_ws_us, rwo_undo_us, rwo_body_us on\n"
@@ -613,7 +616,7 @@ void usage() {
         "                         (speculation's header check runs beside them).\n"
         "                         The answers are the same bytes either way: every\n"
         "                         side effect stays behind the blockHash check\n"
-        "                         (default off)\n"
+        "                         (default on)\n"
         "  --payload-sax <on|off>\n"
         "                         parse an engine_newPayload body in one pass,\n"
         "                         taking only what the branch reads, instead of\n"
@@ -628,7 +631,8 @@ void usage() {
         "                         is a request worker, which stays pinned, and the\n"
         "                         txpool's pre-execution is not kept off the CPU: it is\n"
         "                         not the engine's alone\n"
-        "  --reuse-per-field      compare a field only where the transaction\n"
+        "  --reuse-per-field [on|off]\n"
+        "                         compare a field only where the transaction\n"
         "                         observed it. EIP-7702 authorizations\n"
         "                         no longer make every field of every account exact\n"
         "                         (their nonces still are: an authorization applies\n"
@@ -636,7 +640,8 @@ void usage() {
         "                         balance is its validation threshold (gas_limit *\n"
         "                         max fee + value, + the blob fees) instead of a read.\n"
         "                         What the code read exactly (BALANCE, SELFBALANCE,\n"
-        "                         a SELFDESTRUCT's recipient) is still exact\n"
+        "                         a SELFDESTRUCT's recipient) is still exact. on (the\n"
+        "                         default; bare --reuse-per-field = on)\n"
         "  --shared-code-cache    one code-analysis cache for every EVM, across\n"
         "                         blocks and threads (default: per block)\n"
         "  --reuse-speculation <off|shadow|on>\n"
@@ -667,7 +672,10 @@ void usage() {
         "                         senders the pool stamped already hash or skip scalar)\n"
         "                         instead of one scalar sender() call per claimed\n"
         "                         transaction. Not measured at block level (default\n"
-        "                         off; off is the per-transaction claiming)\n"
+        "                         off; off is the per-transaction claiming). With\n"
+        "                         --front-overlap on (the default) a newPayload's\n"
+        "                         senders come from the front pass, so on turns the\n"
+        "                         default --front-overlap off\n"
         "  --coalesce-meter <on|off>\n"
         "                         meter, for every block that lands, how many of its\n"
         "                         trie-node, account and slot row writes the 8 and the 32\n"
@@ -714,9 +722,9 @@ void usage() {
         "Flags not listed with a default keep their old one: --engine-cpu\n"
         "(machine-specific), --cache-persist (a path), --shared-code-cache,\n"
         "--coalesce-meter (owner decision pending), --prefetch-skip-warmed (pending\n"
-        "measurement), the experiments (--reuse-per-field, --respec-early,\n"
-        "--root-writes-only) and the store-layout flags (--retention, --extent-dir,\n"
-        "--stub-storage-leaves, --no-hash-nodes, --verify-stub-reads).\n"
+        "measurement), the experiment --respec-early and the store-layout flags\n"
+        "(--retention, --extent-dir, --stub-storage-leaves, --no-hash-nodes,\n"
+        "--verify-stub-reads).\n"
         "\n"
         "No TLS. The Engine API is expected on loopback; put a terminator in\n"
         "front of it if it must not be.\n");
@@ -777,7 +785,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool parallel_account_fold = true;  // --parallel-account-fold: the node's default on (Config's is off)
     bool witness_defer = true;          // --witness-defer: the witness built after VALID, on the commit thread
     bool witness_defer_given = false;
-    bool root_writes_only = false;      // --root-writes-only: the pre-reply fold on the written keys' paths only
+    bool root_writes_only = true;       // --root-writes-only: the pre-reply fold on the written keys' paths only
+    bool root_writes_only_given = false;
     size_t flat_cache_mb = 8192;
     bool flat_cache_mb_given = false;
     bool cache_write_through = false;        // --cache-write-through: rows and nodes in at VALID, not at the commit
@@ -794,9 +803,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     unsigned spec_race_wait_us = 2000;  // --spec-race-wait-us: its wait for one capture that is being made
     uint64_t spec_race_reexec_max_gas = 500000;  // --spec-race-reexec-max-gas: queued from this gas limit up are waited for
     bool spec_race_reexec_max_gas_given = false;
-    bool front_overlap = false;         // --front-overlap: the payload's decode, hash and senders beside the engine thread
+    bool front_overlap = true;          // --front-overlap: the payload's decode, hash and senders beside the engine thread
+    bool front_overlap_given = false;
     bool payload_sax = false;           // --payload-sax: the newPayload body parsed in one pass (default off)
-    bool reuse_per_field = false;
+    bool reuse_per_field = true;        // --reuse-per-field: compare a field only where the transaction observed it
     int engine_cpu = -1;
     unsigned pool_prewarm_threads = 16;
     // mdbx defaults. --mdbx-lifo and a small --mdbx-augment-limit were the
@@ -892,6 +902,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else { std::fprintf(stderr, "--witness-defer: on or off\n"); return 2; }
         }
         else if (a == "--root-writes-only") {
+            root_writes_only_given = true;
             const std::string v = next("--root-writes-only");
             if (v == "off") root_writes_only = false;
             else if (v == "on") root_writes_only = true;
@@ -1030,6 +1041,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--spec-race-wait-us") { if (!num("--spec-race-wait-us", spec_race_wait_us, 0, 1000000)) return 2; }
         else if (a == "--front-overlap") {
+            front_overlap_given = true;
             const std::string v = next("--front-overlap");
             if (v == "on") front_overlap = true;
             else if (v == "off") front_overlap = false;
@@ -1045,7 +1057,16 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!num("--spec-race-reexec-max-gas", spec_race_reexec_max_gas, 0, kAnyValue)) return 2;
             spec_race_reexec_max_gas_given = true;
         }
-        else if (a == "--reuse-per-field") reuse_per_field = true;
+        else if (a == "--reuse-per-field") {
+            // Bare = on, the switch production ran; an on|off value rides when
+            // given, so the default can be turned off (--reuse-per-field off).
+            if (i + 1 < argc && (std::string_view{argv[i + 1]} == "on" || std::string_view{argv[i + 1]} == "off")) {
+                reuse_per_field = std::string_view{argv[i + 1]} == "on";
+                ++i;
+            } else {
+                reuse_per_field = true;
+            }
+        }
         else if (a == "--engine-cpu") {
             unsigned n = 0;
             if (!num("--engine-cpu", n, 0, kMaxCpu)) return 2;
@@ -1198,7 +1219,14 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         warn("--cache-write-through has no effect without --node-cache-mb or --flat-cache-mb, "
              "the caches it writes into");
     }
-    if (cache_write_through && root_writes_only && witness_defer) {
+    // Where --root-writes-only can act at all: a deferred witness, blocks that commit (no-commit mode batches every one).
+    const bool rwo_live = witness_defer && emit_witness && catchup_commit_batch != 0;
+    if (cache_write_through && root_writes_only && rwo_live && !root_writes_only_given) {
+        warn("--cache-write-through needs the write set before the reply, which the default --root-writes-only on "
+             "collects after it: --root-writes-only off for this run");
+        root_writes_only = false;
+    }
+    if (cache_write_through && root_writes_only && rwo_live) {
         std::fprintf(stderr, "--cache-write-through has nothing to write with --root-writes-only on: "
                              "the block's write set is collected on the commit thread, after the reply "
                              "the write-through rides\n");
@@ -1270,7 +1298,36 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if (witness_defer && witness_defer_given && !emit_witness)
         warn("--witness-defer has no effect with --no-witness");
-    if (root_writes_only && !witness_defer) warn("--root-writes-only has no effect without --witness-defer on");
+    if (root_writes_only && rwo_live && sync_commit) {
+        // No commit thread: the work meant for after the reply (the full fold again) runs before it.
+        if (!root_writes_only_given) {
+            warn("--root-writes-only on pays only with the background commit, which --sync-commit turns off: "
+                 "off for this run");
+            root_writes_only = false;
+        } else {
+            warn("--root-writes-only with --sync-commit folds twice before the reply (the writes-only fold, then "
+                 "the full one): slower than off");
+        }
+    }
+    if (sender_batch_hash && front_overlap) {
+        // The front pass recovers a newPayload's senders; the batch hash applies only where it does not.
+        if (!front_overlap_given) {
+            warn("--sender-batch-hash on applies to the pool's sender pass, which the default --front-overlap on "
+                 "replaces for newPayload blocks: --front-overlap off for this run");
+            front_overlap = false;
+        } else {
+            warn("--sender-batch-hash on with --front-overlap on applies only to catch-up blocks and re-runs: "
+                 "a newPayload's senders come from the front pass");
+        }
+    }
+    if (root_writes_only && !witness_defer && emit_witness && catchup_commit_batch != 0) {
+        if (!root_writes_only_given) {  // the default rides the deferred witness; this run builds it before the reply
+            warn("--root-writes-only on rides the deferred witness, which --witness-defer off turns off: off for this run");
+            root_writes_only = false;
+        } else {
+            warn("--root-writes-only has no effect without --witness-defer on");
+        }
+    }
     if (catchup_commit_batch == 0) {
         // The point of the mode is a store nothing touches. A range apply or a
         // per-block catch-up would write it behind the pipeline's back -- the
