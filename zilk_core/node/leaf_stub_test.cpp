@@ -73,7 +73,7 @@ Bytes leaf_rlp(const evmc::bytes32& hashed_key, size_t depth, ByteView value) {
     l.path.len = static_cast<uint8_t>(64 - depth);
     std::memcpy(l.path.nib.data(), nibs.nib.data() + depth, 64 - depth);
     l.value = value;
-    return ::zilkworm::encode_leaf(l);
+    return Bytes{::zilkworm::encode_leaf(l)};  // a view of the encoder's buffer
 }
 
 Bytes account_leaf(const evmc::address& a, const AccountRow& row, size_t depth) {

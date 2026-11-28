@@ -747,7 +747,7 @@ bool run_account_fold(DirectState& state, NodeSink* sink, const ParallelFolds& c
         b.mask = static_cast<uint16_t>(b.mask | (1u << i));
     }
     // The encoder keeps its result in a buffer of its own that the next encode overwrites.
-    const Bytes encoded = ::zilkworm::encode_branch(b);
+    const Bytes encoded{::zilkworm::encode_branch(b)};  // the encoder returns a view of its own buffer
     out.root = ::zilkworm::keccak_bytes(encoded);
     // Nothing of the parts has been written anywhere yet. If their root is not the one the block names, none of it will
     // be: the serial fold runs, and decides (a block that is going to be INVALID, or a split that is wrong).
