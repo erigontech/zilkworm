@@ -254,9 +254,12 @@ class DirectState : public BlockState {
     FlatHashMap<evmc::bytes32, BlockHeader> headers_;
     // Set once a block has asked for the hash of an ancestor its headers do not lead to, see get_block_hash().
     mutable bool ancestor_missing_{false};
+#ifdef HOST_EXEC
     // The number of the last block whose hash a legal BLOCKHASH read missed (0 none): the miss the
-    // pipeline names in its blockhash_window_miss line.
+    // pipeline names in its blockhash_window_miss line. Host-only: only the node's pipeline reads it,
+    // and the guest flags the miss with the bool above.
     mutable BlockNum ancestor_missing_number_{0};
+#endif
     // get_block_hash()'s walk so far, for the header of number ancestors_number_ and parent hash
     // ancestors_[0]: ancestors_[d] is the hash of block number - 1 - d. ancestors_end_ is set once the
     // headers held do not lead past the last. insert_header() drops it.
@@ -278,7 +281,13 @@ class DirectState : public BlockState {
     // 1k more BigInt calls and 30-40k more cycles a block on nearly every mainnet block (504 bytes against
     // 512 or 528). A member added here should keep the size a multiple of 16 (the static_assert after the
     // class checks it), or be measured. The two flags above take 2 of its 8 bytes.
+#ifdef HOST_EXEC
     [[maybe_unused]] uint8_t ancestors_pad_[6]{};
+#else
+    // The guest has no ancestor_missing_number_ (HOST_EXEC above): 8 bytes more keep the rv32 total a
+    // multiple of 16, which the static_assert after the class checks.
+    [[maybe_unused]] uint8_t ancestors_pad_[14]{};
+#endif
 
 #ifdef HOST_EXEC
     // Host-execution backing. Null in the guest, and null on any host path that
@@ -390,9 +399,11 @@ class DirectState : public BlockState {
     /// `header` back to block n + 1.
     evmc::bytes32 get_block_hash(const BlockHeader& header, BlockNum n) const noexcept;
     bool ancestor_missing() const noexcept { return ancestor_missing_; }
+#ifdef HOST_EXEC
     /// The number of the last block whose hash a legal BLOCKHASH read missed (0 none): what the
     /// pipeline's blockhash_window_miss line names, beside the block it executes.
     BlockNum ancestor_missing_number() const noexcept { return ancestor_missing_number_; }
+#endif
     /// get_block_hash() also requires the header of block n itself, as stateless validation derives
     /// BLOCKHASH from the witness headers; a missing one sets ancestor_missing().
     void require_block_hash_headers(bool on) noexcept { require_block_hash_headers_ = on; }
@@ -402,7 +413,9 @@ class DirectState : public BlockState {
     void reset_witness_incomplete() noexcept {
         witness_incomplete_ = false;
         ancestor_missing_ = false;
+#ifdef HOST_EXEC
         ancestor_missing_number_ = 0;
+#endif
     }
     [[gnu::always_inline]] inline bool has_storage(const evmc::address& addr) const noexcept {
         // Materializing, and overlay-aware: a detached account must not report

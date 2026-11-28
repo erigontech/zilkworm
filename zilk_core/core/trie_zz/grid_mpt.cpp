@@ -613,7 +613,9 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
 template <bool DeletionEnabled, class StateT>
 void GridMPT<DeletionEnabled, StateT>::init_from_root(bytes32 previous_root_hash, unsigned first_slot) {
     root_unfolded_ = false;
+#ifdef HOST_EXEC
     root_row_bound_ = false;
+#endif
     if (previous_root_hash != kEmptyRoot) {
 #ifdef HOST_EXEC
         // A host store: no keccak-prefix snapshot, its nodes come from the DB unhashed. A witness: the guest's

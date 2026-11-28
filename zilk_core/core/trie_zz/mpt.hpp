@@ -470,8 +470,11 @@ class GridMPT {
     // and a host store's row at the root's own position (the empty path) held it, the read a position read
     // whose fingerprint matched (init_from_root). A root the host read from the hash-keyed table -- the
     // position absent or stale -- does not sit there, and only a put repairs the position: the
-    // unchanged-root shortcut in calc_root_impl must not skip it.
+    // unchanged-root shortcut in calc_root_impl must not skip it. Host-only: the shortcut's check and
+    // every setter are, and the guest's read-only calc_root takes the no-sink paths below.
+#ifdef HOST_EXEC
     bool root_row_bound_{false};
+#endif
     // Set by the constructor and reset(): prev_root_ is looked up and unfolded by calc_root_impl(), which knows
     // the first slot of the root its updates change, so that the lookup saves the right keccak state of the root.
     bool root_pending_{false};
@@ -582,8 +585,8 @@ class GridMPT {
         failed_ = false;
 #ifdef HOST_EXEC
         path_stats_ = PathStats{};
-#endif
         root_row_bound_ = false;
+#endif
         prev_root_ = new_prev_root;
         grid_.clear();                  
         embedded_rlp_copies_.clear();   // keeps capacity
