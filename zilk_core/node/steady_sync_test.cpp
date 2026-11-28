@@ -209,7 +209,7 @@ TEST_CASE("a steady point every 64 committed blocks: the durable head stays with
         CHECK(weak.txnid > steady.txnid);  // the last commits are weak by design
         const Meta steady_meta = meta_at(copy, steady.page);
         CHECK(steady_meta.head == N);
-        CHECK(steady_meta.head + N >= head_now);
+        CHECK((steady_meta.head + N >= head_now));
     }
 }
 
@@ -333,7 +333,7 @@ TEST_CASE("kill -9 over a 200-block run: the reopened store is consistent, at mo
             continue;
         }
         const Meta steady_meta = meta_at(copy, steady.page);
-        CHECK(steady_meta.head + N >= weak_meta.head);
+        CHECK((steady_meta.head + N >= weak_meta.head));
         // The reopened store is consistent at that head: the root row
         // matches the header (verify_head_root hashes the row in full).
         {
