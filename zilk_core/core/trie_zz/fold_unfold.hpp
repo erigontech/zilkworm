@@ -817,11 +817,21 @@ inline UnfoldResult GridMPT<DeletionEnabled, StateT>::unfold_slot(unsigned slot)
         std::memcpy(ck, hs, 32);
 #endif
 #ifdef HOST_EXEC
-        check_path_(depth_);
-        const uint8_t slot_nib = static_cast<uint8_t>(slot);
-        bytes32 child_hash;
-        std::memcpy(child_hash.bytes, ck, 32);
-        auto rlp_opt = fetch_child_(child_hash, depth_, &slot_nib, 1);
+        std::optional<ByteView> rlp_opt;
+        if (host_store_()) {
+            check_path_(depth_);
+            const uint8_t slot_nib = static_cast<uint8_t>(slot);
+            bytes32 child_hash;
+            std::memcpy(child_hash.bytes, ck, 32);
+            rlp_opt = fetch_child_(child_hash, depth_, &slot_nib, 1);
+        } else {
+            // A witness: the guest's lookup below, snapshot request and all.
+            rlp_opt = state_->find_node_rlp(ck, [this]() noexcept {
+                return kprefix::SnapRequest{snap_ && search_nib_cursor_ < 63 ? search_nibbles_[search_nib_cursor_ + 1]
+                                                                             : kprefix::kNoSlot,
+                                            grid_.size() & (kprefix::kRows - 1)};
+            });
+        }
 #else
         auto rlp_opt = state_->find_node_rlp(ck, [this]() noexcept {
             return kprefix::SnapRequest{snap_ && search_nib_cursor_ < 63 ? search_nibbles_[search_nib_cursor_ + 1]

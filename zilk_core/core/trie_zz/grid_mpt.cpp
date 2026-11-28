@@ -326,11 +326,15 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
                             rlp = ByteView{embedded_rlp_copies_.back().bytes, grid_line.ext.child_len};
                         } else {
 #ifdef HOST_EXEC
-                            check_path_(depth_);
-                            auto rlp_opt =
-                                fetch_child_(grid_line.ext.child, depth_,
-                                             grid_line.ext.path.nib.data(),
-                                             grid_line.ext.path.len);
+                            std::optional<ByteView> rlp_opt;
+                            if (host_store_()) {
+                                check_path_(depth_);
+                                rlp_opt = fetch_child_(grid_line.ext.child, depth_,
+                                                       grid_line.ext.path.nib.data(),
+                                                       grid_line.ext.path.len);
+                            } else {
+                                rlp_opt = state_->find_node_rlp(grid_line.ext.child);
+                            }
 #else
                             auto rlp_opt = state_->find_node_rlp(grid_line.ext.child);
 #endif
@@ -594,8 +598,12 @@ void GridMPT<DeletionEnabled, StateT>::init_from_root(bytes32 previous_root_hash
     root_unfolded_ = false;
     if (previous_root_hash != kEmptyRoot) {
 #ifdef HOST_EXEC
-        (void)first_slot;  // no keccak-prefix snapshot on the host: its nodes come from the DB, unhashed
-        auto rlp = fetch_child_(previous_root_hash, 0, nullptr, 0);
+        // A host store: no keccak-prefix snapshot, its nodes come from the DB unhashed. A witness: the guest's
+        // lookup, as below.
+        auto rlp = host_store_() ? fetch_child_(previous_root_hash, 0, nullptr, 0)
+                                 : state_->find_node_rlp(previous_root_hash, [first_slot]() noexcept {
+                                       return kprefix::SnapRequest{first_slot, 0};
+                                   });
 #else
         // Row 0: the grid is empty, and the root's line is grid_[0].
         auto rlp = state_->find_node_rlp(previous_root_hash,

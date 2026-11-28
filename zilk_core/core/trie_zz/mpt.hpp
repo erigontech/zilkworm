@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include <evmc/evmc.hpp>
@@ -635,6 +636,17 @@ class GridMPT {
     //! cannot disagree about what a node's position is.
     std::optional<ByteView> fetch_child_(const bytes32& child_hash, unsigned depth,
                                          const uint8_t* extra, unsigned extra_len) const;
+
+    //! Whether the nodes come from a host store (a DirectState over the DB, unit 17) rather than a witness. Only a
+    //! host store is read by position (fetch_child_); a witness, on a host build as on the guest, takes the guest's
+    //! lookup by hash, with the keccak-prefix snapshot request it makes (zilkworm's kprefix pool).
+    bool host_store_() const noexcept {
+        if constexpr (std::is_same_v<StateT, DirectState>) {
+            return state_->host_backed();
+        } else {
+            return false;
+        }
+    }
 
     //! Cross-check path_to(depth) against grid_[depth].consumed. Cheap
     //! (O(depth), ~9 steps) and called on every node read and fold.
