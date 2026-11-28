@@ -284,19 +284,27 @@ class CatchupBatch final : public HostDb::Overlay {
     //! thread is already asleep on its failure and is halted before it could
     //! look again -- see abandon_uncommitted), so nothing else can observe the
     //! error twice.
-    //! flush_due_ is deliberately NOT touched here: a trigger the previous
-    //! block's append armed must survive to the flush thread's wait, and
-    //! clearing it under this mutex raced that wait (the engine thread reaches
-    //! the next block's start before the woken thread gets the lock, the wait
-    //! then finds the predicate false and the catch-up never flushed until the
-    //! run's end). The failure paths clear it themselves (fail_,
-    //! abandon_uncommitted).
+    //! flush_due_ is cleared here ONLY when an error is taken: a take means an
+    //! abandon is about to run on this same thread, and a chunk committing in
+    //! between would land blocks the abandon is dropping -- and erase the
+    //! staged witnesses of blocks the database then holds. The window is
+    //! otherwise real: appends between the failure and the take may re-arm the
+    //! trigger (the flush thread cannot consume it while err_ stands -- its
+    //! wait requires no error), and the moment the take clears err_ the armed
+    //! trigger becomes consumable, in the microseconds between this unlock and
+    //! abandon_uncommitted's halt. A take WITHOUT an error -- every block's
+    //! start -- touches nothing: clearing the trigger there raced the flush
+    //! thread's cv wait (the engine reaches the next block's start before the
+    //! woken thread gets the lock, the wait then finds the predicate false and
+    //! the catch-up never flushed until the run's end), which is what the
+    //! trigger fix removed.
     std::optional<Error> take_error() {
         std::optional<Error> e;
         {
             std::lock_guard lk{mu_};
             e = std::move(err_);
             err_.reset();
+            if (e) flush_due_ = false;
         }
         if (e) abandon_uncommitted();
         return e;
