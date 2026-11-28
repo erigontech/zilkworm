@@ -2123,6 +2123,23 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if (catcher.joinable()) catcher.join();
     if (cl_catcher.joinable()) cl_catcher.join();
+    if (catchup_commit_batch != 0) {
+        // A clean stop lands the batch. The catchers are joined (the catch-up
+        // loop is over), the engine has stopped serving, and what the catch-up
+        // executed but the flush has not landed yet belongs in the database:
+        // the drop-what-is-pending contract is for a crash or a kill, not for
+        // the SIGTERM an operator (or docker stop) sent. The cache dumps'
+        // sync() used to be the only flush on this path, and only when
+        // --cache-persist was set -- a bare clean stop left every landed-but-
+        // unlanded block on the table. The drain runs at the flush thread's
+        // chunk pace; docker stop's grace (900 s on the rigs) covers a full
+        // cap of pending (4 GB drained in ~3 min on the slow bench drive).
+        if (auto r = pipe.flush_batch(); !r) {
+            std::printf("cl-catchup-commit: the pending batch did not land on stop (%s); the head is the "
+                        "database's and the catch-up re-executes the rest\n",
+                        to_string(r.error()));
+        }
+    }
     if (diff_saver) {
         diff_saver->stop();
         const auto ds = diff_saver->stats();

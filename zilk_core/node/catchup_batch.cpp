@@ -562,6 +562,29 @@ Result<void> CatchupBatch::flush_to_bound() {
     return {};
 }
 
+Result<void> CatchupBatch::flush_to_cap() {
+    if (!active() || never_commit()) return {};
+    {
+        std::lock_guard lk{mu_};
+        flush_due_ = true;
+    }
+    cv_.notify_all();
+    std::unique_lock lk{mu_};
+    // The predicate is the cap, not the queue: a chunk's pop moves its blocks
+    // out of pending but not into the database -- the count that a crash
+    // would lose drops only when the transaction commits, which is the
+    // notify this wait wakes on. The pause (test only) releases the wait:
+    // a held flush cannot answer a backpressure wait, and production never
+    // sets it.
+    cv_.wait(lk, [&] {
+        return stop_.load(std::memory_order_relaxed) || halted_.load(std::memory_order_relaxed) ||
+               paused_.load(std::memory_order_relaxed) || err_.has_value() ||
+               pending_.size() + inflight_.size() < lim_.max_blocks;
+    });
+    if (err_) return std::unexpected(*err_);
+    return {};
+}
+
 void CatchupBatch::flush_run_() {
     lower_io_priority();
     using clock = std::chrono::steady_clock;

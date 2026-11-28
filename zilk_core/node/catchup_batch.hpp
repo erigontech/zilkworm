@@ -233,6 +233,28 @@ class CatchupBatch final : public HostDb::Overlay {
         return pending_bytes() >= lim_.max_bytes;
     }
 
+    //! How many blocks the database does not hold yet: pending, plus a chunk
+    //! that is landing right now (out of pending between the drain's pop and
+    //! its transaction's commit -- catchup_batch.hpp inflight_). A crash
+    //! loses exactly this many blocks; the cap promises a bound on it.
+    size_t unlanded_blocks() const {
+        std::lock_guard lk{mu_};
+        return pending_.size() + inflight_.size();
+    }
+
+    //! The block cap as a cap, not only a trigger: in a committing batched
+    //! mode the catch-up may not run more than max_blocks ahead of the
+    //! database -- a crash replays at most max_blocks blocks, which is the
+    //! promise the cap makes (auto mode's is kAutoBatchBlocks). The append
+    //! trigger alone let the flush's lag carry pending past it. False in
+    //! no-commit mode (nothing can land; the byte bound is the caller's
+    //! refusal there) and on the per-block path. Engine thread only.
+    bool over_block_cap() const {
+        if (!active() || never_commit()) return false;
+        if (lim_.max_blocks <= 1) return false;
+        return unlanded_blocks() >= lim_.max_blocks;
+    }
+
     //! Auto memory mode: the pipeline re-derives the bound from the machine's
     //! live memory as the catch-up runs (memory_budget.hpp) and replaces it
     //! here, on the engine thread, before the block-start check. The engine
@@ -274,6 +296,20 @@ class CatchupBatch final : public HostDb::Overlay {
     //! a test holding the flush (paused_) also holds this wait -- the engine
     //! proceeds, since production never sets the pause.
     Result<void> flush_to_bound();
+
+    //! The block cap as backpressure, the count twin of flush_to_bound: arm
+    //! the flush and wait until fewer than max_blocks blocks are unlanded
+    //! (pending plus the chunk in flight) -- the cap promise (a crash replays
+    //! at most max_blocks) is then true at every block start, not only when
+    //! the flush happens to keep up. The flush thread notifies when a chunk
+    //! commits; a chunk's POP does not release this wait, because the popped
+    //! chunk is not in the database until its transaction commits. Errors:
+    //! the flush's failure while waiting. Never called in no-commit mode
+    //! (over_block_cap is false there: nothing can land, and the wait would
+    //! never end). Engine thread, between blocks; a test holding the flush
+    //! (paused_) also holds this wait -- the engine proceeds, since
+    //! production never sets the pause.
+    Result<void> flush_to_cap();
 
     //! The error of the flush that failed, once, and the abandoning that goes
     //! with it: pending, the overlay maps and the staged witnesses of

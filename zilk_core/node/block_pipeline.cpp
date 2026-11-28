@@ -819,6 +819,21 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 return out;
             }
         }
+        // The block cap as a cap (catchup_batch.hpp over_block_cap): the
+        // catch-up may not run more than max_blocks ahead of the database --
+        // that is the promise "a crash replays at most N blocks" makes, and
+        // the append trigger alone let the flush's lag carry pending past it.
+        // Proportionate like the bound: wait until the unlanded count is
+        // under the cap (a chunk's commit is what drops it), then go on.
+        if (batch_.over_block_cap()) {
+            if (auto r = batch_.flush_to_cap(); !r) {
+                batch_.abandon_uncommitted();
+                refresh_head();
+                out.status = Outcome::Status::kInternalError;
+                out.internal = r.error();
+                return out;
+            }
+        }
     } else {
         if (auto r = sync(); !r) {
             out.status = Outcome::Status::kInternalError;
