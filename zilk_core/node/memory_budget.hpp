@@ -81,6 +81,14 @@ inline constexpr uint32_t kAutoMemPressure = 100;
 //! catch-up can absorb, and a bound that cliffed would land the whole backlog
 //! at once.
 inline constexpr uint32_t kAutoMemPressureSamples = 2;
+//! Hysteresis of the bound's downward moves (MemoryBudget::bytes): a re-read
+//! lowers the budget only past this step. RSS wobbles by a few hundred MB run
+//! to run (an arena's peak, a scan's transient), and one chunk is ~250 MB of
+//! accounted overlay -- a bound that flapped under that would flap the flush.
+//! Moves up apply at once: memory that came back is memory the overlay may
+//! grow into (the trim after a reclaim hands it back, and this is what keeps
+//! the recovery from re-ratcheting the other way).
+inline constexpr size_t kAutoMemDownStep = 512ull << 20;
 //! Blocks between the auto mode's progress lines (block number, the overlay's
 //! accounted bytes, the budget, the machine's figures). One line per ~512
 //! blocks of catch-up: the measurement line, not per-block logging.

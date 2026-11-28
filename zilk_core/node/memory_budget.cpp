@@ -198,7 +198,15 @@ size_t MemoryBudget::bytes() {
         if (psi_strikes_ >= kAutoMemPressureSamples) {
             cached_budget_ = std::max(kAutoMemMin, cached_budget_ / 2);
         } else {
-            cached_budget_ = auto_mem_budget(s);
+            const size_t b = auto_mem_budget(s);
+            // Downward hysteresis (kAutoMemDownStep): a wobble of a few
+            // hundred MB of RSS must not move a bound that shapes ~250 MB
+            // flushes. Up applies at once -- after a reclaim the trim returns
+            // the overlay's pages, and the budget recovers instead of
+            // ratcheting on memory that no longer belongs to anything live.
+            if (!have_budget_ || b > cached_budget_ || cached_budget_ - b >= kAutoMemDownStep) {
+                cached_budget_ = b;
+            }
         }
         have_budget_ = true;
         last_read_ = now;

@@ -12,6 +12,9 @@
 #ifdef __linux__
 #include <sys/syscall.h>
 #endif
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -69,6 +72,21 @@ bool batch_trace() {
         return v != nullptr && *v != '\0' && !(v[0] == '0' && v[1] == '\0');
     }();
     return on;
+}
+
+//! Hand the allocator's retained pages back to the kernel. The maps' memory
+//! was freed, but glibc keeps it: RssAnon does not fall on its own -- the bench
+//! runs' rss logs (catchup/runs/*.rss.log) stay flat at ~10.4 GB through every
+//! drain and reclaim -- and the memory budget SUBTRACTS RssAnon, so without
+//! this the bound ratchets down across drain cycles and pins at the floor long
+//! after the overlay is gone. Runs on the husk thread, after the maps' memory
+//! actually went back to the allocator (the engine thread cannot trim what is
+//! still being freed). glibc only; other allocators return the pages
+//! themselves, and a budget wobbling inside its hysteresis is harmless there.
+void trim_free_pages() noexcept {
+#if defined(__GLIBC__)
+    (void)malloc_trim(0);
+#endif
 }
 
 }  // namespace
@@ -389,7 +407,15 @@ void CatchupBatch::clear_maps_() {
     nonempty_.store(false, std::memory_order_relaxed);
     if (!husks || held < 4096) return;  // the husk (or nothing) frees here
     try {
-        std::thread{[h = std::move(husks)]() mutable { h.reset(); }}.detach();
+        // The husk frees on a thread of its own (~100 ms for a full batch's
+        // maps), and the trim follows it on the same thread: the retained
+        // pages must be the allocator's before the trim can return them
+        // (catchup_batch.cpp trim_free_pages -- the budget's RssAnon term
+        // ratchets without it).
+        std::thread{[h = std::move(husks)]() mutable {
+            h.reset();
+            trim_free_pages();
+        }}.detach();
     } catch (...) {
         // No thread: the husk frees here, as the caches do.
     }
