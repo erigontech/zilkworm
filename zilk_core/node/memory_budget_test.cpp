@@ -199,3 +199,44 @@ TEST_CASE("auto memory budget: the catch-up's reads are rate-limited", "[node][c
     std::this_thread::sleep_for(std::chrono::milliseconds{70});
     CHECK(mb.bytes() == kAutoMemMin);
 }
+TEST_CASE("auto memory budget: one hot PSI sample moves nothing -- two walk the bound down",
+          "[node][catchup][automem]") {
+    // The hysteresis: a transient PSI spike must not floor the bound -- the
+    // catch-up would answer it with a full-drain wait while the machine is
+    // merely noisy (the smoke run that found the wrapper bug: the startup
+    // banner printed the 0.2 GiB floor on a first hot sample and the bound
+    // drained the batch twice in the first 300 blocks). The wrapper derives
+    // the static rule with the sample's PSI zeroed and only reacts after
+    // kAutoMemPressureSamples hot samples IN A ROW, then by halves; a cool
+    // sample resets and the budget jumps back at once.
+    FakeSys fs{"hysteresis"};
+    fs.put("proc/meminfo", "MemTotal:       197301880 kB\n");
+    fs.put("proc/self/status", "VmRSS:\t   4000000 kB\nRssAnon:\t   3000000 kB\n");
+    fs.put("proc/pressure/memory",
+           "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n");
+    MemoryBudget mb{fs.root.string()};
+    mb.set_period_for_test(std::chrono::milliseconds{50});
+    const size_t quiet_budget = mb.bytes();
+    CHECK(quiet_budget == (197301880ull * 1024) / 4 - (3000000ull * 1024) - kAutoMemReserve);
+    // One hot sample: nothing moves (the raw rule would have floored here).
+    fs.put("proc/pressure/memory",
+           "some avg10=1.50 avg60=0.10 avg300=0.00 total=2\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds{70});
+    CHECK(mb.bytes() == quiet_budget);
+    // Two in a row: the walk begins -- one halving per re-read.
+    std::this_thread::sleep_for(std::chrono::milliseconds{70});
+    CHECK(mb.bytes() == quiet_budget / 2);
+    std::this_thread::sleep_for(std::chrono::milliseconds{70});
+    CHECK(mb.bytes() == quiet_budget / 4);
+    // A cool sample resets: the static rule takes over and the budget jumps
+    // back at once (up moves are immediate).
+    fs.put("proc/pressure/memory",
+           "some avg10=0.00 avg60=0.05 avg300=0.00 total=3\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds{70});
+    CHECK(mb.bytes() == quiet_budget);
+    // A single hot sample after the reset again moves nothing.
+    fs.put("proc/pressure/memory",
+           "some avg10=2.00 avg60=0.10 avg300=0.00 total=4\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds{70});
+    CHECK(mb.bytes() == quiet_budget);
+}

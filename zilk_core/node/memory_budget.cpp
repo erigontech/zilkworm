@@ -189,7 +189,14 @@ size_t MemoryBudget::bytes() {
         // moves nothing; two in a row do, and the bound then walks down by
         // halves -- 32 GiB does not go to 256 MiB in one step, which would
         // land the whole backlog on the flush thread at once. A cool sample
-        // resets the count and the static rule takes over again.
+        // resets the count and the static rule takes over again. The static
+        // rule is derived with the sample's PSI zeroed: auto_mem_budget
+        // floors on a hot sample by itself, and calling it with the raw
+        // sample here would floor the bound on the FIRST hot sample -- the
+        // hysteresis dead on arrival (seen in the smoke: the startup banner
+        // printed the 0.2 GiB floor on a machine that only had a transient
+        // PSI spike, and the bound fired a full-drain wait in the first 300
+        // blocks).
         if (s.psi_some10 >= kAutoMemPressure) {
             if (psi_strikes_ < kAutoMemPressureSamples) ++psi_strikes_;
         } else {
@@ -198,7 +205,9 @@ size_t MemoryBudget::bytes() {
         if (psi_strikes_ >= kAutoMemPressureSamples) {
             cached_budget_ = std::max(kAutoMemMin, cached_budget_ / 2);
         } else {
-            const size_t b = auto_mem_budget(s);
+            MemSample quiet = s;
+            quiet.psi_some10 = 0;
+            const size_t b = auto_mem_budget(quiet);
             // Downward hysteresis (kAutoMemDownStep): a wobble of a few
             // hundred MB of RSS must not move a bound that shapes ~250 MB
             // flushes. Up applies at once -- after a reclaim the trim returns
