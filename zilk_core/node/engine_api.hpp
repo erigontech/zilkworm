@@ -67,24 +67,24 @@ namespace zilkworm::host {
 //! (the Engine API handler passes its own): Amsterdam's fields -- slotNumber
 //! and blockAccessList -- are ExecutionPayloadV4's, so they are read for V5
 //! only, and a V1-V4 payload carrying them is answered as their structure
-//! says: the fields it does not define are ignored. The default is V5's read
-//! (what the callers outside the handler -- the CL catch-up rebuild and the
-//! tests -- have always taken), so passing the handler's version is the only
-//! thing a caller must remember.
+//! says: the fields it does not define are ignored. No defaults past the
+//! claimed hash: a C++ default argument cannot precede one it does not have
+//! (version would follow the defaulted pointers), so every argument is
+//! spelled -- what the version is, the caller's own answer (the CL catch-up
+//! rebuild derives it from the fork the block rides, the tests name the one
+//! they take), and nullptr/hash_ok/nullopt pass explicitly.
 Result<Block> payload_to_block(const nlohmann::json& payload,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
                                evmc::bytes32& claimed_hash_out,
-                               BlockPipeline* pipe = nullptr, FrontPass* front = nullptr,
-                               bool* hash_ok = nullptr, size_t* block_rlp_size = nullptr,
-                               int version = 5);
+                               BlockPipeline* pipe, FrontPass* front, bool* hash_ok,
+                               size_t* block_rlp_size, int version);
 Result<Block> payload_to_block(const std::string& payload_json,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
                                evmc::bytes32& claimed_hash_out,
-                               BlockPipeline* pipe = nullptr, FrontPass* front = nullptr,
-                               bool* hash_ok = nullptr, size_t* block_rlp_size = nullptr,
-                               int version = 5);
+                               BlockPipeline* pipe, FrontPass* front, bool* hash_ok,
+                               size_t* block_rlp_size, int version);
 Result<Block> payload_to_block(std::string_view, const std::optional<evmc::bytes32>&,
                                const std::optional<evmc::bytes32>&, evmc::bytes32&) = delete;
 Result<Block> payload_to_block(const char*, const std::optional<evmc::bytes32>&,
@@ -136,6 +136,10 @@ class EngineApi {
     //! sidecars first (the passthrough, if any, covers what it lacks), and a
     //! VALID block removes what it included.
     void set_txpool(TxPool* pool) noexcept { pool_ = pool; }
+
+    //! The pipeline the payloads run through: the CL catch-up reads its
+    //! config's chain to derive the payload version its rebuild takes.
+    BlockPipeline& pipe() noexcept { return pipe_; }
 
     //! The pipeline's witness store, which statelessInputBytes is answered
     //! from. The engine does not own it -- the pipeline makes and evicts it --

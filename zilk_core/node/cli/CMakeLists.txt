@@ -95,6 +95,21 @@ target_link_libraries(
 
 set(EEST_ENGINE_DIR "" CACHE PATH "Directory of EEST blockchain_tests_engine JSON fixtures")
 set(EEST_ENGINE_FLAGS "" CACHE STRING "Extra flags for z6m_eest_engine, e.g. --spec-race on --reuse-deltas")
+
+# The repo's own engine fixtures (tests/eest_engine/*.json: hand-made ones the
+# generated corpus does not carry, e.g. the genesis slotNumber whose generator
+# formats disagree) run in the same target, beside the fetched tree's, whenever
+# testing is on -- EEST_ENGINE_DIR set or not.
+file(GLOB _eest_engine_repo_files CONFIGURE_DEPENDS
+     "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/eest_engine/*.json")
+if(BUILD_TESTING)
+  foreach(_path ${_eest_engine_repo_files})
+    file(RELATIVE_PATH _rel "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/eest_engine" "${_path}")
+    add_test(NAME "eest_engine/repo/${_rel}" COMMAND $<TARGET_FILE:z6m_eest_engine> "${_path}")
+    set_tests_properties("eest_engine/repo/${_rel}" PROPERTIES SKIP_RETURN_CODE 2)
+  endforeach()
+endif()
+
 if(EEST_ENGINE_DIR)
   if(NOT BUILD_TESTING)
     message(FATAL_ERROR "EEST_ENGINE_DIR needs testing (e.g. -DBUILD_TESTING=ON)")

@@ -22,7 +22,6 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
-#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -817,11 +816,14 @@ TEST_CASE("ClFetch reads blocks by head, slot and root over HTTP, and the catch-
         CHECK((*head)->block_hash == c[0].header.hash());
         CHECK((*head)->parent_hash == a[0].header.hash());
         CHECK((*head)->parent_beacon_block_root == beacon_root(a[0].header));
-        // The payload it hands over rebuilds into the block, hash and all.
+        // The payload it hands over rebuilds into the block, hash and all. The
+        // blocks of this test's chain are Cancun ones: V3's read of the
+        // payload, as the handler passes for them.
         evmc::bytes32 claimed{};
         bool hash_ok = false;
         auto blk = payload_to_block((*head)->engine_json, (*head)->parent_beacon_block_root,
-                                    (*head)->requests_hash, claimed, nullptr, nullptr, &hash_ok);
+                                    (*head)->requests_hash, claimed, nullptr, nullptr, &hash_ok,
+                                    nullptr, /*version=*/3);
         REQUIRE(blk.has_value());
         CHECK(hash_ok);
         CHECK(claimed == c[0].header.hash());
@@ -965,7 +967,8 @@ TEST_CASE("ClFetch carries Amsterdam's payload fields into the rebuild", "[node]
         evmc::bytes32 claimed{};
         bool hash_ok = false;
         auto blk = payload_to_block((*head)->engine_json, (*head)->parent_beacon_block_root,
-                                    (*head)->requests_hash, claimed, nullptr, nullptr, &hash_ok);
+                                    (*head)->requests_hash, claimed, nullptr, nullptr, &hash_ok,
+                                    nullptr, /*version=*/5);
         REQUIRE(blk.has_value());
         REQUIRE(blk->header.slot_number.has_value());
         CHECK(*blk->header.slot_number == 7);
@@ -982,7 +985,8 @@ TEST_CASE("ClFetch carries Amsterdam's payload fields into the rebuild", "[node]
         evmc::bytes32 claimed{};
         bool pre_ok = false;
         auto first = payload_to_block(json::parse((*head)->engine_json), (*head)->parent_beacon_block_root,
-                                      (*head)->requests_hash, claimed, nullptr, nullptr, &pre_ok);
+                                      (*head)->requests_hash, claimed, nullptr, nullptr, &pre_ok,
+                                      nullptr, /*version=*/5);
         // The block_hash here is the arbitrary shape value, so the rebuild
         // comes back with the verdict riding pre_ok: the block, not a failure.
         REQUIRE(first.has_value());
@@ -994,7 +998,8 @@ TEST_CASE("ClFetch carries Amsterdam's payload fields into the rebuild", "[node]
         evmc::bytes32 claimed2{};
         bool hash_ok = false;
         auto blk2 = payload_to_block((*head2)->engine_json, (*head2)->parent_beacon_block_root,
-                                     (*head2)->requests_hash, claimed2, nullptr, nullptr, &hash_ok);
+                                     (*head2)->requests_hash, claimed2, nullptr, nullptr, &hash_ok,
+                                     nullptr, /*version=*/5);
         REQUIRE(blk2.has_value());
         CHECK(hash_ok);
         CHECK(blk2->header.hash() == claimed2);
@@ -1011,8 +1016,11 @@ TEST_CASE("ClFetch carries Amsterdam's payload fields into the rebuild", "[node]
         CHECK_FALSE(shaped.contains("slotNumber"));
         evmc::bytes32 claimed3{};
         bool hash_ok = false;
+        // The keys are absent, so the version's read does not matter here;
+        // V5's is passed, the one the Amsterdam fork this shape rides takes.
         auto blk3 = payload_to_block((*head3)->engine_json, (*head3)->parent_beacon_block_root,
-                                     (*head3)->requests_hash, claimed3, nullptr, nullptr, &hash_ok);
+                                     (*head3)->requests_hash, claimed3, nullptr, nullptr, &hash_ok,
+                                     nullptr, /*version=*/5);
         REQUIRE(blk3.has_value());
         CHECK_FALSE(blk3->header.slot_number.has_value());
         CHECK_FALSE(blk3->header.block_access_list_hash.has_value());

@@ -39,6 +39,29 @@ std::string gloas_refusal(uint64_t slot) {
            "(/eth/v1/beacon/execution_payload_envelopes), not supported yet";
 }
 
+//! The payload's timestamp, from the Engine-API-shaped JSON it rides (the CL's
+//! decimal was mapped to hex by to_engine_shape).
+uint64_t blk_timestamp(const ClPayload& cp) {
+    // The CL's decimal rode to_engine_shape as the Engine API's hex string.
+    const nlohmann::json j = nlohmann::json::parse(cp.engine_json);
+    const std::string ts = j.value("timestamp", "0x0");
+    return std::strtoull(ts.c_str(), nullptr, 16);
+}
+
+//! The newPayload version the block's fork takes (payload_version_for's
+//! callers rebuild a CL payload through the read its own fork's handler
+//! would pass).
+int payload_version_for(evmc_revision rev) noexcept {
+    switch (rev) {
+        case EVMC_AMSTERDAM: return 5;
+        case EVMC_PRAGUE:
+        case EVMC_OSAKA: return 4;
+        case EVMC_CANCUN: return 3;
+        case EVMC_SHANGHAI: return 2;
+        default: return 1;
+    }
+}
+
 }  // namespace
 
 ClCatchup::Step ClCatchup::fail_gloas_or_cl(Error e, uint64_t at, const std::string& what, uint64_t number) {
@@ -194,8 +217,9 @@ ClCatchup::Step ClCatchup::advance(const BlockPipeline::HeadInfo& h, ClPayload c
     // passes (Prague and Osaka take V4's, Amsterdam V5's -- its own structure
     // carries the BAL and the slot number -- and every earlier fork, a
     // pre-Cancun shape, rebuilds through V1's read of the payload alone).
+    const auto rev = engine_.pipe().config().chain->revision(cp.number, blk_timestamp(cp));
     auto blk = payload_to_block(cp.engine_json, cp.parent_beacon_block_root, cp.requests_hash, claimed,
-                                nullptr, nullptr, &hash_ok);
+                                nullptr, nullptr, &hash_ok, nullptr, payload_version_for(rev));
     // The verdict rides hash_ok since payload_to_block grew it: a payload whose
     // blockHash does not commit to its contents is the same rejection it used to
     // return, and the catch-up must not execute a block the CL misnamed.

@@ -1395,7 +1395,7 @@ TEST_CASE("EIP-7934 measures the payload's raw transactions, with and without th
             bool hash_ok = false;
             size_t measured = 0;
             auto blk = payload_to_block(p, kPbbr, std::nullopt, claimed, n->pipe.get(), &front,
-                                        &hash_ok, &measured);
+                                        &hash_ok, &measured, /*version=*/4);
             REQUIRE(blk.has_value());
             CHECK(hash_ok);
             // With the pass on the block carries no transactions (the pass
@@ -1626,9 +1626,10 @@ TEST_CASE("EIP-7934 measures the payload's raw transactions, with and without th
 // payload differing only in its BAL bytes rebuilds a different header. The
 // chain executes: its four block-end system contracts are seeded with a STOP
 // body, whose empty-input call succeeds and produces nothing, which is what a
-// request-less block commits to. A block with no transactions and no
-// withdrawals rebuilds an empty BAL, so the header here carries the empty
-// BAL's keccak, and the payload carries the empty list 0xc0.
+// request-less block commits to. That is also what execution rebuilds for a
+// block with no transactions and no withdrawals: the system calls' BAL
+// (kSystemBal above), so the header here carries ITS keccak -- kSystemBalHash
+// -- and the payload carries kSystemBal's bytes as its blockAccessList.
 // ============================================================================
 
 TEST_CASE("a V5 payload is judged by the BAL execution rebuilds", "[node][engine][front]") {
@@ -1705,7 +1706,7 @@ TEST_CASE("a V5 payload is judged by the BAL execution rebuilds", "[node][engine
         evmc::bytes32 claimed{};
         bool hash_ok = false;
         const auto direct = payload_to_block(p, kPbbr, empty_requests(), claimed, nullptr, nullptr,
-                                             &hash_ok, nullptr);
+                                             &hash_ok, nullptr, /*version=*/5);
         REQUIRE(direct.has_value());
         CHECK(hash_ok);
         const auto named_b = silkworm::from_hex(p["blockHash"].get<std::string>().substr(2));
@@ -1724,7 +1725,7 @@ TEST_CASE("a V5 payload is judged by the BAL execution rebuilds", "[node][engine
         q["blockAccessList"] = "0xc180";  // one empty-string item
         bool other_ok = false;
         const auto other = payload_to_block(q, kPbbr, empty_requests(), claimed2, nullptr, nullptr,
-                                            &other_ok, nullptr);
+                                            &other_ok, nullptr, /*version=*/5);
         // The block still comes back (the verdict rides the out-param): its
         // blockHash names the header the original BAL built, so it does not
         // match this one.
