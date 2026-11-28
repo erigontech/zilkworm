@@ -1719,6 +1719,23 @@ TEST_CASE("a V5 payload is judged by the BAL execution rebuilds", "[node][engine
         CHECK_FALSE(other_ok);
         CHECK(*other->header.block_access_list_hash != kSystemBalHash);
         CHECK(other->header.hash() != direct->header.hash());
+
+        // The keys can also arrive before the method: JSON keys come in any
+        // order, and the fast parse cannot judge a V5 field it meets while
+        // the method is still unknown, so it gives up to the DOM parse --
+        // which answers the same bytes, the VALID the method-first body takes.
+        // Built as raw text: a json object dumps its keys sorted, so this is
+        // the one way to put the method after the payload.
+        const std::string late_body =
+            std::string{R"({"jsonrpc":"2.0","id":1,"params":[)"} + p.dump() +
+                        std::string{R"(,[],")"} + kPbbrHex + std::string{R"(",[]],"method":)"} +
+                        R"("engine_newPayloadV5"})";  // method LAST
+        const std::string r_dom = dom.api->handle(late_body);
+        INFO("method-last dom said: " << r_dom);
+        REQUIRE(json::parse(r_dom)["result"]["status"] == "VALID");
+        const auto late_before = sax.api->payloads_sax_fast();
+        CHECK(sax.api->handle(late_body) == r_dom);
+        CHECK(sax.api->payloads_sax_fast() == late_before);  // gave up to the DOM
     }
 
     // A BAL execution does not rebuild: the commitment is judged against the

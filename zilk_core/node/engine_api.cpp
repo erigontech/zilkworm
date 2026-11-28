@@ -184,7 +184,12 @@ namespace {
             // structure and V5's alone, so for an earlier version they are
             // unknown names, taken as this pass has always taken unknown
             // payload fields: skipped, whatever their value, exactly as the DOM
-            // and as 39e19f79 did.
+            // and as 39e19f79 did. -1 is the method's absence deciding for
+            // them: JSON keys come in any order, so a field can arrive before
+            // the method that says whether it is V5's at all, and skipping it
+            // would take a shape the DOM answers differently -- there the
+            // whole body is re-parsed (a repeat method gave up at the key
+            // already; handle() itself needs a method to take the fast path).
             static constexpr std::array<std::pair<std::string_view, int>, 15> names{{
                 {"parentHash", 0}, {"stateRoot", 1}, {"receiptsRoot", 2}, {"prevRandao", 3},
                 {"blockNumber", 4}, {"gasLimit", 5}, {"gasUsed", 6}, {"timestamp", 7},
@@ -197,6 +202,7 @@ namespace {
                 if (k == "slotNumber") return 15;
                 if (k == "blockAccessList") return 16;
             }
+            if (method.empty() && (k == "slotNumber" || k == "blockAccessList")) return -1;
             return std::nullopt;
         }
 
@@ -210,7 +216,9 @@ namespace {
                     if (top_key == "method") return give_up();            // the method is a string or nothing we read
                     return true;                                          // jsonrpc and friends
                 case kPayload:
-                    return payload_field(pay_key, method).has_value() ? give_up() : true;  // a known field must be a string
+                    // A known field must be a string; a V5 field the method
+                    // has not named yet cannot be judged, and is the DOM's.
+                    return payload_field(pay_key, method) != std::nullopt ? give_up() : true;
                 case kWd:
                     if (wd_key == "index" || wd_key == "validatorIndex" || wd_key == "address" ||
                         wd_key == "amount") return give_up();
@@ -257,6 +265,7 @@ namespace {
                     return true;
                 case kPayload: {
                     const auto i = payload_field(pay_key, method);
+                    if (i == -1) return give_up();  // the method is still unknown: the DOM decides
                     if (i.has_value()) {
                         f[*i] = std::move(val);  // a repeat gave up at the key already
                         return true;
@@ -314,7 +323,7 @@ namespace {
                     where = kWd;
                     return true;
                 case kPayload:
-                    if (payload_field(pay_key, method).has_value()) return give_up();
+                    if (payload_field(pay_key, method) != std::nullopt) return give_up();
                     saved.push_back(where);
                     where = kSkip;
                     skip_depth = 1;
@@ -386,7 +395,7 @@ namespace {
                 case kPayload:
                     if (pay_key == "transactions") { have_txs = true; where = kTxs; return true; }
                     if (pay_key == "withdrawals") { have_wds = true; where = kWdArray; return true; }
-                    if (payload_field(pay_key, method).has_value()) return give_up();
+                    if (payload_field(pay_key, method) != std::nullopt) return give_up();
                     saved.push_back(where);
                     where = kSkip;
                     skip_depth = 1;
