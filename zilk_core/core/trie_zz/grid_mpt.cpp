@@ -566,6 +566,9 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
     // the sink needs its encoding -- encoded and hashed in full here, ahead of the hash-only paths below
     // (the same root: an unmodified root re-encodes to the node that hashed to prev_root_).
     if (node_sink_ != nullptr) {
+        // A failed walk puts no root row and reports no root, as the gate the code these host paths came from
+        // had (its callers check failed() as well).
+        if (failed_) [[unlikely]] return {};
         const auto encoded = encode_line(grid_[0]);
         const bytes32 root = keccak_bytes(encoded);
         if (encoded.size() >= 32) {

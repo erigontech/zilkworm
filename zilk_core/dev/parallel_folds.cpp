@@ -159,9 +159,11 @@ namespace {
         const auto* created_slots = state.overflow_slots_for(addr);
 
         bytes32 storage_root = std::bit_cast<bytes32>(pa->storage_root);
-        const std::size_t need = existing_slots.size() + (created_slots != nullptr
-                                                              ? created_slots->size()
-                                                              : 0);
+        const auto* db_init = state.db_initial_slots_for(addr);
+        // An upper bound on the updates below (InlineVec writes past `need` unchecked): a destructed or recreated
+        // account's reads are no longer in overflow_slots_.
+        const std::size_t need = existing_slots.size() + (created_slots != nullptr ? created_slots->size() : 0) +
+                                 (db_init != nullptr ? db_init->size() : 0);
         zilkworm::InlineVec<mpt::TrieNodeFlat, 32> storage_updates(need, storage_spill);
         for (const auto& slot : existing_slots) {
             // --root-writes-only: an unchanged slot (its pre-value is what the fold
@@ -181,7 +183,6 @@ namespace {
                     node.buf + 40, zeroless_view(ByteView{slot.current, 32})));
             }
         }
-        const auto* db_init = state.db_initial_slots_for(addr);
         if (db_init != nullptr) {
             // Every slot the block READ, carrying its pre-block value (check() has the
             // reasoning; unit 05 §5.3b).

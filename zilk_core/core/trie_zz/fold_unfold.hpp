@@ -343,6 +343,10 @@ inline void GridMPT<DeletionEnabled, StateT>::fold_line(unsigned depth) {
                 if (parent.ext.path.len + grid_line.ext.path.len > 64) [[unlikely]] {
                     failed_ = true;
                     sys_println("{\"err\":\"ext_merge_overflow\"}");
+                    // The line goes, as the merge below would take it: left on the grid, the closing loop of
+                    // calc_root_impl() would fold it again and again (its exit on failed() is the host's alone).
+                    parent.child_depth[grid_line.parent_slot] = 0;
+                    delete_line(depth);
                     return;
                 }
                 // An extension's own contribution to `consumed` IS its path

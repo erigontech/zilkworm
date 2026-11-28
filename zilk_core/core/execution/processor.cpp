@@ -457,6 +457,10 @@ bool ExecutionProcessor::use_capture(TxCapture& cap, const Transaction& txn, Rec
 ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipts) noexcept {
     const evmc_revision rev{revision()};
 #ifdef HOST_EXEC
+    // An applied capture skips what Amsterdam adds per transaction (the regular and state gas sums, the block
+    // access list's record, the access index): no capture is used on an Amsterdam block, whoever installed the
+    // table (block_pipeline.cpp does not install one there either).
+    if (rev >= EVMC_AMSTERDAM) reuse_ = nullptr;
     // The serial pass's meter (SerialStats): clock reads and counters, nothing the pass decides on. Without a table, or
     // with the meter off, `ser` is null and every call below is a test of it.
     SerialStats* const ser = reuse_ != nullptr && reuse_->serial_meter ? &reuse_->ser : nullptr;

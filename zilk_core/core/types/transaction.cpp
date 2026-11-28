@@ -658,7 +658,7 @@ void Transaction::recover_senders(Transaction* const* txs, size_t n) {
             ethash::hash256 hash[4];
             uint8_t signature[4][kHashLength * 2];
             for (size_t l = 0; l < 4; ++l) {
-                txs[k + l]->encode_for_signing(rlp[l]);
+                txs[k + l]->signing_payload(rlp[l]);  // As in sender(): one definition of the bytes signed.
                 data[l] = rlp[l].data();
                 size[l] = rlp[l].size();
                 intx::be::unsafe::store(signature[l], txs[k + l]->r);

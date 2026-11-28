@@ -96,7 +96,13 @@ struct CodeStoreVerified {
     const uint32_t* bits{nullptr};
     uint32_t n_bits{0};
 };
+#ifdef HOST_EXEC
+// Per thread on the host: sanitize() takes it (std::exchange) on whichever thread builds a state, and the node's
+// speculative workers build theirs concurrently. The host never sets it.
+extern thread_local CodeStoreVerified g_code_store_verified;
+#else
 extern CodeStoreVerified g_code_store_verified;
+#endif
 
 // Sentinel: in-block created code; look up via created_code_[key8].
 inline constexpr uint32_t kCreatedCodeOffset = ~uint32_t{0};

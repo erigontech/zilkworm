@@ -37,7 +37,11 @@
 #endif
 namespace zilkworm {
 
+#ifdef HOST_EXEC
+thread_local CodeStoreVerified g_code_store_verified;
+#else
 CodeStoreVerified g_code_store_verified;
+#endif
 
 namespace trie = ::silkworm::trie;
 using ::silkworm::keccak256;

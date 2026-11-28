@@ -365,11 +365,16 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
                 pa->absent_reads = 0;
             }
 #if USE_HASH_KEY
-            const std::size_t need = existing_slots.size() + rec_count + absent_keys.size() +
-                                     (created_slots != nullptr ? created_slots->size() : 0);
+            std::size_t need = existing_slots.size() + rec_count + absent_keys.size() +
+                               (created_slots != nullptr ? created_slots->size() : 0);
 #else
-            const std::size_t need = existing_slots.size() + absent_keys.size() +
-                                     (created_slots != nullptr ? created_slots->size() : 0);
+            std::size_t need = existing_slots.size() + absent_keys.size() +
+                               (created_slots != nullptr ? created_slots->size() : 0);
+#endif
+#ifdef HOST_EXEC
+            // The slots the block read (below): a destructed or recreated account's reads are no longer in
+            // overflow_slots_, and InlineVec writes past `need` unchecked.
+            if (const auto* reads = direct_state.db_initial_slots_for(addr)) need += reads->size();
 #endif
             zilkworm::InlineVec<mpt::TrieNodeFlat, 32> storage_updates(need, storage_spill);
             for (const auto& slot : existing_slots) {
@@ -515,6 +520,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
             // A failed walk binds none of the slots.
             if (storage_trie.failed()) [[unlikely]] {
                 sys_println("ERROR: storage trie walk failed");
+#ifdef HOST_EXEC
+                finish_folds();  // the deferred folds' missing nodes still count (a missing-data fault, not INVALID)
+#endif
                 return out;
             }
             if (acc_modified) {
@@ -523,6 +531,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
                 // Nothing writes an unmodified account's storage, so its walk has to come back to the root
                 // its account leaf binds: that leaf goes into the account trie as it was, with no other root.
                 sys_println("ERROR: storage walk of an unmodified account left its root");
+#ifdef HOST_EXEC
+                finish_folds();
+#endif
                 return out;
             }
         }

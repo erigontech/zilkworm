@@ -1272,6 +1272,9 @@ std::optional<Range> decode_range(std::span<const uint8_t> rec, bool storage) {
         if (k == nullptr) return std::nullopt;
         std::memcpy(l.key.bytes, k, 32);
         const size_t len = storage ? in.u8() : in.u16();
+        // The leaf is encoded again (RangeBuilder::build, zilkworm's encode_leaf) into a fixed buffer that holds
+        // any leaf a trie can have: a value longer than that is refused here, not written past the buffer.
+        if (len > ::zilkworm::kMaxLeafValueSize) return std::nullopt;
         const uint8_t* v = in.take(len);
         if (v == nullptr) return std::nullopt;
         l.rlp.assign(v, v + len);
