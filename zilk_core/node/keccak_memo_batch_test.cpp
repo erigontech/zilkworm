@@ -114,7 +114,7 @@ silkworm::Transaction signed_tx(const Signer& s, uint64_t nonce, size_t data_len
     tx.gas_limit = 30'000'000;
     tx.to = s.addr;  // a self-call: valid, never executed here
     const auto d = random_bytes(rng, data_len);
-    tx.data.assign(d.begin(), d.end());
+    tx.set_data(silkworm::Bytes(d.begin(), d.end()));
     s.sign(tx);
     return tx;
 }

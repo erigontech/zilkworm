@@ -2699,7 +2699,7 @@ BenchTimes pf_time_block(const HostDb& db, ThreadPool& pool, const BlockHeader& 
         tx.gas_limit = 50'000;
         tx.to = evmc::address{};
         tx.value = 1;
-        tx.data = Bytes(120, static_cast<uint8_t>(i));
+        tx.set_data(Bytes(120, static_cast<uint8_t>(i)));
         tx.r = intx::uint256{i + 1};
         tx.s = intx::uint256{i + 2};
         blk.transactions.push_back(std::move(tx));

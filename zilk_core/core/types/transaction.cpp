@@ -52,6 +52,28 @@ bool Transaction::set_v(const intx::uint256& v) {
     return true;
 }
 
+#ifdef HOST_EXEC
+void Transaction::set_data(Bytes d) {
+    auto buf{std::make_shared<const Bytes>(std::move(d))};
+    data = ByteView{*buf};
+    reset();
+    backing_ = std::move(buf);
+}
+
+void Transaction::own_bytes_(const uint8_t* start, size_t len) {
+    auto buf{std::make_shared<const Bytes>(start, len)};
+    const uint8_t* const copy{buf->data()};
+    const auto rebase = [start, len, copy](ByteView& v) {
+        if (v.empty() || v.data() < start || v.data() + v.size() > start + len) return;
+        v = ByteView{copy + (v.data() - start), v.size()};
+    };
+    rebase(data);
+    rebase(rlp_encoded_);
+    rebase(rlp_unsigned_);
+    backing_ = std::move(buf);
+}
+#endif
+
 evmc::bytes32 Transaction::hash() const {
     hash_computed_.call_once([this]() {
         // View is byte-identical to wrap=false encode.
@@ -385,7 +407,13 @@ namespace rlp {
             to.type = static_cast<TransactionType>(from[0]);
             from.remove_prefix(1);
 
+#ifdef HOST_EXEC
+            DecodingResult res{eip2718_decode(from, to, items, sig)};
+            if (res) to.own_bytes_(begin, static_cast<size_t>(from.data() - begin));  // see Transaction::backing_
+            return res;
+#else
             return eip2718_decode(from, to, items, sig);
+#endif
         }
 
         const auto h{decode_header(from)};
@@ -412,6 +440,9 @@ namespace rlp {
             }
             to.rlp_encoded_ = ByteView{begin, static_cast<size_t>(from.data() - begin)};
             to.rlp_unsigned_ = ByteView{items, static_cast<size_t>(sig - items)};
+#ifdef HOST_EXEC
+            to.own_bytes_(begin, static_cast<size_t>(from.data() - begin));  // see Transaction::backing_
+#endif
             return {};
         }
 
@@ -445,6 +476,9 @@ namespace rlp {
         }
         to.rlp_encoded_ = ByteView{typed, h->payload_length};
         to.rlp_unsigned_ = ByteView{items, static_cast<size_t>(sig - items)};
+#ifdef HOST_EXEC
+        to.own_bytes_(begin, static_cast<size_t>(from.data() - begin));  // see Transaction::backing_
+#endif
         return {};
     }
 

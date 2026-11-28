@@ -1071,13 +1071,14 @@ constexpr uint64_t kRepeatGas = 23'356;
 silkworm::Transaction create_tx(const evmc::address& from, uint64_t nonce) {
     silkworm::Transaction tx = make_tx(from, nonce, evmc::address{}, 0, 100'000);
     tx.to.reset();
-    tx.data = init_code();
+    tx.set_data(init_code());
     return tx;
 }
 silkworm::Transaction call_tx(const evmc::address& from, uint64_t nonce, const evmc::address& contract, uint8_t slot) {
     silkworm::Transaction tx = make_tx(from, nonce, contract, 0, 60'000);
-    tx.data = Bytes(32, 0);
-    tx.data[31] = slot;
+    Bytes d(32, 0);
+    d[31] = slot;
+    tx.set_data(std::move(d));
     return tx;
 }
 

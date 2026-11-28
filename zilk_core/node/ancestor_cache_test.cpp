@@ -196,7 +196,7 @@ Old read_old(const HostDb& db, const HostDb::Txn& txn, uint64_t number, uint32_t
         BlockHeader h;
         ByteView v{*rlp};
         if (!silkworm::rlp::decode(v, h)) continue;
-        o.state->state.insert_header(h);
+        o.state->state.insert_header(h, h.hash());  // the host's window, as the old loop's insert_header filled it
         o.ancestors.push_back(h);
     }
     return o;
@@ -215,12 +215,14 @@ std::unique_ptr<Holder> worker_state(const AncestorSet& s) {
     return h;
 }
 
-//! BLOCKHASH and read_header of `a` and `b` agree for every number in [0, hi] and at the ends of the range.
-void same_blockhash(const DirectState& a, const DirectState& b, uint64_t hi) {
+//! BLOCKHASH and read_header of `a` and `b` agree for every number in [0, hi] and at the ends of the range, as
+//! the block `exec` asks it (zilkworm's get_block_hash takes the executing block's header: the host answers from
+//! its hash window, a state with headers only by walking them back from exec's parent).
+void same_blockhash(const DirectState& a, const DirectState& b, const BlockHeader& exec, uint64_t hi) {
     bool all = true;
-    for (uint64_t n = 0; n <= hi; ++n) all = all && a.get_block_hash(n) == b.get_block_hash(n);
+    for (uint64_t n = 0; n <= hi; ++n) all = all && a.get_block_hash(exec, n) == b.get_block_hash(exec, n);
     CHECK(all);
-    CHECK(a.get_block_hash(UINT64_MAX) == b.get_block_hash(UINT64_MAX));
+    CHECK(a.get_block_hash(exec, UINT64_MAX) == b.get_block_hash(exec, UINT64_MAX));
 }
 void same_headers(const DirectState& a, const DirectState& b, const std::vector<BlockHeader>& hs) {
     bool all = true;
@@ -268,13 +270,16 @@ TEST_CASE("DirectState: hashes handed in answer BLOCKHASH and read_header as ins
 
     const auto main = main_state(*set);
     const auto worker = worker_state(*set);
+    BlockHeader exec;  // the block being executed, as the EVM's BLOCKHASH sees it
+    exec.number = number;
+    exec.parent_hash = head_hash;
     // BLOCKHASH: every number, in and out of the window, in and out of the chain.
-    same_blockhash(old.state->state, main->state, head + 300);
-    same_blockhash(old.state->state, worker->state, head + 300);
+    same_blockhash(old.state->state, main->state, exec, head + 300);
+    same_blockhash(old.state->state, worker->state, exec, head + 300);
     // read_header: the main state answers for every ancestor, as before.
     same_headers(old.state->state, main->state, old.ancestors);
     // ...and for the window the way the EVM sees it: BLOCKHASH(n) is the hash of the header n.
-    for (const auto& h : old.ancestors) REQUIRE(worker->state.get_block_hash(h.number) == h.hash());
+    for (const auto& h : old.ancestors) REQUIRE(worker->state.get_block_hash(exec, h.number) == h.hash());
     // A worker never keeps a header (it asks for none): read_header is what it always was for a state that
     // was not given one.
     for (const auto& h : old.ancestors) REQUIRE_FALSE(worker->state.read_header(h.number, h.hash()).has_value());
@@ -290,7 +295,10 @@ TEST_CASE("DirectState: insert_header with the hash is insert_header", "[node][a
         b.state.insert_header(h, h.hash());
         parent = h.hash();
     }
-    same_blockhash(a.state, b.state, 40);
+    BlockHeader exec;  // block 30, child of the last: the header walk reaches every inserted header
+    exec.number = 30;
+    exec.parent_hash = parent;
+    same_blockhash(a.state, b.state, exec, 40);
     // read_header looks a header up by its hash alone.
     bool all = true;
     std::mt19937_64 g2{99};
@@ -326,27 +334,31 @@ TEST_CASE("DirectState: insert_block_hashes ends as repeated insert_header calls
                 // Something already there: some numbers of the window, one of them again below.
                 for (const uint64_t n : {2u, 6u, 11u}) {
                     const BlockHeader h = make_header(n, rnd32(g), g, 1);
-                    old.state.insert_header(h);
-                    fresh.state.insert_header(h);
+                    old.state.insert_header(h, h.hash());
+                    fresh.state.insert_header(h, h.hash());
                 }
             }
             for (const uint64_t n : order) {
                 const BlockHeader h = make_header(n, rnd32(g), g, 1);  // a different header (hash) every time
-                old.state.insert_header(h);
+                old.state.insert_header(h, h.hash());
                 entries.push_back(block_hash_entry(n, h.hash()));
             }
             fresh.state.insert_block_hashes(entries);
-            same_blockhash(old.state, fresh.state, 14);
+            BlockHeader exec;  // above every number inserted: the windows answer
+            exec.number = 15;
+            same_blockhash(old.state, fresh.state, exec, 14);
         }
     }
     // The single entry point too.
     Holder a, b;
     for (const uint64_t n : {7u, 3u, 7u, 5u}) {
         const BlockHeader h = make_header(n, rnd32(g), g, 1);
-        a.state.insert_header(h);
+        a.state.insert_header(h, h.hash());
         b.state.insert_block_hash(n, h.hash());
     }
-    same_blockhash(a.state, b.state, 10);
+    BlockHeader exec;
+    exec.number = 11;
+    same_blockhash(a.state, b.state, exec, 10);
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -468,8 +480,11 @@ TEST_CASE("AncestorCache: advance follows the database, block by block, for long
         if (n % 97 == 0) {  // the states, now and then: they are what executes
             const auto m = main_state(*got);
             const auto w = worker_state(*got);
-            same_blockhash(old.state->state, m->state, n + 10);
-            same_blockhash(old.state->state, w->state, n + 10);
+            BlockHeader exec;  // block n + 1, the child of the head
+            exec.number = n + 1;
+            exec.parent_hash = next.hash();
+            same_blockhash(old.state->state, m->state, exec, n + 10);
+            same_blockhash(old.state->state, w->state, exec, n + 10);
             same_headers(old.state->state, m->state, old.ancestors);
         }
     }
@@ -638,8 +653,11 @@ TEST_CASE("AncestorCache: what is not one chain is used for its block and never 
     CHECK(how == AncestorCache::How::kRebuilt);
     // The states built from it answer as the old path's do, whatever the database holds.
     const Old old = read_old(*db, *txn, 1001);
-    same_blockhash(old.state->state, main_state(*set)->state, 1010);
-    same_blockhash(old.state->state, worker_state(*set)->state, 1010);
+    BlockHeader exec;  // block 1001
+    exec.number = 1001;
+    exec.parent_hash = chain.back().hash();
+    same_blockhash(old.state->state, main_state(*set)->state, exec, 1010);
+    same_blockhash(old.state->state, worker_state(*set)->state, exec, 1010);
 }
 
 TEST_CASE("AncestorCache: readers never see a half-built set while blocks land", "[node][ancestors][cache][threads]") {
@@ -875,8 +893,9 @@ struct World {
             t.gas_limit = 100'000;
             t.to = contract_addr();
             t.value = 0;
-            t.data = Bytes(32, 0);
-            for (int i = 0; i < 8; ++i) t.data[31 - static_cast<size_t>(i)] = static_cast<uint8_t>(c.k >> (8 * i));
+            Bytes d(32, 0);
+            for (int i = 0; i < 8; ++i) d[31 - static_cast<size_t>(i)] = static_cast<uint8_t>(c.k >> (8 * i));
+            t.set_data(std::move(d));
             t.r = 1;
             t.s = 1;
             t.set_sender(sender_addr(c.sender));
@@ -1318,8 +1337,9 @@ TxPool::Submission pool_tx(const Key& key, uint64_t nonce, uint64_t k) {
     tx.max_fee_per_gas = intx::uint256{20'000'000'000u};
     tx.gas_limit = 100'000;
     tx.to = contract_addr();
-    tx.data = Bytes(32, 0);
-    for (int i = 0; i < 8; ++i) tx.data[31 - static_cast<size_t>(i)] = static_cast<uint8_t>(k >> (8 * i));
+    Bytes d(32, 0);
+    for (int i = 0; i < 8; ++i) d[31 - static_cast<size_t>(i)] = static_cast<uint8_t>(k >> (8 * i));
+    tx.set_data(std::move(d));
     key.sign(tx);
     TxPool::Submission sub;
     silkworm::rlp::encode(sub.rlp, tx, /*wrap_eip2718_into_string=*/false);

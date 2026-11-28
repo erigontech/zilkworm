@@ -448,7 +448,7 @@ struct Scenario {
         t.gas_limit = c.gas_limit;
         t.to = c.to;
         t.value = uint256{c.value};
-        t.data = c.data;
+        t.set_data(c.data);
         t.authorizations = std::move(authorizations);
         t.set_sender(c.from);
         txs.push_back(std::move(t));

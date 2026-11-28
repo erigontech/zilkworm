@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
@@ -188,6 +189,11 @@ class Transaction : public UnsignedTransaction {
     size_t data_non_zero_bytes() const noexcept { return data_non_zero_bytes_; }
     void set_data_non_zero_bytes(size_t n) const noexcept { data_non_zero_bytes_ = n; }
 #ifdef HOST_EXEC
+    //! Host only: calldata this transaction owns, for one built in memory (tests, tools) rather than decoded.
+    //! `data` is a view (zilkworm #178): assigning it a temporary dangles. The encodings a decode left are
+    //! dropped with the caches, as the data no longer matches them.
+    void set_data(Bytes d);
+
     //! The hash, already known: keccak of the transaction's own bytes as they
     //! arrived (the payload's, verbatim -- the same bytes the transactions
     //! root commits to, and for a canonical encoding what hash() itself
@@ -221,6 +227,15 @@ class Transaction : public UnsignedTransaction {
 
     ByteView rlp_encoded_{};
     ByteView rlp_unsigned_{};
+#ifdef HOST_EXEC
+    // Host only. data, rlp_encoded_ and rlp_unsigned_ are views into the bytes the transaction was decoded from
+    // (zilkworm #178): the guest's input outlives every transaction, but the node keeps transactions (the pool,
+    // a payload's block, the speculative workers' copies) long after the buffer they arrived in is gone. So a host
+    // decode copies the transaction's own bytes here and points the views into the copy; copies of the
+    // Transaction share it.
+    std::shared_ptr<const Bytes> backing_;
+    void own_bytes_(const uint8_t* start, size_t len);
+#endif
 
     mutable std::optional<evmc::address> sender_{std::nullopt};
     mutable bool sender_recovered_ = false;

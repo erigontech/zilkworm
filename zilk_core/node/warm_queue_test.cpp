@@ -930,7 +930,7 @@ silkworm::Transaction create_contract(const Signer& from, uint64_t nonce) {
     tx.max_priority_fee_per_gas = 1'000'000'000;
     tx.max_fee_per_gas = 50'000'000'000ull;
     tx.gas_limit = 100'000;
-    tx.data = init_code();
+    tx.set_data(init_code());
     from.sign(tx);
     return tx;
 }
@@ -945,8 +945,9 @@ silkworm::Transaction call_contract(const Signer& from, uint64_t nonce, const ev
     tx.max_fee_per_gas = 50'000'000'000ull;
     tx.gas_limit = 60'000;
     tx.to = contract;
-    tx.data = Bytes(32, 0);
-    tx.data[31] = slot;
+    Bytes d(32, 0);
+    d[31] = slot;
+    tx.set_data(std::move(d));
     from.sign(tx);
     return tx;
 }

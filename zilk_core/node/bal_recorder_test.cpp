@@ -19,6 +19,7 @@
 #include <evmone_precompiles/sha256.hpp>
 #include <zilk_core/core/common/empty_hashes.hpp>
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/common_zz/data_byte_count.hpp>
 #include <zilk_core/core/protocol/intrinsic_gas.hpp>
 #include <zilk_core/core/types/address.hpp>
 #include <zilk_core/node/bal.hpp>
@@ -170,7 +171,7 @@ silkworm::Transaction tx(const fork_test::Signer& from, uint64_t nonce, std::opt
     t.gas_limit = gas_limit;
     t.to = to;
     t.value = value;
-    t.data = std::move(data);
+    t.set_data(std::move(data));
     from.sign(t);
     return t;
 }
@@ -197,7 +198,8 @@ constexpr uint64_t kInitExecGas = 22'124 + 4 * 200;
 constexpr uint64_t kCallGas = 21'000 + 3 + 2'100;
 
 uint64_t deploy_gas(const silkworm::Transaction& t) {
-    return static_cast<uint64_t>(silkworm::protocol::intrinsic_gas(t, EVMC_CANCUN)) + kInitExecGas;
+    return static_cast<uint64_t>(silkworm::protocol::intrinsic_gas(t, EVMC_CANCUN, zilkworm::count_nonzero_bytes(t.data))) +
+           kInitExecGas;
 }
 
 const evmc::address kBeaconRoots = [] {

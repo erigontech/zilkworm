@@ -1301,7 +1301,7 @@ TEST_CASE("EIP-7934 measures the payload's raw transactions, with and without th
         t.max_fee_per_gas = intx::uint256{2'000'000'000u};
         t.gas_limit = 30'000'000;
         t.to = evmc::address{};
-        t.data = Bytes(calldata_bytes, 0xAB);
+        t.set_data(Bytes(calldata_bytes, 0xAB));
         n.keys[0].sign(t);
         Bytes e;
         silkworm::rlp::encode(e, t, /*wrap_eip2718_into_string=*/false);

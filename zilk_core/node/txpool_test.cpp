@@ -735,7 +735,7 @@ TEST_CASE("TxPool applies the head's fork rules before it recovers a signature",
     CHECK(short_by_one.add({sub(k, Spec{.nonce = 0})}) == 0);
     CHECK(short_by_one.stats().r_invalid == 1);
     auto big = tx_of(k, Spec{.nonce = 0, .gas = 100000});
-    big.data = Bytes(200, 0x01);
+    big.set_data(Bytes(200, 0x01));
     k.sign(big);
     CHECK(fits.add({TxPool::Submission{rlp_of(big), std::nullopt, 0}}) == 0);
     CHECK(fits.stats().r_invalid == 1);
