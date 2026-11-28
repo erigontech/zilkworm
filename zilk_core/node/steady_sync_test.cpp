@@ -144,7 +144,7 @@ silkworm::BlockHeader header_of(uint64_t number, const evmc::bytes32& state_root
 //! A unique trie payload per block; its hash is the state root the block
 //! declares, so verify_head_root has something to check at any head.
 Bytes root_payload(uint64_t n) {
-    Bytes payload(64);
+    Bytes payload(64, static_cast<unsigned char>(0));
     for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>(n >> ((i % 8) * 8));
     payload[0] = static_cast<uint8_t>(n);  // never a zero payload
     return payload;
@@ -167,9 +167,10 @@ Result<evmc::bytes32> commit_block_at(HostDb& db, uint64_t n, const evmc::bytes3
     ws.state_root = root;
     auto w = db.begin_write();
     if (!w) return std::unexpected(w.error());
-    if (auto r = db.put_node_at(*w, evmc::bytes32{}, path, root, ByteView{payload}); !r) return r;
-    if (auto r = db.commit_block(*w, ws); !r) return r;
-    if (auto r = w->commit(); !r) return r;
+    if (auto r = db.put_node_at(*w, evmc::bytes32{}, path, root, ByteView{payload}); !r)
+        return std::unexpected(r.error());
+    if (auto r = db.commit_block(*w, ws); !r) return std::unexpected(r.error());
+    if (auto r = w->commit(); !r) return std::unexpected(r.error());
     return ws.block_hash;
 }
 
