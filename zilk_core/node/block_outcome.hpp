@@ -147,6 +147,18 @@ struct Outcome {
         //! thread / 3 the serial fold ran (a wrong split, never on a valid block);
         //! parts the subtries the workers folded.
         uint32_t acct_fold_mode{0}, acct_fold_parts{0};
+        //! The storage folds of this check (dev/parallel_folds.hpp FoldStats), in none
+        //! of the sums: parallel the folds a worker ran whose result was used, redo
+        //! the ones a worker ran that were thrown away and folded again on the engine
+        //! thread. A redo is never a wrong answer -- a worker's fold is used only when
+        //! clean (every node found by position as its parent named it) -- but it is
+        //! the parallelism lost, and the one trace a reader that saw the wrong state
+        //! leaves (an mdbx read behind the block's overlay, say). Not printed: the
+        //! VALID line is byte-stable; tests and analysis read the Outcome.
+        uint32_t folds_parallel{0}, folds_redo{0};
+        //! AccountFoldWhy (dev/parallel_folds.hpp) when the account fold ran on the
+        //! engine thread; 0 when it ran on the workers or was not asked for.
+        uint32_t acct_fold_why{0};
         //! The witness built after VALID, on the commit thread (Config::witness_defer):
         //! wit_defer 1 for this block's; wit_defer_mode/us/bytes the previous block's
         //! deferred assembly (mode 3 = it failed; the block stays VALID without a witness).

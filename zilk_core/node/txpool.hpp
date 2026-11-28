@@ -22,6 +22,7 @@
 
 #ifdef HOST_EXEC
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -135,6 +136,18 @@ class TxPool {
     };
 
     TxPool(const HostDb& db, Config cfg);
+
+    //! The pipeline's head, when the database does not hold it yet: a batched
+    //! catch-up's overlay head, whose header admission wants (the head's gas
+    //! limit and the fork its next block lands in). Written by the engine
+    //! thread as each block joins the batch's overlay (never-commit included),
+    //! read by add() beside it; atomics, no lock.
+    void note_head(uint64_t number, uint64_t gas_limit, uint64_t timestamp) noexcept {
+        head_hint_.number.store(number, std::memory_order_relaxed);
+        head_hint_.gas_limit.store(gas_limit, std::memory_order_relaxed);
+        head_hint_.timestamp.store(timestamp, std::memory_order_relaxed);
+        head_hint_.have.store(true, std::memory_order_release);
+    }
 
     //! Validate and add. Returns how many were accepted. A transaction already
     //! present is ignored; a higher-fee one for the same sender and nonce
@@ -257,6 +270,14 @@ class TxPool {
 
     const HostDb& db_;
     Config cfg_;
+    //! The head hint (note_head). A number of 0 with have false is the
+    //! never-set state; number only ever moves up.
+    struct {
+        std::atomic<uint64_t> number{0};
+        std::atomic<uint64_t> gas_limit{0};
+        std::atomic<uint64_t> timestamp{0};
+        std::atomic<bool> have{false};
+    } head_hint_;
     mutable std::mutex mu_;
     std::unordered_map<evmc::bytes32, std::shared_ptr<Entry>, Bytes32Hash> by_hash_;
     //! sender -> nonce -> hash, for replacement and stale sweeps.

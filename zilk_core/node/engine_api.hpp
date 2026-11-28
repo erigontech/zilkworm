@@ -146,8 +146,24 @@ class EngineApi {
     //! BlockPipeline is a single writer, so a catch-up path that walks the chain
     //! forward from a peer must contend with the CL's payloads rather than run
     //! beside them. Exposing this is what keeps the lock in one place instead of
-    //! having two owners of the same invariant.
-    BlockPipeline::Outcome execute_locked(Block&& b);
+    //! having two owners of the same invariant. `catchup` marks a block the
+    //! catch-up pulled, which is what --catchup-commit-batch batches; a payload
+    //! at the head takes the per-block commit (and, with a batch pending, has
+    //! the batch land first -- flush_batch_locked).
+    BlockPipeline::Outcome execute_locked(Block&& b, bool catchup = false);
+
+    //! Lands a batched catch-up's pending blocks, under the lock, before
+    //! anything decides on the database's state (a fork, an unwind). In
+    //! no-commit mode: nothing, success. The caller must hold mu_ -- the name
+    //! says so, and nothing here takes it.
+    Result<void> flush_batch_locked();
+
+    //! The same, taking mu_ itself: for a caller outside the request handlers
+    //! (the catch-up's fork walk) that needs the database at its head without
+    //! holding the engine's lock -- and that must not race a payload while it
+    //! reads it. The flush runs under the lock; the walk happens after, with
+    //! the lock gone, exactly as the catch-up always did.
+    Result<void> flush_batch();
 
     //! Head as of now, read under the lock.
     BlockPipeline::HeadInfo head_locked();

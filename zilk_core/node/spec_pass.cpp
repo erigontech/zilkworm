@@ -82,7 +82,7 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
                 // waiting): nothing it would run is wanted -- and no reader is opened for it.
                 if (respec_cancel.load(std::memory_order_relaxed)) return;
                 try {
-                    auto rt = db.begin_read();  // the block's snapshot: no commit can land before this joins
+                    auto rt = overlay ? db.begin_read_overlay() : db.begin_read();  // this block's snapshot: on the overlay when the block is a batch block
                     if (!rt) return;
                     DbHostBackend be{db, *rt};
                     be.set_flat_cache(flat_reader);
@@ -158,7 +158,7 @@ void SpecPass::worker(unsigned t) {
         // and it has nothing to do.
         if (!shared_warm) return;
         try {
-            auto rt = db.begin_read();
+            auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
             if (!rt) return;
             spec_warmed.fetch_add(warm_queue->drain(warm_on(*rt), &wslot.warm));
         } catch (...) {
@@ -214,7 +214,7 @@ void SpecPass::worker(unsigned t) {
             ~Publishing() { fire(); }
         } publishing{shared_warm ? &*warm_queue : nullptr};
         try {
-            auto rt = db.begin_read();
+            auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
             if (!rt) return;
             auto blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
             ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};

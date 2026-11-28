@@ -28,6 +28,8 @@ const char* to_string(Error e) noexcept {
     switch (e) {
         case Error::kDbIo: return "db io";
         case Error::kDbCorrupt: return "db corrupt";
+        case Error::kDbNoWrite: return "db is in never-commit mode: writes are refused";
+        case Error::kOverlayFull: return "the catch-up overlay is at its memory bound and cannot flush";
         case Error::kDbFull: return "db full";
         case Error::kMapFull: return "mdbx map full";
         case Error::kNotFound: return "not found";

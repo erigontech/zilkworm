@@ -40,17 +40,25 @@ inline std::atomic<unsigned>& parallel_folds_setting() noexcept {
 //! worker, over a transaction of the worker's.
 //!
 //! Made on the worker's thread and dropped on it: the transaction belongs to the thread
-//! that began it. It reads the database as it is now, which is the block's parent -- the
-//! previous block's commit has landed (execute() syncs it first) and this block's has
-//! not started -- the snapshot the engine thread's own transaction holds.
+//! that began it. Which database state it reads follows the block's own snapshot
+//! (BlockHeld): `on_overlay`, a batched catch-up's block, reads the batch's overlay
+//! first (begin_read_overlay captures the same provider pointer the block's snapshot
+//! did), so the workers see exactly the rows the block executes on -- the rows of
+//! earlier unlanded batch blocks included, whose trie positions the fold walks.
+//! Without it a worker's reads would go to mdbx at the database's head, behind the
+//! overlay, and every fold that touched a position an unlanded block wrote would come
+//! back stale (path_hash_bad or a missing node) and be folded again on the engine
+//! thread -- never a wrong verdict (a worker's result is used only when clean), but
+//! the parallelism lost on every such block. With the flag off the worker reads mdbx
+//! alone, the state the engine thread's own transaction holds.
 class PoolFoldBackend final : public ::zilkworm::HostBackend {
   public:
     //! Null when no read transaction can be had (no reader slot left): that worker then
     //! takes no fold.
     static std::unique_ptr<::zilkworm::HostBackend> open(const HostDb& db, const prefetch::NodeCache& cache,
                                                          std::atomic<size_t>& hits,
-                                                         std::atomic<size_t>& misses) {
-        auto txn = db.begin_read();
+                                                         std::atomic<size_t>& misses, bool on_overlay = false) {
+        auto txn = on_overlay ? db.begin_read_overlay() : db.begin_read();
         if (!txn) return nullptr;
         return std::unique_ptr<::zilkworm::HostBackend>(
             new PoolFoldBackend{db, std::move(*txn), cache, hits, misses});
@@ -91,17 +99,19 @@ class PoolFoldBackend final : public ::zilkworm::HostBackend {
 
 //! The ParallelFolds for one block: `threads` workers on `pool`, reading through
 //! PoolFoldBackend over `cache`, noting nodes into `recorder` (the one the block's
-//! DirectState was attached to). Everything it refers to must outlive the check.
+//! DirectState was attached to). `on_overlay` says the block executes on the batched
+//! catch-up's overlay (its own snapshot captured it): the workers read the same view.
+//! Everything it refers to must outlive the check.
 inline ::silkworm::cmd::state_transition::ParallelFolds make_parallel_folds(
     ThreadPool& pool, const HostDb& db, const prefetch::NodeCache& cache, ::zilkworm::WitnessSink& recorder,
-    unsigned threads, std::atomic<size_t>& cache_hits, std::atomic<size_t>& cache_misses) {
+    unsigned threads, std::atomic<size_t>& cache_hits, std::atomic<size_t>& cache_misses, bool on_overlay = false) {
     ::silkworm::cmd::state_transition::ParallelFolds pf;
     pf.threads = std::min(threads, pool.size());
     // The caller does not run a task itself: it holds an mdbx read transaction, and a
     // thread can hold only one (ThreadPool::parallel_for).
     pf.run = [&pool](unsigned n, const std::function<void(unsigned)>& fn) { pool.parallel_for(n, fn); };
-    pf.open_backend = [&db, &cache, &cache_hits, &cache_misses] {
-        return PoolFoldBackend::open(db, cache, cache_hits, cache_misses);
+    pf.open_backend = [&db, &cache, &cache_hits, &cache_misses, on_overlay] {
+        return PoolFoldBackend::open(db, cache, cache_hits, cache_misses, on_overlay);
     };
     pf.recorder = &recorder;
     return pf;

@@ -27,6 +27,7 @@
 #include <zilk_core/node/ancestor_cache.hpp>
 #include <zilk_core/node/bal_recorder.hpp>
 #include <zilk_core/node/cache_persist.hpp>
+#include <zilk_core/node/catchup_batch.hpp>
 #include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/front_pass.hpp>
@@ -328,6 +329,21 @@ class BlockPipeline {
         //! answered, so the payload's latency is execution and the fold, not
         //! the disk. The next block waits for it (mdbx has one writer).
         bool async_commit{true};
+        //! The batched catch-up commit (--catchup-commit-batch N; catchup_batch.hpp
+        //! is the design and the contract; the value shapes which block goes where):
+        //!   1  the per-block commit, as ever (the overlay is not engaged)
+        //!   0  no-commit mode: every block -- catch-up and newPayload alike --
+        //!      joins the overlay and nothing is ever written to the database;
+        //!      the node says so at startup. Kills and exits drop what is
+        //!      pending, which is what makes the same payloads an A/B rig.
+        //!  >=2 catch-up blocks batch. A payload that extends the head executes
+        //!      on the overlay too; only a call that will act below the head
+        //!      (a side payload, a forkchoice that does not name the head) has
+        //!      the pending batch land first.
+        uint32_t catchup_commit_batch{1};
+        //! The overlay's accounted bytes that force a commit before the block
+        //! count does (--catchup-commit-mem-gb). 0: unbounded.
+        size_t catchup_commit_mem_bytes{0};
         //! Meter, for every block that lands, how many of its trie-node, account and slot row writes the 8 and the 32
         //! blocks before it also made: the share a node that commits every K blocks would not have to write
         //! (write_coalescing.hpp). Runs on the commit thread once the commit has landed: about 1 ms and 10-20 MB. The
@@ -402,16 +418,24 @@ class BlockPipeline {
     //! speculative pass. Consumed by the next execute().
     void skip_prewarm(std::vector<evmc::bytes32> hashes) { skip_prewarm_ = std::move(hashes); }
 
-    //! Execute one block and, if it is valid, commit it. Called from one thread
-    //! only. Never throws: anything escaping execution becomes
+    //! Execute one block and, if it is valid, commit it. `catchup` marks a
+    //! block the catch-up thread pulled (the batched commit engages for those
+    //! when --catchup-commit-batch says so; a payload at the head always takes
+    //! the per-block commit -- unless the flag is 0, the no-commit mode, where
+    //! every block joins the overlay and nothing is ever written). Called from
+    //! one thread only. Never throws: anything escaping execution becomes
     //! kInternalError with the transaction rolled back, because a thrown
     //! exception must not take the node down.
     //! With --front-overlap, `front` is the pass engine_newPayload dispatched at
     //! arrival: execute() joins it where the senders used to be recovered (its
     //! transactions move into the block there), and its header check runs on the
     //! front pool beside the senders. Null (or an empty pass): everything
-    //! happens here, as it always did.
-    Outcome execute(Block&& block, FrontPass* front = nullptr);
+    //! happens here, as it always did. `catchup` marks a block the catch-up
+    //! thread pulled (the batched commit engages for those when
+    //! --catchup-commit-batch says so; a payload at the head always takes the
+    //! per-block commit -- unless the flag is 0, the no-commit mode, where
+    //! every block joins the overlay and nothing is ever written).
+    Outcome execute(Block&& block, FrontPass* front = nullptr, bool catchup = false);
 
     //! --front-overlap: hand one payload's decoded transaction bytes to the
     //! front pool. Returns a pass the engine thread waits on where it needs the
@@ -421,6 +445,30 @@ class BlockPipeline {
     //! except when the driver thread cannot be created: then the pass runs
     //! inline and may wait on that gate behind a previous pass.
     FrontPass front_begin(std::vector<silkworm::Bytes>* raw_txs);
+
+    //! Whether a batched catch-up is engaged (0 = no-commit, >= 2 = batches).
+    bool batch_active() const noexcept { return batch_.active(); }
+    //! No-commit mode: nothing is ever written, whatever asks.
+    bool batch_never_commit() const noexcept { return batch_.never_commit(); }
+    //! Blocks (and bytes) a batched catch-up has executed but not committed.
+    size_t batch_pending_blocks() const noexcept { return batch_.pending_blocks(); }
+    size_t batch_pending_bytes() const noexcept { return batch_.pending_bytes(); }
+
+    //! Commit everything a batched catch-up holds, and wait for it. What
+    //! sync() and every path that decides on the database's state (a payload
+    //! at the head, a forkchoice, an unwind) calls first. In no-commit mode:
+    //! nothing, success. On a flush that failed: the error; the batch was
+    //! already abandoned and the head is the database's again.
+    Result<void> flush_batch();
+
+    //! Test only: holds the flush thread, so a test can stage a batch the way
+    //! a kill does -- whatever is pending when the rig dies is what a crash
+    //! would have lost.
+    void pause_batch_flush_for_test(bool pause) { batch_.pause_flush_for_test(pause); }
+    //! Test only: the flush fails with `e` at its next chunk and every one
+    //! after, until disarmed -- the real failure path, deterministically.
+    void batch_fail_flush_for_test(Error e) { batch_.fail_flush_for_test(e); }
+    void batch_disarm_fail_for_test() { batch_.disarm_fail_for_test(); }
 
     struct HeadInfo {
         uint64_t number{0};
@@ -573,6 +621,19 @@ class BlockPipeline {
         return v != nullptr && *v != '\0' && !(v[0] == '0' && v[1] == '\0');
     }
     bool fold_debug_{fold_debug_env()};
+    //! The batched catch-up commit (--catchup-commit-batch; catchup_batch.hpp):
+    //! the overlay the pending blocks' reads go through, the pending write
+    //! sets, the flush thread and the witness thread. Present whatever the
+    //! flag; engaged by start() only past 1 (or for the no-commit mode at 0).
+    CatchupBatch batch_;
+    //! The block's execute() wants the batch: --catchup-commit-batch 0 makes
+    //! every block do so; otherwise a catch-up block does when the flag says
+    //! batches and the batch is still armed (a failed flush disarms it until
+    //! execute() has surfaced the error).
+    bool batch_for(bool catchup) const noexcept {
+        if (cfg_.catchup_commit_batch == 0) return batch_.active();
+        return catchup && cfg_.catchup_commit_batch >= 2 && batch_.active();
+    }
     //! The head block's base fee (low 64 bits, ample for mainnet), for the
     //! pool's estimate of what the next block can include.
     std::atomic<uint64_t> head_base_fee_lo_{0};

@@ -1,0 +1,1497 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// --catchup-commit-batch: the batched catch-up commit and the no-commit mode
+// (catchup_batch.hpp), against the same test chains the fork tests use.
+//
+// What the tests show:
+//   - A batch (every 4 blocks, with the flush running beside the catch-up)
+//     lands byte-for-byte the store that per-block commits land: the same
+//     rows, the same undo journals, the same hash index, the same meta.
+//   - No-commit mode (--catchup-commit-batch 0) writes nothing anywhere: the
+//     store's head and every table are exactly what they were, while the
+//     in-memory head and every answer walk the overlay. Exited or killed, the
+//     store is what it started as -- which is what makes the same payloads an
+//     A/B rig: run again on the same file and the landed store matches the
+//     run that committed every block.
+//   - A crash in the middle of a batched catch-up (the process drops with
+//     blocks unflushed) leaves a store whose head is the last landed chunk,
+//     and replaying the rest from there ends on the store the uninterrupted
+//     run ended on.
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <zilk_core/node/block_pipeline.hpp>
+#include <zilk_core/node/engine_api.hpp>
+#include <zilk_core/core/types/address.hpp>
+#include <zilk_core/core/execution/processor.hpp>
+#include <zilk_core/core/protocol/rule_set.hpp>
+#include <zilk_core/node/bal.hpp>
+#include <zilk_core/node/pool_fold.hpp>
+#include <zilk_core/node/witness_recorder.hpp>
+#include <zilk_core/node/trie_reader.hpp>
+#include <zilk_core/node/fork_test_util.hpp>
+#include <zilk_core/node/host_db.hpp>
+#include <zilk_core/print.hpp>
+
+using namespace zilkworm::host;
+using namespace zilkworm::host::fork_test;
+using silkworm::Block;
+
+namespace {
+
+//! One mangler step of an FNV-1a over raw bytes: the digest is a stable hash
+//! of every table's rows, in scan order.
+void mix(uint64_t& h, const void* p, size_t n) noexcept {
+    const auto* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= 0x100000001b3ull;
+    }
+}
+void mix(uint64_t& h, const std::string& s) noexcept { mix(h, s.data(), s.size()); }
+void mix(uint64_t& h, uint64_t v) noexcept { mix(h, &v, sizeof v); }
+
+//! The digest of a store's content: every table that a commit writes, walked
+//! in key order. Two stores that agree here agree everywhere the node can
+//! tell apart.
+//! `with_stats` includes the tables' page and byte counts: a straight run's
+//! two stores allocate alike, but an unwind + replay cannot reproduce the
+//! page layout of a run that never unwound -- the rows still match exactly.
+uint64_t store_digest(const HostDb& db, bool with_stats = true) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    auto rt = db.begin_read();
+    REQUIRE(rt.has_value());
+    const Meta m = db.get_meta(*rt);
+    mix(h, m.head);
+    mix(h, m.head_hash.bytes, sizeof m.head_hash.bytes);
+    mix(h, m.state_root.bytes, sizeof m.state_root.bytes);
+    mix(h, m.safe_hash.bytes, sizeof m.safe_hash.bytes);
+    mix(h, m.finalized_hash.bytes, sizeof m.finalized_hash.bytes);
+    mix(h, m.chain_id);
+    mix(h, static_cast<uint64_t>(m.schema_version));
+    mix(h, m.next_owner_id);
+    mix(h, static_cast<uint64_t>(m.extent_k));
+    mix(h, m.extent_seq);
+
+    db.for_each_account(*rt, [&](const evmc::address& a, const AccountRow& row) {
+        mix(h, a.bytes, sizeof a.bytes);
+        uint8_t buf[kAccountRowMaxEncoded];
+        mix(h, buf, encode(row, buf));
+        return true;
+    });
+    db.for_each_storage(*rt, [&](const evmc::address& a, const evmc::bytes32& slot, const evmc::bytes32& v) {
+        mix(h, a.bytes, sizeof a.bytes);
+        mix(h, slot.bytes, sizeof slot.bytes);
+        mix(h, v.bytes, sizeof v.bytes);
+        return true;
+    });
+    db.for_each_code_hash(*rt, [&](const evmc::bytes32& ch) {
+        mix(h, ch.bytes, sizeof ch.bytes);
+        if (auto body = db.get_code(*rt, ch)) {
+            const uint64_t len = body->size();
+            mix(h, len);
+            mix(h, body->data(), body->size());
+        } else {
+            mix(h, uint64_t{0xdead});
+        }
+        return true;
+    });
+    // The path-keyed node rows, in key order: owner id, path, and the row as
+    // stored (a stub stays a stub -- its synthesis is a function of the flat
+    // row, which the digest above already carries).
+    if (auto cur = db.node_cursor(*rt)) {
+        for (bool ok = cur->first(); ok; ok = cur->next()) {
+            mix(h, cur->owner_id());
+            const auto p = cur->path();
+            mix(h, static_cast<uint64_t>(p.size()));
+            mix(h, p.data(), p.size());
+            const ByteView raw = cur->raw();
+            mix(h, static_cast<uint64_t>(raw.size()));
+            mix(h, raw.data(), raw.size());
+        }
+    }
+    const uint64_t head = m.head;
+    for (uint64_t n = 1; n <= head; ++n) {
+        if (auto rlp = db.get_header_rlp(*rt, n)) {
+            mix(h, uint64_t{1});
+            mix(h, rlp->data(), rlp->size());
+        } else {
+            mix(h, uint64_t{2});
+        }
+        const auto c = db.get_canonical(*rt, n);
+        mix(h, c.has_value());
+        if (c) {
+            mix(h, c->bytes, sizeof c->bytes);
+            const auto by_hash = db.block_number_by_hash(*rt, *c);
+            mix(h, by_hash.has_value());
+            if (by_hash) mix(h, *by_hash);
+            if (auto body = db.get_body_rlp(*rt, *c)) {
+                mix(h, static_cast<uint64_t>(body->size()));
+                mix(h, body->data(), body->size());
+            }
+        }
+        const auto undo = db.get_undo(*rt, n);
+        mix(h, undo.has_value());
+        if (undo) {
+            mix(h, undo->accounts.size());
+            for (const auto& [a, row] : undo->accounts) {
+                mix(h, a.bytes, sizeof a.bytes);
+                mix(h, row.has_value());
+                if (row) {
+                    uint8_t buf[kAccountRowMaxEncoded];
+                    mix(h, buf, encode(*row, buf));
+                }
+            }
+            mix(h, undo->storage.size());
+            for (const auto& [a, s, v] : undo->storage) {
+                mix(h, a.bytes, sizeof a.bytes);
+                mix(h, s.bytes, sizeof s.bytes);
+                mix(h, v.bytes, sizeof v.bytes);
+            }
+            mix(h, undo->nodes.size());
+            for (const auto& nu : undo->nodes) {
+                mix(h, nu.owner.bytes, sizeof nu.owner.bytes);
+                mix(h, nu.path_len);
+                mix(h, nu.path.data(), nu.path_len);
+                mix(h, nu.present);
+                mix(h, static_cast<uint64_t>(nu.raw.size()));
+                mix(h, nu.raw.data(), nu.raw.size());
+            }
+            mix(h, undo->has_node_journal);
+        }
+        if (auto wit = db.get_witness(*rt, n)) {
+            mix(h, static_cast<uint64_t>(wit->size()));
+            mix(h, wit->data(), wit->size());
+        }
+        if (auto bal = db.get_bal(*rt, n)) {
+            mix(h, static_cast<uint64_t>(bal->size()));
+            mix(h, bal->data(), bal->size());
+        }
+    }
+    if (with_stats) {
+        for (const auto& [name, st] : db.table_stats(*rt)) {
+            mix(h, name);
+            mix(h, st.entries);
+            mix(h, st.pages);
+            mix(h, st.bytes);
+        }
+    }
+    REQUIRE(db.verify_head_root(*rt).has_value());
+    return h;
+}
+
+//! Like Rig, but around a database file that already exists: a batched
+//! catch-up that dies and is restarted opens the same file again.
+struct Reopened {
+    std::unique_ptr<HostDb> db;
+    silkworm::ChainConfig chain = test_chain();
+    std::unique_ptr<BlockPipeline> pipe;
+    std::unique_ptr<EngineApi> engine;
+
+    Reopened(const std::filesystem::path& p, uint32_t retention, uint32_t catchup_commit_batch) {
+        HostDb::Options o{};
+        o.map_size = 256ull << 20;
+        o.retention = retention;
+        auto d = HostDb::open(p, o);
+        REQUIRE(d.has_value());
+        db = std::move(*d);
+        BlockPipeline::Config pc{};
+        pc.chain = &chain;
+        pc.network = "Mainnet";
+        pc.emit_witness = true;  // witnesses in the database, like keep_witness 0
+        pc.prefetch_threads = 4;
+        pc.prewarm_threads = 2;
+        pc.catchup_commit_batch = catchup_commit_batch;
+        pc.catchup_commit_mem_bytes = 0;
+        pipe = std::make_unique<BlockPipeline>(*db, pc);
+        pipe->refresh_head();
+        engine = std::make_unique<EngineApi>(*pipe, *db, chain);
+        engine->set_log_interval(std::chrono::milliseconds{0});
+    }
+    BlockPipeline::HeadInfo head() const { return pipe->head(); }
+    uint64_t db_head() const {
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        return db->get_meta(*rt).head;
+    }
+};
+
+//! A chain of `n+1` blocks: one that funds the sender (a withdrawal) and then
+//! one block each with a withdrawal and a transfer, so that accounts,
+//! storage-free flat rows, undo records and witnesses all move.
+std::vector<Block> withdrawal_chain(int n, uint64_t seed) {
+    Signer s{seed};
+    const auto funded = build_branch({}, {BlockSpec{{{0, 1000, s.address, 1'000'000'000'000}}, {}}});
+    std::vector<BlockSpec> specs;
+    for (uint64_t i = 0; i < static_cast<uint64_t>(n); ++i) {
+        specs.push_back(BlockSpec{{pay(i + 1, i % 5, 1'000'000'000 + i)},
+                                  {transfer(s, i, addr(90), 1'000 + i)}});
+    }
+    std::vector<Block> out{funded.begin(), funded.end()};
+    for (const auto& b : build_branch(funded, specs)) out.push_back(b);
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("cl-catchup-commit batch N lands the same store as per-block commits", "[node][catchup][batch]") {
+    const auto chain = withdrawal_chain(17, 1);
+
+    Rig per_block{"batch-base", /*retention=*/512};
+    Rig batched{"batch-n", /*retention=*/512, /*async_commit=*/false, /*keep_witness=*/0, /*with_pool=*/false,
+                /*catchup_commit_batch=*/4};
+    REQUIRE(batched.pipe->batch_active());
+
+    for (const auto& b : chain) {
+        const auto out = per_block.engine->execute_locked(silkworm::Block{b});
+        INFO("per-block " << b.header.number << " -> " << static_cast<int>(out.status));
+        REQUIRE(out.status == BlockPipeline::Outcome::Status::kValid);
+    }
+    for (const auto& b : chain) {
+        const auto out = batched.engine->execute_locked(silkworm::Block{b}, /*catchup=*/true);
+        INFO("batched " << b.header.number << " -> " << static_cast<int>(out.status));
+        REQUIRE(out.status == BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(batched.pipe->flush_batch().has_value());
+    REQUIRE(batched.pipe->batch_pending_blocks() == 0);
+    REQUIRE(per_block.head().number == chain.back().header.number);
+    REQUIRE(batched.head().number == chain.back().header.number);
+
+    // The state root at the committed head, the trie against it, and the whole
+    // content: the batched store is the per-block store.
+    {
+        auto rt1 = per_block.db->begin_read();
+        auto rt2 = batched.db->begin_read();
+        const Meta m1 = per_block.db->get_meta(*rt1);
+        const Meta m2 = batched.db->get_meta(*rt2);
+        REQUIRE(m2.head == m1.head);
+        REQUIRE(m2.state_root == m1.state_root);
+        REQUIRE(m2.head_hash == m1.head_hash);
+    }
+    REQUIRE(store_digest(*per_block.db) == store_digest(*batched.db));
+}
+
+TEST_CASE("cl-catchup-commit batch N keeps witnesses identical", "[node][catchup][batch]") {
+    // In the database (keep_witness 0) and in the witness store (16 kept), the
+    // witness of every block is what the per-block path produced.
+    const auto chain = withdrawal_chain(9, 2);
+
+    Rig per_block_db{"batch-wit-base", 512};
+    Rig batched_db{"batch-wit-n", 512, false, 0, false, /*catchup_commit_batch=*/3};
+    Rig per_block_st{"batch-store-base", 512, false, /*keep_witness=*/16};
+    Rig batched_st{"batch-store-n", 512, false, /*keep_witness=*/16, false, /*catchup_commit_batch=*/4};
+
+    for (const auto& b : chain) {
+        REQUIRE(per_block_db.engine->execute_locked(silkworm::Block{b}).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    for (const auto& b : chain) {
+        REQUIRE(batched_db.engine->execute_locked(silkworm::Block{b}, true).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    for (const auto& b : chain) {
+        REQUIRE(per_block_st.engine->execute_locked(silkworm::Block{b}).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    for (const auto& b : chain) {
+        REQUIRE(batched_st.engine->execute_locked(silkworm::Block{b}, true).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(batched_db.pipe->flush_batch().has_value());
+    REQUIRE(batched_st.pipe->flush_batch().has_value());
+    for (const auto& b : chain) {
+        const auto n = b.header.number;
+        REQUIRE(batched_db.witness_of(n) == b.header.hash());
+        REQUIRE(batched_db.witness(n) == per_block_db.witness(n));
+        REQUIRE(batched_st.witness_of(n) == b.header.hash());
+        REQUIRE(batched_st.witness(n) == per_block_st.witness(n));
+    }
+    REQUIRE(store_digest(*per_block_db.db) == store_digest(*batched_db.db));
+}
+
+TEST_CASE("cl-catchup-commit 0 writes nothing, and the same payloads replay identically",
+          "[node][catchup][batch][nocommit]") {
+    const auto chain = withdrawal_chain(12, 3);
+
+    // What the store looked like before anything ran. The rig's environment is
+    // closed here (mdbx refuses a second environment on the same file while
+    // one is open, and the reopens below need the file free) -- engine and
+    // pipeline first, they read the database -- while the rig itself stays
+    // alive holding the path, and cleans it up at the end.
+    Rig fresh{"nocommit-fresh", 512};
+    const uint64_t before = store_digest(*fresh.db);
+    const std::filesystem::path store_path = fresh.tmp.path;
+    fresh.engine.reset();
+    fresh.pipe.reset();
+    fresh.db.reset();
+
+    // A no-commit node: every payload answers VALID, the forkchoice that names
+    // the head it built answers VALID from the overlay, the store never moves.
+    {
+        Rig r{"nocommit", 512, false, 0, false, /*catchup_commit_batch=*/0};
+        REQUIRE(r.pipe->batch_never_commit());
+        for (const auto& b : chain) {
+            const json s = r.np(b);
+            INFO("block " << b.header.number << " answered " << s.dump());
+            REQUIRE(s["status"] == "VALID");
+            REQUIRE(r.fcu(b.header.hash())["status"] == "VALID");
+        }
+        REQUIRE(r.head().number == chain.back().header.number);
+        // The last block's body lives in the overlay (the database does not
+        // hold it): a reader that opts in to the overlay sees it, a plain
+        // read does not -- the RPC readers answer null for a block whose
+        // body never landed, by design now (host_db.hpp begin_read_overlay).
+        REQUIRE(r.has_body_overlay(chain.back().header.hash()));
+        REQUIRE(!r.has_body(chain.back().header.hash()));
+        // The store: head, root, every table -- exactly what they were. The
+        // digest reads the store through plain reads, which never see the
+        // overlay (per-Txn capture), so nothing needs dropping first.
+        REQUIRE(r.db_head() == 1);
+        REQUIRE(store_digest(*r.db) == before);
+    }
+    // Exited: nothing landed. A node reopened on the same file sees the store
+    // as it was; in no-commit mode it re-executes the same blocks and still
+    // writes nothing, however hard it is asked to flush. One environment on
+    // the file at a time: each reopen closes with its scope.
+    {
+        Reopened again{store_path, 512, 0};
+        REQUIRE(again.db_head() == 1);
+        REQUIRE(again.head().number == 1);
+        for (const auto& b : chain) {
+            const auto out = again.engine->execute_locked(silkworm::Block{b}, true);
+            INFO("replayed " << b.header.number << " -> " << static_cast<int>(out.status));
+            REQUIRE(out.status == BlockPipeline::Outcome::Status::kValid);
+        }
+        REQUIRE(again.head().number == chain.back().header.number);
+        REQUIRE(again.db_head() == 1);  // still nothing written
+        REQUIRE(again.pipe->flush_batch().has_value());
+        REQUIRE(again.db_head() == 1);  // a flush asked for in no-commit mode writes nothing either
+    }
+    // The overlay carried what the per-block commits would have carried: a
+    // batched reopen of the same file re-executes the same blocks and lands
+    // them onto the store the per-block run ends on.
+    {
+        Reopened landed{store_path, 512, /*catchup_commit_batch=*/4};
+        REQUIRE(landed.db_head() == 1);
+        for (const auto& b : chain) {
+            REQUIRE(landed.engine->execute_locked(silkworm::Block{b}, true).status ==
+                    BlockPipeline::Outcome::Status::kValid);
+        }
+        REQUIRE(landed.pipe->flush_batch().has_value());
+        REQUIRE(landed.db_head() == chain.back().header.number);
+        {
+            Rig committed{"nocommit-committed", 512};
+            for (const auto& b : chain) {
+                REQUIRE(committed.engine->execute_locked(silkworm::Block{b}).status ==
+                        BlockPipeline::Outcome::Status::kValid);
+            }
+            REQUIRE(store_digest(*landed.db) == store_digest(*committed.db));
+        }
+    }
+}
+
+TEST_CASE("cl-catchup-commit batch: dropping the node mid-batch resumes from the landed head",
+          "[node][catchup][batch][crash]") {
+    const auto chain = withdrawal_chain(20, 4);
+
+    // The uninterrupted reference: per-block commits to the end.
+    uint64_t reference = 0;
+    {
+        Rig ref{"crash-ref", 512};
+        for (const auto& b : chain) {
+            REQUIRE(ref.engine->execute_locked(silkworm::Block{b}).status == BlockPipeline::Outcome::Status::kValid);
+        }
+        reference = store_digest(*ref.db);
+    }
+    // Execute twelve, land them, then execute the rest with the flush held and
+    // die: the store keeps a prefix, the overlay's rest is lost -- the crash
+    // without the kill, deterministic because the flush cannot drain.
+    TempDb resumed_store{"crash-resumed"};
+    {
+        Rig r{"crash-run", 512, false, 0, false, /*catchup_commit_batch=*/4};
+        for (size_t i = 0; i < 12; ++i) {
+            REQUIRE(r.engine->execute_locked(silkworm::Block{chain[i]}, true).status ==
+                    BlockPipeline::Outcome::Status::kValid);
+        }
+        REQUIRE(r.pipe->flush_batch().has_value());
+        const uint64_t landed_head = r.head().number;
+        REQUIRE(r.db_head() == landed_head);  // the database holds what the head claims
+        r.pipe->pause_batch_flush_for_test(true);
+        for (size_t i = 12; i < chain.size(); ++i) {
+            const auto o = r.engine->execute_locked(silkworm::Block{chain[i]}, true);
+            INFO("paused " << chain[i].header.number << " -> " << static_cast<int>(o.status) << " " << o.validation_error);
+            REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+        }
+        REQUIRE(r.pipe->batch_pending_blocks() == chain.size() - 12);  // uncommitted, in the overlay
+        REQUIRE(r.db_head() == 13);                                   // the store moved no further
+        // <- the crash: the destructor drops everything pending, and what a
+        // restart finds is the store's data file -- the landed prefix; the
+        // lck died with the process and the pending was never written. The
+        // test cannot keep the rig's files, so it takes the data file's bytes
+        // now: the flush is held and the batch is drained, so the disk holds
+        // exactly what a crash would leave.
+        {
+            std::error_code ec;
+            std::filesystem::copy_file(r.tmp.path, resumed_store.path, std::filesystem::copy_options::none, ec);
+            REQUIRE(!ec);
+        }
+    }
+    // A node restarted on that store: its head is what the flush landed; it
+    // re-executes the lost blocks from the consensus client and lands them.
+    Reopened resumed{resumed_store.path, 512, 4};
+    REQUIRE(resumed.db_head() == 13);
+    REQUIRE(resumed.head().number == 13);
+    for (size_t i = 12; i < chain.size(); ++i) {
+        const auto out = resumed.engine->execute_locked(silkworm::Block{chain[i]}, true);
+        INFO("resumed " << chain[i].header.number << " -> " << static_cast<int>(out.status));
+        REQUIRE(out.status == BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(resumed.pipe->flush_batch().has_value());
+    REQUIRE(resumed.db_head() == chain.back().header.number);
+    REQUIRE(store_digest(*resumed.db) == reference);
+}
+
+TEST_CASE("cl-catchup-commit batch: the overlay keeps a landed block's rows for a reader whose snapshot predates the landing",
+          "[node][catchup][batch][race]") {
+    // The flush may land a chunk while a block whose read snapshot predates
+    // the landing is still executing: the snapshot does not hold the landed
+    // rows, so the overlay must keep answering for them until that reader is
+    // gone. A clear beside a live reader (the flush's own, after a drained
+    // batch, was exactly that) drops them, and the read falls through to mdbx
+    // -- the state as of before the landing. Deterministic here: the test
+    // opens the snapshot, makes the flush land under it, and reads after the
+    // drain.
+    const auto chain = withdrawal_chain(2, 5);
+    const Signer s{5};  // the account the chain funds, then pays from
+
+    Rig r{"overlay-race", 512, false, 0, false, /*catchup_commit_batch=*/4};
+    // Hold the flush: block 2 joins the overlay and stays pending.
+    r.pipe->pause_batch_flush_for_test(true);
+    REQUIRE(r.engine->execute_locked(silkworm::Block{chain[0]}, true).status ==
+            BlockPipeline::Outcome::Status::kValid);
+    REQUIRE(r.pipe->batch_pending_blocks() == 1);
+    // A reader whose snapshot predates the landing -- as a block's is when its
+    // execute() spans the flush's commit. A block's reader opts in to the
+    // overlay (begin_read_overlay); the point of the test is that its answers
+    // survive the landing, so this reader opts in too.
+    auto stale = r.db->begin_read_overlay();
+    REQUIRE(stale.has_value());
+    // The flush lands block 2 and drains; flush_pending() returns only once
+    // the drain is over, so whatever the drain does on the way out (a clear
+    // among it) has already happened by then.
+    r.pipe->pause_batch_flush_for_test(false);
+    REQUIRE(r.pipe->flush_batch().has_value());
+    REQUIRE(r.pipe->batch_pending_blocks() == 0);
+    // The snapshot predates the commit: mdbx under it says the account is not
+    // there. The overlay must say it is -- the rows the block wrote, which the
+    // database now holds too.
+    const auto row = r.db->get_account(*stale, s.address);
+    REQUIRE(row.has_value());
+    REQUIRE(row->balance == intx::uint256{1'000'000'000'000ull} * intx::uint256{1'000'000'000ull});  // the withdrawal's 1e12 gwei
+    REQUIRE(row->nonce == 0);
+    stale->abort();  // one transaction per thread; the catch-up below opens its own
+    // The catch-up goes on, and the store still lands whole.
+    for (size_t i = 1; i < chain.size(); ++i) {
+        REQUIRE(r.engine->execute_locked(silkworm::Block{chain[i]}, true).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.pipe->flush_batch().has_value());
+    REQUIRE(r.db_head() == chain.back().header.number);
+}
+
+TEST_CASE("cl-catchup-commit batch: an unwind below the batched head succeeds and the store lands whole",
+          "[node][catchup][batch][unwind]") {
+    // The batch's rows were in the overlay when the global hook answered every
+    // read: the unwind's verify_head_root compared the trie it had just rolled
+    // back against the PRE-unwind root the overlay held, and kRootMismatch
+    // wedged every reorg for good. The write transaction never sees the
+    // overlay now (per-Txn capture), and sync() reclaims what a full flush
+    // landed. The test runs with the maps full -- the flush landed everything
+    // and no execute() has reclaimed yet -- which is the state that used to
+    // break it.
+    const auto chain = withdrawal_chain(14, 6);
+    REQUIRE(chain.size() == 15);
+
+    // Reference: per-block commits, no unwind -- the store the replay must
+    // land again, byte for byte.
+    uint64_t reference = 0;
+    {
+        Rig ref{"unwind-ref", 512};
+        for (const auto& b : chain) {
+            REQUIRE(ref.engine->execute_locked(silkworm::Block{b}).status ==
+                    BlockPipeline::Outcome::Status::kValid);
+        }
+        ref.pipe->sync();
+        reference = store_digest(*ref.db, /*with_stats=*/false);
+    }
+    {
+        Rig r{"unwind-batch", 512, false, 0, false, /*catchup_commit_batch=*/4};
+        for (const auto& b : chain) {
+            REQUIRE(r.engine->execute_locked(silkworm::Block{b}, true).status ==
+                    BlockPipeline::Outcome::Status::kValid);
+        }
+        REQUIRE(r.pipe->flush_batch().has_value());  // landed; the maps still hold it all
+        REQUIRE(r.db_head() == chain.back().header.number);
+        // Unwind below the batched head.
+        REQUIRE(r.engine->unwind_locked(9).has_value());
+        REQUIRE(r.head().number == 9);
+        REQUIRE(r.db_head() == 9);
+        // The store verifies (verify_head_root ran inside unwind_to), and the
+        // replay of the unwound range -- on the batch -- lands the same store
+        // the uninterrupted run ended on.
+        for (size_t i = 8; i < chain.size(); ++i) {
+            const auto o = r.engine->execute_locked(silkworm::Block{chain[i]}, true);
+            INFO("replayed " << chain[i].header.number << " -> " << static_cast<int>(o.status));
+            REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+        }
+        REQUIRE(r.pipe->flush_batch().has_value());
+        REQUIRE(r.db_head() == chain.back().header.number);
+        REQUIRE(store_digest(*r.db, /*with_stats=*/false) == reference);
+    }
+}
+
+TEST_CASE("cl-catchup-commit batch: a forkchoiceUpdated reorg below the batched head succeeds",
+          "[node][catchup][batch][fcu-reorg]") {
+    // The FCU path: keep a fork on top of an unlanded-then-landed block, name
+    // it with a forkchoiceUpdated, and let the engine unwind to the fork point
+    // and execute the fork. Same state as the unwind test: the batch's rows
+    // are in the maps (flushed, not reclaimed).
+    const auto chain = withdrawal_chain(14, 6);
+    REQUIRE(chain.size() == 15);
+    // A fork of two blocks on top of block 9 (chain[0..7] are blocks 2..9).
+    const auto fork = build_branch({chain.begin(), chain.begin() + 8},
+                                   {BlockSpec{{pay(20, 21, 2'000'000'000)}, {}},
+                                    BlockSpec{{{22, 23, addr(31), 3'000'000'000}}, {}}});
+    REQUIRE(fork.size() == 2);
+    REQUIRE(fork[0].header.number == 10);
+    REQUIRE(fork[1].header.number == 11);
+
+    uint64_t reference = 0;
+    {
+        Rig ref{"fcu-ref", 512};
+        for (const auto& b : chain) {
+            REQUIRE(ref.engine->execute_locked(silkworm::Block{b}).status ==
+                    BlockPipeline::Outcome::Status::kValid);
+        }
+        REQUIRE(ref.np(fork[0])["status"] == "ACCEPTED");
+        REQUIRE(ref.np(fork[1])["status"] == "ACCEPTED");
+        // Naming fork[1] joins through fork[0]: the unwind goes to the fork
+        // point and both fork blocks execute.
+        REQUIRE(ref.fcu(fork[1].header.hash())["status"] == "VALID");
+        REQUIRE(ref.head().hash == fork[1].header.hash());
+        reference = store_digest(*ref.db, /*with_stats=*/false);
+    }
+    {
+        Rig r{"fcu-batch", 512, false, 0, false, /*catchup_commit_batch=*/4};
+        for (const auto& b : chain) {
+            REQUIRE(r.engine->execute_locked(silkworm::Block{b}, true).status ==
+                    BlockPipeline::Outcome::Status::kValid);
+        }
+        REQUIRE(r.pipe->flush_batch().has_value());
+        REQUIRE(r.db_head() == chain.back().header.number);
+        REQUIRE(r.np(fork[0])["status"] == "ACCEPTED");
+        REQUIRE(r.np(fork[1])["status"] == "ACCEPTED");
+        REQUIRE(r.fcu(fork[1].header.hash())["status"] == "VALID");
+        REQUIRE(r.head().hash == fork[1].header.hash());
+        REQUIRE(r.db_head() == 11);
+        REQUIRE(store_digest(*r.db, /*with_stats=*/false) == reference);
+    }
+}
+
+TEST_CASE("cl-catchup-commit batch: the first catch-up block joins the per-block commit of the payload before it",
+          "[node][catchup][batch][transition]") {
+    // A payload answered VALID hands its write set to the commit thread and
+    // moves the head at once; the catch-up's first block used to open its
+    // snapshot before that landing, and executed on the state as of the block
+    // before it. Here the commit is held deterministically: the test holds a
+    // write transaction, so the commit thread stands in begin_write until the
+    // test lets go. The batch branch must JOIN it (and wait), which is what
+    // the not-ready check proves.
+    const auto chain = withdrawal_chain(4, 7);
+
+    Rig r{"np-to-catchup", 512, /*async_commit=*/true, 0, false, /*catchup_commit_batch=*/4};
+    {
+        // Hold the writer from its own thread: mdbx gives a thread one
+        // transaction at a time, and the engine thread (this one, and the
+        // async one below) must be free to read. Block 2's commit cannot land
+        // while this transaction is open.
+        std::promise<void> held, release;
+        std::future<void> held_f = held.get_future(), release_f = release.get_future();
+        std::thread holder{[&] {
+            auto w = r.db->begin_write();
+            if (w) {
+                held.set_value();
+                release_f.wait();
+                (void)w->commit();
+            } else {
+                held.set_exception(std::make_exception_ptr(std::runtime_error{"no write txn"}));
+            }
+        }};
+        held_f.wait();
+        REQUIRE(r.engine->execute_locked(silkworm::Block{chain[0]}).status ==
+                BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(r.db_head() == 1);  // the commit is held: the store still at block 1
+        // The catch-up block, on its own thread: the fixed branch waits for
+        // the held commit; a branch without the join would run at once and
+        // answer on a snapshot that predates block 2's landing.
+        std::future<BlockPipeline::Outcome> late = std::async(std::launch::async, [&] {
+            return r.engine->execute_locked(silkworm::Block{chain[1]}, /*catchup=*/true);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds{150});
+        REQUIRE(late.wait_for(std::chrono::milliseconds{0}) != std::future_status::ready);
+        // Let the commit land; the join releases and the block executes on it.
+        release.set_value();
+        holder.join();
+        const auto out = late.get();
+        INFO("catch-up block 3 -> " << static_cast<int>(out.status));
+        REQUIRE(out.status == BlockPipeline::Outcome::Status::kValid);
+    }
+    // The batch goes on, and the store lands the whole chain.
+    for (size_t i = 2; i < chain.size(); ++i) {
+        REQUIRE(r.engine->execute_locked(silkworm::Block{chain[i]}, true).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.pipe->flush_batch().has_value());
+
+    Rig ref{"np-to-catchup-ref", 512};
+    for (const auto& b : chain) {
+        REQUIRE(ref.engine->execute_locked(silkworm::Block{b}).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.db_head() == chain.back().header.number);
+    REQUIRE(store_digest(*r.db) == store_digest(*ref.db));
+}
+
+TEST_CASE("cl-catchup-commit batch: a diff written during a batch matches the per-block mode's",
+          "[node][catchup][batch][diff]") {
+    // The diff saver writes on the flush's after_commit and the diff API reads
+    // through plain reads: with the global overlay they read POST values out
+    // of the pending blocks' maps -- the state of the batch's head, not of the
+    // range's end -- and the file was wrong during a catch-up. Reads through a
+    // transaction that never opted in see the committed store (per-Txn
+    // capture), so a diff of landed blocks is what the per-block mode wrote.
+    // The test runs with the maps full (flushed, not reclaimed), the state
+    // that used to leak into these reads.
+    const auto chain = withdrawal_chain(12, 8);
+    REQUIRE(chain.size() == 13);  // blocks 2..14
+
+    TempDir diff_dir;
+    const auto path_of = [&](const char* name) { return diff_dir.path / name; };
+    uint64_t reference = 0;
+    {
+        Rig ref{"diff-ref", 512};
+        for (const auto& b : chain) {
+            REQUIRE(ref.engine->execute_locked(silkworm::Block{b}).status ==
+                    BlockPipeline::Outcome::Status::kValid);
+        }
+        ref.pipe->sync();
+        const auto rep = bal::write_diff(*ref.db, bal::WriteOptions{path_of("ref.z6sd"), 3, 12});
+        REQUIRE(rep.has_value());
+        reference = store_digest(*ref.db, /*with_stats=*/false);
+    }
+    TempDir batched_dir;
+    Rig r{"diff-batch", 512, false, 0, false, /*catchup_commit_batch=*/4};
+    for (const auto& b : chain) {
+        REQUIRE(r.engine->execute_locked(silkworm::Block{b}, true).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.pipe->flush_batch().has_value());
+    REQUIRE(r.db_head() == chain.back().header.number);
+    REQUIRE(r.pipe->batch_pending_blocks() == 0);
+    {
+        const auto rep = bal::write_diff(*r.db, bal::WriteOptions{batched_dir.path / "batch.z6sd", 3, 12});
+        REQUIRE(rep.has_value());
+    }
+    REQUIRE(store_digest(*r.db, /*with_stats=*/false) == reference);
+    // The two files, byte for byte.
+    std::ifstream a{path_of("ref.z6sd"), std::ios::binary};
+    std::ifstream b{batched_dir.path / "batch.z6sd", std::ios::binary};
+    REQUIRE(a.good());
+    REQUIRE(b.good());
+    std::string sa{std::istreambuf_iterator<char>{a}, std::istreambuf_iterator<char>{}};
+    std::string sb{std::istreambuf_iterator<char>{b}, std::istreambuf_iterator<char>{}};
+    REQUIRE(sa.size() == sb.size());
+    REQUIRE(sa == sb);
+}
+
+//! A whole file's bytes, hashed the same way the store digest is.
+uint64_t file_digest(const std::filesystem::path& p) {
+    std::ifstream f{p, std::ios::binary};
+    REQUIRE(f.good());
+    uint64_t h = 0xcbf29ce484222325ull;
+    std::string all{std::istreambuf_iterator<char>{f}, std::istreambuf_iterator<char>{}};
+    mix(h, all);
+    return h;
+}
+
+TEST_CASE("cl-catchup-commit 0: forkchoices, forks, unwinds and exits write nothing anywhere",
+          "[node][catchup][batch][nocommit-writes]") {
+    // The no-commit mode's promise, attacked from every side the store can be
+    // written from: a forkchoice below the head (the forkchoice path that used
+    // to run unwind_to and commit), a kept fork executed and named, a direct
+    // unwind, a begin_write by hand, and the exit. The store's bytes -- the
+    // data file, and every file the run could have touched -- are what they
+    // were. The witness store and the extent region are not opened at all in
+    // this mode (the pipeline skips the first, the options open the second
+    // read-only), so there is nothing for them to have written.
+    const auto chain = withdrawal_chain(10, 9);
+    REQUIRE(chain.size() == 11);  // blocks 2..11
+    // A fork of two blocks on top of block 9 (chain[0..7] are blocks 2..9).
+    const auto fork = build_branch({chain.begin(), chain.begin() + 8},
+                                   {BlockSpec{{pay(30, 31, 5'000'000'000)}, {}},
+                                    BlockSpec{{{32, 33, addr(41), 6'000'000'000}}, {}}});
+    REQUIRE(fork.size() == 2);
+
+    // The untouched store, on a path the no-commit node reopens: a Rig commits
+    // block 1 and is closed, as the [nocommit] test does.
+    Rig fresh{"nocommit-w-fresh", 512};
+    const std::filesystem::path store_path = fresh.tmp.path;
+    fresh.engine.reset();
+    fresh.pipe.reset();
+    fresh.db.reset();
+    // After the close: a clean close turns the meta page once (SAFE_NOSYNC);
+    // what the no-commit run must leave alone is the file as it opens it.
+    const uint64_t before = file_digest(store_path);
+
+    uint64_t reference_digest = 0;
+    {
+        Reopened r{store_path, 512, /*catchup_commit_batch=*/0};
+        REQUIRE(r.pipe->batch_never_commit());
+        // The guard, by hand: a write transaction is refused, with the error
+        // that names the mode.
+        const auto w = r.db->begin_write();
+        REQUIRE(!w.has_value());
+        REQUIRE(w.error() == Error::kDbNoWrite);
+
+        auto np = [&](const silkworm::Block& b) {
+            const json res = json::parse(r.engine->handle(new_payload_request(b).dump()));
+            REQUIRE(res.contains("result"));
+            return res["result"];
+        };
+        auto fcu = [&](const evmc::bytes32& h) {
+            const json res = json::parse(r.engine->handle(forkchoice_request(h).dump()));
+            REQUIRE(res.contains("result"));
+            return res["result"]["payloadStatus"];
+        };
+        // The first eight chain blocks, on the overlay; the forkchoice that
+        // names each head.
+        for (size_t i = 0; i < 8; ++i) {
+            REQUIRE(np(chain[i])["status"] == "VALID");
+            REQUIRE(fcu(chain[i].header.hash())["status"] == "VALID");
+        }
+        REQUIRE(r.head().number == 9);
+        // A forkchoice naming the one block the store holds (an ancestor of
+        // the overlay head): VALID, the head stays, nothing lands.
+        REQUIRE(fcu(chain[0].header.parent_hash)["status"] == "VALID");
+        // The fork extends the head as any payload would; the forkchoice that
+        // names it executes it (its anchor is the head: no unwind, no write).
+        REQUIRE(np(fork[0])["status"] == "VALID");
+        REQUIRE(np(fork[1])["status"] == "VALID");
+        REQUIRE(fcu(fork[1].header.hash())["status"] == "VALID");
+        REQUIRE(r.head().number == 11);
+        // The original chain's blocks, now on another branch: kept or SYNCING,
+        // never written. A forkchoice below the head in no-commit mode is
+        // answered from what the store and the kept chains hold, and unwinds
+        // nothing.
+        REQUIRE(np(chain[8])["status"] == "SYNCING");
+        REQUIRE(np(chain[9])["status"] == "SYNCING");
+        REQUIRE(fcu(chain[9].header.hash())["status"] == "SYNCING");
+        // A direct unwind below the overlay head: refused by the guard.
+        const auto u = r.engine->unwind_locked(5);
+        REQUIRE(!u.has_value());
+        REQUIRE(u.error() == Error::kDbNoWrite);
+        // A flush asked for in no-commit mode: success, nothing to do.
+        REQUIRE(r.pipe->flush_batch().has_value());
+        REQUIRE(r.db_head() == 1);
+        // What the overlay holds is what a committing run would have: a
+        // batching reopen of the same store lands the same rows (the digest
+        // comes after the reopen below; the reference run's digest now).
+        {
+            Rig committed{"nocommit-w-committed", 512};
+            for (const auto& b : chain) {
+                REQUIRE(committed.engine->execute_locked(silkworm::Block{b}).status ==
+                        BlockPipeline::Outcome::Status::kValid);
+            }
+            reference_digest = store_digest(*committed.db, /*with_stats=*/false);
+        }
+        // The bytes, while the environment is still open: the data file
+        // exactly what it was, and nothing else beside it (the witness store
+        // is not opened here, and the extent region is not configured). A
+        // clean close turns the meta page afterwards (MDBX_SAFE_NOSYNC), which
+        // is not this run's doing -- so the check lives inside the scope.
+        {
+            std::error_code ec;
+            const auto before_bytes = std::filesystem::file_size(store_path, ec);
+            REQUIRE(!ec);
+            REQUIRE(before_bytes > 0);
+            REQUIRE(file_digest(store_path) == before);
+            // Everything the store could own sits beside its data file and
+            // carries its name: the -lck and (when configured) the extent
+            // directory. The temp directory holds other tests' scratch, so
+            // the check is by name.
+            for (const auto& e : std::filesystem::directory_iterator{store_path.parent_path()}) {
+                const auto name = e.path().filename().string();
+                if (name.rfind(store_path.filename().string(), 0) != 0) continue;
+                INFO("store-dir entry: " << name);
+                REQUIRE((name == store_path.filename().string() || name == store_path.filename().string() + "-lck"));
+            }
+        }
+    }
+    // And what the no-commit run carried is what committing it would land:
+    // a batching reopen re-executes the chain and the fork never came back --
+    // the store it would have built from the chain alone is the reference.
+    {
+        Reopened landed{store_path, 512, /*catchup_commit_batch=*/4};
+        for (const auto& b : chain) {
+            REQUIRE(landed.engine->execute_locked(silkworm::Block{b}, true).status ==
+                    BlockPipeline::Outcome::Status::kValid);
+        }
+        REQUIRE(landed.pipe->flush_batch().has_value());
+        REQUIRE(store_digest(*landed.db, /*with_stats=*/false) == reference_digest);
+    }
+}
+
+TEST_CASE("cl-catchup-commit batch: the memory bound lands what is pending and the accounting follows it",
+          "[node][catchup][batch][bound]") {
+    // A bound of one byte makes every block land before the next begins: the
+    // execute-start flush is what keeps the bound a bound. The accounting
+    // follows the landing -- bytes_ drops when the chunk leaves pending (the
+    // drain subtracts; fail_ adds back) -- so the bound does not pin the
+    // flush on forever, and the store is the per-block run's.
+    const auto chain = withdrawal_chain(8, 10);
+    {
+        Rig r{"bound-batch", 512, false, 0, false, /*catchup_commit_batch=*/4,
+              /*catchup_commit_mem_bytes=*/1};
+        for (const auto& b : chain) {
+            const auto o = r.engine->execute_locked(silkworm::Block{b}, true);
+            INFO("bound " << b.header.number << " -> " << static_cast<int>(o.status));
+            REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+        }
+        REQUIRE(r.pipe->flush_batch().has_value());
+        REQUIRE(r.pipe->batch_pending_bytes() == 0);
+        REQUIRE(r.db_head() == chain.back().header.number);
+        {
+            Rig ref{"bound-ref", 512};
+            for (const auto& b : chain) {
+                REQUIRE(ref.engine->execute_locked(silkworm::Block{b}).status ==
+                        BlockPipeline::Outcome::Status::kValid);
+            }
+            REQUIRE(store_digest(*r.db, /*with_stats=*/false) == store_digest(*ref.db, /*with_stats=*/false));
+        }
+    }
+    // No-commit mode at the bound: nothing can land, so the catch-up stops
+    // there -- loudly, with a refusal naming the block and the bound -- instead
+    // of growing until the OOM killer ends it. The write sets are dropped at
+    // append (nothing can flush them), so the overlay's memory is the maps'
+    // alone; the first block joins, the second is refused, the store untouched.
+    {
+        Rig n{"bound-nocommit", 512, false, 0, false, /*catchup_commit_batch=*/0,
+              /*catchup_commit_mem_bytes=*/1};
+        REQUIRE(n.engine->execute_locked(silkworm::Block{chain[0]}, true).status ==
+                BlockPipeline::Outcome::Status::kValid);
+        const auto o = n.engine->execute_locked(silkworm::Block{chain[1]}, true);
+        INFO("refused " << chain[1].header.number << " -> " << static_cast<int>(o.status));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kInternalError);
+        REQUIRE(o.internal == Error::kOverlayFull);
+        // The refusal repeats, the node lives, the store never moved.
+        REQUIRE(n.engine->execute_locked(silkworm::Block{chain[2]}, true).internal == Error::kOverlayFull);
+        REQUIRE(n.pipe->flush_batch().has_value());
+        REQUIRE(n.db_head() == 1);
+        REQUIRE(n.pipe->batch_pending_blocks() == 0);  // the write sets were dropped at append
+        // The rows the first block wrote are the overlay's: the next open (the
+        // committing path) re-executes and lands them.
+        const Signer s{10};
+        const auto row = n.db->get_account(*n.db->begin_read_overlay(), s.address);
+        REQUIRE(row.has_value());  // funded by block 2, on the overlay
+    }
+}
+
+
+TEST_CASE("cl-catchup-commit batch: a flush that fails drops the batch and the catch-up re-executes it",
+          "[node][catchup][batch][flushfail]") {
+    // The injected failure takes the real path: the flush sets err_ and goes
+    // to sleep, flush_batch() reports the error and abandons (nothing landed,
+    // the head back to the database's, the staged witnesses erased), and the
+    // catch-up re-executes the range and lands it whole.
+    const auto chain = withdrawal_chain(10, 11);
+
+    Rig r{"flushfail", 512, false, 0, false, /*catchup_commit_batch=*/4};
+    r.pipe->batch_fail_flush_for_test(Error::kDbIo);
+    // Four blocks join the batch; the fourth triggers the flush, which fails.
+    for (size_t i = 0; i < 4; ++i) {
+        const auto o = r.engine->execute_locked(silkworm::Block{chain[i]}, true);
+        INFO("batched " << chain[i].header.number << " -> " << static_cast<int>(o.status));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+    }
+    // The error surfaces to whoever asks for the database at its head.
+    REQUIRE(!r.pipe->flush_batch().has_value());
+    REQUIRE(r.db_head() == 1);            // nothing landed
+    REQUIRE(r.head().number == 1);        // the head is the database's again
+    REQUIRE(r.pipe->batch_pending_blocks() == 0);  // the batch is gone
+    // And the catch-up re-executes it, landing whole once the injection is
+    // disarmed.
+    r.pipe->batch_disarm_fail_for_test();
+    for (const auto& b : chain) {
+        const auto o = r.engine->execute_locked(silkworm::Block{b}, true);
+        INFO("recovered " << b.header.number << " -> " << static_cast<int>(o.status));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.pipe->flush_batch().has_value());
+    REQUIRE(r.db_head() == chain.back().header.number);
+
+    Rig ref{"flushfail-ref", 512};
+    for (const auto& b : chain) {
+        REQUIRE(ref.engine->execute_locked(silkworm::Block{b}).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(store_digest(*r.db, /*with_stats=*/false) == store_digest(*ref.db, /*with_stats=*/false));
+}
+
+//! A chain that exercises every table a batch's flush writes: a contract
+//! creation whose init code returns runtime (the code table, the account row,
+//! the trie), a call that writes a storage slot (storage rows), then a plain
+//! transfer (flat rows and undo journals move). The blocks are built with
+//! per-transaction gas, as warm_queue_test builds its contract blocks -- a
+//! block whose fake receipts would not survive the gas check.
+//!
+//! A contract that reads the storage slot named by the first word of its call
+//! data and sets it to 1 (warm_queue_test's):
+//!   PUSH0 CALLDATALOAD DUP1 SLOAD POP PUSH1 1 SWAP1 SSTORE STOP
+const Bytes kContractRuntime{0x5f, 0x35, 0x80, 0x54, 0x50, 0x60, 0x01, 0x90, 0x55, 0x00};
+//! Its creation code: copies the runtime (the last ten bytes) to memory and returns it.
+Bytes contract_init_code() {
+    Bytes c{0x60, 0x0a, 0x60, 0x0a, 0x5f, 0x39, 0x60, 0x0a, 0x5f, 0xf3};
+    c += kContractRuntime;
+    return c;
+}
+//! What they cost, Cancun rules (the same numbers warm_queue_test uses on
+//! Shanghai; nothing here changed price): creation 53,000 + 308 for the 20
+//! bytes of data + 2 for the init-code word + 22 for the constructor + 2,000
+//! for the code deposit; a call 21,000 + 140 for the data + the code (cold
+//! SLOAD, then the store).
+constexpr uint64_t kCreateGas = 55'332;
+constexpr uint64_t kCallGas = 43'256;
+
+silkworm::Transaction create_contract(const Signer& from, uint64_t nonce) {
+    silkworm::Transaction tx;
+    tx.type = silkworm::TransactionType::kDynamicFee;
+    tx.chain_id = intx::uint256{1337};
+    tx.nonce = nonce;
+    tx.max_priority_fee_per_gas = 1'000'000'000;
+    tx.max_fee_per_gas = 50'000'000'000ull;
+    tx.gas_limit = 100'000;
+    tx.data = contract_init_code();
+    from.sign(tx);
+    return tx;
+}
+
+silkworm::Transaction call_contract(const Signer& from, uint64_t nonce, const evmc::address& contract, uint8_t slot) {
+    silkworm::Transaction tx;
+    tx.type = silkworm::TransactionType::kDynamicFee;
+    tx.chain_id = intx::uint256{1337};
+    tx.nonce = nonce;
+    tx.max_priority_fee_per_gas = 1'000'000'000;
+    tx.max_fee_per_gas = 50'000'000'000ull;
+    tx.gas_limit = 60'000;
+    tx.to = contract;
+    tx.data = Bytes(32, 0);
+    tx.data[31] = slot;
+    from.sign(tx);
+    return tx;
+}
+
+//! fork_test_util's make_block, with a gas figure per transaction: the fake
+//! receipts must match what execution spends, or the header check fails
+//! (kWrongBlockGas) before the root check build_branch's probe waits for.
+silkworm::Block make_gas_block(const silkworm::BlockHeader& parent, std::vector<silkworm::Withdrawal> withdrawals,
+                               std::vector<silkworm::Transaction> txs, const evmc::bytes32& state_root,
+                               const std::vector<uint64_t>& gas) {
+    silkworm::Block b;
+    b.withdrawals = std::move(withdrawals);
+    b.transactions = std::move(txs);
+    auto& h = b.header;
+    h.parent_hash = parent.hash();
+    h.ommers_hash = silkworm::kEmptyListHash;
+    h.beneficiary = addr(7);
+    h.state_root = state_root;
+    h.transactions_root = silkworm::protocol::compute_transaction_root(b);
+    std::vector<silkworm::Receipt> receipts;
+    uint64_t cumulative = 0;
+    for (size_t i = 0; i < b.transactions.size(); ++i) {
+        cumulative += gas.empty() ? 21000 : gas[i];
+        silkworm::Receipt r;
+        r.type = b.transactions[i].type;
+        r.success = true;
+        r.cumulative_gas_used = cumulative;
+        receipts.push_back(r);
+    }
+    h.gas_used = cumulative;
+    static constexpr auto kEncoder = [](Bytes& to, const silkworm::Receipt& r) { silkworm::rlp::encode(to, r); };
+    h.receipts_root = receipts.empty() ? silkworm::kEmptyRoot : silkworm::trie::root_hash(receipts, kEncoder);
+    h.number = parent.number + 1;
+    h.gas_limit = parent.gas_limit;
+    h.timestamp = parent.timestamp + 12;
+    h.prev_randao = word(h.number);
+    h.base_fee_per_gas = silkworm::protocol::expected_base_fee_per_gas(parent);
+    h.withdrawals_root = silkworm::protocol::compute_withdrawals_root(b);
+    h.blob_gas_used = 0;
+    h.excess_blob_gas = 0;
+    h.parent_beacon_block_root = beacon_root(parent);
+    return b;
+}
+
+std::vector<Block> contract_chain(uint64_t seed) {
+    Signer s{seed};
+    const auto funded = build_branch({}, {BlockSpec{{{0, 1000, s.address, 1'000'000'000'000}}, {}}});
+    // The rest, on an oracle rig of its own: probe with a zero root, rebuild
+    // with the computed one -- with the gas the transactions actually spend.
+    Rig oracle{"contract-oracle", 512};
+    REQUIRE(oracle.pipe->execute(silkworm::Block{funded.back()}).status ==
+            BlockPipeline::Outcome::Status::kValid);
+    silkworm::BlockHeader parent = funded.back().header;
+    const evmc::address contract = silkworm::create_address(s.address, 0);
+    std::vector<Block> out{funded.begin(), funded.end()};
+    struct Step {
+        std::vector<silkworm::Withdrawal> ws;
+        std::vector<silkworm::Transaction> txs;
+        std::vector<uint64_t> gas;
+    };
+    const std::vector<Step> steps{
+        {{{1, 1001, addr(51), 2'000'000'000}}, {create_contract(s, 0)}, {kCreateGas}},
+        {{{2, 1002, addr(52), 3'000'000'000}}, {call_contract(s, 1, contract, 7)}, {kCallGas}},
+        {{{3, 1003, addr(53), 4'000'000'000}}, {transfer(s, 2, addr(92), 6'000)}, {}},
+    };
+    for (const auto& st : steps) {
+        const auto probe = oracle.pipe->execute(make_gas_block(parent, st.ws, st.txs, evmc::bytes32{}, st.gas));
+        INFO("probe: " << probe.validation_error);
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        REQUIRE(probe.validation_error == "state root mismatch");
+        auto b = make_gas_block(parent, st.ws, st.txs, probe.state_root, st.gas);
+        REQUIRE(oracle.pipe->execute(silkworm::Block{b}).status == BlockPipeline::Outcome::Status::kValid);
+        out.push_back(b);
+        parent = b.header;
+    }
+    return out;
+}
+
+TEST_CASE("cl-catchup-commit batch: a split store (extent region) lands the same rows as per-block commits",
+          "[node][catchup][batch][extent]") {
+    // The region holds the trie rows at depth >= k, outside mdbx: the digest
+    // does not see it (node_cursor walks nodes_p), so the check reads the
+    // region's own rows -- every account leaf is at keccak(addr), 40 nibbles
+    // deep, and both stores must answer identically through the read path.
+    const auto chain = contract_chain(12);
+    TempDir extent_a, extent_b;
+
+    // Per-block, on a split store.
+    std::vector<evmc::bytes32> leaf_hashes;
+    uint64_t reference = 0;
+    {
+        TempDb tmp{"ext-ref"};
+        HostDb::Options o{};
+        o.map_size = 256ull << 20;
+        o.retention = 512;
+        o.extent_dir = extent_a.path;
+        o.extent_k = 2;  // most leaves in the region, not in nodes_p
+        auto d = HostDb::open(tmp.path, o);
+        REQUIRE(d.has_value());
+        HostDb& db = **d;
+        {
+            BlockWriteSet ws{};
+            ws.number = 1;
+            ws.header = base_header();
+            ws.block_hash = ws.header.hash();
+            ws.state_root = ws.header.state_root;
+            auto w = db.begin_write();
+            REQUIRE(w.has_value());
+            REQUIRE(db.commit_block(*w, ws).has_value());
+            REQUIRE(w->commit().has_value());
+        }
+        silkworm::ChainConfig chain_cfg = test_chain();
+        BlockPipeline::Config pc{};
+        pc.chain = &chain_cfg;
+        pc.network = "Mainnet";
+        pc.emit_witness = true;
+        pc.prefetch_threads = 4;
+        pc.prewarm_threads = 2;
+        BlockPipeline pipe{db, pc};
+        pipe.refresh_head();
+        EngineApi engine{pipe, db, chain_cfg};
+        engine.set_log_interval(std::chrono::milliseconds{0});
+        for (const auto& b : chain) {
+            REQUIRE(engine.execute_locked(silkworm::Block{b}).status ==
+                    BlockPipeline::Outcome::Status::kValid);
+        }
+        REQUIRE(pipe.sync().has_value());
+        {
+            // One transaction per thread (host_db.hpp): the snapshot is closed
+            // before the digest opens its own.
+            auto rt = db.begin_read();
+            REQUIRE(rt.has_value());
+            db.for_each_account(*rt, [&](const evmc::address& a, const AccountRow&) {
+                leaf_hashes.push_back(std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{a.bytes, 20})));
+                return true;
+            });
+            rt->abort();
+        }
+        REQUIRE_FALSE(leaf_hashes.empty());
+        // The reference side's own trie walks: every account proves itself
+        // through the read path the node runs (which crosses the region).
+        {
+            auto rt = db.begin_read();
+            REQUIRE(rt.has_value());
+            const Meta m = db.get_meta(*rt);
+            for (const auto& ph : leaf_hashes) {
+                const auto r = lookup_trie(db, *rt, evmc::bytes32{}, m.state_root, ph);
+                REQUIRE(r.status == TrieLookup::Status::kFound);
+            }
+            rt->abort();
+            REQUIRE(db.extent_region()->stats().records > 0);
+        }
+        reference = store_digest(db, /*with_stats=*/false);
+    }
+
+    // Batched, on a split store of its own: same rows, same region answers.
+    {
+        TempDb tmp{"ext-batch"};
+        HostDb::Options o{};
+        o.map_size = 256ull << 20;
+        o.retention = 512;
+        o.extent_dir = extent_b.path;
+        o.extent_k = 2;
+        auto d = HostDb::open(tmp.path, o);
+        REQUIRE(d.has_value());
+        HostDb& db = **d;
+        {
+            BlockWriteSet ws{};
+            ws.number = 1;
+            ws.header = base_header();
+            ws.block_hash = ws.header.hash();
+            ws.state_root = ws.header.state_root;
+            auto w = db.begin_write();
+            REQUIRE(w.has_value());
+            REQUIRE(db.commit_block(*w, ws).has_value());
+            REQUIRE(w->commit().has_value());
+        }
+        silkworm::ChainConfig chain_cfg = test_chain();
+        BlockPipeline::Config pc{};
+        pc.chain = &chain_cfg;
+        pc.network = "Mainnet";
+        pc.emit_witness = true;
+        pc.prefetch_threads = 4;
+        pc.prewarm_threads = 2;
+        pc.catchup_commit_batch = 3;
+        BlockPipeline pipe{db, pc};
+        pipe.refresh_head();
+        EngineApi engine{pipe, db, chain_cfg};
+        engine.set_log_interval(std::chrono::milliseconds{0});
+        for (const auto& b : chain) {
+            const auto out = engine.execute_locked(silkworm::Block{b}, true);
+            INFO("extent batched " << b.header.number << " -> " << static_cast<int>(out.status));
+            REQUIRE(out.status == BlockPipeline::Outcome::Status::kValid);
+        }
+        REQUIRE(pipe.flush_batch().has_value());
+        // Rows only, no page counts: the region's batches and mdbx's chunk
+        // boundaries allocate differently from the per-block commits'.
+        REQUIRE(store_digest(db, /*with_stats=*/false) == reference);
+        // The region actually took rows: the trie's positions at depth >= k
+        // live there, outside mdbx.
+        REQUIRE(db.extent_region() != nullptr);
+        REQUIRE(db.extent_region()->stats().records > 0);
+        {
+            auto rt = db.begin_read();
+            REQUIRE(rt.has_value());
+            // Every account proves itself through the read path the node runs
+            // -- the descent that crosses into the region for the positions
+            // the batch's flush put there.
+            const Meta m = db.get_meta(*rt);
+            for (const auto& ph : leaf_hashes) {
+                const auto r = lookup_trie(db, *rt, evmc::bytes32{}, m.state_root, ph);
+                if (r.status != TrieLookup::Status::kFound) {
+                    std::fprintf(stderr, "EXTLOOKUP status=%d depth=%u\n", static_cast<int>(r.status),
+                                 static_cast<unsigned>(r.row_depth));
+                }
+                REQUIRE(r.status == TrieLookup::Status::kFound);
+            }
+            rt->abort();
+        }
+    }
+}
+
+TEST_CASE("cl-catchup-commit batch: storage and contracts in batched blocks land whole",
+          "[node][catchup][batch][contracts]") {
+    const auto chain = contract_chain(13);
+
+    Rig r{"contract-batch", 512, false, 0, false, /*catchup_commit_batch=*/3};
+    for (const auto& b : chain) {
+        const auto o = r.engine->execute_locked(silkworm::Block{b}, true);
+        INFO("batched " << b.header.number << " -> " << static_cast<int>(o.status));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.pipe->flush_batch().has_value());
+    {
+        Rig ref{"contract-ref", 512};
+        for (const auto& b : chain) {
+            REQUIRE(ref.engine->execute_locked(silkworm::Block{b}).status ==
+                    BlockPipeline::Outcome::Status::kValid);
+        }
+        REQUIRE(store_digest(*r.db) == store_digest(*ref.db));
+    }
+}
+
+// ---- --parallel-folds under a batched catch-up --------------------------------------
+
+namespace {
+
+//! The node's --parallel-folds for the length of a test (flat_cache_test.cpp's FoldThreads).
+struct FoldSetting {
+    explicit FoldSetting(unsigned n) : old{parallel_folds_setting().exchange(n)} {}
+    ~FoldSetting() { parallel_folds_setting().store(old); }
+    FoldSetting(const FoldSetting&) = delete;
+    FoldSetting& operator=(const FoldSetting&) = delete;
+    unsigned old;
+};
+
+//! A rig built by hand (Rig's two warmers hard-coded): the pipeline with the
+//! speculative pass and the trie-path prefetch both off, --parallel-folds on.
+//! With no warmer the per-block node cache is empty, so every node read the
+//! fold makes reaches the reader's own transaction -- the workers' read mdbx,
+//! the engine's reads the block's overlay (batch_this snapshot). That is the
+//! shape --parallel-folds 8 hits on a node configured without its warmers; the
+//! default rig warms every position the fold reads into the cache, which is
+//! why the workers' stale transaction never shows on warmed runs.
+struct FoldsRig {
+    TempDb tmp;
+    std::unique_ptr<HostDb> db;
+    silkworm::ChainConfig chain = test_chain();
+    std::unique_ptr<BlockPipeline> pipe;
+    std::unique_ptr<EngineApi> engine;
+
+    explicit FoldsRig(const char* tag, uint32_t catchup_commit_batch) : tmp{tag} {
+        HostDb::Options o{};
+        o.map_size = 256ull << 20;
+        o.retention = 512;
+        auto d = HostDb::open(tmp.path, o);
+        REQUIRE(d.has_value());
+        db = std::move(*d);
+        {
+            BlockWriteSet ws{};
+            ws.number = 1;
+            ws.header = base_header();
+            ws.block_hash = ws.header.hash();
+            ws.state_root = ws.header.state_root;
+            auto w = db->begin_write();
+            REQUIRE(w.has_value());
+            REQUIRE(db->commit_block(*w, ws).has_value());
+            REQUIRE(w->commit().has_value());
+        }
+        BlockPipeline::Config pc{};
+        pc.chain = &chain;
+        pc.network = "Mainnet";
+        pc.emit_witness = true;
+        pc.prefetch_threads = 1;  // 0 or 1 = off: no trie-path prefetch (block_pipeline.cpp)
+        pc.prewarm_threads = 1;   // and no speculative pass (spec_possible asks > 1)
+        pc.parallel_account_fold = true;
+        // The per-block leg's store is compared to the batched one's only
+        // after every row of both is in: async_commit's commit thread would
+        // leave the last block's commit in flight past execute_locked (the
+        // digest then walks a store still without it -- what Rig's
+        // async_commit=false default is for, and why the batched leg needs
+        // nothing: flush_batch() waits for the flush).
+        pc.async_commit = false;
+        pc.catchup_commit_batch = catchup_commit_batch;
+        pc.catchup_commit_mem_bytes = 0;
+        pipe = std::make_unique<BlockPipeline>(*db, pc);
+        pipe->refresh_head();
+        engine = std::make_unique<EngineApi>(*pipe, *db, chain);
+        engine->set_log_interval(std::chrono::milliseconds{0});
+    }
+    BlockPipeline::HeadInfo head() const { return pipe->head(); }
+    uint64_t db_head() const {
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        return db->get_meta(*rt).head;
+    }
+};
+
+//! Two storage-writing contracts and blocks of 64 calls to each: a block's
+//! folds have two tasks of 64+ slot updates each, past the split's minimums
+//! (kParallelFoldMinUpdates 128, tasks >= 2). Slots are named by the last
+//! calldata byte, so the three call blocks write disjoint ranges 0..63,
+//! 64..127, 128..191 -- each block's trie nodes are its own, and the block
+//! after an unlanded one folds a trie the database does not hold yet.
+//!
+//! The gas is measured, not assumed: every transaction is run through the
+//! same ExecutionProcessor the block's execution runs, over the state the
+//! block would execute on (the oracle's landed head), and the block is built
+//! with what it spent. 96 withdrawals per call block credit 96 recurring
+//! addresses, which is what turns the account trie's fold past its minimum
+//! too; their indices run on from the blocks before them.
+std::vector<Block> two_contract_chain(uint64_t seed, const char* oracle_tag) {
+    Signer s{seed};
+    const auto funded = build_branch({}, {BlockSpec{{{0, 1000, s.address, 1'000'000'000'000}}, {}}});
+    Rig oracle{oracle_tag, 512};
+    REQUIRE(oracle.pipe->execute(silkworm::Block{funded.back()}).status ==
+            BlockPipeline::Outcome::Status::kValid);
+    silkworm::BlockHeader parent = funded.back().header;
+    const evmc::address contract_a = silkworm::create_address(s.address, 0);
+    const evmc::address contract_b = silkworm::create_address(s.address, 1);
+    std::vector<Block> out{funded.begin(), funded.end()};
+    uint64_t nonce = 0, windex = 1;
+    auto measure = [&](std::vector<silkworm::Transaction>& txs) {
+        auto rt = oracle.db->begin_read();
+        REQUIRE(rt.has_value());
+        std::vector<uint8_t> blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
+        ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
+        REQUIRE(st.sanitize());
+        DbHostBackend be{*oracle.db, *rt};
+        WitnessRecorder rec;
+        st.attach_host(be, rec);
+        silkworm::Block mb;
+        auto& h = mb.header;
+        h.parent_hash = parent.hash();
+        h.number = parent.number + 1;
+        h.gas_limit = parent.gas_limit;
+        h.timestamp = parent.timestamp + 12;
+        h.base_fee_per_gas = silkworm::protocol::expected_base_fee_per_gas(parent);
+        h.prev_randao = word(h.number);
+        h.beneficiary = addr(7);
+        h.parent_beacon_block_root = beacon_root(parent);
+        mb.withdrawals = std::vector<silkworm::Withdrawal>{};
+        mb.transactions = txs;
+        auto rs = silkworm::protocol::rule_set_factory(oracle.chain);
+        REQUIRE(rs != nullptr);
+        silkworm::ExecutionProcessor proc{mb, *rs, st, oracle.chain};
+        std::vector<uint64_t> gas;
+        uint64_t prev = 0;
+        for (const auto& tx : mb.transactions) {
+            silkworm::Receipt r;
+            proc.execute_transaction(tx, r);
+            gas.push_back(r.cumulative_gas_used - prev);
+            prev = r.cumulative_gas_used;
+        }
+        rt->abort();
+        return gas;
+    };
+    auto push = [&](std::vector<silkworm::Withdrawal> ws, std::vector<silkworm::Transaction> txs) {
+        // The gas the transactions really spend (the receipts and the header's
+        // gas_used must both be the execution's), then the block: probe with a
+        // zero root (the first failure must be the state root), rebuild with
+        // the root execution computed, and land it on the oracle.
+        const auto gas = measure(txs);
+        const auto probe = oracle.pipe->execute(make_gas_block(parent, ws, txs, evmc::bytes32{}, gas));
+        INFO("probe " << parent.number + 1 << ": " << probe.validation_error);
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        REQUIRE(probe.validation_error == "state root mismatch");
+        auto b = make_gas_block(parent, std::move(ws), std::move(txs), probe.state_root, std::move(gas));
+        REQUIRE(oracle.pipe->execute(silkworm::Block{b}).status ==
+                BlockPipeline::Outcome::Status::kValid);
+        out.push_back(std::move(b));
+        parent = out.back().header;
+    };
+    // 96 recurring recipients a call block credits: the account trie's fold
+    // sees 96+ account updates, past its own minimum.
+    auto withdrawals = [&](uint64_t base_amount) {
+        std::vector<silkworm::Withdrawal> ws;
+        ws.reserve(96);
+        for (unsigned i = 0; i < 96; ++i) {
+            ws.push_back(silkworm::Withdrawal{windex++, 2000 + windex, addr(1000 + i),
+                                              static_cast<uint64_t>(base_amount) + i});
+        }
+        return ws;
+    };
+    // The two contracts, one block each.
+    push(withdrawals(1'000'000'000), {create_contract(s, nonce++)});
+    push(withdrawals(2'000'000'000), {create_contract(s, nonce++)});
+    // Three blocks of 128 calls each: 64 to A, 64 to B, disjoint slot bytes.
+    for (uint64_t base = 0; base <= 128; base += 64) {
+        std::vector<silkworm::Transaction> txs;
+        txs.reserve(128);
+        for (unsigned i = 0; i < 64; ++i) txs.push_back(call_contract(s, nonce++, contract_a, static_cast<uint8_t>(base + i)));
+        for (unsigned i = 0; i < 64; ++i) txs.push_back(call_contract(s, nonce++, contract_b, static_cast<uint8_t>(base + i)));
+        push(withdrawals(3'000'000'000 + base), std::move(txs));
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("cl-catchup-commit batch: a block's parallel folds read the same state as its snapshot",
+          "[node][catchup][batch][folds]") {
+    // The re-review's N1: a batched block's fold workers opened their read
+    // transaction with plain begin_read (pool_fold.hpp), so their reads went to
+    // mdbx at the database's head -- behind the block's own overlay for
+    // everything the batch has executed but not landed. On the warmed node the
+    // per-block node cache answers them first (the prefetch walks the same
+    // paths the fold does), so the stale window only shows without the warmers;
+    // this rig runs exactly that shape. The block's workers must see the same
+    // rows its snapshot sees: every fold a worker runs is then clean and used,
+    // none is thrown away and folded again on the engine thread.
+    const auto chain = two_contract_chain(21, "folds-oracle");
+    REQUIRE(chain.size() == 6);
+
+    const FoldSetting folds{4};
+    FoldsRig batched{"folds-batch", /*catchup_commit_batch=*/2};
+    // The flush is held for the whole catch-up: nothing lands until the end,
+    // so every block after the first executes on a parent state the database
+    // does not hold -- the stale window is open for every one of them, not
+    // only where a chunk happens to be behind. The workers' snapshots (post
+    // fix) and the engine's reads (always) then cover the same rows.
+    batched.pipe->pause_batch_flush_for_test(true);
+    for (const auto& b : chain) {
+        const auto o = batched.engine->execute_locked(silkworm::Block{b}, true);
+        sys_println(std::string{"batched block "} + std::to_string(b.header.number) + " -> " +
+                    std::to_string(static_cast<int>(o.status)) +
+                    (o.status == BlockPipeline::Outcome::Status::kInternalError
+                         ? to_string(o.internal)
+                         : o.validation_error) +
+                    " folds_parallel=" + std::to_string(o.us.folds_parallel) +
+                    " folds_redo=" + std::to_string(o.us.folds_redo) +
+                    " acct_fold_mode=" + std::to_string(o.us.acct_fold_mode) +
+                    " why=" + std::to_string(o.us.acct_fold_why));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+        REQUIRE_FALSE(o.reuse_fallback);    // no rerun-without-reuse for any of them
+        REQUIRE(o.us.folds_redo == 0);      // the workers' results were used, not discarded
+        if (b.header.number >= 5) {
+            // The call blocks: two storage tasks, two workers, both results used.
+            REQUIRE(o.us.folds_parallel == 2);
+        }
+        // The account fold splits (mode 1, its workers read the same rows the
+        // block's snapshot sees) only when the parent account trie's root is a
+        // branch of two children and more -- a shape the early blocks here need
+        // not have (the credited addresses spread over first nibbles only as
+        // the withdrawals accumulate), so the fold may decline to the engine
+        // thread (mode 2) instead. What must hold always: no wrong split
+        // (mode 3, "a wrong split, never on a valid block").
+        REQUIRE(o.us.acct_fold_mode != 3);
+    }
+    // The batch lands; the store is the per-block run's.
+    batched.pipe->pause_batch_flush_for_test(false);
+    REQUIRE(batched.pipe->flush_batch().has_value());
+    REQUIRE(batched.db_head() == chain.back().header.number);
+    {
+        FoldsRig per_block{"folds-perblock", /*catchup_commit_batch=*/1};
+        for (const auto& b : chain) {
+            const auto o = per_block.engine->execute_locked(silkworm::Block{b});
+            sys_println(std::string{"per-block "} + std::to_string(b.header.number) + " -> " +
+                        std::to_string(static_cast<int>(o.status)) +
+                        (o.status == BlockPipeline::Outcome::Status::kInternalError ? to_string(o.internal)
+                                                                                    : o.validation_error));
+            REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+        }
+        REQUIRE(batched.head().number == chain.back().header.number);
+        REQUIRE(store_digest(*batched.db) == store_digest(*per_block.db));
+    }
+}

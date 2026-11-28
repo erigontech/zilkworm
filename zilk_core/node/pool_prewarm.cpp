@@ -65,6 +65,11 @@ void BlockPipeline::pool_loop_() {
         // reads compete with the critical path (measured: 2,048-transaction
         // rounds on a backlog were interrupted 29 times in 50).
         const size_t round_cap = std::min<size_t>(256, budget_left);
+        // This round reads the head the pool warms on: on the batch's overlay
+        // when a batched catch-up is live (its maps hold the head's unlanded
+        // rows), mdbx's alone otherwise. Captured once here and handed to the
+        // round's workers below, so one round reads one state.
+        const bool round_overlay = batch_active();
         auto entries = pool_->to_warm(head.number, round_cap, intx::uint256{head_base_fee_lo_.load()});
         if (entries.empty()) continue;
         const auto t0 = clock::now();
@@ -86,7 +91,7 @@ void BlockPipeline::pool_loop_() {
                 tmpl.header = kept->headers.back();
                 window = kept->hashes;
             } else {
-                auto rt0 = db_.begin_read();
+                auto rt0 = round_overlay ? db_.begin_read_overlay() : db_.begin_read();
                 if (!rt0) continue;
                 auto hrlp = db_.get_header_rlp(*rt0, head.number);
                 if (!hrlp) continue;
@@ -147,7 +152,7 @@ void BlockPipeline::pool_loop_() {
                 if (assign[t].empty()) continue;
                 workers.emplace_back([&, t] {
                     try {
-                        auto rt = db_.begin_read();
+                        auto rt = round_overlay ? db_.begin_read_overlay() : db_.begin_read();
                         if (!rt) return;
                         auto blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
                         ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};

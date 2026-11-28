@@ -60,6 +60,15 @@ class HostDb {
         uint32_t retention{512};   // blocks of undo + witness + headers + GC delay
         bool read_ahead{false};    // on only for unit 09's full scans
         bool read_only{false};
+        //! --catchup-commit-batch 0 (no-commit mode): this process must not
+        //! write the store, ever. begin_write() refuses with a clear error,
+        //! and the extent region (if any) opens read-only so its close
+        //! checkpoint cannot write either. The database itself is what holds
+        //! the flag: every write path in the process goes through begin_write
+        //! or the region, and both are shut. The pipeline arms the same guard
+        //! at runtime too (set_never_commit), for a rig that runs both modes
+        //! on one open.
+        bool never_commit{false};
         //! MDBX_EXCLUSIVE: the open fails (MDBX_BUSY) if another process has
         //! the environment open, and keeps every other process out while this
         //! one holds it. For the offline tools that rewrite a store
@@ -132,6 +141,8 @@ class HostDb {
         evmc::address addr{};
     };
 
+    class Overlay;
+
     //! A transaction. Reads are MVCC snapshots and never block the single
     //! writer; the pipeline holds one writer for the duration of a block.
     //!
@@ -165,10 +176,21 @@ class HostDb {
         void reset_scratch() const noexcept;
         size_t scratch_bytes() const noexcept { return arena_used_total_; }
 
+        //! The overlay this transaction's reads ask first, or null. Opt-in:
+        //! only begin_read_overlay() captures it, so a plain read -- a write
+        //! transaction, the diff and unwind paths, an RPC reader -- is always
+        //! answered by mdbx alone (catchup_batch.hpp). Null costs one load of
+        //! a member that is in cache anyway: nothing measurable. The pointer
+        //! is the pipeline's CatchupBatch, alive for as long as any reader
+        //! that captured it may live (the pipeline joins the batch's threads
+        //! before its own members go).
+        const Overlay* overlay() const noexcept { return overlay_; }
+
       private:
         friend class HostDb;
         MDBX_txn* txn_{nullptr};
         bool read_only_{false};
+        const Overlay* overlay_{nullptr};
         //! Owner ids this write transaction allocated. They reach the shared
         //! cache only when the transaction commits: an aborted transaction
         //! must not leave an id in the cache that the table never got, or a
@@ -225,11 +247,93 @@ class HostDb {
 
     Result<Txn> begin_read() const;
     Result<Txn> begin_write();
+    //! A read that also captures the overlay (set_overlay), if one is live.
+    //! The block pipeline's own readers only: the block being executed, its
+    //! speculative and prefetch workers, and the pool's prewarm round. The
+    //! captured pointer is read once, here -- never per read. Everything else
+    //! keeps begin_read(), which never sees the overlay: a write transaction
+    //! (it reads the rows it is accumulating), the diff and unwind paths and
+    //! the RPC readers (they must see the committed store, and the paths that
+    //! decide on it flush the batch first).
+    Result<Txn> begin_read_overlay() const;
+
+    //! Arms (or disarms) the never-commit guard at runtime. The pipeline sets
+    //! it when the no-commit mode starts; Options::never_commit sets it at
+    //! open. Both must agree -- the flag is one-way in practice, and a node
+    //! that armed it writes nothing until it exits.
+    void set_never_commit(bool on) noexcept { never_commit_.store(on, std::memory_order_release); }
+    bool never_commit() const noexcept { return never_commit_.load(std::memory_order_acquire); }
+
+    //! A read-through overlay over this database: the rows of the blocks a
+    //! batched catch-up has executed but not committed (catchup_batch.hpp).
+    //!
+    //! The overlay is OPT-IN, per transaction: set_overlay() arms it and
+    //! begin_read_overlay() captures it into the transaction, whose reads then
+    //! ask it first and fall through to mdbx only for a key no pending block
+    //! wrote. Only the block pipeline's own readers arm it (see
+    //! begin_read_overlay). Everything else -- a write transaction, the diff
+    //! saver and the diff API, unwind/apply, the RPC readers -- sees mdbx
+    //! alone, which is the committed store and never stale. The overlay
+    //! answers only what those blocks wrote -- the database is never stale
+    //! underneath it, so a read past it is as good as it ever was. A read's
+    //! answer is the state as of the last block appended, which is exactly the
+    //! state a block in the batch executes on.
+    //!
+    //! Implementation shape: one atomic pointer, stored once at batch start
+    //! and cleared when the pipeline stops; a transaction captures it at
+    //! begin, and a read consults the transaction's member -- a null check,
+    //! no lock. The overlay's maps are mutated only between blocks (the
+    //! engine thread, which holds the engine's mutex across a block) and read
+    //! by many threads under per-shard locks; the database itself does not
+    //! move while it is set, because the only writer is the batch's own
+    //! flush. Write transactions never see it: they must read the rows they
+    //! themselves are accumulating, and the flush's blocks land in order
+    //! inside them.
+    class Overlay {
+      public:
+        virtual ~Overlay() = default;
+        //! kNone: not covered, ask mdbx. kPresent: `out` holds the row.
+        //! kAbsent: covered, and the row is not there.
+        enum class Hit : uint8_t { kNone, kPresent, kAbsent };
+        virtual Hit account(const evmc::address&, AccountRow& out) const noexcept = 0;
+        virtual Hit storage(const evmc::address&, const evmc::bytes32& slot,
+                            evmc::bytes32& out) const noexcept = 0;
+        //! Null: not covered. A covered body is never empty.
+        virtual std::shared_ptr<const Bytes> code(const evmc::bytes32& code_hash) const noexcept = 0;
+        //! The hash-keyed table's read. Null: not covered.
+        virtual std::shared_ptr<const Bytes> node(const evmc::bytes32& node_hash) const noexcept = 0;
+        //! The path-keyed row at a position, as stored is not needed here: the
+        //! overlay holds what the block put, which is the full RLP a stub row
+        //! would have synthesized. rlp is null when not covered.
+        struct NodeAt {
+            evmc::bytes32 hash{};
+            std::shared_ptr<const Bytes> rlp;
+        };
+        virtual NodeAt node_at(const evmc::bytes32& owner, std::span<const uint8_t> path) const noexcept = 0;
+        //! A body RLP of a block the batch holds (engine_getPayloadBodies*).
+        //! Null: not covered.
+        virtual std::shared_ptr<const Bytes> body(const evmc::bytes32& hash) const noexcept = 0;
+        //! The hash index's read (block_number_by_hash). nullopt: not covered
+        //! (the index only gains rows inside a batch, so covered means present).
+        virtual std::optional<uint64_t> number_by_hash(const evmc::bytes32&) const noexcept = 0;
+    };
+
+    //! Sets (or clears, with null) the overlay. Called once at batch start and
+    //! once when the pipeline stops, never per read; readers pick it up at
+    //! begin_read_overlay(). The pipeline's destructor clears it before it
+    //! joins the threads that read the overlay, so a reader that has not yet
+    //! begun sees none; one that has holds a captured pointer to a batch that
+    //! still exists.
+    void set_overlay(const Overlay* o) const noexcept {
+        overlay_.store(o, std::memory_order_release);
+    }
+    const Overlay* overlay() const noexcept { return overlay_.load(std::memory_order_acquire); }
 
     // ---- reads -------------------------------------------------------------
     // Views returned by get_code / get_node point into the mmap and are valid
     // for the transaction's lifetime only. Nothing copies them on this path;
-    // callers that outlive the txn must (unit 04 §4.3, seam C).
+    // callers that outlive the txn must (unit 04 §4.3, seam C). An overlay hit
+    // is copied into the transaction's scratch, which lives as long.
     std::optional<AccountRow> get_account(const Txn&, const evmc::address&) const;
     std::optional<evmc::bytes32> get_storage(const Txn&, const evmc::address&,
                                              const evmc::bytes32& slot) const;
@@ -613,6 +717,15 @@ class HostDb {
 
     MDBX_env* env_{nullptr};
     Options opts_{};
+
+    //! The read-through overlay (see Overlay above): one atomic pointer,
+    //! stored once at batch start and cleared when the pipeline stops. A
+    //! transaction captures it at begin_read_overlay() and its reads consult
+    //! the transaction's own member -- no lock on any read path.
+    mutable std::atomic<const Overlay*> overlay_{nullptr};
+
+    //! The never-commit guard (Options::never_commit; set_never_commit).
+    std::atomic<bool> never_commit_{false};
 
     MDBX_dbi accounts_{0};
     MDBX_dbi storage_{0};

@@ -905,14 +905,29 @@ void EngineApi::note_reads(const BlockPipeline::Outcome& o) {
     reads_.hash_fallbacks += o.node_hash_fallbacks;
 }
 
-BlockPipeline::Outcome EngineApi::execute_locked(Block&& b) {
+BlockPipeline::Outcome EngineApi::execute_locked(Block&& b, bool catchup) {
     const auto hash = b.header.hash();  // before the block is moved from
     std::lock_guard lk{mu_};
-    auto out = pipe_.execute(std::move(b));
+    auto out = pipe_.execute(std::move(b), nullptr, catchup);
     note_reads(out);
     // Canonical now: a copy kept for a forkchoiceUpdated is of no use (and would be found before the database's).
     if (out.status == BlockPipeline::Outcome::Status::kValid) side_.settled(hash);
     return out;
+}
+
+//! The database must be at the head before anything decides on it: a batched
+//! catch-up's blocks are still in the overlay, and a payload that extends the
+//! head commits on top of them (mdbx refuses a gap, and the head it checks is
+//! the overlay's). mu_ held; the flush runs on the batch's own thread, which
+//! waits for nothing here. In no-commit mode: nothing, by design.
+Result<void> EngineApi::flush_batch_locked() {
+    if (!pipe_.batch_active() || pipe_.batch_never_commit() || pipe_.batch_pending_blocks() == 0) return {};
+    return pipe_.flush_batch();
+}
+
+Result<void> EngineApi::flush_batch() {
+    std::lock_guard lk{mu_};
+    return flush_batch_locked();
 }
 
 BlockPipeline::HeadInfo EngineApi::head_locked() {
@@ -951,12 +966,16 @@ Result<void> EngineApi::unwind_nolock(uint64_t block, std::vector<BlockPtr>* unw
     // to, after the unwind has landed; without it, nothing the caches hold
     // may survive either write, whether or not the unwind commits.
     const auto tagged = pipe_.head();
+    // The write transaction comes before the caches are dropped: the no-commit
+    // mode refuses it (never_commit) and answers the caller without having
+    // invalidated anything -- an FCU below the head in that mode is SYNCING
+    // and nothing anywhere is written, not even a cache clear.
+    auto txn = db_.begin_write();
+    if (!txn) return std::unexpected(txn.error());
     if (!pipe_.cache_targeted_unwind()) {
         pipe_.invalidate_shared_nodes();
         pipe_.invalidate_flat_cache();
     }
-    auto txn = db_.begin_write();
-    if (!txn) return std::unexpected(txn.error());
     std::vector<UndoRecord> undo_records;
     if (pipe_.cache_targeted_unwind()) undo_records.reserve(8);
     // The head the records start at is the database's, not the pipeline's idea
@@ -1903,7 +1922,31 @@ std::string EngineApi::handle(std::string_view body) {
                 return rpc_ok(id, payload_status("SYNCING", std::nullopt));
             }
             std::lock_guard lk{mu_};
-            const auto head = pipe_.head();
+            auto head = pipe_.head();
+            // A repeat of our own head: the CL sends again what it has been
+            // told is VALID, and nothing below it needs landing to say so.
+            if (claimed == head.hash) {
+                log_limited("np_known", "\"newPayload\":\"known\",\"block\":" + std::to_string(blk->header.number));
+                return rpc_ok(id, payload_status("VALID", claimed));
+            }
+            // Only a call that will act on the store below the head needs the
+            // batch landed: a payload that extends the head -- the catch-up's
+            // own blocks included -- executes on the overlay, and landing
+            // under it would end the batching the flag exists for. A parent
+            // that is not our head takes the database-and-kept-chains answer
+            // (side_payload_nolock), which reads the database: that must be at
+            // the head first, so the batch lands here. No-commit mode has
+            // nothing to land.
+            if (blk->header.parent_hash != head.hash) {
+                if (auto fr = flush_batch_locked(); !fr) {
+                    ++syncing_;
+                    log_limited("np_flush", "\"newPayload\":\"SYNCING\",\"block\":" + std::to_string(blk->header.number) +
+                                                ",\"why\":\"the pending batch would not land: " + to_string(fr.error()) +
+                                                "\"");
+                    return rpc_ok(id, payload_status("SYNCING", std::nullopt));
+                }
+                head = pipe_.head();  // the flush may have surfaced a failed commit's head move back
+            }
             // Only the block that directly extends our head can be executed, and nothing here moves the head for any
             // other: a newPayload validates, it does not choose the chain (forkchoiceUpdated does). A parent that is not
             // our head is a block of another branch, or a gap where the CL is ahead of us. Claiming VALID for a block we
@@ -1946,7 +1989,7 @@ std::string EngineApi::handle(std::string_view body) {
                 pool_warmed = warmed.size();
                 pipe_.skip_prewarm(std::move(warmed));
             }
-            auto out = pipe_.execute(std::move(*blk), front.active() ? &front : nullptr);
+            auto out = pipe_.execute(std::move(*blk), front.active() ? &front : nullptr, pipe_.batch_never_commit());
             note_reads(out);
             switch (out.status) {
                 case BlockPipeline::Outcome::Status::kValid: {
@@ -2249,17 +2292,33 @@ std::string EngineApi::handle(std::string_view body) {
                                        {"payloadId", nullptr}});
             }
             std::lock_guard lk{mu_};
-            const auto head = pipe_.head();
-            json res{{"payloadStatus", *head_hash == head.hash
-                                           ? payload_status("VALID", head.hash)
-                                           : forkchoice_to_nolock(*head_hash, head)},
-                     {"payloadId", nullptr}};
+            // A payloadAttributes means "start building". We do not build,
+            // and the spec's way to say that is an error, not a null id
+            // that the CL would wait on forever.
             if (params.size() >= 2 && params[1].is_object()) {
-                // A payloadAttributes means "start building". We do not build,
-                // and the spec's way to say that is an error, not a null id
-                // that the CL would wait on forever.
                 return rpc_error(id, -38004, "payload building not supported");
             }
+            const auto head = pipe_.head();
+            // Naming our head: VALID, and nothing below it needs landing to
+            // say so -- the common forkchoiceUpdated of a catch-up in flight.
+            if (*head_hash == head.hash) {
+                return rpc_ok(id, json{{"payloadStatus", payload_status("VALID", head.hash)},
+                                       {"payloadId", nullptr}});
+            }
+            // Any other head is decided on the database's state: a batched
+            // catch-up's blocks land first (no-commit mode: nothing).
+            if (auto fr = flush_batch_locked(); !fr) {
+                ++syncing_;
+                log_limited("fcu_flush", "\"forkchoiceUpdated\":\"SYNCING\",\"head_hash\":\"" + hex_of(*head_hash) +
+                                             ",\"why\":\"the pending batch would not land: " + to_string(fr.error()) +
+                                             "\"");
+                return rpc_ok(id, json{{"payloadStatus", payload_status("SYNCING", std::nullopt)},
+                                       {"payloadId", nullptr}});
+            }
+            json res{{"payloadStatus", *head_hash == pipe_.head().hash
+                                           ? payload_status("VALID", *head_hash)
+                                           : forkchoice_to_nolock(*head_hash, pipe_.head())},
+                     {"payloadId", nullptr}};
             return rpc_ok(id, res);
         }
 

@@ -95,6 +95,12 @@ class WitnessStore {
     //! the engine, which does not own the pipeline's store.
     static void unwound_to(uint64_t block);
 
+    //! At startup, cut the log back to the database's head: a kill between a
+    //! batch's flush and the witness thread's persist leaves the log holding
+    //! witnesses for blocks the database does not have -- the store would serve
+    //! a witness for a height whose row is missing. Nothing to cut: no write.
+    void trim_to(uint64_t db_head);
+
     //! Incremental mode: append the resident witness of `block` (which has
     //! landed) to the active segment. False when nothing was written: dump
     //! mode, a block that is not resident, or a write that failed (the segment

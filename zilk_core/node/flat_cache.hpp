@@ -846,6 +846,17 @@ class FlatCache {
         epoch_.store(++seq_);
     }
 
+    //! Moves the epoch without dropping anything: the entries are as correct
+    //! as they were, but a reader that began before this -- a pool round whose
+    //! fills straddle the batch's reclaim (catchup_batch.hpp), say -- must not
+    //! fill from a read whose world has since been swapped out from under it.
+    //! Its fills are dropped (the epoch check), its lookups keep being served.
+    void bump_epoch() {
+        if (!enabled()) return;
+        std::lock_guard tl{tag_mu_};
+        epoch_.store(++seq_);
+    }
+
     //! Drops everything and stays untagged until the next bind().
     void invalidate() {
         if (!enabled()) return;

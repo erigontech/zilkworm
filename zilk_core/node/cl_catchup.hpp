@@ -50,6 +50,10 @@ class ClCatchup {
         std::chrono::milliseconds report_every{std::chrono::seconds{60}};
         //! How the CL is named in a message.
         std::string cl_name{"the consensus client"};
+        //! Execute the CL's blocks through the batched catch-up commit
+        //! (--catchup-commit-batch): they land in batches behind the loop,
+        //! instead of one commit per block on its way.
+        bool batch_commit{false};
         //! Where lines go: `out` for progress, `err` for complaints. Default stdout and stderr. A test sets them.
         std::function<void(const std::string&)> out, err;
         //! The clock of the rate limit (default steady_clock), for a test that moves time by hand.

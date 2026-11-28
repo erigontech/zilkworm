@@ -121,7 +121,7 @@ struct SpecPass {
              std::vector<evmc::bytes32>& skip_source, std::vector<prefetch::PathJob>& jobs,
              std::optional<SpecChains>& chains, prefetch::NodeCache& cache, std::optional<silkworm::ReuseTable>& table,
              std::optional<prefetch::WarmQueue>& queue, std::optional<silkworm::RespecRun>& rerun,
-             const std::shared_ptr<const AncestorSet>& ancestors)
+             const std::shared_ptr<const AncestorSet>& ancestors, const HostDb::Overlay* overlay_p)
         : prewarm_launcher{launcher},
           respec_launcher{respec_thread},
           cfg{conf},
@@ -139,7 +139,8 @@ struct SpecPass {
           reuse_table{table},
           warm_queue{queue},
           respec{rerun},
-          anc_set{ancestors} {}
+          anc_set{ancestors},
+          overlay{overlay_p} {}
 
     //! Joins the pass's threads on every way out of the block. execute() declared two guards for this
     //! (LauncherGuard, and RespecGuard after it -- so destroyed first); the pass is now the last member of
@@ -223,6 +224,10 @@ struct SpecPass {
     std::optional<prefetch::WarmQueue>& warm_queue;  //!< engaged when the warming is shared
     std::optional<silkworm::RespecRun>& respec;
     const std::shared_ptr<const AncestorSet>& anc_set;
+    //! The batch's overlay when this block executes on it (a batched catch-up
+    //! block, or every block in no-commit mode), else null: the workers'
+    //! read transactions capture it at begin (host_db.hpp begin_read_overlay).
+    const HostDb::Overlay* const overlay;
 
     // What execute()'s frame used to hold for the pass (step 16b), in the order it declared it.
     clock::time_point t_launch0{}, t_launch1{};  //!< around the launcher thread's creation

@@ -352,8 +352,10 @@ struct Rig {
     //! `async_commit`: as the node runs (VALID goes back while the commit is still landing) or not (the commit has landed
     //! when execute() returns). `keep_witness` > 0: the witnesses are kept in a WitnessStore, as the node runs, and not in
     //! the database's table. `retention`: blocks of undo, and so how far an unwind can go.
+    //! `catchup_commit_batch` / `catchup_commit_mem_bytes`: --catchup-commit-batch (0 = no-commit mode) and its
+    //! memory bound, as the node passes them.
     explicit Rig(const char* tag, uint32_t retention = 8, bool async_commit = false, size_t keep_witness = 0,
-                 bool with_pool = false)
+                 bool with_pool = false, uint32_t catchup_commit_batch = 1, uint64_t catchup_commit_mem_bytes = 0)
         : tmp{tag} {
         HostDb::Options o{};
         o.map_size = 256ull << 20;  // the tests do not need 2 TB of address space
@@ -381,6 +383,8 @@ struct Rig {
         pc.async_commit = async_commit;
         pc.prefetch_threads = 4;
         pc.prewarm_threads = 2;
+        pc.catchup_commit_batch = catchup_commit_batch;
+        pc.catchup_commit_mem_bytes = catchup_commit_mem_bytes;
         pipe = std::make_unique<BlockPipeline>(*db, pc);
         pipe->refresh_head();
         engine = std::make_unique<EngineApi>(*pipe, *db, chain);
@@ -397,6 +401,14 @@ struct Rig {
     void settle() { REQUIRE(pipe->sync().has_value()); }
 
     BlockPipeline::HeadInfo head() const { return pipe->head(); }
+
+    //! The head the DATABASE holds (the meta table), which behind a batched
+    //! catch-up lags the pipeline's head.
+    uint64_t db_head() const {
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        return db->get_meta(*rt).head;
+    }
 
     silkworm::BlockHeader header(uint64_t n) const {
         auto rt = db->begin_read();
@@ -415,6 +427,13 @@ struct Rig {
     }
     bool has_body(const evmc::bytes32& hash) const {
         auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        return db->get_body_rlp(*rt, hash).has_value();
+    }
+    //! The same, through a reader that captured the batch's overlay: what a
+    //! block in the batch reads.
+    bool has_body_overlay(const evmc::bytes32& hash) const {
+        auto rt = db->begin_read_overlay();
         REQUIRE(rt.has_value());
         return db->get_body_rlp(*rt, hash).has_value();
     }

@@ -174,7 +174,7 @@ ClCatchup::Step ClCatchup::advance(const BlockPipeline::HeadInfo& h, ClPayload c
         return fail("rebuild", cp.number, "block " + num(cp.number) + " did not rebuild from the CL's payload", 10, 60);
     }
     const uint64_t gas_used = blk->header.gas_used;
-    auto out = engine_.execute_locked(std::move(*blk));
+    auto out = engine_.execute_locked(std::move(*blk), o_.batch_commit);
     if (out.status == BlockPipeline::Outcome::Status::kSyncing) {
         // The parent is not the head any more: a newPayload landed between our read of the head and now. Not a failure and
         // nothing to wait for: read the head again.
@@ -243,6 +243,20 @@ std::optional<ClCatchup::ForkPoint> ClCatchup::fork_point_of(const ClPayload& cu
 ClCatchup::Step ClCatchup::fork(const BlockPipeline::HeadInfo& h, const ClPayload& next) {
     pending_.clear();
     slot_ = 0;
+    // The fork point is looked for in the canonical index and the undo window,
+    // which a batched catch-up has not written yet: its blocks land before the
+    // walk (and before the unwind below reads them). No-commit mode has
+    // nothing to land and a database that cannot reach the fork point past its
+    // own head; the walk then fails as it always does, with the remedy named.
+    // Under the engine's lock, taken here: the call runs on the catch-up
+    // thread, which holds no lock of the engine's -- a payload must not move
+    // the head while the flush decides what lands (flush_batch_locked's
+    // contract is that mu_ is held).
+    if (auto r = engine_.flush_batch(); !r) {
+        return fail("unwind", h.number,
+                    std::string{"cannot follow the CL: the pending batch would not land ("} + to_string(r.error()) + ")",
+                    30, 120);
+    }
     // Walk the CL's canonical chain back from its block after our head, by parent root, until the parent of the block we are
     // at is one of ours. Every step is one request, and none of them is made with the engine's lock held.
     std::vector<ClPayload> walk{next};  // newest first

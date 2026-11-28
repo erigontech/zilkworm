@@ -227,6 +227,7 @@ HostDb::Txn::~Txn() { abort(); }
 HostDb::Txn::Txn(Txn&& o) noexcept
     : txn_{o.txn_},
       read_only_{o.read_only_},
+      overlay_{o.overlay_},
       db_{o.db_},
       pending_owners_{std::move(o.pending_owners_)},
       pending_owner_index_{std::move(o.pending_owner_index_)},
@@ -237,6 +238,7 @@ HostDb::Txn::Txn(Txn&& o) noexcept
       arena_used_{o.arena_used_},
       arena_used_total_{o.arena_used_total_} {
     o.txn_ = nullptr;
+    o.overlay_ = nullptr;
     o.arena_cap_ = o.arena_used_ = o.arena_used_total_ = 0;
 }
 
@@ -245,6 +247,7 @@ HostDb::Txn& HostDb::Txn::operator=(Txn&& o) noexcept {
         abort();
         txn_ = o.txn_;
         read_only_ = o.read_only_;
+        overlay_ = o.overlay_;
         db_ = o.db_;
         pending_owners_ = std::move(o.pending_owners_);
         pending_owner_index_ = std::move(o.pending_owner_index_);
@@ -255,6 +258,7 @@ HostDb::Txn& HostDb::Txn::operator=(Txn&& o) noexcept {
         arena_used_ = o.arena_used_;
         arena_used_total_ = o.arena_used_total_;
         o.txn_ = nullptr;
+        o.overlay_ = nullptr;
         o.arena_cap_ = o.arena_used_ = o.arena_used_total_ = 0;
     }
     return *this;
@@ -348,6 +352,7 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
                                              const Options& opts) {
     auto db = std::unique_ptr<HostDb>(new HostDb());
     db->opts_ = opts;
+    db->never_commit_.store(opts.never_commit, std::memory_order_release);
 
     int rc = mdbx_env_create(&db->env_);
     if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
@@ -415,7 +420,10 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
     if (db->extent_k_ != 0) {
         ExtentRegion::Options eo{};
         eo.prefix_nibbles = db->extent_k_;
-        eo.read_only = opts.read_only;
+        // No-commit mode reads a split store without ever writing it: the
+        // region opens read-only too, so its close checkpoint has nothing to
+        // do (and cannot run).
+        eo.read_only = opts.read_only || opts.never_commit;
         eo.prefault = opts.extent_prefault;
         eo.committed_tag = db->extent_seq_.load(std::memory_order_relaxed);
         auto reg = ExtentRegion::open(opts.extent_dir, "account", eo);
@@ -431,7 +439,7 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
 HostDb::~HostDb() {
     // A clean close leaves the region at a checkpoint, so a read-only open
     // (which cannot recover a log) finds nothing pending.
-    if (region_ != nullptr && !opts_.read_only) (void)region_->checkpoint();
+    if (region_ != nullptr && !opts_.read_only && !never_commit()) (void)region_->checkpoint();
     region_.reset();
     if (env_ != nullptr) {
         mdbx_env_sync(env_);
@@ -637,7 +645,26 @@ Result<HostDb::Txn> HostDb::begin_read() const {
     return t;
 }
 
+Result<HostDb::Txn> HostDb::begin_read_overlay() const {
+    Txn t;
+    const int rc = mdbx_txn_begin(env_, nullptr, MDBX_TXN_RDONLY, &t.txn_);
+    if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
+    t.read_only_ = true;
+    // The pipeline's own reader: it takes whatever overlay is live now (null
+    // when none is) and holds it for the transaction's whole life. Nothing
+    // per read after this.
+    t.overlay_ = overlay_.load(std::memory_order_acquire);
+    return t;
+}
+
 Result<HostDb::Txn> HostDb::begin_write() {
+    if (never_commit()) {
+        // The no-commit mode's hard guard (Options::never_commit /
+        // set_never_commit): every write path in the process comes through
+        // here -- block commits, unwinds, diff applies -- and this is the one
+        // place that can say no.
+        return std::unexpected(Error::kDbNoWrite);
+    }
     Txn t;
     const int rc = mdbx_txn_begin(env_, nullptr, MDBX_TXN_READWRITE, &t.txn_);
     if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
@@ -648,7 +675,24 @@ Result<HostDb::Txn> HostDb::begin_write() {
 
 // ---- reads -----------------------------------------------------------------
 
+//! The overlay the transaction captured at begin, or null. A transaction that
+//! never opted in -- a write transaction, a diff or unwind read, an RPC
+//! reader -- holds none and its reads are mdbx's alone, whatever the batch is
+//! doing. host_db.hpp explains who opts in. Internal to this file: no caller
+//! outside the getters has business asking.
+namespace {
+const HostDb::Overlay* overlay_of(const HostDb::Txn& t) noexcept { return t.overlay(); }
+}  // namespace
+
 std::optional<AccountRow> HostDb::get_account(const Txn& t, const evmc::address& a) const {
+    if (const auto* o = overlay_of(t)) {
+        AccountRow held{};
+        switch (o->account(a, held)) {
+            case Overlay::Hit::kPresent: return held;
+            case Overlay::Hit::kAbsent: return std::nullopt;
+            case Overlay::Hit::kNone: break;
+        }
+    }
     MDBX_val k = val(a.bytes, 20), v{};
     if (mdbx_get(t.raw(), accounts_, &k, &v) != MDBX_SUCCESS) return std::nullopt;
     auto row = decode_account_row(view(v));
@@ -658,6 +702,14 @@ std::optional<AccountRow> HostDb::get_account(const Txn& t, const evmc::address&
 
 std::optional<evmc::bytes32> HostDb::get_storage(const Txn& t, const evmc::address& a,
                                                  const evmc::bytes32& slot) const {
+    if (const auto* o = overlay_of(t)) {
+        evmc::bytes32 held{};
+        switch (o->storage(a, slot, held)) {
+            case Overlay::Hit::kPresent: return held;
+            case Overlay::Hit::kAbsent: return std::nullopt;
+            case Overlay::Hit::kNone: break;
+        }
+    }
     MDBX_cursor* c = nullptr;
     if (mdbx_cursor_open(t.raw(), storage_, &c) != MDBX_SUCCESS) return std::nullopt;
     MDBX_val k = val(a.bytes, 20);
@@ -705,12 +757,28 @@ Result<void> HostDb::for_each_slot_of(const Txn& t, const evmc::address& a, cons
 }
 
 std::optional<ByteView> HostDb::get_code(const Txn& t, const evmc::bytes32& h) const {
+    if (const auto* o = overlay_of(t)) {
+        if (auto held = o->code(h)) {
+            // A copy in the transaction's scratch, with the same lifetime
+            // promise the mmap view has.
+            uint8_t* p = t.scratch(held->size());
+            std::memcpy(p, held->data(), held->size());
+            return ByteView{p, held->size()};
+        }
+    }
     MDBX_val k = val(h.bytes, 32), v{};
     if (mdbx_get(t.raw(), code_, &k, &v) != MDBX_SUCCESS) return std::nullopt;
     return view(v);
 }
 
 std::optional<ByteView> HostDb::get_node(const Txn& t, const evmc::bytes32& h) const {
+    if (const auto* o = overlay_of(t)) {
+        if (auto held = o->node(h)) {
+            uint8_t* p = t.scratch(held->size());
+            std::memcpy(p, held->data(), held->size());
+            return ByteView{p, held->size()};
+        }
+    }
     if (nodes_ == 0) return std::nullopt;
     const uint64_t k8 = node_key8(h);
     MDBX_cursor* c = nullptr;
@@ -770,6 +838,9 @@ std::optional<evmc::bytes32> HostDb::get_canonical(const Txn& t, uint64_t n) con
 
 std::optional<uint64_t> HostDb::block_number_by_hash(const Txn& t,
                                                      const evmc::bytes32& hash) const {
+    if (const auto* o = overlay_of(t)) {
+        if (auto n = o->number_by_hash(hash)) return *n;
+    }
     MDBX_val k = val(hash.bytes, 32), v{};
     if (mdbx_get(t.raw(), hash2num_, &k, &v) != MDBX_SUCCESS) return std::nullopt;
     if (v.iov_len != 8) return std::nullopt;
@@ -1520,6 +1591,14 @@ std::optional<ByteView> HostDb::synthesize_(const Txn& t, const evmc::bytes32& o
 std::optional<std::pair<evmc::bytes32, ByteView>>
 HostDb::get_node_at(const Txn& t, const evmc::bytes32& owner,
                     std::span<const uint8_t> path) const {
+    if (const auto* o = overlay_of(t)) {
+        const auto hit = o->node_at(owner, path);
+        if (hit.rlp != nullptr) {
+            uint8_t* p = t.scratch(hit.rlp->size());
+            std::memcpy(p, hit.rlp->data(), hit.rlp->size());
+            return std::make_pair(hit.hash, ByteView{p, hit.rlp->size()});
+        }
+    }
     const auto raw = get_node_row_raw(t, owner, path);
     if (!raw) return std::nullopt;
     evmc::bytes32 h{};
@@ -1541,6 +1620,9 @@ Result<void> HostDb::put_header(Txn& t, uint64_t n, ByteView rlp) {
 }
 
 std::optional<Bytes> HostDb::get_body_rlp(const Txn& t, const evmc::bytes32& h) const {
+    if (const auto* o = overlay_of(t)) {
+        if (auto held = o->body(h)) return *held;
+    }
     MDBX_val k = val(h.bytes, 32), v{};
     if (mdbx_get(t.raw(), bodies_, &k, &v) != MDBX_SUCCESS) return std::nullopt;
     const ByteView dv = view(v);

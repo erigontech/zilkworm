@@ -382,6 +382,20 @@ void WitnessStore::unwound_to(uint64_t block) {
     for (WitnessStore* s : r.stores) s->erase_from(block + 1);
 }
 
+void WitnessStore::trim_to(uint64_t db_head) {
+    // The log's newest record, whatever it is for: the index's last entry. A
+    // log that ends past the database's head holds witnesses of blocks the
+    // database does not hold -- a kill between a batch's flush and the witness
+    // thread's persist, or between a per-block commit and its persist -- and
+    // they are cut here, once, the way an unwind would cut them.
+    if (index_.empty()) return;
+    const uint64_t newest = index_.rbegin()->first;
+    if (newest <= db_head) return;
+    log_line("{\"witness_store\":\"trimmed past the database head\",\"from\":" + std::to_string(db_head + 1) +
+             ",\"to\":" + std::to_string(newest) + "}");
+    erase_from(db_head + 1);
+}
+
 void WitnessStore::load_segments() {
     // The dump this mode replaced can be neither read nor refreshed any more: left
     // alone it is ~1 GB of witnesses at keep 128 that nothing serves.

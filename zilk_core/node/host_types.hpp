@@ -42,6 +42,14 @@ enum class Error {
     //! for. Never seen from a correct run; the pipeline re-runs the block
     //! without reuse when it happens (block_pipeline.cpp).
     kWitnessCodeMismatch,
+    //! The no-commit mode's guard (HostDb::Options::never_commit,
+    //! --catchup-commit-batch 0): a write was refused because the process
+    //! promised the store it would never write.
+    kDbNoWrite,
+    //! The overlay's memory bound (--catchup-commit-mem-gb) is reached and
+    //! the mode cannot flush (no-commit): a new block is refused rather than
+    //! letting the overlay grow without a bound.
+    kOverlayFull,
     kBadRlp,
     kBadPayload,
     kUnauthorized,

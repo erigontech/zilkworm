@@ -186,7 +186,23 @@ size_t TxPool::add(const std::vector<Submission>& items) {
     auto txn = db_.begin_read();
     if (!txn) return 0;
     const uint64_t head_number = db_.get_meta(*txn).head;
-    const Head head = read_head_(*txn, head_number);
+    Head head = read_head_(*txn, head_number);
+    // A head the database does not hold (a batched catch-up's overlay head,
+    // whose blocks never land in no-commit mode): the pipeline hands its
+    // header over, so admission judges the head the pool actually warms on
+    // instead of the database's frozen one. The gas limit and the fork move
+    // with it; the prices stay out, as read_head_'s comment says.
+    if (head_hint_.have.load(std::memory_order_acquire)) {
+        const uint64_t hn = head_hint_.number.load(std::memory_order_relaxed);
+        if (hn > head_number) {
+            head.have = true;
+            head.gas_limit = head_hint_.gas_limit.load(std::memory_order_relaxed);
+            if (cfg_.chain != nullptr) {
+                head.rev = cfg_.chain->revision(hn + 1,
+                                                head_hint_.timestamp.load(std::memory_order_relaxed) + 12);
+            }
+        }
+    }
 
     // Everything slow happens here, before the lock: decoding, signature
     // recovery, the database. The engine thread takes the same lock for every

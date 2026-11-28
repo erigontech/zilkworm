@@ -370,6 +370,24 @@ void usage() {
         "                         (default <db>/../catchup)\n"
         "  --catchup-log-every <n>\n"
         "                         blocks between catch-up progress lines (default 50)\n"
+        "  --catchup-commit-batch <n>\n"
+        "                         catch-up blocks between database commits, executed\n"
+        "                         back to back on an in-memory overlay of the writes\n"
+        "                         they have not landed yet (catchup_batch.hpp). 1\n"
+        "                         commits every block, as ever. >= 2 lands batches of\n"
+        "                         N in the background, in chunks of 64, while the next\n"
+        "                         blocks execute on the overlay; a payload the CL\n"
+        "                         sends at the head commits per block, after the\n"
+        "                         pending batch has landed. 0 is no-commit mode:\n"
+        "                         every block -- catch-up and newPayload alike --\n"
+        "                         joins the overlay and NOTHING is ever written to\n"
+        "                         the database, on exit or kill either; the node says\n"
+        "                         so loudly at startup. It is the A/B rig: kill,\n"
+        "                         swap images, run the same payloads again.\n"
+        "  --catchup-commit-mem-gb <g>\n"
+        "                         with batching: the overlay's accounted bytes that\n"
+        "                         force a commit before the block count does\n"
+        "                         (default 8; 0 = unbounded)\n"
         "  --prefetch-threads <n> readers that pull a block's touched trie paths\n"
         "                         into the page cache before the fold (default\n"
         "                         32; 0 = off)\n"
@@ -729,6 +747,9 @@ int main(int argc, char** argv) {
     uint16_t blobs_port = 0, catchup_port = 0, catchup_cl_port = 0;
     std::string catchup_erigon, catchup_dump_bin{"integration-371"}, catchup_dir;
     uint64_t catchup_range = 2048, catchup_threshold = 64;
+    uint64_t catchup_log_every = 50;
+    uint32_t catchup_commit_batch = 1;   // blocks between commits in catch-up mode; 0 = never commit
+    uint64_t catchup_commit_mem_gb = 8;  // the overlay's memory bound; 0 = unbounded
     unsigned prefetch_threads = 32;
     bool prefetch_skip_warmed = false;  // --prefetch-skip-warmed: the prefetch leaves out what the warming walked
     unsigned prewarm_threads = 64;
@@ -786,7 +807,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // limit (1/3 of the database), file growth 0.13 GB over 30 blocks.
     size_t mdbx_augment_limit = 1u << 20;
     bool mdbx_lifo = false;
-    uint64_t catchup_log_every = 50;
     bool sync_commit = false;
     bool coalesce_meter = false;
     bool sender_batch_hash = false;  // --sender-batch-hash: unmeasured at block level, off by default
@@ -1042,6 +1062,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--pool-prewarm-threads") { if (!num("--pool-prewarm-threads", pool_prewarm_threads, 0, kMaxThreads)) return 2; }
         else if (a == "--catchup-log-every") { if (!num("--catchup-log-every", catchup_log_every, 0, kAnyValue)) return 2; }
+        else if (a == "--catchup-commit-batch") {
+            if (!num("--catchup-commit-batch", catchup_commit_batch, 0, kAnyValue)) return 2;
+        } else if (a == "--catchup-commit-mem-gb") {
+            if (!num("--catchup-commit-mem-gb", catchup_commit_mem_gb, 0, kAnyValue)) return 2;
+        }
         else if (a == "--verify-account-trie") verify_account_trie = true;
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else if (const RetiredFlag* r = retired_flag(a)) {
@@ -1246,6 +1271,45 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (witness_defer && witness_defer_given && !emit_witness)
         warn("--witness-defer has no effect with --no-witness");
     if (root_writes_only && !witness_defer) warn("--root-writes-only has no effect without --witness-defer on");
+    if (catchup_commit_batch == 0) {
+        // The point of the mode is a store nothing touches. A range apply or a
+        // per-block catch-up would write it behind the pipeline's back -- the
+        // guard would refuse the writes and the node would then answer every
+        // catch-up step with an error -- so the combination is refused here,
+        // before the store is opened. --catchup-cl is the supported way to
+        // drive a no-commit node: it replays payloads and writes nothing.
+        if (!catchup.empty() || !catchup_erigon.empty()) {
+            std::fprintf(stderr,
+                         "--catchup-el (and --catchup-erigon's range apply) is refused with --catchup-commit-batch 0 "
+                         "(no-commit mode): the range apply and the per-block catch-up write the database, which is "
+                         "what the mode promises not to do -- use --catchup-cl, or no catch-up at all\n");
+            return 2;
+        }
+        if (!save_diff_dir.empty()) warn("--save-diff with --catchup-commit-batch 0 (no-commit mode): no block ever "
+                                         "lands, so no boundary ever fires and nothing is written");
+        if (sync_commit) warn("--sync-commit has no effect with --catchup-commit-batch 0 (no-commit mode)");
+        if (witness_defer) warn("--witness-defer has no effect with --catchup-commit-batch 0 (no-commit mode): "
+                                "the witness store is not opened, so nothing is staged or deferred");
+        if (keep_witness > 0) warn("--keep-witness has no effect with --catchup-commit-batch 0 (no-commit mode): "
+                                   "the witness store is not opened");
+    }
+    if (catchup_commit_batch != 1 && verify_account_trie) {
+        // The cross-check reads the trie root out of the database's meta, which
+        // a batched catch-up's unlanded blocks do not reach: every read of the
+        // batch's blocks would be judged against the last landed root. Refused
+        // rather than run wrong (--catchup-commit-batch 0 included).
+        std::fprintf(stderr, "--verify-account-trie is refused with --catchup-commit-batch %u: the root it checks "
+                             "against is the database's, and the batched catch-up's blocks are not in it\n",
+                     catchup_commit_batch);
+        return 2;
+    }
+    if (catchup_commit_batch >= 2 && catchup.empty() && catchup_cl.empty() && catchup_erigon.empty()) {
+        warn("--catchup-commit-batch only batches the catch-up's blocks; without a catch-up it does nothing");
+    }
+    if (catchup_commit_batch >= 2 && witness_defer) {
+        warn("--witness-defer has no effect with --catchup-commit-batch >= 2: the batched catch-up builds its "
+             "witness before the reply, as the default path does");
+    }
     parallel_folds_setting().store(parallel_folds);
     if (sync_commit && txpool_on) {
         warn("--sync-commit also runs the txpool's sweep (its nonce re-checks read the database) "
@@ -1312,10 +1376,19 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     dbo.extent_prefault = extent_prefault;
     dbo.mdbx_writemap = mdbx_writemap;
     dbo.mdbx_nordahead = mdbx_nordahead;
+    // No-commit mode opens the store's side channels read-only as well: the
+    // extent region's close checkpoint (a write) is skipped with it, and
+    // HostDb::begin_write refuses under it. The mode is a store nothing
+    // touches; the guard is what proves it.
+    dbo.never_commit = catchup_commit_batch == 0;
     // A range apply dirties millions of pages in one transaction; past mdbx's
     // default limit (65,536) they spill to disk one at a time. 16 GB of 4 KB
     // pages covers a 2048-block mainnet range in memory.
     if (!catchup_erigon.empty()) dbo.dirty_pages_limit = 4u << 20;
+    // A batched catch-up's flush carries up to a chunk (64 blocks) of write
+    // sets in one transaction, several MB per block: the same room a range
+    // apply asks for, so its dirty pages stay in memory until the commit.
+    if (catchup_commit_batch >= 2) dbo.dirty_pages_limit = 4u << 20;
     dbo.rp_augment_limit = mdbx_augment_limit;
     dbo.lifo_reclaim = mdbx_lifo;
     auto db = HostDb::open(db_path, dbo);
@@ -1389,6 +1462,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.parallel_account_fold = parallel_account_fold;
     pc.witness_defer = witness_defer;
     pc.root_writes_only = root_writes_only;
+    pc.catchup_commit_batch = catchup_commit_batch;
+    pc.catchup_commit_mem_bytes = catchup_commit_mem_gb << 30;
     // Before the pipeline, so that the commit thread (which calls notify) is
     // gone before the saver's worker is joined, and the database outlives both.
     std::optional<DiffSaver> diff_saver;
@@ -1586,6 +1661,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             co.log_every = catchup_log_every;
             co.retention = dbo.retention;
             co.cl_name = catchup_cl;
+            co.batch_commit = catchup_commit_batch != 1;
             ClCatchup catcher_loop{cl, engine, **db, std::move(co)};
             catcher_loop.run([] { return g_stop != 0; });
         });
@@ -1790,7 +1866,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                     continue;
                 }
                 const uint64_t gas_used = blk.header.gas_used;
-                auto out = engine.execute_locked(std::move(blk));
+                auto out = engine.execute_locked(std::move(blk), catchup_commit_batch != 1);
                 if (out.status != BlockPipeline::Outcome::Status::kValid) {
                     // Also a wait rather than an exit: an invalid block here may
                     // be one the CL is about to reorg away from, and a thread
@@ -1893,7 +1969,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
     }
     server.stop();
-    if (txpool) {
+    if (txpool && catchup_commit_batch != 0) {
+        // No-commit mode writes nothing anywhere: the pool file records
+        // transactions whose execution never landed.
         const auto pool_file = std::filesystem::path{db_path}.parent_path() / "txpool.dat";
         if (txpool->save(pool_file)) {
             std::printf("txpool: %zu transactions saved\n", txpool->stats().pending);
@@ -1911,7 +1989,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // payload from here on. The dump point of --cache-persist, the last thing
     // before exit on this clean-shutdown path (SIGINT, SIGTERM). A node that
     // dies any other way leaves no dump and starts cold, as before.
-    if (!cache_persist.empty()) {
+    // No-commit mode skips it: the dump deletes other heads' files and would
+    // be tagged with a head the database never reached.
+    if (!cache_persist.empty() && catchup_commit_batch != 0) {
         if (diff_server) diff_server->stop();
         const auto r = pipe.dump_shared_nodes(cache_persist);
         if (r.ok) {
