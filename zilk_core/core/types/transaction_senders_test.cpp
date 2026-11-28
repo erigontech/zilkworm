@@ -91,4 +91,50 @@ TEST_CASE("Transaction::recover_senders caches what sender() recovers on its own
     for (size_t i{0}; i < txns.size(); ++i) CHECK(txns[i].sender() == (i == 1 ? std::optional{preset} : expected[i]));
 }
 
+#ifdef HOST_EXEC
+TEST_CASE("Transaction::set_data drops a sender the data it replaces signed", "[transaction]") {
+    using namespace evmc::literals;
+    std::mt19937_64 rng{7};
+    Transaction txn;
+    txn.type = TransactionType::kLegacy;
+    txn.nonce = 3;
+    txn.max_fee_per_gas = 7;
+    txn.gas_limit = 21000;
+    txn.to = evmc::address{static_cast<uint64_t>(0x2001)};
+    txn.value = 5;
+    txn.odd_y_parity = true;
+    txn.r = random_point_x(rng);
+    txn.s = random_uint256(rng) % Curve::ORDER;
+    static const std::array<uint8_t, 4> kNew{0xde, 0xad, 0xbe, 0xef};
+
+    // The sender the OLD data's signature gives: a recovery, not a stamp.
+    const auto before{txn.sender()};
+    REQUIRE(before.has_value());
+    // The new calldata's signature is not the one that was recovered over, so set_data must drop the
+    // recovered sender: sender() answers what the current fields recover to, as a decoded transaction
+    // would, and a transaction built with the new data recovers to exactly that.
+    txn.set_data(silkworm::Bytes{kNew.begin(), kNew.end()});
+    const auto after{txn.sender()};
+    CHECK(after != before);
+    Transaction fresh;
+    fresh.type = txn.type;
+    fresh.nonce = txn.nonce;
+    fresh.max_fee_per_gas = txn.max_fee_per_gas;
+    fresh.gas_limit = txn.gas_limit;
+    fresh.to = txn.to;
+    fresh.value = txn.value;
+    fresh.odd_y_parity = txn.odd_y_parity;
+    fresh.r = txn.r;
+    fresh.s = txn.s;
+    fresh.data = ByteView{kNew.data(), kNew.size()};
+    CHECK(txn.sender() == fresh.sender());
+
+    // A sender the caller set in code is the caller's: set_data keeps it.
+    const auto stamped{0x00000000000000000000000000000000000000ff_address};
+    txn.set_sender(stamped);
+    txn.set_data(silkworm::Bytes{kNew.begin(), kNew.end()});
+    CHECK(txn.sender() == stamped);
+}
+#endif  // HOST_EXEC
+
 }  // namespace silkworm

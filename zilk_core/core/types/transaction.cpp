@@ -56,7 +56,14 @@ bool Transaction::set_v(const intx::uint256& v) {
 void Transaction::set_data(Bytes d) {
     auto buf{std::make_shared<const Bytes>(std::move(d))};
     data = ByteView{*buf};
-    // reset() less the sender (see the header).
+    // reset() less a sender the caller set in code (see the header). A sender only recovered -- by
+    // sender() or one of the batches -- was the signature over the data this replaces: keeping it would
+    // have the swapped calldata ride a sender its signature no longer names, so it goes, and sender()
+    // answers what the new fields recover to.
+    if (!sender_stamped_) {
+        sender_recovered_ = false;
+        sender_.reset();
+    }
     data_non_zero_bytes_ = 0;
     hash_computed_.reset();
     rlp_encoded_ = {};
@@ -621,6 +628,7 @@ void Transaction::recover_senders(std::span<const Transaction> txns) {
 }
 
 void Transaction::set_sender(const evmc::address& sender) {
+    sender_stamped_ = true;
     sender_recovered_ = true;
     sender_ = sender;
 }

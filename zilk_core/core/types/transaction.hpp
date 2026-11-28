@@ -191,8 +191,9 @@ class Transaction : public UnsignedTransaction {
 #ifdef HOST_EXEC
     //! Host only: calldata this transaction owns, for one built in memory (tests, tools) rather than decoded.
     //! `data` is a view (zilkworm #178): assigning it a temporary dangles. What the data decides is dropped
-    //! (the encodings a decode left, the hash, the non-zero byte count); the sender is kept, as the plain
-    //! `tx.data = ...` of the code this replaces kept it: a sender set in code (set_sender) is the caller's.
+    //! (the encodings a decode left, the hash, the non-zero byte count) and so is a sender only RECOVERED:
+    //! it was the signature over the data this replaces. A sender the caller set in code (set_sender) is
+    //! the caller's and stays.
     void set_data(Bytes d);
 
     //! The hash, already known: keccak of the transaction's own bytes as they
@@ -240,6 +241,8 @@ class Transaction : public UnsignedTransaction {
 
     mutable std::optional<evmc::address> sender_{std::nullopt};
     mutable bool sender_recovered_ = false;
+    // set_sender() (the pool's stamp, a test's) against a sender() recovery: set_data drops only the latter.
+    bool sender_stamped_ = false;
 
     mutable size_t data_non_zero_bytes_{0};
 
