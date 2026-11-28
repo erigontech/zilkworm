@@ -919,6 +919,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // Every value the recorder sees is as of the parent block.
         auto& backend = held->backend.emplace(db_, *w, cfg_.verify_account_trie);
         backend.set_flat_cache(flat_reader);
+        // --log-detail (§1.7.3): the serial backend's cold reads join the block's histogram
+        // when the exec stretch closes (below, at the read counts).
+        backend.set_detail(cfg_.log_detail);
 
         auto& empty_blob = held->empty_blob;
         empty_blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
@@ -1490,6 +1493,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.us.db_account = static_cast<uint32_t>(rs.account_ns / 1000);
             out.us.db_slot = static_cast<uint32_t>(rs.slot_ns / 1000);
             out.us.db_code = static_cast<uint32_t>(rs.code_ns / 1000);
+            // --log-detail (§1.7.3): the serial backend's cold reads join the block's
+            // histogram here (the workers' have joined at the launcher's join, the folds'
+            // join below, after the check).
+            if (cfg_.log_detail) backend.join_miss_hist(sp.hist);
         }
 
         const evmc_revision rev =
@@ -1759,7 +1766,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         if (fold_threads > 0) {
             folds_cfg = make_parallel_folds(*pool_threads_, db_, node_cache, recorder_, fold_threads,
                                             fold_cache_hits, fold_cache_misses, batch_this,
-                                            cfg_.log_detail ? &k_fold : nullptr);
+                                            cfg_.log_detail ? &k_fold : nullptr,
+                                            cfg_.log_detail ? &sp.hist : nullptr);
             folds_cfg.account_fold = acct_fold_on;
             folds_cfg.account_min_updates = cfg_.account_fold_min_updates;
             // --root-writes-only: the workers copy no nodes and the merge replays none;
@@ -1975,6 +1983,25 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             static_cast<uint32_t>(std::min<uint64_t>(k_fold.mf.load(std::memory_order_relaxed), UINT32_MAX));
         out.attrib.fold_off_us = static_cast<uint32_t>(
             std::min<uint64_t>(k_fold.off_ns.load(std::memory_order_relaxed) / 1000, UINT32_MAX));
+        // --log-detail (§1.7.3): the block's cold-read histogram, complete here -- the last
+        // backends to join it were the fold workers', inside the check. Zero with the flag off.
+        {
+            auto u32 = [](uint64_t v) { return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX)); };
+            auto fig = [&u32](const MissHistTotals::Table& t) {
+                BlockPipeline::Outcome::ColdMiss f;
+                f.n = u32(t.n.load(std::memory_order_relaxed));
+                f.ns_us = u32(t.ns.load(std::memory_order_relaxed) / 1000);
+                f.h0 = u32(t.h0.load(std::memory_order_relaxed));
+                f.h1 = u32(t.h1.load(std::memory_order_relaxed));
+                f.h2 = u32(t.h2.load(std::memory_order_relaxed));
+                f.h3 = u32(t.h3.load(std::memory_order_relaxed));
+                return f;
+            };
+            out.coldmiss.acc = fig(sp.hist.acc);
+            out.coldmiss.slot = fig(sp.hist.slot);
+            out.coldmiss.code = fig(sp.hist.code);
+            out.coldmiss.node = fig(sp.hist.node);
+        }
         // 0: off for this block; 1: the account fold ran on the workers; 2: on, and it ran here (a block too small, a
         // deleted account, a root that is not a branch, no --parallel-folds, or a part that failed); 3: on, and the root the
         // workers gave was not the block's own, so the serial fold ran: the split was wrong about a block that is valid,

@@ -85,6 +85,14 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
                     auto rt = overlay ? db.begin_read_overlay() : db.begin_read();  // this block's snapshot: on the overlay when the block is a batch block
                     if (!rt) return;
                     DbHostBackend be{db, *rt};
+                    be.set_detail(cfg.log_detail);
+                    // --log-detail (§1.7.3): the task's cold-read histogram joins the block's
+                    // on every way out (the backend is one task's own).
+                    struct HistJoin {
+                        DbHostBackend& be;
+                        MissHistTotals& t;
+                        ~HistJoin() { be.join_miss_hist(t); }
+                    } hist_join{be, hist};
                     be.set_flat_cache(flat_reader);
                     silkworm::RespecWorker worker{block, *cfg.chain, be, run.map(), anc_set->hashes,
                                          cfg.log_detail ? &k_respec : nullptr};
@@ -223,6 +231,14 @@ void SpecPass::worker(unsigned t) {
             ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
             if (!st.sanitize()) return;
             DbHostBackend be{db, *rt};
+            be.set_detail(cfg.log_detail);
+            // --log-detail (§1.7.3): the worker's cold-read histogram joins the block's on
+            // every way out of the try block, the early returns included.
+            struct HistJoin {
+                DbHostBackend& be;
+                MissHistTotals& t;
+                ~HistJoin() { be.join_miss_hist(t); }
+            } hist_join{be, hist};
             be.set_flat_cache(flat_reader);
             // A test's or a harness's probe before every read that reaches the database, if there is one.
             std::optional<ProbedBackend> probed;

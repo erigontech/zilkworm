@@ -20,11 +20,46 @@
 #include <optional>
 #include <vector>
 #include <zilk_core/core/state_zz/host_backend.hpp>
+#include <zilk_core/core/execution/task_meter.hpp>  // TaskSample (--log-detail §1.7.3)
 #include <zilk_core/print.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/trie_reader.hpp>
 
 namespace zilkworm::host {
+
+//! --log-detail (redesign-r2-io.md §1.7.3): one backend's cold reads that reached
+//! mdbx, by table: how many, what they waited, and the histogram of the major
+//! faults one read took (0 = the pages were there after all, 1, 2, 3 or more).
+//! One sample pair per read, on the reading thread; plain members, one backend
+//! belongs to one thread.
+struct MissHist {
+    uint64_t n{0};
+    uint64_t ns{0};
+    uint32_t h[4]{0, 0, 0, 0};
+    void add(const TaskSample& a, const TaskSample& b) noexcept {
+        ++n;
+        ns += b.wall >= a.wall ? b.wall - a.wall : 0;
+        const uint64_t mf = b.mf >= a.mf ? b.mf - a.mf : 0;
+        ++h[mf > 3 ? 3 : static_cast<size_t>(mf)];
+    }
+};
+
+//! One block's sums of its backends' MissHist, by table: relaxed atomics, only
+//! sums are read, and only after every thread that held a backend has been joined.
+struct MissHistTotals {
+    struct Table {
+        std::atomic<uint64_t> n{0}, ns{0}, h0{0}, h1{0}, h2{0}, h3{0};
+        void add(const MissHist& m) noexcept {
+            n.fetch_add(m.n, std::memory_order_relaxed);
+            ns.fetch_add(m.ns, std::memory_order_relaxed);
+            h0.fetch_add(m.h[0], std::memory_order_relaxed);
+            h1.fetch_add(m.h[1], std::memory_order_relaxed);
+            h2.fetch_add(m.h[2], std::memory_order_relaxed);
+            h3.fetch_add(m.h[3], std::memory_order_relaxed);
+        }
+    };
+    Table acc, slot, code, node;
+};
 
 //! Binds a HostDb and one read transaction for the duration of a block.
 //!
@@ -89,11 +124,16 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             case FlatCache::Hit::kAbsent:
                 ++reads_.account_hits;
                 break;
-            case FlatCache::Hit::kMiss:
+            case FlatCache::Hit::kMiss: {
+                // --log-detail (§1.7.3): the cold read, timed and fault-counted; the cache's
+                // fill after it is not the drive's wait.
+                MissMeter m{miss_meter_(miss_acc_)};
                 row = db_.get_account(txn_, addr);
+                m.end();
                 flat_.fill_account(addr, row);
                 ++reads_.accounts;
                 break;
+            }
         }
         if (verify_trie_) verify_against_trie_(addr, row);
         reads_.account_ns += static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
@@ -133,11 +173,14 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             case FlatCache::Hit::kAbsent:
                 ++reads_.slot_hits;
                 break;
-            case FlatCache::Hit::kMiss:
+            case FlatCache::Hit::kMiss: {
+                MissMeter m{miss_meter_(miss_slot_)};
                 v = db_.get_storage(txn_, addr, key);
+                m.end();
                 flat_.fill_storage(addr, key, v);
                 ++reads_.slots;
                 break;
+            }
         }
         reads_.slot_ns += static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
         if (!v) {
@@ -164,7 +207,9 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             }
         }
         if (out.empty()) {
+            MissMeter m{miss_meter_(miss_code_)};
             const auto c = db_.get_code(txn_, code_hash);
+            m.end();
             ++reads_.codes;
             if (c) {
                 flat_.fill_code(code_hash, *c);
@@ -176,6 +221,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     }
 
     std::optional<ByteView> get_node(const evmc::bytes32& h) const noexcept override {
+        MissMeter m{miss_meter_(miss_node_)};
         return db_.get_node(txn_, h);
     }
 
@@ -189,7 +235,9 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             ++cache_misses_;
         }
         HostDb::set_read_site(HostDb::kSiteBackend);
+        MissMeter m{miss_meter_(miss_node_)};
         auto r = db_.get_node_at(txn_, owner, path);
+        m.end();
         HostDb::set_read_site(HostDb::kSiteOther);
         return r;
     }
@@ -199,7 +247,38 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     size_t node_cache_hits() const noexcept { return cache_hits_; }
     size_t node_cache_misses() const noexcept { return cache_misses_; }
 
+    //! --log-detail (§1.7.3): on, every read that reaches mdbx is timed and
+    //! fault-counted on the reading thread (miss_hist); off, nothing is sampled.
+    void set_detail(bool on) noexcept { detail_ = on; }
+    //! The block's totals take this backend's four histograms, each into its table
+    //! (relaxed adds). The owner calls it once, when its threads are done with the backend.
+    void join_miss_hist(MissHistTotals& t) const noexcept {
+        t.acc.add(miss_acc_);
+        t.slot.add(miss_slot_);
+        t.code.add(miss_code_);
+        t.node.add(miss_node_);
+    }
+
   private:
+    //! --log-detail: one cold read that reached mdbx, timed and fault-counted on this
+    //! thread into its table's histogram. A null hist (the flag off) samples nothing.
+    struct MissMeter {
+        MissHist* h;
+        const TaskSample a;
+        explicit MissMeter(MissHist* h_) noexcept : h(h_), a(h_ != nullptr ? TaskSample::take() : TaskSample{}) {}
+        //! Ends the meter before the callee's own follow-up (the flat cache's fill), which
+        //! is not the drive's wait. The destructor is for the throw paths.
+        void end() noexcept {
+            if (h == nullptr) return;
+            h->add(a, TaskSample::take());
+            h = nullptr;
+        }
+        ~MissMeter() { end(); }
+        MissMeter(const MissMeter&) = delete;
+        MissMeter& operator=(const MissMeter&) = delete;
+    };
+    MissHist* miss_meter_(MissHist& m) const noexcept { return detail_ ? &m : nullptr; }
+
     void verify_against_trie_(const evmc::address& addr,
                               const std::optional<AccountRow>& row) const noexcept {
         if (!root_loaded_) {
@@ -265,6 +344,10 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     mutable evmc::bytes32 root_{};
     mutable bool root_loaded_{false};
     mutable TrieAgreement agree_{};
+    //! --log-detail (§1.7.3): the cold reads this backend made, by table; all zero
+    //! (and never written) with the flag off.
+    bool detail_{false};
+    mutable MissHist miss_acc_, miss_slot_, miss_code_, miss_node_;
 };
 
 }  // namespace zilkworm::host

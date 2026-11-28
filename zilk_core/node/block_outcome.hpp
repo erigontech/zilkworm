@@ -246,6 +246,19 @@ struct Outcome {
         uint32_t db_n{0};
         uint32_t db_us{0}, db_us_max{0};
     } race_tx;
+    //! --log-detail (redesign-r2-io.md §1.7.3): the block's cold reads that reached
+    //! mdbx, by table (accounts, storage, code, nodes): how many, what they waited,
+    //! and the histogram of the major faults one read took (0, 1, 2, 3 or more) --
+    //! the drive's latency under the node's real queue depth, and which tables
+    //! fault. Zero with the flag off. Glossary: docs/host-exec/valid-line.md.
+    struct ColdMiss {
+        uint32_t n{0};
+        uint32_t ns_us{0};
+        uint32_t h0{0}, h1{0}, h2{0}, h3{0};
+    };
+    struct ColdMissFig {
+        ColdMiss acc, slot, code, node;
+    } coldmiss;
     size_t prewarm_keys{0};  //!< trie paths the speculative pass produced
     //! Speculated transactions not yet run when the serial execution was
     //! released (0 = it waited for all of them).

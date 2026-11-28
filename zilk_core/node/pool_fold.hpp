@@ -55,21 +55,25 @@ inline std::atomic<unsigned>& parallel_folds_setting() noexcept {
 class PoolFoldBackend final : public ::zilkworm::HostBackend {
   public:
     //! Null when no read transaction can be had (no reader slot left): that worker then
-    //! takes no fold.
+    //! takes no fold. `hist` (--log-detail §1.7.3): the block's cold-read totals, which
+    //! the destructor joins this backend's own histogram into.
     static std::unique_ptr<::zilkworm::HostBackend> open(const HostDb& db, const prefetch::NodeCache& cache,
                                                          std::atomic<size_t>& hits,
-                                                         std::atomic<size_t>& misses, bool on_overlay = false) {
+                                                         std::atomic<size_t>& misses, bool on_overlay = false,
+                                                         MissHistTotals* hist = nullptr) {
         auto txn = on_overlay ? db.begin_read_overlay() : db.begin_read();
         if (!txn) return nullptr;
         return std::unique_ptr<::zilkworm::HostBackend>(
-            new PoolFoldBackend{db, std::move(*txn), cache, hits, misses});
+            new PoolFoldBackend{db, std::move(*txn), cache, hits, misses, hist});
     }
 
     //! What this worker's reads found in the cache and what they had to ask mdbx for,
-    //! added to the block's totals (the log's node_cache hits and misses).
+    //! added to the block's totals (the log's node_cache hits and misses). Its cold-read
+    //! histogram joins the block's too (--log-detail §1.7.3).
     ~PoolFoldBackend() override {
         hits_.fetch_add(be_.node_cache_hits(), std::memory_order_relaxed);
         misses_.fetch_add(be_.node_cache_misses(), std::memory_order_relaxed);
+        if (hist_ != nullptr) be_.join_miss_hist(*hist_);
     }
 
     bool get_account(const evmc::address& a, ::zilkworm::Account& out) const noexcept override {
@@ -87,15 +91,17 @@ class PoolFoldBackend final : public ::zilkworm::HostBackend {
 
   private:
     PoolFoldBackend(const HostDb& db, HostDb::Txn&& txn, const prefetch::NodeCache& cache,
-                    std::atomic<size_t>& hits, std::atomic<size_t>& misses)
-        : txn_{std::move(txn)}, be_{db, txn_}, hits_{hits}, misses_{misses} {
+                    std::atomic<size_t>& hits, std::atomic<size_t>& misses, MissHistTotals* hist)
+        : txn_{std::move(txn)}, be_{db, txn_}, hits_{hits}, misses_{misses}, hist_{hist} {
         be_.set_node_cache(&cache);
+        be_.set_detail(hist_ != nullptr);
     }
 
     HostDb::Txn txn_;  // before be_, which refers to it
     DbHostBackend be_;
     std::atomic<size_t>& hits_;
     std::atomic<size_t>& misses_;
+    MissHistTotals* hist_{nullptr};
 };
 
 //! The ParallelFolds for one block: `threads` workers on `pool`, reading through
@@ -108,7 +114,7 @@ class PoolFoldBackend final : public ::zilkworm::HostBackend {
 inline ::silkworm::cmd::state_transition::ParallelFolds make_parallel_folds(
     ThreadPool& pool, const HostDb& db, const prefetch::NodeCache& cache, ::zilkworm::WitnessSink& recorder,
     unsigned threads, std::atomic<size_t>& cache_hits, std::atomic<size_t>& cache_misses, bool on_overlay = false,
-    ClassMeter* klass = nullptr) {
+    ClassMeter* klass = nullptr, MissHistTotals* hist = nullptr) {
     ::silkworm::cmd::state_transition::ParallelFolds pf;
     pf.threads = std::min(threads, pool.size());
     // The caller does not run a task itself: it holds an mdbx read transaction, and a
@@ -121,8 +127,8 @@ inline ::silkworm::cmd::state_transition::ParallelFolds make_parallel_folds(
             fn(t);
         });
     };
-    pf.open_backend = [&db, &cache, &cache_hits, &cache_misses, on_overlay] {
-        return PoolFoldBackend::open(db, cache, cache_hits, cache_misses, on_overlay);
+    pf.open_backend = [&db, &cache, &cache_hits, &cache_misses, on_overlay, hist] {
+        return PoolFoldBackend::open(db, cache, cache_hits, cache_misses, on_overlay, hist);
     };
     pf.recorder = &recorder;
     return pf;

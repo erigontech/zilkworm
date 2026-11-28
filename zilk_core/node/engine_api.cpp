@@ -606,6 +606,20 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
     return j;
 }
 
+std::string coldmiss_json(const BlockPipeline::Outcome& out) {
+    // --log-detail (redesign-r2-io.md §1.7.3): the cold reads that reached mdbx, by table:
+    // how many, what they waited ("us"), and "h", the histogram of the major faults one
+    // read took (0, 1, 2, 3 or more) -- the drive's latency under the node's real queue
+    // depth, and which tables fault. Glossary: docs/host-exec/valid-line.md.
+    auto table = [](const BlockPipeline::Outcome::ColdMiss& t) {
+        return "{\"n\":" + std::to_string(t.n) + ",\"us\":" + std::to_string(t.ns_us) +
+               ",\"h\":[" + std::to_string(t.h0) + "," + std::to_string(t.h1) + "," +
+               std::to_string(t.h2) + "," + std::to_string(t.h3) + "]}";
+    };
+    return ",\"coldmiss\":{\"acc\":" + table(out.coldmiss.acc) + ",\"slot\":" + table(out.coldmiss.slot) +
+           ",\"code\":" + table(out.coldmiss.code) + ",\"node\":" + table(out.coldmiss.node) + "}";
+}
+
 namespace {
 
     //! The RLP length of the full block -- header, transactions, ommers,
@@ -2284,10 +2298,12 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"rest\":" + std::to_string(out.majflt.rest()) +
                                 ",\"engine\":" + std::to_string(out.majflt.engine) + "}" +
                                 // "tclass": each thread class's own faults and off-CPU time; "race_tx_*":
-                                // what each awaited capture's own run cost -- both behind --log-detail
-                                // (glossary: docs/host-exec/valid-line.md).
+                                // what each awaited capture's own run cost; "coldmiss": the
+                                // cold reads that reached mdbx, by table -- all behind
+                                // --log-detail (glossary: docs/host-exec/valid-line.md).
                                 (detail ? tclass_json(out) : std::string{}) +
-                                (detail ? race_tx_json(out) : std::string{}) + "}}");
+                                (detail ? race_tx_json(out) : std::string{}) +
+                                (detail ? coldmiss_json(out) : std::string{}) + "}}");
                     return rpc_ok(id, payload_status("VALID", claimed));
                 }
                 case BlockPipeline::Outcome::Status::kInvalid:

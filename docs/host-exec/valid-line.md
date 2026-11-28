@@ -421,3 +421,22 @@ sums over those waits, and the max of the wall and the database wait.
 Zero with the flag off: nothing is kept in the capture and nothing is read
 at the waits. The waits that fell back (the pass executed the transaction)
 have no figures; `spec_race_fallback_n` counts them.
+
+## coldmiss (detail)
+
+Behind `--log-detail` (redesign-r2-io.md §1.7.3). The cold reads that
+reached mdbx during the block, by table: `accounts`, `storage`, `code`
+and `nodes`. Every DbHostBackend of the block -- the workers', the
+re-speculation's, the serial pass's, the fold workers' -- takes one
+`getrusage(RUSAGE_THREAD)` and one clock pair around the database call,
+on a read that reached mdbx only (a flat-cache hit never gets here), and
+joins its four histograms into the block's totals when its thread is
+done with it.
+
+| member | meaning |
+|---|---|
+| `n` | reads that reached mdbx for that table, all threads |
+| `us` | what they waited, in microseconds -- the mean is `us`/`n`: the drive's latency under the node's real queue depth (the flat `db_*` members cover the hits too; this is the misses alone) |
+| `h` | `[h0,h1,h2,h3]`: reads that took 0, 1, 2, 3-or-more major faults of the reading thread. A 0 is a read that waited without faulting (the page was mapped already, or another thread's read brought it in); 1 is one page; 2-3+ are the leaf plus interior pages, or the storage table's main-tree leaf |
+
+Zero with the flag off: nothing is sampled around any read.

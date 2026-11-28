@@ -265,6 +265,10 @@ struct SpecPass {
     //! fetch_add'ed relaxed and read after the class's threads are joined. All zero
     //! with the flag off.
     ClassMeter k_spec, k_race, k_respec, k_warm;
+    //! --log-detail (§1.7.3): the block's cold-read histogram (misses that reached
+    //! mdbx, by table), summed here from the workers', the re-speculation's, the
+    //! serial backend's and the fold backends' own histograms. Zero with the flag off.
+    MissHistTotals hist;
     //! Set when the barrier has released the serial pass: a worker transaction begun
     //! after it is a race execution (the pass runs beside the workers). Relaxed: the
     //! classification of one task tolerates a late store.
