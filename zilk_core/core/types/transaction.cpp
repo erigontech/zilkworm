@@ -695,6 +695,9 @@ void Transaction::recover_senders(Transaction* const* txs, size_t n) {
 
 void Transaction::reset() {
     sender_recovered_ = false;
+    // The stamp went with the fields it was a claim about (set_v re-signed them; a decode over the
+    // transaction replaced them): a sender() that recovers from here is a recovery, and set_data drops it.
+    sender_stamped_ = false;
     data_non_zero_bytes_ = 0;
     hash_computed_.reset();
     rlp_encoded_ = {};
