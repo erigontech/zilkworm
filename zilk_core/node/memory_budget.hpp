@@ -14,10 +14,10 @@
 //
 // The rule treats eviction as a cost. The overlay may hold a quarter of the
 // machine's live memory -- the cgroup limit when one applies (the node runs in
-// a container), else MemTotal -- less what the process already holds (VmRSS;
-// the overlay's own growth is inside it, so the budget tightens as the overlay
-// grows and peak process memory stays near the quarter mark) and a fixed
-// reserve, clamped to [min, max]:
+// a container), else MemTotal -- less what the process already holds (RssAnon;
+// the overlay's own growth is anonymous, and so are the caches we size, so the
+// budget tightens as the overlay grows and peak process memory stays near the
+// quarter mark) and a fixed reserve, clamped to [min, max]:
 //
 //   budget = clamp(total/4 - rss - reserve, min, max)
 //
@@ -42,7 +42,8 @@
 namespace zilkworm::host {
 
 //! What one read of the machine says. `total` is the cgroup memory limit when
-//! one applies, else MemTotal; `rss` is this process's VmRSS; `psi_some10` is
+//! one applies, else MemTotal; `rss` is this process's RssAnon (VmRSS if the
+//! kernel does not report it); `psi_some10` is
 //! the memory pressure-stall "some avg10" in hundredths of a percent (100 =
 //! 1% of the last 10 s), 0 when the kernel does not report PSI.
 struct MemSample {

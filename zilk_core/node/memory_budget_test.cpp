@@ -95,31 +95,32 @@ TEST_CASE("auto memory budget: a quarter of the machine less the process and a r
 
 TEST_CASE("auto memory budget: the readers (meminfo, status, the cgroup limit, PSI)",
           "[node][catchup][automem]") {
-    // Everything present, no cgroup limit: MemTotal and VmRSS, PSI read to
-    // hundredths of a percent.
+    // Everything present, no cgroup limit: MemTotal and RssAnon, PSI read to
+    // hundredths of a percent. VmRSS and VmHWM do not answer: the mapped store
+    // pages are the page cache, not footprint.
     {
         FakeSys fs{"plain"};
         fs.put("proc/meminfo", "MemTotal:       197301880 kB\nMemFree:         6899692 kB\n"
                                "SwapTotal:       1048576 kB\nCached:         157675400 kB\n");
-        fs.put("proc/self/status", "Name:\tz6m_node\nVmRSS:\t  2760396 kB\nVmHWM:\t  2798676 kB\n");
+        fs.put("proc/self/status", "Name:\tz6m_node\nVmRSS:\t  2760396 kB\nVmHWM:\t  2798676 kB\nRssAnon:\t  1640396 kB\n");
         fs.put("proc/self/cgroup", "0::/user.slice/user-1000.slice/session-14.scope\n");
         fs.put("proc/pressure/memory",
                "some avg10=0.52 avg60=0.11 avg300=0.02 total=191281661\nfull avg10=0.00 avg60=0.00 avg300=0.00 "
                "total=191075718\n");
         const MemSample s = fs.read();
         CHECK(s.total == 197301880ull * 1024);
-        CHECK(s.rss == 2760396ull * 1024);
+        CHECK(s.rss == 1640396ull * 1024);
         CHECK(s.psi_some10 == 52);
-        // SwapTotal/Cached do not answer for MemTotal; VmHWM does not answer
-        // for VmRSS.
+        // SwapTotal/Cached do not answer for MemTotal; VmRSS/VmHWM do not
+        // answer for RssAnon.
         CHECK(s.total != 6899692ull * 1024);
-        CHECK(s.rss != 2798676ull * 1024);
+        CHECK(s.rss != 2760396ull * 1024);
     }
     // A cgroup v2 limit tighter than the machine: it is the live memory.
     {
         FakeSys fs{"cg2"};
         fs.put("proc/meminfo", "MemTotal:       197301880 kB\n");
-        fs.put("proc/self/status", "VmRSS:\t  2760396 kB\n");
+        fs.put("proc/self/status", "VmRSS:\t  2760396 kB\nRssAnon:\t  1640396 kB\n");
         fs.put("proc/self/cgroup", "0::/system.slice/docker-eb4574.scope\n");
         fs.put("sys/fs/cgroup/system.slice/docker-eb4574.scope/memory.max", "8589934592\n");
         const MemSample s = fs.read();
@@ -132,7 +133,7 @@ TEST_CASE("auto memory budget: the readers (meminfo, status, the cgroup limit, P
     {
         FakeSys fs{"cg1"};
         fs.put("proc/meminfo", "MemTotal:       197301880 kB\n");
-        fs.put("proc/self/status", "VmRSS:\t  2760396 kB\n");
+        fs.put("proc/self/status", "VmRSS:\t  2760396 kB\nRssAnon:\t  1640396 kB\n");
         fs.put("proc/self/cgroup", "12:blkio:/system.slice/docker-x.scope\n9:memory:/system.slice/docker-x.scope\n"
                                    "3:cpu,memory:/system.slice/docker-x.scope\n0::/system.slice/docker-x.scope\n");
         fs.put("sys/fs/cgroup/memory/system.slice/docker-x.scope/memory.limit_in_bytes", "8589934592\n");
@@ -146,9 +147,16 @@ TEST_CASE("auto memory budget: the readers (meminfo, status, the cgroup limit, P
     {
         FakeSys fs{"nopsi"};
         fs.put("proc/meminfo", "MemTotal:       197301880 kB\n");
-        fs.put("proc/self/status", "VmRSS:\t  2760396 kB\n");
+        fs.put("proc/self/status", "VmRSS:\t  2760396 kB\nRssAnon:\t  1640396 kB\n");
         CHECK(fs.read().psi_some10 == 0);
-        CHECK(auto_mem_budget(fs.read()) == (197301880ull * 1024) / 4 - (2760396ull * 1024) - kAutoMemReserve);
+        CHECK(auto_mem_budget(fs.read()) == (197301880ull * 1024) / 4 - (1640396ull * 1024) - kAutoMemReserve);
+    }
+    // No RssAnon (very old kernel): VmRSS stands in.
+    {
+        FakeSys fs{"vmrss"};
+        fs.put("proc/meminfo", "MemTotal:       197301880 kB\n");
+        fs.put("proc/self/status", "VmRSS:\t  2760396 kB\n");
+        CHECK(fs.read().rss == 2760396ull * 1024);
     }
     // Nothing at all: zeros, and the budget still answers the floor.
     {
@@ -164,19 +172,19 @@ TEST_CASE("auto memory budget: the readers (meminfo, status, the cgroup limit, P
 TEST_CASE("auto memory budget: the catch-up's reads are rate-limited", "[node][catchup][automem]") {
     FakeSys fs{"rate"};
     fs.put("proc/meminfo", "MemTotal:       40000000 kB\n");
-    fs.put("proc/self/status", "VmRSS:\t   4000000 kB\n");
+    fs.put("proc/self/status", "VmRSS:\t   4000000 kB\nRssAnon:\t   2000000 kB\n");
     MemoryBudget mb{fs.root.string()};
     mb.set_period_for_test(std::chrono::milliseconds{50});
     const size_t first = mb.bytes();
-    CHECK(first == (40000000ull * 1024) / 4 - (4000000ull * 1024) - kAutoMemReserve);
+    CHECK(first == (40000000ull * 1024) / 4 - (2000000ull * 1024) - kAutoMemReserve);
     // The machine changes; inside the period the catch-up reads the cached
     // budget (a /proc pass is cheap, but the block-start call is on the engine
     // thread and the numbers move slowly).
-    fs.put("proc/self/status", "VmRSS:\t   8000000 kB\n");
+    fs.put("proc/self/status", "VmRSS:\t   8000000 kB\nRssAnon:\t   6000000 kB\n");
     CHECK(mb.bytes() == first);
     // Past the period, the re-read sees it.
     std::this_thread::sleep_for(std::chrono::milliseconds{70});
-    CHECK(mb.bytes() == (40000000ull * 1024) / 4 - (8000000ull * 1024) - kAutoMemReserve);
+    CHECK(mb.bytes() == (40000000ull * 1024) / 4 - (6000000ull * 1024) - kAutoMemReserve);
     // The pinned form (tests): the sample stands, whatever the files say.
     MemSample pinned{};
     pinned.total = 8ull << 30;

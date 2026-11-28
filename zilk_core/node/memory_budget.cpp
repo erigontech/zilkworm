@@ -153,7 +153,18 @@ MemSample read_mem_sample(const std::string& root) {
     std::string content;
     if (read_file(root + "/proc/meminfo", content)) s.total = parse_kb(content, "MemTotal");
     content.clear();
-    if (read_file(root + "/proc/self/status", content)) s.rss = parse_kb(content, "VmRSS");
+    if (read_file(root + "/proc/self/status", content)) {
+        // RssAnon, not VmRSS: the budget's cost model is what the process
+        // holds that the kernel cannot drop -- the overlay's own growth is
+        // anonymous, and so are the caches we size. VmRSS also counts the
+        // mapped store pages (RssFile), which are the page cache the machine
+        // reclaims freely -- a warm machine mapped more of the store, the
+        // budget collapsed, and the bound fired a full-drain stall the
+        // machine's memory did not ask for (seen on bench2, image d539ff90's
+        // second auto arm: rss 43 GiB, budget 2 GiB, a 114 s drain wait).
+        s.rss = parse_kb(content, "RssAnon");
+        if (s.rss == 0) s.rss = parse_kb(content, "VmRSS");
+    }
     const uint64_t cgl = cgroup_limit(root);
     if (cgl != 0 && (s.total == 0 || cgl < s.total)) s.total = cgl;
     content.clear();

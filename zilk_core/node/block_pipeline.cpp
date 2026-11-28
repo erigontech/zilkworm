@@ -441,10 +441,13 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         if (cfg_.catchup_commit_mem_auto) {
             limits.max_bytes = mem_budget_.bytes();
             const MemSample s = mem_budget_.sample();
-            sys_println("cl-catchup-commit: auto memory bound " + std::to_string(limits.max_bytes / (1ull << 30)) +
-                        " GiB (total " + std::to_string(s.total / (1ull << 30)) + " GiB, rss " +
-                        std::to_string(s.rss / (1ull << 30)) + " GiB, reserve " +
-                        std::to_string(kAutoMemReserve / (1ull << 30)) + " GiB)");
+            char buf[160];
+            std::snprintf(buf, sizeof buf,
+                          "cl-catchup-commit: auto memory bound %.1f GiB (total %.1f GiB, rss(anon) %.1f GiB, "
+                          "reserve %.1f GiB)",
+                          limits.max_bytes / 1073741824.0, s.total / 1073741824.0, s.rss / 1073741824.0,
+                          kAutoMemReserve / 1073741824.0);
+            sys_println(buf);
         }
         batch_.start(std::move(bd), limits);
         if (batch_.active()) db_.set_overlay(&batch_);
