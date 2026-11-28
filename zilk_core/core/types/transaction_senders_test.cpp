@@ -165,7 +165,7 @@ TEST_CASE("Transaction::set_data drops a sender a recovery after set_v left", "[
     txn.set_v(silkworm::y_parity_and_chain_id_to_v(true, txn.chain_id));
     // sender() recovers from the fields set_v left: a recovery, whose stamp is now gone.
     const auto recovered_after_v{txn.sender()};
-    (void)recovered_after_v;
+    REQUIRE(recovered_after_v.has_value());
     // The recovered sender does not go with the data set_data puts in: it must be dropped, and sender()
     // must answer what the new data's signing payload recovers to -- what a fresh transaction with the
     // same fields recovers to. The bug kept the recovery (the stamp was still on), and sender() answered

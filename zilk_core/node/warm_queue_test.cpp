@@ -67,7 +67,6 @@
 #include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/core/trie/vector_root.hpp>
 #include <zilk_core/core/types/address.hpp>
-#include <zilk_core/core/types/address.hpp>
 #include <zilk_core/core/types/receipt.hpp>
 #include <zilk_core/core/types/transaction.hpp>
 #include <zilk_core/dev/root_checker.hpp>
@@ -1365,8 +1364,9 @@ struct BhStore {
     void run_good(silkworm::Block b, const silkworm::BlockHeader& parent,
                   const std::pair<uint64_t, evmc::bytes32>* knows = nullptr) {
         seal(b, parent, knows);
+        const auto block_number = b.header.number;
         auto out = pipe->execute(std::move(b));
-        INFO("block " << b.header.number << ": " << out.validation_error);
+        INFO("block " << block_number << ": " << out.validation_error);
         REQUIRE(out.status == Status::kValid);
     }
 
@@ -1597,10 +1597,10 @@ Bytes log_branch_runtime(const evmc::bytes32& known) {
 }
 
 //! A branch whose paths pay different gas and log nothing: the block's own gas check -- kWrongBlockGas,
-//! the insert_block error -- fires before the deferred checks are posted. The fall-through pays three
+//! the insert_block error -- fires before the deferred checks are posted. The fall-through pays four
 //! gas the taken path does not (PUSH1 + POP, against the JUMPDEST the taken path lands on).
 //!   PUSH1 0 BLOCKHASH PUSH32 k EQ PUSH1 @same JUMPI
-//!   (not equal) PUSH1 1 POP STOP          (three gas more than)
+//!   (not equal) PUSH1 1 POP STOP          (four gas more than)
 //!   @same: JUMPDEST STOP
 Bytes gas_branch_runtime(const evmc::bytes32& known) {
     Bytes c{0x60, 0x00, 0x40};           // 00 PUSH1 0; 02 BLOCKHASH
