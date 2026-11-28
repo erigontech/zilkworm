@@ -160,10 +160,14 @@ int main(int argc, char** argv) {
         const auto want = b.header.hash();
 
         evmc::bytes32 claimed{};
+        bool hash_ok = false;
         auto rebuilt = payload_to_block(payload_of(b),
                                         b.header.parent_beacon_block_root,
-                                        b.header.requests_hash, claimed);
-        if (!rebuilt) {
+                                        b.header.requests_hash, claimed,
+                                        nullptr, nullptr, &hash_ok);
+        // A blockHash that does not commit to the rebuilt contents was, and
+        // stays, a rejection.
+        if (!rebuilt || !hash_ok) {
             std::printf("block %llu  REJECTED err=%d  txs=%zu\n",
                         static_cast<unsigned long long>(n), static_cast<int>(rebuilt.error()),
                         b.transactions.size());

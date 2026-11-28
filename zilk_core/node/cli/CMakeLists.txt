@@ -83,3 +83,31 @@ target_link_libraries(z6m_extent PRIVATE ${ZILK_REPLAY_LIBS})
 
 add_executable(z6m_codefix "codefix.cpp")
 target_link_libraries(z6m_codefix PRIVATE ${ZILK_REPLAY_LIBS})
+
+# EEST blockchain_tests_engine runner (see eest_engine.cpp): for each fixture
+# file, one ctest test that drives the real Engine API path with the file's
+# subtests. Point EEST_ENGINE_DIR at an extracted fixtures/blockchain_tests_engine
+# tree (the repo Makefile's eest-engine-tests target does).
+add_executable(z6m_eest_engine "eest_engine.cpp")
+target_link_libraries(
+  z6m_eest_engine PRIVATE ${ZILK_REPLAY_LIBS} nlohmann_json::nlohmann_json
+)
+
+set(EEST_ENGINE_DIR "" CACHE PATH "Directory of EEST blockchain_tests_engine JSON fixtures")
+set(EEST_ENGINE_FLAGS "" CACHE STRING "Extra flags for z6m_eest_engine, e.g. --spec-race on --reuse-deltas")
+if(EEST_ENGINE_DIR)
+  if(NOT BUILD_TESTING)
+    message(FATAL_ERROR "EEST_ENGINE_DIR needs testing (e.g. -DBUILD_TESTING=ON)")
+  endif()
+  set(_eest_engine_extra "")
+  if(EEST_ENGINE_FLAGS)
+    separate_arguments(_eest_engine_extra NATIVE_COMMAND "${EEST_ENGINE_FLAGS}")
+  endif()
+  file(GLOB_RECURSE _eest_engine_files CONFIGURE_DEPENDS "${EEST_ENGINE_DIR}/*.json")
+  foreach(_path ${_eest_engine_files})
+    file(RELATIVE_PATH _rel "${EEST_ENGINE_DIR}" "${_path}")
+    add_test(NAME "eest_engine/${_rel}" COMMAND $<TARGET_FILE:z6m_eest_engine>
+             ${_eest_engine_extra} "${_path}")
+    set_tests_properties("eest_engine/${_rel}" PROPERTIES SKIP_RETURN_CODE 2)
+  endforeach()
+endif()

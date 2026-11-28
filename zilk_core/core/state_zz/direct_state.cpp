@@ -545,9 +545,10 @@ Account* DirectState::materialize_absent_account_(const evmc::address& addr) con
 // The account as evmone's StateView would answer it, plus whether any slot of
 // it is held in memory -- has_storage's answer, which a materializing read
 // computes exactly this way: from the record, then the overlays. A record from
-// the database carries no inline slots (slot_count 0), and for an account
-// never touched the overlays hold nothing: the answer a first touch would
-// give is the same false.
+// the database carries no inline slots (slot_count 0), so there the record's
+// pre-block storage root answers, as has_storage consults it too
+// (direct_state.hpp) -- the two must agree, or the hold check would refuse a
+// capture whose execution saw the record's root.
 static evmone::state::StateView::Account view_of_(const Account& pa, bool has_storage) noexcept {
     intx::uint256 balance;
     std::memcpy(&balance, pa.balance, 32);
@@ -581,9 +582,11 @@ ProbeJournal::Acc& DirectState::peek_account_ref(const evmc::address& addr) noex
         // materialize_absent_account_, which records it as it always did.
         if (db_->get_account(addr, acc.rec)) {
             acc.exists = true;
-            // A record the block has not touched: has_storage is its storage root's answer (zilkworm #53),
-            // which a first touch would give it too.
-            acc.view = view_of_(acc.rec, !eq_hash32(acc.rec.storage_root, kEmptyRoot.bytes));
+            // A record the block has not touched: has_storage is its storage root's answer (zilkworm #53,
+            // with the host's all-zero root read as none), which a first touch would give it too.
+            evmc::bytes32 root;
+            std::memcpy(root.bytes, acc.rec.storage_root, 32);
+            acc.view = view_of_(acc.rec, root != kEmptyRoot && !evmc::is_zero(root));
         }
     }
     j.accs.push_back(std::move(acc));

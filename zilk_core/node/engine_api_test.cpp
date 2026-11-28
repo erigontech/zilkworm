@@ -9,6 +9,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <bit>
 #include <atomic>
 #include <cstring>
 #include <filesystem>
@@ -21,6 +22,7 @@
 
 #include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/execution/precompile.hpp>
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/core/types_zz/flat_bundle.hpp>
 #include <zilk_core/node/engine_api.hpp>
@@ -74,27 +76,37 @@ struct Fixture {
     }
 };
 
-//! A syntactically complete payload whose blockHash is deliberately wrong.
-json bogus_payload() {
+//! A syntactically complete payload whose blockHash is deliberately wrong,
+//! shaped for the fork `ts` names (mainnet): Cancun and later carry
+//! withdrawals and the blob fields; earlier forks must not -- the method's
+//! structure rules answer -32602 for the wrong shape. Defaults to a Cancun
+//! timestamp, so the V3 calls below pass the version's fork window.
+json bogus_payload(uint64_t ts = silkworm::kMainnetConfig.cancun_time.value(),
+                   bool shanghai_fields = true, bool cancun_fields = true) {
     const std::string z32 = "0x" + std::string(64, '0');
     const std::string z20 = "0x" + std::string(40, '0');
-    return json{{"parentHash", z32},
-                {"feeRecipient", z20},
-                {"stateRoot", z32},
-                {"receiptsRoot", z32},
-                {"logsBloom", "0x" + std::string(512, '0')},
-                {"prevRandao", z32},
-                {"blockNumber", "0x1"},
-                {"gasLimit", "0x1c9c380"},
-                {"gasUsed", "0x0"},
-                {"timestamp", "0x64"},
-                {"extraData", "0x"},
-                {"baseFeePerGas", "0x7"},
-                {"blockHash", "0x" + std::string(63, '0') + "1"},  // cannot be right
-                {"transactions", json::array()},
-                {"withdrawals", json::array()},
-                {"blobGasUsed", "0x0"},
-                {"excessBlobGas", "0x0"}};
+    json p{{"parentHash", z32},
+           {"feeRecipient", z20},
+           {"stateRoot", z32},
+           {"receiptsRoot", z32},
+           {"logsBloom", "0x" + std::string(512, '0')},
+           {"prevRandao", z32},
+           {"blockNumber", "0x1"},
+           {"gasLimit", "0x1c9c380"},
+           {"gasUsed", "0x0"},
+           {"timestamp", "0x" + silkworm::to_hex(ts)},
+           {"extraData", "0x"},
+           {"baseFeePerGas", "0x7"},
+           {"blockHash", "0x" + std::string(63, '0') + "1"},  // cannot be right
+           {"transactions", json::array()}};
+    if (shanghai_fields) {
+        p["withdrawals"] = json::array();
+    }
+    if (cancun_fields) {
+        p["blobGasUsed"] = "0x0";
+        p["excessBlobGas"] = "0x0";
+    }
+    return p;
 }
 
 }  // namespace
@@ -204,6 +216,29 @@ TEST_CASE("EngineApi handles malformed requests without dying", "[node][engine]"
     CHECK(f.call("engine_newPayloadV3", json::array())["error"]["code"] == -32602);
     CHECK(f.call("engine_forkchoiceUpdatedV3", json::array())["error"]["code"] == -32602);
 
+    // newPayloadV4's request list: the param rules of engine/prague.md fire
+    // before anything is hashed, and a type byte the fork does not define
+    // reaches no bucket (it used to index one past the array and could kill
+    // the engine thread).
+    CHECK(f.call("engine_newPayloadV4",
+                 json::array({bogus_payload(), json::array(), "0x" + std::string(64, '0'),
+                              json{{"other", 1}}}))["error"]["code"] == -32602);
+    CHECK(f.call("engine_newPayloadV4",
+                 json::array({bogus_payload(), json::array(), "0x" + std::string(64, '0'),
+                              json::array({"0x"})}))["error"]["code"] == -32602);
+    CHECK(f.call("engine_newPayloadV4",
+                 json::array({bogus_payload(), json::array(), "0x" + std::string(64, '0'),
+                              json::array({"0x0300", "0x0300"})}))["error"]["code"] == -32602);
+    // A lone element of an undefined type is a well-formed parameter: the
+    // payload answers by its (wrong) blockHash, not invalid params. The payload
+    // is a Prague one (V4's fork window; the Cancun one above answers -38005
+    // for V4 before the list is read).
+    CHECK(f.call("engine_newPayloadV4",
+                 json::array({bogus_payload(silkworm::kMainnetConfig.prague_time.value()),
+                              json::array(), "0x" + std::string(64, '0'),
+                              json::array({"0x0300"})}))["result"]["status"] == "INVALID");
+
+
     // Batches are part of JSON-RPC and a CL may use them.
     const auto batch = json::parse(f.api->handle(
         R"([{"jsonrpc":"2.0","id":1,"method":"eth_chainId"},)"
@@ -212,6 +247,90 @@ TEST_CASE("EngineApi handles malformed requests without dying", "[node][engine]"
     REQUIRE(batch.size() == 2);
     CHECK(batch[0]["result"] == "0x1");
     CHECK(batch[1]["id"] == 2);
+}
+
+// The version's fork window (execution-apis: -38005 Unsupported fork when the
+// payload's timestamp is outside it) and the structure the version names
+// (-32602 for the wrong shape). The chain is mainnet, whose fork timestamps are
+// all set; each row's payload is shaped for its own fork and sent to every
+// version. A payload that passes both answers a payloadStatus -- INVALID here,
+// by its bogus blockHash.
+TEST_CASE("engine_newPayload versions answer by the payload's fork", "[node][engine]") {
+    Fixture f;
+    const auto& cfg = silkworm::kMainnetConfig;
+    const struct Row {
+        const char* name;
+        uint64_t ts;
+        bool wd;     // withdrawals: Shanghai and later
+        bool blob;   // blob fields: Cancun and later
+    } rows[] = {
+        {"Paris", cfg.shanghai_time.value() - 1, false, false},
+        {"Paris, withdrawals", cfg.shanghai_time.value() - 1, true, false},
+        {"Shanghai", cfg.shanghai_time.value(), true, false},
+        {"Cancun", cfg.cancun_time.value(), true, true},
+        {"Prague", cfg.prague_time.value(), true, true},
+        {"Osaka", cfg.osaka_time.value(), true, true},
+    };
+    // The parameters the handler would pass, for the conversion probe below.
+    const auto pbbr_for = [](int v) -> std::optional<evmc::bytes32> {
+        return v >= 3 ? std::optional<evmc::bytes32>(evmc::bytes32{}) : std::nullopt;
+    };
+    const auto req_for = [](int v) -> std::optional<evmc::bytes32> {
+        return v >= 4 ? std::optional<evmc::bytes32>(std::bit_cast<evmc::bytes32>(
+                            silkworm::Hash{silkworm::precompile::sha256_run(silkworm::Bytes{}).value()}))
+                      : std::nullopt;
+    };
+
+// 0 means: reach the payloadStatus (INVALID here, by the bogus blockHash).
+    const int want[6][4] = {
+        //        V1        V2        V3        V4
+        /* Paris    */ {0, -32602, -38005, -38005},
+        /* Paris+wd */ {-32602, -32602, -38005, -38005},
+        /* Shanghai */ {-38005, 0, -38005, -38005},
+        /* Cancun   */ {-38005, -38005, 0, -38005},
+        /* Prague   */ {-38005, -38005, -38005, 0},
+        /* Osaka    */ {-38005, -38005, -38005, 0},
+    };
+    for (size_t r = 0; r < 6; ++r) {
+        for (int v = 1; v <= 4; ++v) {
+            json params = json::array({bogus_payload(rows[r].ts, rows[r].wd, rows[r].blob)});
+            if (v >= 3) {
+                params.push_back(json::array());  // expectedBlobVersionedHashes
+                params.push_back("0x" + std::string(64, '0'));  // parentBeaconBlockRoot
+            }
+            if (v >= 4) params.push_back(json::array());  // executionRequests
+            // The conversion itself, with the arguments the handler would
+            // pass: a decode failure says so here, apart from the handler.
+            evmc::bytes32 claimed{};
+            bool direct_ok = false;
+            bool hash_ok = false;
+            std::string direct_why;
+            size_t rlp_size = 0;
+            {
+                const auto direct = payload_to_block(params[0], pbbr_for(v), req_for(v), claimed,
+                                                     nullptr, nullptr, &hash_ok, &rlp_size);
+                direct_ok = direct.has_value();
+                if (!direct_ok) direct_why = to_string(direct.error());
+            }
+            const auto res = f.call(v == 1   ? "engine_newPayloadV1"
+                                    : v == 2 ? "engine_newPayloadV2"
+                                    : v == 3 ? "engine_newPayloadV3"
+                                             : "engine_newPayloadV4",
+                                    params);
+            CAPTURE(rows[r].name, v, direct_ok, direct_why, hash_ok, params[0].dump(),
+                    res.dump());
+            if (want[r][v - 1] == 0) {
+                CHECK(res.contains("result"));
+                if (res.contains("result")) {
+                    CHECK(res["result"]["status"] == "INVALID");
+                    CHECK(res["result"]["validationError"] == "blockHash does not match payload");
+                }
+            } else {
+                CHECK(res.contains("error"));
+                if (res.contains("error")) CHECK(res["error"]["code"] == want[r][v - 1]);
+            }
+        }
+    }
 }
 
 TEST_CASE("engine_getPayloadBodies answers nulls for unknown blocks and cuts the range",

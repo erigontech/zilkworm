@@ -5,6 +5,7 @@
 #include <zilk_core/core/common/bytes.hpp>
 #include <cstdint>
 #include <array>
+#include <cstring>
 #include <span>
 #include <string>
 #include "include/cppextern.hpp"

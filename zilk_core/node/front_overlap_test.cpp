@@ -27,6 +27,7 @@
 #include <nlohmann/json.hpp>
 
 #include <zilk_core/core/common/empty_hashes.hpp>
+#include <zilk_core/core/execution/precompile.hpp>
 #include <zilk_core/core/execution/processor.hpp>
 #include <zilk_core/core/protocol/blockchain.hpp>
 #include <zilk_core/core/protocol/param.hpp>
@@ -53,6 +54,10 @@ using silkworm::cmd::state_transition::RootChecker;
 
 namespace {
 
+// Cancun from genesis: the chain the payloads below ride, in the fork whose
+// fields the engine's checks demand (withdrawals, the blob fields, the beacon
+// root -- that one as a parameter) and whose execution needs no system
+// contracts, so this hand-built chain can run blocks end to end.
 const silkworm::ChainConfig kChain = [] {
     silkworm::ChainConfig c{};
     c.chain_id = 1;
@@ -65,9 +70,31 @@ const silkworm::ChainConfig kChain = [] {
     c.istanbul_block = 0;
     c.berlin_block = 0;
     c.london_block = 0;
+    c.shanghai_time = 0;
+    c.cancun_time = 0;
     c.rule_set_config = silkworm::protocol::EthashConfig{.validate_seal = false};
     return c;
 }();
+
+// Osaka from genesis: EIP-7934's size rule and V4's fork window live here. Its
+// execution would fail (Prague's system contracts are not in this hand-built
+// genesis), so only pre-execution answers are asked of it -- which is exactly
+// what the size rule and the request commitment answer.
+const silkworm::ChainConfig kChainOsaka = [] {
+    silkworm::ChainConfig c = kChain;
+    c.prague_time = 0;
+    c.osaka_time = 0;
+    return c;
+}();
+
+// The parent beacon root every header of this chain carries and every call
+// passes as params[2]: the field rides the header the blockHash commits to.
+const evmc::bytes32 kPbbr = [] {
+    evmc::bytes32 h{};
+    std::memset(h.bytes, 0x77, 32);
+    return h;
+}();
+const std::string kPbbrHex = "0x" + silkworm::to_hex(silkworm::ByteView{kPbbr.bytes, 32});
 
 inline void set_pod_balance(zilkworm::Account& a, const intx::uint256& v) noexcept {
     std::memcpy(a.balance, &v, 32);
@@ -178,13 +205,20 @@ struct Node {
     std::vector<Key> keys;
     std::vector<uint64_t> nonces;
     std::vector<silkworm::BlockHeader> seeded;  //!< the headers the head's window names
+    const silkworm::ChainConfig* chain{&kChain};
+    evmc_revision rev{EVMC_CANCUN};      //!< the fork every block of this chain runs
 
     static constexpr size_t kSenders = 24;
 
     //! `front`: --front-overlap. `sax`: --payload-sax, the single-pass parse
     //! of the request body -- independent of the front pass, so a test can
     //! take them one at a time or together.
-    explicit Node(bool front, bool sax = false) {
+    //! `chain` picks the fork the node's own rules run: the Osaka one never
+    //! executes a block (see its note above), and the answers it is asked for
+    //! all come before execution.
+    explicit Node(bool front, bool sax = false, const silkworm::ChainConfig& cfg = kChain) {
+        chain = &cfg;
+        rev = cfg.revision(0, 0);
         HostDb::Options o{};
         o.map_size = 256ull << 20;
         auto d = HostDb::open(tmp.path, o);
@@ -224,7 +258,7 @@ struct Node {
             dummy.gas_limit = 30'000'000;
             RootChecker rc{genesis};
             rc.set_node_sink(&gsink);
-            const auto res = rc.check(dummy, EVMC_LONDON);
+            const auto res = rc.check(dummy, rev);
             REQUIRE(res.missing_nodes == 0);
             root = res.computed_root;
         }
@@ -286,7 +320,7 @@ struct Node {
         pc.front_overlap = front;
         pipe = std::make_unique<BlockPipeline>(*db, pc);
         pipe->refresh_head();
-        api = std::make_unique<EngineApi>(*pipe, *db, kChain);
+        api = std::make_unique<EngineApi>(*pipe, *db, *chain);
         api->set_payload_sax(sax);
     }
 
@@ -316,6 +350,14 @@ struct Node {
     }
 
     void seal(silkworm::Block& b, const silkworm::BlockHeader& parent) {
+        // The fork's header fields, for every block this test builds: the
+        // engine's field checks run before anything else, and the blockHash
+        // commits to all of them. Cancun demands withdrawals and the blob
+        // fields; the beacon root is the fixed one the calls pass.
+        if (!b.header.withdrawals_root) b.header.withdrawals_root = silkworm::kEmptyRoot;
+        if (!b.header.blob_gas_used) b.header.blob_gas_used = 0;
+        if (!b.header.excess_blob_gas) b.header.excess_blob_gas = 0;
+        if (!b.header.parent_beacon_block_root) b.header.parent_beacon_block_root = kPbbr;
         auto rt = db->begin_read();
         REQUIRE(rt.has_value());
         auto empty_blob = DirectState::build_blob_from_accounts({}, {}, {});
@@ -325,9 +367,9 @@ struct Node {
         WitnessRecorder rec;
         s.attach_host(backend, rec);
         s.insert_header(parent);
-        auto rules = silkworm::protocol::rule_set_factory(kChain);
+        auto rules = silkworm::protocol::rule_set_factory(*chain);
         REQUIRE(rules != nullptr);
-        silkworm::ExecutionProcessor proc{b, *rules, s, kChain};
+        silkworm::ExecutionProcessor proc{b, *rules, s, *chain};
         std::vector<silkworm::Receipt> receipts;
         // The result is kWrongBlockGas by construction: the header's gas used
         // is what this run says it was, and the check inside reads the
@@ -348,7 +390,7 @@ struct Node {
         CollectingNodeSink sink;
         RootChecker rc{s};
         rc.set_node_sink(&sink);
-        const auto res = rc.check(b.header, EVMC_LONDON);
+        const auto res = rc.check(b.header, rev);
         REQUIRE(res.missing_nodes == 0);
         REQUIRE(res.computed_root != evmc::bytes32{});
         b.header.state_root = res.computed_root;
@@ -392,16 +434,33 @@ struct Node {
         }
         p["blockHash"] = hexh(h.hash());
         p["transactions"] = std::move(txs);
+        // The fields the fork's structure defines: withdrawals since Shanghai,
+        // the blob fields since Cancun. The beacon root and the requests hash
+        // are not payload fields -- they ride params[2] and params[3].
+        p["withdrawals"] = json::array();
+        p["blobGasUsed"] = "0x0";
+        p["excessBlobGas"] = "0x0";
         return p;
     }
 
-    //! engine_newPayloadV3 with no parent beacon root (this chain is London):
+    //! engine_newPayloadV3 with the fork's full parameter shape (the payload,
+    //! the expected versioned hashes, the beacon root the header carries):
     //! the raw response text, exactly what the CL would read.
     std::string call(const json& payload) {
         json req{{"jsonrpc", "2.0"},
                  {"id", 1},
                  {"method", "engine_newPayloadV3"},
-                 {"params", json::array({payload, json::array()})}};
+                 {"params", json::array({payload, json::array(), kPbbrHex})}};
+        return api->handle(req.dump());
+    }
+
+    //! The same, through V4: the request list rides params[3] (empty by
+    //! default; its commitment is sha256 over the empty concatenation).
+    std::string call_v4(const json& payload, json requests = json::array()) {
+        json req{{"jsonrpc", "2.0"},
+                 {"id", 1},
+                 {"method", "engine_newPayloadV4"},
+                 {"params", json::array({payload, json::array(), kPbbrHex, std::move(requests)})}};
         return api->handle(req.dump());
     }
 
@@ -469,7 +528,7 @@ TEST_CASE("front-overlap answers the same bytes for the payloads a CL sends", "[
         json req{{"jsonrpc", "2.0"},
                  {"id", 1},
                  {"method", "engine_newPayloadV3"},
-                 {"params", json::array({p1, json::array()})}};
+                 {"params", json::array({p1, json::array(), kPbbrHex})}};
         const std::string batch = off.api->handle(json::array({req}).dump());
         REQUIRE(json::parse(batch).is_array());
         CHECK(json::parse(batch)[0] == json::parse(r_off));
@@ -492,7 +551,7 @@ TEST_CASE("front-overlap answers the same bytes for the payloads a CL sends", "[
         json req{{"jsonrpc", "2.0"},
                  {"id", 1},
                  {"method", "engine_newPayloadV3"},
-                 {"params", json::array({p2, json::array()})}};
+                 {"params", json::array({p2, json::array(), kPbbrHex})}};
         const std::string batch = on.api->handle(json::array({req}).dump());
         CHECK(json::parse(batch)[0] == json::parse(r2_on));
     }
@@ -525,7 +584,7 @@ TEST_CASE("front-overlap rejects the INVALID payloads the engine API names, the 
         json req{{"jsonrpc", "2.0"},
                  {"id", 1},
                  {"method", "engine_newPayloadV3"},
-                 {"params", json::array({wrong, json::array()})}};
+                 {"params", json::array({wrong, json::array(), kPbbrHex})}};
         const std::string batch = on.api->handle(json::array({req}).dump());
         CHECK(json::parse(batch)[0] == json::parse(w_on));
     }
@@ -573,20 +632,22 @@ TEST_CASE("front-overlap rejects the INVALID payloads the engine API names, the 
     INFO("bad_hdr on: " << g_on);
     CHECK(g_off == g_on);
 
-    // The requests hash of a V4 payload is recomputed from the list, and the
-    // header commits to it: a wrong list is a wrong blockHash.
+    // A V4 call on this chain's payload answers -32602 before its fork is
+    // asked: the list's element rules are part of the parameter check
+    // (execution-apis prague.md), and "0x00" is one byte. What a V4 call
+    // answers past the list rules -- the fork window's -38005, and in its own
+    // window the request commitment -- is the Osaka node's case below.
     json p4 = p;
-    p4["blockHash"] = "0x" + std::string(63, '0') + "1";
     {
         json req{{"jsonrpc", "2.0"},
                  {"id", 1},
                  {"method", "engine_newPayloadV4"},
-                 {"params", json::array({p4, json::array(), "0x" + std::string(64, '0'),
+                 {"params", json::array({p4, json::array(), kPbbrHex,
                                          json::array({"0x00"})})}};
         const std::string r_off = off.api->handle(req.dump());
         const std::string r_on = on.api->handle(req.dump());
         CHECK(r_off == r_on);
-        CHECK(json::parse(r_on)["result"]["status"] == "INVALID");
+        CHECK(json::parse(r_on)["error"]["code"] == -32602);
     }
 
     // A block the node cannot extend: its parent is an earlier header of the
@@ -820,8 +881,8 @@ TEST_CASE("front-overlap seeds the transaction hash the pool stamps by", "[node]
 
 //! --payload-sax, the single-pass parse: engaged on the shapes a CL sends
 //! (V3's [payload, [hashes], pbbr] and V4's with the request list) and counted,
-//! given up on anything else. This chain is London, so a pbbr in the header is
-//! a payload whose hash does not match -- INVALID both ways, taken the fast way.
+//! given up on anything else. A pbbr the header does not carry is a payload
+//! whose hash does not match -- INVALID both ways, taken the fast way.
 
 TEST_CASE("the single-pass parse takes the shapes a CL sends, and counts them", "[node][engine][front]") {
     Node dom(false);
@@ -833,7 +894,8 @@ TEST_CASE("the single-pass parse takes the shapes a CL sends, and counts them", 
     const json p = dom.payload_of(b);
     const std::string hex64 = "0x" + std::string(64, 'b');
 
-    // V3: payload, versioned hashes, parent beacon root.
+    // V3: payload, versioned hashes, parent beacon root -- a beacon root the
+    // header does not carry, so the blockHash cannot match.
     {
         json req{{"jsonrpc", "2.0"},
                  {"id", 7},
@@ -847,7 +909,11 @@ TEST_CASE("the single-pass parse takes the shapes a CL sends, and counts them", 
         CHECK(json::parse(r_sax)["result"]["status"] == "INVALID");
         CHECK(sax.api->payloads_sax_fast() == 1);
     }
-    // V4: the flat request list rides params[3].
+    // V4: the flat request list rides params[3]. The list's element rules are
+    // part of the parameter check and answer before the fork gate: "0x00" is
+    // one byte, the spec's first rule, -32602 on both paths (the fast parse
+    // still takes it; what a V4 call answers past the list rules is the Osaka
+    // node's case below).
     {
         json req{{"jsonrpc", "2.0"},
                  {"id", 7},
@@ -858,7 +924,7 @@ TEST_CASE("the single-pass parse takes the shapes a CL sends, and counts them", 
         INFO("V4 dom said: " << r_dom);
         INFO("V4 sax said: " << r_sax);
         CHECK(r_dom == r_sax);
-        CHECK(json::parse(r_sax)["result"]["status"] == "INVALID");
+        CHECK(json::parse(r_sax)["error"]["code"] == -32602);
         CHECK(sax.api->payloads_sax_fast() == 2);
     }
     // Two withdrawals: each object's keys are its own -- a repeat ACROSS them
@@ -894,12 +960,13 @@ TEST_CASE("the single-pass parse takes the shapes a CL sends, and counts them", 
         CHECK(batch == dom.api->handle(json::array({req}).dump()));
         CHECK(sax.api->payloads_sax_fast() == 3);
     }
-    // And the fast way still answers a payload that is valid to execute.
+    // And the fast way still answers a payload that is valid to execute --
+    // the full V3 shape this chain's calls carry.
     {
         json req{{"jsonrpc", "2.0"},
                  {"id", 7},
                  {"method", "engine_newPayloadV3"},
-                 {"params", json::array({p, json::array()})}};
+                 {"params", json::array({p, json::array(), kPbbrHex})}};
         const std::string r_dom = dom.api->handle(req.dump());
         const std::string r_sax = sax.api->handle(req.dump());
         CHECK(r_dom == r_sax);
@@ -935,32 +1002,45 @@ TEST_CASE("front-overlap: the single-pass parse answers what the DOM parse answe
     wrong["blockHash"] = zeros;
 
     std::vector<std::pair<const char*, std::string>> cases;
-    // The param-array shapes, V1..V4.
+    // The param-array shapes, V1..V4. A shape the version does not define is
+    // -32602 before anything else; a payload outside the version's fork window
+    // is -38005 (this chain is Cancun: V4 answers it there, and V3 -- the wrong
+    // pbbr -- still reaches the payload and its hash). The full shapes ride the
+    // wrong-hash payload, so the answers are the parse's to change, not the
+    // state's.
+    const json wrong3 = json::array({wrong, json::array(), kPbbrHex});
     cases.emplace_back("V1 shape: payload alone", req(1, "engine_newPayloadV3", json::array({p})));
     cases.emplace_back("V2 shape: payload, hashes",
                        req(1, "engine_newPayloadV3", json::array({p, json::array()})));
     cases.emplace_back("V3 shape: payload, hashes, pbbr",
-                       req(1, "engine_newPayloadV3", json::array({p, json::array({vh_hex}), hex64})));
+                       req(1, "engine_newPayloadV3", json::array({wrong, json::array({vh_hex}), hex64})));
     cases.emplace_back("V4 shape: payload, hashes, pbbr, requests",
                        req(1, "engine_newPayloadV4",
-                           json::array({p, json::array({vh_hex}), hex64, json::array({"0x00"})})));
+                           json::array({wrong, json::array({vh_hex}), hex64, json::array({"0x00"})})));
     cases.emplace_back("V4 shape, request not hex",
                        req(1, "engine_newPayloadV4",
                            json::array({p, json::array(), hex64, json::array({"0xzz"})})));
     cases.emplace_back("V4 shape, empty requests",
-                       req(1, "engine_newPayloadV4", json::array({p, json::array(), hex64, json::array()})));
-    // Versions this node does not answer.
+                       req(1, "engine_newPayloadV4", json::array({wrong, json::array(), hex64, json::array()})));
+    cases.emplace_back("V3 shape, hashes not a list",
+                       req(1, "engine_newPayloadV3", json::array({wrong, nullptr, kPbbrHex})));
+    cases.emplace_back("V3 shape, hashes garbage",
+                       req(1, "engine_newPayloadV3", json::array({wrong, json::array({"0xzz", "no"}), kPbbrHex})));
+    cases.emplace_back("V3 shape, hashes 33 bytes",
+                       req(1, "engine_newPayloadV3", json::array({wrong, json::array({"0x" + std::string(66, 'a')}), kPbbrHex})));
+    // Versions this chain's payload does not ride: -38005 by the fork, before
+    // the payload is read (V5 is not implemented at all).
     cases.emplace_back("V1 method", req(1, "engine_newPayloadV1", json::array({p})));
     cases.emplace_back("V2 method", req(1, "engine_newPayloadV2", json::array({p})));
     cases.emplace_back("V5 method", req(1, "engine_newPayloadV5", json::array({p})));
     // The id, every shape the DOM keeps, wrong-hash payload so nothing lands.
-    cases.emplace_back("id null", req(nullptr, "engine_newPayloadV3", json::array({wrong, json::array()})));
-    cases.emplace_back("id bool", req(true, "engine_newPayloadV3", json::array({wrong, json::array()})));
-    cases.emplace_back("id string", req("abc", "engine_newPayloadV3", json::array({wrong, json::array()})));
-    cases.emplace_back("id int", req(7, "engine_newPayloadV3", json::array({wrong, json::array()})));
-    cases.emplace_back("id float", req(1.5, "engine_newPayloadV3", json::array({wrong, json::array()})));
+    cases.emplace_back("id null", req(nullptr, "engine_newPayloadV3", wrong3));
+    cases.emplace_back("id bool", req(true, "engine_newPayloadV3", wrong3));
+    cases.emplace_back("id string", req("abc", "engine_newPayloadV3", wrong3));
+    cases.emplace_back("id int", req(7, "engine_newPayloadV3", wrong3));
+    cases.emplace_back("id float", req(1.5, "engine_newPayloadV3", wrong3));
     {
-        json r{{"jsonrpc", "2.0"}, {"method", "engine_newPayloadV3"}, {"params", json::array({wrong, json::array()})}};
+        json r{{"jsonrpc", "2.0"}, {"method", "engine_newPayloadV3"}, {"params", wrong3}};
         cases.emplace_back("id absent", r.dump());
         r["id"] = json::object({{"x", 1}});
         cases.emplace_back("id object", r.dump());
@@ -980,7 +1060,7 @@ TEST_CASE("front-overlap: the single-pass parse answers what the DOM parse answe
     cases.emplace_back("empty batch", "[]");
     // No method, no params, params that is not an array.
     {
-        json r{{"jsonrpc", "2.0"}, {"id", 1}, {"params", json::array({wrong, json::array()})}};
+        json r{{"jsonrpc", "2.0"}, {"id", 1}, {"params", wrong3}};
         cases.emplace_back("no method", r.dump());
         cases.emplace_back("no params",
                            req(1, "engine_newPayloadV3", json::array()));
@@ -1033,7 +1113,7 @@ TEST_CASE("front-overlap: the single-pass parse answers what the DOM parse answe
     // Extra fields, at the top and in the payload.
     {
         json r{{"jsonrpc", "2.0"}, {"id", 1}, {"foo", 123}, {"method", "engine_newPayloadV3"},
-               {"params", json::array({wrong, json::array()})}};
+               {"params", wrong3}};
         cases.emplace_back("extra top field", r.dump());
         json q = wrong;
         q["extra"] = "0x12";
@@ -1109,7 +1189,9 @@ TEST_CASE("front-overlap: the single-pass parse answers what the DOM parse answe
         q["blobGasUsed"] = "0xzz";
         cases.emplace_back("blob field not hex", req(1, "engine_newPayloadV3", json::array({q})));
     }
-    // params elements the branch never reads: anything there behaves the same.
+    // params[1] shapes the branch now reads on V3: anything that is not a list
+    // of 32-byte values is -32602, the same on both paths (the fast parse
+    // carries what it can and gives the rest to the DOM).
     cases.emplace_back("hashes scalar null",
                        req(1, "engine_newPayloadV3", json::array({wrong, nullptr, hex64})));
     cases.emplace_back("hashes object",
@@ -1150,4 +1232,252 @@ TEST_CASE("front-overlap: the single-pass parse answers what the DOM parse answe
     // the DOM node.
     CHECK(dom.api->payloads_sax_fast() == 0);
     CHECK(sax.api->payloads_sax_fast() > 0);
+}
+
+//! EIP-7934 on the payload path, and the request list's commitment, on the
+//! Osaka node: the answers V4 can give in its own fork window. Both are judged
+//! before execution, which is what this hand-built chain can offer -- its
+//! Prague system contracts do not exist, so nothing here may reach the EVM.
+//!
+//! The blocks are hand-built (the parent is named, never landed): a header the
+//! fork's field checks accept, one transaction whose calldata sets the size,
+//! and the blockHash over all of it. The size itself is the arithmetic the
+//! engine uses -- payload_to_block's, cross-checked here against a real
+//! re-encode of the same block.
+
+TEST_CASE("EIP-7934 measures the payload's raw transactions, with and without the front pass",
+          "[node][engine][front][osaka]") {
+    // The measurement first: what block_rlp_length says about a real block is
+    // what encoding it gives, on both --front-overlap modes.
+    {
+        Node off(false);
+        Node on(true);
+        const silkworm::Block b = off.make_block(3);
+        const json p = off.payload_of(b);
+        for (Node* n : {&off, &on}) {
+            FrontPass front;
+            evmc::bytes32 claimed{};
+            bool hash_ok = false;
+            size_t measured = 0;
+            auto blk = payload_to_block(p, kPbbr, std::nullopt, claimed, n->pipe.get(), &front,
+                                        &hash_ok, &measured);
+            REQUIRE(blk.has_value());
+            CHECK(hash_ok);
+            // With the pass on the block carries no transactions (the pass
+            // owns them): put them back before encoding, so both modes encode
+            // the same block.
+            if (front.active()) {
+                front.wait();
+                blk->transactions = front.take_txs();
+            }
+            Bytes encoded;
+            silkworm::rlp::encode(encoded, *blk);
+            CHECK(measured == encoded.size());
+        }
+    }
+
+    // The hand-built block: header fields the Osaka field checks accept, the
+    // beacon root the calls pass, the empty requests commitment, and one
+    // transaction whose calldata sets the block's RLP length. The parent is
+    // named but never landed, so an answerable block stays pre-execution.
+    struct Hand {
+        json payload;
+    };
+    const auto empty_requests_commitment = [&] {
+        const auto h = silkworm::precompile::sha256_run(Bytes{});
+        evmc::bytes32 out{};
+        std::memcpy(out.bytes, h->data(), 32);
+        return out;
+    }();
+
+    // A funded sender's dynamic-fee transaction with `calldata_bytes` of
+    // nonzero calldata, raw-encoded the way the payload carries it.
+    const auto big_tx_raw = [](Node& n, uint64_t nonce, size_t calldata_bytes) {
+        silkworm::Transaction t{};
+        t.type = silkworm::TransactionType::kDynamicFee;
+        t.chain_id = intx::uint256{1};
+        t.nonce = nonce;
+        t.max_priority_fee_per_gas = intx::uint256{1'000'000'000u};
+        t.max_fee_per_gas = intx::uint256{2'000'000'000u};
+        t.gas_limit = 30'000'000;
+        t.to = evmc::address{};
+        t.data = Bytes(calldata_bytes, 0xAB);
+        n.keys[0].sign(t);
+        Bytes e;
+        silkworm::rlp::encode(e, t, /*wrap_eip2718_into_string=*/false);
+        return e;
+    };
+
+    const auto hand_block = [&](Node& n, size_t calldata_bytes, evmc::bytes32 requests_commitment) {
+        silkworm::BlockHeader h{};
+        h.number = 1;
+        h.gas_limit = 30'000'000;
+        h.gas_used = 0;
+        h.timestamp = 12;
+        h.base_fee_per_gas = intx::uint256{1'000'000'000u};
+        h.ommers_hash = silkworm::kEmptyListHash;
+        h.withdrawals_root = silkworm::kEmptyRoot;
+        h.blob_gas_used = 0;
+        h.excess_blob_gas = 0;
+        h.parent_beacon_block_root = kPbbr;
+        h.requests_hash = requests_commitment;
+        const Bytes raw = big_tx_raw(n, 0, calldata_bytes);
+        std::vector<Bytes> raws{raw};
+        h.transactions_root = silkworm::trie::root_hash(
+            raws, [](Bytes& to, const Bytes& from) { to.assign(from.begin(), from.end()); });
+
+        auto hexd = [](silkworm::ByteView v) { return "0x" + silkworm::to_hex(v); };
+        auto hexh = [&](const evmc::bytes32& x) { return hexd(silkworm::ByteView{x.bytes, 32}); };
+        auto hexq = [](uint64_t v) {
+            char buf[24];
+            std::snprintf(buf, sizeof buf, "0x%llx", static_cast<unsigned long long>(v));
+            return std::string{buf};
+        };
+        json p;
+        p["parentHash"] = hexd(silkworm::ByteView{h.parent_hash.bytes, 32});
+        p["feeRecipient"] = hexd(silkworm::ByteView{h.beneficiary.bytes, 20});
+        p["stateRoot"] = hexd(silkworm::ByteView{h.state_root.bytes, 32});
+        p["receiptsRoot"] = hexd(silkworm::ByteView{h.receipts_root.bytes, 32});
+        p["logsBloom"] = hexd(silkworm::ByteView{h.logs_bloom.data(), h.logs_bloom.size()});
+        p["prevRandao"] = hexd(silkworm::ByteView{h.prev_randao.bytes, 32});
+        p["blockNumber"] = hexq(h.number);
+        p["gasLimit"] = hexq(h.gas_limit);
+        p["gasUsed"] = hexq(h.gas_used);
+        p["timestamp"] = hexq(h.timestamp);
+        p["extraData"] = hexd(silkworm::ByteView{h.extra_data.data(), h.extra_data.size()});
+        p["baseFeePerGas"] = "0x3b9aca00";
+        p["blockHash"] = hexh(h.hash());
+        p["transactions"] = json::array({hexd(silkworm::ByteView{raw.data(), raw.size()})});
+        p["withdrawals"] = json::array();
+        p["blobGasUsed"] = "0x0";
+        p["excessBlobGas"] = "0x0";
+        return Hand{std::move(p)};
+    };
+
+    // The size of the block `hand_block` would build, by the engine's own
+    // arithmetic, without round-tripping the payload again: one header plus
+    // the signed envelope big_tx_raw produces (same key, nonce 0, the zero
+    // recipient -- a bare Transaction models neither the signature nor the
+    // 20-byte to, and the 84 bytes they add are what the boundary must be
+    // exact about) plus two empty lists. The header's length does not move
+    // with the calldata (every field is fixed-size), so the delta is exact
+    // while the calldata's RLP length prefix stays 3 bytes.
+    const auto block_rlp_size = [&](Node& n, size_t calldata_bytes,
+                                    const evmc::bytes32& requests_commitment) {
+        silkworm::BlockHeader h{};
+        h.number = 1;
+        h.gas_limit = 30'000'000;
+        h.timestamp = 12;
+        h.base_fee_per_gas = intx::uint256{1'000'000'000u};
+        h.ommers_hash = silkworm::kEmptyListHash;
+        h.withdrawals_root = silkworm::kEmptyRoot;
+        h.blob_gas_used = 0;
+        h.excess_blob_gas = 0;
+        h.parent_beacon_block_root = kPbbr;
+        h.requests_hash = requests_commitment;
+        const Bytes raw = big_tx_raw(n, 0, calldata_bytes);
+        size_t items = raw[0] >= silkworm::rlp::kEmptyListCode
+                           ? raw.size()
+                           : silkworm::rlp::length_of_length(raw.size()) + raw.size();
+        size_t payload = silkworm::rlp::length(h) + silkworm::rlp::length_of_length(items) + items;
+        payload += 1;  // ommers: the empty list
+        payload += silkworm::rlp::length_of_length(0) + 0;  // withdrawals: the empty list
+        return silkworm::rlp::length_of_length(payload) + payload;
+    };
+
+    Node off(false, false, kChainOsaka);
+    Node on(true, false, kChainOsaka);
+    Node dom(false, true, kChainOsaka);
+    Node sax(true, true, kChainOsaka);
+
+    // The request list rides params[3] and is hashed: a list whose commitment
+    // is not the header's is a blockHash that cannot match -- INVALID on every
+    // flag combination, the answer the weakened cases used to make. The
+    // one-byte element is -32602 before any of that (the spec's first list
+    // rule), which is why the restored one is two bytes.
+    {
+        // The block's own commitment is the empty list's; the call's is not,
+        // so the header the blockHash names is not the header the call builds.
+        const json p = hand_block(off, 64, empty_requests_commitment).payload;
+
+        const std::string r_off = off.call_v4(p, json::array({"0x0002"}));
+        const std::string r_on = on.call_v4(p, json::array({"0x0002"}));
+        INFO("request off: " << r_off);
+        INFO("request on : " << r_on);
+        CHECK(r_off == r_on);
+        CHECK(json::parse(r_on)["result"]["status"] == "INVALID");
+        CHECK(json::parse(r_on)["result"]["validationError"] == "blockHash does not match payload");
+        const std::string r_dom = dom.api->handle([&] {
+            json req{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "engine_newPayloadV4"},
+                     {"params", json::array({p, json::array(), kPbbrHex, json::array({"0x0002"})})}};
+            return req.dump();
+        }());
+        const std::string r_sax = sax.api->handle([&] {
+            json req{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "engine_newPayloadV4"},
+                     {"params", json::array({p, json::array(), kPbbrHex, json::array({"0x0002"})})}};
+            return req.dump();
+        }());
+        INFO("request dom: " << r_dom);
+        INFO("request sax: " << r_sax);
+        CHECK(r_dom == r_sax);
+        CHECK(json::parse(r_sax)["result"]["validationError"] == "blockHash does not match payload");
+        CHECK(sax.api->payloads_sax_fast() > 0);
+
+        // The one-byte element: the list rule fires first, on both paths.
+        json one = json::array({p, json::array(), kPbbrHex, json::array({"0x00"})});
+        CHECK(json::parse(dom.api->handle([&] {
+                  json req{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "engine_newPayloadV4"}, {"params", one}};
+                  return req.dump();
+              }()))["error"]["code"] == -32602);
+        CHECK(json::parse(sax.api->handle([&] {
+                  json req{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "engine_newPayloadV4"}, {"params", one}};
+                  return req.dump();
+              }()))["error"]["code"] == -32602);
+    }
+
+    // The boundary: the block whose RLP is exactly the limit is not the size
+    // rule's answer (it goes on to the parent check, and its parent is unknown:
+    // SYNCING); one byte over is INVALID, the same way on every flag.
+    {
+        size_t d = 1'000'000;
+        const size_t limit = silkworm::protocol::kMaxRlpBlockSize;
+        size_t at = block_rlp_size(off, d, empty_requests_commitment);
+        // Iterate to exactly the limit; the prefix regime does not move at
+        // this range, so one correction lands it.
+        for (int i = 0; i < 8 && at != limit; ++i) {
+            d += limit - at;  // the block grows by the calldata's delta
+            at = block_rlp_size(off, d, empty_requests_commitment);
+        }
+        REQUIRE(at == limit);
+        REQUIRE(d >= 65'536);  // the calldata length prefix is the 3-byte one
+
+        const Hand exact = hand_block(off, d, empty_requests_commitment);
+        const Hand over = hand_block(off, d + 1, empty_requests_commitment);
+
+        for (Node* n : {&off, &on, &dom, &sax}) {
+            const std::string r_exact = n->call_v4(exact.payload);
+            INFO((n == &off ? "off" : n == &on ? "on" : n == &dom ? "dom" : "sax")
+                 << " exact: " << r_exact);
+            // Not the size rule's answer: the block at the boundary goes on.
+            CHECK(json::parse(r_exact)["result"]["status"] == "SYNCING");
+
+            const std::string r_over = n->call_v4(over.payload);
+            INFO((n == &off ? "off" : n == &on ? "on" : n == &dom ? "dom" : "sax")
+                 << " over: " << r_over);
+            CHECK(json::parse(r_over)["result"]["status"] == "INVALID");
+            CHECK(json::parse(r_over)["result"]["validationError"] == "oversize-block");
+        }
+        // The four answers are the same bytes, flag for flag.
+        CHECK(off.call_v4(over.payload) == on.call_v4(over.payload));
+        CHECK(dom.api->handle([&] {
+                  json req{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "engine_newPayloadV4"},
+                           {"params", json::array({over.payload, json::array(), kPbbrHex, json::array()})}};
+                  return req.dump();
+              }()) ==
+              sax.api->handle([&] {
+                  json req{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "engine_newPayloadV4"},
+                           {"params", json::array({over.payload, json::array(), kPbbrHex, json::array()})}};
+                  return req.dump();
+              }()));
+    }
 }

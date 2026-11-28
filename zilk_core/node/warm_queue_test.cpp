@@ -1381,7 +1381,10 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
         const auto probe = rig.run(make_tx_block(parent, w, txs, evmc::bytes32{}));
         REQUIRE(probe.validation_error == "state root mismatch");
         const auto block = make_tx_block(parent, w, txs, probe.state_root);
-        const nlohmann::json request{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "engine_newPayloadV3"},
+        // V2: the chain is Shanghai (test_chain above), whose payload shape
+        // this carries and whose fork window V2 names -- V3 would answer
+        // -38005 for it, and V1 is not this payload's version either.
+        const nlohmann::json request{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "engine_newPayloadV2"},
                                      {"params", nlohmann::json::array({payload_of(block)})}};
         CoutCapture cap;
         const std::string answer = api.handle(request.dump());

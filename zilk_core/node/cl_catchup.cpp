@@ -162,8 +162,13 @@ ClCatchup::Step ClCatchup::advance(const BlockPipeline::HeadInfo& h, ClPayload c
     if (cp.parent_hash != h.hash) return fork(h, cp);
 
     evmc::bytes32 claimed{};
-    auto blk = payload_to_block(cp.engine_json, cp.parent_beacon_block_root, cp.requests_hash, claimed);
-    if (!blk) {
+    bool hash_ok = false;
+    auto blk = payload_to_block(cp.engine_json, cp.parent_beacon_block_root, cp.requests_hash, claimed,
+                                nullptr, nullptr, &hash_ok);
+    // The verdict rides hash_ok since payload_to_block grew it: a payload whose
+    // blockHash does not commit to its contents is the same rejection it used to
+    // return, and the catch-up must not execute a block the CL misnamed.
+    if (!blk || !hash_ok) {
         slot_ = 0;
         pending_.clear();
         return fail("rebuild", cp.number, "block " + num(cp.number) + " did not rebuild from the CL's payload", 10, 60);

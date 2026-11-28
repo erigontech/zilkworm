@@ -18,6 +18,8 @@
 #include <nlohmann/json.hpp>
 
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/execution/precompile.hpp>
+#include <zilk_core/core/protocol/param.hpp>
 #include <zilk_core/core/rlp/decode.hpp>
 #include <zilk_core/core/rlp/encode_vector.hpp>
 #include <zilk_core/core/trie/vector_root.hpp>
@@ -131,8 +133,10 @@ namespace {
         std::optional<std::string> pbbr;  // params[2], when it is a string
         std::vector<std::string> requests;
         bool have_requests{false};
+        std::vector<std::string> vhs;     // params[1], the expected blob versioned hashes
+        bool have_vhs{false};
 
-        enum Where { kRoot, kTop, kParams, kPayload, kTxs, kWdArray, kWd, kRequests, kSkip };
+        enum Where { kRoot, kTop, kParams, kPayload, kTxs, kWdArray, kWd, kRequests, kVhs, kSkip };
         Where where{kRoot};
         std::vector<Where> saved;   // what a skip returns to
         unsigned skip_depth{0};
@@ -185,14 +189,15 @@ namespace {
                         wd_key == "amount") return give_up();
                     return true;
                 case kParams:            // a scalar params element: the branch reads none
-                    if (pidx == 1 || pidx >= 4) {  // params[1] is unread; beyond is unread
-                        ++pidx;                    // the scalar completes as soon as it is read
+                    if (pidx == 1 || pidx >= 4) {  // a scalar params[1] is null/other: the branch
+                        ++pidx;                    // answers -32602 for it, as the DOM would
                         return true;
                     }
                     return give_up();
                 case kTxs:
                 case kRequests:
                 case kWdArray:
+                case kVhs:
                     return give_up();    // their elements are strings
                 default:
                     return true;         // inside a skipped subtree, or at the root (give up below)
@@ -248,6 +253,9 @@ namespace {
                     return true;
                 case kRequests:
                     requests.push_back(std::move(val));
+                    return true;
+                case kVhs:
+                    vhs.push_back(std::move(val));
                     return true;
                 case kSkip:
                     return true;  // a string inside a skipped subtree (params[1]'s versioned hashes)
@@ -356,7 +364,7 @@ namespace {
                     skip_depth = 1;
                     return true;
                 case kParams:
-                    if (pidx == 1) { saved.push_back(kParams); where = kSkip; skip_depth = 1; return true; }
+                    if (pidx == 1) { have_vhs = true; where = kVhs; return true; }
                     if (pidx == 3) { have_requests = true; where = kRequests; return true; }
                     return give_up();
                 case kSkip:
@@ -374,6 +382,7 @@ namespace {
                     where = kPayload;
                     return true;
                 case kRequests:
+                case kVhs:
                     where = kParams;
                     ++pidx;
                     return true;
@@ -550,11 +559,43 @@ std::string io_stall_json(const BlockPipeline::Outcome& out) {
     return j;
 }
 
+namespace {
+
+    //! The RLP length of the full block -- header, transactions, ommers,
+    //! withdrawals -- exactly what rlp::encode(Block) lays out, measured
+    //! arithmetically from the transactions' raw envelope bytes instead of
+    //! building the encoding. A typed transaction rides the block as an RLP
+    //! string over its envelope (the type byte followed by the list -- the
+    //! same bytes the transactions root commits to); a legacy one as its own
+    //! RLP list. With --front-overlap on the block carries no transactions
+    //! (the pass owns them), so the size check must read the raw bytes.
+    size_t block_rlp_length(const BlockHeader& h, const std::vector<Bytes>& txs,
+                            const std::vector<silkworm::Withdrawal>* withdrawals) {
+        size_t items = 0;
+        for (const auto& raw : txs) {
+            items += raw[0] >= silkworm::rlp::kEmptyListCode
+                         ? raw.size()  // legacy: the envelope is the list encoding
+                         : silkworm::rlp::length_of_length(raw.size()) + raw.size();
+        }
+        // The transactions are one RLP list over those items; ommers (this node
+        // never builds any) one empty list; the withdrawals their own list.
+        size_t payload = silkworm::rlp::length(h) + silkworm::rlp::length_of_length(items) + items;
+        static const std::vector<BlockHeader> kNoOmmers{};
+        payload += silkworm::rlp::length(kNoOmmers);
+        if (withdrawals != nullptr) payload += silkworm::rlp::length(*withdrawals);
+        return silkworm::rlp::length_of_length(payload) + payload;
+    }
+
+}  // namespace
+
 Result<Block> payload_to_block(const json& p,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
                                evmc::bytes32& claimed_hash_out,
-                               BlockPipeline* pipe, FrontPass* front) {
+                               BlockPipeline* pipe, FrontPass* front, bool* hash_ok,
+                               size_t* block_rlp_size) {
+    if (hash_ok != nullptr) *hash_ok = false;
+    if (block_rlp_size != nullptr) *block_rlp_size = 0;
     if (!p.is_object()) return std::unexpected(Error::kBadSnapshot);
 
     Block block{};
@@ -712,8 +753,23 @@ Result<Block> payload_to_block(const json& p,
     }
 
     // The payload's own hash must match what its contents hash to. Skipping this
-    // would let the CL name a block whose contents we never agreed to.
-    if (h.hash() != *claimed) return std::unexpected(Error::kRootMismatch);
+    // would let the CL name a block whose contents we never agreed to. The
+    // verdict rides `hash_ok` instead of a failed result: the Engine API runs its
+    // own -32602 answers first and judges the hash after them, and every other
+    // caller treats a false `hash_ok` as the same rejection.
+    if (block_rlp_size != nullptr) {
+        *block_rlp_size = block_rlp_length(h, *root_source,
+                                           block.withdrawals.has_value() ? &*block.withdrawals : nullptr);
+    }
+    const bool matched = h.hash() == *claimed;
+    if (hash_ok != nullptr) {
+        // The verdict rides the out-param: the Engine API judges the hash after
+        // its own -32602 answers, so the block comes back even when it does not
+        // match, and the caller answers the commitment INVALID.
+        *hash_ok = matched;
+        return block;
+    }
+    if (!matched) return std::unexpected(Error::kRootMismatch);
     return block;
 }
 
@@ -721,14 +777,18 @@ Result<Block> payload_to_block(const std::string& payload_json,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
                                evmc::bytes32& claimed_hash_out,
-                               BlockPipeline* pipe, FrontPass* front) {
+                               BlockPipeline* pipe, FrontPass* front, bool* hash_ok,
+                               size_t* block_rlp_size) {
     json p;
     try {
         p = json::parse(payload_json);
     } catch (...) {
+        if (hash_ok != nullptr) *hash_ok = false;
+        if (block_rlp_size != nullptr) *block_rlp_size = 0;
         return std::unexpected(Error::kBadSnapshot);
     }
-    return payload_to_block(p, parent_beacon_block_root, requests_hash, claimed_hash_out, pipe, front);
+    return payload_to_block(p, parent_beacon_block_root, requests_hash, claimed_hash_out, pipe, front,
+                            hash_ok, block_rlp_size);
 }
 
 namespace {
@@ -1553,28 +1613,115 @@ std::string EngineApi::handle(std::string_view body) {
             return rpc_error(id, -38004, "payload building not supported");
         }
 
-        if (m == "engine_newPayloadV3" || m == "engine_newPayloadV4") {
+        // V1/V2 are the same handler with fewer parameters: a pre-Cancun
+        // payload carries no versioned hashes, no parent beacon root and no
+        // requests, and the code below takes each of those from a parameter
+        // that is simply absent. They are not advertised (exchangeCapabilities
+        // lists V3/V4); the engine EEST fixtures use them for their pre-Cancun
+        // forks and a node that cannot answer what it can execute is the less
+        // honest answer.
+        if (m == "engine_newPayloadV1" || m == "engine_newPayloadV2" ||
+            m == "engine_newPayloadV3" || m == "engine_newPayloadV4") {
             if (!params.is_array() || params.empty()) {
                 return rpc_error(id, -32602, "invalid params");
             }
+            const int version = m.back() - '0';
+            // The parameters the version defines: V1/V2 take the payload alone,
+            // V3 adds the expected blob versioned hashes and the parent beacon
+            // block root, V4 the execution request list (execution-apis
+            // cancun/prague.md; "any field having null value MUST be considered
+            // as not provided"). A missing one is invalid params before any
+            // fork or payload question is asked.
+            const size_t need = version >= 4 ? 4 : version >= 3 ? 3 : 1;
+            if (params.size() < need) {
+                return rpc_error(id, -32602, "invalid params");
+            }
             std::optional<evmc::bytes32> pbbr;
-            if (params.size() >= 3 && params[2].is_string()) pbbr = hex_hash(params[2]);
+            std::vector<evmc::bytes32> expected_hashes;
+            if (version >= 3) {
+                // The parent beacon root is a parameter, not a payload field:
+                // absent or not a 32-byte hex string is invalid params, not a
+                // malformed payload. V1/V2 payloads have no such field, so the
+                // versions below never read params[2] (extra params there are
+                // not this method's shape and are not read).
+                pbbr = params[2].is_string() ? hex_hash(params[2]) : std::nullopt;
+                if (!pbbr) return rpc_error(id, -32602, "invalid params");
+                // expectedBlobVersionedHashes must be a list of 32-byte values.
+                if (!params[1].is_array()) return rpc_error(id, -32602, "invalid params");
+                expected_hashes.reserve(params[1].size());
+                for (const auto& e : params[1]) {
+                    auto b = hex_data(e);
+                    if (!b || b->size() != 32) return rpc_error(id, -32602, "invalid params");
+                    evmc::bytes32 h{};
+                    std::memcpy(h.bytes, b->data(), 32);
+                    expected_hashes.push_back(h);
+                }
+            }
 
             std::optional<evmc::bytes32> req_hash;
-            if (m == "engine_newPayloadV4") {
+            if (version >= 4) {
                 // EIP-7685: the CL sends the flat request list and the header
                 // commits to its hash, so it must be recomputed here rather
-                // than taken on trust.
-                silkworm::FlatRequests fr{};
-                if (params.size() >= 4 && params[3].is_array()) {
-                    for (const auto& e : params[3]) {
-                        auto b = hex_data(e);
-                        if (!b || b->empty()) return rpc_error(id, -32602, "invalid params");
-                        const auto type = static_cast<silkworm::FlatRequestType>((*b)[0]);
-                        fr.add_request(type, Bytes{b->begin() + 1, b->end()});
+                // than taken on trust. The CL encodes the requests as one
+                // element per non-empty type (consensus-specs electra
+                // get_execution_requests_list: the type byte followed by the
+                // SSZ-serialised list of that type's requests), so the list is
+                // validated first (execution-apis engine/prague.md): -32602 if
+                // an element is one byte or shorter, a type byte repeats, or
+                // the order descends. The commitment is then the EIP's
+                // compute_requests_hash over those elements: sha256 of the
+                // concatenated per-element sha256 digests, in list order. An
+                // element whose type the fork does not define is still a
+                // well-formed parameter and still hashed in; the block it
+                // names is then invalid at the requests check -- the executed
+                // requests can never produce a commitment over an undefined
+                // type -- which is a payloadStatus, not invalid params.
+                if (!params[3].is_array()) {
+                    return rpc_error(id, -32602, "invalid params");
+                }
+                Bytes intermediate;
+                uint8_t prev_type = 0;
+                bool have_prev = false;
+                for (const auto& e : params[3]) {
+                    auto b = hex_data(e);
+                    if (!b || b->size() <= 1) return rpc_error(id, -32602, "invalid params");
+                    const uint8_t type_byte = (*b)[0];
+                    if (have_prev && type_byte <= prev_type) return rpc_error(id, -32602, "invalid params");
+                    prev_type = type_byte;
+                    have_prev = true;
+                    intermediate.append(silkworm::precompile::sha256_run(*b).value());
+                }
+                req_hash = std::bit_cast<evmc::bytes32>(
+                    silkworm::Hash{silkworm::precompile::sha256_run(intermediate).value()});
+            }
+
+            // The version's fork window (execution-apis: -38005 Unsupported
+            // fork when the payload's timestamp is outside it). V1 predates the
+            // rule -- paris.md binds it by structure alone -- and V2's upper
+            // bound is cancun.md's update of the earlier methods; V3 is
+            // Cancun-only once prague.md moves it on, and V4 is Prague and
+            // later. The payload's own fork decides, from its timestamp; a
+            // timestamp that does not parse is left to the decode below, which
+            // answers the malformed-payload INVALID for it.
+            {
+                const json& p0 = params[0];
+                if (p0.is_object() && p0.contains("timestamp") && p0["timestamp"].is_string()) {
+                    if (const auto ts = hex_u64(p0["timestamp"])) {
+                        uint64_t number = 0;
+                        if (p0.contains("blockNumber") && p0["blockNumber"].is_string()) {
+                            if (const auto n = hex_u64(p0["blockNumber"])) number = *n;
+                        }
+                        const evmc_revision rev = chain_.revision(number, *ts);
+                        const bool fork_ok = version == 1
+                                                 ? rev < EVMC_SHANGHAI
+                                                 : version == 2
+                                                       ? rev < EVMC_CANCUN
+                                                       : version == 3
+                                                             ? rev >= EVMC_CANCUN && rev < EVMC_PRAGUE
+                                                             : rev >= EVMC_PRAGUE;
+                        if (!fork_ok) return rpc_error(id, -38005, "Unsupported fork");
                     }
                 }
-                req_hash = std::bit_cast<evmc::bytes32>(fr.calculate_sha256());
             }
 
             // Arrival, against the block's own timestamp: what the CL and the
@@ -1586,7 +1733,10 @@ std::string EngineApi::handle(std::string_view body) {
 
             evmc::bytes32 claimed{};
             FrontPass front;  // --front-overlap: filled by the decode when the pipeline runs it
-            auto blk = payload_to_block(params[0], pbbr, req_hash, claimed, &pipe_, &front);
+            bool hash_ok = false;
+            size_t block_rlp_size = 0;
+            auto blk = payload_to_block(params[0], pbbr, req_hash, claimed, &pipe_, &front, &hash_ok,
+                                        &block_rlp_size);
             if (!blk) {
                 // The payload is answered INVALID without executing it: nothing
                 // downstream wants the senders, so the pass stops recovering
@@ -1594,10 +1744,124 @@ std::string EngineApi::handle(std::string_view body) {
                 front.cancel();
                 std::lock_guard lk{mu_};
                 ++invalid_;
+                return rpc_ok(id, payload_status("INVALID", std::nullopt, "malformed payload"));
+            }
+
+            // Fork-dependent fields: the payload's structure must match the
+            // fork its timestamp puts it in, and the field set the method's
+            // payload structure defines. A payload carrying fields its fork's
+            // structure does not define, or missing the ones it does, is not a
+            // valid instance of any version -- an invalid-params answer, not a
+            // payloadStatus (execution-apis engine/shanghai.md: "Client
+            // software MUST return -32602: Invalid params error if the wrong
+            // version of the structure is used in the method call";
+            // cancun/prague append their fields to the structure the same way).
+            // This mirrors the field checks of
+            // RuleSet::validate_block_header/validate_block_body -- which the
+            // blockchain path answers kFieldBeforeFork/kMissingField to. V1's
+            // structure (ExecutionPayloadV1) has no withdrawals at all, so
+            // there the clause is the field's presence, not the fork's. The
+            // check runs before the blockHash verdict below, in the spec's
+            // order: the request is judged before the payload is.
+            const auto& bh = blk->header;
+            const evmc_revision rev = chain_.revision(bh.number, bh.timestamp);
+            const bool withdrawals_due = chain_.withdrawals_activated(bh.timestamp);
+            const bool withdrawals_bad =
+                version == 1
+                    ? blk->withdrawals.has_value()  // V1's structure has no withdrawals at all
+                    : withdrawals_due != blk->withdrawals.has_value() ||
+                          // V2's is the Shanghai one: a payload whose fork has
+                          // no withdrawals is not an ExecutionPayloadV2
+                          // (shanghai.md's wrong-version rule).
+                          (version == 2 && rev < EVMC_SHANGHAI);
+            const bool fork_fields_bad =
+                withdrawals_bad ||
+                (rev < EVMC_CANCUN && (bh.blob_gas_used || bh.excess_blob_gas || pbbr)) ||
+                (rev >= EVMC_CANCUN && (!bh.blob_gas_used || !bh.excess_blob_gas || !pbbr)) ||
+                (rev < EVMC_PRAGUE && bh.requests_hash) ||
+                (rev >= EVMC_PRAGUE && !bh.requests_hash);
+            if (fork_fields_bad) {
+                front.cancel();
+                return rpc_error(id, -32602, "invalid params");
+            }
+
+            // EIP-4844: expectedBlobVersionedHashes must be, in order, the
+            // versioned hashes the payload's blob transactions carry
+            // (execution-apis cancun.md: the actual array concatenates the
+            // transactions' lists "respecting the order of inclusion"; an empty
+            // payload array must be []). The payload's blob transactions are
+            // decoded either here (front pass off) or by the front pass (on,
+            // whose decode was joined inside payload_to_block), so both modes
+            // answer the same. The mismatch is a payloadStatus INVALID, and it
+            // is judged before the blockHash one: the spec runs this validation
+            // instantly, in every state.
+            if (version >= 3) {
+                // With the pass on the block carries no transactions; the pass's
+                // decoded ones answer (its decode was joined inside
+                // payload_to_block, and phase B touches no field read here).
+                const std::vector<silkworm::Transaction>& txs =
+                    front.active() ? front.txs() : blk->transactions;
+                std::vector<evmc::bytes32> derived;
+                for (const auto& tx : txs) {
+                    if (tx.type != silkworm::TransactionType::kBlob) continue;
+                    // silkworm::Hash is a bytes32 base, but the two convert
+                    // ambiguously: the bytes go over explicitly.
+                    for (const auto& h : tx.blob_versioned_hashes) {
+                        evmc::bytes32 v{};
+                        std::memcpy(v.bytes, h.bytes, 32);
+                        derived.push_back(v);
+                    }
+                }
+                bool hashes_ok = derived.size() == expected_hashes.size();
+                for (size_t i = 0; hashes_ok && i < derived.size(); ++i) {
+                    hashes_ok = derived[i] == expected_hashes[i];
+                }
+                if (!hashes_ok) {
+                    front.cancel();
+                    std::lock_guard lk{mu_};
+                    ++invalid_;
+                    return rpc_ok(id, payload_status(
+                                          "INVALID", std::nullopt,
+                                          "expectedBlobVersionedHashes do not match the payload"));
+                }
+            }
+
+            // The payload's own hash, judged after the request-level answers
+            // above: a payload whose blockHash does not commit to its contents
+            // is INVALID, without a latest valid hash (the spec's
+            // INVALID_BLOCK_HASH answer, supplanted by INVALID).
+            if (!hash_ok) {
+                front.cancel();
+                std::lock_guard lk{mu_};
+                ++invalid_;
                 return rpc_ok(id, payload_status("INVALID", std::nullopt,
-                                                 blk.error() == Error::kRootMismatch
-                                                     ? "blockHash does not match payload"
-                                                     : "malformed payload"));
+                                                 "blockHash does not match payload"));
+            }
+
+            // EIP-7934 (Osaka): the RLP encoding of the block must not exceed
+            // kMaxRlpBlockSize. The payload carries the fields, not the block
+            // RLP, and with --front-overlap on the block carries no
+            // transactions, so the size comes from payload_to_block's
+            // arithmetic over the raw transaction bytes -- the same encoding
+            // the blockHash check committed to, in both flag modes. A block at
+            // the boundary is valid; one byte over is not.
+            {
+                if (rev >= EVMC_OSAKA && block_rlp_size > silkworm::protocol::kMaxRlpBlockSize) {
+                    front.cancel();
+                    // The block is invalid, its parent the last valid block on
+                    // this branch: the spec's latestValidHash, and the same
+                    // memory every other INVALID keeps, so a child answers
+                    // INVALID without being executed.
+                    side_.mark_bad(claimed, blk->header.parent_hash);
+                    std::lock_guard lk{mu_};
+                    ++invalid_;
+                    log_limited("np_big", "\"newPayload\":\"INVALID\",\"block\":" +
+                                              std::to_string(blk->header.number) + ",\"rlp\":" +
+                                              std::to_string(block_rlp_size) + ",\"limit\":" +
+                                              std::to_string(silkworm::protocol::kMaxRlpBlockSize));
+                    return rpc_ok(id, payload_status("INVALID", blk->header.parent_hash,
+                                                     "oversize-block"));
+                }
             }
 
             if (catching_up_.load()) {
@@ -1933,7 +2197,8 @@ std::string EngineApi::handle(std::string_view body) {
             }
         }
 
-        if (m == "engine_forkchoiceUpdatedV3") {
+        if (m == "engine_forkchoiceUpdatedV1" || m == "engine_forkchoiceUpdatedV2" ||
+            m == "engine_forkchoiceUpdatedV3") {
             if (!params.is_array() || params.empty() || !params[0].is_object()) {
                 return rpc_error(id, -32602, "invalid params");
             }
@@ -2024,6 +2289,13 @@ std::string EngineApi::handle(std::string_view body) {
         for (size_t i = 0; i < sax.n_params; ++i) {
             if (i == 0) {
                 params.push_back(std::move(payload));
+            } else if (i == 1 && sax.have_vhs) {
+                // params[1] rides too: the branch compares it with the versioned
+                // hashes the payload's blob transactions carry, so the rebuilt
+                // list must be the one the body sent.
+                json arr = json::array();
+                for (auto& v : sax.vhs) arr.push_back(std::move(v));
+                params.push_back(std::move(arr));
             } else if (i == 2 && sax.pbbr.has_value()) {
                 params.push_back(std::move(*sax.pbbr));
             } else if (i == 3 && sax.have_requests) {
@@ -2031,7 +2303,7 @@ std::string EngineApi::handle(std::string_view body) {
                 for (auto& r : sax.requests) arr.push_back(std::move(r));
                 params.push_back(std::move(arr));
             } else {
-                params.push_back(nullptr);  // params[1]: the branch never reads it
+                params.push_back(nullptr);  // a scalar the branch answers -32602 for, or one it never reads
             }
         }
         json fastreq{{"jsonrpc", "2.0"},

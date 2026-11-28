@@ -390,6 +390,23 @@ TEST_CASE("AncestorCache: a window read from the database is what the pipeline a
     }
 }
 
+// The window's first block: count back, but never below 0 -- BLOCKHASH is legal
+// for every number below the block, 0 included, and a chain that starts at
+// genesis needs the genesis header's state root for its first check.
+TEST_CASE("AncestorCache: the window starts at block 0, not 1", "[node][ancestors][cache]") {
+    AncestorCache c64{64, true};
+    CHECK(c64.first_for(1) == 0);
+    CHECK(c64.first_for(64) == 0);
+    CHECK(c64.first_for(65) == 1);
+    CHECK(c64.first_for(1000) == 936);
+    AncestorCache c256{256, true};
+    CHECK(c256.first_for(1) == 0);
+    CHECK(c256.first_for(256) == 0);
+    CHECK(c256.first_for(257) == 1);
+    AncestorCache off{256, false};
+    CHECK(off.first_for(1) == 0);  // the window's shape does not depend on the cache being kept
+}
+
 TEST_CASE("AncestorCache: a database that starts above block 1 still has a window", "[node][ancestors][cache]") {
     TempDb tmp{"start"};
     auto db = tmp.open();

@@ -54,6 +54,12 @@ class FrontPass {
     const std::vector<silkworm::Bytes>& raw() const noexcept { return st_->raw; }
     //! The raw bytes' keccak per transaction, after wait_hashes().
     const std::vector<evmc::bytes32>& hashes() const noexcept { return st_->hashes; }
+    //! The decoded transactions, after wait_hashes(). Sized at dispatch, each
+    //! element written once by its phase-A task; phase B touches the sender
+    //! only, so any other field is safe to read beside it. The engine API's
+    //! versioned-hash check reads the blob hashes here; take_txs() moves them
+    //! out, so this view is for before that.
+    const std::vector<silkworm::Transaction>& txs() const noexcept { return st_->txs; }
 
     //! Decodes and hashes done (senders may still be running).
     void wait_hashes() noexcept;

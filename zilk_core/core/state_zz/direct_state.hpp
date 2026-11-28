@@ -409,7 +409,17 @@ class DirectState : public BlockState {
         // root, and that leaves the account code or a nonce, a collision either way, until it is
         // destructed. The root of an (8-aligned) record is compared by words: with strict alignment it
         // would be copied out byte by byte first.
-        if (!eq_hash32(std::assume_aligned<8>(pa.storage_root), kEmptyRoot.bytes)) return true;
+        if (!eq_hash32(std::assume_aligned<8>(pa.storage_root), kEmptyRoot.bytes)) {
+#ifdef HOST_EXEC
+            // A record built from a store row can carry an all-zero root for "no storage" (el_fetch guards
+            // the same); the guest's records come from account leaves, which never do.
+            evmc::bytes32 r;
+            std::memcpy(r.bytes, pa.storage_root, 32);
+            if (!evmc::is_zero(r)) return true;
+#else
+            return true;
+#endif
+        }
         // Under the empty root, what the block has written: into a witness slot, which check_root binds
         // to a zero initial value, or into overflow_slots_, which holds no zero.
         for (const Slot& slot : slots_for(pa)) {

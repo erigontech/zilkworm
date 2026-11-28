@@ -291,8 +291,9 @@ class VersionMap {
                     .nonce = h->cur.nonce,
                     .balance = h->cur.balance,
                     .code_hash = h->cur.code_hash,
-                    // DirectState's answer depends on which slots happen to be loaded, and the check compares it only for
-                    // a codeless account at nonce 0: not something the map can say.
+                    // DirectState's answer is the record's storage root (a create-collision question,
+                    // EIP-7610), and the check compares it only for a codeless account at nonce 0: not
+                    // something the map can say.
                     .has_storage = r.value ? r.value->has_storage : false};
             }
             if (check.mismatch(r, now) != nullptr) p.conflict = true;
@@ -466,8 +467,9 @@ class VersionMap {
                     .nonce = s.nonce,
                     .balance = s.balance,
                     .code_hash = s.code_hash,
-                    // DirectState's answer depends on which slots happen to be loaded, and the check compares it only
-                    // for a codeless account at nonce 0: not something the map can say.
+                    // DirectState's answer is the record's storage root (a create-collision question,
+                    // EIP-7610), and the check compares it only for a codeless account at nonce 0: not
+                    // something the map can say.
                     .has_storage = r.value ? r.value->has_storage : false};
             }
             if (check.mismatch(r, now) != nullptr) p.conflict = true;

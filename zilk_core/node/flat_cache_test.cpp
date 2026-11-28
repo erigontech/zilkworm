@@ -3137,7 +3137,9 @@ TEST_CASE("BlockPipeline: the re-speculation is off unless asked for, and a bloc
 
 namespace {
 
-//! The engine_newPayloadV3 request that carries `block` (a block of make_tx_block: no blobs, no beacon root).
+//! The engine_newPayloadV2 request that carries `block` (a block of
+//! make_tx_block: withdrawals, no blobs, no beacon root -- a Shanghai payload,
+//! which is the version its window names; V3 would answer -38005 for it).
 nlohmann::json new_payload_request(const silkworm::Block& block) {
     using nlohmann::json;
     auto quantity = [](uint64_t v) {
@@ -3177,8 +3179,8 @@ nlohmann::json new_payload_request(const silkworm::Block& block) {
                  {"blockHash", data(ByteView{h.hash().bytes, 32})},
                  {"transactions", std::move(txs)},
                  {"withdrawals", std::move(ws)}};
-    return json{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "engine_newPayloadV3"},
-                {"params", json::array({std::move(payload), json::array()})}};
+    return json{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "engine_newPayloadV2"},
+                {"params", json::array({std::move(payload)})}};
 }
 
 //! Whatever is written to std::cout while it lives (the node's log lines).

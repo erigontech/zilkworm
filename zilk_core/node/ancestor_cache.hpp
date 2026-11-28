@@ -60,7 +60,8 @@ struct AncestorSet {
     uint64_t head_number{0};
     evmc::bytes32 head_hash{};  //!< what the database's meta named as the head
     //! The headers found, ascending; back() is the head. A row that is missing (a database that
-    //! starts above block 1) or does not decode is skipped, as it always was.
+    //! starts above the window's first block -- a snapshot's imported height) or does not decode is
+    //! skipped, as it always was.
     std::vector<BlockHeader> headers;
     //! (number, header.hash()) of each header, in the same order.
     std::vector<::zilkworm::BlockHashEntry> hashes;
@@ -76,8 +77,14 @@ class AncestorCache {
     //! reads them from mdbx for every block and keeps nothing.
     AncestorCache(uint32_t count, bool enabled) noexcept : count_{count}, enabled_{enabled} {}
 
-    //! The first block of the window of a block at `number`: the `count` before it, never block 0.
-    uint64_t first_for(uint64_t number) const noexcept { return number > count_ ? number - count_ : 1; }
+    //! The first block of the window of a block at `number`: the `count` before it, block 0 included
+    //! when the window reaches it. BLOCKHASH(n) is legal for every n below the block, 0 included,
+    //! and the root check of a chain that starts at genesis needs the genesis header's state root
+    //! (block_pipeline.cpp inserts every window header into the state). Mainnet never runs a block
+    //! this young -- the old floor of 1 cost nothing there.
+    uint64_t first_for(uint64_t number) const noexcept {
+        return number > count_ ? number - count_ : 0;
+    }
 
     //! The set last kept, or null. Any thread.
     std::shared_ptr<const AncestorSet> get() const {
@@ -188,7 +195,7 @@ class AncestorCache {
                 ok = static_cast<bool>(silkworm::rlp::decode(v, h));
             }
             // Missing or undecodable: skipped, as it always was. A short start (the database begins above
-            // block 1) is fine; a gap further on shows below, as a number that does not follow.
+            // the window's first block) is fine; a gap further on shows below, as a number that does not follow.
             if (!ok) continue;
             const evmc::bytes32 hash = h.hash();
             if (s->headers.empty()) {

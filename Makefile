@@ -20,6 +20,7 @@ endif
         execute-block selftest tests eest-mfbd-build \
         eest-blockchain-tests-json eest-prover-test-json tests-json \
         eest-zkevm-tests zkevm-fixtures \
+        eest-engine-fetch eest-engine-tests \
         sp1-benchmark-corpus sp1-benchmark derive_vk ere-bin \
         ere-workload-checkout ere-fixtures ere-bin-link ere-validate ere-cost ere-compare \
         release-artifacts \
@@ -210,6 +211,30 @@ eest-blockchain-tests-json:
 		-DEEST_JSON_DIR=$(EEST_JSON_DIR)
 	cmake --build build/eest-json
 	ctest --test-dir build/eest-json --parallel
+
+# The engine-API way of running EESTs (docs/running_tests/test_formats/
+# blockchain_test_engine.md): z6m_eest_engine drives the node's real
+# EngineApi::handle with each fixture's engineNewPayloads, against a HostDb
+# built from the test's pre alloc (the pre-state a snapshot would carry), then
+# checks the payload statuses, the validationError classes, the final head
+# (lastblockhash) and the post-state root. Separate build dir: the runner is
+# HOST_EXEC-only (zilk_core/node), unlike the guest-path state_transition suite
+# above. The fixture fetch adds the eest_engine manifest key (same pinned
+# tarball, the blockchain_tests_engine paths extracted beside eest_stable's).
+# Runner flags ride EEST_ENGINE_FLAGS, e.g. the loop's speculative line:
+#   make eest-engine-tests EEST_ENGINE_FLAGS="--spec-race on --reuse-deltas \
+#       --spec-race-reexec-max-gas 500000"
+EEST_ENGINE_DIR ?= $(FIXTURES_CACHE)/eest_engine/fixtures/blockchain_tests_engine
+
+eest-engine-fetch:
+	tools/test-fixtures.sh test-fixtures.json $(FIXTURES_CACHE) eest_stable eest_engine
+
+eest-engine-tests: eest-engine-fetch
+	cmake -B build-eest-engine -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+		-DZILK_HOST_EXEC=ON -DEEST_ENGINE_DIR=$(EEST_ENGINE_DIR) \
+		$(if $(EEST_ENGINE_FLAGS),"-DEEST_ENGINE_FLAGS=$(EEST_ENGINE_FLAGS)")
+	cmake --build build-eest-engine --target z6m_eest_engine
+	ctest --test-dir build-eest-engine -R eest_engine --parallel
 
 eest-prover-test-json: z6m_prover
 	prover/target/release/z6m_prover --test-service --test-dir $(EEST_JSON_DIR)

@@ -77,10 +77,21 @@ tar_path=""
 out_dir=""
 trap 'rm -f "${tar_path:+${tar_path}.tmp}" 2>/dev/null; rm -rf "${out_dir:+${out_dir}.tmp}" 2>/dev/null' EXIT
 
+# Tarballs seen this run, by their verified sha256: two manifest keys that pin
+# the same tarball (eest_stable and eest_engine share one) download it once and
+# extract their own paths from the same file.
+declare -A sha_to_tar=()
+
 # ensure_tarball NAME URL WANT: download & verify $tar_path unless it already
-# matches WANT.
+# matches WANT (or another key of this run already verified the same bytes).
 ensure_tarball() {
+	if [[ -n "${sha_to_tar[$3]:-}" && -f "${sha_to_tar[$3]}" ]]; then
+		tar_path="${sha_to_tar[$3]}"
+		echo "$1: tarball shared with ${tar_path##*/} (sha256 ${3:0:12})"
+		return 0
+	fi
 	if [[ -f "$tar_path" ]] && [[ "$(sha256 "$tar_path")" == "$3" ]]; then
+		sha_to_tar[$3]="$tar_path"
 		echo "$1: tarball cached (sha256 ${3:0:12})"
 		return 0
 	fi
@@ -97,6 +108,7 @@ ensure_tarball() {
 		exit 1
 	fi
 	mv "$tar_path.tmp" "$tar_path"
+	sha_to_tar[$3]="$tar_path"
 }
 
 while IFS=$'\t' read -r name url want paths_str; do
@@ -111,6 +123,10 @@ while IFS=$'\t' read -r name url want paths_str; do
 
 	if [[ -f "$sentinel" ]] && [[ "$(cat "$sentinel")" == "$want" ]]; then
 		echo "$name: cached (sha256 ${want:0:12})"
+		# Still a candidate for a later key to share the tarball with.
+		if [[ -f "$tar_path" ]] && [[ "$(sha256 "$tar_path")" == "$want" ]]; then
+			sha_to_tar[$want]="$tar_path"
+		fi
 		continue
 	fi
 

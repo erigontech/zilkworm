@@ -39,6 +39,17 @@ namespace zilkworm::host {
 //! The returned block's recomputed hash is checked against the payload's own
 //! `blockHash`: a payload whose stated hash does not match its contents is
 //! invalid, and accepting one would let the CL name a block we did not execute.
+//! `hash_ok` (when given) carries that verdict instead of a failed result, so the
+//! Engine API can run its own -32602 answers first and judge the hash after
+//! them; every caller that gets a block must treat a false `hash_ok` as the
+//! same rejection the failed result used to be.
+//!
+//! `block_rlp_size` (when given) is the RLP length of the full block -- header,
+//! transactions, ommers, withdrawals -- measured arithmetically from the
+//! payload's raw transaction bytes (the ones the transactions root commits to),
+//! without building the encoding: what the EIP-7934 size check needs, in both
+//! the --front-overlap modes (with the pass on, the block carries no
+//! transactions; the raw bytes do).
 //!
 //! The json form takes a payload that is already parsed, so the Engine API path
 //! passes params[0] of the request as parsed, without serializing it. The string
@@ -56,12 +67,14 @@ Result<Block> payload_to_block(const nlohmann::json& payload,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
                                evmc::bytes32& claimed_hash_out,
-                               BlockPipeline* pipe = nullptr, FrontPass* front = nullptr);
+                               BlockPipeline* pipe = nullptr, FrontPass* front = nullptr,
+                               bool* hash_ok = nullptr, size_t* block_rlp_size = nullptr);
 Result<Block> payload_to_block(const std::string& payload_json,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
                                evmc::bytes32& claimed_hash_out,
-                               BlockPipeline* pipe = nullptr, FrontPass* front = nullptr);
+                               BlockPipeline* pipe = nullptr, FrontPass* front = nullptr,
+                               bool* hash_ok = nullptr, size_t* block_rlp_size = nullptr);
 Result<Block> payload_to_block(std::string_view, const std::optional<evmc::bytes32>&,
                                const std::optional<evmc::bytes32>&, evmc::bytes32&) = delete;
 Result<Block> payload_to_block(const char*, const std::optional<evmc::bytes32>&,
@@ -300,7 +313,11 @@ class EngineApi {
     bool payload_sax_{false};
     std::atomic<uint64_t> sax_fast_{0};
     //! Blocks that are not on the canonical chain (side_chain.hpp). Its own lock: a payload is kept while mu_ is held
-    //! elsewhere (a range apply), and mu_ is taken before it, never after.
+    //! elsewhere (a range apply), and mu_ is taken before it, never after. Every path that keeps a payload goes
+    //! through side_.put and is bounded by it -- 128 blocks and 256 MiB by default (set_side_chain_limits), with the
+    //! remembered invalids capped at kMaxBad -- the V1/V2 methods' pre-Cancun payloads included: they answer through
+    //! the same two keep-points (catching-up and side_payload_nolock), and the answers that drop a payload keep
+    //! nothing at all.
     SideChains side_;
     //! The SYNCING and ACCEPTED lines, and the reorg lines (log_limited): a stuck node says so once in a while, and a
     //! reorg is one line, a second apart at the closest.

@@ -811,8 +811,11 @@ TEST_CASE("ClFetch reads blocks by head, slot and root over HTTP, and the catch-
         CHECK((*head)->parent_beacon_block_root == beacon_root(a[0].header));
         // The payload it hands over rebuilds into the block, hash and all.
         evmc::bytes32 claimed{};
-        auto blk = payload_to_block((*head)->engine_json, (*head)->parent_beacon_block_root, (*head)->requests_hash, claimed);
+        bool hash_ok = false;
+        auto blk = payload_to_block((*head)->engine_json, (*head)->parent_beacon_block_root,
+                                    (*head)->requests_hash, claimed, nullptr, nullptr, &hash_ok);
         REQUIRE(blk.has_value());
+        CHECK(hash_ok);
         CHECK(claimed == c[0].header.hash());
         CHECK(blk->header.hash() == c[0].header.hash());
 

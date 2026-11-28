@@ -599,6 +599,152 @@ TEST_CASE("a witness assembled from the recorder reproduces the root",
     }
 }
 
+// EIP-7610's create-collision check, host against guest. A codeless account at
+// nonce 0 whose pre-block storage the block never slot-reads: the host record
+// answers from the database row's storage root, and the guest record -- the
+// blob carries inline slots for what the block read non-zero only -- must
+// answer from the same root, or the two builds disagree on whether a CREATE2
+// onto it collides. The guest build answers false without the root, which is
+// exactly the hole this pins.
+TEST_CASE("has_storage: a storage-only account collides on both paths",
+          "[node][differential][eip7610]") {
+    // The prestate: the target (codeless, nonce 0, balance 0, two storage
+    // slots) and a funded sender the block touches instead.
+    std::vector<DirectState::AccountInfo> initial;
+    {
+        DirectState::AccountInfo t{};
+        t.addr = addr_of(2);
+        std::memcpy(t.account.code_hash, silkworm::kEmptyHash.bytes, 32);
+        std::memcpy(t.account.storage_root, silkworm::kEmptyRoot.bytes, 32);
+        initial.push_back(t);
+        DirectState::AccountInfo s{};
+        s.addr = addr_of(1);
+        s.account.nonce = 1;
+        set_pod_balance(s.account, intx::uint256{1'000'000});
+        std::memcpy(s.account.code_hash, silkworm::kEmptyHash.bytes, 32);
+        std::memcpy(s.account.storage_root, silkworm::kEmptyRoot.bytes, 32);
+        initial.push_back(s);
+    }
+    const auto target = addr_of(2);
+
+    // phase 1: the pre-trie, writing the target's storage so a storage trie
+    // and its root exist at all.
+    Fixture genesis;
+    genesis.build(initial);
+    CollectingNodeSink gsink;
+    evmc::bytes32 pre_root{};
+    evmc::bytes32 target_sroot{};
+    {
+        for (const auto& e : genesis.state->addr_hashes()) {
+            genesis.state->account_at_offset(e.entry_offset)->modified = true;
+        }
+        genesis.state->set_multi_block(true);
+        Account* pb = genesis.state->find_or_create_account(target);
+        REQUIRE(pb != nullptr);
+        genesis.state->set_storage_slot(target, *pb, slot_of(1), word(111));
+        genesis.state->set_storage_slot(target, *pb, slot_of(2), word(222));
+        genesis.state->journal_address_changed(target);
+        genesis.state->journal_slot_changed(target, slot_of(1));
+        genesis.state->journal_slot_changed(target, slot_of(2));
+        genesis.state->insert_header(parent_header(0, silkworm::kEmptyRoot));
+        BlockHeader h = parent_header(1, {});
+        h.parent_hash = parent_header(0, silkworm::kEmptyRoot).hash();
+        RootChecker rc{*genesis.state};
+        rc.set_node_sink(&gsink);
+        const auto res = rc.check(h, EVMC_PRAGUE);
+        REQUIRE(res.missing_nodes == 0);
+        pre_root = res.computed_root;
+        target_sroot = genesis.state->account_storage_root(target);
+    }
+    REQUIRE(target_sroot != silkworm::kEmptyRoot);
+
+    std::vector<DirectState::AccountInfo> pre_state = initial;
+    std::memcpy(pre_state[0].account.storage_root, target_sroot.bytes, 32);
+
+    // The block under test touches the sender only -- the target's SLOTS are
+    // never read, which is the shape the collision check arrives in.
+    const BlockHeader parent = parent_header(1, pre_root);
+    silkworm::Block block_obj{};
+    block_obj.header = parent_header(2, {});
+    block_obj.header.parent_hash = parent.hash();
+    Bytes block_rlp;
+    silkworm::rlp::encode(block_rlp, block_obj);
+    silkworm::Block genesis_obj{};
+    genesis_obj.header = parent_header(0, silkworm::kEmptyRoot);
+    Bytes genesis_rlp;
+    silkworm::rlp::encode(genesis_rlp, genesis_obj);
+
+    // The prestate into a HostDb: the target's row carries its storage root.
+    TempDb tmp{"eip7610"};
+    auto db = tmp.open();
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        for (const auto& np : gsink.puts()) {
+            const silkworm::ByteView r{np.rlp.data(), np.rlp.size()};
+            REQUIRE(db->put_node(*w, np.hash, r).has_value());
+            REQUIRE(db->put_node_at(*w, np.owner,
+                                    std::span<const uint8_t>{np.path.data(), np.path_len}, np.hash, r)
+                        .has_value());
+        }
+        for (const auto& info : pre_state) {
+            AccountRow row{};
+            row.nonce = info.account.nonce;
+            row.balance = get_pod_balance(info.account);
+            std::memcpy(row.storage_root.bytes, info.account.storage_root, 32);
+            REQUIRE(db->put_account(*w, info.addr, row).has_value());
+        }
+        REQUIRE(db->put_storage(*w, target, slot_of(1), word(111)).has_value());
+        REQUIRE(db->put_storage(*w, target, slot_of(2), word(222)).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+
+    // ---- host path: the record answers from the row's root -----------------
+    // The touch is exactly the create's: one account read, no slot read, and
+    // the recorder keeps the account (root included) while inlining no slots.
+    Bytes envelope;
+    {
+        auto empty_blob = DirectState::build_blob_from_accounts({}, {}, {});
+        DirectState s{std::span<uint8_t>{empty_blob.data(), empty_blob.size()}};
+        REQUIRE(s.sanitize());
+        auto r = db->begin_read();
+        REQUIRE(r.has_value());
+        DbHostBackend backend{*db, *r};
+        WitnessRecorder rec;
+        s.attach_host(backend, rec);
+        s.insert_header(parent);
+        (void)s.get_balance(addr_of(1));  // the block's own work
+        CHECK(s.has_storage(target));     // the create's collision read
+        CHECK_FALSE(s.has_storage(addr_of(1)));
+        CHECK_FALSE(s.has_storage(addr_of(9)));  // an account that is not there
+
+        RootChecker rc{s};
+        const auto res = rc.check(block_obj.header, EVMC_PRAGUE);
+        REQUIRE(res.missing_nodes == 0);
+
+        auto built = assemble_from_recorder(rec, ByteView{block_rlp}, ByteView{genesis_rlp},
+                                            {parent}, "Mainnet");
+        REQUIRE(built.has_value());
+        envelope = std::move(*built);
+    }
+    REQUIRE(envelope.size() > zilkworm::kInputHeaderSizeMFBD);
+
+    // ---- guest path: the same answer from the witness blob -----------------
+    {
+        std::span<uint8_t> bundle_bytes{envelope.data() + zilkworm::kInputHeaderSizeMFBD,
+                                        envelope.size() - zilkworm::kInputHeaderSizeMFBD};
+        auto loaded = zilkworm::load_flat_bundle(bundle_bytes);
+        REQUIRE(loaded.has_value());
+        REQUIRE(loaded->direct.sanitize());
+
+        const Account* rec = loaded->direct.read_account(target);
+        REQUIRE(rec != nullptr);
+        CHECK(rec->slot_count == 0);  // no slot of the target was read non-zero
+        CHECK(loaded->direct.has_storage(target));  // the verdict the host gave
+        CHECK_FALSE(loaded->direct.has_storage(addr_of(1)));
+    }
+}
+
 // Absent-slot handling: a slot READ but not present, and one read-then-written.
 //
 // This is NOT a regression test for the bug block 25773447 exposed: it passes

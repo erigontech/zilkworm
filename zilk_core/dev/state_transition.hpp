@@ -6,16 +6,28 @@
 
 #include <memory>
 #include <span>
+#include <string_view>
 #include <utility>
 
 #include <evmc/evmc.hpp>
 #include <zilk_core/core/common/bytes.hpp>
+#include <zilk_core/core/protocol/rule_set.hpp>
 #include <zilk_core/core/types_zz/flat_bundle.hpp>
 
 using ::zilkworm::Account;
 using ::zilkworm::DirectState;
 
 namespace silkworm::cmd::state_transition {
+
+//! EEST expectException matching (blockchain_test_runner.cpp's exception_map): does `got`
+//! satisfy any pipe-separated alternative in `expectation`? Shared with the
+//! engine-API runner (z6m_eest_engine), which matches the same expectations
+//! against the validationError a payload answer names.
+bool eest_exception_match(ValidationResult got, std::string_view expectation);
+
+//! Same match for a rejection that never reached insert_block (bad hex, oversize
+//! block, RLP decode): true iff some alternative covers the pre-insert path.
+bool eest_exception_match_pre_insert(std::string_view expectation);
 
 class StateTransition {
   private:

@@ -4,8 +4,10 @@
 
 #include "eip_7685_requests.hpp"
 
+#include <cassert>
 #include <type_traits>
 
+#include <zilk_core/core/common/assert.hpp>
 #include <zilk_core/core/execution/precompile.hpp>
 #include <zilk_core/core/protocol/param.hpp>
 #include <zilk_core/core/rlp/decode_vector.hpp>
@@ -129,12 +131,17 @@ bool FlatRequests::extract_deposits_from_logs(const std::vector<Log>& logs) {
 }
 
 void FlatRequests::add_request(const FlatRequestType type, Bytes data) {
-    auto& buffer = requests_[magic_enum::enum_integer(type)];
+    // A type outside the enum's is not a request this struct can hold --
+    // the assert aborts in every build: dropping the bytes silently would put
+    // a wrong commitment into the header's requests_hash. Callers that take a
+    // list from outside (the Engine API's executionRequests) compute the
+    // commitment over the raw elements themselves (compute_requests_hash), so
+    // the guard is for the fork's own paths, whose types are the enum's.
+    const auto t = magic_enum::enum_integer(type);
+    SILKWORM_ASSERT(t < static_cast<int>(kTypesCount));  // the enum is unsigned 0..kTypesCount-1
+    if (t >= static_cast<int>(kTypesCount)) return;  // the assert's branch, kept live
+    auto& buffer = requests_[t];
     std::ranges::move(std::begin(data), std::end(data), std::back_inserter(buffer));
-}
-
-ByteView FlatRequests::preview_data_by_type(FlatRequestType type) const {
-    return {requests_[magic_enum::enum_integer(type)]};
 }
 
 Hash FlatRequests::calculate_sha256() const {
@@ -152,6 +159,10 @@ Hash FlatRequests::calculate_sha256() const {
     }
     const auto final_bytes = precompile::sha256_run(intermediate).value();
     return Hash{final_bytes};
+}
+
+ByteView FlatRequests::preview_data_by_type(FlatRequestType type) const {
+    return {requests_[magic_enum::enum_integer(type)]};
 }
 
 }  // namespace silkworm

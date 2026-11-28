@@ -6,6 +6,10 @@
 #include <cstdint>
 #include <string_view>
 
+// The guest's writers. print.hpp's QEMU_DEBUG branch includes THIS header and
+// relies on it declaring ::sys_print/::sys_println, so the names stay: every
+// core TU reaches them that way, and z6m_debug's own TUs carry QEMU_DEBUG too
+// (qemu_runner/CMakeLists.txt), so nobody sees print.hpp's std::cout ones.
 static inline void sys_print(const char* s)
 {
     register long a0 asm("a0") = 0x04;     // SYS_WRITE0

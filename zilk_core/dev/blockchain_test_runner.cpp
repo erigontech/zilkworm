@@ -679,6 +679,16 @@ namespace {
     }
 }  // namespace
 
+// The engine-API runner (z6m_eest_engine) matches the same expectations against the validationError a payload
+// answer names: exported here, beside the map (state_transition.hpp).
+bool eest_exception_match(ValidationResult got, std::string_view expectation) {
+    return strict_exception_match(got, expectation);
+}
+
+bool eest_exception_match_pre_insert(std::string_view expectation) {
+    return strict_exception_match_pre_insert(expectation);
+}
+
 uint64_t StateTransition::run_ejsn() {
     if (envelope_.size() < ::zilkworm::kInputHeaderSizeEJSN) [[unlikely]] {
         sys_println("ERROR: EJSN envelope too small");
