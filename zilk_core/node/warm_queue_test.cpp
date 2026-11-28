@@ -1805,6 +1805,9 @@ TEST_CASE("BlockPipeline: a BLOCKHASH divergence under applied captures is missi
         bh.seal(b, parent, &knows);
         auto out = pipe.execute(std::move(b));
         INFO("block 19: " << out.validation_error);
+        // The rerun's reuse_fallback also fires on a flat-cache rerun with no captures applied; the
+        // case is about the applied ones, so the counter says they were.
+        CHECK(out.reuse_applied > 0);
         CHECK(out.status == Status::kInternalError);
         CHECK(out.internal == Error::kWitnessIncomplete);
         CHECK(out.reuse_fallback);
