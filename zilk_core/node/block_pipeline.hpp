@@ -186,6 +186,22 @@ class BlockPipeline {
         //! it saves; the budget is for a thread that is not getting the CPU.
         uint32_t respec_wait_limit_us{1000};
         uint32_t respec_wait_budget_us{6000};
+        //! --respec-claim-grace-us: when the serial pass finds a queued second capture -- under the race it can reach a
+        //! transaction before a thread has claimed the job -- it gives the threads this long (microseconds; 0: never, the
+        //! pass takes the job at once as it always did) to claim it, and then waits for the run as it waits for one that
+        //! is being made. The wait spends `respec_wait_budget_us`. A claim saves the pass its execution of the
+        //! transaction; an expired grace costs its time and changes nothing.
+        uint32_t respec_claim_grace_us{0};
+        //! --respec-late-sweep: with the race the plan's sweep finds only the first captures published by the cap, and
+        //! the transactions whose workers are still running get no prediction and no second capture -- the serial pass
+        //! executes them (the "missed" of the VALID line). On, the sweep is kept going after the cap, on a thread of the
+        //! re-speculation's pool beside its workers: a first capture that publishes is predicted and queued as it comes,
+        //! until every one is consumed or the block is over. One the serial pass has passed is left to the map as it
+        //! stands (the pass has said what it did, or will say it). Every capture the plan grows this way is checked like
+        //! any other: a late or wrong prediction wastes work, never the block. The sweeping takes one of the
+        //! re-speculation pool's threads for as long as it runs, so it wants at least two (`--respec-threads`): a pool
+        //! of one sweeps first and works only after.
+        bool respec_late_sweep{false};
         //! How many rounds the re-speculation runs (respec.hpp). 2 (the default): the predicted conflicts are run once
         //! more, against the state the first captures are predicted to leave, and the serial pass tries those second
         //! captures first -- what it has always done. 3: the second captures that the serial pass will find stale are

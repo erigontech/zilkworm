@@ -504,6 +504,12 @@ std::string respec_parts_json(const BlockPipeline::Outcome& out) {
     put("early_txs", r.early_txs);
     put("early_us", r.early_us);
     put("after_us", r.after_us);
+    put("grace_n", r.grace_n);
+    put("grace_claimed", r.grace_claimed);
+    put("grace_us", r.grace_us);
+    put("late_txs", r.late_txs);
+    put("late_queued", r.late_queued);
+    put("late_us", r.late_us);
     if (r.r3 != 0) {  // the third round ran for this block (--respec-rounds 3): its figures beside the second's
         put("r3", r.r3);
         put("r3_predicted", r.r3_predicted);

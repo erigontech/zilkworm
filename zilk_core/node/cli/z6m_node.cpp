@@ -509,6 +509,24 @@ void usage() {
         "                         making at most <n> us (default 1000), and 6 times that in all\n"
         "                         for a block, then executes the transaction itself; one that no\n"
         "                         thread has started is not waited for\n"
+"  --respec-claim-grace-us <n>\n"
+        "                         when the serial pass finds a queued second capture that no\n"
+        "                         thread has claimed yet (the race can reach a transaction before\n"
+        "                         its thread does), it gives the threads <n> us (default 0: take\n"
+        "                         it at once) to claim it, and then waits for the run as it waits\n"
+        "                         for one being made; the wait spends the same budget. A claim\n"
+        "                         saves the pass its execution of the transaction; a grace that\n"
+        "                         expires costs its time and changes nothing. Unmeasured: a claim\n"
+        "                         during the grace starts the transaction from scratch while the\n"
+        "                         engine idles -- expect no gain; measure before enabling\n"
+        "  --respec-late-sweep <on|off>\n"
+        "                         with the race, keep the plan's sweep going after the cap\n"
+        "                         (default off): a first capture that publishes late is predicted\n"
+        "                         and queued as it comes, on a thread of the re-speculation's pool\n"
+        "                         beside its workers, instead of the serial pass executing the\n"
+        "                         transaction for having no prediction. Every capture the sweep\n"
+        "                         grows the plan by is checked like any other: a late or wrong\n"
+        "                         prediction wastes work, never the block\n"
         "  --respec-rounds <2|3>  how many rounds the re-speculation runs (default 3, which\n"
         "                         production runs; 2-vs-3 is a later measured step). 3: the\n"
         "                         second captures the serial pass\n"
@@ -721,6 +739,10 @@ int main(int argc, char** argv) {
     unsigned respec_threads = 8;
     bool respec_threads_given = false;
     unsigned respec_wait_us = 1000;
+    uint32_t respec_claim_grace_us = 0;  // --respec-claim-grace-us: the grace a queued second capture gets (0: never)
+    bool respec_claim_grace_us_given = false;
+    bool respec_late_sweep = false;      // --respec-late-sweep: the plan's sweep kept going after the cap
+    bool respec_late_sweep_given = false;
     unsigned respec_rounds = 3;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
     bool respec_rounds_given = false;
     bool respec_early = false;  // --respec-early: the plan's sweep begun under the speculation (respec.hpp)
@@ -956,6 +978,17 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             respec_threads_given = true;
         }
         else if (a == "--respec-wait-us") { if (!num("--respec-wait-us", respec_wait_us, 0, 1000000)) return 2; }
+        else if (a == "--respec-claim-grace-us") {
+            if (!num("--respec-claim-grace-us", respec_claim_grace_us, 0, 1000000)) return 2;
+            respec_claim_grace_us_given = true;
+        }
+        else if (a == "--respec-late-sweep") {
+            const std::string v = next("--respec-late-sweep");
+            if (v == "on") respec_late_sweep = true;
+            else if (v == "off") respec_late_sweep = false;
+            else { std::fprintf(stderr, "--respec-late-sweep: on or off\n"); return 2; }
+            respec_late_sweep_given = true;
+        }
         else if (a == "--respec-rounds") {
             if (!num("--respec-rounds", respec_rounds, 2, 3)) return 2;
             respec_rounds_given = true;
@@ -1173,9 +1206,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
     }
     if (!respec &&
-        (respec_threads_given || respec_wait_us != 1000 || respec_rounds_given || respec_early_given)) {
-        warn("--respec-threads, --respec-wait-us, --respec-rounds and --respec-early have no effect without "
-             "--respec on");
+        (respec_threads_given || respec_wait_us != 1000 || respec_rounds_given || respec_early_given ||
+         respec_claim_grace_us_given || respec_late_sweep_given)) {
+        warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-early, --respec-claim-grace-us and "
+             "--respec-late-sweep have no effect without --respec on");
     } else if (respec_rounds_given && respec_rounds >= 3 && !respec_active) {
         warn("--respec-rounds 3 has no effect without the re-speculation (--respec on, --reuse-speculation, "
              "--prewarm-threads above 1, --respec-threads above 0)");
@@ -1185,6 +1219,14 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
              "still running: a worker outlasting the cap by more than a millisecond stands the early plan "
              "down for the block (respec mode 2 on the VALID line) -- the early figures predate the race and "
              "need re-measuring under it");
+    }
+    if (respec_active && respec_early && respec_late_sweep) {
+        warn("--respec-late-sweep has no effect with --respec-early: the early plan's sweep is done before the "
+             "serial pass starts, and nothing is left for a sweep kept going");
+    } else if (respec_active && respec_late_sweep && !spec_race) {
+        warn("--respec-late-sweep has no effect without --spec-race: the plan waits for every speculative "
+             "worker, so every capture it can have is published, and a sweep kept going would find nothing "
+             "to revisit");
     }
     // The helper pool: the speculative workers and the other threads that serve the pass.
     if (parallel_folds > std::max({prewarm_threads, prefetch_threads, 2u})) {
@@ -1318,6 +1360,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_early = respec_early;
     pc.respec_wait_limit_us = respec_wait_us;
     pc.respec_wait_budget_us = 6 * respec_wait_us;
+    pc.respec_claim_grace_us = respec_claim_grace_us;
+    pc.respec_late_sweep = respec_late_sweep;
     pc.shared_node_cache_bytes = node_cache_mb << 20;
     pc.record_bal = record_bal;
     pc.flat_cache_bytes = flat_cache_mb << 20;

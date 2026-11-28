@@ -3513,7 +3513,8 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
                                           "respec_held",     "respec_failed",    "respec_missed",    "respec_false",
                                           "respec_stolen",   "respec_late",      "respec_fed",       "respec_dead",
                                           "respec_map_us",   "respec_wait_us",   "respec_check_us",  "respec_early_txs",
-                                          "respec_early_us", "respec_after_us"};
+                                          "respec_early_us", "respec_after_us",  "respec_grace_n",   "respec_grace_claimed",
+                                          "respec_grace_us", "respec_late_txs",  "respec_late_queued", "respec_late_us"};
     const auto peak = std::find(parts.begin(), parts.end(), "warm_peak");
     REQUIRE(peak != parts.end());
     REQUIRE(static_cast<size_t>(parts.end() - peak) > respec.size() + 1);

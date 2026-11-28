@@ -994,7 +994,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front) {
         // rest are wasted, never wrong). The sweep that predicts is on this thread, before the serial pass starts --
         // or, with --respec-early, it began during the barrier wait and only the rest of it runs there (plan_finish,
         // respec.hpp), the second round's threads possibly having begun under it. Either way the serial pass starts
-        // with the whole plan made: a prediction is never late, and round two never waits for one.
+        // with the whole plan made: a prediction is never late, and round two never waits for one (--respec-late-sweep
+        // lifts the first half: the plan sweeps to the end here, and the sweep kept going beside the pass predicts
+        // the captures that publish after it as they come).
         silkworm::RespecRun* respec = sp.respec_plan();
         const auto err = chain.insert_block(block, /*check_state_root=*/false);
         // The serial pass is over: what the re-speculation has not run is of no use, and its threads must be gone before
@@ -1056,6 +1058,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front) {
                 r.after_us = us(respec->after_ns());
                 r.wait_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->round_two_waited_us, UINT32_MAX));  // kept without the meter
                 r.check_us = us(reuse_table->ser[silkworm::SerialStats::kRespec].ns);                                // the meter's: 0 without it
+                // The grace (--respec-claim-grace-us) and the late sweep (--respec-late-sweep), each beside the figures
+                // they change: the grace waits against `stolen`, the late sweep's predictions against `predicted`.
+                r.grace_n = rs.r2_grace_n;
+                r.grace_claimed = rs.r2_grace_claimed;
+                r.grace_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->r2_grace_waited_us, UINT32_MAX));
+                r.late_txs = respec->late_txs();
+                r.late_queued = respec->late_queued();
+                r.late_us = us(respec->late_sweep_ns());
                 if (respec->round3()) {
                     // The third round's own figures, beside the second's (the fields say what each counts).
                     r.r3 = 1;

@@ -605,6 +605,8 @@ TEST_CASE("The re-speculation's figures are written as members of the VALID line
         {"held", &r.held},     {"failed", &r.failed},       {"missed", &r.missed},      {"false", &r.false_pred}, {"stolen", &r.stolen},
         {"late", &r.late},     {"fed", &r.fed},             {"dead", &r.dead},          {"map_us", &r.map_us},    {"wait_us", &r.wait_us},
         {"check_us", &r.check_us}, {"early_txs", &r.early_txs}, {"early_us", &r.early_us}, {"after_us", &r.after_us},
+        {"grace_n", &r.grace_n}, {"grace_claimed", &r.grace_claimed}, {"grace_us", &r.grace_us},
+        {"late_txs", &r.late_txs}, {"late_queued", &r.late_queued}, {"late_us", &r.late_us},
     };
     SECTION("an empty outcome: every member there, all zero") {
         const std::string tail = respec_parts_json(out);
@@ -636,7 +638,7 @@ TEST_CASE("The re-speculation's figures are written as members of the VALID line
             REQUIRE(parts.contains("respec_" + name));
             CHECK(parts["respec_" + name] == *field);
         }
-        CHECK(tail.ends_with("\"respec_after_us\":" + std::to_string(r.after_us)));  // the early plan's figures are the last
+        CHECK(tail.ends_with("\"respec_late_us\":" + std::to_string(r.late_us)));  // the grace's and the late sweep's are the last
         // In a line they sit between the last of the warming's and the first of the meter's: the caller's commas.
         const std::string meter = serial_parts_json(out);
         const json whole = json::parse("{\"parts\":{\"warm_peak\":7" + tail + meter + "}}");

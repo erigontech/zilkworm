@@ -77,7 +77,10 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
     try {
         *respec_launcher = std::thread([this, &run] {
             leave_engine_cpu(cfg.engine_cpu);  // not the engine's pin
-            respec_pool->parallel_for(respec_pool->size(), [&](unsigned) {
+            const auto work_unit = [&](unsigned) {
+                // The block can be over before this task's turn comes (a short queue, a sweep that ended the
+                // waiting): nothing it would run is wanted -- and no reader is opened for it.
+                if (respec_cancel.load(std::memory_order_relaxed)) return;
                 try {
                     auto rt = db.begin_read();  // the block's snapshot: no commit can land before this joins
                     if (!rt) return;
@@ -100,7 +103,23 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
                     // Only a help: a thread that cannot run (no reader slot, no memory) leaves its transactions
                     // to the others, and to the serial pass.
                 }
-            });
+            };
+            // --respec-late-sweep: the plan's sweep is completed beside the pass (respec.hpp sweep_late),
+            // on one more task of the same batch -- the first thread of the pool to take a task sweeps while
+            // the others run the queue it keeps feeding; when the sweep is done its thread claims a task
+            // that is left and runs the queue with the rest. Without it, as it always ran. (A pool with no
+            // threads has no sweeping either: the plan stands where it stopped, and the pass judges.)
+            if (run.late_sweep() && respec_pool->size() > 0) {
+                respec_pool->parallel_for(respec_pool->size() + 1, [&](unsigned unit) {
+                    if (unit == 0) {
+                        run.sweep_late(respec_cancel);
+                    } else {
+                        work_unit(unit);
+                    }
+                });
+            } else {
+                respec_pool->parallel_for(respec_pool->size(), work_unit);
+            }
             run.finish();
         });
         return true;
@@ -383,6 +402,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
             respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3, /*concurrent=*/true);
         reuse_table->round_two_limit = cfg.respec_wait_limit_us;
         reuse_table->round_two_budget = cfg.respec_wait_budget_us;
+        reuse_table->claim_grace_us = cfg.respec_claim_grace_us;
         if (cfg.test_hooks && cfg.test_hooks->respec_sweep_probe_for_test)
             run.set_sweep_probe(cfg.test_hooks->respec_sweep_probe_for_test);
         run.plan_begin();
@@ -432,7 +452,11 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
 // wasted, never wrong). The sweep that predicts is on the engine thread, before the serial pass starts --
 // or, with --respec-early, it began during the barrier wait and only the rest of it runs here (plan_finish,
 // respec.hpp), the second round's threads possibly having begun under it. Either way the serial pass starts with
-// the whole plan made: a prediction is never late, and round two never waits for one.
+// the whole plan made: a prediction is never late, and round two never waits for one. With --respec-late-sweep
+// (the race's case, the plan made after the barrier only): the plan sweeps to the end, as it always did -- the
+// captures that had not published yet are left aside -- and the sweep is completed beside the pass on a thread of
+// the rounds' own pool (sweep_late, respec.hpp), which revisits them as they publish: the transactions whose first
+// capture publishes late are still predicted and queued.
 silkworm::RespecRun* SpecPass::respec_plan() {
     if (respec_early_run != nullptr) {
         // The plan made early: the barrier opened. Only with every worker run can it go on -- the map takes the
@@ -479,9 +503,14 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             return exec_done.load() >= spawned;
         }());
         if (respec_pool && all_run) {
-            auto& run = respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3);
+            // --respec-late-sweep is the race's case: without it every worker has run (all_run waited for them),
+            // so every capture the plan can have is published, and a sweep kept going would find nothing to
+            // revisit -- the flag stands down for the block.
+            auto& run = respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3, /*concurrent=*/false,
+                                       cfg.respec_late_sweep && spec_race);
             reuse_table->round_two_limit = cfg.respec_wait_limit_us;
             reuse_table->round_two_budget = cfg.respec_wait_budget_us;
+            reuse_table->claim_grace_us = cfg.respec_claim_grace_us;
             run.plan();
             out.us.respec.mode = 1;
             (void)launch_respec(run);

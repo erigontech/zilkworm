@@ -248,14 +248,19 @@ class VersionMap {
     }
 
     //! The sweep's step for one transaction, under the lock, as one thing: what `predict` says, and then what `add` would
-    //! put in the map for it with that prediction's conflict flag. For a map that is filled while it is read (the plan
-    //! made during the speculation, RespecRun's early sweep): the rounds' threads read it through the same lock, so their
-    //! answers are ones the sweep had finished making room for or not at all -- never half a transaction's.
+    //! put in the map for it with that prediction's conflict flag -- unless the serial pass has already said what the
+    //! transaction did (fed, Source::kReal), which stays: the late sweep can reach a transaction the pass has executed,
+    //! and what it did is better than what its first capture said it would. For a map that is filled while it is read
+    //! (the plan made during the speculation, RespecRun's early sweep, or --respec-late-sweep): the rounds' threads read
+    //! it through the same lock, so their answers are ones the sweep had finished making room for or not at all -- never
+    //! half a transaction's.
     Prediction predict_add(uint32_t tx, const TxCapture& cap, const Transaction& txn, bool per_field = false) {
         const std::lock_guard lk{mu_};
         Prediction p = predict_body(tx, cap, txn, per_field);
-        if (p.conflict) in_c_[tx] = 1;
-        add_versions(tx, cap, p.conflict, nullptr);
+        if (tx >= source_.size() || source_[tx] != Source::kReal) {  // a map that is not dynamic tracks no sources
+            if (p.conflict) in_c_[tx] = 1;
+            add_versions(tx, cap, p.conflict, nullptr);
+        }
         return p;
     }
 
@@ -263,6 +268,7 @@ class VersionMap {
     //! leaf locks, and nothing here may be taken under another map's.
     void add_lk(uint32_t tx, const TxCapture& cap, bool in_c) {
         const std::lock_guard lk{mu_};
+        if (tx < source_.size() && source_[tx] == Source::kReal) return;  // the serial pass has said what it did: that stays
         if (in_c) in_c_[tx] = 1;
         add_versions(tx, cap, in_c, nullptr);
     }
@@ -369,6 +375,28 @@ class VersionMap {
         std::sort(dirty.begin(), dirty.end());
         dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
         for (AcctHist* h : dirty) refold(*h);
+    }
+
+    //! The late sweep's step for one transaction (--respec-late-sweep): the first capture that the plan's sweep had
+    //! found unpublished, now that it is there. The prediction is asked of the state BEFORE the transaction --
+    //! predict_at, under the lock: the map already holds versions of transactions after it, which the plan's sweep put
+    //! there, and `cur` is theirs. What the transaction writes goes in where its place is, and the accounts it touched
+    //! are refolded -- supersede's machinery, without the taking-away (nothing of its own was in the lists yet). What
+    //! landed in the meantime -- a second capture, or what the serial pass said it did (kSecond, kReal) -- stands: a
+    //! first capture never replaces either, and the empty Prediction comes back. The Prediction names no writers
+    //! (predict_at reads the version lists, not the followed state that the c_ fields belong to), so a job queued on it
+    //! runs on the map as it stands, and its check judges what it made, as any wrong prediction's is.
+    Prediction predict_insert(uint32_t tx, const TxCapture& cap, const Transaction& txn, bool per_field = false) {
+        const std::lock_guard lk{mu_};
+        if (!dynamic_ || tx >= source_.size() || source_[tx] != Source::kFirst) return Prediction{};
+        const Prediction p = predict_at(tx, cap, txn, per_field);
+        if (p.conflict) in_c_[tx] = 1;
+        std::vector<AcctHist*> dirty;
+        add_versions(tx, cap, p.conflict, &dirty);
+        std::sort(dirty.begin(), dirty.end());
+        dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
+        for (AcctHist* h : dirty) refold(*h);
+        return p;
     }
 
     //! The account as the state is expected to hold it before transaction `i`. False: no transaction before `i` wrote it
@@ -682,6 +710,20 @@ class VersionMap {
             if (is_structural(v)) dirty->push_back(&h);
             return;
         }
+        if (!h.v.empty() && h.v.back().tx > v.tx) {
+            // Out of order -- the version's place in the list is not its end, so `cur` is a later transaction's
+            // state and must not be moved by this one: what is derived from the list is made again from the parent
+            // value and the whole of it (the sweep, which adds the transactions in order, never lands here), and
+            // the fields a predicted conflict moves keep the later writer.
+            refold(h);
+            if (in_c) {
+                if ((h.c_struct == kNone || v.tx > h.c_struct) &&
+                    (v.kind == AcctVersion::kDelete || v.code_set || !v.rebase)) h.c_struct = v.tx;
+                if ((h.c_balance == kNone || v.tx > h.c_balance) && (!v.rebase || v.d_balance != 0)) h.c_balance = v.tx;
+                if ((h.c_nonce == kNone || v.tx > h.c_nonce) && (!v.rebase || v.d_nonce != 0)) h.c_nonce = v.tx;
+            }
+            return;
+        }
         const bool revive = v.kind == AcctVersion::kModify && h.base_known && !h.cur.exists;
         if (h.base_known) apply(h.cur, v);
         if (v.kind == AcctVersion::kDelete || revive || (v.code_set && v.wipes)) h.barriers.push_back(v.tx);
@@ -895,13 +937,21 @@ class RespecRun {
     //! tries those third captures where the second ones failed. `concurrent`: the plan's sweep may still be running --
     //! on the engine thread, during and after the speculation's barrier (--respec-early, block_pipeline.cpp) -- while
     //! the rounds' threads read the maps and take the queue: the maps then answer under their locks (dynamic always),
-    //! and the queue is published transaction by transaction for `pick` to see.
-    RespecRun(ReuseTable& table, const Block& block, bool round3 = false, bool concurrent = false)
-        : table_{table}, block_{block}, round3_{round3}, concurrent_{concurrent} {}
+    //! and the queue is published transaction by transaction for `pick` to see. `late` (--respec-late-sweep, for the
+    //! race): the plan's sweep is kept going after the serial pass has started (sweep_late), so that first captures
+    //! that publish while it runs are still predicted and queued -- the sweep then fills the maps while the rounds'
+    //! threads read them, which the maps answer under their locks the same way, and the queue is published job by job
+    //! for `pick` to see. The two plans are never made together (the early plan's sweep is done before the serial pass
+    //! starts: nothing for a late sweep to keep going), and the run says so: `late` stands only where `concurrent`
+    //! does not.
+    RespecRun(ReuseTable& table, const Block& block, bool round3 = false, bool concurrent = false, bool late = false)
+        : table_{table}, block_{block}, round3_{round3}, concurrent_{concurrent}, late_sweep_{late && !concurrent} {}
 
     //! The prediction: one sweep over the first captures, in transaction order, that builds the version map, marks the
     //! transactions that are predicted to conflict (ReuseTable::predict) and queues those that can be run again. Before
-    //! any thread starts, and before the serial pass reaches the first transaction.
+    //! any thread starts, and before the serial pass reaches the first transaction -- under --respec-late-sweep the
+    //! sweep still stands before the pass (respec_plan makes it there); what keeps going beside the pass is only the
+    //! part of it the plan could not make yet (sweep_late).
     //!
     //! The map takes the first read of an account by its first writer for the parent's value of it. That holds as long as
     //! every transaction that a speculative worker ran has its capture in the table: a worker publishes after each
@@ -910,15 +960,17 @@ class RespecRun {
     //! that ran and left no capture) the predictions are wrong and the runs are wasted. A wrong balance, nonce or slot is
     //! caught by the check of the capture; a code hash that nobody has the bytes of is what RespecOverlay keeps out.
     //!
-    //! It is made in pieces so that it can run before the barrier opens (--respec-early). `plan_begin` is the set-up:
-    //! the table's second (and third) capture slots, the two empty maps, the callbacks through which the serial pass
-    //! says what it did, and the queue's room. `sweep_from` is the pass over the first captures, from where the sweep
-    //! stands: `plan_step` walks the contiguous PUBLISHED prefix of them, stopping at the first capture that has not
-    //! been published yet; `plan_finish` walks to the end and says the queue is complete. `plan` is the whole of it,
-    //! on the calling thread, as it always ran: everything swept to the end before any thread of the rounds is started,
-    //! which is also what `pick` assumed before -- `sweep_from` publishes the queue as it goes, so that a thread that
-    //! starts early finds the jobs there are (pick waits for more only while `plan_finish` has not said the sweep is
-    //! done), and `jobs_` is reserved to hold them all, so that a job's place in it is good for ever.
+    //! It is made in pieces so that it can run before the barrier opens (--respec-early) and keep going after the
+    //! serial pass has started (--respec-late-sweep). `plan_begin` is the set-up: the table's second (and third)
+    //! capture slots, the two empty maps, the callbacks through which the serial pass says what it did, and the
+    //! queue's room. `sweep_from` is the pass over the first captures from where the sweep stands: to the end, as the
+    //! plan always swept -- the early plan's step covers only the published prefix, and its resume after the barrier
+    //! (plan_finish) the rest -- or, late, only over the published prefix (the early plan's step, and every later step
+    //! of the late sweep's). `plan` is the whole of it on the calling thread, as it always ran: everything swept to
+    //! the end before any thread of the rounds is started -- late too (the late flag never covers less than the base
+    //! plan's), with the first captures that were not published yet left to `sweep_late` on a thread of the rounds'
+    //! pool. The queue is published as it grows (`jobs_end_` over a reserved `jobs_`, so that a job's place in it is
+    //! good for ever), and `pick` waits for the sweep's remainder while it may still queue.
     void plan_begin() {
         table_.enable_round_two();
         const size_t n = std::min(table_.size(), block_.transactions.size());
@@ -940,7 +992,7 @@ class RespecRun {
             // The serial pass applied a third capture: the twice-updated map takes it for what the transaction leaves.
             table_.on_applied3 = [this](size_t tx, const TxCapture& third) { supersede3(static_cast<uint32_t>(tx), third, true); };
         }
-queued_.assign(n, 0);
+        queued_.assign(n, 0);
         jobs_.clear();
         jobs_.reserve(n);  // a job's place is stable for ever: pick reads the queue as the sweep appends to it
         jobs_end_.store(0, std::memory_order_release);
@@ -953,15 +1005,20 @@ queued_.assign(n, 0);
     }
 
     //! plan_begin and then the sweep to the end, both on the calling thread, before any other thread of the run starts:
-    //! the plan as it always was. The whole of it is then what the engine thread spends after the barrier opens, and the
-    //! early figures say so (nothing early, all of it after).
+    //! the plan as it always was -- late too, which never covers less than the base plan's -- with a first capture
+    //! that was not published yet left where it stands, for sweep_late to revisit when it comes (the serial pass runs
+    //! behind the base plan's, and --spec-race's cap releases it with workers still making theirs). The whole of it
+    //! is then what the engine thread spends after the barrier opens, and the early figures say so (nothing early,
+    //! all of it after).
     void plan() {
         const auto t0 = Clock::now();
         plan_begin();
         sweep_from(/*to_end=*/true);
         late_ns_ = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
         map_ns_ = late_ns_;
-        sweep_done_.store(true, std::memory_order_release);
+        if (!late_sweep_) sweep_done_.store(true, std::memory_order_release);
+        plan_predicted_ = predicted_.load(std::memory_order_relaxed);
+        plan_queued_ = static_cast<uint32_t>(jobs_end_.load(std::memory_order_acquire));
     }
 
     //! One step of the early plan, on the engine thread while it waits at the speculation's barrier: sweeps the
@@ -1009,30 +1066,88 @@ queued_.assign(n, 0);
         sweep_done_.store(true, std::memory_order_release);
     }
 
+    //! The late sweep (--respec-late-sweep, spec_pass.cpp): on a thread of the rounds' pool, beside its workers and the
+    //! serial pass, the plan's sweep is completed over the first captures it had found unpublished -- the plan swept to
+    //! the end, as it always did, and left these aside. Each is revisited here, in ascending order, as its capture
+    //! publishes: the prediction against the state before the transaction, what it writes into the maps, and the job.
+    //! One the serial pass has passed is not queued (no thread's run of it would be used), but what its capture writes
+    //! still goes in the maps, for the predictions that follow -- a capture the pass applied is the truth; one it
+    //! executed it has said to the maps as it happened (fed, supersede), and predict_insert leaves that standing. One
+    //! whose capture will never come -- a chain left out of the pass, or a worker that gave its transactions up
+    //! (ReuseTable::capture_state's kNone) -- is given up at once: the sweep waits only for captures that are still
+    //! being made, and their worker publishes or gives them up. It ends when every revisit is consumed, or `cancel`
+    //! (the block is over); whatever it could not be sure of, a step that could not be made (out of memory) included,
+    //! is left as it stands -- a prediction is only a help, and every capture it queues is checked like any other.
+    void sweep_late(const std::atomic<bool>& cancel) {
+        if (!late_sweep_) return;
+        while (late_pos_ < late_revisit_.size() && !cancel.load(std::memory_order_relaxed)) {
+            const uint32_t tx = late_revisit_[late_pos_];
+            const ReuseTable::CaptureState s = table_.capture_state(tx);
+            if (s == ReuseTable::CaptureState::kPending) {
+                // Still being made: its worker publishes it, or gives it up -- never anything of the serial pass's,
+                // which the sweep does not wait for (a transaction it has passed is not queued at late_step).
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+                continue;
+            }
+            if (s == ReuseTable::CaptureState::kPublished) {
+                const TxCapture* cap = table_.ready(tx);  // the same state the accessor saw
+                if (cap != nullptr) {
+                    const auto t0 = Clock::now();
+                    try {
+                        late_step(tx, *cap);
+                    } catch (...) {
+                        break;  // what the sweep made stands; the checks judge what is used
+                    }
+                    late_sweep_ns_ += static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
+                }
+            }
+            // kNone: never coming -- given up at once, where the pass's own cursor would have kept the sweep (and
+            // the workers waiting for it, and the third round behind them) until it passed the transaction.
+            ++late_pos_;
+        }
+        // The workers must not wait for a job that will not come, whatever stopped the sweep.
+        sweep_done_.store(true, std::memory_order_release);
+    }
+
   public:
     //! Test only: called with each index before the sweep predicts it, on the thread the sweep runs on (the engine's,
     //! with the plan made early). A test holds it to make the sweep late -- so that the barrier opens under it, and its
     //! resume after the barrier is observable.
     void set_sweep_probe(std::function<void(uint32_t)> p) { sweep_probe_ = std::move(p); }
+    bool late_sweep() const noexcept { return late_sweep_; }  //!< --respec-late-sweep: the sweep kept going beside the pass
+    //! The late sweep's own figures (--respec-late-sweep): first captures it predicted and queued after the plan, and
+    //! the time the sweeping took beside the pass. None of it without the flag (0 on a run whose plan was made in
+    //! steps, --respec-early: none of that run's predictions is the late sweep's own). The plan's own sweep is what
+    //! these are the difference from: what the plan had predicted and queued by the end of plan().
+    uint32_t late_txs() const noexcept {
+        return late_sweep_ ? predicted_.load(std::memory_order_relaxed) - plan_predicted_ : 0;
+    }
+    uint32_t late_queued() const noexcept {
+        return late_sweep_ ? static_cast<uint32_t>(jobs_end_.load(std::memory_order_acquire)) - plan_queued_ : 0;
+    }
+    uint64_t late_sweep_ns() const noexcept { return late_sweep_ns_; }
 
   private:
     //! The sweep, from where it stands (`cursor_`): predicts each transaction whose first capture is there, queues those
     //! that can be run again, and puts what each writes in the version map -- or, with the third round, in both maps.
-    //! To the end (`to_end`), or only over the published prefix. The maps are written under their locks when the
-    //! rounds' threads may be reading them (concurrent_): predict_add answers and fills as one, add_lk for the second
-    //! map. One transaction at a time, in order, as the plan always swept; a capture that never came is passed by where
-    //! the sweep goes to the end, as it always was.
+    //! To the end (`to_end`), or only over the published prefix. The maps are written under their locks when the sweep
+    //! may run beside the rounds' threads (concurrent_, or the late plan's, whose maps the late sweep and the rounds'
+    //! threads go on reading after it): predict_add answers and fills as one, add_lk for the second map. One
+    //! transaction at a time, in order, as the plan always swept; a capture that never came is passed by where the
+    //! sweep goes to the end, as it always was -- the late sweep's to revisit when it comes.
     void sweep_from(bool to_end) {
         for (; cursor_ < n_; ++cursor_) {
             if (sweep_probe_) sweep_probe_(static_cast<uint32_t>(cursor_));
             const TxCapture* cap = table_.ready(cursor_);
             if (cap == nullptr) {
-                if (!to_end) return;  // the published prefix ends here; the sweep resumes after the barrier
-                continue;             // nothing to predict, and nothing it will write that the map knows
+                if (!to_end) return;  // the published prefix ends here; the sweep resumes after the barrier (plan_step's)
+                if (late_sweep_) late_revisit_.push_back(static_cast<uint32_t>(cursor_));
+                continue;  // nothing to predict, and nothing it will write that the map knows
             }
             const auto tx = static_cast<uint32_t>(cursor_);
             VersionMap::Prediction p;
-            if (concurrent_) {
+            if (concurrent_ || late_sweep_) {
                 p = map_.predict_add(tx, *cap, block_.transactions[cursor_], table_.per_field);
             } else {
                 p = map_.predict(tx, *cap, block_.transactions[cursor_], table_.per_field);
@@ -1045,33 +1160,64 @@ queued_.assign(n, 0);
                         std::all_of(p.deps.begin(), p.deps.end(), [&](uint32_t d) { return queued_[d] != 0; });
             }
             if (p.conflict) {
-                ++predicted_;
-                if (p.unmodelled) ++unmodelled_;
-                if (p.uncertain) ++uncertain_;
+                predicted_.fetch_add(1, std::memory_order_relaxed);
+                if (p.unmodelled) unmodelled_.fetch_add(1, std::memory_order_relaxed);
+                if (p.uncertain) uncertain_.fetch_add(1, std::memory_order_relaxed);
                 table_.predict(cursor_, queue);
             }
             if (queue) {
                 queued_[cursor_] = 1;
-                const size_t k = jobs_.size();
                 jobs_.push_back(tx);
                 deps_.insert(deps_.end(), p.deps.begin(), p.deps.end());
                 dep_off_.push_back(static_cast<uint32_t>(deps_.size()));
-                // The queue grows while the rounds' threads read it: they see a job with everything its running needs
-                // (its deps' places, and the map's versions for it) or not at all -- the store is what orders those.
-                jobs_end_.store(k + 1, std::memory_order_release);
             }
-            if (!concurrent_) map_.add(tx, *cap, p.conflict);  // predict_add did this one already
+            if (!concurrent_ && !late_sweep_) map_.add(tx, *cap, p.conflict);  // predict_add did this one already
             if (round3_) {
-                if (concurrent_) {
+                if (concurrent_ || late_sweep_) {
                     map3_.add_lk(tx, *cap, p.conflict);  // the same base and the same marking, for the third round
                 } else {
                     map3_.add(tx, *cap, p.conflict);
                 }
             }
+            if (queue) {
+                // The queue grows while the rounds' threads read it: they see a job with everything its running needs
+                // (its deps' places, and both maps' versions for it -- a second capture's supersede, which the run can
+                // make, follows the store) or not at all -- the store is what orders those.
+                jobs_end_.store(jobs_.size(), std::memory_order_release);
+            }
         }
     }
 
-    public:
+    //! One revisit's work (sweep_late): the prediction against the state before the transaction, what it writes into
+    //! both maps, and the job -- a conflict the serial pass has not passed, as much gas as a run may take (the plan's
+    //! own rules; the writers predict_at does not name, the job runs on the map as it stands, and its check judges
+    //! what it made).
+    void late_step(uint32_t tx, const TxCapture& cap) {
+        const Transaction& txn = block_.transactions[tx];
+        const VersionMap::Prediction p = map_.predict_insert(tx, cap, txn, table_.per_field);
+        // One the serial pass has passed is not queued: no thread's run of it would be used -- but what its capture
+        // writes still goes in the maps above, for the predictions that follow (a capture the pass applied is the
+        // truth; one it executed it has said to the maps as it happened, and predict_insert leaves that standing).
+        const bool queue =
+            p.conflict && !p.unmodelled && txn.gas_limit <= kMaxJobGas && table_.serial_cursor() <= tx;
+        if (p.conflict) {
+            predicted_.fetch_add(1, std::memory_order_relaxed);
+            if (p.unmodelled) unmodelled_.fetch_add(1, std::memory_order_relaxed);
+            table_.predict(tx, queue);
+        }
+        if (round3_) map3_.add_lk(tx, cap, p.conflict);  // the same base and the same marking, for the third round
+        if (queue) {
+            queued_[tx] = 1;
+            jobs_.push_back(tx);
+            dep_off_.push_back(static_cast<uint32_t>(deps_.size()));  // no writers named: an empty span
+            // The queue grows while the rounds' threads read it: they see a job with everything its running needs
+            // (both maps' versions for it -- a second capture's supersede, which the run can make, follows the
+            // store) or not at all -- the store is what orders those.
+            jobs_end_.store(jobs_.size(), std::memory_order_release);
+        }
+    }
+
+  public:
     //! A thread's side: takes a queued transaction whose writers have all published their second captures (the lowest
     //! first), runs it on `worker`, puts what it wrote in the map and publishes the capture; until none is left or `cancel`
     //! is set. A transaction the serial pass has passed or taken is left alone, and so is one that depends on a writer that
@@ -1093,9 +1239,10 @@ queued_.assign(n, 0);
                 if (probe != nullptr && *probe) (*probe)(tx);
                 made = worker.run(tx, block_.transactions[tx], table_.slot2(tx));
                 // What this run leaves is what the transactions that read from it must be run on: before it is published.
-                // Under the sweep (--respec-early, the second round begun with the plan) this supersede is what can
-                // make the early plan differ from the synchronous one's: the sweep's later predictions read the map
-                // this leaves, which the synchronous sweep never saw. That is the design's own concurrency, not a
+                // While the sweep is still going -- the early plan's (the second round begun with the plan) or the late
+                // sweep's, which fills the maps beside these very threads -- this supersede is what can make the
+                // predictions made after it differ from a plan that had the map to itself: they read the map this
+                // leaves, which the synchronous sweep never saw. That is the design's own concurrency, not a
                 // fault -- the tests ask mid_sweep_supersede() and hold the plans equal only where it never happened.
                 if (made) {
                     if (!sweep_done_.load(std::memory_order_acquire)) mid_sweep_.store(true, std::memory_order_relaxed);
@@ -1175,7 +1322,9 @@ queued_.assign(n, 0);
     }
 
     //! After the threads are done (or never started): whatever nobody ran will not be, and the serial pass must not wait
-    //! for it.
+    //! for it. The queue is read up to the jobs the sweep had published: the late sweep may still have been appending
+    //! while the threads ran, and what it queued after the last of them is taken off here too -- `finish` runs once the
+    //! sweep is done (sweep_late has said so, or there never was one).
     void finish() noexcept {
         const size_t end = jobs_end_.load(std::memory_order_acquire);
         for (size_t k = 0; k < end; ++k) {
@@ -1193,10 +1342,10 @@ queued_.assign(n, 0);
     //! whatever the serial pass has said it did -- in their places.
     const VersionMap& map3() const noexcept { return map3_; }
     bool round3() const noexcept { return round3_; }
-    uint32_t predicted() const noexcept { return predicted_; }   //!< transactions predicted to conflict
+    uint32_t predicted() const noexcept { return predicted_.load(std::memory_order_relaxed); }   //!< transactions predicted to conflict
     uint32_t queued() const noexcept { return static_cast<uint32_t>(jobs_end_.load(std::memory_order_acquire)); }
-    uint32_t unmodelled() const noexcept { return unmodelled_; }
-    uint32_t uncertain() const noexcept { return uncertain_; }
+    uint32_t unmodelled() const noexcept { return unmodelled_.load(std::memory_order_relaxed); }
+    uint32_t uncertain() const noexcept { return uncertain_.load(std::memory_order_relaxed); }
     uint32_t run() const noexcept { return run_.load(std::memory_order_relaxed); }          //!< captures published
     uint32_t invalid() const noexcept { return invalid_.load(std::memory_order_relaxed); }  //!< the state did not admit them
     uint32_t late() const noexcept { return late_.load(std::memory_order_relaxed); }        //!< the serial pass was past them
@@ -1225,6 +1374,10 @@ queued_.assign(n, 0);
     //! later predictions read a fresher map than the synchronous plan's did, and the two plans may differ by design.
     bool mid_sweep_supersede() const noexcept { return mid_sweep_.load(std::memory_order_relaxed); }
     const std::vector<uint32_t>& jobs() const noexcept { return jobs_; }
+    //! Test only: the sweep is complete -- the late sweep's thread said so, or there never was a late one (the
+    //! plan's own sets it at its end). With the late sweep held on a capture that is still being made it is unset:
+    //! what a worker that leaves on late_useful() proves it left before.
+    bool sweep_done() const noexcept { return sweep_done_.load(std::memory_order_acquire); }
 
   private:
     static constexpr size_t kNoJob = static_cast<size_t>(-1);
@@ -1250,18 +1403,26 @@ queued_.assign(n, 0);
 
     //! The job to run next, claimed: the lowest index among the queued ones that are ready. Waits while there are queued
     //! jobs and none is ready, and while the sweep may still be queueing more (the plan made during the speculation,
-    //! block_pipeline.cpp: it is on the engine thread, which wakes as the first captures publish). kNoJob: nothing is
-    //! left to run -- the queue is complete and nothing in it is ready -- or `cancel`.
+    //! spec_pass.cpp: the sweep is on the engine thread, which wakes as the first captures publish; --respec-late-sweep:
+    //! it runs on a thread of this pool, beside the workers, feeding the queue as the revisited captures publish).
+    //! kNoJob: nothing is left to run -- the queue is complete and nothing in it is ready -- or `cancel`.
     size_t pick(const std::atomic<bool>& cancel) noexcept {
         unsigned idle = 0;
         for (;;) {
             if (cancel.load(std::memory_order_relaxed)) return kNoJob;
+            // The sweep's end before the queue's end: it sets `sweep_done_` after its last job is out, so a queue read
+            // that follows a load that saw it set sees the whole queue -- the other order could read the end of the
+            // queue, then its completion, and leave the job it had just published behind.
+            const bool done = sweep_done_.load(std::memory_order_acquire);
             bool waiting = false;
             const size_t end = jobs_end_.load(std::memory_order_acquire);
             for (size_t k = 0; k < end; ++k) {
                 const uint32_t tx = jobs_[k];
                 if (table_.state2(tx) != ReuseTable::kR2Queued) continue;
-                if (table_.serial_cursor() > tx) {  // the serial pass is past it: it would only be thrown away
+                if (table_.serial_cursor() > tx) {
+                    // The serial pass is past it: it would only be thrown away. Strictly past -- cursor == tx is the
+                    // pass AT the transaction (serial_reached is said before await2 asks, processor.cpp): its queued
+                    // job can still be claimed within the grace, and the pass waits for the run then.
                     if (table_.skip2(tx)) late_.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
@@ -1278,10 +1439,15 @@ queued_.assign(n, 0);
                 waiting = true;  // another thread was quicker: look again
             }
             if (!waiting) {
-                if (!sweep_done_.load(std::memory_order_acquire)) {
+                if (!done) {
                     // The queue is empty so far, but the sweep stands somewhere short of the block's end: a job may
                     // come with the next captures. The sweep makes no progress while nobody publishes, so the wait is
-                    // slow -- the engine thread is the one that moves it, and it will say when it is done.
+                    // slow -- the engine thread is the one that moves it (or the late sweep's, --respec-late-sweep),
+                    // and it will say when it is done. The late sweep's revisits the serial pass has already passed,
+                    // and the ones whose capture will never come, can queue nothing a run would be used on: the
+                    // workers leave it to them, and the third round is not held by it -- whatever it queued after
+                    // that is for a transaction the pass executes itself.
+                    if (late_sweep_ && !late_useful()) return kNoJob;
                     std::this_thread::sleep_for(std::chrono::microseconds(100));
                     continue;
                 }
@@ -1295,6 +1461,19 @@ queued_.assign(n, 0);
         }
     }
 
+    //! Whether the late sweep can still queue a job a run would be used on (--respec-late-sweep): one of its revisits
+    //! that the serial pass has not passed and whose capture is not given up. The answers only move one way -- a given
+    //! up capture stays given up, the serial cursor only grows -- so a `false` here stays false, whatever the sweep and
+    //! the pass do after: the workers may leave on it.
+    bool late_useful() const noexcept {
+        const size_t pos = late_pos_.load(std::memory_order_relaxed);
+        for (size_t j = pos; j < late_revisit_.size(); ++j) {
+            const uint32_t tx = late_revisit_[j];
+            if (table_.serial_cursor() <= tx && table_.capture_state(tx) != ReuseTable::CaptureState::kNone) return true;
+        }
+        return false;
+    }
+
     //! The candidate to predict next: the lowest one there is, that the serial pass has not passed. It is not claimed
     //! here -- the prediction decides whether it is run at all, and two threads may ask the map about the same
     //! candidate; the claim settles which of their verdicts stands. Waits while second captures can still be published
@@ -1305,7 +1484,9 @@ queued_.assign(n, 0);
             if (cancel.load(std::memory_order_relaxed)) return kNoTx;
             for (uint32_t tx = 0; tx < n_; ++tx) {
                 if (table_.state3(tx) != ReuseTable::kR3Queued) continue;
-                if (table_.serial_cursor() > tx) {  // the serial pass is past it: it would only be thrown away
+                if (table_.serial_cursor() > tx) {
+                    // The serial pass is past it: it would only be thrown away. Strictly past -- cursor == tx is the
+                    // pass AT the transaction (serial_reached is said before await3 asks, processor.cpp).
                     if (table_.skip3(tx)) r3_late_.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
@@ -1381,6 +1562,7 @@ queued_.assign(n, 0);
     const Block& block_;
     const bool round3_;
     const bool concurrent_;  //!< the sweep may run while the rounds' threads read: the maps answer under their locks
+    const bool late_sweep_;          //!< --respec-late-sweep: the sweep kept going while the pass runs (sweep_late)
     VersionMap map_;
     VersionMap map3_;                //!< round three: the twice-updated map; empty sweep unless round3_
     std::vector<uint32_t> jobs_;     //!< the queued transactions, ascending; reserved to n_, so a job's place stands
@@ -1388,12 +1570,19 @@ queued_.assign(n, 0);
     std::vector<uint32_t> deps_;     //!< for job k, the writers deps_[dep_off_[k]..dep_off_[k + 1])
     std::vector<uint32_t> dep_off_;
     std::vector<uint8_t> queued_;    //!< by transaction, queued (the sweep's own bookkeeping)
-    uint32_t cursor_{0};             //!< where the sweep stands (the engine thread's)
+    uint32_t cursor_{0};             //!< where the plan's sweep stands (the early plan's steps and its resume)
+    std::vector<uint32_t> late_revisit_;  //!< the first captures the plan's sweep found unpublished
+                                          //!< (--respec-late-sweep): sweep_late revisits them, ascending, as
+                                          //!  they publish; made once, by plan(), before any thread of the run
+    std::atomic<size_t> late_pos_{0};     //!< the revisit the late sweep stands on (its own progress, which
+                                          //!< pick's wait reads to know when the sweep is out of work)
     std::atomic<bool> sweep_done_{false};  //!< the sweep is complete: no more jobs will be queued
-    std::atomic<bool> mid_sweep_{false};   //!< a second capture was superseded into the map under the sweep
-                                           //!< (--respec-early): the sweep's later predictions then read a
-                                           //!< fresher map than the synchronous plan's, which ran before any
-                                           //!< second capture existed, and the plans may differ by design
+    std::atomic<bool> mid_sweep_{false};   //!< a second capture was superseded into the map while a sweep was
+                                           //!< still going -- the early plan's (the second round begun with
+                                           //!< it), or the late sweep's, which the rounds' threads work
+                                           //!< beside: predictions made after it then read a fresher map
+                                           //!< than a plan that had the map to itself, and the plans may
+                                           //!< differ by design
     bool broken_{false};             //!< a sweep step could not be made: the plan stands where it stopped
     std::function<void(uint32_t)> sweep_probe_;  //!< test only: before each transaction the sweep predicts
     uint32_t n_{0};                  //!< the transactions the plan covers: table_.size() against the block's
@@ -1401,11 +1590,14 @@ queued_.assign(n, 0);
     std::atomic<uint32_t> r3_run_{0}, r3_invalid_{0}, r3_late_{0}, r3_left_{0}, r3_gated_{0};
     std::atomic<uint32_t> r3_predicted_{0}, r3_clean_{0}, r3_queued_{0};
     std::atomic<uint32_t> r2_started_{0}, r2_done_{0};  //!< the second round's threads, for pick3's wait
-    uint32_t predicted_{0}, unmodelled_{0}, uncertain_{0};
+    std::atomic<uint32_t> predicted_{0}, unmodelled_{0}, uncertain_{0};  //!< the plan's and the late sweep's
+    uint32_t plan_predicted_{0};     //!< what the plan's sweep had predicted (the late sweep's own is the difference)
+    uint32_t plan_queued_{0};        //!< ...and queued
     uint64_t map_ns_{0};
     uint32_t early_txs_{0};  //!< --respec-early: what the sweep had covered when the barrier opened
     uint64_t early_ns_{0};   //!< ...and the engine time it took, the barrier wait included
     uint64_t late_ns_{0};    //!< the time the rest of the sweep took after the barrier opened
+    uint64_t late_sweep_ns_{0};      //!< the time the late sweep spent beside the pass (0 without the flag)
 };
 
 }  // namespace silkworm

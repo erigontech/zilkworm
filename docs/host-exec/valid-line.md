@@ -277,6 +277,19 @@ barrier opened, `respec_early_us` the engine time it spent on them, and
 `respec_after_us` the engine time the rest of it took after the barrier.
 With the plan made after the barrier, as it always ran: 0, 0, map_us.
 
+The grace (--respec-claim-grace-us), beside `respec_stolen`:
+`respec_grace_n` queued transactions the serial pass gave the threads a
+moment to claim, `respec_grace_claimed` of which a thread took within it
+(the pass waits for the run then, instead of executing the transaction),
+`respec_grace_us` the time those waits took (inside `respec_wait_us` as
+well -- the waits spend one budget).
+The late sweep (--respec-late-sweep), beside `respec_predicted`:
+`respec_late_txs` first captures that published after the cap and were
+predicted by the sweep kept going -- among them ones the serial pass had
+already passed (their versions go into the maps, no job is queued),
+`respec_late_queued` of which were queued to be run again, `respec_late_us`
+the time the sweeping took beside the pass.
+
 With the third round (--respec-rounds 3), beside the second's figures (the
 serial pass checks a third capture only where the second one failed its
 check): `respec_r3` 1 when the block ran one; `respec_r3_predicted` second

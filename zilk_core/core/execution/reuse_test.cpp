@@ -654,6 +654,9 @@ void compare_states(DirectState& want, DirectState& got, const std::set<address>
 //! What the re-speculation of a pass did (RespecRun), when it had one.
 struct RespecFigures {
     uint32_t predicted{0}, queued{0}, run{0}, invalid{0}, unmodelled{0}, uncertain{0}, stale{0}, late{0};
+    //! The sweep kept going (--respec-late-sweep, Pass::late): the first captures it predicted and queued after
+    //! the plan -- the plan's own sweep is what these are the difference from.
+    uint32_t late_txs{0}, late_queued{0};
     //! The third round, when the pass ran one: predictions that said the second capture will fail (r3_predicted) or
     //! hold (r3_clean), candidates run again (r3_queued), third captures made (r3_run), and the candidates not run for
     //! another reason (r3_skipped: not admitted, refused, the serial pass past them, nobody ran them).
@@ -708,6 +711,13 @@ struct Pass {
     bool early_join{false};        // ...with the threads joined once the plan is finished, before the serial pass: what
                                    // they made (the second round whole, the third round's questions answered) is
                                    // settled when the pass starts, not a race with it
+    uint32_t claim_grace_us{0};    // --respec-claim-grace-us: the pass gives a queued job's threads this long to claim it
+    bool late{false};              // --respec-late-sweep: the plan's sweep kept going (sweep_late); with the plan
+                                   // made early it does nothing (the early plan's sweep finishes before the
+                                   // serial pass starts: nothing for a late sweep to keep going)
+    bool late_hold{false};         // ...over random blocks: a scattered subset of the first captures is withheld
+                                   // from the table's build and published by a thread during the pass, so the
+                                   // sweep kept going really has revisits -- it stands on each until it comes
 };
 
 //! The result of a block whose every transaction ran (what is left to fail is the sealing of an
@@ -911,8 +921,22 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
         Captures caps = captured;
         if (passes[p].tamper) passes[p].tamper(caps);
 // The plan made early publishes the captures itself, one at a time, as the speculative workers do; the other
-        // passes find them all published, as the table has always been built.
-        const auto table = table_of(caps, passes[p].mode, passes[p].meter, !passes[p].early);
+        // passes find them all published, as the table has always been built -- unless a late_hold pass withholds a
+        // scattered subset, for a thread to publish beside the pass.
+        const bool hold_late = passes[p].late_hold;
+        const auto table = table_of(caps, passes[p].mode, passes[p].meter, !passes[p].early && !hold_late);
+        std::vector<size_t> late_held;  // the first captures a thread publishes during the pass (Pass::late_hold)
+        if (hold_late) {
+            for (size_t i = 0; i < caps.size(); ++i) {
+                if (!caps[i]) continue;
+                if ((i * 2654435761u + 7u) % 3 != 0) {  // two of every three, scattered: the plan finds them unpublished
+                    table->queue(i);  // as one a worker was given and is still making: the late sweep waits for it
+                    late_held.push_back(i);
+                } else {
+                    table->publish(i);
+                }
+            }
+        }
         table->per_field = passes[p].per_field;
         // The re-speculation: the plan before the serial pass, the second captures made by threads of their own, before it
         // (every one of them is there when the serial pass looks) or beside it (it takes what is). With the third round,
@@ -941,7 +965,7 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
         const zilkworm::HostBackend& third_round_parent =
             passes[p].hide_code3 ? static_cast<const zilkworm::HostBackend&>(hiding3) : second_round_parent;
         if (passes[p].respec != Round2::kNone) {
-            respec = std::make_unique<RespecRun>(*table, block, passes[p].round3, passes[p].early);
+            respec = std::make_unique<RespecRun>(*table, block, passes[p].round3, passes[p].early, passes[p].late);
             if (passes[p].early) {
                 // The plan made while the captures are still being published (--respec-early, respec.hpp): the plan's
                 // set-up first, then the sweep in steps -- each over the contiguous published prefix of first captures,
@@ -995,6 +1019,27 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
                 }
             } else {
                 respec->plan();
+                table->claim_grace_us = passes[p].claim_grace_us;
+                if (passes[p].late) {
+                    // The sweep kept going, on its own thread beside the rounds' threads and the serial pass, as
+                    // the node's does: the plan swept to the end and left the first captures that had not
+                    // published yet where they stood, and this revisits them, in ascending order, as they publish
+                    // -- a gap (a transaction no worker ran) is given up at once, and a transaction the serial
+                    // pass has passed is skipped, so the sweep is done on its own, never held by the pass.
+                    threads.emplace_back([&] { respec->sweep_late(cancel); });
+                }
+                if (!late_held.empty()) {
+                    // The withheld first captures, published beside the pass: the sweep kept going takes each in
+                    // as it comes -- a transaction the pass has not passed is predicted and queued for the second
+                    // round, one it has passed puts its versions in the maps and queues nothing -- and the pass
+                    // takes what is ready when it asks, so the block is the plain run's whatever lands when.
+                    threads.emplace_back([&] {
+                        for (const size_t i : late_held) {
+                            std::this_thread::sleep_for(std::chrono::microseconds(50));
+                            table->publish(i);
+                        }
+                    });
+                }
                 for (unsigned t = 0; t < passes[p].respec_threads; ++t) {
                     threads.emplace_back([&] {
                         RespecWorker worker{block, silkworm::kMainnetConfig, second_round_parent, respec->map(), {}};
@@ -1005,7 +1050,7 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
                         }
                     });
                 }
-                if (passes[p].respec == Round2::kBefore) {
+                if (passes[p].respec == Round2::kBefore && !passes[p].late) {
                     for (auto& t : threads) t.join();
                     threads.clear();
                     respec->finish();
@@ -1032,6 +1077,8 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
             verdicts[p].respec.after_us = static_cast<uint32_t>(respec->after_ns() / 1000);
             verdicts[p].respec.jobs = respec->jobs();
             verdicts[p].respec.mid_sweep = respec->mid_sweep_supersede();
+            verdicts[p].respec.late_txs = respec->late_txs();
+            verdicts[p].respec.late_queued = respec->late_queued();
             if (respec->round3()) {
                 auto& r3 = verdicts[p].respec;
                 r3.r3_predicted = respec->r3_predicted();
@@ -3325,6 +3372,301 @@ std::string map_against_reference(const Scenario& sc, MapEvents& events, bool& s
     return out.empty() ? std::string{} : sc.name + out.str();
 }
 
+//! What one pass over the token block leaves, for the grace and late-sweep cases: the plain run's receipts and
+//! state, on the accounts and keys those cases touch.
+std::string against_plain(const Scenario& sc, const Run& plain, const Run& run) {
+    Problems out;
+    if (run.err != ValidationResult::kOk) {
+        out.add("the run ends with ValidationResult " + std::to_string(static_cast<int>(run.err)));
+    }
+    compare_receipts(plain.receipts, run.receipts, out);
+    std::set<address> addrs{sc.coinbase};
+    std::set<bytes32> keys;
+    for (const auto& [a, acct] : sc.parent) {
+        addrs.insert(a);
+        for (const auto& [k, v] : acct.storage) keys.insert(k);
+    }
+    for (uint64_t k = 0; k <= 8; ++k) keys.insert(word(k));
+    compare_states(plain.env->state(), run.env->state(), addrs, keys, out);
+    return out.str();
+}
+
+TEST_CASE("Respec: a queued second capture the threads claim within the grace is not stolen",
+          "[execution][respec][directed]") {
+    // --respec-claim-grace-us: the serial pass finds transaction 1's round-two job queued and no thread on it, and
+    // gives them a moment to claim it: a thread does (as a pool thread does when the pass outruns it), the pass waits
+    // for the run within its bounds, applies the second capture, and the transaction is not executed. Without the
+    // grace the pass takes the job at once and executes the transaction, as it always did.
+    const address hot = addr_of(200);
+    const Scenario sc = token_block(2, {hot});
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr);
+    REQUIRE(ran_every_transaction(plain.err));
+    const Block block = make_block(sc, seal_of(plain.receipts));
+    const Captures captured = speculate(backend, sc, block, *rules);
+    REQUIRE(captured[0].has_value());
+    REQUIRE(captured[1].has_value());
+
+    // The grace: a thread that waits for the pass to be at the transaction, then claims the job and runs it.
+    const auto grace = [&] {
+        const auto table = table_of(captured, Mode::kApply, true);
+        silkworm::RespecRun run{*table, block, /*round3=*/false};
+        run.plan();
+        REQUIRE(run.predicted() == 1);  // transaction 1, which pays what transaction 0 paid
+        REQUIRE(run.queued() == 1);
+        // Seconds, not milliseconds: the waits end on the claim and the run -- the states they wait for -- never on
+        // the clock, so a machine that is late to the claim cannot flake the pass into taking the job.
+        table->claim_grace_us = 2'000'000;
+        table->round_two_limit = 5'000'000;
+        table->round_two_budget = 10'000'000;
+        std::thread claimer{[&] {
+            // The pass is at transaction 1 (serial_reached) while its job is queued: the grace is running.
+            while (table->serial_cursor() < 1) std::this_thread::sleep_for(std::chrono::microseconds(50));
+            std::this_thread::sleep_for(std::chrono::microseconds(200));  // ...and deep in it
+            if (!table->claim2(1)) return;                               // the pass got there first: nothing to do
+            silkworm::RespecWorker worker{block, silkworm::kMainnetConfig, backend, run.map(), {}};
+            if (worker.run(1, block.transactions[1], table->slot2(1))) {
+                table->publish2(1);
+            } else {
+                table->drop2(1);
+            }
+        }};
+        Run run_pass = run_block(backend, block, *rules, table.get());
+        claimer.join();
+        run.finish();
+        INFO(against_plain(sc, plain, run_pass));
+        REQUIRE(against_plain(sc, plain, run_pass).empty());
+        const auto& st = table->stats;
+        CHECK(st.r2_grace_n == 1);        // the pass gave the queue one grace
+        CHECK(st.r2_grace_claimed == 1);  // and the thread took the job within it
+        CHECK(table->r2_grace_waited_us >= 50);
+        CHECK(st.r2_stolen == 0);
+        CHECK(st.r2_tried == 1);
+        CHECK(st.r2_held == 1);  // the second capture, applied instead of the execution
+        CHECK(st.r2_failed == 0);
+        CHECK(st.valid == 2);
+        CHECK(st.conflict == 0);
+        CHECK(st.applied == 2);
+        CHECK(run.predicted() == 1);
+        CHECK(run.queued() == 1);
+        CHECK(table->state2(1) == silkworm::ReuseTable::kR2Published);  // the claimer's run is there
+    };
+    grace();
+
+    // Without the grace, as it always ran: the pass takes the queued job and executes the transaction.
+    const auto stolen = [&] {
+        const auto table = table_of(captured, Mode::kApply, true);
+        silkworm::RespecRun run{*table, block, /*round3=*/false};
+        run.plan();
+        REQUIRE(run.queued() == 1);
+        Run run_pass = run_block(backend, block, *rules, table.get());
+        run.finish();
+        INFO(against_plain(sc, plain, run_pass));
+        REQUIRE(against_plain(sc, plain, run_pass).empty());
+        const auto& st = table->stats;
+        CHECK(st.r2_grace_n == 0);
+        CHECK(st.r2_stolen == 1);
+        CHECK(st.r2_held == 0);
+        CHECK(st.conflict == 1);  // the first capture failed, and the pass executed the transaction
+        CHECK(st.valid == 1);
+        CHECK(st.applied == 1);
+        // The job's state says what the pass did with it: it took the job and, having executed the
+        // transaction, said so (Fed). (On idea-r2fix the pass took it as Skipped -- there the plan set
+        // on_executed only with a chain or a third round; the simplified base sets it always, so the
+        // steal is told to the map and the state moves Stolen -> Fed.)
+        CHECK(table->state2(1) == silkworm::ReuseTable::kR2Fed);
+        CHECK(st.r2_fed == 1);
+    };
+    stolen();
+}
+
+TEST_CASE("Respec: a first capture that publishes after the plan still gets a round-two job",
+          "[execution][respec][directed]") {
+    // --respec-late-sweep: with the race, transaction 1's first capture is still being made when the plan's sweep
+    // runs (it plans on what has published), so the transaction gets no prediction -- the serial pass finds its
+    // first capture stale and executes it, the "missed" of the VALID line. With the sweep kept going, the capture
+    // is predicted and queued as it comes, a thread makes the second one, and the pass applies it.
+    const address hot = addr_of(200);
+    const Scenario sc = token_block(2, {hot});
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr);
+    REQUIRE(ran_every_transaction(plain.err));
+    const Block block = make_block(sc, seal_of(plain.receipts));
+    const Captures captured = speculate(backend, sc, block, *rules);
+    REQUIRE(captured[1].has_value());
+
+    // The plan made at the cap: transaction 1's capture is still queued on a worker, unpublished.
+    const auto late = [&] {
+        const auto table = table_of(captured, Mode::kApply, true);
+        table->queue(1);  // the worker is still making it
+        silkworm::RespecRun run{*table, block, /*round3=*/false, /*concurrent=*/false, /*late=*/true};
+        run.plan();
+        CHECK(run.predicted() == 0);  // transaction 0 holds; the unpublished one is left to the sweep kept going
+        CHECK(run.queued() == 0);
+        // The worker finishes it after the cap; the sweep that is kept going takes it in.
+        table->publish(1);
+        std::atomic<bool> cancel{false};
+        run.sweep_late(cancel);
+        CHECK(run.predicted() == 1);
+        CHECK(run.queued() == 1);
+        CHECK(run.late_txs() == 1);
+        CHECK(run.late_queued() == 1);
+        // A thread makes the second capture, as the pool's would; the pass applies it.
+        std::vector<std::thread> threads;
+        for (unsigned t = 0; t < 2; ++t) {
+            threads.emplace_back([&] {
+                silkworm::RespecWorker worker{block, silkworm::kMainnetConfig, backend, run.map(), {}};
+                run.work(worker, cancel);
+            });
+        }
+        for (auto& t : threads) t.join();
+        run.finish();
+        Run run_pass = run_block(backend, block, *rules, table.get());
+        INFO(against_plain(sc, plain, run_pass));
+        REQUIRE(against_plain(sc, plain, run_pass).empty());
+        const auto& st = table->stats;
+        CHECK(st.r2_tried == 1);
+        CHECK(st.r2_held == 1);
+        CHECK(st.r2_missed == 0);
+        CHECK(st.missing == 0);
+        CHECK(st.valid == 2);
+        CHECK(st.conflict == 0);
+        CHECK(st.applied == 2);
+        CHECK(run.run() == 1);
+    };
+    late();
+
+    // Without the sweep, as it always ran: the transaction gets no prediction, and the serial pass finds its
+    // first capture stale and executes it.
+    const auto missed = [&] {
+        const auto table = table_of(captured, Mode::kApply, true);
+        table->queue(1);
+        silkworm::RespecRun run{*table, block, /*round3=*/false};
+        run.plan();
+        CHECK(run.predicted() == 0);
+        table->publish(1);  // the worker finishes it, too late for a plan that is already made
+        Run run_pass = run_block(backend, block, *rules, table.get());
+        run.finish();
+        INFO(against_plain(sc, plain, run_pass));
+        REQUIRE(against_plain(sc, plain, run_pass).empty());
+        const auto& st = table->stats;
+        CHECK(st.r2_held == 0);
+        CHECK(st.r2_missed == 1);  // the first capture failed though the prediction had not marked it
+        CHECK(st.conflict == 1);
+        CHECK(st.valid == 1);
+        CHECK(st.applied == 1);
+        CHECK(run.run() == 0);
+    };
+    missed();
+}
+
+TEST_CASE("Respec: the late sweep gives up a capture that never comes, and takes a passed one's versions into the maps",
+          "[execution][respec][directed]") {
+    // --respec-late-sweep, the two revisits the sweep does not queue a job for. A capture whose worker gave it up
+    // (unqueue, kNone) is terminal: the sweep gives the revisit up at once and says the sweep done, where a sweep
+    // that waited for it would hold the rounds' threads until the pass passed the transaction. A capture that
+    // publishes behind the pass (the cursor strictly past it) is predicted and its versions go into the maps, but
+    // no job is queued: no thread's run of it would be used. The cursor AT the transaction is different -- its
+    // queued job the grace can still claim (the directed grace test) -- so "passed" is strictly past.
+    const address recipient = addr_of(201);
+    const Scenario sc = token_block(3, {recipient});
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr);
+    REQUIRE(ran_every_transaction(plain.err));
+    const Block block = make_block(sc, seal_of(plain.receipts));
+    const Captures captured = speculate(backend, sc, block, *rules);
+    REQUIRE(captured[1].has_value());
+    REQUIRE(captured[2].has_value());
+
+    // The plan made while transaction 1's capture is queued on a worker that then gives it up: kNone is terminal,
+    // and the sweep ends without the serial pass ever having run (its cursor never moved).
+    const auto given_up = [&] {
+        const auto table = table_of(captured, Mode::kApply, true);
+        table->queue(1);  // the worker was given it, and is still making it
+        silkworm::RespecRun run{*table, block, /*round3=*/false, /*concurrent=*/false, /*late=*/true};
+        run.plan();  // sweeps to the end: transaction 1 unpublished, a revisit; transaction 2 predicted on the map as it stands
+        CHECK(run.predicted() == 1);  // transaction 2 reads what transaction 0 wrote to the recipient
+        CHECK(run.queued() == 1);     // ...and is queued: no writer before it is itself predicted
+        CHECK(run.jobs() == std::vector<uint32_t>{2});
+        CHECK(run.late_txs() == 0);
+        table->unqueue(1);  // the worker gave it up: no capture will ever come
+        std::atomic<bool> cancel{false};
+        run.sweep_late(cancel);  // must return: a kNone is given up, never waited for
+        CHECK(run.sweep_done());  // and the sweep said it is done
+        CHECK(table->serial_cursor() == 0);  // the serial pass never started
+        CHECK(run.late_txs() == 0);
+        CHECK(run.late_queued() == 0);
+        CHECK(run.jobs() == std::vector<uint32_t>{2});  // the plan's job alone: the give-up queued nothing
+        CHECK(run.predicted() == 1);  // nothing was predicted after the plan
+        run.finish();
+    };
+    given_up();
+
+    // The capture publishes behind the pass (the pass is at transaction 2, strictly past transaction 1): the
+    // revisit is predicted -- the maps take what it writes -- but no job is queued, a run of it would be thrown away.
+    const auto passed = [&] {
+        const auto table = table_of(captured, Mode::kApply, true);
+        table->queue(1);
+        silkworm::RespecRun run{*table, block, /*round3=*/false, /*concurrent=*/false, /*late=*/true};
+        run.plan();
+        REQUIRE(run.predicted() == 1);
+        REQUIRE(run.jobs() == std::vector<uint32_t>{2});
+        table->serial_reached(2);  // the serial pass is at transaction 2: strictly past transaction 1
+        table->publish(1);         // the worker publishes it behind the pass
+        std::atomic<bool> cancel{false};
+        run.sweep_late(cancel);
+        CHECK(run.sweep_done());
+        CHECK(run.late_txs() == 1);   // the late sweep predicted it (it conflicts with transaction 0's write)
+        CHECK(run.late_queued() == 0);  // ...and queued nothing: the pass is past it
+        CHECK(run.jobs() == std::vector<uint32_t>{2});  // the plan's job alone stands
+        CHECK(run.predicted() == 2);
+    };
+    passed();
+
+    // A worker leaves while the sweep is still held: every remaining revisit is passed-or-none, so late_useful()
+    // is false and pick() answers kNoJob before the sweep has said it is done -- the sweep stands on a capture
+    // that is still being made, and the workers are not held by it. With a third round the same thread goes on to
+    // work3 and leaves there too: no second capture was published, so there is no candidate to predict.
+    const auto leave = [&] {
+        // Distinct recipients: nothing conflicts, so the plan queues nothing -- what the worker leaves on is the
+        // late_useful() answer alone, not a queue it drained first.
+        const Scenario sc3 = token_block(3, {addr_of(210), addr_of(211), addr_of(212)});
+        const MemBackend backend3{sc3.parent};
+        Run plain3 = run_block(backend3, make_block(sc3, Seal{}), *rules, nullptr);
+        REQUIRE(ran_every_transaction(plain3.err));
+        const Block block3 = make_block(sc3, seal_of(plain3.receipts));
+        const Captures captured3 = speculate(backend3, sc3, block3, *rules);
+        REQUIRE(captured3[1].has_value());
+        const auto table = table_of(captured3, Mode::kApply, true);
+        table->queue(1);
+        silkworm::RespecRun run{*table, block3, /*round3=*/true, /*concurrent=*/false, /*late=*/true};
+        run.plan();
+        CHECK(run.predicted() == 0);  // nothing conflicts
+        CHECK(run.queued() == 0);
+        table->serial_reached(2);  // the pass is at transaction 2: its remaining revisit is passed
+        std::atomic<bool> cancel{false};
+        std::thread sweeper{[&] { run.sweep_late(cancel); }};  // held on transaction 1's capture, still being made
+        std::thread worker{[&] {
+            silkworm::RespecWorker w{block3, silkworm::kMainnetConfig, backend3, run.map(), {}};
+            run.work(w, cancel);
+            RespecWorker w3{block3, silkworm::kMainnetConfig, backend3, run.map3(), {}};
+            run.work3(w3, cancel);
+        }};
+        worker.join();  // returning is the assertion: the sweep had nothing useful left for it
+        CHECK(!run.sweep_done());  // the sweep is still on transaction 1's capture, which never comes here
+        CHECK(run.late_txs() == 0);
+        CHECK(run.late_queued() == 0);
+        table->unqueue(1);  // the worker gives the capture up: the sweep is let go
+        sweeper.join();
+        CHECK(run.sweep_done());
+        run.finish();
+    };
+    leave();
+}
+
 }  // namespace
 
 TEST_CASE("Respec: the version map says what the serial application of the captures leaves", "[execution][respec][map]") {
@@ -3456,6 +3798,9 @@ struct RespecReport {
     uint64_t predicted{0}, queued{0}, run{0}, tried{0}, held{0}, failed{0}, missed{0}, false_pred{0}, shadow_held{0};
     uint64_t r3_predicted{0}, r3_clean{0}, r3_queued{0}, r3_run{0}, r3_tried{0}, r3_held{0}, r3_applied{0}, r3_failed{0},
         r3_missed{0}, r3_stolen{0}, r3_late{0}, r3_skipped{0};  // the third round's, over its apply and shadow passes
+    //! The grace and the late sweep over the withheld-capture passes (grace_late): what the sweep kept going
+    //! predicted and queued after the plan, and the queued jobs a thread took within the grace.
+    uint64_t late_txs{0}, late_queued{0}, grace_claimed{0};
     std::vector<std::string> failures;
 };
 
@@ -3465,8 +3810,9 @@ struct RespecReport {
 //! second round's failures run against the twice-updated overlay, tried by the serial pass exactly where the second failed,
 //! applied in the apply pass and only compared in the shadow one.
 RespecReport run_respec_campaign(uint64_t seed, uint64_t first, uint64_t count, const GenOptions& options,
-                                 bool per_field = false) {
+                                 bool per_field = false, bool grace_late = false) {
     std::vector<Pass> passes;
+    size_t hold_at = 0;  // where the withheld-capture passes begin, for the report
     passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 3});
     passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kBefore, .respec_threads = 2});
     passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kDuring, .respec_threads = 4});
@@ -3480,6 +3826,29 @@ RespecReport run_respec_campaign(uint64_t seed, uint64_t first, uint64_t count, 
     // one that has no code), the candidate is skipped, and the block still ends in the plain run's.
     passes.push_back(
         Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 2, .round3 = true, .hide_code3 = true});
+    // The grace and the late sweep (--respec-claim-grace-us, --respec-late-sweep), over random blocks: the pass
+    // gives a queued job's threads a moment before it takes it, and the plan's sweep is kept going beside the
+    // pass -- which a late pass always runs beside (the sweep stops where a first capture is still missing, and
+    // the serial pass passing that transaction is what lets it go on).
+    if (grace_late) {
+        passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kDuring, .respec_threads = 3, .claim_grace_us = 500, .late = true});
+        passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kDuring, .respec_threads = 1, .claim_grace_us = 500, .late = true});
+        passes.push_back(
+            Pass{.mode = Mode::kApply, .respec = Round2::kDuring, .respec_threads = 4, .claim_grace_us = 500, .late = true});
+        passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kDuring, .respec_threads = 3, .round3 = true,
+                              .claim_grace_us = 500, .late = true});
+        // ...and with a scattered subset of the first captures withheld from the table's build, published by a
+        // thread during the pass: the sweep kept going really revisits -- it stands on each until it comes,
+        // predicts and queues what the pass has not passed, and the pass takes what is ready when it asks. Both
+        // flags' figures move, and the block is still the plain run's.
+        hold_at = passes.size();
+        passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kDuring, .respec_threads = 3, .claim_grace_us = 500,
+                              .late = true, .late_hold = true});
+        passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kDuring, .respec_threads = 2, .claim_grace_us = 500,
+                              .late = true, .late_hold = true});
+        passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kDuring, .respec_threads = 4, .round3 = true,
+                              .claim_grace_us = 500, .late = true, .late_hold = true});
+    }
     if (per_field) {
         for (auto& p : passes) p.per_field = true;
     }
@@ -3520,6 +3889,13 @@ RespecReport run_respec_campaign(uint64_t seed, uint64_t first, uint64_t count, 
             rep.r3_late += x.stats.r3_late;
             rep.r3_skipped += x.respec.r3_skipped;
         }
+        // The grace and the late sweep, over the withheld-capture passes: the sweep kept going queued what the
+        // plan could not (its revisits), and the pass gave the queue's threads a moment and was taken up.
+        for (size_t p = hold_at; hold_at != 0 && p < passes.size(); ++p) {
+            rep.late_txs += v[p].respec.late_txs;
+            rep.late_queued += v[p].respec.late_queued;
+            rep.grace_claimed += v[p].stats.r2_grace_claimed;
+        }
         bool bad = false;
         for (size_t p = 0; p < v.size(); ++p) {
             if (v[p].problems.empty()) continue;
@@ -3543,6 +3919,7 @@ TEST_CASE("Respec: random blocks give the plain run's result, state and witness 
         uint64_t seed, count;
         GenOptions options;
         bool per_field{false};
+        bool grace_late{false};
     };
     const C campaigns[] = {
         {"structured contracts", 41, 800, {}},
@@ -3550,18 +3927,21 @@ TEST_CASE("Respec: random blocks give the plain run's result, state and witness 
         {"before Prague", 43, 300, {.timestamp = kCancun}},
         {"no system contracts", 44, 300, {.system_contracts = false}},
         {"per-field", 45, 300, {}, true},
+        {"grace and late sweep", 46, 300, {}, false, true},
+        {"per-field, grace and late sweep", 47, 300, {}, true, true},
     };
     for (auto c : campaigns) {
         uint64_t first = 0;
         if (!silkworm::test::soak_entry(c.seed, first, c.count)) continue;
         DYNAMIC_SECTION(c.name << " (seed " << c.seed << ")") {
-            const RespecReport rep = run_respec_campaign(c.seed, first, c.count, c.options, c.per_field);
+        const RespecReport rep = run_respec_campaign(c.seed, first, c.count, c.options, c.per_field, c.grace_late);
             if (std::getenv("RESPEC_REPORT") != nullptr) {  // the figures of a campaign, for whoever wants to read them
                 std::fprintf(stderr,
                              "respec campaign %s: %llu blocks (%llu rejected), %llu txs; first-capture conflicts %llu, applied %llu; predicted %llu, queued %llu, run %llu; "
                              "second captures tried %llu, held %llu, failed %llu (shadow held %llu); missed %llu, predicted yet held %llu; "
                              "third round: predicted %llu, cleaned %llu, queued %llu, run %llu, tried %llu, held %llu (applied %llu in the apply passes), failed %llu, "
-                             "missed %llu, stolen %llu, late %llu, skipped %llu\n",
+                             "missed %llu, stolen %llu, late %llu, skipped %llu; "
+                             "late sweep: predicted %llu, queued %llu; grace claimed %llu\n",
                              c.name, static_cast<unsigned long long>(rep.blocks), static_cast<unsigned long long>(rep.skipped),
                              static_cast<unsigned long long>(rep.txs), static_cast<unsigned long long>(rep.conflicts),
                              static_cast<unsigned long long>(rep.applied), static_cast<unsigned long long>(rep.predicted),
@@ -3574,7 +3954,9 @@ TEST_CASE("Respec: random blocks give the plain run's result, state and witness 
                              static_cast<unsigned long long>(rep.r3_tried), static_cast<unsigned long long>(rep.r3_held),
                              static_cast<unsigned long long>(rep.r3_applied), static_cast<unsigned long long>(rep.r3_failed),
                              static_cast<unsigned long long>(rep.r3_missed), static_cast<unsigned long long>(rep.r3_stolen),
-                             static_cast<unsigned long long>(rep.r3_late), static_cast<unsigned long long>(rep.r3_skipped));
+                             static_cast<unsigned long long>(rep.r3_late), static_cast<unsigned long long>(rep.r3_skipped),
+                             static_cast<unsigned long long>(rep.late_txs), static_cast<unsigned long long>(rep.late_queued),
+                             static_cast<unsigned long long>(rep.grace_claimed));
             }
             INFO(rep.blocks << " blocks, " << rep.skipped << " rejected by the plain run, " << rep.txs << " transactions, " << rep.applied
                             << " applied, " << rep.conflicts << " conflicted; predicted " << rep.predicted << ", queued " << rep.queued
@@ -3582,7 +3964,10 @@ TEST_CASE("Respec: random blocks give the plain run's result, state and witness 
                             << rep.failed << ", first captures missed " << rep.missed << ", predicted yet held " << rep.false_pred
                             << "; third round: predicted " << rep.r3_predicted << ", cleaned " << rep.r3_clean << ", queued "
                             << rep.r3_queued << ", run " << rep.r3_run << ", tried " << rep.r3_tried << ", held " << rep.r3_held
-                            << ", failed " << rep.r3_failed << ", missed " << rep.r3_missed);
+                            << ", failed " << rep.r3_failed << ", missed " << rep.r3_missed
+                            << (c.grace_late ? "; late sweep: predicted " : "") << (c.grace_late ? rep.late_txs : 0)
+                            << (c.grace_late ? ", queued " : "") << (c.grace_late ? rep.late_queued : 0)
+                            << (c.grace_late ? "; grace claimed " : "") << (c.grace_late ? rep.grace_claimed : 0));
             std::string failures;
             for (const auto& f : rep.failures) failures += "\n" + f;
             INFO(failures);
@@ -3600,6 +3985,13 @@ TEST_CASE("Respec: random blocks give the plain run's result, state and witness 
                 CHECK(rep.r3_tried == rep.r3_held + rep.r3_failed);
                 CHECK(rep.r3_applied <= rep.r3_held);
                 CHECK(rep.r3_run <= rep.r3_queued);
+                // A campaign whose late sweep never queued a revisit, or whose grace never let a thread's run be
+                // taken, tests neither flag: the withheld-capture passes must have exercised both.
+                if (c.grace_late) {
+                    CHECK(rep.late_txs > 0);
+                    CHECK(rep.late_queued > 0);
+                    CHECK(rep.grace_claimed > 0);
+                }
             }
         }
     }
@@ -4076,17 +4468,21 @@ TEST_CASE("Respec: what the second round does to the serial pass of a mainnet-sh
         const char* name;
         Round2 respec;
         uint64_t budget_us;  // the serial pass's wait budget (0: RESPEC_BENCH_BUDGET_US, which defaults to the node's)
+        uint32_t grace_us{0};  // --respec-claim-grace-us: what a queued job's threads get before the pass takes it
     };
     const Variant variants[] = {
-        {"no second round", Round2::kNone, 0},
-        {"second round", Round2::kDuring, 0},
-        {"... with 3 ms to wait in all", Round2::kDuring, 3000},
-        {"... with 12 ms to wait in all", Round2::kDuring, 12000},
+        {"no second round", Round2::kNone, 0, 0},
+        {"second round", Round2::kDuring, 0, 0},
+        {"... with 3 ms to wait in all", Round2::kDuring, 3000, 0},
+        {"... with 12 ms to wait in all", Round2::kDuring, 12000, 0},
+        {"second round, grace 200 us", Round2::kDuring, 0, 200},
+        {"second round, grace 1000 us", Round2::kDuring, 0, 1000},
     };
     BenchPool pool{threads};
     constexpr size_t kVariants = std::size(variants);
     struct Series {
         std::vector<double> wall, loop, reexec, check, wait_us, plan_us, conflicts, held, tried, run_n, predicted, missed, stolen, fed, late;
+        std::vector<double> grace_n, grace_claimed, grace_us;
     };
     Series series[kVariants];
     // One block of each variant in turn, the order rotating: whatever else the machine is doing (this runs beside a node) touches
@@ -4098,6 +4494,7 @@ TEST_CASE("Respec: what the second round does to the serial pass of a mainnet-sh
             const auto table = table_of(caps, Mode::kApply, true, true);
             table->round_two_limit = env_u("RESPEC_BENCH_WAIT_US", 1000);
             table->round_two_budget = var.budget_us != 0 ? var.budget_us : env_u("RESPEC_BENCH_BUDGET_US", 6000);
+            table->claim_grace_us = var.grace_us;
             std::unique_ptr<RespecRun> respec;
             std::atomic<bool> cancel{false};
             if (var.respec != Round2::kNone) {
@@ -4135,6 +4532,9 @@ TEST_CASE("Respec: what the second round does to the serial pass of a mainnet-sh
             se.stolen.push_back(table->stats.r2_stolen);
             se.fed.push_back(table->stats.r2_fed);
             se.late.push_back(table->stats.r2_late);
+            se.grace_n.push_back(table->stats.r2_grace_n);
+            se.grace_claimed.push_back(table->stats.r2_grace_claimed);
+            se.grace_us.push_back(static_cast<double>(table->r2_grace_waited_us));
         }
     }
     for (size_t vi = 0; vi < kVariants; ++vi) {
@@ -4144,10 +4544,11 @@ TEST_CASE("Respec: what the second round does to the serial pass of a mainnet-sh
         std::fprintf(stderr,
                      "%-38s serial pass %6.0f us = %.2f (lower quartile %.2f) of the baseline's of its round (loop %6.0f; re-executing %6.0f; checking second captures %5.0f; "
                      "waiting %5.0f); plan %4.0f us | first captures failed %3.0f, predicted %3.0f, second captures made %3.0f, tried %3.0f, held %3.0f, "
-                     "missed %3.0f; stolen %3.0f, fed %3.0f, late %3.0f\n",
+                     "missed %3.0f; stolen %3.0f, fed %3.0f, late %3.0f; graced %3.0f, claimed within %3.0f, grace wait %4.0f us\n",
                      variants[vi].name, median(se.wall), median(ratio), lower_quartile(ratio), median(se.loop), median(se.reexec), median(se.check), median(se.wait_us),
                      median(se.plan_us), median(se.conflicts), median(se.predicted), median(se.run_n), median(se.tried), median(se.held),
-                     median(se.missed), median(se.stolen), median(se.fed), median(se.late));
+                     median(se.missed), median(se.stolen), median(se.fed), median(se.late), median(se.grace_n), median(se.grace_claimed),
+                     median(se.grace_us));
     }
     SUCCEED();
 }

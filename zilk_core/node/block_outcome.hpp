@@ -119,6 +119,17 @@ struct Outcome {
             //! transactions and the engine time it and the rest of the plan took (0, 0,
             //! map_us with the plan made after the barrier, as it always ran).
             uint32_t early_txs{0}, early_us{0}, after_us{0};
+            //! The grace (--respec-claim-grace-us), beside `stolen`: queued second captures the serial pass gave the
+            //! threads a moment to claim (grace_n), of which a thread took within it (grace_claimed -- the pass then
+            //! waits for the run instead of executing the transaction), and the time those waits took (grace_us,
+            //! inside wait_us as well: the waits spend one budget).
+            uint32_t grace_n{0}, grace_claimed{0}, grace_us{0};
+            //! The late sweep (--respec-late-sweep), beside `predicted`/`queued`: first captures that published after
+            //! the cap and were predicted by the sweep kept going (late_txs -- ones the serial pass had already
+            //! passed among them: their versions go into the maps, no job is queued), of which those queued to
+            //! be run again (late_queued), and the time the sweeping took beside the pass (late_us, in none of
+            //! the sums).
+            uint32_t late_txs{0}, late_queued{0}, late_us{0};
             //! The third round (--respec-rounds 3), beside the second's figures: the serial
             //! pass checks a third capture only where the second one failed its check.
             //! Glossary: docs/host-exec/valid-line.md.

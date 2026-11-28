@@ -831,6 +831,10 @@ struct RigOptions {
     uint32_t race_run_cap_us{0};      //!< Config::spec_race_run_cap_us (0: the default 200'000)
     uint32_t exec_start_cap_ms{0};    //!< Config::exec_start_cap_ms (0: the race's default 4 ms release)
     bool respec{false};  //!< Config::respec; its threads default to Config's
+    unsigned respec_threads{0};        //!< Config::respec_threads (0: the default 8)
+    uint32_t respec_wait_budget_us{0};  //!< Config::respec_wait_budget_us (0: the default 6000)
+    bool respec_late_sweep{false};     //!< Config::respec_late_sweep (the race's plan kept going beside the pass)
+    uint32_t respec_claim_grace_us{0};  //!< Config::respec_claim_grace_us (0: the pass takes a queued job at once)
     bool witness{true};
     bool ancestor_cache{true};
     bool read_probe{false};  //!< TestHooks::spec_read_probe_for_test is set (to Probe::read)
@@ -869,6 +873,10 @@ struct Rig {
         if (o.race_run_cap_us != 0) pc.spec_race_run_cap_us = o.race_run_cap_us;
         pc.exec_start_cap_ms = o.exec_start_cap_ms;
         pc.respec = o.respec;
+        if (o.respec_threads != 0) pc.respec_threads = o.respec_threads;
+        if (o.respec_wait_budget_us != 0) pc.respec_wait_budget_us = o.respec_wait_budget_us;
+        pc.respec_late_sweep = o.respec_late_sweep;
+        pc.respec_claim_grace_us = o.respec_claim_grace_us;
         pc.ancestor_cache = o.ancestor_cache;
         pc.test_hooks = &hooks;
         hooks.spec_run_probe_for_test = [p = probe](size_t i) { p->ran(i); };
@@ -1767,6 +1775,159 @@ TEST_CASE("BlockPipeline: --spec-race with the re-speculation plans on what has 
     INFO("raced: predicted " << predicted << ", second captures made " << run << ", applied or verified " << held);
     CHECK(predicted > 0);  // the conflicts were real, and the race's plan saw some of them
     CHECK(held > 0);
+}
+
+TEST_CASE("BlockPipeline: --respec-late-sweep and --respec-claim-grace-us beside the race: the block is the one the "
+          "flags off make, and their counters move",
+          "[node][spec][pipeline][race][respec]") {
+    // Both flags ride on the race (--respec-late-sweep stands down without it): the pass is released at the cap
+    // while workers are still making their captures, the plan sweeps on what has published, and the sweep kept
+    // going revisits the rest as they publish -- a transaction the pass has not passed is predicted and queued for
+    // the second round, one it has passed puts its versions in the maps and queues nothing. The block is built so
+    // that both ends of that are met: four senders, five calls each, every call one of the block's three fresh
+    // slots -- so every call from the second of its chain on reads what a call of another chain, three earlier,
+    // wrote over the parent's zero, and a prediction has a conflict to find wherever the captures are when it
+    // looks (a slot stays at 1 once set, so the slots must be fresh every block for the stale reads to be there).
+    // Each speculated call takes 1.2 ms (the held worker, the run probe), so the plan at the 4 ms release sees the
+    // first two calls of every chain and the rest publish beside the pass -- while its cursor is still behind
+    // them. Whatever the sweeps and the grace do, the block is the control's: root, witness, BAL and post-state
+    // alike.
+    Rigs rigs;
+    rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
+    rigs.add("respec_race", {.workers = 4, .reuse = 2, .race = true, .respec = true, .read_probe = true});
+    rigs.add("respec_race_late", {.workers = 4, .reuse = 2, .race = true, .respec = true, .respec_late_sweep = true,
+                                  .read_probe = true});
+    rigs.add("respec_race_grace", {.workers = 4, .reuse = 2, .race = true, .respec = true, .respec_threads = 1,
+                                   .respec_wait_budget_us = 100'000, .respec_claim_grace_us = 30'000,
+                                   .read_probe = true});
+    rigs.add("respec_race_late_grace",
+             {.workers = 4, .reuse = 2, .race = true, .respec = true, .respec_threads = 1,
+              .respec_wait_budget_us = 100'000, .respec_late_sweep = true, .respec_claim_grace_us = 30'000,
+              .read_probe = true});
+    rigs.add("respec_late_norace", {.workers = 4, .reuse = 2, .respec = true, .respec_late_sweep = true,
+                                    .read_probe = true});
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(300 + i));
+    const evmc::address contract = silkworm::create_address(senders[0], 0);
+    rigs.universe = senders;
+    rigs.universe.push_back(acct(7));
+    rigs.universe.push_back(contract);
+    rigs.fund(senders);
+    for (auto& r : rigs.rigs) {
+        r->probe->read_delay_us.store(300);
+        r->probe->run_delay_us.store(1'200);  // the held worker: every speculated call takes this long
+    }
+    // The grace rigs' rounds have ONE thread, and each of its runs takes 10 ms (the probe): the plan and the
+    // late sweep queue far more jobs than it can hold -- a claim only when a run ends -- so the pass, which
+    // steps faster than the thread runs wherever it walks, meets queued jobs nobody has claimed and gives them
+    // the grace. The grace (30 ms, on a 100 ms block budget) is longer than a run: the thread's next claim --
+    // its lowest ready queued job, the one the pass is at -- lands inside it, and the pass waits for the run
+    // instead of executing the transaction. More or faster threads would claim every job before the pass
+    // arrives, and the grace would never be given at all.
+    for (const size_t k : {size_t{3}, size_t{4}}) {
+        rigs.rigs[k]->hooks.respec_probe_for_test = [](uint32_t) {
+            std::this_thread::sleep_for(std::chrono::microseconds(10'000));
+        };
+    }
+    std::vector<uint64_t> nonces(senders.size(), 0);
+    {
+        // the contract, made by sender 0 in a block that has too few transactions to be speculated
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto creation = [&](const evmc::bytes32& root) {
+            return make_block_using(parent, {create_tx(senders[0], nonces[0])}, {kCreateGas}, root);
+        };
+        const auto probe = rigs.rigs[0]->run(creation(evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        for (auto& r : rigs.rigs) {
+            REQUIRE(r->run(creation(probe.state_root)).status == Status::kValid);
+        }
+        ++nonces[0];
+        ++rigs.number;
+    }
+    const auto bal_of = [&](const Rig& r, uint64_t n) {
+        auto rt = r.db->begin_read();
+        REQUIRE(rt.has_value());
+        const auto b = r.db->get_bal(*rt, n);
+        return b ? *b : Bytes{};
+    };
+    std::set<uint8_t> set_slots;
+    uint64_t late_txs = 0, late_queued = 0, late_us = 0, grace_n = 0, grace_claimed = 0;
+
+    for (int blk = 0; blk < 8; ++blk) {
+        std::vector<silkworm::Transaction> txs;
+        std::vector<uint64_t> used;
+        // Four chains of five calls, the call at i on the sender i % 4 and one of the block's three fresh slots:
+        // the call three earlier set that slot from another chain (the contract writes 1 over the parent's 0), so
+        // the calls from the second of each chain on read stale zeros, and a prediction -- the plan's or the late
+        // sweep's -- has the conflict to find wherever the captures are when it looks. The slots are fresh every
+        // block (the block's number picks them): a slot stays at 1 once set, and a read of 1 agrees with every
+        // later write of it -- the stale reads are what the conflict needs.
+        const size_t n = 4 * senders.size();
+        for (size_t i = 0; i < n; ++i) {
+            const size_t s = i % senders.size();
+            const auto slot = static_cast<uint8_t>(1 + (blk * 3 + static_cast<int>(i) % 3));
+            txs.push_back(call_tx(senders[s], nonces[s]++, contract, slot));
+            used.push_back(set_slots.insert(slot).second ? kSetGas : kRepeatGas);
+        }
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto probe = rigs.rigs[0]->run(make_block_using(parent, txs, used, evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        const auto block = make_block_using(parent, txs, used, probe.state_root);
+        std::vector<BlockPipeline::Outcome> outs;
+        for (size_t k = 0; k < rigs.rigs.size(); ++k) {
+            outs.push_back(rigs.rigs[k]->run(block));
+            INFO("rig " << k << ", block " << rigs.number + 1 << ": " << n << " calls");
+            REQUIRE(outs.back().status == Status::kValid);
+        }
+        for (size_t k = 1; k < rigs.rigs.size(); ++k) {
+            INFO("rig " << k << ", block " << rigs.number + 1);
+            // The plain run's block, and byte-identical to the flags-off control: the block, its witness, its
+            // BAL and its post-state.
+            CHECK(outs[k].state_root == outs[0].state_root);
+            CHECK(outs[k].witness_bytes == outs[0].witness_bytes);
+            CHECK(rigs.rigs[k]->witness(rigs.number + 1) == rigs.rigs[0]->witness(rigs.number + 1));
+            CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[0]->state(rigs.universe));
+            CHECK(rigs.rigs[k]->header(rigs.number + 1) == rigs.rigs[0]->header(rigs.number + 1));
+            CHECK(outs[k].state_root == outs[1].state_root);
+            CHECK(outs[k].witness_bytes == outs[1].witness_bytes);
+            CHECK(rigs.rigs[k]->witness(rigs.number + 1) == rigs.rigs[1]->witness(rigs.number + 1));
+            CHECK(rigs.rigs[k]->header(rigs.number + 1) == rigs.rigs[1]->header(rigs.number + 1));
+            CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[1]->state(rigs.universe));
+            CHECK(bal_of(*rigs.rigs[k], rigs.number + 1) == bal_of(*rigs.rigs[1], rigs.number + 1));
+        }
+        // The flags-off control: neither figure ever moves. Without the race the late sweep stands down (the
+        // plan waits for every worker, so it has nothing to revisit, and the flag is told off for the block).
+        CHECK(outs[1].us.respec.late_txs == 0);
+        CHECK(outs[1].us.respec.late_queued == 0);
+        CHECK(outs[1].us.respec.grace_n == 0);
+        CHECK(outs[5].us.respec.late_txs == 0);
+        CHECK(outs[5].us.respec.late_queued == 0);
+        CHECK(outs[5].us.respec.late_us == 0);
+        // The late sweep (rigs 2 and 4) and the grace (rigs 3 and 4) move, every one of them.
+        for (const size_t k : {size_t{2}, size_t{3}, size_t{4}}) {
+            late_txs += outs[k].us.respec.late_txs;
+            late_queued += outs[k].us.respec.late_queued;
+            late_us += outs[k].us.respec.late_us;
+            grace_n += outs[k].us.respec.grace_n;
+            grace_claimed += outs[k].us.respec.grace_claimed;
+        }
+        ++rigs.number;
+    }
+    INFO("late: predicted " << late_txs << ", queued " << late_queued << ", " << late_us << " us; grace " << grace_n
+                            << " given, " << grace_claimed << " claimed");
+    CHECK(late_txs > 0);  // the sweep kept going predicted captures the plan had left where they stood
+    CHECK(late_queued > 0);  // ...and queued the ones the pass had not passed for the second round
+    CHECK(late_us > 0);
+    // The grace's own mechanic is the directed grace test's, and its wiring at the node is what the runs
+    // without the sanitizer prove below. Under ThreadSanitizer the figures stay at zero, and that is the
+    // scheduler's verdict, not the code's: there the pass is many transactions behind when a capture
+    // publishes -- its own steps are as instrumented as the workers' runs -- so a thread's claim, which only
+    // waits for the run it is on, always precedes the pass's arrival, and no queued job is ever one the grace
+    // is given to. The late sweep's figures, which wait on no such race, move all the same.
+#if !(defined(__SANITIZE_THREAD__) || (defined(__has_feature) && __has_feature(thread_sanitizer)))
+    CHECK(grace_n > 0);      // the pass found queued jobs and gave their threads a moment
+    CHECK(grace_claimed > 0);  // ...and a thread took one within it
+#endif
 }
 
 TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: the pass waits for a monster a worker is running, and the block "
