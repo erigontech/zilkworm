@@ -404,6 +404,10 @@ void usage() {
         "                         reads through survives; with memory to spare the\n"
         "                         catch-up keeps batching. A number sets a fixed\n"
         "                         bound (8 unless the batch is auto; 0 = unbounded).\n"
+        "                         'auto' here alone -- --catchup-commit-batch\n"
+        "                         never passed -- turns batching on at the auto\n"
+        "                         cap (1024); an explicit batch keeps its value\n"
+        "                         (0 no-commit, 1 per-block, N batches of N).\n"
         "  --prefetch-threads <n> readers that pull a block's touched trie paths\n"
         "                         into the page cache before the fold (default\n"
         "                         32; 0 = off)\n"
@@ -1117,16 +1121,22 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             catchup_commit_batch_given = true;
             if (v == "auto") {
                 catchup_commit_batch_auto = true;
-            } else if (!uint_flag("--catchup-commit-batch", v, 0, kAnyValue, catchup_commit_batch)) {
-                return 2;
+            } else {
+                catchup_commit_batch_auto = false;  // a number after 'auto': the last value wins
+                if (!uint_flag("--catchup-commit-batch", v, 0, kAnyValue, catchup_commit_batch)) {
+                    return 2;
+                }
             }
         } else if (a == "--catchup-commit-mem-gb") {
             const std::string v = next("--catchup-commit-mem-gb");
             catchup_commit_mem_gb_given = true;
             if (v == "auto") {
                 catchup_commit_mem_auto = true;
-            } else if (!uint_flag("--catchup-commit-mem-gb", v, 0, kAnyValue, catchup_commit_mem_gb)) {
-                return 2;
+            } else {
+                catchup_commit_mem_auto = false;  // a number after 'auto': the last value wins
+                if (!uint_flag("--catchup-commit-mem-gb", v, 0, kAnyValue, catchup_commit_mem_gb)) {
+                    return 2;
+                }
             }
         }
         else if (a == "--verify-account-trie") verify_account_trie = true;
@@ -1443,8 +1453,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         catchup_erigon.empty()) {
         warn("--catchup-commit-batch only batches the catch-up's blocks; without a catch-up it does nothing");
     }
-    if (catchup_commit_batch >= 2 && witness_defer &&
-        (catchup_commit_batch_given || witness_defer_given)) {
+    if (catchup_commit_batch >= 2 && witness_defer && catchup_commit_batch_given) {
+        // Only when the batch was passed: the auto default is the node's own
+        // shape, and a line that never asked for batching (the rig's, which
+        // passes --witness-defer on as production does) must stay silent
+        // about a flag it never passed.
         warn("--witness-defer has no effect with --catchup-commit-batch >= 2: the batched catch-up builds its "
              "witness before the reply, as the default path does");
     }
