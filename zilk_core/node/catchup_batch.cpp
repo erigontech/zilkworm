@@ -513,6 +513,29 @@ Result<void> CatchupBatch::flush_pending() {
     return {};
 }
 
+Result<void> CatchupBatch::flush_to_bound() {
+    if (!active() || never_commit()) return {};
+    {
+        std::lock_guard lk{mu_};
+        flush_due_ = true;
+    }
+    cv_.notify_all();
+    std::unique_lock lk{mu_};
+    // The predicate is the bound, not the queue: the flush thread notifies on
+    // every chunk it lands (commit_pending_), and bytes_ drops when a chunk
+    // leaves pending (the pop), so this returns after at most one chunk --
+    // whatever is still pending keeps draining beside the next block. The
+    // pause (test only) releases the wait: a held flush cannot answer a
+    // backpressure wait, and production never sets it.
+    cv_.wait(lk, [&] {
+        return stop_.load(std::memory_order_relaxed) || halted_.load(std::memory_order_relaxed) ||
+               paused_.load(std::memory_order_relaxed) || err_.has_value() ||
+               lim_.max_bytes == 0 || bytes_ < lim_.max_bytes;
+    });
+    if (err_) return std::unexpected(*err_);
+    return {};
+}
+
 void CatchupBatch::flush_run_() {
     lower_io_priority();
     using clock = std::chrono::steady_clock;
@@ -641,6 +664,9 @@ bool CatchupBatch::commit_pending_() {
             inflight_.clear();
             inflight_.reserve(n);
             for (const BlockWriteSet& ws : chunk) inflight_.push_back(ws.number);
+            // A bound waiter (flush_to_bound) reads bytes_ here: the pop is
+            // the moment the bound is back under what is pending.
+            cv_.notify_all();
         }
         const auto t0 = std::chrono::steady_clock::now();
         auto w = d_.db->begin_write();
@@ -658,6 +684,10 @@ bool CatchupBatch::commit_pending_() {
             std::lock_guard lk{mu_};
             if (chunk.back().number > committed_to_) committed_to_ = chunk.back().number;
             inflight_.clear();
+            // A landed chunk is a chunk's worth of backlog gone: a bound or
+            // cap waiter (flush_to_bound, and the block cap that waits on the
+            // landed count) wakes per chunk, not at the end of the drain.
+            cv_.notify_all();
         }
         const auto t_txn = std::chrono::steady_clock::now();
         const uint32_t ms = static_cast<uint32_t>(

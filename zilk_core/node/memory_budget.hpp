@@ -72,6 +72,15 @@ inline constexpr uint64_t kAutoMemFrac = 4;
 //! floor: 1% of the last 10 s stalled on memory is the kernel saying the
 //! machine is short right now.
 inline constexpr uint32_t kAutoMemPressure = 100;
+//! Hot samples in a row the PSI rule needs before the budget moves
+//! (MemoryBudget::bytes, which applies it): one hot sample is noise -- a page
+//! cache burst reads as pressure without being one. The pure rule
+//! (auto_mem_budget) floors at the first hot sample; the catch-up's reader
+//! waits for two, and then walks the bound down by halves rather than jumping
+//! from the ceiling to the floor in one step -- each step is a drain the
+//! catch-up can absorb, and a bound that cliffed would land the whole backlog
+//! at once.
+inline constexpr uint32_t kAutoMemPressureSamples = 2;
 //! Blocks between the auto mode's progress lines (block number, the overlay's
 //! accounted bytes, the budget, the machine's figures). One line per ~512
 //! blocks of catch-up: the measurement line, not per-block logging.
@@ -120,6 +129,9 @@ class MemoryBudget {
     bool pinned_{false};
     MemSample cached_sample_{};
     size_t cached_budget_{0};
+    //! Hot PSI samples in a row (kAutoMemPressureSamples before the budget
+    //! walks down); a cool sample resets it.
+    uint32_t psi_strikes_{0};
 };
 
 }  // namespace zilkworm::host

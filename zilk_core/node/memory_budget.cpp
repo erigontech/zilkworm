@@ -15,6 +15,8 @@
 #include <cstring>
 #include <utility>
 
+#include <algorithm>
+
 namespace zilkworm::host {
 
 namespace {
@@ -142,6 +144,10 @@ size_t auto_mem_budget(const MemSample& s) {
                 static_cast<int64_t>(kAutoMemReserve);
     // The kernel reports tasks stalled on memory: the machine is short right
     // now, whatever the static rule says -- land at the floor until it passes.
+    // This is the SAMPLE rule; the catch-up reads it through MemoryBudget,
+    // which adds the hysteresis (kAutoMemPressureSamples hot samples in a
+    // row, then a walk down by halves) -- one hot sample, or a flicker, does
+    // not move the bound there.
     if (s.psi_some10 >= kAutoMemPressure) b = static_cast<int64_t>(kAutoMemMin);
     if (b < static_cast<int64_t>(kAutoMemMin)) b = static_cast<int64_t>(kAutoMemMin);
     if (b > static_cast<int64_t>(kAutoMemMax)) b = static_cast<int64_t>(kAutoMemMax);
@@ -176,9 +182,24 @@ size_t MemoryBudget::bytes() {
     if (pinned_) return cached_budget_;
     const auto now = std::chrono::steady_clock::now();
     if (!have_budget_ || now - last_read_ >= period_) {
-        cached_sample_ = read_mem_sample(root_);
+        const MemSample s = read_mem_sample(root_);
+        cached_sample_ = s;
         have_sample_ = true;
-        cached_budget_ = auto_mem_budget(cached_sample_);
+        // The PSI rule with hysteresis (memory_budget.hpp): one hot sample
+        // moves nothing; two in a row do, and the bound then walks down by
+        // halves -- 32 GiB does not go to 256 MiB in one step, which would
+        // land the whole backlog on the flush thread at once. A cool sample
+        // resets the count and the static rule takes over again.
+        if (s.psi_some10 >= kAutoMemPressure) {
+            if (psi_strikes_ < kAutoMemPressureSamples) ++psi_strikes_;
+        } else {
+            psi_strikes_ = 0;
+        }
+        if (psi_strikes_ >= kAutoMemPressureSamples) {
+            cached_budget_ = std::max(kAutoMemMin, cached_budget_ / 2);
+        } else {
+            cached_budget_ = auto_mem_budget(s);
+        }
         have_budget_ = true;
         last_read_ = now;
     }

@@ -803,7 +803,17 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.internal = Error::kOverlayFull;
                 return out;
             }
-            if (auto r = sync(); !r) {
+            // The bound as backpressure (catchup_batch.hpp flush_to_bound):
+            // wait only until the overlay is under the bound, not for the
+            // whole backlog -- a full drain here was minutes of chunk commits
+            // on the engine thread with EngineApi::mu_ held, queueing every
+            // newPayload, forkchoice and SIGTERM behind it. The flush thread
+            // notifies per landed chunk; whatever is still pending keeps
+            // draining beside the next block. The failure abandons exactly
+            // as sync()'s would.
+            if (auto r = batch_.flush_to_bound(); !r) {
+                batch_.abandon_uncommitted();
+                refresh_head();
                 out.status = Outcome::Status::kInternalError;
                 out.internal = r.error();
                 return out;

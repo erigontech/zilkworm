@@ -257,6 +257,24 @@ class CatchupBatch final : public HostDb::Overlay {
     //! that move the head call.
     Result<void> flush_pending();
 
+    //! The byte bound as backpressure, not a full drain: arm the flush and
+    //! wait only until the overlay's accounted bytes are under the bound
+    //! again -- the flush thread notifies on every chunk it lands, and
+    //! nothing here waits for pending to be empty. A budget that falls below
+    //! what is pending (auto mode re-derives it at every block start) arms
+    //! the flush and lets the catch-up resume the moment the drain has
+    //! caught up with the bound: waiting for the whole backlog on the engine
+    //! thread held EngineApi::mu_ with it, and every newPayload, forkchoice
+    //! and SIGTERM queued behind minutes of chunk commits (the 114 s stall
+    //! of the review round). The flush thread goes on draining after the
+    //! wait -- a falling budget arms the flush, it does not size the wait.
+    //! The failure of a chunk while waiting is this call's error (the caller
+    //! abandons, as sync() does). No-commit mode: nothing, success (the
+    //! caller refuses at the bound instead). Engine thread, between blocks;
+    //! a test holding the flush (paused_) also holds this wait -- the engine
+    //! proceeds, since production never sets the pause.
+    Result<void> flush_to_bound();
+
     //! The error of the flush that failed, once, and the abandoning that goes
     //! with it: pending, the overlay maps and the staged witnesses of
     //! everything uncommitted are dropped here, on the calling thread. What
