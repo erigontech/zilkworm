@@ -20,6 +20,7 @@
 
 #include <zilk_core/core/common/bytes.hpp>
 #include <zilk_core/core/types/transaction.hpp>
+#include <zilk_core/core/types/y_parity_and_chain_id.hpp>
 
 namespace silkworm {
 
@@ -134,6 +135,55 @@ TEST_CASE("Transaction::set_data drops a sender the data it replaces signed", "[
     txn.set_sender(stamped);
     txn.set_data(silkworm::Bytes{kNew.begin(), kNew.end()});
     CHECK(txn.sender() == stamped);
+}
+#endif  // HOST_EXEC
+
+#ifdef HOST_EXEC
+// set_v() runs reset() on the fields it re-signed; reset() must clear the stamp with them. It used to
+// leave sender_stamped_ set, so the stamp survived a signature the stamped sender never went with: a
+// sender() in between recovered from the new fields (a recovery, not the caller's stamp), and the next
+// set_data -- whose whole job is to drop a sender the data it replaces signed -- kept it.
+TEST_CASE("Transaction::set_data drops a sender a recovery after set_v left", "[transaction]") {
+    std::mt19937_64 rng{11};
+    Transaction txn;
+    txn.type = TransactionType::kLegacy;
+    txn.nonce = 3;
+    txn.max_fee_per_gas = 7;
+    txn.gas_limit = 21000;
+    txn.to = evmc::address{static_cast<uint64_t>(0x2002)};
+    txn.value = 5;
+    txn.chain_id = 1;
+    txn.odd_y_parity = false;
+    txn.r = random_point_x(rng);
+    txn.s = random_uint256(rng) % Curve::ORDER;
+    static const std::array<uint8_t, 4> kNew{0xfe, 0xEd, 0xfa, 0xce};
+
+    // The stamp, as the pool's would be, and set_v re-signing (the parity flips: v is read anew).
+    const auto stamped{0x00000000000000000000000000000000000000ee_address};
+    txn.set_sender(stamped);
+    REQUIRE(txn.sender() == stamped);
+    txn.set_v(silkworm::y_parity_and_chain_id_to_v(true, txn.chain_id));
+    // sender() recovers from the fields set_v left: a recovery, whose stamp is now gone.
+    const auto recovered_after_v{txn.sender()};
+    (void)recovered_after_v;
+    // The recovered sender does not go with the data set_data puts in: it must be dropped, and sender()
+    // must answer what the new data's signing payload recovers to -- what a fresh transaction with the
+    // same fields recovers to. The bug kept the recovery (the stamp was still on), and sender() answered
+    // it instead.
+    txn.set_data(silkworm::Bytes{kNew.begin(), kNew.end()});
+    Transaction fresh;
+    fresh.type = txn.type;
+    fresh.nonce = txn.nonce;
+    fresh.max_fee_per_gas = txn.max_fee_per_gas;
+    fresh.gas_limit = txn.gas_limit;
+    fresh.to = txn.to;
+    fresh.value = txn.value;
+    fresh.chain_id = txn.chain_id;
+    fresh.odd_y_parity = txn.odd_y_parity;
+    fresh.r = txn.r;
+    fresh.s = txn.s;
+    fresh.data = ByteView{kNew.data(), kNew.size()};
+    CHECK(txn.sender() == fresh.sender());
 }
 #endif  // HOST_EXEC
 
