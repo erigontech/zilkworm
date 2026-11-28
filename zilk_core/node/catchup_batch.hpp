@@ -126,6 +126,15 @@ struct SvEq {
 //! how long a flush holds the database and how far back a crash lands.
 inline constexpr uint64_t kBatchChunkBlocks = 64;
 
+//! Auto mode's block cap (--catchup-commit-batch auto): the memory bound is
+//! the real limit; this only bounds how far the batch may run ahead of the
+//! database when memory never binds -- a crash replays at most this many
+//! blocks, and a batched head that far above the database stays within the
+//! store's undo/witness reach. The chunk (one transaction) stays 64 blocks:
+//! the cap shapes when the flush thread starts, the chunks shape each
+//! transaction.
+inline constexpr uint32_t kAutoBatchBlocks = 1024;
+
 class CatchupBatch final : public HostDb::Overlay {
   public:
     //! What the flush needs from the pipeline. `after_commit` is the same
