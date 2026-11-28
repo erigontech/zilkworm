@@ -661,7 +661,7 @@ bool CatchupBatch::commit_pending_() {
                                        std::chrono::duration_cast<std::chrono::microseconds>(b - a).count()),
                                    UINT32_MAX));
         };
-        const LandedPhases phases{us_of(t0, t_begin_write), us_of(t_begin_write, t_block), us_of(t_block, t_txn),
+        LandedPhases phases{us_of(t0, t_begin_write), us_of(t_begin_write, t_block), us_of(t_block, t_txn),
                                   us_of(t_txn, t_after)};
         // The chunk's steady point, from the transaction the same way the
         // per-block commit_now reports it (zero when this chunk's commit made

@@ -2029,7 +2029,7 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
     // One block toward the next steady point (Options::sync_every, the sync
     // in Txn::commit). Past the refusal above: a block that counts and then
     // fails to land only makes the next sync one block early, which is safe.
-    db_->blocks_since_sync_.fetch_add(1, std::memory_order_relaxed);
+    blocks_since_sync_.fetch_add(1, std::memory_order_relaxed);
 
     for (const auto& [addr, row] : s.accounts) {
         if (row) {
