@@ -2332,8 +2332,12 @@ std::string EngineApi::handle(std::string_view body) {
             // null when the CL does not provide custody services, else a 16-byte
             // bitarray over the blob cell indices. A validating node adopts no
             // custody set (it samples nothing), but a malformed one is a bad
-            // request before any fork-choice question is asked.
-            if (params.size() >= 3 && !params[2].is_null()) {
+            // request before any fork-choice question is asked. The parameter is
+            // V4's shape and V4's alone: an earlier forkchoiceUpdated takes only
+            // the two parameters its own structure defines, and a third element
+            // of its array is not this method's business -- the versions before
+            // it have always ignored what they do not read.
+            if (m == "engine_forkchoiceUpdatedV4" && params.size() >= 3 && !params[2].is_null()) {
                 auto c = params[2].is_string() ? hex_data(params[2]) : std::nullopt;
                 if (!c || c->size() != 16) return rpc_error(id, -32602, "invalid params");
             }

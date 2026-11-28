@@ -522,6 +522,40 @@ TEST_CASE("engine_forkchoiceUpdatedV4 takes Amsterdam's custodyColumns", "[node]
 // a third element of the array is not their business (a custodyColumns-shaped
 // value in it is not examined, as 39e19f79 did not examine it either).
 
+TEST_CASE("engine_forkchoiceUpdated V1-V3 ignore a third parameter", "[node][engine]") {
+    Fixture f;
+    const json state = json::array({json{{"headBlockHash", "0x" + std::string(64, '0')},
+                                         {"safeBlockHash", "0x" + std::string(64, '0')},
+                                         {"finalizedBlockHash", "0x" + std::string(64, '0')}}});
+    // A third element the V4 rules would reject (a number; a one-byte string)
+    // is ignored by the earlier versions, and the answer is what the two
+    // parameters earn on their own: the zero head is named, so VALID; payload
+    // attributes are a build request, so -38004.
+    CHECK(f.call("engine_forkchoiceUpdatedV1", json::array({state[0], nullptr, 5}))
+              .contains("result"));
+    CHECK(f.call("engine_forkchoiceUpdatedV1",
+                 json::array({state[0], nullptr, "0x00"}))
+              .contains("result"));
+    CHECK(f.call("engine_forkchoiceUpdatedV3", json::array({state[0], nullptr, 5}))
+              .contains("result"));
+    CHECK(f.call("engine_forkchoiceUpdatedV3", json::array({state[0], nullptr, "0x00"}))
+              .contains("result"));
+    CHECK(f.call("engine_forkchoiceUpdatedV2",
+                 json::array({state[0], nullptr, "0x" + std::string(32, '0')}))
+              .contains("result"));
+    // With attributes the answer is the build refusal, custodyColumns-shaped or
+    // not: the parameter never reached the question.
+    CHECK(f.call("engine_forkchoiceUpdatedV3",
+                 json::array({state[0], json{{"timestamp", "0x64"}}, "0x00"}))["error"]["code"] ==
+          -38004);
+    // On V4 the same third elements are the parameter and are judged: a
+    // one-byte string and a number are invalid params there.
+    CHECK(f.call("engine_forkchoiceUpdatedV4", json::array({state[0], nullptr, "0x00"}))["error"]
+              ["code"] == -32602);
+    CHECK(f.call("engine_forkchoiceUpdatedV4", json::array({state[0], nullptr, 5}))["error"]["code"] ==
+          -32602);
+}
+
 // The capabilities list is the contract with the CL: exactly the methods this
 // node serves, no more and no fewer (a missing method makes the CL fall back
 // to a version it should not need; an extra one is a promise not kept).
