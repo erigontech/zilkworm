@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -338,7 +339,50 @@ Result<void> HostDb::Txn::commit() {
         db_->extent_seq_.store(seq, std::memory_order_relaxed);
         pending_extent_.clear();
         pending_extent_index_.clear();
-        if (++db_->extent_applies_ >= db_->opts_.extent_checkpoint_every) {
+        const bool checkpoint_due =
+            ++db_->extent_applies_ >= db_->opts_.extent_checkpoint_every;
+        // The order of the two stores' durable points is the crash design
+        // (recipe §6.4, F11): the region's checkpoint truncates its log, so
+        // everything it kept must be durable in mdbx FIRST. This commit's
+        // meta names extent_seq == seq; a steady point made here puts mdbx's
+        // durable tag past the batch the region is about to fix in place,
+        // and recovery can then redo or undo every record the region holds.
+        // Without it (MDBX_SAFE_NOSYNC commits are weak) a power loss could
+        // reopen mdbx at a tag OLDER than the region's checkpoint, and the
+        // region would hold batches it can no longer undo.
+        //
+        // The same sync is the periodic steady point of the durability
+        // contract (recipe §6.2, Options::sync_every): every N committed
+        // blocks, on the committing thread, after the commit. In batched
+        // catch-up the flush's chunk is one transaction carrying up to
+        // kBatchChunkBlocks blocks, so the same check lands a steady point
+        // every N landed blocks there too.
+        const bool sync_due = checkpoint_due ||
+            (db_->opts_.sync_every != 0 &&
+             db_->blocks_since_sync_.load(std::memory_order_relaxed) >= db_->opts_.sync_every);
+        if (sync_due) {
+            const auto t_sync = std::chrono::steady_clock::now();
+            // force=true: under MDBX_SAFE_NOSYNC mdbx would otherwise sync
+            // only at its own thresholds; the steady point must be now.
+            const int src = mdbx_env_sync_ex(db_->env_, /*force=*/true, /*nonblock=*/false);
+            sync_us_ = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                 std::chrono::steady_clock::now() - t_sync)
+                                                 .count());
+            if (src == MDBX_SUCCESS || src == MDBX_RESULT_TRUE) {
+                ++syncs_;
+                db_->blocks_since_sync_.store(0, std::memory_order_relaxed);
+            } else {
+                // The disk refused the flush. The commit itself landed (the
+                // transaction is weakly durable), so the caller keeps its
+                // success; leave both counters armed and let the next commit
+                // retry the sync. The checkpoint below must not truncate the
+                // region's log past a steady point that never happened.
+                sys_println(std::string{"{\"mdbx_sync_failed\":{\"rc\":"} + std::to_string(src) +
+                            ",\"us\":" + std::to_string(sync_us_) + "}}");
+            }
+        }
+        // checkpoint_due implies sync_due, so a skipped sync skips its checkpoint.
+        if (checkpoint_due && syncs_ != 0) {
             db_->extent_applies_ = 0;
             if (auto x = db_->region_->checkpoint(); !x) return x;
         }
@@ -438,8 +482,15 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
 
 HostDb::~HostDb() {
     // A clean close leaves the region at a checkpoint, so a read-only open
-    // (which cannot recover a log) finds nothing pending.
-    if (region_ != nullptr && !opts_.read_only && !never_commit()) (void)region_->checkpoint();
+    // (which cannot recover a log) finds nothing pending. The checkpoint
+    // truncates the region's log, so mdbx must be durable through the newest
+    // transaction first (same invariant as the mid-run checkpoint in
+    // Txn::commit): the crash window between the two would otherwise leave
+    // the region past what recovery can redo or undo.
+    if (region_ != nullptr && !opts_.read_only && !never_commit() && env_ != nullptr) {
+        (void)mdbx_env_sync(env_);
+        (void)region_->checkpoint();
+    }
     region_.reset();
     if (env_ != nullptr) {
         mdbx_env_sync(env_);
@@ -1975,6 +2026,10 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
     if (before.head != 0 || before.head_hash != evmc::bytes32{}) {
         if (s.number != before.head + 1) return std::unexpected(Error::kBadPayload);
     }
+    // One block toward the next steady point (Options::sync_every, the sync
+    // in Txn::commit). Past the refusal above: a block that counts and then
+    // fails to land only makes the next sync one block early, which is safe.
+    db_->blocks_since_sync_.fetch_add(1, std::memory_order_relaxed);
 
     for (const auto& [addr, row] : s.accounts) {
         if (row) {

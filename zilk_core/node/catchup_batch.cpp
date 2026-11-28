@@ -663,6 +663,11 @@ bool CatchupBatch::commit_pending_() {
         };
         const LandedPhases phases{us_of(t0, t_begin_write), us_of(t_begin_write, t_block), us_of(t_block, t_txn),
                                   us_of(t_txn, t_after)};
+        // The chunk's steady point, from the transaction the same way the
+        // per-block commit_now reports it (zero when this chunk's commit made
+        // none -- a chunk smaller than what is still owed to sync_every).
+        phases.syncs = w->syncs();
+        phases.sync_us = w->sync_us();
         if (d_.on_landed) d_.on_landed(landed_now, ms, phases);
         chunk.clear();  // the write sets free on this thread, not the engine's
     }

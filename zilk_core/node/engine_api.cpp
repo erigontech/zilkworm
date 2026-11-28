@@ -539,7 +539,11 @@ std::string commit_parts_json(const BlockPipeline::Outcome& out) {
         j += std::to_string(v);
     };
     // The six of the commit itself, in the order commit_now walks them, then the two of the witness
-    // that follows it (Outcome::Micros).
+    // that follows it (Outcome::Micros). The steady point that commit made
+    // (Options::sync_every, F11's pre-checkpoint sync) is NOT a part: the
+    // parts order is a documented contract (docs/host-exec/valid-line.md),
+    // and a sync rides a commit that would otherwise look the same.
+    // steady_sync_json prints it at the line's top level, only when it ran.
     put("begin_write", u.commit_begin_write);
     put("block", u.commit_block);
     put("txn", u.commit_txn);
@@ -549,6 +553,14 @@ std::string commit_parts_json(const BlockPipeline::Outcome& out) {
     put("persist", u.commit_persist);
     put("flush", u.commit_flush);
     return j;
+}
+
+//! The steady point of the commit behind this block, only when it ran one:
+//! the line of a commit without a sync stays byte-identical to what it was.
+std::string steady_sync_json(const BlockPipeline::Outcome& out) {
+    if (out.us.commit_syncs == 0) return {};
+    return ",\"commit_syncs\":" + std::to_string(out.us.commit_syncs) +
+           ",\"commit_sync_us\":" + std::to_string(out.us.commit_sync_us);
 }
 
 std::string io_stall_json(const BlockPipeline::Outcome& out) {
@@ -2237,7 +2249,11 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"fold\":" + std::to_string(out.majflt.fold) +
                                 ",\"witness\":" + std::to_string(out.majflt.witness) +
                                 ",\"rest\":" + std::to_string(out.majflt.rest()) +
-                                ",\"engine\":" + std::to_string(out.majflt.engine) + "}}");
+                                ",\"engine\":" + std::to_string(out.majflt.engine) + "}" +
+                                // The steady point that the commit behind this block made
+                                // (Options::sync_every), only when it ran one (steady_sync_json);
+                                // then the line object's own close.
+                                steady_sync_json(out) + "}");
                     return rpc_ok(id, payload_status("VALID", claimed));
                 }
                 case BlockPipeline::Outcome::Status::kInvalid:

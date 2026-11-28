@@ -42,6 +42,12 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
     }
     if (auto r = w->commit(); !r) return std::unexpected(r.error());
     const auto t_txn = clock::now();
+    // The steady point this commit made (Options::sync_every, or F11's
+    // pre-checkpoint sync), for the next block's line; zeros when it made
+    // none. Read from the transaction while it still lives: no other commit
+    // can land between this line and the report below.
+    last_commit_phases_.syncs.store(w->syncs(), std::memory_order_relaxed);
+    last_commit_phases_.sync_us.store(w->sync_us(), std::memory_order_relaxed);
     // The database holds this block now, and only now may the shared node cache and
     // the flat cache follow it. A failed commit returned above and leaves them tagged
     // with the parent head, which is still what the database holds.
@@ -87,6 +93,8 @@ void BlockPipeline::read_commit_phases(Outcome::Micros& us) const noexcept {
     us.commit_after = last_commit_phases_.after.load(std::memory_order_relaxed);
     us.commit_persist = last_commit_phases_.persist.load(std::memory_order_relaxed);
     us.commit_flush = last_commit_phases_.flush.load(std::memory_order_relaxed);
+    us.commit_syncs = last_commit_phases_.syncs.load(std::memory_order_relaxed);
+    us.commit_sync_us = last_commit_phases_.sync_us.load(std::memory_order_relaxed);
     us.wit_defer_mode = last_wit_defer_.mode.load(std::memory_order_relaxed);
     us.wit_defer_us = last_wit_defer_.us.load(std::memory_order_relaxed);
     us.wit_defer_bytes = last_wit_defer_.bytes.load(std::memory_order_relaxed);

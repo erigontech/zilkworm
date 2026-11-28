@@ -142,6 +142,12 @@ class CatchupBatch final : public HostDb::Overlay {
     //! 0: in batch mode they are applied per block on the engine thread.
     struct LandedPhases {
         uint32_t begin_write{0}, block{0}, txn{0}, after{0};
+        //! The steady point the chunk's commit made (Options::sync_every, the
+        //! sync in HostDb::Txn::commit), when it made one: syncs 0 or 1,
+        //! sync_us what it took. A chunk of kBatchChunkBlocks blocks carries
+        //! one transaction, so with the default sync_every == chunk size
+        //! every chunk lands one.
+        uint32_t syncs{0}, sync_us{0};
     };
     struct Deps {
         HostDb* db{nullptr};

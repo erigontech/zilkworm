@@ -56,7 +56,13 @@ class HostDb {
         //! allocator's scan starts from the newest garbage-collection records
         //! and, with rp_augment_limit, never reaches an old damaged one.
         bool lifo_reclaim{false};
-        uint32_t sync_every{64};   // blocks between explicit mdbx_env_sync
+        //! A steady point (mdbx_env_sync, recipe §6.2) every this many
+        //! committed blocks: after a power loss the store opens consistent at
+        //! a head at most N behind the last block replied VALID, and catches
+        //! up from the consensus client. 0 = today's behaviour (no periodic
+        //! sync; under MDBX_SAFE_NOSYNC the only steady points are file
+        //! growth and close, so a loss can go back thousands of commits).
+        uint32_t sync_every{64};
         uint32_t retention{512};   // blocks of undo + witness + headers + GC delay
         bool read_ahead{false};    // on only for unit 09's full scans
         bool read_only{false};
@@ -163,6 +169,14 @@ class HostDb {
         Result<void> commit();
         void abort() noexcept;
 
+        //! What this transaction's commit did about the steady point
+        //! (Options::sync_every, F11's pre-checkpoint sync): the number of
+        //! mdbx_env_sync calls it ran (0 or 1) and what they took. Both are
+        //! zero for a read-only transaction and for a commit that synced
+        //! nothing; the VALID line prints them only when syncs != 0.
+        uint32_t syncs() const noexcept { return syncs_; }
+        uint32_t sync_us() const noexcept { return sync_us_; }
+
         bool read_only() const noexcept { return read_only_; }
         MDBX_txn* raw() const noexcept { return txn_; }
         explicit operator bool() const noexcept { return txn_ != nullptr; }
@@ -230,6 +244,9 @@ class HostDb {
         //! the same transaction see them first.
         std::vector<ExtentRegion::Put> pending_extent_;
         std::unordered_map<std::string, size_t> pending_extent_index_;
+        //! The steady-sync report of the last commit on this object
+        //! (syncs()/sync_us()); zero until one ran.
+        uint32_t syncs_{0}, sync_us_{0};
         mutable std::vector<std::unique_ptr<uint8_t[]>> arena_;
         mutable size_t arena_cap_{0};         //!< capacity of arena_.back()
         mutable size_t arena_used_{0};        //!< bytes used in arena_.back()
@@ -705,6 +722,15 @@ class HostDb {
     uint8_t extent_k_{0};
     std::atomic<uint64_t> extent_seq_{0};
     uint32_t extent_applies_{0};  //!< since the last checkpoint
+    //! Blocks committed (commit_block calls) since the last steady sync. The
+    //! durability contract of recipe §6.2: with Options::sync_every = N, a
+    //! commit that carries the Nth block since the last sync makes mdbx
+    //! durable before returning, so a power loss costs at most N blocks
+    //! behind the last one replied VALID. Bumped on the committing thread
+    //! under the write transaction, drained by the sync in Txn::commit --
+    //! serialized by mdbx's single-writer rule, so a relaxed atomic is all
+    //! the hand-over needs.
+    std::atomic<uint32_t> blocks_since_sync_{0};
     Result<void> extent_put_(Txn&, std::span<const uint8_t> path, ByteView row);
     std::optional<ByteView> extent_get_(const Txn&, std::span<const uint8_t> path) const;
     //! pending (write txn) -> cache -> table.

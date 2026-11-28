@@ -161,6 +161,22 @@ any figure -- it spends its time in the next block's `commit_wait`.
 | `commit_persist` | witness_store_->persist: the block's witness appended to the active segment, whose sync_file_range asks for WAIT_AFTER -- so this is the drive's time, and not a copy's |
 | `commit_flush` | witness_store_->flush, the whole resident set dumped at once. Always 0 as the node runs: the incremental log the pipeline builds never reports a dump due, so only a store in dump mode (witness_store.hpp) ever spends time here |
 
+### The steady point (top level, when it ran)
+
+`commit_syncs` and `commit_sync_us` are top-level members, not `parts`: the
+parts order is the contract above, and a sync rides a commit that would
+otherwise look like any other. Both are printed only when the commit behind
+this block made a steady point (`mdbx_env_sync`, `--mdbx-sync-every` N or
+the extent checkpoint's own durability sync, host_db.cpp `Txn::commit`);
+absent otherwise, so a run without syncs logs exactly the lines it always
+did. In batched catch-up the chunk's transaction carries the figures the
+same way (LandedPhases::syncs/sync_us).
+
+| member | meaning |
+| --- | --- |
+| `commit_syncs` | how many steady points that commit made (0 or 1) |
+| `commit_sync_us` | what the sync took (an fdatasync of the store's dirty pages, on the committing thread) |
+
 ### The speculative pass
 
 `spec_setup`, `launch` and `spec_wait` are pieces of `prewarm`. The pass's

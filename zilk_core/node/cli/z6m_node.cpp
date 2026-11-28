@@ -656,6 +656,10 @@ void usage() {
         "  --mdbx-lifo            reclaim newest-freed pages first (MDBX_LIFORECLAIM);\n"
         "                         with a small augment limit this skirts a damaged\n"
         "                         GC record, but leaks space on a healthy file\n"
+        "  --mdbx-sync-every <n>  a steady point (mdbx_env_sync) every n committed\n"
+        "                         blocks, so a power loss costs at most n blocks\n"
+        "                         behind the last one replied VALID (default 64;\n"
+        "                         0 = no periodic sync)\n"
         "  --no-bal               do not record the block access list (unit 19 §19.3;\n"
         "                         default on: one list per block in the `bal` table)\n"
         "  --no-txpool            do not keep a pending-transaction pool (default on;\n"
@@ -817,6 +821,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // limit (1/3 of the database), file growth 0.13 GB over 30 blocks.
     size_t mdbx_augment_limit = 1u << 20;
     bool mdbx_lifo = false;
+    // A steady point every this many committed blocks (HostDb::Options::sync_every,
+    // recipe §6.2): a power loss costs at most this many blocks behind the last
+    // one replied VALID. 0 = no periodic sync (today's behaviour without the flag).
+    uint32_t mdbx_sync_every = 64;
     bool sync_commit = false;
     bool coalesce_meter = false;
     bool sender_batch_hash = false;  // --sender-batch-hash: unmeasured at block level, off by default
@@ -986,6 +994,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--mdbx-augment-limit") { if (!num("--mdbx-augment-limit", mdbx_augment_limit, 0, kAnyValue)) return 2; }
         else if (a == "--mdbx-fifo") mdbx_lifo = false;
         else if (a == "--mdbx-lifo") mdbx_lifo = true;
+        else if (a == "--mdbx-sync-every") { if (!num("--mdbx-sync-every", mdbx_sync_every, 0, kAnyValue)) return 2; }
         else if (a == "--prewarm-threads") { if (!num("--prewarm-threads", prewarm_threads, 0, kMaxThreads)) return 2; }
         else if (a == "--prefetch-skip-warmed") {
             const std::string v = next("--prefetch-skip-warmed");
@@ -1448,6 +1457,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (catchup_commit_batch >= 2) dbo.dirty_pages_limit = 4u << 20;
     dbo.rp_augment_limit = mdbx_augment_limit;
     dbo.lifo_reclaim = mdbx_lifo;
+    dbo.sync_every = mdbx_sync_every;
     auto db = HostDb::open(db_path, dbo);
     if (!db) {
         std::fprintf(stderr, "cannot open %s\n", db_path.c_str());

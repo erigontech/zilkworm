@@ -389,6 +389,8 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
             last_commit_phases_.shared.store(0, std::memory_order_relaxed);
             last_commit_phases_.flat.store(0, std::memory_order_relaxed);
             last_commit_phases_.after.store(phases.after, std::memory_order_relaxed);
+            last_commit_phases_.syncs.store(phases.syncs, std::memory_order_relaxed);
+            last_commit_phases_.sync_us.store(phases.sync_us, std::memory_order_relaxed);
             last_commit_at_ms_.store(std::chrono::duration_cast<std::chrono::milliseconds>(
                                          std::chrono::steady_clock::now().time_since_epoch()).count());
             {
