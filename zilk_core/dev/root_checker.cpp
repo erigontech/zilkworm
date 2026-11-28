@@ -241,9 +241,10 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     // (the port review's follow-up). That cannot reach a block the node executes: post-Cancun (EIP-6780)
     // selfdestruct deletes only an account the transaction created, whose pre-storage is empty and whose
     // absence P5 claims as the guest does (the deleted branch below), and a creation wiping storage needs a
-    // pre-existing account with a non-empty root, which EIP-684 (2016) and EIP-7610 (Prague) turn into
-    // collisions -- pre-Cancun blocks alone, which a node whose store starts at a snapshot import height
-    // never runs.
+    // pre-existing account with a non-empty root, which EIP-684 and EIP-7610 turn into collisions -- EIP-684
+    // (Final, 2023, retroactive) for code or a nonce left, EIP-7610 (Last Call as of 2026-11, retroactive;
+    // no fork has included it) for storage left -- pre-Cancun blocks alone, which a node whose store starts
+    // at a snapshot import height never runs.
     for (const auto& wiped : direct_state.wiped_storage()) {
         if (!wiped_storage_bound(wiped, absent_reads, storage_trie, storage_spill, absent_order, absent_keys))
             [[unlikely]] {
