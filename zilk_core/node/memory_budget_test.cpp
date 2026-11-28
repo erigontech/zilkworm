@@ -143,13 +143,16 @@ TEST_CASE("auto memory budget: the readers (meminfo, status, the cgroup limit, P
                "9223372036854771712\n");
         CHECK(fs.read().total == 197301880ull * 1024);
     }
-    // PSI missing (old kernel, psi=0): 0, no pressure reaction.
+    // PSI missing (old kernel, psi=0): 0, no pressure reaction. The static
+    // rule on this machine is 46.7 GB, above the 32 GiB ceiling: the clamp
+    // holds (the ceiling binds before the quarter mark does on a 188 GB box
+    // with a small process).
     {
         FakeSys fs{"nopsi"};
         fs.put("proc/meminfo", "MemTotal:       197301880 kB\n");
         fs.put("proc/self/status", "VmRSS:\t  2760396 kB\nRssAnon:\t  1640396 kB\n");
         CHECK(fs.read().psi_some10 == 0);
-        CHECK(auto_mem_budget(fs.read()) == (197301880ull * 1024) / 4 - (1640396ull * 1024) - kAutoMemReserve);
+        CHECK(auto_mem_budget(fs.read()) == kAutoMemMax);
     }
     // No RssAnon (very old kernel): VmRSS stands in.
     {
@@ -186,11 +189,13 @@ TEST_CASE("auto memory budget: the catch-up's reads are rate-limited", "[node][c
     std::this_thread::sleep_for(std::chrono::milliseconds{70});
     CHECK(mb.bytes() == (40000000ull * 1024) / 4 - (6000000ull * 1024) - kAutoMemReserve);
     // The pinned form (tests): the sample stands, whatever the files say.
+    // 8 GiB / 4 - 1 GiB - 2 GiB is below the floor: the floor holds (the raw
+    // arithmetic is negative; a size_t expectation would wrap).
     MemSample pinned{};
     pinned.total = 8ull << 30;
     pinned.rss = 1ull << 30;
     mb.set_sample_for_test(pinned);
-    CHECK(mb.bytes() == (8ull << 30) / 4 - (1ull << 30) - kAutoMemReserve);
+    CHECK(mb.bytes() == kAutoMemMin);
     std::this_thread::sleep_for(std::chrono::milliseconds{70});
-    CHECK(mb.bytes() == (8ull << 30) / 4 - (1ull << 30) - kAutoMemReserve);
+    CHECK(mb.bytes() == kAutoMemMin);
 }
