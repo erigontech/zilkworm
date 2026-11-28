@@ -188,3 +188,89 @@ TEST_CASE("GridMPT<true, DirectState> rejects a witness leaf without a value", "
     const ByteView empty{kZeroRlp, 0};
     CHECK(walk(pre, {{a1, empty, {}}, {a2, empty, {}}, {k4, {}, value(4)}}, /*valid=*/false) == bytes32{});
 }
+
+// A fold whose updates change no node -- a read-only proof of a slot's pre-value, or a claim of absence
+// walked -- used to put its unchanged root row again: an identical rewrite of the row the store already
+// holds (an undo record for a write that changes nothing), and with the hash-node table on one node_link
+// more than anything ever unlinks, a refcount that drifted up one such fold at a time. The sink-path root
+// now takes the shortcut the no-sink paths always took, and a fold that does change the root still puts it.
+TEST_CASE("GridMPT<true, DirectState> an unchanged root is not put again", "[trie][gridmpt]") {
+    const bytes32 k1 = key_from_hex("6d6c288fd01ac4893bdbcdc3b9717bba13a845056ba772398a7eaae0fffa47d9");
+    const bytes32 k2 = key_from_hex("895ee3e68994cc766f08bfa57440dc818ebc401ba875058cc9e979ef89f132f1");
+    const bytes32 k3 = key_with_nibbles({3, 7}, 5);
+    const bytes32 a1 = key_with_nibbles({9, 0}, 6);  // a key the trie does not have
+    const Bytes32Map pre{{k1, value(1)}, {k2, value(2)}, {k3, value(3)}};
+    Bytes32Map nodes;
+    const bytes32 pre_root = hashbuilder_root(pre, &nodes);
+    std::vector<uint8_t> prestate = DirectState::build_blob_from_accounts({}, /*block_hashes=*/{}, /*code_store=*/{});
+    std::vector<uint8_t> nodestore = build_node_store(nodes);
+    DirectState direct{std::span<uint8_t>{prestate}, std::span<uint8_t>{nodestore}};
+
+    struct PutSink final : NodeSink {
+        std::vector<std::string> paths;
+        void put(const evmc::bytes32&, std::span<const uint8_t> path, const evmc::bytes32&,
+                 ByteView) override {
+            paths.emplace_back(path.begin(), path.end());
+        }
+        void unlink(const evmc::bytes32&) override {}
+    } sink;
+
+    // The values the updates' ext_initial views point into: alive for every walk below.
+    const Bytes v1 = pre.at(k1);
+    const Bytes v9 = value(9);
+
+    // A claim of absence: the update's initial value is the zero RLP and it carries no current.
+    std::vector<TrieNodeFlat> flat;  // must never reallocate: GridMPT keeps views into TrieNodeFlat::buf
+    const ByteView zero{kZeroRlp, 1};
+    {
+        auto& node = flat.emplace_back(a1);
+        node.ext_initial = zero;
+    }
+    GridMPT<true, DirectState> trie{direct, pre_root};
+    trie.set_node_sink(&sink);
+    const bytes32 got = trie.calc_root_from_updates({flat.data(), flat.size()});
+    CHECK(trie.missing_count() == 0);
+    CHECK_FALSE(trie.failed());
+    CHECK(got == pre_root);
+    INFO("puts: " << sink.paths.size());
+    CHECK(sink.paths.empty());
+
+    // A read-only proof of a slot's pre-value: the same, with an update whose current is empty and whose
+    // initial is the value the trie holds.
+    sink.paths.clear();
+    direct.reset_for_block();
+    flat.clear();
+    {
+        auto& node = flat.emplace_back(k1);
+        node.ext_initial = ByteView{v1.data(), v1.size()};
+    }
+    GridMPT<true, DirectState> trie2{direct, pre_root};
+    trie2.set_node_sink(&sink);
+    CHECK(trie2.calc_root_from_updates({flat.data(), flat.size()}) == pre_root);
+    CHECK(trie2.missing_count() == 0);
+    CHECK_FALSE(trie2.failed());
+    CHECK(sink.paths.empty());
+
+    // A fold that changes the root puts its row, once, at the empty path.
+    sink.paths.clear();
+    direct.reset_for_block();
+    flat.clear();
+    {
+        auto& node = flat.emplace_back(k1);
+        node.ext_initial = ByteView{v1.data(), v1.size()};
+        node.current_off = 40;
+        node.current_len = static_cast<uint8_t>(v9.size());
+        std::memcpy(node.buf + 40, v9.data(), v9.size());
+    }
+    GridMPT<true, DirectState> trie3{direct, pre_root};
+    trie3.set_node_sink(&sink);
+    Bytes32Map post = pre;
+    post[k1] = v9;
+    CHECK(trie3.calc_root_from_updates({flat.data(), flat.size()}) == hashbuilder_root(post, nullptr));
+    CHECK(trie3.missing_count() == 0);
+    CHECK_FALSE(trie3.failed());
+    // The changed leaf's row and the root's row at the empty path.
+    REQUIRE(sink.paths.size() == 2);
+    REQUIRE(std::count_if(sink.paths.begin(), sink.paths.end(),
+                          [](const std::string& p) { return p.empty(); }) == 1);
+}

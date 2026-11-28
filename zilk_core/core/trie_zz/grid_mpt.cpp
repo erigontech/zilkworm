@@ -569,6 +569,15 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
         // A failed walk puts no root row and reports no root, as the gate the code these host paths came from
         // had (its callers check failed() as well).
         if (failed_) [[unlikely]] return {};
+        // An unchanged root is the row the store already holds, the one its account leaf binds. A fold that
+        // changed no node -- a read-only proof of a slot's pre-value, or a claim of absence walked -- must not
+        // put it again: that rewrote an identical row (an undo record for a write that changes nothing) and,
+        // with the hash-node table on (the default), linked one more reference to the node than anything will
+        // ever unlink -- a refcount that drifted up one such fold at a time. The reads the walk made have
+        // already gone to the witness recorder. The same shortcut the no-sink paths below take.
+        if (root_unfolded_ && !grid_[0].modified) {
+            return prev_root_;
+        }
         const auto encoded = encode_line(grid_[0]);
         const bytes32 root = keccak_bytes(encoded);
         if (encoded.size() >= 32) {
