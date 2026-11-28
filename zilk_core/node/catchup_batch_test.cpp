@@ -22,6 +22,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -29,7 +30,9 @@
 #include <fstream>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <zilk_core/node/block_pipeline.hpp>
@@ -917,6 +920,49 @@ TEST_CASE("cl-catchup-commit batch: the memory bound lands what is pending and t
         const auto row = n.db->get_account(*n.db->begin_read_overlay(), s.address);
         REQUIRE(row.has_value());  // funded by block 2, on the overlay
     }
+}
+
+
+TEST_CASE("cl-catchup-commit batch: the flush thread lands chunks while the catch-up runs",
+          "[node][catchup][batch][bgflush]") {
+    // The block-count trigger alone (no mem bound): blocks 8, 16, 24 of a
+    // 30-block chain each arm the flush thread. The engine thread must not be
+    // able to swallow the trigger: take_error() at the next block's start once
+    // cleared flush_due_ before the flush thread's wait ever saw it, and then
+    // nothing landed until the run's end -- the whole catch-up rode the
+    // overlay (seen on the bench: one drain, at shutdown, of every block).
+    // What must hold here: past two triggers, what is pending is under the
+    // chunk size, and the chunks are IN THE DATABASE, not dropped.
+    const auto chain = withdrawal_chain(30, 8);
+    Rig r{"bgflush", 512, false, 0, false, /*catchup_commit_batch=*/8};
+    for (size_t i = 0; i < 20; ++i) {
+        const auto o = r.engine->execute_locked(silkworm::Block{chain[i]}, true);
+        INFO("batched " << chain[i].header.number << " -> " << static_cast<int>(o.status));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+    }
+    // The flush is asynchronous: wait it out, then the trigger's chunks must
+    // have landed. A dead trigger leaves every block pending forever.
+    bool landed = false;
+    for (int i = 0; i < 200 && !landed; ++i) {  // ~2 s
+        if (r.pipe->batch_pending_blocks() < 8) landed = true;
+        else std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    CHECK(landed);
+    CHECK(r.pipe->batch_pending_blocks() < 8);
+    CHECK(r.db_head() >= 8);  // the landed chunks are in the database
+    for (size_t i = 20; i < chain.size(); ++i) {
+        const auto o = r.engine->execute_locked(silkworm::Block{chain[i]}, true);
+        INFO("batched " << chain[i].header.number << " -> " << static_cast<int>(o.status));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.pipe->flush_batch().has_value());
+    REQUIRE(r.db_head() == chain.back().header.number);
+    Rig ref{"bgflush-ref", 512};
+    for (const auto& b : chain) {
+        REQUIRE(ref.engine->execute_locked(silkworm::Block{b}).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(store_digest(*r.db, /*with_stats=*/false) == store_digest(*ref.db, /*with_stats=*/false));
 }
 
 
