@@ -1021,6 +1021,69 @@ TEST_CASE("cl-catchup-commit batch: take_error keeps the armed trigger -- a reje
 }
 
 
+TEST_CASE("cl-catchup-commit: the CLI's flag resolution (the default matrix)",
+          "[node][catchup][automem]") {
+    // resolve_catchup_commit is z6m_node.cpp's resolution, pure. The inputs
+    // are the parsed flags: `_given` true when the flag was on the line at
+    // all, `_auto` true when its last value was 'auto' (a repeated flag's
+    // last value wins -- a number after 'auto' cleared the _auto flag in the
+    // parse, which is why the auto shapes below arrive with batch_auto true
+    // or false exactly as the parse leaves them).
+    // Bare line: the auto shape -- the cap is the auto cap, the bound follows
+    // the machine, nothing is demoted.
+    {
+        const auto c = resolve_catchup_commit(1, false, false, false, false, false);
+        CHECK(c.batch == kAutoBatchBlocks);
+        CHECK(c.mem_auto);
+        CHECK_FALSE(c.demoted);
+    }
+    // --catchup-commit-mem-gb auto alone: batching turns on at the cap too.
+    {
+        const auto c = resolve_catchup_commit(1, false, false, true, true, false);
+        CHECK(c.batch == kAutoBatchBlocks);
+        CHECK(c.mem_auto);
+        CHECK_FALSE(c.demoted);
+    }
+    // Explicit numbers keep their meanings.
+    {
+        const auto c = resolve_catchup_commit(8, false, true, false, false, false);
+        CHECK(c.batch == 8);  // batches of 8, the fixed 8 GiB bound it always had
+        CHECK_FALSE(c.mem_auto);
+        CHECK_FALSE(c.demoted);
+    }
+    CHECK(resolve_catchup_commit(0, false, true, false, false, false).batch == 0);  // no-commit
+    CHECK(resolve_catchup_commit(1, false, true, false, false, false).batch == 1);  // per-block
+    // The legal mixes: an auto cap with a fixed bound, both auto.
+    CHECK(resolve_catchup_commit(1, true, true, false, true, false).batch == kAutoBatchBlocks);
+    CHECK_FALSE(resolve_catchup_commit(1, true, true, false, true, false).mem_auto);
+    CHECK(resolve_catchup_commit(1, true, true, true, true, false).mem_auto);
+    // The parse rule the resolution rides on: a number after 'auto' on the
+    // same flag cleared batch_auto (last value wins) -- the resolution then
+    // sees an explicit number, exactly like the explicit case above.
+    CHECK(resolve_catchup_commit(8, false, true, false, false, false).batch == 8);
+    // --verify-account-trie demotes the defaulted auto batch (and the auto
+    // bound with it), never an explicit one.
+    {
+        const auto c = resolve_catchup_commit(1, false, false, false, false, true);
+        CHECK(c.batch == 1);
+        CHECK_FALSE(c.mem_auto);
+        CHECK(c.demoted);
+    }
+    {
+        const auto c = resolve_catchup_commit(8, false, true, false, false, true);
+        CHECK(c.batch == 8);  // explicit: not demoted; the caller refuses it
+        CHECK_FALSE(c.demoted);
+    }
+    // mem-auto alone with the cross-check: the promotion happens first, the
+    // demote lands on the promoted batch.
+    {
+        const auto c = resolve_catchup_commit(1, false, false, true, true, true);
+        CHECK(c.batch == 1);
+        CHECK_FALSE(c.mem_auto);
+        CHECK(c.demoted);
+    }
+}
+
 TEST_CASE("cl-catchup-commit batch auto: the bound is the machine's and follows it",
           "[node][catchup][batch][automem]") {
     // --catchup-commit-mem-gb auto: the pipeline re-derives the bound from the

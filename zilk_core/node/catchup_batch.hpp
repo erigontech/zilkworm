@@ -135,6 +135,51 @@ inline constexpr uint64_t kBatchChunkBlocks = 64;
 //! transaction.
 inline constexpr uint32_t kAutoBatchBlocks = 1024;
 
+//! The CLI's catch-up-commit resolution (z6m_node.cpp): what the two flags
+//! mean together. Pure, so the default matrix is testable
+//! (catchup_batch_test.cpp). The inputs are the parsed flags -- `_given` true
+//! when the flag was on the command line at all, `_auto` true when its LAST
+//! value was 'auto' (a repeated flag's last value wins; a number after
+//! 'auto' cleared the _auto flag in the parse). The rules:
+//! - a bare command line is the auto shape: the batch is the auto cap, the
+//!   bound follows the machine;
+//! - --catchup-commit-mem-gb auto ALONE (no --catchup-commit-batch on the
+//!   line) turns batching on at the auto cap too -- the bound only matters
+//!   when something pends, and this is the batching default's shape;
+//! - an explicit batch keeps its value: 0 stays no-commit, 1 per-block,
+//!   N batches of N with the fixed bound it always had (an explicit mem-gb
+//!   number with an auto batch is the fixed-bound mix);
+//! - --verify-account-trie demotes the DEFAULTED auto batch to per-block --
+//!   the cross-check needs the database's root under every block, and only
+//!   the node's own default is demoted (the caller refuses an explicit one).
+//!   The auto bound goes with the demote: with per-block commits nothing
+//!   pends.
+struct CatchupCommitChoice {
+    uint32_t batch{1};     //!< the batch value the run gets
+    bool mem_auto{false};  //!< the bound follows the machine
+    bool demoted{false};   //!< --verify-account-trie demoted the auto batch
+};
+inline CatchupCommitChoice resolve_catchup_commit(uint32_t batch, bool batch_auto, bool batch_given,
+                                                  bool mem_auto, bool mem_given,
+                                                  bool verify_account_trie) {
+    if (!batch_given && !mem_given && !batch_auto && !mem_auto) {
+        batch_auto = true;  // the node's default
+    }
+    if (batch_auto) {
+        batch = kAutoBatchBlocks;
+        if (!mem_auto && !mem_given) mem_auto = true;  // the bound auto-derives with the cap
+    } else if (mem_auto && !batch_given) {
+        batch = kAutoBatchBlocks;  // a bound alone is the batching shape
+    }
+    bool demoted = false;
+    if (verify_account_trie && batch != 1 && !batch_given) {
+        batch = 1;
+        mem_auto = false;
+        demoted = true;
+    }
+    return CatchupCommitChoice{batch, mem_auto, demoted};
+}
+
 class CatchupBatch final : public HostDb::Overlay {
   public:
     //! What the flush needs from the pipeline. `after_commit` is the same

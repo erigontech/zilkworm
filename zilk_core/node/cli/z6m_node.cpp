@@ -1176,22 +1176,14 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // the memory-derived batch at least as fast as 64 with 0 mismatches, and
     // 64's mid-run writes are what stalls a loaded machine. An explicit number
     // keeps its meaning: a cap with the 8 GiB bound it always had, a bound
-    // with per-block commits.
-    if (!catchup_commit_batch_given && !catchup_commit_mem_gb_given && !catchup_commit_batch_auto &&
-        !catchup_commit_mem_auto) {
-        catchup_commit_batch_auto = true;  // the node's default
-    }
-    if (catchup_commit_batch_auto) {
-        catchup_commit_batch = kAutoBatchBlocks;
-        if (!catchup_commit_mem_auto && !catchup_commit_mem_gb_given) catchup_commit_mem_auto = true;
-    } else if (catchup_commit_mem_auto && !catchup_commit_batch_given) {
-        // --catchup-commit-mem-gb auto alone: the bound only matters when
-        // something pends, and auto is the batching default's shape -- batch
-        // with it, cap 1024. An EXPLICIT batch keeps its value: 0 must stay
-        // no-commit, 1 per-block, whatever bound rides with it.
-        catchup_commit_batch_auto = true;
-        catchup_commit_batch = kAutoBatchBlocks;
-    }
+    // with per-block commits. The whole matrix (and the verify-account-trie
+    // demote below) is resolve_catchup_commit, pure, tested in
+    // catchup_batch_test.cpp.
+    const CatchupCommitChoice cc =
+        resolve_catchup_commit(catchup_commit_batch, catchup_commit_batch_auto, catchup_commit_batch_given,
+                               catchup_commit_mem_auto, catchup_commit_mem_gb_given, verify_account_trie);
+    catchup_commit_batch = cc.batch;
+    catchup_commit_mem_auto = cc.mem_auto;
     if (!catchup_erigon.empty() && catchup.empty()) {
         std::fprintf(stderr, "--catchup-erigon needs --catchup-el for the peer's tip\n");
         return 2;
@@ -1428,16 +1420,16 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         if (keep_witness > 0) warn("--keep-witness has no effect with --catchup-commit-batch 0 (no-commit mode): "
                                    "the witness store is not opened");
     }
-    if (verify_account_trie && catchup_commit_batch != 1 && !catchup_commit_batch_given) {
+    if (cc.demoted) {
         // The cross-check needs the per-block commits it was built against: the
         // auto batch (the node's default, which this run did not ask for)
         // would refuse it. Demote the default, not the flag, and say so. The
         // auto bound goes with it: with per-block commits nothing pends.
+        // (resolve_catchup_commit set the values; an EXPLICIT batched run is
+        // refused below, not demoted.)
         warn("--verify-account-trie with the auto catch-up batch (the node's default) would be refused -- the root it "
              "checks against is the database's, and the batched catch-up's blocks are not in it; the node commits "
              "every block for this run");
-        catchup_commit_batch = 1;
-        catchup_commit_mem_auto = false;
     }
     if (catchup_commit_batch != 1 && verify_account_trie) {
         // The cross-check reads the trie root out of the database's meta, which
