@@ -115,10 +115,13 @@ std::filesystem::path snapshot(const std::filesystem::path& file, const Temp& tm
 
 //! Opens a snapshot at one meta page (the mdbx_chk read) and returns the
 //! Meta it carries -- the head, the extent tag and the root as that page
-//! names them, with the file untouched.
-Meta meta_at(const std::filesystem::path& copy, uint32_t page) {
+//! names them, with the file untouched. The store must be opened the way
+//! it was written: a region store wants its extent dir here too.
+Meta meta_at(const std::filesystem::path& copy, uint32_t page,
+             const std::filesystem::path& extent_dir = {}) {
     HostDb::Options ro{};
     ro.read_only = true;
+    ro.extent_dir = extent_dir;
     ro.recovery_meta = static_cast<int>(page);
     auto db = HostDb::open(copy, ro);
     REQUIRE(db.has_value());
@@ -127,6 +130,21 @@ Meta meta_at(const std::filesystem::path& copy, uint32_t page) {
     const Meta m = (*db)->get_meta(*t);
     t->abort();
     return m;
+}
+
+//! Grows the store's file in one bulk commit, so the block phase below runs
+//! inside space the file already has: mdbx makes a steady point of its own
+//! when a commit would have to grow the file (F9), and that would hand the
+//! test a recent durable head without the change under test.
+void pregrow(HostDb& db) {
+    auto w = db.begin_write();
+    REQUIRE(w.has_value());
+    for (int i = 0; i < 3000; ++i) {
+        Bytes code(4096, static_cast<unsigned char>(i & 0xFF));
+        code[1] = static_cast<unsigned char>(i >> 8);
+        REQUIRE(db.put_code(*w, kec(code), ByteView{code}).has_value());
+    }
+    REQUIRE(w->commit().has_value());
 }
 
 silkworm::BlockHeader header_of(uint64_t number, const evmc::bytes32& state_root, const evmc::bytes32& parent) {
@@ -189,6 +207,8 @@ TEST_CASE("a steady point every 64 committed blocks: the durable head stays with
     {
         auto db = HostDb::open(file);
         REQUIRE(db.has_value());
+        pregrow(**db);
+        const auto size_before = std::filesystem::file_size(file);
         evmc::bytes32 parent{};
         uint64_t head_now = 0;
         for (uint64_t n = 1; n <= kBlocks; ++n) {
@@ -198,6 +218,11 @@ TEST_CASE("a steady point every 64 committed blocks: the durable head stays with
             head_now = n;
         }
         CHECK(head_now == kBlocks);
+        // No growth during the phase: mdbx makes a steady point of its own
+        // when a commit would have to grow the file (F9), and one of those
+        // would give the test a fresh durable head without the change under
+        // test. With none, the only steady points are the sync's.
+        CHECK(std::filesystem::file_size(file) == size_before);
         // The store's own report agrees with what the file says: the newest
         // steady page carries block N's commit, so the durable head is at
         // most N behind -- not the thousands a no-sync store drifts to
@@ -265,7 +290,7 @@ TEST_CASE("the region's checkpoint never truncates past the last steady point (F
         const auto newest = newest_page(pages, false);
         const auto steady = newest_page(pages, true);
         CHECK(newest.txnid == steady.txnid);  // the checkpoint commit IS steady
-        const Meta steady_meta = meta_at(copy, steady.page);
+        const Meta steady_meta = meta_at(copy, steady.page, extent_dir);
         // The durable meta names the tag the region just fixed in place:
         // recovery's committed_tag covers everything the region kept, so a
         // loss after the checkpoint can neither lose nor strand a batch.
@@ -278,12 +303,15 @@ TEST_CASE("the region's checkpoint never truncates past the last steady point (F
     }
 }
 
-//! The child of the kill -9 test: opens the store and commits blocks forever
-//! at a steady pace, so the parent can kill it mid-run. Never exits on its
-//! own; _exit because a forked child must not run the caller's atexit.
+//! The child of the kill -9 test: opens the store, pre-grows the file (an
+//! mdbx auto-steady at a growth point would hand the test a fresh durable
+//! head without the change under test) and commits blocks forever at a
+//! steady pace, so the parent can kill it mid-run. Never exits on its own;
+//! _exit because a forked child must not run the caller's atexit.
 [[noreturn]] void commit_forever(const std::filesystem::path& file, int pace_us) {
     auto db = HostDb::open(file);
     if (!db.has_value()) ::_exit(3);
+    pregrow(**db);
     evmc::bytes32 parent{};
     for (uint64_t n = 1;; ++n) {
         auto r = commit_block_at(**db, n, parent, {});
