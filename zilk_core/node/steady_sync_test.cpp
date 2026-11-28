@@ -1,0 +1,354 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// The durability contract (recipe §6.2, M2) and the F11 order, as tests:
+//
+//   after a power loss the store opens consistent at a head at most N = 64
+//   blocks behind the last block replied VALID, and catches up from the
+//   consensus client. After a process crash it loses nothing that was
+//   committed.
+//
+// The tests read libmdbx 0.12's meta pages straight out of the file the way
+// dbexp/meta.py does (the txn id is the u64 at meta+8, the signature the u64
+// at meta+168; sig > 1 marks a steady page), and open a copy of a live store
+// at a chosen meta page through HostDb::Options::recovery_meta -- the same
+// read `mdbx_chk -<n>` makes, which cannot roll the file back.
+
+#ifdef HOST_EXEC
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <span>
+#include <string>
+#include <vector>
+
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <zilk_core/core/common/util.hpp>
+#include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/host_types.hpp>
+
+using namespace zilkworm::host;
+using silkworm::ByteView;
+using silkworm::Bytes;
+
+namespace {
+
+struct Temp {
+    std::filesystem::path dir;
+    explicit Temp(const char* tag) {
+        static std::atomic<int> seq{0};
+        dir = std::filesystem::temp_directory_path() /
+              ("z6m_steady_" + std::string{tag} + "_" + std::to_string(::getpid()) + "_" + std::to_string(seq++));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+    }
+    ~Temp() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+evmc::bytes32 kec(ByteView v) { return std::bit_cast<evmc::bytes32>(silkworm::keccak256(v)); }
+
+//! One meta page as the file holds it: the txn id and the signature class
+//! (0 none, 1 weak, > 1 steady) -- dbexp/meta.py's parse.
+struct MetaPage {
+    uint32_t page{0};
+    uint64_t txnid{0};
+    uint64_t sig{0};
+};
+
+std::vector<MetaPage> read_meta_pages(const std::filesystem::path& file) {
+    std::ifstream f(file, std::ios::binary);
+    REQUIRE(f.good());
+    constexpr size_t kPageSize = 4096;  // Options::page_size 0 keeps mdbx's default
+    std::array<char, 3 * kPageSize> buf{};
+    f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+    const auto le64 = [&](size_t off) {
+        uint64_t v;
+        std::memcpy(&v, buf.data() + off, 8);
+        return v;
+    };
+    std::vector<MetaPage> pages;
+    for (uint32_t p = 0; p < 3; ++p) {
+        const size_t m = p * kPageSize + 20;
+        pages.push_back({p, le64(m + 8), le64(m + 168)});
+    }
+    return pages;
+}
+
+//! The meta page with the newest txn id (any class), and the newest steady one.
+MetaPage newest_page(const std::vector<MetaPage>& pages, bool steady_only) {
+    MetaPage best{};
+    for (const auto& p : pages) {
+        if (steady_only && p.sig <= 1) continue;
+        if (p.txnid >= best.txnid) best = p;
+    }
+    return best;
+}
+
+//! A snapshot of a live store: the data file bytes as they are right now,
+//! copied while the writer holds it open -- what a crash would leave on the
+//! drive, up to whatever had reached the OS.
+std::filesystem::path snapshot(const std::filesystem::path& file, const Temp& tmp, const char* tag) {
+    const auto copy = tmp.dir / (std::string{"snap_"} + tag);
+    std::error_code ec;
+    std::filesystem::remove(copy, ec);
+    std::filesystem::copy_file(file, copy, std::filesystem::copy_options::none, ec);
+    REQUIRE(!ec);
+    return copy;
+}
+
+//! Opens a snapshot at one meta page (the mdbx_chk read) and returns the
+//! Meta it carries -- the head, the extent tag and the root as that page
+//! names them, with the file untouched.
+Meta meta_at(const std::filesystem::path& copy, uint32_t page) {
+    HostDb::Options ro{};
+    ro.read_only = true;
+    ro.recovery_meta = static_cast<int>(page);
+    auto db = HostDb::open(copy, ro);
+    REQUIRE(db.has_value());
+    auto t = (*db)->begin_read();
+    REQUIRE(t.has_value());
+    const Meta m = (*db)->get_meta(*t);
+    t->abort();
+    return m;
+}
+
+silkworm::BlockHeader header_of(uint64_t number, const evmc::bytes32& state_root, const evmc::bytes32& parent) {
+    silkworm::BlockHeader h{};
+    h.number = number;
+    h.parent_hash = parent;
+    h.state_root = state_root;
+    h.gas_limit = 30'000'000;
+    h.timestamp = 1'700'000'000 + number;
+    h.difficulty = 0;
+    h.base_fee_per_gas = 7;
+    return h;
+}
+
+//! A unique trie payload per block; its hash is the state root the block
+//! declares, so verify_head_root has something to check at any head.
+Bytes root_payload(uint64_t n) {
+    Bytes payload(64);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>(n >> ((i % 8) * 8));
+    payload[0] = static_cast<uint8_t>(n);  // never a zero payload
+    return payload;
+}
+
+//! One committed block whose only state is a trie node row -- at the root
+//! position (owner {}, empty path) unless `path` (nibbles) says otherwise,
+//! which sends the row into the extent region when the store has one and
+//! the path reaches its depth. The row is written the way a real block's
+//! row is: put_node_at with the payload's hash. Returns the block hash, the
+//! next block's parent.
+Result<evmc::bytes32> commit_block_at(HostDb& db, uint64_t n, const evmc::bytes32& parent,
+                                      std::span<const uint8_t> path) {
+    const Bytes payload = root_payload(n);
+    const auto root = kec(payload);
+    BlockWriteSet ws{};
+    ws.number = n;
+    ws.header = header_of(n, root, parent);
+    ws.block_hash = ws.header.hash();
+    ws.state_root = root;
+    auto w = db.begin_write();
+    if (!w) return std::unexpected(w.error());
+    if (auto r = db.put_node_at(*w, evmc::bytes32{}, path, root, ByteView{payload}); !r) return r;
+    if (auto r = db.commit_block(*w, ws); !r) return r;
+    if (auto r = w->commit(); !r) return r;
+    return ws.block_hash;
+}
+
+std::span<const uint8_t> path_of(uint64_t n, size_t len) {
+    static thread_local std::vector<uint8_t> buf;
+    buf.assign(len, 0);
+    for (size_t i = 0; i < len; ++i) buf[len - 1 - i] = static_cast<uint8_t>((n >> (i * 4)) & 0xF);
+    return buf;
+}
+
+TEST_CASE("a steady point every 64 committed blocks: the durable head stays within N", "[node][steady]") {
+    Temp tmp{"a"};
+    const auto file = tmp.dir / "state.mdbx";
+    const uint32_t N = 64;
+    const uint64_t kBlocks = 100;  // not a multiple: the last sync must be behind the head
+    {
+        auto db = HostDb::open(file);
+        REQUIRE(db.has_value());
+        evmc::bytes32 parent{};
+        uint64_t head_now = 0;
+        for (uint64_t n = 1; n <= kBlocks; ++n) {
+            auto r = commit_block_at(**db, n, parent, {});
+            REQUIRE(r.has_value());
+            parent = *r;
+            head_now = n;
+        }
+        CHECK(head_now == kBlocks);
+        // The store's own report agrees with what the file says: the newest
+        // steady page carries block N's commit, so the durable head is at
+        // most N behind -- not the thousands a no-sync store drifts to
+        // (F9: prod's steady point lagged its head by 12437 commits).
+        const auto copy = snapshot(file, tmp, "live");
+        const auto pages = read_meta_pages(copy);
+        const auto weak = newest_page(pages, false);
+        const auto steady = newest_page(pages, true);
+        CHECK(weak.txnid > steady.txnid);  // the last commits are weak by design
+        const Meta steady_meta = meta_at(copy, steady.page);
+        CHECK(steady_meta.head == N);
+        CHECK(steady_meta.head + N >= head_now);
+    }
+}
+
+TEST_CASE("the transaction that makes a steady point reports it", "[node][steady]") {
+    Temp tmp{"t"};
+    const auto file = tmp.dir / "state.mdbx";
+    auto db = HostDb::open(file);
+    REQUIRE(db.has_value());
+    evmc::bytes32 parent{};
+    for (uint64_t n = 1; n <= 65; ++n) {
+        const Bytes payload = root_payload(n);
+        const auto root = kec(payload);
+        BlockWriteSet ws{};
+        ws.number = n;
+        ws.header = header_of(n, root, parent);
+        ws.block_hash = ws.header.hash();
+        ws.state_root = root;
+        parent = ws.block_hash;
+        auto w = (*db)->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE((*db)->put_node_at(*w, evmc::bytes32{}, {}, root, ByteView{payload}).has_value());
+        REQUIRE((*db)->commit_block(*w, ws).has_value());
+        REQUIRE(w->commit().has_value());
+        if (n == 64) {
+            CHECK(w->syncs() == 1);   // the Nth block's commit made the steady point
+            CHECK(w->sync_us() > 0);  // and reports what it took
+        } else {
+            CHECK(w->syncs() == 0);   // no other commit synced
+        }
+    }
+}
+
+TEST_CASE("the region's checkpoint never truncates past the last steady point (F11)", "[node][steady][extent]") {
+    Temp tmp{"b"};
+    const auto file = tmp.dir / "state.mdbx";
+    const auto extent_dir = tmp.dir / "extent";
+    HostDb::Options o{};
+    o.extent_dir = extent_dir;  // extent_k 5: 5-nibble paths land in the region
+    {
+        auto db = HostDb::open(file, o);
+        REQUIRE(db.has_value());
+        REQUIRE((*db)->extent_region() != nullptr);
+        evmc::bytes32 parent{};
+        for (uint64_t n = 1; n <= 64; ++n) {
+            auto r = commit_block_at(**db, n, parent, path_of(n, 5));
+            REQUIRE(r.has_value());
+            parent = *r;
+        }
+        // Block 64 is the 64th region batch: checkpoint_due. The commit ran
+        // its durability sync first (one steady point covering both jobs).
+        const auto copy = snapshot(file, tmp, "after_cp");
+        const auto pages = read_meta_pages(copy);
+        const auto newest = newest_page(pages, false);
+        const auto steady = newest_page(pages, true);
+        CHECK(newest.txnid == steady.txnid);  // the checkpoint commit IS steady
+        const Meta steady_meta = meta_at(copy, steady.page);
+        // The durable meta names the tag the region just fixed in place:
+        // recovery's committed_tag covers everything the region kept, so a
+        // loss after the checkpoint can neither lose nor strand a batch.
+        CHECK(steady_meta.extent_seq == 64);
+        // The checkpoint truncated the region's log -- and it may, because
+        // the tag above is durable in mdbx.
+        struct stat ws{};
+        REQUIRE(::stat((extent_dir / "account.wal").string().c_str(), &ws) == 0);
+        CHECK(ws.st_size == 0);
+    }
+}
+
+//! The child of the kill -9 test: opens the store and commits blocks forever
+//! at a steady pace, so the parent can kill it mid-run. Never exits on its
+//! own; _exit because a forked child must not run the caller's atexit.
+[[noreturn]] void commit_forever(const std::filesystem::path& file, int pace_us) {
+    auto db = HostDb::open(file);
+    if (!db.has_value()) ::_exit(3);
+    evmc::bytes32 parent{};
+    for (uint64_t n = 1;; ++n) {
+        auto r = commit_block_at(**db, n, parent, {});
+        if (!r.has_value()) ::_exit(4);
+        parent = *r;
+        ::usleep(static_cast<useconds_t>(pace_us));
+    }
+}
+
+TEST_CASE("kill -9 over a 200-block run: the reopened store is consistent, at most N behind", "[node][steady][crash]") {
+    Temp tmp{"c"};
+    const auto file = tmp.dir / "state.mdbx";
+    const uint32_t N = 64;
+    std::mt19937_64 rng{0x5EED};
+    for (int round = 0; round < 3; ++round) {
+        std::error_code ec;
+        std::filesystem::remove(file, ec);
+        std::filesystem::remove(std::filesystem::path(file.string() + "-lck"), ec);
+
+        const pid_t child = ::fork();
+        REQUIRE(child >= 0);
+        if (child == 0) {
+            commit_forever(file, /*pace_us=*/2000);
+        }
+        // Kill at a random point of the run: past the first sync (N blocks,
+        // 2 ms apart) so the steady point exists and the gap is measurable.
+        const int kill_ms = 150 + static_cast<int>(rng() % 250);
+        ::usleep(static_cast<useconds_t>(kill_ms) * 1000);
+        const int krc = ::kill(child, SIGKILL);
+        CHECK(krc == 0 || errno == ESRCH);  // ESRCH: it died first -- the checks below still stand
+        int status = 0;
+        ::waitpid(child, &status, 0);
+
+        // What the crashed process had committed (the weak head), then what
+        // it gets to keep (the newest steady page): the contract says the
+        // second is at most N blocks behind the first.
+        const auto copy = snapshot(file, tmp, "dead");
+        const auto pages = read_meta_pages(copy);
+        const auto weak = newest_page(pages, false);
+        const auto steady = newest_page(pages, true);
+        if (weak.txnid == 0) continue;  // the kill landed before the first commit: nothing held
+        const Meta weak_meta = meta_at(copy, weak.page);
+        if (steady.txnid == 0) {
+            // No steady point at all: everything the process committed is
+            // gone. Legal only while it never reached N blocks.
+            CHECK(weak_meta.head < N);
+            continue;
+        }
+        const Meta steady_meta = meta_at(copy, steady.page);
+        CHECK(steady_meta.head + N >= weak_meta.head);
+        // The reopened store is consistent at that head: the root row
+        // matches the header (verify_head_root hashes the row in full).
+        {
+            HostDb::Options ro{};
+            ro.read_only = true;
+            ro.recovery_meta = static_cast<int>(steady.page);
+            auto db = HostDb::open(copy, ro);
+            REQUIRE(db.has_value());
+            auto t = (*db)->begin_read();
+            REQUIRE(t.has_value());
+            CHECK((*db)->verify_head_root(*t).has_value());
+            t->abort();
+        }
+    }
+}
+
+}  // namespace
+
+#endif  // HOST_EXEC
