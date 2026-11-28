@@ -43,6 +43,7 @@
 
 #include <evmone_precompiles/secp256k1.hpp>
 
+#include <zilk_core/core/common_zz/data_byte_count.hpp>
 #include <zilk_core/core/common/empty_hashes.hpp>
 #include <zilk_core/core/execution/processor.hpp>
 #include <zilk_core/core/protocol/rule_set.hpp>
@@ -963,6 +964,9 @@ void seal(const World& w, silkworm::Block& b) {
     old.state->state.attach_host(backend, rec);
     auto rules = silkworm::protocol::rule_set_factory(kChain);
     REQUIRE(rules != nullptr);
+    // zilkworm #179: execution reads each transaction's non-zero calldata byte count, which pre_validate_transaction
+    // sets; this runs the block without pre-validating it, so it sets them itself (unset, every byte costs 4 gas).
+    for (const auto& t : b.transactions) t.set_data_non_zero_bytes(zilkworm::count_nonzero_bytes(t.data));
     silkworm::ExecutionProcessor proc{b, *rules, old.state->state, kChain};
     std::vector<silkworm::Receipt> receipts;
     (void)proc.execute_block(receipts);
