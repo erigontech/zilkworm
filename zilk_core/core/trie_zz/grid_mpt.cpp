@@ -569,13 +569,18 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
         // A failed walk puts no root row and reports no root, as the gate the code these host paths came from
         // had (its callers check failed() as well).
         if (failed_) [[unlikely]] return {};
-        // An unchanged root is the row the store already holds, the one its account leaf binds. A fold that
-        // changed no node -- a read-only proof of a slot's pre-value, or a claim of absence walked -- must not
-        // put it again: that rewrote an identical row (an undo record for a write that changes nothing) and,
-        // with the hash-node table on (the default), linked one more reference to the node than anything will
-        // ever unlink -- a refcount that drifted up one such fold at a time. The reads the walk made have
-        // already gone to the witness recorder. The same shortcut the no-sink paths below take.
-        if (root_unfolded_ && !grid_[0].modified) {
+        // An unchanged root is the row the store already holds, the one its account leaf binds -- but only
+        // where the root row is bound (root_row_bound_): a fold that changed no node -- a read-only proof of
+        // a slot's pre-value, or a claim of absence walked -- must not put it again, that rewrote an
+        // identical row (an undo record for a write that changes nothing) and, with the hash-node table on
+        // (the default), linked one more reference to the node than anything will ever unlink -- a refcount
+        // that drifted up one such fold at a time. When the fold read the root from the hash-keyed table
+        // instead -- the row at the empty path absent or stale, see init_from_root -- the store holds no
+        // root row to speak of, the put is the only thing that ever repairs the position, and skipping it
+        // made every later fold of the trie pay the fallback. The reads the walk made have already gone to
+        // the witness recorder. The no-sink paths below keep their shortcut: nothing there writes, so there
+        // is no position to repair.
+        if (root_unfolded_ && !grid_[0].modified && root_row_bound_) {
             return prev_root_;
         }
         const auto encoded = encode_line(grid_[0]);
@@ -608,14 +613,32 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
 template <bool DeletionEnabled, class StateT>
 void GridMPT<DeletionEnabled, StateT>::init_from_root(bytes32 previous_root_hash, unsigned first_slot) {
     root_unfolded_ = false;
+    root_row_bound_ = false;
     if (previous_root_hash != kEmptyRoot) {
 #ifdef HOST_EXEC
         // A host store: no keccak-prefix snapshot, its nodes come from the DB unhashed. A witness: the guest's
-        // lookup, as below.
-        auto rlp = host_store_() ? fetch_child_(previous_root_hash, 0, nullptr, 0)
-                                 : state_->find_node_rlp(previous_root_hash, [first_slot]() noexcept {
-                                       return kprefix::SnapRequest{first_slot, 0};
-                                   });
+        // lookup, as below. The host's read of the root is a position read -- the root's own position, the
+        // empty path (fetch_child_ at depth 0) -- and whether the row it found binds this root decides what
+        // the unchanged-root shortcut in calc_root_impl may skip: a row that is absent or stale sends the
+        // read to the hash-keyed table (find_node_at's fallback), and only a put repairs the position, so
+        // root_row_bound_ stays false. A witness node is bound where the sink's rows go all the same.
+        std::optional<ByteView> rlp;
+        if constexpr (std::is_same_v<StateT, DirectState>) {
+            if (state_->host_backed()) {
+                const auto src0 = state_->node_source_stats();
+                rlp = fetch_child_(previous_root_hash, 0, nullptr, 0);
+                root_row_bound_ = rlp.has_value() && state_->node_source_stats().path_hits > src0.path_hits;
+            } else {
+                rlp = state_->find_node_rlp(previous_root_hash, [first_slot]() noexcept {
+                    return kprefix::SnapRequest{first_slot, 0};
+                });
+                root_row_bound_ = rlp.has_value();
+            }
+        } else {
+            rlp = state_->find_node_rlp(previous_root_hash, [first_slot]() noexcept {
+                return kprefix::SnapRequest{first_slot, 0};
+            });
+        }
 #else
         // Row 0: the grid is empty, and the root's line is grid_[0].
         auto rlp = state_->find_node_rlp(previous_root_hash,

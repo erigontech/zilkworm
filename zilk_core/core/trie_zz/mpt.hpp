@@ -466,6 +466,12 @@ class GridMPT {
     bool last_was_delete_{false};
     // grid_[0] is the node find_node_rlp() verified to hash to prev_root_ (unchanged while unmodified).
     bool root_unfolded_{false};
+    // Whether that node sits where the sink writes its rows: a witness holds it under the hash it verified,
+    // and a host store's row at the root's own position (the empty path) held it, the read a position read
+    // whose fingerprint matched (init_from_root). A root the host read from the hash-keyed table -- the
+    // position absent or stale -- does not sit there, and only a put repairs the position: the
+    // unchanged-root shortcut in calc_root_impl must not skip it.
+    bool root_row_bound_{false};
     // Set by the constructor and reset(): prev_root_ is looked up and unfolded by calc_root_impl(), which knows
     // the first slot of the root its updates change, so that the lookup saves the right keccak state of the root.
     bool root_pending_{false};
@@ -577,6 +583,7 @@ class GridMPT {
 #ifdef HOST_EXEC
         path_stats_ = PathStats{};
 #endif
+        root_row_bound_ = false;
         prev_root_ = new_prev_root;
         grid_.clear();                  
         embedded_rlp_copies_.clear();   // keeps capacity

@@ -776,7 +776,10 @@ bool run_account_fold(DirectState& state, NodeSink* sink, const ParallelFolds& c
         // calc_root_impl, so it is written once); a root of under 32 bytes has no row at all. A fold that changed
         // nothing -- read-only proofs, claims of absence -- leaves every slot's ref as it was, so the encoded root
         // is the node the store already holds: putting it again would rewrite an identical row, which the serial
-        // fold's sink path no longer does (grid_mpt.cpp's unchanged-root shortcut), so the merge does not either.
+        // fold's sink path no longer does (grid_mpt.cpp's unchanged-root shortcut, whose root_row_bound_ the
+        // merge has no case for: a part is clean only when its own read of the root was a position read that
+        // matched -- a fallback or a stale row redoes it, and all parts redone declines the split for the serial
+        // fold to repair the position), so the merge does not either.
         bool root_changed = false;
         for (const auto& p : run.parts) root_changed = root_changed || p.modified;
         if (encoded.size() >= 32 && root_changed) {
