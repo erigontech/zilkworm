@@ -772,9 +772,14 @@ bool run_account_fold(DirectState& state, NodeSink* sink, const ParallelFolds& c
         for (auto it = run.parts.rbegin(); it != run.parts.rend(); ++it) {
             if (it->sink) it->sink->write_child_rows(*sink);
         }
-        // The closing encode writes the root, changed or not (zilkworm's fold_line leaves the root to
-        // calc_root_impl, so it is written once); a root of under 32 bytes has no row at all.
-        if (encoded.size() >= 32) {
+        // The closing encode writes the root when the fold changed it (zilkworm's fold_line leaves the root to
+        // calc_root_impl, so it is written once); a root of under 32 bytes has no row at all. A fold that changed
+        // nothing -- read-only proofs, claims of absence -- leaves every slot's ref as it was, so the encoded root
+        // is the node the store already holds: putting it again would rewrite an identical row, which the serial
+        // fold's sink path no longer does (grid_mpt.cpp's unchanged-root shortcut), so the merge does not either.
+        bool root_changed = false;
+        for (const auto& p : run.parts) root_changed = root_changed || p.modified;
+        if (encoded.size() >= 32 && root_changed) {
             sink->put(evmc::bytes32{}, std::span<const uint8_t>{}, out.root, ByteView{encoded.data(), encoded.size()});
         }
     }
