@@ -373,35 +373,37 @@ void usage() {
         "  --catchup-commit-batch <n>\n"
         "                         catch-up blocks between database commits, executed\n"
         "                         back to back on an in-memory overlay of the writes\n"
-        "                         they have not landed yet (catchup_batch.hpp). 1\n"
-        "                         commits every block, as ever. >= 2 lands batches of\n"
-        "                         N in the background, in chunks of 64, while the next\n"
-        "                         blocks execute on the overlay; a payload the CL\n"
-        "                         sends at the head commits per block, after the\n"
-        "                         pending batch has landed. 0 is no-commit mode:\n"
-        "                         every block -- catch-up and newPayload alike --\n"
-        "                         joins the overlay and NOTHING is ever written to\n"
-        "                         the database, on exit or kill either; the node says\n"
-        "                         so loudly at startup. It is the A/B rig: kill,\n"
-        "                         swap images, run the same payloads again. 'auto'\n"
-        "                         sets the cap to 1024 blocks and the bound to the\n"
-        "                         machine's live memory: the memory bound is the real\n"
-        "                         limit, the cap only bounds how far the batch may\n"
-        "                         run ahead of the database (a crash replays at most\n"
-        "                         1024 blocks).\n"
+        "                         they have not landed yet (catchup_batch.hpp).\n"
+        "                         'auto' (the default) sets the cap to 1024 blocks\n"
+        "                         and the bound to the machine's live memory: the\n"
+        "                         memory bound is the real limit, the cap only bounds\n"
+        "                         how far the batch may run ahead of the database (a\n"
+        "                         crash replays at most 1024 blocks). A number N\n"
+        "                         lands batches of N in the background, in chunks\n"
+        "                         of 64, while the next blocks execute on the\n"
+        "                         overlay; a payload the CL sends at the head commits\n"
+        "                         per block, after the pending batch has landed. 1\n"
+        "                         commits every block, as the node did before this\n"
+        "                         default. 0 is no-commit mode: every block --\n"
+        "                         catch-up and newPayload alike -- joins the overlay\n"
+        "                         and NOTHING is ever written to the database, on\n"
+        "                         exit or kill either; the node says so loudly at\n"
+        "                         startup. It is the A/B rig: kill, swap images, run\n"
+        "                         the same payloads again.\n"
         "  --catchup-commit-mem-gb <g>\n"
         "                         with batching: the overlay's accounted bytes that\n"
-        "                         force a commit before the block count does\n"
-        "                         (default 8; 0 = unbounded). 'auto' derives the\n"
+        "                         force a commit before the block count does. 'auto'\n"
+        "                         (the default, with the auto batch) derives the\n"
         "                         bound from the machine's live memory as the\n"
         "                         catch-up runs (memory_budget.hpp): a quarter of\n"
         "                         the cgroup limit, or MemTotal when none applies,\n"
-        "                         less the process's own RSS and a reserve, clamped\n"
+        "                         less the process's RssAnon and a reserve, clamped\n"
         "                         to [256 MiB, 32 GiB]; it drops to the floor while\n"
         "                         the kernel reports memory-pressure stalls. Tight,\n"
         "                         the batch lands early and the page cache execution\n"
         "                         reads through survives; with memory to spare the\n"
-        "                         catch-up keeps batching.\n"
+        "                         catch-up keeps batching. A number sets a fixed\n"
+        "                         bound (8 unless the batch is auto; 0 = unbounded).\n"
         "  --prefetch-threads <n> readers that pull a block's touched trie paths\n"
         "                         into the page cache before the fold (default\n"
         "                         32; 0 = off)\n"
@@ -778,6 +780,8 @@ int main(int argc, char** argv) {
     uint64_t catchup_commit_mem_gb = 8;  // the overlay's memory bound; 0 = unbounded
     bool catchup_commit_batch_auto = false;  // --catchup-commit-batch auto: a large cap, the bound from memory
     bool catchup_commit_mem_auto = false;    // --catchup-commit-mem-gb auto: the bound follows the machine
+    bool catchup_commit_batch_given = false;
+    bool catchup_commit_mem_gb_given = false;
     unsigned prefetch_threads = 32;
     bool prefetch_skip_warmed = false;  // --prefetch-skip-warmed: the prefetch leaves out what the warming walked
     unsigned prewarm_threads = 64;
@@ -1110,6 +1114,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--catchup-log-every") { if (!num("--catchup-log-every", catchup_log_every, 0, kAnyValue)) return 2; }
         else if (a == "--catchup-commit-batch") {
             const std::string v = next("--catchup-commit-batch");
+            catchup_commit_batch_given = true;
             if (v == "auto") {
                 catchup_commit_batch_auto = true;
             } else if (!uint_flag("--catchup-commit-batch", v, 0, kAnyValue, catchup_commit_batch)) {
@@ -1117,6 +1122,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             }
         } else if (a == "--catchup-commit-mem-gb") {
             const std::string v = next("--catchup-commit-mem-gb");
+            catchup_commit_mem_gb_given = true;
             if (v == "auto") {
                 catchup_commit_mem_auto = true;
             } else if (!uint_flag("--catchup-commit-mem-gb", v, 0, kAnyValue, catchup_commit_mem_gb)) {
@@ -1149,16 +1155,31 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         usage();
         return 2;
     }
-    // The auto shape (--catchup-commit-batch auto): a large block cap, with the
-    // memory bound doing the real work. The cap only binds when memory never
-    // does -- it bounds how far the batch may run ahead of the database (a
-    // crash replays at most this many blocks; a paused catch-up's staged
-    // witnesses stay within the store's reach), not the steady state, which is
-    // the flush thread's chunks. The bound auto-derives with it: a batch size
-    // that ignores memory is what the mode exists to replace.
+    // The auto shape: a large block cap, with the memory bound doing the real
+    // work. The cap only binds when memory never does -- it bounds how far the
+    // batch may run ahead of the database (a crash replays at most this many
+    // blocks; a paused catch-up's staged witnesses stay within the store's
+    // reach), not the steady state, which is the flush thread's chunks. The
+    // bound auto-derives with it: a batch size that ignores memory is what the
+    // mode exists to replace. 'auto' on EITHER flag is that shape; a bare
+    // command line is the default's shape, which is auto: the bench A/B showed
+    // the memory-derived batch at least as fast as 64 with 0 mismatches, and
+    // 64's mid-run writes are what stalls a loaded machine. An explicit number
+    // keeps its meaning: a cap with the 8 GiB bound it always had, a bound
+    // with per-block commits.
+    if (!catchup_commit_batch_given && !catchup_commit_mem_gb_given && !catchup_commit_batch_auto &&
+        !catchup_commit_mem_auto) {
+        catchup_commit_batch_auto = true;  // the node's default
+    }
     if (catchup_commit_batch_auto) {
         catchup_commit_batch = kAutoBatchBlocks;
-        if (!catchup_commit_mem_auto) catchup_commit_mem_auto = true;
+        if (!catchup_commit_mem_auto && !catchup_commit_mem_gb_given) catchup_commit_mem_auto = true;
+    } else if (catchup_commit_mem_auto) {
+        // --catchup-commit-mem-gb auto alone: the bound only matters when
+        // something pends, and auto is the batching default's shape -- batch
+        // with it, cap 1024.
+        catchup_commit_batch_auto = true;
+        catchup_commit_batch = kAutoBatchBlocks;
     }
     if (!catchup_erigon.empty() && catchup.empty()) {
         std::fprintf(stderr, "--catchup-erigon needs --catchup-el for the peer's tip\n");
@@ -1396,6 +1417,15 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         if (keep_witness > 0) warn("--keep-witness has no effect with --catchup-commit-batch 0 (no-commit mode): "
                                    "the witness store is not opened");
     }
+    if (verify_account_trie && catchup_commit_batch != 1 && !catchup_commit_batch_given) {
+        // The cross-check needs the per-block commits it was built against: the
+        // auto batch (the node's default, which this run did not ask for)
+        // would refuse it. Demote the default, not the flag, and say so.
+        warn("--verify-account-trie with the auto catch-up batch (the node's default) would be refused -- the root it "
+             "checks against is the database's, and the batched catch-up's blocks are not in it; the node commits "
+             "every block for this run");
+        catchup_commit_batch = 1;
+    }
     if (catchup_commit_batch != 1 && verify_account_trie) {
         // The cross-check reads the trie root out of the database's meta, which
         // a batched catch-up's unlanded blocks do not reach: every read of the
@@ -1406,10 +1436,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                      catchup_commit_batch);
         return 2;
     }
-    if (catchup_commit_batch >= 2 && catchup.empty() && catchup_cl.empty() && catchup_erigon.empty()) {
+    if (catchup_commit_batch >= 2 && catchup_commit_batch_given && catchup.empty() && catchup_cl.empty() &&
+        catchup_erigon.empty()) {
         warn("--catchup-commit-batch only batches the catch-up's blocks; without a catch-up it does nothing");
     }
-    if (catchup_commit_batch >= 2 && witness_defer) {
+    if (catchup_commit_batch >= 2 && witness_defer &&
+        (catchup_commit_batch_given || witness_defer_given)) {
         warn("--witness-defer has no effect with --catchup-commit-batch >= 2: the batched catch-up builds its "
              "witness before the reply, as the default path does");
     }
