@@ -90,6 +90,16 @@ const silkworm::ChainConfig kChainOsaka = [] {
     return c;
 }();
 
+// Prague from genesis: V4's fork window proper (V4 is the version Prague and
+// Osaka share, Amsterdam moves on). The four system contracts are seeded as
+// the Amsterdam chain's are, so a block executes end to end: Prague's block
+// end calls the two request contracts and never the builder ones.
+const silkworm::ChainConfig kChainPrague = [] {
+    silkworm::ChainConfig c = kChain;
+    c.prague_time = 0;
+    return c;
+}();
+
 // Amsterdam from genesis: engine_newPayloadV5's own answers live here. The
 // four block-end system contracts (EIP-7002, 7251, 8282) must exist for a
 // block to execute -- evmone answers SYSTEM_CONTRACT_EMPTY otherwise -- so
@@ -1681,10 +1691,13 @@ TEST_CASE("a V5 payload is judged by the BAL execution rebuilds", "[node][engine
             off.stamp_amsterdam_fields(bb.header, 1);
             sealed_valid = bb;
         }
-        // The other flag modes answer the same bytes for the same request.
+        // The other flag modes answer the same bytes for the same request,
+        // and the single-pass parse took it: the counter moved.
         CHECK(on.call_v5(p) == r);
+        const auto fast_before = sax.api->payloads_sax_fast();
         CHECK(sax.api->handle(v5req(p)) == dom.api->handle(v5req(p)));
         CHECK(json::parse(sax.api->handle(v5req(p)))["result"]["status"] == "VALID");
+        CHECK(sax.api->payloads_sax_fast() == fast_before + 2);
 
         // The direct conversion of the same payload rebuilds the same header:
         // its hash is the blockHash the payload names, and both Amsterdam
@@ -1779,4 +1792,41 @@ TEST_CASE("a V5 payload is judged by the BAL execution rebuilds", "[node][engine
         CHECK(json::parse(r2)["error"]["code"] == -32602);
         CHECK(sax.api->handle(v5req(q)) == dom.api->handle(v5req(q)));
     }
+}
+
+// The V5 fields on a chain that is still Prague: inside V4's window, so the
+// request reaches the payload and the fields are parsed -- and skipped, as
+// the version's structure says (a V4 payload is what 39e19f79 always
+// answered, Amsterdam's fields not its business). The fast parse must be the
+// one that answers, not the DOM fallback; on the Amsterdam chain above the
+// same request is out of V4's window and answers -38005 before any field is
+// read.
+TEST_CASE("a V4 payload on a Prague chain skips the V5 fields, by the fast parse",
+          "[node][engine][front]") {
+    // Prague's block end calls the two request contracts (EIP-7002, 7251), so
+    // the chain needs them seeded to execute a block: the same STOP stubs the
+    // Amsterdam chain seeds, whose builder contracts Prague never calls.
+    Node dom(false, false, kChainPrague, kSystemContractStubs);
+    Node sax(false, true, kChainPrague, kSystemContractStubs);
+
+    // A request-less Prague block extending the head: its header commits to
+    // the empty requests' hash, no slot number and no BAL -- exactly what the
+    // payload's extra keys are answered as if it had not carried them.
+    const auto prague_payload_at_head = [&](Node& n) {
+        silkworm::Block b = n.make_block(0);
+        b.header.requests_hash = std::bit_cast<evmc::bytes32>(
+            silkworm::Hash{silkworm::precompile::sha256_run(silkworm::Bytes{}).value()});
+        json p = n.payload_of(b);
+        p["slotNumber"] = "0x7";
+        p["blockAccessList"] = "0xc0";
+        return p;
+    };
+
+    const json p = prague_payload_at_head(dom);
+    const std::string r_dom = dom.call_v4(p);
+    INFO("prague v4 dom said: " << r_dom);
+    REQUIRE(json::parse(r_dom)["result"]["status"] == "VALID");
+    const auto fast_before = sax.api->payloads_sax_fast();
+    CHECK(sax.call_v4(p) == r_dom);
+    CHECK(sax.api->payloads_sax_fast() == fast_before + 1);
 }
