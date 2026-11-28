@@ -422,6 +422,9 @@ DirectState::DirectState(DirectState&& other) noexcept
     created_code_ = std::move(other.created_code_);
     created_code_collisions_ = std::move(other.created_code_collisions_);
     headers_ = std::move(other.headers_);
+#ifdef HOST_EXEC
+    created_block_hashes_ = std::move(other.created_block_hashes_);
+#endif
     ancestor_missing_ = other.ancestor_missing_;
     ancestors_ = std::move(other.ancestors_);
     ancestors_number_ = other.ancestors_number_;
@@ -1662,12 +1665,15 @@ evmc::bytes32 DirectState::get_block_hash(const BlockHeader& header, BlockNum n)
     if (n >= header.number) [[unlikely]]
         return {};
 #ifdef HOST_EXEC
-    // The host's own window first (insert_block_hash(es)): the node's chain store vouches for these hashes,
-    // and a speculative worker holds no headers for the walk below.
+    // The host's own window (insert_block_hash(es)): the node's chain store vouches for these hashes. A state
+    // that holds one answers from it alone, zero for a number it lacks, as the code the node was written against
+    // did: the node's states must answer alike, and a speculative worker holds the window with no headers, the
+    // main state the headers too. The walk below is the witness's binding (the guest's), for a state with none.
     if (!created_block_hashes_.empty()) {
         const auto it = std::lower_bound(created_block_hashes_.begin(), created_block_hashes_.end(), n,
                                          [](const BlockHashEntry& e, BlockNum k) { return e.block_number < k; });
         if (it != created_block_hashes_.end() && it->block_number == n) return std::bit_cast<evmc::bytes32>(it->block_hash);
+        return {};
     }
 #endif
     // The walk is kept for the header, which BLOCKHASH asks again and again (up to 256 lookups each):
