@@ -352,7 +352,17 @@ class HostDb {
     //! Does not touch `nodes`: hash-keyed nodes are immutable and nothing
     //! inside the retention window is swept, so the previous trie is still
     //! intact -- unwind is O(changed keys), not O(trie).
-    Result<void> unwind_to(Txn&, uint64_t target);
+    //!
+    //! With `records` given, each block's undo record is copied into it as it is
+    //! decoded, head first -- the keys the blocks being rolled back changed.
+    //! The cross-block caches use this to bring exactly those keys back to the
+    //! values the database is restored to, instead of dropping everything
+    //! (--cache-targeted-unwind). The records are the caller's to free. A
+    //! collection that ran out of memory mid-way is not an error -- the unwind
+    //! goes on -- but it leaves the vector short of the whole rollback, which
+    //! the caller must treat as no records at all; the head the unwind started
+    //! at comes back so it can.
+    Result<uint64_t> unwind_to(Txn&, uint64_t target, std::vector<UndoRecord>* records = nullptr);
 
     //! Does the trie on disk agree with the head the meta names?
     //!

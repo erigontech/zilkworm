@@ -60,6 +60,7 @@
 #include <unistd.h>
 
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/host_types.hpp>
 #include <zilk_core/node/node_key.hpp>
 #include <zilk_core/node/prefetch.hpp>
@@ -578,6 +579,424 @@ inline Report load(prefetch::SharedNodeCache& cache, const std::filesystem::path
     // startup the cache was empty (bind() before this), so this is the load's.
     rep.entries = cache.entries();
     rep.bytes = static_cast<size_t>(file_bytes);
+    rep.ms = static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    return rep;
+}
+
+}  // namespace zilkworm::host::cache_persist
+
+//! ---- the flat cache across restarts (--flat-cache-persist) ---------------
+//!
+//! The same rule as the shared node cache's, made durable for the flat rows:
+//! the file carries the head the cache was tagged with and is loaded only if
+//! the node resumes at exactly that head. One record per entry, typed and
+//! length-prefixed throughout:
+//!
+//!    u8    kind (0 account, 1 slot, 2 code)
+//!   account: 20 bytes of address, u8 present, u16 row length, the encoded row
+//!            (encode(AccountRow); no row when present is 0)
+//!   slot:    20 bytes of address, 32 bytes of slot, u8 present, u16 value
+//!            length (32 or 0), the value
+//!   code:    32 bytes of hash, u16 length, the bytes
+//!
+//! Absences go in the file: the cache answers them, and a row the next block
+//! does not read is an answer it would otherwise re-read.
+
+namespace zilkworm::host::cache_persist {
+
+// The format's own names, unqualified (the first block's using-declarations do
+// not carry into this one).
+using detail::Fd;
+using detail::Header;
+using detail::crc32;
+using detail::crc32_update;
+using detail::get_le16;
+using detail::get_le32;
+using detail::get_le64;
+using detail::kHeaderCrcAt;
+using detail::kHeaderSize;
+using detail::kIoBuffer;
+using detail::kVersion;
+using detail::put_le16;
+using detail::put_le32;
+using detail::put_le64;
+using detail::read_exact;
+using detail::write_exact;
+
+inline constexpr char kFlatMagic[8] = {'Z', '6', 'M', 'F', 'L', 'C', '1', 0};
+inline constexpr size_t kFlatMaxCode = 1u << 16;
+//! kind + address + present + u16 length: the shortest record there is.
+inline constexpr size_t kFlatMinRecord = 1 + 20 + 1 + 2;
+inline constexpr size_t kFlatMaxRecord = 1 + 32 + 2 + kFlatMaxCode;
+
+//! The flat file of a head, and the only one a head loads (the node cache's
+//! rule, under its own name).
+inline std::filesystem::path flat_file_of(const std::filesystem::path& dir, uint64_t head) {
+    return dir / ("flat-" + std::to_string(head) + ".dat");
+}
+inline bool flat_ours(const std::string& name) {
+    if (name.rfind("flat-", 0) != 0) return false;
+    return name.size() > 4 && (name.compare(name.size() - 4, 4, ".dat") == 0 ||
+                               name.compare(name.size() - 4, 4, ".tmp") == 0);
+}
+
+//! Streams every entry `cache` holds into <dir>/flat-<head>.dat and deletes the
+//! flat dumps of other heads (the node cache's files are another name and
+//! stay). Never throws, never fails the caller; the previous dump stands on any
+//! error.
+inline Report dump_flat(const FlatCache& cache, const std::filesystem::path& dir,
+                        uint64_t head_number, const evmc::bytes32& head_hash,
+                        const evmc::bytes32& state_root) {
+    const auto t0 = std::chrono::steady_clock::now();
+    Report rep;
+    rep.attempted = true;
+    if (!cache.enabled()) {
+        rep.why = "the flat cache is off";
+        return rep;
+    }
+    const std::filesystem::path file = flat_file_of(dir, head_number);
+    const std::filesystem::path tmp = file.string() + "." + std::to_string(::getpid()) + ".tmp";
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+    }
+    int err = 0;
+    uint64_t count = 0, payload_bytes = 0;
+    {
+        Fd fd{::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)};
+        if (fd.fd < 0) {
+            rep.why = std::string{"cannot create "} + tmp.string() + ": " + std::strerror(errno);
+            return rep;
+        }
+        uint8_t zero[kHeaderSize] = {};
+        err = write_exact(fd.fd, zero, kHeaderSize);
+        std::vector<uint8_t> buf;
+        buf.reserve(kIoBuffer);
+        uint32_t crc = 0xFFFFFFFFu;
+        const auto flush_buf = [&]() -> bool {
+            if (buf.empty() || err != 0) return err == 0;
+            err = write_exact(fd.fd, buf.data(), buf.size());
+            if (err != 0) return false;
+            crc = crc32_update(crc, buf.data(), buf.size());
+            payload_bytes += buf.size();
+            buf.clear();
+            return true;
+        };
+        std::vector<uint8_t> row(kAccountRowMaxEncoded);
+        bool walked = false;
+        try {
+            walked = err == 0 && cache.for_each(
+                                   [&](const evmc::address& a, bool present, const AccountRow& r) {
+                                       size_t rlen = 0;
+                                       if (present) rlen = encode(r, row.data());
+                                       if (buf.size() + 1 + 20 + 1 + 2 + rlen > kIoBuffer && !flush_buf())
+                                           return false;
+                                       buf.push_back(0);
+                                       buf.insert(buf.end(), a.bytes, a.bytes + sizeof a.bytes);
+                                       buf.push_back(present ? 1 : 0);
+                                       uint8_t len[2];
+                                       put_le16(len, static_cast<uint16_t>(rlen));
+                                       buf.insert(buf.end(), len, len + 2);
+                                       if (present) buf.insert(buf.end(), row.data(), row.data() + rlen);
+                                       ++count;
+                                       return true;
+                                   },
+                                   [&](const evmc::address& a, const evmc::bytes32& slot, bool present,
+                                       const evmc::bytes32& value) {
+                                       if (buf.size() + 1 + 20 + 32 + 1 + 2 + (present ? 32 : 0) > kIoBuffer &&
+                                           !flush_buf()) return false;
+                                       buf.push_back(1);
+                                       buf.insert(buf.end(), a.bytes, a.bytes + sizeof a.bytes);
+                                       buf.insert(buf.end(), slot.bytes, slot.bytes + sizeof slot.bytes);
+                                       buf.push_back(present ? 1 : 0);
+                                       uint8_t len[2];
+                                       put_le16(len, present ? 32 : 0);
+                                       buf.insert(buf.end(), len, len + 2);
+                                       if (present) buf.insert(buf.end(), value.bytes, value.bytes + sizeof value.bytes);
+                                       ++count;
+                                       return true;
+                                   },
+                                   [&](const evmc::bytes32& h, ByteView body) {
+                                       // Not one of our records: the u16 length cannot name a
+                                       // 64 KiB body, and a zero length would load an empty
+                                       // one. Such an entry stays out of the dump, and a
+                                       // restart reads it from mdbx.
+                                       if (body.size() >= kFlatMaxCode) return true;
+                                       if (buf.size() + 1 + 32 + 2 + body.size() > kIoBuffer && !flush_buf())
+                                           return false;
+                                       buf.push_back(2);
+                                       buf.insert(buf.end(), h.bytes, h.bytes + sizeof h.bytes);
+                                       uint8_t len[2];
+                                       put_le16(len, static_cast<uint16_t>(body.size()));
+                                       buf.insert(buf.end(), len, len + 2);
+                                       buf.insert(buf.end(), body.begin(), body.end());
+                                       ++count;
+                                       return true;
+                                   });
+        } catch (...) {
+            err = ENOMEM;
+        }
+        if (walked && flush_buf()) {
+            uint8_t h[kHeaderSize];
+            std::memset(h, 0, kHeaderSize);
+            std::memcpy(h, kFlatMagic, sizeof kFlatMagic);
+            put_le16(h + 8, kVersion);
+            put_le32(h + 12, static_cast<uint32_t>(kHeaderSize));
+            put_le64(h + 16, count);
+            put_le64(h + 24, head_number);
+            std::memcpy(h + 32, head_hash.bytes, 32);
+            std::memcpy(h + 64, state_root.bytes, 32);
+            put_le64(h + 96, payload_bytes);
+            put_le32(h + 104, crc ^ 0xFFFFFFFFu);
+            put_le32(h + 112, static_cast<uint32_t>(
+                                  std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - t0).count()));
+            put_le32(h + kHeaderCrcAt, crc32(h, kHeaderCrcAt));
+            err = ::pwrite(fd.fd, h, kHeaderSize, 0) != static_cast<ssize_t>(kHeaderSize) ? EIO : 0;
+        }
+        if (err == 0) err = ::fsync(fd.fd) != 0 ? errno : 0;
+        if (const int close_err = fd.close_now(); err == 0) err = close_err;
+    }
+    if (err != 0) {
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+        rep.why = std::string{"dump write failed: "} + std::strerror(err);
+        return rep;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, file, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        rep.why = "dump rename failed: " + ec.message();
+        return rep;
+    }
+    {
+        const Fd d{::open(dir.c_str(), O_RDONLY | O_CLOEXEC)};
+        if (d.fd >= 0) (void)!::fsync(d.fd);
+    }
+    {
+        std::error_code ec2;
+        std::filesystem::directory_iterator it{dir, ec2};
+        if (!ec2) {
+            for (const auto& e : it) {
+                if (!flat_ours(e.path().filename().string()) || e.path() == file) continue;
+                std::filesystem::remove(e.path(), ec2);
+            }
+        }
+    }
+    rep.ok = true;
+    rep.entries = count;
+    rep.bytes = static_cast<size_t>(payload_bytes);
+    rep.ms = static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    return rep;
+}
+
+//! Loads <dir>/flat-<head_number>.dat into `cache` if it is tagged with exactly
+//! this head. Entries go in as a fill would put them (restore_*), so the byte
+//! budget and the eviction hold. Anything else leaves the cache as a cold start
+//! left it and says why.
+inline Report load_flat(FlatCache& cache, const std::filesystem::path& dir,
+                        uint64_t head_number, const evmc::bytes32& head_hash,
+                        const evmc::bytes32& state_root) {
+    const auto t0 = std::chrono::steady_clock::now();
+    Report rep;
+    rep.attempted = true;
+    if (!cache.enabled()) {
+        rep.why = "the flat cache is off";
+        return rep;
+    }
+    const std::filesystem::path file = flat_file_of(dir, head_number);
+    const Fd fd{::open(file.c_str(), O_RDONLY | O_CLOEXEC)};
+    if (fd.fd < 0) {
+        rep.why = "no flat dump for head " + std::to_string(head_number) + " in " + dir.string();
+        return rep;
+    }
+    uint8_t h[kHeaderSize];
+    if (int err = read_exact(fd.fd, h, kHeaderSize); err != 0) {
+        rep.why = std::string{"cannot read the header: "} + std::strerror(err);
+        return rep;
+    }
+    Header hdr{};
+    if (std::memcmp(h, kFlatMagic, sizeof kFlatMagic) != 0 || get_le16(h + 8) != kVersion ||
+        get_le32(h + 12) != kHeaderSize || get_le32(h + kHeaderCrcAt) != crc32(h, kHeaderCrcAt)) {
+        rep.why = "not a flat dump this code wrote";
+        return rep;
+    }
+    hdr.count = get_le64(h + 16);
+    hdr.head_number = get_le64(h + 24);
+    std::memcpy(hdr.head_hash.bytes, h + 32, 32);
+    std::memcpy(hdr.state_root.bytes, h + 64, 32);
+    hdr.payload_bytes = get_le64(h + 96);
+    hdr.payload_crc = get_le32(h + 104);
+    hdr.dump_ms = get_le32(h + 112);
+    rep.dump_ms = hdr.dump_ms;
+    rep.entries_seen = hdr.count;
+    if (hdr.head_number != head_number || hdr.head_hash != head_hash || hdr.state_root != state_root) {
+        rep.why = "tagged with head " + std::to_string(hdr.head_number) + ", not ours";
+        return rep;
+    }
+    if (hdr.payload_bytes / kFlatMinRecord < hdr.count) {
+        rep.why = "the count cannot fit the payload it names";
+        return rep;
+    }
+
+    // One record at a time into `rec`, a megabyte of reads at a time (the node
+    // cache's loader, with the flat records' own shapes).
+    std::vector<uint8_t> buf(kIoBuffer);
+    size_t pos = 0, filled = 0;
+    uint64_t payload_left = hdr.payload_bytes;
+    uint32_t crc = 0xFFFFFFFFu;
+    bool corrupt = false;
+    const auto want = [&](size_t n) -> const uint8_t* {
+        if (filled - pos < n) {
+            std::memmove(buf.data(), buf.data() + pos, filled - pos);
+            filled -= pos;
+            pos = 0;
+            const size_t room = buf.size() - filled;
+            const size_t got = static_cast<size_t>(std::min<uint64_t>(room, payload_left));
+            if (got > 0) {
+                if (int err = read_exact(fd.fd, buf.data() + filled, got); err != 0) {
+                    corrupt = true;
+                    return nullptr;
+                }
+                payload_left -= got;
+                filled += got;
+            }
+            if (filled - pos < n) {
+                corrupt = true;
+                return nullptr;
+            }
+        }
+        const uint8_t* p = buf.data() + pos;
+        pos += n;
+        return p;
+    };
+    std::vector<uint8_t> rec;
+    rec.reserve(kFlatMaxRecord);
+    const auto take = [&](size_t n) -> const uint8_t* {
+        const uint8_t* p = want(n);
+        if (p != nullptr) rec.insert(rec.end(), p, p + n);
+        return p;
+    };
+    std::vector<uint8_t> row(kAccountRowMaxEncoded);
+    for (uint64_t i = 0; !corrupt && i < hdr.count; ++i) {
+        rec.clear();
+        const uint8_t* p = take(1);
+        if (p == nullptr) break;
+        const uint8_t kind = rec[0];
+        if (kind == 0) {
+            p = take(20 + 1 + 2);
+            if (p == nullptr) break;
+            const size_t rlen = get_le16(rec.data() + 22);
+            if (rlen > kAccountRowMaxEncoded) {
+                corrupt = true;
+                break;
+            }
+            if (rlen > 0) {
+                p = take(rlen);
+                if (p == nullptr) break;
+            }
+            crc = crc32_update(crc, rec.data(), rec.size());  // the record's bytes, whatever we do with it
+            evmc::address a{};
+            std::memcpy(a.bytes, rec.data() + 1, sizeof a.bytes);
+            const bool present = rec[21] != 0;
+            try {
+                if (present) {
+                    const auto decoded = decode_account_row(ByteView{rec.data() + 24, rlen});
+                    if (!decoded) {
+                        corrupt = true;
+                        break;
+                    }
+                    // An entry that does not fit the budget is skipped, not
+                    // damage: the dump was written from a larger cache (or the
+                    // budget shrank since). Only no memory fails the load.
+                    if (!cache.restore_account(a, std::optional<AccountRow>{*decoded})) continue;
+                } else {
+                    if (!cache.restore_account(a, std::nullopt)) continue;
+                }
+            } catch (...) {
+                corrupt = true;  // no memory for the entry: the load fails, the cache goes back to cold below
+                break;
+            }
+        } else if (kind == 1) {
+            p = take(20 + 32 + 1 + 2);
+            if (p == nullptr) break;
+            const size_t vlen = get_le16(rec.data() + 54);
+            if (vlen != 0 && vlen != 32) {
+                corrupt = true;
+                break;
+            }
+            if (vlen > 0) {
+                p = take(32);
+                if (p == nullptr) break;
+            }
+            crc = crc32_update(crc, rec.data(), rec.size());
+            evmc::address a{};
+            std::memcpy(a.bytes, rec.data() + 1, sizeof a.bytes);
+            evmc::bytes32 slot{};
+            std::memcpy(slot.bytes, rec.data() + 21, 32);
+            const bool present = rec[53] != 0;
+            try {
+                if (present) {
+                    evmc::bytes32 value{};
+                    std::memcpy(value.bytes, rec.data() + 56, 32);
+                    if (!cache.restore_slot(a, slot, std::optional<evmc::bytes32>{value})) continue;
+                } else {
+                    if (!cache.restore_slot(a, slot, std::nullopt)) continue;
+                }
+            } catch (...) {
+                corrupt = true;
+                break;
+            }
+        } else if (kind == 2) {
+            p = take(32 + 2);
+            if (p == nullptr) break;
+            const size_t clen = get_le16(rec.data() + 33);
+            if (clen >= kFlatMaxCode) {
+                corrupt = true;
+                break;
+            }
+            if (clen > 0) {
+                p = take(clen);
+                if (p == nullptr) break;
+            }
+            crc = crc32_update(crc, rec.data(), rec.size());
+            evmc::bytes32 hash{};
+            std::memcpy(hash.bytes, rec.data() + 1, 32);
+            try {
+                if (!cache.restore_code(hash, ByteView{rec.data() + 35, clen})) continue;
+            } catch (...) {
+                corrupt = true;
+                break;
+            }
+        } else {
+            corrupt = true;
+            break;
+        }
+    }
+    if (!corrupt && (payload_left != 0 || pos != filled)) corrupt = true;
+    if (!corrupt) {
+        struct stat st{};
+        corrupt = ::fstat(fd.fd, &st) != 0 || st.st_size < 0 ||
+                  static_cast<uint64_t>(st.st_size) < kHeaderSize ||
+                  static_cast<uint64_t>(st.st_size) - kHeaderSize != hdr.payload_bytes;
+    }
+    if (!corrupt && (crc ^ 0xFFFFFFFFu) != hdr.payload_crc) corrupt = true;
+    if (corrupt) {
+        // A load that failed part-way must not leave half of itself behind:
+        // back to the tagged-empty state a cold start has. Nothing can have
+        // read the cache yet (this runs at startup, before the engine is up).
+        cache.invalidate();
+        cache.bind(head_number, head_hash);
+        rep.why = "damaged (a record, the size or the checksum is wrong)";
+        rep.entries = 0;
+        return rep;
+    }
+    rep.ok = true;
+    rep.entries = cache.entries();
+    rep.bytes = static_cast<size_t>(hdr.payload_bytes);
     rep.ms = static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
     return rep;

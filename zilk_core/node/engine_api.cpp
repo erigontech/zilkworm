@@ -939,14 +939,29 @@ Result<void> EngineApi::unwind_nolock(uint64_t block, std::vector<BlockPtr>* unw
     // The database is at the head now. What the unwind takes off the chain is read back first (and its read snapshot
     // closed: the write below needs the thread to hold none).
     keep_canonical_nolock(block, unwound);
-    // unwind_to restores trie positions in place: nothing the shared node cache
-    // holds may survive it, whether or not the unwind commits -- nor the flat rows
-    // it puts back from the undo records.
-    pipe_.invalidate_shared_nodes();
-    pipe_.invalidate_flat_cache();
+    // The head the caches are tagged with, and what the unwind does to them:
+    // with --cache-targeted-unwind, only the keys the rolled-back blocks'
+    // undo records name are brought back to what the database is restored
+    // to, after the unwind has landed; without it, nothing the caches hold
+    // may survive either write, whether or not the unwind commits.
+    const auto tagged = pipe_.head();
+    if (!pipe_.cache_targeted_unwind()) {
+        pipe_.invalidate_shared_nodes();
+        pipe_.invalidate_flat_cache();
+    }
     auto txn = db_.begin_write();
     if (!txn) return std::unexpected(txn.error());
-    if (auto r = db_.unwind_to(*txn, block); !r) return r;
+    std::vector<UndoRecord> undo_records;
+    if (pipe_.cache_targeted_unwind()) undo_records.reserve(8);
+    // The head the records start at is the database's, not the pipeline's idea
+    // of it: what caches_unwound() compares the caches' tags against.
+    uint64_t old_head = 0;
+    if (auto r = db_.unwind_to(*txn, block, pipe_.cache_targeted_unwind() ? &undo_records : nullptr);
+        !r) {
+        return std::unexpected(r.error());
+    } else {
+        old_head = *r;
+    }
     if (auto r = txn->commit(); !r) return std::unexpected(r.error());
     // The blocks above `block` are off the canonical chain. Their witnesses
     // describe a branch that is gone, and must not be served for those heights
@@ -954,6 +969,7 @@ Result<void> EngineApi::unwind_nolock(uint64_t block, std::vector<BlockPtr>* unw
     // stored beside them). Every path that rolls the chain back comes through
     // here: a payload on a shallow fork, and the catch-up thread's reconcile.
     WitnessStore::unwound_to(block);
+    if (pipe_.cache_targeted_unwind()) pipe_.caches_unwound(undo_records, old_head, tagged.hash);
     pipe_.refresh_head();
     return {};
 }
@@ -2004,7 +2020,11 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"shared_misses\":" + std::to_string(out.shared_node_misses) +
                                 (detail
                                      ? ",\"shared_entries\":" + std::to_string(out.shared_node_entries) +
-                                           ",\"shared_bytes\":" + std::to_string(out.shared_node_bytes)
+                                           ",\"shared_bytes\":" + std::to_string(out.shared_node_bytes) +
+                                           ",\"shared_evict\":" + std::to_string(out.shared_node_evict) +
+                                           ",\"shared_owner_evict\":" + std::to_string(out.shared_owner_evict) +
+                                           ",\"shared_wt\":" + std::to_string(out.shared_wt) +
+                                           ",\"shared_targeted\":" + std::to_string(out.shared_targeted)
                                      : std::string{}) +
                                 (detail && sload.attempted
                                      ? ",\"shared_load\":{\"kept\":" + std::to_string(sload.entries) +

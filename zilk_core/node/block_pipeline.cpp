@@ -304,8 +304,14 @@ void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
 BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
     : db_{db},
       cfg_{std::move(cfg)},
-      shared_nodes_{cfg_.shared_node_cache_bytes},
-      flat_cache_{cfg_.flat_cache_bytes} {
+      shared_nodes_{cfg_.shared_node_cache_bytes, cfg_.cache_policy,
+                    cfg_.cache_owner_cap_pct * cfg_.shared_node_cache_bytes / 100},
+      // The cap is a share of the slot table -- the only flat table it bounds
+      // -- not of the whole flat budget, which the slots hold half of: 20
+      // would have been a fortieth of the table, twice the help's fifth.
+      flat_cache_{cfg_.flat_cache_bytes, cfg_.cache_policy,
+                  cfg_.cache_owner_cap_pct * (cfg_.flat_cache_bytes * FlatCache::kSlotPercent / 100) /
+                      100} {
 #ifdef __linux__
     // The mask threads of ours go back to when the engine thread's pin must not
     // be inherited. Read here, before any of them has pinned itself.
@@ -584,6 +590,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front) {
             o.shared_node_entries = c.entries();
             o.shared_node_bytes = c.bytes();
             o.shared_node_evict = static_cast<size_t>(s1.evictions - s0.evictions);
+            o.shared_owner_evict = static_cast<size_t>(s1.owner_evictions - s0.owner_evictions);
+            o.shared_wt = s1.write_throughs;
+            o.shared_targeted = s1.targeted;
         }
     } shared_stats{out, shared_nodes_, shared_nodes_.stats()};
     // What the flat cache has answered so far: the block's share is the difference.
@@ -1791,8 +1800,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front) {
             out.flat_entries = flat_cache_.entries();
             out.flat_bytes = flat_cache_.bytes();
             out.flat_evictions = static_cast<size_t>(fs.evictions - flat0.evictions);
+            out.flat_owner_evictions = static_cast<size_t>(fs.owner_evictions - flat0.owner_evictions);
             out.flat_wipes = fs.wipes;
             out.flat_clears = fs.clears;
+            out.flat_targeted = fs.targeted;
+            out.flat_wt = fs.write_throughs;
             sys_println(std::string{"{\"flat_cache\":{\"block\":"} + std::to_string(number) +
                         ",\"acc\":{\"hit\":" + std::to_string(out.flat_acc_hits) +
                         ",\"miss\":" + std::to_string(out.flat_acc_misses) +
@@ -1806,11 +1818,19 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front) {
                         "},\"entries\":" + std::to_string(out.flat_entries) +
                         ",\"bytes\":" + std::to_string(out.flat_bytes) +
                         ",\"evict\":" + std::to_string(out.flat_evictions) +
+                        ",\"owner_evict\":" + std::to_string(out.flat_owner_evictions) +
+                        ",\"wt\":" + std::to_string(out.flat_wt) +
+                        ",\"targeted\":" + std::to_string(out.flat_targeted) +
                         ",\"wipes\":" + std::to_string(out.flat_wipes) +
                         ",\"clears\":" + std::to_string(out.flat_clears) + "}}");
         }
         head_base_fee_lo_.store(static_cast<uint64_t>(block.header.base_fee_per_gas.value_or(0)));
         set_head_(number, block.header.hash(), res.computed_root);
+        // The write-through at VALID: the block's written rows and nodes go
+        // into the caches now, while the answer is already decided and the
+        // commit has not begun, so the next block reads them hot. The tags
+        // move to this block's head; the commit-time apply() finds them there.
+        caches_write_through(ws);
 
         // Servable from VALID on, not from the commit: the RPC wants the witness
         // as soon as the block is valid. The commit path takes it back out if

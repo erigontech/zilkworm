@@ -56,7 +56,7 @@ Read-only and safe beside the stuck node. It compares flat rows and every trie n
 
 ## 4. Is it a cache?
 
-Stop the node, move `<cache-persist>/shared-nodes-<head>.dat` aside as evidence, and restart. A failed block's retries do not clear the shared node cache unless a node was found missing or stale, so only a cold start tests it. Failing identically clears every in-memory cache.
+Stop the node, move `<cache-persist>/shared-nodes-<head>.dat` and, with `--flat-cache-persist`, `<flat-cache-persist>/flat-<head>.dat` aside as evidence, and restart. A failed block's retries do not clear the shared node cache unless a node was found missing or stale, so only a cold start tests it. Failing identically clears every in-memory cache.
 
 ## 5. Which account or slot?
 

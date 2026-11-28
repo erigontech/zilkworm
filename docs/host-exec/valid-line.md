@@ -69,6 +69,10 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 | `witness_code_fallback` | the witness the run assembled had a code entry whose bytes did not hash to its key, and the block was re-run without reuse for it (one per block; set next to `reuse.fallback`, which the same fallback sets) |
 | `node_cache` | what the per-block node cache holds after the block |
 | `shared_entries` / `shared_bytes` | what the shared node cache holds after the block |
+| `shared_evict` | entries the shared node cache evicted for room while the block ran |
+| `shared_owner_evict` | nodes one storage owner lost for its per-owner cap during the block (`--cache-owner-cap`) |
+| `shared_wt` | blocks written into the cross-block caches at VALID, over the process's life (`--cache-write-through`) |
+| `shared_targeted` | targeted unwinds the caches took, over the process's life (`--cache-targeted-unwind`) |
 | `shared_load` | the startup reload of the shared node cache (`--cache-persist`), the same figures every VALID line while the flag is on: after a restart the loop reads these to see that the run began warm (kept near the entries the last shutdown dumped) and how much of the cold-start tax the load paid for. `kept`/`seen`/`bytes` what it took, `ms` the load's own time, `dump_ms` the previous shutdown's dump replayed, `discarded` 1 when it was thrown away (a head mismatch) |
 | `pool_hits` / `pool_warmed` | transactions served from the node's txpool (stamp_block) and of them pre-warmed ones; the pool's included transactions leave it once the block is VALID |
 | `db` | database reads execution issued: `accounts`/`slots`/`codes`, unique keys (DirectState dedups). With the flat cache on, the reads it answered are not database reads: only the misses count. The time they took is `us.parts.db_account`/`db_slot`/`db_code` |

@@ -221,6 +221,11 @@ struct Outcome {
     size_t shared_node_hits{0}, shared_node_misses{0};
     size_t shared_node_entries{0}, shared_node_bytes{0};
     size_t shared_node_evict{0};
+    //! Nodes one storage owner lost for its per-owner cap during the block;
+    //! and, over the process's life, its blocks written at VALID and its
+    //! targeted unwinds.
+    size_t shared_owner_evict{0};
+    uint64_t shared_wt{0}, shared_targeted{0};
     //! The flat-state cache (FlatCache) during this block, all threads: rows it
     //! answered (hits) and rows that went to mdbx and were offered back (misses),
     //! per kind; the hits of the serial pass alone; and what it holds.
@@ -233,6 +238,11 @@ struct Outcome {
     //! cache was dropped (a reorg, a diff, a failed block).
     size_t flat_evictions{0};
     uint64_t flat_wipes{0}, flat_clears{0};
+    //! Rows a single owner lost for its per-owner cap during the block; and,
+    //! over the process's life, the blocks written into the cache at VALID and
+    //! the targeted unwinds applied (nothing dropped).
+    size_t flat_owner_evictions{0};
+    uint64_t flat_wt{0}, flat_targeted{0};
     //! Database reads execution issued (unique keys, DirectState dedups)
     //! and the time spent waiting for them (Micros::db_account/db_slot/db_code).
     //! With the flat cache on,

@@ -220,6 +220,28 @@ class BlockPipeline {
         //! commit updates it from the block's write set. 0 (the default) turns it off
         //! and leaves every read as it was.
         size_t flat_cache_bytes{0};
+        //! H1: the block's written rows and nodes go into the cross-block caches
+        //! at VALID -- when the block is answered -- instead of only when its
+        //! commit lands (80-130 ms later on the live node), so the next block
+        //! reads them hot. The caches' tags move at VALID; a commit that fails
+        //! leaves the tag wrong and the next refresh_head() drops the caches,
+        //! as it always did on a failed commit. Off by default: apply() at the
+        //! commit is today's behaviour.
+        bool cache_write_through{false};
+        //! H1: an unwind or a reorg leaves the cross-block caches alone except
+        //! for the keys the rolled-back blocks' undo records name, which are
+        //! brought back to what the database is restored to. Off by default:
+        //! both caches are dropped whole (today's behaviour).
+        bool cache_targeted_unwind{false};
+        //! The eviction policy of both caches: kClock (the default, second
+        //! chance per shard) or kS3Fifo (a probation queue of a tenth, a main
+        //! queue, two-bit counters; a key seen once leaves through probation).
+        CachePolicy cache_policy{CachePolicy::kClock};
+        //! The share of the slot table and of the trie-node cache that one
+        //! storage contract may hold; beyond it, that owner's own oldest
+        //! entries go first. Percent of the cache's own budget; 0 (the
+        //! default) = no cap, today's behaviour. The account trie is exempt.
+        size_t cache_owner_cap_pct{0};
         //! Release the serial execution once the speculative pass has run this long, instead of waiting for the
         //! slowest worker; the rest keep running alongside it. With the race (--spec-race) the release is at this
         //! cap (4 ms when it is unset). 0 = no cap.
@@ -403,6 +425,32 @@ class BlockPipeline {
     //! it with whatever head the database then has.
     void invalidate_shared_nodes() { shared_nodes_.invalidate(); }
 
+    //! Whether the targeted unwind is on (--cache-targeted-unwind): the engine
+    //! collects the undo records of the blocks it rolls back and hands them
+    //! here, and the caches are brought back to the head the unwind leaves
+    //! instead of dropped whole.
+    bool cache_targeted_unwind() const noexcept { return cfg_.cache_targeted_unwind; }
+
+    //! The targeted unwind, cache side. `records` are the undo records of the
+    //! blocks rolled back, head first, as HostDb::unwind_to collected them;
+    //! `old` is the head the caches were tagged with when the unwind began.
+    //! The databases' new head is read here (the unwind has landed by the time
+    //! this runs), the keys the records name are brought back to the values the
+    //! database holds there, and the caches' tags move to that head, so the
+    //! next refresh_head() keeps what they hold. From any other tag, nothing
+    //! happens and the next refresh_head() drops the caches, as today.
+    void caches_unwound(const std::vector<UndoRecord>& records, uint64_t old_number,
+                        const evmc::bytes32& old_hash);
+
+    //! The write-through at VALID (Config::cache_write_through): the block's
+    //! written rows and nodes go into the caches as the block is answered,
+    //! before the commit, and the tags move to its head.
+    void caches_write_through(const BlockWriteSet& ws) {
+        if (!cfg_.cache_write_through) return;
+        flat_cache_.write_through(ws);
+        shared_nodes_.write_through_nodes(ws);
+    }
+
     //! The shared node cache across a restart (--cache-persist; cache_persist.hpp).
     //! A dump is one file per head, tagged with the head the cache was built at;
     //! a load takes the file of the head this pipeline is at, and only if every
@@ -421,6 +469,18 @@ class BlockPipeline {
     //! A background commit is joined first, so the tag the file carries is the
     //! head the entries are valid at.
     SharedNodesIo dump_shared_nodes(const std::filesystem::path& dir);
+
+    //! The flat cache across a restart (--flat-cache-persist; cache_persist.hpp):
+    //! the same one file per head, loaded only at exactly that head. Startup
+    //! only, after refresh_head() has tagged the cache with the head it resumes
+    //! at; a load that fails part-way leaves it empty, tagged, a cold start.
+    SharedNodesIo load_flat_cache(const std::filesystem::path& dir);
+    //! Shutdown only, as dump_shared_nodes(): the engine has stopped serving, a
+    //! background commit is joined first, and the file is labelled with the
+    //! flat cache's tag -- refused when the cache is untagged or the tag is not
+    //! the head the database holds, so a load can never take rows of another
+    //! head for this one's.
+    SharedNodesIo dump_flat_cache(const std::filesystem::path& dir);
 
     //! What load_shared_nodes() did, for the VALID line and the log.
     const SharedNodesIo& shared_nodes_load() const noexcept { return shared_nodes_load_; }

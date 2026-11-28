@@ -2201,10 +2201,11 @@ Result<UndoRecord> HostDb::get_undo(const Txn& t, uint64_t block) const {
     return decode_undo(ByteView{*raw});
 }
 
-Result<void> HostDb::unwind_to(Txn& t, uint64_t target) {
+Result<uint64_t> HostDb::unwind_to(Txn& t, uint64_t target, std::vector<UndoRecord>* records) {
     Meta m = get_meta(t);
     if (target > m.head) return std::unexpected(Error::kBadPayload);
     if (m.head - target > opts_.retention) return std::unexpected(Error::kNotFound);
+    const uint64_t old_head = m.head;
 
     for (uint64_t n = m.head; n > target; --n) {
         uint8_t kb[8];
@@ -2220,15 +2221,27 @@ Result<void> HostDb::unwind_to(Txn& t, uint64_t target) {
         // much later, as a missing node, far from the cause.
         if (!u->has_node_journal) return std::unexpected(Error::kNotFound);
 
+        // The keys this block changed, for the caches' targeted unwind. Head
+        // first: a key named by two records ends on the older block's value,
+        // which is what the database is left holding. No memory for the
+        // collection: the unwind goes on, and the caller's fallback drops the
+        // caches whole.
+        if (records != nullptr) {
+            try {
+                records->push_back(*u);
+            } catch (...) {
+            }
+        }
+
         for (const auto& [addr, row] : u->accounts) {
             if (row) {
-                if (auto r = put_account(t, addr, *row); !r) return r;
+                if (auto r = put_account(t, addr, *row); !r) return std::unexpected(r.error());
             } else {
-                if (auto r = del_account(t, addr); !r) return r;
+                if (auto r = del_account(t, addr); !r) return std::unexpected(r.error());
             }
         }
         for (const auto& [addr, slot, value] : u->storage) {
-            if (auto r = put_storage(t, addr, slot, value); !r) return r;
+            if (auto r = put_storage(t, addr, slot, value); !r) return std::unexpected(r.error());
         }
 
         // Trie rows are restored, not left alone. A path-keyed row was
@@ -2242,9 +2255,9 @@ Result<void> HostDb::unwind_to(Txn& t, uint64_t target) {
                 // The journal holds the row's payload as stored (RLP or stub),
                 // so it goes back verbatim; interpreting it here would need the
                 // flat rows of the block being unwound, which are gone.
-                if (auto r = put_node_row_raw(t, it->owner, path, ByteView{it->raw}); !r) return r;
+                if (auto r = put_node_row_raw(t, it->owner, path, ByteView{it->raw}); !r) return std::unexpected(r.error());
             } else if (auto r = del_node_at(t, it->owner, path); !r) {
-                return r;
+                return std::unexpected(r.error());
             }
         }
 
@@ -2272,13 +2285,14 @@ Result<void> HostDb::unwind_to(Txn& t, uint64_t target) {
         ByteView vv{*hr};
         if (silkworm::rlp::decode(vv, hh)) m.state_root = hh.state_root;
     }
-    if (auto r = put_meta(t, m); !r) return r;
+    if (auto r = put_meta(t, m); !r) return std::unexpected(r.error());
     // Check the result rather than trusting the loop above. The undo records
     // are the only thing that can put the trie back, and a record that cannot
     // is refused above -- but this is the assertion that the refusal actually
     // covered every case. Failing here aborts the transaction, which leaves the
     // database on the branch it was already on instead of on neither.
-    return verify_head_root(t);
+    if (auto r = verify_head_root(t); !r) return std::unexpected(r.error());
+    return old_head;
 }
 
 Result<void> HostDb::verify_head_root(const Txn& t) const {

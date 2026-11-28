@@ -31,13 +31,16 @@
 
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/node/cache_persist.hpp>
+#include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/node_key.hpp>
 #include <zilk_core/node/prefetch.hpp>
+#include <unistd.h>
 
 using namespace zilkworm::host;
 using zilkworm::host::cache_persist::dump;
 using zilkworm::host::cache_persist::load;
 using zilkworm::host::cache_persist::detail::crc32_update;
+using Hit = FlatCache::Hit;
 using zilkworm::host::prefetch::SharedNodeCache;
 using silkworm::Bytes;
 using silkworm::ByteView;
@@ -504,4 +507,182 @@ TEST_CASE("the file functions cost what streaming a full cache costs",
     WARN("load: " << l.entries << " entries, " << mb << " MB in " << l.ms << " ms");
     WARN("at that rate, 500 MB loads in about "
          << static_cast<uint64_t>(500.0 * static_cast<double>(l.ms) / mb) << " ms");
+}
+
+// ------------------------------------------------------------- the flat cache
+
+//! Ample for the flat universes these tests fill: nothing is evicted. The split
+//! is accounts 30 / slots 50 / code 20, so each table alone fits.
+constexpr size_t kAmpleFlat = 64 * 1024 * 1024;
+evmc::address flat_addr(uint64_t n) {
+    evmc::address a{};
+    for (size_t i = 0; i < 8; ++i) a.bytes[19 - i] = static_cast<uint8_t>(n >> (8 * i));
+    a.bytes[0] = 0xB2;
+    return a;
+}
+AccountRow flat_row(uint64_t n) {
+    AccountRow r;
+    r.nonce = n;
+    r.balance = intx::uint256{n} * 1000 + 1;
+    if (n % 3 == 0) r.code_hash = h32(n);
+    if (n % 4 == 0) r.storage_root = h32(n + 7);
+    return r;
+}
+//! A directory that cleans up after itself.
+struct TempDirFlat {
+    std::filesystem::path path;
+    TempDirFlat() {
+        char t[] = "/tmp/z6m-flat-persist-XXXXXX";
+        const char* d = mkdtemp(t);
+        REQUIRE(d != nullptr);
+        path = d;
+    }
+    ~TempDirFlat() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+TEST_CASE("a flat dump of a head loads back into a cache at that head, absences included",
+          "[node][cachepersist][flatpersist]") {
+    FlatCache c{kAmpleFlat};
+    const auto head_hash = h32(7);
+    c.bind(7, head_hash);
+    const FlatCache::Reader r = c.reader();
+    const auto a1 = flat_addr(1), a2 = flat_addr(2);
+    r.fill_account(a1, flat_row(11));
+    r.fill_account(a2, std::nullopt);  // an absence is an answer too
+    r.fill_storage(a1, h32(101), h32(111));
+    r.fill_storage(a1, h32(102), std::nullopt);
+    r.fill_code(h32(9), Bytes(40, 0x9A));
+    REQUIRE(c.entries() == 5);
+
+    TempDirFlat dir;
+    const auto rep = zilkworm::host::cache_persist::dump_flat(c, dir.path, 7, head_hash, h32(70));
+    REQUIRE(rep.ok);
+    CHECK(rep.entries == 5);
+
+    FlatCache back{kAmpleFlat};
+    back.bind(7, head_hash);
+    const auto load = zilkworm::host::cache_persist::load_flat(back, dir.path, 7, head_hash, h32(70));
+    REQUIRE(load.ok);
+    CHECK(load.entries == 5);
+    CHECK(load.entries_seen == 5);
+    CHECK(back.entries() == 5);
+    CHECK(back.bytes() == c.bytes());
+    const FlatCache::Reader br = back.reader();
+    AccountRow out;
+    REQUIRE(br.account(a1, out) == Hit::kPresent);
+    CHECK(out == flat_row(11));
+    CHECK(br.account(a2, out) == Hit::kAbsent);
+    evmc::bytes32 slot_out;
+    REQUIRE(br.storage(a1, h32(101), slot_out) == Hit::kPresent);
+    CHECK(slot_out == h32(111));
+    CHECK(br.storage(a1, h32(102), slot_out) == Hit::kAbsent);
+    const auto body = br.code(h32(9));
+    REQUIRE(body != nullptr);
+    CHECK(*body == Bytes(40, 0x9A));
+}
+
+TEST_CASE("a flat dump leaves out the bodies its u16 cannot name, and loads into a smaller "
+          "cache by skipping, not by reporting damage",
+          "[node][cachepersist][flatpersist]") {
+    FlatCache c{kAmpleFlat};
+    const auto head_hash = h32(7);
+    c.bind(7, head_hash);
+    {
+        const FlatCache::Reader r = c.reader();
+        r.fill_account(flat_addr(1), flat_row(11));
+        r.fill_storage(flat_addr(1), h32(101), h32(111));
+        r.fill_code(h32(9), Bytes(100, 0x9A));
+        // A 65,535-byte body is the record's largest; a 65,536-byte one cannot
+        // be named by the record's u16 length and stays out of the dump.
+        r.fill_code(h32(10), Bytes(65'535, 0xA0));
+        r.fill_code(h32(11), Bytes(65'536, 0xB0));
+        REQUIRE(c.entries() == 5);
+    }
+    TempDirFlat dir;
+    const auto rep = zilkworm::host::cache_persist::dump_flat(c, dir.path, 7, head_hash, h32(70));
+    REQUIRE(rep.ok);
+    CHECK(rep.entries == 4);  // the 64 KiB body went nowhere
+
+    // The same budget: everything but the too-big body comes back.
+    FlatCache back{kAmpleFlat};
+    back.bind(7, head_hash);
+    const auto load = zilkworm::host::cache_persist::load_flat(back, dir.path, 7, head_hash, h32(70));
+    REQUIRE(load.ok);
+    CHECK(load.entries == 4);
+    const FlatCache::Reader br = back.reader();
+    CHECK(br.code(h32(10)) != nullptr);
+    CHECK(*br.code(h32(10)) == Bytes(65'535, 0xA0));
+    CHECK(br.code(h32(11)) == nullptr);  // not in the dump: a restart reads it from mdbx
+
+    // A cache whose shards cannot hold the accounts (a 32 KiB flat budget gives
+    // the account table's shards 150 bytes) skips them and keeps the slot:
+    // the load says ok, not damaged.
+    FlatCache small{32 * 1024};
+    small.bind(7, head_hash);
+    const auto cut = zilkworm::host::cache_persist::load_flat(small, dir.path, 7, head_hash, h32(70));
+    REQUIRE(cut.ok);
+    CHECK(cut.why.empty());
+    CHECK(cut.entries == 1);  // the slot, the only entry its shards can hold
+}
+
+TEST_CASE("a flat dump of another head is discarded, and a damaged one is never partly loaded",
+          "[node][cachepersist][flatpersist]") {
+    FlatCache c{kAmpleFlat};
+    c.bind(7, h32(7));
+    REQUIRE(c.restore_account(flat_addr(1), flat_row(11)));
+    TempDirFlat dir;
+    REQUIRE(zilkworm::host::cache_persist::dump_flat(c, dir.path, 7, h32(7), h32(70)).ok);
+
+    // Each mismatch a restart can meet, and what each must leave behind: not
+    // one entry of the dump, whatever its head.
+    const auto mismatch = [&](uint64_t number, const evmc::bytes32& hash, const evmc::bytes32& root) {
+        FlatCache b{kAmpleFlat};
+        b.bind(number, hash);
+        const auto l = zilkworm::host::cache_persist::load_flat(b, dir.path, number, hash, root);
+        CHECK(l.attempted);
+        CHECK_FALSE(l.ok);
+        CHECK_FALSE(l.why.empty());
+        CHECK(b.entries() == 0);
+    };
+    // Another head: nothing loads.
+    SECTION("another number") {
+        mismatch(8, h32(8), h32(80));
+    }
+    // Another hash at the same number (a sibling block): its flat rows are not
+    // this head's.
+    SECTION("another hash at the same number (a sibling block)") {
+        mismatch(7, h32(0x999), h32(70));
+    }
+    // The same head with a state root that is not its own: entries of another
+    // state could pair with it.
+    SECTION("the same head with a state root that is not its own") {
+        mismatch(7, h32(7), h32(0x999));
+    }
+
+    // The two mismatches at the head itself left the file: it loads still.
+    FlatCache ok{kAmpleFlat};
+    ok.bind(7, h32(7));
+    CHECK(zilkworm::host::cache_persist::load_flat(ok, dir.path, 7, h32(7), h32(70)).ok);
+    CHECK(ok.entries() == 1);
+
+    // A flipped byte in the payload: refused whole, back to cold.
+    std::error_code ec;
+    auto file = zilkworm::host::cache_persist::flat_file_of(dir.path, 7);
+    auto sz = std::filesystem::file_size(file, ec);
+    REQUIRE_FALSE(ec);
+    {
+        std::FILE* f = std::fopen(file.string().c_str(), "r+b");
+        REQUIRE(f != nullptr);
+        std::fseek(f, static_cast<long>(sz - 3), SEEK_SET);
+        std::fputc(0x77, f);
+        std::fclose(f);
+    }
+    FlatCache third{kAmpleFlat};
+    third.bind(7, h32(7));
+    const auto bad = zilkworm::host::cache_persist::load_flat(third, dir.path, 7, h32(7), h32(70));
+    CHECK_FALSE(bad.ok);
+    CHECK(third.entries() == 0);  // the partial load went back out
 }

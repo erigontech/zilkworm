@@ -15,6 +15,7 @@
 
 #ifdef HOST_EXEC
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -26,12 +27,14 @@
 #include <optional>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include <evmc/evmc.hpp>
+#include <zilk_core/node/cache_policy.hpp>
 #include <zilk_core/node/host_types.hpp>
 #include <zilk_core/node/thread_pool.hpp>
 
@@ -61,6 +64,11 @@ struct SlotKey {
         std::memcpy(a.bytes, bytes, sizeof a.bytes);
         return a;
     }
+    evmc::bytes32 slot() const noexcept {
+        evmc::bytes32 v;
+        std::memcpy(v.bytes, bytes + sizeof(evmc::address::bytes), sizeof v.bytes);
+        return v;
+    }
     friend bool operator==(const SlotKey& a, const SlotKey& b) noexcept {
         return std::memcmp(a.bytes, b.bytes, sizeof a.bytes) == 0;
     }
@@ -74,83 +82,209 @@ struct KeyHash {
 };
 
 //! What the entries of each table hold. `used` is the clock bit: set on a hit,
-//! cleared as the hand passes.
+//! cleared as the hand passes. `freq` is the S3-FIFO counter (kCachePolicy
+//! s3fifo): set on a hit, demoted as the main queue's hand passes. `q` names the
+//! queue that holds the entry (0 clock, 1 probation, 2 main), so a targeted
+//! unwind can take an entry out of the accounting from where it sits. `dead`
+//! marks an entry a targeted unwind erased in place: it answers nothing, holds
+//! no bytes, and the hand (or the next fill of its key) reclaims the shell.
 struct AccountEntry {
     AccountRow row;
     bool present{false};  //!< false: mdbx had no row (an absence is an answer too)
     bool used{true};
+    uint8_t freq{0};
+    uint8_t q{0};
+    bool dead{false};
 };
 struct SlotEntry {
     evmc::bytes32 value{};
     bool present{false};
     bool used{true};
+    uint8_t freq{0};
+    uint8_t q{0};
+    bool dead{false};
 };
 struct CodeEntry {
     std::shared_ptr<const Bytes> bytes;  //!< shared with whoever was handed it: eviction cannot free it under them
     bool used{true};
+    uint8_t freq{0};
+    uint8_t q{0};
+    bool dead{false};
 };
 
-//! A sharded hash table held to a byte budget by a clock (second chance), the
-//! eviction SharedNodeCache uses: an entry used since the hand last passed it is
-//! kept once more, the rest go. Entries are fixed-size apart from code, so the
-//! accounting is exact. `Charge::of(key, entry)` is what one costs against its
-//! shard's share of the budget; `Observer` hears of every insertion and every
-//! eviction (the slot table counts rows per account with it).
-template <typename Key, typename Entry, typename Charge, typename Observer>
+//! The owner a slot row belongs to: the first eight bytes of its address. The
+//! per-owner cap counts bytes per owner, so a contract cannot hold more of the
+//! slot table than its share. Accounts and code have no owner worth capping
+//! (one row per account; content-addressed bodies), so their tables are built
+//! without owner tracking.
+struct SlotOwner {
+    static uint64_t of(const SlotKey& k) noexcept {
+        uint64_t fp = 0;
+        std::memcpy(&fp, k.bytes, sizeof fp);
+        return fp;
+    }
+};
+
+//! A sharded hash table held to a byte budget by one of two policies (the
+//! eviction SharedNodeCache uses as well): a clock (second chance), the
+//! default, or S3-FIFO. A clock entry used since the hand last passed it is
+//! kept once more, the rest go. S3-FIFO takes every new entry into a probation
+//! queue of a tenth of the shard: a key seen once leaves through it without
+//! displacing anything, a key seen twice is promoted to the main queue, which
+//! evicts from its front after demoting a used entry (its two-bit counter
+//! drops). Entries are fixed-size apart from code, so the accounting is exact.
+//! `Charge::of(key, entry)` is what one costs against its shard's share of the
+//! budget; `Observer` hears of every insertion and every eviction (the slot
+//! table counts rows per account with it).
+//!
+//! The per-owner cap (TrackOwner + `OwnerOf`): no single owner -- one
+//! contract's slots -- may hold more than `owner_cap_bytes` of a shard; beyond
+//! it, that owner's own oldest entries go first (an insert of its entries
+//! evicts them, and an eviction pass evicts an over-cap owner's entry without
+//! its second chance). The cap is off by default.
+//!
+//! A targeted unwind takes entries out in place (`mark_dead_locked`): the shell
+//! stays in its queue until the hand reaches it, so no mid-queue surgery is
+//! needed; it answers nothing and holds no bytes while it waits.
+template <typename Key, typename Entry, typename Charge, typename Observer, typename OwnerOf = void,
+          typename Hash = KeyHash>
 class ClockMap {
   public:
-    using Map = std::unordered_map<Key, Entry, KeyHash>;
+    using Map = std::unordered_map<Key, Entry, Hash>;
     using Node = typename Map::value_type;
 
     struct alignas(64) Shard {
         mutable std::mutex mu;
         Map map;
-        //! Every node of `map`, once, in clock order. Nodes of an unordered_map
-        //! stay where they are across rehashing and other erasures.
+        //! Every node of `map`, once, in eviction order. Nodes of an
+        //! unordered_map stay where they are across rehashing and other
+        //! erasures. The clock holds them for the clock policy; the probation
+        //! and main queues for S3-FIFO. A null slot is a node the owner cap
+        //! took out of place.
         std::deque<Node*> clock;
+        std::deque<Node*> small;
+        std::deque<Node*> main;
         size_t bytes{0};
-        //! Under `mu`: a counter every thread bumps would be one contended line.
-        uint64_t hits{0}, misses{0}, fills{0}, overwrites{0}, evictions{0};
+        size_t small_bytes{0};  //!< of `bytes`, what sits in the probation queue
+        //! Under `mu`: bytes held per owner (when the cap is on), and the
+        //! counters every thread bumps would be one contended line each.
+        std::unordered_map<uint64_t, size_t> owner_bytes;
+        uint64_t hits{0}, misses{0}, fills{0}, overwrites{0}, evictions{0}, owner_evictions{0};
     };
 
-    explicit ClockMap(size_t budget, Observer obs = {}) : shard_budget_{budget / kShards}, obs_{obs} {}
+    explicit ClockMap(size_t budget, Observer obs = {}, CachePolicy policy = CachePolicy::kClock,
+                      size_t owner_cap_bytes = 0)
+        : shard_budget_{budget / kShards},
+          small_cap_{shard_budget_ / 10},
+          owner_cap_{owner_cap_bytes / kShards},
+          policy_{policy},
+          obs_{obs} {}
 
-    Shard& shard_of(const Key& k) const noexcept { return shards_[KeyHash{}(k) % kShards]; }
+    Shard& shard_of(const Key& k) const noexcept { return shards_[Hash{}(k) % kShards]; }
     size_t shard_budget() const noexcept { return shard_budget_; }
     std::array<Shard, kShards>& shards() const noexcept { return shards_; }
+    CachePolicy policy() const noexcept { return policy_; }
+    bool tracks_owners() const noexcept { return owner_cap_ > 0; }
 
-    //! Caller holds sh.mu. Adds `e` under `k` unless one is held, then evicts down to
-    //! the budget; whether it was added. An entry that alone exceeds a shard's share is
-    //! not kept. Throws only std::bad_alloc, with the shard as it was.
-    bool insert_locked(Shard& sh, const Key& k, Entry e) {
+    //! Caller holds sh.mu. Adds `e` under `k` unless one is held, then evicts
+    //! down to the budget; whether it was added. A dead shell of the same key
+    //! is revived in place. `seed_freq` is what S3-FIFO counts the entry as
+    //! seen (0: a fill, one hit short of a second chance; 1: what a restore
+    //! seeds, so a dump that fits the budget survives whole). An entry that
+    //! alone exceeds a shard's share is not kept. Throws only std::bad_alloc,
+    //! with the shard as it was.
+    bool insert_locked(Shard& sh, const Key& k, Entry e, uint8_t seed_freq = 0) {
         const size_t cost = Charge::of(k, e);
         if (cost > shard_budget_) return false;
         auto [it, inserted] = sh.map.try_emplace(k, std::move(e));
-        if (!inserted) return false;
+        if (!inserted) {
+            if (!it->second.dead) return false;
+            // A targeted unwind erased this key's value and left the shell for
+            // the hand; the fresh answer takes the shell's place, in the queue
+            // spot the shell kept for it. The observer hears of the row coming
+            // back before any byte is accounted: if it cannot, the shell stays
+            // dead and the hand reclaims it, as it would have.
+            const uint8_t old_q = it->second.q;
+            it->second = std::move(e);
+            it->second.used = true;
+            it->second.freq = seed_freq;
+            it->second.q = old_q;
+            it->second.dead = false;
+            try {
+                obs_.added(it->first, it->second);
+            } catch (...) {
+                it->second.dead = true;
+                throw;
+            }
+            sh.bytes += cost;
+            if (old_q == 1) sh.small_bytes += cost;
+            note_owner(sh, it->first, cost);
+            ++sh.fills;
+            evict_owner_over_locked(sh, key_owner_fp(it->first));
+            evict_locked(sh, cost);
+            return true;
+        }
+        Node* node = &*it;
+        node->second.used = true;
+        node->second.freq = seed_freq;
         bool queued = false;
         try {
-            sh.clock.push_back(&*it);
+            if (policy_ == CachePolicy::kS3Fifo) {
+                node->second.q = 1;
+                sh.small.push_back(node);
+                sh.small_bytes += cost;
+            } else {
+                sh.clock.push_back(node);
+            }
             queued = true;
             obs_.added(it->first, it->second);
+            note_owner(sh, it->first, cost);
         } catch (...) {
-            if (queued) sh.clock.pop_back();
+            if (queued) {
+                if (policy_ == CachePolicy::kS3Fifo) {
+                    sh.small_bytes -= cost;
+                    sh.small.pop_back();
+                } else {
+                    sh.clock.pop_back();
+                }
+            }
             sh.map.erase(it);
             throw;
         }
         sh.bytes += cost;
         ++sh.fills;
-        evict_locked(sh);
+        evict_owner_over_locked(sh, key_owner_fp(it->first));
+        evict_locked(sh, cost);
         return true;
+    }
+
+    //! Caller holds sh.mu. Evicts down to the budget, by the policy. `hint` is
+    //! the cost of the entry just inserted or overwritten, so the probation
+    //! queue's bound (a tenth of the shard) never drops under one entry.
+    void evict_locked(Shard& sh, size_t hint = 0) noexcept {
+        if (policy_ == CachePolicy::kS3Fifo) evict_s3fifo_locked(sh, hint);
+        else evict_clock_locked(sh);
     }
 
     //! Caller holds sh.mu. One clock pass: entries used since the hand last saw
     //! them get a second chance, the rest are evicted until the shard is within
-    //! budget. Nothing here throws: an entry that cannot be queued again for lack
-    //! of memory is evicted instead.
-    void evict_locked(Shard& sh) noexcept {
+    //! budget. An over-cap owner's entry goes on the first pass, used or not.
+    //! Nothing here throws: an entry that cannot be queued again for lack of
+    //! memory is evicted instead. A dead shell the hand reaches is dropped and
+    //! its map slot reclaimed; its bytes went when it died.
+    void evict_clock_locked(Shard& sh) noexcept {
         while (sh.bytes > shard_budget_ && !sh.clock.empty()) {
-            Node* node = sh.clock.front();
-            sh.clock.pop_front();
+            Node* node = pop_live_front(sh.clock);
+            if (node == nullptr) break;
+            if (node->second.dead) {
+                sh.map.erase(node->first);
+                continue;
+            }
+            if (over_owner_cap(sh, key_owner_fp(node->first))) {
+                erase_live_locked(sh, node, 0);
+                ++sh.owner_evictions;
+                continue;
+            }
             if (node->second.used) {
                 node->second.used = false;
                 try {
@@ -159,18 +293,211 @@ class ClockMap {
                 } catch (...) {
                 }
             }
-            sh.bytes -= Charge::of(node->first, node->second);
-            obs_.removed(node->first, node->second);
-            sh.map.erase(node->first);
-            ++sh.evictions;
+            erase_live_locked(sh, node, 0);
         }
     }
 
+    //! Caller holds sh.mu. The S3-FIFO passes: the probation queue to size (at
+    //! least one entry of the kind just inserted), the main queue to the budget.
+    void evict_s3fifo_locked(Shard& sh, size_t hint = 0) noexcept {
+        const size_t cap = std::max(small_cap_, hint);
+        while (sh.small_bytes > cap && !sh.small.empty()) {
+            if (!drain_small_one_locked(sh)) break;
+        }
+        while (sh.bytes > shard_budget_) {
+            if (!evict_main_one_locked(sh)) {
+                if (!drain_small_one_locked(sh)) break;  // nothing live is held: the accounting says otherwise
+            }
+        }
+    }
+
+    //! Caller holds sh.mu. Takes one entry out of the probation queue: promoted
+    //! to the main queue if it was seen twice, gone if not.
+    bool drain_small_one_locked(Shard& sh) noexcept {
+        Node* node = pop_live_front(sh.small);
+        if (node == nullptr) return false;
+        if (node->second.dead) {
+            sh.map.erase(node->first);
+            return true;
+        }
+        const size_t cost = Charge::of(node->first, node->second);
+        if (over_owner_cap(sh, key_owner_fp(node->first))) {
+            erase_live_locked(sh, node, 1);
+            ++sh.owner_evictions;
+            return true;
+        }
+        if (node->second.freq > 0) {
+            node->second.q = 2;
+            sh.small_bytes -= cost;
+            try {
+                sh.main.push_back(node);
+            } catch (...) {
+                // No memory for the promotion: the entry leaves the cache, as
+                // an eviction would have.
+                erase_live_locked(sh, node, 2);
+                return true;
+            }
+            const size_t main_cap = shard_budget_ > small_cap_ ? shard_budget_ - small_cap_ : 0;
+            while (sh.bytes - sh.small_bytes > main_cap && !sh.main.empty()) {
+                if (!evict_main_one_locked(sh)) break;
+            }
+        } else {
+            erase_live_locked(sh, node, 1);
+        }
+        return true;
+    }
+
+    //! Caller holds sh.mu. The main queue's front: a used entry loses one count
+    //! and goes back, a clear one goes.
+    bool evict_main_one_locked(Shard& sh) noexcept {
+        Node* node = pop_live_front(sh.main);
+        if (node == nullptr) return false;
+        if (node->second.dead) {
+            sh.map.erase(node->first);
+            return true;
+        }
+        if (over_owner_cap(sh, key_owner_fp(node->first))) {
+            erase_live_locked(sh, node, 2);
+            ++sh.owner_evictions;
+            return true;
+        }
+        if (node->second.freq > 0) {
+            --node->second.freq;
+            try {
+                sh.main.push_back(node);
+            } catch (...) {
+                erase_live_locked(sh, node, 2);
+            }
+            return true;
+        }
+        erase_live_locked(sh, node, 2);
+        return true;
+    }
+
+    //! Caller holds sh.mu. The owner fingerprint of a key, when the cap is on;
+    //! anything when it is off (no table without a cap ever looks).
+    uint64_t key_owner_fp(const Key& k) const noexcept {
+        if constexpr (std::is_void_v<OwnerOf>) {
+            (void)k;
+            return 0;
+        } else {
+            return owner_cap_ > 0 ? OwnerOf::of(k) : 0;
+        }
+    }
+
+    //! Caller holds sh.mu. Whether this owner holds more than its share (the
+    //! account trie's fingerprint, 0, is exempt: it is every account's trie).
+    bool over_owner_cap(const Shard& sh, uint64_t fp) const noexcept {
+        if (owner_cap_ == 0 || fp == kOwnerAccountTrie) return false;
+        const auto it = sh.owner_bytes.find(fp);
+        return it != sh.owner_bytes.end() && it->second > owner_cap_;
+    }
+
+    //! Caller holds sh.mu. Charges `cost` to the key's owner, when the cap is on.
+    void note_owner(Shard& sh, const Key& k, size_t cost) noexcept {
+        if (owner_cap_ == 0) return;
+        const uint64_t fp = key_owner_fp(k);
+        if (fp == kOwnerAccountTrie) return;
+        try {
+            sh.owner_bytes[fp] += cost;
+        } catch (...) {
+        }
+    }
+    void unnote_owner(Shard& sh, const Key& k, size_t cost) noexcept {
+        if (owner_cap_ == 0) return;
+        const uint64_t fp = key_owner_fp(k);
+        if (fp == kOwnerAccountTrie) return;
+        const auto it = sh.owner_bytes.find(fp);
+        if (it == sh.owner_bytes.end()) return;
+        it->second = it->second > cost ? it->second - cost : 0;
+        if (it->second == 0) sh.owner_bytes.erase(it);
+    }
+
+    //! Caller holds sh.mu. While this owner is over its share, its oldest entry
+    //! goes (a bounded scan from the front of the queues, where the oldest
+    //! sit). Whatever survives the window is left for the next insert or pass.
+    void evict_owner_over_locked(Shard& sh, uint64_t fp) noexcept {
+        if (owner_cap_ == 0 || fp == kOwnerAccountTrie) return;
+        for (int i = 0; i < 64 && over_owner_cap(sh, fp); ++i) {
+            if (!evict_owner_one_locked(sh, fp)) break;
+        }
+    }
+
+    //! Caller holds sh.mu. Evicts the oldest entry of one owner, if the bounded
+    //! scan finds one. False when it does not.
+    bool evict_owner_one_locked(Shard& sh, uint64_t fp) noexcept {
+        auto scan = [&](auto& queue, uint8_t q) noexcept -> bool {
+            const size_t n = std::min(queue.size(), kOwnerScan);
+            for (size_t i = 0; i < n; ++i) {
+                Node* node = queue[i];
+                if (node == nullptr || node->second.dead) continue;
+                if (key_owner_fp(node->first) != fp) continue;
+                queue[i] = nullptr;
+                erase_live_locked(sh, node, q);
+                ++sh.owner_evictions;
+                return true;
+            }
+            return false;
+        };
+        if (policy_ == CachePolicy::kS3Fifo) {
+            if (scan(sh.main, 2)) return true;
+            return scan(sh.small, 1);
+        }
+        return scan(sh.clock, 0);
+    }
+
+    //! Caller holds sh.mu. Erases a live entry: bytes, owner, the observer's
+    //! ear. `q` is the queue the caller took it out of. The queue slot itself
+    //! the caller has already popped or nulled.
+    void erase_live_locked(Shard& sh, Node* node, uint8_t q) noexcept {
+        const size_t cost = Charge::of(node->first, node->second);
+        sh.bytes -= cost;
+        if (q == 1) sh.small_bytes -= sh.small_bytes >= cost ? cost : sh.small_bytes;
+        unnote_owner(sh, node->first, cost);
+        obs_.removed(node->first, node->second);
+        sh.map.erase(node->first);
+        ++sh.evictions;
+    }
+
+    //! Caller holds sh.mu. The front of `queue`, past the slots the owner cap
+    //! emptied.
+    static Node* pop_live_front(std::deque<Node*>& queue) noexcept {
+        while (!queue.empty()) {
+            Node* node = queue.front();
+            queue.pop_front();
+            if (node != nullptr) return node;
+        }
+        return nullptr;
+    }
+
+    //! Caller holds sh.mu. Erases one key in place, for a targeted unwind: the
+    //! shell stays in its queue slot, answers nothing, holds no bytes, and the
+    //! hand reclaims it when it comes round -- the queue slot must keep
+    //! pointing at it, or a fresh entry for the key would be live, charged and
+    //! in no queue (unevictable, and S3-FIFO's small_bytes inflated for good).
+    //! What `present` said went with the row: the registry was told below, and
+    //! no reader of the table may tell it again. True if something was erased.
+    bool mark_dead_locked(Shard& sh, const Key& k) noexcept {
+        const auto it = sh.map.find(k);
+        if (it == sh.map.end() || it->second.dead) return false;
+        Node* node = &*it;
+        const uint8_t q = it->second.q;
+        const size_t cost = Charge::of(node->first, node->second);
+        sh.bytes -= cost;
+        if (q == 1) sh.small_bytes -= sh.small_bytes >= cost ? cost : sh.small_bytes;
+        unnote_owner(sh, node->first, cost);
+        obs_.removed(node->first, node->second);
+        it->second.dead = true;
+        if constexpr (requires { it->second.present; }) it->second.present = false;
+        ++sh.evictions;
+        return true;
+    }
+
     //! Empties every shard into one object the caller frees when it likes, and
-    //! adds the number of entries it holds to `held`. Map and clock go together:
-    //! the clock points into the map's nodes. Never throws; if the object cannot be
-    //! allocated the entries are freed here, as the cache always did, and the result
-    //! is empty.
+    //! adds the number of entries it holds to `held`. Map and queues go
+    //! together: the queues point into the map's nodes. Never throws; if the
+    //! object cannot be allocated the entries are freed here, as the cache
+    //! always did, and the result is empty.
     std::shared_ptr<void> drop(size_t& held) noexcept {
         std::shared_ptr<Husks> dead;
         try {
@@ -184,11 +511,17 @@ class ClockMap {
                 held += sh.map.size();
                 (*dead)[i].map.swap(sh.map);
                 (*dead)[i].clock.swap(sh.clock);
+                (*dead)[i].small.swap(sh.small);
+                (*dead)[i].main.swap(sh.main);
             } else {
                 sh.clock.clear();
+                sh.small.clear();
+                sh.main.clear();
                 sh.map.clear();
             }
             sh.bytes = 0;
+            sh.small_bytes = 0;
+            sh.owner_bytes.clear();
         }
         return dead;
     }
@@ -214,10 +547,15 @@ class ClockMap {
     struct Husk {
         Map map;
         std::deque<Node*> clock;
+        std::deque<Node*> small;
+        std::deque<Node*> main;
     };
     using Husks = std::array<Husk, kShards>;
 
     const size_t shard_budget_;
+    const size_t small_cap_;
+    const size_t owner_cap_;
+    const CachePolicy policy_;
     Observer obs_;
     mutable std::array<Shard, kShards> shards_;
 };
@@ -286,41 +624,52 @@ class SlotRegistry {
 //! updates it from the block's write set.
 //!
 //! Invariant: every entry equals what the database holds for its key as of the
-//! head the cache is tagged with. Three operations change entries, and
+//! head the cache is tagged with. Five operations change entries, and
 //! BlockPipeline is the only caller:
 //!   - apply(ws): after the block's transaction has committed successfully.
 //!     Replays what HostDb::commit_block did to the flat tables, in its order:
 //!     the account puts and deletes in vector order, then the storage puts in
 //!     vector order (a delete of an account also removes every slot it had, so a
 //!     slot put after it re-creates the row), and moves the tag.
+//!   - write_through(ws): at VALID, before the commit (--cache-write-through).
+//!     Like apply, but it also inserts: the write set is the block's
+//!     definitive change to its parent state, so a row not held yet is a row
+//!     the database will hold once the commit lands. If the commit fails, the
+//!     next refresh_head() drops the cache.
+//!   - targeted_unwind(records, ...): a reorg (--cache-targeted-unwind): the
+//!     keys the rolled-back blocks' undo records name go back to what the
+//!     database is restored to, and the tag moves to the head the unwind
+//!     leaves; a sweep its records cannot vouch for drops the cache whole
+//!     instead.
 //!   - bind(number, hash): with the database head, before a block executes.
 //!     Drops everything unless the cache is already tagged with that head.
 //!   - invalidate(): before any database write that is not a block commit
 //!     (unwind, apply_diff), and when a block is run again after a failed check.
 //!     Drops everything and stays untagged until bind().
 //!
-//! Only rows already held are updated: apply() never inserts, so an entry that
-//! was not read since it was last evicted cannot be wrong, and a miss is always
-//! answered by mdbx. (A block writes only rows it read -- writing one requires
-//! reading it -- so after a commit the rows it changed are the ones held, and
-//! current.) Code is content-addressed and immutable, so a held body needs no
-//! update, and an absent one is never recorded: a later commit may add it.
+//! apply() updates only rows already held: an entry that was not read since it
+//! was last evicted cannot be wrong, and a miss is always answered by mdbx.
+//! (A block writes only rows it read -- writing one requires reading it -- so
+//! after a commit the rows it changed are the ones held, and current.) Code is
+//! content-addressed and immutable, so a held body needs no update, and an
+//! absent one is never recorded: a later commit may add it.
 //!
 //! Which reads may use it: a Reader. A reader notes the cache's epoch when it is
 //! taken, which must be BEFORE the reader opens its read transaction; the cache
 //! serves it and takes its fills only while that epoch is current, i.e. while
 //! nothing has changed under the cache since. A fill from a reader that began
 //! before a commit would otherwise put a pre-commit value back after apply() had
-//! moved on. apply(), bind() and invalidate() make the epoch 0 (nothing is served,
-//! nothing is taken) before they touch an entry and publish a new one when they are
-//! done; every lookup and fill checks the epoch under the lock of the shard it
-//! touches, so an apply cannot interleave with a fill of the same shard. A reader
-//! taken while one of them runs is inert for good. A reader that is still running
-//! when the cache moves on (a pool round across a commit) just stops being served.
+//! moved on. The tag's operations (apply, write_through, targeted_unwind, bind,
+//! invalidate) make the epoch 0 (nothing is served, nothing is taken) before they
+//! touch an entry and publish a new one when they are done; every lookup and fill
+//! checks the epoch under the lock of the shard it touches, so an apply cannot
+//! interleave with a fill of the same shard. A reader taken while one of them runs
+//! is inert for good. A reader that is still running when the cache moves on (a
+//! pool round across a commit) just stops being served.
 //!
 //! Thread safety: lookups and fills (through a Reader) are safe from any number of
-//! threads, at any time. apply(), bind() and invalidate() are serialised by a lock
-//! of their own and may overlap readers, which they stop as above.
+//! threads, at any time. The tag's operations are serialised by a lock of their
+//! own and may overlap readers, which they stop as above.
 class FlatCache {
   public:
     static constexpr size_t kShards = flat_cache_detail::kShards;
@@ -349,8 +698,11 @@ class FlatCache {
         };
         PerKind accounts, slots, codes;
         uint64_t fills{0}, overwrites{0}, evictions{0};
-        uint64_t wipes{0};   //!< scans of the slot table that a deleted account made necessary
+        uint64_t owner_evictions{0};  //!< a single owner's entries taken for its cap
+        uint64_t wipes{0};   //!< walks of the slot table: a deleted account's, or a targeted unwind's sweep
         uint64_t clears{0};  //!< times everything was dropped
+        uint64_t targeted{0};         //!< targeted unwinds applied (nothing dropped)
+        uint64_t write_throughs{0};   //!< blocks written into the cache at VALID
         uint64_t hits() const noexcept { return accounts.hits + slots.hits + codes.hits; }
         uint64_t misses() const noexcept { return accounts.misses + slots.misses + codes.misses; }
     };
@@ -359,11 +711,15 @@ class FlatCache {
 
     //! `budget_bytes` bounds the accounted size of all entries. Zero disables the
     //! cache: every method then returns at once and every Reader is inert.
-    explicit FlatCache(size_t budget_bytes)
+    //! `policy` picks the eviction, for all three tables; `owner_cap_bytes` caps
+    //! one contract's share of the slot table (0: no cap, today's behaviour).
+    explicit FlatCache(size_t budget_bytes, CachePolicy policy = CachePolicy::kClock,
+                       size_t owner_cap_bytes = 0)
         : budget_{budget_bytes},
-          accounts_{budget_bytes * kAccountPercent / 100},
-          slots_{budget_bytes * kSlotPercent / 100, SlotObserver{&slot_registry_}},
-          codes_{budget_bytes * kCodePercent / 100} {}
+          policy_{policy},
+          accounts_{budget_bytes * kAccountPercent / 100, flat_cache_detail::NoObserver{}, policy},
+          slots_{budget_bytes * kSlotPercent / 100, SlotObserver{&slot_registry_}, policy, owner_cap_bytes},
+          codes_{budget_bytes * kCodePercent / 100, flat_cache_detail::NoObserver{}, policy} {}
 
     FlatCache(const FlatCache&) = delete;
     FlatCache& operator=(const FlatCache&) = delete;
@@ -382,6 +738,9 @@ class FlatCache {
     void apply(const BlockWriteSet& ws) {
         if (!enabled()) return;
         std::lock_guard tl{tag_mu_};
+        // Write-through brought the cache here at VALID: the block's writes are
+        // already in, the tag is already at this head. Nothing to replay.
+        if (tagged_ && tag_number_ == ws.number && tag_hash_ == ws.block_hash) return;
         const bool follows = tagged_ && tag_number_ + 1 == ws.number && tag_hash_ == ws.header.parent_hash;
         epoch_.store(0);
         try {
@@ -396,6 +755,78 @@ class FlatCache {
             epoch_.store(++seq_);
         } catch (...) {
             // A failure part-way leaves entries of unknown age: drop them all.
+            drop_all_locked();
+            tagged_ = false;
+        }
+    }
+
+    //! The block's written rows go into the cache at VALID, before the commit
+    //! (H1's write-through): the next block reads them hot instead of from
+    //! pages the commit thread is still writing. Unlike apply() this inserts:
+    //! the write set is the block's definitive change to its parent state, so
+    //! a row the cache does not hold yet is a row it will answer. The tag
+    //! moves to the block's head here; the commit-time apply() finds it there
+    //! and keeps everything. If the commit fails, the tag is wrong, and the
+    //! next refresh_head() drops the cache as it always did on a failed
+    //! commit. Callers: the engine thread, once the root check has passed and
+    //! before the reply.
+    void write_through(const BlockWriteSet& ws) {
+        if (!enabled()) return;
+        if (ws.number == 0) return;  // no block: never a tag (a root-writes-only block's empty set)
+        std::lock_guard tl{tag_mu_};
+        if (tagged_ && tag_number_ == ws.number && tag_hash_ == ws.block_hash) return;  // already here
+        // Only a cache tagged with the block's parent (or one not tagged at
+        // all, which holds nothing) can take the block's writes.
+        const bool follows = tagged_ && tag_number_ + 1 == ws.number && tag_hash_ == ws.header.parent_hash;
+        if (tagged_ && !follows) return;  // tagged elsewhere: apply() at the commit will drop it
+        epoch_.store(0);
+        try {
+            if (!tagged_) drop_all_locked();  // an empty cache is what an untagged one is
+            write_through_locked(ws);
+            tag_number_ = ws.number;
+            tag_hash_ = ws.block_hash;
+            tagged_ = true;
+            epoch_.store(++seq_);
+            write_throughs_.fetch_add(1);
+        } catch (...) {
+            // A failure part-way leaves entries of unknown age: drop them all.
+            drop_all_locked();
+            tagged_ = false;
+        }
+    }
+
+    //! An unwind of `records` (one per block rolled back, head first) without
+    //! dropping the cache: every key the records name is brought back to the
+    //! value it held before the oldest rolled-back block that touched it --
+    //! exactly what HostDb::unwind_to puts back into the database -- and every
+    //! other held row of an account the records name is let go (whether the
+    //! database still holds it is not in the records: a deleted account's
+    //! untouched slots are gone from the flat tables; a modified account's are
+    //! not). A miss refills from the database, which is the truth either way.
+    //! Only from a tag that matches the head the unwind starts at: from any
+    //! other, this does nothing and the next bind() drops the cache. The tag
+    //! moves to the head the unwind leaves.
+    void targeted_unwind(const std::vector<UndoRecord>& records, uint64_t old_number,
+                         const evmc::bytes32& old_hash, uint64_t new_number, const evmc::bytes32& new_hash) {
+        if (!enabled() || records.empty()) return;
+        std::lock_guard tl{tag_mu_};
+        if (!tagged_ || tag_number_ != old_number || !(tag_hash_ == old_hash)) return;
+        epoch_.store(0);
+        try {
+            if (!unwind_keys_locked(records)) {
+                // The sweep the records need would walk more of the slot table
+                // than the engine should pay for under its mutex: everything
+                // goes, and the next bind() re-tags an empty cache.
+                drop_all_locked();
+                tagged_ = false;
+                return;
+            }
+            tag_number_ = new_number;
+            tag_hash_ = new_hash;
+            tagged_ = true;
+            epoch_.store(++seq_);
+            targeted_.fetch_add(1);
+        } catch (...) {
             drop_all_locked();
             tagged_ = false;
         }
@@ -424,10 +855,25 @@ class FlatCache {
         drop_all_locked();
     }
 
+    //! The head the cache is tagged with, and whether it is. What a dump labels
+    //! its file with: the rows are valid at the tag, not at whatever head the
+    //! database has reached.
+    struct Tag {
+        bool valid{false};
+        uint64_t number{0};
+        evmc::bytes32 hash{};
+    };
+    Tag tag() const {
+        std::lock_guard tl{tag_mu_};
+        return Tag{tagged_, tag_number_, tag_hash_};
+    }
+
     Stats stats() const {
         Stats s;
         s.clears = clears_.load();
         s.wipes = wipes_.load();
+        s.targeted = targeted_.load();
+        s.write_throughs = write_throughs_.load();
         auto fold = [&](const auto& table, Stats::PerKind& k) {
             for (auto& sh : table.shards()) {
                 std::lock_guard lk{sh.mu};
@@ -436,6 +882,7 @@ class FlatCache {
                 s.fills += sh.fills;
                 s.overwrites += sh.overwrites;
                 s.evictions += sh.evictions;
+                s.owner_evictions += sh.owner_evictions;
             }
         };
         fold(accounts_, s.accounts);
@@ -443,6 +890,15 @@ class FlatCache {
         fold(codes_, s.codes);
         return s;
     }
+    //! The eviction policy, and whether a per-owner cap is on.
+    CachePolicy policy() const noexcept { return policy_; }
+    bool tracks_owners() const noexcept { return slots_.tracks_owners(); }
+    //! The slot-table walk the targeted unwind's sweep may make (named accounts
+    //! with present rows held) is bounded by the table's size; past this many
+    //! slot entries it would cost the engine tens of milliseconds and more
+    //! under its mutex, and the caller drops the cache whole instead. Below it
+    //! the walk is milliseconds.
+    static constexpr size_t kUnwindScanMaxSlots = size_t{1} << 18;
     //! Entries and accounted bytes held now, in all tables or in one.
     size_t entries() const { return accounts_.entries() + slots_.entries() + codes_.entries(); }
     size_t bytes() const { return accounts_.bytes() + slots_.bytes() + codes_.bytes(); }
@@ -502,6 +958,82 @@ class FlatCache {
         uint64_t epoch_{0};
     };
 
+    //! Walks every held entry with the visitor's three calls -- accounts
+    //! (address, present, row), slots (address, slot, present, value), code
+    //! (hash, body) -- shard by shard under that shard's lock. Shards are
+    //! visited one after another, so the walk is a snapshot of none of them as
+    //! a whole: an entry can be filled or evicted after its shard was visited.
+    //! Every entry handed out was valid at the tagged head when it was read,
+    //! which is all a dump needs (cache_persist.hpp) -- but a dump that must
+    //! not mix heads stops the writers first. False if a visit said stop.
+    template <typename VisitAccount, typename VisitSlot, typename VisitCode>
+    bool for_each(VisitAccount&& va, VisitSlot&& vs, VisitCode&& vc) const {
+        for (const auto& sh : accounts_.shards()) {
+            std::lock_guard lk{sh.mu};
+            for (const auto& [k, e] : sh.map) {
+                if (e.dead) continue;
+                if (!va(k, e.present, e.row)) return false;
+            }
+        }
+        for (const auto& sh : slots_.shards()) {
+            std::lock_guard lk{sh.mu};
+            for (const auto& [k, e] : sh.map) {
+                if (e.dead) continue;
+                if (!vs(k.addr(), k.slot(), e.present, e.value)) return false;
+            }
+        }
+        for (const auto& sh : codes_.shards()) {
+            std::lock_guard lk{sh.mu};
+            for (const auto& [k, e] : sh.map) {
+                if (e.dead) continue;
+                if (!e.bytes) continue;
+                if (!vc(k, ByteView{e.bytes->data(), e.bytes->size()})) return false;
+            }
+        }
+        return true;
+    }
+
+    //! Offers what a dump of a cache tagged with this head holds
+    //! (cache_persist.hpp): inserted only while the cache is tagged, accounted,
+    //! the queues' newest entry, evicted for room, the slot registry kept in
+    //! step by the insert itself. The entries go in as seen already (the
+    //! clock's bit set, S3-FIFO's counter at one): a dump is the working set of
+    //! the run that wrote it, and a dump that fits the budget survives the load
+    //! whole. False when the entry did not fit (or the position is already
+    //! held); std::bad_alloc goes to the caller, which fails the load -- a
+    //! budget cut skips the record, no memory fails it, and the two must not
+    //! read the same. True if the entry went in.
+    bool restore_account(const evmc::address& a, const std::optional<AccountRow>& row) {
+        if (!enabled() || !tagged_) return false;
+        std::lock_guard tl{tag_mu_};
+        if (!tagged_ || epoch_.load() == 0) return false;
+        auto& sh = accounts_.shard_of(a);
+        std::lock_guard lk{sh.mu};
+        // As seen twice: the freq the entry literal carries is what
+        // insert_locked's seed_freq keeps -- 0 would load a dump as
+        // one-hit wonders, and a dump that fits the budget would not
+        // survive the load.
+        return accounts_.insert_locked(sh, a, AccountEntry{row ? *row : AccountRow{}, row.has_value(), true, 1}, 1);
+    }
+    bool restore_slot(const evmc::address& a, const evmc::bytes32& slot, const std::optional<evmc::bytes32>& value) {
+        if (!enabled() || !tagged_) return false;
+        std::lock_guard tl{tag_mu_};
+        if (!tagged_ || epoch_.load() == 0) return false;
+        const SlotKey key{a, slot};
+        auto& sh = slots_.shard_of(key);
+        std::lock_guard lk{sh.mu};
+        return slots_.insert_locked(sh, key, SlotEntry{value ? *value : evmc::bytes32{}, value.has_value(), true, 1}, 1);
+    }
+    bool restore_code(const evmc::bytes32& h, ByteView body) {
+        if (!enabled() || !tagged_ || body.empty()) return false;
+        std::lock_guard tl{tag_mu_};
+        if (!tagged_ || epoch_.load() == 0) return false;
+        auto bytes = std::make_shared<const Bytes>(body.begin(), body.end());
+        auto& sh = codes_.shard_of(h);
+        std::lock_guard lk{sh.mu};
+        return codes_.insert_locked(sh, h, CodeEntry{std::move(bytes), true, 1}, 1);
+    }
+
   private:
     using AccountEntry = flat_cache_detail::AccountEntry;
     using SlotEntry = flat_cache_detail::SlotEntry;
@@ -533,7 +1065,8 @@ class FlatCache {
 
     using Accounts = flat_cache_detail::ClockMap<evmc::address, AccountEntry, AccountCharge,
                                                  flat_cache_detail::NoObserver>;
-    using Slots = flat_cache_detail::ClockMap<SlotKey, SlotEntry, SlotCharge, SlotObserver>;
+    using Slots = flat_cache_detail::ClockMap<SlotKey, SlotEntry, SlotCharge, SlotObserver,
+                                              flat_cache_detail::SlotOwner>;
     using Codes = flat_cache_detail::ClockMap<evmc::bytes32, CodeEntry, CodeCharge,
                                               flat_cache_detail::NoObserver>;
 
@@ -547,11 +1080,12 @@ class FlatCache {
         std::lock_guard lk{sh.mu};
         if (epoch_.load() != ep) return Hit::kMiss;  // not asked of this cache: no miss counted
         const auto it = sh.map.find(a);
-        if (it == sh.map.end()) {
+        if (it == sh.map.end() || it->second.dead) {
             ++sh.misses;
             return Hit::kMiss;
         }
         it->second.used = true;
+        it->second.freq = cache_freq_bump(it->second.freq);
         ++sh.hits;
         if (!it->second.present) return Hit::kAbsent;
         out = it->second.row;
@@ -564,11 +1098,12 @@ class FlatCache {
         std::lock_guard lk{sh.mu};
         if (epoch_.load() != ep) return Hit::kMiss;
         const auto it = sh.map.find(key);
-        if (it == sh.map.end()) {
+        if (it == sh.map.end() || it->second.dead) {
             ++sh.misses;
             return Hit::kMiss;
         }
         it->second.used = true;
+        it->second.freq = cache_freq_bump(it->second.freq);
         ++sh.hits;
         if (!it->second.present) return Hit::kAbsent;
         out = it->second.value;
@@ -580,11 +1115,12 @@ class FlatCache {
         std::lock_guard lk{sh.mu};
         if (epoch_.load() != ep) return nullptr;
         const auto it = sh.map.find(h);
-        if (it == sh.map.end()) {
+        if (it == sh.map.end() || it->second.dead) {
             ++sh.misses;
             return nullptr;
         }
         it->second.used = true;
+        it->second.freq = cache_freq_bump(it->second.freq);
         ++sh.hits;
         return it->second.bytes;
     }
@@ -628,6 +1164,166 @@ class FlatCache {
 
     // ---- the tag's side: tag_mu_ held, epoch_ == 0 ---------------------------
 
+    //! The same writes as replay_locked, with inserts allowed: the write set is
+    //! the block's definitive change to its parent state, so a row not held yet
+    //! is a row the database will hold once the commit lands -- and the tag
+    //! moves at once. A deleted account is held as an absence, exactly what the
+    //! database answers after del_account; its other held slots are wiped, as
+    //! del_account took them (commit_block's order: accounts, then storage).
+    void write_through_locked(const BlockWriteSet& ws) {
+        std::vector<evmc::address> deleted;
+        for (const auto& [addr, row] : ws.accounts) {
+            auto& sh = accounts_.shard_of(addr);
+            {
+                std::lock_guard lk{sh.mu};
+                const auto it = sh.map.find(addr);
+                if (it == sh.map.end()) {
+                    accounts_.insert_locked(sh, addr, AccountEntry{row ? *row : AccountRow{}, row.has_value(), true});
+                } else if (!it->second.dead) {
+                    it->second.row = row ? *row : AccountRow{};
+                    it->second.present = row.has_value();
+                    it->second.used = true;
+                    ++sh.overwrites;
+                } else {
+                    accounts_.insert_locked(sh, addr, AccountEntry{row ? *row : AccountRow{}, row.has_value(), true});
+                }
+            }
+            if (!row) deleted.push_back(addr);
+        }
+        // del_account takes the account's storage with it, and every delete runs
+        // before the first slot is put.
+        if (!deleted.empty()) wipe_slots_locked(deleted);
+        for (const auto& [addr, slot, value] : ws.storage) {
+            const SlotKey key{addr, slot};
+            auto& sh = slots_.shard_of(key);
+            std::lock_guard lk{sh.mu};
+            // put_storage stores a zero as no row at all.
+            const bool now = !evmc::is_zero(value);
+            const auto it = sh.map.find(key);
+            if (it == sh.map.end()) {
+                slots_.insert_locked(sh, key, SlotEntry{value, now, true});
+            } else if (!it->second.dead) {
+                if (now && !it->second.present) {
+                    slot_registry_.add(addr);
+                } else if (!now && it->second.present) {
+                    slot_registry_.sub(addr);
+                }
+                it->second.present = now;
+                it->second.value = value;
+                it->second.used = true;
+                ++sh.overwrites;
+            } else {
+                slots_.insert_locked(sh, key, SlotEntry{value, now, true});
+            }
+        }
+        // ws.code: put_code never replaces a row. A body not held goes in:
+        // content-addressed, it is the code the database now holds.
+        for (const auto& [h, body] : ws.code) {
+            if (body.empty()) continue;
+            auto bytes = std::make_shared<const Bytes>(body.begin(), body.end());
+            auto& sh = codes_.shard_of(h);
+            std::lock_guard lk{sh.mu};
+            const auto it = sh.map.find(h);
+            if (it == sh.map.end()) {
+                codes_.insert_locked(sh, h, CodeEntry{std::move(bytes), true});
+            } else if (it->second.dead) {
+                codes_.insert_locked(sh, h, CodeEntry{std::move(bytes), true});
+            }
+        }
+    }
+
+    //! Every key the undo records name, back to what the database holds at the
+    //! head the unwind leaves. The records are applied head first into one
+    //! batch, so a key named by two of them ends on the oldest block's value --
+    //! the last one written, as unwind_to's own order leaves it. Accounts and
+    //! slots get their exact pre-values, each key visited where it sits (no
+    //! walk of a table). A held PRESENT slot of a named account that no record
+    //! names the value of is erased in place: a delete the unwind undoes took
+    //! the account's untouched slots from the database's flat tables, and the
+    //! record cannot tell a deleted account from a modified one -- a miss asks
+    //! the database. Absent entries keep answering: no row before the unwind
+    //! is no row after, named or not. Only named accounts with present rows
+    //! held (the slot registry says which) need that sweep, and it is a walk
+    //! of the whole slot table however few they are; when that walk would cost
+    //! seconds, false comes back and the caller drops the cache whole -- a
+    //! cold start cannot disagree with the database either. The shells the
+    //! sweep leaves stay in their queue slots until the hand reaches them.
+    bool unwind_keys_locked(const std::vector<UndoRecord>& records) {
+        struct Batch {
+            std::unordered_map<evmc::address, std::optional<AccountRow>, flat_cache_detail::KeyHash> accounts;
+            std::unordered_map<SlotKey, evmc::bytes32, flat_cache_detail::KeyHash> storage;
+            std::unordered_set<evmc::address, flat_cache_detail::KeyHash> named;
+        } batch;
+        for (const auto& u : records) {
+            for (const auto& [addr, row] : u.accounts) {
+                batch.accounts.insert_or_assign(addr, row);
+                batch.named.insert(addr);
+            }
+            for (const auto& [addr, slot, value] : u.storage) {
+                batch.storage.insert_or_assign(SlotKey{addr, slot}, value);
+                batch.named.insert(addr);
+            }
+        }
+        if (!batch.accounts.empty()) {
+            for (const auto& [addr, pre] : batch.accounts) {
+                auto& sh = accounts_.shard_of(addr);
+                std::lock_guard lk{sh.mu};
+                const auto it = sh.map.find(addr);
+                if (it == sh.map.end() || it->second.dead) continue;
+                it->second.row = pre ? *pre : AccountRow{};
+                it->second.present = pre.has_value();
+                it->second.used = true;
+                ++sh.overwrites;
+            }
+        }
+        // The slots the records give values for: one lock per key, where the
+        // key sits. put_storage's own rule: a zero is no row at all.
+        for (const auto& [key, value] : batch.storage) {
+            auto& sh = slots_.shard_of(key);
+            std::lock_guard lk{sh.mu};
+            const auto it = sh.map.find(key);
+            if (it == sh.map.end() || it->second.dead) continue;
+            const bool now = !evmc::is_zero(value);
+            if (now && !it->second.present) {
+                slot_registry_.add(key.addr());
+            } else if (!now && it->second.present) {
+                slot_registry_.sub(key.addr());
+            }
+            it->second.present = now;
+            it->second.value = value;
+            it->second.used = true;
+            ++sh.overwrites;
+        }
+        // The sweep: named accounts with present rows held. Empty -- the
+        // records name only accounts whose rows the cache holds as absences,
+        // or not at all -- there is nothing to walk.
+        std::unordered_set<evmc::address, flat_cache_detail::KeyHash> sweep;
+        for (const auto& a : batch.named) {
+            if (slot_registry_.holds(a)) sweep.insert(a);
+        }
+        if (!sweep.empty()) {
+            if (slots_.entries() > kUnwindScanMaxSlots) return false;
+            for (auto& sh : slots_.shards()) {
+                std::lock_guard lk{sh.mu};
+                for (auto& [key, entry] : sh.map) {
+                    if (entry.dead || !entry.present) continue;
+                    if (sweep.count(key.addr()) == 0) continue;
+                    if (batch.storage.count(key) != 0) continue;  // vouched: the point-update set it
+                    slots_.mark_dead_locked(sh, key);
+                }
+            }
+            slot_registry_scan_note();
+        }
+        // The code table needs nothing: bodies are content-addressed, and the
+        // records name no code. The account rows carry their own storage roots.
+        return true;
+    }
+
+    //! Marked for a later meter: the slot-table walk this unwind made (the sweep
+    //! for the named accounts that had present rows held) counts on the wipes_
+    //! counter beside wipe_slots_locked's scans, so the line can compare.
+    void slot_registry_scan_note() { wipes_.fetch_add(1); }
+
     //! HostDb::commit_block's writes to the flat tables, applied to what is held.
     void replay_locked(const BlockWriteSet& ws) {
         std::vector<evmc::address> deleted;
@@ -635,7 +1331,7 @@ class FlatCache {
             auto& sh = accounts_.shard_of(addr);
             {
                 std::lock_guard lk{sh.mu};
-                if (const auto it = sh.map.find(addr); it != sh.map.end()) {
+                if (const auto it = sh.map.find(addr); it != sh.map.end() && !it->second.dead) {
                     it->second.row = row ? *row : AccountRow{};
                     it->second.present = row.has_value();
                     it->second.used = true;
@@ -651,8 +1347,10 @@ class FlatCache {
             const SlotKey key{addr, slot};
             auto& sh = slots_.shard_of(key);
             std::lock_guard lk{sh.mu};
-            if (const auto it = sh.map.find(key); it != sh.map.end()) {
-                // put_storage stores a zero as no row at all.
+            if (const auto it = sh.map.find(key); it != sh.map.end() && !it->second.dead) {
+                // put_storage stores a zero as no row at all. A dead shell has no
+                // row to speak of: its registry count went when it died, and a
+                // live write takes the fresh entry insert makes.
                 const bool now = !evmc::is_zero(value);
                 if (now && !it->second.present) {
                     slot_registry_.add(addr);
@@ -685,7 +1383,7 @@ class FlatCache {
         for (auto& sh : slots_.shards()) {
             std::lock_guard lk{sh.mu};
             for (auto& [key, entry] : sh.map) {
-                if (!entry.present) continue;
+                if (!entry.present || entry.dead) continue;  // a dead shell's count went when it died
                 const evmc::address owner = key.addr();
                 if (with_rows.count(owner) != 0) {
                     slot_registry_.sub(owner);
@@ -734,6 +1432,7 @@ class FlatCache {
     }
 
     const size_t budget_;
+    const CachePolicy policy_;
     //! Declared before the slot table, whose observer points at it.
     flat_cache_detail::SlotRegistry slot_registry_;
     Accounts accounts_;
@@ -742,12 +1441,13 @@ class FlatCache {
     //! 0 while nothing is served; otherwise the number readers noted.
     std::atomic<uint64_t> epoch_{0};
     //! Guards the tag, seq_ and every change to the entries as a whole.
-    std::mutex tag_mu_;
+    //! Mutable so tag() can take it on a const cache (a dumper that only reads).
+    mutable std::mutex tag_mu_;
     uint64_t seq_{0};
     bool tagged_{false};
     uint64_t tag_number_{0};
     evmc::bytes32 tag_hash_{};
-    std::atomic<uint64_t> wipes_{0}, clears_{0};
+    std::atomic<uint64_t> wipes_{0}, clears_{0}, targeted_{0}, write_throughs_{0};
 };
 
 inline FlatCache::Reader FlatCache::reader() noexcept {

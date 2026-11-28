@@ -59,9 +59,11 @@
 #include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/core/trie/vector_root.hpp>
 #include <zilk_core/node/pool_fold.hpp>
+#include <zilk_core/core/types/address.hpp>
 #include <zilk_core/core/types/receipt.hpp>
 #include <zilk_core/core/types/transaction.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
+#include <zilk_core/node/cache_persist.hpp>
 #include <zilk_core/node/engine_api.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
@@ -1857,7 +1859,8 @@ struct Rig {
     std::unique_ptr<BlockPipeline> pipe;
     std::unique_ptr<EngineApi> engine;
 
-    Rig(const char* tag, size_t flat_bytes, uint32_t fallback_every = 0) : tmp{tag} {
+    Rig(const char* tag, size_t flat_bytes, uint32_t fallback_every = 0,
+        const std::function<void(BlockPipeline::Config&)>& tune = {}) : tmp{tag} {
         db = tmp.open();
         auto ws = make_ws(1, evmc::bytes32{}, evmc::bytes32{});
         ws.header = base_header();
@@ -1875,6 +1878,7 @@ struct Rig {
         pc.prewarm_threads = 2;
         pc.flat_cache_bytes = flat_bytes;
         hooks.reuse_fallback_every = fallback_every;
+        if (tune) tune(pc);
         pipe = std::make_unique<BlockPipeline>(*db, pc);
         pipe->refresh_head();
         engine = std::make_unique<EngineApi>(*pipe, *db, chain);
@@ -2073,6 +2077,104 @@ TEST_CASE("BlockPipeline with the flat cache still answers INVALID for a block t
     CHECK(ok.status == BlockPipeline::Outcome::Status::kValid);
     CHECK(ok.state_root == second.root);
     CHECK(cached.witness(3) == plain.witness(3));
+}
+
+// ------------------------------------------- the flat cache across a restart, through the pipeline
+
+namespace {
+//! A directory that cleans up after itself (the flat dump's, not the database's).
+struct TempDumpDir {
+    std::filesystem::path path;
+    TempDumpDir() {
+        static std::atomic<int> seq{0};
+        path = std::filesystem::temp_directory_path() /
+               ("z6m-flat-dump-" + std::to_string(::getpid()) + "-" + std::to_string(seq++));
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        std::filesystem::create_directories(path, ec);
+        REQUIRE_FALSE(ec);
+    }
+    ~TempDumpDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+}  // namespace
+
+TEST_CASE("the flat cache dumps and loads through the pipeline: the commit window, and what is refused",
+          "[node][flatcache][pipeline][flatpersist]") {
+    Universe u;
+    for (uint64_t i = 0; i < 4; ++i) u.accounts.push_back(addr(300 + i));
+    u.accounts.push_back(addr(777));
+    // The commit runs in the background: a shutdown dump can arrive while it is
+    // still landing, which is the window the dump must survive.
+    Rig cached{"flatpersist_pipe", kAmple, 0, [](BlockPipeline::Config& pc) { pc.async_commit = true; }};
+
+    // Blocks 2 and 3 land; the commit runs in the background, so each block is
+    // joined before the next one's parent header is read.
+    const std::vector<silkworm::Withdrawal> w1{{0, 1, addr(777), 5}, {1, 2, addr(300), 7}};
+    const Ran two = run_block(cached, cached.header(1), w1);
+    REQUIRE(two.out.status == BlockPipeline::Outcome::Status::kValid);
+    REQUIRE(cached.pipe->sync().has_value());
+    const std::vector<silkworm::Withdrawal> w2{{2, 3, addr(301), 9}};
+    const Ran three = run_block(cached, cached.header(2), w2);
+    REQUIRE(three.out.status == BlockPipeline::Outcome::Status::kValid);
+    REQUIRE(cached.pipe->sync().has_value());
+
+    // Block 4 lands, and VALID is back while its commit is still running. The
+    // shutdown dump now -- before anything else joins that thread.
+    const std::vector<silkworm::Withdrawal> w3{{3, 4, addr(302), 4}};
+    auto probe = cached.pipe->execute(make_block(cached.header(3), w3, evmc::bytes32{}));
+    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+    const auto four = cached.pipe->execute(make_block(cached.header(3), w3, probe.state_root));
+    REQUIRE(four.status == BlockPipeline::Outcome::Status::kValid);
+
+    TempDumpDir dir;
+    const auto dumped = cached.pipe->dump_flat_cache(dir.path);
+    INFO("dump: " << dumped.why);
+    REQUIRE(dumped.ok);
+    CHECK(dumped.entries > 0);
+    // The dump's sync() has joined block 4's commit: the head it left is the
+    // head the file was labelled with.
+    const auto rt = cached.db->begin_read();
+    REQUIRE(rt.has_value());
+    const Meta m = cached.db->get_meta(*rt);
+    // The file says head 4, and the rows are head 4's: block 4 credited addr(302),
+    // which nothing before it held, so rows of head 3 would not do.
+    FlatCache back{kAmple};
+    back.bind(m.head, m.head_hash);
+    const auto load = zilkworm::host::cache_persist::load_flat(back, dir.path, m.head, m.head_hash,
+                                                              m.state_root);
+    INFO("load: " << load.why);
+    REQUIRE(load.ok);
+    const FlatCache::Reader br = back.reader();
+    AccountRow held;
+    REQUIRE(br.account(addr(302), held) == Hit::kPresent);
+    CHECK(held.balance == intx::uint256{4} * 1'000'000'000);
+    // What the older blocks wrote is in the database, not necessarily in this
+    // dump: without --cache-write-through an async commit's tag moves at the
+    // commit, so the next block's refresh_head() re-tags a cold cache and the
+    // dump carries the last block's reads only. A miss here reads the
+    // database, which is the truth either way.
+    CHECK(br.account(addr(777), held) == Hit::kMiss);
+
+    // An untagged cache holds nothing: refused, not an empty file.
+    cached.pipe->invalidate_flat_cache();
+    const auto none = cached.pipe->dump_flat_cache(dir.path);
+    CHECK_FALSE(none.ok);
+    CHECK(none.why == "the cache holds nothing");
+    // A tag off the head names a file no load could trust: refused too.
+    cached.pipe->flat_cache().bind(999, h32(999));
+    const auto stray = cached.pipe->dump_flat_cache(dir.path);
+    CHECK_FALSE(stray.ok);
+    CHECK(stray.why.find("the cache is at head 999") != std::string::npos);
+    // The refused dump left the earlier file standing.
+    FlatCache again{kAmple};
+    again.bind(m.head, m.head_hash);
+    const auto reload = zilkworm::host::cache_persist::load_flat(again, dir.path, m.head, m.head_hash,
+                                                                m.state_root);
+    REQUIRE(reload.ok);
+    CHECK(again.entries() == back.entries());
 }
 
 // ------------------------------------------- randomized, against the real HostDb::commit_block
@@ -2376,7 +2478,8 @@ struct TxRig {
           uint32_t respec_delay_us = 0,
           bool acct_fold = BlockPipeline::Config{}.parallel_account_fold,
           uint8_t respec_rounds = 2, uint8_t witness_defer = 0, bool root_writes_only = false, bool respec_early = false,
-          uint32_t sweep_hold_us = 0, bool log_detail = true)
+          uint32_t sweep_hold_us = 0, bool log_detail = true,
+          const std::function<void(BlockPipeline::Config&)>& tune = {})
         : tmp{tag}, async{witness_defer == 2} {
         db = tmp.open();
         auto ws = make_ws(1, evmc::bytes32{}, evmc::bytes32{});
@@ -2435,6 +2538,7 @@ struct TxRig {
         pc.log_detail = log_detail;
         // The node runs with both caches: they share the unwind and diff hooks and the re-run branches.
         pc.shared_node_cache_bytes = node_cache ? size_t{64} << 20 : 0;
+        if (tune) tune(pc);
         pool = std::make_unique<TxPool>(*db, TxPool::Config{.chain_id = 1337});
         pipe = std::make_unique<BlockPipeline>(*db, pc);
         pipe->refresh_head();
@@ -2487,16 +2591,17 @@ struct TxPair {
 
     //! `cached_fallback_every`: TestHooks::reuse_fallback_every of the cached pipeline (test only; 0 = never). `respec` and
     //! `reuse_mode`: those of the cached pipeline, the plain one having neither the re-speculation nor the reuse's shadow mode.
-    //! `acct_fold`: that of the cached pipeline, the plain one having none.
+//! `acct_fold`: that of the cached pipeline, the plain one having none.
     TxPair(size_t flat_bytes, bool with_pool, uint32_t cached_fallback_every = 0, bool respec = false,
            uint8_t reuse_mode = 2, uint32_t respec_delay_us = 0,
            bool acct_fold = BlockPipeline::Config{}.parallel_account_fold,
            uint8_t respec_rounds = 2, uint8_t witness_defer = 0,
-           bool respec_early = false, uint32_t sweep_hold_us = 0, bool log_detail = true)
+           bool respec_early = false, uint32_t sweep_hold_us = 0, bool log_detail = true,
+           const std::function<void(BlockPipeline::Config&)>& tune_cached = {})
         : plain{"tx_plain", 0, with_pool, /*node_cache=*/false, /*serial_meter=*/false, 0, /*respec=*/false, 2, 0},
           cached{"tx_cached", flat_bytes, with_pool, /*node_cache=*/true, /*serial_meter=*/true, cached_fallback_every,
                  respec, reuse_mode, respec_delay_us, acct_fold, respec_rounds, witness_defer,
-                 /*root_writes_only=*/false, respec_early, sweep_hold_us, log_detail} {
+                 /*root_writes_only=*/false, respec_early, sweep_hold_us, log_detail, tune_cached} {
         for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
         for (const auto& s : signers) universe.push_back(s.address);
         for (uint64_t i = 0; i < 12; ++i) {
@@ -3698,4 +3803,295 @@ TEST_CASE("BlockPipeline with the witness built after VALID: the same witness, s
         CHECK(us.wit_defer_mode == 1u);
         CHECK(us.wit_defer_bytes > 0u);
     }
+}
+
+// ------------------------------------------------- the hot-state flags, on and off
+
+//! Every hot-state behaviour at once: the eviction by S3-FIFO, a per-owner cap,
+//! the write-through at VALID and the targeted unwind. Whatever the caches hold
+//! may only change how fast the block is answered, never what it answers.
+TEST_CASE("BlockPipeline with the hot-state flags on runs a chain as it runs without them, across a reorg the "
+          "targeted unwind spares",
+          "[node][flatcache][pipeline]") {
+    Universe u;
+    for (uint64_t i = 0; i < 12; ++i) u.accounts.push_back(addr(200 + i));
+    constexpr uint64_t kBlocks = 14;
+    const int variant = GENERATE(0, 1, 2, 3);
+    CAPTURE(variant);  // 0 wt; 1 +targeted; 2 +s3fifo and the cap; 3 + the node cache
+    const auto tune = [variant](BlockPipeline::Config& pc) {
+        pc.cache_write_through = true;
+        pc.cache_targeted_unwind = variant >= 1;
+        pc.cache_policy = variant >= 2 ? CachePolicy::kS3Fifo : CachePolicy::kClock;
+        pc.cache_owner_cap_pct = variant >= 2 ? 20 : 0;
+        pc.shared_node_cache_bytes = variant >= 3 ? size_t{32} << 20 : 0;
+    };
+    Rig plain{"hot_plain", 0};
+    Rig cached{"hot_cached", kTight, 0, tune};
+    REQUIRE(cached.pipe->flat_cache().enabled());
+    REQUIRE(cached.pipe->flat_cache().policy() == (variant >= 2 ? CachePolicy::kS3Fifo : CachePolicy::kClock));
+    REQUIRE(cached.pipe->flat_cache().tracks_owners() == (variant >= 2));
+
+    std::mt19937_64 rng{99};
+    uint64_t next_index = 0;
+    auto step = [&](uint64_t n, const std::vector<silkworm::Withdrawal>& w, bool warm) {
+        const auto parent_a = plain.header(n - 1);
+        const auto parent_b = cached.header(n - 1);
+        REQUIRE(parent_a == parent_b);
+        const Ran a = run_block(plain, parent_a, w);
+        REQUIRE(a.out.status == BlockPipeline::Outcome::Status::kValid);
+        const auto b_out = cached.pipe->execute(make_block(parent_b, w, a.root));
+        INFO("block " << n << ": " << b_out.validation_error);
+        REQUIRE(b_out.status == BlockPipeline::Outcome::Status::kValid);
+        CHECK(b_out.state_root == a.root);
+        CHECK(b_out.witness_bytes == a.out.witness_bytes);
+        CHECK(cached.witness(n) == plain.witness(n));
+        CHECK_FALSE(cached.witness(n).empty());
+        CHECK(cached.state(u) == plain.state(u));
+        CHECK(cached.header(n) == plain.header(n));
+        CHECK_FALSE(b_out.reuse_fallback);
+        if (warm) CHECK(b_out.flat_acc_hits > 0);
+    };
+    for (uint64_t n = 2; n <= kBlocks; ++n) step(n, withdrawals(rng, u, next_index), /*warm=*/n >= 4);
+    CHECK(cached.pipe->flat_cache().stats().write_throughs == kBlocks - 1);  // every block wrote through
+    CHECK(cached.pipe->flat_cache().entries() > 0);
+    const auto before = cached.pipe->flat_cache().stats();
+
+    // A reorg to a branch from kBlocks-3: with the targeted unwind on, the
+    // caches keep everything the rolled-back blocks' undo records do not name,
+    // and the keys they do name come back to what the database is restored to.
+    REQUIRE(plain.engine->unwind_locked(kBlocks - 3).has_value());
+    REQUIRE(cached.engine->unwind_locked(kBlocks - 3).has_value());
+    if (variant >= 1) {
+        CHECK(cached.pipe->flat_cache().entries() > 0);         // not dropped whole
+        CHECK(cached.pipe->flat_cache().stats().clears == before.clears);
+        CHECK(cached.pipe->flat_cache().stats().targeted == before.targeted + 1);
+    }
+    CHECK(cached.pipe->flat_cache().reader().active());     // tagged with the head the unwind leaves
+    CHECK(cached.state(u) == plain.state(u));
+    {
+        // Every account the cache answers must be the row the database holds
+        // at the head the unwind leaves.
+        const auto r = cached.pipe->flat_cache().reader();
+        auto rt = cached.db->begin_read();
+        REQUIRE(rt.has_value());
+        for (const auto& x : u.accounts) {
+            AccountRow held;
+            const Hit h = r.account(x, held);
+            const auto dbrow = cached.db->get_account(*rt, x);
+            if (h == Hit::kPresent) {
+                INFO("account " << silkworm::to_hex(ByteView{x.bytes, sizeof x.bytes}) << " held "
+                                 << held.nonce << "/" << intx::to_string(held.balance) << " db "
+                                 << (dbrow ? (std::to_string(dbrow->nonce) + "/" + intx::to_string(dbrow->balance))
+                                           : std::string{"none"}));
+                REQUIRE(dbrow.has_value());
+                CHECK(held == *dbrow);
+            } else if (h == Hit::kAbsent) {
+                INFO("account " << silkworm::to_hex(ByteView{x.bytes, sizeof x.bytes}) << " held absent, db "
+                                 << (dbrow ? "row" : "none"));
+                CHECK_FALSE(dbrow.has_value());
+            }
+        }
+    }
+    // The replacement branch runs as a cold run would have: same blocks, same
+    // bytes, and the cache answers from what it kept.
+    for (uint64_t n = kBlocks - 2; n <= kBlocks + 1; ++n) {
+        step(n, withdrawals(rng, u, next_index), /*warm=*/n > kBlocks - 2);
+    }
+    if (variant >= 1) CHECK(cached.pipe->flat_cache().stats().targeted == before.targeted + 1);
+}
+
+TEST_CASE("BlockPipeline: a reorg over contracts, storage and created/destroyed accounts ends the same "
+          "with the targeted unwind, with it off, and with no caches",
+          "[node][flatcache][pipeline]") {
+    // The chain that stresses the unwind: block 3 creates a contract and funds a
+    // fresh account (created within the rolled-back window), block 4 writes its
+    // storage twice; the reorg takes both blocks back, and the replacement
+    // branch creates the same contract again at the same address and writes
+    // other slots of it. Three pipelines run the same chain -- the targeted
+    // unwind on, the caches on with it off (the wholesale drop), and no caches
+    // at all -- and every root and witness they produce must be the same
+    // bytes, whatever the caches kept or dropped.
+    const Bytes kRuntime{0x5f, 0x35, 0x80, 0x54, 0x50, 0x60, 0x01, 0x90, 0x55, 0x00};
+    Bytes kInit{0x60, 0x0a, 0x60, 0x0a, 0x5f, 0x39, 0x60, 0x0a, 0x5f, 0xf3};
+    kInit += kRuntime;
+    // What a create and a first call cost, Shanghai rules (the same
+    // contract and figures spec_chains_test runs).
+    constexpr uint64_t kCreateGas = 55'332;
+    constexpr uint64_t kSetGas = 43'256;
+    const Signer creator{11}, caller{12};
+    const evmc::address contract = silkworm::create_address(creator.address, 0);
+    const evmc::address fresh_a = addr(600), fresh_b = addr(601);
+
+    auto create_tx = [&](const Signer& from, uint64_t nonce) {
+        silkworm::Transaction tx;
+        tx.type = silkworm::TransactionType::kDynamicFee;
+        tx.chain_id = intx::uint256{1337};
+        tx.nonce = nonce;
+        tx.max_priority_fee_per_gas = 1'000'000'000;
+        tx.max_fee_per_gas = 50'000'000'000ull;
+        tx.gas_limit = 100'000;
+        tx.data = kInit;
+        from.sign(tx);
+        return tx;
+    };
+    auto call_tx = [&](const Signer& from, uint64_t nonce, uint8_t slot) {
+        silkworm::Transaction tx;
+        tx.type = silkworm::TransactionType::kDynamicFee;
+        tx.chain_id = intx::uint256{1337};
+        tx.nonce = nonce;
+        tx.max_priority_fee_per_gas = 1'000'000'000;
+        tx.max_fee_per_gas = 50'000'000'000ull;
+        tx.gas_limit = 60'000;
+        tx.to = contract;
+        tx.data.assign(32, 0);
+        tx.data[31] = slot;
+        from.sign(tx);
+        return tx;
+    };
+    auto block_using = [&](const silkworm::BlockHeader& parent, std::vector<silkworm::Withdrawal> w,
+                           std::vector<silkworm::Transaction> txs, const std::vector<uint64_t>& used,
+                           const evmc::bytes32& state_root) {
+        silkworm::Block b = make_tx_block(parent, std::move(w), std::move(txs), state_root);
+        std::vector<silkworm::Receipt> receipts;
+        uint64_t cumulative = 0;
+        for (size_t i = 0; i < b.transactions.size(); ++i) {
+            cumulative += used[i];
+            silkworm::Receipt r;
+            r.type = b.transactions[i].type;
+            r.success = true;
+            r.cumulative_gas_used = cumulative;
+            receipts.push_back(r);
+        }
+        b.header.gas_used = cumulative;
+        static constexpr auto kEncoder = [](Bytes& to, const silkworm::Receipt& r) { silkworm::rlp::encode(to, r); };
+        b.header.receipts_root =
+            receipts.empty() ? silkworm::kEmptyRoot : silkworm::trie::root_hash(receipts, kEncoder);
+        return b;
+    };
+
+    // The pipelines: plain (no caches), wholesale (caches, no targeted unwind)
+    // and targeted (caches and the unwind).
+    Rig plain{"reorgc_plain", 0};
+    Rig wholesale{"reorgc_wholesale", kTight};
+    Rig targeted{"reorgc_targeted", kTight, 0, [](BlockPipeline::Config& pc) {
+        pc.cache_targeted_unwind = true;
+    }};
+    struct Pipes {
+        const char* name;
+        Rig* rig;
+    };
+    const Pipes pipes[]{{"plain", &plain}, {"wholesale", &wholesale}, {"targeted", &targeted}};
+
+    // Every pipeline runs the same blocks; the first run (on plain) finds the
+    // root with a wrong-root probe, the others must reach it from the caches
+    // they kept -- or dropped. The roots and the witnesses come out the same
+    // bytes, whatever the caches did.
+    auto run_all = [&](uint64_t n, const std::vector<silkworm::Withdrawal>& w,
+                       std::vector<silkworm::Transaction> txs, const std::vector<uint64_t>& used) {
+        const auto parent = plain.header(n - 1);
+        auto probe = plain.pipe->execute(block_using(parent, w, txs, used, evmc::bytes32{}));
+        INFO("block " << n << " probe: " << probe.validation_error);
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        REQUIRE(probe.validation_error == "state root mismatch");
+        Ran r;
+        r.root = probe.state_root;
+        r.out = plain.pipe->execute(block_using(parent, w, txs, used, r.root));
+        REQUIRE(r.out.status == BlockPipeline::Outcome::Status::kValid);
+        for (const auto& p : pipes) {
+            if (p.rig == &plain) continue;
+            const auto par = p.rig->header(n - 1);
+            REQUIRE(par == parent);
+            const auto o =
+                p.rig->pipe->execute(block_using(par, w, txs, used, r.root));
+            INFO(p.name << " block " << n << ": " << o.validation_error);
+            REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+            CHECK(o.state_root == r.root);
+            CHECK(o.witness_bytes == r.out.witness_bytes);
+            CHECK(p.rig->witness(n) == plain.witness(n));
+        }
+        return r;
+    };
+    // The rows the databases hold, compared across the three.
+    auto same_state = [&](const std::vector<evmc::address>& who) {
+        for (const auto& p : pipes) {
+            if (p.rig == &plain) continue;
+            auto rt0 = plain.db->begin_read();
+            auto rt1 = p.rig->db->begin_read();
+            REQUIRE(rt0.has_value());
+            REQUIRE(rt1.has_value());
+            for (const auto& a : who) {
+                const auto r0 = plain.db->get_account(*rt0, a);
+                const auto r1 = p.rig->db->get_account(*rt1, a);
+                CHECK(r0.has_value() == r1.has_value());
+                if (r0 && r1) CHECK(*r0 == *r1);
+            }
+        }
+    };
+    const std::vector<evmc::address> watched{creator.address, caller.address, contract, fresh_a, fresh_b};
+
+    // Block 2, shared by the branches: it funds the two senders (a create and a
+    // call at 50 gwei cost more than a 1e14 balance pays).
+    const std::vector<silkworm::Withdrawal> fund{{0, 1, creator.address, 10'000'000},
+                                                 {1, 2, caller.address, 10'000'000}};
+    run_all(2, fund, {}, {});
+    // Branch A: the contract, an account created inside it, and its storage.
+    run_all(3, {{2, 1, fresh_a, 1'000'000'000}}, {create_tx(creator, 0)}, {kCreateGas});
+    run_all(4, {}, {call_tx(caller, 0, 1), call_tx(caller, 1, 2)}, {kSetGas, kSetGas});
+    same_state(watched);
+    CHECK(plain.header(4).state_root == wholesale.header(4).state_root);
+    CHECK(plain.header(4).state_root == targeted.header(4).state_root);
+
+    // The reorg to block 2: the contract, fresh_a and the storage it wrote are
+    // gone (created inside the window), and the caches follow the database.
+    REQUIRE(plain.engine->unwind_locked(2).has_value());
+    REQUIRE(wholesale.engine->unwind_locked(2).has_value());
+    REQUIRE(targeted.engine->unwind_locked(2).has_value());
+    CHECK(wholesale.pipe->flat_cache().entries() == 0);   // dropped whole
+    CHECK(targeted.pipe->flat_cache().entries() > 0);     // spared what the records do not name
+    CHECK(targeted.pipe->flat_cache().stats().targeted == 1);
+    same_state(watched);  // fresh_a: gone everywhere
+
+    // Branch B: the same contract created again at the same address -- the
+    // caches' held code for it is the same body (content-addressed), and its
+    // storage starts from what the unwind restored: empty. fresh_b is a
+    // different created account; slot 1 is written from its restored
+    // pre-value (zero: a set, not the repeat it was on branch A), slot 3 is
+    // new.
+    run_all(3, {{2, 1, fresh_b, 2'000'000'000}}, {create_tx(creator, 0)}, {kCreateGas});
+    run_all(4, {}, {call_tx(caller, 0, 3), call_tx(caller, 1, 1)}, {kSetGas, kSetGas});
+    same_state(watched);
+    CHECK(plain.header(4).state_root == wholesale.header(4).state_root);
+    CHECK(plain.header(4).state_root == targeted.header(4).state_root);
+}
+
+TEST_CASE("BlockPipeline with the hot-state flags on answers transactions as it answers them without them",
+          "[node][flatcache][pipeline]") {
+    const auto tune = [](BlockPipeline::Config& pc) {
+        pc.cache_policy = CachePolicy::kS3Fifo;
+        pc.cache_owner_cap_pct = 20;
+        pc.cache_write_through = true;
+        pc.shared_node_cache_bytes = size_t{32} << 20;  // the trie nodes ride along
+    };
+    TxPair pair{kTight, /*with_pool=*/true, /*cached_fallback_every=*/0, /*respec=*/false, /*reuse_mode=*/2,
+                /*respec_delay_us=*/0, /*acct_fold=*/false, /*respec_rounds=*/2, /*witness_defer=*/0,
+                /*respec_early=*/false, /*sweep_hold_us=*/0, /*log_detail=*/true, tune};
+    REQUIRE(pair.cached.pipe->flat_cache().policy() == CachePolicy::kS3Fifo);
+    // refresh_head() at construction binds (and drops) the empty cache: the
+    // clears the checks below discount.
+    const uint64_t clears0 = pair.cached.pipe->flat_cache().stats().clears;
+    std::mt19937_64 rng{29};
+    pair.run(fund_all(pair), {});
+    for (int blk = 0; blk < 8; ++blk) {
+        pair.run({}, pair.random_txs(rng, 5 + rng() % 8));
+        INFO("block " << pair.number);
+        CHECK(pair.last.flat_acc_hits + pair.last.flat_slot_hits > 0);
+    }
+    for (int blk = 0; blk < 4; ++blk) {
+        // the conflicts a sender chain makes: the captures of one block read
+        // what another block's speculative workers wrote
+        pair.run({}, pair.chained_txs(rng, 5 + rng() % 8));
+    }
+    CHECK(pair.cached.pipe->flat_cache().stats().write_throughs == pair.number - 1);
+    CHECK(pair.cached.pipe->flat_cache().entries() > 0);
+    CHECK(pair.cached.pipe->flat_cache().stats().clears == clears0);
 }

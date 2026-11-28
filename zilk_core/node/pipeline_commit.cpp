@@ -172,6 +172,70 @@ void BlockPipeline::refresh_head() {
     flat_cache_.bind(m.head, m.head_hash);
 }
 
+void BlockPipeline::caches_unwound(const std::vector<UndoRecord>& records, uint64_t old_number,
+                                   const evmc::bytes32& old_hash) {
+    if (records.empty()) return;
+    // The unwind has landed: the database's head is the head the caches move
+    // to. A read here is safe -- the engine holds its mutex across the unwind,
+    // and no write is in flight. Without one, this does nothing and the next
+    // refresh_head() drops the caches, as today.
+    uint64_t new_number = 0;
+    evmc::bytes32 new_hash{};
+    if (auto r = db_.begin_read()) {
+        const Meta m = db_.get_meta(*r);
+        new_number = m.head;
+        new_hash = m.head_hash;
+    } else {
+        return;
+    }
+    // Completeness before anything is applied: one record per block rolled
+    // back, from the head the database was at (unwind_to returns it) down, and
+    // both caches tagged with exactly that head -- the keys only go back in
+    // from the tag they were taken from. A collection that gave up part-way
+    // (no memory for a record) or a tag off that head would leave caches
+    // holding rows of heads the records do not name; both caches go out whole
+    // instead, which cannot disagree with the database.
+    if (old_number > new_number && records.size() != old_number - new_number) {
+        invalidate_shared_nodes();
+        invalidate_flat_cache();
+        sys_println(std::string{"{\"cache_targeted_unwind\":{\"blocks\":"} + std::to_string(new_number < old_number ? old_number - new_number : 0) +
+                    ",\"keys\":0,\"applied\":false,\"why\":\"records short\",\"at\":" +
+                    std::to_string(new_number) + "}}");
+        return;
+    }
+    const auto st = shared_nodes_.tag();
+    const auto ft = flat_cache_.tag();
+    const bool node_right =
+        !shared_nodes_.enabled() || (st.valid && st.number == old_number && st.hash == old_hash);
+    const bool flat_right =
+        !flat_cache_.enabled() || (ft.valid && ft.number == old_number && ft.hash == old_hash);
+    if (!node_right || !flat_right) {
+        invalidate_shared_nodes();
+        invalidate_flat_cache();
+        sys_println(std::string{"{\"cache_targeted_unwind\":{\"blocks\":"} +
+                    std::to_string(records.size()) +
+                    ",\"keys\":0,\"applied\":false,\"why\":\"tag\",\"at\":" +
+                    std::to_string(new_number) + "}}");
+        return;
+    }
+    // Both caches move together from the same old tag; the tags say whether
+    // the keys went back in (the flat cache may have dropped whole instead,
+    // when the sweep its records need would have walked too much of the slot
+    // table, and a cache that is off has no tag to say anything).
+    shared_nodes_.targeted_unwind(records, old_number, old_hash, new_number, new_hash);
+    flat_cache_.targeted_unwind(records, old_number, old_hash, new_number, new_hash);
+    const auto t = shared_nodes_.tag();
+    const auto tf = flat_cache_.tag();
+    const bool applied =
+        (!shared_nodes_.enabled() || (t.valid && t.number == new_number && t.hash == new_hash)) &&
+        (!flat_cache_.enabled() || (tf.valid && tf.number == new_number && tf.hash == new_hash));
+    uint64_t keys = 0;
+    for (const auto& u : records) keys += u.accounts.size() + u.storage.size() + u.nodes.size();
+    sys_println(std::string{"{\"cache_targeted_unwind\":{\"blocks\":"} + std::to_string(records.size()) +
+                ",\"keys\":" + std::to_string(keys) + ",\"applied\":" + (applied ? "true" : "false") +
+                ",\"at\":" + std::to_string(new_number) + "}}");
+}
+
 BlockPipeline::SharedNodesIo BlockPipeline::load_shared_nodes(const std::filesystem::path& dir) {
     SharedNodesIo rep;
     rep.attempted = true;
@@ -185,6 +249,48 @@ BlockPipeline::SharedNodesIo BlockPipeline::load_shared_nodes(const std::filesys
     auto r = cache_persist::load(shared_nodes_, dir, h.number, h.hash, h.state_root);
     shared_nodes_load_ = r;
     return r;
+}
+
+BlockPipeline::SharedNodesIo BlockPipeline::load_flat_cache(const std::filesystem::path& dir) {
+    SharedNodesIo rep;
+    rep.attempted = true;
+    if (!flat_cache_.enabled()) {
+        rep.why = "the flat cache is off";
+        return rep;
+    }
+    const auto h = head();
+    return cache_persist::load_flat(flat_cache_, dir, h.number, h.hash, h.state_root);
+}
+
+BlockPipeline::SharedNodesIo BlockPipeline::dump_flat_cache(const std::filesystem::path& dir) {
+    SharedNodesIo rep;
+    rep.attempted = true;
+    if (!flat_cache_.enabled()) {
+        rep.why = "the flat cache is off";
+        return rep;
+    }
+    // As dump_shared_nodes(): join any background commit, so the file carries
+    // the head its rows are valid at and nothing moves while they are read.
+    if (auto r = sync(); !r) {
+        rep.why = to_string(r.error());
+        return rep;
+    }
+    // Label the file with the cache's tag, not the head the database has: the
+    // rows are valid at the tag. An untagged cache holds nothing, and a tag the
+    // head does not match would name a file a load would trust for rows of
+    // another head -- refused, not written (nothing does, once sync() has run).
+    const auto tag = flat_cache_.tag();
+    if (!tag.valid) {
+        rep.why = "the cache holds nothing";
+        return rep;
+    }
+    const auto h = head();
+    if (tag.number != h.number || !(tag.hash == h.hash)) {
+        rep.why = "the cache is at head " + std::to_string(tag.number) + ", the database at " +
+                  std::to_string(h.number);
+        return rep;
+    }
+    return cache_persist::dump_flat(flat_cache_, dir, tag.number, tag.hash, h.state_root);
 }
 
 BlockPipeline::SharedNodesIo BlockPipeline::dump_shared_nodes(const std::filesystem::path& dir) {

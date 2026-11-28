@@ -386,6 +386,61 @@ void usage() {
         "                         across blocks, up to <n> MiB: reads ask it before\n"
         "                         mdbx, each commit updates it, an unwind or a diff\n"
         "                         drops it (default 8192; 0 = off)\n"
+        "  --flat-cache-persist <dir>\n"
+        "                         write the flat state cache (--flat-cache-mb) to\n"
+        "                         <dir> at a clean shutdown and read it back at\n"
+        "                         startup, so a restart that lands on the head the\n"
+        "                         dump was taken at resumes warm. One file per head;\n"
+        "                         any other head or a bad checksum starts cold, as\n"
+        "                         before (default off). Measured 2026-11-27 with\n"
+        "                         the other hot-state flags on (below): +3.4 ms per\n"
+        "                         payload median; off stays the default\n"
+        "  --state-cache-gb <n>   set both caches at once: <n> GiB split as the\n"
+        "                         design does (55 percent trie nodes, 36 percent\n"
+        "                         flat state and its code; 22 gives 12.1 + 7.9,\n"
+        "                         together less than the 16 + 8 defaults). Pass\n"
+        "                         it without --node-cache-mb/--flat-cache-mb:\n"
+        "                         those refuse it (exit 2), they do not override\n"
+        "                         it. Measured 2026-11-27 at 22 GiB with\n"
+        "                         s3fifo + owner-cap 20 + write-through: +3.4 ms\n"
+        "                         per payload median; off by default\n"
+        "  --cache-policy <p>     how the caches evict for room: clock (the\n"
+        "                         default, second chance per shard) or s3fifo\n"
+        "                         (a probation queue of a tenth, a main queue,\n"
+        "                         two-bit counters; a key seen once leaves through\n"
+        "                         probation without displacing anything).\n"
+        "                         Measured 2026-11-27: s3fifo with owner-cap 20\n"
+        "                         and write-through ran +3.4 ms per payload\n"
+        "                         median; clock stays the default\n"
+        "  --cache-owner-cap <pct>\n"
+        "                         the share of the slot table and of the trie-node\n"
+        "                         cache one storage contract may hold; beyond it\n"
+        "                         that owner's own oldest entries go first, so one\n"
+        "                         hot contract cannot evict everything. Percent of\n"
+        "                         the slot table's and the node cache's own budget\n"
+        "                         (20 is the design's fifth); 0 = no cap (the\n"
+        "                         default). The account trie is exempt. Measured\n"
+        "                         2026-11-27: +3.4 ms per payload median at 20 with\n"
+        "                         s3fifo and write-through; 0 stays the default\n"
+        "  --cache-write-through <on|off>\n"
+        "                         put the block's written rows and nodes into the\n"
+        "                         caches at VALID, when the block is answered,\n"
+        "                         instead of only when its commit lands, so the\n"
+        "                         next block reads them hot. off (the default);\n"
+        "                         shared_wt on the VALID line and wt on the\n"
+        "                         flat_cache line count them. Measured\n"
+        "                         2026-11-27: +3.4 ms per payload median with\n"
+        "                         s3fifo and owner-cap 20; off stays the\n"
+        "                         default\n"
+        "  --cache-targeted-unwind <on|off>\n"
+        "                         an unwind or a reorg brings the keys the rolled-\n"
+        "                         back blocks' undo records name back to what the\n"
+        "                         database is restored to, and drops nothing else,\n"
+        "                         instead of dropping both caches whole. off (the\n"
+        "                         default); cache_targeted_unwind on the log says\n"
+        "                         what one did. Measured 2026-11-27 with the\n"
+        "                         flags above on: +3.4 ms per payload median; off\n"
+        "                         stays the default\n"
         "  --parallel-folds <n>   fold the storage tries of a block on <n> helper\n"
         "                         threads instead of one after another (default 8;\n"
         "                         0 = off); the state root, the write set and the witness\n"
@@ -671,7 +726,9 @@ int main(int argc, char** argv) {
     bool respec_early = false;  // --respec-early: the plan's sweep begun under the speculation (respec.hpp)
     bool respec_early_given = false;
     size_t node_cache_mb = 16384;
-    std::string cache_persist;  // --cache-persist <dir>; empty = off
+    bool node_cache_mb_given = false;
+std::string cache_persist;       // --cache-persist <dir>; empty = off
+    std::string flat_cache_persist;  // --flat-cache-persist <dir>; empty = off
     unsigned parallel_folds = 8;
     bool parallel_account_fold_given = false;
     bool parallel_account_fold = true;  // --parallel-account-fold: the node's default on (Config's is off)
@@ -679,6 +736,13 @@ int main(int argc, char** argv) {
     bool witness_defer_given = false;
     bool root_writes_only = false;      // --root-writes-only: the pre-reply fold on the written keys' paths only
     size_t flat_cache_mb = 8192;
+    bool flat_cache_mb_given = false;
+    bool cache_write_through = false;        // --cache-write-through: rows and nodes in at VALID, not at the commit
+    bool cache_targeted_unwind = false;      // --cache-targeted-unwind: an unwind restores the keys it names
+    std::string cache_policy = "clock";      // --cache-policy clock|s3fifo
+    size_t cache_owner_cap_pct = 0;          // --cache-owner-cap <pct>; 0 = no cap (today)
+    size_t state_cache_gb = 0;               // --state-cache-gb <n> (>= 1); unset = the per-cache flags stand
+    bool state_cache_gb_given = false;
     uint32_t exec_start_cap_ms = 0;
     uint8_t reuse_mode = 2;
     bool reuse_given = false;           // --reuse-speculation was given
@@ -794,11 +858,48 @@ int main(int argc, char** argv) {
         else if (a == "--node-cache-mb") {
             // In MiB, and shifted into bytes below: past this the shift wraps.
             if (!num("--node-cache-mb", node_cache_mb, 0, std::numeric_limits<size_t>::max() >> 20)) return 2;
+            node_cache_mb_given = true;
         }
         else if (a == "--cache-persist") cache_persist = next("--cache-persist");
+        else if (a == "--flat-cache-persist") flat_cache_persist = next("--flat-cache-persist");
         else if (a == "--flat-cache-mb") {
             // In MiB, and shifted into bytes below: past this the shift wraps.
             if (!num("--flat-cache-mb", flat_cache_mb, 0, std::numeric_limits<size_t>::max() >> 20)) return 2;
+            flat_cache_mb_given = true;
+        }
+        else if (a == "--state-cache-gb") {
+            // The whole budget for both cross-block caches, split as the design
+            // does (55 trie nodes / 36 flat state incl. its code, the rest left
+            // for overlays that do not exist yet). The per-cache flags are
+            // refused with it, not overrides: a size that says "both" and an
+            // override that says "one" cannot both be the run's intent.
+            if (!num("--state-cache-gb", state_cache_gb, 1, size_t{1} << 20)) return 2;
+            state_cache_gb_given = true;
+            const size_t mb = state_cache_gb << 10;
+            node_cache_mb = mb * 55 / 100;
+            flat_cache_mb = mb * 36 / 100;
+        }
+        else if (a == "--cache-write-through") {
+            const std::string v = next("--cache-write-through");
+            if (v == "on") cache_write_through = true;
+            else if (v == "off") cache_write_through = false;
+            else { std::fprintf(stderr, "--cache-write-through: on or off\n"); return 2; }
+        }
+        else if (a == "--cache-targeted-unwind") {
+            const std::string v = next("--cache-targeted-unwind");
+            if (v == "on") cache_targeted_unwind = true;
+            else if (v == "off") cache_targeted_unwind = false;
+            else { std::fprintf(stderr, "--cache-targeted-unwind: on or off\n"); return 2; }
+        }
+        else if (a == "--cache-policy") {
+            cache_policy = next("--cache-policy");
+            if (cache_policy != "clock" && cache_policy != "s3fifo") {
+                std::fprintf(stderr, "--cache-policy: clock or s3fifo\n");
+                return 2;
+            }
+        }
+        else if (a == "--cache-owner-cap") {
+            if (!num("--cache-owner-cap", cache_owner_cap_pct, 0, 80)) return 2;
         }
         else if (a == "--coalesce-meter") {
             const std::string v = next("--coalesce-meter");
@@ -1023,6 +1124,36 @@ int main(int argc, char** argv) {
     if (!cache_persist.empty() && node_cache_mb == 0) {
         warn("--cache-persist has no effect without --node-cache-mb, the cache it persists");
     }
+    if (state_cache_gb_given && (node_cache_mb_given || flat_cache_mb_given)) {
+        std::fprintf(stderr, "--state-cache-gb sets both caches at once; pass it without "
+                             "--node-cache-mb/--flat-cache-mb, which it refuses\n");
+        return 2;
+    }
+    if (state_cache_gb_given) {
+        warn("--state-cache-gb replaces the --node-cache-mb/--flat-cache-mb defaults with its "
+             "55/36 split of the size given");
+    }
+    if (!flat_cache_persist.empty() && flat_cache_mb == 0) {
+        warn("--flat-cache-persist has no effect without --flat-cache-mb, the cache it persists");
+    }
+    if (cache_write_through && flat_cache_mb == 0 && node_cache_mb == 0) {
+        warn("--cache-write-through has no effect without --node-cache-mb or --flat-cache-mb, "
+             "the caches it writes into");
+    }
+    if (cache_write_through && root_writes_only && witness_defer) {
+        std::fprintf(stderr, "--cache-write-through has nothing to write with --root-writes-only on: "
+                             "the block's write set is collected on the commit thread, after the reply "
+                             "the write-through rides\n");
+        return 2;
+    }
+    if (cache_targeted_unwind && flat_cache_mb == 0 && node_cache_mb == 0) {
+        warn("--cache-targeted-unwind has no effect without --node-cache-mb or --flat-cache-mb, "
+             "the caches it spares");
+    }
+    if (cache_owner_cap_pct != 0 && flat_cache_mb == 0 && node_cache_mb == 0) {
+        warn("--cache-owner-cap has no effect without --node-cache-mb or --flat-cache-mb, "
+             "the caches it bounds");
+    }
     // The re-speculation needs the captures of every worker before the serial pass starts (it predicts with
     // the same comparisons the serial pass makes).
     const bool respec_active = respec && respec_threads > 0 && reuse_mode != 0 && prewarm_threads > 1;
@@ -1190,6 +1321,11 @@ int main(int argc, char** argv) {
     pc.shared_node_cache_bytes = node_cache_mb << 20;
     pc.record_bal = record_bal;
     pc.flat_cache_bytes = flat_cache_mb << 20;
+    pc.cache_write_through = cache_write_through;
+    pc.cache_targeted_unwind = cache_targeted_unwind;
+    pc.cache_policy = cache_policy == "s3fifo" ? zilkworm::host::CachePolicy::kS3Fifo
+                                          : zilkworm::host::CachePolicy::kClock;
+    pc.cache_owner_cap_pct = cache_owner_cap_pct;
     pc.exec_start_cap_ms = exec_start_cap_ms;
     pc.reuse_mode = reuse_mode;
     pc.spec_race = spec_race;
@@ -1292,6 +1428,21 @@ int main(int argc, char** argv) {
                         cache_persist.c_str(), r.dump_ms);
         } else {
             std::printf("shared-node-cache: %s; starting cold\n", r.why.c_str());
+        }
+        std::fflush(stdout);
+    }
+    // The flat rows ride the same rule: one file per head, loaded only at it.
+    if (!flat_cache_persist.empty()) {
+        const auto r = pipe.load_flat_cache(flat_cache_persist);
+        if (r.ok) {
+            std::printf("flat-cache: loaded %llu of %llu entries (%.1f MB) in %u ms from %s"
+                        " (its dump took %u ms)\n",
+                        static_cast<unsigned long long>(r.entries),
+                        static_cast<unsigned long long>(r.entries_seen),
+                        static_cast<double>(r.bytes) / (1024.0 * 1024.0), r.ms,
+                        flat_cache_persist.c_str(), r.dump_ms);
+        } else {
+            std::printf("flat-cache: %s; starting cold\n", r.why.c_str());
         }
         std::fflush(stdout);
     }
@@ -1726,6 +1877,19 @@ int main(int argc, char** argv) {
                         cache_persist.c_str());
         } else {
             std::printf("shared-node-cache: nothing dumped (%s)\n", r.why.c_str());
+        }
+        std::fflush(stdout);
+    }
+    // The flat rows beside them, same rule.
+    if (!flat_cache_persist.empty()) {
+        const auto r = pipe.dump_flat_cache(flat_cache_persist);
+        if (r.ok) {
+            std::printf("flat-cache: dumped %llu entries (%.1f MB) in %u ms to %s\n",
+                        static_cast<unsigned long long>(r.entries),
+                        static_cast<double>(r.bytes) / (1024.0 * 1024.0), r.ms,
+                        flat_cache_persist.c_str());
+        } else {
+            std::printf("flat-cache: nothing dumped (%s)\n", r.why.c_str());
         }
         std::fflush(stdout);
     }
