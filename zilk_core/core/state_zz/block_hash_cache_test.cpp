@@ -101,3 +101,70 @@ TEST_CASE("BLOCKHASH's kept ancestor walk answers as the walk from the header do
         CHECK(ref.missing);  // The walks below the chain's start always fail.
     }
 }
+
+// A store right after a snapshot import holds fewer than the 256 headers the window asks for, so the
+// window (insert_block_hash(es)) covers only the newest few: a BLOCKHASH in the legal range -- anything
+// within 256 of the block -- that it cannot answer used to come back as the spec's zero, silently, and
+// execution computed a state root that could not be the header's. A miss in the legal range now sets
+// ancestor_missing(), as the header walk's miss below does, so the caller can answer missing data; a
+// number older than the 256 keeps the zero the spec itself asks for, with no flag.
+TEST_CASE("BLOCKHASH below a short window is missing data, not the spec's zero", "[block_hash]") {
+    const auto hash_of = [](uint64_t n) {
+        evmc::bytes32 h{};
+        h.bytes[0] = static_cast<uint8_t>(n & 0xff);
+        h.bytes[1] = static_cast<uint8_t>((n >> 8) & 0xff);
+        return h;
+    };
+    BlockHeader tip;
+    tip.number = 100;
+    tip.parent_hash = hash_of(99);
+
+    // The headers-walk state, as the guest's (a window-less insert): a legal miss below its headers
+    // flags, as it always did.
+    {
+        std::vector<uint8_t> blob = DirectState::build_blob_from_accounts({}, {}, {});
+        DirectState ds{std::span<uint8_t>{blob}};
+        std::vector<BlockHeader> chain(5);
+        for (size_t i = 0; i < chain.size(); ++i) {
+            chain[i].number = 95 + i;
+            chain[i].gas_limit = 30'000'000;
+            if (i > 0) chain[i].parent_hash = chain[i - 1].hash();
+            ds.insert_header(chain[i]);
+        }
+        tip.parent_hash = chain.back().hash();
+        REQUIRE(ds.get_block_hash(tip, 99) == chain.back().hash());
+        CHECK_FALSE(ds.ancestor_missing());
+        // 50 deep: legal, no header at 94 and below.
+        REQUIRE(ds.get_block_hash(tip, 50) == evmc::bytes32{});
+        CHECK(ds.ancestor_missing());
+    }
+    // The window state: the node stamps a state that answers BLOCKHASH from its ancestors -- here the
+    // last five of the chain only, as a fresh snapshot import's would be. A hit answers from it alone;
+    // a miss inside the legal range is missing data; a miss outside it (the spec zero) is not.
+    {
+        tip.parent_hash = hash_of(99);
+        std::vector<uint8_t> blob = DirectState::build_blob_from_accounts({}, {}, {});
+        DirectState ds{std::span<uint8_t>{blob}};
+        for (uint64_t n = 95; n <= 99; ++n) ds.insert_block_hash(n, hash_of(n));
+        CHECK(ds.get_block_hash(tip, 99) == hash_of(99));
+        CHECK_FALSE(ds.ancestor_missing());
+        CHECK(ds.get_block_hash(tip, 97) == hash_of(97));
+        CHECK_FALSE(ds.ancestor_missing());
+        // 50 deep: legal, below the window.
+        REQUIRE(ds.get_block_hash(tip, 50) == evmc::bytes32{});
+        CHECK(ds.ancestor_missing());
+        ds.reset_witness_incomplete();
+        // A shorter window under an older head, and the read older than the 256: the spec's zero, no
+        // flag; then a hit, and a legal miss below the window.
+        for (uint64_t n = 390; n <= 399; ++n) ds.insert_block_hash(n, hash_of(n));
+        BlockHeader older;
+        older.number = 400;
+        older.parent_hash = hash_of(399);
+        REQUIRE(ds.get_block_hash(older, 100) == evmc::bytes32{});  // 299 deep: the spec's zero
+        CHECK_FALSE(ds.ancestor_missing());
+        REQUIRE(ds.get_block_hash(older, 399) == hash_of(399));
+        CHECK_FALSE(ds.ancestor_missing());
+        REQUIRE(ds.get_block_hash(older, 389) == evmc::bytes32{});  // 10 deep: legal, below the window
+        CHECK(ds.ancestor_missing());
+    }
+}

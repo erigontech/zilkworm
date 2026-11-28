@@ -1677,6 +1677,12 @@ evmc::bytes32 DirectState::get_block_hash(const BlockHeader& header, BlockNum n)
         const auto it = std::lower_bound(created_block_hashes_.begin(), created_block_hashes_.end(), n,
                                          [](const BlockHashEntry& e, BlockNum k) { return e.block_number < k; });
         if (it != created_block_hashes_.end() && it->block_number == n) return std::bit_cast<evmc::bytes32>(it->block_hash);
+        // A miss below a short window -- a store right after a snapshot import holds fewer than the 256
+        // headers -- is not the spec's zero (that is only for a number older than 256 blocks): a read in the
+        // legal range must be answered with the real hash, and what the caller would compute from ours is a
+        // state root that cannot match the header's. So the flag goes up, like the header walk's miss below
+        // does, and the caller decides what missing data is worth: the block was never ours to answer.
+        if (header.number - 1 - n <= 255) ancestor_missing_ = true;
         return {};
     }
 #endif

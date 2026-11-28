@@ -1413,6 +1413,15 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out = rerun_without_reuse(std::string{"ancestors: "} + std::string{magic_enum::enum_name(err)});
                 return out;
             }
+            if (state.ancestor_missing()) {
+                // A validation error beside a legal BLOCKHASH the store has no header of (a short window,
+                // right after a snapshot import): the execution ran on zero where the builder had the real
+                // hash, so a receipt, a gas or a root it disagrees on is ours, not the block's. The same
+                // answer the root check's failure gives below; the re-runs above have had their say.
+                out.status = Outcome::Status::kInternalError;
+                out.internal = Error::kWitnessIncomplete;
+                return out;  // the write txn rolls back on destruction
+            }
             out.status = Outcome::Status::kInvalid;
             out.latest_valid_hash = head_.hash;
             out.validation_error = std::string{magic_enum::enum_name(err)};
@@ -1859,6 +1868,16 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 // and the block is not what failed: not INVALID either.
                 out.status = Outcome::Status::kInternalError;
                 out.internal = Error::kDbCorrupt;
+            } else if (state.ancestor_missing()) {
+                // Execution read the hash of an ancestor this store has no header of -- a legal BLOCKHASH,
+                // older than the store's reach: right after a snapshot import the window is shorter than
+                // 256 blocks. The serial pass answered zero where the block's builder had the real hash, so
+                // the root this run computed cannot be the header's whoever built the block. Our data, not
+                // the block's: INVALID would tell the consensus layer a good block is bad. (The window and
+                // the header walk flag the miss alike; a zero the spec itself asks for -- a number older
+                // than 256 blocks -- flags nothing, and a root that matches is a VALID block all the same.)
+                out.status = Outcome::Status::kInternalError;
+                out.internal = Error::kWitnessIncomplete;
             } else {
                 out.status = Outcome::Status::kInvalid;
                 out.latest_valid_hash = head_.hash;

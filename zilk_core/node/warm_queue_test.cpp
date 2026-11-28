@@ -60,19 +60,29 @@
 #include <vector>
 
 #include <zilk_core/core/chain/config.hpp>
+#include <zilk_core/core/execution/processor.hpp>
+#include <zilk_core/core/protocol/rule_set.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
+#include <zilk_core/core/rlp/encode.hpp>
+#include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/core/trie/vector_root.hpp>
 #include <zilk_core/core/types/address.hpp>
 #include <zilk_core/core/types/receipt.hpp>
 #include <zilk_core/core/types/transaction.hpp>
+#include <zilk_core/dev/root_checker.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
+#include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/node/engine_api.hpp>
+#include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/spec_buckets.hpp>
 #include <zilk_core/node/warm_queue.hpp>
+#include <zilk_core/node/witness_recorder.hpp>
 
 using namespace zilkworm::host;
 using namespace zilkworm::host::prefetch;
+using zilkworm::DirectState;
+using silkworm::cmd::state_transition::RootChecker;
 using silkworm::Bytes;
 using silkworm::ByteView;
 
@@ -1227,6 +1237,153 @@ TEST_CASE("BlockPipeline: the warming's defaults", "[node][warm][pipeline]") {
     const BlockPipeline::Config c{};
     CHECK(c.warm_width == 24);
     CHECK(c.test_hooks == nullptr);
+}
+
+// A BLOCKHASH read in the legal range that the store cannot answer -- right after a snapshot import
+// the window is shorter than the 256 blocks -- used to come back zero and let the root check blame the
+// block: a payload the block's builder had sealed with the real hash came out INVALID and the consensus
+// layer was told a good block was bad. The window's legal-range miss now flags ancestor_missing(), and
+// the pipeline answers missing data, the way it answers missing nodes. The store here is that shape: the
+// headers start at block 2 (the database "starts above the window's first block") and the block's
+// transaction asks BLOCKHASH(0), one block below what it has. Its seal carries the root of a run whose
+// window knows the hash -- what a builder's node had.
+TEST_CASE("BlockPipeline: a legal BLOCKHASH below the store's headers is missing data, not an invalid block",
+          "[node][warm][pipeline][blockhash]") {
+    // The runtime code the block's create deploys: the 32 bytes BLOCKHASH(0) pushes, RETURNed as the code.
+    //   PUSH1 0 BLOCKHASH PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN
+    const Bytes kInit{0x60, 0x00, 0x40, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3};
+    // The hash the builder's node had for block 0, which this store has no header of. 0x01..01 keeps the
+    // deployed code off the 0xef prefix EIP-3541 refuses.
+    const evmc::bytes32 kZeroHash{0x01};
+    const Signer sender{77};
+    const silkworm::ChainConfig chain = test_chain();
+    const evmc_revision rev = chain.revision(0, 0);
+
+    TempDb tmp{"bh"};
+    auto db = tmp.open();
+    // Headers 2..16 over an empty state, chained; the head is 16 and the state is the pre-state of 17.
+    silkworm::BlockHeader chain_hdr[15];
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        for (uint64_t n = 2; n <= 16; ++n) {
+            auto& h = chain_hdr[n - 2];
+            h.number = n;
+            h.ommers_hash = silkworm::kEmptyListHash;
+            h.parent_hash = n == 2 ? evmc::bytes32{} : chain_hdr[n - 3].hash();
+            h.gas_limit = 30'000'000;
+            h.gas_used = 15'000'000;
+            h.timestamp = 1000 + 12 * n;
+            h.base_fee_per_gas = intx::uint256{1'000'000'000u};
+            h.state_root = silkworm::kEmptyRoot;
+            h.transactions_root = silkworm::kEmptyRoot;
+            h.receipts_root = silkworm::kEmptyRoot;
+            h.withdrawals_root = silkworm::kEmptyRoot;
+            Bytes hr;
+            silkworm::rlp::encode(hr, h);
+            REQUIRE(db->put_header(*w, n, ByteView{hr}).has_value());
+            REQUIRE(db->put_canonical(*w, n, h.hash()).has_value());
+        }
+        BlockWriteSet ws = make_ws(16, chain_hdr[14].hash(), chain_hdr[13].hash());
+        ws.header = chain_hdr[14];
+        ws.block_hash = chain_hdr[14].hash();
+        ws.state_root = silkworm::kEmptyRoot;
+        REQUIRE(db->commit_block(*w, ws).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    BlockPipeline::Config pc{};
+    pc.chain = &chain;
+    pc.emit_witness = true;
+    pc.keep_witness = 0;
+    pc.async_commit = false;
+    pc.reuse_mode = 0;
+    pc.prewarm_threads = 1;
+    pc.pool_prewarm_threads = 1;
+    BlockPipeline pipe{*db, pc};
+    pipe.refresh_head();
+
+    // What a run of one block leaves: gas used, receipts root, bloom, and the state root a RootChecker
+    // over the run computes. `knows` (a number and its hash) is what the run's BLOCKHASH answers from
+    // alone -- the builder's knowledge this store does not have.
+    const auto seal = [&](silkworm::Block& b, const silkworm::BlockHeader& parent,
+                          const std::pair<uint64_t, evmc::bytes32>* knows) {
+        if (!b.header.withdrawals_root) b.header.withdrawals_root = silkworm::kEmptyRoot;
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        auto blob = DirectState::build_blob_from_accounts({}, {}, {});
+        DirectState s{std::span<uint8_t>{blob.data(), blob.size()}};
+        REQUIRE(s.sanitize());
+        DbHostBackend backend{*db, *rt};
+        WitnessRecorder rec;
+        s.attach_host(backend, rec);
+        s.insert_header(parent);
+        if (knows != nullptr) s.insert_block_hash(knows->first, knows->second);
+        auto rules = silkworm::protocol::rule_set_factory(chain);
+        REQUIRE(rules != nullptr);
+        // pre_validate_block_body first: the pipeline's insert_block runs it, and it sets the
+        // calldata non-zero count the intrinsic gas reads -- without it the run's gas is not the
+        // pipeline's.
+        REQUIRE(rules->pre_validate_block_body(b, s) == silkworm::ValidationResult::kOk);
+        silkworm::ExecutionProcessor proc{b, *rules, s, chain};
+        std::vector<silkworm::Receipt> receipts;
+        (void)proc.execute_block(receipts);
+        b.header.gas_used = receipts.empty() ? 0 : receipts.back().cumulative_gas_used;
+        b.header.receipts_root = receipts.empty()
+                                     ? silkworm::kEmptyRoot
+                                     : silkworm::trie::root_hash(receipts, [](Bytes& to, const silkworm::Receipt& r) {
+                                           silkworm::rlp::encode(to, r);
+                                       });
+        silkworm::Bloom bloom{};
+        for (const auto& r : receipts) silkworm::join(bloom, r.bloom);
+        b.header.logs_bloom = bloom;
+        CollectingNodeSink sink;
+        RootChecker rc{s};
+        rc.set_node_sink(&sink);
+        const auto res = rc.check(b.header, rev);
+        REQUIRE(res.missing_nodes == 0);
+        b.header.state_root = res.computed_root;
+        rt->abort();
+    };
+
+    // Block 17 funds the sender (a withdrawal is paid in gwei); it is the head the next block extends.
+    {
+        silkworm::Block b =
+            make_tx_block(chain_hdr[14], {{0, 0, sender.address, 1'000'000'000}}, {}, evmc::bytes32{});
+        seal(b, chain_hdr[14], nullptr);
+        auto out = pipe.execute(std::move(b));
+        INFO("block 17: " << out.validation_error);
+        REQUIRE(out.status == Status::kValid);
+    }
+
+    // Block 18 deploys the BLOCKHASH(0) contract. The pipeline answers zero where the seal knew the hash,
+    // so the root it computes is not the header's -- and it is not the block's fault.
+    {
+        silkworm::Transaction tx;
+        tx.type = silkworm::TransactionType::kDynamicFee;
+        tx.chain_id = intx::uint256{1337};
+        tx.nonce = 0;
+        tx.max_priority_fee_per_gas = 1'000'000'000;
+        tx.max_fee_per_gas = 50'000'000'000ull;
+        tx.gas_limit = 100'000;
+        tx.set_data(Bytes{kInit.begin(), kInit.end()});
+        sender.sign(tx);
+        const auto head = pipe.head();
+        auto rt0 = db->begin_read();
+        REQUIRE(rt0.has_value());
+        const auto parent = db->get_header_rlp(*rt0, head.number);
+        REQUIRE(parent.has_value());
+        silkworm::BlockHeader ph;
+        ByteView pv{*parent};
+        REQUIRE(silkworm::rlp::decode(pv, ph));
+        rt0->abort();
+        silkworm::Block b = make_tx_block(ph, {}, {std::move(tx)}, evmc::bytes32{});
+        const std::pair<uint64_t, evmc::bytes32> knows{0, kZeroHash};
+        seal(b, ph, &knows);
+        auto out = pipe.execute(std::move(b));
+        INFO("block 18: " << out.validation_error);
+        CHECK(out.status == Status::kInternalError);
+        CHECK(out.internal == Error::kWitnessIncomplete);
+    }
 }
 
 TEST_CASE("BlockPipeline: a chain runs the same on every arm of the shared warming", "[node][warm][pipeline]") {
