@@ -159,6 +159,8 @@ namespace {
         const auto* created_slots = state.overflow_slots_for(addr);
 
         bytes32 storage_root = std::bit_cast<bytes32>(pa->storage_root);
+        // Claims of absence (check()): none under an empty root, where every key is absent.
+        const bool claims = !mpt::is_zero_quick(storage_root) && storage_root != kEmptyRoot;
         const auto* db_init = state.db_initial_slots_for(addr);
         // An upper bound on the updates below (InlineVec writes past `need` unchecked): a destructed or recreated
         // account's reads are no longer in overflow_slots_.
@@ -197,7 +199,15 @@ namespace {
                         cur0 = it->second;
                     }
                 }
-                if (evmc::is_zero(init) && evmc::is_zero(cur0)) continue;
+                if (evmc::is_zero(init) && evmc::is_zero(cur0)) {
+                    // Read as zero and left so: the claim that the key is absent, walked read-only (check()).
+                    if (claims) {
+                        auto& claim = storage_updates.emplace_back(keccak_bytes32(k));
+                        claim.buf[0] = 0x80;
+                        claim.self_initial_len = 1;
+                    }
+                    continue;
+                }
                 auto& node = storage_updates.emplace_back(keccak_bytes32(k));
                 if (!evmc::is_zero(init)) {
                     node.self_initial_len = static_cast<uint8_t>(rlp::encode_into_small(

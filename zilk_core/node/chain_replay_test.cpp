@@ -2288,7 +2288,19 @@ TEST_CASE("root writes-only changes nothing: random blocks", "[node][chain][root
             CHECK(subset_same);
             CHECK(extra_are_roots);
         }
-        CHECK(rwo.unlinks == ser.unlinks);
+        {
+            // The same unlinks, in whatever order: the commit applies each as a refcount decrement after the
+            // block's rows (HostDb::commit_block), so their order never reaches the database. The serial fold's
+            // claims of absence, which the writes-only fold leaves to the second check, unfold nodes beside the
+            // written paths, and a collapse that finds its sibling already unfolded folds it at another moment.
+            auto a = rwo.unlinks, b = ser.unlinks;
+            const auto lt = [](const evmc::bytes32& x, const evmc::bytes32& y) {
+                return std::memcmp(x.bytes, y.bytes, 32) < 0;
+            };
+            std::sort(a.begin(), a.end(), lt);
+            std::sort(b.begin(), b.end(), lt);
+            CHECK(a == b);
+        }
         CHECK(rwo.distinct <= ser.distinct);  // fewer: the root rows of the accounts not folded
         // The roots per account, and the write set built from them.
         {

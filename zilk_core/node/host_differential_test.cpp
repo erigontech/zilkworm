@@ -1105,3 +1105,148 @@ TEST_CASE("an absent slot read in a deep subtrie does not reshape it",
     CHECK(db_missing == 0);
     CHECK(db_root == blob_root);
 }
+
+// zilkworm #69: the guest walks every claim that a key is absent -- an address its witness does not carry, a slot it
+// reads as zero -- to where the key leaves the trie, and rejects a witness that leaves out a node of that path. The
+// host makes the same claims in its own fold, which notes those nodes into the witness. Tries large enough that
+// neither path is read for anything else: an absent address and an absent slot, beside reads and writes that are
+// present, and the witness the recorder assembles must replay through the guest-shaped path with every node there.
+TEST_CASE("a witness assembled from the recorder carries the nodes of the guest's claims of absence",
+          "[node][differential][witness][absence]") {
+    constexpr uint8_t kAccounts = 48;
+    constexpr uint8_t kSlots = 40;
+    std::vector<DirectState::AccountInfo> initial;
+    for (uint8_t i = 1; i <= kAccounts; ++i) {
+        DirectState::AccountInfo a{};
+        a.addr = addr_of(i);
+        a.account.nonce = i;
+        set_pod_balance(a.account, intx::uint256{7000u * i});
+        std::memcpy(a.account.code_hash, silkworm::kEmptyHash.bytes, 32);
+        std::memcpy(a.account.storage_root, silkworm::kEmptyRoot.bytes, 32);
+        initial.push_back(a);
+    }
+    const auto owner = addr_of(2);
+    const auto absent = addr_of(99);         // in no trie
+    const evmc::bytes32 absent_slot = slot_of(200);  // not among the owner's slots
+
+    Fixture genesis;
+    genesis.build(initial);
+    CollectingNodeSink gsink;
+    evmc::bytes32 pre_root{};
+    evmc::bytes32 owner_sroot{};
+    {
+        for (const auto& e : genesis.state->addr_hashes()) {
+            Account* const acc = genesis.state->account_at_offset(e.entry_offset);
+            acc->modified = true;
+            acc->acc_rlp_len = 0;  // created: no pre-value over the empty trie
+        }
+        genesis.state->set_multi_block(true);
+        Account* pb = genesis.state->find_or_create_account(owner);
+        REQUIRE(pb != nullptr);
+        for (uint8_t k = 1; k <= kSlots; ++k) {
+            genesis.state->set_storage_slot(owner, *pb, slot_of(k), word(100u + k));
+            genesis.state->journal_slot_changed(owner, slot_of(k));
+        }
+        genesis.state->journal_address_changed(owner);
+        genesis.state->insert_header(parent_header(0, silkworm::kEmptyRoot));
+        BlockHeader h = parent_header(1, {});
+        h.parent_hash = parent_header(0, silkworm::kEmptyRoot).hash();
+        RootChecker rc{*genesis.state};
+        rc.set_node_sink(&gsink);
+        const auto res = rc.check(h, EVMC_PRAGUE);
+        REQUIRE(res.missing_nodes == 0);
+        pre_root = res.computed_root;
+        owner_sroot = genesis.state->account_storage_root(owner);
+    }
+
+    const BlockHeader parent = parent_header(1, pre_root);
+    silkworm::Block block_obj{};
+    block_obj.header = parent_header(2, {});
+    block_obj.header.parent_hash = parent.hash();
+    Bytes block_rlp;
+    silkworm::rlp::encode(block_rlp, block_obj);
+    silkworm::Block genesis_obj{};
+    genesis_obj.header = parent_header(0, silkworm::kEmptyRoot);
+    Bytes genesis_rlp;
+    silkworm::rlp::encode(genesis_rlp, genesis_obj);
+
+    // What the block does, on either path: reads (one of them of an absent address, one of an absent slot) and writes.
+    const auto run = [&](DirectState& s) {
+        CHECK(s.find_or_create_account(absent)->deleted);  // the view's read of an address no trie holds
+        CHECK(s.read_storage(owner, absent_slot) == evmc::bytes32{});
+        CHECK(s.read_storage(owner, slot_of(7)) == word(107));
+        (void)s.get_balance(addr_of(1));
+        s.set_balance(addr_of(1), intx::uint256{123});
+        Account* pb = s.find_or_create_account(owner);
+        REQUIRE(pb != nullptr);
+        s.set_storage_slot(owner, *pb, slot_of(7), word(555));
+        s.journal_address_changed(addr_of(1));
+        s.journal_address_changed(owner);
+        s.journal_slot_changed(owner, slot_of(7));
+    };
+
+    TempDb tmp{"absence"};
+    auto db = tmp.open();
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        for (const auto& np : gsink.puts()) {
+            const silkworm::ByteView r{np.rlp.data(), np.rlp.size()};
+            REQUIRE(db->put_node(*w, np.hash, r).has_value());
+            REQUIRE(db->put_node_at(*w, np.owner, std::span<const uint8_t>{np.path.data(), np.path_len}, np.hash, r)
+                        .has_value());
+        }
+        for (const auto& info : initial) {
+            AccountRow row{};
+            row.nonce = info.account.nonce;
+            row.balance = get_pod_balance(info.account);
+            if (info.addr == owner) row.storage_root = owner_sroot;
+            REQUIRE(db->put_account(*w, info.addr, row).has_value());
+        }
+        for (uint8_t k = 1; k <= kSlots; ++k) REQUIRE(db->put_storage(*w, owner, slot_of(k), word(100u + k)).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+
+    evmc::bytes32 db_root{};
+    Bytes envelope;
+    {
+        auto empty_blob = DirectState::build_blob_from_accounts({}, {}, {});
+        DirectState s{std::span<uint8_t>{empty_blob.data(), empty_blob.size()}};
+        REQUIRE(s.sanitize());
+        auto r = db->begin_read();
+        REQUIRE(r.has_value());
+        DbHostBackend backend{*db, *r};
+        WitnessRecorder rec;
+        s.attach_host(backend, rec);
+        s.insert_header(parent);
+        run(s);
+        RootChecker rc{s};
+        const auto res = rc.check(block_obj.header, EVMC_PRAGUE);
+        REQUIRE(res.missing_nodes == 0);
+        db_root = res.computed_root;
+        REQUIRE(db_root != evmc::bytes32{});
+        auto built = assemble_from_recorder(rec, ByteView{block_rlp}, ByteView{genesis_rlp}, {parent}, "Mainnet");
+        REQUIRE(built.has_value());
+        envelope = std::move(*built);
+    }
+
+    std::span<uint8_t> bundle_bytes{envelope.data() + zilkworm::kInputHeaderSizeMFBD,
+                                    envelope.size() - zilkworm::kInputHeaderSizeMFBD};
+    auto loaded = zilkworm::load_flat_bundle(bundle_bytes);
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->direct.sanitize());
+    loaded->direct.set_multi_block(true);
+    loaded->direct.insert_header(parent);
+    run(loaded->direct);
+    // The guest-shaped state made both claims: the slot is a read the witness does not carry (or a witness slot of
+    // value zero), and the address is in no record of the witness.
+    RootChecker rc{loaded->direct};
+    BlockHeader expected = block_obj.header;
+    expected.state_root = db_root;  // ok: the walk did not fail, and it reached the host's root
+    const auto res = rc.check(expected, EVMC_PRAGUE);
+    INFO("db_root      = " << silkworm::to_hex(db_root));
+    INFO("witness_root = " << silkworm::to_hex(res.computed_root));
+    CHECK(res.missing_nodes == 0);
+    CHECK(res.ok);
+    CHECK(res.computed_root == db_root);
+}

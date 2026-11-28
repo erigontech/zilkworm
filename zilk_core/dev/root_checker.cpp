@@ -100,6 +100,30 @@ namespace {
             {storage_updates.data(), storage_updates.size()});
         return !storage_trie.failed() && walked == wiped.storage_root;
     }
+
+#ifdef HOST_EXEC
+    // Whether the host's storage fold of `pa` makes claims of absence (check()): a slot the block read as zero,
+    // which the store does not hold, and left so, under a non-empty storage root -- filtered as the fold filters
+    // the reads (--root-writes-only: the journaled slots alone).
+    bool host_absence_claims(const DirectState& state, const evmc::address& addr, const Account& pa,
+                             const FlatHashMap<bytes32, bytes32>* created_slots,
+                             const silkworm::FlatHashSet<evmc::bytes32>* journaled) {
+        const auto* reads = state.db_initial_slots_for(addr);
+        if (reads == nullptr || reads->empty()) return false;
+        const auto root = std::bit_cast<bytes32>(pa.storage_root);
+        if (mpt::is_zero_quick(root) || root == kEmptyRoot) return false;
+        for (const auto& [k, init] : *reads) {
+            if (journaled != nullptr && !journaled->contains(k)) continue;
+            if (!evmc::is_zero(init)) continue;
+            if (created_slots != nullptr) {
+                if (const auto it = created_slots->find(k); it != created_slots->end() && !evmc::is_zero(it->second))
+                    continue;
+            }
+            return true;
+        }
+        return false;
+    }
+#endif
 }  // namespace
 // check_root encodes account leaves (at most kAccRlpBufSize bytes) into TrieNodeFlat::buf.
 static_assert(sizeof(mpt::TrieNodeFlat::buf) >= zilkworm::kAccRlpBufSize);
@@ -266,11 +290,11 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
                     if (has_existing) ++it_existing_hashes; else ++it_created_hashes;
                 } else {
 #ifdef HOST_EXEC
-                    // The host proves its reads by folding its own DB's trie and makes no absence claims
-                    // (DirectState::read_storage notes none either): an address the DB does not hold, or one
-                    // created and destructed again, has no pre-trie leaf and takes no update, as before the
-                    // guest's claims of absence existed (notes/zilkworm-port.md).
-                    if (direct_state.host_backed()) {
+                    // The host makes the claim the guest makes (zilkworm #69, below) for an address the store
+                    // does not hold, or one created and destructed again: its walk notes the nodes that show
+                    // the key absent into the witness. --root-writes-only leaves the walk to the second check,
+                    // as it leaves every read.
+                    if (writes_only_) {
                         ++it_created_hashes;
                         continue;
                     }
@@ -337,6 +361,14 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         const bool has_pre_slots = !existing_slots.empty();
         const bool has_created = (created_slots != nullptr && !created_slots->empty());
         const bool has_absent_reads = pa->absent_reads != 0;
+#ifdef HOST_EXEC
+        // The host's reads of slots the store does not hold (read as zero and left so) under a non-empty root:
+        // its claims that the keys are absent, which the guest makes for them as well (a witness slot of value
+        // zero, or a read the witness does not carry) and walks, so the walk below notes the nodes that show it.
+        const bool host_claims = host_absence_claims(direct_state, addr, *pa, created_slots, journaled);
+#else
+        constexpr bool host_claims = false;
+#endif
         bytes32 storage_root;
 #ifdef HOST_EXEC
         // Deferred: the fold runs after the walk, with the others, and the root and the
@@ -344,9 +376,10 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         // The block below has a copy in parallel_folds.cpp (fold_account), which is what
         // runs a deferred fold: an edit to one is an edit to the other, and
         // chain_replay_test.cpp's parallel-folds tests fold random blocks both ways.
-        // An account with reads of slots the witness does not carry (absence claims, which
-        // the copy does not make) folds here.
-        const bool fold_deferred = deferred && (has_pre_slots || has_created) && !has_absent_reads &&
+        // An account with reads of slots the witness does not carry (the guest's absence claims,
+        // AbsentRead, which the copy does not make) folds here; the host's (host_claims) the copy
+        // makes too.
+        const bool fold_deferred = deferred && (has_pre_slots || has_created || host_claims) && !has_absent_reads &&
                                    (!writes_only_ || journaled != nullptr);
         if (fold_deferred) {
             deferred->add(addr, pa, has_existing, acc_modified, acc_updates.size());
@@ -354,9 +387,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         } else
 #endif
 #if USE_HASH_KEY
-        if (has_pre_slots || has_created || has_absent_reads || rec_count > 0) {
+        if (has_pre_slots || has_created || has_absent_reads || rec_count > 0 || host_claims) {
 #else
-        if (has_pre_slots || has_created || has_absent_reads) {
+        if (has_pre_slots || has_created || has_absent_reads || host_claims) {
 #endif
             storage_root = std::bit_cast<bytes32>(pa->storage_root);
             absent_keys.clear();
@@ -415,21 +448,16 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
                             cur0 = it->second;
                         }
                     }
-                    // A slot that was absent before the block and is still
-                    // absent after it must NOT enter the update set. There is
-                    // no leaf to prove and nothing to change -- and GridMPT
-                    // only treats an empty `current` as a read-only check when
-                    // all 64 nibbles match an existing leaf; on divergence it
-                    // inserts a leaf carrying that empty value, silently
-                    // reshaping the trie and forcing collapses that then need
-                    // nodes no witness carries.
-                    //
-                    // This is the same conclusion docs/flat_witness_bundle.md
-                    // §2.3.2 already records for absent *account* reads: a
-                    // non-membership probe was prototyped and removed, because
-                    // real witnesses carry no exclusion-proof nodes to probe
-                    // against. Absent slot reads are the same case.
-                    if (evmc::is_zero(init) && evmc::is_zero(cur0)) continue;
+                    // A slot that was absent before the block and is still absent after it: the claim that
+                    // its key is absent (zilkworm #69), a read-only update that GridMPT walks to where the key
+                    // leaves the trie and that inserts nothing there (claims_absent). The guest makes it for
+                    // the slot -- a witness slot of value zero, or a read the witness does not carry -- so the
+                    // walk here notes into the witness the nodes that show it. Under an empty root every key is
+                    // absent: nothing to walk (DirectState::note_absent_read_ makes no claim there either).
+                    if (evmc::is_zero(init) && evmc::is_zero(cur0)) {
+                        if (host_claims) emplace_absent_read(storage_updates, k);
+                        continue;
+                    }
                     auto& node = storage_updates.emplace_back(keccak_bytes32(k));
                     if (!evmc::is_zero(init)) {
                         node.self_initial_len = static_cast<uint8_t>(rlp::encode_into_small(
@@ -570,9 +598,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
 
         if (!readonly) {
 #if USE_HASH_KEY
-            if (!has_pre_slots && !has_created && !has_absent_reads && rec_count == 0) {
+            if (!has_pre_slots && !has_created && !has_absent_reads && rec_count == 0 && !host_claims) {
 #else
-            if (!has_pre_slots && !has_created && !has_absent_reads) {
+            if (!has_pre_slots && !has_created && !has_absent_reads && !host_claims) {
 #endif
                 storage_root = std::bit_cast<bytes32>(pa->storage_root);
             }
@@ -582,7 +610,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         }
 #ifdef HOST_EXEC
         // Publish the root that actually went into this account's leaf.
-        storage_roots_[addr] = (has_pre_slots || has_created || has_absent_reads)
+        storage_roots_[addr] = (has_pre_slots || has_created || has_absent_reads || host_claims)
                                    ? storage_root
                                    : std::bit_cast<bytes32>(pa->storage_root);
         if (fold_deferred) deferred->leaf_done(readonly);
