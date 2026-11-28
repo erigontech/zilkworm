@@ -1,0 +1,188 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// The auto memory budget (--catchup-commit-batch auto / --catchup-commit-mem-gb
+// auto): the rule (memory_budget.hpp), the readers against synthetic /proc and
+// /sys trees, and the rate-limited cache the catch-up reads through.
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <zilk_core/node/memory_budget.hpp>
+
+using namespace zilkworm::host;
+using zilkworm::host::kAutoMemMax;
+using zilkworm::host::kAutoMemMin;
+
+namespace {
+
+//! A synthetic /proc + /sys tree: every read_mem_sample("root") field has a
+//! file the test can shape. Rooted in a unique temp dir so parallel runs do
+//! not share.
+struct FakeSys {
+    std::filesystem::path root;
+
+    explicit FakeSys(const char* name) {
+        std::string tpl = (std::filesystem::temp_directory_path() / ("z6m-membudget-" + std::string{name} + "-XXXXXX"))
+                              .string();
+        std::vector<char> buf(tpl.begin(), tpl.end());
+        buf.push_back('\0');
+        const char* made = mkdtemp(buf.data());
+        REQUIRE(made != nullptr);
+        root = made;
+    }
+    ~FakeSys() {
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    }
+
+    //! Writes `content` at `rel`, creating parents.
+    void put(const char* rel, const std::string& content) {
+        const auto p = root / rel;
+        std::filesystem::create_directories(p.parent_path());
+        std::ofstream f{p, std::ios::binary | std::ios::trunc};
+        REQUIRE(static_cast<bool>(f));
+        f << content;
+        REQUIRE(static_cast<bool>(f));
+    }
+
+    MemSample read() const { return read_mem_sample(root.string()); }
+};
+
+}  // namespace
+
+TEST_CASE("auto memory budget: a quarter of the machine less the process and a reserve, clamped",
+          "[node][catchup][automem]") {
+    // Plenty of memory (the owner's case: ~120 GB spare, a 1024-block batch is
+    // ~4 GiB of overlay): the budget is deep, the block cap binds first.
+    MemSample s{};
+    s.total = 188ull << 30;  // nuc-t
+    s.rss = 30ull << 30;
+    s.psi_some10 = 0;
+    CHECK(auto_mem_budget(s) == (188ull << 30) / 4 - (30ull << 30) - kAutoMemReserve);
+    // The overlay's own growth is inside RSS: as it grows, the budget
+    // tightens -- peak process memory stays near the quarter mark.
+    s.rss += 4ull << 30;
+    CHECK(auto_mem_budget(s) < auto_mem_budget(MemSample{s.total, 30ull << 30, 0}));
+    // A small machine with the node already big: below the floor.
+    s.total = 16ull << 30;
+    s.rss = 12ull << 30;
+    CHECK(auto_mem_budget(s) == kAutoMemMin);
+    // A huge machine with a tiny process: the ceiling holds.
+    s.total = 4096ull << 30;
+    s.rss = 1ull << 30;
+    CHECK(auto_mem_budget(s) == kAutoMemMax);
+    // Nothing could be read (total 0): the floor, a bound that still bites.
+    CHECK(auto_mem_budget(MemSample{}) == kAutoMemMin);
+    // The kernel reports stalls on memory: the floor until it passes, whatever
+    // the static rule had.
+    s.total = 188ull << 30;
+    s.rss = 30ull << 30;
+    s.psi_some10 = kAutoMemPressure;
+    CHECK(auto_mem_budget(s) == kAutoMemMin);
+    s.psi_some10 = kAutoMemPressure - 1;
+    CHECK(auto_mem_budget(s) == (188ull << 30) / 4 - (30ull << 30) - kAutoMemReserve);
+    // Exactly at the threshold counts as pressed (>= semantics).
+    CHECK(auto_mem_budget(MemSample{188ull << 30, 0, 100}) == kAutoMemMin);
+}
+
+TEST_CASE("auto memory budget: the readers (meminfo, status, the cgroup limit, PSI)",
+          "[node][catchup][automem]") {
+    // Everything present, no cgroup limit: MemTotal and VmRSS, PSI read to
+    // hundredths of a percent.
+    {
+        FakeSys fs{"plain"};
+        fs.put("proc/meminfo", "MemTotal:       197301880 kB\nMemFree:         6899692 kB\n"
+                               "SwapTotal:       1048576 kB\nCached:         157675400 kB\n");
+        fs.put("proc/self/status", "Name:\tz6m_node\nVmRSS:\t  2760396 kB\nVmHWM:\t  2798676 kB\n");
+        fs.put("proc/self/cgroup", "0::/user.slice/user-1000.slice/session-14.scope\n");
+        fs.put("proc/pressure/memory",
+               "some avg10=0.52 avg60=0.11 avg300=0.02 total=191281661\nfull avg10=0.00 avg60=0.00 avg300=0.00 "
+               "total=191075718\n");
+        const MemSample s = fs.read();
+        CHECK(s.total == 197301880ull * 1024);
+        CHECK(s.rss == 2760396ull * 1024);
+        CHECK(s.psi_some10 == 52);
+        // SwapTotal/Cached do not answer for MemTotal; VmHWM does not answer
+        // for VmRSS.
+        CHECK(s.total != 6899692ull * 1024);
+        CHECK(s.rss != 2798676ull * 1024);
+    }
+    // A cgroup v2 limit tighter than the machine: it is the live memory.
+    {
+        FakeSys fs{"cg2"};
+        fs.put("proc/meminfo", "MemTotal:       197301880 kB\n");
+        fs.put("proc/self/status", "VmRSS:\t  2760396 kB\n");
+        fs.put("proc/self/cgroup", "0::/system.slice/docker-eb4574.scope\n");
+        fs.put("sys/fs/cgroup/system.slice/docker-eb4574.scope/memory.max", "8589934592\n");
+        const MemSample s = fs.read();
+        CHECK(s.total == 8589934592ull);
+        // "max" is no limit: MemTotal stands.
+        fs.put("sys/fs/cgroup/system.slice/docker-eb4574.scope/memory.max", "max\n");
+        CHECK(fs.read().total == 197301880ull * 1024);
+    }
+    // A cgroup v1 limit: the line whose controller list has "memory".
+    {
+        FakeSys fs{"cg1"};
+        fs.put("proc/meminfo", "MemTotal:       197301880 kB\n");
+        fs.put("proc/self/status", "VmRSS:\t  2760396 kB\n");
+        fs.put("proc/self/cgroup", "12:blkio:/system.slice/docker-x.scope\n9:memory:/system.slice/docker-x.scope\n"
+                                   "3:cpu,memory:/system.slice/docker-x.scope\n0::/system.slice/docker-x.scope\n");
+        fs.put("sys/fs/cgroup/memory/system.slice/docker-x.scope/memory.limit_in_bytes", "8589934592\n");
+        CHECK(fs.read().total == 8589934592ull);
+        // The kernel's "unlimited" (near 2^63) is no limit.
+        fs.put("sys/fs/cgroup/memory/system.slice/docker-x.scope/memory.limit_in_bytes",
+               "9223372036854771712\n");
+        CHECK(fs.read().total == 197301880ull * 1024);
+    }
+    // PSI missing (old kernel, psi=0): 0, no pressure reaction.
+    {
+        FakeSys fs{"nopsi"};
+        fs.put("proc/meminfo", "MemTotal:       197301880 kB\n");
+        fs.put("proc/self/status", "VmRSS:\t  2760396 kB\n");
+        CHECK(fs.read().psi_some10 == 0);
+        CHECK(auto_mem_budget(fs.read()) == (197301880ull * 1024) / 4 - (2760396ull * 1024) - kAutoMemReserve);
+    }
+    // Nothing at all: zeros, and the budget still answers the floor.
+    {
+        FakeSys fs{"empty"};
+        const MemSample s = fs.read();
+        CHECK(s.total == 0);
+        CHECK(s.rss == 0);
+        CHECK(s.psi_some10 == 0);
+        CHECK(auto_mem_budget(s) == kAutoMemMin);
+    }
+}
+
+TEST_CASE("auto memory budget: the catch-up's reads are rate-limited", "[node][catchup][automem]") {
+    FakeSys fs{"rate"};
+    fs.put("proc/meminfo", "MemTotal:       40000000 kB\n");
+    fs.put("proc/self/status", "VmRSS:\t   4000000 kB\n");
+    MemoryBudget mb{fs.root.string()};
+    mb.set_period_for_test(std::chrono::milliseconds{50});
+    const size_t first = mb.bytes();
+    CHECK(first == (40000000ull * 1024) / 4 - (4000000ull * 1024) - kAutoMemReserve);
+    // The machine changes; inside the period the catch-up reads the cached
+    // budget (a /proc pass is cheap, but the block-start call is on the engine
+    // thread and the numbers move slowly).
+    fs.put("proc/self/status", "VmRSS:\t   8000000 kB\n");
+    CHECK(mb.bytes() == first);
+    // Past the period, the re-read sees it.
+    std::this_thread::sleep_for(std::chrono::milliseconds{70});
+    CHECK(mb.bytes() == (40000000ull * 1024) / 4 - (8000000ull * 1024) - kAutoMemReserve);
+    // The pinned form (tests): the sample stands, whatever the files say.
+    MemSample pinned{};
+    pinned.total = 8ull << 30;
+    pinned.rss = 1ull << 30;
+    mb.set_sample_for_test(pinned);
+    CHECK(mb.bytes() == (8ull << 30) / 4 - (1ull << 30) - kAutoMemReserve);
+    std::this_thread::sleep_for(std::chrono::milliseconds{70});
+    CHECK(mb.bytes() == (8ull << 30) / 4 - (1ull << 30) - kAutoMemReserve);
+}

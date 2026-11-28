@@ -434,7 +434,19 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         };
         if (cfg_.catchup_commit_batch == 0) sys_println("*** NO-COMMIT MODE (--catchup-commit-batch 0): nothing is ever "
                                                        "written to the database; every block is lost on exit or kill ***");
-        batch_.start(std::move(bd), CatchupBatch::Limits{cfg_.catchup_commit_batch, cfg_.catchup_commit_mem_bytes});
+        // Auto memory mode: the first derivation seeds the bound; execute()
+        // re-derives it at each block start (the same thread, no lock).
+        CatchupBatch::Limits limits{cfg_.catchup_commit_batch, cfg_.catchup_commit_mem_bytes,
+                                    cfg_.catchup_commit_mem_auto};
+        if (cfg_.catchup_commit_mem_auto) {
+            limits.max_bytes = mem_budget_.bytes();
+            const MemSample s = mem_budget_.sample();
+            sys_println("cl-catchup-commit: auto memory bound " + std::to_string(limits.max_bytes / (1ull << 30)) +
+                        " GiB (total " + std::to_string(s.total / (1ull << 30)) + " GiB, rss " +
+                        std::to_string(s.rss / (1ull << 30)) + " GiB, reserve " +
+                        std::to_string(kAutoMemReserve / (1ull << 30)) + " GiB)");
+        }
+        batch_.start(std::move(bd), limits);
         if (batch_.active()) db_.set_overlay(&batch_);
     }
     // The speculative workers.
@@ -758,6 +770,25 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // over_mem_bound). In no-commit mode nothing can land -- the bound is
         // then where the catch-up stops, loudly, instead of the process
         // growing until the OOM killer ends it.
+        if (cfg_.catchup_commit_mem_auto) {
+            // Auto mode: the bound is the machine's live memory, re-derived
+            // here (rate-limited inside MemoryBudget -- a /proc pass every
+            // couple of seconds, nothing between). Tight, the budget
+            // collapses to the floor and the batch lands early, sparing the
+            // page cache this block reads through; flush with memory to
+            // spare, it stays deep. The bound is a live number, so the line
+            // below carries it beside the overlay's own accounting.
+            batch_.set_max_bytes(mem_budget_.bytes());
+            if (block.header.number % kAutoMemLogEvery == 0) {
+                const MemSample s = mem_budget_.sample();
+                sys_println("cl-catchup-commit: auto block " + std::to_string(block.header.number) +
+                            "  overlay " + std::to_string(batch_.pending_bytes()) +
+                            "  budget " + std::to_string(mem_budget_.bytes()) +
+                            "  total " + std::to_string(s.total) +
+                            "  rss " + std::to_string(s.rss) +
+                            "  psi10 " + std::to_string(s.psi_some10));
+            }
+        }
         if (batch_.over_mem_bound()) {
             if (batch_.never_commit()) {
                 sys_println(std::string{"{\"catchup_commit_refused\":{\"block\":"} +

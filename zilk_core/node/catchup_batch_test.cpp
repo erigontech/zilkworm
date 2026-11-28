@@ -966,6 +966,56 @@ TEST_CASE("cl-catchup-commit batch: the flush thread lands chunks while the catc
 }
 
 
+TEST_CASE("cl-catchup-commit batch auto: the bound is the machine's and follows it",
+          "[node][catchup][batch][automem]") {
+    // --catchup-commit-mem-gb auto: the pipeline re-derives the bound from the
+    // machine's sample at each block start (the sample is pinned here), and
+    // the catch-up on the auto path lands the same store the per-block path
+    // does. The machine's numbers move: a sample change at block 3 is the
+    // bound block 4 reads.
+    const auto chain = withdrawal_chain(6, 13);
+    Rig r{"automem", 512, false, 0, false, /*catchup_commit_batch=*/kAutoBatchBlocks, /*mem_bytes=*/0,
+          /*mem_auto=*/true};
+    MemSample s{};
+    s.total = 40ull << 30;  // a cgroup'd container: total/4 - rss - reserve
+    s.rss = 4ull << 30;
+    s.psi_some10 = 0;
+    r.pipe->batch_mem_sample_for_test(s);
+    const auto o0 = r.engine->execute_locked(silkworm::Block{chain[0]}, true);
+    INFO("auto " << chain[0].header.number << " -> " << static_cast<int>(o0.status));
+    REQUIRE(o0.status == BlockPipeline::Outcome::Status::kValid);
+    REQUIRE(r.pipe->batch_mem_bound() == (40ull << 30) / 4 - (4ull << 30) - kAutoMemReserve);
+    // Tighter: below the floor, the bound is the floor.
+    s.total = 16ull << 30;
+    s.rss = 14ull << 30;
+    r.pipe->batch_mem_sample_for_test(s);
+    const auto o1 = r.engine->execute_locked(silkworm::Block{chain[1]}, true);
+    REQUIRE(o1.status == BlockPipeline::Outcome::Status::kValid);
+    REQUIRE(r.pipe->batch_mem_bound() == kAutoMemMin);
+    // The kernel reports stalls: the floor even on a fat machine.
+    s.total = 188ull << 30;
+    s.rss = 30ull << 30;
+    s.psi_some10 = kAutoMemPressure;
+    r.pipe->batch_mem_sample_for_test(s);
+    const auto o2 = r.engine->execute_locked(silkworm::Block{chain[2]}, true);
+    REQUIRE(o2.status == BlockPipeline::Outcome::Status::kValid);
+    REQUIRE(r.pipe->batch_mem_bound() == kAutoMemMin);
+    for (size_t i = 3; i < chain.size(); ++i) {
+        const auto o = r.engine->execute_locked(silkworm::Block{chain[i]}, true);
+        INFO("auto " << chain[i].header.number << " -> " << static_cast<int>(o.status));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.pipe->flush_batch().has_value());
+    REQUIRE(r.db_head() == chain.back().header.number);
+    Rig ref{"automem-ref", 512};
+    for (const auto& b : chain) {
+        REQUIRE(ref.engine->execute_locked(silkworm::Block{b}).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(store_digest(*r.db, /*with_stats=*/false) == store_digest(*ref.db, /*with_stats=*/false));
+}
+
+
 TEST_CASE("cl-catchup-commit batch: a flush that fails drops the batch and the catch-up re-executes it",
           "[node][catchup][batch][flushfail]") {
     // The injected failure takes the real path: the flush sets err_ and goes

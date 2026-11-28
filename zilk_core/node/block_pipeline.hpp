@@ -31,6 +31,7 @@
 #include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/front_pass.hpp>
+#include <zilk_core/node/memory_budget.hpp>
 #include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/txpool.hpp>
 #include <zilk_core/node/host_db.hpp>
@@ -345,6 +346,15 @@ class BlockPipeline {
         //! The overlay's accounted bytes that force a commit before the block
         //! count does (--catchup-commit-mem-gb). 0: unbounded.
         size_t catchup_commit_mem_bytes{0};
+        //! --catchup-commit-mem-gb auto: the bound is the machine's live
+        //! memory (memory_budget.hpp), re-derived on the engine thread at each
+        //! block start -- catchup_commit_mem_bytes is then only what the first
+        //! derivation starts from. The budget treats the page cache execution
+        //! reads through as a cost: the overlay may hold a quarter of the
+        //! machine (cgroup limit when one applies, else MemTotal) less the
+        //! process's RSS and a reserve, clamped, and it drops to the floor
+        //! while the kernel reports memory-pressure stalls.
+        bool catchup_commit_mem_auto{false};
         //! Meter, for every block that lands, how many of its trie-node, account and slot row writes the 8 and the 32
         //! blocks before it also made: the share a node that commits every K blocks would not have to write
         //! (write_coalescing.hpp). Runs on the commit thread once the commit has landed: about 1 ms and 10-20 MB. The
@@ -461,6 +471,11 @@ class BlockPipeline {
     //! Blocks (and bytes) a batched catch-up has executed but not committed.
     size_t batch_pending_blocks() const noexcept { return batch_.pending_blocks(); }
     size_t batch_pending_bytes() const noexcept { return batch_.pending_bytes(); }
+    //! Test only: the bound the last auto re-derive installed.
+    size_t batch_mem_bound() const noexcept { return batch_.max_bytes(); }
+    //! Test only: pin the auto memory budget's sample (memory_budget.hpp), so
+    //! an auto run can be driven to any bound without a real /proc.
+    void batch_mem_sample_for_test(const MemSample& s) { mem_budget_.set_sample_for_test(s); }
 
     //! Commit everything a batched catch-up holds, and wait for it. What
     //! sync() and every path that decides on the database's state (a payload
@@ -634,6 +649,9 @@ class BlockPipeline {
     //! sets, the flush thread and the witness thread. Present whatever the
     //! flag; engaged by start() only past 1 (or for the no-commit mode at 0).
     CatchupBatch batch_;
+    //! The auto memory budget (memory_budget.hpp): the machine's figures, read
+    //! rate-limited, when Config::catchup_commit_mem_auto. Else untouched.
+    MemoryBudget mem_budget_;
     //! The block's execute() wants the batch: --catchup-commit-batch 0 makes
     //! every block do so; otherwise a catch-up block does when the flag says
     //! batches and the batch is still armed (a failed flush disarms it until

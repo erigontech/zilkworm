@@ -134,6 +134,9 @@ void CatchupBatch::start(Deps deps, const Limits& limits) {
         } else {
             std::string line = "cl-catchup-commit: batching every " + num(lim_.max_blocks) + " blocks";
             if (lim_.max_bytes != 0) line += " or " + num(lim_.max_bytes) + " bytes of overlay";
+            if (lim_.auto_mem) {
+                line += " (auto: the bound follows the machine's memory, re-derived as the catch-up runs)";
+            }
             d_.log(line);
         }
     }

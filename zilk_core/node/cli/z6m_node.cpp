@@ -383,11 +383,25 @@ void usage() {
         "                         joins the overlay and NOTHING is ever written to\n"
         "                         the database, on exit or kill either; the node says\n"
         "                         so loudly at startup. It is the A/B rig: kill,\n"
-        "                         swap images, run the same payloads again.\n"
+        "                         swap images, run the same payloads again. 'auto'\n"
+        "                         sets the cap to 1024 blocks and the bound to the\n"
+        "                         machine's live memory: the memory bound is the real\n"
+        "                         limit, the cap only bounds how far the batch may\n"
+        "                         run ahead of the database (a crash replays at most\n"
+        "                         1024 blocks).\n"
         "  --catchup-commit-mem-gb <g>\n"
         "                         with batching: the overlay's accounted bytes that\n"
         "                         force a commit before the block count does\n"
-        "                         (default 8; 0 = unbounded)\n"
+        "                         (default 8; 0 = unbounded). 'auto' derives the\n"
+        "                         bound from the machine's live memory as the\n"
+        "                         catch-up runs (memory_budget.hpp): a quarter of\n"
+        "                         the cgroup limit, or MemTotal when none applies,\n"
+        "                         less the process's own RSS and a reserve, clamped\n"
+        "                         to [256 MiB, 32 GiB]; it drops to the floor while\n"
+        "                         the kernel reports memory-pressure stalls. Tight,\n"
+        "                         the batch lands early and the page cache execution\n"
+        "                         reads through survives; with memory to spare the\n"
+        "                         catch-up keeps batching.\n"
         "  --prefetch-threads <n> readers that pull a block's touched trie paths\n"
         "                         into the page cache before the fold (default\n"
         "                         32; 0 = off)\n"
@@ -762,6 +776,8 @@ int main(int argc, char** argv) {
     uint64_t catchup_log_every = 50;
     uint32_t catchup_commit_batch = 1;   // blocks between commits in catch-up mode; 0 = never commit
     uint64_t catchup_commit_mem_gb = 8;  // the overlay's memory bound; 0 = unbounded
+    bool catchup_commit_batch_auto = false;  // --catchup-commit-batch auto: a large cap, the bound from memory
+    bool catchup_commit_mem_auto = false;    // --catchup-commit-mem-gb auto: the bound follows the machine
     unsigned prefetch_threads = 32;
     bool prefetch_skip_warmed = false;  // --prefetch-skip-warmed: the prefetch leaves out what the warming walked
     unsigned prewarm_threads = 64;
@@ -1093,9 +1109,19 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--pool-prewarm-threads") { if (!num("--pool-prewarm-threads", pool_prewarm_threads, 0, kMaxThreads)) return 2; }
         else if (a == "--catchup-log-every") { if (!num("--catchup-log-every", catchup_log_every, 0, kAnyValue)) return 2; }
         else if (a == "--catchup-commit-batch") {
-            if (!num("--catchup-commit-batch", catchup_commit_batch, 0, kAnyValue)) return 2;
+            const std::string v = next("--catchup-commit-batch");
+            if (v == "auto") {
+                catchup_commit_batch_auto = true;
+            } else if (!uint_flag("--catchup-commit-batch", v, 0, kAnyValue, catchup_commit_batch)) {
+                return 2;
+            }
         } else if (a == "--catchup-commit-mem-gb") {
-            if (!num("--catchup-commit-mem-gb", catchup_commit_mem_gb, 0, kAnyValue)) return 2;
+            const std::string v = next("--catchup-commit-mem-gb");
+            if (v == "auto") {
+                catchup_commit_mem_auto = true;
+            } else if (!uint_flag("--catchup-commit-mem-gb", v, 0, kAnyValue, catchup_commit_mem_gb)) {
+                return 2;
+            }
         }
         else if (a == "--verify-account-trie") verify_account_trie = true;
         else if (a == "-h" || a == "--help") { usage(); return 0; }
@@ -1122,6 +1148,17 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (db_path.empty() || jwt_path.empty()) {
         usage();
         return 2;
+    }
+    // The auto shape (--catchup-commit-batch auto): a large block cap, with the
+    // memory bound doing the real work. The cap only binds when memory never
+    // does -- it bounds how far the batch may run ahead of the database (a
+    // crash replays at most this many blocks; a paused catch-up's staged
+    // witnesses stay within the store's reach), not the steady state, which is
+    // the flush thread's chunks. The bound auto-derives with it: a batch size
+    // that ignores memory is what the mode exists to replace.
+    if (catchup_commit_batch_auto) {
+        catchup_commit_batch = kAutoBatchBlocks;
+        if (!catchup_commit_mem_auto) catchup_commit_mem_auto = true;
     }
     if (!catchup_erigon.empty() && catchup.empty()) {
         std::fprintf(stderr, "--catchup-erigon needs --catchup-el for the peer's tip\n");
@@ -1376,6 +1413,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         warn("--witness-defer has no effect with --catchup-commit-batch >= 2: the batched catch-up builds its "
              "witness before the reply, as the default path does");
     }
+    if (catchup_commit_mem_auto && catchup_commit_batch == 1) {
+        warn("--catchup-commit-mem-gb auto names a bound for the batched catch-up's overlay, and the node commits "
+             "every block (--catchup-commit-batch is 1): nothing pends, so the bound never fires");
+    }
     parallel_folds_setting().store(parallel_folds);
     if (sync_commit && txpool_on) {
         warn("--sync-commit also runs the txpool's sweep (its nonce re-checks read the database) "
@@ -1531,6 +1572,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.root_writes_only = root_writes_only;
     pc.catchup_commit_batch = catchup_commit_batch;
     pc.catchup_commit_mem_bytes = catchup_commit_mem_gb << 30;
+    pc.catchup_commit_mem_auto = catchup_commit_mem_auto;
     // Before the pipeline, so that the commit thread (which calls notify) is
     // gone before the saver's worker is joined, and the database outlives both.
     std::optional<DiffSaver> diff_saver;

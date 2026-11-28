@@ -177,6 +177,10 @@ class CatchupBatch final : public HostDb::Overlay {
         //! (the block count is then the only bound -- and in no-commit mode
         //! neither applies).
         size_t max_bytes{0};
+        //! The bound is the machine's live memory, re-derived as the catch-up
+        //! runs (memory_budget.hpp) -- the startup banner says so. The value
+        //! in max_bytes is the first derivation; set_max_bytes replaces it.
+        bool auto_mem{false};
     };
 
     CatchupBatch() = default;  //!< idle: not started, the overlay answers nothing
@@ -220,6 +224,15 @@ class CatchupBatch final : public HostDb::Overlay {
         return pending_bytes() >= lim_.max_bytes;
     }
 
+    //! Auto memory mode: the pipeline re-derives the bound from the machine's
+    //! live memory as the catch-up runs (memory_budget.hpp) and replaces it
+    //! here, on the engine thread, before the block-start check. The engine
+    //! thread is the only reader of `lim` (over_mem_bound, the append
+    //! trigger), so no lock is needed; 0 keeps unbounded.
+    void set_max_bytes(size_t bytes) noexcept { lim_.max_bytes = bytes; }
+    //! Test only: the bound the last set_max_bytes (or start) installed.
+    size_t max_bytes() const noexcept { return lim_.max_bytes; }
+
     //! The write set of one valid block joins the batch. `witness_staged`
     //! says a witness was staged for it (WitnessStore::stage), which the
     //! witness thread then persists in block order.
@@ -244,13 +257,19 @@ class CatchupBatch final : public HostDb::Overlay {
     //! thread is already asleep on its failure and is halted before it could
     //! look again -- see abandon_uncommitted), so nothing else can observe the
     //! error twice.
+    //! flush_due_ is deliberately NOT touched here: a trigger the previous
+    //! block's append armed must survive to the flush thread's wait, and
+    //! clearing it under this mutex raced that wait (the engine thread reaches
+    //! the next block's start before the woken thread gets the lock, the wait
+    //! then finds the predicate false and the catch-up never flushed until the
+    //! run's end). The failure paths clear it themselves (fail_,
+    //! abandon_uncommitted).
     std::optional<Error> take_error() {
         std::optional<Error> e;
         {
             std::lock_guard lk{mu_};
             e = std::move(err_);
             err_.reset();
-            flush_due_ = false;
         }
         if (e) abandon_uncommitted();
         return e;

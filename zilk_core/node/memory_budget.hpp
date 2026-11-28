@@ -1,0 +1,125 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// The auto memory budget (--catchup-commit-batch auto / --catchup-commit-mem-gb
+// auto): how many accounted bytes the catch-up overlay may hold before the
+// batch must land what is pending.
+//
+// Why a rule and not MemAvailable: the store is larger than RAM, so execution
+// reads through the page cache, and MemAvailable COUNTS that cache -- the
+// number stays fat while the overlay grows, because the kernel answers the
+// growth by evicting exactly the pages execution reads (live blocks already
+// take ~1400 major faults each). A budget read off MemAvailable would grow
+// into the cache it displaces.
+//
+// The rule treats eviction as a cost. The overlay may hold a quarter of the
+// machine's live memory -- the cgroup limit when one applies (the node runs in
+// a container), else MemTotal -- less what the process already holds (VmRSS;
+// the overlay's own growth is inside it, so the budget tightens as the overlay
+// grows and peak process memory stays near the quarter mark) and a fixed
+// reserve, clamped to [min, max]:
+//
+//   budget = clamp(total/4 - rss - reserve, min, max)
+//
+// With memory to spare that is deep (a 188 GiB machine with the node at ~30
+// GiB budgets ~15 GiB -- the 1024-block cap binds first, as the owner wanted:
+// "with 120GB to spare it makes plenty of sense to still not write the DB at
+// 1024 blocks"); with memory tight it collapses to the floor and the catch-up
+// lands every ~100 blocks, sparing the page cache. On top of the static rule
+// the budget reacts to real pressure: when the kernel reports tasks stalled on
+// memory (PSI "some avg10" above the threshold), the budget drops to the floor
+// until the pressure passes -- the cheap, kernel-maintained form of "shrink
+// when it hurts", instead of a majflt-rate meter of our own.
+
+#pragma once
+
+#ifdef HOST_EXEC
+
+#include <chrono>
+#include <cstdint>
+#include <string>
+
+namespace zilkworm::host {
+
+//! What one read of the machine says. `total` is the cgroup memory limit when
+//! one applies, else MemTotal; `rss` is this process's VmRSS; `psi_some10` is
+//! the memory pressure-stall "some avg10" in hundredths of a percent (100 =
+//! 1% of the last 10 s), 0 when the kernel does not report PSI.
+struct MemSample {
+    uint64_t total{0};
+    uint64_t rss{0};
+    uint32_t psi_some10{0};
+};
+
+//! Floor: flushes land about every (floor / accounted bytes per block)
+//! blocks. 256 MiB is ~2 s of mainnet catch-up at the sizes the bench sees,
+//! and far below anything that could hurt a page cache.
+inline constexpr size_t kAutoMemMin = 256ull << 20;
+//! Ceiling: even on a huge machine the overlay should not outrun the crash
+//! contract (kAutoBatchBlocks bounds the block count too) or the undo records
+//! it holds; the block cap binds long before this does on any real host.
+inline constexpr size_t kAutoMemMax = 32ull << 30;
+//! Headroom left to the machine: kernel, other processes, the allocator's own
+//! slack the accounting does not see (the overlay's maps cost more than their
+//! rows), and the stretch between the block-start check and the append.
+inline constexpr uint64_t kAutoMemReserve = 2ull << 30;
+//! The share of the machine the overlay may grow into (peak process memory
+//! stays near this mark, because the budget subtracts the process's own RSS).
+inline constexpr uint64_t kAutoMemFrac = 4;
+//! PSI "some avg10" (hundredths of a percent) at which the budget drops to the
+//! floor: 1% of the last 10 s stalled on memory is the kernel saying the
+//! machine is short right now.
+inline constexpr uint32_t kAutoMemPressure = 100;
+//! Blocks between the auto mode's progress lines (block number, the overlay's
+//! accounted bytes, the budget, the machine's figures). One line per ~512
+//! blocks of catch-up: the measurement line, not per-block logging.
+inline constexpr uint64_t kAutoMemLogEvery = 512;
+
+//! The budget rule, pure: inputs are the sample, output the bytes.
+size_t auto_mem_budget(const MemSample& s);
+
+//! One read of the machine, relative to `root` ("/" in production; a test
+//! points it at a directory of synthetic /proc and /sys files). Best effort:
+//! a file that is missing or unreadable leaves its field at the default --
+//! total 0 (the budget then answers the floor) and rss 0.
+MemSample read_mem_sample(const std::string& root = "/");
+
+//! The budget as the catch-up reads it: the sample re-read at most once per
+//! period (a /proc pass is microseconds, but the block-start call is on the
+//! engine thread and the numbers move slowly), the rule on the cached sample.
+//! Engine thread only between start() and stop(); the pipeline constructs it
+//! before any of that, so plain members are enough.
+class MemoryBudget {
+  public:
+    MemoryBudget() = default;
+    explicit MemoryBudget(std::string root) : root_{std::move(root)} {}
+
+    //! The budget now (the cached one if the period has not elapsed).
+    size_t bytes();
+    //! The sample the last re-read took (or takes, if none yet).
+    const MemSample& sample();
+    //! Test only: pin the sample -- bytes() never reads, it re-derives.
+    void set_sample_for_test(const MemSample& s) {
+        pinned_ = true;
+        cached_sample_ = s;
+        have_sample_ = true;
+        cached_budget_ = auto_mem_budget(s);
+        have_budget_ = true;
+    }
+    //! Test only: the re-read period.
+    void set_period_for_test(std::chrono::milliseconds p) { period_ = p; }
+
+  private:
+    std::string root_{"/"};
+    std::chrono::milliseconds period_{2000};
+    std::chrono::steady_clock::time_point last_read_{};
+    bool have_sample_{false};
+    bool have_budget_{false};
+    bool pinned_{false};
+    MemSample cached_sample_{};
+    size_t cached_budget_{0};
+};
+
+}  // namespace zilkworm::host
+
+#endif  // HOST_EXEC
