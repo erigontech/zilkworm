@@ -281,13 +281,8 @@ class DirectState : public BlockState {
     // 1k more BigInt calls and 30-40k more cycles a block on nearly every mainnet block (504 bytes against
     // 512 or 528). A member added here should keep the size a multiple of 16 (the static_assert after the
     // class checks it), or be measured. The two flags above take 2 of its 8 bytes.
-#ifdef HOST_EXEC
+    // ancestor_missing_number_ above is host-only, so the guest's layout here is the base's: 2 flags + 6.
     [[maybe_unused]] uint8_t ancestors_pad_[6]{};
-#else
-    // The guest has no ancestor_missing_number_ (HOST_EXEC above): 8 bytes more keep the rv32 total a
-    // multiple of 16, which the static_assert after the class checks.
-    [[maybe_unused]] uint8_t ancestors_pad_[14]{};
-#endif
 
 #ifdef HOST_EXEC
     // Host-execution backing. Null in the guest, and null on any host path that
