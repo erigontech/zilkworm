@@ -1706,7 +1706,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // same error the serial pass would have returned -- is decided before
         // the state root's check runs, as the checks are ordered, and before
         // the reply. A failure here takes the path the insert_block error
-        // took above, on the same terms.
+        // took above, on the same terms: the re-runs, and the ancestor-missing
+        // escape -- a receipt or a bloom this run got wrong because a legal
+        // BLOCKHASH was answered from an empty window is missing data, not an
+        // invalid block (the root check's failure below says the same).
         if (const auto derr = finish_deferred(); derr != silkworm::ValidationResult::kOk) {
             if ((reuse_table && reuse_table->stats.applied > 0) || flat_served()) {
                 out = rerun_without_reuse(std::string{magic_enum::enum_name(derr)} + flat_note);
@@ -1715,6 +1718,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             if (anc_how == AncestorCache::How::kHit && !no_reuse_once_) {
                 out = rerun_without_reuse(std::string{"ancestors: "} + std::string{magic_enum::enum_name(derr)});
                 return out;
+            }
+            if (state.ancestor_missing()) {
+                out.status = Outcome::Status::kInternalError;
+                out.internal = Error::kWitnessIncomplete;
+                return out;  // the write txn rolls back on destruction
             }
             out.status = Outcome::Status::kInvalid;
             out.latest_valid_hash = head_.hash;
