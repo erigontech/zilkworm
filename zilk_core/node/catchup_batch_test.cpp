@@ -935,11 +935,22 @@ TEST_CASE("cl-catchup-commit batch: the flush thread lands chunks while the catc
     // chunk size, and the chunks are IN THE DATABASE, not dropped.
     const auto chain = withdrawal_chain(30, 8);
     Rig r{"bgflush", 512, false, 0, false, /*catchup_commit_batch=*/8};
+    // A small sleep between blocks is the window the engine thread gives the
+    // flush thread on a real catch-up (the payload fetch); without it the
+    // engine reaches the next block's take_error before the woken thread gets
+    // the lock at all. What must hold DURING the run: a trigger's chunks land
+    // while blocks keep executing -- the old take_error cleared flush_due_
+    // under this window and nothing landed until the run's end (the bench's
+    // single drain, of every block, at shutdown).
+    size_t min_pending = SIZE_MAX;
     for (size_t i = 0; i < 20; ++i) {
         const auto o = r.engine->execute_locked(silkworm::Block{chain[i]}, true);
         INFO("batched " << chain[i].header.number << " -> " << static_cast<int>(o.status));
         REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        min_pending = std::min(min_pending, r.pipe->batch_pending_blocks());
     }
+    CHECK(min_pending < 8);  // a mid-run flush landed something while blocks kept coming
     // The flush is asynchronous: wait it out, then the trigger's chunks must
     // have landed. A dead trigger leaves every block pending forever.
     bool landed = false;
