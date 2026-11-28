@@ -56,7 +56,11 @@ bool Transaction::set_v(const intx::uint256& v) {
 void Transaction::set_data(Bytes d) {
     auto buf{std::make_shared<const Bytes>(std::move(d))};
     data = ByteView{*buf};
-    reset();
+    // reset() less the sender (see the header).
+    data_non_zero_bytes_ = 0;
+    hash_computed_.reset();
+    rlp_encoded_ = {};
+    rlp_unsigned_ = {};
     backing_ = std::move(buf);
 }
 

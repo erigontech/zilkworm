@@ -190,8 +190,9 @@ class Transaction : public UnsignedTransaction {
     void set_data_non_zero_bytes(size_t n) const noexcept { data_non_zero_bytes_ = n; }
 #ifdef HOST_EXEC
     //! Host only: calldata this transaction owns, for one built in memory (tests, tools) rather than decoded.
-    //! `data` is a view (zilkworm #178): assigning it a temporary dangles. The encodings a decode left are
-    //! dropped with the caches, as the data no longer matches them.
+    //! `data` is a view (zilkworm #178): assigning it a temporary dangles. What the data decides is dropped
+    //! (the encodings a decode left, the hash, the non-zero byte count); the sender is kept, as the plain
+    //! `tx.data = ...` of the code this replaces kept it: a sender set in code (set_sender) is the caller's.
     void set_data(Bytes d);
 
     //! The hash, already known: keccak of the transaction's own bytes as they
