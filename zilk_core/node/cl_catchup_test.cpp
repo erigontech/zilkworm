@@ -22,7 +22,9 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <future>
 #include <map>
@@ -34,6 +36,8 @@
 #include <vector>
 
 #include <nlohmann/json.hpp>
+
+#include <zilk_core/core/common/util.hpp>
 
 #include <zilk_core/node/cl_catchup.hpp>
 #include <zilk_core/node/cl_fetch.hpp>
@@ -869,6 +873,135 @@ TEST_CASE("ClFetch reads blocks by head, slot and root over HTTP, and the catch-
         CHECK(h.err.empty());
         node.settle();
         CHECK(node.witness_of(5) == a[0].header.hash());
+    }
+    server.stop();
+}
+
+// Amsterdam (the Gloas+ beacon chain): the execution payload itself delivers
+// block_access_list (the RLP-encoded BAL, a hex string -- beacon-APIs
+// types/gloas/execution_payload.yaml, where it is required) and slot_number (a
+// decimal string, beacon-APIs Uint64). to_engine_shape maps them to the
+// Engine API's names, and the rebuilt block commits to both through its
+// blockHash -- exactly what the catch-up's rebuild then executes.
+TEST_CASE("ClFetch carries Amsterdam's payload fields into the rebuild", "[node][clcatchup][http]") {
+    const auto z32 = [] { evmc::bytes32 h{}; return h; }();
+    const auto hex32s = [](const evmc::bytes32& h) {
+        return "0x" + silkworm::to_hex(silkworm::ByteView{h.bytes, 32});
+    };
+    const auto empty_bal = std::bit_cast<evmc::bytes32>(silkworm::keccak256(silkworm::Bytes{0xc0}));
+
+    const auto beacon_body = [&](const evmc::bytes32& block_hash, bool with_fields) {
+        json payload{{"parent_hash", hex32s(z32)},
+                     {"fee_recipient", "0x0000000000000000000000000000000000000000"},
+                     {"state_root", hex32s(z32)},
+                     {"receipts_root", hex32s(z32)},
+                     {"logs_bloom", "0x" + std::string(512, '0')},
+                     {"prev_randao", hex32s(z32)},
+                     {"block_number", "1"},
+                     {"gas_limit", "30000000"},
+                     {"gas_used", "0"},
+                     {"timestamp", "12"},
+                     {"extra_data", "0x"},
+                     {"base_fee_per_gas", "7"},
+                     {"block_hash", hex32s(block_hash)},
+                     {"transactions", json::array()},
+                     {"withdrawals", json::array()},
+                     {"blob_gas_used", "0"},
+                     {"excess_blob_gas", "0"}};
+        if (with_fields) {
+            payload["block_access_list"] = "0xc0";
+            payload["slot_number"] = "7";
+        }
+        return json{{"data", {{"message",
+                               {{"slot", "100"},
+                                {"parent_root", hex32s(z32)},
+                                {"body", {{"execution_payload", std::move(payload)}}}}}}}}
+            .dump();
+    };
+
+    ServerConfig sc{};
+    sc.port = 0;
+    sc.workers = 2;
+    std::map<std::string, std::string> by_id;
+    HttpServer server{sc, [](std::string_view) { return std::string{"{}"}; }};
+    server.set_get_handler([&](std::string_view target) -> std::optional<GetReply> {
+        const std::string prefix = "/eth/v2/beacon/blocks/";
+        if (!target.starts_with(prefix)) return std::nullopt;
+        const auto it = by_id.find(std::string{target.substr(prefix.size())});
+        if (it == by_id.end()) return std::nullopt;
+        return GetReply{"application/json", it->second};
+    });
+    REQUIRE(server.start().has_value());
+
+    HttpClient::Options ho{};
+    ho.port = server.port();
+    ho.io_timeout_s = 10;
+    ClFetch cl{ho};
+
+    // The block as the CL delivers it, before its blockHash is made to cover
+    // the fields: an arbitrary 32-byte value keeps the shape well formed.
+    by_id["head"] = beacon_body(std::bit_cast<evmc::bytes32>(silkworm::Hash{silkworm::Bytes(32, 0x11)}),
+                               /*with_fields=*/true);
+    const auto head = cl.head_payload();
+    REQUIRE(head.has_value());
+    REQUIRE(head->has_value());
+    {
+        const json shaped = json::parse((*head)->engine_json);
+        CHECK(shaped["blockAccessList"] == "0xc0");
+        CHECK(shaped["slotNumber"] == "0x7");  // the Engine API's hex form of the decimal 7
+
+        // The rebuild reads both into the header: the BAL bytes are committed
+        // by their keccak, the slot number by its own field.
+        evmc::bytes32 claimed{};
+        bool hash_ok = false;
+        auto blk = payload_to_block((*head)->engine_json, (*head)->parent_beacon_block_root,
+                                    (*head)->requests_hash, claimed, nullptr, nullptr, &hash_ok);
+        REQUIRE(blk.has_value());
+        REQUIRE(blk->header.slot_number.has_value());
+        CHECK(*blk->header.slot_number == 7);
+        REQUIRE(blk->header.block_access_list_hash.has_value());
+        CHECK(*blk->header.block_access_list_hash == empty_bal);
+    }
+
+    // With the blockHash made to cover the header the two fields land in, the
+    // rebuild is hash-consistent -- the catch-up's go / no-go on executing it.
+    {
+        // Rebuild once, take the header's own hash, serve the block again with
+        // that block_hash, and read it back: now hash_ok says the CL's block
+        // hash commits to exactly what the rebuild built.
+        evmc::bytes32 claimed{};
+        auto first = payload_to_block(json::parse((*head)->engine_json), (*head)->parent_beacon_block_root,
+                                      (*head)->requests_hash, claimed, nullptr, nullptr, nullptr);
+        REQUIRE(first.has_value());
+        by_id["head"] = beacon_body(first->header.hash(), /*with_fields=*/true);
+        const auto head2 = cl.head_payload();
+        REQUIRE(head2.has_value());
+        REQUIRE(head2->has_value());
+        evmc::bytes32 claimed2{};
+        bool hash_ok = false;
+        auto blk2 = payload_to_block((*head2)->engine_json, (*head2)->parent_beacon_block_root,
+                                     (*head2)->requests_hash, claimed2, nullptr, nullptr, &hash_ok);
+        REQUIRE(blk2.has_value());
+        CHECK(hash_ok);
+        CHECK(blk2->header.hash() == claimed2);
+    }
+    // The pre-Amsterdam shape: without the two keys the payload keeps the
+    // header it always built, with neither field.
+    {
+        by_id["head"] = beacon_body(z32, /*with_fields=*/false);
+        const auto head3 = cl.head_payload();
+        REQUIRE(head3.has_value());
+        REQUIRE(head3->has_value());
+        const json shaped = json::parse((*head3)->engine_json);
+        CHECK_FALSE(shaped.contains("blockAccessList"));
+        CHECK_FALSE(shaped.contains("slotNumber"));
+        evmc::bytes32 claimed3{};
+        bool hash_ok = false;
+        auto blk3 = payload_to_block((*head3)->engine_json, (*head3)->parent_beacon_block_root,
+                                     (*head3)->requests_hash, claimed3, nullptr, nullptr, &hash_ok);
+        REQUIRE(blk3.has_value());
+        CHECK_FALSE(blk3->header.slot_number.has_value());
+        CHECK_FALSE(blk3->header.block_access_list_hash.has_value());
     }
     server.stop();
 }

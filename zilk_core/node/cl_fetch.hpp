@@ -35,7 +35,11 @@ namespace zilkworm::host {
 
 struct ClPayload {
     //! The payload rewritten into the Engine API's shape, so payload_to_block
-    //! stays the single place a payload becomes a block.
+    //! stays the single place a payload becomes a block. The Amsterdam payload
+    //! fields -- blockAccessList and slotNumber -- ride it when the CL's
+    //! execution payload carries them (they are required members of the Gloas+
+    //! ExecutionPayload; before that fork the keys are absent, which is what
+    //! the pre-Amsterdam rebuild wants too).
     std::string engine_json;
     evmc::bytes32 parent_beacon_block_root{};
     //! Absent before Prague; otherwise recomputed from the CL's request lists.
