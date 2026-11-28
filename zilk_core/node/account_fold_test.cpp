@@ -555,8 +555,8 @@ TEST_CASE("GridMPT puts an unchanged root it did not read by path", "[node][acco
                 break;
             }
         }
-        REQUIRE(stale.nodes.by_path.at(root_key).first.bytes[0] != built.root.bytes[0] ||
-                stale.nodes.by_path.at(root_key).second != built.nodes.by_path.at(root_key).second);
+        REQUIRE((stale.nodes.by_path.at(root_key).first.bytes[0] != built.root.bytes[0] ||
+                 stale.nodes.by_path.at(root_key).second != built.nodes.by_path.at(root_key).second));
         const auto r = fold_block(stale, ups, nullptr);
         REQUIRE_FALSE(r.failed);
         CHECK(r.root == built.root);
