@@ -67,6 +67,7 @@
 #include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/core/trie/vector_root.hpp>
 #include <zilk_core/core/types/address.hpp>
+#include <zilk_core/core/types/address.hpp>
 #include <zilk_core/core/types/receipt.hpp>
 #include <zilk_core/core/types/transaction.hpp>
 #include <zilk_core/dev/root_checker.hpp>
@@ -1231,6 +1232,179 @@ struct Twins {
     }
 };
 
+//! PUSH32 with its opcode, for the BLOCKHASH runtimes below.
+Bytes push32_bytes(const evmc::bytes32& h) {
+    Bytes b;
+    b.push_back(0x7f);
+    b.insert(b.end(), h.bytes, h.bytes + 32);
+    return b;
+}
+
+//! The creation code that deploys `runtime`: CODECOPY it out of itself and return it.
+Bytes create_init(const Bytes& runtime) {
+    REQUIRE(runtime.size() <= 255);
+    Bytes c{0x60, static_cast<uint8_t>(runtime.size()), 0x60, 0x0c, 0x60, 0x00, 0x39,
+            0x60, static_cast<uint8_t>(runtime.size()), 0x60, 0x00, 0xf3};
+    c += runtime;
+    return c;
+}
+
+//! A store whose headers begin at block `first` (2: a snapshot import's short window, the window's first
+//! block missing; 0: the control's, a full window) and the pipeline over it, with the seal the BLOCKHASH
+//! tests share: the block is run on a state whose window knows `knows` -- the builder's node -- so its
+//! gas, receipts root, bloom and root are what a good block's header carries.
+struct BhStore {
+    static constexpr uint64_t kHead = 16;
+    TempDb tmp;
+    std::unique_ptr<HostDb> db;
+    silkworm::ChainConfig chain = test_chain();
+    std::unique_ptr<BlockPipeline> pipe;
+    evmc_revision rev{};
+    std::vector<silkworm::BlockHeader> hdr;  // first..kHead
+
+    BhStore(const char* tag, uint64_t first, uint8_t reuse_mode = 0, unsigned prewarm = 1) : tmp{tag} {
+        db = tmp.open();
+        rev = chain.revision(0, 0);
+        hdr.resize(kHead - first + 1);
+        {
+            auto w = db->begin_write();
+            REQUIRE(w.has_value());
+            for (uint64_t n = first; n <= kHead; ++n) {
+                auto& h = hdr[n - first];
+                h.number = n;
+                h.ommers_hash = silkworm::kEmptyListHash;
+                h.parent_hash = n == first ? evmc::bytes32{} : hdr[n - first - 1].hash();
+                h.gas_limit = 30'000'000;
+                h.gas_used = 15'000'000;
+                h.timestamp = 1000 + 12 * n;
+                h.base_fee_per_gas = intx::uint256{1'000'000'000u};
+                h.state_root = silkworm::kEmptyRoot;
+                h.transactions_root = silkworm::kEmptyRoot;
+                h.receipts_root = silkworm::kEmptyRoot;
+                h.withdrawals_root = silkworm::kEmptyRoot;
+                Bytes hr;
+                silkworm::rlp::encode(hr, h);
+                REQUIRE(db->put_header(*w, n, ByteView{hr}).has_value());
+                REQUIRE(db->put_canonical(*w, n, h.hash()).has_value());
+            }
+            BlockWriteSet ws = make_ws(kHead, hdr.back().hash(), hdr[hdr.size() - 2].hash());
+            ws.header = hdr.back();
+            ws.block_hash = hdr.back().hash();
+            ws.state_root = silkworm::kEmptyRoot;
+            REQUIRE(db->commit_block(*w, ws).has_value());
+            REQUIRE(w->commit().has_value());
+        }
+        BlockPipeline::Config pc{};
+        pc.chain = &chain;
+        pc.emit_witness = true;
+        pc.keep_witness = 0;
+        pc.async_commit = false;
+        pc.reuse_mode = reuse_mode;
+        pc.prewarm_threads = prewarm;
+        pc.pool_prewarm_threads = 1;
+        pipe = std::make_unique<BlockPipeline>(*db, pc);
+        pipe->refresh_head();
+    }
+
+    //! The block's parent, as the store has it.
+    silkworm::BlockHeader parent() {
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        const auto rlp = db->get_header_rlp(*rt, pipe->head().number);
+        REQUIRE(rlp.has_value());
+        silkworm::BlockHeader h;
+        ByteView v{*rlp};
+        REQUIRE(silkworm::rlp::decode(v, h));
+        rt->abort();
+        return h;
+    }
+
+    //! Runs `b` on a state whose window knows `knows` and seals its header from that run: the gas, the
+    // receipts root and the bloom of the builder's run, and the state root a RootChecker over it computes.
+    void seal(silkworm::Block& b, const silkworm::BlockHeader& parent,
+              const std::pair<uint64_t, evmc::bytes32>* knows) {
+        if (!b.header.withdrawals_root) b.header.withdrawals_root = silkworm::kEmptyRoot;
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        auto blob = DirectState::build_blob_from_accounts({}, {}, {});
+        DirectState s{std::span<uint8_t>{blob.data(), blob.size()}};
+        REQUIRE(s.sanitize());
+        DbHostBackend backend{*db, *rt};
+        WitnessRecorder rec;
+        s.attach_host(backend, rec);
+        s.insert_header(parent);
+        if (knows != nullptr) s.insert_block_hash(knows->first, knows->second);
+        auto rules = silkworm::protocol::rule_set_factory(chain);
+        REQUIRE(rules != nullptr);
+        // pre_validate_block_body first: the pipeline's insert_block runs it, and it sets the
+        // calldata non-zero count the intrinsic gas reads -- without it the run's gas is not the
+        // pipeline's.
+        REQUIRE(rules->pre_validate_block_body(b, s) == silkworm::ValidationResult::kOk);
+        silkworm::ExecutionProcessor proc{b, *rules, s, chain};
+        std::vector<silkworm::Receipt> receipts;
+        (void)proc.execute_block(receipts);
+        b.header.gas_used = receipts.empty() ? 0 : receipts.back().cumulative_gas_used;
+        b.header.receipts_root = receipts.empty()
+                                     ? silkworm::kEmptyRoot
+                                     : silkworm::trie::root_hash(receipts, [](Bytes& to, const silkworm::Receipt& r) {
+                                           silkworm::rlp::encode(to, r);
+                                       });
+        silkworm::Bloom bloom{};
+        for (const auto& r : receipts) silkworm::join(bloom, r.bloom);
+        b.header.logs_bloom = bloom;
+        CollectingNodeSink sink;
+        RootChecker rc{s};
+        rc.set_node_sink(&sink);
+        const auto res = rc.check(b.header, rev);
+        REQUIRE(res.missing_nodes == 0);
+        b.header.state_root = res.computed_root;
+        rt->abort();
+    }
+
+    //! A block the two runs agree on, through the pipeline: it must go VALID.
+    void run_good(silkworm::Block b, const silkworm::BlockHeader& parent,
+                  const std::pair<uint64_t, evmc::bytes32>* knows = nullptr) {
+        seal(b, parent, knows);
+        auto out = pipe->execute(std::move(b));
+        INFO("block " << b.header.number << ": " << out.validation_error);
+        REQUIRE(out.status == Status::kValid);
+    }
+
+    silkworm::Transaction call_tx(const Signer& from, uint64_t nonce, const evmc::address& to,
+                                 const Bytes& data) const {
+        silkworm::Transaction tx;
+        tx.type = silkworm::TransactionType::kDynamicFee;
+        tx.chain_id = intx::uint256{1337};
+        tx.nonce = nonce;
+        tx.max_priority_fee_per_gas = 1'000'000'000;
+        tx.max_fee_per_gas = 50'000'000'000ull;
+        tx.gas_limit = 100'000;
+        tx.to = to;
+        tx.set_data(data);
+        from.sign(tx);
+        return tx;
+    }
+
+    //! A zero-value self-transfer, for a block the speculation admits.
+    silkworm::Transaction ping_tx(const Signer& from, uint64_t nonce) const {
+        return transfer(from, nonce, from.address, 0);
+    }
+
+    //! The creation transaction that deploys `init`.
+    silkworm::Transaction create_tx(const Signer& from, uint64_t nonce, const Bytes& init) const {
+        silkworm::Transaction tx;
+        tx.type = silkworm::TransactionType::kDynamicFee;
+        tx.chain_id = intx::uint256{1337};
+        tx.nonce = nonce;
+        tx.max_priority_fee_per_gas = 1'000'000'000;
+        tx.max_fee_per_gas = 50'000'000'000ull;
+        tx.gas_limit = 300'000;
+        tx.set_data(init);
+        from.sign(tx);
+        return tx;
+    }
+};
+
 }  // namespace
 
 TEST_CASE("BlockPipeline: the warming's defaults", "[node][warm][pipeline]") {
@@ -1383,6 +1557,252 @@ TEST_CASE("BlockPipeline: a legal BLOCKHASH below the store's headers is missing
         INFO("block 18: " << out.validation_error);
         CHECK(out.status == Status::kInternalError);
         CHECK(out.internal == Error::kWitnessIncomplete);
+    }
+}
+
+// The runtimes the tests below deploy. Each reads BLOCKHASH(0) -- one block below a store whose headers
+// start at 2 -- and acts on it, so the seal's run (its window knows the hash) and the pipeline's (an
+// empty window answers zero) take different paths. The paths' gas, logs and storage are the tests' dials:
+// which check the divergence reaches decides which verdict site it goes through.
+namespace {
+
+const evmc::bytes32 kKnownHash{0x01};  // the builder's hash of block 0, which the store has no header of
+
+//! A branch whose two paths LOG0 the same size and pay the same gas: the receipts root differs, the gas
+//! does not -- the deferred checks' verdict, which the insert_block error never sees.
+//!   PUSH1 0 BLOCKHASH PUSH32 k EQ PUSH1 @same JUMPI
+//!   (not equal) PUSH32 0 MSTORE LOG0 JUMP @end
+//!   @same: PUSH32 k MSTORE LOG0 JUMP @end
+//!   @end: STOP
+Bytes log_branch_runtime(const evmc::bytes32& known) {
+    Bytes c{0x60, 0x00, 0x40};           // PUSH1 0; BLOCKHASH
+    c += push32_bytes(known);            // 03..23
+    c += {0x14};                         // EQ at 24
+    c += {0x60, 0x54, 0x57};             // PUSH1 0x54; JUMPI
+    c += push32_bytes(evmc::bytes32{});  // the pipeline's path: log the zero it saw
+    c += {0x60, 0x00, 0x52};
+    c += {0x60, 0x00, 0x60, 0x20, 0xa0};
+    c += {0x60, 0x81, 0x56};
+    c += {0x5b};                         // @same, at 0x54: log the hash the builder knew
+    c += push32_bytes(known);
+    c += {0x60, 0x00, 0x52};
+    c += {0x60, 0x00, 0x60, 0x20, 0xa0};
+    c += {0x60, 0x81, 0x56};
+    c += {0x5b, 0x00};                   // @end, STOP
+    return c;
+}
+
+//! A branch whose paths pay different gas and log nothing: the block's own gas check -- kWrongBlockGas,
+//! the insert_block error -- fires before the deferred checks are posted.
+//!   PUSH1 0 BLOCKHASH PUSH32 k EQ PUSH1 @same JUMPI
+//!   (not equal) PUSH1 1 POP STOP          (three gas more than)
+//!   @same: JUMPDEST STOP
+Bytes gas_branch_runtime(const evmc::bytes32& known) {
+    Bytes c{0x60, 0x00, 0x40};           // PUSH1 0; BLOCKHASH
+    c += push32_bytes(known);            // 03..23
+    c += {0x14};                         // EQ at 24
+    c += {0x60, 0x52, 0x57};             // PUSH1 0x52; JUMPI
+    c += {0x60, 0x01, 0x50, 0x00};       // the pipeline's path: PUSH1 1; POP; STOP
+    c += {0x5b, 0x00};                   // @same at 0x52
+    return c;
+}
+
+//! The miss with nothing acting on it: the same BLOCKHASH read, popped, no branch, no state -- a block
+//! the two runs execute identically, miss and all, and a valid one all the same.
+Bytes pop_runtime() {
+    return Bytes{0x60, 0x00, 0x40, 0x50, 0x00};  // PUSH1 0; BLOCKHASH; POP; STOP
+}
+
+}  // namespace
+
+// The verdict the deferred checks give must take the ancestor-missing escape the insert_block error and
+// the root check have: a divergence the gas cannot see -- two paths that LOG0 the same size -- fails the
+// receipts root after the block has executed, and a block our empty window got wrong is not invalid.
+TEST_CASE("BlockPipeline: a BLOCKHASH divergence the receipts root sees is missing data too",
+          "[node][warm][pipeline][blockhash]") {
+    const Bytes init = create_init(log_branch_runtime(kKnownHash));
+    const Signer sender{77};
+    BhStore bh{"bhl", 2};
+    auto& pipe = *bh.pipe;
+
+    // Block 17 funds the sender; block 18 deploys the runtime; both runs agree on them.
+    {
+        const auto parent = bh.parent();
+        bh.run_good(make_tx_block(parent, {{0, 0, sender.address, 1'000'000'000}}, {}, evmc::bytes32{}), parent);
+    }
+    const evmc::address contract = silkworm::create_address(sender.address, 0);
+    {
+        const auto parent = bh.parent();
+        bh.run_good(make_tx_block(parent, {}, {bh.create_tx(sender, 0, init)}, evmc::bytes32{}), parent);
+    }
+    // Block 19 calls it. The two runs' gas is the same, so the insert_block error has nothing to say;
+    // the receipts root is not the header's, because the log's data is the zero the pipeline answered.
+    const std::pair<uint64_t, evmc::bytes32> knows{0, kKnownHash};
+    {
+        const auto parent = bh.parent();
+        silkworm::Block b =
+            make_tx_block(parent, {}, {bh.call_tx(sender, 1, contract, Bytes{})}, evmc::bytes32{});
+        bh.seal(b, parent, &knows);
+        auto out = pipe.execute(std::move(b));
+        INFO("block 19: " << out.validation_error);
+        CHECK(out.status == Status::kInternalError);
+        CHECK(out.internal == Error::kWitnessIncomplete);
+    }
+    // The control: the same call on a store whose window holds block 0 runs it identically, and is VALID.
+    {
+        BhStore full{"bhl-full", 0};
+        auto& pipe2 = *full.pipe;
+        const Signer sender2{77};
+        {
+            const auto parent = full.parent();
+            full.run_good(make_tx_block(parent, {{0, 0, sender2.address, 1'000'000'000}}, {}, evmc::bytes32{}),
+                          parent);
+        }
+        const evmc::address contract2 = silkworm::create_address(sender2.address, 0);
+        {
+            const auto parent = full.parent();
+            full.run_good(make_tx_block(parent, {}, {full.create_tx(sender2, 0, init)}, evmc::bytes32{}), parent);
+        }
+        {
+            const auto parent = full.parent();
+            silkworm::Block b = make_tx_block(parent, {}, {full.call_tx(sender2, 1, contract2, Bytes{})},
+                                              evmc::bytes32{});
+            const std::pair<uint64_t, evmc::bytes32> knows0{0, full.hdr[0].hash()};
+            full.seal(b, parent, &knows0);  // the seal's state holds the parent only; this is block 0's hash
+            auto out = pipe2.execute(std::move(b));
+            INFO("control block 19: " << out.validation_error);
+            REQUIRE(out.status == Status::kValid);
+        }
+    }
+}
+
+// The insert_block error's own ancestor-missing escape: a divergence the gas does see -- two paths that
+// pay different gas -- is kWrongBlockGas, an error BLOCKHASH cannot have caused... except it can: the
+// execution ran on a zero the builder never saw. Answering INVALID would blame the block for it.
+TEST_CASE("BlockPipeline: a BLOCKHASH divergence the gas sees is missing data too",
+          "[node][warm][pipeline][blockhash]") {
+    const Bytes init = create_init(gas_branch_runtime(kKnownHash));
+    const Signer sender{78};
+    BhStore bh{"bhg", 2};
+    auto& pipe = *bh.pipe;
+
+    {
+        const auto parent = bh.parent();
+        bh.run_good(make_tx_block(parent, {{0, 0, sender.address, 1'000'000'000}}, {}, evmc::bytes32{}), parent);
+    }
+    const evmc::address contract = silkworm::create_address(sender.address, 0);
+    {
+        const auto parent = bh.parent();
+        bh.run_good(make_tx_block(parent, {}, {bh.create_tx(sender, 0, init)}, evmc::bytes32{}), parent);
+    }
+    {
+        const std::pair<uint64_t, evmc::bytes32> knows{0, kKnownHash};
+        const auto parent = bh.parent();
+        silkworm::Block b =
+            make_tx_block(parent, {}, {bh.call_tx(sender, 1, contract, Bytes{})}, evmc::bytes32{});
+        bh.seal(b, parent, &knows);
+        auto out = pipe.execute(std::move(b));
+        INFO("block 19: " << out.validation_error);
+        CHECK(out.status == Status::kInternalError);
+        CHECK(out.internal == Error::kWitnessIncomplete);
+    }
+    // The control: the store whose window holds block 0 runs the same call to the same gas, and is VALID.
+    {
+        BhStore full{"bhg-full", 0};
+        auto& pipe2 = *full.pipe;
+        const Signer sender2{78};
+        {
+            const auto parent = full.parent();
+            full.run_good(make_tx_block(parent, {{0, 0, sender2.address, 1'000'000'000}}, {}, evmc::bytes32{}),
+                          parent);
+        }
+        const evmc::address contract2 = silkworm::create_address(sender2.address, 0);
+        {
+            const auto parent = full.parent();
+            full.run_good(make_tx_block(parent, {}, {full.create_tx(sender2, 0, init)}, evmc::bytes32{}), parent);
+        }
+        {
+            const auto parent = full.parent();
+            silkworm::Block b = make_tx_block(parent, {}, {full.call_tx(sender2, 1, contract2, Bytes{})},
+                                              evmc::bytes32{});
+            const std::pair<uint64_t, evmc::bytes32> knows0{0, full.hdr[0].hash()};
+            full.seal(b, parent, &knows0);
+            auto out = pipe2.execute(std::move(b));
+            INFO("control block 19: " << out.validation_error);
+            REQUIRE(out.status == Status::kValid);
+        }
+    }
+}
+
+// A legal miss whose result nothing acts on flags the state and changes no run: both runs execute the
+// same block, the root, gas and receipts all match, and the block is VALID -- every header commitment
+// must match, and this one does.
+TEST_CASE("BlockPipeline: a legal BLOCKHASH miss whose result is unused stays VALID",
+          "[node][warm][pipeline][blockhash]") {
+    const Bytes init = create_init(pop_runtime());
+    const Signer sender{79};
+    BhStore bh{"bhp", 2};
+    auto& pipe = *bh.pipe;
+
+    {
+        const auto parent = bh.parent();
+        bh.run_good(make_tx_block(parent, {{0, 0, sender.address, 1'000'000'000}}, {}, evmc::bytes32{}), parent);
+    }
+    const evmc::address contract = silkworm::create_address(sender.address, 0);
+    {
+        const auto parent = bh.parent();
+        bh.run_good(make_tx_block(parent, {}, {bh.create_tx(sender, 0, init)}, evmc::bytes32{}), parent);
+    }
+    {
+        const std::pair<uint64_t, evmc::bytes32> knows{0, kKnownHash};
+        const auto parent = bh.parent();
+        silkworm::Block b =
+            make_tx_block(parent, {}, {bh.call_tx(sender, 1, contract, Bytes{})}, evmc::bytes32{});
+        bh.seal(b, parent, &knows);
+        auto out = pipe.execute(std::move(b));
+        INFO("block 19: " << out.validation_error);
+        REQUIRE(out.status == Status::kValid);
+    }
+}
+
+// With the speculative pass capturing (reuse_mode 2), the serial pass applies the captures -- which
+// reproduce the same zero the window answered -- and the first verdict still comes from a run of the
+// block's own; the re-run that follows then takes the ancestor-missing escape. The answer does not change
+// because the captures applied.
+TEST_CASE("BlockPipeline: a BLOCKHASH divergence under applied captures is missing data too",
+          "[node][warm][pipeline][blockhash][reuse]") {
+    const Bytes init = create_init(log_branch_runtime(kKnownHash));
+    BhStore bh{"bhr", 2, /*reuse_mode=*/2, /*prewarm=*/4};
+    auto& pipe = *bh.pipe;
+
+    // Six funded senders: the call and the five pings the block needs for the pass to speculate.
+    std::vector<Signer> senders;
+    for (uint64_t i = 0; i < 6; ++i) senders.emplace_back(80 + i);
+    {
+        std::vector<silkworm::Withdrawal> w;
+        for (size_t i = 0; i < senders.size(); ++i) w.push_back({i, 0, senders[i].address, 1'000'000'000});
+        const auto parent = bh.parent();
+        bh.run_good(make_tx_block(parent, w, {}, evmc::bytes32{}), parent);
+    }
+    const Signer& creator = senders[0];
+    const evmc::address contract = silkworm::create_address(creator.address, 0);
+    {
+        const auto parent = bh.parent();
+        bh.run_good(make_tx_block(parent, {}, {bh.create_tx(creator, 0, init)}, evmc::bytes32{}), parent);
+    }
+    {
+        std::vector<silkworm::Transaction> txs;
+        for (size_t i = 1; i < senders.size(); ++i) txs.push_back(bh.ping_tx(senders[i], 0));
+        txs.push_back(bh.call_tx(creator, 1, contract, Bytes{}));
+        const std::pair<uint64_t, evmc::bytes32> knows{0, kKnownHash};
+        const auto parent = bh.parent();
+        silkworm::Block b = make_tx_block(parent, {}, std::move(txs), evmc::bytes32{});
+        bh.seal(b, parent, &knows);
+        auto out = pipe.execute(std::move(b));
+        INFO("block 19: " << out.validation_error);
+        CHECK(out.status == Status::kInternalError);
+        CHECK(out.internal == Error::kWitnessIncomplete);
+        CHECK(out.reuse_fallback);
     }
 }
 
