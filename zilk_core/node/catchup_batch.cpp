@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 
@@ -59,6 +60,16 @@ size_t ws_cost(const BlockWriteSet& ws) noexcept {
 }
 
 std::string num(uint64_t v) { return std::to_string(v); }
+
+//! Z6M_BATCH_TRACE=1: one line per flush-thread step (wake, chunk, drain end),
+//! so a run's flush cadence can be read off the log. Off by default.
+bool batch_trace() {
+    static const bool on = [] {
+        const char* v = std::getenv("Z6M_BATCH_TRACE");
+        return v != nullptr && *v != '\0' && !(v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
+}
 
 }  // namespace
 
@@ -182,6 +193,10 @@ void CatchupBatch::append(BlockWriteSet&& ws, bool witness_staged) {
             (pending_.size() >= lim_.max_blocks || (lim_.max_bytes != 0 && bytes_ >= lim_.max_bytes))) {
             flush_due_ = true;
             wake = true;
+            if (batch_trace()) {
+                d_.log("cl-catchup-commit trace: trigger at block " + num(ws.number) + " pending " +
+                       num(pending_.size()) + " bytes " + num(bytes_));
+            }
         }
     }
     if (wake) cv_.notify_all();
@@ -519,6 +534,11 @@ void CatchupBatch::flush_run_() {
             }
             flush_due_ = false;
         }
+        if (batch_trace()) {
+            std::lock_guard lk{mu_};
+            d_.log("cl-catchup-commit trace: drain begin, pending " + num(pending_.size()) + " bytes " +
+                   num(bytes_));
+        }
         for (;;) {
             size_t have = 0, bytes0 = 0, gas0 = 0;
             std::chrono::steady_clock::time_point window0{};
@@ -669,6 +689,11 @@ bool CatchupBatch::commit_pending_() {
         phases.syncs = w->syncs();
         phases.sync_us = w->sync_us();
         phases.sync_fails = w->sync_fails();
+        if (batch_trace()) {
+            d_.log("cl-catchup-commit trace: chunk " + num(chunk.front().number) + ".." + num(chunk.back().number) +
+                   " ms " + num(static_cast<uint64_t>(ms)) + " bytes " + num(bytes_) + " pending " +
+                   num(pending_bytes()));
+        }
         if (d_.on_landed) d_.on_landed(landed_now, ms, phases);
         chunk.clear();  // the write sets free on this thread, not the engine's
     }
