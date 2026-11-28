@@ -235,6 +235,15 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     zilkworm::GridMPT<true, DirectState> storage_trie{direct_state, kEmptyRoot};
 
     // A deleted or recreated account leaves none of its witness slots in the post-state.
+    // The host fills wiped_storage_ only when a record carries witness slots or absent reads (DirectState::
+    // note_wiped_storage_), and a DB-resident record carries neither (AccountRow::to_pod's slot_count 0, the
+    // host's no-AbsentRead reads) -- so the host runs this walk for nothing a block wiped out of the store
+    // (the port review's follow-up). That cannot reach a block the node executes: post-Cancun (EIP-6780)
+    // selfdestruct deletes only an account the transaction created, whose pre-storage is empty and whose
+    // absence P5 claims as the guest does (the deleted branch below), and a creation wiping storage needs a
+    // pre-existing account with a non-empty root, which EIP-684 (2016) and EIP-7610 (Prague) turn into
+    // collisions -- pre-Cancun blocks alone, which a node whose store starts at a snapshot import height
+    // never runs.
     for (const auto& wiped : direct_state.wiped_storage()) {
         if (!wiped_storage_bound(wiped, absent_reads, storage_trie, storage_spill, absent_order, absent_keys))
             [[unlikely]] {
