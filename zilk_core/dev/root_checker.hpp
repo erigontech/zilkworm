@@ -55,6 +55,11 @@ struct RootCheckResult {
     unsigned missing_nodes{0};
 
 #ifdef HOST_EXEC
+    //! A walk failed with every node it asked for found: a value the store's flat state gave (a pre-value, a claim
+    //! of absence) that its own trie does not bind, or an unmodified account's storage root that moved. On the host
+    //! that is the store disagreeing with itself, never the block (the header's root was not compared): like
+    //! missing_nodes, an internal fault, not INVALID.
+    bool walk_failed{false};
     //! Summed GridMPT path-reconstruction cross-checks (unit 17 §17.5 stage 1).
     //! `mismatch`/`bad_walk` must be zero: they mean path_to() does not name the
     //! node being read, and every later stage keys the store off that path.

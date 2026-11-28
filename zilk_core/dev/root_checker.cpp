@@ -107,7 +107,9 @@ namespace {
     // the reads (--root-writes-only: the journaled slots alone).
     bool host_absence_claims(const DirectState& state, const evmc::address& addr, const Account& pa,
                              const FlatHashMap<bytes32, bytes32>* created_slots,
-                             const silkworm::FlatHashSet<evmc::bytes32>* journaled) {
+                             const silkworm::FlatHashSet<evmc::bytes32>* journaled, bool writes_only) {
+        // --root-writes-only, an account that wrote no slot: every read of it is the second check's.
+        if (writes_only && journaled == nullptr) return false;
         const auto* reads = state.db_initial_slots_for(addr);
         if (reads == nullptr || reads->empty()) return false;
         const auto root = std::bit_cast<bytes32>(pa.storage_root);
@@ -237,6 +239,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         if (!wiped_storage_bound(wiped, absent_reads, storage_trie, storage_spill, absent_order, absent_keys))
             [[unlikely]] {
             sys_println("ERROR: storage walk of a wiped account failed");
+#ifdef HOST_EXEC
+            out.walk_failed = true;
+#endif
             return out;  // ok=false, prev_root_valid=false: nothing to anchor on
         }
     }
@@ -365,7 +370,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         // The host's reads of slots the store does not hold (read as zero and left so) under a non-empty root:
         // its claims that the keys are absent, which the guest makes for them as well (a witness slot of value
         // zero, or a read the witness does not carry) and walks, so the walk below notes the nodes that show it.
-        const bool host_claims = host_absence_claims(direct_state, addr, *pa, created_slots, journaled);
+        const bool host_claims = host_absence_claims(direct_state, addr, *pa, created_slots, journaled, writes_only_);
 #else
         constexpr bool host_claims = false;
 #endif
@@ -550,6 +555,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
                 sys_println("ERROR: storage trie walk failed");
 #ifdef HOST_EXEC
                 finish_folds();  // the deferred folds' missing nodes still count (a missing-data fault, not INVALID)
+                out.walk_failed = true;
 #endif
                 return out;
             }
@@ -561,6 +567,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
                 sys_println("ERROR: storage walk of an unmodified account left its root");
 #ifdef HOST_EXEC
                 finish_folds();
+                out.walk_failed = true;
 #endif
                 return out;
             }
@@ -622,6 +629,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     if (folds_failed) [[unlikely]] {
         // A deferred fold's walk failed, as the serial walk above rejects at once.
         sys_println("ERROR: storage trie walk failed");
+        out.walk_failed = true;
         return out;
     }
 #endif
@@ -750,6 +758,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     sys_println(("New Root: " + to_hex(new_root)).c_str());
     // A failed walk returns a zero root, which would match a header committing to one.
     const bool ok = !acc_trie.failed() && new_root == header.state_root;
+#ifdef HOST_EXEC
+    out.walk_failed = acc_trie.failed();
+#endif
     // Walked: every record's list was taken in the walks above (a deleted record's with its wiped storage).
     direct_state.clear_absent_reads();
     for (const auto& addr : direct_state.changed_addresses_journal()) {

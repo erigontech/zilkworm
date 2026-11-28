@@ -41,6 +41,11 @@ ValidationResult pre_validate_transaction(const Transaction& txn, const evmc_rev
                                           const std::optional<intx::uint256>& base_fee_per_gas,
                                           const std::optional<intx::uint256>& blob_gas_price) {
     const auto non_zero_bytes = zilkworm::count_nonzero_bytes(txn.data);
+#ifdef HOST_EXEC
+    // The node's speculative workers read the count of the same transaction while the serial pass validates it;
+    // the pipeline set it before they started (SpecLimits::admits), so a store of the same value is skipped.
+    if (txn.data_non_zero_bytes() != non_zero_bytes)
+#endif
     txn.set_data_non_zero_bytes(non_zero_bytes);
 
     if (const auto common_check = pre_validate_common_base(txn, rev, chain_id, non_zero_bytes); common_check != ValidationResult::kOk) {

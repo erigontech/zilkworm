@@ -1853,6 +1853,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 // INVALID would tell the consensus layer a good block is bad.
                 out.status = Outcome::Status::kInternalError;
                 out.internal = Error::kWitnessIncomplete;
+            } else if (res.walk_failed) {
+                // A walk failed with every node found: the store's flat state gave a value (a pre-value, a
+                // claim of absence) that its own trie does not bind. The header's root was never compared,
+                // and the block is not what failed: not INVALID either.
+                out.status = Outcome::Status::kInternalError;
+                out.internal = Error::kDbCorrupt;
             } else {
                 out.status = Outcome::Status::kInvalid;
                 out.latest_valid_hash = head_.hash;
