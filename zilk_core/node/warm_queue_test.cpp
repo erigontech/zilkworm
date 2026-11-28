@@ -1572,30 +1572,27 @@ const evmc::bytes32 kKnownHash{0x01};  // the builder's hash of block 0, which t
 //! does not -- the deferred checks' verdict, which the insert_block error never sees. The two paths must
 //! execute the same number of every priced instruction: LOG0 pops its offset from the top of the stack
 //! (size first, then offset), and the JUMPDEST at a taken JUMPI's target is paid only by the path that
-//! takes it, so the fall-through carries one of its own to even the count.
+//! takes it, so the fall-through opens with a JUMPDEST of its own and both paths jump to one shared end.
 //!   PUSH1 0 BLOCKHASH PUSH32 k EQ PUSH1 @same JUMPI
-//!   (not equal) JUMPDEST PUSH32 0 MSTORE LOG0 JUMP @mid
-//!   @same: JUMPDEST PUSH32 k MSTORE LOG0 JUMP @mid
-//!   @mid: JUMPDEST JUMP @end
+//!   (not equal) JUMPDEST PUSH32 0 MSTORE LOG0 JUMP @end
+//!   @same: JUMPDEST PUSH32 k MSTORE LOG0 JUMP @end
 //!   @end: JUMPDEST STOP
 Bytes log_branch_runtime(const evmc::bytes32& known) {
     Bytes c{0x60, 0x00, 0x40};           // 00 PUSH1 0; 02 BLOCKHASH
     c += push32_bytes(known);            // 03..23
     c += {0x14};                         // 24 EQ
     c += {0x60, 0x55, 0x57};             // 25 PUSH1 0x55; 27 JUMPI
-    c += {0x5b};                         // 28 JUMPDEST (the equalizer)
+    c += {0x5b};                         // 28 JUMPDEST (the fall-through's equalizer)
     c += push32_bytes(evmc::bytes32{});  // 29..49 the pipeline's path: log the zero it saw
     c += {0x60, 0x00, 0x52};             // 4a PUSH1 0; 4c MSTORE
-    c += {0x60, 0x20, 0x60, 0x00, 0xa0};  // 4d size, 4f offset, 51 LOG0
-    c += {0x60, 0x5c, 0x56};             // 52 PUSH1 0x5c; 54 JUMP
+    c += {0x60, 0x20, 0x60, 0x00, 0xa0};  // 4d size 20, 4f offset 0, 51 LOG0
+    c += {0x60, 0x82, 0x56};             // 52 PUSH1 0x82; 54 JUMP
     c += {0x5b};                         // 55 JUMPDEST (@same): log the hash the builder knew
     c += push32_bytes(known);            // 56..76
-    c += {0x60, 0x00, 0x52};             // 77 MSTORE
-    c += {0x60, 0x20, 0x60, 0x00, 0xa0};  // 7a LOG0
-    c += {0x60, 0x5c, 0x56};             // 7f JUMP
-    c += {0x5b};                         // 82 JUMPDEST (@mid)
-    c += {0x60, 0x87, 0x56};             // 83 PUSH1 0x87; 85 JUMP
-    c += {0x5b, 0x00};                   // 86 JUMPDEST (@end), 87 STOP
+    c += {0x60, 0x00, 0x52};             // 77 PUSH1 0; 79 MSTORE
+    c += {0x60, 0x20, 0x60, 0x00, 0xa0};  // 7a size 20, 7c offset 0, 7e LOG0
+    c += {0x60, 0x82, 0x56};             // 7f PUSH1 0x82; 81 JUMP
+    c += {0x5b, 0x00};                   // 82 JUMPDEST (@end), 83 STOP
     return c;
 }
 
@@ -1606,12 +1603,12 @@ Bytes log_branch_runtime(const evmc::bytes32& known) {
 //!   (not equal) PUSH1 1 POP STOP          (three gas more than)
 //!   @same: JUMPDEST STOP
 Bytes gas_branch_runtime(const evmc::bytes32& known) {
-    Bytes c{0x60, 0x00, 0x40};           // PUSH1 0; BLOCKHASH
+    Bytes c{0x60, 0x00, 0x40};           // 00 PUSH1 0; 02 BLOCKHASH
     c += push32_bytes(known);            // 03..23
-    c += {0x14};                         // EQ at 24
-    c += {0x60, 0x52, 0x57};             // PUSH1 0x52; JUMPI
-    c += {0x60, 0x01, 0x50, 0x00};       // the pipeline's path: PUSH1 1; POP; STOP
-    c += {0x5b, 0x00};                   // @same at 0x52
+    c += {0x14};                         // 24 EQ
+    c += {0x60, 0x2c, 0x57};             // 25 PUSH1 0x2c; 27 JUMPI
+    c += {0x60, 0x01, 0x50, 0x00};       // 28 the pipeline's path: PUSH1 1; POP; STOP
+    c += {0x5b, 0x00};                   // 2c JUMPDEST (@same), 2d STOP
     return c;
 }
 
