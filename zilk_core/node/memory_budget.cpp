@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // memory_budget.hpp is the design and the rule; this file is the readers
-// (meminfo, the cgroup limit, this process's RSS, the memory PSI) and the
+// (meminfo, the cgroup limit, the process's RssAnon, the memory PSI) and the
 // rate-limited cache the catch-up reads through.
 
 #include "memory_budget.hpp"
