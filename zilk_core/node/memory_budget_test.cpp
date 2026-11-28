@@ -216,8 +216,10 @@ TEST_CASE("auto memory budget: one hot PSI sample moves nothing -- two walk the 
            "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n");
     MemoryBudget mb{fs.root.string()};
     mb.set_period_for_test(std::chrono::milliseconds{50});
+    // The static rule on this machine is ~40.6 GiB, above the 32 GiB
+    // ceiling: the budget is the ceiling, and the walk below halves FROM it.
     const size_t quiet_budget = mb.bytes();
-    CHECK(quiet_budget == (197301880ull * 1024) / 4 - (3000000ull * 1024) - kAutoMemReserve);
+    CHECK(quiet_budget == kAutoMemMax);
     // One hot sample: nothing moves (the raw rule would have floored here).
     fs.put("proc/pressure/memory",
            "some avg10=1.50 avg60=0.10 avg300=0.00 total=2\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n");
