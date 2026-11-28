@@ -1569,31 +1569,39 @@ namespace {
 const evmc::bytes32 kKnownHash{0x01};  // the builder's hash of block 0, which the store has no header of
 
 //! A branch whose two paths LOG0 the same size and pay the same gas: the receipts root differs, the gas
-//! does not -- the deferred checks' verdict, which the insert_block error never sees.
+//! does not -- the deferred checks' verdict, which the insert_block error never sees. The two paths must
+//! execute the same number of every priced instruction: LOG0 pops its offset from the top of the stack
+//! (size first, then offset), and the JUMPDEST at a taken JUMPI's target is paid only by the path that
+//! takes it, so the fall-through carries one of its own to even the count.
 //!   PUSH1 0 BLOCKHASH PUSH32 k EQ PUSH1 @same JUMPI
-//!   (not equal) PUSH32 0 MSTORE LOG0 JUMP @end
-//!   @same: PUSH32 k MSTORE LOG0 JUMP @end
-//!   @end: STOP
+//!   (not equal) JUMPDEST PUSH32 0 MSTORE LOG0 JUMP @mid
+//!   @same: JUMPDEST PUSH32 k MSTORE LOG0 JUMP @mid
+//!   @mid: JUMPDEST JUMP @end
+//!   @end: JUMPDEST STOP
 Bytes log_branch_runtime(const evmc::bytes32& known) {
-    Bytes c{0x60, 0x00, 0x40};           // PUSH1 0; BLOCKHASH
+    Bytes c{0x60, 0x00, 0x40};           // 00 PUSH1 0; 02 BLOCKHASH
     c += push32_bytes(known);            // 03..23
-    c += {0x14};                         // EQ at 24
-    c += {0x60, 0x54, 0x57};             // PUSH1 0x54; JUMPI
-    c += push32_bytes(evmc::bytes32{});  // the pipeline's path: log the zero it saw
-    c += {0x60, 0x00, 0x52};
-    c += {0x60, 0x00, 0x60, 0x20, 0xa0};
-    c += {0x60, 0x81, 0x56};
-    c += {0x5b};                         // @same, at 0x54: log the hash the builder knew
-    c += push32_bytes(known);
-    c += {0x60, 0x00, 0x52};
-    c += {0x60, 0x00, 0x60, 0x20, 0xa0};
-    c += {0x60, 0x81, 0x56};
-    c += {0x5b, 0x00};                   // @end, STOP
+    c += {0x14};                         // 24 EQ
+    c += {0x60, 0x55, 0x57};             // 25 PUSH1 0x55; 27 JUMPI
+    c += {0x5b};                         // 28 JUMPDEST (the equalizer)
+    c += push32_bytes(evmc::bytes32{});  // 29..49 the pipeline's path: log the zero it saw
+    c += {0x60, 0x00, 0x52};             // 4a PUSH1 0; 4c MSTORE
+    c += {0x60, 0x20, 0x60, 0x00, 0xa0};  // 4d size, 4f offset, 51 LOG0
+    c += {0x60, 0x5c, 0x56};             // 52 PUSH1 0x5c; 54 JUMP
+    c += {0x5b};                         // 55 JUMPDEST (@same): log the hash the builder knew
+    c += push32_bytes(known);            // 56..76
+    c += {0x60, 0x00, 0x52};             // 77 MSTORE
+    c += {0x60, 0x20, 0x60, 0x00, 0xa0};  // 7a LOG0
+    c += {0x60, 0x5c, 0x56};             // 7f JUMP
+    c += {0x5b};                         // 82 JUMPDEST (@mid)
+    c += {0x60, 0x87, 0x56};             // 83 PUSH1 0x87; 85 JUMP
+    c += {0x5b, 0x00};                   // 86 JUMPDEST (@end), 87 STOP
     return c;
 }
 
 //! A branch whose paths pay different gas and log nothing: the block's own gas check -- kWrongBlockGas,
-//! the insert_block error -- fires before the deferred checks are posted.
+//! the insert_block error -- fires before the deferred checks are posted. The fall-through pays three
+//! gas the taken path does not (PUSH1 + POP, against the JUMPDEST the taken path lands on).
 //!   PUSH1 0 BLOCKHASH PUSH32 k EQ PUSH1 @same JUMPI
 //!   (not equal) PUSH1 1 POP STOP          (three gas more than)
 //!   @same: JUMPDEST STOP
