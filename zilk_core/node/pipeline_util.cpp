@@ -4,6 +4,9 @@
 #include "pipeline_util.hpp"
 
 #include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <string>
 
 #ifdef __linux__
 #include <sched.h>
@@ -89,6 +92,72 @@ void lower_io_priority() noexcept {
     constexpr int kIoprioClassShift = 13;
     (void)syscall(SYS_ioprio_set, kIoprioWhoProcess, 0, kIoprioClassIdle << kIoprioClassShift);
 #endif
+}
+
+#ifdef __linux__
+namespace {
+
+//! The cgroup directory this process is in, once. cgroup v2's "0::/path"
+//! (the container's root is "/"); on v1, the memory controller's line under
+//! /sys/fs/cgroup/memory. Empty when neither can be made out.
+std::string cgroup_base() {
+    std::ifstream f("/proc/self/cgroup");
+    if (!f) return {};
+    std::string line;
+    std::string v1;
+    while (std::getline(f, line)) {
+        const auto p1 = line.find(':');
+        if (p1 == std::string::npos) continue;
+        const auto p2 = line.find(':', p1 + 1);
+        if (p2 == std::string::npos) continue;
+        if (p1 == 1 && line[0] == '0' && line[p1 + 1] == ':')  // v2 unified: "0::/path"
+            return std::string{"/sys/fs/cgroup"} + line.substr(p2 + 1);
+        if (v1.empty() && line.substr(p1 + 1, p2 - p1 - 1).find("memory") != std::string::npos)
+            v1 = std::string{"/sys/fs/cgroup/memory"} + line.substr(p2 + 1);
+    }
+    return v1;
+}
+
+//! One "key value" pair out of a memory.stat line.
+void stat_field(const std::string& line, const char* key, uint64_t& out) {
+    const size_t klen = std::strlen(key);
+    if (line.size() > klen && line.compare(0, klen, key) == 0 && line[klen] == ' ') {
+        out = std::strtoull(line.c_str() + klen, nullptr, 10);
+    }
+}
+
+}  // namespace
+#endif
+
+CgroupSample read_cgroup_counters() noexcept {
+    CgroupSample s;
+#ifdef __linux__
+    static const std::string base = cgroup_base();  // the process never changes cgroup
+    if (base.empty()) return s;
+    {
+        std::ifstream f(base + "/memory.stat");
+        if (!f) return s;
+        std::string line;
+        while (std::getline(f, line)) {
+            stat_field(line, "workingset_refault_file", s.workingset_refault_file);
+            stat_field(line, "pgsteal", s.pgsteal);
+            stat_field(line, "file", s.file);
+            stat_field(line, "pgmajfault", s.pgmajfault);
+        }
+    }
+    {
+        // "some avg10=0.00 avg60=0.00 avg300=0.00 total=123456": the stall's running
+        // sum is in microseconds. A missing io.pressure (no io controller) leaves 0.
+        std::ifstream f(base + "/io.pressure");
+        std::string line;
+        if (f && std::getline(f, line) && line.compare(0, 5, "some ") == 0) {
+            const auto t = line.find("total=");
+            if (t != std::string::npos) s.io_some_us = std::strtoull(line.c_str() + t + 6, nullptr, 10);
+        }
+    }
+    s.ok = true;
+#endif
+    return s;
 }
 
 }  // namespace zilkworm::host

@@ -440,3 +440,24 @@ done with it.
 | `h` | `[h0,h1,h2,h3]`: reads that took 0, 1, 2, 3-or-more major faults of the reading thread. A 0 is a read that waited without faulting (the page was mapped already, or another thread's read brought it in); 1 is one page; 2-3+ are the leaf plus interior pages, or the storage table's main-tree leaf |
 
 Zero with the flag off: nothing is sampled around any read.
+
+## refault (detail)
+
+Behind `--log-detail` (redesign-r2-io.md §1.7.4). The container's own
+cgroup counters, read once after the reply (the engine API reads
+`/sys/fs/cgroup/<proc/self/cgroup's path>/memory.stat` and `io.pressure`)
+and emitted as the deltas against the previous block's reading. This is
+the eviction and pressure the node's own page-cache use puts on it -- the
+meter the `io_stall` 0/1 classifiers stood in for.
+
+| member | meaning |
+|---|---|
+| `workingset_refault_file` | pages read back that this cgroup had had evicted (the share of the block's reads that were its own cache's doing) |
+| `pgsteal` | pages reclaimed from this cgroup (0 while its `memory.max` is not reached) |
+| `file` | the change in the cgroup's file cache, in pages (signed: a block that writes more than it reads shrinks it) |
+| `pgmajfault` | the cgroup's major faults over the block (all threads', `majflt.total` included) |
+| `io_some_us` | the `some` stall microseconds of `io.pressure` over the block |
+
+Nothing when a file cannot be read (no cgroup, no `io.pressure` leaves
+`io_some_us` 0), and nothing on the first block: no previous reading to
+delta against.

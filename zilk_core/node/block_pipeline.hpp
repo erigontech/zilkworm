@@ -34,6 +34,7 @@
 #include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/txpool.hpp>
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/pipeline_util.hpp>  // CgroupSample (--log-detail §1.7.4)
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/reaper.hpp>
 #include <zilk_core/node/witness_recorder.hpp>
@@ -742,11 +743,21 @@ class BlockPipeline {
     //! --root-writes-only after-reply figures of the block before this one.
     void read_commit_phases(Outcome::Micros& us) const noexcept;
 
+    //! --log-detail (redesign-r2-io.md §1.7.4): one reading of the container's own cgroup
+    //! counters (the engine API calls it after the reply), as the deltas against the
+    //! previous block's. valid is false when the files cannot be read and on the first
+    //! block (no previous reading to delta against).
+    Outcome::Refault take_refault();
+
     void pool_loop_();
     TxPool* pool_{nullptr};
     std::thread pool_thread_;
     std::mutex pool_mu_;
     std::condition_variable pool_cv_;
+    //! --log-detail (§1.7.4): the previous reading of the container's own cgroup
+    //! counters, against which take_refault() makes the deltas.
+    CgroupSample cg_prev_{};
+    bool cg_have_{false};
     bool pool_kick_{false};
     std::atomic<bool> stop_{false};
     std::atomic<bool> executing_{false};

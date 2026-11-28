@@ -259,6 +259,16 @@ struct Outcome {
     struct ColdMissFig {
         ColdMiss acc, slot, code, node;
     } coldmiss;
+    //! --log-detail (redesign-r2-io.md §1.7.4): the container's own cgroup counters,
+    //! read after the reply, as deltas against the previous block's reading: the
+    //! working-set refaults, the pages reclaimed from this cgroup, the change in its
+    //! file cache, its major faults, and the "some" I/O stall microseconds of
+    //! io.pressure. Nothing when the files cannot be read, and nothing on the first
+    //! block (no previous reading). Glossary: docs/host-exec/valid-line.md.
+    struct Refault {
+        bool valid{false};
+        int64_t workingset_refault_file{0}, pgsteal{0}, file{0}, pgmajfault{0}, io_some_us{0};
+    } refault;
     size_t prewarm_keys{0};  //!< trie paths the speculative pass produced
     //! Speculated transactions not yet run when the serial execution was
     //! released (0 = it waited for all of them).

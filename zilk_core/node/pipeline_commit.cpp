@@ -101,6 +101,31 @@ void BlockPipeline::read_commit_phases(Outcome::Micros& us) const noexcept {
     us.rwo_ws_unlink = last_rwo_.ws_unlink.load(std::memory_order_relaxed);
 }
 
+// --log-detail (redesign-r2-io.md §1.7.4): the container's own cgroup counters, read
+// after the reply (the engine API calls this), as the deltas against the previous
+// block's reading. valid is false when the files cannot be read, and on the first
+// block: there is no previous reading to delta against.
+BlockPipeline::Outcome::Refault BlockPipeline::take_refault() {
+    Outcome::Refault r;
+    const CgroupSample s = read_cgroup_counters();
+    if (!s.ok) return r;
+    if (cg_have_) {
+        r.valid = true;
+        r.workingset_refault_file = static_cast<int64_t>(s.workingset_refault_file) -
+                                    static_cast<int64_t>(cg_prev_.workingset_refault_file);
+        r.pgsteal =
+            static_cast<int64_t>(s.pgsteal) - static_cast<int64_t>(cg_prev_.pgsteal);
+        r.file = static_cast<int64_t>(s.file) - static_cast<int64_t>(cg_prev_.file);
+        r.pgmajfault =
+            static_cast<int64_t>(s.pgmajfault) - static_cast<int64_t>(cg_prev_.pgmajfault);
+        r.io_some_us =
+            static_cast<int64_t>(s.io_some_us) - static_cast<int64_t>(cg_prev_.io_some_us);
+    }
+    cg_prev_ = s;
+    cg_have_ = true;
+    return r;
+}
+
 void BlockPipeline::build_deferred_witness(BlockWriteSet& ws, uint64_t number, const Bytes& block_rlp,
                                            const std::vector<BlockHeader>& ancestors, bool& staged, bool& dump_due) {
     const auto t0 = std::chrono::steady_clock::now();

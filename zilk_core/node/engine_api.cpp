@@ -620,6 +620,20 @@ std::string coldmiss_json(const BlockPipeline::Outcome& out) {
            ",\"code\":" + table(out.coldmiss.code) + ",\"node\":" + table(out.coldmiss.node) + "}";
 }
 
+std::string refault_json(const BlockPipeline::Outcome& out) {
+    // --log-detail (redesign-r2-io.md §1.7.4): the container's own cgroup deltas over
+    // this block: working-set refaults, pages reclaimed from the cgroup, the change in
+    // its file cache, its major faults, and the io.pressure "some" stall microseconds.
+    // This replaces the io_stall 0/1 classifiers with a real meter. Glossary:
+    // docs/host-exec/valid-line.md.
+    const auto& r = out.refault;
+    return ",\"refault\":{\"workingset_refault_file\":" + std::to_string(r.workingset_refault_file) +
+           ",\"pgsteal\":" + std::to_string(r.pgsteal) +
+           ",\"file\":" + std::to_string(r.file) +
+           ",\"pgmajfault\":" + std::to_string(r.pgmajfault) +
+           ",\"io_some_us\":" + std::to_string(r.io_some_us) + "}";
+}
+
 namespace {
 
     //! The RLP length of the full block -- header, transactions, ommers,
@@ -2049,6 +2063,10 @@ std::string EngineApi::handle(std::string_view body) {
             }
             auto out = pipe_.execute(std::move(*blk), front.active() ? &front : nullptr, pipe_.batch_never_commit(),
                                      &pool_stamped);
+            // --log-detail (§1.7.4): the container's own cgroup counters, read after the
+            // block's work (the reply prints them): the deltas over this block. Nothing is
+            // read with the flag off.
+            if (pipe_.config().log_detail) out.refault = pipe_.take_refault();
             note_reads(out);
             switch (out.status) {
                 case BlockPipeline::Outcome::Status::kValid: {
@@ -2303,7 +2321,11 @@ std::string EngineApi::handle(std::string_view body) {
                                 // --log-detail (glossary: docs/host-exec/valid-line.md).
                                 (detail ? tclass_json(out) : std::string{}) +
                                 (detail ? race_tx_json(out) : std::string{}) +
-                                (detail ? coldmiss_json(out) : std::string{}) + "}}");
+                                (detail ? coldmiss_json(out) : std::string{}) +
+                                // "refault": the container's own cgroup deltas over this block,
+                                // behind --log-detail and only when its files can be read
+                                // (glossary: docs/host-exec/valid-line.md).
+                                (detail && out.refault.valid ? refault_json(out) : std::string{}) + "}}");
                     return rpc_ok(id, payload_status("VALID", claimed));
                 }
                 case BlockPipeline::Outcome::Status::kInvalid:
