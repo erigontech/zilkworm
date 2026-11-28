@@ -659,7 +659,7 @@ namespace {
 
 }  // namespace
 
-bool run_account_fold(DirectState& state, NodeSink* sink, const ParallelFolds& cfg, const mpt::GridMPT<true>& trie,
+bool run_account_fold(DirectState& state, NodeSink* sink, const ParallelFolds& cfg, mpt::GridMPT<true>& trie,
                       const evmc::bytes32& prev_root, const evmc::bytes32* expected_root,
                       std::span<const mpt::TrieNodeFlat> updates, FoldStats& stats, AccountFoldOut& out) {
     stats.acct_updates = static_cast<uint32_t>(std::min<size_t>(updates.size(), UINT32_MAX));
@@ -675,8 +675,10 @@ bool run_account_fold(DirectState& state, NodeSink* sink, const ParallelFolds& c
         (sink != nullptr && sink->fork() == nullptr)) {
         return why(AccountFoldWhy::kNoWorkers);
     }
-    // The root: a branch of two children or more with no value of its own, which the construction of `trie`
-    // unfolded (a root that is missing or malformed made it fail, and a leaf or an extension is not a branch).
+    // The root: a branch of two children or more with no value of its own, which reading it unfolds (a root that
+    // is missing or malformed makes `trie` fail, and a leaf or an extension is not a branch). zilkworm's GridMPT
+    // reads it at its first walk, which has not run yet: read it now, as the constructor once did.
+    trie.read_root();
     const auto root = trie.root_view();
     if (trie.failed() || !root.present || !root.branch || root.has_value || std::popcount(root.mask) < 2) {
         return why(AccountFoldWhy::kRoot);
@@ -732,11 +734,9 @@ bool run_account_fold(DirectState& state, NodeSink* sink, const ParallelFolds& c
     const auto t_merge = clock::now();
     // The root: the pre-state's, each part's slot put in it.
     auto fin = root;
-    bool modified = false;
     for (const auto& p : run.parts) {
         fin.len[p.slot] = p.len;
         fin.ref[p.slot] = p.ref;
-        modified = modified || p.modified;
     }
     ::zilkworm::BranchNode b;
     b.child_ptr.fill(nullptr);
@@ -761,12 +761,10 @@ bool run_account_fold(DirectState& state, NodeSink* sink, const ParallelFolds& c
         for (auto it = run.parts.rbegin(); it != run.parts.rend(); ++it) {
             if (it->sink) it->sink->write_child_rows(*sink);
         }
-        // fold_line(0) writes the root when a fold changed it, and the closing encode writes it again (the
-        // sink keeps the one row); a root of under 32 bytes has no row at all.
+        // The closing encode writes the root, changed or not (zilkworm's fold_line leaves the root to
+        // calc_root_impl, so it is written once); a root of under 32 bytes has no row at all.
         if (encoded.size() >= 32) {
-            for (int k = modified ? 2 : 1; k > 0; --k) {
-                sink->put(evmc::bytes32{}, std::span<const uint8_t>{}, out.root, ByteView{encoded.data(), encoded.size()});
-            }
+            sink->put(evmc::bytes32{}, std::span<const uint8_t>{}, out.root, ByteView{encoded.data(), encoded.size()});
         }
     }
     for (auto& p : run.parts) p.sink.reset();

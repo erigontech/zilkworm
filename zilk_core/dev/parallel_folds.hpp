@@ -235,9 +235,8 @@ struct AccountFoldOut {
 //!     the run (a part: before it ends); folding the child of the root, which writes its row and unlinks the ref it
 //!     replaced, happens in the closing loop, last run first (a part: its own closing loop, the same row). So the
 //!     serial order is: the runs' rows below the child, run after run; then the children of the root, last run
-//!     first; then the root, written once if no run changed anything and twice if one did (the fold of the root
-//!     and the closing encode). PartSink holds each part's rows of the children of the root apart, and the merge
-//!     writes them in that order.
+//!     first; then the root, written once by the closing encode (zilkworm's fold_line leaves the root to it).
+//!     PartSink holds each part's rows of the children of the root apart, and the merge writes them in that order.
 //!  3. The root. What the serial walk does with the root is to set the slot of each run's child to the ref that
 //!     fold gave it, in the closing loop, and then to fold the root: nothing else changes it -- UNLESS a branch
 //!     loses children, because then a fold takes a different shape (a branch with one child left becomes an
@@ -261,8 +260,10 @@ struct AccountFoldOut {
 //!     be answered INVALID) or a split that gave a wrong root for a good one does not, and then the parts are
 //!     dropped like an unclean one's and the serial fold runs against the real state and sink. So the verdict on
 //!     a block is never that of the split alone, and the pipeline needs no second run of the block for it.
+//! `trie` reads its root here if it has not yet (zilkworm reads it lazily, at a walk's start): the split inspects
+//! the root line (GridMPT::root_view()) before any walk.
 bool run_account_fold(::zilkworm::DirectState& state, ::zilkworm::NodeSink* sink, const ParallelFolds& cfg,
-                      const ::zilkworm::GridMPT<true>& trie, const evmc::bytes32& prev_root,
+                      ::zilkworm::GridMPT<true>& trie, const evmc::bytes32& prev_root,
                       const evmc::bytes32* expected_root, std::span<const ::zilkworm::TrieNodeFlat> updates,
                       FoldStats& stats, AccountFoldOut& out);
 

@@ -681,7 +681,6 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     // header names; the serial fold otherwise, as ever, so that a block whose root is not its own is decided by it.
     // `acc_trie` has read the root either way, and the parts' own counters are added below beside its.
     AccountFoldOut on_workers;
-    if (parallel_ != nullptr && parallel_->account_fold) acc_trie.read_root();  // root_view() needs the root line
     const bool split = parallel_ != nullptr && parallel_->account_fold &&
                        run_account_fold(direct_state, node_sink_, *parallel_, acc_trie, prev_root, &header.state_root,
                                         {acc_updates.data(), acc_updates.size()}, out.folds, on_workers);
