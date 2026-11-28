@@ -370,3 +370,30 @@ brought in with it.
 | `serial` / `prefetch` / `fold` / `witness` | those stretches' |
 | `engine` | the engine thread's own, over all of execute(): the part of `total` that stalls the serial pass and the fold directly, not a worker |
 | `rest` | outside the five stretches: setup, ancestors, senders, the write set and the tail |
+## tclass (detail)
+
+Behind `--log-detail` (redesign-r2-io.md §1.7.1). Each thread class's own
+major page faults and its off-CPU time over the block: wall minus
+`CLOCK_THREAD_CPUTIME_ID`, so the share of the class's wall the class's
+threads spent not running. The classes run beside each other, so their
+sums are not parts of a whole; a class's own figures are. Where `majflt`
+samples the whole process at stage boundaries and so cannot say whose
+faults a stretch holds, `tclass` says it: one `getrusage(RUSAGE_THREAD)`
+and one clock pair per task boundary, summed into per-class atomics.
+Nothing is sampled with the flag off.
+
+A task is one unit of the class's work: a transaction run (first run and
+race), a re-speculation capture run, one warming chunk (up to 16 paths),
+one fold task. The engine class is the engine thread's whole execute().
+
+| member | meaning |
+|---|---|
+| `spec_mf` / `spec_off` | the first-run workers' own faults / off-CPU microseconds: the transaction runs that began before the serial pass was released |
+| `respec_mf` / `respec_off` | the re-speculation's threads', over their capture runs (round two and three) |
+| `race_mf` / `race_off` | the workers' transaction runs begun after the serial pass was released -- the executions that run beside the pass, the ones its waits wait for |
+| `warm_mf` / `warm_off` | the warming's, over the chunks the workers drain (the shared queue's) |
+| `fold_mf` / `fold_off` | the fold's workers' (the parallel folds' and the account fold's tasks) |
+| `engine_off` | the engine thread's own off-CPU time over all of execute(); its faults are `majflt.engine` |
+
+`_mf` counts faults, `_off` is microseconds. A fallback's figures are the
+re-run's own (no captures, no race), as `reuse_used`'s are not.

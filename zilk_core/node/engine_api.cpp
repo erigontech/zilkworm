@@ -565,6 +565,28 @@ std::string io_stall_json(const BlockPipeline::Outcome& out) {
     return j;
 }
 
+std::string tclass_json(const BlockPipeline::Outcome& out) {
+    // --log-detail (redesign-r2-io.md §1.7.1): each thread class's own major page faults
+    // and its off-CPU time (wall minus CLOCK_THREAD_CPUTIME_ID), per block, one sample
+    // pair per task boundary, summed into per-class atomics. The classes: the executing
+    // workers' first run ("spec"), the re-speculation ("respec"), the race (worker runs
+    // begun beside the serial pass), the warming, the fold's workers, and the engine
+    // thread -- its faults are majflt.engine (above), its off-CPU here. "_mf" counts
+    // faults, "_off" is microseconds. Glossary: docs/host-exec/valid-line.md.
+    std::string j = ",\"tclass\":{\"spec_mf\":" + std::to_string(out.attrib.spec_mf) +
+                    ",\"spec_off\":" + std::to_string(out.attrib.spec_off_us) +
+                    ",\"respec_mf\":" + std::to_string(out.attrib.respec_mf) +
+                    ",\"respec_off\":" + std::to_string(out.attrib.respec_off_us) +
+                    ",\"race_mf\":" + std::to_string(out.attrib.race_mf) +
+                    ",\"race_off\":" + std::to_string(out.attrib.race_off_us) +
+                    ",\"warm_mf\":" + std::to_string(out.attrib.warm_mf) +
+                    ",\"warm_off\":" + std::to_string(out.attrib.warm_off_us) +
+                    ",\"fold_mf\":" + std::to_string(out.attrib.fold_mf) +
+                    ",\"fold_off\":" + std::to_string(out.attrib.fold_off_us) +
+                    ",\"engine_off\":" + std::to_string(out.attrib.engine_off_us) + "}";
+    return j;
+}
+
 namespace {
 
     //! The RLP length of the full block -- header, transactions, ommers,
@@ -2237,7 +2259,10 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"fold\":" + std::to_string(out.majflt.fold) +
                                 ",\"witness\":" + std::to_string(out.majflt.witness) +
                                 ",\"rest\":" + std::to_string(out.majflt.rest()) +
-                                ",\"engine\":" + std::to_string(out.majflt.engine) + "}}");
+                                ",\"engine\":" + std::to_string(out.majflt.engine) + "}" +
+                                // "tclass": each thread class's own faults and off-CPU time,
+                                // behind --log-detail (glossary: docs/host-exec/valid-line.md).
+                                (detail ? tclass_json(out) : std::string{}) + "}}");
                     return rpc_ok(id, payload_status("VALID", claimed));
                 }
                 case BlockPipeline::Outcome::Status::kInvalid:

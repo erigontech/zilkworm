@@ -17,6 +17,7 @@
 #include <span>
 #include <utility>
 
+#include <zilk_core/core/execution/task_meter.hpp>  // TaskMeter (--log-detail §1.7.1)
 #include <zilk_core/dev/parallel_folds.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/host_db.hpp>
@@ -101,15 +102,25 @@ class PoolFoldBackend final : public ::zilkworm::HostBackend {
 //! PoolFoldBackend over `cache`, noting nodes into `recorder` (the one the block's
 //! DirectState was attached to). `on_overlay` says the block executes on the batched
 //! catch-up's overlay (its own snapshot captured it): the workers read the same view.
+//! `klass` (--log-detail §1.7.1): the class each fold task's own faults and off-CPU
+//! time are summed into, one sample pair per task; null with the flag off.
 //! Everything it refers to must outlive the check.
 inline ::silkworm::cmd::state_transition::ParallelFolds make_parallel_folds(
     ThreadPool& pool, const HostDb& db, const prefetch::NodeCache& cache, ::zilkworm::WitnessSink& recorder,
-    unsigned threads, std::atomic<size_t>& cache_hits, std::atomic<size_t>& cache_misses, bool on_overlay = false) {
+    unsigned threads, std::atomic<size_t>& cache_hits, std::atomic<size_t>& cache_misses, bool on_overlay = false,
+    ClassMeter* klass = nullptr) {
     ::silkworm::cmd::state_transition::ParallelFolds pf;
     pf.threads = std::min(threads, pool.size());
     // The caller does not run a task itself: it holds an mdbx read transaction, and a
     // thread can hold only one (ThreadPool::parallel_for).
-    pf.run = [&pool](unsigned n, const std::function<void(unsigned)>& fn) { pool.parallel_for(n, fn); };
+    pf.run = [&pool, klass](unsigned n, const std::function<void(unsigned)>& fn) {
+        pool.parallel_for(n, [&](unsigned t) {
+            // --log-detail: one task of the fold's class, one sample pair; nothing sampled
+            // without a class.
+            const TaskMeter tm{klass};
+            fn(t);
+        });
+    };
     pf.open_backend = [&db, &cache, &cache_hits, &cache_misses, on_overlay] {
         return PoolFoldBackend::open(db, cache, cache_hits, cache_misses, on_overlay);
     };

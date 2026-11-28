@@ -217,6 +217,21 @@ struct Outcome {
             return int64_t{total} - (int64_t{spec} + serial + prefetch + fold + witness);
         }
     } majflt;
+    //! --log-detail (redesign-r2-io.md §1.7.1): the same faults and the off-CPU time
+    //! (wall minus CLOCK_THREAD_CPUTIME_ID) of each thread class's own threads, per
+    //! block, one sample pair per task boundary, summed into per-class atomics. The
+    //! classes: the executing workers' first run, the re-speculation and the race
+    //! (worker runs begun beside the serial pass), the warming, the fold's workers,
+    //! and the engine thread (its faults are majflt.engine above). 0 with the flag
+    //! off: nothing is sampled. Glossary: docs/host-exec/valid-line.md.
+    struct Attrib {
+        uint32_t spec_mf{0}, spec_off_us{0};
+        uint32_t respec_mf{0}, respec_off_us{0};
+        uint32_t race_mf{0}, race_off_us{0};
+        uint32_t warm_mf{0}, warm_off_us{0};
+        uint32_t fold_mf{0}, fold_off_us{0};
+        uint32_t engine_off_us{0};
+    } attrib;
     size_t prewarm_keys{0};  //!< trie paths the speculative pass produced
     //! Speculated transactions not yet run when the serial execution was
     //! released (0 = it waited for all of them).

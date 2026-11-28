@@ -53,6 +53,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <zilk_core/core/execution/task_meter.hpp>  // TaskMeter (--log-detail §1.7.1)
 #include <zilk_core/node/prefetch.hpp>
 
 namespace zilkworm::host::prefetch {
@@ -317,10 +318,11 @@ class WarmQueue {
 
     //! Takes and warms until take() says there is nothing more; `warm(job)` returns the positions it read. The paths
     //! of a chunk that a cancel interrupts are dropped. Returns the sum of what `warm` returned. `times` (optional)
-    //! gets the time inside each call. A throw from `warm` leaves the rest of its chunk unwarmed and goes to the
-    //! caller (the place it held is given back).
+    //! gets the time inside each call. `klass` (optional, --log-detail §1.7.1) meters each chunk as one warming task:
+    //! its own faults and off-CPU time, one sample pair per chunk. A throw from `warm` leaves the rest of its chunk
+    //! unwarmed and goes to the caller (the place it held is given back).
     template <class Warm>
-    size_t drain(Warm&& warm, WarmTimes* times = nullptr) {
+    size_t drain(Warm&& warm, WarmTimes* times = nullptr, ClassMeter* klass = nullptr) {
         size_t n = 0;
         std::vector<PathJob> chunk;
         chunk.reserve(kMaxChunk);
@@ -334,6 +336,9 @@ class WarmQueue {
             ~Place() { q.release(held); }
         } place{*this};
         while (take(chunk, &place.held)) {
+            // --log-detail: one chunk, one warming task (its faults and off-CPU time; nothing
+            // sampled when the caller gave no class).
+            const TaskMeter tm{klass};
             for (const PathJob& j : chunk) {
                 if (cancelled()) return n;
                 const auto t0 = WarmTimes::clock::now();
