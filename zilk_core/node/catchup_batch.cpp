@@ -772,9 +772,17 @@ bool CatchupBatch::commit_pending_() {
         phases.sync_us = w->sync_us();
         phases.sync_fails = w->sync_fails();
         if (batch_trace()) {
+            // bytes_ moves under mu_ (appends add, the drain subtracts); the
+            // trace reads it under the lock like every other reader.
+            size_t tr_bytes = 0, tr_pending = 0;
+            {
+                std::lock_guard lk{mu_};
+                tr_bytes = bytes_;
+                tr_pending = pending_.size();
+            }
             d_.log("cl-catchup-commit trace: chunk " + num(chunk.front().number) + ".." + num(chunk.back().number) +
-                   " ms " + num(static_cast<uint64_t>(ms)) + " bytes " + num(bytes_) + " pending " +
-                   num(pending_bytes()));
+                   " ms " + num(static_cast<uint64_t>(ms)) + " bytes " + num(tr_bytes) + " pending " +
+                   num(tr_pending));
         }
         if (d_.on_landed) d_.on_landed(landed_now, ms, phases);
         chunk.clear();  // the write sets free on this thread, not the engine's
