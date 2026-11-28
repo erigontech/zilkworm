@@ -895,7 +895,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front) {
         // Per-transaction captures of the speculative pass, for the serial
         // pass to validate (shadow) or apply.
         auto& reuse_table = held->reuse_table;
-        if (cfg_.reuse_mode != 0 && !no_reuse_once_ && speculate) {
+        // Not on Amsterdam: zilkworm's ExecutionProcessor::execute_transaction does that fork's per-transaction
+        // bookkeeping (the EIP-8037 gas dimensions, the EIP-7928 access list's records and index), which an applied
+        // capture would skip. The speculative pass still warms; the serial pass executes every transaction.
+        const bool reuse_fork_ok =
+            cfg_.chain->revision(block.header.number, block.header.timestamp) < EVMC_AMSTERDAM;
+        if (cfg_.reuse_mode != 0 && !no_reuse_once_ && speculate && reuse_fork_ok) {
             reuse_table.emplace(block.transactions.size(), cfg_.reuse_mode == 2 ? silkworm::ReuseTable::Mode::kApply
                                                                                 : silkworm::ReuseTable::Mode::kShadow);
         }
