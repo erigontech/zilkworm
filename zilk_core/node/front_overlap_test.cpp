@@ -1136,7 +1136,7 @@ TEST_CASE("front-overlap: the single-pass parse answers what the DOM parse answe
     cases.emplace_back("V3 shape, hashes 33 bytes",
                        req(1, "engine_newPayloadV3", json::array({wrong, json::array({"0x" + std::string(66, 'a')}), kPbbrHex})));
     // Versions this chain's payload does not ride: -38005 by the fork, before
-    // the payload is read (V5 is not implemented at all).
+    // the payload is read.
     cases.emplace_back("V1 method", req(1, "engine_newPayloadV1", json::array({p})));
     cases.emplace_back("V2 method", req(1, "engine_newPayloadV2", json::array({p})));
     cases.emplace_back("V5 method", req(1, "engine_newPayloadV5", json::array({p})));

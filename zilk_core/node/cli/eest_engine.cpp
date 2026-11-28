@@ -340,9 +340,20 @@ std::optional<silkworm::BlockHeader> parse_genesis_header(const json& g) {
     if (g.contains("requestsHash")) h.requests_hash = hex_hash(g["requestsHash"].get<std::string>());
     // Amsterdam (EIP-7928/7843): the genesis header carries both fields; a
     // genesis without them is a pre-Amsterdam header and its hash check says so.
+    // slotNumber rides fixtures both ways: a number (a generator that maps the
+    // CL's Uint64 straight to JSON writes one) and the hex string the EEST
+    // header schema names. hex_u64 takes only the 0x form, so a number goes
+    // through its own value.
     if (g.contains("blockAccessListHash"))
         h.block_access_list_hash = hex_hash(g["blockAccessListHash"].get<std::string>());
-    if (g.contains("slotNumber")) h.slot_number = hex_u64(g["slotNumber"].get<std::string>());
+    if (g.contains("slotNumber")) {
+        const auto& sn = g["slotNumber"];
+        if (sn.is_number()) {
+            h.slot_number = sn.get<uint64_t>();
+        } else {
+            h.slot_number = hex_u64(sn.get<std::string>());
+        }
+    }
     return h;
 }
 
