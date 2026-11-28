@@ -254,6 +254,9 @@ class DirectState : public BlockState {
     FlatHashMap<evmc::bytes32, BlockHeader> headers_;
     // Set once a block has asked for the hash of an ancestor its headers do not lead to, see get_block_hash().
     mutable bool ancestor_missing_{false};
+    // The number of the last block whose hash a legal BLOCKHASH read missed (0 none): the miss the
+    // pipeline names in its blockhash_window_miss line.
+    mutable BlockNum ancestor_missing_number_{0};
     // get_block_hash()'s walk so far, for the header of number ancestors_number_ and parent hash
     // ancestors_[0]: ancestors_[d] is the hash of block number - 1 - d. ancestors_end_ is set once the
     // headers held do not lead past the last. insert_header() drops it.
@@ -387,6 +390,9 @@ class DirectState : public BlockState {
     /// `header` back to block n + 1.
     evmc::bytes32 get_block_hash(const BlockHeader& header, BlockNum n) const noexcept;
     bool ancestor_missing() const noexcept { return ancestor_missing_; }
+    /// The number of the last block whose hash a legal BLOCKHASH read missed (0 none): what the
+    /// pipeline's blockhash_window_miss line names, beside the block it executes.
+    BlockNum ancestor_missing_number() const noexcept { return ancestor_missing_number_; }
     /// get_block_hash() also requires the header of block n itself, as stateless validation derives
     /// BLOCKHASH from the witness headers; a missing one sets ancestor_missing().
     void require_block_hash_headers(bool on) noexcept { require_block_hash_headers_ = on; }
@@ -396,6 +402,7 @@ class DirectState : public BlockState {
     void reset_witness_incomplete() noexcept {
         witness_incomplete_ = false;
         ancestor_missing_ = false;
+        ancestor_missing_number_ = 0;
     }
     [[gnu::always_inline]] inline bool has_storage(const evmc::address& addr) const noexcept {
         // Materializing, and overlay-aware: a detached account must not report

@@ -430,6 +430,7 @@ DirectState::DirectState(DirectState&& other) noexcept
     created_block_hashes_ = std::move(other.created_block_hashes_);
 #endif
     ancestor_missing_ = other.ancestor_missing_;
+    ancestor_missing_number_ = other.ancestor_missing_number_;
     ancestors_ = std::move(other.ancestors_);
     ancestors_number_ = other.ancestors_number_;
     ancestors_end_ = other.ancestors_end_;
@@ -1682,7 +1683,10 @@ evmc::bytes32 DirectState::get_block_hash(const BlockHeader& header, BlockNum n)
         // legal range must be answered with the real hash, and what the caller would compute from ours is a
         // state root that cannot match the header's. So the flag goes up, like the header walk's miss below
         // does, and the caller decides what missing data is worth: the block was never ours to answer.
-        if (header.number - 1 - n <= 255) ancestor_missing_ = true;
+        if (header.number - 1 - n <= 255) {
+            ancestor_missing_ = true;
+            ancestor_missing_number_ = n;
+        }
         return {};
     }
 #endif
@@ -1701,6 +1705,7 @@ evmc::bytes32 DirectState::get_block_hash(const BlockHeader& header, BlockNum n)
         if (it == headers_.end()) [[unlikely]] {
             ancestors_end_ = true;
             ancestor_missing_ = true;
+            ancestor_missing_number_ = n;
             return {};
         }
         ancestors_.push_back(it->second.parent_hash);
@@ -1708,6 +1713,7 @@ evmc::bytes32 DirectState::get_block_hash(const BlockHeader& header, BlockNum n)
     const evmc::bytes32& hash = ancestors_[static_cast<size_t>(depth)];
     if (require_block_hash_headers_ && !headers_.contains(hash)) [[unlikely]] {
         ancestor_missing_ = true;
+        ancestor_missing_number_ = n;
         return {};
     }
     return hash;

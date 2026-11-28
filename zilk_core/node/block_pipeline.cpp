@@ -1418,6 +1418,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 // right after a snapshot import): the execution ran on zero where the builder had the real
                 // hash, so a receipt, a gas or a root it disagrees on is ours, not the block's. The same
                 // answer the root check's failure gives below; the re-runs above have had their say.
+                sys_println(std::string{"{\"blockhash_window_miss\":{\"block\":"} +
+                            std::to_string(block.header.number) +
+                            ",\"asked\":" + std::to_string(state.ancestor_missing_number()) + "}}");
                 out.status = Outcome::Status::kInternalError;
                 out.internal = Error::kWitnessIncomplete;
                 return out;  // the write txn rolls back on destruction
@@ -1720,6 +1723,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 return out;
             }
             if (state.ancestor_missing()) {
+                sys_println(std::string{"{\"blockhash_window_miss\":{\"block\":"} +
+                            std::to_string(block.header.number) +
+                            ",\"asked\":" + std::to_string(state.ancestor_missing_number()) + "}}");
                 out.status = Outcome::Status::kInternalError;
                 out.internal = Error::kWitnessIncomplete;
                 return out;  // the write txn rolls back on destruction
@@ -1884,6 +1890,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 // the block's: INVALID would tell the consensus layer a good block is bad. (The window and
                 // the header walk flag the miss alike; a zero the spec itself asks for -- a number older
                 // than 256 blocks -- flags nothing, and a root that matches is a VALID block all the same.)
+                // Named, so the cause is not just the root_mismatch dump's numbers: the mismatch is the
+                // window's, and the dump above (a --mismatch-dir run's) shows the block's shape besides.
+                sys_println(std::string{"{\"blockhash_window_miss\":{\"block\":"} +
+                            std::to_string(block.header.number) +
+                            ",\"asked\":" + std::to_string(state.ancestor_missing_number()) + "}}");
                 out.status = Outcome::Status::kInternalError;
                 out.internal = Error::kWitnessIncomplete;
             } else {
