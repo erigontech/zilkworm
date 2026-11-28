@@ -35,6 +35,7 @@
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/engine_api.hpp>
 #include <zilk_core/core/types/address.hpp>
+#include <zilk_core/core/common_zz/data_byte_count.hpp>
 #include <zilk_core/core/execution/processor.hpp>
 #include <zilk_core/core/protocol/rule_set.hpp>
 #include <zilk_core/node/bal.hpp>
@@ -992,7 +993,7 @@ silkworm::Transaction create_contract(const Signer& from, uint64_t nonce) {
     tx.max_priority_fee_per_gas = 1'000'000'000;
     tx.max_fee_per_gas = 50'000'000'000ull;
     tx.gas_limit = 100'000;
-    tx.data = contract_init_code();
+    tx.set_data(contract_init_code());  // zilkworm #178: `data` is a view (Transaction::set_data)
     from.sign(tx);
     return tx;
 }
@@ -1006,8 +1007,9 @@ silkworm::Transaction call_contract(const Signer& from, uint64_t nonce, const ev
     tx.max_fee_per_gas = 50'000'000'000ull;
     tx.gas_limit = 60'000;
     tx.to = contract;
-    tx.data = Bytes(32, 0);
-    tx.data[31] = slot;
+    Bytes d(32, 0);
+    d[31] = slot;
+    tx.set_data(std::move(d));
     from.sign(tx);
     return tx;
 }
@@ -1373,6 +1375,9 @@ std::vector<Block> two_contract_chain(uint64_t seed, const char* oracle_tag) {
         mb.transactions = txs;
         auto rs = silkworm::protocol::rule_set_factory(oracle.chain);
         REQUIRE(rs != nullptr);
+        // zilkworm #179: execution reads each transaction's non-zero calldata byte count, which
+        // pre_validate_transaction sets; this runs them without it (unset, every byte costs 4 gas).
+        for (const auto& t : mb.transactions) t.set_data_non_zero_bytes(::zilkworm::count_nonzero_bytes(t.data));
         silkworm::ExecutionProcessor proc{mb, *rs, st, oracle.chain};
         std::vector<uint64_t> gas;
         uint64_t prev = 0;
