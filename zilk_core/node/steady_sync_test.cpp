@@ -313,7 +313,7 @@ TEST_CASE("kill -9 over a 200-block run: the reopened store is consistent, at mo
         const int kill_ms = 150 + static_cast<int>(rng() % 250);
         ::usleep(static_cast<useconds_t>(kill_ms) * 1000);
         const int krc = ::kill(child, SIGKILL);
-        CHECK(krc == 0 || errno == ESRCH);  // ESRCH: it died first -- the checks below still stand
+        CHECK((krc == 0 || errno == ESRCH));  // ESRCH: it died first -- the checks below still stand
         int status = 0;
         ::waitpid(child, &status, 0);
 
