@@ -511,6 +511,75 @@ void show(const char* what, const Totals& t) {
 
 }  // namespace
 
+// The unchanged-root shortcut in grid_mpt.cpp skips the root put only when the fold read the root by its
+// position and the row's fingerprint matched. When the row at the empty path is absent or stale -- a
+// snapshot import's store, a stale §17.9 row -- the fold gets the root from the hash-keyed table, the
+// store holds no root row at that position, and the put it skipped was the only thing that ever repaired
+// the position: the fold must put it.
+TEST_CASE("GridMPT puts an unchanged root it did not read by path", "[node][account-fold]") {
+    Rng rng{5};
+    Leaves pre;
+    for (int i = 0; i < 4; ++i) pre[random_key(rng)] = random_value(rng);
+    const Built built = build(pre);
+    REQUIRE(built.nodes.by_hash.count(std::string{reinterpret_cast<const char*>(built.root.bytes), 32}) == 1);
+
+    // A read-only proof of one key's pre-value: the fold changes nothing.
+    std::list<Bytes> store;
+    std::vector<TrieNodeFlat> ups;
+    {
+        const auto& k = pre.begin()->first;
+        TrieNodeFlat n{k};
+        store.push_back(pre.at(k));
+        n.self_initial_len = 0;
+        n.ext_initial = ByteView{store.back().data(), store.back().size()};
+        ups.push_back(n);
+    }
+
+    // The row at the root's position is the root's, and matched: the shortcut takes, no row is put.
+    {
+        const auto r = fold_block(built, ups, nullptr);
+        REQUIRE_FALSE(r.failed);
+        CHECK(r.root == built.root);
+        CHECK(r.stats.path_hits > 0);
+        CHECK(r.puts.empty());
+    }
+
+    const std::string root_key(32, '\0');  // the account trie's owner, at the empty path
+    // The row is stale (it holds another node): the root comes from the hash table, and the put repairs
+    // the position -- the root, once, at the empty path.
+    {
+        Built stale = built;
+        for (const auto& [k, v] : built.nodes.by_path) {
+            if (k != root_key) {
+                stale.nodes.by_path[root_key] = v;
+                break;
+            }
+        }
+        REQUIRE(stale.nodes.by_path.at(root_key).first.bytes[0] != built.root.bytes[0] ||
+                stale.nodes.by_path.at(root_key).second != built.nodes.by_path.at(root_key).second);
+        const auto r = fold_block(stale, ups, nullptr);
+        REQUIRE_FALSE(r.failed);
+        CHECK(r.root == built.root);
+        CHECK(r.stats.path_hash_bad == 1);
+        CHECK(r.stats.hash_fallbacks == 1);
+        REQUIRE(r.puts.size() == 1);
+        CHECK(r.puts[0].path_len == 0);
+        CHECK(r.puts[0].hash == built.root);
+    }
+    // The row is absent: the same repair.
+    {
+        Built absent = built;
+        absent.nodes.by_path.erase(root_key);
+        const auto r = fold_block(absent, ups, nullptr);
+        REQUIRE_FALSE(r.failed);
+        CHECK(r.root == built.root);
+        CHECK(r.stats.hash_fallbacks == 1);
+        REQUIRE(r.puts.size() == 1);
+        CHECK(r.puts[0].path_len == 0);
+        CHECK(r.puts[0].hash == built.root);
+    }
+}
+
 TEST_CASE("account fold on workers changes nothing: dense tries, every worker count", "[node][account-fold]") {
     Rng rng{11};
     const evmc::bytes32 prefix{};
