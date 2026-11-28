@@ -21,15 +21,16 @@
 //
 //   budget = clamp(total/4 - rss - reserve, min, max)
 //
-// With memory to spare that is deep (a 188 GiB machine with the node at ~30
-// GiB budgets ~15 GiB -- the 1024-block cap binds first, as the owner wanted:
-// "with 120GB to spare it makes plenty of sense to still not write the DB at
-// 1024 blocks"); with memory tight it collapses to the floor and the catch-up
-// lands every ~100 blocks, sparing the page cache. On top of the static rule
-// the budget reacts to real pressure: when the kernel reports tasks stalled on
-// memory (PSI "some avg10" above the threshold), the budget drops to the floor
-// until the pressure passes -- the cheap, kernel-maintained form of "shrink
-// when it hurts", instead of a majflt-rate meter of our own.
+// With memory to spare that is deep (a 188 GiB machine with the node holding
+// ~10 GiB anonymous budgets ~34 GiB -- the 1024-block cap binds first, as the
+// owner wanted: "with 120GB to spare it makes plenty of sense to still not
+// write the DB at 1024 blocks"); with memory tight it collapses to the floor
+// and the catch-up lands every ~100 blocks, sparing the page cache. On top of
+// the static rule the budget reacts to real pressure: when the kernel reports
+// tasks stalled on memory (PSI "some avg10" above the threshold), the budget
+// drops to the floor until the pressure passes -- the cheap,
+// kernel-maintained form of "shrink when it hurts", instead of a majflt-rate
+// meter of our own.
 
 #pragma once
 
