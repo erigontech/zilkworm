@@ -1420,11 +1420,13 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (verify_account_trie && catchup_commit_batch != 1 && !catchup_commit_batch_given) {
         // The cross-check needs the per-block commits it was built against: the
         // auto batch (the node's default, which this run did not ask for)
-        // would refuse it. Demote the default, not the flag, and say so.
+        // would refuse it. Demote the default, not the flag, and say so. The
+        // auto bound goes with it: with per-block commits nothing pends.
         warn("--verify-account-trie with the auto catch-up batch (the node's default) would be refused -- the root it "
              "checks against is the database's, and the batched catch-up's blocks are not in it; the node commits "
              "every block for this run");
         catchup_commit_batch = 1;
+        catchup_commit_mem_auto = false;
     }
     if (catchup_commit_batch != 1 && verify_account_trie) {
         // The cross-check reads the trie root out of the database's meta, which
