@@ -976,6 +976,50 @@ TEST_CASE("cl-catchup-commit batch: the flush thread lands chunks while the catc
     REQUIRE(store_digest(*r.db, /*with_stats=*/false) == store_digest(*ref.db, /*with_stats=*/false));
 }
 
+TEST_CASE("cl-catchup-commit batch: take_error keeps the armed trigger -- a rejected block loses nothing",
+          "[node][catchup][batch][bgflush]") {
+    // Deterministic pin of the take_error fix: the flush is HELD while 8
+    // blocks arm the trigger (pending == the 8-block cap); the next block is
+    // REJECTED, so it runs take_error() at its start and appends nothing --
+    // nothing re-arms the trigger after it. Past the unpause the trigger must
+    // still be set and the 8 blocks must be IN the database. The old
+    // take_error cleared flush_due_ on every take -- the engine reaches the
+    // next block's start before the woken flush thread ever sees the trigger
+    // -- so there nothing ever landed until the run's end, and this test
+    // fails (pending stays 8, the database head stays at genesis).
+    const auto chain = withdrawal_chain(9, 8);
+    REQUIRE(chain.size() == 10);  // numbers 2..11: 8 to batch, then one to reject
+    Rig r{"bgflush-take", 512, false, 0, false, /*catchup_commit_batch=*/8};
+    r.pipe->pause_batch_flush_for_test(true);
+    for (size_t i = 0; i < 8; ++i) {
+        const auto o = r.engine->execute_locked(silkworm::Block{chain[i]}, true);
+        INFO("batched " << chain[i].header.number << " -> " << static_cast<int>(o.status));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.pipe->batch_pending_blocks() == 8);  // the 8th armed the trigger; the flush is held
+    // The rejected block: a state root the block does not produce -- the
+    // pipeline executes it, finds the mismatch, and appends nothing.
+    silkworm::Block wrong{chain[8]};
+    wrong.header.state_root.bytes[0] ^= 0xff;
+    const auto o = r.engine->execute_locked(std::move(wrong), true);
+    INFO("rejected " << chain[8].header.number << " -> " << static_cast<int>(o.status) << " " << o.validation_error);
+    REQUIRE(o.status == BlockPipeline::Outcome::Status::kInvalid);
+    REQUIRE(r.pipe->batch_pending_blocks() == 8);  // still nothing landed: the armed trigger is what lands it
+    r.pipe->pause_batch_flush_for_test(false);
+    // The flush thread wakes with the trigger still set and lands the 8.
+    bool landed = false;
+    for (int i = 0; i < 500 && !landed; ++i) {  // ~5 s, generously
+        if (r.pipe->batch_pending_blocks() == 0) {
+            landed = true;
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+    }
+    REQUIRE(landed);
+    REQUIRE(r.db_head() == 9);  // genesis 1 + the 8 blocks; genesis 1 alone is the old code's answer
+    REQUIRE(r.pipe->flush_batch().has_value());
+}
+
 
 TEST_CASE("cl-catchup-commit batch auto: the bound is the machine's and follows it",
           "[node][catchup][batch][automem]") {
