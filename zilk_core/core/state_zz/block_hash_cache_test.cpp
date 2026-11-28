@@ -168,3 +168,36 @@ TEST_CASE("BLOCKHASH below a short window is missing data, not the spec's zero",
         CHECK(ds.ancestor_missing());
     }
 }
+
+// The legal range's own edge: 256 blocks back is the last BLOCKHASH the spec gives a value for, and the
+// window's miss at that depth is missing data; one deeper is the spec's zero, and flags nothing. The
+// short-window test above asks at 50 and at 299 deep; this one asks at the edge itself.
+TEST_CASE("BLOCKHASH's legal range ends at 255 deep: the edge flags, one past it does not", "[block_hash]") {
+    const auto hash_of = [](uint64_t n) {
+        evmc::bytes32 h{};
+        h.bytes[0] = static_cast<uint8_t>(n & 0xff);
+        h.bytes[1] = static_cast<uint8_t>((n >> 8) & 0xff);
+        return h;
+    };
+    // A window of 390..399 under a head of 400, as a fresh snapshot import's is.
+    std::vector<uint8_t> blob = DirectState::build_blob_from_accounts({}, {}, {});
+    DirectState ds{std::span<uint8_t>{blob}};
+    for (uint64_t n = 390; n <= 399; ++n) ds.insert_block_hash(n, hash_of(n));
+    BlockHeader tip;
+    tip.number = 400;
+    tip.parent_hash = hash_of(399);
+
+    // Depth 255 (block 144): the last number the spec answers, and the window has no header of it.
+    REQUIRE(ds.get_block_hash(tip, 144) == evmc::bytes32{});
+    CHECK(ds.ancestor_missing());
+    CHECK(ds.ancestor_missing_number() == 144);
+    ds.reset_witness_incomplete();
+    // Depth 256 (block 143): the spec's zero, not a miss.
+    REQUIRE(ds.get_block_hash(tip, 143) == evmc::bytes32{});
+    CHECK_FALSE(ds.ancestor_missing());
+    CHECK(ds.ancestor_missing_number() == 0);
+    ds.reset_witness_incomplete();
+    // Depth 254 (block 145), the other side of the edge on the legal range: a miss.
+    REQUIRE(ds.get_block_hash(tip, 145) == evmc::bytes32{});
+    CHECK(ds.ancestor_missing());
+}
