@@ -980,9 +980,13 @@ TEST_CASE("ClFetch carries Amsterdam's payload fields into the rebuild", "[node]
         // that block_hash, and read it back: now hash_ok says the CL's block
         // hash commits to exactly what the rebuild built.
         evmc::bytes32 claimed{};
+        bool pre_ok = false;
         auto first = payload_to_block(json::parse((*head)->engine_json), (*head)->parent_beacon_block_root,
-                                      (*head)->requests_hash, claimed, nullptr, nullptr, nullptr);
+                                      (*head)->requests_hash, claimed, nullptr, nullptr, &pre_ok);
+        // The block_hash here is the arbitrary shape value, so the rebuild
+        // comes back with the verdict riding pre_ok: the block, not a failure.
         REQUIRE(first.has_value());
+        CHECK_FALSE(pre_ok);
         by_id["head"] = beacon_body(first->header.hash(), /*with_fields=*/true);
         const auto head2 = cl.head_payload();
         REQUIRE(head2.has_value());

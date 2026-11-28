@@ -471,7 +471,10 @@ TEST_CASE("engine_newPayloadV5 carries the Amsterdam payload fields", "[node][en
         };
         json p1 = amst_payload();
         json p2 = amst_payload();
-        p2["blockAccessList"] = "0xc1";  // one byte more: a different BAL
+        // "0xc1" alone is a list header that promises one byte and carries
+        // none: not a valid RLP encoding, so it is the malformed-payload
+        // INVALID now (a different BAL, well formed, is "0xc180").
+        p2["blockAccessList"] = "0xc180";  // one item more: a different BAL
         const auto b1 = direct(p1);
         const auto b2 = direct(p2);
         REQUIRE(b1.has_value());
@@ -554,6 +557,58 @@ TEST_CASE("engine_forkchoiceUpdated V1-V3 ignore a third parameter", "[node][eng
               ["code"] == -32602);
     CHECK(f.call("engine_forkchoiceUpdatedV4", json::array({state[0], nullptr, 5}))["error"]["code"] ==
           -32602);
+}
+
+TEST_CASE("a blockAccessList that is not RLP is INVALID with latestValidHash null",
+          "[node][engine]") {
+    const auto& cfg = silkworm::test::kNetworkConfig.at("Amsterdam");
+    Fixture f{cfg};
+    const auto params_of = [](json p) {
+        return json::array({std::move(p), json::array(), kPbbr, json::array()});
+    };
+    // "0x00" is one RLP byte that is not a list. Its blockHash is made
+    // consistent with the header the bytes would build -- the answer must not
+    // depend on the hash verdict, which the structural check precedes.
+    const auto empty_requests_hash = [] {
+        return std::bit_cast<evmc::bytes32>(
+            silkworm::Hash{silkworm::precompile::sha256_run(silkworm::Bytes{}).value()});
+    };
+    {
+        json p = amst_payload();
+        p["blockAccessList"] = "0x00";
+        p["parentHash"] = "0x" + std::string(63, 'a') + "1";  // a parent this empty db has not
+        evmc::bytes32 claimed{};
+        if (auto direct = payload_to_block(p, evmc::bytes32{}, empty_requests_hash(), claimed,
+                                           nullptr, nullptr, nullptr, nullptr)) {
+            p["blockHash"] =
+                "0x" + silkworm::to_hex(silkworm::ByteView{direct->header.hash().bytes, 32});
+        }
+        const auto r = f.call("engine_newPayloadV5", params_of(std::move(p)));
+        REQUIRE(r.contains("result"));
+        CHECK(r["result"]["status"] == "INVALID");
+        CHECK(r["result"]["latestValidHash"].is_null());
+        CHECK(r["result"]["validationError"] == "malformed payload");
+    }
+    // The empty BAL is the empty list 0xc0: well formed, so it is not this
+    // answer -- the request goes on to its own (bogus-hash) verdict.
+    { CHECK(f.call("engine_newPayloadV5", params_of(amst_payload())).contains("result")); }
+    // Trailing bytes after the list are not a valid RLP encoding either.
+    {
+        json p = amst_payload();
+        p["blockAccessList"] = "0xc080";
+        p["parentHash"] = "0x" + std::string(63, 'b') + "2";
+        evmc::bytes32 claimed{};
+        if (auto direct = payload_to_block(p, evmc::bytes32{}, empty_requests_hash(), claimed,
+                                           nullptr, nullptr, nullptr, nullptr)) {
+            p["blockHash"] =
+                "0x" + silkworm::to_hex(silkworm::ByteView{direct->header.hash().bytes, 32});
+        }
+        const auto r = f.call("engine_newPayloadV5", params_of(std::move(p)));
+        REQUIRE(r.contains("result"));
+        CHECK(r["result"]["status"] == "INVALID");
+        CHECK(r["result"]["latestValidHash"].is_null());
+        CHECK(r["result"]["validationError"] == "malformed payload");
+    }
 }
 
 // The capabilities list is the contract with the CL: exactly the methods this

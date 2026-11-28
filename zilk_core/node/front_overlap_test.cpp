@@ -127,7 +127,7 @@ const Bytes kSystemBal = [] {
     std::sort(addrs.begin(), addrs.end(), [](const evmc::address& a, const evmc::address& b) {
         return std::memcmp(a.bytes, b.bytes, sizeof a.bytes) < 0;
     });
-    Bytes out;
+    Bytes entries;
     for (const auto& a : addrs) {
         Bytes body;
         silkworm::rlp::encode(body, silkworm::ByteView{a.bytes, sizeof a.bytes});
@@ -135,9 +135,13 @@ const Bytes kSystemBal = [] {
             // storage_changes, storage_reads, balance, nonce, code: all empty
             silkworm::rlp::encode_header(body, {.list = true, .payload_length = 0});
         }
-        silkworm::rlp::encode_header(out, {.list = true, .payload_length = body.size()});
-        out += body;
+        silkworm::rlp::encode_header(entries, {.list = true, .payload_length = body.size()});
+        entries += body;
     }
+    Bytes out;
+    // the BlockAccessList itself: one list of the AccountChanges
+    silkworm::rlp::encode_header(out, {.list = true, .payload_length = entries.size()});
+    out += entries;
     return out;
 }();
 const evmc::bytes32 kSystemBalHash = std::bit_cast<evmc::bytes32>(
@@ -1636,8 +1640,9 @@ TEST_CASE("a V5 payload is judged by the BAL execution rebuilds", "[node][engine
     // with what execution will confirm: the empty BAL's keccak, a slot number,
     // the empty-requests commitment. `bal_override`, when not the empty-BAL
     // hash, replaces the commitment, so the executed rebuild can never match.
-    auto amst_payload_at_head = [&](Node& n, uint64_t slot, const evmc::bytes32& bal_override) {
-        const silkworm::Block b0 = n.make_block(0, &n.head);
+    auto amst_payload_at_head = [&](Node& n, uint64_t slot, const evmc::bytes32& bal_override,
+                                    const silkworm::BlockHeader* parent) {
+        const silkworm::Block b0 = n.make_block(0, parent);
         silkworm::Block b = b0;
         n.stamp_amsterdam_fields(b.header, slot);
         if (!(bal_override == kSystemBalHash)) {
@@ -1645,7 +1650,8 @@ TEST_CASE("a V5 payload is judged by the BAL execution rebuilds", "[node][engine
         }
         json p = n.payload_of(b);
         p["slotNumber"] = hexq(slot);
-        p["blockAccessList"] = "0xc0";
+        p["blockAccessList"] =
+            "0x" + silkworm::to_hex(silkworm::ByteView{kSystemBal.data(), kSystemBal.size()});
         return p;
     };
 
@@ -1658,13 +1664,23 @@ TEST_CASE("a V5 payload is judged by the BAL execution rebuilds", "[node][engine
     Node sax(false, true, kChainAmsterdam, kSystemContractStubs);
 
     // The VALID V5, and the commitment its blockHash makes.
+    silkworm::Block sealed_valid{};
     {
-        const json p = amst_payload_at_head(off, 1, kSystemBalHash);
+        const json p = amst_payload_at_head(off, 1, kSystemBalHash, &off.head);
         const std::string r = off.call_v5(p);
         INFO("valid v5 said: " << r);
         REQUIRE(json::parse(r)["result"]["status"] == "VALID");
         CHECK(json::parse(r)["result"]["latestValidHash"] == p["blockHash"]);
 
+
+        // The head the VALID payload left: the same construction, sealed the
+        // way the engine received it, so the next block chains onto it.
+        {
+            const silkworm::Block b0 = off.make_block(0, &off.head);
+            silkworm::Block bb = b0;
+            off.stamp_amsterdam_fields(bb.header, 1);
+            sealed_valid = bb;
+        }
         // The other flag modes answer the same bytes for the same request.
         CHECK(on.call_v5(p) == r);
         CHECK(sax.api->handle(v5req(p)) == dom.api->handle(v5req(p)));
@@ -1710,8 +1726,12 @@ TEST_CASE("a V5 payload is judged by the BAL execution rebuilds", "[node][engine
     // valid block -- as its latest valid hash. The blockHash stays consistent
     // with its own header, so this is the BAL verdict and nothing else.
     {
+        // The parent is the head the VALID payload left: a newPayload that
+        // extends the head moves the pipeline's head, so the block whose BAL
+        // execution will not rebuild chains onto it and gets executed.
         const json p = amst_payload_at_head(
-            off, 2, std::bit_cast<evmc::bytes32>(silkworm::keccak256(silkworm::Bytes{0xc1, 0x80})));
+            off, 2, std::bit_cast<evmc::bytes32>(silkworm::keccak256(silkworm::Bytes{0xc1, 0x80})),
+            &sealed_valid.header);
         json q = p;
         q["blockAccessList"] = "0xc180";  // what the header above commits to
         const std::string parent = q["parentHash"].get<std::string>();
@@ -1728,7 +1748,7 @@ TEST_CASE("a V5 payload is judged by the BAL execution rebuilds", "[node][engine
     // A null in either field is not provided: -32602 on both parse paths, byte
     // for byte the same, the structure's answer and nothing else.
     {
-        const json p = amst_payload_at_head(off, 3, kSystemBalHash);
+        const json p = amst_payload_at_head(off, 3, kSystemBalHash, &sealed_valid.header);
         json q = p;
         q["blockAccessList"] = nullptr;
         const std::string r = off.call_v5(q);

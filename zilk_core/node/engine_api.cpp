@@ -98,6 +98,23 @@ namespace {
         return "0x" + silkworm::to_hex(ByteView{h.bytes, 32});
     }
 
+    //! Whether the bytes are exactly one RLP list, with no trailing data: the
+    //! structural RLP check a blockAccessList must pass before its keccak
+    //! commits a header (execution-apis amsterdam.md answers a payload whose
+    //! blockAccessList is not a valid RLP encoding with status INVALID and
+    //! latestValidHash null). The EIP's BlockAccessList is a list of
+    //! AccountChanges, so the empty BAL is the empty list 0xc0 and any
+    //! well-formed BAL opens with a list header spanning the whole input.
+    //! Deeper structure is left to the executed rebuild: its own BAL, hashed,
+    //! is what the header's commitment is judged against.
+    bool bal_is_rlp_list(const Bytes& b) {
+        if (b.empty()) return false;
+        ByteView in{b.data(), b.size()};
+        const auto h = silkworm::rlp::decode_header(in);
+        if (!h || !h->list || in.size() != h->payload_length) return false;
+        return true;
+    }
+
     //! One pass over a request body, taking only what the newPayload branch
     //! reads: the method, the id, the payload's string fields, the
     //! transactions, the withdrawals and the V4 request list. nlohmann's own
@@ -777,6 +794,19 @@ Result<Block> payload_to_block(const json& p,
         if (p.contains("blockAccessList") && !p["blockAccessList"].is_null()) {
             auto b = hex_data(p["blockAccessList"]);
             if (!b) return std::unexpected(Error::kBadSnapshot);
+            // The bytes must be an RLP encoding of the block access list
+            // (execution-apis amsterdam.md: not a valid RLP encoding of the
+            // block access list -> status INVALID with latestValidHash null,
+            // which is this function's own malformed-payload answer, judged
+            // before the blockHash verdict and before execution). Nothing in
+            // the tree decodes a BAL, so the structural check is the one RLP
+            // can answer by itself: the whole input is exactly one RLP list --
+            // the EIP's BlockAccessList is a list of AccountChanges, and an
+            // empty BAL is the empty list 0xc0 -- consuming all of it. Whatever
+            // deeper structure the bytes have, the executed rebuild's own
+            // comparison against this keccak judges: a payload whose BAL is not
+            // what execution builds cannot pass the hash check.
+            if (!bal_is_rlp_list(*b)) return std::unexpected(Error::kBadSnapshot);
             h.block_access_list_hash = std::bit_cast<evmc::bytes32>(silkworm::keccak256(*b));
         }
     }
