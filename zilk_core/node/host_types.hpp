@@ -54,6 +54,12 @@ enum class Error {
     kBadPayload,
     kUnauthorized,
     kUpstream,
+    //! The CL's answer is a shape this read cannot take a payload from -- a
+    //! Gloas+ beacon block, whose execution payload rides the payload envelope
+    //! endpoint the catch-up does not fetch (cl_fetch.cpp). Distinct from
+    //! kUpstream so the catch-up names the refusal instead of diagnosing the
+    //! CL's HTTP status.
+    kGloasNotSupported,
 };
 
 const char* to_string(Error) noexcept;

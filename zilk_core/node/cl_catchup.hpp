@@ -96,6 +96,9 @@ class ClCatchup {
     Step fail(const std::string& key, uint64_t at, const std::string& message, uint32_t base_s, uint32_t cap_s);
     //! A failure of the CL to answer for `what`, named by the HTTP status of the last request.
     Step fail_cl(const std::string& what, uint64_t at);
+    //! `e` decides which: the Gloas refusal (the source's own error kind) is
+    //! named with its sentence, everything else is the CL's `fail_cl`.
+    Step fail_gloas_or_cl(Error e, uint64_t at, const std::string& what, uint64_t number);
     void report(const std::string& key, uint64_t at, const std::string& message);
     void say(const std::string& line) const { o_.out(line); }
 

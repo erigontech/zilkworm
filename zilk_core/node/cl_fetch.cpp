@@ -5,7 +5,11 @@
 
 #ifdef HOST_EXEC
 
+#include <algorithm>
+#include <array>
 #include <bit>
+#include <string>
+#include <string_view>
 #include <cstring>
 
 #include <nlohmann/json.hpp>
@@ -186,7 +190,33 @@ Result<std::optional<ClPayload>> ClFetch::fetch(const std::string& id) {
     if (!doc.contains("data")) return std::optional<ClPayload>{};
     const auto& msg = doc["data"]["message"];
     const auto& body = msg["body"];
-    if (!body.contains("execution_payload")) return std::optional<ClPayload>{};
+    // Gloas moved the execution payload out of the beacon block's body: it
+    // rides the payload envelope (/eth/v1/beacon/execution_payload_envelopes,
+    // consensus-specs gloas/beacon-chain.md), which the catch-up does not
+    // fetch yet -- fetching it is its own task, not this endpoint's. Named by
+    // the response's version field and by a body without the execution
+    // payload (an unknown version cannot be called pre-Gloas): either way the
+    // block exists and is not an empty slot, and answering "empty slot" walks
+    // the probe budget out one slot at a time and then claims we are at the
+    // chain head.
+    const std::string version = doc.value("version", "");
+    static const std::array<std::string_view, 7> kPreGloas{
+        "phase0", "altair", "bellatrix", "capella", "deneb", "electra", "fulu",
+    };
+    const bool pre_gloas =
+        std::find(kPreGloas.begin(), kPreGloas.end(), version) != kPreGloas.end();
+    if (!pre_gloas || !body.contains("execution_payload")) {
+        // Not an empty slot, and not the CL's own refusal either -- its own
+        // error kind, so the catch-up names this sentence instead of
+        // diagnosing the HTTP status (a Gloas block is served with 200). The
+        // slot it was reading rides the source for the catch-up's line; it is
+        // read as msg.value("slot", ...) reads it elsewhere: a decimal
+        // string, which a real beacon block always carries.
+        last_gloas_slot_ = msg.contains("slot") && msg["slot"].is_string()
+                               ? std::strtoull(msg["slot"].get_ref<const std::string&>().c_str(), nullptr, 10)
+                               : 0;
+        return std::unexpected(Error::kGloasNotSupported);
+    }
     const auto& p = body["execution_payload"];
 
     ClPayload cp{};
@@ -215,8 +245,12 @@ Result<std::optional<ClPayload>> ClFetch::payload_by_root(const evmc::bytes32& r
 
 Result<std::pair<uint64_t, uint64_t>> BeaconSource::head_block_and_slot() {
     auto h = head_payload();
-    if (!h) return std::unexpected(h.error());
-    if (!h->has_value()) return std::unexpected(Error::kUpstream);
+    if (!h) return std::unexpected(h.error());  // a Gloas+ head keeps its own error kind
+    if (!h->has_value()) {
+        // The CL's tip is an empty slot it says nothing else about: "at the
+        // head" would idle the catch-up on a chain it cannot see past.
+        return std::unexpected(Error::kUpstream);
+    }
     return std::make_pair((*h)->number, (*h)->slot);
 }
 
