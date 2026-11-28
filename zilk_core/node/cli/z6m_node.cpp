@@ -1174,10 +1174,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (catchup_commit_batch_auto) {
         catchup_commit_batch = kAutoBatchBlocks;
         if (!catchup_commit_mem_auto && !catchup_commit_mem_gb_given) catchup_commit_mem_auto = true;
-    } else if (catchup_commit_mem_auto) {
+    } else if (catchup_commit_mem_auto && !catchup_commit_batch_given) {
         // --catchup-commit-mem-gb auto alone: the bound only matters when
         // something pends, and auto is the batching default's shape -- batch
-        // with it, cap 1024.
+        // with it, cap 1024. An EXPLICIT batch keeps its value: 0 must stay
+        // no-commit, 1 per-block, whatever bound rides with it.
         catchup_commit_batch_auto = true;
         catchup_commit_batch = kAutoBatchBlocks;
     }
