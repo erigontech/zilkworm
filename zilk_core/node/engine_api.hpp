@@ -63,18 +63,28 @@ namespace zilkworm::host {
 //! form, find no object and answer every payload as malformed. A C string is
 //! ambiguous between the two forms. The deleted overloads below make both a
 //! compile error; write std::string{view} to parse text.
+//! `version` is the newPayload version whose payload structure the JSON names
+//! (the Engine API handler passes its own): Amsterdam's fields -- slotNumber
+//! and blockAccessList -- are ExecutionPayloadV4's, so they are read for V5
+//! only, and a V1-V4 payload carrying them is answered as their structure
+//! says: the fields it does not define are ignored. The default is V5's read
+//! (what the callers outside the handler -- the CL catch-up rebuild and the
+//! tests -- have always taken), so passing the handler's version is the only
+//! thing a caller must remember.
 Result<Block> payload_to_block(const nlohmann::json& payload,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
                                evmc::bytes32& claimed_hash_out,
                                BlockPipeline* pipe = nullptr, FrontPass* front = nullptr,
-                               bool* hash_ok = nullptr, size_t* block_rlp_size = nullptr);
+                               bool* hash_ok = nullptr, size_t* block_rlp_size = nullptr,
+                               int version = 5);
 Result<Block> payload_to_block(const std::string& payload_json,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
                                evmc::bytes32& claimed_hash_out,
                                BlockPipeline* pipe = nullptr, FrontPass* front = nullptr,
-                               bool* hash_ok = nullptr, size_t* block_rlp_size = nullptr);
+                               bool* hash_ok = nullptr, size_t* block_rlp_size = nullptr,
+                               int version = 5);
 Result<Block> payload_to_block(std::string_view, const std::optional<evmc::bytes32>&,
                                const std::optional<evmc::bytes32>&, evmc::bytes32&) = delete;
 Result<Block> payload_to_block(const char*, const std::optional<evmc::bytes32>&,

@@ -161,17 +161,24 @@ namespace {
             return false;
         }
 
-        static std::optional<int> payload_field(const std::string& k) {
+        static std::optional<int> payload_field(const std::string& k, const std::string& method) {
             // 15/16 are Amsterdam's payload additions (ExecutionPayloadV4):
-            // both string-valued, both read by payload_to_block.
-            static const std::array<std::pair<std::string_view, int>, 17> names{{
+            // both string-valued, both read by payload_to_block. They are V5's
+            // structure and V5's alone, so for an earlier version they are
+            // unknown names, taken as this pass has always taken unknown
+            // payload fields: skipped, whatever their value, exactly as the DOM
+            // and as 39e19f79 did.
+            static constexpr std::array<std::pair<std::string_view, int>, 15> names{{
                 {"parentHash", 0}, {"stateRoot", 1}, {"receiptsRoot", 2}, {"prevRandao", 3},
                 {"blockNumber", 4}, {"gasLimit", 5}, {"gasUsed", 6}, {"timestamp", 7},
                 {"feeRecipient", 8}, {"logsBloom", 9}, {"extraData", 10}, {"baseFeePerGas", 11},
-                {"blobGasUsed", 12}, {"excessBlobGas", 13}, {"blockHash", 14},
-                {"slotNumber", 15}, {"blockAccessList", 16}}};
+                {"blobGasUsed", 12}, {"excessBlobGas", 13}, {"blockHash", 14}}};
             for (const auto& [name, id] : names) {
                 if (k == name) return id;
+            }
+            if (method == "engine_newPayloadV5") {
+                if (k == "slotNumber") return 15;
+                if (k == "blockAccessList") return 16;
             }
             return std::nullopt;
         }
@@ -186,7 +193,7 @@ namespace {
                     if (top_key == "method") return give_up();            // the method is a string or nothing we read
                     return true;                                          // jsonrpc and friends
                 case kPayload:
-                    return payload_field(pay_key).has_value() ? give_up() : true;  // a known field must be a string
+                    return payload_field(pay_key, method).has_value() ? give_up() : true;  // a known field must be a string
                 case kWd:
                     if (wd_key == "index" || wd_key == "validatorIndex" || wd_key == "address" ||
                         wd_key == "amount") return give_up();
@@ -232,7 +239,7 @@ namespace {
                     }
                     return true;
                 case kPayload: {
-                    const auto i = payload_field(pay_key);
+                    const auto i = payload_field(pay_key, method);
                     if (i.has_value()) {
                         f[*i] = std::move(val);  // a repeat gave up at the key already
                         return true;
@@ -290,7 +297,7 @@ namespace {
                     where = kWd;
                     return true;
                 case kPayload:
-                    if (payload_field(pay_key).has_value()) return give_up();
+                    if (payload_field(pay_key, method).has_value()) return give_up();
                     saved.push_back(where);
                     where = kSkip;
                     skip_depth = 1;
@@ -362,7 +369,7 @@ namespace {
                 case kPayload:
                     if (pay_key == "transactions") { have_txs = true; where = kTxs; return true; }
                     if (pay_key == "withdrawals") { have_wds = true; where = kWdArray; return true; }
-                    if (payload_field(pay_key).has_value()) return give_up();
+                    if (payload_field(pay_key, method).has_value()) return give_up();
                     saved.push_back(where);
                     where = kSkip;
                     skip_depth = 1;
@@ -603,7 +610,7 @@ Result<Block> payload_to_block(const json& p,
                                const std::optional<evmc::bytes32>& requests_hash,
                                evmc::bytes32& claimed_hash_out,
                                BlockPipeline* pipe, FrontPass* front, bool* hash_ok,
-                               size_t* block_rlp_size) {
+                               size_t* block_rlp_size, const int version) {
     if (hash_ok != nullptr) *hash_ok = false;
     if (block_rlp_size != nullptr) *block_rlp_size = 0;
     if (!p.is_object()) return std::unexpected(Error::kBadSnapshot);
@@ -751,17 +758,27 @@ Result<Block> payload_to_block(const json& p,
     // block_access_list_hash is the keccak of the bytes the payload brought --
     // the EIP's step 1 -- so the blockHash verdict below commits to exactly
     // what the CL sent, and the executed block's own rebuilt BAL is judged
-    // against it by the processor (EVMC_AMSTERDAM's tail check). Both fields
-    // stay absent for the earlier versions: their headers have neither.
-    if (p.contains("slotNumber")) {
-        auto v = hex_u64(p["slotNumber"]);
-        if (!v) return std::unexpected(Error::kBadSnapshot);
-        h.slot_number = *v;
-    }
-    if (p.contains("blockAccessList")) {
-        auto b = hex_data(p["blockAccessList"]);
-        if (!b) return std::unexpected(Error::kBadSnapshot);
-        h.block_access_list_hash = std::bit_cast<evmc::bytes32>(silkworm::keccak256(*b));
+    // against it by the processor (EVMC_AMSTERDAM's tail check).
+    //
+    // Both fields are V5's structure and V5's alone (engine/amsterdam.md's
+    // ExecutionPayloadV4): they are read for V5 only. A V1-V4 payload carrying
+    // either one is answered as its own structure says -- the fields it does
+    // not define are ignored, as the earlier versions have always ignored what
+    // they do not read (and as 39e19f79 did before Amsterdam existed). "Any
+    // field having null value MUST be considered as not provided"
+    // (execution-apis prague.md), so a JSON null here is the field's absence,
+    // which the handler's structure check answers -32602 for on V5.
+    if (version >= 5) {
+        if (p.contains("slotNumber") && !p["slotNumber"].is_null()) {
+            auto v = hex_u64(p["slotNumber"]);
+            if (!v) return std::unexpected(Error::kBadSnapshot);
+            h.slot_number = *v;
+        }
+        if (p.contains("blockAccessList") && !p["blockAccessList"].is_null()) {
+            auto b = hex_data(p["blockAccessList"]);
+            if (!b) return std::unexpected(Error::kBadSnapshot);
+            h.block_access_list_hash = std::bit_cast<evmc::bytes32>(silkworm::keccak256(*b));
+        }
     }
 
     h.parent_beacon_block_root = parent_beacon_block_root;
@@ -807,7 +824,7 @@ Result<Block> payload_to_block(const std::string& payload_json,
                                const std::optional<evmc::bytes32>& requests_hash,
                                evmc::bytes32& claimed_hash_out,
                                BlockPipeline* pipe, FrontPass* front, bool* hash_ok,
-                               size_t* block_rlp_size) {
+                               size_t* block_rlp_size, const int version) {
     json p;
     try {
         p = json::parse(payload_json);
@@ -817,7 +834,7 @@ Result<Block> payload_to_block(const std::string& payload_json,
         return std::unexpected(Error::kBadSnapshot);
     }
     return payload_to_block(p, parent_beacon_block_root, requests_hash, claimed_hash_out, pipe, front,
-                            hash_ok, block_rlp_size);
+                            hash_ok, block_rlp_size, version);
 }
 
 namespace {
@@ -1807,7 +1824,7 @@ std::string EngineApi::handle(std::string_view body) {
             bool hash_ok = false;
             size_t block_rlp_size = 0;
             auto blk = payload_to_block(params[0], pbbr, req_hash, claimed, &pipe_, &front, &hash_ok,
-                                        &block_rlp_size);
+                                        &block_rlp_size, version);
             if (!blk) {
                 // The payload is answered INVALID without executing it: nothing
                 // downstream wants the senders, so the pass stops recovering
@@ -1852,12 +1869,15 @@ std::string EngineApi::handle(std::string_view body) {
                 (rev < EVMC_PRAGUE && bh.requests_hash) ||
                 (rev >= EVMC_PRAGUE && !bh.requests_hash) ||
                 // Amsterdam's payload structure adds slotNumber and
-                // blockAccessList (engine/amsterdam.md); V5's missing
-                // blockAccessList is the spec's -32602, and both are absent
-                // before the fork (the headers of earlier versions carry
-                // neither field).
-                (rev >= EVMC_AMSTERDAM && (!bh.slot_number || !bh.block_access_list_hash)) ||
-                (rev < EVMC_AMSTERDAM && (bh.slot_number || bh.block_access_list_hash));
+                // blockAccessList (engine/amsterdam.md), and it is V5's
+                // structure and V5's alone: a V5 payload's missing
+                // blockAccessList is the spec's -32602. Earlier versions'
+                // structures define neither field, so they are neither demanded
+                // nor read: payload_to_block leaves both header fields unset for
+                // them, whatever the payload's JSON carries. The fork window
+                // above has already bounded V5 to Amsterdam and every earlier
+                // version to before it.
+                (version == 5 && (!bh.slot_number || !bh.block_access_list_hash));
             if (fork_fields_bad) {
                 front.cancel();
                 return rpc_error(id, -32602, "invalid params");

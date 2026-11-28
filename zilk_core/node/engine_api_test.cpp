@@ -285,17 +285,19 @@ TEST_CASE("engine_newPayload versions answer by the payload's fork", "[node][eng
     };
 
 // 0 means: reach the payloadStatus (INVALID here, by the bogus blockHash).
-    const int want[6][4] = {
-        //        V1        V2        V3        V4
-        /* Paris    */ {0, -32602, -38005, -38005},
-        /* Paris+wd */ {-32602, -32602, -38005, -38005},
-        /* Shanghai */ {-38005, 0, -38005, -38005},
-        /* Cancun   */ {-38005, -38005, 0, -38005},
-        /* Prague   */ {-38005, -38005, -38005, 0},
-        /* Osaka    */ {-38005, -38005, -38005, 0},
+// The V5 column: mainnet has no Amsterdam time, so V5 is outside its window
+// on every row and answers -38005 before its structure is judged at all.
+    const int want[6][5] = {
+        //        V1        V2        V3        V4        V5
+        /* Paris    */ {0, -32602, -38005, -38005, -38005},
+        /* Paris+wd */ {-32602, -32602, -38005, -38005, -38005},
+        /* Shanghai */ {-38005, 0, -38005, -38005, -38005},
+        /* Cancun   */ {-38005, -38005, 0, -38005, -38005},
+        /* Prague   */ {-38005, -38005, -38005, 0, -38005},
+        /* Osaka    */ {-38005, -38005, -38005, 0, -38005},
     };
     for (size_t r = 0; r < 6; ++r) {
-        for (int v = 1; v <= 4; ++v) {
+        for (int v = 1; v <= 5; ++v) {
             json params = json::array({bogus_payload(rows[r].ts, rows[r].wd, rows[r].blob)});
             if (v >= 3) {
                 params.push_back(json::array());  // expectedBlobVersionedHashes
@@ -318,7 +320,8 @@ TEST_CASE("engine_newPayload versions answer by the payload's fork", "[node][eng
             const auto res = f.call(v == 1   ? "engine_newPayloadV1"
                                     : v == 2 ? "engine_newPayloadV2"
                                     : v == 3 ? "engine_newPayloadV3"
-                                             : "engine_newPayloadV4",
+                                    : v == 4 ? "engine_newPayloadV4"
+                                             : "engine_newPayloadV5",
                                     params);
             CAPTURE(rows[r].name, v, direct_ok, direct_why, hash_ok, params[0].dump(),
                     res.dump());
@@ -331,6 +334,45 @@ TEST_CASE("engine_newPayload versions answer by the payload's fork", "[node][eng
             } else {
                 CHECK(res.contains("error"));
                 if (res.contains("error")) CHECK(res["error"]["code"] == want[r][v - 1]);
+            }
+        }
+    }
+
+    // Amsterdam's payload fields are V5's structure and V5's alone: a V1-V4
+    // payload carrying either one -- a string, a null or a number -- is
+    // answered exactly as the version without it, byte for byte what 39e19f79
+    // answered, because the fields a version's structure does not define are
+    // not its business (a null is "not provided", execution-apis prague.md).
+    // Mainnet has no Amsterdam time, so every row's window answer stands.
+    const std::pair<const char*, json> extras[] = {
+        {"slotNumber", json("0x7")},        {"slotNumber", json(nullptr)},
+        {"slotNumber", json(7)},            {"blockAccessList", json("0xc0")},
+        {"blockAccessList", json(nullptr)}, {"blockAccessList", json(7)},
+    };
+    for (const auto& [key, val] : extras) {
+        for (size_t r = 0; r < 6; ++r) {
+            for (int v = 1; v <= 4; ++v) {
+                json params = json::array({bogus_payload(rows[r].ts, rows[r].wd, rows[r].blob)});
+                params[0][key] = val;
+                if (v >= 3) {
+                    params.push_back(json::array());
+                    params.push_back("0x" + std::string(64, '0'));
+                }
+                if (v >= 4) params.push_back(json::array());
+                const auto res = f.call(v == 1   ? "engine_newPayloadV1"
+                                        : v == 2 ? "engine_newPayloadV2"
+                                        : v == 3 ? "engine_newPayloadV3"
+                                                 : "engine_newPayloadV4",
+                                        params);
+                CAPTURE(key, val.dump(), rows[r].name, v, res.dump());
+                if (want[r][v - 1] == 0) {
+                    REQUIRE(res.contains("result"));
+                    CHECK(res["result"]["status"] == "INVALID");
+                    CHECK(res["result"]["validationError"] == "blockHash does not match payload");
+                } else {
+                    REQUIRE(res.contains("error"));
+                    CHECK(res["error"]["code"] == want[r][v - 1]);
+                }
             }
         }
     }
@@ -377,6 +419,26 @@ TEST_CASE("engine_newPayloadV5 carries the Amsterdam payload fields", "[node][en
     {
         json p = amst_payload();
         p.erase("slotNumber");
+        CHECK(f.call("engine_newPayloadV5", params_of(std::move(p)))["error"]["code"] == -32602);
+    }
+    // A JSON null is the field's absence ("any field having null value MUST be
+    // considered as not provided", execution-apis prague.md), so it is the
+    // same -32602, not the malformed-payload INVALID a value that does not
+    // parse would earn.
+    {
+        json p = amst_payload();
+        p["blockAccessList"] = nullptr;
+        CHECK(f.call("engine_newPayloadV5", params_of(std::move(p)))["error"]["code"] == -32602);
+    }
+    {
+        json p = amst_payload();
+        p["slotNumber"] = nullptr;
+        CHECK(f.call("engine_newPayloadV5", params_of(std::move(p)))["error"]["code"] == -32602);
+    }
+    {
+        json p = amst_payload();
+        p["blockAccessList"] = nullptr;
+        p["slotNumber"] = nullptr;
         CHECK(f.call("engine_newPayloadV5", params_of(std::move(p)))["error"]["code"] == -32602);
     }
     {
@@ -454,6 +516,59 @@ TEST_CASE("engine_forkchoiceUpdatedV4 takes Amsterdam's custodyColumns", "[node]
     CHECK(np5);
     CHECK(fcu4);
 }
+
+// The third parameter is forkchoiceUpdatedV4's shape and V4's alone: the
+// versions before it take the two parameters their own structures define, and
+// a third element of the array is not their business (a custodyColumns-shaped
+// value in it is not examined, as 39e19f79 did not examine it either).
+
+// The capabilities list is the contract with the CL: exactly the methods this
+// node serves, no more and no fewer (a missing method makes the CL fall back
+// to a version it should not need; an extra one is a promise not kept).
+TEST_CASE("exchangeCapabilities advertises exactly what the node implements", "[node][engine]") {
+    Fixture f;
+    const auto caps = f.call("engine_exchangeCapabilities", json::array({json::array()}));
+    REQUIRE(caps.contains("result"));
+    CHECK(caps["result"] ==
+          json::array({"engine_newPayloadV3", "engine_newPayloadV4", "engine_newPayloadV5",
+                       "engine_forkchoiceUpdatedV3", "engine_forkchoiceUpdatedV4",
+                       "engine_getPayloadBodiesByHashV1", "engine_getPayloadBodiesByRangeV1"}));
+}
+
+// The version windows' Amsterdam edges on a chain whose fork times are all
+// set: V4 stops where Amsterdam starts, V5 starts there and nowhere before.
+TEST_CASE("the Amsterdam edges of the newPayload version windows", "[node][engine]") {
+    const auto& cfg = silkworm::test::kNetworkConfig.at("BPO2ToAmsterdamAtTime15k");
+    Fixture f{cfg};
+    const auto params_of = [](json p) {
+        return json::array({std::move(p), json::array(), kPbbr, json::array()});
+    };
+    // An Amsterdam-shaped payload on V4 at the Amsterdam block is out of V4's
+    // window (amsterdam.md moves V4 on); the same one on V5 there is inside
+    // and reaches the payload's own verdict -- the bogus blockHash.
+    {
+        json amst_at = bogus_payload(15'000, /*shanghai_fields=*/true, /*cancun_fields=*/true);
+        amst_at["slotNumber"] = "0x1";
+        amst_at["blockAccessList"] = "0xc0";
+        CHECK(f.call("engine_newPayloadV4", params_of(amst_at))["error"]["code"] == -38005);
+        const auto r = f.call("engine_newPayloadV5", params_of(amst_at));
+        REQUIRE(r.contains("result"));
+        CHECK(r["result"]["status"] == "INVALID");
+        CHECK(r["result"]["validationError"] == "blockHash does not match payload");
+    }
+    // One slot-time before Amsterdam the window is the other way round: a
+    // pre-Amsterdam payload rides V4 and is out of V5's.
+    {
+        json pre = bogus_payload(15'000 - 1, /*shanghai_fields=*/true, /*cancun_fields=*/true);
+        CHECK(f.call("engine_newPayloadV4", params_of(pre)).contains("result"));
+        CHECK(f.call("engine_newPayloadV5", params_of(pre))["error"]["code"] == -38005);
+    }
+}
+
+// The BAL bytes must be an RLP encoding of the block access list before their
+// keccak commits a header (execution-apis amsterdam.md: not a valid RLP
+// encoding -> status INVALID with latestValidHash null, judged like the other
+// pre-execution answers, before the blockHash verdict and before execution).
 
 TEST_CASE("engine_getPayloadBodies answers nulls for unknown blocks and cuts the range",
           "[node][engine]") {
