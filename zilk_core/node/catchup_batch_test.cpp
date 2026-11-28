@@ -1336,21 +1336,30 @@ TEST_CASE("cl-catchup-commit batch: a split store (extent region) lands the same
             REQUIRE(w->commit().has_value());
         }
         silkworm::ChainConfig chain_cfg = test_chain();
-        BlockPipeline::Config pc{};
-        pc.chain = &chain_cfg;
-        pc.network = "Mainnet";
-        pc.emit_witness = true;
-        pc.prefetch_threads = 4;
-        pc.prewarm_threads = 2;
-        BlockPipeline pipe{db, pc};
-        pipe.refresh_head();
-        EngineApi engine{pipe, db, chain_cfg};
-        engine.set_log_interval(std::chrono::milliseconds{0});
-        for (const auto& b : chain) {
-            REQUIRE(engine.execute_locked(silkworm::Block{b}).status ==
-                    BlockPipeline::Outcome::Status::kValid);
+        {
+            // The pipeline lives in its own scope: it is DESTROYED before the
+            // digest below walks the store. The dtor joins the flush, witness,
+            // pool and commit threads and unhooks the overlay, so the digest
+            // reads a store nothing can write to any more -- no scheduling can
+            // slip a write in behind its snapshot (a load-sensitive digest
+            // flake was reported on this comparison; with the pipeline gone it
+            // cannot be timing any more).
+            BlockPipeline::Config pc{};
+            pc.chain = &chain_cfg;
+            pc.network = "Mainnet";
+            pc.emit_witness = true;
+            pc.prefetch_threads = 4;
+            pc.prewarm_threads = 2;
+            BlockPipeline pipe{db, pc};
+            pipe.refresh_head();
+            EngineApi engine{pipe, db, chain_cfg};
+            engine.set_log_interval(std::chrono::milliseconds{0});
+            for (const auto& b : chain) {
+                REQUIRE(engine.execute_locked(silkworm::Block{b}).status ==
+                        BlockPipeline::Outcome::Status::kValid);
+            }
+            REQUIRE(pipe.sync().has_value());
         }
-        REQUIRE(pipe.sync().has_value());
         {
             // One transaction per thread (host_db.hpp): the snapshot is closed
             // before the digest opens its own.
@@ -1402,23 +1411,28 @@ TEST_CASE("cl-catchup-commit batch: a split store (extent region) lands the same
             REQUIRE(w->commit().has_value());
         }
         silkworm::ChainConfig chain_cfg = test_chain();
-        BlockPipeline::Config pc{};
-        pc.chain = &chain_cfg;
-        pc.network = "Mainnet";
-        pc.emit_witness = true;
-        pc.prefetch_threads = 4;
-        pc.prewarm_threads = 2;
-        pc.catchup_commit_batch = 3;
-        BlockPipeline pipe{db, pc};
-        pipe.refresh_head();
-        EngineApi engine{pipe, db, chain_cfg};
-        engine.set_log_interval(std::chrono::milliseconds{0});
-        for (const auto& b : chain) {
-            const auto out = engine.execute_locked(silkworm::Block{b}, true);
-            INFO("extent batched " << b.header.number << " -> " << static_cast<int>(out.status));
-            REQUIRE(out.status == BlockPipeline::Outcome::Status::kValid);
+        {
+            // Same barrier as the reference leg: the pipeline (its flush and
+            // witness threads included) is destroyed before anything below
+            // reads the store.
+            BlockPipeline::Config pc{};
+            pc.chain = &chain_cfg;
+            pc.network = "Mainnet";
+            pc.emit_witness = true;
+            pc.prefetch_threads = 4;
+            pc.prewarm_threads = 2;
+            pc.catchup_commit_batch = 3;
+            BlockPipeline pipe{db, pc};
+            pipe.refresh_head();
+            EngineApi engine{pipe, db, chain_cfg};
+            engine.set_log_interval(std::chrono::milliseconds{0});
+            for (const auto& b : chain) {
+                const auto out = engine.execute_locked(silkworm::Block{b}, true);
+                INFO("extent batched " << b.header.number << " -> " << static_cast<int>(out.status));
+                REQUIRE(out.status == BlockPipeline::Outcome::Status::kValid);
+            }
+            REQUIRE(pipe.flush_batch().has_value());
         }
-        REQUIRE(pipe.flush_batch().has_value());
         // Rows only, no page counts: the region's batches and mdbx's chunk
         // boundaries allocate differently from the per-block commits'.
         REQUIRE(store_digest(db, /*with_stats=*/false) == reference);
