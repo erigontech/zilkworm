@@ -106,7 +106,12 @@ namespace {
     //! AccountChanges, so the empty BAL is the empty list 0xc0 and any
     //! well-formed BAL opens with a list header spanning the whole input.
     //! Deeper structure is left to the executed rebuild: its own BAL, hashed,
-    //! is what the header's commitment is judged against.
+    //! is what the header's commitment is judged against. The check stays
+    //! top-level by decision: an inner-malformed BAL (well-formed RLP whose
+    //! entries do not decode) is caught after execution, by the BAL hash
+    //! verdict -- INVALID with latestValidHash = the parent, the last valid
+    //! block -- a known deviation from amsterdam.md rule 3, which puts a
+    //! malformed BAL before the hash.
     bool bal_is_rlp_list(const Bytes& b) {
         if (b.empty()) return false;
         ByteView in{b.data(), b.size()};
