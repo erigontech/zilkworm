@@ -299,11 +299,36 @@ void SpecPass::worker(unsigned t) {
                     const TaskMeter tm{cfg.log_detail
                                            ? (pass_started.load(std::memory_order_relaxed) ? &k_race : &k_spec)
                                            : nullptr};
+                    // --log-detail (§1.7.2): the same run's figures for the awaited capture --
+                    // the entry samples are the meter's, and the backend's ReadStats delta is
+                    // this run's reads. Written into the slot before publish(i); the pass
+                    // reads them at a race wait.
+                    const bool meas_tx = cfg.log_detail && reuse_table != nullptr;
+                    const DbHostBackend::ReadStats rs0{meas_tx ? be.read_stats() : DbHostBackend::ReadStats{}};
                     if (reuse_table) reuse_table->start(i);
                     if (th && th->spec_run_probe_for_test) th->spec_run_probe_for_test(i);
                     silkworm::Receipt r;
                     if (reuse_table) proc.set_capture(&reuse_table->slot(i));
                     proc.execute_transaction(block.transactions[i], r);
+                    if (meas_tx) {
+                        const TaskSample t1 = TaskSample::take();
+                        const auto& rs1 = be.read_stats();
+                        auto& m = reuse_table->slot(i).meas;
+                        m.wall_ns = t1.wall >= tm.a.wall ? t1.wall - tm.a.wall : 0;
+                        m.cpu_ns = t1.cpu >= tm.a.cpu ? t1.cpu - tm.a.cpu : 0;
+                        m.majflt = static_cast<uint32_t>(
+                            std::min<uint64_t>(t1.mf >= tm.a.mf ? t1.mf - tm.a.mf : 0, UINT32_MAX));
+                        const size_t db_n =
+                            (rs1.accounts >= rs0.accounts ? rs1.accounts - rs0.accounts : 0) +
+                            (rs1.slots >= rs0.slots ? rs1.slots - rs0.slots : 0) +
+                            (rs1.codes >= rs0.codes ? rs1.codes - rs0.codes : 0);
+                        const uint64_t db_ns =
+                            (rs1.account_ns >= rs0.account_ns ? rs1.account_ns - rs0.account_ns : 0) +
+                            (rs1.slot_ns >= rs0.slot_ns ? rs1.slot_ns - rs0.slot_ns : 0) +
+                            (rs1.code_ns >= rs0.code_ns ? rs1.code_ns - rs0.code_ns : 0);
+                        m.db_n = static_cast<uint32_t>(std::min<size_t>(db_n, UINT32_MAX));
+                        m.db_us = static_cast<uint32_t>(std::min<uint64_t>(db_ns / 1000, UINT32_MAX));
+                    }
                     if (reuse_table) reuse_table->publish(i);
                     {
                         const size_t d = spec_tx_done.fetch_add(1, std::memory_order_relaxed) + 1;

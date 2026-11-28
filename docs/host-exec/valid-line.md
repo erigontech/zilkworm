@@ -397,3 +397,27 @@ one fold task. The engine class is the engine thread's whole execute().
 
 `_mf` counts faults, `_off` is microseconds. A fallback's figures are the
 re-run's own (no captures, no race), as `reuse_used`'s are not.
+
+## race_tx_* (detail)
+
+Behind `--log-detail` (redesign-r2-io.md §1.7.2). The awaited capture: what
+the worker's run of the transaction the serial pass waited for cost. Each
+worker writes, into its capture slot, the run's wall time, its thread CPU,
+its own major faults, and the backend's ReadStats delta (the reads that
+reached mdbx for the run and what they waited); the serial pass reads the
+slot at each race wait that gets the capture. The block's line carries the
+sums over those waits, and the max of the wall and the database wait.
+
+| member | meaning |
+|---|---|
+| `race_tx_n` | race waits that ended with a capture (so with figures to read) |
+| `race_tx_stamped` | of them, the ones whose transaction the pool had stamped (its sender was the pool's) |
+| `race_tx_wall_us` / `race_tx_wall_max_us` | sum / max of the waited-for runs' wall time, in microseconds |
+| `race_tx_cpu_us` | sum of the runs' thread CPU time |
+| `race_tx_majflt` | sum of the runs' own major faults |
+| `race_tx_db_n` | sum of the runs' reads that reached mdbx (accounts, slots, codes) |
+| `race_tx_db_us` / `race_tx_db_us_max` | sum / max of what those reads waited, in microseconds |
+
+Zero with the flag off: nothing is kept in the capture and nothing is read
+at the waits. The waits that fell back (the pass executed the transaction)
+have no figures; `spec_race_fallback_n` counts them.

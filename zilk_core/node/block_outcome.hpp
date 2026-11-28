@@ -232,6 +232,20 @@ struct Outcome {
         uint32_t fold_mf{0}, fold_off_us{0};
         uint32_t engine_off_us{0};
     } attrib;
+    //! --log-detail (redesign-r2-io.md §1.7.2): what each awaited capture's own run cost,
+    //! summed over the block's race waits (the wall and the database wait also maxed):
+    //! the transaction the serial pass waited for, its wall, its thread CPU, its own
+    //! major faults, and the reads that reached mdbx for it and what they waited. Zero
+    //! with the flag off. Glossary: docs/host-exec/valid-line.md.
+    struct RaceTx {
+        uint32_t n{0};        //!< waits that ended with a capture
+        uint32_t stamped{0};  //!< of them, the ones the transaction pool had stamped
+        uint32_t wall_us{0}, wall_max_us{0};
+        uint32_t cpu_us{0};
+        uint32_t majflt{0};
+        uint32_t db_n{0};
+        uint32_t db_us{0}, db_us_max{0};
+    } race_tx;
     size_t prewarm_keys{0};  //!< trie paths the speculative pass produced
     //! Speculated transactions not yet run when the serial execution was
     //! released (0 = it waited for all of them).

@@ -435,7 +435,8 @@ class BlockPipeline {
     //! --catchup-commit-batch says so; a payload at the head always takes the
     //! per-block commit -- unless the flag is 0, the no-commit mode, where
     //! every block joins the overlay and nothing is ever written).
-    Outcome execute(Block&& block, FrontPass* front = nullptr, bool catchup = false);
+    Outcome execute(Block&& block, FrontPass* front = nullptr, bool catchup = false,
+                     const std::vector<uint8_t>* pool_stamped = nullptr);
 
     //! --front-overlap: hand one payload's decoded transaction bytes to the
     //! front pool. Returns a pass the engine thread waits on where it needs the

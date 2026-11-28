@@ -656,7 +656,8 @@ void BlockPipeline::front_run_(FrontPass::State& st) {
     st.flag(st.done);
 }
 
-BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, bool catchup) {
+BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, bool catchup,
+                                              const std::vector<uint8_t>* pool_stamped) {
     Outcome out{};
     if (reaper_) out.us.reap = reaper_->last_us();
     // Whether this block joins the batched catch-up's overlay instead of the
@@ -1155,6 +1156,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         if (cfg_.reuse_mode != 0 && !no_reuse_once_ && speculate && reuse_fork_ok) {
             reuse_table.emplace(block.transactions.size(), cfg_.reuse_mode == 2 ? silkworm::ReuseTable::Mode::kApply
                                                                                 : silkworm::ReuseTable::Mode::kShadow);
+            // --log-detail (§1.7.2): the awaited-capture figures, and which transactions the
+            // pool had stamped (the engine API's marks for this block; null elsewhere).
+            reuse_table->meas = cfg_.log_detail;
+            reuse_table->pool_stamped = pool_stamped;
         }
         auto& warm_queue = held->warm_queue;  // engaged when the warming is shared (SpecPass::launch)
         auto& spec_chains = held->spec_chains;
@@ -1276,6 +1281,24 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_fallbacks, UINT32_MAX));
             out.us.spec_race_run_caps =
                 static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_run_caps, UINT32_MAX));
+            // --log-detail (§1.7.2): what each waited-for capture's own run cost, over the
+            // block's race waits. Zero with the flag off (nothing was read at the waits).
+            out.race_tx.n = reuse_table->race_tx.n;
+            out.race_tx.stamped = reuse_table->race_tx.stamped;
+            out.race_tx.wall_us =
+                static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.wall_us, UINT32_MAX));
+            out.race_tx.wall_max_us =
+                static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.wall_max_us, UINT32_MAX));
+            out.race_tx.cpu_us =
+                static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.cpu_us, UINT32_MAX));
+            out.race_tx.majflt =
+                static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.majflt, UINT32_MAX));
+            out.race_tx.db_n =
+                static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.db_n, UINT32_MAX));
+            out.race_tx.db_us =
+                static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.db_us, UINT32_MAX));
+            out.race_tx.db_us_max =
+                static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.db_us_max, UINT32_MAX));
             out.reuse_first_mismatch = rs.first_mismatch;
             out.us.ser = serial_figures(reuse_table->ser);
             out.us.ser.mark_ns = serial_mark_ns_;

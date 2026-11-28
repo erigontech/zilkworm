@@ -587,6 +587,25 @@ std::string tclass_json(const BlockPipeline::Outcome& out) {
     return j;
 }
 
+std::string race_tx_json(const BlockPipeline::Outcome& out) {
+    // --log-detail (redesign-r2-io.md §1.7.2): what each awaited capture's own run cost,
+    // summed over the block's race waits (the wall and the database wait also maxed):
+    // the transaction the serial pass waited for, its wall, its thread CPU, its own
+    // major faults, the reads that reached mdbx for it and what they waited, and whether
+    // the pool had stamped it. Glossary: docs/host-exec/valid-line.md.
+    const auto& r = out.race_tx;
+    std::string j = ",\"race_tx_n\":" + std::to_string(r.n) +
+                    ",\"race_tx_stamped\":" + std::to_string(r.stamped) +
+                    ",\"race_tx_wall_us\":" + std::to_string(r.wall_us) +
+                    ",\"race_tx_wall_max_us\":" + std::to_string(r.wall_max_us) +
+                    ",\"race_tx_cpu_us\":" + std::to_string(r.cpu_us) +
+                    ",\"race_tx_majflt\":" + std::to_string(r.majflt) +
+                    ",\"race_tx_db_n\":" + std::to_string(r.db_n) +
+                    ",\"race_tx_db_us\":" + std::to_string(r.db_us) +
+                    ",\"race_tx_db_us_max\":" + std::to_string(r.db_us_max);
+    return j;
+}
+
 namespace {
 
     //! The RLP length of the full block -- header, transactions, ommers,
@@ -1171,13 +1190,14 @@ void EngineApi::keep_canonical_nolock(uint64_t target, std::vector<BlockPtr>* pi
 
 BlockPipeline::Outcome EngineApi::execute_side_nolock(Block&& blk) {
     std::vector<evmc::bytes32> included;
+    std::vector<uint8_t> stamped;  // --log-detail (§1.7.2): the pool-stamped marks, by transaction
     if (pool_ != nullptr) {
         // The senders it has recovered, and what it holds of the block's transactions. What it pre-executed (`warmed`) was
         // run on another head than this block's parent: not for this block.
         std::vector<evmc::bytes32> warmed;
-        pool_->stamp_block(blk, pipe_.head().number, &warmed, &included);
+        pool_->stamp_block(blk, pipe_.head().number, &warmed, &included, &stamped);
     }
-    auto out = pipe_.execute(std::move(blk));
+    auto out = pipe_.execute(std::move(blk), nullptr, false, &stamped);
     note_reads(out);
     if (out.status == BlockPipeline::Outcome::Status::kValid && pool_ != nullptr) pool_->forget_included(included);
     return out;
@@ -1996,6 +2016,7 @@ std::string EngineApi::handle(std::string_view body) {
             // must not take valid pending transactions with it. The head is
             // re-read: a shallow reorg above may just have moved it.
             std::vector<evmc::bytes32> pool_included;
+            std::vector<uint8_t> pool_stamped;  // --log-detail (§1.7.2): the pool-stamped marks, by transaction
             if (pool_ != nullptr) {
                 std::vector<evmc::bytes32> warmed;
                 if (front.active()) {
@@ -2004,14 +2025,16 @@ std::string EngineApi::handle(std::string_view body) {
                     // them (the pool's value for a hash it holds is the same
                     // recovery), and a transaction has exactly one writer.
                     front.wait_hashes();
-                    pool_hits = pool_->stamp_hashes(front.hashes(), pipe_.head().number, &warmed, &pool_included);
+                    pool_hits = pool_->stamp_hashes(front.hashes(), pipe_.head().number, &warmed, &pool_included,
+                                                    &pool_stamped);
                 } else {
-                    pool_hits = pool_->stamp_block(*blk, pipe_.head().number, &warmed, &pool_included);
+                    pool_hits = pool_->stamp_block(*blk, pipe_.head().number, &warmed, &pool_included, &pool_stamped);
                 }
                 pool_warmed = warmed.size();
                 pipe_.skip_prewarm(std::move(warmed));
             }
-            auto out = pipe_.execute(std::move(*blk), front.active() ? &front : nullptr, pipe_.batch_never_commit());
+            auto out = pipe_.execute(std::move(*blk), front.active() ? &front : nullptr, pipe_.batch_never_commit(),
+                                     &pool_stamped);
             note_reads(out);
             switch (out.status) {
                 case BlockPipeline::Outcome::Status::kValid: {
@@ -2260,9 +2283,11 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"witness\":" + std::to_string(out.majflt.witness) +
                                 ",\"rest\":" + std::to_string(out.majflt.rest()) +
                                 ",\"engine\":" + std::to_string(out.majflt.engine) + "}" +
-                                // "tclass": each thread class's own faults and off-CPU time,
-                                // behind --log-detail (glossary: docs/host-exec/valid-line.md).
-                                (detail ? tclass_json(out) : std::string{}) + "}}");
+                                // "tclass": each thread class's own faults and off-CPU time; "race_tx_*":
+                                // what each awaited capture's own run cost -- both behind --log-detail
+                                // (glossary: docs/host-exec/valid-line.md).
+                                (detail ? tclass_json(out) : std::string{}) +
+                                (detail ? race_tx_json(out) : std::string{}) + "}}");
                     return rpc_ok(id, payload_status("VALID", claimed));
                 }
                 case BlockPipeline::Outcome::Status::kInvalid:
