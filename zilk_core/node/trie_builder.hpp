@@ -47,6 +47,7 @@ class BulkTrieBuilder {
     BulkTrieBuilder(HostDb& db, HostDb::Txn& txn, const evmc::bytes32& owner);
 
     //! Keys must ascend strictly; HashBuilder requires it and does not check.
+    //! `value_rlp` is copied: the caller may reuse its buffer for the next leaf.
     void add_leaf(const evmc::bytes32& hashed_key, ByteView value_rlp);
 
     //! Root hash. Fails if no row landed at the empty path, which would leave
@@ -66,6 +67,11 @@ class BulkTrieBuilder {
     RowWriter write_;
     evmc::bytes32 owner_;
     ::silkworm::trie::HashBuilder hb_;
+    //! HashBuilder borrows a leaf's value until the next add_*/root_hash (zilkworm #178), and the callers
+    //! here encode every leaf into one reused buffer: the builder keeps the values alive itself. Two, as
+    //! the next add_leaf still reads the previous leaf's value while it is given its own.
+    Bytes held_[2];
+    unsigned held_next_{0};
     size_t rows_{0};
     size_t leaves_{0};
     bool root_row_{false};

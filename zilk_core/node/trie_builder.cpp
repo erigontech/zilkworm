@@ -48,7 +48,11 @@ void BulkTrieBuilder::reset(const evmc::bytes32& owner) {
 }
 
 void BulkTrieBuilder::add_leaf(const evmc::bytes32& hashed_key, ByteView value_rlp) {
-    hb_.add_leaf(::silkworm::trie::unpack_nibbles(ByteView{hashed_key.bytes, 32}), value_rlp);
+    // Not the buffer hb_ holds the previous leaf's value in: that one is read by this call.
+    Bytes& held = held_[held_next_];
+    held_next_ ^= 1u;
+    held.assign(value_rlp.begin(), value_rlp.end());
+    hb_.add_leaf(::silkworm::trie::unpack_nibbles(ByteView{hashed_key.bytes, 32}), ByteView{held});
     ++leaves_;
 }
 
