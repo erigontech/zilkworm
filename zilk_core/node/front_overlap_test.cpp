@@ -243,7 +243,13 @@ struct Node {
         REQUIRE_FALSE(blob.empty());
         DirectState genesis{std::span<uint8_t>{blob.data(), blob.size()}};
         REQUIRE(genesis.sanitize());
-        for (const auto& e : genesis.addr_hashes()) genesis.account_at_offset(e.entry_offset)->modified = true;
+        for (const auto& e : genesis.addr_hashes()) {
+            // Genesis over an empty trie: the accounts are created, so they claim no pre-value (zilkworm #35:
+            // a walk rejects a pre-value claimed for a key absent from the trie).
+            zilkworm::Account* const acc = genesis.account_at_offset(e.entry_offset);
+            acc->modified = true;
+            acc->acc_rlp_len = 0;
+        }
         genesis.set_multi_block(true);
         evmc::bytes32 root{};
         CollectingNodeSink gsink;

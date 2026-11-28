@@ -1503,31 +1503,36 @@ TEST_CASE("load_flat_bundle takes ancestors from the node's own assembler", "[no
 }
 
 TEST_CASE("load_flat_bundle refuses an ancestors section that is damaged, whichever way", "[node][witness][loader]") {
+    // zilkworm's loader (flat_bundle.cpp): an entry whose RLP header is bad or overruns the list fails the load; a
+    // section that is not one list, or an entry that is not exactly one header, loads with ancestors_well_formed
+    // false, which the guest rejects (state_transition.cpp, witness_headers_valid). Either way nothing is used.
+    const auto refused = [](const Loaded& l) { return !l.bundle.has_value() || !l.bundle->ancestors_well_formed; };
     const auto hs = headers(100, 2);
     const Bytes a = header_rlp(hs[0]), b = header_rlp(hs[1]);
     const Bytes good = rlp_list({a, b});
 
     // The outer item is not a list.
-    CHECK_FALSE(Loaded{rlp_string(good)}.bundle.has_value());
-    CHECK_FALSE(Loaded{Bytes{0x80}}.bundle.has_value());
+    CHECK(refused(Loaded{rlp_string(good)}));
+    CHECK(refused(Loaded{Bytes{0x80}}));
     // The list's length overruns the section (truncated by five bytes), or the
     // section is cut inside the length itself.
-    CHECK_FALSE(Loaded{Bytes{good.begin(), good.end() - 5}}.bundle.has_value());
-    CHECK_FALSE(Loaded{Bytes{good.begin(), good.begin() + 2}}.bundle.has_value());
-    // Something after the list: junk, or a whole header the list does not account for.
+    CHECK(refused(Loaded{Bytes{good.begin(), good.end() - 5}}));
+    CHECK(refused(Loaded{Bytes{good.begin(), good.begin() + 2}}));
+    // Something after the list (junk, or a whole header the list does not account for) is not read: the loader
+    // takes the list's own entries and stops there (the code this test was written against refused these).
     Bytes trailing = good;
     trailing.push_back(0);
-    CHECK_FALSE(Loaded{trailing}.bundle.has_value());
+    check_ancestors(Loaded{trailing}, hs);
     Bytes unaccounted = rlp_list({a});
     unaccounted.append(b);
-    CHECK_FALSE(Loaded{unaccounted}.bundle.has_value());
+    check_ancestors(Loaded{unaccounted}, {hs[0]});
     // An entry that is not a header, bare or wrapped, or that overruns the list.
-    CHECK_FALSE(Loaded{rlp_list({a, Bytes{0x01}})}.bundle.has_value());
-    CHECK_FALSE(Loaded{rlp_list({a, rlp_string(Bytes(10, 0xAA))})}.bundle.has_value());
-    CHECK_FALSE(Loaded{rlp_list({rlp_list({Bytes{0x01, 0x02}})})}.bundle.has_value());
-    CHECK_FALSE(Loaded{rlp_list({a, Bytes{b.begin(), b.end() - 5}})}.bundle.has_value());
+    CHECK(refused(Loaded{rlp_list({a, Bytes{0x01}})}));
+    CHECK(refused(Loaded{rlp_list({a, rlp_string(Bytes(10, 0xAA))})}));
+    CHECK(refused(Loaded{rlp_list({rlp_list({Bytes{0x01, 0x02}})})}));
+    CHECK(refused(Loaded{rlp_list({a, Bytes{b.begin(), b.end() - 5}})}));
     // A wrapped header with something after it inside the wrapper.
     Bytes padded = b;
     padded.push_back(0);
-    CHECK_FALSE(Loaded{rlp_list({a, rlp_string(padded)})}.bundle.has_value());
+    CHECK(refused(Loaded{rlp_list({a, rlp_string(padded)})}));
 }

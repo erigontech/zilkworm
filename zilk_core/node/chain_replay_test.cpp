@@ -186,7 +186,11 @@ TEST_CASE("a chain of blocks keeps the flat state and the trie in agreement",
     evmc::bytes32 root{};
     {
         for (const auto& e : genesis.addr_hashes()) {
-            genesis.account_at_offset(e.entry_offset)->modified = true;
+            // Genesis over an empty trie: the accounts are created, so they claim no pre-value (zilkworm #35:
+            // a walk rejects a pre-value claimed for a key absent from the trie).
+            Account* const acc = genesis.account_at_offset(e.entry_offset);
+            acc->modified = true;
+            acc->acc_rlp_len = 0;
         }
         genesis.set_multi_block(true);
         Account* pb = genesis.find_or_create_account(owner);
@@ -401,7 +405,11 @@ TEST_CASE("unwind restores byte-identical state, twice", "[node][chain][reorg][s
     evmc::bytes32 root{};
     {
         for (const auto& e : genesis.addr_hashes()) {
-            genesis.account_at_offset(e.entry_offset)->modified = true;
+            // Genesis over an empty trie: the accounts are created, so they claim no pre-value (zilkworm #35:
+            // a walk rejects a pre-value claimed for a key absent from the trie).
+            Account* const acc = genesis.account_at_offset(e.entry_offset);
+            acc->modified = true;
+            acc->acc_rlp_len = 0;
         }
         genesis.set_multi_block(true);
         Account* pb = genesis.find_or_create_account(owner);
@@ -610,6 +618,13 @@ TEST_CASE("a churning storage trie keeps the path store self-sufficient",
         auto blob = DirectState::build_blob_from_accounts(initial, {}, {});
         DirectState genesis{std::span<uint8_t>{blob.data(), blob.size()}};
         REQUIRE(genesis.sanitize());
+        for (const auto& e : genesis.addr_hashes()) {
+            // Genesis over an empty trie: the accounts are created, so they claim no pre-value (zilkworm #35:
+            // a walk rejects a pre-value claimed for a key absent from the trie).
+            Account* const acc = genesis.account_at_offset(e.entry_offset);
+            acc->modified = true;
+            acc->acc_rlp_len = 0;
+        }
         CollectingNodeSink gsink;
         Account* pb = genesis.find_or_create_account(owner);
         REQUIRE(pb != nullptr);
@@ -784,6 +799,13 @@ TEST_CASE("a destroyed and recreated account does not inherit stale storage rows
         auto blob = DirectState::build_blob_from_accounts(initial, {}, {});
         DirectState g{std::span<uint8_t>{blob.data(), blob.size()}};
         REQUIRE(g.sanitize());
+        for (const auto& e : g.addr_hashes()) {
+            // Genesis over an empty trie: the accounts are created, so they claim no pre-value (zilkworm #35:
+            // a walk rejects a pre-value claimed for a key absent from the trie).
+            Account* const acc = g.account_at_offset(e.entry_offset);
+            acc->modified = true;
+            acc->acc_rlp_len = 0;
+        }
         CollectingNodeSink gs;
         Account* pv = g.find_or_create_account(victim);
         REQUIRE(pv != nullptr);
@@ -954,6 +976,13 @@ TEST_CASE("many small storage tries keep the path store self-sufficient",
         auto blob = DirectState::build_blob_from_accounts(initial, {}, {});
         DirectState g{std::span<uint8_t>{blob.data(), blob.size()}};
         REQUIRE(g.sanitize());
+        for (const auto& e : g.addr_hashes()) {
+            // Genesis over an empty trie: the accounts are created, so they claim no pre-value (zilkworm #35:
+            // a walk rejects a pre-value claimed for a key absent from the trie).
+            Account* const acc = g.account_at_offset(e.entry_offset);
+            acc->modified = true;
+            acc->acc_rlp_len = 0;
+        }
         CollectingNodeSink gs;
         // Every account gets the SAME few slot keys, like contracts sharing a
         // storage layout, so their tries share shape and paths recur.
@@ -1113,6 +1142,13 @@ TEST_CASE("accounts with byte-identical storage each keep their own rows",
         auto blob = DirectState::build_blob_from_accounts(initial, {}, {});
         DirectState g{std::span<uint8_t>{blob.data(), blob.size()}};
         REQUIRE(g.sanitize());
+        for (const auto& e : g.addr_hashes()) {
+            // Genesis over an empty trie: the accounts are created, so they claim no pre-value (zilkworm #35:
+            // a walk rejects a pre-value claimed for a key absent from the trie).
+            Account* const acc = g.account_at_offset(e.entry_offset);
+            acc->modified = true;
+            acc->acc_rlp_len = 0;
+        }
         CollectingNodeSink gs;
         // Every account gets the SAME few slot keys, like contracts sharing a
         // storage layout, so their tries share shape and paths recur.

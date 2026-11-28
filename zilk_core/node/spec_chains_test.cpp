@@ -705,6 +705,10 @@ silkworm::Transaction make_tx(const evmc::address& from, uint64_t nonce, const e
     tx.gas_limit = gas_limit;
     tx.to = to;
     tx.value = value;
+    // A signature in range (zilkworm's pre_validate_transaction checks r and s, which the code these tests were
+    // written against had commented out); the sender is set, not recovered.
+    tx.r = 1;
+    tx.s = 1;
     tx.set_sender(from);
     return tx;
 }

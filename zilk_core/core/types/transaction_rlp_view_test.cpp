@@ -124,8 +124,15 @@ namespace {
         REQUIRE(decode_block_tx(wrapped, decoded));
 
         CHECK(Bytes{decoded.rlp_encoded()} == encoded(txn, false));
+#ifdef HOST_EXEC
+        // The host copies the bytes a transaction was decoded from (Transaction::own_bytes_): the node's
+        // buffers do not outlive the transactions it keeps. The views are into that copy, not the source.
+        CHECK_FALSE(within(decoded.rlp_encoded(), wrapped));
+        CHECK_FALSE(within(decoded.rlp_unsigned(), wrapped));
+#else
         CHECK(within(decoded.rlp_encoded(), wrapped));
         CHECK(within(decoded.rlp_unsigned(), wrapped));
+#endif
         CHECK(!decoded.rlp_unsigned().empty());
         CHECK(payload(decoded) == signing(txn));
         CHECK(payload(decoded) == signing(decoded));

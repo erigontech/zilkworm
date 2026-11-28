@@ -147,7 +147,11 @@ TEST_CASE("DB-backed check_root agrees with the witness-blob path, with storage"
     evmc::bytes32 owner_storage_root{};
     {
         for (const auto& e : genesis.state->addr_hashes()) {
-            genesis.state->account_at_offset(e.entry_offset)->modified = true;
+            // Genesis over an empty trie: the accounts are created, so they claim no pre-value (zilkworm #35:
+            // a walk rejects a pre-value claimed for a key absent from the trie).
+            Account* const acc = genesis.state->account_at_offset(e.entry_offset);
+            acc->modified = true;
+            acc->acc_rlp_len = 0;
         }
         genesis.state->set_multi_block(true);
         Account* pb = genesis.state->find_or_create_account(owner);
@@ -319,7 +323,11 @@ TEST_CASE("DB-backed check_root agrees for accounts without storage",
     evmc::bytes32 pre_root{};
     {
         for (const auto& e : genesis.state->addr_hashes()) {
-            genesis.state->account_at_offset(e.entry_offset)->modified = true;
+            // Genesis over an empty trie: the accounts are created, so they claim no pre-value (zilkworm #35:
+            // a walk rejects a pre-value claimed for a key absent from the trie).
+            Account* const acc = genesis.state->account_at_offset(e.entry_offset);
+            acc->modified = true;
+            acc->acc_rlp_len = 0;
         }
         genesis.state->insert_header(parent_header(0, silkworm::kEmptyRoot));
         BlockHeader h = parent_header(1, {});
@@ -471,7 +479,11 @@ TEST_CASE("a witness assembled from the recorder reproduces the root",
     evmc::bytes32 owner_sroot{};
     {
         for (const auto& e : genesis.state->addr_hashes()) {
-            genesis.state->account_at_offset(e.entry_offset)->modified = true;
+            // Genesis over an empty trie: the accounts are created, so they claim no pre-value (zilkworm #35:
+            // a walk rejects a pre-value claimed for a key absent from the trie).
+            Account* const acc = genesis.state->account_at_offset(e.entry_offset);
+            acc->modified = true;
+            acc->acc_rlp_len = 0;
         }
         genesis.state->set_multi_block(true);
         Account* pb = genesis.state->find_or_create_account(owner);
@@ -636,7 +648,11 @@ TEST_CASE("has_storage: a storage-only account collides on both paths",
     evmc::bytes32 target_sroot{};
     {
         for (const auto& e : genesis.state->addr_hashes()) {
-            genesis.state->account_at_offset(e.entry_offset)->modified = true;
+            // Genesis over an empty trie: the accounts are created, so they claim no pre-value (zilkworm #35:
+            // a walk rejects a pre-value claimed for a key absent from the trie).
+            Account* const acc = genesis.state->account_at_offset(e.entry_offset);
+            acc->modified = true;
+            acc->acc_rlp_len = 0;
         }
         genesis.state->set_multi_block(true);
         Account* pb = genesis.state->find_or_create_account(target);
@@ -777,7 +793,11 @@ TEST_CASE("blob and DB paths agree on absent slot reads",
     evmc::bytes32 pre_root{}, owner_sroot{};
     {
         for (const auto& e : genesis.state->addr_hashes()) {
-            genesis.state->account_at_offset(e.entry_offset)->modified = true;
+            // Genesis over an empty trie: the accounts are created, so they claim no pre-value (zilkworm #35:
+            // a walk rejects a pre-value claimed for a key absent from the trie).
+            Account* const acc = genesis.state->account_at_offset(e.entry_offset);
+            acc->modified = true;
+            acc->acc_rlp_len = 0;
         }
         genesis.state->set_multi_block(true);
         Account* pb = genesis.state->find_or_create_account(owner);
@@ -972,7 +992,11 @@ TEST_CASE("an absent slot read in a deep subtrie does not reshape it",
     evmc::bytes32 pre_root{}, owner_sroot{};
     {
         for (const auto& e : genesis.state->addr_hashes()) {
-            genesis.state->account_at_offset(e.entry_offset)->modified = true;
+            // Genesis over an empty trie: the accounts are created, so they claim no pre-value (zilkworm #35:
+            // a walk rejects a pre-value claimed for a key absent from the trie).
+            Account* const acc = genesis.state->account_at_offset(e.entry_offset);
+            acc->modified = true;
+            acc->acc_rlp_len = 0;
         }
         genesis.state->set_multi_block(true);
         Account* pb = genesis.state->find_or_create_account(owner);
