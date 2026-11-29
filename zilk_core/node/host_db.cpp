@@ -304,7 +304,7 @@ void HostDb::Txn::abort() noexcept {
 static void sync_failed_report(int rc, uint64_t us, uint32_t fails, uint64_t wal_bytes,
                                const char* where) {
     sys_println(std::string{"{\"mdbx_sync_failed\":{\"rc\":"} + std::to_string(rc) +
-                            ",\"us\":" + std::to_string(us) + "}}"});
+                            ",\"us\":" + std::to_string(us) + "}}");
     std::fprintf(stderr,
                  "{\"mdbx_sync_failed\":{\"where\":\"%s\",\"rc\":%d,\"us\":%llu,\"fails\":%u,"
                  "\"wal_bytes\":%llu}}\n",
