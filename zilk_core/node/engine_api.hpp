@@ -69,22 +69,32 @@ namespace zilkworm::host {
 //! only, and a V1-V4 payload carrying them is answered as their structure
 //! says: the fields it does not define are ignored. No defaults past the
 //! claimed hash: a C++ default argument cannot precede one it does not have
-//! (version would follow the defaulted pointers), so every argument is
-//! spelled -- what the version is, the caller's own answer (the CL catch-up
-//! rebuild derives it from the fork the block rides, the tests name the one
-//! they take), and nullptr/hash_ok/nullopt pass explicitly.
+//! (version would follow the defaulted pointers), so every argument through
+//! version is spelled -- what the version is, the caller's own answer (the CL
+//! catch-up rebuild derives it from the fork the block rides, the tests name
+//! the one they take), and nullptr/hash_ok/nullopt pass explicitly.
+//!
+//! `bal_rlp_ok` is the switch on the BAL's structural verdict: whether the
+//! blockAccessList bytes are exactly one RLP list. The Engine API's handler
+//! must judge that verdict after its own -32602 answers -- the request's
+//! structure outranks the payload, and failing the decode here whole would
+//! put a bad BAL ahead of a wrong structure -- so the handler passes a
+//! pointer, gets the verdict on it and the block back, and answers the
+//! malformed-payload INVALID itself, after the structure and before the hash
+//! verdict. Every other caller passes nothing (the trailing default) and the
+//! decode fails on a BAL that is not RLP, as it always did.
 Result<Block> payload_to_block(const nlohmann::json& payload,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
                                evmc::bytes32& claimed_hash_out,
                                BlockPipeline* pipe, FrontPass* front, bool* hash_ok,
-                               size_t* block_rlp_size, int version);
+                               size_t* block_rlp_size, int version, bool* bal_rlp_ok = nullptr);
 Result<Block> payload_to_block(const std::string& payload_json,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
                                evmc::bytes32& claimed_hash_out,
                                BlockPipeline* pipe, FrontPass* front, bool* hash_ok,
-                               size_t* block_rlp_size, int version);
+                               size_t* block_rlp_size, int version, bool* bal_rlp_ok = nullptr);
 Result<Block> payload_to_block(std::string_view, const std::optional<evmc::bytes32>&,
                                const std::optional<evmc::bytes32>&, evmc::bytes32&) = delete;
 Result<Block> payload_to_block(const char*, const std::optional<evmc::bytes32>&,

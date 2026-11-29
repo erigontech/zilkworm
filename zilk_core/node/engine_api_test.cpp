@@ -610,6 +610,28 @@ TEST_CASE("a blockAccessList that is not RLP is INVALID with latestValidHash nul
         p.erase("withdrawals");
         CHECK(f.call("engine_newPayloadV5", params_of(std::move(p)))["error"]["code"] == -32602);
     }
+
+    // The verdict itself rides bal_rlp_ok out of payload_to_block for this
+    // handler: with the out-param the block comes back even on a bad BAL (its
+    // hash commits the keccak of the bytes the payload brought, and this
+    // payload's bogus blockHash verdict rides hash_ok), without one the
+    // decode fails as it always did.
+    {
+        json p = amst_payload();
+        p["blockAccessList"] = "0x00";
+        evmc::bytes32 claimed{};
+        bool hash_ok = true, bal_ok = true;
+        const auto direct = payload_to_block(p, evmc::bytes32{}, std::nullopt, claimed, nullptr,
+                                             nullptr, &hash_ok, nullptr, /*version=*/5, &bal_ok);
+        REQUIRE(direct.has_value());
+        CHECK_FALSE(bal_ok);
+        CHECK_FALSE(hash_ok);
+        evmc::bytes32 claimed2{};
+        const auto plain = payload_to_block(p, evmc::bytes32{}, std::nullopt, claimed2, nullptr,
+                                            nullptr, nullptr, nullptr, /*version=*/5);
+        REQUIRE_FALSE(plain.has_value());
+        CHECK(plain.error() == Error::kBadSnapshot);
+    }
 }
 
 // The capabilities list is the contract with the CL: exactly the methods this

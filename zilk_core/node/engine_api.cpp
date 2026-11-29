@@ -641,9 +641,10 @@ Result<Block> payload_to_block(const json& p,
                                const std::optional<evmc::bytes32>& requests_hash,
                                evmc::bytes32& claimed_hash_out,
                                BlockPipeline* pipe, FrontPass* front, bool* hash_ok,
-                               size_t* block_rlp_size, const int version) {
+                               size_t* block_rlp_size, const int version, bool* bal_rlp_ok) {
     if (hash_ok != nullptr) *hash_ok = false;
     if (block_rlp_size != nullptr) *block_rlp_size = 0;
+    if (bal_rlp_ok != nullptr) *bal_rlp_ok = true;
     if (!p.is_object()) return std::unexpected(Error::kBadSnapshot);
 
     Block block{};
@@ -811,16 +812,30 @@ Result<Block> payload_to_block(const json& p,
             // The bytes must be an RLP encoding of the block access list
             // (execution-apis amsterdam.md: not a valid RLP encoding of the
             // block access list -> status INVALID with latestValidHash null,
-            // which is this function's own malformed-payload answer, judged
-            // before the blockHash verdict and before execution). Nothing in
-            // the tree decodes a BAL, so the structural check is the one RLP
-            // can answer by itself: the whole input is exactly one RLP list --
-            // the EIP's BlockAccessList is a list of AccountChanges, and an
-            // empty BAL is the empty list 0xc0 -- consuming all of it. Whatever
-            // deeper structure the bytes have, the executed rebuild's own
-            // comparison against this keccak judges: a payload whose BAL is not
-            // what execution builds cannot pass the hash check.
-            if (!bal_is_rlp_list(*b)) return std::unexpected(Error::kBadSnapshot);
+            // the malformed-payload answer, judged before the blockHash
+            // verdict and before execution). Nothing in the tree decodes a
+            // BAL, so the structural check is the one RLP can answer by
+            // itself: the whole input is exactly one RLP list -- the EIP's
+            // BlockAccessList is a list of AccountChanges, and an empty BAL
+            // is the empty list 0xc0 -- consuming all of it. Whatever deeper
+            // structure the bytes have, the executed rebuild's own comparison
+            // against this keccak judges: a payload whose BAL is not what
+            // execution builds cannot pass the hash check.
+            //
+            // Where that verdict is answered is the caller's: the Engine
+            // API's handler judges the request's structure (-32602) before
+            // the payload, so a payload whose structure is wrong AND whose
+            // BAL is not RLP must be answered -32602, not this INVALID --
+            // failing here whole would put the bad BAL ahead of the wrong
+            // structure. The handler passes bal_rlp_ok, takes the verdict on
+            // it and the block back (the hash still commits the keccak of the
+            // bytes the payload brought, the EIP's step 1 -- the BAL answer
+            // is judged before the hash verdict, so the header's value never
+            // reaches one); every other caller passes nothing and is judged
+            // here, the failure it always got.
+            const bool rlp_ok = bal_is_rlp_list(*b);
+            if (!rlp_ok && bal_rlp_ok == nullptr) return std::unexpected(Error::kBadSnapshot);
+            if (bal_rlp_ok != nullptr) *bal_rlp_ok = rlp_ok;
             h.block_access_list_hash = std::bit_cast<evmc::bytes32>(silkworm::keccak256(*b));
         }
     }
@@ -868,7 +883,7 @@ Result<Block> payload_to_block(const std::string& payload_json,
                                const std::optional<evmc::bytes32>& requests_hash,
                                evmc::bytes32& claimed_hash_out,
                                BlockPipeline* pipe, FrontPass* front, bool* hash_ok,
-                               size_t* block_rlp_size, const int version) {
+                               size_t* block_rlp_size, const int version, bool* bal_rlp_ok) {
     json p;
     try {
         p = json::parse(payload_json);
@@ -878,7 +893,7 @@ Result<Block> payload_to_block(const std::string& payload_json,
         return std::unexpected(Error::kBadSnapshot);
     }
     return payload_to_block(p, parent_beacon_block_root, requests_hash, claimed_hash_out, pipe, front,
-                            hash_ok, block_rlp_size, version);
+                            hash_ok, block_rlp_size, version, bal_rlp_ok);
 }
 
 namespace {
@@ -1866,9 +1881,10 @@ std::string EngineApi::handle(std::string_view body) {
             evmc::bytes32 claimed{};
             FrontPass front;  // --front-overlap: filled by the decode when the pipeline runs it
             bool hash_ok = false;
+            bool bal_rlp_ok = true;
             size_t block_rlp_size = 0;
             auto blk = payload_to_block(params[0], pbbr, req_hash, claimed, &pipe_, &front, &hash_ok,
-                                        &block_rlp_size, version);
+                                        &block_rlp_size, version, &bal_rlp_ok);
             if (!blk) {
                 // The payload is answered INVALID without executing it: nothing
                 // downstream wants the senders, so the pass stops recovering
@@ -1920,11 +1936,29 @@ std::string EngineApi::handle(std::string_view body) {
                 // nor read: payload_to_block leaves both header fields unset for
                 // them, whatever the payload's JSON carries. The fork window
                 // above has already bounded V5 to Amsterdam and every earlier
-                // version to before it.
+                // version to before it. (A BAL that is present but not RLP is
+                // not this clause: its verdict rides bal_rlp_ok out of
+                // payload_to_block and is answered just below, where the
+                // spec's order puts it -- after the structure, before the
+                // hash.)
                 (version == 5 && (!bh.slot_number || !bh.block_access_list_hash));
             if (fork_fields_bad) {
                 front.cancel();
                 return rpc_error(id, -32602, "invalid params");
+            }
+
+            // The BAL bytes' RLP shape, judged here: after the request's
+            // structure above (the -32602 that outranks it -- the request is
+            // judged before the payload, and a decode failed on the BAL would
+            // have put the bad BAL ahead of the wrong structure) and before
+            // the hash, which is where amsterdam.md puts the
+            // not-an-RLP-encoding INVALID. The verdict rode bal_rlp_ok out of
+            // payload_to_block for exactly this place.
+            if (!bal_rlp_ok) {
+                front.cancel();
+                std::lock_guard lk{mu_};
+                ++invalid_;
+                return rpc_ok(id, payload_status("INVALID", std::nullopt, "malformed payload"));
             }
 
             // EIP-4844: expectedBlobVersionedHashes must be, in order, the
