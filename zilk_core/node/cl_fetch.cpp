@@ -244,14 +244,18 @@ Result<std::string> ClFetch::get(const std::string& path) { return http_.get(pat
 //     that exists walks the probe budget out one slot at a time and then claims
 //     we are at the chain head.
 //
-// The envelope's own two roots are what tie it to the block: its
-// parent_beacon_block_root has to be the block's parent_root, and when the
-// caller asked by root its beacon_block_root has to be that root. (Asked by slot
-// or head, no root for this block is known, so only the parent root is
-// checkable -- and it is the one that pins the envelope to this position in the
-// chain.) Neither is a substitute for the BLS signature over the envelope, which
-// is not verified here: what a wrong envelope cannot do is survive the rebuild,
-// whose header hash is checked against the payload's own blockHash.
+// Three things tie the envelope to the block, and each covers what the others
+// cannot: its parent_beacon_block_root has to be the block's parent_root (which
+// pins the position, on every route); when the caller asked by root its
+// beacon_block_root has to be that root (asked by slot or head, no root for this
+// block is known, so this one cannot run); and its payload has to be the payload
+// the block's bid named -- the bid is the only thing in the block response that
+// says WHICH payload this block is about, so without that last check a by-slot
+// or by-head fetch would take another builder's payload for the same parent as
+// this block's. None of them is a substitute for the BLS signature over the
+// envelope, which is not verified here, and neither is the rebuild: a payload
+// that hashes to its own block_hash has only proved it is self-consistent, not
+// that it is the block that was asked for.
 Result<std::optional<ClPayload>> ClFetch::fetch_envelope(const std::string& id, const json& msg,
                                                          const std::optional<evmc::bytes32>& block_root) {
     last_.on_envelope = true;  // what follows is the envelope's request, not the block's
@@ -285,6 +289,41 @@ Result<std::optional<ClPayload>> ClFetch::fetch_envelope(const std::string& id, 
     const auto ph = hash_of(p.value("parent_hash", json{}));
     const auto bh = hash_of(p.value("block_hash", json{}));
     if (!ph || !bh) return std::unexpected(Error::kUpstream);
+
+    // And the payload has to be the one this block's BID committed to. The roots
+    // above pin the envelope to this POSITION in the chain (and, asked by root,
+    // to this block as well), but a by-slot or by-head request never sees the
+    // envelope's beacon_block_root, so a DIFFERENT payload for the same parent --
+    // another builder's, or this builder's for a slot the chain then dropped --
+    // passes every root check and is taken for this block's. Its own blockHash
+    // would still rebuild: that only proves the payload is self-consistent, and
+    // what it proves it is the block of is itself, not the one asked for.
+    //
+    // The bid is the block's own promise about its payload, and it is the field
+    // the beacon chain treats as the execution head it adopted:
+    // process_execution_payload_bid asserts the bid against the state, and
+    // apply_parent_execution_payload ends with `state.latest_block_hash =
+    // parent_bid.block_hash` (gloas/beacon-chain.md) -- the next block's bid is
+    // then required to name that hash as its parent. A payload that is not the
+    // one bid is therefore not the block the chain built on, whoever signed it.
+    // Asked by root, this is the same answer the beacon_block_root check already
+    // gives; asked by slot or head, it is the only one there is.
+    //
+    // block_hash is a required member of ExecutionPayloadBid (beacon-APIs
+    // types/gloas/execution_payload_bid.yaml), as the bid is of the body
+    // (BeaconBlockBody), so a block that names no bid is the CL's answer not
+    // parsing -- kUpstream, and never the empty-slot answer.
+    std::optional<evmc::bytes32> bid_hash;
+    if (msg.contains("body") && msg["body"].is_object()) {
+        const auto& body = msg["body"];
+        if (body.contains("signed_execution_payload_bid") && body["signed_execution_payload_bid"].is_object()) {
+            const auto& signed_bid = body["signed_execution_payload_bid"];
+            if (signed_bid.contains("message") && signed_bid["message"].is_object()) {
+                bid_hash = hash_of(signed_bid["message"].value("block_hash", json{}));
+            }
+        }
+    }
+    if (!bid_hash || *bid_hash != *bh) return std::unexpected(Error::kUpstream);
     cp.parent_hash = *ph;
     cp.block_hash = *bh;
     cp.parent_beacon_block_root = *env_parent;  // == the block's parent_root, checked above
