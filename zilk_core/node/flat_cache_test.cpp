@@ -3626,6 +3626,7 @@ TEST_CASE("The --log-detail off attribution: the short line carries none of it, 
     const auto probe2 = pair.plain.pipe->execute(make_tx_block(parent, {}, txs2, evmc::bytes32{}));
     REQUIRE(probe2.status == BlockPipeline::Outcome::Status::kInvalid);
     const auto out = pair.plain.pipe->execute(make_tx_block(parent, {}, txs2, probe2.state_root));
+    INFO("out: " << out.validation_error);
     REQUIRE(out.status == BlockPipeline::Outcome::Status::kValid);
     CHECK(out.attrib.spec_mf == 0);
     CHECK(out.attrib.spec_off_us == 0);
