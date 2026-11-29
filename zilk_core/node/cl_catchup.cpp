@@ -96,13 +96,37 @@ ClCatchup::Step ClCatchup::fail_cl(const std::string& what, uint64_t at) {
                             what,
                         2, 30);
         case 200:
-        case 404:
+        case 404: {
+            const auto answer = cl_.last_answer();
+            if (status == 404 && answer.on_envelope) {
+                // The block was answered; the request that came back 404 was its
+                // execution payload envelope. Those two are different complaints
+                // from the ones above, and one of them is not a complaint about
+                // the CL's chain at all: a builder that never revealed a payload
+                // leaves that slot with a beacon block and no execution in it,
+                // which is ordinary. What the operator needs to be able to tell
+                // apart is that, and a CL that serves blocks of this fork while
+                // answering 404 for the envelope route on every slot -- which is
+                // exactly as invisible, and is the end of the catch-up. One slot
+                // cannot decide between them; the line can say which request
+                // failed and what the block it belongs to was called.
+                return fail("cl_no_envelope", at,
+                            o_.cl_name + " served a " + (answer.version.empty() ? std::string{"post-Gloas"} : answer.version) +
+                                " block for " + what + " and then answered HTTP 404 for its execution payload envelope: either "
+                                "the builder never revealed that slot's payload (which is ordinary on that fork, and leaves the "
+                                "slot with no execution in it), or this CL does not serve GET "
+                                "/eth/v1/beacon/execution_payload_envelopes at all, which looks the same for every slot it has. "
+                                "If every slot looks like this, it cannot be the catch-up's source. " +
+                                kRemedy,
+                            4, 60);
+            }
             // The last request was answered, and the answers do not add up: a block that does not parse, or slots that do
             // not locate the one wanted (the CL's chain changed while we looked, or it has no such block).
             return fail("cl_confused", at,
                         o_.cl_name + " answered, but not with what locates " + what +
                             " (its blocks do not add up: the chain may have changed while we looked, or it has no such block)",
                         4, 60);
+        }
         default:
             return fail("cl_http", at,
                         o_.cl_name + " answered HTTP " + num(static_cast<uint64_t>(status)) + " when asked for " + what, 4, 60);
