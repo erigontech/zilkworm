@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include <nlohmann/json_fwd.hpp>
 #include <evmc/evmc.hpp>
 #include <zilk_core/node/http_client.hpp>
 #include <zilk_core/node/host_types.hpp>
@@ -38,7 +39,8 @@ struct ClPayload {
     //! stays the single place a payload becomes a block. The Amsterdam payload
     //! fields -- blockAccessList and slotNumber -- ride it when the CL's
     //! execution payload carries them (they are required members of the Gloas+
-    //! ExecutionPayload; before that fork the keys are absent, which is what
+    //! ExecutionPayload, which from that fork rides the payload envelope rather
+    //! than the beacon block body; before it the keys are absent, which is what
     //! the pre-Amsterdam rebuild wants too).
     std::string engine_json;
     evmc::bytes32 parent_beacon_block_root{};
@@ -65,17 +67,44 @@ class BeaconSource {
 
     //! The payload of the beacon block with this root (a ClPayload::parent_beacon_block_root), or nullopt if the CL does
     //! not have the block -- which, unlike an empty slot, is a failure for the caller: the root names a block that exists.
+    //! A Gloas+ block the CL has but whose envelope it cannot give (never revealed) answers nullopt here too.
     virtual Result<std::optional<ClPayload>> payload_by_root(const evmc::bytes32& root) = 0;
 
     //! HTTP status of the last beacon request, 0 if there was none or it did not reach the CL. 404 is an empty slot (or a
-    //! root the CL does not know); 500 on this stack means the CL could not rebuild the payload because its own execution
-    //! client is the node doing the asking.
+    //! root the CL does not know), and on a Gloas+ block it is also the answer of the payload-envelope request when the
+    //! builder never revealed its payload (cl_fetch.cpp); 500 on this stack means the CL could not rebuild the payload
+    //! because its own execution client is the node doing the asking.
     virtual int last_status() const noexcept = 0;
 
-    //! The slot of the block the source last refused as a Gloas+ one (0 when
-    //! its last answer was not that refusal): the catch-up names it in its
-    //! line. Only the kGloasNotSupported error goes with a meaningful value.
-    virtual uint64_t last_gloas_slot() const noexcept { return 0; }
+    //! Which request `last_status()` is about, since one status now answers for
+    //! two routes: the status of a block request and that of the same block's
+    //! execution payload envelope mean different things (a 404 on the first is a
+    //! block the CL has not got, on the second a block it has with no payload
+    //! for it), and a message that does not say which is a message that blames
+    //! the wrong client.
+    struct LastAnswer {
+        std::string version;       //!< the block response's own fork label, "" when no block was read
+        bool on_envelope{false};   //!< the last request was that block's payload envelope
+    };
+
+    //! The last answer, as described above. A source that does not read beacon
+    //! blocks (a blinded-block source, a test's stand-in) says nothing, and the
+    //! caller describes it as it always did.
+    virtual LastAnswer last_answer() const { return {}; }
+
+    //! The root of the parent of the beacon block with this root, and nothing
+    //! else: what it takes to step OVER a Gloas+ beacon block whose payload the
+    //! builder never revealed. Such a slot has a beacon block and no execution
+    //! payload -- `payload_by_root` answers nullopt for it, like for a block the
+    //! CL has not got -- and the chain does not stop there: the child proceeds
+    //! from the last payload that WAS revealed, so the walk past it needs the
+    //! block's place in the chain, not its payload. nullopt when the CL has no
+    //! such block, or when the block is one whose payload belongs in its own
+    //! body (a pre-Gloas or pre-merge block): that is not a slot to step over,
+    //! it is a block the source cannot read.
+    virtual Result<std::optional<evmc::bytes32>> beacon_parent_root(const evmc::bytes32& /*root*/) {
+        return std::optional<evmc::bytes32>{};
+    }
 
     //! Execution block number and slot at the CL's head.
     Result<std::pair<uint64_t, uint64_t>> head_block_and_slot();
@@ -104,15 +133,28 @@ class ClFetch final : public BeaconSource {
     Result<std::optional<ClPayload>> payload_at_slot(uint64_t slot) override;
     Result<std::optional<ClPayload>> payload_by_root(const evmc::bytes32& root) override;
     int last_status() const noexcept override { return http_.last_status(); }
-    uint64_t last_gloas_slot() const noexcept override { return last_gloas_slot_; }
+    LastAnswer last_answer() const override { return last_; }
+    Result<std::optional<evmc::bytes32>> beacon_parent_root(const evmc::bytes32& root) override;
 
   private:
     Result<std::string> get(const std::string& path);
-    Result<std::optional<ClPayload>> fetch(const std::string& id);
+    //! The block at `id`, by slot, by "head", or by beacon block root.
+    //! `block_root` is that root when the caller asked by root (and nullopt on
+    //! a slot or the head, where no root is known yet): it is what the payload
+    //! envelope's own beacon_block_root is checked against.
+    Result<std::optional<ClPayload>> fetch(const std::string& id,
+                                           const std::optional<evmc::bytes32>& block_root);
+    //! A Gloas+ body's payload: the execution payload envelope of the same
+    //! block (see the note in cl_fetch.cpp's fetch). `msg` is the beacon block's
+    //! message, whose parent_root the envelope has to agree with, and whose bid
+    //! is what the envelope's payload has to be the payload of.
+    Result<std::optional<ClPayload>> fetch_envelope(const std::string& id, const nlohmann::json& msg,
+                                                    const std::optional<evmc::bytes32>& block_root);
     HttpClient http_;
-    //! The slot of the last block refused as a Gloas+ one (0 when the last
-    //! answer was not that refusal).
-    uint64_t last_gloas_slot_{0};
+    //! What the last request was, for `last_answer()`: written by `fetch` and
+    //! `fetch_envelope` beside the request they make, and read by the caller
+    //! only together with `last_status()`, from the same thread that made it.
+    LastAnswer last_;
 };
 
 }  // namespace zilkworm::host

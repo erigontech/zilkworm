@@ -42,7 +42,6 @@ const char* to_string(Error e) noexcept {
         case Error::kBadPayload: return "bad payload";
         case Error::kUnauthorized: return "unauthorized";
         case Error::kUpstream: return "upstream error";
-        case Error::kGloasNotSupported: return "gloas block: the payload envelope is not fetched yet";
     }
     return "unknown";
 }
