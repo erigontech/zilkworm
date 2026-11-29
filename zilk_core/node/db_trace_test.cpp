@@ -411,6 +411,26 @@ TEST_CASE("db_trace: the events it counts are the events the frames hold", "[dbt
     CHECK(r.frame_count() == 1);
     CHECK(in_file == 2);
     CHECK(in_file == events_framed());
+
+    // And a capture armed again does not inherit that tail: the two dropped records
+    // are still sitting in this thread's buffer when stop() returns, and they are
+    // not the next capture's events.
+    Scratch s2;
+    REQUIRE(start(s2.dir.string(), "{\"test\":\"re-armed capture\"}", /*full=*/true, /*faults=*/false, 1, 3, 0));
+    begin_block(8, hash_of(0x88), 21'000);
+    record(kClsAccount, a1.bytes, 20, nullptr, 0, kFlagFound, 100, 44);
+    flush_block();
+    stop();
+    CHECK(events_recorded() == 1);  // the counters restart with the capture
+    CHECK(events_framed() == 1);
+    Reader r2;
+    REQUIRE(r2.open(s2.trace(), why));
+    ReadBlock b2;
+    REQUIRE(r2.next(b2, why));
+    size_t n2 = 0;
+    for (const auto& st : b2.streams) n2 += st.events.size();
+    CHECK(n2 == 1);  // not 3: the previous capture's tail is not in this frame
+    CHECK(r2.frame_count() == 1);
 }
 
 //! The frame's `gas` and `txs` have to be the two numbers the VALID line prints

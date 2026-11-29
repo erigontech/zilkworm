@@ -730,6 +730,18 @@ bool start(const std::string& dir, const std::string& json, bool full, bool faul
         g_pending = Pending{};
         g_seq.store(0, std::memory_order_relaxed);
         g_events.store(0, std::memory_order_relaxed);
+        // A capture starts from nothing. Records a previous capture left in a thread
+        // buffer -- the tail after its last frame, which no frame ever held -- belong
+        // to that capture: drained into this one they would be this block's events
+        // with another capture's times, and the frame would hold more than this
+        // capture ever recorded. (Seen by the tests first: one capture's tail landed
+        // in the next capture's frame.)
+        for (Buffer* b : g_bufs) {
+            std::lock_guard<std::mutex> bl{b->m};
+            b->ev.clear();
+            b->arena.clear();
+            b->flt_delta = 0;
+        }
     }
     g_on.store(true, std::memory_order_release);
     sys_println(std::string{"{\"db_trace\":\"on\",\"path\":\""} + g_path + "\",\"level\":\"" + (full ? "full" : "light") +
