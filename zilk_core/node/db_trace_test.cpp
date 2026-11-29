@@ -14,15 +14,19 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdio>
 #include <filesystem>
+#include <iterator>
 #include <string>
 #include <thread>
 
 #include <unistd.h>
 
 #include <zilk_core/node/host_types.hpp>
+#include "leaf_stub.hpp"  // kStubAccount, kStubStorage
 
 namespace {
 
@@ -63,6 +67,16 @@ evmc::bytes32 hash_of(uint8_t fill) {
     evmc::bytes32 h{};
     std::fill(h.bytes, h.bytes + 32, fill);
     return h;
+}
+
+//! Byte-for-byte equality of two byte sequences: a vector, an array or a pair of
+//! spans of the same length. std::equal's third argument is an iterator, so it
+//! cannot take a container; the length check is what makes passing a shorter
+//! `expected` an assertion failure rather than a silent pass.
+template <class A, class B>
+bool bytes_eq(const A& got, const B& expected) {
+    return std::size(got) == std::size(expected) &&
+           std::equal(std::begin(got), std::end(got), std::begin(expected));
 }
 
 }  // namespace
@@ -109,7 +123,7 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     std::thread worker{[&] {
         const RoleScope rs{kRoleSpecWorker};
         CHECK(role() == kRoleSpecWorker);
-        record(kClsAccount, a3.bytes, 20, nullptr, kFlagFound, 4242, 30);
+        record(kClsAccount, a3.bytes, 20, nullptr, 0, kFlagFound, 4242, 30);
     }};
     worker.join();
     CHECK(role() == kRoleOther);  // the engine thread's role was not left behind
@@ -158,7 +172,8 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     flush_block();
     stop();
 
-    CHECK(events_recorded() >= 14);
+    // 11 records on this thread + 1 on the worker = 12 events, one per record.
+    CHECK(events_recorded() == 12);
     CHECK(bytes_written() > 0);
 
     // ---- read it back
@@ -181,22 +196,22 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     CHECK(b.number == 42);
     CHECK(b.gas == 29'999'999);
     CHECK(b.txs == 7);
-    CHECK(std::equal(b.hash.begin(), b.hash.end(), hash_of(0x77).bytes));
+    CHECK(bytes_eq(b.hash, hash_of(0x77).bytes));
     CHECK(b.t0_mono_ns > 0);
     for (uint8_t m = 1; m < kMarkCount; ++m) CHECK(b.marks[m] >= b.marks[m - 1]);
 
     // Dictionaries: three addresses (a1 twice is one entry) and two owners (the
     // account trie is not one: it is the reserved index 0xFFFF).
     REQUIRE(b.addrs.size() == 3);
-    CHECK(std::equal(b.addrs[0].begin(), b.addrs[0].end(), std::vector<uint8_t>{a1.bytes, a1.bytes + 20}));
+    CHECK(bytes_eq(b.addrs[0], std::vector<uint8_t>{a1.bytes, a1.bytes + 20}));
     REQUIRE(b.owners.size() == 1);
-    CHECK(std::equal(b.owners[0].begin(), b.owners[0].end(), std::vector<uint8_t>{owner.bytes, owner.bytes + 32}));
+    CHECK(bytes_eq(b.owners[0], std::vector<uint8_t>{owner.bytes, owner.bytes + 32}));
 
     // Streams: the recording thread and the worker, each with its own events.
     REQUIRE(b.streams.size() == 2);
     size_t total = 0;
     for (const auto& st : b.streams) total += st.events.size();
-    CHECK(total == 14);
+    CHECK(total == 12);  // 11 here + 1 on the worker
 
     std::vector<ReadEvent> all;
     uint32_t spec_worker_events = 0;
@@ -218,7 +233,7 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     const ReadEvent* acc = first_cls(kClsAccount);
     REQUIRE(acc != nullptr);
     CHECK(acc->addr.size() == 20);
-    CHECK(std::equal(acc->addr.begin(), acc->addr.end(), std::vector<uint8_t>{a1.bytes, a1.bytes + 20}));
+    CHECK(bytes_eq(acc->addr, std::vector<uint8_t>{a1.bytes, a1.bytes + 20}));
     CHECK(acc->vlen == 44);
     CHECK((acc->flags & kFlagFound) != 0);
     CHECK((acc->flags & kFlagWriteTxn) != 0);
@@ -235,11 +250,11 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     const ReadEvent* sto = first_cls(kClsStorage);
     REQUIRE(sto != nullptr);
     CHECK(sto->slot.size() == 32);
-    CHECK(std::equal(sto->slot.begin(), sto->slot.end(), std::vector<uint8_t>{slot.bytes, slot.bytes + 32}));
+    CHECK(bytes_eq(sto->slot, std::vector<uint8_t>{slot.bytes, slot.bytes + 32}));
 
     const ReadEvent* cod = first_cls(kClsCode);
     REQUIRE(cod != nullptr);
-    CHECK(std::equal(cod->hash.begin(), cod->hash.end(), std::vector<uint8_t>{code.bytes, code.bytes + 32}));
+    CHECK(bytes_eq(cod->hash, std::vector<uint8_t>{code.bytes, code.bytes + 32}));
     CHECK(cod->vlen == 65535);  // saturated, as §3.2 says of code
 
     const ReadEvent* own = first_cls(kClsOwner);
@@ -282,8 +297,7 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
 
     // Write set.
     REQUIRE(b.ws.accounts.size() == 2);
-    CHECK(std::equal(b.ws.accounts[0].addr.begin(), b.ws.accounts[0].addr.end(),
-                     std::vector<uint8_t>{a1.bytes, a1.bytes + 20}));
+    CHECK(bytes_eq(b.ws.accounts[0].addr, std::vector<uint8_t>{a1.bytes, a1.bytes + 20}));
     uint8_t chk[kAccountRowMaxEncoded];
     const size_t chk_n = ::zilkworm::host::encode(row, chk);
     REQUIRE(b.ws.accounts[0].row.size() == chk_n);
@@ -294,14 +308,18 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     CHECK(b.ws.slots[1].value.empty());                     // the erase
     REQUIRE(b.ws.code.size() == 1);
     CHECK(b.ws.code[0].len == 5);
-    CHECK(std::equal(b.ws.code[0].hash.begin(), b.ws.code[0].hash.end(), std::vector<uint8_t>{code.bytes, code.bytes + 32}));
+    CHECK(bytes_eq(b.ws.code[0].hash, std::vector<uint8_t>{code.bytes, code.bytes + 32}));
     REQUIRE(b.ws.nodes.size() == 2);
     CHECK(b.ws.nodes[0].owner == b.owners[0]);
     CHECK(b.ws.nodes[0].plen == 3);
     CHECK(b.ws.nodes[0].packed == std::vector<uint8_t>({0x12, 0x30}));
     CHECK(b.ws.nodes[0].kind == kKindBranch);
     CHECK(b.ws.nodes[0].rlp == std::vector<uint8_t>({0xC1, 0x80}));
-    CHECK(b.ws.nodes[0].fp == std::vector<uint8_t>(hash_of(0x99).bytes, hash_of(0x99).bytes + 8));
+    // One hash_of: std::vector(begin, end) over two different temporaries makes
+    // the range's endpoints unrelated pointers, which the checker then prints
+    // as a 600-byte "expected".
+    const evmc::bytes32 np_hash = hash_of(0x99);
+    CHECK(bytes_eq(b.ws.nodes[0].fp, std::vector<uint8_t>{np_hash.bytes, np_hash.bytes + 8}));
     CHECK(b.ws.nodes[1].owner_ix == kOwnerAccountTrie);
     CHECK(b.ws.nodes[1].plen == 0);
     CHECK(b.ws.undo_bytes == 4 + 32 + 32 + 1 + 20 + chk_n + 20 + 32 + 1);
@@ -321,7 +339,9 @@ TEST_CASE("db_trace: level light keeps one event per (thread, key) and drops the
     const evmc::address a1 = addr_of(0xAA);
     REQUIRE(start(s.dir.string(), "{\"level\":\"light\"}", /*full=*/false, /*faults=*/false, 1, 3, 0));
     begin_block(9, hash_of(0x11), 1, 1);
-    for (int i = 0; i < 5; ++i) record(kClsAccount, a1.bytes, 20, nullptr, kFlagFound, 100 + i, 20);
+    // Five reads of the same key: level light keeps one per (thread, key).
+    for (int i = 0; i < 5; ++i)
+        record(kClsAccount, a1.bytes, 20, nullptr, 0, kFlagFound, static_cast<uint64_t>(100 + i), 20);
     const evmc::bytes32 owner = hash_of(0x22);
     const uint8_t p[1]{0};
     const std::vector<uint8_t> branch = row_of({0xC1, 0x80});

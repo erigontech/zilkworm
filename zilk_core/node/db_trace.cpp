@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -137,7 +138,9 @@ class Cur {
         pos_ += k;
         return out;
     }
+    size_t pos() const { return pos_; }
     bool bad() const { return bad_; }
+    void fail() { bad_ = true; }
 
   private:
     const uint8_t* p_;
@@ -379,15 +382,14 @@ void append(uint64_t at_ns, uint8_t cls, const void* k0, size_t n0, const void* 
 
 // ------------------------------------------------------------------ node kind
 
-//! Flags bits 4-6 from the row's payload (§3.3 "kind from the payload"): a stub
-//! by its tag, else the hp's terminator bit; a branch is recognized by its empty
-//! path, which is cheaper than counting 17 items and correct for a canonical
-//! trie (no extension or leaf there has an empty path, so anything else reads
-//! as "no kind").
-uint8_t kind_bits(const uint8_t* row, size_t row_len) noexcept {
-    if (row == nullptr || row_len <= kRowHash) return kKindNone << kFlagKindShift;
-    const uint8_t* rlp = row + kRowHash;
-    const size_t n = row_len - kRowHash;
+//! Flags bits 4-6 from a node's RLP: a stub by its tag, else the hp's terminator
+//! bit (the flag nibble is the HIGH nibble of the hp's first byte: 0/1 =
+//! extension, 2/3 = leaf, EIP-105); a branch is recognized by its empty path,
+//! which is cheaper than counting 17 items and correct for a canonical trie (no
+//! extension or leaf there has an empty path, so anything else reads as "no
+//! kind"). `rlp` is the RLP alone, with no hash prefix.
+uint8_t kind_bits_payload(const uint8_t* rlp, size_t n) noexcept {
+    if (rlp == nullptr || n == 0) return kKindNone << kFlagKindShift;
     if (const ByteView payload{rlp, n}; is_stub_payload(payload))
         return (rlp[0] == kStubAccount ? kKindAccountStub : kKindStorageStub) << kFlagKindShift;
     if (n < 2) return kKindNone << kFlagKindShift;
@@ -417,8 +419,14 @@ uint8_t kind_bits(const uint8_t* row, size_t row_len) noexcept {
         return kKindNone << kFlagKindShift;
     }
     if (hp_len == 0 || at + hp_len > n) return kKindNone << kFlagKindShift;
-    const uint8_t last = rlp[at + hp_len - 1];
-    return ((last & 0x10) != 0 ? kKindFullLeaf : kKindExtension) << kFlagKindShift;
+    const uint8_t hp0 = rlp[at];  // the flag nibble is here, not in the hp's last byte
+    return ((hp0 & 0x20) != 0 ? kKindFullLeaf : kKindExtension) << kFlagKindShift;
+}
+
+//! The same for a stored row: fp(8) ‖ rlp (node_key.hpp's schema-3 row).
+uint8_t kind_bits(const uint8_t* row, size_t row_len) noexcept {
+    if (row == nullptr || row_len <= kRowHash) return kKindNone << kFlagKindShift;
+    return kind_bits_payload(row + kRowHash, row_len - kRowHash);
 }
 
 // ----------------------------------------------------------------- dictionaries
@@ -468,30 +476,45 @@ void encode_event(const Event& e, const uint8_t* arena, std::vector<uint8_t>& ou
     put_u32(out, g_full ? static_cast<uint32_t>(std::min<uint64_t>(du / 1000, 0xFFFFFFFFull)) : 0u);
     put_u32(out, g_full ? e.dt_ns : 0u);
     const uint8_t* k = arena + e.koff;
+    // §3.2: the key field's size is fixed by the class, and the reader can only
+    // know it from the class — so the field is ALWAYS emitted in full. A short
+    // key (a call site passing fewer bytes than its class needs) is zero-padded:
+    // emitting fewer bytes would shrink this event and desync every event after
+    // it in the frame, which is a corrupt trace that still says "98 frames".
+    // The key bytes start at `k` and run e.klen long; a field at `off` that the
+    // format says is `need` bytes long is zero-padded when the key is short.
+    const auto key_at = [&](size_t off, size_t cap) {
+        std::array<uint8_t, 32> b{};
+        const size_t have = e.klen > off ? std::min<size_t>(e.klen - off, cap) : 0;
+        if (k != nullptr && have != 0) std::memcpy(b.data(), k + off, have);
+        return b;
+    };
+    const auto put_span = [&](size_t off, size_t need) {
+        const size_t have = e.klen > off ? e.klen - off : 0;
+        const size_t n = std::min(have, need);
+        if (k != nullptr && n != 0) put_bytes(out, k + off, n);
+        for (size_t i = n; i < need; ++i) put_u8(out, 0);
+    };
     switch (e.cls) {
         case kClsAccount:
-            if (e.klen >= 20) put_u16(out, d.add_addr(k));
+            put_u16(out, d.add_addr(key_at(0, 20).data()));
             break;
         case kClsStorage:
-            if (e.klen >= 52) {
-                put_u16(out, d.add_addr(k));
-                put_bytes(out, k + 20, 32);
-            }
+            put_u16(out, d.add_addr(key_at(0, 20).data()));
+            put_span(20, 32);
             break;
         case kClsCode:
-            put_bytes(out, k, e.klen < 32 ? e.klen : 32);
+            put_span(0, 32);
             break;
         case kClsOwner:
-            if (e.klen >= 32) put_u16(out, d.add_owner(k));
+            put_u16(out, d.add_owner(key_at(0, 32).data()));
             break;
         case kClsNodeTable:
         case kClsNodeExtent:
-        case kClsNodeHash: {
-            const size_t pn = (e.plen + 1) / 2;
-            if (e.klen >= 32) put_u16(out, d.add_owner(k));
-            if (e.klen >= 32 + pn) put_bytes(out, k + 32, pn);
+        case kClsNodeHash:
+            put_u16(out, d.add_owner(key_at(0, 32).data()));
+            put_span(32, (static_cast<size_t>(e.plen) + 1) / 2);
             break;
-        }
         default:
             break;
     }
@@ -520,7 +543,7 @@ void encode_writeset(const WriteSetSnap& ws, std::vector<uint8_t>& out, Dicts& d
     for (const auto& n : ws.nodes) {
         put_u16(out, d.add_owner(n.owner.bytes));
         put_u8(out, n.plen);
-        put_bytes(out, n.packed.data(), (n.plen + 1) / 2);
+        put_bytes(out, n.packed.data(), (static_cast<size_t>(n.plen) + 1) / 2);
         put_u8(out, n.kind);
         put_u16(out, n.len);
         put_bytes(out, n.fp.data(), 8);
@@ -797,7 +820,10 @@ void record_writeset(const BlockWriteSet& ws) {
         n.owner = np.owner;
         n.plen = np.path_len > 64 ? 64 : np.path_len;
         pack_path(np.path.data(), n.plen, n.packed.data());
-        n.kind = kind_bits(np.rlp.data(), np.rlp.size()) >> kFlagKindShift;
+        // nodes_put carries the node's RLP, not a stored row: the fp(8) prefix
+        // the read path's rows carry is added by the store, so the kind comes
+        // from the payload form. (Reading it as a row would skip 8 RLP bytes.)
+        n.kind = kind_bits_payload(np.rlp.data(), np.rlp.size()) >> kFlagKindShift;
         n.len = static_cast<uint16_t>(std::min<size_t>(np.rlp.size(), 0xFFFFu));
         n.off = static_cast<uint32_t>(s.node_arena.size());
         put_bytes(s.node_arena, np.rlp.data(), n.len);
@@ -1035,14 +1061,17 @@ bool Reader::next(ReadBlock& out, std::string& why) {
             e.vlen = c.u16();
             e.t_us = c.u32();
             e.dt_ns = c.u32();
+            const auto addr_at = [&](uint16_t ix) {
+                if (ix < out.addrs.size()) e.addr = out.addrs[ix];  // 0xFFFF = the block's dictionary was full
+            };
             const auto owner_at = [&](uint16_t ix) {
                 e.owner_ix = ix;
                 if (ix != kOwnerAccountTrie && ix < out.owners.size()) e.owner = out.owners[ix];
             };
             switch (e.cls) {
-                case kClsAccount: e.addr = c.bytes(20); break;
+                case kClsAccount: addr_at(c.u16()); break;
                 case kClsStorage:
-                    e.addr = c.bytes(20);
+                    addr_at(c.u16());
                     e.slot = c.bytes(32);
                     break;
                 case kClsCode: e.hash = c.bytes(32); break;
@@ -1051,7 +1080,7 @@ bool Reader::next(ReadBlock& out, std::string& why) {
                 case kClsNodeExtent:
                 case kClsNodeHash:
                     owner_at(c.u16());
-                    e.packed = c.bytes((e.plen + 1) / 2);
+                    e.packed = c.bytes((static_cast<size_t>(e.plen) + 1) / 2);
                     break;
                 default:
                     c.fail();
@@ -1095,11 +1124,11 @@ bool Reader::next(ReadBlock& out, std::string& why) {
         n.owner_ix = ix;
         if (ix != kOwnerAccountTrie && ix < out.owners.size()) n.owner = out.owners[ix];
         n.plen = c.u8();
-        n.packed = c.bytes((n.plen + 1) / 2);
+        n.packed = c.bytes((static_cast<size_t>(n.plen) + 1) / 2);
         n.kind = c.u8();
-        n.len = c.u16();
+        const uint16_t rlp_len = c.u16();
         n.fp = c.bytes(8);
-        n.rlp = c.bytes(n.len);
+        n.rlp = c.bytes(rlp_len);
         out.ws.nodes.push_back(std::move(n));
     }
     out.ws.undo_bytes = c.u32();

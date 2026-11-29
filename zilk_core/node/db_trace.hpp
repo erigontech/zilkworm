@@ -20,6 +20,7 @@
 #ifdef HOST_EXEC
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -100,7 +101,7 @@ inline constexpr uint16_t kOwnerAccountTrie = 0xFFFF;
 extern std::atomic<bool> g_on;
 
 //! True while tracing is armed. Read by every instrumented site.
-inline bool enabled() noexcept { return g_on.load(std::memory_order_relaxed); }
+inline bool enabled() noexcept { return g_on.load(std::memory_order_acquire); }
 
 //! Open `<dir>/z6t-<pid>-<first block>.z6t` and write the header. `json` goes
 //! into the header verbatim (the flag line, the store path, what is not wired).

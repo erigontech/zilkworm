@@ -408,7 +408,7 @@ void usage() {
         "  --db-trace <dir>\n"
         "                         record every state-store read and each block's\n"
         "                         write set into <dir>/z6t-<pid>.z6t (.z6t v1,\n"
-        "                         design/db-experiments-recipe.md \u00a73.2) for the offline\n"
+        "                         design/db-experiments-recipe.md 3.2) for the offline\n"
         "                         replayer. Off by default; what the node answers\n"
         "                         does not change with it on; about 1 MB a block\n"
         "  --db-trace-level <full|light>\n"
@@ -418,7 +418,7 @@ void usage() {
         "  --db-trace-faults <on|off>\n"
         "                         getrusage(RUSAGE_THREAD) around every store\n"
         "                         read: flag bit7 and each stream's majflt_delta\n"
-        "                         (\u00a73.2), about 1 \u00b5s a read (default off)\n"
+        "                         (section 3.2), about 1 us a read (default off)\n"
         "  --flat-cache-persist <dir>\n"
         "                         write the flat state cache (--flat-cache-mb) to\n"
         "                         <dir> at a clean shutdown and read it back at\n"
@@ -1581,19 +1581,17 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (i > 1) argv_j += " ";
             argv_j += argv[i];
         }
-        const std::string info = "{\"argv\":\"" + argv_j + "\",\"store\":\"" + db_path +
-                                 "\",\"level\":\"" + db_trace_level + "\",\"faults\":" +
-                                 (db_trace_faults ? "1" : "0") +
-                                 ",\"tx_field\":\"not wired in M1a: every event carries 0xFFFF\""
-                                 ",\"roles_wired\":[\"engine-serial\",\"engine-other\",\"spec-worker\",'
-                                 "\"prefetch\",\"fold-engine\",\"fold-worker\",\"witness\",\"commit\",'
-                                 "\"pool-prewarm\",\"txpool\"]"
-                                 ",\"roles_not_wired\":[\"warm-queue\",\"respec-worker\",\"late-work\",'
-                                 "\"rpc-diff-export\"]"
-                                 ",\"not_traced\":[\"NodeCursor scans\",\"for_each_* scans\",'
-                                 "\"the two raw-mdbx calls outside host_db.cpp\"]"
-                                 ",\"writeset_note\":\"storage values and account rows are the stored bytes"
-                                 " (trimmed); code bodies go to the -codes.bin side file\"}";
+        std::string info = "{\"argv\":\"" + argv_j + "\",\"store\":\"" + db_path +
+                           "\",\"level\":\"" + db_trace_level + "\",\"faults\":" +
+                           (db_trace_faults ? "1" : "0") +
+                           ",\"tx_field\":\"not wired in M1a: every event carries 0xFFFF\"";
+        info += ",\"roles_wired\":[\"engine-serial\",\"engine-other\",\"spec-worker\",\"prefetch\","
+                "\"fold-engine\",\"fold-worker\",\"witness\",\"commit\",\"pool-prewarm\",\"txpool\"]";
+        info += ",\"roles_not_wired\":[\"warm-queue\",\"respec-worker\",\"late-work\",\"rpc-diff-export\"]";
+        info += ",\"not_traced\":[\"NodeCursor scans\",\"for_each_* scans\","
+                "\"the two raw-mdbx calls outside host_db.cpp\"]";
+        info += ",\"writeset_note\":\"account rows and storage values are the stored bytes (trimmed);"
+                " code bodies go to the -codes.bin side file\"}";
         dbtrace::start(db_trace_dir, info, db_trace_level == "full", db_trace_faults, chain_id, db_schema,
                        db_extent_k);
     }
