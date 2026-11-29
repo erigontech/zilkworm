@@ -22,6 +22,7 @@
 #include <atomic>
 #include <bit>
 #include <cerrno>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -208,44 +209,44 @@ TEST_CASE("a steady point every 64 committed blocks: the durable head stays with
         auto db = HostDb::open(file);
         REQUIRE(db.has_value());
         pregrow(**db);
-        const auto size_before = std::filesystem::file_size(file);
         evmc::bytes32 parent{};
-        uint64_t head_now = 0;
-        for (uint64_t n = 1; n <= kBlocks; ++n) {
+        // Blocks 1..N, then look at the store the way a crash would leave
+        // it: the snapshot freezes the pages, so the steady page of the
+        // snapshot is safe to open however much the live store goes on to
+        // reuse them (only the NEWEST steady page of a live store's copy
+        // is safe, which is why the next snapshot waits for block 100).
+        for (uint64_t n = 1; n <= N; ++n) {
             auto r = commit_block_at(**db, n, parent, {});
             REQUIRE(r.has_value());
             parent = *r;
-            head_now = n;
         }
-        CHECK(head_now == kBlocks);
-        // No growth during the phase: mdbx makes a steady point of its own
-        // when a commit would have to grow the file (F9), and one of those
-        // would give the test a fresh durable head without the change under
-        // test. With none, the only steady points are the sync's.
-        CHECK(std::filesystem::file_size(file) == size_before);
-        // The store's own report agrees with what the file says: the newest
-        // steady page carries block N's commit, so the durable head is at
-        // most N behind -- not the thousands a no-sync store drifts to
-        // (F9: prod's steady point lagged its head by 12437 commits).
-        const auto copy = snapshot(file, tmp, "live");
-        const auto pages = read_meta_pages(copy);
-        const auto weak = newest_page(pages, false);
-        const auto steady = newest_page(pages, true);
-        CHECK(weak.txnid > steady.txnid);  // the last commits are weak by design
-        // What each steady page recovers to, so a failure says whether the
-        // sync's own stamp is there and how fresh a growth point was.
-        for (const auto& p : pages) {
-            if (p.sig > 1) {
-                const Meta m = meta_at(copy, p.page);
-                std::printf("steady page %u txnid %llu head %llu extent_seq %llu\n", p.page,
-                            static_cast<unsigned long long>(p.txnid),
-                            static_cast<unsigned long long>(m.head),
-                            static_cast<unsigned long long>(m.extent_seq));
-            }
+        const auto copy64 = snapshot(file, tmp, "at64");
+        const auto steady64 = newest_page(read_meta_pages(copy64), true);
+        REQUIRE(steady64.txnid != 0);  // the sync's stamp is there
+        const Meta m64 = meta_at(copy64, steady64.page);
+        std::printf("steady at %llu: txnid %llu head %llu\n", static_cast<unsigned long long>(N),
+                    static_cast<unsigned long long>(steady64.txnid),
+                    static_cast<unsigned long long>(m64.head));
+        CHECK(m64.head == N);
+        // Blocks N+1..100 are weak by design; the newest steady page may
+        // only move when a commit would have to grow the file (F9). Either
+        // way the contract holds: the durable head is at most N behind.
+        for (uint64_t n = N + 1; n <= kBlocks; ++n) {
+            auto r = commit_block_at(**db, n, parent, {});
+            REQUIRE(r.has_value());
+            parent = *r;
         }
-        const Meta steady_meta = meta_at(copy, steady.page);
-        CHECK(steady_meta.head == N);
-        CHECK((steady_meta.head + N >= head_now));
+        const auto copy100 = snapshot(file, tmp, "at100");
+        const auto pages100 = read_meta_pages(copy100);
+        const auto weak100 = newest_page(pages100, false);
+        const auto steady100 = newest_page(pages100, true);
+        CHECK(weak100.txnid > steady100.txnid);  // the last commits are weak by design
+        const Meta m100 = meta_at(copy100, steady100.page);
+        std::printf("steady at %llu: txnid %llu head %llu\n", static_cast<unsigned long long>(kBlocks),
+                    static_cast<unsigned long long>(steady100.txnid),
+                    static_cast<unsigned long long>(m100.head));
+        CHECK(m100.head >= N);  // mine, or a fresher growth point; a no-sync store has neither
+        CHECK((m100.head + N >= kBlocks));
     }
 }
 
