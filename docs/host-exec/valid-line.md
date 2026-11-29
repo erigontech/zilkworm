@@ -297,12 +297,6 @@ first capture not published when the serial pass was to start).
 | `respec_wait_us` | the serial pass waiting for second captures that threads were making (kept with the serial meter off, too) |
 | `respec_check_us` | its checks of the second captures it was given (the serial meter's: 0 with the meter off) |
 
-With the plan made during the speculation (--respec-early):
-`respec_early_txs` the transactions the plan's sweep had covered when the
-barrier opened, `respec_early_us` the engine time it spent on them, and
-`respec_after_us` the engine time the rest of it took after the barrier.
-With the plan made after the barrier, as it always ran: 0, 0, map_us.
-
 The grace (--respec-claim-grace-us), beside `respec_stolen`:
 `respec_grace_n` queued transactions the serial pass gave the threads a
 moment to claim, `respec_grace_claimed` of which a thread took within it

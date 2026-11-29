@@ -124,10 +124,6 @@ struct Outcome {
         struct Respec {
             uint32_t mode{0}, predicted{0}, queued{0}, run{0}, held{0}, failed{0}, missed{0}, false_pred{0}, stolen{0},
                      late{0}, fed{0}, dead{0}, map_us{0}, wait_us{0}, check_us{0};
-            //! The plan made during the speculation (--respec-early): the sweep's covered
-            //! transactions and the engine time it and the rest of the plan took (0, 0,
-            //! map_us with the plan made after the barrier, as it always ran).
-            uint32_t early_txs{0}, early_us{0}, after_us{0};
             //! The grace (--respec-claim-grace-us), beside `stolen`: queued second captures the serial pass gave the
             //! threads a moment to claim (grace_n), of which a thread took within it (grace_claimed -- the pass then
             //! waits for the run instead of executing the transaction), and the time those waits took (grace_us,

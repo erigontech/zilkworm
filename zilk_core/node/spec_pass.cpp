@@ -68,10 +68,9 @@ class ProbedBackend final : public ::zilkworm::HostBackend {
 
 }  // namespace
 
-//! The thread that drives the second round's threads (respec.hpp), whichever way the plan was made: it starts
-//! the re-speculation's pool on the queue, and whatever nobody ran before the block ended it takes off it. With
-//! the plan made early (--respec-early) it is started during the barrier wait, on the jobs queued so far;
-//! with the plan made after the barrier, as it always ran, right after the plan. False: the thread could not be
+//! The thread that drives the second round's threads (respec.hpp): it starts
+//! the re-speculation's pool on the queue, and whatever nobody ran before the block ended it takes off it.
+//! False: the thread could not be
 //! made (nothing will run what was queued, and `finish` has taken it off the queue).
 bool SpecPass::launch_respec(silkworm::RespecRun& run) {
     try {
@@ -452,25 +451,6 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         pool_threads.parallel_for(W, [this](unsigned t) { worker(t); });
     });
     t_launch1 = clock::now();
-    // The re-speculation's plan, made early (--respec-early, respec.hpp): what needs no capture yet is made
-    // now, and the sweep that predicts runs with the barrier wait below, over the contiguous PUBLISHED prefix
-    // of the first captures -- the workers of the second round start on the jobs it has queued when the
-    // speculation is down to its last worker. It needs the same preconditions the plan after the barrier does
-    // (every worker must have a chance to have run, so that the map can take its captures' first reads); only
-    // that they all did is known at the barrier, and the run stands down when they did not.
-    if (cfg.respec_early && reuse_table && respec_enabled(cfg) && respec_pool &&
-        spawned > 0) {
-        auto& run =
-            respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3, /*concurrent=*/true);
-        reuse_table->round_two_limit = cfg.respec_wait_limit_us;
-        reuse_table->round_two_budget = cfg.respec_wait_budget_us;
-        reuse_table->claim_grace_us = cfg.respec_claim_grace_us;
-        if (cfg.test_hooks && cfg.test_hooks->respec_sweep_probe_for_test)
-            run.set_sweep_probe(cfg.test_hooks->respec_sweep_probe_for_test);
-        run.plan_begin();
-        respec_early_run = &run;  // the first sweep step happens in the wait below, with the captures of the
-                                  // first transactions published by then
-    }
     // Released when every worker has run (the old barrier), or at the cap: the
     // slowest worker's chain no longer sets the start of the serial
     // pass, which goes on behind the stragglers. With the race the
@@ -488,17 +468,6 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
            exec_done.load() < spawned &&
            spec_tx_done.load(std::memory_order_relaxed) < spec_need &&
            (cfg.exec_start_cap_ms == 0 || ms_since(t_pre) < cfg.exec_start_cap_ms)) {
-        if (respec_early_run != nullptr) {
-            respec_early_run->plan_step();
-            // The second round's threads start on the jobs queued so far once the speculation is down to its
-            // last worker: its tail is the only time the pool's cores are idle, and a job begun now is done
-            // before the serial pass would have had to wait for it. The thread that cannot be made stands the
-            // run down at the barrier (the queue keeps whatever was queued, and nobody will run it).
-            if (!respec_early_launched && exec_done.load() + 1 >= spawned) {
-                respec_early_launched = launch_respec(*respec_early_run);
-                respec_early_broken = !respec_early_launched;
-            }
-        }
         std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
     {
@@ -516,42 +485,14 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
 // through the ones before them. It needs every first capture (the workers have all run; with the race it plans on
 // the ones that have published -- the runs it starts for the rest are
 // wasted, never wrong). The sweep that predicts is on the engine thread, before the serial pass starts --
-// or, with --respec-early, it began during the barrier wait and only the rest of it runs here (plan_finish,
-// respec.hpp), the second round's threads possibly having begun under it. Either way the serial pass starts with
+// the serial pass starts with
 // the whole plan made: a prediction is never late, and round two never waits for one. With --respec-late-sweep
-// (the race's case, the plan made after the barrier only): the plan sweeps to the end, as it always did -- the
+// (the race's case): the plan sweeps to the end, as it always did -- the
 // captures that had not published yet are left aside -- and the sweep is completed beside the pass on a thread of
 // the rounds' own pool (sweep_late, respec.hpp), which revisits them as they publish: the transactions whose first
 // capture publishes late are still predicted and queued.
 silkworm::RespecRun* SpecPass::respec_plan() {
-    if (respec_early_run != nullptr) {
-        // The plan made early: the barrier opened. Only with every worker run can it go on -- the map takes the
-        // first reads of their captures, and a worker that left early leaves the transactions it did not run
-        // without one -- else the run stands down: what it queued is taken off the queue, its threads are stopped
-        // and joined before the serial pass, which judges the first captures as it does when the re-speculation
-        // never started at all (the second captures it finds already made are checked like any other).
-        // With the race the barrier opens on the cap with workers still running, so the wait for them here is
-        // bounded: the workers are between their last publish and their Done once the barrier has released them,
-        // and a worker that cannot get there (a throw fires its Done on the way out) never holds the pass for
-        // more than the 1 ms -- past it the early plan stands down, which is the race's own case: a real
-        // straggler is what the race lets the serial pass pass by.
-        if ((spawned > 0 && [&] {
-                 if (exec_done.load() >= spawned) return true;
-                 const auto give_up = clock::now() + std::chrono::milliseconds(1);
-                 while (exec_done.load() < spawned && clock::now() < give_up) std::this_thread::yield();
-                 return exec_done.load() >= spawned;
-             }()) &&
-            !respec_early_broken) {
-            respec_early_run->plan_finish();
-            out.us.respec.mode = 1;
-            if (!respec_early_launched) respec_early_launched = launch_respec(*respec_early_run);
-            return respec_early_run;
-        } else {
-            stop_respec();
-            out.us.respec.mode = 2;
-            return nullptr;
-        }
-    } else if (reuse_table && respec_enabled(cfg)) {
+    if (reuse_table && respec_enabled(cfg)) {
         // The race plans on what has published, so it does not wait for
         // the workers here. Without it the re-speculation runs only once
         // every worker has stopped claiming (its threads read the table
@@ -572,7 +513,7 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             // --respec-late-sweep is the race's case: without it every worker has run (all_run waited for them),
             // so every capture the plan can have is published, and a sweep kept going would find nothing to
             // revisit -- the flag stands down for the block.
-            auto& run = respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3, /*concurrent=*/false,
+            auto& run = respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
                                        cfg.respec_late_sweep && spec_race);
             reuse_table->round_two_limit = cfg.respec_wait_limit_us;
             reuse_table->round_two_budget = cfg.respec_wait_budget_us;

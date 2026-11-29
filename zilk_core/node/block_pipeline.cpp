@@ -1248,8 +1248,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // to leave, while the serial pass goes on through the ones before them. It needs every first capture (the
         // workers have all run; with the race it plans on the ones that have published -- the runs it starts for the
         // rest are wasted, never wrong). The sweep that predicts is on this thread, before the serial pass starts --
-        // or, with --respec-early, it began during the barrier wait and only the rest of it runs there (plan_finish,
-        // respec.hpp), the second round's threads possibly having begun under it. Either way the serial pass starts
+        // the serial pass starts
         // with the whole plan made: a prediction is never late, and round two never waits for one (--respec-late-sweep
         // lifts the first half: the plan sweeps to the end here, and the sweep kept going beside the pass predicts
         // the captures that publish after it as they come).
@@ -1337,9 +1336,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 r.fed = rs.r2_fed;
                 r.dead = respec->late() + respec->stale() + respec->invalid() + respec->left();
                 r.map_us = us(respec->map_ns());
-                r.early_txs = respec->early_txs();
-                r.early_us = us(respec->early_ns());
-                r.after_us = us(respec->after_ns());
                 r.wait_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->round_two_waited_us, UINT32_MAX));  // kept without the meter
                 r.check_us = us(reuse_table->ser[silkworm::SerialStats::kRespec].ns);                                // the meter's: 0 without it
                 // The grace (--respec-claim-grace-us) and the late sweep (--respec-late-sweep), each beside the figures
@@ -1963,7 +1959,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 // Our database is missing data. NOT an invalid block: answering
                 // INVALID would tell the consensus layer a good block is bad.
                 out.status = Outcome::Status::kInternalError;
-                out.internal = Error::kWitnessIncomplete;
+                out.internal = Error::kTrieNodeMissing;
             } else if (res.walk_failed) {
                 // A walk failed with every node found: the store's flat state gave a value (a pre-value, a
                 // claim of absence) that its own trie does not bind. The header's root was never compared,

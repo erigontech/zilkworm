@@ -59,9 +59,6 @@ class BlockPipeline {
     //! pipeline holds only a pointer to this (Config::test_hooks), so a test keeps the object alive for as
     //! long as it runs the pipeline.
     struct TestHooks {
-        //! Called on the engine thread before each transaction the plan's sweep predicts. A test holds it to
-        //! make the sweep slow (so that the barrier opens under it, and its resume after the barrier is observable).
-        std::function<void(uint32_t)> respec_sweep_probe_for_test;
         //! Called on a respec thread before each transaction it runs again, with its index.
         std::function<void(uint32_t)> respec_probe_for_test;
         //! Called with each path the speculative warming is about to warm, on the thread that warms it (the
@@ -214,16 +211,6 @@ class BlockPipeline {
         //! block stay inside it and nothing here can stretch the payload beyond that. A third capture is checked like
         //! any other: whatever it says, the serial pass falls back the way it does without the third round.
         uint8_t respec_rounds{2};
-        //! --respec-early: the plan's sweep -- the pass over the first captures that predicts the conflicts, fills the
-        //! version map and queues the second round (respec.hpp) -- begins while the engine thread still waits at the
-        //! speculation's barrier, over the contiguous PUBLISHED prefix of first captures, and the second round's threads
-        //! start on the jobs queued so far when the speculation is down to its last worker (the tail, whose idle cores
-        //! they take). When the barrier opens the sweep resumes from where it stands -- the same sweep, in the same
-        //! order, on the same inputs, as the one that today runs after the barrier -- and the serial pass starts only
-        //! when it is done, so a prediction is never late. Off (the default): the whole plan on the engine thread after
-        //! the barrier, as it always ran. The early figures on the VALID line (respec_early_txs, respec_early_us,
-        //! respec_after_us) say how much of it the tail was made to pay for.
-        bool respec_early{false};
         //! The test-only hooks (`TestHooks` above); null in production. The pipeline holds the pointer,
         //! not the object: a test keeps the object alive for as long as it runs the pipeline.
         const TestHooks* test_hooks{nullptr};

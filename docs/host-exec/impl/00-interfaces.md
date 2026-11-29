@@ -147,13 +147,17 @@ important invariant in the recorder and the reason units 03 and 04 tee to it at 
 ```cpp
 enum class Error {
     kDbIo, kDbCorrupt, kDbFull, kMapFull,
-    kNotFound, kBadSnapshot, kRootMismatch, kWitnessIncomplete,
+    kNotFound, kBadSnapshot, kRootMismatch, kWitnessIncomplete, kTrieNodeMissing,
     kBadRlp, kBadPayload, kUnauthorized, kUpstream,
 };
 ```
 
 `kRootMismatch` and `kWitnessIncomplete` are the two that unit 08 must distinguish: the first
 answers the CL `INVALID`, the second is an internal bug in this project and must be loud.
+`kTrieNodeMissing` is the database's own missing-node fault (a hash a parent referenced is not
+in the store): the host folds of state_diff.cpp and the root check's `missing_nodes` return it,
+and only a trie that really comes from a witness (the guest, the assembler, the dev runners)
+stays under `kWitnessIncomplete`.
 
 ## 0.7 Layering rule
 

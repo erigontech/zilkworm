@@ -566,6 +566,14 @@ Result<DiffReport> apply_diff_set(HostDb& db, const bal::DiffSet& ds, unsigned w
         storage_trie.set_node_sink(&sink);
         storage_trie.set_trie_label("storage");
 
+        // Both folds here read the database, never a witness: a failure is a
+        // store fault. missing_count() names which one -- a node ref the fold
+        // could not resolve is kTrieNodeMissing (the crash-inconsistent store's
+        // answer), anything else is a row that does not decode (kDbCorrupt).
+        auto fold_error = [](const ::zilkworm::GridMPT<true>& trie) noexcept {
+            return trie.missing_count() > 0 ? Error::kTrieNodeMissing : Error::kDbCorrupt;
+        };
+
         std::vector<::zilkworm::TrieNodeFlat> acc_updates;
         std::vector<Bytes> leaf_keep;  // ext_initial views must outlive the fold
         acc_updates.reserve(touched.size());
@@ -672,7 +680,7 @@ Result<DiffReport> apply_diff_set(HostDb& db, const bal::DiffSet& ds, unsigned w
                         ::silkworm::keccak256(ByteView{addr.bytes, 20})));
                     storage_trie.reset(before.storage_root);
                     new_sroot = storage_trie.calc_root_from_updates({supd.data(), supd.size()});
-                    if (storage_trie.failed()) return std::unexpected(Error::kWitnessIncomplete);
+                    if (storage_trie.failed()) return std::unexpected(fold_error(storage_trie));
                     if (evmc::is_zero(new_sroot)) new_sroot = silkworm::kEmptyRoot;
                 }
             }
@@ -736,7 +744,7 @@ Result<DiffReport> apply_diff_set(HostDb& db, const bal::DiffSet& ds, unsigned w
         acc_trie.set_trie_label("account");
         const auto computed = acc_trie.calc_root_from_updates(
             {acc_updates.data(), acc_updates.size()});
-        if (acc_trie.failed()) return std::unexpected(Error::kWitnessIncomplete);
+        if (acc_trie.failed()) return std::unexpected(fold_error(acc_trie));
         if (computed != rep.to_state_root) {
             sys_println(std::string{"{\"apply_diff\":\"root mismatch\",\"computed\":\""} +
                         silkworm::to_hex(ByteView{computed.bytes, 32}) + "\",\"expected\":\"" +

@@ -43,7 +43,7 @@ execute(block):
  5  execute : rc = Blockchain{state, cfg, genesis_hdr}.insert_block(block, /*check_root=*/false)
               if rc != kOk: return kInvalid(magic_enum::enum_name(rc))
  6  root    : res = RootChecker{state}.set_node_sink(&sink).check(block.header, rev)
-              if !res.ok and res.missing_nodes > 0: return kInternalError(kWitnessIncomplete)
+              if !res.ok and res.missing_nodes > 0: return kInternalError(kTrieNodeMissing)
               if !res.ok:                           return kInvalid("state root mismatch")
  7  witness : if !recorder.over_budget():
                   ws.witness = assemble_from_recorder(recorder, block_rlp, genesis_rlp, network)
