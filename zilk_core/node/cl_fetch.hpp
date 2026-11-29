@@ -102,7 +102,7 @@ class BeaconSource {
     //! such block, or when the block is one whose payload belongs in its own
     //! body (a pre-Gloas or pre-merge block): that is not a slot to step over,
     //! it is a block the source cannot read.
-    virtual Result<std::optional<evmc::bytes32>> beacon_parent_root(const evmc::bytes32& root) {
+    virtual Result<std::optional<evmc::bytes32>> beacon_parent_root(const evmc::bytes32& /*root*/) {
         return std::optional<evmc::bytes32>{};
     }
 
