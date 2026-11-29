@@ -366,6 +366,52 @@ TEST_CASE("a failed close sync leaves the region WAL for recovery (F11 at close)
     }
 }
 
+TEST_CASE("the F11 gate alone carries the contract: sync_every 0 and 128", "[node][steady][extent]") {
+    // With the defaults the counter sync and the checkpoint fire on the same
+    // commit (sync_every == extent_checkpoint_every == 64), so a broken gate
+    // would hide behind the coincidence. These arms separate them: 0 (the
+    // bench's own base arm) leaves the checkpoint's durability sync as the
+    // only mid-run sync there is; 128 arms the counter branch and never lets
+    // it fire, because the checkpoint's sync resets the counter at 64. Either
+    // way the checkpoint must never get ahead of the steady point.
+    for (const uint32_t sync_every : {uint32_t{0}, uint32_t{128}}) {
+        Temp tmp{"gate"};
+        const auto file = tmp.dir / "state.mdbx";
+        const auto extent_dir = tmp.dir / "extent";
+        HostDb::Options o{};
+        o.extent_dir = extent_dir;
+        o.sync_every = sync_every;
+        {
+            auto db = HostDb::open(file, o);
+            REQUIRE(db.has_value());
+            REQUIRE((*db)->extent_region() != nullptr);
+            evmc::bytes32 parent{};
+            for (uint64_t n = 1; n <= 64; ++n) {
+                auto r = commit_block_at(**db, n, parent, path_of(n, 5));
+                REQUIRE(r.has_value());
+                parent = *r;
+            }
+            // Block 64 is the 64th region batch: checkpoint_due, and the F11
+            // sync is what makes its commit steady. Nothing else did: with
+            // sync_every 0 no other sync fires mid-run, and with 128 the
+            // counter never reaches it.
+            const auto copy = snapshot(file, tmp, "after_cp");
+            const auto pages = read_meta_pages(copy);
+            const auto newest = newest_page(pages, false);
+            const auto steady = newest_page(pages, true);
+            std::printf("sync_every %u: newest txnid %llu, steady txnid %llu\n",
+                        static_cast<unsigned>(sync_every), static_cast<unsigned long long>(newest.txnid),
+                        static_cast<unsigned long long>(steady.txnid));
+            CHECK(newest.txnid == steady.txnid);  // the checkpoint commit IS steady
+            const Meta steady_meta = meta_at(copy, steady.page, extent_dir);
+            CHECK(steady_meta.extent_seq == 64);
+            struct stat ws{};
+            REQUIRE(::stat((extent_dir / "account.wal").string().c_str(), &ws) == 0);
+            CHECK(ws.st_size == 0);
+        }
+    }
+}
+
 TEST_CASE("persistent sync failures refuse further write commits", "[node][steady][extent]") {
     Temp tmp{"refuse"};
     const auto file = tmp.dir / "state.mdbx";
