@@ -16,6 +16,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/core/rlp/decode.hpp>
 #include <zilk_core/core/rlp/encode.hpp>
@@ -50,6 +51,16 @@ std::string hexq(uint64_t v) {
 }
 std::string hexd(silkworm::ByteView v) { return "0x" + silkworm::to_hex(v); }
 std::string hexh(const evmc::bytes32& h) { return hexd(silkworm::ByteView{h.bytes, 32}); }
+
+//! The newPayload version whose payload structure the block's fork names: the
+//! handler's own answer for it, from the real mainnet config this tool checks
+//! against (a default ChainConfig has no fork times at all, so its revision()
+//! was pre-London for every block -- a Prague or Amsterdam block would have
+//! been rebuilt through V1's read, which drops its withdrawals, and reported
+//! as a bogus rejection).
+int payload_version_of(const silkworm::BlockHeader& h) {
+    return payload_version_for(silkworm::kMainnetConfig.revision(h.number, h.timestamp));
+}
 
 //! The payload a CL would send for this block. Everything here is a field the
 //! Engine API carries; anything the header has that a payload does not
@@ -164,7 +175,8 @@ int main(int argc, char** argv) {
         auto rebuilt = payload_to_block(payload_of(b),
                                         b.header.parent_beacon_block_root,
                                         b.header.requests_hash, claimed,
-                                        nullptr, nullptr, &hash_ok);
+                                        nullptr, nullptr, &hash_ok,
+                                        nullptr, payload_version_of(b.header));
         // A blockHash that does not commit to the rebuilt contents was, and
         // stays, a rejection.
         if (!rebuilt || !hash_ok) {

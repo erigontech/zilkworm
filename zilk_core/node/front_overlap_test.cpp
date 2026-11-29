@@ -13,6 +13,8 @@
 
 #include <unistd.h>
 
+#include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -29,6 +31,7 @@
 #include <zilk_core/core/common/empty_hashes.hpp>
 #include <zilk_core/core/execution/precompile.hpp>
 #include <zilk_core/core/execution/processor.hpp>
+#include <evmone/test/state/system_contracts.hpp>
 #include <zilk_core/core/protocol/blockchain.hpp>
 #include <zilk_core/core/protocol/param.hpp>
 #include <zilk_core/core/protocol/rule_set.hpp>
@@ -86,6 +89,73 @@ const silkworm::ChainConfig kChainOsaka = [] {
     c.osaka_time = 0;
     return c;
 }();
+
+// Prague from genesis: V4's fork window proper (V4 is the version Prague and
+// Osaka share, Amsterdam moves on). The four system contracts are seeded as
+// the Amsterdam chain's are, so a block executes end to end: Prague's block
+// end calls the two request contracts and never the builder ones.
+const silkworm::ChainConfig kChainPrague = [] {
+    silkworm::ChainConfig c = kChain;
+    c.prague_time = 0;
+    return c;
+}();
+
+// Amsterdam from genesis: engine_newPayloadV5's own answers live here. The
+// four block-end system contracts (EIP-7002, 7251, 8282) must exist for a
+// block to execute -- evmone answers SYSTEM_CONTRACT_EMPTY otherwise -- so
+// this chain's nodes seed them, with a STOP for a body: the call must succeed
+// and produce nothing, which is exactly what a request-less block commits to.
+const silkworm::ChainConfig kChainAmsterdam = [] {
+    silkworm::ChainConfig c = kChain;
+    c.prague_time = 0;
+    c.osaka_time = 0;
+    c.amsterdam_time = 0;
+    return c;
+}();
+
+// The four system contracts an Amsterdam block end calls, with a STOP body
+// (the one code that answers an empty-input call with success and no output).
+const std::vector<std::pair<evmc::address, Bytes>> kSystemContractStubs{
+    {evmone::state::WITHDRAWAL_REQUEST_ADDRESS, Bytes{0x00}},
+    {evmone::state::CONSOLIDATION_REQUEST_ADDRESS, Bytes{0x00}},
+    {evmone::state::BUILDER_DEPOSIT_CONTRACT_ADDRESS, Bytes{0x00}},
+    {evmone::state::BUILDER_EXIT_CONTRACT_ADDRESS, Bytes{0x00}},
+};
+
+// What execution rebuilds for a block with no transactions and no
+// withdrawals on this chain: the six addresses the system calls LOAD (the
+// four block-end request contracts, and the two block-start storage
+// contracts -- absent ones are loaded too, and loading is reading at
+// Amsterdam, evmone's State::build_diff), each an AccountChanges with
+// nothing in it. That is the commitment a request-less Amsterdam block's
+// header carries, and the payload's blockAccessList is its RLP.
+const Bytes kSystemBal = [] {
+    std::array<evmc::address, 6> addrs{
+        evmone::state::WITHDRAWAL_REQUEST_ADDRESS, evmone::state::BUILDER_EXIT_CONTRACT_ADDRESS,
+        evmone::state::CONSOLIDATION_REQUEST_ADDRESS, evmone::state::BUILDER_DEPOSIT_CONTRACT_ADDRESS,
+        evmone::state::HISTORY_STORAGE_ADDRESS, evmone::state::BEACON_ROOTS_ADDRESS};
+    std::sort(addrs.begin(), addrs.end(), [](const evmc::address& a, const evmc::address& b) {
+        return std::memcmp(a.bytes, b.bytes, sizeof a.bytes) < 0;
+    });
+    Bytes entries;
+    for (const auto& a : addrs) {
+        Bytes body;
+        silkworm::rlp::encode(body, silkworm::ByteView{a.bytes, sizeof a.bytes});
+        for (int i = 0; i < 5; ++i) {
+            // storage_changes, storage_reads, balance, nonce, code: all empty
+            silkworm::rlp::encode_header(body, {.list = true, .payload_length = 0});
+        }
+        silkworm::rlp::encode_header(entries, {.list = true, .payload_length = body.size()});
+        entries += body;
+    }
+    Bytes out;
+    // the BlockAccessList itself: one list of the AccountChanges
+    silkworm::rlp::encode_header(out, {.list = true, .payload_length = entries.size()});
+    out += entries;
+    return out;
+}();
+const evmc::bytes32 kSystemBalHash = std::bit_cast<evmc::bytes32>(
+    silkworm::keccak256(silkworm::ByteView{kSystemBal.data(), kSystemBal.size()}));
 
 // The parent beacon root every header of this chain carries and every call
 // passes as params[2]: the field rides the header the blockHash commits to.
@@ -215,8 +285,12 @@ struct Node {
     //! take them one at a time or together.
     //! `chain` picks the fork the node's own rules run: the Osaka one never
     //! executes a block (see its note above), and the answers it is asked for
-    //! all come before execution.
-    explicit Node(bool front, bool sax = false, const silkworm::ChainConfig& cfg = kChain) {
+    //! all come before execution. `contract_code` seeds code-carrying accounts
+    //! -- the Amsterdam chain's system contracts, whose bytes go to the
+    //! database's code store while the accounts claim their hash (read_code
+    //! answers from the database for a record whose own code store is empty).
+    explicit Node(bool front, bool sax = false, const silkworm::ChainConfig& cfg = kChain,
+                  std::vector<std::pair<evmc::address, Bytes>> contract_code = {}) {
         chain = &cfg;
         rev = cfg.revision(0, 0);
         HostDb::Options o{};
@@ -237,6 +311,18 @@ struct Node {
             std::memcpy(a.account.code_hash, silkworm::kEmptyHash.bytes, 32);
             std::memcpy(a.account.storage_root, silkworm::kEmptyRoot.bytes, 32);
             initial.push_back(a);
+        }
+        std::vector<std::pair<evmc::bytes32, const Bytes*>> code_rows;
+        for (const auto& [addr, code] : contract_code) {
+            DirectState::AccountInfo a{};
+            a.addr = addr;
+            a.account.nonce = 0;
+            const auto kh = std::bit_cast<evmc::bytes32>(
+                silkworm::keccak256(silkworm::ByteView{code.data(), code.size()}));
+            std::memcpy(a.account.code_hash, kh.bytes, 32);
+            std::memcpy(a.account.storage_root, silkworm::kEmptyRoot.bytes, 32);
+            initial.push_back(a);
+            code_rows.emplace_back(kh, &code);
         }
         nonces.assign(kSenders, 0);
         auto blob = DirectState::build_blob_from_accounts(initial, {}, {});
@@ -308,6 +394,9 @@ struct Node {
         for (const auto& info : initial) {
             REQUIRE(db->put_account(*w, info.addr, AccountRow::from_pod(info.account)).has_value());
         }
+        for (const auto& [hash, code] : code_rows) {
+            REQUIRE(db->put_code(*w, hash, silkworm::ByteView{code->data(), code->size()}).has_value());
+        }
         for (const auto& h : seeded) {
             const Bytes hr = encoded(h);
             REQUIRE(db->put_header(*w, h.number, silkworm::ByteView{hr}).has_value());
@@ -321,7 +410,7 @@ struct Node {
         REQUIRE(w->commit().has_value());
 
         BlockPipeline::Config pc{};
-        pc.chain = &kChain;
+        pc.chain = chain;
         pc.emit_witness = false;
         pc.front_overlap = front;
         pipe = std::make_unique<BlockPipeline>(*db, pc);
@@ -468,6 +557,28 @@ struct Node {
                  {"method", "engine_newPayloadV4"},
                  {"params", json::array({payload, json::array(), kPbbrHex, std::move(requests)})}};
         return api->handle(req.dump());
+    }
+
+    //! And through V5 (engine/amsterdam.md): the same four parameters, whose
+    //! payload structure now carries blockAccessList and slotNumber.
+    std::string call_v5(const json& payload) {
+        json req{{"jsonrpc", "2.0"},
+                 {"id", 1},
+                 {"method", "engine_newPayloadV5"},
+                 {"params", json::array({payload, json::array(), kPbbrHex, json::array()})}};
+        return api->handle(req.dump());
+    }
+
+    //! The Amsterdam header fields of `b` as the payload carries them, and the
+    //! header stamped with what a request-less Amsterdam block rebuilds: the
+    //! system calls' BAL (kSystemBal above), a slot number, the empty-requests
+    //! commitment. The caller re-hashes the payload's blockHash afterwards, so
+    //! the header the hash commits to is exactly the one these fields land in.
+    void stamp_amsterdam_fields(silkworm::BlockHeader& h, uint64_t slot) const {
+        h.requests_hash = std::bit_cast<evmc::bytes32>(
+            silkworm::Hash{silkworm::precompile::sha256_run(silkworm::Bytes{}).value()});
+        h.slot_number = slot;
+        h.block_access_list_hash = kSystemBalHash;
     }
 
     //! The head's row for an address, and the record's meta, for the
@@ -1035,10 +1146,28 @@ TEST_CASE("front-overlap: the single-pass parse answers what the DOM parse answe
     cases.emplace_back("V3 shape, hashes 33 bytes",
                        req(1, "engine_newPayloadV3", json::array({wrong, json::array({"0x" + std::string(66, 'a')}), kPbbrHex})));
     // Versions this chain's payload does not ride: -38005 by the fork, before
-    // the payload is read (V5 is not implemented at all).
+    // the payload is read.
     cases.emplace_back("V1 method", req(1, "engine_newPayloadV1", json::array({p})));
     cases.emplace_back("V2 method", req(1, "engine_newPayloadV2", json::array({p})));
     cases.emplace_back("V5 method", req(1, "engine_newPayloadV5", json::array({p})));
+    // Amsterdam's payload fields (engine/amsterdam.md) are V5's structure and
+    // V5's alone: an earlier version carrying them is answered as if they were
+    // not there -- exactly what 39e19f79 answered -- and a V5 call on this
+    // chain is out of its window (-38005) before its structure is judged. The
+    // V5-null rows ride the Amsterdam nodes below, whose fork admits V5 at
+    // all. This chain is Cancun, so a V5 payload's fields never reach the
+    // structure checks here; the rows pin the window's precedence.
+    {
+        json q = wrong;
+        q["slotNumber"] = "0x7";
+        q["blockAccessList"] = "0xc0";
+        cases.emplace_back("V5 fields on a V4 shape",
+                           req(1, "engine_newPayloadV4",
+                               json::array({q, json::array(), kPbbrHex, json::array()})));
+        cases.emplace_back("V5 fields on a V5 shape",
+                           req(1, "engine_newPayloadV5",
+                               json::array({q, json::array(), kPbbrHex, json::array()})));
+    }
     // The id, every shape the DOM keeps, wrong-hash payload so nothing lands.
     cases.emplace_back("id null", req(nullptr, "engine_newPayloadV3", wrong3));
     cases.emplace_back("id bool", req(true, "engine_newPayloadV3", wrong3));
@@ -1266,7 +1395,7 @@ TEST_CASE("EIP-7934 measures the payload's raw transactions, with and without th
             bool hash_ok = false;
             size_t measured = 0;
             auto blk = payload_to_block(p, kPbbr, std::nullopt, claimed, n->pipe.get(), &front,
-                                        &hash_ok, &measured);
+                                        &hash_ok, &measured, /*version=*/4);
             REQUIRE(blk.has_value());
             CHECK(hash_ok);
             // With the pass on the block carries no transactions (the pass
@@ -1486,4 +1615,219 @@ TEST_CASE("EIP-7934 measures the payload's raw transactions, with and without th
                   return req.dump();
               }()));
     }
+}
+
+
+// ============================================================================
+// Amsterdam (engine/amsterdam.md): the engine path with a V5 payload whose
+// blockHash commits to every field it carries -- the BAL bytes and the slot
+// number included -- so the executed block's own rebuilt BAL is what judges
+// the commitment, and "the blockHash covers both fields" is header.hash(): a
+// payload differing only in its BAL bytes rebuilds a different header. The
+// chain executes: its four block-end system contracts are seeded with a STOP
+// body, whose empty-input call succeeds and produces nothing, which is what a
+// request-less block commits to. That is also what execution rebuilds for a
+// block with no transactions and no withdrawals: the system calls' BAL
+// (kSystemBal above), so the header here carries ITS keccak -- kSystemBalHash
+// -- and the payload carries kSystemBal's bytes as its blockAccessList.
+// ============================================================================
+
+TEST_CASE("a V5 payload is judged by the BAL execution rebuilds", "[node][engine][front]") {
+    const auto empty_requests = [&] {
+        return std::bit_cast<evmc::bytes32>(
+            silkworm::Hash{silkworm::precompile::sha256_run(silkworm::Bytes{}).value()});
+    };
+    auto hexq = [](uint64_t v) {
+        char buf[24];
+        std::snprintf(buf, sizeof buf, "0x%llx", static_cast<unsigned long long>(v));
+        return std::string{buf};
+    };
+    auto v5req = [](const json& q) {
+        json req{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "engine_newPayloadV5"},
+                 {"params", json::array({q, json::array(), kPbbrHex, json::array()})}};
+        return req.dump();
+    };
+    // A request-less Amsterdam block extending the head, the header stamped
+    // with what execution will confirm: the empty BAL's keccak, a slot number,
+    // the empty-requests commitment. `bal_override`, when not the empty-BAL
+    // hash, replaces the commitment, so the executed rebuild can never match.
+    auto amst_payload_at_head = [&](Node& n, uint64_t slot, const evmc::bytes32& bal_override,
+                                    const silkworm::BlockHeader* parent) {
+        const silkworm::Block b0 = n.make_block(0, parent);
+        silkworm::Block b = b0;
+        n.stamp_amsterdam_fields(b.header, slot);
+        if (!(bal_override == kSystemBalHash)) {
+            b.header.block_access_list_hash = bal_override;
+        }
+        json p = n.payload_of(b);
+        p["slotNumber"] = hexq(slot);
+        p["blockAccessList"] =
+            "0x" + silkworm::to_hex(silkworm::ByteView{kSystemBal.data(), kSystemBal.size()});
+        return p;
+    };
+
+    // One node per flag mode: the VALID answer must not depend on
+    // --front-overlap, and the single-pass parse must answer the DOM parse's
+    // bytes for the same request.
+    Node off(false, false, kChainAmsterdam, kSystemContractStubs);
+    Node on(true, false, kChainAmsterdam, kSystemContractStubs);
+    Node dom(false, false, kChainAmsterdam, kSystemContractStubs);
+    Node sax(false, true, kChainAmsterdam, kSystemContractStubs);
+
+    // The VALID V5, and the commitment its blockHash makes.
+    silkworm::Block sealed_valid{};
+    {
+        const json p = amst_payload_at_head(off, 1, kSystemBalHash, &off.head);
+        const std::string r = off.call_v5(p);
+        INFO("valid v5 said: " << r);
+        REQUIRE(json::parse(r)["result"]["status"] == "VALID");
+        CHECK(json::parse(r)["result"]["latestValidHash"] == p["blockHash"]);
+
+
+        // The head the VALID payload left: the same construction, sealed the
+        // way the engine received it, so the next block chains onto it.
+        {
+            const silkworm::Block b0 = off.make_block(0, &off.head);
+            silkworm::Block bb = b0;
+            off.stamp_amsterdam_fields(bb.header, 1);
+            sealed_valid = bb;
+        }
+        // The other flag modes answer the same bytes for the same request,
+        // and the single-pass parse took it: the counter moved.
+        CHECK(on.call_v5(p) == r);
+        const auto fast_before = sax.api->payloads_sax_fast();
+        CHECK(sax.api->handle(v5req(p)) == dom.api->handle(v5req(p)));
+        CHECK(json::parse(sax.api->handle(v5req(p)))["result"]["status"] == "VALID");
+        CHECK(sax.api->payloads_sax_fast() == fast_before + 2);
+
+        // The direct conversion of the same payload rebuilds the same header:
+        // its hash is the blockHash the payload names, and both Amsterdam
+        // fields are in it.
+        evmc::bytes32 claimed{};
+        bool hash_ok = false;
+        const auto direct = payload_to_block(p, kPbbr, empty_requests(), claimed, nullptr, nullptr,
+                                             &hash_ok, nullptr, /*version=*/5);
+        REQUIRE(direct.has_value());
+        CHECK(hash_ok);
+        const auto named_b = silkworm::from_hex(p["blockHash"].get<std::string>().substr(2));
+        REQUIRE(named_b.has_value());
+        evmc::bytes32 named{};
+        std::memcpy(named.bytes, named_b->data(), 32);
+        CHECK(direct->header.hash() == named);
+        REQUIRE(direct->header.slot_number.has_value());
+        CHECK(*direct->header.slot_number == 1);
+        CHECK(*direct->header.block_access_list_hash == kSystemBalHash);
+
+        // A BAL one byte different -- still well-formed RLP -- rebuilds
+        // another header: the blockHash covers the BAL bytes as they are.
+        evmc::bytes32 claimed2{};
+        json q = p;
+        q["blockAccessList"] = "0xc180";  // one empty-string item
+        bool other_ok = false;
+        const auto other = payload_to_block(q, kPbbr, empty_requests(), claimed2, nullptr, nullptr,
+                                            &other_ok, nullptr, /*version=*/5);
+        // The block still comes back (the verdict rides the out-param): its
+        // blockHash names the header the original BAL built, so it does not
+        // match this one.
+        REQUIRE(other.has_value());
+        CHECK_FALSE(other_ok);
+        CHECK(*other->header.block_access_list_hash != kSystemBalHash);
+        CHECK(other->header.hash() != direct->header.hash());
+
+        // The keys can also arrive before the method: JSON keys come in any
+        // order, and the fast parse cannot judge a V5 field it meets while
+        // the method is still unknown, so it gives up to the DOM parse --
+        // which answers the same bytes, the VALID the method-first body takes.
+        // Built as raw text: a json object dumps its keys sorted, so this is
+        // the one way to put the method after the payload.
+        const std::string late_body =
+            std::string{R"({"jsonrpc":"2.0","id":1,"params":[)"} + p.dump() +
+                        std::string{R"(,[],")"} + kPbbrHex + std::string{R"(",[]],"method":)"} +
+                        R"("engine_newPayloadV5"})";  // method LAST
+        const std::string r_dom = dom.api->handle(late_body);
+        INFO("method-last dom said: " << r_dom);
+        REQUIRE(json::parse(r_dom)["result"]["status"] == "VALID");
+        const auto late_before = sax.api->payloads_sax_fast();
+        CHECK(sax.api->handle(late_body) == r_dom);
+        CHECK(sax.api->payloads_sax_fast() == late_before);  // gave up to the DOM
+    }
+
+    // A BAL execution does not rebuild: the commitment is judged against the
+    // executed block, and the answer is INVALID with the parent -- the last
+    // valid block -- as its latest valid hash. The blockHash stays consistent
+    // with its own header, so this is the BAL verdict and nothing else.
+    {
+        // The parent is the head the VALID payload left: a newPayload that
+        // extends the head moves the pipeline's head, so the block whose BAL
+        // execution will not rebuild chains onto it and gets executed.
+        const json p = amst_payload_at_head(
+            off, 2, std::bit_cast<evmc::bytes32>(silkworm::keccak256(silkworm::Bytes{0xc1, 0x80})),
+            &sealed_valid.header);
+        json q = p;
+        q["blockAccessList"] = "0xc180";  // what the header above commits to
+        const std::string parent = q["parentHash"].get<std::string>();
+        const std::string r = off.call_v5(q);
+        INFO("disagree said: " << r);
+        REQUIRE(json::parse(r)["result"]["status"] == "INVALID");
+        CHECK(json::parse(r)["result"]["latestValidHash"] == parent);
+        CHECK(json::parse(r)["result"]["validationError"] == "kBlockAccessListHashMismatch");
+        // The other flag mode and the single-pass parse say the same bytes.
+        CHECK(on.call_v5(q) == r);
+        CHECK(sax.api->handle(v5req(q)) == dom.api->handle(v5req(q)));
+    }
+
+    // A null in either field is not provided: -32602 on both parse paths, byte
+    // for byte the same, the structure's answer and nothing else.
+    {
+        const json p = amst_payload_at_head(off, 3, kSystemBalHash, &sealed_valid.header);
+        json q = p;
+        q["blockAccessList"] = nullptr;
+        const std::string r = off.call_v5(q);
+        INFO("null bal said: " << r);
+        CHECK(json::parse(r)["error"]["code"] == -32602);
+        CHECK(sax.api->handle(v5req(q)) == dom.api->handle(v5req(q)));
+        q["blockAccessList"] = "0xc0";
+        q["slotNumber"] = nullptr;
+        const std::string r2 = off.call_v5(q);
+        INFO("null slot said: " << r2);
+        CHECK(json::parse(r2)["error"]["code"] == -32602);
+        CHECK(sax.api->handle(v5req(q)) == dom.api->handle(v5req(q)));
+    }
+}
+
+// The V5 fields on a chain that is still Prague: inside V4's window, so the
+// request reaches the payload and the fields are parsed -- and skipped, as
+// the version's structure says (a V4 payload is what 39e19f79 always
+// answered, Amsterdam's fields not its business). The fast parse must be the
+// one that answers, not the DOM fallback; on the Amsterdam chain above the
+// same request is out of V4's window and answers -38005 before any field is
+// read.
+TEST_CASE("a V4 payload on a Prague chain skips the V5 fields, by the fast parse",
+          "[node][engine][front]") {
+    // Prague's block end calls the two request contracts (EIP-7002, 7251), so
+    // the chain needs them seeded to execute a block: the same STOP stubs the
+    // Amsterdam chain seeds, whose builder contracts Prague never calls.
+    Node dom(false, false, kChainPrague, kSystemContractStubs);
+    Node sax(false, true, kChainPrague, kSystemContractStubs);
+
+    // A request-less Prague block extending the head: its header commits to
+    // the empty requests' hash, no slot number and no BAL -- exactly what the
+    // payload's extra keys are answered as if it had not carried them.
+    const auto prague_payload_at_head = [&](Node& n) {
+        silkworm::Block b = n.make_block(0);
+        b.header.requests_hash = std::bit_cast<evmc::bytes32>(
+            silkworm::Hash{silkworm::precompile::sha256_run(silkworm::Bytes{}).value()});
+        json p = n.payload_of(b);
+        p["slotNumber"] = "0x7";
+        p["blockAccessList"] = "0xc0";
+        return p;
+    };
+
+    const json p = prague_payload_at_head(dom);
+    const std::string r_dom = dom.call_v4(p);
+    INFO("prague v4 dom said: " << r_dom);
+    REQUIRE(json::parse(r_dom)["result"]["status"] == "VALID");
+    const auto fast_before = sax.api->payloads_sax_fast();
+    CHECK(sax.call_v4(p) == r_dom);
+    CHECK(sax.api->payloads_sax_fast() == fast_before + 1);
 }

@@ -161,6 +161,7 @@ if(BUILD_TESTING)
     zilk_core/core/execution/mulmod_sparse_test.cpp
     zilk_core/core/execution/secp256k1_ecrecover_test.cpp
     zilk_core/core/protocol/intrinsic_gas_test.cpp
+    zilk_core/core/chain/config_test.cpp
     zilk_core/core/rlp/decode_bounds_test.cpp
     zilk_core/core/types/receipt_logs_test.cpp
     zilk_core/core/types/max_gas_cost_test.cpp

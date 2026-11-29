@@ -159,6 +159,18 @@ std::optional<ChainConfig> ChainConfig::from_json(const nlohmann::json& json) no
     read_json_config_member(json, "shanghaiTime", config.shanghai_time);
     read_json_config_member(json, "cancunTime", config.cancun_time);
     read_json_config_member(json, "pragueTime", config.prague_time);
+    // The forks past Prague ride the same naming (EIP fork name + "Time"):
+    // without them a store initialised from a JSON chain spec that schedules
+    // them never leaves Prague -- revision() cannot answer EVMC_AMSTERDAM (so
+    // newPayloadV5 answers -38005 forever and the catch-up rebuilds every
+    // block through V4's read) and blob_params falls back to Prague's
+    // schedule.
+    read_json_config_member(json, "osakaTime", config.osaka_time);
+    read_json_config_member(json, "bpo1Time", config.bpo1_time);
+    read_json_config_member(json, "bpo2Time", config.bpo2_time);
+    read_json_config_member(json, "bpo3Time", config.bpo3_time);
+    read_json_config_member(json, "bpo4Time", config.bpo4_time);
+    read_json_config_member(json, "amsterdamTime", config.amsterdam_time);
 
     /* Note ! genesis_hash is purposely omitted. It must be loaded from db after the
      * effective genesis block has been persisted */

@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <future>
 #include <map>
@@ -34,6 +35,8 @@
 #include <vector>
 
 #include <nlohmann/json.hpp>
+
+#include <zilk_core/core/common/util.hpp>
 
 #include <zilk_core/node/cl_catchup.hpp>
 #include <zilk_core/node/cl_fetch.hpp>
@@ -752,7 +755,11 @@ std::string beacon_json(const Block& b, uint64_t slot) {
                  {"withdrawals", std::move(ws)},
                  {"blob_gas_used", std::to_string(*h.blob_gas_used)},
                  {"excess_blob_gas", std::to_string(*h.excess_blob_gas)}};
-    return json{{"data", {{"message", {{"slot", std::to_string(slot)},
+    // "version" is the fork the block body is served as: this file's blocks
+    // are pre-Gloas ones (their payload rides the body, which is what the
+    // catch-up reads), so "electra" -- the fork before Gloas moved it.
+    return json{{"version", "electra"},
+                {"data", {{"message", {{"slot", std::to_string(slot)},
                                        {"parent_root", hex32(*h.parent_beacon_block_root)},
                                        {"body", {{"execution_payload", std::move(payload)}}}}}}}}
         .dump();
@@ -809,11 +816,14 @@ TEST_CASE("ClFetch reads blocks by head, slot and root over HTTP, and the catch-
         CHECK((*head)->block_hash == c[0].header.hash());
         CHECK((*head)->parent_hash == a[0].header.hash());
         CHECK((*head)->parent_beacon_block_root == beacon_root(a[0].header));
-        // The payload it hands over rebuilds into the block, hash and all.
+        // The payload it hands over rebuilds into the block, hash and all. The
+        // blocks of this test's chain are Cancun ones: V3's read of the
+        // payload, as the handler passes for them.
         evmc::bytes32 claimed{};
         bool hash_ok = false;
         auto blk = payload_to_block((*head)->engine_json, (*head)->parent_beacon_block_root,
-                                    (*head)->requests_hash, claimed, nullptr, nullptr, &hash_ok);
+                                    (*head)->requests_hash, claimed, nullptr, nullptr, &hash_ok,
+                                    nullptr, /*version=*/3);
         REQUIRE(blk.has_value());
         CHECK(hash_ok);
         CHECK(claimed == c[0].header.hash());
@@ -870,5 +880,357 @@ TEST_CASE("ClFetch reads blocks by head, slot and root over HTTP, and the catch-
         node.settle();
         CHECK(node.witness_of(5) == a[0].header.hash());
     }
+    server.stop();
+}
+
+// Amsterdam's payload fields and the mapping that carries them. A Gloas+
+// beacon block does NOT keep its execution payload in the body (it rides the
+// payload envelope, an endpoint the catch-up does not fetch -- the next test),
+// so what is served here is the ExecutionPayload itself, from
+// beacon-APIs types/gloas/execution_payload.yaml, inside a pre-Gloas block:
+// block_access_list (the RLP-encoded BAL, a hex string, where it is required)
+// and slot_number (a decimal string, beacon-APIs Uint64). to_engine_shape maps
+// them to the Engine API's names, and the rebuilt block commits to both
+// through its blockHash -- exactly what the catch-up's rebuild then executes
+// once the payload is fetched.
+TEST_CASE("ClFetch carries Amsterdam's payload fields into the rebuild", "[node][clcatchup][http]") {
+    const auto z32 = [] { evmc::bytes32 h{}; return h; }();
+    const auto hex32s = [](const evmc::bytes32& h) {
+        return "0x" + silkworm::to_hex(silkworm::ByteView{h.bytes, 32});
+    };
+    const auto empty_bal = std::bit_cast<evmc::bytes32>(silkworm::keccak256(silkworm::Bytes{0xc0}));
+
+    const auto beacon_body = [&](const evmc::bytes32& block_hash, bool with_fields,
+                                 const char* version = "electra") {
+        json payload{{"parent_hash", hex32s(z32)},
+                     {"fee_recipient", "0x0000000000000000000000000000000000000000"},
+                     {"state_root", hex32s(z32)},
+                     {"receipts_root", hex32s(z32)},
+                     {"logs_bloom", "0x" + std::string(512, '0')},
+                     {"prev_randao", hex32s(z32)},
+                     {"block_number", "1"},
+                     {"gas_limit", "30000000"},
+                     {"gas_used", "0"},
+                     {"timestamp", "12"},
+                     {"extra_data", "0x"},
+                     {"base_fee_per_gas", "7"},
+                     {"block_hash", hex32s(block_hash)},
+                     {"transactions", json::array()},
+                     {"withdrawals", json::array()},
+                     {"blob_gas_used", "0"},
+                     {"excess_blob_gas", "0"}};
+        if (with_fields) {
+            payload["block_access_list"] = "0xc0";
+            payload["slot_number"] = "7";
+        }
+        return json{{"version", version},
+                    {"data", {{"message",
+                               {{"slot", "100"},
+                                {"parent_root", hex32s(z32)},
+                                {"body", {{"execution_payload", std::move(payload)}}}}}}}}
+            .dump();
+    };
+
+    ServerConfig sc{};
+    sc.port = 0;
+    sc.workers = 2;
+    std::map<std::string, std::string> by_id;
+    HttpServer server{sc, [](std::string_view) { return std::string{"{}"}; }};
+    server.set_get_handler([&](std::string_view target) -> std::optional<GetReply> {
+        const std::string prefix = "/eth/v2/beacon/blocks/";
+        if (!target.starts_with(prefix)) return std::nullopt;
+        const auto it = by_id.find(std::string{target.substr(prefix.size())});
+        if (it == by_id.end()) return std::nullopt;
+        return GetReply{"application/json", it->second};
+    });
+    REQUIRE(server.start().has_value());
+
+    HttpClient::Options ho{};
+    ho.port = server.port();
+    ho.io_timeout_s = 10;
+    ClFetch cl{ho};
+
+    // The block as the CL delivers it, before its blockHash is made to cover
+    // the fields: an arbitrary 32-byte value keeps the shape well formed.
+    by_id["head"] = beacon_body(std::bit_cast<evmc::bytes32>(silkworm::Hash{silkworm::Bytes(32, 0x11)}),
+                               /*with_fields=*/true);
+    const auto head = cl.head_payload();
+    REQUIRE(head.has_value());
+    REQUIRE(head->has_value());
+    {
+        const json shaped = json::parse((*head)->engine_json);
+        CHECK(shaped["blockAccessList"] == "0xc0");
+        CHECK(shaped["slotNumber"] == "0x7");  // the Engine API's hex form of the decimal 7
+
+        // The rebuild reads both into the header: the BAL bytes are committed
+        // by their keccak, the slot number by its own field.
+        evmc::bytes32 claimed{};
+        bool hash_ok = false;
+        auto blk = payload_to_block((*head)->engine_json, (*head)->parent_beacon_block_root,
+                                    (*head)->requests_hash, claimed, nullptr, nullptr, &hash_ok,
+                                    nullptr, /*version=*/5);
+        REQUIRE(blk.has_value());
+        REQUIRE(blk->header.slot_number.has_value());
+        CHECK(*blk->header.slot_number == 7);
+        REQUIRE(blk->header.block_access_list_hash.has_value());
+        CHECK(*blk->header.block_access_list_hash == empty_bal);
+    }
+
+    // With the blockHash made to cover the header the two fields land in, the
+    // rebuild is hash-consistent -- the catch-up's go / no-go on executing it.
+    {
+        // Rebuild once, take the header's own hash, serve the block again with
+        // that block_hash, and read it back: now hash_ok says the CL's block
+        // hash commits to exactly what the rebuild built.
+        evmc::bytes32 claimed{};
+        bool pre_ok = false;
+        auto first = payload_to_block(json::parse((*head)->engine_json), (*head)->parent_beacon_block_root,
+                                      (*head)->requests_hash, claimed, nullptr, nullptr, &pre_ok,
+                                      nullptr, /*version=*/5);
+        // The block_hash here is the arbitrary shape value, so the rebuild
+        // comes back with the verdict riding pre_ok: the block, not a failure.
+        REQUIRE(first.has_value());
+        CHECK_FALSE(pre_ok);
+        by_id["head"] = beacon_body(first->header.hash(), /*with_fields=*/true);
+        const auto head2 = cl.head_payload();
+        REQUIRE(head2.has_value());
+        REQUIRE(head2->has_value());
+        evmc::bytes32 claimed2{};
+        bool hash_ok = false;
+        auto blk2 = payload_to_block((*head2)->engine_json, (*head2)->parent_beacon_block_root,
+                                     (*head2)->requests_hash, claimed2, nullptr, nullptr, &hash_ok,
+                                     nullptr, /*version=*/5);
+        REQUIRE(blk2.has_value());
+        CHECK(hash_ok);
+        CHECK(blk2->header.hash() == claimed2);
+    }
+    // The pre-Amsterdam shape: without the two keys the payload keeps the
+    // header it always built, with neither field.
+    {
+        by_id["head"] = beacon_body(z32, /*with_fields=*/false);
+        const auto head3 = cl.head_payload();
+        REQUIRE(head3.has_value());
+        REQUIRE(head3->has_value());
+        const json shaped = json::parse((*head3)->engine_json);
+        CHECK_FALSE(shaped.contains("blockAccessList"));
+        CHECK_FALSE(shaped.contains("slotNumber"));
+        evmc::bytes32 claimed3{};
+        bool hash_ok = false;
+        // The keys are absent, so the version's read does not matter here;
+        // V5's is passed, the one the Amsterdam fork this shape rides takes.
+        auto blk3 = payload_to_block((*head3)->engine_json, (*head3)->parent_beacon_block_root,
+                                     (*head3)->requests_hash, claimed3, nullptr, nullptr, &hash_ok,
+                                     nullptr, /*version=*/5);
+        REQUIRE(blk3.has_value());
+        CHECK_FALSE(blk3->header.slot_number.has_value());
+        CHECK_FALSE(blk3->header.block_access_list_hash.has_value());
+    }
+    server.stop();
+}
+
+// A Gloas+ beacon block is refused, not read as an empty slot: its execution
+// payload rides the payload envelope (/eth/v1/beacon/execution_payload_envelopes),
+// an endpoint the catch-up does not fetch -- fetching it is its own task. The
+// refusal is the Gloas-shaped body: no execution payload in it, over a label
+// that is not a pre-Gloas fork name (or none at all) -- the body is the
+// decision, the label only tells a pre-Gloas fork from one that is not. The
+// CL's error line carries it, word for word what the fetch's refusal says.
+TEST_CASE("ClFetch refuses a Gloas block with an explicit error", "[node][clcatchup][http]") {
+    const auto z32 = [] { evmc::bytes32 h{}; return h; }();
+    const auto hex32s = [](const evmc::bytes32& h) {
+        return "0x" + silkworm::to_hex(silkworm::ByteView{h.bytes, 32});
+    };
+    const auto gloas_body = [&](bool with_version) {
+        json body{{"slot", "100"}, {"parent_root", hex32s(z32)}};
+        if (with_version) body["execution_payload"] = json::object();
+        return json{{"version", "gloas"},
+                    {"data", {{"message", {{"slot", "100"},
+                                           {"parent_root", hex32s(z32)},
+                                           {"body", std::move(body)}}}}}}
+            .dump();
+    };
+    const auto bodiless = json{{"data",
+                                {{"message", {{"slot", "100"}, {"parent_root", hex32s(z32)},
+                                              {"body", json::object()}}}}}}
+                             .dump();  // a version-less body without the execution payload
+
+    ServerConfig sc{};
+    sc.port = 0;
+    sc.workers = 2;
+    std::map<std::string, std::string> by_id;
+    HttpServer server{sc, [](std::string_view) { return std::string{"{}"}; }};
+    server.set_get_handler([&](std::string_view target) -> std::optional<GetReply> {
+        const std::string prefix = "/eth/v2/beacon/blocks/";
+        if (!target.starts_with(prefix)) return std::nullopt;
+        const auto it = by_id.find(std::string{target.substr(prefix.size())});
+        if (it == by_id.end()) return std::nullopt;
+        return GetReply{"application/json", it->second};
+    });
+    REQUIRE(server.start().has_value());
+
+    HttpClient::Options ho{};
+    ho.port = server.port();
+    ho.io_timeout_s = 10;
+    ClFetch cl{ho};
+
+    // Every Gloas shape is the refusal -- a block that exists is never the
+    // empty-slot nullopt, which would walk the probe budget out one slot at a
+    // time and claim the chain head. The one body that does carry the payload
+    // is not this answer whatever its label says: a "gloas" label over a body
+    // payload is a contradiction a real CL cannot serve, and the synthetic
+    // shape fails on its own empty payload (kUpstream), not on the label.
+    by_id["head"] = gloas_body(/*with_version=*/true);
+    auto refused = cl.head_payload();
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error() == Error::kUpstream);
+    by_id["head"] = gloas_body(/*with_version=*/false);
+    refused = cl.head_payload();
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error() == Error::kGloasNotSupported);
+    by_id["head"] = bodiless;
+    refused = cl.head_payload();
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error() == Error::kGloasNotSupported);
+
+    // And the catch-up's own line names the refusal: the payload envelope, not
+    // supported yet, with the slot it was reading.
+    {
+        Rig node{"cl_gloas", 8, false};
+        Harness h;
+        ClCatchup cc{cl, *node.engine, *node.db, h.options()};
+        for (int i = 0; i < 5 && h.err.empty(); ++i) (void)cc.step();
+        REQUIRE(h.err.size() == 1);
+        CHECK(h.err[0].find("Gloas block 100: the execution payload is in the payload envelope "
+                            "(/eth/v1/beacon/execution_payload_envelopes), not supported yet") !=
+              std::string::npos);
+    }
+    server.stop();
+}
+
+// The version label is not the fetch's decision: the body's execution_payload
+// is. The beacon-API's version field names the fork family (the spec's enum is
+// phase0..gloas; a BPO-era block is served as "fulu", its fork family), so a
+// refusal keyed on the label would misfire on every name the seven-entry
+// pre-Gloas list does not carry -- a future pre-Gloas fork, a CL that labels
+// its BPO forks differently -- and on the chains that never merged: a
+// phase0/altair body has no execution payload by design, and was getting the
+// Gloas diagnosis (a retry-forever refusal) instead of the empty-slot answer.
+// The body decides: a body carrying an execution payload is fetched whatever
+// the label; a body without one is the empty-slot answer on phase0/altair, the
+// CL's malformed answer on a merged pre-Gloas fork, and the Gloas refusal only
+// for a real Gloas+ body (its payload rides the payload envelope).
+TEST_CASE("ClFetch fetches the body's payload whatever the version label says",
+          "[node][clcatchup][http]") {
+    const auto z32 = [] { evmc::bytes32 h{}; return h; }();
+    const auto hex32s = [](const evmc::bytes32& h) {
+        return "0x" + silkworm::to_hex(silkworm::ByteView{h.bytes, 32});
+    };
+    // A beacon block response with the label `version`, carrying an execution
+    // payload iff with_payload (the ExecutionPayload itself, from beacon-APIs
+    // types/gloas/execution_payload.yaml, inside a pre-Gloas block; the
+    // Amsterdam keys ride it when amst_fields).
+    const auto beacon = [&](const char* version, bool with_payload, bool amst_fields) {
+        json payload{{"parent_hash", hex32s(z32)},
+                     {"fee_recipient", "0x0000000000000000000000000000000000000000"},
+                     {"state_root", hex32s(z32)},
+                     {"receipts_root", hex32s(z32)},
+                     {"logs_bloom", "0x" + std::string(512, '0')},
+                     {"prev_randao", hex32s(z32)},
+                     {"block_number", "1"},
+                     {"gas_limit", "30000000"},
+                     {"gas_used", "0"},
+                     {"timestamp", "12"},
+                     {"extra_data", "0x"},
+                     {"base_fee_per_gas", "7"},
+                     {"block_hash", hex32s(std::bit_cast<evmc::bytes32>(
+                                        silkworm::Hash{silkworm::Bytes(32, 0x11)}))},
+                     {"transactions", json::array()},
+                     {"withdrawals", json::array()},
+                     {"blob_gas_used", "0"},
+                     {"excess_blob_gas", "0"}};
+        if (amst_fields) {
+            payload["block_access_list"] = "0xc0";
+            payload["slot_number"] = "7";
+        }
+        json body = json::object();
+        if (with_payload) body["execution_payload"] = std::move(payload);
+        return json{{"version", version},
+                    {"data", {{"message", {{"slot", "100"},
+                                           {"parent_root", hex32s(z32)},
+                                           {"body", std::move(body)}}}}}}
+            .dump();
+    };
+
+    ServerConfig sc{};
+    sc.port = 0;
+    sc.workers = 2;
+    std::map<std::string, std::string> by_id;
+    HttpServer server{sc, [](std::string_view) { return std::string{"{}"}; }};
+    server.set_get_handler([&](std::string_view target) -> std::optional<GetReply> {
+        const std::string prefix = "/eth/v2/beacon/blocks/";
+        if (!target.starts_with(prefix)) return std::nullopt;
+        const auto it = by_id.find(std::string{target.substr(prefix.size())});
+        if (it == by_id.end()) return std::nullopt;
+        return GetReply{"application/json", it->second};
+    });
+    REQUIRE(server.start().has_value());
+
+    HttpClient::Options ho{};
+    ho.port = server.port();
+    ho.io_timeout_s = 10;
+    ClFetch cl{ho};
+
+    // A label outside the pre-Gloas list, over a body that carries the
+    // payload: fetched, mapped end to end -- whatever the label names. The
+    // payload is the mainnet-shaped one (a BPO-era block: blob fields, no
+    // Amsterdam keys), so the absent keys stay absent through the mapping.
+    for (const char* label : {"bpo1", "bpo2", "fulu", "a_fork_after_gloas"}) {
+        by_id["head"] = beacon(label, /*with_payload=*/true, /*amst_fields=*/false);
+        auto got = cl.head_payload();
+        CAPTURE(label);
+        REQUIRE(got.has_value());
+        REQUIRE(got->has_value());
+        const json shaped = json::parse((*got)->engine_json);
+        CHECK(shaped["parentHash"] == hex32s(z32));
+        CHECK(shaped["blobGasUsed"] == "0x0");
+        CHECK(shaped["excessBlobGas"] == "0x0");
+        CHECK_FALSE(shaped.contains("blockAccessList"));
+        CHECK_FALSE(shaped.contains("slotNumber"));
+        CHECK(cl.last_gloas_slot() == 0);
+    }
+
+    // A body without the execution payload: the answer is the body's fork, not
+    // the refusal.
+    by_id["head"] = beacon("phase0", /*with_payload=*/false, /*amst_fields=*/false);
+    auto got = cl.head_payload();
+    REQUIRE(got.has_value());
+    CHECK_FALSE(got->has_value());  // no payload to give: the empty-slot answer
+
+    by_id["head"] = beacon("altair", /*with_payload=*/false, /*amst_fields=*/false);
+    got = cl.head_payload();
+    REQUIRE(got.has_value());
+    CHECK_FALSE(got->has_value());
+
+    // A merged pre-Gloas body without its payload is the CL's malformed
+    // answer, not an empty slot and not a Gloas block.
+    by_id["head"] = beacon("capella", /*with_payload=*/false, /*amst_fields=*/false);
+    got = cl.head_payload();
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error() == Error::kUpstream);
+
+    // A real Gloas+ body (no payload in the body, its slot named): the refusal,
+    // and the slot rides with it.
+    by_id["head"] = beacon("gloas", /*with_payload=*/false, /*amst_fields=*/false);
+    got = cl.head_payload();
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error() == Error::kGloasNotSupported);
+    CHECK(cl.last_gloas_slot() == 100);
+
+    // And an answer that is not that refusal leaves no stale slot behind.
+    by_id["head"] = beacon("phase0", /*with_payload=*/false, /*amst_fields=*/false);
+    got = cl.head_payload();
+    REQUIRE(got.has_value());
+    CHECK(cl.last_gloas_slot() == 0);
+
     server.stop();
 }

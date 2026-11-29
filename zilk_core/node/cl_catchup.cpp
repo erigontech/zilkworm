@@ -7,7 +7,10 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <thread>
+
+#include <nlohmann/json.hpp>
 
 #include <zilk_core/core/common/util.hpp>
 
@@ -20,11 +23,41 @@ constexpr const char* kRemedy =
     "--catchup-cl cannot fetch what the CL has blinded. Remedy: restart with CATCHUP=el (run-z6m-node.sh; "
     "--catchup-el <an execution client that has the blocks>, with --catchup-erigon for a long gap) or another block source";
 
-std::string hex_root(const evmc::bytes32& h) { return "0x" + silkworm::to_hex(ByteView{h.bytes, sizeof h.bytes}); }
-
 std::string num(uint64_t v) { return std::to_string(v); }
 
+std::string hex_root(const evmc::bytes32& h) { return "0x" + silkworm::to_hex(ByteView{h.bytes, sizeof h.bytes}); }
+
+//! A Gloas+ beacon block keeps its execution payload in the payload envelope
+//! (/eth/v1/beacon/execution_payload_envelopes), which the catch-up does not
+//! fetch -- fetching it is its own task, not this endpoint's. ClFetch refuses
+//! the block (it is not an empty slot, and "empty slot" would walk the probe
+//! budget out one slot at a time and then claim we are at the chain head), and
+//! this is the line that names the refusal.
+std::string gloas_refusal(uint64_t slot) {
+    return "Gloas block " + num(slot) +
+           ": the execution payload is in the payload envelope "
+           "(/eth/v1/beacon/execution_payload_envelopes), not supported yet";
+}
+
+//! The payload's timestamp, from the Engine-API-shaped JSON it rides (the CL's
+//! decimal was mapped to hex by to_engine_shape).
+uint64_t blk_timestamp(const ClPayload& cp) {
+    // The CL's decimal rode to_engine_shape as the Engine API's hex string.
+    const nlohmann::json j = nlohmann::json::parse(cp.engine_json);
+    const std::string ts = j.value("timestamp", "0x0");
+    return std::strtoull(ts.c_str(), nullptr, 16);
+}
+
 }  // namespace
+
+ClCatchup::Step ClCatchup::fail_gloas_or_cl(Error e, uint64_t at, const std::string& what, uint64_t number) {
+    // The Gloas refusal is the source's own error kind, not the CL's: name
+    // its sentence, with the slot the refusing read knew, instead of
+    // diagnosing the HTTP status (a Gloas block is served with 200). Any
+    // other failure is the CL's, and gets the old line.
+    if (e == Error::kGloasNotSupported) return fail("gloas", at, gloas_refusal(cl_.last_gloas_slot()), 4, 60);
+    return fail_cl(what, number);
+}
 
 ClCatchup::ClCatchup(BeaconSource& cl, EngineApi& engine, HostDb& db, Options o)
     : cl_{cl}, engine_{engine}, db_{db}, o_{std::move(o)}, limiter_{o_.report_every, o_.now} {
@@ -129,7 +162,7 @@ ClCatchup::Step ClCatchup::step() {
         // is O(gap) full-block fetches repeated each time and cannot converge if the chain outruns the walk.)
         if (slot_ == 0) {
             auto s = cl_.slot_for_block(h.number + 1);
-            if (!s) return fail_cl("the slot of block " + num(h.number + 1), h.number);
+            if (!s) return fail_gloas_or_cl(s.error(), h.number, "the slot of block " + num(h.number + 1), h.number);
             if (!s->has_value()) return idle(h.number);  // at or ahead of the CL head: newPayload has it from here
             slot_ = **s;
             if (located_number_ != h.number + 1 || located_slot_ != slot_) {
@@ -140,14 +173,16 @@ ClCatchup::Step ClCatchup::step() {
         }
         auto got = cl_.payload_at_slot(slot_);
         if (!got) {
-            // Not an empty slot -- that is the has_value() case below. This is the CL refusing.
-            return fail_cl("the block at slot " + num(slot_), h.number);
+            // Not an empty slot -- that is the has_value() case below. The CL refusing, or a block the catch-up
+            // cannot take: a Gloas+ one keeps its payload in the envelope endpoint this loop does not fetch,
+            // and its refusal is named for what it is.
+            return fail_gloas_or_cl(got.error(), slot_, "the block at slot " + num(slot_), h.number);
         }
         if (!got->has_value()) {
             // An empty slot is ordinary, and the next one is asked for -- unless this is past the CL's head, where every
             // slot is empty and walking on is asking for slots that do not exist as fast as the CL says no.
             auto hd = cl_.head_block_and_slot();
-            if (!hd) return fail_cl("its head", h.number);
+            if (!hd) return fail_gloas_or_cl(hd.error(), h.number, "its head", h.number);
             if (slot_ >= hd->second) return idle(h.number);
             ++slot_;
             return Step{};
@@ -163,8 +198,14 @@ ClCatchup::Step ClCatchup::advance(const BlockPipeline::HeadInfo& h, ClPayload c
 
     evmc::bytes32 claimed{};
     bool hash_ok = false;
+    // The newPayload version whose payload structure the CL's payload rides:
+    // the block's fork answers it, exactly what the Engine API's handler
+    // passes (Prague and Osaka take V4's, Amsterdam V5's -- its own structure
+    // carries the BAL and the slot number -- and every earlier fork, a
+    // pre-Cancun shape, rebuilds through V1's read of the payload alone).
+    const auto rev = engine_.pipe().config().chain->revision(cp.number, blk_timestamp(cp));
     auto blk = payload_to_block(cp.engine_json, cp.parent_beacon_block_root, cp.requests_hash, claimed,
-                                nullptr, nullptr, &hash_ok);
+                                nullptr, nullptr, &hash_ok, nullptr, payload_version_for(rev));
     // The verdict rides hash_ok since payload_to_block grew it: a payload whose
     // blockHash does not commit to its contents is the same rejection it used to
     // return, and the catch-up must not execute a block the CL misnamed.
@@ -282,7 +323,7 @@ ClCatchup::Step ClCatchup::fork(const BlockPipeline::HeadInfo& h, const ClPayloa
         auto parent = cl_.payload_by_root(cur.parent_beacon_block_root);
         const std::string what = "block " + hex_root(cur.parent_beacon_block_root) + " (the parent of block " +
                                  num(cur.number) + "), looking for the fork point";
-        if (!parent) return fail_cl(what, h.number);
+        if (!parent) return fail_gloas_or_cl(parent.error(), h.number, what, h.number);
         if (!parent->has_value()) {
             // 404 for a root that a block of its own chain names: the CL has pruned it, or it is not on its chain.
             return fail("cl_404", h.number, "the CL has no " + what + " (HTTP 404): pruned, or not on its chain. " + kRemedy,

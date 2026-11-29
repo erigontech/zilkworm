@@ -35,7 +35,11 @@ namespace zilkworm::host {
 
 struct ClPayload {
     //! The payload rewritten into the Engine API's shape, so payload_to_block
-    //! stays the single place a payload becomes a block.
+    //! stays the single place a payload becomes a block. The Amsterdam payload
+    //! fields -- blockAccessList and slotNumber -- ride it when the CL's
+    //! execution payload carries them (they are required members of the Gloas+
+    //! ExecutionPayload; before that fork the keys are absent, which is what
+    //! the pre-Amsterdam rebuild wants too).
     std::string engine_json;
     evmc::bytes32 parent_beacon_block_root{};
     //! Absent before Prague; otherwise recomputed from the CL's request lists.
@@ -68,6 +72,11 @@ class BeaconSource {
     //! client is the node doing the asking.
     virtual int last_status() const noexcept = 0;
 
+    //! The slot of the block the source last refused as a Gloas+ one (0 when
+    //! its last answer was not that refusal): the catch-up names it in its
+    //! line. Only the kGloasNotSupported error goes with a meaningful value.
+    virtual uint64_t last_gloas_slot() const noexcept { return 0; }
+
     //! Execution block number and slot at the CL's head.
     Result<std::pair<uint64_t, uint64_t>> head_block_and_slot();
 
@@ -95,11 +104,15 @@ class ClFetch final : public BeaconSource {
     Result<std::optional<ClPayload>> payload_at_slot(uint64_t slot) override;
     Result<std::optional<ClPayload>> payload_by_root(const evmc::bytes32& root) override;
     int last_status() const noexcept override { return http_.last_status(); }
+    uint64_t last_gloas_slot() const noexcept override { return last_gloas_slot_; }
 
   private:
     Result<std::string> get(const std::string& path);
     Result<std::optional<ClPayload>> fetch(const std::string& id);
     HttpClient http_;
+    //! The slot of the last block refused as a Gloas+ one (0 when the last
+    //! answer was not that refusal).
+    uint64_t last_gloas_slot_{0};
 };
 
 }  // namespace zilkworm::host
