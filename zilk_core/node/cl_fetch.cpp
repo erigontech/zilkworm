@@ -170,18 +170,22 @@ namespace {
 
     //! Rewrite a beacon execution_payload into the Engine API's shape.
     //!
-    // Amsterdam (the Gloas+ beacon chain): the execution payload itself --
-    // not the envelope, which carries only the execution requests (consensus-
-    // specs gloas/beacon-chain.md, ExecutionPayload vs
-    // ExecutionPayloadEnvelope) -- delivers both fields the Engine API's V5
-    // payload needs: block_access_list, the RLP-encoded BAL as a hex string
+    // What is rewritten is the EXECUTION PAYLOAD, and only that: the payload is
+    // what delivers the two fields the Engine API's Amsterdam (Gloas+) V5 shape
+    // needs -- block_access_list, the RLP-encoded BAL as a hex string
     // (beacon-APIs types/gloas/execution_payload.yaml, where it is required;
     // the JSON carries the raw RLP, as the transactions do -- a progressive
     // list's continuation prefixes are SSZ-level and do not reach the JSON),
-    // and slot_number, a decimal string (beacon-APIs Uint64). Absent keys stay
-    // absent, which keeps the pre-Amsterdam forks' payloads exactly as they
-    // were; an Amsterdam block whose CL omits them rebuilds a header that
-    // cannot hash to the stated block_hash, and the rebuild fails closed.
+    // and slot_number, a decimal string (beacon-APIs Uint64). On that fork the
+    // payload reaches us inside the execution payload envelope rather than in
+    // the block body, and the envelope carries the payload ALONGSIDE the
+    // execution requests and the two beacon roots (consensus-specs
+    // gloas/beacon-chain.md #executionpayloadenvelope) -- the requests are read
+    // off the envelope by the caller for the header's requestsHash and are
+    // deliberately not folded into this shape. Absent keys stay absent, which
+    // keeps the pre-Amsterdam forks' payloads exactly as they were; an Amsterdam
+    // block whose CL omits them rebuilds a header that cannot hash to the stated
+    // block_hash, and the rebuild fails closed.
     json to_engine_shape(const json& p) {
         json e;
         e["parentHash"] = p.value("parent_hash", "");
