@@ -859,7 +859,7 @@ class RespecWorker {
     //! as long as the worker lives. `block_hashes`: the BLOCKHASH window. `klass` (--log-detail §1.7.1): the class the
     //! runs' own faults and off-CPU time are summed into, one sample pair per run; null costs nothing.
     RespecWorker(const Block& block, const ChainConfig& chain, const zilkworm::HostBackend& inner, const VersionMap& map,
-                 std::span<const zilkworm::BlockHashEntry> block_hashes, ClassMeter* klass = nullptr)
+                 std::span<const zilkworm::BlockHashEntry> block_hashes, zilkworm::host::ClassMeter* klass = nullptr)
         : overlay_{inner, map},
           blob_{zilkworm::DirectState::build_blob_from_accounts({}, {}, {})},
           state_{std::span<uint8_t>{blob_.data(), blob_.size()}},
@@ -891,7 +891,7 @@ class RespecWorker {
         if (protocol::validate_transaction(txn, state_, gas_limit_) != ValidationResult::kOk) return false;
         if (overlay_.unserved()) return false;  // the sender, or what validation read, could not be shown
         // --log-detail (§1.7.1): the capture run is the re-speculation's task; one sample pair per run.
-        const TaskMeter tm{klass_};
+        const zilkworm::host::TaskMeter tm{klass_};
         proc_->set_capture(&cap);
         Receipt receipt;
         proc_->execute_transaction(txn, receipt);
@@ -919,7 +919,7 @@ class RespecWorker {
     protocol::RuleSetPtr rules_;
     const Block& block_;
     const ChainConfig& chain_;
-    ClassMeter* klass_{nullptr};  //!< the runs' meter (--log-detail §1.7.1), null with the flag off
+    zilkworm::host::ClassMeter* klass_{nullptr};  //!< the runs' meter (--log-detail §1.7.1), null with the flag off
     const uint64_t gas_limit_;
     std::optional<ExecutionProcessor> proc_;
 };

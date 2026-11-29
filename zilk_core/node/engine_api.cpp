@@ -2171,6 +2171,16 @@ std::string EngineApi::handle(std::string_view body) {
                                 // coalesce: the write-coalescing meter's latest reading (glossary: docs/host-exec/valid-line.md).
                                 (detail && out.coalesce.valid ? ",\"coalesce\":" + out.coalesce.json()
                                                               : std::string{}) +
+                                // --log-detail's attribution, before "us" so that "us" and "majflt"
+                                // stay the line's last two members: "tclass" the thread classes' own
+                                // faults and off-CPU time, "race_tx_*" what each awaited capture's
+                                // own run cost, "coldmiss" the cold reads that reached mdbx by
+                                // table, "refault" the container's own cgroup deltas over the
+                                // block (glossary: docs/host-exec/valid-line.md).
+                                (detail ? tclass_json(out) : std::string{}) +
+                                (detail ? race_tx_json(out) : std::string{}) +
+                                (detail ? coldmiss_json(out) : std::string{}) +
+                                (detail && out.refault.valid ? refault_json(out) : std::string{}) +
                                 // "us" and "majflt" come last, so that nothing before them moves. "us":
                                 // the pipeline's stretches in microseconds (pipeline = their sum + untimed);
                                 // "parts" splits sync, setup, prewarm, exec, prefetch, witness and tail, and
@@ -2314,18 +2324,7 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"fold\":" + std::to_string(out.majflt.fold) +
                                 ",\"witness\":" + std::to_string(out.majflt.witness) +
                                 ",\"rest\":" + std::to_string(out.majflt.rest()) +
-                                ",\"engine\":" + std::to_string(out.majflt.engine) + "}" +
-                                // "tclass": each thread class's own faults and off-CPU time; "race_tx_*":
-                                // what each awaited capture's own run cost; "coldmiss": the
-                                // cold reads that reached mdbx, by table -- all behind
-                                // --log-detail (glossary: docs/host-exec/valid-line.md).
-                                (detail ? tclass_json(out) : std::string{}) +
-                                (detail ? race_tx_json(out) : std::string{}) +
-                                (detail ? coldmiss_json(out) : std::string{}) +
-                                // "refault": the container's own cgroup deltas over this block,
-                                // behind --log-detail and only when its files can be read
-                                // (glossary: docs/host-exec/valid-line.md).
-                                (detail && out.refault.valid ? refault_json(out) : std::string{}) + "}}");
+                                ",\"engine\":" + std::to_string(out.majflt.engine) + "}}");
                     return rpc_ok(id, payload_status("VALID", claimed));
                 }
                 case BlockPipeline::Outcome::Status::kInvalid:

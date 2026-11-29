@@ -3469,6 +3469,180 @@ TEST_CASE("The VALID line's short shape (--log-detail off) keeps the headline fi
     for (const auto& k : us) CHECK(j["us"][k].is_number_unsigned());
 }
 
+TEST_CASE("The --log-detail attribution: tclass, the awaited capture, the cold reads, the cgroup",
+          "[node][pipeline][engine][meter]") {
+    // --log-detail on (the default): the line carries the four attribution members
+    // (redesign-r2-io.md §1.7.1-4) before "us", and none of them with the flag off. The
+    // classes run beside each other, so each class's own sums are bounded by the block's
+    // wall (a class's tasks are its threads' disjoint slices, and a thread's slice is
+    // inside the block); the small block's warm class can have more threads than work,
+    // so its bound takes the factor. The cold-read histogram's buckets are exact: every
+    // metered read took one fault count and one bucket.
+    TxPair pair{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true};
+    std::mt19937_64 rng{29};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});
+    pair.run({}, pair.chained_txs(rng, 9));  // warms the pipelines
+
+    const auto txs = pair.chained_txs(rng, 10);
+    const auto parent = pair.plain.header(pair.number);
+    const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));  // learns the root
+    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+    const silkworm::Block block = make_tx_block(parent, {}, txs, probe.state_root);
+    EngineApi api{*pair.cached.pipe, *pair.cached.db, pair.cached.chain};
+    std::string reply, log;
+    {
+        CoutCapture capture;
+        reply = api.handle(new_payload_request(block).dump());
+        log = capture.text();
+    }
+    INFO("reply " << reply << "\nlog " << log);
+    REQUIRE(nlohmann::json::parse(reply)["result"]["status"] == "VALID");
+    std::string line;
+    std::istringstream lines{log};
+    for (std::string l; std::getline(lines, l);) {
+        if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) line = l;
+    }
+    REQUIRE_FALSE(line.empty());
+    const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
+    const auto keys_of = [](const nlohmann::ordered_json& o) {
+        std::vector<std::string> keys;
+        for (auto it = o.begin(); it != o.end(); ++it) keys.push_back(it.key());
+        return keys;
+    };
+    const auto top = keys_of(j);
+    // The attribution members are there; "us" and "majflt" stay the line's last two.
+    for (const auto& k : {"tclass", "race_tx_n", "coldmiss"}) {
+        CAPTURE(k);
+        CHECK(j.contains(k));
+    }
+    CHECK(top[top.size() - 2] == "us");
+    CHECK(top.back() == "majflt");
+
+    // The thread classes: non-negative, and each within the block's wall (with a
+    // millisecond of slack for the engine's sample, which sits a hair outside the
+    // pipeline's clock, and a factor of eight for a class that had idle workers).
+    const uint64_t wall = j["us"]["pipeline"].get<uint64_t>();
+    REQUIRE(wall > 0);
+    const auto& tc = j["tclass"];
+    for (const auto& k : {"spec_mf", "spec_off", "respec_mf", "respec_off", "race_mf", "race_off", "warm_mf",
+                          "warm_off", "fold_mf", "fold_off", "engine_off"}) {
+        CAPTURE(k);
+        CHECK(tc[k].is_number_unsigned());
+    }
+    for (const auto& k : {"spec_off", "respec_off", "race_off", "warm_off", "fold_off"})
+        CHECK(tc[k].get<uint64_t>() <= 8 * wall + 1'000);
+    CHECK(tc["engine_off"].get<uint64_t>() <= wall + 1'000);
+
+    // The awaited capture: the sums over the waits cannot outgrow the waits' own runs,
+    // each of which is inside the block's wall; with no waits, nothing was read.
+    const auto n_waits = j["race_tx_n"].get<uint64_t>();
+    CHECK(n_waits <= txs.size());
+    CHECK(j["race_tx_stamped"].get<uint64_t>() <= n_waits);
+    if (n_waits == 0) {
+        for (const auto& k : {"race_tx_wall_us", "race_tx_wall_max_us", "race_tx_cpu_us", "race_tx_majflt",
+                              "race_tx_db_n", "race_tx_db_us"})
+            CHECK(j[k].get<uint64_t>() == 0);
+    } else {
+        CHECK(j["race_tx_wall_us"].get<uint64_t>() <= (n_waits + 1) * wall + 1'000);
+        CHECK(j["race_tx_wall_max_us"].get<uint64_t>() <= wall + 1'000);
+        CHECK(j["race_tx_cpu_us"].get<uint64_t>() <= j["race_tx_wall_us"].get<uint64_t>());
+        CHECK(j["race_tx_db_us"].get<uint64_t>() <= j["race_tx_wall_us"].get<uint64_t>());
+    }
+
+    // The cold reads: every metered read is in exactly one fault bucket, so the buckets
+    // sum to the count, per table.
+    REQUIRE(j["coldmiss"].is_object());
+    for (const auto& t : {"acc", "slot", "code", "node"}) {
+        CAPTURE(t);
+        REQUIRE(j["coldmiss"][t].is_object());
+        const auto n = j["coldmiss"][t]["n"].get<uint64_t>();
+        const auto& h = j["coldmiss"][t]["h"];
+        REQUIRE(h.size() == 4);
+        CHECK(h[0].get<uint64_t>() + h[1].get<uint64_t>() + h[2].get<uint64_t>() + h[3].get<uint64_t>() == n);
+    }
+
+    // The cgroup deltas: the first reading of a pipeline has no baseline, the second
+    // does -- where the files can be read at all (a container without them reports
+    // nothing, which is the flag's own answer). The plain pipeline never went through
+    // the engine API, so its first reading is the test's.
+    auto& p = *pair.plain.pipe;
+    const auto r0 = p.take_refault();
+    const auto r1 = p.take_refault();
+    if (r0.valid || r1.valid) {
+        CHECK_FALSE(r0.valid);  // the first is never valid: no previous reading
+        CHECK(r1.workingset_refault_file >= 0);
+        CHECK(r1.pgmajfault >= 0);
+        CHECK(r1.io_some_us >= 0);
+    }
+}
+
+TEST_CASE("The --log-detail off attribution: the short line carries none of it, the outcome none of it either",
+          "[node][pipeline][engine][meter]") {
+    TxPair pair{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true, 2, 0,
+                /*acct_fold=*/false, /*respec_rounds=*/2, /*witness_defer=*/0, /*respec_early=*/false,
+                /*sweep_hold_us=*/0, /*log_detail=*/false};
+    std::mt19937_64 rng{31};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});
+    pair.run({}, pair.chained_txs(rng, 9));  // warms the pipelines
+
+    const auto txs = pair.chained_txs(rng, 10);
+    const auto parent = pair.plain.header(pair.number);
+    const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));
+    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+    const silkworm::Block block = make_tx_block(parent, {}, txs, probe.state_root);
+    EngineApi api{*pair.cached.pipe, *pair.cached.db, pair.cached.chain};
+    std::string reply, log;
+    {
+        CoutCapture capture;
+        reply = api.handle(new_payload_request(block).dump());
+        log = capture.text();
+    }
+    INFO("reply " << reply << "\nlog " << log);
+    REQUIRE(nlohmann::json::parse(reply)["result"]["status"] == "VALID");
+    std::string line;
+    std::istringstream lines{log};
+    for (std::string l; std::getline(lines, l);) {
+        if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) line = l;
+    }
+    REQUIRE_FALSE(line.empty());
+    const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
+    // None of the four members, by name or as a group.
+    for (const auto& k : {"tclass", "coldmiss", "refault", "race_tx_n", "race_tx_wall_us", "race_tx_majflt"}) {
+        CAPTURE(k);
+        CHECK_FALSE(j.contains(k));
+    }
+
+    // And the outcome the flag-off run built holds none of it: nothing was sampled.
+    // The plain pipeline never took the block the API answered (its head stands at the
+    // warm runs'), so the same parent carries the block whose outcome is read here.
+    const auto txs2 = pair.chained_txs(rng, 10);
+    const auto probe2 = pair.plain.pipe->execute(make_tx_block(parent, {}, txs2, evmc::bytes32{}));
+    REQUIRE(probe2.status == BlockPipeline::Outcome::Status::kInvalid);
+    const auto out = pair.plain.pipe->execute(make_tx_block(parent, {}, txs2, probe2.state_root));
+    REQUIRE(out.status == BlockPipeline::Outcome::Status::kValid);
+    CHECK(out.attrib.spec_mf == 0);
+    CHECK(out.attrib.spec_off_us == 0);
+    CHECK(out.attrib.respec_mf == 0);
+    CHECK(out.attrib.respec_off_us == 0);
+    CHECK(out.attrib.race_mf == 0);
+    CHECK(out.attrib.race_off_us == 0);
+    CHECK(out.attrib.warm_mf == 0);
+    CHECK(out.attrib.warm_off_us == 0);
+    CHECK(out.attrib.fold_mf == 0);
+    CHECK(out.attrib.fold_off_us == 0);
+    CHECK(out.attrib.engine_off_us == 0);
+    CHECK(out.race_tx.n == 0);
+    CHECK(out.coldmiss.acc.n == 0);
+    CHECK(out.coldmiss.slot.n == 0);
+    CHECK(out.coldmiss.code.n == 0);
+    CHECK(out.coldmiss.node.n == 0);
+    CHECK_FALSE(out.refault.valid);
+}
+
 TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figures between the warming's and the serial pass's meter",
           "[node][respec][pipeline][engine][meter]") {
     TxPair pair{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true};

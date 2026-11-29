@@ -439,6 +439,12 @@ class BlockPipeline {
     Outcome execute(Block&& block, FrontPass* front = nullptr, bool catchup = false,
                      const std::vector<uint8_t>* pool_stamped = nullptr);
 
+    //! --log-detail (redesign-r2-io.md §1.7.4): one reading of the container's own cgroup
+    //! counters (the engine API calls it after the reply), as the deltas against the
+    //! previous block's. valid is false when the files cannot be read and on the first
+    //! block (no previous reading to delta against).
+    Outcome::Refault take_refault();
+
     //! --front-overlap: hand one payload's decoded transaction bytes to the
     //! front pool. Returns a pass the engine thread waits on where it needs the
     //! results; empty (and nothing started, and *raw_txs untouched) when the
@@ -742,12 +748,6 @@ class BlockPipeline {
     //! The last commit's phases, as the outcome's parts (Outcome::Micros::commit_*), with the
     //! --root-writes-only after-reply figures of the block before this one.
     void read_commit_phases(Outcome::Micros& us) const noexcept;
-
-    //! --log-detail (redesign-r2-io.md §1.7.4): one reading of the container's own cgroup
-    //! counters (the engine API calls it after the reply), as the deltas against the
-    //! previous block's. valid is false when the files cannot be read and on the first
-    //! block (no previous reading to delta against).
-    Outcome::Refault take_refault();
 
     void pool_loop_();
     TxPool* pool_{nullptr};

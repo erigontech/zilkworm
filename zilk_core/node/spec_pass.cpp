@@ -319,7 +319,7 @@ void SpecPass::worker(unsigned t) {
                     // the entry samples are the meter's, and the backend's ReadStats delta is
                     // this run's reads. Written into the slot before publish(i); the pass
                     // reads them at a race wait.
-                    const bool meas_tx = cfg.log_detail && reuse_table != nullptr;
+                    const bool meas_tx = cfg.log_detail && reuse_table.has_value();
                     const DbHostBackend::ReadStats rs0{meas_tx ? be.read_stats() : DbHostBackend::ReadStats{}};
                     if (reuse_table) reuse_table->start(i);
                     if (th && th->spec_run_probe_for_test) th->spec_run_probe_for_test(i);
