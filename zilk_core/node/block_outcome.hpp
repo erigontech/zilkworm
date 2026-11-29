@@ -83,12 +83,14 @@ struct Outcome {
         uint32_t commit_begin_write{0}, commit_block{0}, commit_txn{0}, commit_shared{0}, commit_flat{0},
                  commit_after{0}, commit_persist{0}, commit_flush{0},
                  //! The steady point (mdbx_env_sync, Options::sync_every) that commit ran, when
-                 //! it ran one: commit_syncs 0 or 1, commit_sync_us what it took. Both zero
+                 //! it ran one: commit_syncs 0 or 1, commit_sync_us what it took (uint64: a
+                 //! hung fsync is minutes, uint32 would wrap at ~71.6 min). Both zero
                  //! when that commit made no steady point; the line prints them only then.
-                 commit_syncs{0},
-                 //! The store's consecutive failed steady syncs as that commit left them
-                 //! (0 = healthy): the line prints it only while the streak is live.
-                 commit_sync_fails{0};
+                 commit_syncs{0};
+        uint64_t commit_sync_us{0};
+        //! The store's consecutive failed steady syncs as that commit left them
+        //! (0 = healthy): the line prints it only while the streak is live.
+        uint32_t commit_sync_fails{0};
         //! setup: the read snapshot; resetting the recorder and
         //! the node sink (which frees the last block's); DbHostBackend and DirectState.
         uint32_t begin_read{0}, reset{0}, state{0};

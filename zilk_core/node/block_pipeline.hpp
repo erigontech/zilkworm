@@ -680,8 +680,10 @@ class BlockPipeline {
         std::atomic<uint32_t> begin_write{0}, block{0}, txn{0}, shared{0}, flat{0}, after{0}, persist{0}, flush{0};
         //! The steady point that commit ran (Outcome::Micros::commit_syncs/commit_sync_us),
         //! and the store's consecutive failed syncs as it left them
-        //! (commit_sync_fails): zero on a healthy store.
-        std::atomic<uint32_t> syncs{0}, sync_us{0}, sync_fails{0};
+        //! (commit_sync_fails): zero on a healthy store. sync_us is uint64: a
+        //! hung fsync is minutes, uint32 would wrap at ~71.6 min.
+        std::atomic<uint32_t> syncs{0}, sync_fails{0};
+        std::atomic<uint64_t> sync_us{0};
     } last_commit_phases_;
     //! The deferred witness of the last block (Outcome::Micros::wit_defer_*), the same hand-over as last_commit_phases_.
     struct {

@@ -400,7 +400,7 @@ Result<void> HostDb::Txn::commit() {
         // force=true: under MDBX_SAFE_NOSYNC mdbx would otherwise sync
         // only at its own thresholds; the steady point must be now.
         const int src = db_->env_sync_();
-        sync_us_ = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        sync_us_ = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                              std::chrono::steady_clock::now() - t_sync)
                                              .count());
         if (src == MDBX_SUCCESS || src == MDBX_RESULT_TRUE) {

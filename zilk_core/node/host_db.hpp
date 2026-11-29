@@ -175,7 +175,7 @@ class HostDb {
         //! zero for a read-only transaction and for a commit that synced
         //! nothing; the VALID line prints them only when syncs != 0.
         uint32_t syncs() const noexcept { return syncs_; }
-        uint32_t sync_us() const noexcept { return sync_us_; }
+        uint64_t sync_us() const noexcept { return sync_us_; }
         //! The store's consecutive failed steady syncs as this commit's
         //! commit() left them (0 = healthy): the VALID line prints it
         //! (commit_sync_fails, top level, outside us.parts) only while the
@@ -253,8 +253,10 @@ class HostDb {
         std::vector<ExtentRegion::Put> pending_extent_;
         std::unordered_map<std::string, size_t> pending_extent_index_;
         //! The steady-sync report of the last commit on this object
-        //! (syncs()/sync_us()); zero until one ran.
-        uint32_t syncs_{0}, sync_us_{0};
+        //! (syncs()/sync_us()); zero until one ran. sync_us is uint64: a
+        //! hung fsync is minutes, uint32 wraps at ~71.6 min.
+        uint32_t syncs_{0};
+        uint64_t sync_us_{0};
         mutable std::vector<std::unique_ptr<uint8_t[]>> arena_;
         mutable size_t arena_cap_{0};         //!< capacity of arena_.back()
         mutable size_t arena_used_{0};        //!< bytes used in arena_.back()
