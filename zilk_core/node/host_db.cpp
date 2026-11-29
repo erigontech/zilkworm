@@ -368,7 +368,7 @@ Result<void> HostDb::Txn::commit() {
         const auto t_sync = std::chrono::steady_clock::now();
         // force=true: under MDBX_SAFE_NOSYNC mdbx would otherwise sync
         // only at its own thresholds; the steady point must be now.
-        const int src = mdbx_env_sync_ex(db_->env_, /*force=*/true, /*nonblock=*/false);
+        const int src = db_->env_sync_();
         sync_us_ = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                              std::chrono::steady_clock::now() - t_sync)
                                              .count());
@@ -491,15 +491,29 @@ HostDb::~HostDb() {
     // Txn::commit): the crash window between the two would otherwise leave
     // the region past what recovery can redo or undo.
     if (region_ != nullptr && !opts_.read_only && !never_commit() && env_ != nullptr) {
-        (void)mdbx_env_sync(env_);
+        (void)env_sync_();
         (void)region_->checkpoint();
     }
     region_.reset();
     if (env_ != nullptr) {
-        mdbx_env_sync(env_);
+        (void)env_sync_();
         mdbx_env_close(env_);
         env_ = nullptr;
     }
+}
+
+int HostDb::env_sync_() {
+    // One env sync at the one place the steady points are made, so the test
+    // hook (set_test_fail_syncs) sees every one of them: each charge fails
+    // one sync the way a device refusing flushes would, without touching the
+    // disk. Zero charges left, this is the real thing.
+    if (test_sync_fails_ != 0) {
+        --test_sync_fails_;
+        return MDBX_EIO;
+    }
+    // force=true: under MDBX_SAFE_NOSYNC mdbx would otherwise sync only at
+    // its own thresholds; the steady point must be now.
+    return mdbx_env_sync_ex(env_, /*force=*/true, /*nonblock=*/false);
 }
 
 Result<void> HostDb::open_dbis() {

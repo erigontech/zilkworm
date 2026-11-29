@@ -176,6 +176,14 @@ class HostDb {
         //! nothing; the VALID line prints them only when syncs != 0.
         uint32_t syncs() const noexcept { return syncs_; }
         uint32_t sync_us() const noexcept { return sync_us_; }
+        //! The store's consecutive failed steady syncs as this commit's
+        //! commit() left them (0 = healthy): the VALID line prints it
+        //! (commit_sync_fails, top level, outside us.parts) only while the
+        //! streak is live. Read off the store, so a commit that made no sync
+        //! of its own still reports a streak another thread's failure opened.
+        uint32_t sync_fails() const noexcept {
+            return db_ == nullptr ? 0 : db_->sync_fails_.load(std::memory_order_relaxed);
+        }
 
         bool read_only() const noexcept { return read_only_; }
         MDBX_txn* raw() const noexcept { return txn_; }
@@ -280,6 +288,20 @@ class HostDb {
     //! that armed it writes nothing until it exits.
     void set_never_commit(bool on) noexcept { never_commit_.store(on, std::memory_order_release); }
     bool never_commit() const noexcept { return never_commit_.load(std::memory_order_acquire); }
+
+    //! Write commits are refused after this many consecutive failed steady
+    //! syncs (Txn::commit). The first failure may be a device blip -- the next
+    //! commit retries the sync and the store carries on; three in a row is a
+    //! store that cannot make a steady point, and serving commits past that
+    //! answers VALID for unbounded loss while the region's WAL grows one
+    //! batch per block.
+    static constexpr uint32_t kSyncFailRefuseAfter = 3;
+
+    //! Test-only fault injection: make the next n env syncs fail as if the
+    //! device refused the flush, without touching the disk. Drives the paths
+    //! an EIO would take -- the mid-run sync, the close syncs and the refusal
+    //! -- that no healthy filesystem reaches. Production never calls it.
+    void set_test_fail_syncs(uint32_t n) noexcept { test_sync_fails_ = n; }
 
     //! A read-through overlay over this database: the rows of the blocks a
     //! batched catch-up has executed but not committed (catchup_batch.hpp).
@@ -731,6 +753,20 @@ class HostDb {
     //! serialized by mdbx's single-writer rule, so a relaxed atomic is all
     //! the hand-over needs.
     std::atomic<uint32_t> blocks_since_sync_{0};
+    //! Consecutive failed steady syncs: bumped on every failed env sync,
+    //! cleared by the first success. The VALID line carries it
+    //! (commit_sync_fails) while it is non-zero, and kSyncFailRefuseAfter
+    //! consecutive failures refuse write commits (Txn::commit) -- a store
+    //! that cannot make a steady point must not be served, and its region's
+    //! WAL must not grow one batch per block until ENOSPC halts it anyway.
+    std::atomic<uint32_t> sync_fails_{0};
+    //! The test hook's remaining charges (set_test_fail_syncs): each env sync
+    //! consumes one and fails instead of touching the disk.
+    uint32_t test_sync_fails_{0};
+    //! One env sync, at the one place the steady points are made: the mid-run
+    //! sync in Txn::commit and the two close syncs all go through here, so a
+    //! failure report has one shape and the test hook sees every one of them.
+    int env_sync_();
     Result<void> extent_put_(Txn&, std::span<const uint8_t> path, ByteView row);
     std::optional<ByteView> extent_get_(const Txn&, std::span<const uint8_t> path) const;
     //! pending (write txn) -> cache -> table.

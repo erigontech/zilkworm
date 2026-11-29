@@ -315,6 +315,57 @@ TEST_CASE("the region's checkpoint never truncates past the last steady point (F
     }
 }
 
+TEST_CASE("a failed close sync leaves the region WAL for recovery (F11 at close)", "[node][steady][extent]") {
+    Temp tmp{"closegate"};
+    const auto file = tmp.dir / "state.mdbx";
+    const auto extent_dir = tmp.dir / "extent";
+    HostDb::Options o{};
+    o.extent_dir = extent_dir;
+    {
+        auto db = HostDb::open(file, o);
+        REQUIRE(db.has_value());
+        REQUIRE((*db)->extent_region() != nullptr);
+        evmc::bytes32 parent{};
+        for (uint64_t n = 1; n <= 64; ++n) {
+            auto r = commit_block_at(**db, n, parent, path_of(n, 5));
+            REQUIRE(r.has_value());
+            parent = *r;
+        }
+        // Block 64 was the 64th region batch: its commit synced and the
+        // mid-run checkpoint truncated the WAL. The 65th batch re-arms a
+        // checkpoint the close would owe: the WAL holds it, no steady point
+        // does.
+        auto r = commit_block_at(**db, 65, parent, path_of(65, 5));
+        REQUIRE(r.has_value());
+        struct stat ws{};
+        REQUIRE(::stat((extent_dir / "account.wal").string().c_str(), &ws) == 0);
+        REQUIRE(ws.st_size > 0);
+        // The close sync fails the way a device refusing flushes would (the
+        // test hook), for the close sync AND the close-out sync after it --
+        // the power loss between them is the scenario the gate covers.
+        (*db)->set_test_fail_syncs(2);
+    }
+    // The close checkpoint is gated on its sync: with the flush refused the
+    // WAL survived the close, and recovery has the batch to undo. Before the
+    // gate the close checkpoint truncated it while mdbx's steady point stayed
+    // behind -- F11 verbatim, at the one site the change claimed to have
+    // closed.
+    struct stat ws{};
+    REQUIRE(::stat((extent_dir / "account.wal").string().c_str(), &ws) == 0);
+    CHECK(ws.st_size > 0);
+    // And the left-behind WAL is recoverable: the next open undoes every
+    // record above the tag the reopened (steady) meta names, and the store
+    // verifies at that head.
+    {
+        auto db = HostDb::open(file, o);
+        REQUIRE(db.has_value());
+        auto t = (*db)->begin_read();
+        REQUIRE(t.has_value());
+        CHECK((*db)->verify_head_root(*t).has_value());
+        t->abort();
+    }
+}
+
 //! The child of the kill -9 test: opens the store, pre-grows the file (an
 //! mdbx auto-steady at a growth point would hand the test a fresh durable
 //! head without the change under test) and commits blocks forever at a
