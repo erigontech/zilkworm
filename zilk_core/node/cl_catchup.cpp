@@ -282,6 +282,13 @@ ClCatchup::Step ClCatchup::fork(const BlockPipeline::HeadInfo& h, const ClPayloa
     // at is one of ours. Every step is one request, and none of them is made with the engine's lock held.
     std::vector<ClPayload> walk{next};  // newest first
     ForkPoint fp;
+    // The beacon root the next request asks about. It is the parent root of the
+    // payload at the back of `walk`, except while the walk steps over a Gloas+
+    // beacon block that carries no payload: the block under such a slot is still
+    // that slot's child, so the ask moves on from the block response and not from
+    // a payload that there is no such thing as.
+    evmc::bytes32 probe = next.parent_beacon_block_root;
+    size_t stepped = 0;  // payload-less beacon blocks walked past, for the line that says so
     for (size_t fetched = 0;;) {
         const ClPayload& cur = walk.back();
         if (auto f = fork_point_of(cur, h)) {
@@ -300,15 +307,41 @@ ClCatchup::Step ClCatchup::fork(const BlockPipeline::HeadInfo& h, const ClPayloa
                             num(o_.max_walk) + " of the CL's blocks. " + kRemedy,
                         30, 120);
         }
-        auto parent = cl_.payload_by_root(cur.parent_beacon_block_root);
-        const std::string what = "block " + hex_root(cur.parent_beacon_block_root) + " (the parent of block " +
-                                 num(cur.number) + "), looking for the fork point";
+        auto parent = cl_.payload_by_root(probe);
+        const std::string what = "block " + hex_root(probe) + " (the parent of block " + num(cur.number) +
+                                 "), looking for the fork point";
         if (!parent) return fail_cl(what, h.number);
         if (!parent->has_value()) {
-            // 404 for a root that a block of its own chain names: the CL has pruned it, or it is not on its chain. On a
-            // Gloas+ parent it can also mean the builder never revealed that block's payload (cl_fetch.cpp) -- the same
-            // dead end for this walk, which needs the payload to replay the block and cannot step past a parent it has
-            // not been given.
+            // Two answers come back alike here, and only one of them is a dead
+            // end. The CL may have no beacon block with that root at all: pruned,
+            // or not on its chain. A walk that follows the CL's own chain by
+            // parent root cannot go past that, and says so.
+            //
+            // Or the block may be there and carry no execution payload, which on
+            // Gloas+ is ordinary rather than broken: the builder reveals the
+            // payload in the envelope beside the block, and one that never
+            // revealed it leaves the slot with a beacon block and nothing to
+            // execute -- the spec's "Parent was EMPTY"
+            // (process_parent_execution_payload, gloas/beacon-chain.md, returns
+            // without applying anything when `bid.parent_block_hash !=
+            // parent_bid.block_hash`, and process_execution_payload_bid requires
+            // `bid.parent_block_hash == state.latest_block_hash`, so the next
+            // block's execution parent is simply the last payload that WAS
+            // revealed). This walk does not want that slot's payload -- nothing
+            // ran there -- only its place in the chain, which the block response
+            // gives. Asking again for the parent_root it names is one request on
+            // a rare path, and the payload this walk does find is still checked
+            // against the child's parent_hash and number, so stepping over the
+            // wrong block cannot pass quietly. Refusing this 404 instead waits
+            // for an answer that will never change.
+            auto over = cl_.beacon_parent_root(probe);
+            if (!over) return fail_cl(what, h.number);
+            if (over->has_value()) {
+                probe = **over;
+                ++stepped;
+                ++fetched;  // it was a request: it counts against the walk's budget
+                continue;
+            }
             return fail("cl_404", h.number, "the CL has no " + what + " (HTTP 404): pruned, or not on its chain. " + kRemedy,
                         15, 120);
         }
@@ -319,6 +352,7 @@ ClCatchup::Step ClCatchup::fork(const BlockPipeline::HeadInfo& h, const ClPayloa
                         15, 120);
         }
         ++fetched;
+        probe = (*parent)->parent_beacon_block_root;
         walk.push_back(**parent);
     }
 
@@ -326,7 +360,13 @@ ClCatchup::Step ClCatchup::fork(const BlockPipeline::HeadInfo& h, const ClPayloa
     switch (engine_.unwind_if_head_locked(h.hash, fp.number, fp.hash)) {
         case EngineApi::UnwindIf::kUnwound:
             say("cl-catchup: our " + num(h.number) + " is not the CL's; unwound " + num(h.number - fp.number) +
-                " blocks to " + num(fp.number) + ", replaying " + num(walk.size()) + " from the CL");
+                " blocks to " + num(fp.number) + ", replaying " + num(walk.size()) + " from the CL" +
+                // Why one more beacon block was fetched than there were blocks to
+                // replay: the chain had a slot in it with nothing executed.
+                (stepped == 0 ? std::string{}
+                               : ", " + num(stepped) +
+                                     (stepped == 1 ? " beacon slot on the way carried no payload"
+                                                   : " beacon slots on the way carried no payload")));
             pending_.assign(walk.rbegin(), walk.rend());  // oldest first: the first one's parent is the fork point
             failures_ = 0;
             return Step{};
