@@ -491,8 +491,15 @@ HostDb::~HostDb() {
     // Txn::commit): the crash window between the two would otherwise leave
     // the region past what recovery can redo or undo.
     if (region_ != nullptr && !opts_.read_only && !never_commit() && env_ != nullptr) {
-        (void)env_sync_();
-        (void)region_->checkpoint();
+        // The close sync's result gates the close checkpoint, exactly like the
+        // mid-run gate in Txn::commit: on a refused flush the checkpoint must
+        // not truncate the region's log past a steady point that never
+        // happened. The WAL stays for recover_() at the next open, which
+        // undoes every record above the tag the reopened (steady) meta names.
+        const int src = env_sync_();
+        if (src == MDBX_SUCCESS || src == MDBX_RESULT_TRUE) {
+            (void)region_->checkpoint();
+        }
     }
     region_.reset();
     if (env_ != nullptr) {
