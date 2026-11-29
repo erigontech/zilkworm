@@ -354,8 +354,11 @@ struct Rig {
     //! the database's table. `retention`: blocks of undo, and so how far an unwind can go.
     //! `catchup_commit_batch` / `catchup_commit_mem_bytes`: --catchup-commit-batch (0 = no-commit mode) and its
     //! memory bound, as the node passes them.
+    //! `front_overlap`: --front-overlap (the node's default is on), so a test can drive the path where the
+    //! payload's transactions are still being decoded when execute() starts.
     explicit Rig(const char* tag, uint32_t retention = 8, bool async_commit = false, size_t keep_witness = 0,
-                 bool with_pool = false, uint32_t catchup_commit_batch = 1, uint64_t catchup_commit_mem_bytes = 0)
+                 bool with_pool = false, uint32_t catchup_commit_batch = 1, uint64_t catchup_commit_mem_bytes = 0,
+                 bool front_overlap = false)
         : tmp{tag} {
         HostDb::Options o{};
         o.map_size = 256ull << 20;  // the tests do not need 2 TB of address space
@@ -385,6 +388,7 @@ struct Rig {
         pc.prewarm_threads = 2;
         pc.catchup_commit_batch = catchup_commit_batch;
         pc.catchup_commit_mem_bytes = catchup_commit_mem_bytes;
+        pc.front_overlap = front_overlap;
         pipe = std::make_unique<BlockPipeline>(*db, pc);
         pipe->refresh_head();
         engine = std::make_unique<EngineApi>(*pipe, *db, chain);

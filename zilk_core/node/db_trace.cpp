@@ -254,6 +254,11 @@ std::vector<Buffer*> g_bufs;   // every thread that ever recorded
 uint32_t g_next_tid{0};
 std::atomic<uint64_t> g_seq{0};
 std::atomic<uint64_t> g_events{0};
+// Events that actually reached a frame (`g_events` minus the ones recorded after
+// the last block's flush, which belong to no block and are dropped). Only a
+// thread that wrote a frame adds to it, but it is atomic because a reader can ask
+// for it while a block is being framed.
+std::atomic<uint64_t> g_events_framed{0};
 
 FILE* g_file{nullptr};         // the trace
 FILE* g_codes{nullptr};        // code bodies the write set adds (the format's "side file")
@@ -305,9 +310,10 @@ struct WriteSetSnap {
 
 struct Pending {
     bool active{false};
-    uint64_t number{0}, gas{0}, t0_ns{0};
+    uint64_t number{0}, t0_ns{0};
+    uint64_t gas{0};  // the block's gas USED, the VALID line's `gas` (begin_block)
     evmc::bytes32 hash{};
-    uint32_t txs{0};
+    uint32_t txs{0};  // set by note_txs: begin_block cannot know it (--front-overlap)
     uint32_t marks[kMarkCount]{0};
     WriteSetSnap ws;
 };
@@ -618,7 +624,9 @@ void flush_locked() {
     Dicts d;
     std::vector<std::vector<uint8_t>> streams;
     streams.reserve(drained.size());
+    uint64_t n_events = 0;
     for (auto& dr : drained) {
+        n_events += dr.ev.size();
         std::vector<uint8_t> ev_bytes;
         ev_bytes.reserve(dr.ev.size() * 20);
         for (const Event& e : dr.ev) encode_event(e, dr.arena.data(), ev_bytes, d, g_pending.t0_ns);
@@ -635,8 +643,8 @@ void flush_locked() {
     std::vector<uint8_t> blk;
     put_u64(blk, g_pending.number);
     put_bytes(blk, g_pending.hash.bytes, 32);
-    put_u64(blk, g_pending.gas);
-    put_u32(blk, g_pending.txs);
+    put_u64(blk, g_pending.gas);  // §3.2 `gas`: the block's gas USED (see begin_block)
+    put_u32(blk, g_pending.txs);   // §3.2 `txs`: noted by the pipeline once it knows (note_txs)
     put_u64(blk, g_pending.t0_ns);
     for (const uint32_t m : g_pending.marks) put_u32(blk, m);
     put_u16(blk, d.addr_n);
@@ -662,6 +670,11 @@ void flush_locked() {
     } else {
         g_file_bytes.fetch_add(fr.size(), std::memory_order_relaxed);
         ++g_frames;
+        // Counted here, not where they are recorded: the drained events a frame
+        // did not survive are not in the file either, and the close line has to
+        // be the file's numbers (an event recorded after the last flush and never
+        // framed is the same kind of drop).
+        g_events_framed.fetch_add(n_events, std::memory_order_relaxed);
         std::fflush(g_file);
     }
     g_pending = Pending{};
@@ -706,6 +719,7 @@ bool start(const std::string& dir, const std::string& json, bool full, bool faul
         g_header_written = false;
         g_file_bytes.store(0, std::memory_order_relaxed);
         g_frames = 0;
+        g_events_framed.store(0, std::memory_order_relaxed);
         g_dict_overflow = 0;
         g_write_errors = 0;
         g_full = full;
@@ -738,9 +752,17 @@ void stop() noexcept {
         g_codes = nullptr;
     }
     g_pending = Pending{};
+    // `events` is what the FILE holds, so it matches a walk of the frames. The
+    // records that reached no frame -- everything recorded after the last block's
+    // flush (the commit's tail, the pool between blocks, the shutdown path) -- is
+    // named beside it rather than folded into it.
+    const uint64_t framed = g_events_framed.load(std::memory_order_relaxed);
+    const uint64_t recorded = g_events.load(std::memory_order_relaxed);
     sys_println(std::string{"{\"db_trace\":\"closed\",\"frames\":"} + std::to_string(frames) +
-                ",\"events\":" + std::to_string(g_events.load(std::memory_order_relaxed)) + ",\"bytes\":" +
-                std::to_string(bytes) + ",\"dict_overflow\":" + std::to_string(over) + ",\"path\":\"" + g_path + "\"}");
+                ",\"events\":" + std::to_string(framed) + ",\"events_recorded\":" + std::to_string(recorded) +
+                ",\"events_dropped\":" + std::to_string(recorded >= framed ? recorded - framed : 0) +
+                ",\"bytes\":" + std::to_string(bytes) + ",\"dict_overflow\":" + std::to_string(over) +
+                ",\"path\":\"" + g_path + "\"}");
 }
 
 bool level_full() noexcept { return g_full; }
@@ -749,7 +771,9 @@ bool faults_on() noexcept { return g_faults; }
 uint64_t bytes_written() noexcept { return g_file_bytes.load(std::memory_order_relaxed); }
 uint64_t events_recorded() noexcept { return g_events.load(std::memory_order_relaxed); }
 
-void begin_block(uint64_t number, const evmc::bytes32& hash, uint64_t gas, uint32_t txs) {
+uint64_t events_framed() noexcept { return g_events_framed.load(std::memory_order_relaxed); }
+
+void begin_block(uint64_t number, const evmc::bytes32& hash, uint64_t gas_used) {
     if (!g_on.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> g{g_mu};
     if (g_pending.active) flush_locked();
@@ -757,10 +781,16 @@ void begin_block(uint64_t number, const evmc::bytes32& hash, uint64_t gas, uint3
     g_pending.active = true;
     g_pending.number = number;
     g_pending.hash = hash;
-    g_pending.gas = gas;
-    g_pending.txs = txs;
+    g_pending.gas = gas_used;  // the header's gas used, the VALID line's `gas`
     g_pending.t0_ns = mono_ns();
     g_seq.fetch_add(1, std::memory_order_relaxed);
+}
+
+void note_txs(uint32_t txs) {
+    if (!g_on.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> g{g_mu};
+    if (!g_pending.active) return;
+    g_pending.txs = txs;
 }
 
 void mark(uint8_t m) {

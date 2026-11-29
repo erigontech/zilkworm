@@ -120,14 +120,31 @@ bool level_full() noexcept;
 bool faults_on() noexcept;
 //! Bytes written so far (the trace's own size, for the VALID line and reports).
 uint64_t bytes_written() noexcept;
-//! Events recorded so far, all threads (the engagement counter).
+//! Events recorded so far, all threads (the engagement counter). This counts
+//! every record call, including the ones that reached no frame: reads recorded
+//! after the last block's frame was written belong to no block and are dropped.
+//! `events_framed()` is the number the trace actually holds.
 uint64_t events_recorded() noexcept;
+
+//! Events that reached a frame: what a reader walking the file counts, and what
+//! the close line prints as `events` so the counters equal the file.
+uint64_t events_framed() noexcept;
 
 //! ---- block scope -----------------------------------------------------------
 
 //! Called on the engine thread at the block's start. Rotates the frame: events
 //! recorded after this belong to `number`.
-void begin_block(uint64_t number, const evmc::bytes32& hash, uint64_t gas, uint32_t txs);
+//! `gas_used` is the frame's `gas` and is the header's **gas used** -- the same
+//! number the VALID line prints as `gas` -- so a trace and the node's log join on
+//! it (§3.2). It is not the header's gas limit.
+//! The transaction count is NOT knowable here: with `--front-overlap` on (the
+//! default) the payload's transactions are still being decoded when the frame
+//! opens, so the pipeline calls `note_txs` once it has the count.
+void begin_block(uint64_t number, const evmc::bytes32& hash, uint64_t gas_used);
+
+//! The block's transaction count -- the value the VALID line prints -- for the
+//! frame `begin_block` opened. A frame this was never called for keeps 0.
+void note_txs(uint32_t txs);
 
 //! Stage mark `m`, microseconds since this block's t0.
 void mark(uint8_t m);

@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include <zilk_core/node/host_types.hpp>
+#include <zilk_core/node/fork_test_util.hpp>  // a real block through the real pipeline
 #include "leaf_stub.hpp"  // kStubAccount, kStubStorage
 
 namespace {
@@ -88,7 +89,10 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
 
     REQUIRE(start(s.dir.string(), "{\"test\":\"db_trace\"}", /*full=*/true, /*faults=*/true, 1337, 3, 4));
 
-    begin_block(42, hash_of(0x77), 29'999'999, 7);
+    // The frame's `gas` is the block's gas USED (not a gas limit), and its `txs`
+    // the count noted after the frame opened: begin_block cannot know it.
+    begin_block(42, hash_of(0x77), 21'000'003);
+    note_txs(7);
 
     // A read that hits, and one that misses: both are events, the flags tell them apart.
     record(kClsAccount, a1.bytes, 20, nullptr, 0, kFlagFound | kFlagWriteTxn, 1234, 44);
@@ -194,8 +198,8 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     REQUIRE(r.next(b, why));
     REQUIRE(why.empty());
     CHECK(b.number == 42);
-    CHECK(b.gas == 29'999'999);
-    CHECK(b.txs == 7);
+    CHECK(b.gas == 21'000'003);  // gas used, as the VALID line prints it
+    CHECK(b.txs == 7);           // noted after the frame opened
     CHECK(bytes_eq(b.hash, hash_of(0x77).bytes));
     CHECK(b.t0_mono_ns > 0);
     for (uint8_t m = 1; m < kMarkCount; ++m) CHECK(b.marks[m] >= b.marks[m - 1]);
@@ -338,7 +342,7 @@ TEST_CASE("db_trace: level light keeps one event per (thread, key) and drops the
     Scratch s;
     const evmc::address a1 = addr_of(0xAA);
     REQUIRE(start(s.dir.string(), "{\"level\":\"light\"}", /*full=*/false, /*faults=*/false, 1, 3, 0));
-    begin_block(9, hash_of(0x11), 1, 1);
+    begin_block(9, hash_of(0x11), 84'000);  // gas used; what follows checks the events
     // Five reads of the same key: level light keeps one per (thread, key).
     for (int i = 0; i < 5; ++i)
         record(kClsAccount, a1.bytes, 20, nullptr, 0, kFlagFound, static_cast<uint64_t>(100 + i), 20);
@@ -366,4 +370,89 @@ TEST_CASE("db_trace: level light keeps one event per (thread, key) and drops the
     CHECK(b.streams[0].majflt_delta == 0);  // needs --db-trace-faults
     CHECK(b.ws.accounts.empty());
     CHECK(b.ws.undo_bytes == 0);
+}
+
+//! The close line's counters have to be the FILE's numbers: a reader that walks
+//! the frames must land on the same event count the node printed. Reads recorded
+//! after the last block's frame was written belong to no block (the commit's tail,
+//! the pool between blocks, the shutdown path): they are dropped, and they are
+//! named as dropped rather than counted as framed.
+TEST_CASE("db_trace: the events it counts are the events the frames hold", "[dbtrace]") {
+    Scratch s;
+    const evmc::address a1 = addr_of(0x11), a2 = addr_of(0x22);
+    const evmc::bytes32 slot = hash_of(0x33);
+    REQUIRE(start(s.dir.string(), "{\"test\":\"framed events\"}", /*full=*/true, /*faults=*/false, 1, 3, 0));
+
+    begin_block(7, hash_of(0x77), 21'000);
+    note_txs(1);
+    record(kClsAccount, a1.bytes, 20, nullptr, 0, kFlagFound, 100, 44);
+    record(kClsAccount, a2.bytes, 20, nullptr, 0, 0, 200, 0);
+    flush_block();  // block 7's frame holds these two
+
+    // And now more reads, with no block begun: no frame will ever hold them.
+    record(kClsAccount, a1.bytes, 20, nullptr, 0, kFlagFound, 300, 44);
+    record(kClsStorage, a1.bytes, 20, slot.bytes, 32, 0, 400, 32);
+    stop();
+
+    REQUIRE(events_recorded() == 4);  // every record call, framed or not
+    CHECK(events_framed() == 2);      // what the close line prints, and what the file holds
+
+    size_t in_file = 0;
+    Reader r;
+    std::string why;
+    REQUIRE(r.open(s.trace(), why));
+    ReadBlock b;
+    while (r.next(b, why)) {
+        for (const auto& st : b.streams) in_file += st.events.size();
+    }
+    CHECK(why.empty());  // a clean end, not a truncated frame
+    CHECK(r.frame_count() == 1);
+    CHECK(in_file == 2);
+    CHECK(in_file == events_framed());
+}
+
+//! The frame's `gas` and `txs` have to be the two numbers the VALID line prints
+//! (its gas is the header's gas USED, its txs the payload's count), because that
+//! line is how a trace is joined to the node's log. Real block, real pipeline, and
+//! --front-overlap on as the node runs it: there the payload is still decoding when
+//! the frame opens, which is what used to leave `txs` at 0.
+TEST_CASE("db_trace: a traced block's frame carries the VALID line's gas and txs", "[dbtrace][node][engine]") {
+    using namespace zilkworm::host::fork_test;
+
+    // Built before the tracer is armed: build_branch() runs a pipeline of its own,
+    // and the tracer is a process-wide switch, so it would frame those blocks too.
+    const std::vector<Signer> signers{Signer{1}, Signer{2}, Signer{3}};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < signers.size(); ++i) {
+        fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
+    }
+    const auto funded = build_branch({}, {BlockSpec{fund, {}}});
+    const auto with_txs = build_branch(funded, {BlockSpec{
+        {}, {transfer(signers[0], 0, addr(11), 1000), transfer(signers[1], 0, addr(12), 2000, /*legacy=*/true),
+             transfer(signers[2], 0, addr(13), 3000)}}});
+    REQUIRE(with_txs[0].transactions.size() == 3);
+    const uint64_t gas_used = with_txs[0].header.gas_used;
+    REQUIRE(gas_used == 63'000);                              // 3 transfers
+    REQUIRE(gas_used != with_txs[0].header.gas_limit);        // else the check below says nothing
+
+    Rig node{"z6t-frame", 8, /*async_commit=*/false, 0, /*with_pool=*/false, 1, 0, /*front_overlap=*/true};
+    feed(node, funded);
+    node.settle();
+
+    Scratch s;
+    REQUIRE(start(s.dir.string(), "{\"test\":\"frame fields\"}", /*full=*/true, /*faults=*/false, 1337, 3, 0));
+    CHECK(node.np(with_txs[0])["status"] == "VALID");
+    node.settle();
+    stop();
+
+    Reader r;
+    std::string why;
+    REQUIRE(r.open(s.trace(), why));
+    ReadBlock b;
+    REQUIRE(r.next(b, why));
+    REQUIRE(why.empty());
+    CHECK(b.number == with_txs[0].header.number);
+    CHECK(b.gas == gas_used);  // gas USED: it was the header's gas_limit (30 M) before
+    CHECK(b.txs == 3);         // the payload's count: it was 0 while the pass was decoding
+    CHECK(r.frame_count() == 1);
 }

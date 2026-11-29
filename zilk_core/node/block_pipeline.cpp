@@ -713,10 +713,18 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     const uint64_t mf_thread_start = major_faults(false);
     // --db-trace: the block's frame opens beside the fault probe, so the trace's
     // t0 and the VALID line's window start at the same instant (§3.3: "trace and
-    // VALID line then cut the block alike").
+    // VALID line then cut the block alike"). The frame's `gas` is the header's gas
+    // USED -- the number the VALID line prints -- not the gas limit, so the two
+    // join (§3.2). The transaction count is not knowable here: with --front-overlap
+    // on (the default) the payload's transactions are still being decoded, so
+    // note_txs below records it once the pass is joined.
+    // The header's hash is a keccak, so it is only taken when the tracer is on:
+    // off, this line costs the one branch begin_block cost anyway (§3.3 "flag off,
+    // each site costs one predictable branch").
     dbtrace::set_role_now(dbtrace::kRoleEngineOther);
-    dbtrace::begin_block(block.header.number, block.header.hash(), block.header.gas_limit,
-                         static_cast<uint32_t>(block.transactions.size()));
+    if (dbtrace::enabled()) {
+        dbtrace::begin_block(block.header.number, block.header.hash(), block.header.gas_used);
+    }
     // --log-detail (§1.7.1): the engine thread's own CPU and the wall, here at execute()'s
     // start; TotalUs's destructor closes the engine class's off-CPU time from them. The
     // only consumer is meas-gated, so off the flag these are two clock reads nobody reads:
@@ -891,6 +899,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // move into the block where the senders used to be recovered, below).
         // Nothing before the join touches a transaction but the count.
         const size_t tx_count = front != nullptr ? front->n() : block.transactions.size();
+        // --db-trace: the frame's `txs` (§3.2) is this same count, the expression
+        // the VALID line prints, so a trace and the node's log join on it. The
+        // frame was opened before the join, where it could not be known.
+        dbtrace::note_txs(static_cast<uint32_t>(tx_count > 0xFFFFFFFFull ? 0xFFFFFFFFull : tx_count));
         if (front != nullptr) {
             front->wait_hashes();
             if (front->failed()) {
