@@ -405,6 +405,17 @@ Result<void> HostDb::Txn::commit() {
                                              .count());
         if (src == MDBX_SUCCESS || src == MDBX_RESULT_TRUE) {
             ++syncs_;
+            // The reset cannot lose a concurrent bump: the bump (commit_block)
+            // runs under the write transaction and this reset right after
+            // mdbx_txn_commit released the writer lock, but the committing
+            // paths do not overlap -- a batch flush drains before per-block
+            // commits resume (execute()'s sync() joins it first, and while a
+            // batch is active its blocks join the overlay instead of
+            // committing), unwind and apply_diff both go through sync() first
+            // (engine_api.cpp), and mdbx's single-writer rule covers whatever
+            // is left: only one thread is ever in this tail. A plain store(0)
+            // is exact; an exchange or fetch_sub would paper over a race the
+            // pipeline already closes by design.
             db_->blocks_since_sync_.store(0, std::memory_order_relaxed);
             db_->sync_fails_.store(0, std::memory_order_relaxed);
         } else {
