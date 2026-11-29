@@ -159,6 +159,33 @@ struct Harness {
     }
 };
 
+//! Wait (bounded, by polling) for something the batch's OWN thread does: the parked loop only arms
+//! the drain (EngineApi::arm_batch_landing), so a test that wants the landed state has to ask the
+//! database until it says so. Only the loop's arming can land it -- a test that called
+//! BlockPipeline::flush_batch() itself would arm the drain too and prove nothing. The cap is what a
+//! two-block drain cannot miss; false means it never happened.
+template <typename F>
+bool wait_until(F pred, int timeout_ms = 10000) {
+    for (int i = 0; i < timeout_ms / 10; ++i) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(10ms);
+    }
+    return pred();
+}
+
+//! One pass of the REAL loop (ClCatchup::run), stopped before it sleeps: the run lands the batch on
+//! the way into every park, which is the production shape (cl_catchup.cpp), and stop() is only asked
+//! at the top of a pass and in the sleep -- so this is one step, the landing, and no sleeping. The
+//! pass must already be a park: step() is what decides, and a step that executed a block does not
+//! park and must not land (that is the batching the flag exists for).
+inline void park_once(ClCatchup& cc) {
+    int passes = 0;
+    cc.run([&] { return passes++ >= 1; });
+    // The stop predicate is asked at the top of the pass and again before each 250 ms slice, so this
+    // is exactly one step, its landing if it parked, and no sleeping either way. That the step parked
+    // is what the callers check, on the line the park wrote.
+}
+
 //! The old slot_for_block of cl_fetch.cpp, as it was before this change (the lines that were removed): the estimate is
 //! corrected up and down, and an empty slot is stepped over FORWARD.
 Result<std::optional<uint64_t>> old_slot_for_block(BeaconSource& cl, uint64_t number) {
@@ -1235,15 +1262,16 @@ TEST_CASE("ClFetch fetches the body's payload whatever the version label says",
     server.stop();
 }
 
-TEST_CASE("cl-catchup: an idle loop lands the batch, so a forkchoice naming a block inside it is answered",
+TEST_CASE("cl-catchup: a loop parked on an idle CL lands the batch, so a forkchoice inside it is answered",
           "[node][clcatchup][batch]") {
     // The batch has no idle trigger: the append trigger and the byte bound both need another block,
     // and the flush thread wakes on neither. A catch-up that ends below the cap therefore leaves the
     // batch pending forever -- and since the request handlers stopped landing it for the asking
     // (engine_api.cpp: a payload or forkchoiceUpdated below our head is answered from the DATABASE,
     // where a block the batch holds is simply not found), a CL that restarts onto a head inside the
-    // batch is answered SYNCING by a node that will never land it. The loop's idle step is what ends
-    // this; before the fix it only reported and slept.
+    // batch is answered SYNCING by a node that will never land it. The park is what ends this: the
+    // loop lands on the way to any sleep of a second or more (cl_catchup.cpp run()); before the fix
+    // the parked loop only slept.
     const auto common = common_chain();                                            // blocks 2, 3, 4
     const auto a = build_branch(common, {pay(4, 2, 100), pay(5, 3, 200)});          // blocks 5, 6
     Rig node{"cl_idle_land", 8, false, 0, false, /*catchup_commit_batch=*/4};
@@ -1259,16 +1287,20 @@ TEST_CASE("cl-catchup: an idle loop lands the batch, so a forkchoice naming a bl
     REQUIRE(cc.step().executed);  // block 5
     REQUIRE(cc.step().executed);  // block 6
     // 2 blocks pending under a cap of 4: nothing armed, nothing can land, and the head (6) is the
-    // overlay's. The state at the idle step is exact -- no pause hook, no timing.
+    // overlay's. The state at the park is exact -- no pause hook, no timing (and no byte bound:
+    // three test blocks are nowhere near one, armed or not).
     REQUIRE(node.pipe->batch_pending_blocks() == 2);
     REQUIRE(node.head().number == 6);
     REQUIRE(node.db_head() == 4);  // the CL asking now would be answered from here
-    // Past the CL's head: the loop goes idle, and going idle lands what is pending.
-    const auto s = cc.step();
-    INFO("idle step err: " << (h.err.empty() ? std::string{} : h.err.back()));
-    CHECK(s.wait == 4s);
+    // Past the CL's head: the loop goes idle, and on the way into that 4 s park it lands what it
+    // holds. One pass of the real loop, stopped before it sleeps.
+    park_once(cc);
+    INFO("park err lines: " << (h.err.empty() ? std::string{"none"} : h.err.back()));
+    CHECK(Harness::with(h.err, "nothing past our head") == 1);  // the step parked on being idle
+    // The landing ARMS the drain and returns: the batch's own thread lands it (waiting for it here
+    // would hold EngineApi::mu_ across the backlog -- EngineApi::arm_batch_landing).
+    CHECK(wait_until([&] { return node.db_head() == 6; }));
     CHECK(node.pipe->batch_pending_blocks() == 0);
-    CHECK(node.db_head() == 6);
     // The CL restarts onto block 5, which the batch held: answered, not parked.
     const auto f = node.fcu(a[0].header.hash());
     INFO("fcu inside the batch -> " << f.dump());
@@ -1278,13 +1310,13 @@ TEST_CASE("cl-catchup: an idle loop lands the batch, so a forkchoice naming a bl
     CHECK(Harness::with(h.err, "would not land") == 0);
 }
 
-TEST_CASE("cl-catchup: after an idle loop landed the batch, a side payload on a block inside it is ACCEPTED",
+TEST_CASE("cl-catchup: after a park landed the batch, a side payload on a block inside it is ACCEPTED",
           "[node][clcatchup][batch]") {
     // The same stall one step further: a side payload whose parent is a block the batch holds. The
     // side-payload answer reads the database and the kept chains (side_payload_nolock), so with the
     // parent only in the overlay it is "parent unknown" -> SYNCING, payload kept, retried forever
-    // while the catch-up sits idle. Once idle has landed the batch, the parent is canonical and the
-    // answer is ACCEPTED (a payload that does not extend our head is never executed by newPayload).
+    // while the catch-up sits parked. Once the park has landed the batch, the parent is canonical and
+    // the answer is ACCEPTED (a payload that does not extend our head is never executed by newPayload).
     const auto common = common_chain();
     const auto a = build_branch(common, {pay(4, 2, 100), pay(5, 3, 200)});  // 5, 6
     const auto sibs = build_branch(cat(common, {a[0]}), {pay(7, 9, 50)});   // block 6 on 5, a sibling
@@ -1304,10 +1336,204 @@ TEST_CASE("cl-catchup: after an idle loop landed the batch, a side payload on a 
     const auto p_before = node.np(sibs[0]);
     INFO("side payload, batch pending -> " << p_before.dump());
     CHECK(p_before["status"] == "SYNCING");  // the parent is held nowhere the answer can read
-    (void)cc.step();                          // idle: the batch lands
-    REQUIRE(node.db_head() == 6);
+    park_once(cc);                            // the park lands it, on the batch's own thread
+    REQUIRE(wait_until([&] { return node.db_head() == 6; }));
     const auto p = node.np(sibs[0]);
-    INFO("side payload, after the idle landing -> " << p.dump());
+    INFO("side payload, after the park's landing -> " << p.dump());
     CHECK(p["status"] == "ACCEPTED");
     CHECK(node.head().number == 6);  // a side payload does not choose the chain
+}
+
+TEST_CASE("cl-catchup: a loop parked on a failing CL lands the batch too, not only an idle one",
+          "[node][clcatchup][batch]") {
+    // The half the idle step never covered: the loop parks because the beacon API is failing, and the
+    // engine API is perfectly alive to answer a forkchoiceUpdated that names a block inside the batch.
+    // A CL down for 2 s, a blinded block for up to 2 minutes, a Gloas refusal FOREVER (a node on a
+    // Gloas chain sat on its batch and answered SYNCING for it indefinitely), a CL whose answers do not
+    // agree -- every one of those parks took the same route, so the landing lives in run(), where all
+    // of them pass, and not in the idle branch. The CL failing is what the CL being past its head is
+    // to the previous case: same shape, different reason.
+    const auto common = common_chain();
+    const auto a = build_branch(common, {pay(4, 2, 100), pay(5, 3, 200)});  // blocks 5, 6
+    Rig node{"cl_park_clfail", 8, false, 0, false, /*catchup_commit_batch=*/4};
+    feed(node, common);
+    REQUIRE(node.db_head() == 4);
+    FakeCl cl;
+    cl.add(a[0], 105);
+    cl.add(a[1], 106);
+    Harness h;
+    auto o = h.options();
+    o.batch_commit = true;
+    ClCatchup cc{cl, *node.engine, *node.db, o};
+    REQUIRE(cc.step().executed);  // block 5
+    REQUIRE(cc.step().executed);  // block 6
+    REQUIRE(node.pipe->batch_pending_blocks() == 2);
+    REQUIRE(node.db_head() == 4);
+    cl.down = true;  // the CL stops answering: the step fails and parks the loop for 2 s
+    park_once(cc);
+    INFO("park err lines: " << (h.err.empty() ? std::string{"none"} : h.err.back()));
+    CHECK(Harness::with(h.err, "not answering") == 1);  // the step parked on the CL, not on being idle
+    CHECK(wait_until([&] { return node.db_head() == 6; }));  // FAILS before the fix: it stays 4
+    const auto f = node.fcu(a[0].header.hash());
+    INFO("fcu inside the batch, parked on a down CL -> " << f.dump());
+    CHECK(f["status"] == "VALID");  // FAILS before the fix: SYNCING, for as long as the park lasts
+    CHECK(Harness::with(h.err, "would not land") == 0);
+}
+
+TEST_CASE("cl-catchup: the parked loop's landing does not put the engine behind the backlog",
+          "[node][clcatchup][batch]") {
+    // The cost of landing it the obvious way: EngineApi::flush_batch takes mu_ and waits for the whole
+    // drain, so a parked catch-up held the engine's lock for every chunk commit of the backlog --
+    // 114-221 s of it for a 1024-block batch on bench2 -- while every newPayload and
+    // forkchoiceUpdated queued behind. Here the backlog cannot finish at all (the flush is held), so
+    // the two shapes differ absolutely: arming answers the request in milliseconds, waiting never
+    // answers it. The watchdog bounds the wait so the case FAILS before the fix instead of hanging,
+    // and the pause is released whatever the verdict -- nothing here may be left blocked.
+    const auto common = common_chain();
+    const auto a = build_branch(common, {pay(4, 2, 100), pay(5, 3, 200)});         // blocks 5, 6
+    const auto sibs = build_branch(cat(common, {a[0]}), {pay(7, 9, 50)});          // a sibling on 5
+    Rig node{"cl_park_lock", 8, false, 0, false, /*catchup_commit_batch=*/4};
+    feed(node, common);
+    FakeCl cl;
+    cl.add(a[0], 105);
+    cl.add(a[1], 106);
+    Harness h;
+    auto o = h.options();
+    o.batch_commit = true;
+    ClCatchup cc{cl, *node.engine, *node.db, o};
+    REQUIRE(cc.step().executed);
+    REQUIRE(cc.step().executed);
+    REQUIRE(node.pipe->batch_pending_blocks() == 2);
+    node.pipe->pause_batch_flush_for_test(true);  // the drain cannot finish: the hold is unbounded
+    // The loop parks on its own thread, because what is under test is whether it holds a lock.
+    std::atomic<bool> landed{false};
+    std::thread catcher{[&] {
+        park_once(cc);
+        landed.store(true);
+    }};
+    std::this_thread::sleep_for(200ms);  // long enough for a landing that means to hold mu_ to have it
+    std::atomic<bool> answered{false};
+    json reply;
+    std::thread request{[&] {
+        reply = json::parse(node.engine->handle(new_payload_request(sibs[0]).dump()));  // no REQUIRE off-thread
+        answered.store(true);
+    }};
+    const bool quick = wait_until([&] { return answered.load(); }, 5000);
+    node.pipe->pause_batch_flush_for_test(false);
+    if (request.joinable()) request.join();
+    if (catcher.joinable()) catcher.join();
+    INFO("the newPayload was still queued after 5 s: the parked loop's landing held the engine's lock "
+         "(its landing had returned by then: "
+         << (landed.load() ? "yes" : "no") << ")");
+    CHECK(quick);  // FAILS before the fix: the request waits for a drain that cannot end
+    CHECK(reply["result"]["status"] == "SYNCING");  // the batch is held, and held up: parent unknown
+    // And the landing did land it, once the flush was let go, with no waiter of any kind in between.
+    CHECK(wait_until([&] { return node.db_head() == 6; }));
+    CHECK(Harness::with(h.err, "would not land") == 0);
+}
+
+TEST_CASE("cl-catchup: a batch whose flush failed is reaped by the park, not left standing forever",
+          "[node][clcatchup][batch]") {
+    // Arming alone would trade one stall for another here: a flush that fails sets its error and the
+    // thread that failed it sleeps until someone takes it, and the taker is normally the next block's
+    // start -- which a parked loop never has. Left standing, the pending stays pending (and unservable)
+    // forever. The park therefore reaps what it finds: the batch is abandoned, the head goes back to
+    // the database's and the catch-up re-executes from it. Before the fix this worked only in the
+    // idle branch, through the waiting flush; a park on a failing CL left the error standing.
+    const auto common = common_chain();
+    const auto a = build_branch(common, {pay(4, 2, 100), pay(5, 3, 200)});  // blocks 5, 6
+    Rig node{"cl_park_fail", 8, false, 0, false, /*catchup_commit_batch=*/4};
+    feed(node, common);
+    FakeCl cl;
+    cl.add(a[0], 105);
+    cl.add(a[1], 106);
+    Harness h;
+    auto o = h.options();
+    o.batch_commit = true;
+    ClCatchup cc{cl, *node.engine, *node.db, o};
+    REQUIRE(cc.step().executed);
+    REQUIRE(cc.step().executed);
+    REQUIRE(node.pipe->batch_pending_blocks() == 2);
+    REQUIRE(node.head().number == 6);  // the overlay's head: 6, which the database does not hold
+    node.pipe->batch_fail_flush_for_test(Error::kDbIo);  // every chunk this drain takes will fail
+    cl.down = true;
+    // The first park arms the drain; the flush thread then fails on the doomed chunk and sleeps with
+    // its error set, and a PARK is what reaps it. Park until it has been reaped (bounded) -- the loop
+    // does this on its own every couple of seconds, and the fake CL parks it just as fast here. The
+    // rate limiter says the line once per interval, so what matters is that it was said at all.
+    for (int i = 0; i < 40 && node.head().number == 6; ++i) {
+        park_once(cc);
+        std::this_thread::sleep_for(50ms);
+    }
+    CHECK(Harness::with(h.err, "would not land") >= 1);
+    INFO("park err lines: " << (h.err.empty() ? std::string{"none"} : h.err.back()));
+    // And the batch is gone: nothing pending, the head the database's again, the blocks free to be
+    // re-executed. A parked loop that only armed would leave all three of these as they were.
+    CHECK(node.pipe->batch_pending_blocks() == 0);
+    CHECK(node.head().number == 4);
+    CHECK(node.db_head() == 4);
+    node.pipe->batch_disarm_fail_for_test();
+    cl.down = false;
+    for (int i = 0; i < 6 && node.head().number < 6; ++i) (void)cc.step();
+    CHECK(node.head().number == 6);  // the catch-up re-executed what the failed flush dropped
+    CHECK(node.pipe->flush_batch().has_value());
+    CHECK(node.db_head() == 6);
+    const Reference ref{cat(common, a)};  // the same chain, block by block, no batching anywhere
+    CHECK(node.state({addr(2), addr(3)}) == ref.node.state({addr(2), addr(3)}));
+}
+
+TEST_CASE("cl-catchup: the park's landing does not put the engine behind the backlog", "[node][clcatchup][batch]") {
+    // What the batched catch-up costs the node when the parked loop LANDS it synchronously: the landing
+    // takes EngineApi::mu_ and waits for the drain, so every newPayload and forkchoiceUpdated queues
+    // behind the backlog's chunk commits -- 114-221 s of it for a 1024-block batch on bench2. The
+    // backlog is held open here rather than made slow, so the two shapes differ by kind and not by
+    // degree: a drain that cannot finish never releases a thread waiting for it, and never keeps a
+    // thread that only armed it from going back to sleep. 5 s is the watchdog that makes the old shape
+    // FAIL rather than hang; the hold is released whatever the verdict, so nothing is left blocked.
+    const auto common = common_chain();
+    const auto a = build_branch(common, {pay(4, 2, 100), pay(5, 3, 200)});  // blocks 5, 6: the batch
+    const auto sibs = build_branch(cat(common, {a[0]}), {pay(7, 9, 50)});   // a sibling, on block 5
+    Rig node{"cl_park_lock", 8, false, 0, false, /*catchup_commit_batch=*/4};
+    feed(node, common);
+    FakeCl cl;
+    cl.add(a[0], 105);
+    cl.add(a[1], 106);
+    Harness h;
+    auto o = h.options();
+    o.batch_commit = true;
+    ClCatchup cc{cl, *node.engine, *node.db, o};
+    REQUIRE(cc.step().executed);  // block 5
+    REQUIRE(cc.step().executed);  // block 6
+    REQUIRE(node.pipe->batch_pending_blocks() == 2);
+    REQUIRE(node.db_head() == 4);
+    node.pipe->pause_batch_flush_for_test(true);  // the flush stops taking chunks; the drain cannot end
+    std::atomic<bool> parked{false}, landing_returned{false};
+    std::thread catcher{[&] {
+        parked.store(true);
+        park_once(cc);  // the idle park lands what the batch holds -- and then sleeps 4 s, which it never gets
+        landing_returned.store(true);
+    }};
+    while (!parked.load()) std::this_thread::sleep_for(1ms);
+    std::this_thread::sleep_for(300ms);  // long enough for a landing that means to hold mu_ to be holding it
+    std::atomic<bool> answered{false};
+    json reply;
+    std::thread request{[&] {
+        // newPayload of a block whose parent the batch holds. Called through handle() rather than
+        // Rig::np, which ends in a REQUIRE: a REQUIRE does not belong on a worker thread.
+        const auto r = node.call(new_payload_request(sibs[0]));
+        reply = r.contains("result") ? r["result"] : json{};
+        answered.store(true);
+    }};
+    const bool quick = wait_until([&] { return answered.load(); }, 5000);
+    node.pipe->pause_batch_flush_for_test(false);
+    if (request.joinable()) request.join();
+    if (catcher.joinable()) catcher.join();
+    INFO("the newPayload was " << (answered.load() ? "answered" : "never answered")
+                               << "; the landing had returned before the hold was released: "
+                               << (landing_returned.load() ? "yes" : "no (it was inside the drain)"));
+    CHECK(quick);  // FAILS before the fix: the request waits on mu_ for a drain that cannot end
+    CHECK(reply["status"] == "SYNCING");  // the parent is still held in the batch, which is held up
+    CHECK(wait_until([&] { return node.db_head() == 6; }));  // and the armed drain landed it unwatched
+    CHECK(node.head().number == 6);
+    CHECK(Harness::with(h.err, "would not land") == 0);
 }
