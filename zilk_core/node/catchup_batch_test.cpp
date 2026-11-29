@@ -1845,3 +1845,37 @@ TEST_CASE("cl-catchup-commit batch: a block's parallel folds read the same state
         REQUIRE(store_digest(*batched.db) == store_digest(*per_block.db));
     }
 }
+
+TEST_CASE("cl-catchup-commit batch: a payload on the batch's tip lands the batch",
+          "[node][catchup][batch][flush]") {
+    // The other door where a batch meets the live chain, and the one that was always open: a payload
+    // that EXTENDS the head is executed, and execute() lands the pending batch before its per-block
+    // commit (block_pipeline.cpp, the !batch_this branch's sync()). The request handlers stopped
+    // flushing for a request below the head (7155ed49), so this is where a batched catch-up hands
+    // over to the live chain -- and it has to stay true after the idle paths gained their own
+    // landing. Honest scope: this holds on the pre-fix tree as well. It is a guard on the fix, not a
+    // repro of the stall; the repros are the two [clcatchup][batch] cases (an idle loop that leaves
+    // a forkchoice or a side payload parked on a block the batch holds).
+    const auto chain = withdrawal_chain(11, 14);
+    REQUIRE(chain.size() == 12);  // blocks 2..13
+    Rig r{"tip-land", 512, false, 0, false, /*catchup_commit_batch=*/4};
+    for (size_t i = 0; i < 8; ++i) {  // blocks 2..9: per-block commits, the database follows
+        REQUIRE(r.engine->execute_locked(silkworm::Block{chain[i]}).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.db_head() == 9);
+    for (size_t i = 8; i < 10; ++i) {  // blocks 10, 11: the catch-up's, into the batch
+        REQUIRE(r.engine->execute_locked(silkworm::Block{chain[i]}, true).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.pipe->batch_pending_blocks() == 2);  // under the cap of 4: nothing armed
+    REQUIRE(r.head().number == 11);
+    REQUIRE(r.db_head() == 9);
+    // Block 12 on the batch's tip: our head, so it is executed -- and the execution lands the batch.
+    const auto p = r.np(chain[10]);
+    INFO("np at the batch tip -> " << p.dump());
+    REQUIRE(p["status"] == "VALID");
+    CHECK(r.pipe->batch_pending_blocks() == 0);
+    CHECK(r.db_head() == 12);  // 10 and 11 landed first, then 12 per block
+    CHECK(r.head().number == 12);
+}
