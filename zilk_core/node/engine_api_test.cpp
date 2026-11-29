@@ -585,6 +585,31 @@ TEST_CASE("a blockAccessList that is not RLP is INVALID with latestValidHash nul
     // The empty BAL is the empty list 0xc0: well formed, so it is not this
     // answer -- the request goes on to its own (bogus-hash) verdict.
     { CHECK(f.call("engine_newPayloadV5", params_of(amst_payload())).contains("result")); }
+
+    // The request's structure outranks the BAL: a payload whose structure is
+    // wrong AND whose BAL is not RLP is the wrong-structure -32602 (the
+    // request is judged before the payload), not the BAL's malformed-payload
+    // INVALID. A missing or null Amsterdam field is the structure's business
+    // (a null is "not provided"); so are the fork's withdrawals.
+    {
+        json p = amst_payload();
+        p["blockAccessList"] = "0x00";
+        p["slotNumber"] = nullptr;
+        CAPTURE(p.dump());
+        CHECK(f.call("engine_newPayloadV5", params_of(std::move(p)))["error"]["code"] == -32602);
+    }
+    {
+        json p = amst_payload();
+        p["blockAccessList"] = "0x00";
+        p.erase("slotNumber");
+        CHECK(f.call("engine_newPayloadV5", params_of(std::move(p)))["error"]["code"] == -32602);
+    }
+    {
+        json p = amst_payload();
+        p["blockAccessList"] = "0x00";
+        p.erase("withdrawals");
+        CHECK(f.call("engine_newPayloadV5", params_of(std::move(p)))["error"]["code"] == -32602);
+    }
 }
 
 // The capabilities list is the contract with the CL: exactly the methods this

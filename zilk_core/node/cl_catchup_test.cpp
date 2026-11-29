@@ -1099,3 +1099,131 @@ TEST_CASE("ClFetch refuses a Gloas block with an explicit error", "[node][clcatc
     }
     server.stop();
 }
+
+// The version label is not the fetch's decision: the body's execution_payload
+// is. The beacon-API's version field names the fork family (the spec's enum is
+// phase0..gloas; a BPO-era block is served as "fulu", its fork family), so a
+// refusal keyed on the label would misfire on every name the seven-entry
+// pre-Gloas list does not carry -- a future pre-Gloas fork, a CL that labels
+// its BPO forks differently -- and on the chains that never merged: a
+// phase0/altair body has no execution payload by design, and was getting the
+// Gloas diagnosis (a retry-forever refusal) instead of the empty-slot answer.
+// The body decides: a body carrying an execution payload is fetched whatever
+// the label; a body without one is the empty-slot answer on phase0/altair, the
+// CL's malformed answer on a merged pre-Gloas fork, and the Gloas refusal only
+// for a real Gloas+ body (its payload rides the payload envelope).
+TEST_CASE("ClFetch fetches the body's payload whatever the version label says",
+          "[node][clcatchup][http]") {
+    const auto z32 = [] { evmc::bytes32 h{}; return h; }();
+    const auto hex32s = [](const evmc::bytes32& h) {
+        return "0x" + silkworm::to_hex(silkworm::ByteView{h.bytes, 32});
+    };
+    // A beacon block response with the label `version`, carrying an execution
+    // payload iff with_payload (the ExecutionPayload itself, from beacon-APIs
+    // types/gloas/execution_payload.yaml, inside a pre-Gloas block; the
+    // Amsterdam keys ride it when amst_fields).
+    const auto beacon = [&](const char* version, bool with_payload, bool amst_fields) {
+        json payload{{"parent_hash", hex32s(z32)},
+                     {"fee_recipient", "0x0000000000000000000000000000000000000000"},
+                     {"state_root", hex32s(z32)},
+                     {"receipts_root", hex32s(z32)},
+                     {"logs_bloom", "0x" + std::string(512, '0')},
+                     {"prev_randao", hex32s(z32)},
+                     {"block_number", "1"},
+                     {"gas_limit", "30000000"},
+                     {"gas_used", "0"},
+                     {"timestamp", "12"},
+                     {"extra_data", "0x"},
+                     {"base_fee_per_gas", "7"},
+                     {"block_hash", hex32s(std::bit_cast<evmc::bytes32>(
+                                        silkworm::Hash{silkworm::Bytes(32, 0x11)}))},
+                     {"transactions", json::array()},
+                     {"withdrawals", json::array()},
+                     {"blob_gas_used", "0"},
+                     {"excess_blob_gas", "0"}};
+        if (amst_fields) {
+            payload["block_access_list"] = "0xc0";
+            payload["slot_number"] = "7";
+        }
+        json body = json::object();
+        if (with_payload) body["execution_payload"] = std::move(payload);
+        return json{{"version", version},
+                    {"data", {{"message", {{"slot", "100"},
+                                           {"parent_root", hex32s(z32)},
+                                           {"body", std::move(body)}}}}}}
+            .dump();
+    };
+
+    ServerConfig sc{};
+    sc.port = 0;
+    sc.workers = 2;
+    std::map<std::string, std::string> by_id;
+    HttpServer server{sc, [](std::string_view) { return std::string{"{}"}; }};
+    server.set_get_handler([&](std::string_view target) -> std::optional<GetReply> {
+        const std::string prefix = "/eth/v2/beacon/blocks/";
+        if (!target.starts_with(prefix)) return std::nullopt;
+        const auto it = by_id.find(std::string{target.substr(prefix.size())});
+        if (it == by_id.end()) return std::nullopt;
+        return GetReply{"application/json", it->second};
+    });
+    REQUIRE(server.start().has_value());
+
+    HttpClient::Options ho{};
+    ho.port = server.port();
+    ho.io_timeout_s = 10;
+    ClFetch cl{ho};
+
+    // A label outside the pre-Gloas list, over a body that carries the
+    // payload: fetched, mapped end to end -- whatever the label names. The
+    // payload is the mainnet-shaped one (a BPO-era block: blob fields, no
+    // Amsterdam keys), so the absent keys stay absent through the mapping.
+    for (const char* label : {"bpo1", "bpo2", "fulu", "a_fork_after_gloas"}) {
+        by_id["head"] = beacon(label, /*with_payload=*/true, /*amst_fields=*/false);
+        auto got = cl.head_payload();
+        CAPTURE(label);
+        REQUIRE(got.has_value());
+        REQUIRE(got->has_value());
+        const json shaped = json::parse((*got)->engine_json);
+        CHECK(shaped["parentHash"] == hex32s(z32));
+        CHECK(shaped["blobGasUsed"] == "0x0");
+        CHECK(shaped["excessBlobGas"] == "0x0");
+        CHECK_FALSE(shaped.contains("blockAccessList"));
+        CHECK_FALSE(shaped.contains("slotNumber"));
+        CHECK(cl.last_gloas_slot() == 0);
+    }
+
+    // A body without the execution payload: the answer is the body's fork, not
+    // the refusal.
+    by_id["head"] = beacon("phase0", /*with_payload=*/false, /*amst_fields=*/false);
+    auto got = cl.head_payload();
+    REQUIRE(got.has_value());
+    CHECK_FALSE(got->has_value());  // no payload to give: the empty-slot answer
+
+    by_id["head"] = beacon("altair", /*with_payload=*/false, /*amst_fields=*/false);
+    got = cl.head_payload();
+    REQUIRE(got.has_value());
+    CHECK_FALSE(got->has_value());
+
+    // A merged pre-Gloas body without its payload is the CL's malformed
+    // answer, not an empty slot and not a Gloas block.
+    by_id["head"] = beacon("capella", /*with_payload=*/false, /*amst_fields=*/false);
+    got = cl.head_payload();
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error() == Error::kUpstream);
+
+    // A real Gloas+ body (no payload in the body, its slot named): the refusal,
+    // and the slot rides with it.
+    by_id["head"] = beacon("gloas", /*with_payload=*/false, /*amst_fields=*/false);
+    got = cl.head_payload();
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error() == Error::kGloasNotSupported);
+    CHECK(cl.last_gloas_slot() == 100);
+
+    // And an answer that is not that refusal leaves no stale slot behind.
+    by_id["head"] = beacon("phase0", /*with_payload=*/false, /*amst_fields=*/false);
+    got = cl.head_payload();
+    REQUIRE(got.has_value());
+    CHECK(cl.last_gloas_slot() == 0);
+
+    server.stop();
+}
