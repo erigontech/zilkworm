@@ -634,6 +634,30 @@ TEST_CASE("a blockAccessList that is not RLP is INVALID with latestValidHash nul
     }
 }
 
+// The newPayload version a fork's revision takes -- what payload_to_block's
+// callers derive (the catch-up from the block's own config, the ground-truth
+// tool z6m_payload_check from the mainnet config it checks against). The
+// tool's copy of this switch used a default ChainConfig, which has no fork
+// times at all: its revision() was pre-London for every block, so a Prague
+// block was rebuilt through V1's read -- withdrawals dropped -- and the tool
+// reported a bogus rejection.
+TEST_CASE("the newPayload version a fork's revision takes", "[node][engine]") {
+    CHECK(payload_version_for(EVMC_AMSTERDAM) == 5);
+    CHECK(payload_version_for(EVMC_OSAKA) == 4);
+    CHECK(payload_version_for(EVMC_PRAGUE) == 4);
+    CHECK(payload_version_for(EVMC_CANCUN) == 3);
+    CHECK(payload_version_for(EVMC_SHANGHAI) == 2);
+    CHECK(payload_version_for(EVMC_LONDON) == 1);
+    CHECK(payload_version_for(EVMC_FRONTIER) == 1);
+    // The tool's own derivation: mainnet's schedule is real, so an Osaka and
+    // a BPO-era block take V4's read and a Shanghai block V2's (mainnet's
+    // Amsterdam is not scheduled yet).
+    CHECK(silkworm::kMainnetConfig.revision(23'000'000, 1764798551) == EVMC_OSAKA);
+    CHECK(payload_version_for(silkworm::kMainnetConfig.revision(23'000'000, 1764798551)) == 4);
+    CHECK(payload_version_for(silkworm::kMainnetConfig.revision(23'000'000, 1767747671)) == 4);
+    CHECK(payload_version_for(silkworm::kMainnetConfig.revision(17'000'000, 1681338455)) == 2);
+}
+
 // The capabilities list is the contract with the CL: exactly the methods this
 // node serves, no more and no fewer (a missing method makes the CL fall back
 // to a version it should not need; an extra one is a promise not kept).

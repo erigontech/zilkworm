@@ -48,20 +48,6 @@ uint64_t blk_timestamp(const ClPayload& cp) {
     return std::strtoull(ts.c_str(), nullptr, 16);
 }
 
-//! The newPayload version the block's fork takes (payload_version_for's
-//! callers rebuild a CL payload through the read its own fork's handler
-//! would pass).
-int payload_version_for(evmc_revision rev) noexcept {
-    switch (rev) {
-        case EVMC_AMSTERDAM: return 5;
-        case EVMC_PRAGUE:
-        case EVMC_OSAKA: return 4;
-        case EVMC_CANCUN: return 3;
-        case EVMC_SHANGHAI: return 2;
-        default: return 1;
-    }
-}
-
 }  // namespace
 
 ClCatchup::Step ClCatchup::fail_gloas_or_cl(Error e, uint64_t at, const std::string& what, uint64_t number) {

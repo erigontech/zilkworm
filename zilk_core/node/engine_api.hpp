@@ -31,6 +31,24 @@
 
 namespace zilkworm::host {
 
+//! The newPayload version a fork's revision takes: the one whose payload
+//! structure the handler passes for that fork (payload_to_block's `version`).
+//! The catch-up rebuild derives it from the block's config; the ground-truth
+//! tool from the mainnet config it checks against. Prague and Osaka take V4's
+//! (Prague adds the requests; the V5 fields are Amsterdam's and later), Cancun
+//! V3's, Shanghai V2's, and every earlier fork a pre-Cancun shape, which V1's
+//! read of the payload alone rebuilds.
+inline int payload_version_for(evmc_revision rev) noexcept {
+    switch (rev) {
+        case EVMC_AMSTERDAM: return 5;
+        case EVMC_PRAGUE:
+        case EVMC_OSAKA: return 4;
+        case EVMC_CANCUN: return 3;
+        case EVMC_SHANGHAI: return 2;
+        default: return 1;
+    }
+}
+
 //! Rebuild a block from an Engine API execution payload.
 //!
 //! `parent_beacon_block_root` and `requests_hash` arrive as separate call

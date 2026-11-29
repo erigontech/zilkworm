@@ -53,17 +53,13 @@ std::string hexd(silkworm::ByteView v) { return "0x" + silkworm::to_hex(v); }
 std::string hexh(const evmc::bytes32& h) { return hexd(silkworm::ByteView{h.bytes, 32}); }
 
 //! The newPayload version whose payload structure the block's fork names: the
-//! handler's own answer for it (the fork's latest; a mainnet block is at most
-//! Osaka's, so V4's).
+//! handler's own answer for it, from the real mainnet config this tool checks
+//! against (a default ChainConfig has no fork times at all, so its revision()
+//! was pre-London for every block -- a Prague or Amsterdam block would have
+//! been rebuilt through V1's read, which drops its withdrawals, and reported
+//! as a bogus rejection).
 int payload_version_of(const silkworm::BlockHeader& h) {
-    switch (silkworm::ChainConfig{}.revision(h.number, h.timestamp)) {
-        case EVMC_AMSTERDAM: return 5;
-        case EVMC_PRAGUE:
-        case EVMC_OSAKA: return 4;
-        case EVMC_CANCUN: return 3;
-        case EVMC_SHANGHAI: return 2;
-        default: return 1;
-    }
+    return payload_version_for(silkworm::kMainnetConfig.revision(h.number, h.timestamp));
 }
 
 //! The payload a CL would send for this block. Everything here is a field the
