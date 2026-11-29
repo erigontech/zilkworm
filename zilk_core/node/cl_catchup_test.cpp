@@ -1234,3 +1234,80 @@ TEST_CASE("ClFetch fetches the body's payload whatever the version label says",
 
     server.stop();
 }
+
+TEST_CASE("cl-catchup: an idle loop lands the batch, so a forkchoice naming a block inside it is answered",
+          "[node][clcatchup][batch]") {
+    // The batch has no idle trigger: the append trigger and the byte bound both need another block,
+    // and the flush thread wakes on neither. A catch-up that ends below the cap therefore leaves the
+    // batch pending forever -- and since the request handlers stopped landing it for the asking
+    // (engine_api.cpp: a payload or forkchoiceUpdated below our head is answered from the DATABASE,
+    // where a block the batch holds is simply not found), a CL that restarts onto a head inside the
+    // batch is answered SYNCING by a node that will never land it. The loop's idle step is what ends
+    // this; before the fix it only reported and slept.
+    const auto common = common_chain();                                            // blocks 2, 3, 4
+    const auto a = build_branch(common, {pay(4, 2, 100), pay(5, 3, 200)});          // blocks 5, 6
+    Rig node{"cl_idle_land", 8, false, 0, false, /*catchup_commit_batch=*/4};
+    feed(node, common);  // through newPayload: per-block commits, so the database is at 4
+    REQUIRE(node.db_head() == 4);
+    FakeCl cl;
+    cl.add(a[0], 105);
+    cl.add(a[1], 106);
+    Harness h;
+    auto o = h.options();
+    o.batch_commit = true;  // --catchup-commit-batch: what the loop executes joins the batch
+    ClCatchup cc{cl, *node.engine, *node.db, o};
+    REQUIRE(cc.step().executed);  // block 5
+    REQUIRE(cc.step().executed);  // block 6
+    // 2 blocks pending under a cap of 4: nothing armed, nothing can land, and the head (6) is the
+    // overlay's. The state at the idle step is exact -- no pause hook, no timing.
+    REQUIRE(node.pipe->batch_pending_blocks() == 2);
+    REQUIRE(node.head().number == 6);
+    REQUIRE(node.db_head() == 4);  // the CL asking now would be answered from here
+    // Past the CL's head: the loop goes idle, and going idle lands what is pending.
+    const auto s = cc.step();
+    INFO("idle step err: " << (h.err.empty() ? std::string{} : h.err.back()));
+    CHECK(s.wait == 4s);
+    CHECK(node.pipe->batch_pending_blocks() == 0);
+    CHECK(node.db_head() == 6);
+    // The CL restarts onto block 5, which the batch held: answered, not parked.
+    const auto f = node.fcu(a[0].header.hash());
+    INFO("fcu inside the batch -> " << f.dump());
+    CHECK(f["status"] == "VALID");  // FAILS before the fix: SYNCING (block 5 was in no database)
+    // The idle line itself is rate-limited chatter on the err stream (report() puts "idle" there);
+    // what must be absent is the landing's own complaint.
+    CHECK(Harness::with(h.err, "would not land") == 0);
+}
+
+TEST_CASE("cl-catchup: after an idle loop landed the batch, a side payload on a block inside it is ACCEPTED",
+          "[node][clcatchup][batch]") {
+    // The same stall one step further: a side payload whose parent is a block the batch holds. The
+    // side-payload answer reads the database and the kept chains (side_payload_nolock), so with the
+    // parent only in the overlay it is "parent unknown" -> SYNCING, payload kept, retried forever
+    // while the catch-up sits idle. Once idle has landed the batch, the parent is canonical and the
+    // answer is ACCEPTED (a payload that does not extend our head is never executed by newPayload).
+    const auto common = common_chain();
+    const auto a = build_branch(common, {pay(4, 2, 100), pay(5, 3, 200)});  // 5, 6
+    const auto sibs = build_branch(cat(common, {a[0]}), {pay(7, 9, 50)});   // block 6 on 5, a sibling
+    Rig node{"cl_idle_side", 8, false, 0, false, /*catchup_commit_batch=*/4};
+    feed(node, common);
+    FakeCl cl;
+    cl.add(a[0], 105);
+    cl.add(a[1], 106);
+    Harness h;
+    auto o = h.options();
+    o.batch_commit = true;
+    ClCatchup cc{cl, *node.engine, *node.db, o};
+    for (int i = 0; i < 4 && node.head().number < 6; ++i) (void)cc.step();
+    REQUIRE(node.head().number == 6);
+    REQUIRE(node.pipe->batch_pending_blocks() == 2);  // nothing armed: 2 < the cap
+    REQUIRE(node.db_head() == 4);
+    const auto p_before = node.np(sibs[0]);
+    INFO("side payload, batch pending -> " << p_before.dump());
+    CHECK(p_before["status"] == "SYNCING");  // the parent is held nowhere the answer can read
+    (void)cc.step();                          // idle: the batch lands
+    REQUIRE(node.db_head() == 6);
+    const auto p = node.np(sibs[0]);
+    INFO("side payload, after the idle landing -> " << p.dump());
+    CHECK(p["status"] == "ACCEPTED");
+    CHECK(node.head().number == 6);  // a side payload does not choose the chain
+}
