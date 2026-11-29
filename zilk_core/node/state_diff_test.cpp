@@ -602,6 +602,49 @@ TEST_CASE("apply_diff refuses a database that is not at the diff's base",
     REQUIRE_FALSE(rep.has_value());
 }
 
+TEST_CASE("apply_diff names a trie node the database lacks (kTrieNodeMissing)",
+          "[node][diff][unit17]") {
+    // The shape of the 26518301 stall: a crash left the store inconsistent --
+    // the meta and the flat rows still say the fold's base, but the row at the
+    // account trie's root position is gone. The fold cannot even unfold the
+    // root, and the answer must be a database fault's kind, not
+    // kWitnessIncomplete: no witness was anywhere involved, and the two names
+    // send the next diagnosis to different places.
+    Temp t{"missing"};
+    const World w_n = make_world(80);
+    const World w_m = advance(w_n);
+    evmc::bytes32 root_n{}, root_m{};
+    auto db_base = import_world(t, "base", w_n, 1000, root_n);
+    write_diff(t, "d", w_n, w_m, 1000, 1100, root_n, world_root(w_m));
+    root_m = world_root(w_m);
+
+    {
+        auto wt = db_base->begin_write();
+        REQUIRE(wt.has_value());
+        // The account trie owns the empty owner; its root sits at the empty path.
+        REQUIRE(db_base->del_node_at(*wt, evmc::bytes32{}, {}).has_value());
+        REQUIRE(wt->commit().has_value());
+    }
+    // Gone both ways: no position row, and the importer wrote no hash-keyed
+    // table to fall back to.
+    {
+        auto rt = db_base->begin_read();
+        REQUIRE(rt.has_value());
+        REQUIRE_FALSE(db_base->get_node_at(*rt, evmc::bytes32{}, {}).has_value());
+    }
+
+    auto rep = apply_diff(*db_base, t.dir / "d");
+    REQUIRE_FALSE(rep.has_value());
+    CHECK(rep.error() == Error::kTrieNodeMissing);
+    // The refused diff changed nothing: the meta still says the base.
+    {
+        auto rt = db_base->begin_read();
+        REQUIRE(rt.has_value());
+        const auto m = db_base->get_meta(*rt);
+        CHECK(m.state_root == root_n);
+    }
+}
+
 TEST_CASE("export_diff then apply_diff moves a base snapshot to the sender's root",
           "[node][diff][unit17]") {
     Temp t{"roundtrip"};

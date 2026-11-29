@@ -188,7 +188,7 @@ The `ext_initial` for that leaf is still in `acc_rlp_buf` (unit 03 I-7), which i
 |---|---|---|
 | `ok == true` | root matches | commit |
 | `ok == false`, `missing_nodes == 0` | the block is genuinely invalid | `INVALID` to the CL |
-| `ok == false`, `missing_nodes > 0` | our node store is missing data | `kWitnessIncomplete`, abort txn, log loudly |
+| `ok == false`, `missing_nodes > 0` | our node store is missing data | `kTrieNodeMissing`, abort txn, log loudly |
 
 Today the release build swallows unfold failures and relies on the final root compare
 (`grid_mpt.cpp` `#else` branch). That is right for the guest and wrong for the node: both

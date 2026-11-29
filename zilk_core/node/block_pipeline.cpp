@@ -1963,7 +1963,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 // Our database is missing data. NOT an invalid block: answering
                 // INVALID would tell the consensus layer a good block is bad.
                 out.status = Outcome::Status::kInternalError;
-                out.internal = Error::kWitnessIncomplete;
+                out.internal = Error::kTrieNodeMissing;
             } else if (res.walk_failed) {
                 // A walk failed with every node found: the store's flat state gave a value (a pre-value, a
                 // claim of absence) that its own trie does not bind. The header's root was never compared,

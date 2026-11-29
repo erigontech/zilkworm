@@ -150,9 +150,10 @@ account-trie and every storage-trie node.
 
 `missing_count()` already exists on `GridMPT` and increments whenever an unfold hits a hash the
 source cannot supply. Under the flag, a non-zero `missing_count()` after `calc_root_from_updates`
-is `kWitnessIncomplete` (unit 03 §3.8) and must be checked — in release the existing code relies
-purely on the final root compare, which is right for the guest and too late for the node, since
-we want the *cause* logged.
+is `kTrieNodeMissing` on a host-backed trie — the node store lost a hash a parent referenced —
+and must be checked (in release the existing code relies purely on the final root compare, which
+is right for the guest and too late for the node, since we want the *cause* logged). A witness
+sourced fold keeps `kWitnessIncomplete` (unit 03 §3.8).
 
 ## 4.5 Tests
 
