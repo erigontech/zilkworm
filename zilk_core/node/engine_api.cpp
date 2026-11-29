@@ -1223,9 +1223,10 @@ BlockPipeline::Outcome EngineApi::execute_side_nolock(Block&& blk) {
         // The senders it has recovered, and what it holds of the block's transactions. What it pre-executed (`warmed`) was
         // run on another head than this block's parent: not for this block.
         std::vector<evmc::bytes32> warmed;
-        pool_->stamp_block(blk, pipe_.head().number, &warmed, &included, &stamped);
+        pool_->stamp_block(blk, pipe_.head().number, &warmed, &included,
+                           pipe_.config().log_detail ? &stamped : nullptr);
     }
-    auto out = pipe_.execute(std::move(blk), nullptr, false, &stamped);
+    auto out = pipe_.execute(std::move(blk), nullptr, false, pipe_.config().log_detail ? &stamped : nullptr);
     note_reads(out);
     if (out.status == BlockPipeline::Outcome::Status::kValid && pool_ != nullptr) pool_->forget_included(included);
     return out;
@@ -2047,6 +2048,7 @@ std::string EngineApi::handle(std::string_view body) {
             std::vector<uint8_t> pool_stamped;  // --log-detail (§1.7.2): the pool-stamped marks, by transaction
             if (pool_ != nullptr) {
                 std::vector<evmc::bytes32> warmed;
+                const bool detail = pipe_.config().log_detail;
                 if (front.active()) {
                     // The pass hashed every transaction; the stamp is a lookup
                     // by hash. It does not set senders: the pass recovered
@@ -2054,15 +2056,16 @@ std::string EngineApi::handle(std::string_view body) {
                     // recovery), and a transaction has exactly one writer.
                     front.wait_hashes();
                     pool_hits = pool_->stamp_hashes(front.hashes(), pipe_.head().number, &warmed, &pool_included,
-                                                    &pool_stamped);
+                                                    detail ? &pool_stamped : nullptr);
                 } else {
-                    pool_hits = pool_->stamp_block(*blk, pipe_.head().number, &warmed, &pool_included, &pool_stamped);
+                    pool_hits = pool_->stamp_block(*blk, pipe_.head().number, &warmed, &pool_included,
+                                                   detail ? &pool_stamped : nullptr);
                 }
                 pool_warmed = warmed.size();
                 pipe_.skip_prewarm(std::move(warmed));
             }
             auto out = pipe_.execute(std::move(*blk), front.active() ? &front : nullptr, pipe_.batch_never_commit(),
-                                     &pool_stamped);
+                                     pipe_.config().log_detail ? &pool_stamped : nullptr);
             // --log-detail (§1.7.4): the container's own cgroup counters, read after the
             // block's work (the reply prints them): the deltas over this block. Nothing is
             // read with the flag off.

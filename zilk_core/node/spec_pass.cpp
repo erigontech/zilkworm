@@ -91,7 +91,9 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
                     struct HistJoin {
                         DbHostBackend& be;
                         MissHistTotals& t;
-                        ~HistJoin() { be.join_miss_hist(t); }
+                        ~HistJoin() {
+                            if (be.detail()) be.join_miss_hist(t);
+                        }
                     } hist_join{be, hist};
                     be.set_flat_cache(flat_reader);
                     silkworm::RespecWorker worker{block, *cfg.chain, be, run.map(), anc_set->hashes,
@@ -233,11 +235,14 @@ void SpecPass::worker(unsigned t) {
             DbHostBackend be{db, *rt};
             be.set_detail(cfg.log_detail);
             // --log-detail (§1.7.3): the worker's cold-read histogram joins the block's on
-            // every way out of the try block, the early returns included.
+            // every way out of the try block, the early returns included. Nothing is
+            // summed without the flag (the backend never counted).
             struct HistJoin {
                 DbHostBackend& be;
                 MissHistTotals& t;
-                ~HistJoin() { be.join_miss_hist(t); }
+                ~HistJoin() {
+                    if (be.detail()) be.join_miss_hist(t);
+                }
             } hist_join{be, hist};
             be.set_flat_cache(flat_reader);
             // A test's or a harness's probe before every read that reaches the database, if there is one.
@@ -499,7 +504,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     // The serial pass starts here: a worker transaction begun after this is a race
     // execution, and its meter goes to the race's class (§1.7.1). A task's own
     // classification tolerates the load racing its read, so relaxed.
-    pass_started.store(true, std::memory_order_relaxed);
+    if (cfg.log_detail) pass_started.store(true, std::memory_order_relaxed);
 }
 
 // Re-speculation (respec.hpp): the transactions whose first capture the serial pass would find stale are run again,

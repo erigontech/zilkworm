@@ -250,6 +250,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     //! --log-detail (§1.7.3): on, every read that reaches mdbx is timed and
     //! fault-counted on the reading thread (miss_hist); off, nothing is sampled.
     void set_detail(bool on) noexcept { detail_ = on; }
+    bool detail() const noexcept { return detail_; }
     //! The block's totals take this backend's four histograms, each into its table
     //! (relaxed adds). The owner calls it once, when its threads are done with the backend.
     void join_miss_hist(MissHistTotals& t) const noexcept {

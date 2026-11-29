@@ -1258,10 +1258,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             const auto& rs = reuse_table->stats;
             out.reuse_used = true;
             // The re-speculation's class is complete here: its threads were joined above
-            // (§1.7.1). Zero with --log-detail off.
-            out.attrib.respec_mf = static_cast<uint32_t>(std::min<uint64_t>(sp.k_respec.mf.load(std::memory_order_relaxed), UINT32_MAX));
-            out.attrib.respec_off_us = static_cast<uint32_t>(
-                std::min<uint64_t>(sp.k_respec.off_ns.load(std::memory_order_relaxed) / 1000, UINT32_MAX));
+            // (§1.7.1). Nothing copied with --log-detail off.
+            if (cfg_.log_detail) {
+                out.attrib.respec_mf =
+                    static_cast<uint32_t>(std::min<uint64_t>(sp.k_respec.mf.load(std::memory_order_relaxed), UINT32_MAX));
+                out.attrib.respec_off_us = static_cast<uint32_t>(
+                    std::min<uint64_t>(sp.k_respec.off_ns.load(std::memory_order_relaxed) / 1000, UINT32_MAX));
+            }
             out.reuse_ready = rs.ready;
             out.reuse_valid = rs.valid;
             out.reuse_conflict = rs.conflict;
@@ -1285,23 +1288,25 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.us.spec_race_run_caps =
                 static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_run_caps, UINT32_MAX));
             // --log-detail (§1.7.2): what each waited-for capture's own run cost, over the
-            // block's race waits. Zero with the flag off (nothing was read at the waits).
-            out.race_tx.n = reuse_table->race_tx.n;
-            out.race_tx.stamped = reuse_table->race_tx.stamped;
-            out.race_tx.wall_us =
-                static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.wall_us, UINT32_MAX));
-            out.race_tx.wall_max_us =
-                static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.wall_max_us, UINT32_MAX));
-            out.race_tx.cpu_us =
-                static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.cpu_us, UINT32_MAX));
-            out.race_tx.majflt =
-                static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.majflt, UINT32_MAX));
-            out.race_tx.db_n =
-                static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.db_n, UINT32_MAX));
-            out.race_tx.db_us =
-                static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.db_us, UINT32_MAX));
-            out.race_tx.db_us_max =
-                static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.db_us_max, UINT32_MAX));
+            // block's race waits. Nothing read at the waits with the flag off.
+            if (cfg_.log_detail) {
+                out.race_tx.n = reuse_table->race_tx.n;
+                out.race_tx.stamped = reuse_table->race_tx.stamped;
+                out.race_tx.wall_us =
+                    static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.wall_us, UINT32_MAX));
+                out.race_tx.wall_max_us =
+                    static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.wall_max_us, UINT32_MAX));
+                out.race_tx.cpu_us =
+                    static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.cpu_us, UINT32_MAX));
+                out.race_tx.majflt =
+                    static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.majflt, UINT32_MAX));
+                out.race_tx.db_n =
+                    static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.db_n, UINT32_MAX));
+                out.race_tx.db_us =
+                    static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.db_us, UINT32_MAX));
+                out.race_tx.db_us_max =
+                    static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.db_us_max, UINT32_MAX));
+            }
             out.reuse_first_mismatch = rs.first_mismatch;
             out.us.ser = serial_figures(reuse_table->ser);
             out.us.ser.mark_ns = serial_mark_ns_;
@@ -1545,8 +1550,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         out.majflt.serial = faults_between(mf_run, mf_pf);
         sp.join_launcher();
         // The workers' classes are complete here: the launcher has joined them (§1.7.1).
-        // Relaxed loads of sums of relaxed adds; zero with --log-detail off.
-        {
+        // Relaxed loads of sums of relaxed adds; nothing copied with --log-detail off.
+        if (cfg_.log_detail) {
             auto us32 = [](uint64_t ns) { return static_cast<uint32_t>(std::min<uint64_t>(ns / 1000, UINT32_MAX)); };
             out.attrib.spec_mf = static_cast<uint32_t>(std::min<uint64_t>(sp.k_spec.mf.load(std::memory_order_relaxed), UINT32_MAX));
             out.attrib.spec_off_us = us32(sp.k_spec.off_ns.load(std::memory_order_relaxed));
@@ -1978,14 +1983,15 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
 
         out.us.root = us_since(t_root);
         out.majflt.fold = faults_between(mf_prefetch_end, faults.sample());
-        // The fold's class, complete with the check (its tasks all joined inside it, §1.7.1).
-        out.attrib.fold_mf =
-            static_cast<uint32_t>(std::min<uint64_t>(k_fold.mf.load(std::memory_order_relaxed), UINT32_MAX));
-        out.attrib.fold_off_us = static_cast<uint32_t>(
-            std::min<uint64_t>(k_fold.off_ns.load(std::memory_order_relaxed) / 1000, UINT32_MAX));
-        // --log-detail (§1.7.3): the block's cold-read histogram, complete here -- the last
-        // backends to join it were the fold workers', inside the check. Zero with the flag off.
-        {
+        // The fold's class and the block's cold-read histogram, complete with the check
+        // (its tasks all joined inside it, §1.7.1/§1.7.3). Nothing copied with the flag off.
+        if (cfg_.log_detail) {
+            out.attrib.fold_mf =
+                static_cast<uint32_t>(std::min<uint64_t>(k_fold.mf.load(std::memory_order_relaxed), UINT32_MAX));
+            out.attrib.fold_off_us = static_cast<uint32_t>(
+                std::min<uint64_t>(k_fold.off_ns.load(std::memory_order_relaxed) / 1000, UINT32_MAX));
+            // The block's cold-read histogram is complete here: the last backends to join
+            // it were the fold workers', inside the check.
             auto u32 = [](uint64_t v) { return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX)); };
             auto fig = [&u32](const MissHistTotals::Table& t) {
                 BlockPipeline::Outcome::ColdMiss f;
