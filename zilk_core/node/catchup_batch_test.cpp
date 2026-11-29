@@ -1145,6 +1145,29 @@ TEST_CASE("cl-catchup-commit: the CLI's flag resolution (the default matrix)",
         CHECK_FALSE(c.mem_auto);
         CHECK(c.demoted);
     }
+    // The SHAPE each case gives Config::catchup_commit_batch_auto (z6m_node.cpp assigns
+    // cc.batch_auto straight to it). The shape is the block-cap promise: only the auto shape waits
+    // at a block start for a chunk to commit (CatchupBatch::Limits::auto_batch, and the [cap] case
+    // pins what the flag does inside the batch); an explicit N keeps the flag's own shape, batches
+    // of N with the flush overlapping. A demoted batch is per-block, where the shape is invisible
+    // either way, so it keeps the caller's.
+    CHECK(resolve_catchup_commit(1, false, false, false, false, false).batch_auto);   // bare line
+    CHECK(resolve_catchup_commit(1, false, false, true, true, false).batch_auto);     // bound alone
+    CHECK_FALSE(resolve_catchup_commit(8, false, true, false, false, false).batch_auto);  // explicit N
+    CHECK_FALSE(resolve_catchup_commit(0, false, true, false, false, false).batch_auto);  // no-commit
+    CHECK(resolve_catchup_commit(1, true, true, false, true, false).batch_auto);      // auto cap, fixed bound
+    CHECK(resolve_catchup_commit(1, true, true, true, true, false).batch_auto);       // both auto
+    CHECK(resolve_catchup_commit(1, false, false, false, false, true).batch_auto);    // demoted default
+    CHECK_FALSE(resolve_catchup_commit(8, false, true, false, false, true).batch_auto);
+    // And the wiring as a whole: main's old in-place expression, over every combination of the two
+    // flags. This is what a dropped or flipped wiring line trips.
+    for (unsigned i = 0; i < 16; ++i) {
+        const bool batch_given = i & 1, batch_auto = i & 2, mem_given = i & 4, mem_auto = i & 8;
+        const auto c = resolve_catchup_commit(7, batch_auto, batch_given, mem_auto, mem_given, false);
+        INFO("batch_given=" << batch_given << " batch_auto=" << batch_auto << " mem_given=" << mem_given
+                             << " mem_auto=" << mem_auto << " batch=" << c.batch);
+        CHECK(c.batch_auto == (!batch_given || batch_auto));
+    }
 }
 
 TEST_CASE("cl-catchup-commit batch: the block-cap wait is the auto shape's -- an explicit N keeps executing",
