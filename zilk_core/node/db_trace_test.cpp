@@ -274,7 +274,9 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     CHECK(nod->packed == std::vector<uint8_t>({0x12, 0x30}));  // node_key.hpp's pack
     const ReadEvent* nod_acc = nullptr;
     for (const auto& e : all)
-        if (e.cls == kClsNodeTable && e.owner_ix == kOwnerAccountTrie) nod_acc = &e;
+        // dbtrace:: is needed: zilkworm::host has a kOwnerAccountTrie of its own
+        // (cache_policy.hpp, 0) and this TU now sees both.
+        if (e.cls == kClsNodeTable && e.owner_ix == dbtrace::kOwnerAccountTrie) nod_acc = &e;
     REQUIRE(nod_acc != nullptr);
     CHECK(nod_acc->owner.empty());
     const ReadEvent* nod_ext = first_cls(kClsNodeExtent);
@@ -324,7 +326,7 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     // as a 600-byte "expected".
     const evmc::bytes32 np_hash = hash_of(0x99);
     CHECK(bytes_eq(b.ws.nodes[0].fp, std::vector<uint8_t>{np_hash.bytes, np_hash.bytes + 8}));
-    CHECK(b.ws.nodes[1].owner_ix == kOwnerAccountTrie);
+    CHECK(b.ws.nodes[1].owner_ix == dbtrace::kOwnerAccountTrie);
     CHECK(b.ws.nodes[1].plen == 0);
     CHECK(b.ws.undo_bytes == 4 + 32 + 32 + 1 + 20 + chk_n + 20 + 32 + 1);
     CHECK(b.ws.bal_bytes == 11);
@@ -432,7 +434,7 @@ TEST_CASE("db_trace: a traced block's frame carries the VALID line's gas and txs
              transfer(signers[2], 0, addr(13), 3000)}}});
     REQUIRE(with_txs[0].transactions.size() == 3);
     const uint64_t gas_used = with_txs[0].header.gas_used;
-    REQUIRE(gas_used == 63'000);                              // 3 transfers
+    REQUIRE(gas_used == 63'000ull);                           // 3 transfers
     REQUIRE(gas_used != with_txs[0].header.gas_limit);        // else the check below says nothing
 
     Rig node{"z6t-frame", 8, /*async_commit=*/false, 0, /*with_pool=*/false, 1, 0, /*front_overlap=*/true};
