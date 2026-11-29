@@ -20,6 +20,7 @@
 #include <zilk_core/core/execution/task_meter.hpp>  // TaskMeter (--log-detail §1.7.1)
 #include <zilk_core/dev/parallel_folds.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
+#include <zilk_core/node/db_trace.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/thread_pool.hpp>
@@ -121,6 +122,7 @@ inline ::silkworm::cmd::state_transition::ParallelFolds make_parallel_folds(
     // thread can hold only one (ThreadPool::parallel_for).
     pf.run = [&pool, klass](unsigned n, const std::function<void(unsigned)>& fn) {
         pool.parallel_for(n, [&](unsigned t) {
+            const dbtrace::RoleScope role{dbtrace::kRoleFoldWorker};  // --db-trace role 9
             // --log-detail: one task of the fold's class, one sample pair; nothing sampled
             // without a class.
             const TaskMeter tm{klass};

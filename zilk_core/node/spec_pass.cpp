@@ -7,6 +7,7 @@
 //! the destruction order the LauncherGuard/RespecGuard enforced by declaration
 //! is SpecPass's member order now.
 
+#include <zilk_core/node/db_trace.hpp>   // --db-trace roles
 #include <zilk_core/node/spec_pass.hpp>
 
 #include <algorithm>
@@ -142,6 +143,7 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
 }
 
 void SpecPass::worker(unsigned t) {
+    const dbtrace::RoleScope role{dbtrace::kRoleSpecWorker};  // --db-trace role 3
     // One path warmed, on the calling thread's own snapshot: what every worker and helper does with a path.
     auto warm_on = [this](const HostDb::Txn& txn) {
         const BlockPipeline::TestHooks* const th = cfg.test_hooks;

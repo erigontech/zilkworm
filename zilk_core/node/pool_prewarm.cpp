@@ -22,6 +22,7 @@
 #include <zilk_core/core/execution/processor.hpp>  // ExecutionProcessor, Receipt
 #include <zilk_core/core/protocol/rule_set.hpp>  // rule_set_factory
 #include <zilk_core/core/rlp/decode.hpp>
+#include <zilk_core/node/db_trace.hpp>            // --db-trace roles
 #include <zilk_core/node/host_backend_db.hpp>  // DbHostBackend
 #include <zilk_core/node/spec_buckets.hpp>  // SpecBuckets, the round's split
 #include <zilk_core/node/spec_pass.hpp>  // SpecLimits, spec_limits (the speculative pass shares them)
@@ -29,6 +30,7 @@
 namespace zilkworm::host {
 
 void BlockPipeline::pool_loop_() {
+    const dbtrace::RoleScope role{dbtrace::kRolePoolPrewarm};  // --db-trace role 6
     using clock = std::chrono::steady_clock;
     auto window_open = [this] {
         const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -151,6 +153,7 @@ void BlockPipeline::pool_loop_() {
             for (unsigned t = 0; t < W; ++t) {
                 if (assign[t].empty()) continue;
                 workers.emplace_back([&, t] {
+                    const dbtrace::RoleScope worker_role{dbtrace::kRolePoolPrewarm};
                     try {
                         auto rt = round_overlay ? db_.begin_read_overlay() : db_.begin_read();
                         if (!rt) return;
