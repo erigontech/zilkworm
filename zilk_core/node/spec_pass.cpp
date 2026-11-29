@@ -85,8 +85,19 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
                     auto rt = overlay ? db.begin_read_overlay() : db.begin_read();  // this block's snapshot: on the overlay when the block is a batch block
                     if (!rt) return;
                     DbHostBackend be{db, *rt};
+                    be.set_detail(cfg.log_detail);
+                    // --log-detail (§1.7.3): the task's cold-read histogram joins the block's
+                    // on every way out (the backend is one task's own).
+                    struct HistJoin {
+                        DbHostBackend& be;
+                        MissHistTotals& t;
+                        ~HistJoin() {
+                            if (be.detail()) be.join_miss_hist(t);
+                        }
+                    } hist_join{be, hist};
                     be.set_flat_cache(flat_reader);
-                    silkworm::RespecWorker worker{block, *cfg.chain, be, run.map(), anc_set->hashes};
+                    silkworm::RespecWorker worker{block, *cfg.chain, be, run.map(), anc_set->hashes,
+                                         cfg.log_detail ? &k_respec : nullptr};
                     run.work(worker, respec_cancel,
                              cfg.test_hooks && cfg.test_hooks->respec_probe_for_test
                                  ? &cfg.test_hooks->respec_probe_for_test
@@ -96,7 +107,8 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
                     // fail are run again against it, so that the serial pass can apply a third capture
                     // where it would have executed the transaction.
                     if (run.round3()) {
-                        silkworm::RespecWorker worker3{block, *cfg.chain, be, run.map3(), anc_set->hashes};
+                        silkworm::RespecWorker worker3{block, *cfg.chain, be, run.map3(), anc_set->hashes,
+                                          cfg.log_detail ? &k_respec : nullptr};
                         run.work3(worker3, respec_cancel);
                     }
                 } catch (...) {
@@ -160,7 +172,8 @@ void SpecPass::worker(unsigned t) {
         try {
             auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
             if (!rt) return;
-            spec_warmed.fetch_add(warm_queue->drain(warm_on(*rt), &wslot.warm));
+            spec_warmed.fetch_add(warm_queue->drain(warm_on(*rt), &wslot.warm,
+                                                cfg.log_detail ? &k_warm : nullptr));
         } catch (...) {
             // Speculation only; nothing to recover.
         }
@@ -220,6 +233,17 @@ void SpecPass::worker(unsigned t) {
             ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
             if (!st.sanitize()) return;
             DbHostBackend be{db, *rt};
+            be.set_detail(cfg.log_detail);
+            // --log-detail (§1.7.3): the worker's cold-read histogram joins the block's on
+            // every way out of the try block, the early returns included. Nothing is
+            // summed without the flag (the backend never counted).
+            struct HistJoin {
+                DbHostBackend& be;
+                MissHistTotals& t;
+                ~HistJoin() {
+                    if (be.detail()) be.join_miss_hist(t);
+                }
+            } hist_join{be, hist};
             be.set_flat_cache(flat_reader);
             // A test's or a harness's probe before every read that reaches the database, if there is one.
             std::optional<ProbedBackend> probed;
@@ -288,11 +312,48 @@ void SpecPass::worker(unsigned t) {
                     // the probe that stands in for its cost, so that a test's slow transaction is one the
                     // serial pass waits for, and one a test throws away is one it stops waiting for
                     // (unqueue clears the mark).
+                    // --log-detail (§1.7.1): the run's own faults and off-CPU time, one sample
+                    // pair per transaction run, to the first run's class -- or to the race's
+                    // when it begins after the serial pass has been released, which is what
+                    // makes it a race execution. The test probe above stands in for the
+                    // transaction's cost, so it is inside the meter.
+                    const TaskMeter tm{cfg.log_detail
+                                           ? (pass_started.load(std::memory_order_relaxed) ? &k_race : &k_spec)
+                                           : nullptr};
+                    // --log-detail (§1.7.2): the same run's figures for the awaited capture --
+                    // the entry samples are the meter's, and the run's cold reads are taken
+                    // from the meter's own brackets, which carry no meter (the ReadStats
+                    // windows cover the meter too). Written into the slot before publish(i);
+                    // the pass reads them at a race wait.
+                    const bool meas_tx = cfg.log_detail && reuse_table.has_value();
+                    const DbHostBackend::MissRun ms0{meas_tx ? be.miss_run() : DbHostBackend::MissRun{}};
                     if (reuse_table) reuse_table->start(i);
                     if (th && th->spec_run_probe_for_test) th->spec_run_probe_for_test(i);
                     silkworm::Receipt r;
                     if (reuse_table) proc.set_capture(&reuse_table->slot(i));
                     proc.execute_transaction(block.transactions[i], r);
+                    if (meas_tx) {
+                        const TaskSample t1 = TaskSample::take();
+                        const auto ms1 = be.miss_run();
+                        auto& m = reuse_table->slot(i).meas;
+                        m.wall_ns = t1.wall >= tm.a.wall ? t1.wall - tm.a.wall : 0;
+                        m.cpu_ns = t1.cpu >= tm.a.cpu ? t1.cpu - tm.a.cpu : 0;
+                        m.majflt = static_cast<uint32_t>(
+                            std::min<uint64_t>(t1.mf >= tm.a.mf ? t1.mf - tm.a.mf : 0, UINT32_MAX));
+                        // The meter's own measured cost inside the run (the fault samples'
+                        // wall, every table) leaves the run's wall and CPU alike: neither
+                        // reports the instrument, and the meter is on-CPU, so wall - cpu --
+                        // the off-CPU the design decision needs -- is the same either way.
+                        const uint64_t meter_ns = ms1.own_ns >= ms0.own_ns ? ms1.own_ns - ms0.own_ns : 0;
+                        m.wall_ns = m.wall_ns > meter_ns ? m.wall_ns - meter_ns : 0;
+                        m.cpu_ns = m.cpu_ns > meter_ns ? m.cpu_ns - meter_ns : 0;
+                        // db_n and db_us from the run's own meter brackets: exactly the cold
+                        // reads the run made and what they waited, with no meter inside.
+                        const uint64_t db_n = ms1.n >= ms0.n ? ms1.n - ms0.n : 0;
+                        const uint64_t db_ns = ms1.ns >= ms0.ns ? ms1.ns - ms0.ns : 0;
+                        m.db_n = static_cast<uint32_t>(std::min<uint64_t>(db_n, UINT32_MAX));
+                        m.db_us = static_cast<uint32_t>(std::min<uint64_t>(db_ns / 1000, UINT32_MAX));
+                    }
                     if (reuse_table) reuse_table->publish(i);
                     {
                         const size_t d = spec_tx_done.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -321,7 +382,8 @@ void SpecPass::worker(unsigned t) {
             if (spec_cancel.load(std::memory_order_relaxed)) return;
             publish_new();
             publishing.fire();
-            spec_warmed.fetch_add(warm_queue->drain(warm_on(*rt), &wslot.warm));
+            spec_warmed.fetch_add(warm_queue->drain(warm_on(*rt), &wslot.warm,
+                                                cfg.log_detail ? &k_warm : nullptr));
         } catch (...) {
             // Speculation only; nothing to recover.
         }
@@ -443,6 +505,10 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         const size_t done_now = spec_tx_done.load(std::memory_order_relaxed);
         out.spec_left = exec_done.load() < spawned && done_now < spec_total ? spec_total - done_now : 0;
     }
+    // The serial pass starts here: a worker transaction begun after this is a race
+    // execution, and its meter goes to the race's class (§1.7.1). A task's own
+    // classification tolerates the load racing its read, so relaxed.
+    if (cfg.log_detail) pass_started.store(true, std::memory_order_relaxed);
 }
 
 // Re-speculation (respec.hpp): the transactions whose first capture the serial pass would find stale are run again,

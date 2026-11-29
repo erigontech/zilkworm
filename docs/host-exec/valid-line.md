@@ -396,3 +396,128 @@ brought in with it.
 | `serial` / `prefetch` / `fold` / `witness` | those stretches' |
 | `engine` | the engine thread's own, over all of execute(): the part of `total` that stalls the serial pass and the fold directly, not a worker |
 | `rest` | outside the five stretches: setup, ancestors, senders, the write set and the tail |
+## tclass (detail)
+
+Behind `--log-detail` (redesign-r2-io.md §1.7.1). Each thread class's own
+major page faults and its off-CPU time over the block: wall minus
+`CLOCK_THREAD_CPUTIME_ID`, so the share of the class's wall the class's
+threads spent not running. The classes run beside each other, so their
+sums are not parts of a whole; a class's own figures are. Where `majflt`
+samples the whole process at stage boundaries and so cannot say whose
+faults a stretch holds, `tclass` says it: one `getrusage(RUSAGE_THREAD)`
+and one clock pair per task boundary, summed into per-class atomics.
+Nothing is sampled with the flag off.
+
+A task is one unit of the class's work: a transaction run (first run and
+race), a re-speculation capture run, one warming chunk (up to 16 paths),
+one fold task. The engine class is the engine thread's whole execute().
+
+| member | meaning |
+|---|---|
+| `spec_mf` / `spec_off` | the first-run workers' own faults / off-CPU microseconds: the transaction runs that began before the serial pass was released |
+| `respec_mf` / `respec_off` | the re-speculation's threads', over their capture runs (round two and three) |
+| `race_mf` / `race_off` | the workers' transaction runs begun after the serial pass was released -- the executions that run beside the pass, the ones its waits wait for |
+| `warm_mf` / `warm_off` | the warming's, over the chunks the workers drain (the shared queue's) |
+| `fold_mf` / `fold_off` | the fold's workers' (the parallel folds' and the account fold's tasks) |
+| `engine_off` | the engine thread's own off-CPU time over all of execute(); its faults are `majflt.engine` |
+
+`_mf` counts faults, `_off` is microseconds. A fallback's figures are the
+re-run's own (no captures, no race), as `reuse_used`'s are not.
+
+A task's class is fixed when the task **begins**, not when it ends: a run
+that began before the serial pass was released is spec even if it is
+still running at the release. So the heavy transaction the workers began
+during the barrier and the pass waits for is usually spec-classed -- its
+faults and off-CPU land in `spec_mf`/`spec_off` -- while `race_tx_*`
+carries that transaction's awaited figures (§1.7.2). Summing `race_off`
+as "the executions its waits wait for" counts only the runs *begun*
+after the release; the runs the waits actually wait for are partly
+before it.
+
+## race_tx_* (detail)
+
+Behind `--log-detail` (redesign-r2-io.md §1.7.2). The awaited capture: what
+the worker's run of the transaction the serial pass waited for cost. Each
+worker writes, into its capture slot, the run's wall time, its thread CPU,
+its own major faults, and the run's cold reads as its reading thread's
+meter brackets held them -- the reads that reached mdbx for the run and
+what they waited, with nothing of the meter inside (the ReadStats windows
+carry it, and are not used here). The serial pass reads the slot at each
+race wait that gets the capture. The block's line carries the sums over
+those waits, and the max of the wall and the database wait.
+
+| member | meaning |
+|---|---|
+| `race_tx_n` | race waits that ended with a capture (so with figures to read) |
+| `race_tx_stamped` | of them, the ones whose transaction the pool had stamped (its sender was the pool's) |
+| `race_tx_wall_us` / `race_tx_wall_max_us` | sum / max of the waited-for runs' wall time, in microseconds |
+| `race_tx_cpu_us` | sum of the runs' thread CPU time |
+| `race_tx_majflt` | sum of the runs' own major faults |
+| `race_tx_db_n` | sum of the runs' reads that reached mdbx (accounts, slots, codes) |
+| `race_tx_db_us` / `race_tx_db_us_max` | sum / max of what those reads waited, in microseconds |
+
+The runs' wall and CPU each lose the meter's measured own cost (the wall
+around every read's fault sample, taken out of both alike), so neither
+reports the instrument; what stays of it is the meter's clock reads',
+about a tenth of a microsecond a read. `wall - cpu`, the off-CPU the
+design question needs, is the same with the meter in or out.
+
+Zero with the flag off: nothing is kept in the capture and nothing is read
+at the waits. The waits that fell back (the pass executed the transaction)
+have no figures; `spec_race_fallback_n` counts them.
+
+## coldmiss (detail)
+
+Behind `--log-detail` (redesign-r2-io.md §1.7.3). The cold reads that
+reached mdbx during the block, by table: `accounts`, `storage`, `code`
+and `nodes`. Every DbHostBackend of the block -- the workers', the
+re-speculation's, the serial pass's, the fold workers' -- brackets each
+database call with two clock reads (vDSO, and `us` is the call alone:
+the bracket closes before the meter's own work) and takes one
+`getrusage(RUSAGE_THREAD)` after it, against the reading thread's
+previous sample, which the backend caches between reads; all of the
+thread's database reads are metered, so the faults between two samples
+are the read in between. A fault between two metered reads -- a flat
+cache fill, say -- is the following read's, and without swap nothing
+else on the thread faults, so the buckets are exact; the meter's own
+measured cost sits beside the histogram and is subtracted wherever a
+wait is reported, never inside one. The backends join their four
+histograms into the block's totals when their threads are done with
+them.
+
+| member | meaning |
+|---|---|
+| `n` | reads that reached mdbx for that table, all threads |
+| `us` | what they waited, in microseconds -- the mean is `us`/`n`: the drive's latency under the node's real queue depth (the flat `db_*` members cover the hits too; this is the misses alone) |
+| `h` | `[h0,h1,h2,h3]`: reads that took 0, 1, 2, 3-or-more major faults of the reading thread. A 0 is a read that waited without faulting (the page was mapped already, or another thread's read brought it in); 1 is one page; 2-3+ are the leaf plus interior pages, or the storage table's main-tree leaf |
+
+Zero with the flag off: nothing is sampled around any read.
+
+## refault (detail)
+
+Behind `--log-detail` (redesign-r2-io.md §1.7.4). The container's own
+cgroup counters, read once after the reply (the engine API reads
+`/sys/fs/cgroup/<proc/self/cgroup's path>/memory.stat` and `io.pressure`)
+and emitted as the deltas against the previous block's reading. This is
+the eviction and pressure the node's own page-cache use puts on it -- the
+meter the `io_stall` 0/1 classifiers stood in for.
+
+The window is the previous *reading*, not the previous block: the reading
+is taken on the newPayload path only, so executions that reach the store
+between two flagged blocks -- a side or catch-up apply, a payload the CL
+re-sent -- fall inside the next delta, and a line's delta can cover more
+than one applied block. (A read failure leaves the previous reading
+standing, so the next valid delta spans the gap too.) Fine for a
+head-following run; do not sum these per block.
+
+| member | meaning |
+|---|---|
+| `workingset_refault_file` | pages read back that this cgroup had had evicted (the share of the block's reads that were its own cache's doing) |
+| `pgsteal` | pages reclaimed from this cgroup (0 while its `memory.max` is not reached) |
+| `file` | the change in the cgroup's file cache, in pages (signed: a block that writes more than it reads shrinks it) |
+| `pgmajfault` | the cgroup's major faults over the block (all threads', `majflt.total` included) |
+| `io_some_us` | the `some` stall microseconds of `io.pressure` over the block |
+
+Nothing when a file cannot be read (no cgroup, no `io.pressure` leaves
+`io_some_us` 0), and nothing on the first block: no previous reading to
+delta against.

@@ -95,6 +95,18 @@ struct TxCapture {
     //! Balances the code only compared against a threshold (value-carrying
     //! calls, CREATE endowments): re-checked, not required equal.
     std::vector<evmone::state::BalanceThreshold> balance_thresholds;
+    //! --log-detail (redesign-r2-io.md §1.7.2): what the worker's run of this
+    //! transaction cost the thread and the database. The worker writes it after the
+    //! run, before publish(i) makes it visible; the serial pass reads it at a race
+    //! wait. Nothing fills or reads it with the flag off.
+    struct Meas {
+        uint64_t wall_ns{0};
+        uint64_t cpu_ns{0};
+        uint32_t majflt{0};  //!< the run's thread's own
+        uint32_t db_n{0};    //!< reads that reached mdbx (accounts + slots + codes)
+        uint32_t db_us{0};   //!< what those reads waited, in microseconds
+    };
+    Meas meas{};
 
     void clear() {
         accounts.clear();
@@ -106,6 +118,7 @@ struct TxCapture {
         balance_reads.clear();
         nonce_reads.clear();
         balance_thresholds.clear();
+        meas = {};
     }
 };
 
@@ -461,7 +474,10 @@ class ReuseTable {
         if (s == kPublished) return &caps_[i];
         if (race_reexec_max_gas != 0 && s == kRunning) {
             s = wait_running_counted(i);
-            if (s == kPublished) return &caps_[i];
+            if (s == kPublished) {
+                note_race_tx(i, caps_[i]);
+                return &caps_[i];
+            }
             ++race_fallbacks;
             return nullptr;
         }
@@ -481,7 +497,10 @@ class ReuseTable {
             race_waited_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count());
             if (s == kRunning) s = wait_running_counted(i);  // a worker took it under the wait: it is being made now
-            if (s == kPublished) return &caps_[i];
+            if (s == kPublished) {
+                note_race_tx(i, caps_[i]);
+                return &caps_[i];
+            }
             ++race_fallbacks;
             return nullptr;
         }
@@ -500,6 +519,7 @@ class ReuseTable {
             race_waited_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count());
         }
+        if (s == kPublished) note_race_tx(i, caps_[i]);
         return s == kPublished ? &caps_[i] : nullptr;
     }
 
@@ -848,6 +868,42 @@ class ReuseTable {
     uint64_t race_queued_waits{0};   //!< ...waiting for a worker to take a queued one too heavy to execute at once
     uint64_t race_fallbacks{0};      //!< waits that ended with no capture: the pass executed the transaction
     uint64_t race_run_caps{0};       //!< waits the safety cap ended: a mark that outlived its worker (a bug)
+    //! --log-detail (redesign-r2-io.md §1.7.2): what each waited-for capture's own run cost,
+    //! summed (and the wall and the database wait maxed) over the block's race waits. The
+    //! pass writes it, transaction by transaction, out of the capture's Meas; plain members:
+    //! one thread (the serial pass) writes and reads them. Zero with the flag off.
+    struct RaceTx {
+        uint32_t n{0};        //!< waits that ended with a capture (and so with figures to read)
+        uint32_t stamped{0};  //!< of them, the ones the transaction pool had stamped
+        uint64_t wall_us{0}, wall_max_us{0};
+        uint64_t cpu_us{0};
+        uint64_t majflt{0};  //!< sum of the runs' own faults
+        uint64_t db_n{0};    //!< sum of the runs' reads that reached mdbx
+        uint64_t db_us{0}, db_us_max{0};
+    };
+    RaceTx race_tx;
+    //! --log-detail: on when the block's pipeline runs with the flag; the only gate on
+    //! note_race_tx's work.
+    bool meas{false};
+    //! The pool-stamped marks of this block's transactions (index by transaction), or null:
+    //! whether the pool had recovered the sender the pass waits for. Set by the pipeline.
+    const std::vector<uint8_t>* pool_stamped{nullptr};
+
+    //! Serial side, at a race wait that got its capture: read what the worker's run of it
+    //! cost (TxCapture::Meas) into race_tx. Nothing with --log-detail off.
+    void note_race_tx(size_t i, const TxCapture& cap) noexcept {
+        if (!meas) return;
+        ++race_tx.n;
+        if (pool_stamped != nullptr && i < pool_stamped->size() && (*pool_stamped)[i] != 0) ++race_tx.stamped;
+        const auto& m = cap.meas;
+        race_tx.wall_us += m.wall_ns / 1000;
+        race_tx.wall_max_us = std::max(race_tx.wall_max_us, m.wall_ns / 1000);
+        race_tx.cpu_us += m.cpu_ns / 1000;
+        race_tx.majflt += m.majflt;
+        race_tx.db_n += m.db_n;
+        race_tx.db_us += m.db_us;
+        race_tx.db_us_max = std::max(race_tx.db_us_max, static_cast<uint64_t>(m.db_us));
+    }
 
     //! With the race (--spec-race): the barrier releases at its cap and the serial side finds its captures
     //! with capture_for_serial, which waits for one a worker is making and takes none nobody has begun. The worker

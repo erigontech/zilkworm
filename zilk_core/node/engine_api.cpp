@@ -585,6 +585,75 @@ std::string io_stall_json(const BlockPipeline::Outcome& out) {
     return j;
 }
 
+std::string tclass_json(const BlockPipeline::Outcome& out) {
+    // --log-detail (redesign-r2-io.md §1.7.1): each thread class's own major page faults
+    // and its off-CPU time (wall minus CLOCK_THREAD_CPUTIME_ID), per block, one sample
+    // pair per task boundary, summed into per-class atomics. The classes: the executing
+    // workers' first run ("spec"), the re-speculation ("respec"), the race (worker runs
+    // begun beside the serial pass), the warming, the fold's workers, and the engine
+    // thread -- its faults are majflt.engine (above), its off-CPU here. "_mf" counts
+    // faults, "_off" is microseconds. Glossary: docs/host-exec/valid-line.md.
+    std::string j = ",\"tclass\":{\"spec_mf\":" + std::to_string(out.attrib.spec_mf) +
+                    ",\"spec_off\":" + std::to_string(out.attrib.spec_off_us) +
+                    ",\"respec_mf\":" + std::to_string(out.attrib.respec_mf) +
+                    ",\"respec_off\":" + std::to_string(out.attrib.respec_off_us) +
+                    ",\"race_mf\":" + std::to_string(out.attrib.race_mf) +
+                    ",\"race_off\":" + std::to_string(out.attrib.race_off_us) +
+                    ",\"warm_mf\":" + std::to_string(out.attrib.warm_mf) +
+                    ",\"warm_off\":" + std::to_string(out.attrib.warm_off_us) +
+                    ",\"fold_mf\":" + std::to_string(out.attrib.fold_mf) +
+                    ",\"fold_off\":" + std::to_string(out.attrib.fold_off_us) +
+                    ",\"engine_off\":" + std::to_string(out.attrib.engine_off_us) + "}";
+    return j;
+}
+
+std::string race_tx_json(const BlockPipeline::Outcome& out) {
+    // --log-detail (redesign-r2-io.md §1.7.2): what each awaited capture's own run cost,
+    // summed over the block's race waits (the wall and the database wait also maxed):
+    // the transaction the serial pass waited for, its wall, its thread CPU, its own
+    // major faults, the reads that reached mdbx for it and what they waited, and whether
+    // the pool had stamped it. Glossary: docs/host-exec/valid-line.md.
+    const auto& r = out.race_tx;
+    std::string j = ",\"race_tx_n\":" + std::to_string(r.n) +
+                    ",\"race_tx_stamped\":" + std::to_string(r.stamped) +
+                    ",\"race_tx_wall_us\":" + std::to_string(r.wall_us) +
+                    ",\"race_tx_wall_max_us\":" + std::to_string(r.wall_max_us) +
+                    ",\"race_tx_cpu_us\":" + std::to_string(r.cpu_us) +
+                    ",\"race_tx_majflt\":" + std::to_string(r.majflt) +
+                    ",\"race_tx_db_n\":" + std::to_string(r.db_n) +
+                    ",\"race_tx_db_us\":" + std::to_string(r.db_us) +
+                    ",\"race_tx_db_us_max\":" + std::to_string(r.db_us_max);
+    return j;
+}
+
+std::string coldmiss_json(const BlockPipeline::Outcome& out) {
+    // --log-detail (redesign-r2-io.md §1.7.3): the cold reads that reached mdbx, by table:
+    // how many, what they waited ("us"), and "h", the histogram of the major faults one
+    // read took (0, 1, 2, 3 or more) -- the drive's latency under the node's real queue
+    // depth, and which tables fault. Glossary: docs/host-exec/valid-line.md.
+    auto table = [](const BlockPipeline::Outcome::ColdMiss& t) {
+        return "{\"n\":" + std::to_string(t.n) + ",\"us\":" + std::to_string(t.ns_us) +
+               ",\"h\":[" + std::to_string(t.h0) + "," + std::to_string(t.h1) + "," +
+               std::to_string(t.h2) + "," + std::to_string(t.h3) + "]}";
+    };
+    return ",\"coldmiss\":{\"acc\":" + table(out.coldmiss.acc) + ",\"slot\":" + table(out.coldmiss.slot) +
+           ",\"code\":" + table(out.coldmiss.code) + ",\"node\":" + table(out.coldmiss.node) + "}";
+}
+
+std::string refault_json(const BlockPipeline::Outcome& out) {
+    // --log-detail (redesign-r2-io.md §1.7.4): the container's own cgroup deltas over
+    // this block: working-set refaults, pages reclaimed from the cgroup, the change in
+    // its file cache, its major faults, and the io.pressure "some" stall microseconds.
+    // This replaces the io_stall 0/1 classifiers with a real meter. Glossary:
+    // docs/host-exec/valid-line.md.
+    const auto& r = out.refault;
+    return ",\"refault\":{\"workingset_refault_file\":" + std::to_string(r.workingset_refault_file) +
+           ",\"pgsteal\":" + std::to_string(r.pgsteal) +
+           ",\"file\":" + std::to_string(r.file) +
+           ",\"pgmajfault\":" + std::to_string(r.pgmajfault) +
+           ",\"io_some_us\":" + std::to_string(r.io_some_us) + "}";
+}
+
 namespace {
 
     //! The RLP length of the full block -- header, transactions, ommers,
@@ -1169,13 +1238,15 @@ void EngineApi::keep_canonical_nolock(uint64_t target, std::vector<BlockPtr>* pi
 
 BlockPipeline::Outcome EngineApi::execute_side_nolock(Block&& blk) {
     std::vector<evmc::bytes32> included;
+    std::vector<uint8_t> stamped;  // --log-detail (§1.7.2): the pool-stamped marks, by transaction
     if (pool_ != nullptr) {
         // The senders it has recovered, and what it holds of the block's transactions. What it pre-executed (`warmed`) was
         // run on another head than this block's parent: not for this block.
         std::vector<evmc::bytes32> warmed;
-        pool_->stamp_block(blk, pipe_.head().number, &warmed, &included);
+        pool_->stamp_block(blk, pipe_.head().number, &warmed, &included,
+                           pipe_.config().log_detail ? &stamped : nullptr);
     }
-    auto out = pipe_.execute(std::move(blk));
+    auto out = pipe_.execute(std::move(blk), nullptr, false, pipe_.config().log_detail ? &stamped : nullptr);
     note_reads(out);
     if (out.status == BlockPipeline::Outcome::Status::kValid && pool_ != nullptr) pool_->forget_included(included);
     return out;
@@ -1994,22 +2065,31 @@ std::string EngineApi::handle(std::string_view body) {
             // must not take valid pending transactions with it. The head is
             // re-read: a shallow reorg above may just have moved it.
             std::vector<evmc::bytes32> pool_included;
+            std::vector<uint8_t> pool_stamped;  // --log-detail (§1.7.2): the pool-stamped marks, by transaction
             if (pool_ != nullptr) {
                 std::vector<evmc::bytes32> warmed;
+                const bool detail = pipe_.config().log_detail;
                 if (front.active()) {
                     // The pass hashed every transaction; the stamp is a lookup
                     // by hash. It does not set senders: the pass recovered
                     // them (the pool's value for a hash it holds is the same
                     // recovery), and a transaction has exactly one writer.
                     front.wait_hashes();
-                    pool_hits = pool_->stamp_hashes(front.hashes(), pipe_.head().number, &warmed, &pool_included);
+                    pool_hits = pool_->stamp_hashes(front.hashes(), pipe_.head().number, &warmed, &pool_included,
+                                                    detail ? &pool_stamped : nullptr);
                 } else {
-                    pool_hits = pool_->stamp_block(*blk, pipe_.head().number, &warmed, &pool_included);
+                    pool_hits = pool_->stamp_block(*blk, pipe_.head().number, &warmed, &pool_included,
+                                                   detail ? &pool_stamped : nullptr);
                 }
                 pool_warmed = warmed.size();
                 pipe_.skip_prewarm(std::move(warmed));
             }
-            auto out = pipe_.execute(std::move(*blk), front.active() ? &front : nullptr, pipe_.batch_never_commit());
+            auto out = pipe_.execute(std::move(*blk), front.active() ? &front : nullptr, pipe_.batch_never_commit(),
+                                     pipe_.config().log_detail ? &pool_stamped : nullptr);
+            // --log-detail (§1.7.4): the container's own cgroup counters, read after the
+            // block's work (the reply prints them): the deltas over this block. Nothing is
+            // read with the flag off.
+            if (pipe_.config().log_detail) out.refault = pipe_.take_refault();
             note_reads(out);
             switch (out.status) {
                 case BlockPipeline::Outcome::Status::kValid: {
@@ -2114,6 +2194,16 @@ std::string EngineApi::handle(std::string_view body) {
                                 // coalesce: the write-coalescing meter's latest reading (glossary: docs/host-exec/valid-line.md).
                                 (detail && out.coalesce.valid ? ",\"coalesce\":" + out.coalesce.json()
                                                               : std::string{}) +
+                                // --log-detail's attribution, before "us" so that "us" and "majflt"
+                                // stay the line's last two members: "tclass" the thread classes' own
+                                // faults and off-CPU time, "race_tx_*" what each awaited capture's
+                                // own run cost, "coldmiss" the cold reads that reached mdbx by
+                                // table, "refault" the container's own cgroup deltas over the
+                                // block (glossary: docs/host-exec/valid-line.md).
+                                (detail ? tclass_json(out) : std::string{}) +
+                                (detail ? race_tx_json(out) : std::string{}) +
+                                (detail ? coldmiss_json(out) : std::string{}) +
+                                (detail && out.refault.valid ? refault_json(out) : std::string{}) +
                                 // "us" and "majflt" come last, so that nothing before them moves. "us":
                                 // the pipeline's stretches in microseconds (pipeline = their sum + untimed);
                                 // "parts" splits sync, setup, prewarm, exec, prefetch, witness and tail, and

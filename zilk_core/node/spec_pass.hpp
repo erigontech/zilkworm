@@ -31,6 +31,7 @@
 #include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/execution/processor.hpp>  // ExecutionProcessor, Receipt
 #include <zilk_core/core/execution/respec.hpp>  // RespecRun
+#include <zilk_core/core/execution/task_meter.hpp>  // ClassMeter, TaskMeter (--log-detail §1.7.1)
 #include <zilk_core/core/execution/tx_capture.hpp>  // ReuseTable
 #include <zilk_core/core/protocol/param.hpp>  // kElasticityMultiplier, kMaxGasLimit
 #include <zilk_core/core/protocol/rule_set.hpp>  // rule_set_factory
@@ -257,6 +258,21 @@ struct SpecPass {
     //! the drive at most, so this is the queue depth the warming added.
     std::atomic<unsigned> warm_inflight{0}, warm_peak{0};
     std::atomic<bool> respec_cancel{false};
+    //! --log-detail (redesign-r2-io.md §1.7.1): the pass's thread classes' own faults
+    //! and off-CPU time, per block. The workers' transaction runs go to spec (begun
+    //! before the serial pass started) or race (begun after), the warming chunks to
+    //! warm, the re-speculation's capture runs to respec -- one sample pair per task,
+    //! fetch_add'ed relaxed and read after the class's threads are joined. All zero
+    //! with the flag off.
+    ClassMeter k_spec, k_race, k_respec, k_warm;
+    //! --log-detail (§1.7.3): the block's cold-read histogram (misses that reached
+    //! mdbx, by table), summed here from the workers', the re-speculation's, the
+    //! serial backend's and the fold backends' own histograms. Zero with the flag off.
+    MissHistTotals hist;
+    //! Set when the barrier has released the serial pass: a worker transaction begun
+    //! after it is a race execution (the pass runs beside the workers). Relaxed: the
+    //! classification of one task tolerates a late store.
+    std::atomic<bool> pass_started{false};
     //! The re-speculation's plan made early (--respec-early): the run it is being made on, and whether the
     //! second round's threads are up already, or the early plan stood down. All of it stays null while the
     //! plan is made the way it always ran, after the barrier.

@@ -20,11 +20,47 @@
 #include <optional>
 #include <vector>
 #include <zilk_core/core/state_zz/host_backend.hpp>
+#include <zilk_core/core/execution/task_meter.hpp>  // steady_wall_ns, thread_major_faults (--log-detail §1.7.3)
 #include <zilk_core/print.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/trie_reader.hpp>
 
 namespace zilkworm::host {
+
+//! --log-detail (redesign-r2-io.md §1.7.3): one backend's cold reads that reached
+//! mdbx, by table: how many, what they waited, and the histogram of the major
+//! faults one read took (0 = the pages were there after all, 1, 2, 3 or more).
+//! One fault sample per read, on the reading thread; plain members, one backend
+//! belongs to one thread.
+struct MissHist {
+    uint64_t n{0};
+    uint64_t ns{0};      //!< the reads' wall: the brackets around the database calls, the meter's own cost outside them
+    uint64_t own_ns{0};  //!< the meter's own measured cost: the wall around each read's fault sample
+    uint32_t h[4]{0, 0, 0, 0};
+    void add(uint64_t a_wall, uint64_t b_wall, uint64_t own, uint64_t mf) noexcept {
+        ++n;
+        ns += b_wall >= a_wall ? b_wall - a_wall : 0;
+        own_ns += own;
+        ++h[mf > 3 ? 3 : static_cast<size_t>(mf)];
+    }
+};
+
+//! One block's sums of its backends' MissHist, by table: relaxed atomics, only
+//! sums are read, and only after every thread that held a backend has been joined.
+struct MissHistTotals {
+    struct Table {
+        std::atomic<uint64_t> n{0}, ns{0}, h0{0}, h1{0}, h2{0}, h3{0};
+        void add(const MissHist& m) noexcept {
+            n.fetch_add(m.n, std::memory_order_relaxed);
+            ns.fetch_add(m.ns, std::memory_order_relaxed);
+            h0.fetch_add(m.h[0], std::memory_order_relaxed);
+            h1.fetch_add(m.h[1], std::memory_order_relaxed);
+            h2.fetch_add(m.h[2], std::memory_order_relaxed);
+            h3.fetch_add(m.h[3], std::memory_order_relaxed);
+        }
+    };
+    Table acc, slot, code, node;
+};
 
 //! Binds a HostDb and one read transaction for the duration of a block.
 //!
@@ -89,11 +125,16 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             case FlatCache::Hit::kAbsent:
                 ++reads_.account_hits;
                 break;
-            case FlatCache::Hit::kMiss:
+            case FlatCache::Hit::kMiss: {
+                // --log-detail (§1.7.3): the cold read, timed and fault-counted; the cache's
+                // fill after it is not the drive's wait.
+                MissMeter m{miss_meter_(miss_acc_), &mf_last_};
                 row = db_.get_account(txn_, addr);
+                m.end();
                 flat_.fill_account(addr, row);
                 ++reads_.accounts;
                 break;
+            }
         }
         if (verify_trie_) verify_against_trie_(addr, row);
         reads_.account_ns += static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
@@ -133,11 +174,14 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             case FlatCache::Hit::kAbsent:
                 ++reads_.slot_hits;
                 break;
-            case FlatCache::Hit::kMiss:
+            case FlatCache::Hit::kMiss: {
+                MissMeter m{miss_meter_(miss_slot_), &mf_last_};
                 v = db_.get_storage(txn_, addr, key);
+                m.end();
                 flat_.fill_storage(addr, key, v);
                 ++reads_.slots;
                 break;
+            }
         }
         reads_.slot_ns += static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
         if (!v) {
@@ -164,7 +208,9 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             }
         }
         if (out.empty()) {
+            MissMeter m{miss_meter_(miss_code_), &mf_last_};
             const auto c = db_.get_code(txn_, code_hash);
+            m.end();
             ++reads_.codes;
             if (c) {
                 flat_.fill_code(code_hash, *c);
@@ -176,6 +222,11 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     }
 
     std::optional<ByteView> get_node(const evmc::bytes32& h) const noexcept override {
+        // --catchup-commit-batch: the catch-up overlay answers before mdbx (HostDb::get_node),
+        // and what it answers is not a cold read. One extra lookup per node read on a batch
+        // block, none otherwise (the transaction holds no overlay).
+        if (const auto* o = txn_.overlay(); o != nullptr && o->node(h) != nullptr) return db_.get_node(txn_, h);
+        MissMeter m{miss_meter_(miss_node_), &mf_last_};
         return db_.get_node(txn_, h);
     }
 
@@ -188,8 +239,13 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             }
             ++cache_misses_;
         }
+        // The overlay's covered paths are not cold reads either (batch blocks only).
+        if (const auto* o = txn_.overlay(); o != nullptr && o->node_at(owner, path).rlp != nullptr)
+            return db_.get_node_at(txn_, owner, path);
         HostDb::set_read_site(HostDb::kSiteBackend);
+        MissMeter m{miss_meter_(miss_node_), &mf_last_};
         auto r = db_.get_node_at(txn_, owner, path);
+        m.end();
         HostDb::set_read_site(HostDb::kSiteOther);
         return r;
     }
@@ -199,7 +255,100 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     size_t node_cache_hits() const noexcept { return cache_hits_; }
     size_t node_cache_misses() const noexcept { return cache_misses_; }
 
+    //! --log-detail (§1.7.3): on, every read that reaches mdbx is timed and
+    //! fault-counted on the reading thread (miss_hist); off, nothing is sampled.
+    void set_detail(bool on) noexcept { detail_ = on; }
+    bool detail() const noexcept { return detail_; }
+    //! The block's totals take this backend's four histograms, each into its table
+    //! (relaxed adds). The owner calls it once, when its threads are done with the backend.
+    void join_miss_hist(MissHistTotals& t) const noexcept {
+        t.acc.add(miss_acc_);
+        t.slot.add(miss_slot_);
+        t.code.add(miss_code_);
+        t.node.add(miss_node_);
+    }
+
+    //! --log-detail (§1.7.3): the meter's own measured cost, per table -- the wall around
+    //! each read's fault sample, which the ReadStats windows of this backend contain.
+    //! Whoever reports those windows' waits subtracts it, so no reported wait carries the
+    //! meter. Zero with the flag off (nothing was sampled); plain members, the owner's
+    //! thread only.
+    struct MissOwn {
+        uint64_t acc{0}, slot{0}, code{0}, node{0};
+    };
+    MissOwn miss_own_ns() const noexcept {
+        return {miss_acc_.own_ns, miss_slot_.own_ns, miss_code_.own_ns, miss_node_.own_ns};
+    }
+
+    //! --log-detail (§1.7.2): the cold-read sums as the meter's own brackets hold them
+    //! (accounts, slots, codes), for the awaited capture: `n` and `ns` are exactly what
+    //! the run's reads counted and waited, with no meter inside -- the ReadStats windows
+    //! cover the meter too -- and `own_ns` (all four tables) is the meter's own measured
+    //! cost inside the run, for whoever reports the run's wall and CPU. The worker's
+    //! backend is one thread's, so the deltas taken around a run are that run's.
+    struct MissRun {
+        uint64_t ns{0};
+        uint64_t own_ns{0};
+        size_t n{0};
+    };
+    MissRun miss_run() const noexcept {
+        return {miss_acc_.ns + miss_slot_.ns + miss_code_.ns,
+                miss_acc_.own_ns + miss_slot_.own_ns + miss_code_.own_ns + miss_node_.own_ns,
+                miss_acc_.n + miss_slot_.n + miss_code_.n};
+    }
+
   private:
+    //! The reading thread's majflt as of the last metered sample on it: one backend is
+    //! one thread's, and all of the thread's database reads are metered, so the faults
+    //! between two samples are the read in between. Shared by all four tables (a fault
+    //! is counted once, wherever the read went); faults between two metered reads -- a
+    //! fill, say -- are the following read's. No swap on the rigs: nothing else faults.
+    struct MfCache {
+        uint64_t last{0};
+        bool seeded{false};
+    };
+    mutable MfCache mf_last_;
+    //! --log-detail: one cold read that reached mdbx, timed and fault-counted on this
+    //! thread into its table's histogram. A null hist (the flag off) samples nothing.
+    //!
+    //! The meter's own cost is one fault sample per read, not one pair: the reading
+    //! thread's majflt is cached between reads (the backend's MfCache, above -- the
+    //! backend is one thread's), so the sample is taken once, after the read, and the
+    //! faults since the previous sample are this read's. The bracket around the read
+    //! is two clock reads (cheap, vDSO), and it closes before the fault sample is
+    //! taken, so `ns` carries no meter; the wall around the sample itself is measured
+    //! too (own, above), so whoever reports a run's wall can leave the meter out.
+    struct MissMeter {
+        MissHist* h;
+        MfCache* mf;
+        uint64_t a_wall;
+        explicit MissMeter(MissHist* h_, MfCache* mf_) noexcept : h(h_), mf(mf_), a_wall(0) {
+            if (h == nullptr) return;
+            if (!mf->seeded) {  // this read's fault window opens here, before the read
+                mf->last = thread_major_faults();
+                mf->seeded = true;
+            }
+            a_wall = steady_wall_ns();
+        }
+        //! Ends the meter before the callee's own follow-up (the flat cache's fill), which
+        //! is not the drive's wait. The destructor is for the throw paths.
+        void end() noexcept {
+            if (h == nullptr) return;
+            const uint64_t b_wall = steady_wall_ns();       // the read's bracket closes here: ns is the call alone
+            const uint64_t mf_now = thread_major_faults();  // the meter's one expensive read, after the bracket
+            if (meter_slow_hook_for_test != nullptr) meter_slow_hook_for_test();
+            const uint64_t c_wall = steady_wall_ns();       // the wall from b to c is the meter's own cost
+            h->add(a_wall, b_wall, c_wall >= b_wall ? c_wall - b_wall : 0,
+                   mf_now >= mf->last ? mf_now - mf->last : 0);
+            mf->last = mf_now;
+            h = nullptr;
+        }
+        ~MissMeter() { end(); }
+        MissMeter(const MissMeter&) = delete;
+        MissMeter& operator=(const MissMeter&) = delete;
+    };
+    MissHist* miss_meter_(MissHist& m) const noexcept { return detail_ ? &m : nullptr; }
+
     void verify_against_trie_(const evmc::address& addr,
                               const std::optional<AccountRow>& row) const noexcept {
         if (!root_loaded_) {
@@ -265,6 +414,10 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     mutable evmc::bytes32 root_{};
     mutable bool root_loaded_{false};
     mutable TrieAgreement agree_{};
+    //! --log-detail (§1.7.3): the cold reads this backend made, by table; all zero
+    //! (and never written) with the flag off.
+    bool detail_{false};
+    mutable MissHist miss_acc_, miss_slot_, miss_code_, miss_node_;
 };
 
 }  // namespace zilkworm::host

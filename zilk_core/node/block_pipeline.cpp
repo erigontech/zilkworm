@@ -29,6 +29,7 @@
 #include <zilk_core/core/execution/defer.hpp>
 #include <zilk_core/core/execution/processor.hpp>
 #include <zilk_core/core/execution/respec.hpp>
+#include <zilk_core/core/execution/task_meter.hpp>  // steady_wall_ns, thread_cpu_ns, ClassMeter (--log-detail §1.7.1)
 #include <zilk_core/core/execution/tx_capture.hpp>
 #include <zilk_core/core/protocol/blockchain.hpp>
 #include <zilk_core/core/protocol/param.hpp>
@@ -658,7 +659,8 @@ void BlockPipeline::front_run_(FrontPass::State& st) {
     st.flag(st.done);
 }
 
-BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, bool catchup) {
+BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, bool catchup,
+                                              const std::vector<uint8_t>* pool_stamped) {
     Outcome out{};
     if (reaper_) out.us.reap = reaper_->last_us();
     // Whether this block joins the batched catch-up's overlay instead of the
@@ -708,6 +710,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     FaultProbe faults;
     const uint64_t mf_start = faults.sample();
     const uint64_t mf_thread_start = major_faults(false);
+    // --log-detail (§1.7.1): the engine thread's own CPU and the wall, here at execute()'s
+    // start; TotalUs's destructor closes the engine class's off-CPU time from them. The
+    // only consumer is meas-gated, so off the flag these are two clock reads nobody reads:
+    // gated like everything else of the attribution.
+    const uint64_t eng_wall0 = cfg_.log_detail ? steady_wall_ns() : 0;
+    const uint64_t eng_cpu0 = cfg_.log_detail ? thread_cpu_ns() : 0;
     // Set just before the success return: what runs after it is the destructors of
     // everything this block held, and TotalUs times them (Micros::teardown).
     clock::time_point t_leave{};
@@ -830,6 +838,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         FaultProbe& faults;
         uint64_t faults0, thread_faults0;
         const bool& faults_closed;  //!< the success path has written the fault totals already
+        //! --log-detail (§1.7.1): the engine class's entry samples and whether to meter at all.
+        bool meas;
+        uint64_t eng_wall0, eng_cpu0;
         ~TotalUs() {
             const auto t1 = clock::now();
             o.us.pipeline = static_cast<uint32_t>(
@@ -845,9 +856,20 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 o.majflt.total = faults_between(faults0, faults.sample());
                 o.majflt.engine = faults_between(thread_faults0, major_faults(false));
             }
+            // The engine class's off-CPU time: this thread's own wall minus its own CPU
+            // over all of execute() (its faults are majflt.engine, closed above -- the
+            // totals here cover a re-run too, as those do). Off-CPU is clipped.
+            if (meas) {
+                const uint64_t wall1 = steady_wall_ns(), cpu1 = thread_cpu_ns();
+                const uint64_t wall = wall1 >= eng_wall0 ? wall1 - eng_wall0 : 0;
+                const uint64_t cpu = cpu1 >= eng_cpu0 ? cpu1 - eng_cpu0 : 0;
+                o.attrib.engine_off_us = static_cast<uint32_t>(
+                    std::min<uint64_t>(wall >= cpu ? (wall - cpu) / 1000 : 0, UINT32_MAX));
+            }
             o.us.probe = faults.spent_us();
         }
-    } total_us{out, t_sync, t_leave, faults, mf_start, mf_thread_start, faults_closed};
+    } total_us{out, t_sync, t_leave, faults, mf_start, mf_thread_start, faults_closed, cfg_.log_detail, eng_wall0,
+               eng_cpu0};
 
     // Step 1. The Engine API contract, not an optimisation: a payload whose
     // parent we do not have is SYNCING, which is exactly what a consensus
@@ -902,6 +924,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // Every value the recorder sees is as of the parent block.
         auto& backend = held->backend.emplace(db_, *w, cfg_.verify_account_trie);
         backend.set_flat_cache(flat_reader);
+        // --log-detail (§1.7.3): the serial backend's cold reads join the block's histogram
+        // when the exec stretch closes (below, at the read counts).
+        backend.set_detail(cfg_.log_detail);
 
         auto& empty_blob = held->empty_blob;
         empty_blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
@@ -1139,6 +1164,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         if (cfg_.reuse_mode != 0 && !no_reuse_once_ && speculate && reuse_fork_ok) {
             reuse_table.emplace(block.transactions.size(), cfg_.reuse_mode == 2 ? silkworm::ReuseTable::Mode::kApply
                                                                                 : silkworm::ReuseTable::Mode::kShadow);
+            // --log-detail (§1.7.2): the awaited-capture figures, and which transactions the
+            // pool had stamped (the engine API's marks for this block; null elsewhere).
+            reuse_table->meas = cfg_.log_detail;
+            reuse_table->pool_stamped = pool_stamped;
         }
         auto& warm_queue = held->warm_queue;  // engaged when the warming is shared (SpecPass::launch)
         auto& spec_chains = held->spec_chains;
@@ -1233,6 +1262,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         if (reuse_table) {
             const auto& rs = reuse_table->stats;
             out.reuse_used = true;
+            // The re-speculation's class is complete here: its threads were joined above
+            // (§1.7.1). Nothing copied with --log-detail off.
+            if (cfg_.log_detail) {
+                out.attrib.respec_mf =
+                    static_cast<uint32_t>(std::min<uint64_t>(sp.k_respec.mf.load(std::memory_order_relaxed), UINT32_MAX));
+                out.attrib.respec_off_us = static_cast<uint32_t>(
+                    std::min<uint64_t>(sp.k_respec.off_ns.load(std::memory_order_relaxed) / 1000, UINT32_MAX));
+            }
             out.reuse_ready = rs.ready;
             out.reuse_valid = rs.valid;
             out.reuse_conflict = rs.conflict;
@@ -1255,6 +1292,26 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_fallbacks, UINT32_MAX));
             out.us.spec_race_run_caps =
                 static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_run_caps, UINT32_MAX));
+            // --log-detail (§1.7.2): what each waited-for capture's own run cost, over the
+            // block's race waits. Nothing read at the waits with the flag off.
+            if (cfg_.log_detail) {
+                out.race_tx.n = reuse_table->race_tx.n;
+                out.race_tx.stamped = reuse_table->race_tx.stamped;
+                out.race_tx.wall_us =
+                    static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.wall_us, UINT32_MAX));
+                out.race_tx.wall_max_us =
+                    static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.wall_max_us, UINT32_MAX));
+                out.race_tx.cpu_us =
+                    static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.cpu_us, UINT32_MAX));
+                out.race_tx.majflt =
+                    static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.majflt, UINT32_MAX));
+                out.race_tx.db_n =
+                    static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.db_n, UINT32_MAX));
+                out.race_tx.db_us =
+                    static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.db_us, UINT32_MAX));
+                out.race_tx.db_us_max =
+                    static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.db_us_max, UINT32_MAX));
+            }
             out.reuse_first_mismatch = rs.first_mismatch;
             out.us.ser = serial_figures(reuse_table->ser);
             out.us.ser.mark_ns = serial_mark_ns_;
@@ -1443,9 +1500,20 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.flat_main_acc_hits = rs.account_hits;
             out.flat_main_slot_hits = rs.slot_hits;
             out.flat_main_code_hits = rs.code_hits;
-            out.us.db_account = static_cast<uint32_t>(rs.account_ns / 1000);
-            out.us.db_slot = static_cast<uint32_t>(rs.slot_ns / 1000);
-            out.us.db_code = static_cast<uint32_t>(rs.code_ns / 1000);
+            // --log-detail (§1.7.3): the ReadStats windows hold the read meter's own cost
+            // (the fault samples taken inside them); it leaves the waits it reports, which
+            // is a no-op with the flag off (nothing was sampled, own is zero).
+            const auto own = backend.miss_own_ns();
+            const uint64_t db_account_ns = rs.account_ns >= own.acc ? rs.account_ns - own.acc : 0;
+            const uint64_t db_slot_ns = rs.slot_ns >= own.slot ? rs.slot_ns - own.slot : 0;
+            const uint64_t db_code_ns = rs.code_ns >= own.code ? rs.code_ns - own.code : 0;
+            out.us.db_account = static_cast<uint32_t>(std::min<uint64_t>(db_account_ns / 1000, UINT32_MAX));
+            out.us.db_slot = static_cast<uint32_t>(std::min<uint64_t>(db_slot_ns / 1000, UINT32_MAX));
+            out.us.db_code = static_cast<uint32_t>(std::min<uint64_t>(db_code_ns / 1000, UINT32_MAX));
+            // --log-detail (§1.7.3): the serial backend's cold reads join the block's
+            // histogram here (the workers' have joined at the launcher's join, the folds'
+            // join below, after the check).
+            if (cfg_.log_detail) backend.join_miss_hist(sp.hist);
         }
 
         const evmc_revision rev =
@@ -1493,6 +1561,17 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         const auto t_pf = clock::now();
         out.majflt.serial = faults_between(mf_run, mf_pf);
         sp.join_launcher();
+        // The workers' classes are complete here: the launcher has joined them (§1.7.1).
+        // Relaxed loads of sums of relaxed adds; nothing copied with --log-detail off.
+        if (cfg_.log_detail) {
+            auto us32 = [](uint64_t ns) { return static_cast<uint32_t>(std::min<uint64_t>(ns / 1000, UINT32_MAX)); };
+            out.attrib.spec_mf = static_cast<uint32_t>(std::min<uint64_t>(sp.k_spec.mf.load(std::memory_order_relaxed), UINT32_MAX));
+            out.attrib.spec_off_us = us32(sp.k_spec.off_ns.load(std::memory_order_relaxed));
+            out.attrib.race_mf = static_cast<uint32_t>(std::min<uint64_t>(sp.k_race.mf.load(std::memory_order_relaxed), UINT32_MAX));
+            out.attrib.race_off_us = us32(sp.k_race.off_ns.load(std::memory_order_relaxed));
+            out.attrib.warm_mf = static_cast<uint32_t>(std::min<uint64_t>(sp.k_warm.mf.load(std::memory_order_relaxed), UINT32_MAX));
+            out.attrib.warm_off_us = us32(sp.k_warm.off_ns.load(std::memory_order_relaxed));
+        }
         out.prewarm_keys = spec_jobs.size();  // after the join: workers append under jobs_mu
         {
             // The speculative warming's figures. Each thread wrote its own slot and has been joined.
@@ -1692,6 +1771,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // (pool_fold.hpp). The re-run after a failed check folds one after another, whatever
         // the flag says.
         std::atomic<size_t> fold_cache_hits{0}, fold_cache_misses{0};
+        // --log-detail (§1.7.1): the fold's workers are a class of their own; the meter is
+        // summed by the tasks through folds_cfg.run and read after the check below. All
+        // zero with the flag off (the tasks' meter takes a null class).
+        ClassMeter k_fold;
         const unsigned fold_threads =
             no_reuse_once_ ? 0u : std::min(parallel_folds_setting().load(), pool_threads_->size());
         ::silkworm::cmd::state_transition::ParallelFolds folds_cfg;
@@ -1699,7 +1782,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         const bool acct_fold_on = cfg_.parallel_account_fold;
         if (fold_threads > 0) {
             folds_cfg = make_parallel_folds(*pool_threads_, db_, node_cache, recorder_, fold_threads,
-                                            fold_cache_hits, fold_cache_misses, batch_this);
+                                            fold_cache_hits, fold_cache_misses, batch_this,
+                                            cfg_.log_detail ? &k_fold : nullptr,
+                                            cfg_.log_detail ? &sp.hist : nullptr);
             folds_cfg.account_fold = acct_fold_on;
             folds_cfg.account_min_updates = cfg_.account_fold_min_updates;
             // --root-writes-only: the workers copy no nodes and the merge replays none;
@@ -1910,6 +1995,31 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
 
         out.us.root = us_since(t_root);
         out.majflt.fold = faults_between(mf_prefetch_end, faults.sample());
+        // The fold's class and the block's cold-read histogram, complete with the check
+        // (its tasks all joined inside it, §1.7.1/§1.7.3). Nothing copied with the flag off.
+        if (cfg_.log_detail) {
+            out.attrib.fold_mf =
+                static_cast<uint32_t>(std::min<uint64_t>(k_fold.mf.load(std::memory_order_relaxed), UINT32_MAX));
+            out.attrib.fold_off_us = static_cast<uint32_t>(
+                std::min<uint64_t>(k_fold.off_ns.load(std::memory_order_relaxed) / 1000, UINT32_MAX));
+            // The block's cold-read histogram is complete here: the last backends to join
+            // it were the fold workers', inside the check.
+            auto u32 = [](uint64_t v) { return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX)); };
+            auto fig = [&u32](const MissHistTotals::Table& t) {
+                BlockPipeline::Outcome::ColdMiss f;
+                f.n = u32(t.n.load(std::memory_order_relaxed));
+                f.ns_us = u32(t.ns.load(std::memory_order_relaxed) / 1000);
+                f.h0 = u32(t.h0.load(std::memory_order_relaxed));
+                f.h1 = u32(t.h1.load(std::memory_order_relaxed));
+                f.h2 = u32(t.h2.load(std::memory_order_relaxed));
+                f.h3 = u32(t.h3.load(std::memory_order_relaxed));
+                return f;
+            };
+            out.coldmiss.acc = fig(sp.hist.acc);
+            out.coldmiss.slot = fig(sp.hist.slot);
+            out.coldmiss.code = fig(sp.hist.code);
+            out.coldmiss.node = fig(sp.hist.node);
+        }
         // 0: off for this block; 1: the account fold ran on the workers; 2: on, and it ran here (a block too small, a
         // deleted account, a root that is not a branch, no --parallel-folds, or a part that failed); 3: on, and the root the
         // workers gave was not the block's own, so the serial fold ran: the split was wrong about a block that is valid,

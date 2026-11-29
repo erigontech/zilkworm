@@ -39,4 +39,16 @@ uint32_t faults_between(uint64_t from, uint64_t to) noexcept;
 //! the previous block's commit. Best effort: ignored where unsupported.
 void lower_io_priority() noexcept;
 
+//! --log-detail (redesign-r2-io.md §1.7.4): one reading of the process's own
+//! cgroup's memory.stat and io.pressure -- the eviction and pressure the node's
+//! own page-cache use puts on it. ok is false (and the fields meaningless) when
+//! the cgroup path cannot be made out or a file cannot be read.
+struct CgroupSample {
+    bool ok{false};
+    uint64_t workingset_refault_file{0}, pgsteal{0}, file{0}, pgmajfault{0};
+    uint64_t io_some_us{0};  //!< io.pressure's "some total=", the stall's running sum
+};
+
+CgroupSample read_cgroup_counters() noexcept;
+
 }  // namespace zilkworm::host

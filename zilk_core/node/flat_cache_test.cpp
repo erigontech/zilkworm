@@ -2598,7 +2598,9 @@ struct TxPair {
            uint8_t respec_rounds = 2, uint8_t witness_defer = 0,
            bool respec_early = false, uint32_t sweep_hold_us = 0, bool log_detail = true,
            const std::function<void(BlockPipeline::Config&)>& tune_cached = {})
-        : plain{"tx_plain", 0, with_pool, /*node_cache=*/false, /*serial_meter=*/false, 0, /*respec=*/false, 2, 0},
+        : plain{"tx_plain", 0, with_pool, /*node_cache=*/false, /*serial_meter=*/false, 0, /*respec=*/false, 2, 0,
+                 BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false,
+                 /*respec_early=*/false, /*sweep_hold_us=*/0, log_detail},
           cached{"tx_cached", flat_bytes, with_pool, /*node_cache=*/true, /*serial_meter=*/true, cached_fallback_every,
                  respec, reuse_mode, respec_delay_us, acct_fold, respec_rounds, witness_defer,
                  /*root_writes_only=*/false, respec_early, sweep_hold_us, log_detail, tune_cached} {
@@ -3467,6 +3469,316 @@ TEST_CASE("The VALID line's short shape (--log-detail off) keeps the headline fi
     CHECK(j["reuse"].contains("ready"));
     // The stretches that are there are numbers, as on the full line.
     for (const auto& k : us) CHECK(j["us"][k].is_number_unsigned());
+}
+
+TEST_CASE("The --log-detail attribution: tclass, the awaited capture, the cold reads, the cgroup",
+          "[node][pipeline][engine][meter]") {
+    // --log-detail on (the default): the line carries the four attribution members
+    // (redesign-r2-io.md §1.7.1-4) before "us", and none of them with the flag off. The
+    // classes run beside each other, so each class's own sums are bounded by the block's
+    // wall (a class's tasks are its threads' disjoint slices, and a thread's slice is
+    // inside the block); the small block's warm class can have more threads than work,
+    // so its bound takes the factor. The cold-read histogram's buckets are exact: every
+    // metered read took one fault count and one bucket.
+    TxPair pair{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true};
+    std::mt19937_64 rng{29};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});
+    pair.run({}, pair.chained_txs(rng, 9));  // warms the pipelines
+
+    const auto txs = pair.chained_txs(rng, 10);
+    const auto parent = pair.plain.header(pair.number);
+    const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));  // learns the root
+    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+    const silkworm::Block block = make_tx_block(parent, {}, txs, probe.state_root);
+    EngineApi api{*pair.cached.pipe, *pair.cached.db, pair.cached.chain};
+    std::string reply, log;
+    {
+        CoutCapture capture;
+        reply = api.handle(new_payload_request(block).dump());
+        log = capture.text();
+    }
+    INFO("reply " << reply << "\nlog " << log);
+    REQUIRE(nlohmann::json::parse(reply)["result"]["status"] == "VALID");
+    std::string line;
+    std::istringstream lines{log};
+    for (std::string l; std::getline(lines, l);) {
+        if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) line = l;
+    }
+    REQUIRE_FALSE(line.empty());
+    const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
+    const auto keys_of = [](const nlohmann::ordered_json& o) {
+        std::vector<std::string> keys;
+        for (auto it = o.begin(); it != o.end(); ++it) keys.push_back(it.key());
+        return keys;
+    };
+    const auto top = keys_of(j);
+    // The attribution members are there; "us" and "majflt" stay the line's last two.
+    for (const auto& k : {"tclass", "race_tx_n", "coldmiss"}) {
+        CAPTURE(k);
+        CHECK(j.contains(k));
+    }
+    CHECK(top[top.size() - 2] == "us");
+    CHECK(top.back() == "majflt");
+
+    // The thread classes: non-negative, and each within the block's wall (with a
+    // millisecond of slack for the engine's sample, which sits a hair outside the
+    // pipeline's clock, and a factor of eight for a class that had idle workers).
+    const uint64_t wall = j["us"]["pipeline"].get<uint64_t>();
+    REQUIRE(wall > 0);
+    const auto& tc = j["tclass"];
+    for (const auto& k : {"spec_mf", "spec_off", "respec_mf", "respec_off", "race_mf", "race_off", "warm_mf",
+                          "warm_off", "fold_mf", "fold_off", "engine_off"}) {
+        CAPTURE(k);
+        CHECK(tc[k].is_number_unsigned());
+    }
+    for (const auto& k : {"spec_off", "respec_off", "race_off", "warm_off", "fold_off"})
+        CHECK(tc[k].get<uint64_t>() <= 8 * wall + 1'000);
+    CHECK(tc["engine_off"].get<uint64_t>() <= wall + 1'000);
+
+    // The awaited capture: the sums over the waits cannot outgrow the waits' own runs,
+    // each of which is inside the block's wall; with no waits, nothing was read.
+    const auto n_waits = j["race_tx_n"].get<uint64_t>();
+    CHECK(n_waits <= txs.size());
+    CHECK(j["race_tx_stamped"].get<uint64_t>() <= n_waits);
+    if (n_waits == 0) {
+        for (const auto& k : {"race_tx_wall_us", "race_tx_wall_max_us", "race_tx_cpu_us", "race_tx_majflt",
+                              "race_tx_db_n", "race_tx_db_us"})
+            CHECK(j[k].get<uint64_t>() == 0);
+    } else {
+        CHECK(j["race_tx_wall_us"].get<uint64_t>() <= (n_waits + 1) * wall + 1'000);
+        CHECK(j["race_tx_wall_max_us"].get<uint64_t>() <= wall + 1'000);
+        CHECK(j["race_tx_cpu_us"].get<uint64_t>() <= j["race_tx_wall_us"].get<uint64_t>());
+        CHECK(j["race_tx_db_us"].get<uint64_t>() <= j["race_tx_wall_us"].get<uint64_t>());
+    }
+
+    // The cold reads: every metered read is in exactly one fault bucket, so the buckets
+    // sum to the count, per table.
+    REQUIRE(j["coldmiss"].is_object());
+    for (const auto& t : {"acc", "slot", "code", "node"}) {
+        CAPTURE(t);
+        REQUIRE(j["coldmiss"][t].is_object());
+        const auto n = j["coldmiss"][t]["n"].get<uint64_t>();
+        const auto& h = j["coldmiss"][t]["h"];
+        REQUIRE(h.size() == 4);
+        CHECK(h[0].get<uint64_t>() + h[1].get<uint64_t>() + h[2].get<uint64_t>() + h[3].get<uint64_t>() == n);
+    }
+
+    // The cgroup deltas: the first reading of a pipeline has no baseline, the second
+    // does -- where the files can be read at all (a container without them reports
+    // nothing, which is the flag's own answer). The plain pipeline never went through
+    // the engine API, so its first reading is the test's.
+    auto& p = *pair.plain.pipe;
+    const auto r0 = p.take_refault();
+    const auto r1 = p.take_refault();
+    if (r0.valid || r1.valid) {
+        CHECK_FALSE(r0.valid);  // the first is never valid: no previous reading
+        CHECK(r1.workingset_refault_file >= 0);
+        CHECK(r1.pgmajfault >= 0);
+        CHECK(r1.io_some_us >= 0);
+    }
+}
+
+namespace {
+
+//! The meter's own cost, stood up by a test: a spin in meter_slow_hook_for_test, which
+//! the read meter calls between the read's bracket close and the fault sample's own
+//! wall reading -- exactly where the meter's own cost sits. Cleared on every way out,
+//! so a failing test cannot leave it spinning under the rest of the suite.
+struct SlowMeterForTest {
+    explicit SlowMeterForTest(void (*spin)()) { meter_slow_hook_for_test = spin; }
+    ~SlowMeterForTest() { meter_slow_hook_for_test = nullptr; }
+    SlowMeterForTest(const SlowMeterForTest&) = delete;
+    SlowMeterForTest& operator=(const SlowMeterForTest&) = delete;
+};
+
+void slow_meter_spin_2ms() {
+    const uint64_t t = steady_wall_ns();
+    while (steady_wall_ns() - t < 2'000'000) {}
+}
+
+}  // namespace
+
+TEST_CASE("The db waits carry no meter: a slow meter does not inflate the meter's own brackets",
+          "[node][meter]") {
+    // The awaited capture's db_n/db_us are the run's meter brackets (MissHist), not the
+    // ReadStats deltas -- and the ReadStats windows DO contain the meter: a spin of two
+    // milliseconds in the meter's own seat must leave the brackets read-sized (the rows
+    // warm fast; a read here is microseconds) while it lands in the windows. own_ns
+    // measures the same spin: that is what the run's wall and CPU lose.
+    TempDb tmp{"backend"};
+    Universe u;
+    auto db = backend_db(tmp, u);
+    SlowMeterForTest slow{&slow_meter_spin_2ms};
+    DbHostBackend::MissRun ms0{}, ms1{};
+    DbHostBackend::ReadStats rs{};
+    DbHostBackend::MissOwn own{};
+    {
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend be{*db, *rt};
+        be.set_detail(true);
+        for (const auto& a : u.accounts) {  // a first pass: the rows warm, the spins only in the windows
+            ::zilkworm::Account acc{};
+            be.get_account(a, acc);
+        }
+        ms0 = be.miss_run();
+        for (const auto& a : u.accounts) {
+            ::zilkworm::Account acc{};
+            be.get_account(a, acc);  // the measured pass: a cold read each, the fake meter spinning in each
+        }
+        ms1 = be.miss_run();
+        rs = be.read_stats();
+        own = be.miss_own_ns();
+        MissHistTotals totals;
+        be.join_miss_hist(totals);  // the same sums the run's db figures take, by the meter's brackets
+        CHECK(totals.acc.n == ms1.n);
+        CHECK(totals.acc.ns == ms1.ns);
+    }
+    CAPTURE(rs.account_ns, ms1.ns - ms0.ns, own.acc, ms1.n - ms0.n);
+    CHECK(ms1.n - ms0.n == u.accounts.size());
+    CHECK((ms1.ns - ms0.ns) * 10 < rs.account_ns);  // the spins are in the ReadStats window, not in the brackets
+    CHECK(own.acc > 4'000'000);  // eight samples, each sat in a two-millisecond spin: the meter measured them
+}
+
+TEST_CASE("The awaited capture's db wait stays read-sized under a slow meter",
+          "[node][pipeline][engine][meter]") {
+    // The same shape as the attribution test's block, with a two-millisecond spin in the
+    // meter's own seat: race_tx_db_us is the waited-for runs' meter brackets, so it stays
+    // read-sized (a read here is microseconds) where a ReadStats-sourced figure would
+    // have grown by the spin a read. The runs' wall and CPU have the meter's measured own
+    // cost subtracted, so they stay the runs' too.
+    TxPair pair{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/false, 2, 0,
+                /*acct_fold=*/false, /*respec_rounds=*/2, /*witness_defer=*/0, /*respec_early=*/false,
+                /*sweep_hold_us=*/0, /*log_detail=*/true,
+                [](BlockPipeline::Config& pc) {
+                    pc.spec_race = true;
+                    pc.spec_race_reexec_max_gas = 1;  // any transaction's capture may be waited for
+                    pc.spec_race_wait_us = 200'000;   // the spin makes captures late; wait for them anyway
+                    pc.spec_race_budget_us = 2'000'000;
+                }};
+    std::mt19937_64 rng{73};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});
+    pair.run({}, pair.chained_txs(rng, 9));  // warms the pipelines
+
+    // Transfers to accounts the chain has never seen: every one of them a cold read. The
+    // last one is slow to run (the test's probe sleeps in it), so that the serial pass,
+    // released at the race's cap, still finds it being made and waits for it -- and the
+    // runs that published before it are being made at the pass's arrival too (the spin is
+    // in every one of their reads), so the pass reads more than one capture.
+    std::vector<silkworm::Transaction> txs;
+    for (size_t i = 0; i < 6; ++i) {
+        const size_t s = i % pair.signers.size();
+        txs.push_back(transfer(pair.signers[s], pair.nonces[s]++, addr(600 + i), 1 + i));
+    }
+    pair.cached.spec_run_probe = [](uint32_t tx) {
+        if (tx == 5) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    };
+
+    const auto parent = pair.plain.header(pair.number);
+    const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));  // learns the root
+    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+    const silkworm::Block block = make_tx_block(parent, {}, txs, probe.state_root);
+    EngineApi api{*pair.cached.pipe, *pair.cached.db, pair.cached.chain};
+    std::string reply, log;
+    {
+        SlowMeterForTest slow{&slow_meter_spin_2ms};
+        CoutCapture capture;
+        reply = api.handle(new_payload_request(block).dump());
+        log = capture.text();
+    }
+    INFO("reply " << reply << "\nlog " << log);
+    REQUIRE(nlohmann::json::parse(reply)["result"]["status"] == "VALID");
+    std::string line;
+    std::istringstream lines{log};
+    for (std::string l; std::getline(lines, l);) {
+        if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) line = l;
+    }
+    REQUIRE_FALSE(line.empty());
+    const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
+    const auto n_waits = j["race_tx_n"].get<uint64_t>();
+    const auto db_n = j["race_tx_db_n"].get<uint64_t>();
+    const auto db_us = j["race_tx_db_us"].get<uint64_t>();
+    CAPTURE(n_waits, db_n, db_us, j["race_tx_wall_us"].get<uint64_t>(), j["race_tx_cpu_us"].get<uint64_t>());
+    REQUIRE(n_waits >= 1);  // the pass waited, and the capture it got carries the figures
+    REQUIRE(db_n >= 1);     // the awaited run read cold rows, each with the spin in its meter
+    // A read here is microseconds; the spin is two milliseconds a read: a db_us that
+    // carried the meter would be db_n x 2000 us and more.
+    CHECK(db_us < db_n * 1000);
+    CHECK(j["race_tx_cpu_us"].get<uint64_t>() <= j["race_tx_wall_us"].get<uint64_t>());
+    CHECK(db_us <= j["race_tx_wall_us"].get<uint64_t>());
+}
+
+TEST_CASE("The --log-detail off attribution: the short line carries none of it, the outcome none of it either",
+          "[node][pipeline][engine][meter]") {
+    TxPair pair{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true, 2, 0,
+                /*acct_fold=*/false, /*respec_rounds=*/2, /*witness_defer=*/0, /*respec_early=*/false,
+                /*sweep_hold_us=*/0, /*log_detail=*/false};
+    std::mt19937_64 rng{31};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});
+    pair.run({}, pair.chained_txs(rng, 9));  // warms the pipelines
+
+    const auto nonces0 = pair.nonces;  // both blocks stand on the same parent state
+    const auto txs = pair.chained_txs(rng, 10);
+    const auto parent = pair.plain.header(pair.number);
+    const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));
+    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+    const silkworm::Block block = make_tx_block(parent, {}, txs, probe.state_root);
+    EngineApi api{*pair.cached.pipe, *pair.cached.db, pair.cached.chain};
+    std::string reply, log;
+    {
+        CoutCapture capture;
+        reply = api.handle(new_payload_request(block).dump());
+        log = capture.text();
+    }
+    INFO("reply " << reply << "\nlog " << log);
+    REQUIRE(nlohmann::json::parse(reply)["result"]["status"] == "VALID");
+    std::string line;
+    std::istringstream lines{log};
+    for (std::string l; std::getline(lines, l);) {
+        if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) line = l;
+    }
+    REQUIRE_FALSE(line.empty());
+    const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
+    // None of the four members, by name or as a group.
+    for (const auto& k : {"tclass", "coldmiss", "refault", "race_tx_n", "race_tx_wall_us", "race_tx_majflt"}) {
+        CAPTURE(k);
+        CHECK_FALSE(j.contains(k));
+    }
+
+    // And the outcome the flag-off run built holds none of it: nothing was sampled.
+    // The plain pipeline never took the block the API answered (its head stands at the
+    // warm runs'), so the same parent carries the block whose outcome is read here --
+    // at the same nonces, which is why txs2 is generated after restoring them.
+    pair.nonces = nonces0;
+    const auto txs2 = pair.chained_txs(rng, 10);
+    const auto probe2 = pair.plain.pipe->execute(make_tx_block(parent, {}, txs2, evmc::bytes32{}));
+    REQUIRE(probe2.status == BlockPipeline::Outcome::Status::kInvalid);
+    const auto out = pair.plain.pipe->execute(make_tx_block(parent, {}, txs2, probe2.state_root));
+    INFO("out: " << out.validation_error);
+    REQUIRE(out.status == BlockPipeline::Outcome::Status::kValid);
+    CHECK(out.attrib.spec_mf == 0);
+    CHECK(out.attrib.spec_off_us == 0);
+    CHECK(out.attrib.respec_mf == 0);
+    CHECK(out.attrib.respec_off_us == 0);
+    CHECK(out.attrib.race_mf == 0);
+    CHECK(out.attrib.race_off_us == 0);
+    CHECK(out.attrib.warm_mf == 0);
+    CHECK(out.attrib.warm_off_us == 0);
+    CHECK(out.attrib.fold_mf == 0);
+    CHECK(out.attrib.fold_off_us == 0);
+    CHECK(out.attrib.engine_off_us == 0);
+    CHECK(out.race_tx.n == 0);
+    CHECK(out.coldmiss.acc.n == 0);
+    CHECK(out.coldmiss.slot.n == 0);
+    CHECK(out.coldmiss.code.n == 0);
+    CHECK(out.coldmiss.node.n == 0);
+    CHECK_FALSE(out.refault.valid);
 }
 
 TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figures between the warming's and the serial pass's meter",
