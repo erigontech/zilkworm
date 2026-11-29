@@ -7,6 +7,7 @@
 
 #include <cstdlib>
 
+#include <zilk_core/node/db_trace.hpp>
 #include <zilk_core/node/node_key.hpp>
 
 #include <algorithm>
@@ -842,6 +843,11 @@ Result<HostDb::Txn> HostDb::begin_write() {
 //! outside the getters has business asking.
 namespace {
 const HostDb::Overlay* overlay_of(const HostDb::Txn& t) noexcept { return t.overlay(); }
+
+//! --db-trace: the write-transaction bit of an event's flags (§3.2 flags bit3).
+uint8_t dbtrace_txn_flag(const HostDb::Txn& t) noexcept {
+    return t.read_only() ? 0 : dbtrace::kFlagWriteTxn;
+}
 }  // namespace
 
 std::optional<AccountRow> HostDb::get_account(const Txn& t, const evmc::address& a) const {
@@ -854,7 +860,12 @@ std::optional<AccountRow> HostDb::get_account(const Txn& t, const evmc::address&
         }
     }
     MDBX_val k = val(a.bytes, 20), v{};
-    if (mdbx_get(t.raw(), accounts_, &k, &v) != MDBX_SUCCESS) return std::nullopt;
+    dbtrace::Probe tr{dbtrace::kClsAccount};
+    const int rc = mdbx_get(t.raw(), accounts_, &k, &v);
+    tr.record(a.bytes, 20, nullptr, 0,
+              (rc == MDBX_SUCCESS ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
+              rc == MDBX_SUCCESS ? v.iov_len : 0);
+    if (rc != MDBX_SUCCESS) return std::nullopt;
     auto row = decode_account_row(view(v));
     if (!row) return std::nullopt;
     return *row;
@@ -878,12 +889,13 @@ std::optional<evmc::bytes32> HostDb::get_storage(const Txn& t, const evmc::addre
     MDBX_val d = val(probe, 32);
     // MDBX_GET_BOTH_RANGE positions at the first datum >= probe within the key.
     std::optional<evmc::bytes32> out;
-    if (mdbx_cursor_get(c, &k, &d, MDBX_GET_BOTH_RANGE) == MDBX_SUCCESS) {
-        const ByteView dv = view(d);
-        if (dv.size() >= 32 && std::memcmp(dv.data(), slot.bytes, 32) == 0) {
-            out = pad_left32(dv.substr(32));
-        }
-    }
+    dbtrace::Probe tr{dbtrace::kClsStorage};
+    const int rc = mdbx_cursor_get(c, &k, &d, MDBX_GET_BOTH_RANGE);
+    const ByteView dv = rc == MDBX_SUCCESS ? view(d) : ByteView{};
+    const bool hit = dv.size() >= 32 && std::memcmp(dv.data(), slot.bytes, 32) == 0;
+    tr.record(a.bytes, 20, slot.bytes, 32, (hit ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
+              hit ? dv.size() : 0);
+    if (hit) out = pad_left32(dv.substr(32));
     mdbx_cursor_close(c);
     return out;
 }
@@ -927,7 +939,11 @@ std::optional<ByteView> HostDb::get_code(const Txn& t, const evmc::bytes32& h) c
         }
     }
     MDBX_val k = val(h.bytes, 32), v{};
-    if (mdbx_get(t.raw(), code_, &k, &v) != MDBX_SUCCESS) return std::nullopt;
+    dbtrace::Probe tr{dbtrace::kClsCode};
+    const int rc = mdbx_get(t.raw(), code_, &k, &v);
+    tr.record(h.bytes, 32, nullptr, 0, (rc == MDBX_SUCCESS ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
+              rc == MDBX_SUCCESS ? v.iov_len : 0);
+    if (rc != MDBX_SUCCESS) return std::nullopt;
     return view(v);
 }
 
@@ -945,7 +961,12 @@ std::optional<ByteView> HostDb::get_node(const Txn& t, const evmc::bytes32& h) c
     if (mdbx_cursor_open(t.raw(), nodes_, &c) != MDBX_SUCCESS) return std::nullopt;
     MDBX_val k = val(&k8, sizeof k8), d{};
     std::optional<ByteView> out;
-    int rc = mdbx_cursor_get(c, &k, &d, MDBX_SET_KEY);
+    dbtrace::Probe tr{dbtrace::kClsNodeHash};
+    const int rc_hash = mdbx_cursor_get(c, &k, &d, MDBX_SET_KEY);
+    tr.record(h.bytes, 32, nullptr, 0,
+              (rc_hash == MDBX_SUCCESS ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
+              rc_hash == MDBX_SUCCESS ? d.iov_len : 0);
+    int rc = rc_hash;
     if (rc == MDBX_SUCCESS) {
         size_t n = 0;
         mdbx_cursor_count(c, &n);
@@ -1464,7 +1485,11 @@ std::optional<HostDb::OwnerEntry> HostDb::owner_entry_table_(const Txn& t,
                                                             const evmc::bytes32& h) const {
     if (owners_ == 0) return std::nullopt;
     MDBX_val k = val(h.bytes, 32), v{};
-    if (mdbx_get(t.raw(), owners_, &k, &v) != MDBX_SUCCESS) return std::nullopt;
+    dbtrace::Probe tr{dbtrace::kClsOwner};
+    const int rc = mdbx_get(t.raw(), owners_, &k, &v);
+    tr.record(h.bytes, 32, nullptr, 0, (rc == MDBX_SUCCESS ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
+              rc == MDBX_SUCCESS ? v.iov_len : 0);
+    if (rc != MDBX_SUCCESS) return std::nullopt;
     if (v.iov_len != kOwnerIdLen && v.iov_len != kOwnerIdLen + 20) return std::nullopt;
     OwnerEntry e{};
     e.id = get_owner_id(static_cast<const uint8_t*>(v.iov_base));
@@ -1664,13 +1689,28 @@ Result<void> HostDb::del_node_at(Txn& t, const evmc::bytes32& owner,
 
 std::optional<ByteView> HostDb::get_node_row_raw(const Txn& t, const evmc::bytes32& owner,
                                                  std::span<const uint8_t> path) const {
-    if (extent_covers(owner, path)) return extent_get_(t, path);
+    if (extent_covers(owner, path)) {
+        // The row lives in the extent region (cls 5). A row this transaction
+        // staged itself is answered from the pending set and is not a store
+        // read; the tracer cannot tell the two apart from here, so it records
+        // the region read the getter asks for.
+        dbtrace::Probe tr{dbtrace::kClsNodeExtent};
+        auto hit = extent_get_(t, path);
+        tr.record_node(owner, path.data(), path.size(), dbtrace_txn_flag(t),
+                       hit ? hit->data() : nullptr, hit ? hit->size() : 0);
+        return hit;
+    }
     const auto id = owner_id(t, owner);
     if (!id) return std::nullopt;
     uint8_t kb[kNodeKeyMax];
     const size_t klen = encode_node_key(*id, path, kb);
     MDBX_val k = val(kb, klen), d{};
-    if (mdbx_get(t.raw(), nodes_p_, &k, &d) != MDBX_SUCCESS) return std::nullopt;
+    dbtrace::Probe tr{dbtrace::kClsNodeTable};
+    const int rc = mdbx_get(t.raw(), nodes_p_, &k, &d);
+    tr.record_node(owner, path.data(), path.size(),
+                   (rc == MDBX_SUCCESS ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
+                   rc == MDBX_SUCCESS ? view(d).data() : nullptr, rc == MDBX_SUCCESS ? view(d).size() : 0);
+    if (rc != MDBX_SUCCESS) return std::nullopt;
     const ByteView dv = view(d);
     if (dv.size() < kRowHash) return std::nullopt;
     return dv;
@@ -1696,6 +1736,9 @@ namespace {
 std::optional<ByteView> HostDb::synthesize_(const Txn& t, const evmc::bytes32& owner,
                                             std::span<const uint8_t> path, const evmc::bytes32& h,
                                             ByteView payload) const {
+    // --db-trace: these flat reads exist only to rebuild a stub leaf, and a
+    // layout without stubs would not make them (§3.2 flags bit1, §2.3 "derived").
+    const dbtrace::DerivedScope derived;
     uint8_t* out = nullptr;
     size_t n = 0;
     if (payload[0] == kStubAccount && payload.size() == 21 && evmc::is_zero(owner)) {
@@ -2125,6 +2168,7 @@ const evmc::bytes32* trace_owner() {
 }  // namespace
 
 Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
+    dbtrace::record_writeset(s);  // off: one branch
     // Superseded trie rows, collected as they are overwritten below and written
     // into this block's undo record.
     std::vector<UndoRecord::NodeUndo> undo_nodes;
@@ -2202,6 +2246,7 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
         // being overwritten also names a preimage this block may need for the
         // same leaf at its new position, and with `len` last in the key that
         // new position can sort before this one, hence a pass of its own.
+        const dbtrace::RawScope journal_raw;
         for (const auto* np : order) {
             const std::span<const uint8_t> path{np->path.data(), np->path_len};
             UndoRecord::NodeUndo nu{};
