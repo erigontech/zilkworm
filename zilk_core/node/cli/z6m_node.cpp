@@ -410,7 +410,8 @@ void usage() {
         "                         write set into <dir>/z6t-<pid>.z6t (.z6t v1,\n"
         "                         design/db-experiments-recipe.md 3.2) for the offline\n"
         "                         replayer. Off by default; what the node answers\n"
-        "                         does not change with it on; about 1 MB a block\n"
+        "                         does not change with it on; about 2.7 MB a block\n"
+        "                         at level full on mainnet (measured, 98 blocks)\n"
         "  --db-trace-level <full|light>\n"
         "                         full: one event per read, with the times (the\n"
         "                         measured windows); light: no times, each\n"
@@ -1585,6 +1586,18 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                            "\",\"level\":\"" + db_trace_level + "\",\"faults\":" +
                            (db_trace_faults ? "1" : "0") +
                            ",\"tx_field\":\"not wired in M1a: every event carries 0xFFFF\"";
+        // What the frame's own fields mean, so a reader does not have to guess
+        // (3.2 lists them without a gloss): the gas is gas USED, and a dictionary
+        // index of 0xFFFF is either the account trie or a dictionary that filled up.
+        info += ",\"frame_gas\":\"the block's gas USED (the header's gas_used): the same number the VALID line "
+                "prints as gas, so a trace and the node log join on it; NOT the header's gas limit\"";
+        info += ",\"frame_txs\":\"the block's transaction count, the count the VALID line prints; recorded once "
+                "the pipeline has it (with --front-overlap on, the default, the payload is still decoding when "
+                "the frame opens), so 0 means the block never reached that point, not an empty block\"";
+        info += ",\"dict_full_index\":\"an addr_ix or owner_ix of 0xFFFF means this block's address/owner "
+                "dictionary (65,535 entries) was full and that key is NOT in the block's dictionary; for "
+                "owner_ix 0xFFFF also means the account trie, so there the two cannot be told apart; the close "
+                "line's dict_overflow counts them\"";
         info += ",\"roles_wired\":[\"engine-serial\",\"engine-other\",\"spec-worker\",\"prefetch\","
                 "\"fold-engine\",\"fold-worker\",\"witness\",\"commit\",\"pool-prewarm\",\"txpool\"]";
         info += ",\"roles_not_wired\":[\"warm-queue\",\"respec-worker\",\"late-work\",\"rpc-diff-export\"]";
