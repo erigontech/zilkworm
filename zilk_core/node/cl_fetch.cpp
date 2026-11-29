@@ -73,6 +73,20 @@ namespace {
         for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
     }
 
+    //! The fork labels whose beacon block body still carries the execution
+    //! payload itself, so that a body without one is that fork's answer not
+    //! adding up rather than a Gloas+ payload waiting in an envelope. The
+    //! beacon-API's version field names the fork FAMILY (the spec's enum runs
+    //! phase0..gloas; a BPO-era block is served as "fulu"), which is why bpo1
+    //! and bpo2 are spelled out here: they are the names a CL has been seen to
+    //! want, and a label this list does not carry is read as Gloas+.
+    bool labeled_pre_gloas(const std::string& version) {
+        static const std::array<std::string_view, 9> kPreGloas{
+            "phase0", "altair", "bellatrix", "capella", "deneb", "electra", "fulu", "bpo1", "bpo2",
+        };
+        return std::find(kPreGloas.begin(), kPreGloas.end(), version) != kPreGloas.end();
+    }
+
     //! EIP-7685 request lists, rebuilt from the CL's decoded objects.
     //!
     //! Every request type is a fixed-size SSZ container, so serialising a list
@@ -240,6 +254,7 @@ Result<std::string> ClFetch::get(const std::string& path) { return http_.get(pat
 // whose header hash is checked against the payload's own blockHash.
 Result<std::optional<ClPayload>> ClFetch::fetch_envelope(const std::string& id, const json& msg,
                                                          const std::optional<evmc::bytes32>& block_root) {
+    last_.on_envelope = true;  // what follows is the envelope's request, not the block's
     auto raw = get("/eth/v1/beacon/execution_payload_envelopes/" + id);
     if (!raw) {
         if (last_status() == 404) return std::optional<ClPayload>{};  // never revealed: no payload at all
@@ -281,6 +296,7 @@ Result<std::optional<ClPayload>> ClFetch::fetch_envelope(const std::string& id, 
 }
 
 Result<std::optional<ClPayload>> ClFetch::fetch(const std::string& id, const std::optional<evmc::bytes32>& block_root) {
+    last_ = LastAnswer{};
     auto raw = get("/eth/v2/beacon/blocks/" + id);
     if (!raw) {
         // 404 is an empty slot: ordinary, and the caller steps forward.
@@ -322,11 +338,8 @@ Result<std::optional<ClPayload>> ClFetch::fetch(const std::string& id, const std
     // a payload that may well be one request away, and a label inside it is not
     // a reason to skip a block whose payload the builder did reveal.
     const std::string version = doc.value("version", "");
-    static const std::array<std::string_view, 9> kPreGloas{
-        "phase0", "altair", "bellatrix", "capella", "deneb", "electra", "fulu", "bpo1", "bpo2",
-    };
-    const bool pre_gloas =
-        std::find(kPreGloas.begin(), kPreGloas.end(), version) != kPreGloas.end();
+    last_.version = version;
+    const bool pre_gloas = labeled_pre_gloas(version);
     if (!body.contains("execution_payload")) {
         if (pre_gloas) {
             if (version == "phase0" || version == "altair") return std::optional<ClPayload>{};
@@ -361,6 +374,48 @@ Result<std::optional<ClPayload>> ClFetch::payload_at_slot(uint64_t slot) {
 Result<std::optional<ClPayload>> ClFetch::payload_by_root(const evmc::bytes32& root) {
     // The root is both the block_id and the root the envelope is checked against.
     return fetch("0x" + silkworm::to_hex(ByteView{root.bytes, sizeof root.bytes}), root);
+}
+
+// The step-over ask: the same block request again, read for one field. A Gloas+
+// beacon block whose envelope the builder never revealed has no execution
+// payload to give (the nullopt above), and the chain does not stop there: the
+// spec's "Parent was EMPTY" case is that slot (process_parent_execution_payload,
+// gloas/beacon-chain.md -- a bid whose parent_block_hash is not the previous
+// bid's block_hash means its parent slot carried no payload, and
+// process_execution_payload_bid asserts `bid.parent_block_hash ==
+// state.latest_block_hash`, so the child's execution parent is the last payload
+// that WAS revealed). What a caller walking the chain needs from the empty slot
+// is its place in the chain, and the block response carries exactly that in
+// message.parent_root. (The block's own root is not checkable here: a beacon
+// block response carries no root for the block itself, only its parent's.)
+//
+// Only that case answers, so that nothing a pre-Gloas CL says is read a new way:
+// a body that carries its payload is not a slot to step over (its payload is
+// what the caller wanted, and stepping over an execution block would lose it),
+// and a pre-Gloas body without one was never a step-over either -- that fork's
+// payload lives in the body, so a block missing it is a block this source
+// cannot read, which is the answer the caller already gets.
+Result<std::optional<evmc::bytes32>> ClFetch::beacon_parent_root(const evmc::bytes32& root) {
+    last_ = LastAnswer{};
+    auto raw = get("/eth/v2/beacon/blocks/0x" + silkworm::to_hex(ByteView{root.bytes, sizeof root.bytes}));
+    if (!raw) {
+        if (last_status() == 404) return std::optional<evmc::bytes32>{};  // the CL has no such block
+        return std::unexpected(Error::kUpstream);
+    }
+    json doc;
+    try {
+        doc = json::parse(*raw);
+    } catch (...) {
+        return std::unexpected(Error::kUpstream);
+    }
+    if (!doc.contains("data") || !doc["data"].contains("message")) return std::optional<evmc::bytes32>{};
+    const auto& msg = doc["data"]["message"];
+    if (!msg.contains("body") || msg["body"].contains("execution_payload")) return std::optional<evmc::bytes32>{};
+    last_.version = doc.value("version", "");
+    if (labeled_pre_gloas(last_.version)) return std::optional<evmc::bytes32>{};
+    const auto pr = hash_of(msg.value("parent_root", json{}));
+    if (!pr) return std::unexpected(Error::kUpstream);
+    return std::optional<evmc::bytes32>{*pr};
 }
 
 Result<std::pair<uint64_t, uint64_t>> BeaconSource::head_block_and_slot() {
