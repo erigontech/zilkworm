@@ -20,7 +20,7 @@
 #include <optional>
 #include <vector>
 #include <zilk_core/core/state_zz/host_backend.hpp>
-#include <zilk_core/core/execution/task_meter.hpp>  // TaskSample (--log-detail §1.7.3)
+#include <zilk_core/core/execution/task_meter.hpp>  // steady_wall_ns, thread_major_faults (--log-detail §1.7.3)
 #include <zilk_core/print.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/trie_reader.hpp>
@@ -30,16 +30,17 @@ namespace zilkworm::host {
 //! --log-detail (redesign-r2-io.md §1.7.3): one backend's cold reads that reached
 //! mdbx, by table: how many, what they waited, and the histogram of the major
 //! faults one read took (0 = the pages were there after all, 1, 2, 3 or more).
-//! One sample pair per read, on the reading thread; plain members, one backend
+//! One fault sample per read, on the reading thread; plain members, one backend
 //! belongs to one thread.
 struct MissHist {
     uint64_t n{0};
-    uint64_t ns{0};
+    uint64_t ns{0};      //!< the reads' wall: the brackets around the database calls, the meter's own cost outside them
+    uint64_t own_ns{0};  //!< the meter's own measured cost: the wall around each read's fault sample
     uint32_t h[4]{0, 0, 0, 0};
-    void add(const TaskSample& a, const TaskSample& b) noexcept {
+    void add(uint64_t a_wall, uint64_t b_wall, uint64_t own, uint64_t mf) noexcept {
         ++n;
-        ns += b.wall >= a.wall ? b.wall - a.wall : 0;
-        const uint64_t mf = b.mf >= a.mf ? b.mf - a.mf : 0;
+        ns += b_wall >= a_wall ? b_wall - a_wall : 0;
+        own_ns += own;
         ++h[mf > 3 ? 3 : static_cast<size_t>(mf)];
     }
 };
@@ -127,7 +128,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             case FlatCache::Hit::kMiss: {
                 // --log-detail (§1.7.3): the cold read, timed and fault-counted; the cache's
                 // fill after it is not the drive's wait.
-                MissMeter m{miss_meter_(miss_acc_)};
+                MissMeter m{miss_meter_(miss_acc_), &mf_last_};
                 row = db_.get_account(txn_, addr);
                 m.end();
                 flat_.fill_account(addr, row);
@@ -174,7 +175,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
                 ++reads_.slot_hits;
                 break;
             case FlatCache::Hit::kMiss: {
-                MissMeter m{miss_meter_(miss_slot_)};
+                MissMeter m{miss_meter_(miss_slot_), &mf_last_};
                 v = db_.get_storage(txn_, addr, key);
                 m.end();
                 flat_.fill_storage(addr, key, v);
@@ -207,7 +208,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             }
         }
         if (out.empty()) {
-            MissMeter m{miss_meter_(miss_code_)};
+            MissMeter m{miss_meter_(miss_code_), &mf_last_};
             const auto c = db_.get_code(txn_, code_hash);
             m.end();
             ++reads_.codes;
@@ -221,7 +222,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     }
 
     std::optional<ByteView> get_node(const evmc::bytes32& h) const noexcept override {
-        MissMeter m{miss_meter_(miss_node_)};
+        MissMeter m{miss_meter_(miss_node_), &mf_last_};
         return db_.get_node(txn_, h);
     }
 
@@ -235,7 +236,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             ++cache_misses_;
         }
         HostDb::set_read_site(HostDb::kSiteBackend);
-        MissMeter m{miss_meter_(miss_node_)};
+        MissMeter m{miss_meter_(miss_node_), &mf_last_};
         auto r = db_.get_node_at(txn_, owner, path);
         m.end();
         HostDb::set_read_site(HostDb::kSiteOther);
@@ -260,18 +261,79 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         t.node.add(miss_node_);
     }
 
+    //! --log-detail (§1.7.3): the meter's own measured cost, per table -- the wall around
+    //! each read's fault sample, which the ReadStats windows of this backend contain.
+    //! Whoever reports those windows' waits subtracts it, so no reported wait carries the
+    //! meter. Zero with the flag off (nothing was sampled); plain members, the owner's
+    //! thread only.
+    struct MissOwn {
+        uint64_t acc{0}, slot{0}, code{0}, node{0};
+    };
+    MissOwn miss_own_ns() const noexcept {
+        return {miss_acc_.own_ns, miss_slot_.own_ns, miss_code_.own_ns, miss_node_.own_ns};
+    }
+
+    //! --log-detail (§1.7.2): the cold-read sums as the meter's own brackets hold them
+    //! (accounts, slots, codes), for the awaited capture: `n` and `ns` are exactly what
+    //! the run's reads counted and waited, with no meter inside -- the ReadStats windows
+    //! cover the meter too -- and `own_ns` (all four tables) is the meter's own measured
+    //! cost inside the run, for whoever reports the run's wall and CPU. The worker's
+    //! backend is one thread's, so the deltas taken around a run are that run's.
+    struct MissRun {
+        uint64_t ns{0};
+        uint64_t own_ns{0};
+        size_t n{0};
+    };
+    MissRun miss_run() const noexcept {
+        return {miss_acc_.ns + miss_slot_.ns + miss_code_.ns,
+                miss_acc_.own_ns + miss_slot_.own_ns + miss_code_.own_ns + miss_node_.own_ns,
+                miss_acc_.n + miss_slot_.n + miss_code_.n};
+    }
+
   private:
+    //! The reading thread's majflt as of the last metered sample on it: one backend is
+    //! one thread's, and all of the thread's database reads are metered, so the faults
+    //! between two samples are the read in between. Shared by all four tables (a fault
+    //! is counted once, wherever the read went); faults between two metered reads -- a
+    //! fill, say -- are the following read's. No swap on the rigs: nothing else faults.
+    struct MfCache {
+        uint64_t last{0};
+        bool seeded{false};
+    };
+    mutable MfCache mf_last_;
     //! --log-detail: one cold read that reached mdbx, timed and fault-counted on this
     //! thread into its table's histogram. A null hist (the flag off) samples nothing.
+    //!
+    //! The meter's own cost is one fault sample per read, not one pair: the reading
+    //! thread's majflt is cached between reads (the backend's MfCache, above -- the
+    //! backend is one thread's), so the sample is taken once, after the read, and the
+    //! faults since the previous sample are this read's. The bracket around the read
+    //! is two clock reads (cheap, vDSO), and it closes before the fault sample is
+    //! taken, so `ns` carries no meter; the wall around the sample itself is measured
+    //! too (own, above), so whoever reports a run's wall can leave the meter out.
     struct MissMeter {
         MissHist* h;
-        const TaskSample a;
-        explicit MissMeter(MissHist* h_) noexcept : h(h_), a(h_ != nullptr ? TaskSample::take() : TaskSample{}) {}
+        MfCache* mf;
+        uint64_t a_wall;
+        explicit MissMeter(MissHist* h_, MfCache* mf_) noexcept : h(h_), mf(mf_), a_wall(0) {
+            if (h == nullptr) return;
+            if (!mf->seeded) {  // this read's fault window opens here, before the read
+                mf->last = thread_major_faults();
+                mf->seeded = true;
+            }
+            a_wall = steady_wall_ns();
+        }
         //! Ends the meter before the callee's own follow-up (the flat cache's fill), which
         //! is not the drive's wait. The destructor is for the throw paths.
         void end() noexcept {
             if (h == nullptr) return;
-            h->add(a, TaskSample::take());
+            const uint64_t b_wall = steady_wall_ns();       // the read's bracket closes here: ns is the call alone
+            const uint64_t mf_now = thread_major_faults();  // the meter's one expensive read, after the bracket
+            if (meter_slow_hook_for_test != nullptr) meter_slow_hook_for_test();
+            const uint64_t c_wall = steady_wall_ns();       // the wall from b to c is the meter's own cost
+            h->add(a_wall, b_wall, c_wall >= b_wall ? c_wall - b_wall : 0,
+                   mf_now >= mf->last ? mf_now - mf->last : 0);
+            mf->last = mf_now;
             h = nullptr;
         }
         ~MissMeter() { end(); }

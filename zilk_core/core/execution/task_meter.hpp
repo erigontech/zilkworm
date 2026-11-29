@@ -56,6 +56,13 @@ inline uint64_t thread_major_faults() noexcept {
     return 0;
 }
 
+//! Test seam for the read meter (DbHostBackend::MissMeter): when set, called by every
+//! metered read's end between the read's bracket close and the fault sample's own wall
+//! reading -- exactly where the meter's own cost sits -- so a test can stand a slow
+//! meter there and check the reported figures do not charge it. Null in production;
+//! the null check is one pointer load per sampled read. Only tests set it.
+inline void (*meter_slow_hook_for_test)() = nullptr;
+
 //! One boundary sample: the calling thread's majflt, wall and CPU. A task takes
 //! two of these (enter, leave); the difference is the task's own faults and its
 //! off-CPU time (wall - CPU).
