@@ -1864,8 +1864,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             // The landing ARMS the drain on the batch's own thread and reaps a flush that had
             // already failed; it does not wait. Waiting (EngineApi::flush_batch, what this
             // replaces) took EngineApi::mu_ for every chunk commit of the backlog -- minutes on a
-            // 1024-block batch -- behind every newPayload, and this loop is the node's only path
-            // to a reorg the CL asks for, so it has to stay responsive between its 2 s polls.
+            // 1024-block batch -- behind every newPayload and forkchoiceUpdated the CL sends while
+            // this loop sleeps its 2-5 s. In this mode the loop is also the only thing that follows
+            // a reorg the CL asks for (no ClCatchup runs here), so it must not be the thing that
+            // locks the engine out.
             auto land_pending = [&engine] {
                 if (auto e = engine.arm_batch_landing()) {
                     std::fprintf(stderr, "catchup: the pending batch would not land (%s); re-executing it\n",
