@@ -398,15 +398,27 @@ one fold task. The engine class is the engine thread's whole execute().
 `_mf` counts faults, `_off` is microseconds. A fallback's figures are the
 re-run's own (no captures, no race), as `reuse_used`'s are not.
 
+A task's class is fixed when the task **begins**, not when it ends: a run
+that began before the serial pass was released is spec even if it is
+still running at the release. So the heavy transaction the workers began
+during the barrier and the pass waits for is usually spec-classed -- its
+faults and off-CPU land in `spec_mf`/`spec_off` -- while `race_tx_*`
+carries that transaction's awaited figures (§1.7.2). Summing `race_off`
+as "the executions its waits wait for" counts only the runs *begun*
+after the release; the runs the waits actually wait for are partly
+before it.
+
 ## race_tx_* (detail)
 
 Behind `--log-detail` (redesign-r2-io.md §1.7.2). The awaited capture: what
 the worker's run of the transaction the serial pass waited for cost. Each
 worker writes, into its capture slot, the run's wall time, its thread CPU,
-its own major faults, and the backend's ReadStats delta (the reads that
-reached mdbx for the run and what they waited); the serial pass reads the
-slot at each race wait that gets the capture. The block's line carries the
-sums over those waits, and the max of the wall and the database wait.
+its own major faults, and the run's cold reads as its reading thread's
+meter brackets held them -- the reads that reached mdbx for the run and
+what they waited, with nothing of the meter inside (the ReadStats windows
+carry it, and are not used here). The serial pass reads the slot at each
+race wait that gets the capture. The block's line carries the sums over
+those waits, and the max of the wall and the database wait.
 
 | member | meaning |
 |---|---|
@@ -418,6 +430,12 @@ sums over those waits, and the max of the wall and the database wait.
 | `race_tx_db_n` | sum of the runs' reads that reached mdbx (accounts, slots, codes) |
 | `race_tx_db_us` / `race_tx_db_us_max` | sum / max of what those reads waited, in microseconds |
 
+The runs' wall and CPU each lose the meter's measured own cost (the wall
+around every read's fault sample, taken out of both alike), so neither
+reports the instrument; what stays of it is the meter's clock reads',
+about a tenth of a microsecond a read. `wall - cpu`, the off-CPU the
+design question needs, is the same with the meter in or out.
+
 Zero with the flag off: nothing is kept in the capture and nothing is read
 at the waits. The waits that fell back (the pass executed the transaction)
 have no figures; `spec_race_fallback_n` counts them.
@@ -427,11 +445,19 @@ have no figures; `spec_race_fallback_n` counts them.
 Behind `--log-detail` (redesign-r2-io.md §1.7.3). The cold reads that
 reached mdbx during the block, by table: `accounts`, `storage`, `code`
 and `nodes`. Every DbHostBackend of the block -- the workers', the
-re-speculation's, the serial pass's, the fold workers' -- takes one
-`getrusage(RUSAGE_THREAD)` and one clock pair around the database call,
-on a read that reached mdbx only (a flat-cache hit never gets here), and
-joins its four histograms into the block's totals when its thread is
-done with it.
+re-speculation's, the serial pass's, the fold workers' -- brackets each
+database call with two clock reads (vDSO, and `us` is the call alone:
+the bracket closes before the meter's own work) and takes one
+`getrusage(RUSAGE_THREAD)` after it, against the reading thread's
+previous sample, which the backend caches between reads; all of the
+thread's database reads are metered, so the faults between two samples
+are the read in between. A fault between two metered reads -- a flat
+cache fill, say -- is the following read's, and without swap nothing
+else on the thread faults, so the buckets are exact; the meter's own
+measured cost sits beside the histogram and is subtracted wherever a
+wait is reported, never inside one. The backends join their four
+histograms into the block's totals when their threads are done with
+them.
 
 | member | meaning |
 |---|---|
