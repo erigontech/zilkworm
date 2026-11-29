@@ -1137,30 +1137,38 @@ TEST_CASE("ClFetch fetches a Gloas payload from the execution payload envelope",
         const std::string bs_ = "0xbb" + std::string(190, '0');
         const std::string addr = "0x11" + std::string(38, '0');
         const std::string baddr = "0x22" + std::string(38, '0');
-        return json{
-            {"deposits",
-             json::array({{{"pubkey", pk1},
-                           {"withdrawal_credentials", wc},
-                           {"amount", "3200000000"},
-                           {"signature", s_},
-                           {"index", "7"}},
-                          {{"pubkey", pk2},
-                           {"withdrawal_credentials", wc},
-                           {"amount", "1000000000"},
-                           {"signature", s_},
-                           {"index", "8"}})}},
-            {"withdrawals", json::array({{{"source_address", addr},
-                                          {"validator_pubkey", pk1},
-                                          {"amount", "1000000000"}}})},
-            {"consolidations", json::array({{{"source_address", baddr},
-                                             {"source_pubkey", pk1},
-                                             {"target_pubkey", pk2}}})},
-            {"builder_deposits", json::array({{{"pubkey", bpk},
-                                               {"withdrawal_credentials", bwc},
-                                               {"amount", "1500000000"},
-                                               {"signature", bs_}}})},
-            {"builder_exits", json::array(
-                 {{{"source_address", baddr}, {"pubkey", bpk}}})}};
+        // Each request spelled as its own json: a one-element json::array of an
+        // inline object is ambiguous in this library (the object's fields read as
+        // the array's elements), and a fixture that silently lost its fields
+        // would commit to nothing.
+        const json dep1{{"pubkey", pk1},
+                        {"withdrawal_credentials", wc},
+                        {"amount", "3200000000"},
+                        {"signature", s_},
+                        {"index", "7"}};
+        const json dep2{{"pubkey", pk2},
+                        {"withdrawal_credentials", wc},
+                        {"amount", "1000000000"},
+                        {"signature", s_},
+                        {"index", "8"}};
+        const json wdw{{"source_address", addr},
+                       {"validator_pubkey", pk1},
+                       {"amount", "1000000000"}};
+        const json con{{"source_address", baddr},
+                       {"source_pubkey", pk1},
+                       {"target_pubkey", pk2}};
+        const json bdep{{"pubkey", bpk},
+                        {"withdrawal_credentials", bwc},
+                        {"amount", "1500000000"},
+                        {"signature", bs_}};
+        const json bexi{{"source_address", baddr}, {"pubkey", bpk}};
+        json er;
+        er["deposits"] = json::array({dep1, dep2});
+        er["withdrawals"] = json::array({wdw});
+        er["consolidations"] = json::array({con});
+        er["builder_deposits"] = json::array({bdep});
+        er["builder_exits"] = json::array({bexi});
+        return er;
     }();
     // sha256 over request_type ++ ssz(list) for the five lists, in the order
     // gloas/beacon-chain.md's get_execution_requests_list puts them.
@@ -1241,7 +1249,7 @@ TEST_CASE("ClFetch fetches a Gloas payload from the execution payload envelope",
         const json shaped = json::parse((*head)->engine_json);
         CHECK(shaped["blockNumber"] == "0x1");        // decimal -> QUANTITY hex, as before
         CHECK(shaped["gasUsed"] == "0x5208");
-        CHECK(shaped["baseFeePerGas"] == "0x7");
+        CHECK(shaped["baseFeePerGas"] == "0x07");  // dec_to_hex256, as always, is the shortest big-endian hex
         CHECK(shaped["blockAccessList"] == "0xc0");   // Amsterdam's fields ride it
         CHECK(shaped["slotNumber"] == "0x64");
         CHECK(shaped["blobGasUsed"] == "0x0");
@@ -1252,9 +1260,9 @@ TEST_CASE("ClFetch fetches a Gloas payload from the execution payload envelope",
         CHECK((*head)->block_hash == first_hash);
         CHECK((*head)->parent_beacon_block_root == parent_root);
         REQUIRE((*head)->requests_hash.has_value());
-        CHECK(hex32s(**(*head)->requests_hash) == k_requests_hash);
-        CHECK(hex32s(**(*head)->requests_hash) != k_three_lists_only);  // the builder lists count
-        CHECK(hex32s(**(*head)->requests_hash) != k_with_an_index);     // and count with four fields
+        CHECK(hex32s(*(*head)->requests_hash) == k_requests_hash);
+        CHECK(hex32s(*(*head)->requests_hash) != k_three_lists_only);  // the builder lists count
+        CHECK(hex32s(*(*head)->requests_hash) != k_with_an_index);     // and count with four fields
 
         // The shape the catch-up rebuilds from, at Amsterdam's payload version.
         evmc::bytes32 claimed{};
