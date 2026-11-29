@@ -3589,6 +3589,7 @@ TEST_CASE("The --log-detail off attribution: the short line carries none of it, 
     pair.run(fund, {});
     pair.run({}, pair.chained_txs(rng, 9));  // warms the pipelines
 
+    const auto nonces0 = pair.nonces;  // both blocks stand on the same parent state
     const auto txs = pair.chained_txs(rng, 10);
     const auto parent = pair.plain.header(pair.number);
     const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));
@@ -3618,7 +3619,9 @@ TEST_CASE("The --log-detail off attribution: the short line carries none of it, 
 
     // And the outcome the flag-off run built holds none of it: nothing was sampled.
     // The plain pipeline never took the block the API answered (its head stands at the
-    // warm runs'), so the same parent carries the block whose outcome is read here.
+    // warm runs'), so the same parent carries the block whose outcome is read here --
+    // at the same nonces, which is why txs2 is generated after restoring them.
+    pair.nonces = nonces0;
     const auto txs2 = pair.chained_txs(rng, 10);
     const auto probe2 = pair.plain.pipe->execute(make_tx_block(parent, {}, txs2, evmc::bytes32{}));
     REQUIRE(probe2.status == BlockPipeline::Outcome::Status::kInvalid);
