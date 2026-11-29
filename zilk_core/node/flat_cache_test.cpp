@@ -1661,6 +1661,57 @@ TEST_CASE("DbHostBackend with the flat cache answers what it answers without, an
     }
 }
 
+TEST_CASE("the per-kind database waits cover the reads their counts count",
+          "[node][flatcache][hostdb]") {
+    // The VALID line prints a pair per kind: the reads that reached mdbx
+    // (`db.accounts` and friends) and the time they waited
+    // (`us.parts.db_account`/`db_slot`/`db_code`), and docs/host-exec/valid-line.md
+    // glosses the second as "the time they took". A reader divides one by the
+    // other, so the window has to be the same set of reads the count is. With the
+    // flat cache on the two came apart: the window opened before the hit/miss
+    // switch, so hits' time was charged to the misses.
+    TempDb tmp{"waits"};
+    Universe u;
+    auto db = backend_db(tmp, u);
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+    DbHostBackend::ReadStats cold{}, warm{};
+    {
+        const auto reader = c.reader();
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend be{*db, *rt};
+        be.set_flat_cache(reader);
+        ask(be, u);  // nothing held yet: everything goes to mdbx and fills the cache
+        cold = be.read_stats();
+    }
+    {
+        const auto reader = c.reader();
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend be{*db, *rt};
+        be.set_flat_cache(reader);
+        ask(be, u);  // the cache answers every account and slot, and one of two bodies
+        warm = be.read_stats();
+    }
+    REQUIRE(cold.accounts == 4);
+    REQUIRE(cold.account_hits == 0);
+    REQUIRE(warm.accounts == 0);
+    REQUIRE(warm.slots == 0);
+    REQUIRE(warm.account_hits == 4);
+    REQUIRE(warm.slot_hits == 12);
+
+    // No read of that kind reached the database, so no database wait belongs to it.
+    CHECK(warm.account_ns == 0);
+    CHECK(warm.slot_ns == 0);
+    // The one body the database had to give is not lost with them.
+    CHECK(warm.codes == 1);
+    CHECK(warm.code_ns > 0);
+    // Cold: every read was a database read, so the whole wait is theirs there.
+    CHECK(cold.account_ns > 0);
+    CHECK(cold.slot_ns > 0);
+}
+
 TEST_CASE("a DirectState first-touch run records the same pre-state with the flat cache, cold or warm",
           "[node][flatcache][hostdb]") {
     TempDb tmp{"recorder"};

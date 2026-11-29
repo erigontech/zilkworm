@@ -290,7 +290,8 @@ struct Node {
     //! database's code store while the accounts claim their hash (read_code
     //! answers from the database for a record whose own code store is empty).
     explicit Node(bool front, bool sax = false, const silkworm::ChainConfig& cfg = kChain,
-                  std::vector<std::pair<evmc::address, Bytes>> contract_code = {}) {
+                  std::vector<std::pair<evmc::address, Bytes>> contract_code = {},
+                  bool record_bal = true) {
         chain = &cfg;
         rev = cfg.revision(0, 0);
         HostDb::Options o{};
@@ -413,6 +414,7 @@ struct Node {
         pc.chain = chain;
         pc.emit_witness = false;
         pc.front_overlap = front;
+        pc.record_bal = record_bal;  // --no-bal: the node records no block access list
         pipe = std::make_unique<BlockPipeline>(*db, pc);
         pipe->refresh_head();
         api = std::make_unique<EngineApi>(*pipe, *db, *chain);
@@ -1793,6 +1795,56 @@ TEST_CASE("a V5 payload is judged by the BAL execution rebuilds", "[node][engine
         CHECK(json::parse(r2)["error"]["code"] == -32602);
         CHECK(sax.api->handle(v5req(q)) == dom.api->handle(v5req(q)));
     }
+}
+
+// --no-bal on a post-Amsterdam chain. EIP-7928's commitment is judged against
+// the list the block EXECUTES to (ExecutionProcessor's check after the bloom),
+// so a node with the recording switched off is in no position to accuse a block
+// of getting it wrong: the answer must never be an INVALID for a payload the
+// same node calls VALID with the recorder on. -38005 (Unsupported fork) is what
+// execution-apis gives for a fork this node cannot serve, and that is the truth
+// of it here: --no-bal is a measurement switch, not a way to run Amsterdam.
+// (Its name does not start with the flag's dashes only so that Catch2's positional
+// test spec can select it: a spec beginning with `-` is read as an option.)
+TEST_CASE("the node with --no-bal refuses to judge an Amsterdam payload", "[node][engine][front]") {
+    auto hexq = [](uint64_t v) {
+        char buf[24];
+        std::snprintf(buf, sizeof buf, "0x%llx", static_cast<unsigned long long>(v));
+        return std::string{buf};
+    };
+    // The same request-less Amsterdam block the test above builds: a header
+    // stamped with what execution rebuilds, so it verifies once -- with the
+    // recorder on -- and is the valid block the flag must not accuse.
+    auto amst_payload = [&](Node& n, uint64_t slot) {
+        silkworm::Block b = n.make_block(0, &n.head);
+        n.stamp_amsterdam_fields(b.header, slot);
+        json p = n.payload_of(b);
+        p["slotNumber"] = hexq(slot);
+        p["blockAccessList"] =
+            "0x" + silkworm::to_hex(silkworm::ByteView{kSystemBal.data(), kSystemBal.size()});
+        return p;
+    };
+
+    Node recorder_on{false, false, kChainAmsterdam, kSystemContractStubs};
+    Node no_bal{false, false, kChainAmsterdam, kSystemContractStubs, false};
+    REQUIRE(recorder_on.pipe->config().record_bal);
+    REQUIRE_FALSE(no_bal.pipe->config().record_bal);
+
+    const json p = amst_payload(recorder_on, 1);
+    const auto on = json::parse(recorder_on.call_v5(p));
+    INFO("recorder on said: " << on.dump());
+    REQUIRE(on["result"]["status"] == "VALID");
+
+    const auto off = json::parse(no_bal.call_v5(p));
+    INFO("--no-bal said: " << off.dump());
+    CHECK(off.contains("error"));
+    if (off.contains("error")) {
+        CHECK(off["error"]["code"] == -38005);
+        CHECK(off["error"]["message"].get<std::string>().find("--no-bal") != std::string::npos);
+    }
+    // And it is a refusal, not a verdict: the flag changed nothing about the
+    // block's own standing, so this node never took the block at all.
+    CHECK(no_bal.pipe->head().number + 1 == recorder_on.pipe->head().number);
 }
 
 // The V5 fields on a chain that is still Prague: inside V4's window, so the
