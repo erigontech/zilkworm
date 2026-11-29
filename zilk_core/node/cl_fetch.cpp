@@ -168,6 +168,9 @@ namespace {
 Result<std::string> ClFetch::get(const std::string& path) { return http_.get(path); }
 
 Result<std::optional<ClPayload>> ClFetch::fetch(const std::string& id) {
+    // The slot the catch-up's Gloas line names: cleared as soon as this answer
+    // is not that refusal, so a stale one never rides an ordinary answer.
+    last_gloas_slot_ = 0;
     auto raw = get("/eth/v2/beacon/blocks/" + id);
     if (!raw) {
         // 404 is an empty slot: ordinary, and the caller steps forward.
@@ -190,32 +193,51 @@ Result<std::optional<ClPayload>> ClFetch::fetch(const std::string& id) {
     if (!doc.contains("data")) return std::optional<ClPayload>{};
     const auto& msg = doc["data"]["message"];
     const auto& body = msg["body"];
-    // Gloas moved the execution payload out of the beacon block's body: it
-    // rides the payload envelope (/eth/v1/beacon/execution_payload_envelopes,
-    // consensus-specs gloas/beacon-chain.md), which the catch-up does not
-    // fetch yet -- fetching it is its own task, not this endpoint's. Named by
-    // the response's version field and by a body without the execution
-    // payload (an unknown version cannot be called pre-Gloas): either way the
-    // block exists and is not an empty slot, and answering "empty slot" walks
-    // the probe budget out one slot at a time and then claims we are at the
-    // chain head.
+    // The body decides, not the label: a body carrying an execution payload is
+    // fetched whatever the response's version field names the block -- a
+    // BPO-fork block (the spec's version enum is the fork-family name, but a
+    // label this list does not know is no reason to refuse a payload that is
+    // right here), a fork name that arrives before this list is taught it, a
+    // CL that spells its forks differently. The refusal is for the body that
+    // has no payload to give: a real Gloas+ body -- Gloas moved the execution
+    // payload out of the beacon block's body; it rides the payload envelope
+    // (/eth/v1/beacon/execution_payload_envelopes, consensus-specs
+    // gloas/beacon-chain.md), which the catch-up does not fetch yet -- fetching
+    // it is its own task, not this endpoint's; a phase0/altair body, which has
+    // none by design (a chain that never merged) and gets the empty-slot
+    // answer the walk wants; a merged pre-Gloas body without its payload,
+    // which is the CL's answer not adding up. Either way the block exists and
+    // is not an empty slot when the answer is a refusal, and answering "empty
+    // slot" walks the probe budget out one slot at a time and then claims we
+    // are at the chain head.
     const std::string version = doc.value("version", "");
     static const std::array<std::string_view, 7> kPreGloas{
         "phase0", "altair", "bellatrix", "capella", "deneb", "electra", "fulu",
     };
     const bool pre_gloas =
         std::find(kPreGloas.begin(), kPreGloas.end(), version) != kPreGloas.end();
-    if (!pre_gloas || !body.contains("execution_payload")) {
-        // Not an empty slot, and not the CL's own refusal either -- its own
-        // error kind, so the catch-up names this sentence instead of
-        // diagnosing the HTTP status (a Gloas block is served with 200). The
-        // slot it was reading rides the source for the catch-up's line; it is
-        // read as msg.value("slot", ...) reads it elsewhere: a decimal
-        // string, which a real beacon block always carries.
-        last_gloas_slot_ = msg.contains("slot") && msg["slot"].is_string()
-                               ? std::strtoull(msg["slot"].get_ref<const std::string&>().c_str(), nullptr, 10)
-                               : 0;
-        return std::unexpected(Error::kGloasNotSupported);
+    if (!body.contains("execution_payload")) {
+        if (!pre_gloas) {
+            // Not an empty slot, and not the CL's own refusal either -- its
+            // own error kind, so the catch-up names this sentence instead of
+            // diagnosing the HTTP status (a Gloas block is served with 200).
+            // The slot it was reading rides the source for the catch-up's
+            // line: a decimal string, which a real beacon block always
+            // carries -- a proxy that sends the number instead is read as
+            // one, not left at 0 for the line to say "Gloas block 0".
+            if (msg.contains("slot")) {
+                const auto& s = msg["slot"];
+                if (s.is_string()) {
+                    last_gloas_slot_ = std::strtoull(
+                        s.get_ref<const std::string&>().c_str(), nullptr, 10);
+                } else if (s.is_number_unsigned()) {
+                    last_gloas_slot_ = s.get<uint64_t>();
+                }
+            }
+            return std::unexpected(Error::kGloasNotSupported);
+        }
+        if (version == "phase0" || version == "altair") return std::optional<ClPayload>{};
+        return std::unexpected(Error::kUpstream);
     }
     const auto& p = body["execution_payload"];
 

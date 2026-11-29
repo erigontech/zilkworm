@@ -1030,10 +1030,11 @@ TEST_CASE("ClFetch carries Amsterdam's payload fields into the rebuild", "[node]
 
 // A Gloas+ beacon block is refused, not read as an empty slot: its execution
 // payload rides the payload envelope (/eth/v1/beacon/execution_payload_envelopes),
-// an endpoint the catch-up does not fetch -- fetching it is its own task.
-// Either a Gloas fork version or a body without the execution payload is the
-// refusal; the CL's error line carries it, word for word what the fetch's
-// refusal says.
+// an endpoint the catch-up does not fetch -- fetching it is its own task. The
+// refusal is the Gloas-shaped body: no execution payload in it, over a label
+// that is not a pre-Gloas fork name (or none at all) -- the body is the
+// decision, the label only tells a pre-Gloas fork from one that is not. The
+// CL's error line carries it, word for word what the fetch's refusal says.
 TEST_CASE("ClFetch refuses a Gloas block with an explicit error", "[node][clcatchup][http]") {
     const auto z32 = [] { evmc::bytes32 h{}; return h; }();
     const auto hex32s = [](const evmc::bytes32& h) {
@@ -1074,16 +1075,22 @@ TEST_CASE("ClFetch refuses a Gloas block with an explicit error", "[node][clcatc
 
     // Every Gloas shape is the refusal -- a block that exists is never the
     // empty-slot nullopt, which would walk the probe budget out one slot at a
-    // time and claim the chain head.
+    // time and claim the chain head. The one body that does carry the payload
+    // is not this answer whatever its label says: a "gloas" label over a body
+    // payload is a contradiction a real CL cannot serve, and the synthetic
+    // shape fails on its own empty payload (kUpstream), not on the label.
     by_id["head"] = gloas_body(/*with_version=*/true);
     auto refused = cl.head_payload();
-    CHECK_FALSE(refused.has_value());
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error() == Error::kUpstream);
     by_id["head"] = gloas_body(/*with_version=*/false);
     refused = cl.head_payload();
-    CHECK_FALSE(refused.has_value());
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error() == Error::kGloasNotSupported);
     by_id["head"] = bodiless;
     refused = cl.head_payload();
-    CHECK_FALSE(refused.has_value());
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error() == Error::kGloasNotSupported);
 
     // And the catch-up's own line names the refusal: the payload envelope, not
     // supported yet, with the slot it was reading.
