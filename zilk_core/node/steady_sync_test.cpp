@@ -412,6 +412,86 @@ TEST_CASE("the F11 gate alone carries the contract: sync_every 0 and 128", "[nod
     }
 }
 
+TEST_CASE("the checkpoint gate reads this commit's sync, not the Txn object's history", "[node][steady][extent]") {
+    // The gate's meaning is "a steady point was made by THIS commit". A Txn
+    // variable that committed once and then takes its next transaction by
+    // move assignment keeps the first commit's syncs_ unless the move
+    // operations clear them: a gate reading syncs_ != 0 would then checkpoint
+    // past a sync that never happened (F11, through a reuse no current caller
+    // makes -- which is exactly why the gate must not depend on it).
+    Temp tmp{"movegate"};
+    const auto file = tmp.dir / "state.mdbx";
+    const auto extent_dir = tmp.dir / "extent";
+    HostDb::Options o{};
+    o.extent_dir = extent_dir;
+    o.extent_checkpoint_every = 1;  // every region batch is checkpoint-due
+    {
+        auto db = HostDb::open(file, o);
+        REQUIRE(db.has_value());
+        REQUIRE((*db)->extent_region() != nullptr);
+        // Block 1 through a Txn variable: checkpoint-due, the sync runs and
+        // succeeds, the checkpoint truncates the WAL -- the object's report
+        // says one sync.
+        const Bytes payload1 = root_payload(1);
+        const auto root1 = kec(payload1);
+        BlockWriteSet ws1{};
+        ws1.number = 1;
+        ws1.header = header_of(1, root1, {});
+        ws1.block_hash = ws1.header.hash();
+        ws1.state_root = root1;
+        auto w1 = (*db)->begin_write();
+        REQUIRE(w1.has_value());
+        HostDb::Txn w{std::move(*w1)};
+        REQUIRE((*db)->put_node_at(w, evmc::bytes32{}, path_of(1, 5), root1, ByteView{payload1}).has_value());
+        REQUIRE((*db)->commit_block(w, ws1).has_value());
+        REQUIRE(w.commit().has_value());
+        CHECK(w.syncs() == 1);
+        struct stat clean{};
+        REQUIRE(::stat((extent_dir / "account.wal").string().c_str(), &clean) == 0);
+        CHECK(clean.st_size == 0);  // block 1's checkpoint ran (its sync held)
+        // Block 2 takes the SAME variable by move assignment. Its sync fails
+        // (the hook: this commit's sync, then the close's two -- the power
+        // loss between them is what a failed steady point means here), while
+        // the batch itself lands weakly durable. The commit still succeeds:
+        // a failed sync keeps the caller's success.
+        const Bytes payload2 = root_payload(2);
+        const auto root2 = kec(payload2);
+        BlockWriteSet ws2{};
+        ws2.number = 2;
+        ws2.header = header_of(2, root2, ws1.block_hash);
+        ws2.block_hash = ws2.header.hash();
+        ws2.state_root = root2;
+        auto w2 = (*db)->begin_write();
+        REQUIRE(w2.has_value());
+        w = std::move(*w2);  // the reuse under test: the destination keeps its history
+        (*db)->set_test_fail_syncs(3);
+        REQUIRE((*db)->put_node_at(w, evmc::bytes32{}, path_of(2, 5), root2, ByteView{payload2}).has_value());
+        REQUIRE((*db)->commit_block(w, ws2).has_value());
+        REQUIRE(w.commit().has_value());
+        CHECK(w.sync_fails() == 1);
+    }
+    // The gate is this commit's own sync: with it failed, the checkpoint must
+    // NOT have run, and the WAL batch survives the close for recovery to undo.
+    // Under a gate reading the object's syncs_ (1, from block 1) the
+    // checkpoint truncated the log while mdbx's steady point stayed at batch 1
+    // -- F11 verbatim, through a move-assignment reuse.
+    struct stat ws{};
+    REQUIRE(::stat((extent_dir / "account.wal").string().c_str(), &ws) == 0);
+    CHECK(ws.st_size > 0);
+    // The left-behind WAL is recovery's: the reopen undoes the record above
+    // the tag the reopened (steady) meta names, and the store verifies at
+    // that head -- block 1's, the last steady point.
+    {
+        auto db = HostDb::open(file, o);
+        REQUIRE(db.has_value());
+        auto t = (*db)->begin_read();
+        REQUIRE(t.has_value());
+        CHECK((*db)->get_meta(*t).head == 1);
+        CHECK((*db)->verify_head_root(*t).has_value());
+        t->abort();
+    }
+}
+
 TEST_CASE("persistent sync failures refuse further write commits", "[node][steady][extent]") {
     Temp tmp{"refuse"};
     const auto file = tmp.dir / "state.mdbx";

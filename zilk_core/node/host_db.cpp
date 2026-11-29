@@ -395,6 +395,11 @@ Result<void> HostDb::Txn::commit() {
     const bool sync_due = checkpoint_due ||
         (db_->opts_.sync_every != 0 &&
          db_->blocks_since_sync_.load(std::memory_order_relaxed) >= db_->opts_.sync_every);
+    // This commit's own sync result gates the checkpoint. Not syncs_: Txn's move
+    // operations do not carry syncs_/sync_us_, so a Txn variable reused by move
+    // assignment keeps the count from its previous commit, and a failed sync here
+    // would then still checkpoint past a steady point that never happened (F11).
+    bool synced_now = false;
     if (sync_due) {
         const auto t_sync = std::chrono::steady_clock::now();
         // force=true: under MDBX_SAFE_NOSYNC mdbx would otherwise sync
@@ -405,6 +410,7 @@ Result<void> HostDb::Txn::commit() {
                                              .count());
         if (src == MDBX_SUCCESS || src == MDBX_RESULT_TRUE) {
             ++syncs_;
+            synced_now = true;
             // The reset cannot lose a concurrent bump: the bump (commit_block)
             // runs under the write transaction and this reset right after
             // mdbx_txn_commit released the writer lock, but the committing
@@ -441,7 +447,7 @@ Result<void> HostDb::Txn::commit() {
         }
     }
     // checkpoint_due implies sync_due, so a skipped sync skips its checkpoint.
-    if (checkpoint_due && syncs_ != 0) {
+    if (checkpoint_due && synced_now) {
         db_->extent_applies_ = 0;
         if (auto x = db_->region_->checkpoint(); !x) return x;
     }
