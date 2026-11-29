@@ -235,6 +235,13 @@ class CatchupBatch final : public HostDb::Overlay {
         //! runs (memory_budget.hpp) -- the startup banner says so. The value
         //! in max_bytes is the first derivation; set_max_bytes replaces it.
         bool auto_mem{false};
+        //! The run's batch is the auto shape: the NODE chose the cap (the
+        //! bare line, `--catchup-commit-batch auto`, or `auto` on the mem-gb
+        //! flag alone), not the user. Only the auto shape holds the block cap
+        //! as a hard promise at every block start (over_block_cap); an
+        //! explicit N is a trigger as it always was, and its overlap with the
+        //! flush is what the flag's usage text promises.
+        bool auto_batch{false};
     };
 
     CatchupBatch() = default;  //!< idle: not started, the overlay answers nothing
@@ -287,16 +294,24 @@ class CatchupBatch final : public HostDb::Overlay {
         return pending_.size() + inflight_.size();
     }
 
-    //! The block cap as a cap, not only a trigger: in a committing batched
-    //! mode the catch-up may not run more than max_blocks ahead of the
-    //! database -- a crash replays at most max_blocks blocks, which is the
-    //! promise the cap makes (auto mode's is kAutoBatchBlocks). The append
-    //! trigger alone let the flush's lag carry pending past it. False in
-    //! no-commit mode (nothing can land; the byte bound is the caller's
-    //! refusal there) and on the per-block path. Engine thread only.
+    //! The block cap as a cap, not only a trigger -- but for the AUTO shape
+    //! only (Limits::auto_batch): the catch-up may not run more than
+    //! max_blocks ahead of the database -- a crash replays at most max_blocks
+    //! blocks, which is the promise the auto cap makes (kAutoBatchBlocks).
+    //! The append trigger alone let the flush's lag carry pending past it.
+    //! An EXPLICIT N keeps the base's shape (zilkworm-port 672b7dc8): the cap
+    //! is the append trigger, the flush lags execution freely and the chunk's
+    //! transaction overlaps the next blocks -- the wait here would hold the
+    //! engine at every (N+1)th block start for the previous chunk's commit,
+    //! which on a store whose commits are slow is most of the catch-up's
+    //! time. There the byte bound (over_mem_bound) is what keeps the overlay
+    //! bounded, as it always was. False in no-commit mode (nothing can land;
+    //! the byte bound is the caller's refusal there) and on the per-block
+    //! path. Engine thread only.
     bool over_block_cap() const {
         if (!active() || never_commit()) return false;
         if (lim_.max_blocks <= 1) return false;
+        if (!lim_.auto_batch) return false;  // an explicit N: the cap is the trigger, not a block-start wait
         return unlanded_blocks() >= lim_.max_blocks;
     }
 
@@ -346,7 +361,9 @@ class CatchupBatch final : public HostDb::Overlay {
     //! the flush and wait until fewer than max_blocks blocks are unlanded
     //! (pending plus the chunk in flight) -- the cap promise (a crash replays
     //! at most max_blocks) is then true at every block start, not only when
-    //! the flush happens to keep up. The flush thread notifies when a chunk
+    //! the flush happens to keep up. The AUTO shape's wait: over_block_cap
+    //! is its only caller, and an explicit N never asks (the base's overlap
+    //! is what that flag means). The flush thread notifies when a chunk
     //! commits; a chunk's POP does not release this wait, because the popped
     //! chunk is not in the database until its transaction commits. Errors:
     //! the flush's failure while waiting. Never called in no-commit mode

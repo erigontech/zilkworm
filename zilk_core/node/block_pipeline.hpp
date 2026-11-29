@@ -343,6 +343,13 @@ class BlockPipeline {
         //!      (a side payload, a forkchoice that does not name the head) has
         //!      the pending batch land first.
         uint32_t catchup_commit_batch{1};
+        //! The run's batch is the auto shape: the node chose it (the bare
+        //! line's default, `--catchup-commit-batch auto`, or `auto` on the
+        //! mem-gb flag alone, which turns batching on at the auto cap). Only
+        //! this shape holds the block cap as a hard promise at every block
+        //! start (CatchupBatch::over_block_cap); an explicit N keeps the
+        //! flush-lags-execution shape the flag always had.
+        bool catchup_commit_batch_auto{false};
         //! The overlay's accounted bytes that force a commit before the block
         //! count does (--catchup-commit-mem-gb). 0: unbounded.
         size_t catchup_commit_mem_bytes{0};

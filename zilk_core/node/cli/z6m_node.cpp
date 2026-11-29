@@ -381,7 +381,11 @@ void usage() {
         "                         crash replays at most 1024 blocks). A number N\n"
         "                         lands batches of N in the background, in chunks\n"
         "                         of 64, while the next blocks execute on the\n"
-        "                         overlay; a payload the CL sends at the head commits\n"
+        "                         overlay: the flush may lag execution freely (the\n"
+        "                         byte bound below is what holds the overlay), and\n"
+        "                         no block start waits for a chunk's commit -- the\n"
+        "                         cap-wait is the auto shape's promise, not this\n"
+        "                         flag's. A payload the CL sends at the head commits\n"
         "                         per block, after the pending batch has landed. 1\n"
         "                         commits every block, as the node did before this\n"
         "                         default. 0 is no-commit mode: every block --\n"
@@ -1611,6 +1615,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.witness_defer = witness_defer;
     pc.root_writes_only = root_writes_only;
     pc.catchup_commit_batch = catchup_commit_batch;
+    // The auto shape is the node's own choice: the bare line's default, an
+    // 'auto' on the batch flag, or 'auto' on the mem-gb flag alone (which
+    // turns batching on at the auto cap). An explicit number keeps the flag's
+    // own shape -- batches of N in the background, the flush overlapping the
+    // next blocks -- and holds no block-cap promise at the block starts.
+    pc.catchup_commit_batch_auto = !catchup_commit_batch_given || catchup_commit_batch_auto;
     pc.catchup_commit_mem_bytes = catchup_commit_mem_gb << 30;
     pc.catchup_commit_mem_auto = catchup_commit_mem_auto;
     // Before the pipeline, so that the commit thread (which calls notify) is

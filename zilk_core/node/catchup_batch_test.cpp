@@ -867,6 +867,8 @@ TEST_CASE("cl-catchup-commit 0: forkchoices, forks, unwinds and exits write noth
     }
 }
 
+
+
 TEST_CASE("cl-catchup-commit batch: the memory bound lands what is pending and the accounting follows it",
           "[node][catchup][batch][bound]") {
     // A bound of one byte makes every block land before the next begins: the
@@ -1081,6 +1083,60 @@ TEST_CASE("cl-catchup-commit: the CLI's flag resolution (the default matrix)",
         CHECK(c.batch == 1);
         CHECK_FALSE(c.mem_auto);
         CHECK(c.demoted);
+    }
+}
+
+TEST_CASE("cl-catchup-commit batch: the block-cap wait is the auto shape's -- an explicit N keeps executing",
+          "[node][catchup][batch][cap]") {
+    // over_block_cap is the block-start wait's gate (block_pipeline execute():
+    // over_block_cap -> flush_to_cap, and only a chunk's COMMIT releases the
+    // wait). The AUTO shape holds the cap as a promise at every block start: a
+    // crash replays at most the auto cap. An explicit --catchup-commit-batch N
+    // never made that promise -- on the base this branch came from
+    // (zilkworm-port 672b7dc8) the engine never waited at a block start, the
+    // flush lagged execution freely, and every chunk's transaction overlapped
+    // the blocks after it. With the wait ungated (the reviewed defect) the
+    // engine sat at every (N+1)th block start for the previous chunk's commit,
+    // which on a store whose commits are slow is most of the catch-up's time.
+    // The pin, at the gate itself: with unlanded == max_blocks the explicit-N
+    // gate is FALSE (the append trigger arms the flush as ever; the byte bound
+    // is what holds the overlay), the auto gate is TRUE -- and the engine may
+    // append past an explicit cap that nothing is landing from.
+    // CatchupBatch is neither copyable nor movable: the batch is passed in.
+    auto arm = [](CatchupBatch& b, uint32_t cap, bool auto_batch) {
+        b.pause_flush_for_test(true);  // the flush never runs: nothing lands, no database behind the batch
+        CatchupBatch::Limits lim{};
+        lim.max_blocks = cap;
+        lim.auto_batch = auto_batch;
+        b.start(CatchupBatch::Deps{}, lim);  // no db, no witness store: the paused flush never touches either
+    };
+    auto append = [](CatchupBatch& b, uint64_t n) {
+        BlockWriteSet ws{};
+        ws.number = n;
+        ws.header.number = n;
+        b.append(std::move(ws), false);
+    };
+    {
+        // An explicit N=8: the 8th block armed the append trigger (the flush
+        // is held), and the cap is that trigger and nothing more.
+        CatchupBatch b;
+        arm(b, 8, false);
+        for (uint64_t n = 2; n <= 9; ++n) append(b, n);
+        REQUIRE(b.pending_blocks() == 8);
+        CHECK_FALSE(b.over_block_cap());  // FAILS before the fix: the wait fired here
+        CHECK(b.unlanded_blocks() == 8);
+        for (uint64_t n = 10; n <= 13; ++n) append(b, n);  // the engine keeps executing; nothing waits
+        CHECK(b.pending_blocks() == 12);
+        CHECK_FALSE(b.over_block_cap());
+    }
+    {
+        // The auto shape, same state: the cap promise holds -- this is the
+        // block start that must wait for the chunk's commit.
+        CatchupBatch b;
+        arm(b, 8, true);
+        for (uint64_t n = 2; n <= 9; ++n) append(b, n);
+        REQUIRE(b.pending_blocks() == 8);
+        CHECK(b.over_block_cap());
     }
 }
 

@@ -437,7 +437,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         // Auto memory mode: the first derivation seeds the bound; execute()
         // re-derives it at each block start (the same thread, no lock).
         CatchupBatch::Limits limits{cfg_.catchup_commit_batch, cfg_.catchup_commit_mem_bytes,
-                                    cfg_.catchup_commit_mem_auto};
+                                    cfg_.catchup_commit_mem_auto, cfg_.catchup_commit_batch_auto};
         if (cfg_.catchup_commit_mem_auto) {
             limits.max_bytes = mem_budget_.bytes();
             const MemSample s = mem_budget_.sample();
@@ -819,12 +819,15 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 return out;
             }
         }
-        // The block cap as a cap (catchup_batch.hpp over_block_cap): the
-        // catch-up may not run more than max_blocks ahead of the database --
-        // that is the promise "a crash replays at most N blocks" makes, and
-        // the append trigger alone let the flush's lag carry pending past it.
-        // Proportionate like the bound: wait until the unlanded count is
-        // under the cap (a chunk's commit is what drops it), then go on.
+        // The block cap as a cap (catchup_batch.hpp over_block_cap) -- the
+        // AUTO shape's promise: the catch-up may not run more than max_blocks
+        // ahead of the database, and the append trigger alone let the flush's
+        // lag carry pending past it. Proportionate like the bound: wait until
+        // the unlanded count is under the cap (a chunk's commit is what drops
+        // it), then go on. An explicit N never waits here -- the wait would
+        // hold the engine at every (N+1)th block start for the previous
+        // chunk's commit and end the exec/commit overlap the flag promises;
+        // there the byte bound above is the bound, as it always was.
         if (batch_.over_block_cap()) {
             if (auto r = batch_.flush_to_cap(); !r) {
                 batch_.abandon_uncommitted();
