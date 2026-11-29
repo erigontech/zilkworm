@@ -1620,7 +1620,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // turns batching on at the auto cap). An explicit number keeps the flag's
     // own shape -- batches of N in the background, the flush overlapping the
     // next blocks -- and holds no block-cap promise at the block starts.
-    pc.catchup_commit_batch_auto = !catchup_commit_batch_given || catchup_commit_batch_auto;
+    pc.catchup_commit_batch_auto = cc.batch_auto;  // resolve_catchup_commit's shape, pinned by [automem]
     pc.catchup_commit_mem_bytes = catchup_commit_mem_gb << 30;
     pc.catchup_commit_mem_auto = catchup_commit_mem_auto;
     // Before the pipeline, so that the commit thread (which calls notify) is

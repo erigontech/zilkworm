@@ -158,10 +158,18 @@ struct CatchupCommitChoice {
     uint32_t batch{1};     //!< the batch value the run gets
     bool mem_auto{false};  //!< the bound follows the machine
     bool demoted{false};   //!< --verify-account-trie demoted the auto batch
+    //! The batch's SHAPE: the auto shape is the node's own choice (a bare line, an 'auto' on the
+    //! batch flag, or the auto bound alone), and it is the one that holds the block-cap promise at
+    //! every block start (CatchupBatch::Limits::auto_batch, over_block_cap/flush_to_cap). An
+    //! explicit number is the flag's own shape: batches of N with the flush overlapping, no wait.
+    //! z6m_node.cpp wires this straight to Config::catchup_commit_batch_auto; it lives here so the
+    //! matrix test below pins the whole shape and not only the number.
+    bool batch_auto{false};
 };
 inline CatchupCommitChoice resolve_catchup_commit(uint32_t batch, bool batch_auto, bool batch_given,
                                                   bool mem_auto, bool mem_given,
                                                   bool verify_account_trie) {
+    const bool batch_auto_given = batch_auto;  // the flag's own value, before the default below
     if (!batch_given && !mem_given && !batch_auto && !mem_auto) {
         batch_auto = true;  // the node's default
     }
@@ -177,7 +185,11 @@ inline CatchupCommitChoice resolve_catchup_commit(uint32_t batch, bool batch_aut
         mem_auto = false;
         demoted = true;
     }
-    return CatchupCommitChoice{batch, mem_auto, demoted};
+    // The shape is what the CALLER asked for, not what the default above filled in: no batch flag
+    // on the line means the node chose the shape (the bare line, or the bound alone at the auto
+    // cap), and an 'auto' on the batch flag says so directly. A demoted batch is per-block, where
+    // the shape cannot be seen at all (the batch never runs), so leaving it set costs nothing.
+    return CatchupCommitChoice{batch, mem_auto, demoted, !batch_given || batch_auto_given};
 }
 
 class CatchupBatch final : public HostDb::Overlay {
