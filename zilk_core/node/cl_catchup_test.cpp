@@ -79,6 +79,10 @@ struct FakeCl final : BeaconSource {
     //! answers and the envelope 404s: payload_by_root gives the 404,
     //! beacon_parent_root gives this block's own parent_root.
     std::map<evmc::bytes32, evmc::bytes32> bodiless;  //!< the block's root -> its parent_root
+    //! Which of the two routes a status came from. Set by the cases that model a
+    //! CL reading block and payload envelope off one status; empty otherwise,
+    //! which is how a source that reads no beacon block is described today.
+    LastAnswer answer{};
     std::function<void(const std::string&)> hook;    //!< called at the start of every request
     std::vector<std::string> requests;               //!< "head", "slot", "root"
     int status_{0};
@@ -155,8 +159,8 @@ struct FakeCl final : BeaconSource {
         status_ = 200;
         return std::optional<evmc::bytes32>{it->second};
     }
-    int last_status() const noexcept override { return status_; }
-};
+    LastAnswer last_answer() const override { return answer; }
+    int last_status() const noexcept override { return status_; }};
 
 //! The catch-up's lines and clock, in the test's hands.
 struct Harness {
@@ -523,6 +527,35 @@ TEST_CASE("cl-catchup: a block the CL cannot serve is named with its remedy, onc
         CHECK(h.err.size() == 2);
         CHECK(h.err[1].find("HTTP 500") != std::string::npos);
     }
+}
+
+// A consensus client that serves this fork's blocks and has no execution payload
+// envelope route at all 404s for every envelope -- the same answer a builder that
+// never revealed one payload gives, which is ordinary. Nothing in one slot tells
+// the two apart (the spec does not distinguish them either: envelope_get.yaml has
+// one 404 for both), but the line still has to say WHICH request failed: one
+// shape is a slot the walk steps over, the other is the end of the catch-up, and
+// "its blocks do not add up" sends the operator to a CL that answered both
+// requests exactly as the spec has it.
+TEST_CASE("cl-catchup: a Gloas CL with no envelope route is named for the envelope, not for its blocks",
+          "[node][clcatchup][fork]") {
+    const auto common = common_chain();
+    Rig node{"cl_no_env", 8, false};
+    feed(node, common);  // our head is block 4, and block 5 is what we are after
+    FakeCl cl;           // it holds nothing at all
+    cl.answer.version = "gloas";  // the block request answered; the envelope of that block is what 404ed
+    cl.answer.on_envelope = true;
+    Harness h;
+    ClCatchup cc{cl, *node.engine, *node.db, h.options()};
+    const auto s = cc.step();
+    CHECK(s.wait == 4s);
+    REQUIRE(h.err.size() == 1);
+    INFO(h.err[0]);
+    CHECK(h.err[0].find("execution payload envelope") != std::string::npos);
+    CHECK(h.err[0].find("gloas") != std::string::npos);          // the label the CL's own response carried
+    CHECK(h.err[0].find("the slot of block 5") != std::string::npos);  // what it was after
+    CHECK(h.err[0].find("do not add up") == std::string::npos);  // and not a verdict on its chain
+    CHECK(node.head().number == 4);                              // nothing moved
 }
 
 TEST_CASE("cl-catchup: a fork deeper than the undo records is said so, and nothing is unwound", "[node][clcatchup][fork]") {
