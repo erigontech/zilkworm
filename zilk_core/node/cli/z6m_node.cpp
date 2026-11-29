@@ -1855,14 +1855,31 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                     catchup_dump_bin, catchup_erigon, chain_name,
                     (std::filesystem::path{catchup_dir} / "dump.log").string());
             }
+            // The loop is parked: there is no block to execute right now. Land what the batched
+            // catch-up still holds (ClCatchup::idle does the same for --catchup-cl). Nothing else
+            // will: the flush thread wakes on the append trigger or the byte bound, and both need
+            // another block, so a batch under the cap would stay pending while we wait -- and
+            // since the request handlers stopped landing it for the asking, a forkchoiceUpdated or
+            // side payload naming a block inside it is answered SYNCING forever (catchup_batch.hpp).
+            // This thread holds no engine lock, so flush_batch() takes mu_ itself; with nothing
+            // pending it answers at once without touching the database.
+            auto land_pending = [&engine] {
+                if (auto r = engine.flush_batch(); !r) {
+                    std::fprintf(stderr, "catchup: the pending batch would not land (%s); re-executing it\n",
+                                 to_string(r.error()));
+                    std::fflush(stderr);
+                }
+            };
             while (g_stop == 0) {
                 auto peer = el.block_number();
                 if (!peer) {
+                    land_pending();
                     std::this_thread::sleep_for(std::chrono::seconds(5));
                     continue;
                 }
                 auto h = engine.head_locked();
                 if (h.number + 1 > *peer) {
+                    land_pending();  // we are at the peer's tip: nothing more to execute
                     std::this_thread::sleep_for(std::chrono::seconds(4));
                     continue;
                 }
@@ -2000,6 +2017,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 const uint64_t next_n = h.number + 1;
                 auto raw = el.raw_block(next_n);
                 if (!raw) {
+                    land_pending();  // the peer has no such block yet: parked, not behind
                     std::this_thread::sleep_for(std::chrono::seconds(2));
                     continue;
                 }
@@ -2021,6 +2039,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                     std::fprintf(stderr,
                                  "catchup: parent mismatch at %llu; waiting for the CL\n",
                                  static_cast<unsigned long long>(next_n));
+                    std::fflush(stderr);
+                    land_pending();  // waiting for the CL, which may name a block inside the batch
                     std::this_thread::sleep_for(std::chrono::seconds(5));
                     continue;
                 }

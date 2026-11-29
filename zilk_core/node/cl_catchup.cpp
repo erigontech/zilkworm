@@ -134,6 +134,27 @@ ClCatchup::Step ClCatchup::idle(uint64_t at) {
     slot_ = 0;
     failures_ = 0;
     relocations_ = 0;
+    // Land what the batch still holds before sleeping (catchup_batch.hpp). Nothing to execute means
+    // nothing to trigger the flush: the append trigger needs another block, the byte bound needs
+    // another block, and the flush thread wakes on neither. A batch under the cap therefore stays
+    // pending forever, and since the request handlers stopped landing it for the asking
+    // (engine_api.cpp: a payload or forkchoice below our head is answered from the DATABASE, where a
+    // block the batch holds is simply not found -> SYNCING), that is a stall and not a wait: a CL
+    // that restarts onto a persisted head inside the batch, or a 1-block reorg right after the
+    // catch-up, is answered SYNCING by a node that will never land the block. The old code
+    // recovered here only because forkchoiceUpdated flushed.
+    //
+    // This is the catcher's own thread and holds no engine lock, so flush_batch() takes mu_ itself:
+    // the drain is serialised against execute_locked() exactly as the fork walk's call is
+    // (fork() below). With nothing pending it answers without touching the database, so the 4 s
+    // idle loop costs a mutex. A failed landing abandons the batch (the head goes back to the
+    // database's, the blocks re-execute) and is said once per minute, rate limited like everything
+    // else here.
+    if (auto r = engine_.flush_batch(); !r) {
+        report("idle_flush", at,
+               std::string{"the pending batch would not land: "} + to_string(r.error()) +
+                   "; the catch-up re-executes it");
+    }
     report("idle", at, "nothing past our head on the CL yet");
     Step s;
     s.wait = std::chrono::seconds{4};
