@@ -139,7 +139,7 @@ Meta meta_at(const std::filesystem::path& copy, uint32_t page,
 void pregrow(HostDb& db) {
     auto w = db.begin_write();
     REQUIRE(w.has_value());
-    for (int i = 0; i < 3000; ++i) {
+    for (int i = 0; i < 6000; ++i) {
         Bytes code(4096, static_cast<unsigned char>(i & 0xFF));
         code[1] = static_cast<unsigned char>(i >> 8);
         REQUIRE(db.put_code(*w, kec(code), ByteView{code}).has_value());
@@ -232,6 +232,17 @@ TEST_CASE("a steady point every 64 committed blocks: the durable head stays with
         const auto weak = newest_page(pages, false);
         const auto steady = newest_page(pages, true);
         CHECK(weak.txnid > steady.txnid);  // the last commits are weak by design
+        // What each steady page recovers to, so a failure says whether the
+        // sync's own stamp is there and how fresh a growth point was.
+        for (const auto& p : pages) {
+            if (p.sig > 1) {
+                const Meta m = meta_at(copy, p.page);
+                std::printf("steady page %u txnid %llu head %llu extent_seq %llu\n", p.page,
+                            static_cast<unsigned long long>(p.txnid),
+                            static_cast<unsigned long long>(m.head),
+                            static_cast<unsigned long long>(m.extent_seq));
+            }
+        }
         const Meta steady_meta = meta_at(copy, steady.page);
         CHECK(steady_meta.head == N);
         CHECK((steady_meta.head + N >= head_now));
