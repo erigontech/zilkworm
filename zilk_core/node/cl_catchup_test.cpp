@@ -885,8 +885,8 @@ TEST_CASE("ClFetch reads blocks by head, slot and root over HTTP, and the catch-
 
 // Amsterdam's payload fields and the mapping that carries them. A Gloas+
 // beacon block does NOT keep its execution payload in the body (it rides the
-// payload envelope, an endpoint the catch-up does not fetch -- the next test),
-// so what is served here is the ExecutionPayload itself, from
+// payload envelope, which the next-but-one test serves), so what is served here
+// is the ExecutionPayload itself, from
 // beacon-APIs types/gloas/execution_payload.yaml, inside a pre-Gloas block:
 // block_access_list (the RLP-encoded BAL, a hex string, where it is required)
 // and slot_number (a decimal string, beacon-APIs Uint64). to_engine_shape maps
@@ -1391,15 +1391,15 @@ TEST_CASE("ClFetch fetches a Gloas payload from the execution payload envelope",
 // The version label is not the fetch's decision: the body's execution_payload
 // is. The beacon-API's version field names the fork family (the spec's enum is
 // phase0..gloas; a BPO-era block is served as "fulu", its fork family), so a
-// refusal keyed on the label would misfire on every name the seven-entry
-// pre-Gloas list does not carry -- a future pre-Gloas fork, a CL that labels
-// its BPO forks differently -- and on the chains that never merged: a
-// phase0/altair body has no execution payload by design, and was getting the
-// Gloas diagnosis (a retry-forever refusal) instead of the empty-slot answer.
+// refusal keyed on the label would misfire on every name the pre-Gloas list
+// does not carry -- a future fork, a CL that labels its BPO forks differently --
+// and on the chains that never merged: a phase0/altair body has no execution
+// payload by design, and was getting the Gloas diagnosis (a retry-forever
+// refusal) instead of the empty-slot answer.
 // The body decides: a body carrying an execution payload is fetched whatever
 // the label; a body without one is the empty-slot answer on phase0/altair, the
-// CL's malformed answer on a merged pre-Gloas fork, and the Gloas refusal only
-// for a real Gloas+ body (its payload rides the payload envelope).
+// CL's malformed answer on a merged pre-Gloas fork, and a payload envelope
+// asked for on anything else (a Gloas+ body, whose payload rides it).
 TEST_CASE("ClFetch fetches the body's payload whatever the version label says",
           "[node][clcatchup][http]") {
     const auto z32 = [] { evmc::bytes32 h{}; return h; }();
