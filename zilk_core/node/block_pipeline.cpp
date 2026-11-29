@@ -1495,9 +1495,16 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.flat_main_acc_hits = rs.account_hits;
             out.flat_main_slot_hits = rs.slot_hits;
             out.flat_main_code_hits = rs.code_hits;
-            out.us.db_account = static_cast<uint32_t>(rs.account_ns / 1000);
-            out.us.db_slot = static_cast<uint32_t>(rs.slot_ns / 1000);
-            out.us.db_code = static_cast<uint32_t>(rs.code_ns / 1000);
+            // --log-detail (§1.7.3): the ReadStats windows hold the read meter's own cost
+            // (the fault samples taken inside them); it leaves the waits it reports, which
+            // is a no-op with the flag off (nothing was sampled, own is zero).
+            const auto own = backend.miss_own_ns();
+            const uint64_t db_account_ns = rs.account_ns >= own.acc ? rs.account_ns - own.acc : 0;
+            const uint64_t db_slot_ns = rs.slot_ns >= own.slot ? rs.slot_ns - own.slot : 0;
+            const uint64_t db_code_ns = rs.code_ns >= own.code ? rs.code_ns - own.code : 0;
+            out.us.db_account = static_cast<uint32_t>(std::min<uint64_t>(db_account_ns / 1000, UINT32_MAX));
+            out.us.db_slot = static_cast<uint32_t>(std::min<uint64_t>(db_slot_ns / 1000, UINT32_MAX));
+            out.us.db_code = static_cast<uint32_t>(std::min<uint64_t>(db_code_ns / 1000, UINT32_MAX));
             // --log-detail (§1.7.3): the serial backend's cold reads join the block's
             // histogram here (the workers' have joined at the launcher's join, the folds'
             // join below, after the check).
