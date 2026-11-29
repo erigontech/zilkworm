@@ -107,7 +107,9 @@ struct Outcome {
         uint32_t spec_last_index{0}, spec_exec_missing{0}, spec_await1_us{0};
         uint32_t spec_race_run_n{0}, spec_race_queued_n{0}, spec_race_fallback_n{0}, spec_race_run_caps{0};
         uint32_t spec_race_run_us{0};
-        //! exec: waiting on database reads (DirectState dedups, so only the keys the serial pass fetched).
+        //! exec: waiting on database reads (DirectState dedups, so only the keys the serial
+        //! pass fetched), and only the reads mdbx answered: the pair of db.accounts/db_slots/
+        //! db.codes, so one divided by the other is that kind's read latency.
         uint32_t db_account{0}, db_slot{0}, db_code{0};
         //! prefetch: joining the launcher; building the job list (a keccak per account and slot); warming it.
         uint32_t pf_join{0}, pf_jobs{0}, pf_warm{0};
@@ -312,6 +314,11 @@ struct Outcome {
     size_t flat_acc_hits{0}, flat_acc_misses{0}, flat_slot_hits{0}, flat_slot_misses{0};
     size_t flat_code_hits{0}, flat_code_misses{0};
     size_t flat_main_acc_hits{0}, flat_main_slot_hits{0}, flat_main_code_hits{0};
+    //! ...and what those answers took, per kind, in microseconds. Not on the line: the
+    //! line's `db_*` waits are the database's alone (valid-line.md), and these are the
+    //! other half of the same windows in DbHostBackend::ReadStats, kept so a test can
+    //! check the pair against the serial pass's own meter.
+    uint32_t flat_main_acc_hit_us{0}, flat_main_slot_hit_us{0}, flat_main_code_hit_us{0};
     size_t flat_entries{0}, flat_bytes{0};
     //! Rows evicted for room during the block; and, over the process's life, the scans
     //! of the slot table that a deleted account made necessary, and the times the whole
@@ -326,7 +333,9 @@ struct Outcome {
     //! Database reads execution issued (unique keys, DirectState dedups)
     //! and the time spent waiting for them (Micros::db_account/db_slot/db_code).
     //! With the flat cache on,
-    //! the reads it answered are not database reads: only the misses count.
+    //! the reads it answered are not database reads: only the misses count, and only
+    //! their time is in those figures; the answers the cache gave cost the
+    //! flat_main_*_hit_us above.
     size_t db_accounts{0}, db_slots{0}, db_codes{0};
 };
 

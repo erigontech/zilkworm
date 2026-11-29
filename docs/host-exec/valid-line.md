@@ -75,7 +75,7 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 | `shared_targeted` | targeted unwinds the caches took, over the process's life (`--cache-targeted-unwind`) |
 | `shared_load` | the startup reload of the shared node cache (`--cache-persist`), the same figures every VALID line while the flag is on: after a restart the loop reads these to see that the run began warm (kept near the entries the last shutdown dumped) and how much of the cold-start tax the load paid for. `kept`/`seen`/`bytes` what it took, `ms` the load's own time, `dump_ms` the previous shutdown's dump replayed, `discarded` 1 when it was thrown away (a head mismatch) |
 | `pool_hits` / `pool_warmed` | transactions served from the node's txpool (stamp_block) and of them pre-warmed ones; the pool's included transactions leave it once the block is VALID |
-| `db` | database reads execution issued: `accounts`/`slots`/`codes`, unique keys (DirectState dedups). With the flat cache on, the reads it answered are not database reads: only the misses count. The time they took is `us.parts.db_account`/`db_slot`/`db_code` |
+| `db` | database reads execution issued: `accounts`/`slots`/`codes`, unique keys (DirectState dedups). With the flat cache on, the reads it answered are not database reads: only the misses count, and so does their time -- `us.parts.db_account`/`db_slot`/`db_code` are the waits of these reads and of nothing else, which is what lets `db_account`/`db.accounts` be read as the drive's latency. What the cache answered is `flat_cache.serial`'s counts, and the (short) time those took is in `exec` alone, beside the execution they blocked |
 | `coalesce` | the write-coalescing meter (write_coalescing.hpp): what share of this node's row writes a commit every K blocks would save. Its "block" is the last whose commit has landed, the previous one while the commit runs in the background; absent until one has |
 
 ## us (both shapes): the pipeline's stretches
@@ -217,7 +217,7 @@ All of the race figures are 0 until a mode has the pass wait.
 
 | member | meaning |
 |---|---|
-| `db_account` / `db_slot` / `db_code` | the part of `exec` spent waiting on database reads, per kind (DirectState dedups, so only the keys the serial pass fetched) |
+| `db_account` / `db_slot` / `db_code` | the part of `exec` spent waiting on database reads, per kind (DirectState dedups, so only the keys the serial pass fetched). Per kind means per `db.accounts`/`db.slots`/`db.codes` too: these are the misses' waits, the same reads those counts count, so dividing one by the other is the drive's latency. The flat cache's answers cost `DbHostBackend` `*_hit_ns`, which are in `exec` and in no `db_*` figure |
 | `pf_join` | prefetch: joining the launcher |
 | `pf_jobs` | building the job list (a keccak per account and slot) |
 | `pf_warm` | warming it |
@@ -482,7 +482,7 @@ them.
 | member | meaning |
 |---|---|
 | `n` | reads that reached mdbx for that table, all threads |
-| `us` | what they waited, in microseconds -- the mean is `us`/`n`: the drive's latency under the node's real queue depth (the flat `db_*` members cover the hits too; this is the misses alone) |
+| `us` | what they waited, in microseconds -- the mean is `us`/`n`: the drive's latency under the node's real queue depth (the misses alone, here and in the flat `db_*` members, which are the serial pass's share of the same reads) |
 | `h` | `[h0,h1,h2,h3]`: reads that took 0, 1, 2, 3-or-more major faults of the reading thread. A 0 is a read that waited without faulting (the page was mapped already, or another thread's read brought it in); 1 is one page; 2-3+ are the leaf plus interior pages, or the storage table's main-tree leaf |
 
 Zero with the flag off: nothing is sampled around any read.
