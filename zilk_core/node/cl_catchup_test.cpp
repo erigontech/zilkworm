@@ -387,17 +387,22 @@ TEST_CASE("cl-catchup walks back several blocks, over empty slots, to the fork p
 TEST_CASE("cl-catchup walks back over a Gloas beacon block that carries no payload", "[node][clcatchup][fork]") {
     const auto common = common_chain();                                                             // blocks 2, 3, 4
     const auto b = build_branch(common, {pay(5, 3, 200), pay(6, 3, 201), pay(7, 3, 202)});           // the node's: 5', 6', 7'
-    const auto a = build_branch(common, {pay(8, 2, 100), pay(9, 2, 101), pay(10, 2, 102), pay(11, 2, 103)});  // the CL's: 5..8
+    auto a = build_branch(common, {pay(8, 2, 100), pay(9, 2, 101), pay(10, 2, 102), pay(11, 2, 103)});  // the CL's: 5..8
+    // The CL's chain: block 8 at slot 109, and the beacon block that sits under it
+    // (slot 107) is one whose envelope was never revealed. Block 8's header names
+    // THAT block as its beacon parent, while its execution parent is block 7 at
+    // slot 106, two beacon blocks below it -- and since a header's parent beacon
+    // block root is inside its hash, the gap is made on the block, before anything
+    // reads a payload off it, so that the payload the CL serves still rebuilds to
+    // the very block the walk comes back to. (This chain stops at Cancun, so the
+    // root is not in the state: patching it moves the hash, not the execution.)
+    const evmc::bytes32 bodied = word(0x77);  // the beacon block with no payload, by its root
+    a[3].header.parent_beacon_block_root = bodied;
     const Reference ref{cat(common, a)};
     Rig node{"cl_bodiless", 8, false};
     feed(node, cat(common, b));
     REQUIRE(node.head().number == 7);
 
-    // The CL's chain: block 8 at slot 109, and the beacon block that sits under
-    // it (slot 107) is one whose envelope was never revealed. Block 8's payload
-    // names THAT block as its beacon parent, while its execution parent is block
-    // 7 at slot 106, two beacon blocks below it.
-    const evmc::bytes32 bodied = word(0x77);  // the beacon block with no payload, by its root
     FakeCl cl;
     for (size_t i = 0; i < common.size(); ++i) cl.add(common[i], 100 + i);
     cl.add(a[0], 103);
@@ -405,9 +410,6 @@ TEST_CASE("cl-catchup walks back over a Gloas beacon block that carries no paylo
     cl.add(a[2], 106);
     cl.add(a[3], 109);
     cl.add_bodiless(bodied, beacon_root(a[2].header));  // it follows block 7's beacon block
-    auto& top = cl.roots[beacon_root(a[3].header)];     // block 8's ClPayload, as both of the CL's indexes hold it
-    top.parent_beacon_block_root = bodied;              // its beacon parent is the block with no payload
-    cl.slots[109] = top;
 
     Harness h;
     ClCatchup cc{cl, *node.engine, *node.db, h.options()};
