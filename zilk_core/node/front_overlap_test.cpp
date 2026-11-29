@@ -1797,16 +1797,21 @@ TEST_CASE("a V5 payload is judged by the BAL execution rebuilds", "[node][engine
     }
 }
 
-// --no-bal on a post-Amsterdam chain. EIP-7928's commitment is judged against
-// the list the block EXECUTES to (ExecutionProcessor's check after the bloom),
-// so a node with the recording switched off is in no position to accuse a block
-// of getting it wrong: the answer must never be an INVALID for a payload the
-// same node calls VALID with the recorder on. -38005 (Unsupported fork) is what
-// execution-apis gives for a fork this node cannot serve, and that is the truth
-// of it here: --no-bal is a measurement switch, not a way to run Amsterdam.
+// --no-bal on a post-Amsterdam chain: the flag does not cost the check, so it
+// must not cost the fork either. EIP-7928's commitment is judged by
+// ExecutionProcessor against the list the block EXECUTES to -- processor.cpp
+// feeds bal_builder_ from the state diffs (record_diff at :201/:481/:661/:683)
+// and validate_final_state compares it to the header at :782-791 (hash mismatch
+// -> kBlockAccessListHashMismatch) -- none of which Config::record_bal touches.
+// What the flag gates is the node's own recorder and the list it publishes
+// (block_pipeline.cpp:1264/1597/2112/2145/2428). So the node answers the block,
+// and answers it the same as the node with the recorder on; refusing with
+// -38005 instead would turn a measurement switch into a fork the node cannot
+// serve. This test pins both halves: the same VALID for the same payload, and
+// the commitment check still firing with the flag off.
 // (Its name does not start with the flag's dashes only so that Catch2's positional
 // test spec can select it: a spec beginning with `-` is read as an option.)
-TEST_CASE("the node with --no-bal refuses to judge an Amsterdam payload", "[node][engine][front]") {
+TEST_CASE("the node with --no-bal still checks EIP-7928's commitment", "[node][engine][front]") {
     auto hexq = [](uint64_t v) {
         char buf[24];
         std::snprintf(buf, sizeof buf, "0x%llx", static_cast<unsigned long long>(v));
@@ -1814,14 +1819,21 @@ TEST_CASE("the node with --no-bal refuses to judge an Amsterdam payload", "[node
     };
     // The same request-less Amsterdam block the test above builds: a header
     // stamped with what execution rebuilds, so it verifies once -- with the
-    // recorder on -- and is the valid block the flag must not accuse.
-    auto amst_payload = [&](Node& n, uint64_t slot) {
-        silkworm::Block b = n.make_block(0, &n.head);
+    // recorder on -- and is the valid block the flag must not accuse. The parent
+    // is a parameter because the fixture's own head does not follow newPayload:
+    // the next block chains onto the header the last one landed, as above.
+    auto amst_payload = [&](Node& n, uint64_t slot, const silkworm::BlockHeader* parent,
+                            const evmc::bytes32* commit_to = nullptr,
+                            const silkworm::Bytes* list = nullptr) {
+        silkworm::Block b = n.make_block(0, parent);
         n.stamp_amsterdam_fields(b.header, slot);
+        if (commit_to != nullptr) b.header.block_access_list_hash = *commit_to;
         json p = n.payload_of(b);
         p["slotNumber"] = hexq(slot);
-        p["blockAccessList"] =
-            "0x" + silkworm::to_hex(silkworm::ByteView{kSystemBal.data(), kSystemBal.size()});
+        const silkworm::ByteView body = list != nullptr
+                                            ? silkworm::ByteView{list->data(), list->size()}
+                                            : silkworm::ByteView{kSystemBal.data(), kSystemBal.size()};
+        p["blockAccessList"] = "0x" + silkworm::to_hex(body);
         return p;
     };
 
@@ -1830,21 +1842,42 @@ TEST_CASE("the node with --no-bal refuses to judge an Amsterdam payload", "[node
     REQUIRE(recorder_on.pipe->config().record_bal);
     REQUIRE_FALSE(no_bal.pipe->config().record_bal);
 
-    const json p = amst_payload(recorder_on, 1);
-    const auto on = json::parse(recorder_on.call_v5(p));
-    INFO("recorder on said: " << on.dump());
-    REQUIRE(on["result"]["status"] == "VALID");
+    const json p = amst_payload(recorder_on, 1, &recorder_on.head);
+    // The header that payload lands, sealed as the engine received it: the parent
+    // of the block asked for below.
+    silkworm::Block landed = recorder_on.make_block(0, &recorder_on.head);
+    recorder_on.stamp_amsterdam_fields(landed.header, 1);
+    const std::string r_on = recorder_on.call_v5(p);
+    const std::string r_off = no_bal.call_v5(p);
+    INFO("recorder on said: " << r_on);
+    INFO("--no-bal said: " << r_off);
+    REQUIRE(json::parse(r_on)["result"]["status"] == "VALID");
+    // The same answer, byte for byte: the flag is not part of the verdict.
+    CHECK(r_off == r_on);
+    // And it took the block: its head moved to the same height the recorder's did.
+    CHECK(no_bal.pipe->head().number == recorder_on.pipe->head().number);
 
-    const auto off = json::parse(no_bal.call_v5(p));
-    INFO("--no-bal said: " << off.dump());
-    CHECK(off.contains("error"));
-    if (off.contains("error")) {
-        CHECK(off["error"]["code"] == -38005);
-        CHECK(off["error"]["message"].get<std::string>().find("--no-bal") != std::string::npos);
-    }
-    // And it is a refusal, not a verdict: the flag changed nothing about the
-    // block's own standing, so this node never took the block at all.
-    CHECK(no_bal.pipe->head().number + 1 == recorder_on.pipe->head().number);
+    // The check is live with the flag off. A payload whose header commits -- in
+    // its own blockHash, which covers the BAL bytes -- to a list this block
+    // cannot execute to: one empty-string item, faithfully committed and
+    // faithfully carried, against the system calls' list execution rebuilds. That
+    // reaches the EIP-7928 verdict rather than "blockHash does not match
+    // payload", which is what editing the carried list alone would give. The
+    // block is asked for whole first, so the wrong commitment is the only
+    // difference between the two answers.
+    const json p2 = amst_payload(no_bal, 2, &landed.header);
+    const std::string r2 = no_bal.call_v5(p2);
+    INFO("flag off, block two said: " << r2);
+    REQUIRE(json::parse(r2)["result"]["status"] == "VALID");
+    silkworm::Block landed2 = no_bal.make_block(0, &landed.header);
+    no_bal.stamp_amsterdam_fields(landed2.header, 2);
+    const silkworm::Bytes one_empty{0xc1, 0x80};
+    const evmc::bytes32 wrong_commitment = std::bit_cast<evmc::bytes32>(silkworm::keccak256(one_empty));
+    const json bad = amst_payload(no_bal, 3, &landed2.header, &wrong_commitment, &one_empty);
+    const std::string r_bad = no_bal.call_v5(bad);
+    INFO("flag off, wrong commitment said: " << r_bad);
+    CHECK(json::parse(r_bad)["result"]["status"] == "INVALID");
+    CHECK(json::parse(r_bad)["result"]["validationError"] == "kBlockAccessListHashMismatch");
 }
 
 // The V5 fields on a chain that is still Prague: inside V4's window, so the
