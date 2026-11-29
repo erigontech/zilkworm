@@ -869,6 +869,67 @@ TEST_CASE("cl-catchup-commit 0: forkchoices, forks, unwinds and exits write noth
 
 
 
+TEST_CASE("cl-catchup-commit batch: a request below the head is answered from the database -- the batch does not land for it",
+          "[node][catchup][batch][flush]") {
+    // A forkchoiceUpdated that does not name our head and a newPayload whose
+    // parent is not our head are decided on the database and the kept chains
+    // (forkchoice_to_nolock / side_payload_nolock): every row those decisions
+    // read is a landed one, and a block the batch still holds simply is not
+    // found, which answers SYNCING (the payload kept) -- legal, and the CL
+    // retries once the catch-up's chunks have landed it. Landing the batch for
+    // the request was the reviewed defect: a slot's forkchoice or a side
+    // payload drained the whole pending batch (up to the auto cap, ~4 GB)
+    // synchronously under EngineApi::mu_, at every such request, while a
+    // catch-up ran. The pin: after each request the batch is exactly what it
+    // was -- pending 2, the database head still at the landed prefix -- and
+    // the ancestor forkchoice still answers VALID with the head staying.
+    const auto chain = withdrawal_chain(11, 14);
+    REQUIRE(chain.size() == 12);  // blocks 2..13
+    Rig r{"req-land", 512, false, 0, false, /*catchup_commit_batch=*/4};
+    // Blocks 2..9 commit per block (catchup=false: the batch is not engaged);
+    // 10 and 11 join the batch and stay pending -- 2 < the cap of 4, so the
+    // append trigger never arms and nothing can land. No pause hook, no
+    // timing: the state at the request is exact.
+    for (size_t i = 0; i < 8; ++i) {
+        REQUIRE(r.engine->execute_locked(silkworm::Block{chain[i]}).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.db_head() == 9);
+    for (size_t i = 8; i < 10; ++i) {
+        REQUIRE(r.engine->execute_locked(silkworm::Block{chain[i]}, true).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.pipe->batch_pending_blocks() == 2);
+    REQUIRE(r.db_head() == 9);  // the database is behind the overlay head
+    REQUIRE(r.head().number == 11);
+    // A forkchoice naming a landed ancestor: VALID, the head stays -- and the
+    // batch must still be pending (before the fix the request landed it).
+    const auto a = r.fcu(chain[7].header.hash());  // block 9
+    INFO("fcu ancestor -> " << a.dump());
+    REQUIRE(a["status"] == "VALID");
+    REQUIRE(r.pipe->batch_pending_blocks() == 2);  // FAILS before the fix: 0
+    REQUIRE(r.db_head() == 9);
+    REQUIRE(r.head().number == 11);  // the head stays either way
+    // A payload whose parent is held nowhere: SYNCING, kept -- the batch is
+    // still exactly what it was.
+    silkworm::BlockHeader ghost{};
+    ghost.number = 12;
+    ghost.timestamp = 1000 + 12 * 12;
+    ghost.gas_limit = 30'000'000;
+    ghost.base_fee_per_gas = 1'000'000'000;
+    ghost.gas_used = 15'000'000;
+    const silkworm::Block stranger = make_block(ghost, pay(90, 91, 7'000'000'000), base_header().state_root);
+    const auto p = r.np(stranger);
+    INFO("np stranger -> " << p.dump());
+    REQUIRE(p["status"] == "SYNCING");
+    REQUIRE(r.pipe->batch_pending_blocks() == 2);  // FAILS before the fix: 0
+    REQUIRE(r.db_head() == 9);
+    // The catch-up's own landing is untouched: the run's blocks land at the stop.
+    REQUIRE(r.pipe->flush_batch().has_value());
+    REQUIRE(r.db_head() == 11);
+    REQUIRE(r.pipe->batch_pending_blocks() == 0);
+}
+
 TEST_CASE("cl-catchup-commit batch: the memory bound lands what is pending and the accounting follows it",
           "[node][catchup][batch][bound]") {
     // A bound of one byte makes every block land before the next begins: the
