@@ -214,7 +214,7 @@ void CatchupBatch::append(BlockWriteSet&& ws, bool witness_staged) {
             (pending_.size() >= lim_.max_blocks || (lim_.max_bytes != 0 && bytes_ >= lim_.max_bytes))) {
             flush_due_ = true;
             wake = true;
-            if (batch_trace()) {
+            if (batch_trace() && d_.log) {
                 d_.log("cl-catchup-commit trace: trigger at block " + num(ws.number) + " pending " +
                        num(pending_.size()) + " bytes " + num(bytes_));
             }
@@ -596,7 +596,7 @@ void CatchupBatch::arm_flush() {
         std::lock_guard lk{mu_};
         if (pending_.empty()) return;  // nothing to land: do not wake the flush thread for it
         flush_due_ = true;
-        if (batch_trace()) {
+        if (batch_trace() && d_.log) {
             d_.log("cl-catchup-commit trace: a parked loop arms the drain, pending " + num(pending_.size()) +
                    " bytes " + num(bytes_));
         }
@@ -628,7 +628,7 @@ void CatchupBatch::flush_run_() {
             }
             flush_due_ = false;
         }
-        if (batch_trace()) {
+        if (batch_trace() && d_.log) {
             std::lock_guard lk{mu_};
             d_.log("cl-catchup-commit trace: drain begin, pending " + num(pending_.size()) + " bytes " +
                    num(bytes_));
@@ -790,7 +790,7 @@ bool CatchupBatch::commit_pending_() {
         phases.syncs = w->syncs();
         phases.sync_us = w->sync_us();
         phases.sync_fails = w->sync_fails();
-        if (batch_trace()) {
+        if (batch_trace() && d_.log) {
             // bytes_ moves under mu_ (appends add, the drain subtracts); the
             // trace reads it under the lock like every other reader.
             size_t tr_bytes = 0, tr_pending = 0;
