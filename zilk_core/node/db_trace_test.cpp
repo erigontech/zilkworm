@@ -1,0 +1,349 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+//! The `.z6t` v1 writer, checked against its reader: every record type the
+//! format has (§3.2 of design/db-experiments-recipe.md) is written, read back,
+//! and compared to what went in. The replayer (M3a) reads the same bytes through
+//! the same reader, so a writer that passes this is a writer it can consume.
+//!
+//! The checks are on values, not on sizes: a frame that parses but loses a key
+//! byte, a dictionary index or a write-set row is exactly the failure the
+//! calibration gate (§3.9) would otherwise have to find.
+
+#include "db_trace.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <cstdio>
+#include <filesystem>
+#include <string>
+#include <thread>
+
+#include <unistd.h>
+
+#include <zilk_core/node/host_types.hpp>
+
+namespace {
+
+using namespace zilkworm::host;
+using namespace zilkworm::host::dbtrace;
+
+struct Scratch {
+    std::filesystem::path dir;
+    Scratch() {  // NOLINT(bugprone-easily-swappable-parameters)
+        static std::atomic<uint32_t> n{0};
+        dir = std::filesystem::temp_directory_path() /
+              ("z6t-test-" + std::to_string(::getpid()) + "-" + std::to_string(n++));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+    }
+    ~Scratch() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    std::string trace() const { return (dir / ("z6t-" + std::to_string(::getpid()) + ".z6t")).string(); }
+};
+
+//! A stored row: fp(8) ‖ payload (node_key.hpp schema 3).
+std::vector<uint8_t> row_of(std::initializer_list<int> payload) {
+    std::vector<uint8_t> r(8, 0xAB);
+    for (int b : payload) r.push_back(static_cast<uint8_t>(b));
+    return r;
+}
+
+evmc::address addr_of(uint8_t fill) {
+    evmc::address a{};
+    std::fill(a.bytes, a.bytes + 20, fill);
+    return a;
+}
+
+evmc::bytes32 hash_of(uint8_t fill) {
+    evmc::bytes32 h{};
+    std::fill(h.bytes, h.bytes + 32, fill);
+    return h;
+}
+
+}  // namespace
+
+TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", "[dbtrace]") {
+    Scratch s;
+    const evmc::address a1 = addr_of(0x11), a2 = addr_of(0x22);
+    const evmc::bytes32 slot = hash_of(0x33), owner = hash_of(0x44), code = hash_of(0x55);
+
+    REQUIRE(start(s.dir.string(), "{\"test\":\"db_trace\"}", /*full=*/true, /*faults=*/true, 1337, 3, 4));
+
+    begin_block(42, hash_of(0x77), 29'999'999, 7);
+
+    // A read that hits, and one that misses: both are events, the flags tell them apart.
+    record(kClsAccount, a1.bytes, 20, nullptr, 0, kFlagFound | kFlagWriteTxn, 1234, 44);
+    record(kClsAccount, a2.bytes, 20, nullptr, 0, 0, 2222, 0);
+    // S: address + slot.
+    record(kClsStorage, a1.bytes, 20, slot.bytes, 32, kFlagFound, 3333, 64);
+    // C: code by hash, with a length that saturates the frame's u16.
+    record(kClsCode, code.bytes, 32, nullptr, 0, kFlagFound, 4444, 70000);
+    // O: the owner table.
+    record(kClsOwner, owner.bytes, 32, nullptr, 0, kFlagFound, 555, 26);
+    // N, four kinds and both stores: branch, extension, full leaf, both stubs.
+    const std::vector<uint8_t> branch = row_of({0xC1, 0x80});
+    const std::vector<uint8_t> ext = row_of({0xC2, 0x81, 0x00});
+    const std::vector<uint8_t> leaf = row_of({0xC2, 0x81, 0x20});
+    std::vector<uint8_t> acct_stub(8, 0xAB);
+    acct_stub.push_back(kStubAccount);
+    for (int i = 0; i < 20; ++i) acct_stub.push_back(static_cast<uint8_t>(i));
+    std::vector<uint8_t> stor_stub(8, 0xAB);
+    stor_stub.push_back(kStubStorage);
+    for (int i = 0; i < 32; ++i) stor_stub.push_back(static_cast<uint8_t>(i));
+
+    const uint8_t path3[3]{1, 2, 3};  // packs to {0x12, 0x30}
+    record_node(kClsNodeTable, owner, path3, 3, kFlagFound, branch.data(), branch.size(), 700);
+    record_node(kClsNodeTable, owner, path3, 3, kFlagFound | kFlagRaw, ext.data(), ext.size(), 800);
+    record_node(kClsNodeTable, owner, path3, 3, kFlagFound | kFlagDerived, leaf.data(), leaf.size(), 900);
+    record_node(kClsNodeExtent, owner, path3, 3, kFlagFound, acct_stub.data(), acct_stub.size(), 1000);
+    record_node(kClsNodeTable, evmc::bytes32{}, path3, 3, 0, stor_stub.data(), stor_stub.size(), 1100);
+    record_node(kClsNodeHash, owner, path3, 3, kFlagFound, branch.data(), branch.size(), 1200);
+
+    // A second thread: the frame's streams are per thread, and its role is the thread's.
+    const evmc::address a3 = addr_of(0x66);
+    std::thread worker{[&] {
+        const RoleScope rs{kRoleSpecWorker};
+        CHECK(role() == kRoleSpecWorker);
+        record(kClsAccount, a3.bytes, 20, nullptr, kFlagFound, 4242, 30);
+    }};
+    worker.join();
+    CHECK(role() == kRoleOther);  // the engine thread's role was not left behind
+
+    for (uint8_t m = 0; m < kMarkCount; ++m) mark(m);
+
+    // The write set: accounts (one delete), slots (one erase), code, nodes, blobs.
+    BlockWriteSet ws;
+    ws.number = 42;
+    ws.block_hash = hash_of(0x77);
+    ws.state_root = hash_of(0x88);
+    AccountRow row{};
+    row.nonce = 7;
+    row.balance = 12345;
+    ws.accounts.emplace_back(a1, row);
+    ws.accounts.emplace_back(a2, std::nullopt);
+    evmc::bytes32 v{};
+    v.bytes[31] = 9;
+    ws.storage.emplace_back(a1, slot, v);
+    ws.storage.emplace_back(a2, slot, evmc::bytes32{});  // zero = erase
+    ws.code.emplace_back(code, Bytes{1, 2, 3, 4, 5});
+    BlockWriteSet::NodePut np{};
+    np.owner = owner;
+    np.hash = hash_of(0x99);
+    np.rlp = Bytes{0xC1, 0x80};
+    np.path_len = 3;
+    np.path = {1, 2, 3, 0};
+    ws.nodes_put.push_back(np);
+    BlockWriteSet::NodePut acct_np = np;
+    acct_np.owner = evmc::bytes32{};  // the account trie: owner_ix 0xFFFF
+    acct_np.path_len = 0;
+    ws.nodes_put.push_back(acct_np);
+    UndoRecord::NodeUndo un;
+    un.owner = owner;
+    un.path_len = 3;
+    un.present = true;
+    un.raw = Bytes{0xDE, 0xAD, 0xBE, 0xEF};
+    ws.undo.nodes.push_back(un);
+    ws.undo.accounts.emplace_back(a1, row);
+    ws.undo.storage.emplace_back(a1, slot, v);
+    ws.bal = Bytes(11, 0xBB);
+    ws.body_rlp = Bytes(12, 0xCC);
+    ws.header.number = 42;
+    record_writeset(ws);
+
+    flush_block();
+    stop();
+
+    CHECK(events_recorded() >= 14);
+    CHECK(bytes_written() > 0);
+
+    // ---- read it back
+    Reader r;
+    std::string why;
+    REQUIRE(r.open(s.trace(), why));
+    REQUIRE(why.empty());
+    const ReadHeader& h = r.header();
+    CHECK(h.version == 1);
+    CHECK(h.level == 1);  // full
+    CHECK(h.chain_id == 1337);
+    CHECK(h.first_block == 42);
+    CHECK(h.schema == 3);
+    CHECK(h.extent_k == 4);
+    CHECK(h.json == "{\"test\":\"db_trace\"}");
+
+    ReadBlock b;
+    REQUIRE(r.next(b, why));
+    REQUIRE(why.empty());
+    CHECK(b.number == 42);
+    CHECK(b.gas == 29'999'999);
+    CHECK(b.txs == 7);
+    CHECK(std::equal(b.hash.begin(), b.hash.end(), hash_of(0x77).bytes));
+    CHECK(b.t0_mono_ns > 0);
+    for (uint8_t m = 1; m < kMarkCount; ++m) CHECK(b.marks[m] >= b.marks[m - 1]);
+
+    // Dictionaries: three addresses (a1 twice is one entry) and two owners (the
+    // account trie is not one: it is the reserved index 0xFFFF).
+    REQUIRE(b.addrs.size() == 3);
+    CHECK(std::equal(b.addrs[0].begin(), b.addrs[0].end(), std::vector<uint8_t>{a1.bytes, a1.bytes + 20}));
+    REQUIRE(b.owners.size() == 1);
+    CHECK(std::equal(b.owners[0].begin(), b.owners[0].end(), std::vector<uint8_t>{owner.bytes, owner.bytes + 32}));
+
+    // Streams: the recording thread and the worker, each with its own events.
+    REQUIRE(b.streams.size() == 2);
+    size_t total = 0;
+    for (const auto& st : b.streams) total += st.events.size();
+    CHECK(total == 14);
+
+    std::vector<ReadEvent> all;
+    uint32_t spec_worker_events = 0;
+    for (const auto& st : b.streams) {
+        CHECK(st.majflt_delta <= 1000000);  // sampled, not garbage
+        for (const auto& e : st.events) {
+            all.push_back(e);
+            if (e.role == kRoleSpecWorker) ++spec_worker_events;
+        }
+    }
+    CHECK(spec_worker_events == 1);
+
+    auto first_cls = [&](uint8_t cls) -> const ReadEvent* {
+        for (const auto& e : all)
+            if (e.cls == cls) return &e;
+        return nullptr;
+    };
+
+    const ReadEvent* acc = first_cls(kClsAccount);
+    REQUIRE(acc != nullptr);
+    CHECK(acc->addr.size() == 20);
+    CHECK(std::equal(acc->addr.begin(), acc->addr.end(), std::vector<uint8_t>{a1.bytes, a1.bytes + 20}));
+    CHECK(acc->vlen == 44);
+    CHECK((acc->flags & kFlagFound) != 0);
+    CHECK((acc->flags & kFlagWriteTxn) != 0);
+    CHECK(acc->dt_ns == 1234);
+    CHECK(acc->t_us < 10u * 1000u * 1000u);  // a real time, not the level-light zero
+    bool found_miss = false, found_multi = false;
+    for (const auto& e : all) {
+        if (e.cls == kClsAccount && (e.flags & kFlagFound) == 0) found_miss = true;
+        if ((e.flags & kFlagMultiFault) != 0) found_multi = true;
+    }
+    CHECK(found_miss);
+    (void)found_multi;  // bit7 only fires on a read that took two faults: not assertable here
+
+    const ReadEvent* sto = first_cls(kClsStorage);
+    REQUIRE(sto != nullptr);
+    CHECK(sto->slot.size() == 32);
+    CHECK(std::equal(sto->slot.begin(), sto->slot.end(), std::vector<uint8_t>{slot.bytes, slot.bytes + 32}));
+
+    const ReadEvent* cod = first_cls(kClsCode);
+    REQUIRE(cod != nullptr);
+    CHECK(std::equal(cod->hash.begin(), cod->hash.end(), std::vector<uint8_t>{code.bytes, code.bytes + 32}));
+    CHECK(cod->vlen == 65535);  // saturated, as §3.2 says of code
+
+    const ReadEvent* own = first_cls(kClsOwner);
+    REQUIRE(own != nullptr);
+    CHECK(own->owner_ix == 0);
+    CHECK(own->owner == b.owners[0]);
+
+    const ReadEvent* nod = first_cls(kClsNodeTable);
+    REQUIRE(nod != nullptr);
+    CHECK(nod->owner_ix == 0);
+    CHECK(nod->owner == b.owners[0]);
+    CHECK(nod->plen == 3);
+    CHECK(nod->packed == std::vector<uint8_t>({0x12, 0x30}));  // node_key.hpp's pack
+    const ReadEvent* nod_acc = nullptr;
+    for (const auto& e : all)
+        if (e.cls == kClsNodeTable && e.owner_ix == kOwnerAccountTrie) nod_acc = &e;
+    REQUIRE(nod_acc != nullptr);
+    CHECK(nod_acc->owner.empty());
+    const ReadEvent* nod_ext = first_cls(kClsNodeExtent);
+    REQUIRE(nod_ext != nullptr);
+    bool found_raw = false, found_derived = false;
+    for (const auto& e : all) {
+        if ((e.flags & kFlagRaw) != 0) found_raw = true;
+        if ((e.flags & kFlagDerived) != 0) found_derived = true;
+    }
+    CHECK(found_raw);
+    CHECK(found_derived);
+
+    // Node kinds, flags bits 4-6.
+    auto kind_of = [](const ReadEvent& e) { return (e.flags & kFlagKindMask) >> kFlagKindShift; };
+    std::vector<int> kinds;
+    for (const auto& e : all)
+        if (e.cls == kClsNodeTable || e.cls == kClsNodeExtent || e.cls == kClsNodeHash) kinds.push_back(kind_of(e));
+    REQUIRE(kinds.size() == 6);
+    CHECK(std::count(kinds.begin(), kinds.end(), kKindBranch) == 2);
+    CHECK(std::count(kinds.begin(), kinds.end(), kKindExtension) == 1);
+    CHECK(std::count(kinds.begin(), kinds.end(), kKindFullLeaf) == 1);
+    CHECK(std::count(kinds.begin(), kinds.end(), kKindAccountStub) == 1);
+    CHECK(std::count(kinds.begin(), kinds.end(), kKindStorageStub) == 1);
+
+    // Write set.
+    REQUIRE(b.ws.accounts.size() == 2);
+    CHECK(std::equal(b.ws.accounts[0].addr.begin(), b.ws.accounts[0].addr.end(),
+                     std::vector<uint8_t>{a1.bytes, a1.bytes + 20}));
+    uint8_t chk[kAccountRowMaxEncoded];
+    const size_t chk_n = ::zilkworm::host::encode(row, chk);
+    REQUIRE(b.ws.accounts[0].row.size() == chk_n);
+    CHECK(std::equal(b.ws.accounts[0].row.begin(), b.ws.accounts[0].row.end(), chk, chk + chk_n));
+    CHECK(b.ws.accounts[1].row.empty());  // the delete
+    REQUIRE(b.ws.slots.size() == 2);
+    CHECK(b.ws.slots[0].value == std::vector<uint8_t>{9});  // trimmed, as the store keeps it
+    CHECK(b.ws.slots[1].value.empty());                     // the erase
+    REQUIRE(b.ws.code.size() == 1);
+    CHECK(b.ws.code[0].len == 5);
+    CHECK(std::equal(b.ws.code[0].hash.begin(), b.ws.code[0].hash.end(), std::vector<uint8_t>{code.bytes, code.bytes + 32}));
+    REQUIRE(b.ws.nodes.size() == 2);
+    CHECK(b.ws.nodes[0].owner == b.owners[0]);
+    CHECK(b.ws.nodes[0].plen == 3);
+    CHECK(b.ws.nodes[0].packed == std::vector<uint8_t>({0x12, 0x30}));
+    CHECK(b.ws.nodes[0].kind == kKindBranch);
+    CHECK(b.ws.nodes[0].rlp == std::vector<uint8_t>({0xC1, 0x80}));
+    CHECK(b.ws.nodes[0].fp == std::vector<uint8_t>(hash_of(0x99).bytes, hash_of(0x99).bytes + 8));
+    CHECK(b.ws.nodes[1].owner_ix == kOwnerAccountTrie);
+    CHECK(b.ws.nodes[1].plen == 0);
+    CHECK(b.ws.undo_bytes == 4 + 32 + 32 + 1 + 20 + chk_n + 20 + 32 + 1);
+    CHECK(b.ws.bal_bytes == 11);
+    CHECK(b.ws.body_bytes == 12);
+    CHECK(b.ws.header_bytes > 0);
+
+    // One frame only, and then a clean end.
+    ReadBlock more;
+    CHECK_FALSE(r.next(more, why));
+    CHECK(why.empty());
+    CHECK(r.frame_count() == 1);
+}
+
+TEST_CASE("db_trace: level light keeps one event per (thread, key) and drops the times", "[dbtrace]") {
+    Scratch s;
+    const evmc::address a1 = addr_of(0xAA);
+    REQUIRE(start(s.dir.string(), "{\"level\":\"light\"}", /*full=*/false, /*faults=*/false, 1, 3, 0));
+    begin_block(9, hash_of(0x11), 1, 1);
+    for (int i = 0; i < 5; ++i) record(kClsAccount, a1.bytes, 20, nullptr, kFlagFound, 100 + i, 20);
+    const evmc::bytes32 owner = hash_of(0x22);
+    const uint8_t p[1]{0};
+    const std::vector<uint8_t> branch = row_of({0xC1, 0x80});
+    record_node(kClsNodeTable, owner, p, 1, kFlagFound, branch.data(), branch.size(), 5);
+    record_node(kClsNodeTable, owner, p, 1, kFlagFound, branch.data(), branch.size(), 6);
+    record_writeset(BlockWriteSet{});
+    flush_block();
+    stop();
+
+    Reader r;
+    std::string why;
+    REQUIRE(r.open(s.trace(), why));
+    CHECK(r.header().level == 0);  // light
+    ReadBlock b;
+    REQUIRE(r.next(b, why));
+    REQUIRE(b.streams.size() == 1);
+    REQUIRE(b.streams[0].events.size() == 2);  // one address, one node
+    for (const auto& e : b.streams[0].events) {
+        CHECK(e.t_us == 0);   // level light: no times
+        CHECK(e.dt_ns == 0);
+    }
+    CHECK(b.streams[0].majflt_delta == 0);  // needs --db-trace-faults
+    CHECK(b.ws.accounts.empty());
+    CHECK(b.ws.undo_bytes == 0);
+}
