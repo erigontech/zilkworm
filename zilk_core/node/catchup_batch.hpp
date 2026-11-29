@@ -385,6 +385,24 @@ class CatchupBatch final : public HostDb::Overlay {
     //! production never sets the pause.
     Result<void> flush_to_cap();
 
+    //! Arm the drain and go: the flush thread commits everything pending, chunk
+    //! after chunk, and this returns without waiting for any of it. What a
+    //! PARKED catch-up loop calls, because a parked loop is the only thing that
+    //! can still land a batch that stayed under the cap: the append trigger and
+    //! the byte bound both need another block, and the request handlers no
+    //! longer land it for the asking (engine_api.cpp) -- left alone, a batch
+    //! that size hangs over the node for as long as the loop is parked, and a
+    //! payload or forkchoiceUpdated naming a block inside it is answered
+    //! SYNCING. Waiting for the drain here instead is what the callers used to
+    //! do, and it is the other half of the finding: they took EngineApi::mu_ to
+    //! call it, so every newPayload and forkchoiceUpdated queued behind the
+    //! whole backlog's chunk commits (114-221 s on bench2). An armed drain needs
+    //! no waiter, so this holds the batch's own lock for one flag.
+    //! A drain that fails is NOT this call's error: it stands in err_ for
+    //! take_error(), and the parked loop reaps it there (EngineApi::arm_batch_landing).
+    //! No-op in no-commit mode and with nothing pending.
+    void arm_flush();
+
     //! The error of the flush that failed, once, and the abandoning that goes
     //! with it: pending, the overlay maps and the staged witnesses of
     //! everything uncommitted are dropped here, on the calling thread. What

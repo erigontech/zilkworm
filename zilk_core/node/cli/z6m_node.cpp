@@ -1856,17 +1856,20 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                     (std::filesystem::path{catchup_dir} / "dump.log").string());
             }
             // The loop is parked: there is no block to execute right now. Land what the batched
-            // catch-up still holds (ClCatchup::idle does the same for --catchup-cl). Nothing else
+            // catch-up still holds (ClCatchup::run does the same for --catchup-cl). Nothing else
             // will: the flush thread wakes on the append trigger or the byte bound, and both need
             // another block, so a batch under the cap would stay pending while we wait -- and
             // since the request handlers stopped landing it for the asking, a forkchoiceUpdated or
             // side payload naming a block inside it is answered SYNCING forever (catchup_batch.hpp).
-            // This thread holds no engine lock, so flush_batch() takes mu_ itself; with nothing
-            // pending it answers at once without touching the database.
+            // The landing ARMS the drain on the batch's own thread and reaps a flush that had
+            // already failed; it does not wait. Waiting (EngineApi::flush_batch, what this
+            // replaces) took EngineApi::mu_ for every chunk commit of the backlog -- minutes on a
+            // 1024-block batch -- behind every newPayload, and this loop is the node's only path
+            // to a reorg the CL asks for, so it has to stay responsive between its 2 s polls.
             auto land_pending = [&engine] {
-                if (auto r = engine.flush_batch(); !r) {
+                if (auto e = engine.arm_batch_landing()) {
                     std::fprintf(stderr, "catchup: the pending batch would not land (%s); re-executing it\n",
-                                 to_string(r.error()));
+                                 to_string(*e));
                     std::fflush(stderr);
                 }
             };

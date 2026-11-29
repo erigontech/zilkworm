@@ -585,6 +585,25 @@ Result<void> CatchupBatch::flush_to_cap() {
     return {};
 }
 
+void CatchupBatch::arm_flush() {
+    // The parked loop's landing: the same trigger append() pulls, and nothing
+    // more. The wait belongs to the backpressure calls (flush_to_bound,
+    // flush_to_cap) and to the paths that act on the database (flush_pending);
+    // a loop that has nothing to execute has no reason to stand here for the
+    // drain, and even less reason to hold the engine's lock while it does.
+    if (!active() || never_commit()) return;
+    {
+        std::lock_guard lk{mu_};
+        if (pending_.empty()) return;  // nothing to land: do not wake the flush thread for it
+        flush_due_ = true;
+        if (batch_trace()) {
+            d_.log("cl-catchup-commit trace: a parked loop arms the drain, pending " + num(pending_.size()) +
+                   " bytes " + num(bytes_));
+        }
+    }
+    cv_.notify_all();
+}
+
 void CatchupBatch::flush_run_() {
     lower_io_priority();
     using clock = std::chrono::steady_clock;

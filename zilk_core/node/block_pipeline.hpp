@@ -491,6 +491,21 @@ class BlockPipeline {
     //! already abandoned and the head is the database's again.
     Result<void> flush_batch();
 
+    //! Start a batched catch-up's drain and go: no waiting, no joining (the
+    //! drain is the flush thread's work). What a parked catch-up loop calls so
+    //! that a batch under the cap does not sit unlanded for the whole park --
+    //! see CatchupBatch::arm_flush for why waiting was the wrong shape there.
+    void arm_flush_batch() { batch_.arm_flush(); }
+
+    //! The error of a flush that failed and has not been surfaced, taken here:
+    //! the take abandons the batch, whose on_reset puts the head and the caches
+    //! back to the database's, so the caller then reads a head the database
+    //! holds. Without an error it touches nothing (CatchupBatch::take_error).
+    //! Called by EngineApi::arm_batch_landing, under the engine's lock: the drop
+    //! must not run beside a block still executing on the overlay, which is the
+    //! same rule execute()'s own take obeys by running on the engine thread.
+    std::optional<Error> reap_batch_error() { return batch_.take_error(); }
+
     //! Test only: holds the flush thread, so a test can stage a batch the way
     //! a kill does -- whatever is pending when the rig dies is what a crash
     //! would have lost.

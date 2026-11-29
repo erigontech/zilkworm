@@ -1118,6 +1118,23 @@ Result<void> EngineApi::flush_batch() {
     return flush_batch_locked();
 }
 
+std::optional<Error> EngineApi::arm_batch_landing() {
+    std::lock_guard lk{mu_};
+    if (!pipe_.batch_active() || pipe_.batch_never_commit()) return std::nullopt;
+    // A flush that failed stands with its error set and its thread asleep until
+    // someone takes it. The next block's start normally does; a parked loop has
+    // no next block, so nothing else would ever surface it -- and a batch that
+    // cannot land while nobody takes its error is the same permanent SYNCING this
+    // call exists to remove. The take abandons it and puts the head back to the
+    // database's, so the catch-up re-executes what it dropped.
+    if (auto e = pipe_.reap_batch_error()) return e;
+    // Armed under the lock, waited for nowhere: mu_ is released before the first
+    // chunk commits, so the requests that a parked catch-up used to lock out for
+    // the whole backlog (114-221 s on bench2) are answered while it drains.
+    pipe_.arm_flush_batch();
+    return std::nullopt;
+}
+
 BlockPipeline::HeadInfo EngineApi::head_locked() {
     std::lock_guard lk{mu_};
     return pipe_.head();
