@@ -844,7 +844,10 @@ inline UnfoldResult GridMPT<DeletionEnabled, StateT>::unfold_slot(unsigned slot)
         });
 #endif
         if (!rlp_opt) [[unlikely]] {
+            // No row answered for this hash: absence proper, not a row that is
+            // there and decodes to nothing usable.
             ++missing_count_;
+            note_absent_row_();
             failed_ = true;
 #ifdef HOST_EXEC
             // A missing node localises to a trie and a path; without those the
