@@ -1473,14 +1473,21 @@ TEST_CASE("cl-catchup: the park's landing does not put the engine behind the bac
         answered.store(true);
     }};
     const bool quick = wait_until([&] { return answered.load(); }, 5000);
+    const bool returned_at_watchdog = landing_returned.load();  // as seen BEFORE the hold is released
     node.pipe->pause_batch_flush_for_test(false);
     if (request.joinable()) request.join();
     if (catcher.joinable()) catcher.join();
-    INFO("the newPayload was " << (answered.load() ? "answered" : "never answered")
-                               << "; the landing had returned before the hold was released: "
-                               << (landing_returned.load() ? "yes" : "no (it was inside the drain)"));
+    INFO("answered within 5 s of the ask: " << (quick ? "yes" : "NO")
+                                            << "; the landing had returned by then: "
+                                            << (returned_at_watchdog ? "yes" : "no, it was inside the drain")
+                                            << "; a landing that arms goes back to sleep, one that waits "
+                                               "holds EngineApi::mu_ until the drain ends");
     CHECK(quick);  // FAILS before the fix: the request waits on mu_ for a drain that cannot end
-    CHECK(reply["status"] == "SYNCING");  // the parent is still held in the batch, which is held up
+    // Answered while the batch was still pending: the parent is unknown to the answer, so SYNCING with
+    // the payload kept. On the old shape this reads ACCEPTED instead, and that is the same failure seen
+    // twice -- the answer only arrived after the hold was released, by which time the waiting landing
+    // had drained the batch and the parent had become canonical.
+    CHECK(reply["status"] == "SYNCING");
     CHECK(wait_until([&] { return node.db_head() == 6; }));  // and the armed drain landed it unwatched
     CHECK(node.head().number == 6);
     CHECK(Harness::with(h.err, "would not land") == 0);
