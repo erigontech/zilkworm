@@ -708,9 +708,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     const uint64_t mf_start = faults.sample();
     const uint64_t mf_thread_start = major_faults(false);
     // --log-detail (§1.7.1): the engine thread's own CPU and the wall, here at execute()'s
-    // start; TotalUs's destructor closes the engine class's off-CPU time from them.
-    const uint64_t eng_wall0 = steady_wall_ns();
-    const uint64_t eng_cpu0 = thread_cpu_ns();
+    // start; TotalUs's destructor closes the engine class's off-CPU time from them. The
+    // only consumer is meas-gated, so off the flag these are two clock reads nobody reads:
+    // gated like everything else of the attribution.
+    const uint64_t eng_wall0 = cfg_.log_detail ? steady_wall_ns() : 0;
+    const uint64_t eng_cpu0 = cfg_.log_detail ? thread_cpu_ns() : 0;
     // Set just before the success return: what runs after it is the destructors of
     // everything this block held, and TotalUs times them (Micros::teardown).
     clock::time_point t_leave{};
