@@ -476,6 +476,14 @@ and emitted as the deltas against the previous block's reading. This is
 the eviction and pressure the node's own page-cache use puts on it -- the
 meter the `io_stall` 0/1 classifiers stood in for.
 
+The window is the previous *reading*, not the previous block: the reading
+is taken on the newPayload path only, so executions that reach the store
+between two flagged blocks -- a side or catch-up apply, a payload the CL
+re-sent -- fall inside the next delta, and a line's delta can cover more
+than one applied block. (A read failure leaves the previous reading
+standing, so the next valid delta spans the gap too.) Fine for a
+head-following run; do not sum these per block.
+
 | member | meaning |
 |---|---|
 | `workingset_refault_file` | pages read back that this cgroup had had evicted (the share of the block's reads that were its own cache's doing) |

@@ -222,6 +222,10 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     }
 
     std::optional<ByteView> get_node(const evmc::bytes32& h) const noexcept override {
+        // --catchup-commit-batch: the catch-up overlay answers before mdbx (HostDb::get_node),
+        // and what it answers is not a cold read. One extra lookup per node read on a batch
+        // block, none otherwise (the transaction holds no overlay).
+        if (const auto* o = txn_.overlay(); o != nullptr && o->node(h) != nullptr) return db_.get_node(txn_, h);
         MissMeter m{miss_meter_(miss_node_), &mf_last_};
         return db_.get_node(txn_, h);
     }
@@ -235,6 +239,9 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             }
             ++cache_misses_;
         }
+        // The overlay's covered paths are not cold reads either (batch blocks only).
+        if (const auto* o = txn_.overlay(); o != nullptr && o->node_at(owner, path).rlp != nullptr)
+            return db_.get_node_at(txn_, owner, path);
         HostDb::set_read_site(HostDb::kSiteBackend);
         MissMeter m{miss_meter_(miss_node_), &mf_last_};
         auto r = db_.get_node_at(txn_, owner, path);
