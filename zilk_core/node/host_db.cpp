@@ -234,6 +234,12 @@ HostDb::Txn::Txn(Txn&& o) noexcept
       pending_owner_index_{std::move(o.pending_owner_index_)},
       pending_extent_{std::move(o.pending_extent_)},
       pending_extent_index_{std::move(o.pending_extent_index_)},
+      // The report is cleared, not carried: the object now holds the SOURCE's
+      // transaction, whose commit has made no sync of its own yet. The
+      // assignment below says why this matters (a stale syncs_ would read
+      // like a steady point this object never made).
+      syncs_{0},
+      sync_us_{0},
       arena_{std::move(o.arena_)},
       arena_cap_{o.arena_cap_},
       arena_used_{o.arena_used_},
@@ -254,6 +260,13 @@ HostDb::Txn& HostDb::Txn::operator=(Txn&& o) noexcept {
         pending_owner_index_ = std::move(o.pending_owner_index_);
         pending_extent_ = std::move(o.pending_extent_);
         pending_extent_index_ = std::move(o.pending_extent_index_);
+        // Same as the move constructor: the report is cleared, not kept.
+        // Without this a variable reused by move assignment would carry its
+        // previous commit's syncs_ into a transaction that has not synced --
+        // which is the stale count the mid-run gate used to read (F11) and
+        // the VALID line's commit_syncs would have printed.
+        syncs_ = 0;
+        sync_us_ = 0;
         arena_ = std::move(o.arena_);
         arena_cap_ = o.arena_cap_;
         arena_used_ = o.arena_used_;

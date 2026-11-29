@@ -464,6 +464,10 @@ TEST_CASE("the checkpoint gate reads this commit's sync, not the Txn object's hi
         auto w2 = (*db)->begin_write();
         REQUIRE(w2.has_value());
         w = std::move(*w2);  // the reuse under test: the destination keeps its history
+        // The move operations clear the report: the object now holds a new
+        // transaction, and its report must not carry block 1's sync.
+        CHECK(w.syncs() == 0);
+        CHECK(w.sync_us() == 0);
         (*db)->set_test_fail_syncs(3);
         REQUIRE((*db)->put_node_at(w, evmc::bytes32{}, path_of(2, 5), root2, ByteView{payload2}).has_value());
         REQUIRE((*db)->commit_block(w, ws2).has_value());
@@ -471,22 +475,24 @@ TEST_CASE("the checkpoint gate reads this commit's sync, not the Txn object's hi
         CHECK(w.sync_fails() == 1);
     }
     // The gate is this commit's own sync: with it failed, the checkpoint must
-    // NOT have run, and the WAL batch survives the close for recovery to undo.
-    // Under a gate reading the object's syncs_ (1, from block 1) the
-    // checkpoint truncated the log while mdbx's steady point stayed at batch 1
-    // -- F11 verbatim, through a move-assignment reuse.
+    // NOT have run, and the WAL batch survives the close for recovery. Under a
+    // gate reading the object's syncs_ (1, from block 1) the checkpoint
+    // truncated the log while mdbx's steady point stayed at batch 1 -- F11
+    // verbatim, through a move-assignment reuse.
     struct stat ws{};
     REQUIRE(::stat((extent_dir / "account.wal").string().c_str(), &ws) == 0);
     CHECK(ws.st_size > 0);
-    // The left-behind WAL is recovery's: the reopen undoes the record above
-    // the tag the reopened (steady) meta names, and the store verifies at
-    // that head -- block 1's, the last steady point.
+    // The close itself (mdbx_env_close's own sync, mdbx.c ~19542: it is not
+    // the hook's) then makes block 2's weak head durable, and the reopen
+    // redoes the WAL batch against that head: the store comes back whole at
+    // block 2. The crash the gate guards is the one BEFORE this close -- the
+    // WAL-size check above is what pins it.
     {
         auto db = HostDb::open(file, o);
         REQUIRE(db.has_value());
         auto t = (*db)->begin_read();
         REQUIRE(t.has_value());
-        CHECK((*db)->get_meta(*t).head == 1);
+        CHECK((*db)->get_meta(*t).head == 2);
         CHECK((*db)->verify_head_root(*t).has_value());
         t->abort();
     }

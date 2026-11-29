@@ -254,7 +254,12 @@ class HostDb {
         std::unordered_map<std::string, size_t> pending_extent_index_;
         //! The steady-sync report of the last commit on this object
         //! (syncs()/sync_us()); zero until one ran. sync_us is uint64: a
-        //! hung fsync is minutes, uint32 wraps at ~71.6 min.
+        //! hung fsync is minutes, uint32 wraps at ~71.6 min. Both move
+        //! operations clear them: a move puts a transaction this object has
+        //! not committed into the object, so the report of the previous
+        //! commit must not survive it (a stale syncs_ reads like a steady
+        //! point that never happened -- the count the checkpoint gate and
+        //! the VALID line read).
         uint32_t syncs_{0};
         uint64_t sync_us_{0};
         mutable std::vector<std::unique_ptr<uint8_t[]>> arena_;
