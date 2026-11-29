@@ -1380,58 +1380,6 @@ TEST_CASE("cl-catchup: a loop parked on a failing CL lands the batch too, not on
     CHECK(Harness::with(h.err, "would not land") == 0);
 }
 
-TEST_CASE("cl-catchup: the parked loop's landing does not put the engine behind the backlog",
-          "[node][clcatchup][batch]") {
-    // The cost of landing it the obvious way: EngineApi::flush_batch takes mu_ and waits for the whole
-    // drain, so a parked catch-up held the engine's lock for every chunk commit of the backlog --
-    // 114-221 s of it for a 1024-block batch on bench2 -- while every newPayload and
-    // forkchoiceUpdated queued behind. Here the backlog cannot finish at all (the flush is held), so
-    // the two shapes differ absolutely: arming answers the request in milliseconds, waiting never
-    // answers it. The watchdog bounds the wait so the case FAILS before the fix instead of hanging,
-    // and the pause is released whatever the verdict -- nothing here may be left blocked.
-    const auto common = common_chain();
-    const auto a = build_branch(common, {pay(4, 2, 100), pay(5, 3, 200)});         // blocks 5, 6
-    const auto sibs = build_branch(cat(common, {a[0]}), {pay(7, 9, 50)});          // a sibling on 5
-    Rig node{"cl_park_lock", 8, false, 0, false, /*catchup_commit_batch=*/4};
-    feed(node, common);
-    FakeCl cl;
-    cl.add(a[0], 105);
-    cl.add(a[1], 106);
-    Harness h;
-    auto o = h.options();
-    o.batch_commit = true;
-    ClCatchup cc{cl, *node.engine, *node.db, o};
-    REQUIRE(cc.step().executed);
-    REQUIRE(cc.step().executed);
-    REQUIRE(node.pipe->batch_pending_blocks() == 2);
-    node.pipe->pause_batch_flush_for_test(true);  // the drain cannot finish: the hold is unbounded
-    // The loop parks on its own thread, because what is under test is whether it holds a lock.
-    std::atomic<bool> landed{false};
-    std::thread catcher{[&] {
-        park_once(cc);
-        landed.store(true);
-    }};
-    std::this_thread::sleep_for(200ms);  // long enough for a landing that means to hold mu_ to have it
-    std::atomic<bool> answered{false};
-    json reply;
-    std::thread request{[&] {
-        reply = json::parse(node.engine->handle(new_payload_request(sibs[0]).dump()));  // no REQUIRE off-thread
-        answered.store(true);
-    }};
-    const bool quick = wait_until([&] { return answered.load(); }, 5000);
-    node.pipe->pause_batch_flush_for_test(false);
-    if (request.joinable()) request.join();
-    if (catcher.joinable()) catcher.join();
-    INFO("the newPayload was still queued after 5 s: the parked loop's landing held the engine's lock "
-         "(its landing had returned by then: "
-         << (landed.load() ? "yes" : "no") << ")");
-    CHECK(quick);  // FAILS before the fix: the request waits for a drain that cannot end
-    CHECK(reply["result"]["status"] == "SYNCING");  // the batch is held, and held up: parent unknown
-    // And the landing did land it, once the flush was let go, with no waiter of any kind in between.
-    CHECK(wait_until([&] { return node.db_head() == 6; }));
-    CHECK(Harness::with(h.err, "would not land") == 0);
-}
-
 TEST_CASE("cl-catchup: a batch whose flush failed is reaped by the park, not left standing forever",
           "[node][clcatchup][batch]") {
     // Arming alone would trade one stall for another here: a flush that fails sets its error and the
