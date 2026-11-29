@@ -1,11 +1,12 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// evmone::get_delegate_address() first copies one byte of the target's code and reads the 23-byte
-// designation only when that byte is 0xEF. These tests compare it with the single 23-byte read it
+// evmone::get_delegate_address() first copies one byte of the target's code and reads the 24-byte
+// code prefix only when that byte is 0xEF. These tests compare it with the single 24-byte read it
 // replaced, on a missing account, empty code, every code length up to 40 bytes with the first three
 // bytes drawn from values next to the magic, truncated designations (the magic plus 0 to 19 address
-// bytes, whose address is zero-padded) and full designations followed by more code.
+// bytes) and full designations followed by more code. A designation has the exact size of the magic
+// and an address: the truncated and the extended ones are code.
 
 #include <cstdint>
 #include <optional>
@@ -19,17 +20,17 @@ namespace {
 
 using namespace evmc::literals;
 
-// get_delegate_address as it was before the one-byte probe.
+// get_delegate_address as it is upstream, without the one-byte probe.
 std::optional<evmc::address> reference_delegate_address(const evmc::HostInterface& host,
                                                         const evmc::address& addr) {
-    uint8_t buffer[std::size(evmone::DELEGATION_MAGIC) + sizeof(evmc::address)];
+    uint8_t buffer[evmone::DELEGATION_DESIGNATION_SIZE + 1];
     const auto size = host.copy_code(addr, 0, buffer, std::size(buffer));
-    const evmc::bytes_view designation{buffer, size};
-    if (!evmone::is_code_delegated(designation)) {
+    const evmc::bytes_view code_prefix{buffer, size};
+    if (!evmone::is_code_delegated(code_prefix)) {
         return std::nullopt;
     }
     evmc::address delegate;
-    std::ranges::copy(designation.substr(std::size(evmone::DELEGATION_MAGIC)), delegate.bytes);
+    std::ranges::copy(code_prefix.substr(std::size(evmone::DELEGATION_MAGIC)), delegate.bytes);
     return delegate;
 }
 
@@ -53,19 +54,17 @@ TEST_CASE("get_delegate_address: designations and near misses") {
     host.accounts[kTarget].code = designation;
     CHECK(evmone::get_delegate_address(host, kTarget) == delegate);
 
-    // Trailing code after a full designation is ignored.
+    // A designation followed by more code is code.
     host.accounts[kTarget].code = designation + evmc::bytes{0x60, 0x00};
-    CHECK(evmone::get_delegate_address(host, kTarget) == delegate);
+    CHECK_FALSE(evmone::get_delegate_address(host, kTarget).has_value());
+    host.accounts[kTarget].code = designation + evmc::bytes{0x00};
+    CHECK_FALSE(evmone::get_delegate_address(host, kTarget).has_value());
 
-    // A designation cut after the magic and 19 address bytes keeps the bytes it has.
+    // So are a designation cut after the magic and 19 address bytes, and the magic alone.
     host.accounts[kTarget].code = designation.substr(0, 22);
-    auto padded = delegate;
-    padded.bytes[19] = 0;
-    CHECK(evmone::get_delegate_address(host, kTarget) == padded);
-
-    // The magic alone delegates to the zero address.
+    CHECK_FALSE(evmone::get_delegate_address(host, kTarget).has_value());
     host.accounts[kTarget].code = designation.substr(0, 3);
-    CHECK(evmone::get_delegate_address(host, kTarget) == evmc::address{});
+    CHECK_FALSE(evmone::get_delegate_address(host, kTarget).has_value());
 
     // 0xEF first but not the magic: legacy code from before EIP-3541, or a cut magic.
     for (const evmc::bytes& code : {evmc::bytes{0xef}, evmc::bytes{0xef, 0x01}, evmc::bytes{0xef, 0x00, 0x00},
@@ -102,6 +101,7 @@ TEST_CASE("get_delegate_address: equals the full-prefix read on generated code")
             check(code);
         }
     }
-    // The magic-prefixed codes of 3 to 40 bytes, plus the 0xef 0x01 0x00 picks among the 125 combinations.
-    CHECK(delegated == 38 * 50 + 38);
+    // The 23-byte codes with the magic: the 50 random tails and the 0xef 0x01 0x00 pick among the 125
+    // combinations.
+    CHECK(delegated == 50 + 1);
 }
