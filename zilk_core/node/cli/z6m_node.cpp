@@ -235,6 +235,8 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--reuse-fallback-every", "0", nullptr, "a test hook, set by the tests only"},
     {"--respec-chain", "on", nullptr,
      "chain mode is the only one: a transaction that reads what a predicted conflict wrote waits for that writer's second capture"},
+    {"--respec-early", "off", nullptr,
+     "the plan made during the speculation was measured to stand apart from the synchronous one (a second capture its threads put in the map while its sweep still ran is the design's own, inherent), and is removed: the plan is made on the engine thread after the barrier, as --respec-early off ran"},
     {"--pool-nice", "0", nullptr, "the helper threads keep their default priority (measured no gain)"},
     {"--pool-cpus", "", nullptr,
      "the pool's workers keep the startup mask; only the launcher, commit, reaper and BAL threads leave the engine's CPU (--engine-cpu)"},
@@ -559,24 +561,6 @@ void usage() {
         "                         drained it, and its waits share the second's budget, so nothing\n"
         "                         here can stretch a payload beyond that budget; a third capture\n"
         "                         that fails or is missing falls back exactly as without it\n"
-        "  --respec-early <on|off>\n"
-        "                         EXPERIMENTAL, off by default: the early plan is not always the\n"
-        "                         plan the synchronous one makes -- the second round's threads\n"
-        "                         begin under it (by design), and a second capture they put in\n"
-        "                         the map while its sweep still runs gives the sweep's later\n"
-        "                         predictions a fresher map than the synchronous sweep had, so\n"
-        "                         its figures are not the synchronous ones and need\n"
-        "                         re-measuring. off: the re-speculation's plan -- the pass over\n"
-        "                         the first captures that predicts the conflicts and queues the\n"
-        "                         second round -- runs on the engine thread after the speculation\n"
-        "                         has released it (respec_map_us on the VALID line). on: the plan\n"
-        "                         begins under the speculation -- the engine thread sweeps the\n"
-        "                         published prefix of first captures while it waits at the barrier\n"
-        "                         (respec_early_txs of them, respec_early_us) -- and the second\n"
-        "                         round's threads start on the jobs queued so far when only one\n"
-        "                         worker is left; what the sweep has not covered when the barrier\n"
-        "                         opens it finishes then (respec_after_us), and the serial pass\n"
-        "                         starts with the plan complete, as always\n"
         "  --exec-start-cap-ms <n> release the serial execution once the speculation has run <n> ms\n"
         "                         (default 0 = no cap)\n"
         "  --spec-race <on|off>   with --reuse-speculation on: release the serial pass\n"
@@ -726,7 +710,7 @@ void usage() {
         "Flags not listed with a default keep their old one: --engine-cpu\n"
         "(machine-specific), --cache-persist (a path), --shared-code-cache,\n"
         "--coalesce-meter (owner decision pending), --prefetch-skip-warmed (pending\n"
-        "measurement), the experiment --respec-early and the store-layout flags\n"
+        "measurement) and the store-layout flags\n"
         "(--retention, --extent-dir, --stub-storage-leaves, --no-hash-nodes,\n"
         "--verify-stub-reads).\n"
         "\n"
@@ -778,8 +762,6 @@ int main(int argc, char** argv) {
     bool respec_late_sweep_given = false;
     unsigned respec_rounds = 3;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
     bool respec_rounds_given = false;
-    bool respec_early = false;  // --respec-early: the plan's sweep begun under the speculation (respec.hpp)
-    bool respec_early_given = false;
     size_t node_cache_mb = 16384;
     bool node_cache_mb_given = false;
 std::string cache_persist;       // --cache-persist <dir>; empty = off
@@ -1033,13 +1015,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!num("--respec-rounds", respec_rounds, 2, 3)) return 2;
             respec_rounds_given = true;
         }
-        else if (a == "--respec-early") {
-            const std::string v = next("--respec-early");
-            if (v == "on") respec_early = true;
-            else if (v == "off") respec_early = false;
-            else { std::fprintf(stderr, "--respec-early: on or off\n"); return 2; }
-            respec_early_given = true;
-        }
         else if (a == "--exec-start-cap-ms") { if (!num("--exec-start-cap-ms", exec_start_cap_ms, 0, kAnyValue)) return 2; }
         else if (a == "--spec-race") {
             spec_race_given = true;
@@ -1268,24 +1243,15 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
     }
     if (!respec &&
-        (respec_threads_given || respec_wait_us != 1000 || respec_rounds_given || respec_early_given ||
+        (respec_threads_given || respec_wait_us != 1000 || respec_rounds_given ||
          respec_claim_grace_us_given || respec_late_sweep_given)) {
-        warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-early, --respec-claim-grace-us and "
+        warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-claim-grace-us and "
              "--respec-late-sweep have no effect without --respec on");
     } else if (respec_rounds_given && respec_rounds >= 3 && !respec_active) {
         warn("--respec-rounds 3 has no effect without the re-speculation (--respec on, --reuse-speculation, "
              "--prewarm-threads above 1, --respec-threads above 0)");
     }
-    if (respec_early && respec_active && spec_race) {
-        warn("--respec-early plans during the barrier wait, which --spec-race opens at the cap with workers "
-             "still running: a worker outlasting the cap by more than a millisecond stands the early plan "
-             "down for the block (respec mode 2 on the VALID line) -- the early figures predate the race and "
-             "need re-measuring under it");
-    }
-    if (respec_active && respec_early && respec_late_sweep) {
-        warn("--respec-late-sweep has no effect with --respec-early: the early plan's sweep is done before the "
-             "serial pass starts, and nothing is left for a sweep kept going");
-    } else if (respec_active && respec_late_sweep && !spec_race) {
+    if (respec_active && respec_late_sweep && !spec_race) {
         warn("--respec-late-sweep has no effect without --spec-race: the plan waits for every speculative "
              "worker, so every capture it can have is published, and a sweep kept going would find nothing "
              "to revisit");
@@ -1497,7 +1463,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec = respec;
     pc.respec_threads = respec_threads;
     pc.respec_rounds = static_cast<uint8_t>(respec_rounds);
-    pc.respec_early = respec_early;
     pc.respec_wait_limit_us = respec_wait_us;
     pc.respec_wait_budget_us = 6 * respec_wait_us;
     pc.respec_claim_grace_us = respec_claim_grace_us;

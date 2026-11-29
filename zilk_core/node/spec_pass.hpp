@@ -173,8 +173,7 @@ struct SpecPass {
     //! The pass: the block's sender chains and what the workers are given (spec_chains.hpp), the launcher
     //! thread that sets the pool on them, and the barrier wait -- released when every worker has run, or at
     //! the cap (the race: --exec-start-cap-ms, --spec-race). The caller judged the block worth speculating
-    //! (`lim`); the re-speculation's early plan (--respec-early) is made and possibly launched inside the
-    //! wait.
+    //! (`lim`).
     void launch(const SpecLimits& lim, clock::time_point t_pre);
 
     //! Stops and joins the re-speculation's threads, as execute() did wherever the block moved on without
@@ -273,12 +272,6 @@ struct SpecPass {
     //! after it is a race execution (the pass runs beside the workers). Relaxed: the
     //! classification of one task tolerates a late store.
     std::atomic<bool> pass_started{false};
-    //! The re-speculation's plan made early (--respec-early): the run it is being made on, and whether the
-    //! second round's threads are up already, or the early plan stood down. All of it stays null while the
-    //! plan is made the way it always ran, after the barrier.
-    silkworm::RespecRun* respec_early_run = nullptr;
-    bool respec_early_launched = false;
-    bool respec_early_broken = false;
     bool settled_{false};  //!< both joins done before a hand-over: the destructor has nothing to do (see settle)
 
     // The pass's own code (spec_pass.cpp): the workers, the warming, the re-speculation's threads.

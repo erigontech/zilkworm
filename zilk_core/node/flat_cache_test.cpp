@@ -2477,8 +2477,8 @@ struct TxRig {
           uint32_t fallback_every = 0, bool respec = false, uint8_t reuse_mode = 2,
           uint32_t respec_delay_us = 0,
           bool acct_fold = BlockPipeline::Config{}.parallel_account_fold,
-          uint8_t respec_rounds = 2, uint8_t witness_defer = 0, bool root_writes_only = false, bool respec_early = false,
-          uint32_t sweep_hold_us = 0, bool log_detail = true,
+          uint8_t respec_rounds = 2, uint8_t witness_defer = 0, bool root_writes_only = false,
+          bool log_detail = true,
           const std::function<void(BlockPipeline::Config&)>& tune = {})
         : tmp{tag}, async{witness_defer == 2} {
         db = tmp.open();
@@ -2499,18 +2499,7 @@ struct TxRig {
         pc.respec = respec;
         pc.respec_rounds = respec_rounds;
         pc.respec_threads = 3;
-        pc.respec_early = respec_early;
         pc.test_hooks = &hooks;
-        if (sweep_hold_us != 0) {
-            // The plan's sweep held once at its third transaction (--respec-early): the engine thread, which sweeps
-            // the published prefix while it waits at the barrier, is held past the barrier's opening, and the plan it
-            // finishes then must still be the synchronous one's.
-            auto held = std::make_shared<std::atomic<bool>>(false);
-            hooks.respec_sweep_probe_for_test = [sweep_hold_us, held](uint32_t tx) {
-                if (tx != 2 || held->exchange(true)) return;
-                std::this_thread::sleep_for(std::chrono::microseconds(sweep_hold_us));
-            };
-        }
         // A test's own probe before each transaction a speculative worker runs (the engine thread's sweep sees the
         // captures of the transactions before it, and stops at the first one that is not published yet).
         hooks.spec_run_probe_for_test = [this](size_t tx) {
@@ -2596,14 +2585,14 @@ struct TxPair {
            uint8_t reuse_mode = 2, uint32_t respec_delay_us = 0,
            bool acct_fold = BlockPipeline::Config{}.parallel_account_fold,
            uint8_t respec_rounds = 2, uint8_t witness_defer = 0,
-           bool respec_early = false, uint32_t sweep_hold_us = 0, bool log_detail = true,
+           bool log_detail = true,
            const std::function<void(BlockPipeline::Config&)>& tune_cached = {})
         : plain{"tx_plain", 0, with_pool, /*node_cache=*/false, /*serial_meter=*/false, 0, /*respec=*/false, 2, 0,
                  BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false,
-                 /*respec_early=*/false, /*sweep_hold_us=*/0, log_detail},
+                 log_detail},
           cached{"tx_cached", flat_bytes, with_pool, /*node_cache=*/true, /*serial_meter=*/true, cached_fallback_every,
                  respec, reuse_mode, respec_delay_us, acct_fold, respec_rounds, witness_defer,
-                 /*root_writes_only=*/false, respec_early, sweep_hold_us, log_detail, tune_cached} {
+                 /*root_writes_only=*/false, log_detail, tune_cached} {
         for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
         for (const auto& s : signers) universe.push_back(s.address);
         for (uint64_t i = 0; i < 12; ++i) {
@@ -2693,19 +2682,11 @@ struct TxPair {
         r3_skipped += b.us.respec.r3_skipped;
         mismatches += b.reuse_mismatch;
         conflicts += b.reuse_conflict;
-        us_early_txs += b.us.respec.early_txs;
-        us_early_us += b.us.respec.early_us;
-        us_after_us += b.us.respec.after_us;
-        us_map_us += b.us.respec.map_us;
     }
     //! What the cached pipeline's last block, and all of them, said of the re-speculation and of the shadow comparison.
     BlockPipeline::Outcome last;
     size_t respec_blocks{0}, respec_skipped{0}, predicted{0}, respec_run{0}, respec_held{0}, respec_failed{0}, mismatches{0},
         conflicts{0}, respec_stolen{0}, respec_late{0}, respec_fed{0};
-    //! And of the plan made under the speculation (--respec-early): the blocks whose sweep covered something early, the
-    //! transactions it had covered when the barrier opened, and the engine time of its early part, its after-open part
-    //! and the whole of it, over all the blocks.
-    size_t us_early_txs{0}, us_early_us{0}, us_after_us{0}, us_map_us{0};
     //! And of its third round (--respec-rounds 3), when it ran one: the blocks, the candidates asked and what became
     //! of them, and what the serial pass did with the third captures.
     size_t r3_blocks{0}, r3_predicted{0}, r3_clean{0}, r3_queued{0}, r3_run{0}, r3_held{0}, r3_applied{0}, r3_failed{0},
@@ -2993,177 +2974,6 @@ TEST_CASE("BlockPipeline with the re-speculation's third round: the second round
     if (reuse_mode == 1) CHECK(pair.r3_applied == 0);  // shadow mode applies nothing, third captures included
 }
 
-TEST_CASE("BlockPipeline with the re-speculation made under the speculation: the blocks are the flag-off ones, byte for byte",
-          "[node][respec][pipeline][early]") {
-    // --respec-early: the plan's sweep runs while the engine thread still waits at the speculation's barrier, over the
-    // published prefix of first captures, and the second round's threads start on the jobs queued so far when only one
-    // worker is left. What it predicts, queues and puts in the map must be what the plan after the barrier predicts,
-    // queues and puts there -- the same sweep, in the same order, on the same inputs -- so the blocks are the flag-off
-    // runs' byte for byte (root, witness, post-state), and the re-speculation still holds what it did.
-    const uint8_t reuse_mode = GENERATE(uint8_t{2}, uint8_t{1});  // apply, shadow
-    CAPTURE(reuse_mode);
-    TxPair off{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true, reuse_mode};
-    TxPair on{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true, reuse_mode,
-              /*delay=*/0, BlockPipeline::Config{}.parallel_account_fold,
-              /*respec_rounds=*/2, /*witness_defer=*/0, /*respec_early=*/true};
-    std::mt19937_64 rng{5};
-    const std::vector<silkworm::Withdrawal> fund = [&] {
-        std::vector<silkworm::Withdrawal> w;
-        for (size_t i = 0; i < off.signers.size(); ++i) w.push_back({i, 1000 + i, off.signers[i].address, 1'000'000'000});
-        return w;
-    }();
-    // The same blocks, in the same order, to both pairs: the plain run learns each root, and both cached pipelines
-    // execute it -- TxPair::run holds every block to its own plain run's, and the flag-on run to the flag-off one's.
-    off.run(fund, {});
-    on.run(fund, {});
-    for (int blk = 0; blk < 12; ++blk) {
-        const auto txs = off.chained_txs(rng, 8 + rng() % 8);
-        const uint32_t n = static_cast<uint32_t>(txs.size());
-        // The last transaction of every block is made 3 ms late, so that the speculation outlasts the engine thread's
-        // polling: the plan's early sweep runs the published prefix to its end -- the late transaction -- in both
-        // pipelines, and the barrier opens only when it is done. (Without it the toy blocks' speculation is over before
-        // the first poll, and what was swept early is the machine's to decide.)
-        const auto late = [n](uint32_t tx) {
-            if (tx + 1 >= n) std::this_thread::sleep_for(std::chrono::milliseconds(3));
-        };
-        off.cached.spec_run_probe = late;
-        on.cached.spec_run_probe = late;
-        off.run({}, txs);
-        on.run({}, txs);
-        CHECK(on.cached.witness(on.number) == off.cached.witness(off.number));  // the same number: both advanced alike
-        CHECK(on.cached.state(on.universe) == off.cached.state(off.universe));
-        CHECK(on.cached.header(on.number) == off.cached.header(off.number));
-    }
-    off.cached.spec_run_probe = nullptr;
-    on.cached.spec_run_probe = nullptr;
-    INFO("flag off: " << off.respec_blocks << " blocks with the re-speculation, predicted " << off.predicted
-                      << ", made " << off.respec_run << ", held " << off.respec_held << ", failed " << off.respec_failed
-                      << "; flag on: " << on.respec_blocks << " blocks, predicted " << on.predicted << ", made " << on.respec_run
-                      << ", held " << on.respec_held << ", failed " << on.respec_failed);
-    CHECK(on.respec_blocks > 0);
-    CHECK(off.respec_blocks > 0);
-    CHECK(on.predicted > 0);
-    CHECK(off.predicted > 0);  // the same plan, wherever it was made (per block, at the core: the campaign holds the
-                               // early plan to its synchronous twin's queue, transaction for transaction; here the sums
-                               // count a block that one pipeline ran as mode 2 and the other did not -- the engine's
-                               // poll can land between a worker's last publish and its done, and the sums do not say
-                               // which block that was)
-    CHECK(on.respec_run > 0);
-    CHECK(on.respec_held > 0);
-    // The early plan's figures say what it did: something was swept before the barrier, and the after-open part is part
-    // of the whole. (Which block swept how much is the machine's: a capture published a poll before the barrier is
-    // early, one published after it is not.)
-    CHECK(on.us_early_txs > 0);
-    CHECK(on.us_after_us > 0);
-    CHECK(on.us_early_us > 0);
-    CHECK(on.us_map_us >= on.us_early_us);
-    CHECK(on.us_after_us <= on.us_map_us);
-    CHECK(on.mismatches == 0);
-}
-
-TEST_CASE("BlockPipeline with the re-speculation made under the speculation: the sweep stops at an unpublished capture and resumes at the barrier",
-          "[node][respec][pipeline][early][resume]") {
-    // The last two transactions of every block are made late (a test probe before each transaction a worker runs): the
-    // engine thread's early sweep runs the published prefix to its end -- the first of them -- and stands there for the
-    // milliseconds the speculation has left, the second round running what it has queued. The barrier opens, the sweep
-    // resumes and covers the rest, and the serial pass starts with the plan whole. The block is the plain run's, byte
-    // for byte.
-    TxPair pair{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true,
-                /*reuse_mode=*/2, /*delay=*/0,
-                BlockPipeline::Config{}.parallel_account_fold,
-                /*respec_rounds=*/2, /*witness_defer=*/0, /*respec_early=*/true};
-    std::mt19937_64 rng{11};
-    std::vector<silkworm::Withdrawal> fund;
-    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
-    pair.run(fund, {});
-
-    const uint32_t n = 10;
-    const auto txs = pair.chained_txs(rng, n);
-    // The last transaction is made 20 ms late: the workers before it are done in about a millisecond, so the barrier
-    // cannot open before the plan's early sweep has run the published prefix to its end -- the first of them -- and the
-    // second round's threads, started when only the late worker is left, have the tail to themselves.
-    pair.cached.spec_run_probe = [n](uint32_t tx) {
-        if (static_cast<uint32_t>(tx) + 1 >= n) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    };
-    const auto parent = pair.plain.header(pair.number);
-    const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));
-    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
-    const auto a = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, probe.state_root));
-    REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
-    const auto b = pair.cached.pipe->execute(make_tx_block(parent, {}, txs, probe.state_root));
-    INFO("block " << b.validation_error);
-    REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
-    ++pair.number;
-    CHECK(b.state_root == a.state_root);
-    CHECK(pair.cached.witness(pair.number) == pair.plain.witness(pair.number));
-    CHECK(pair.cached.state(pair.universe) == pair.plain.state(pair.universe));
-    CHECK(b.us.respec.mode == 1);
-    INFO("early_txs " << b.us.respec.early_txs << ", early_us " << b.us.respec.early_us << ", after_us " << b.us.respec.after_us
-                      << ", map_us " << b.us.respec.map_us << ", held " << b.us.respec.held << ", run " << b.us.respec.run);
-    CHECK(b.us.respec.early_txs == n - 1);  // the prefix stood at the late transaction
-    CHECK(b.us.respec.early_us > 0);
-    CHECK(b.us.respec.after_us > 0);        // the resume covered the last one
-    CHECK(b.us.respec.map_us >= b.us.respec.early_us);
-    CHECK(b.us.respec.held + b.us.respec.run > 0);  // the second round had the tail to run in
-    pair.cached.spec_run_probe = nullptr;
-
-    // And the sweep held past the barrier's opening (a probe that holds the engine thread): it still finishes the
-    // plan the synchronous one is -- the whole of it swept within the wait, none of it after the barrier.
-    TxPair held{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true,
-                /*reuse_mode=*/2, /*delay=*/0,
-                BlockPipeline::Config{}.parallel_account_fold,
-                /*respec_rounds=*/2, /*witness_defer=*/0, /*respec_early=*/true};
-    // The hold begins when the sweep reaches its third transaction, and outlasts the barrier's opening by
-    // construction, not by a race of sleeps: the last worker's last transaction waits for the hold to begin and
-    // returns a fifth of the hold in, so that its capture is published -- and its worker done -- while the engine
-    // thread is still held inside the plan step. The barrier's condition is then met under the hold; when the hold
-    // ends the same plan step sweeps the rest of the block, and the plan's finish has nothing left to do. (A hold
-    // and a late worker timed against each other -- 30 ms here, 10 ms there -- lost to a scheduler that stretched
-    // the worker's sleep past the hold, and the sweep's tail ran after the barrier.)
-    constexpr int64_t kHoldNs = 100'000'000;  // 100 ms: the worker publishes at a fifth of it
-    const auto hold_start = std::make_shared<std::atomic<int64_t>>(0);  // ns since epoch; 0 = the hold has not begun
-    held.cached.hooks.respec_sweep_probe_for_test = [hold_start, kHoldNs](uint32_t tx) {
-        if (tx != 2) return;
-        int64_t zero = 0;
-        if (!hold_start->compare_exchange_strong(
-                zero, std::chrono::steady_clock::now().time_since_epoch().count()))
-            return;  // the one hold is being made (the sweep stood at this transaction twice)
-        std::this_thread::sleep_for(std::chrono::nanoseconds(kHoldNs));
-    };
-    // One block: the sweep's hold is once for the rig's life, and this is the block it holds in.
-    held.run(fund, {});
-    {
-        const auto htxs = held.chained_txs(rng, 9);
-        const uint32_t hn = static_cast<uint32_t>(htxs.size());
-        held.cached.spec_run_probe = [hn, hold_start, kHoldNs](uint32_t tx) {
-            if (tx + 1 < hn) return;
-            while (hold_start->load(std::memory_order_acquire) == 0)
-                std::this_thread::sleep_for(std::chrono::microseconds(50));
-            const int64_t until = hold_start->load(std::memory_order_relaxed) + kHoldNs / 5;
-            for (int64_t now = std::chrono::steady_clock::now().time_since_epoch().count(); now < until;
-                 now = std::chrono::steady_clock::now().time_since_epoch().count()) {
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
-            }
-        };
-        const auto hparent = held.plain.header(held.number);
-        const auto hprobe = held.plain.pipe->execute(make_tx_block(hparent, {}, htxs, evmc::bytes32{}));
-        REQUIRE(hprobe.status == BlockPipeline::Outcome::Status::kInvalid);
-        const auto ha = held.plain.pipe->execute(make_tx_block(hparent, {}, htxs, hprobe.state_root));
-        REQUIRE(ha.status == BlockPipeline::Outcome::Status::kValid);
-        const auto hb = held.cached.pipe->execute(make_tx_block(hparent, {}, htxs, hprobe.state_root));
-        REQUIRE(hb.status == BlockPipeline::Outcome::Status::kValid);
-        ++held.number;
-        CHECK(hb.state_root == ha.state_root);
-        CHECK(held.cached.witness(held.number) == held.plain.witness(held.number));
-        CHECK(held.cached.state(held.universe) == held.plain.state(held.universe));
-        CHECK(hb.us.respec.mode == 1);
-        CHECK(hb.us.respec.early_txs == htxs.size());  // the whole block swept before the barrier, however late the sweep
-        CHECK(hb.us.respec.after_us == 0);             // and none of it after: the hold was the wait's, not the resume's
-    }
-    held.cached.spec_run_probe = nullptr;
-    held.cached.hooks.respec_sweep_probe_for_test = nullptr;
-}
-
 TEST_CASE("BlockPipeline: a witness whose code entry does not hash to its key is re-run without reuse", "[node][witness][pipeline]") {
     // The assembler checks every code entry's identity before the witness is served, and the
     // pipeline answers a failure by running the block again without reuse and without the
@@ -3399,8 +3209,8 @@ TEST_CASE("The VALID line's short shape (--log-detail off) keeps the headline fi
     // figures, the cache hit/miss and reuse totals, the us stretches and majflt. On (the
     // default) the line is byte for byte the full one, which the tests above parse.
     TxPair pair{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true, 2, 0,
-                /*acct_fold=*/false, /*respec_rounds=*/2, /*witness_defer=*/0, /*respec_early=*/false,
-                /*sweep_hold_us=*/0, /*log_detail=*/false};
+                /*acct_fold=*/false, /*respec_rounds=*/2, /*witness_defer=*/0,
+                /*log_detail=*/false};
     std::mt19937_64 rng{23};
     std::vector<silkworm::Withdrawal> fund;
     for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
@@ -3650,8 +3460,8 @@ TEST_CASE("The awaited capture's db wait stays read-sized under a slow meter",
     // have grown by the spin a read. The runs' wall and CPU have the meter's measured own
     // cost subtracted, so they stay the runs' too.
     TxPair pair{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/false, 2, 0,
-                /*acct_fold=*/false, /*respec_rounds=*/2, /*witness_defer=*/0, /*respec_early=*/false,
-                /*sweep_hold_us=*/0, /*log_detail=*/true,
+                /*acct_fold=*/false, /*respec_rounds=*/2, /*witness_defer=*/0,
+                /*log_detail=*/true,
                 [](BlockPipeline::Config& pc) {
                     pc.spec_race = true;
                     pc.spec_race_reexec_max_gas = 1;  // any transaction's capture may be waited for
@@ -3715,8 +3525,8 @@ TEST_CASE("The awaited capture's db wait stays read-sized under a slow meter",
 TEST_CASE("The --log-detail off attribution: the short line carries none of it, the outcome none of it either",
           "[node][pipeline][engine][meter]") {
     TxPair pair{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true, 2, 0,
-                /*acct_fold=*/false, /*respec_rounds=*/2, /*witness_defer=*/0, /*respec_early=*/false,
-                /*sweep_hold_us=*/0, /*log_detail=*/false};
+                /*acct_fold=*/false, /*respec_rounds=*/2, /*witness_defer=*/0,
+                /*log_detail=*/false};
     std::mt19937_64 rng{31};
     std::vector<silkworm::Withdrawal> fund;
     for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
@@ -3824,9 +3634,9 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
     const std::vector<std::string> respec{"respec_mode",   "respec_predicted", "respec_queued",    "respec_run",
                                           "respec_held",     "respec_failed",    "respec_missed",    "respec_false",
                                           "respec_stolen",   "respec_late",      "respec_fed",       "respec_dead",
-                                          "respec_map_us",   "respec_wait_us",   "respec_check_us",  "respec_early_txs",
-                                          "respec_early_us", "respec_after_us",  "respec_grace_n",   "respec_grace_claimed",
-                                          "respec_grace_us", "respec_late_txs",  "respec_late_queued", "respec_late_us"};
+                                          "respec_map_us",   "respec_wait_us",   "respec_check_us",  "respec_grace_n",
+                                          "respec_grace_claimed", "respec_grace_us", "respec_late_txs",
+                                          "respec_late_queued", "respec_late_us"};
     const auto peak = std::find(parts.begin(), parts.end(), "warm_peak");
     REQUIRE(peak != parts.end());
     REQUIRE(static_cast<size_t>(parts.end() - peak) > respec.size() + 1);
@@ -4388,7 +4198,7 @@ TEST_CASE("BlockPipeline with the hot-state flags on answers transactions as it 
     };
     TxPair pair{kTight, /*with_pool=*/true, /*cached_fallback_every=*/0, /*respec=*/false, /*reuse_mode=*/2,
                 /*respec_delay_us=*/0, /*acct_fold=*/false, /*respec_rounds=*/2, /*witness_defer=*/0,
-                /*respec_early=*/false, /*sweep_hold_us=*/0, /*log_detail=*/true, tune};
+                /*log_detail=*/true, tune};
     REQUIRE(pair.cached.pipe->flat_cache().policy() == CachePolicy::kS3Fifo);
     // refresh_head() at construction binds (and drops) the empty cache: the
     // clears the checks below discount.
