@@ -48,6 +48,14 @@ uint64_t blk_timestamp(const ClPayload& cp) {
     return std::strtoull(ts.c_str(), nullptr, 16);
 }
 
+//! A step that asks to sleep at least this long is PARKED: it executed nothing
+//! and will execute nothing until it wakes (idle sleeps 4 s; the CL failures
+//! start at 2 s and back off to 2 minutes; a Gloas refusal, 4 s to a minute; a
+//! relocating CL, up to 4 s). A step that executed a block asks for no sleep at
+//! all (ClCatchup::advance returns wait 0), so a catch-up that is making
+//! progress never trips this and never lands a batch early.
+constexpr std::chrono::milliseconds kParkLand{1000};
+
 }  // namespace
 
 ClCatchup::Step ClCatchup::fail_gloas_or_cl(Error e, uint64_t at, const std::string& what, uint64_t number) {
@@ -73,6 +81,32 @@ ClCatchup::ClCatchup(BeaconSource& cl, EngineApi& engine, HostDb& db, Options o)
 void ClCatchup::run(const std::function<bool()>& stop) {
     while (!stop()) {
         auto left = step().wait;
+        // Every park lands here, whatever parked it -- the CL not answering, a
+        // block the CL keeps blinded, the Gloas refusal, a chain that keeps
+        // moving under the loop, and the loop simply being past the CL's head.
+        // A batched catch-up that is parked has no other way to land what it
+        // holds: the append trigger and the byte bound both need another block,
+        // the flush thread wakes on neither, and the request handlers stopped
+        // landing it for the asking (engine_api.cpp, a payload or forkchoice
+        // below our head is answered from the DATABASE, where a block the batch
+        // holds is simply not found). Left alone that is a stall, not a wait: a
+        // CL that restarts onto a persisted head inside the batch, or a
+        // 1-block reorg right after the catch-up, is answered SYNCING by a node
+        // that holds the block and will not write it -- and on a refused chain
+        // (Gloas, or a blinded block) the park never ends.
+        //
+        // The landing ARMS the drain on the batch's own thread and returns: this
+        // thread holds no engine lock, but EngineApi::flush_batch would take one
+        // and hold it across every chunk commit of the backlog -- minutes on a
+        // 1024-block batch -- behind every newPayload and forkchoiceUpdated
+        // (EngineApi::arm_batch_landing). A landing that had already failed is
+        // reaped here too, since a parked loop is the only thing left to take it.
+        if (left >= kParkLand) {
+            if (auto e = engine_.arm_batch_landing()) {
+                report("park_flush", engine_.head_locked().number,
+                       std::string{"the pending batch would not land: "} + to_string(*e) + "; the catch-up re-executes it");
+            }
+        }
         while (left.count() > 0 && !stop()) {
             const auto slice = std::min(left, std::chrono::milliseconds{250});
             std::this_thread::sleep_for(slice);
@@ -134,6 +168,11 @@ ClCatchup::Step ClCatchup::idle(uint64_t at) {
     slot_ = 0;
     failures_ = 0;
     relocations_ = 0;
+    // Nothing is landed here. The 4 s sleep this returns is a park, and run()
+    // lands what the batch still holds on the way into every park -- the one
+    // place that covers this and every failure that parks the loop, and it ARMS
+    // the drain rather than waiting for it (see run(), and CatchupBatch::arm_flush
+    // for why waiting here held EngineApi::mu_ across the whole backlog).
     report("idle", at, "nothing past our head on the CL yet");
     Step s;
     s.wait = std::chrono::seconds{4};

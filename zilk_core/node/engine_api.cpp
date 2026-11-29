@@ -1115,6 +1115,23 @@ Result<void> EngineApi::flush_batch() {
     return flush_batch_locked();
 }
 
+std::optional<Error> EngineApi::arm_batch_landing() {
+    std::lock_guard lk{mu_};
+    if (!pipe_.batch_active() || pipe_.batch_never_commit()) return std::nullopt;
+    // A flush that failed stands with its error set and its thread asleep until
+    // someone takes it. The next block's start normally does; a parked loop has
+    // no next block, so nothing else would ever surface it -- and a batch that
+    // cannot land while nobody takes its error is the same permanent SYNCING this
+    // call exists to remove. The take abandons it and puts the head back to the
+    // database's, so the catch-up re-executes what it dropped.
+    if (auto e = pipe_.reap_batch_error()) return e;
+    // Armed under the lock, waited for nowhere: mu_ is released before the first
+    // chunk commits, so the requests that a parked catch-up used to lock out for
+    // the whole backlog (114-221 s on bench2) are answered while it drains.
+    pipe_.arm_flush_batch();
+    return std::nullopt;
+}
+
 BlockPipeline::HeadInfo EngineApi::head_locked() {
     std::lock_guard lk{mu_};
     return pipe_.head();
@@ -2152,24 +2169,18 @@ std::string EngineApi::handle(std::string_view body) {
                 log_limited("np_known", "\"newPayload\":\"known\",\"block\":" + std::to_string(blk->header.number));
                 return rpc_ok(id, payload_status("VALID", claimed));
             }
-            // Only a call that will act on the store below the head needs the
-            // batch landed: a payload that extends the head -- the catch-up's
-            // own blocks included -- executes on the overlay, and landing
-            // under it would end the batching the flag exists for. A parent
-            // that is not our head takes the database-and-kept-chains answer
-            // (side_payload_nolock), which reads the database: that must be at
-            // the head first, so the batch lands here. No-commit mode has
-            // nothing to land.
-            if (blk->header.parent_hash != head.hash) {
-                if (auto fr = flush_batch_locked(); !fr) {
-                    ++syncing_;
-                    log_limited("np_flush", "\"newPayload\":\"SYNCING\",\"block\":" + std::to_string(blk->header.number) +
-                                                ",\"why\":\"the pending batch would not land: " + to_string(fr.error()) +
-                                                "\"");
-                    return rpc_ok(id, payload_status("SYNCING", std::nullopt));
-                }
-                head = pipe_.head();  // the flush may have surfaced a failed commit's head move back
-            }
+            // A parent that is not our head takes the database-and-kept-chains
+            // answer (side_payload_nolock), which reads the database as it is:
+            // the batch does NOT land for the asking. Every row the answer
+            // reads is a landed one -- a block the batch still holds simply is
+            // not found, and that answers SYNCING with the payload kept, which
+            // the CL retries once the catch-up's chunks have landed it -- so
+            // nothing here answers from state that is not committed. Landing
+            // for the request drained the whole pending batch (up to the auto
+            // cap, ~4 GB) under this lock at every payload the CL sends while
+            // a catch-up runs. The paths that act on the store land it where
+            // they always did: a payload that extends the head inside
+            // execute()'s sync, a reorg's unwind before it unwinds.
             // Only the block that directly extends our head can be executed, and nothing here moves the head for any
             // other: a newPayload validates, it does not choose the chain (forkchoiceUpdated does). A parent that is not
             // our head is a block of another branch, or a gap where the CL is ahead of us. Claiming VALID for a block we
@@ -2564,16 +2575,18 @@ std::string EngineApi::handle(std::string_view body) {
                 return rpc_ok(id, json{{"payloadStatus", payload_status("VALID", head.hash)},
                                        {"payloadId", nullptr}});
             }
-            // Any other head is decided on the database's state: a batched
-            // catch-up's blocks land first (no-commit mode: nothing).
-            if (auto fr = flush_batch_locked(); !fr) {
-                ++syncing_;
-                log_limited("fcu_flush", "\"forkchoiceUpdated\":\"SYNCING\",\"head_hash\":\"" + hex_of(*head_hash) +
-                                             ",\"why\":\"the pending batch would not land: " + to_string(fr.error()) +
-                                             "\"");
-                return rpc_ok(id, json{{"payloadStatus", payload_status("SYNCING", std::nullopt)},
-                                       {"payloadId", nullptr}});
-            }
+            // Any other head is decided on the database's state and the kept chains
+            // (forkchoice_to_nolock), and the batch does NOT land for the
+            // deciding: every row the decision reads is a landed one, and a
+            // head the batch still holds is "head unknown" -- SYNCING, which
+            // the CL retries once the catch-up's chunks have landed it. Nothing
+            // here can answer VALID, ACCEPTED or INVALID from state that is not
+            // committed. Landing for the request drained the whole pending
+            // batch (up to the auto cap, ~4 GB) under this lock at every slot's
+            // forkchoiceUpdated while a catch-up ran. The one branch that
+            // moves the chain lands it where it always did: the unwind syncs
+            // before it unwinds, and the kept blocks it executes land what is
+            // left inside execute()'s sync.
             json res{{"payloadStatus", *head_hash == pipe_.head().hash
                                            ? payload_status("VALID", *head_hash)
                                            : forkchoice_to_nolock(*head_hash, pipe_.head())},

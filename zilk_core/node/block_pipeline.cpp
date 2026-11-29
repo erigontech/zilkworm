@@ -434,7 +434,22 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         };
         if (cfg_.catchup_commit_batch == 0) sys_println("*** NO-COMMIT MODE (--catchup-commit-batch 0): nothing is ever "
                                                        "written to the database; every block is lost on exit or kill ***");
-        batch_.start(std::move(bd), CatchupBatch::Limits{cfg_.catchup_commit_batch, cfg_.catchup_commit_mem_bytes});
+        // Auto memory mode: the first derivation seeds the bound; execute()
+        // re-derives it at each block start (the same thread, no lock).
+        CatchupBatch::Limits limits{cfg_.catchup_commit_batch, cfg_.catchup_commit_mem_bytes,
+                                    cfg_.catchup_commit_mem_auto, cfg_.catchup_commit_batch_auto};
+        if (cfg_.catchup_commit_mem_auto) {
+            limits.max_bytes = mem_budget_.bytes();
+            const MemSample s = mem_budget_.sample();
+            char buf[160];
+            std::snprintf(buf, sizeof buf,
+                          "cl-catchup-commit: auto memory bound %.1f GiB (total %.1f GiB, rss(anon) %.1f GiB, "
+                          "reserve %.1f GiB)",
+                          limits.max_bytes / 1073741824.0, s.total / 1073741824.0, s.rss / 1073741824.0,
+                          kAutoMemReserve / 1073741824.0);
+            sys_println(buf);
+        }
+        batch_.start(std::move(bd), limits);
         if (batch_.active()) db_.set_overlay(&batch_);
     }
     // The speculative workers.
@@ -758,6 +773,25 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // over_mem_bound). In no-commit mode nothing can land -- the bound is
         // then where the catch-up stops, loudly, instead of the process
         // growing until the OOM killer ends it.
+        if (cfg_.catchup_commit_mem_auto) {
+            // Auto mode: the bound is the machine's live memory, re-derived
+            // here (rate-limited inside MemoryBudget -- a /proc pass every
+            // couple of seconds, nothing between). Tight, the budget
+            // collapses to the floor and the batch lands early, sparing the
+            // page cache this block reads through; flush with memory to
+            // spare, it stays deep. The bound is a live number, so the line
+            // below carries it beside the overlay's own accounting.
+            batch_.set_max_bytes(mem_budget_.bytes());
+            if (block.header.number % kAutoMemLogEvery == 0) {
+                const MemSample s = mem_budget_.sample();
+                sys_println("cl-catchup-commit: auto block " + std::to_string(block.header.number) +
+                            "  overlay " + std::to_string(batch_.pending_bytes()) +
+                            "  budget " + std::to_string(mem_budget_.bytes()) +
+                            "  total " + std::to_string(s.total) +
+                            "  rss " + std::to_string(s.rss) +
+                            "  psi10 " + std::to_string(s.psi_some10));
+            }
+        }
         if (batch_.over_mem_bound()) {
             if (batch_.never_commit()) {
                 sys_println(std::string{"{\"catchup_commit_refused\":{\"block\":"} +
@@ -769,7 +803,35 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.internal = Error::kOverlayFull;
                 return out;
             }
-            if (auto r = sync(); !r) {
+            // The bound as backpressure (catchup_batch.hpp flush_to_bound):
+            // wait only until the overlay is under the bound, not for the
+            // whole backlog -- a full drain here was minutes of chunk commits
+            // on the engine thread with EngineApi::mu_ held, queueing every
+            // newPayload, forkchoice and SIGTERM behind it. The flush thread
+            // notifies per landed chunk; whatever is still pending keeps
+            // draining beside the next block. The failure abandons exactly
+            // as sync()'s would.
+            if (auto r = batch_.flush_to_bound(); !r) {
+                batch_.abandon_uncommitted();
+                refresh_head();
+                out.status = Outcome::Status::kInternalError;
+                out.internal = r.error();
+                return out;
+            }
+        }
+        // The block cap as a cap (catchup_batch.hpp over_block_cap) -- the
+        // AUTO shape's promise: the catch-up may not run more than max_blocks
+        // ahead of the database, and the append trigger alone let the flush's
+        // lag carry pending past it. Proportionate like the bound: wait until
+        // the unlanded count is under the cap (a chunk's commit is what drops
+        // it), then go on. An explicit N never waits here -- the wait would
+        // hold the engine at every (N+1)th block start for the previous
+        // chunk's commit and end the exec/commit overlap the flag promises;
+        // there the byte bound above is the bound, as it always was.
+        if (batch_.over_block_cap()) {
+            if (auto r = batch_.flush_to_cap(); !r) {
+                batch_.abandon_uncommitted();
+                refresh_head();
                 out.status = Outcome::Status::kInternalError;
                 out.internal = r.error();
                 return out;

@@ -191,13 +191,21 @@ class EngineApi {
     //! having two owners of the same invariant. `catchup` marks a block the
     //! catch-up pulled, which is what --catchup-commit-batch batches; a payload
     //! at the head takes the per-block commit (and, with a batch pending, has
-    //! the batch land first -- flush_batch_locked).
+    //! the batch land first -- execute()'s own sync).
     BlockPipeline::Outcome execute_locked(Block&& b, bool catchup = false);
 
     //! Lands a batched catch-up's pending blocks, under the lock, before
-    //! anything decides on the database's state (a fork, an unwind). In
-    //! no-commit mode: nothing, success. The caller must hold mu_ -- the name
-    //! says so, and nothing here takes it.
+    //! anything acts on the database's state. The request handlers no longer
+    //! call it: a payload or forkchoiceUpdated whose target is not our head
+    //! is decided on the database as it is (a block the batch still holds is
+    //! not found, and that answers SYNCING, which the CL retries), and the
+    //! paths that act -- a payload that extends the head, a reorg's unwind --
+    //! land the batch inside their own work (execute()'s and unwind_nolock's
+    //! sync). What still calls it is EngineApi::flush_batch, and through it
+    //! the catch-up's fork walk, which reads the canonical index and needs
+    //! the database at the head before it walks. In no-commit mode: nothing,
+    //! success. The caller must hold mu_ -- the name says so, and nothing
+    //! here takes it.
     Result<void> flush_batch_locked();
 
     //! The same, taking mu_ itself: for a caller outside the request handlers
@@ -206,6 +214,26 @@ class EngineApi {
     //! reads it. The flush runs under the lock; the walk happens after, with
     //! the lock gone, exactly as the catch-up always did.
     Result<void> flush_batch();
+
+    //! The PARKED catch-up loop's landing of a batched catch-up: start the drain
+    //! (BlockPipeline::arm_flush_batch) and return. mu_ is taken for the arming
+    //! and released before this returns, so a newPayload or forkchoiceUpdated
+    //! that arrives while the loop sleeps is answered beside the drain instead of
+    //! behind it -- what the waiting call this replaces (flush_batch) did hold:
+    //! the whole backlog's chunk commits, 114-221 s on a 1024-block batch on a
+    //! slow store, with the engine's lock in hand.
+    //!
+    //! It also reaps a flush that had ALREADY failed: its error stands in the
+    //! batch until someone takes it, and the taker is normally the next block's
+    //! start -- a parked loop has no next block, so nothing else would ever
+    //! surface it, and a batch that cannot land while its error is taken by
+    //! nobody is the same permanent SYNCING this call exists to remove. The take
+    //! abandons the batch and puts the head back to the database's
+    //! (BlockPipeline::reap_batch_error), so the catch-up re-executes; that error
+    //! is this call's only result. No-commit mode, and nothing pending: nothing,
+    //! no error. mu_ is held for a take that finds an error, while the drop waits
+    //! out a chunk already in flight -- as execute()'s own take does.
+    std::optional<Error> arm_batch_landing();
 
     //! Head as of now, read under the lock.
     BlockPipeline::HeadInfo head_locked();

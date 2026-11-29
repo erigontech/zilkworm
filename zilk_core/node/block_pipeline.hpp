@@ -31,6 +31,7 @@
 #include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/front_pass.hpp>
+#include <zilk_core/node/memory_budget.hpp>
 #include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/txpool.hpp>
 #include <zilk_core/node/host_db.hpp>
@@ -329,9 +330,25 @@ class BlockPipeline {
         //!      (a side payload, a forkchoice that does not name the head) has
         //!      the pending batch land first.
         uint32_t catchup_commit_batch{1};
+        //! The run's batch is the auto shape: the node chose it (the bare
+        //! line's default, `--catchup-commit-batch auto`, or `auto` on the
+        //! mem-gb flag alone, which turns batching on at the auto cap). Only
+        //! this shape holds the block cap as a hard promise at every block
+        //! start (CatchupBatch::over_block_cap); an explicit N keeps the
+        //! flush-lags-execution shape the flag always had.
+        bool catchup_commit_batch_auto{false};
         //! The overlay's accounted bytes that force a commit before the block
         //! count does (--catchup-commit-mem-gb). 0: unbounded.
         size_t catchup_commit_mem_bytes{0};
+        //! --catchup-commit-mem-gb auto: the bound is the machine's live
+        //! memory (memory_budget.hpp), re-derived on the engine thread at each
+        //! block start -- catchup_commit_mem_bytes is then only what the first
+        //! derivation starts from. The budget treats the page cache execution
+        //! reads through as a cost: the overlay may hold a quarter of the
+        //! machine (cgroup limit when one applies, else MemTotal) less the
+        //! process's RSS and a reserve, clamped, and it drops to the floor
+        //! while the kernel reports memory-pressure stalls.
+        bool catchup_commit_mem_auto{false};
         //! Meter, for every block that lands, how many of its trie-node, account and slot row writes the 8 and the 32
         //! blocks before it also made: the share a node that commits every K blocks would not have to write
         //! (write_coalescing.hpp). Runs on the commit thread once the commit has landed: about 1 ms and 10-20 MB. The
@@ -448,6 +465,11 @@ class BlockPipeline {
     //! Blocks (and bytes) a batched catch-up has executed but not committed.
     size_t batch_pending_blocks() const noexcept { return batch_.pending_blocks(); }
     size_t batch_pending_bytes() const noexcept { return batch_.pending_bytes(); }
+    //! Test only: the bound the last auto re-derive installed.
+    size_t batch_mem_bound() const noexcept { return batch_.max_bytes(); }
+    //! Test only: pin the auto memory budget's sample (memory_budget.hpp), so
+    //! an auto run can be driven to any bound without a real /proc.
+    void batch_mem_sample_for_test(const MemSample& s) { mem_budget_.set_sample_for_test(s); }
 
     //! Commit everything a batched catch-up holds, and wait for it. What
     //! sync() and every path that decides on the database's state (a payload
@@ -455,6 +477,21 @@ class BlockPipeline {
     //! nothing, success. On a flush that failed: the error; the batch was
     //! already abandoned and the head is the database's again.
     Result<void> flush_batch();
+
+    //! Start a batched catch-up's drain and go: no waiting, no joining (the
+    //! drain is the flush thread's work). What a parked catch-up loop calls so
+    //! that a batch under the cap does not sit unlanded for the whole park --
+    //! see CatchupBatch::arm_flush for why waiting was the wrong shape there.
+    void arm_flush_batch() { batch_.arm_flush(); }
+
+    //! The error of a flush that failed and has not been surfaced, taken here:
+    //! the take abandons the batch, whose on_reset puts the head and the caches
+    //! back to the database's, so the caller then reads a head the database
+    //! holds. Without an error it touches nothing (CatchupBatch::take_error).
+    //! Called by EngineApi::arm_batch_landing, under the engine's lock: the drop
+    //! must not run beside a block still executing on the overlay, which is the
+    //! same rule execute()'s own take obeys by running on the engine thread.
+    std::optional<Error> reap_batch_error() { return batch_.take_error(); }
 
     //! Test only: holds the flush thread, so a test can stage a batch the way
     //! a kill does -- whatever is pending when the rig dies is what a crash
@@ -621,6 +658,9 @@ class BlockPipeline {
     //! sets, the flush thread and the witness thread. Present whatever the
     //! flag; engaged by start() only past 1 (or for the no-commit mode at 0).
     CatchupBatch batch_;
+    //! The auto memory budget (memory_budget.hpp): the machine's figures, read
+    //! rate-limited, when Config::catchup_commit_mem_auto. Else untouched.
+    MemoryBudget mem_budget_;
     //! The block's execute() wants the batch: --catchup-commit-batch 0 makes
     //! every block do so; otherwise a catch-up block does when the flag says
     //! batches and the batch is still armed (a failed flush disarms it until
