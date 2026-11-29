@@ -668,6 +668,7 @@ bool CatchupBatch::commit_pending_() {
         // none -- a chunk smaller than what is still owed to sync_every).
         phases.syncs = w->syncs();
         phases.sync_us = w->sync_us();
+        phases.sync_fails = w->sync_fails();
         if (d_.on_landed) d_.on_landed(landed_now, ms, phases);
         chunk.clear();  // the write sets free on this thread, not the engine's
     }

@@ -48,6 +48,7 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
     // can land between this line and the report below.
     last_commit_phases_.syncs.store(w->syncs(), std::memory_order_relaxed);
     last_commit_phases_.sync_us.store(w->sync_us(), std::memory_order_relaxed);
+    last_commit_phases_.sync_fails.store(w->sync_fails(), std::memory_order_relaxed);
     // The database holds this block now, and only now may the shared node cache and
     // the flat cache follow it. A failed commit returned above and leaves them tagged
     // with the parent head, which is still what the database holds.
@@ -95,6 +96,7 @@ void BlockPipeline::read_commit_phases(Outcome::Micros& us) const noexcept {
     us.commit_flush = last_commit_phases_.flush.load(std::memory_order_relaxed);
     us.commit_syncs = last_commit_phases_.syncs.load(std::memory_order_relaxed);
     us.commit_sync_us = last_commit_phases_.sync_us.load(std::memory_order_relaxed);
+    us.commit_sync_fails = last_commit_phases_.sync_fails.load(std::memory_order_relaxed);
     us.wit_defer_mode = last_wit_defer_.mode.load(std::memory_order_relaxed);
     us.wit_defer_us = last_wit_defer_.us.load(std::memory_order_relaxed);
     us.wit_defer_bytes = last_wit_defer_.bytes.load(std::memory_order_relaxed);

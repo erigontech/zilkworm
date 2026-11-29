@@ -146,8 +146,9 @@ class CatchupBatch final : public HostDb::Overlay {
         //! sync in HostDb::Txn::commit), when it made one: syncs 0 or 1,
         //! sync_us what it took. A chunk of kBatchChunkBlocks blocks carries
         //! one transaction, so with the default sync_every == chunk size
-        //! every chunk lands one.
-        uint32_t syncs{0}, sync_us{0};
+        //! every chunk lands one. sync_fails is the store's consecutive
+        //! failed syncs as the chunk's commit left them (0 = healthy).
+        uint32_t syncs{0}, sync_us{0}, sync_fails{0};
     };
     struct Deps {
         HostDb* db{nullptr};

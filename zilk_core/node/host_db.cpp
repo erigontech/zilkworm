@@ -296,8 +296,39 @@ void HostDb::Txn::abort() noexcept {
     pending_extent_index_.clear();
 }
 
+//! One failed steady sync, reported: the stdout line the node log has always
+//! had ({"mdbx_sync_failed"...}), and -- every failure, not only the first --
+//! the same event on stderr for the operator, naming where it happened, the
+//! streak and the region WAL's size -- the file that grows one batch per block
+//! while no checkpoint can run.
+static void sync_failed_report(int rc, uint64_t us, uint32_t fails, uint64_t wal_bytes,
+                               const char* where) {
+    sys_println(std::string{"{\"mdbx_sync_failed\":{\"rc\":"} + std::to_string(rc) +
+                            ",\"us\":" + std::to_string(us) + "}}"});
+    std::fprintf(stderr,
+                 "{\"mdbx_sync_failed\":{\"where\":\"%s\",\"rc\":%d,\"us\":%llu,\"fails\":%u,"
+                 "\"wal_bytes\":%llu}}\n",
+                 where, rc, static_cast<unsigned long long>(us), static_cast<unsigned>(fails),
+                 static_cast<unsigned long long>(wal_bytes));
+    std::fflush(stderr);
+}
+
 Result<void> HostDb::Txn::commit() {
     if (txn_ == nullptr) return std::unexpected(Error::kDbIo);
+    // kSyncFailRefuseAfter consecutive failed steady syncs: the store cannot
+    // make a steady point, so another commit would only answer VALID for more
+    // unbounded loss and grow the region's WAL one batch per block. Refuse
+    // write commits -- the same loud halt any commit error takes (the block
+    // fails, the pipeline reports kInternalError, the CL sees no progress).
+    // The halt is not self-healing: a refused commit never syncs, so the
+    // streak clears only at restart, like any store the node had to halt on.
+    // db_ is null for read transactions: reads are not writes and stay
+    // answerable.
+    if (db_ != nullptr &&
+        db_->sync_fails_.load(std::memory_order_relaxed) >= HostDb::kSyncFailRefuseAfter) {
+        abort();
+        return std::unexpected(Error::kDbIo);
+    }
     // Region batch first, under its log, tagged with the sequence this commit
     // carries in meta: a crash between the two leaves either a tag the store
     // never reached (recovery undoes the batch) or one it did (redo). A commit
@@ -375,14 +406,27 @@ Result<void> HostDb::Txn::commit() {
         if (src == MDBX_SUCCESS || src == MDBX_RESULT_TRUE) {
             ++syncs_;
             db_->blocks_since_sync_.store(0, std::memory_order_relaxed);
+            db_->sync_fails_.store(0, std::memory_order_relaxed);
         } else {
             // The disk refused the flush. The commit itself landed (the
             // transaction is weakly durable), so the caller keeps its
             // success; leave both counters armed and let the next commit
             // retry the sync. The checkpoint below must not truncate the
             // region's log past a steady point that never happened.
-            sys_println(std::string{"{\"mdbx_sync_failed\":{\"rc\":"} + std::to_string(src) +
-                        ",\"us\":" + std::to_string(sync_us_) + "}}");
+            const uint32_t fails = db_->sync_fails_.fetch_add(1, std::memory_order_relaxed) + 1;
+            const uint64_t wal = db_->region_ == nullptr ? 0 : db_->region_->stats().wal_bytes;
+            sync_failed_report(src, sync_us_, fails, wal, "commit");
+            if (fails == HostDb::kSyncFailRefuseAfter) {
+                // The streak just reached the refusal line: the next commit
+                // -- and every one after, until a restart clears it -- is
+                // refused. Say so, once, so the kDbIo the refused commits
+                // report can be told apart from a plain store error.
+                std::fprintf(stderr,
+                             "{\"sync_refusal\":{\"fails\":%u,\"wal_bytes\":%llu,\"note\":\"refusing "
+                             "write commits until restart: a steady sync must succeed\"}}\n",
+                             static_cast<unsigned>(fails), static_cast<unsigned long long>(wal));
+                std::fflush(stderr);
+            }
         }
     }
     // checkpoint_due implies sync_due, so a skipped sync skips its checkpoint.
@@ -496,9 +540,20 @@ HostDb::~HostDb() {
         // not truncate the region's log past a steady point that never
         // happened. The WAL stays for recover_() at the next open, which
         // undoes every record above the tag the reopened (steady) meta names.
+        const auto t_sync = std::chrono::steady_clock::now();
         const int src = env_sync_();
         if (src == MDBX_SUCCESS || src == MDBX_RESULT_TRUE) {
             (void)region_->checkpoint();
+        } else {
+            // The close cannot checkpoint past a sync that never happened;
+            // the WAL is recovery's at the next open. The close is the
+            // operator's last look before the process exits, so this failure
+            // is reported like any other.
+            const auto us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                      std::chrono::steady_clock::now() - t_sync)
+                                                      .count());
+            sync_failed_report(src, us, sync_fails_.load(std::memory_order_relaxed) + 1,
+                               region_->stats().wal_bytes, "close");
         }
     }
     region_.reset();

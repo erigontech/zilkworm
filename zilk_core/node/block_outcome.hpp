@@ -85,7 +85,10 @@ struct Outcome {
                  //! The steady point (mdbx_env_sync, Options::sync_every) that commit ran, when
                  //! it ran one: commit_syncs 0 or 1, commit_sync_us what it took. Both zero
                  //! when that commit made no steady point; the line prints them only then.
-                 commit_syncs{0}, commit_sync_us{0};
+                 commit_syncs{0},
+                 //! The store's consecutive failed steady syncs as that commit left them
+                 //! (0 = healthy): the line prints it only while the streak is live.
+                 commit_sync_fails{0};
         //! setup: the read snapshot; resetting the recorder and
         //! the node sink (which frees the last block's); DbHostBackend and DirectState.
         uint32_t begin_read{0}, reset{0}, state{0};

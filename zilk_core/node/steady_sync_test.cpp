@@ -366,6 +366,85 @@ TEST_CASE("a failed close sync leaves the region WAL for recovery (F11 at close)
     }
 }
 
+TEST_CASE("persistent sync failures refuse further write commits", "[node][steady][extent]") {
+    Temp tmp{"refuse"};
+    const auto file = tmp.dir / "state.mdbx";
+    const auto extent_dir = tmp.dir / "extent";
+    HostDb::Options o{};
+    o.extent_dir = extent_dir;
+    const auto wal_stat = [&] {
+        struct stat ws{};
+        REQUIRE(::stat((extent_dir / "account.wal").string().c_str(), &ws) == 0);
+        return static_cast<uint64_t>(ws.st_size);
+    };
+    {
+        auto db = HostDb::open(file, o);
+        REQUIRE(db.has_value());
+        REQUIRE((*db)->extent_region() != nullptr);
+        (*db)->set_test_fail_syncs(1000);  // every env sync fails: a dead device
+        evmc::bytes32 parent{};
+        // From the 64th region batch on, every commit is checkpoint-due and
+        // so syncs -- and every sync fails: the streak climbs one commit at a
+        // time. The commits themselves keep landing (weakly durable), which
+        // is the contract: the caller keeps its success past a failed sync.
+        for (uint64_t n = 1; n <= 64 + HostDb::kSyncFailRefuseAfter - 1; ++n) {
+            const Bytes payload = root_payload(n);
+            const auto root = kec(payload);
+            BlockWriteSet ws{};
+            ws.number = n;
+            ws.header = header_of(n, root, parent);
+            ws.block_hash = ws.header.hash();
+            ws.state_root = root;
+            parent = ws.block_hash;
+            auto w = (*db)->begin_write();
+            REQUIRE(w.has_value());
+            REQUIRE((*db)->put_node_at(*w, evmc::bytes32{}, path_of(n, 5), root, ByteView{payload}).has_value());
+            REQUIRE((*db)->commit_block(*w, ws).has_value());
+            REQUIRE(w->commit().has_value());
+            if (n >= 64) {
+                CHECK(w->syncs() == 0);  // the sync ran and failed
+                CHECK(w->sync_fails() == static_cast<uint32_t>(n - 63));  // one per commit
+            }
+        }
+        // kSyncFailRefuseAfter consecutive failed syncs: the next write
+        // commit is refused (kDbIo) -- the store cannot make a steady point,
+        // so serving commits past this answers VALID for unbounded loss
+        // while the region's WAL grows one batch per block.
+        {
+            auto w = (*db)->begin_write();
+            REQUIRE(w.has_value());
+            auto r = w->commit();
+            REQUIRE(!r.has_value());
+            CHECK(r.error() == Error::kDbIo);
+        }
+        // No refused commit touches the region either: the WAL stops growing.
+        const uint64_t wal_after_refusal = wal_stat();
+        {
+            auto w = (*db)->begin_write();
+            REQUIRE(w.has_value());
+            REQUIRE(!w->commit().has_value());  // refused again, without a sync
+        }
+        CHECK(wal_after_refusal > 0);
+        CHECK(wal_stat() == wal_after_refusal);
+        // Reads are not writes: they stay answerable through the streak.
+        auto t = (*db)->begin_read();
+        REQUIRE(t.has_value());
+        CHECK((*db)->get_meta(*t).head == 64 + HostDb::kSyncFailRefuseAfter - 1);
+        t->abort();
+    }
+    // The refused store closes and reopens consistently: the close sync fails
+    // too (the hook is still armed), so the close checkpoint is skipped, and
+    // the WAL is recovery's at the next open.
+    {
+        auto db = HostDb::open(file, o);
+        REQUIRE(db.has_value());
+        auto t = (*db)->begin_read();
+        REQUIRE(t.has_value());
+        CHECK((*db)->verify_head_root(*t).has_value());
+        t->abort();
+    }
+}
+
 //! The child of the kill -9 test: opens the store, pre-grows the file (an
 //! mdbx auto-steady at a growth point would hand the test a fresh durable
 //! head without the change under test) and commits blocks forever at a

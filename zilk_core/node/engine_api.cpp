@@ -555,12 +555,20 @@ std::string commit_parts_json(const BlockPipeline::Outcome& out) {
     return j;
 }
 
-//! The steady point of the commit behind this block, only when it ran one:
-//! the line of a commit without a sync stays byte-identical to what it was.
+//! The steady point of the commit behind this block, only when it ran one,
+//! and the store's consecutive failed steady syncs (commit_sync_fails) only
+//! while that streak is live: the line of a healthy store -- no sync made,
+//! none failed -- stays byte-identical to what it was.
 std::string steady_sync_json(const BlockPipeline::Outcome& out) {
-    if (out.us.commit_syncs == 0) return {};
-    return ",\"commit_syncs\":" + std::to_string(out.us.commit_syncs) +
-           ",\"commit_sync_us\":" + std::to_string(out.us.commit_sync_us);
+    std::string j;
+    if (out.us.commit_syncs != 0) {
+        j += ",\"commit_syncs\":" + std::to_string(out.us.commit_syncs) +
+             ",\"commit_sync_us\":" + std::to_string(out.us.commit_sync_us);
+    }
+    if (out.us.commit_sync_fails != 0) {
+        j += ",\"commit_sync_fails\":" + std::to_string(out.us.commit_sync_fails);
+    }
+    return j;
 }
 
 std::string io_stall_json(const BlockPipeline::Outcome& out) {
