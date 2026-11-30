@@ -152,12 +152,7 @@ struct Outcome {
         //! thread / 3 the serial fold ran (a wrong split, never on a valid block);
         //! parts the subtries the workers folded.
         uint32_t acct_fold_mode{0}, acct_fold_parts{0};
-        //! Where the root stretch (us.root) and the note stretch (us.note) go, in none of the sums. root_pre_us: the
-        //! stretch's start to the call of the check (the receipts join, snapshot_acc_rlp); root_storage_us /
-        //! root_acct_us: the check's storage walk and account fold (RootCheckResult); root_fold_run_us /
-        //! root_fold_merge_us / root_acct_run_us / root_acct_merge_us: FoldStats, the parts of those two (the workers'
-        //! wall and the serial merge); root_post_us: the check's return to the stamp of us.root. note_pre_us: the
-        //! pool stamp to the call of the pipeline; note_probe_us: take_refault() (the cgroup reads).
+        //! Root and note meters (docs/host-exec/valid-line.md), in none of the sums.
         uint32_t root_pre_us{0}, root_storage_us{0}, root_fold_run_us{0}, root_fold_merge_us{0}, root_acct_us{0},
             root_acct_run_us{0}, root_acct_merge_us{0}, root_post_us{0}, note_pre_us{0}, note_probe_us{0};
         //! The storage folds of this check (dev/parallel_folds.hpp FoldStats), in none

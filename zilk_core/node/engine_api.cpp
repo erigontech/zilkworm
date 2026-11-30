@@ -2448,7 +2448,7 @@ std::string EngineApi::handle(std::string_view body) {
                                 // The account trie's fold on the helper pool (--parallel-account-fold).
                                 ",\"acct_fold_mode\":" + std::to_string(out.us.acct_fold_mode) +
                                 ",\"acct_fold_parts\":" + std::to_string(out.us.acct_fold_parts) +
-                                // Where us.root and us.note go (block_outcome.hpp): in none of the sums.
+                                // Root and note meters (block_outcome.hpp).
                                 ",\"root_pre_us\":" + std::to_string(out.us.root_pre_us) +
                                 ",\"root_storage_us\":" + std::to_string(out.us.root_storage_us) +
                                 ",\"root_fold_run_us\":" + std::to_string(out.us.root_fold_run_us) +
