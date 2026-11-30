@@ -315,7 +315,6 @@ namespace rlp {
         return decode_transaction(from, to, Eip2718Wrapping::kString, mode);
     }
 
-    DecodingResult decode_transaction_header_and_type(ByteView& from, Header& header, TransactionType& type) noexcept;
 }  // namespace rlp
 
 }  // namespace silkworm

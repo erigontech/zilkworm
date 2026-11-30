@@ -184,14 +184,6 @@ std::optional<ChainConfig> ChainConfig::from_json(const nlohmann::json& json) no
 bool ChainConfig::withdrawals_activated(BlockTime block_time) const noexcept {
     return shanghai_time && block_time >= shanghai_time;
 }
-bool ChainConfig::is_london(BlockNum block_num) const noexcept {
-    return (london_block && block_num >= london_block);
-}
-
-bool ChainConfig::is_prague(BlockNum block_num, BlockTime block_time) const noexcept {
-    return revision(block_num, block_time) >= EVMC_PRAGUE;
-}
-
 evmc_revision ChainConfig::revision(uint64_t block_num, uint64_t block_time) const noexcept {
     if (amsterdam_time && block_time >= amsterdam_time) return EVMC_AMSTERDAM;
     if (osaka_time && block_time >= osaka_time) return EVMC_OSAKA;
@@ -241,53 +233,6 @@ BlobParams ChainConfig::blob_params(uint64_t block_time) const noexcept {
         return {3, 6, 3338477};
     }
     return {};
-}
-
-std::vector<BlockNum> ChainConfig::distinct_fork_block_nums() const {
-    std::set<BlockNum> ret;
-
-    // Add forks identified by *block number* in ascending order
-    ret.insert(homestead_block.value_or(0));
-    ret.insert(dao_block.value_or(0));
-    ret.insert(tangerine_whistle_block.value_or(0));
-    ret.insert(spurious_dragon_block.value_or(0));
-    ret.insert(byzantium_block.value_or(0));
-    ret.insert(constantinople_block.value_or(0));
-    ret.insert(petersburg_block.value_or(0));
-    ret.insert(istanbul_block.value_or(0));
-    ret.insert(muir_glacier_block.value_or(0));
-    ret.insert(berlin_block.value_or(0));
-    ret.insert(london_block.value_or(0));
-    ret.insert(arrow_glacier_block.value_or(0));
-    ret.insert(gray_glacier_block.value_or(0));
-    ret.insert(merge_netsplit_block.value_or(0));
-
-    ret.erase(0);  // Block 0 is not a fork number
-    return {ret.cbegin(), ret.cend()};
-}
-
-std::vector<BlockTime> ChainConfig::distinct_fork_times() const {
-    std::set<BlockTime> ret;
-
-    // Add forks identified by *block timestamp* in ascending order
-    ret.insert(shanghai_time.value_or(0));
-    ret.insert(cancun_time.value_or(0));
-    ret.insert(prague_time.value_or(0));
-
-    ret.erase(0);  // Block 0 is not a fork timestamp
-    return {ret.cbegin(), ret.cend()};
-}
-
-std::vector<uint64_t> ChainConfig::distinct_fork_points() const {
-    auto block_nums{distinct_fork_block_nums()};
-    auto times{distinct_fork_times()};
-
-    std::vector<uint64_t> points;
-    points.resize(block_nums.size() + times.size());
-    std::ranges::move(block_nums, points.begin());
-    std::ranges::move(times, points.begin() + (block_nums.end() - block_nums.begin()));
-
-    return points;
 }
 
 std::ostream& operator<<(std::ostream& out, const ChainConfig& obj) { return out << obj.to_json(); }

@@ -91,8 +91,6 @@ struct ChainConfig {
 
     // The Shanghai hard fork has withdrawals, but Agra does not
     bool withdrawals_activated(BlockTime block_time) const noexcept;
-    bool is_london(BlockNum block_num) const noexcept;
-    bool is_prague(BlockNum block_num, BlockTime block_time) const noexcept;
 
     //! \brief Returns the revision level at given block number
     //! \details In other words, on behalf of Json chain config data
@@ -101,10 +99,6 @@ struct ChainConfig {
 
     /// Returns the blob parameters for a given block time.
     BlobParams blob_params(uint64_t block_time) const noexcept;
-
-    std::vector<BlockNum> distinct_fork_block_nums() const;
-    std::vector<BlockTime> distinct_fork_times() const;
-    std::vector<uint64_t> distinct_fork_points() const;
 
     //! \brief Check invariant on pre-Merge config validity
     bool valid_pre_merge_config() const noexcept;

@@ -493,32 +493,6 @@ namespace rlp {
         return {};
     }
 
-    DecodingResult decode_transaction_header_and_type(ByteView& from, Header& header, TransactionType& type) noexcept {
-        if (from.empty()) {
-            return std::unexpected{DecodingError::kInputTooShort};
-        }
-
-        const auto header_res{decode_header(from)};
-        if (!header_res) {
-            return std::unexpected{header_res.error()};
-        }
-        header = *header_res;
-
-        if (header.list) {  // Legacy transaction
-            type = TransactionType::kLegacy;
-            return {};
-        }
-
-        // String-wrapped typed transaction
-        if (header.payload_length == 0) {
-            return std::unexpected{DecodingError::kInputTooShort};
-        }
-
-        type = static_cast<TransactionType>(from[0]);
-        from.remove_prefix(1);
-        return {};
-    }
-
 }  // namespace rlp
 
 void UnsignedTransaction::encode_for_signing(Bytes& into) const {
