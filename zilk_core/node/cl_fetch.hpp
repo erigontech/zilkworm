@@ -24,6 +24,7 @@
 #ifdef HOST_EXEC
 
 #include <optional>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -155,6 +156,10 @@ class ClFetch final : public BeaconSource {
     //! `fetch_envelope` beside the request they make, and read by the caller
     //! only together with `last_status()`, from the same thread that made it.
     LastAnswer last_;
+    //! The block root and the parent_root of the beacon block that the last `fetch` found payload-less on a Gloas+ fork
+    //! (its envelope answered 404), for `beacon_parent_root` to answer from instead of asking for the block again.
+    //! Dropped by the next `fetch` and when used. Same thread as `last_`.
+    std::optional<std::pair<evmc::bytes32, evmc::bytes32>> stepover_;
 };
 
 }  // namespace zilkworm::host

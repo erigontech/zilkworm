@@ -340,6 +340,7 @@ Result<std::optional<ClPayload>> ClFetch::fetch_envelope(const std::string& id, 
 
 Result<std::optional<ClPayload>> ClFetch::fetch(const std::string& id, const std::optional<evmc::bytes32>& block_root) {
     last_ = LastAnswer{};
+    stepover_.reset();
     auto raw = get("/eth/v2/beacon/blocks/" + id);
     if (!raw) {
         // 404 is an empty slot: ordinary, and the caller steps forward.
@@ -388,7 +389,14 @@ Result<std::optional<ClPayload>> ClFetch::fetch(const std::string& id, const std
             if (version == "phase0" || version == "altair") return std::optional<ClPayload>{};
             return std::unexpected(Error::kUpstream);
         }
-        return fetch_envelope(id, msg, block_root);
+        auto env = fetch_envelope(id, msg, block_root);
+        // The envelope 404 on a block asked for by root is the payload-less slot the walk steps over, and it will ask for
+        // this very block's parent_root next (beacon_parent_root): keep the one this response already carries, so that
+        // the block is not requested a second time.
+        if (env && !env->has_value() && block_root) {
+            if (const auto pr = hash_of(msg.value("parent_root", json{}))) stepover_ = std::pair{*block_root, *pr};
+        }
+        return env;
     }
     const auto& p = body["execution_payload"];
 
@@ -439,6 +447,13 @@ Result<std::optional<ClPayload>> ClFetch::payload_by_root(const evmc::bytes32& r
 // payload lives in the body, so a block missing it is a block this source
 // cannot read, which is the answer the caller already gets.
 Result<std::optional<evmc::bytes32>> ClFetch::beacon_parent_root(const evmc::bytes32& root) {
+    // The payload request that just answered nullopt for this very root already read the block (fetch, above): its
+    // parent_root, under the same conditions as below (a body without a payload, of a Gloas+ label), is what it kept.
+    if (stepover_ && stepover_->first == root) {
+        const evmc::bytes32 parent = stepover_->second;
+        stepover_.reset();
+        return std::optional<evmc::bytes32>{parent};
+    }
     last_ = LastAnswer{};
     auto raw = get("/eth/v2/beacon/blocks/0x" + silkworm::to_hex(ByteView{root.bytes, sizeof root.bytes}));
     if (!raw) {
