@@ -393,8 +393,9 @@ ClCatchup::Step ClCatchup::fork(const BlockPipeline::HeadInfo& h, const ClPayloa
             // block's execution parent is simply the last payload that WAS
             // revealed). This walk does not want that slot's payload -- nothing
             // ran there -- only its place in the chain, which the block response
-            // gives. Asking again for the parent_root it names is one request on
-            // a rare path, and the payload this walk does find is still checked
+            // gives, and the source asks for the parent_root it names (a live CL source
+            // answers from the block it just read, so that costs no second request;
+            // another source may ask again, on a rare path). The payload this walk does find is still checked
             // against the child's parent_hash and number, so stepping over the
             // wrong block cannot pass quietly. Refusing this 404 instead waits
             // for an answer that will never change.
@@ -403,7 +404,7 @@ ClCatchup::Step ClCatchup::fork(const BlockPipeline::HeadInfo& h, const ClPayloa
             if (over->has_value()) {
                 probe = **over;
                 ++stepped;
-                ++fetched;  // it was a request: it counts against the walk's budget
+                ++fetched;  // a step is one of the walk's blocks, whatever the source's requests: it counts against the budget
                 continue;
             }
             return fail("cl_404", h.number, "the CL has no " + what + " (HTTP 404): pruned, or not on its chain. " + kRemedy,
