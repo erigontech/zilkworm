@@ -9,6 +9,14 @@
 // hash index, body and undo record deleted). newPayload only validates and forkchoiceUpdated moves the head, so a payload that does not
 // extend the head is kept here, in memory, decoded, and executed when a forkchoiceUpdated names it (EngineApi::forkchoice_to_nolock);
 // the canonical blocks an unwind removes are put here too, so a forkchoiceUpdated that goes back to them needs no new payload.
+//
+// Bounded by count and by bytes, oldest first: a node stuck behind its consensus client is sent one payload per slot for as long as it
+// is stuck, and none of them may grow the process. A block too large for the byte bound alone is not kept.
+//
+// Also here: the blocks found invalid (hash -> the latest valid hash above them), so that a descendant of one is answered INVALID, not SYNCING.
+//
+// Thread safety: every member takes the one lock, which is a leaf (nothing is called with it held), so the Engine API can keep a payload
+// while another thread holds its own mutex for a range apply.
 
 #pragma once
 
