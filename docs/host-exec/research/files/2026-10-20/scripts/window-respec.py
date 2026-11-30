@@ -6,7 +6,7 @@ import sys, json, statistics as st
 # re-speculation funnel of both rounds. Same stall definition as window3.py so
 # "clean" means the same thing in both printouts.
 import os
-P = os.environ["NODE_LOG"]  # path to the node log
+P = os.environ.get("NODE_LOG") or sys.exit("set NODE_LOG to the node log path")
 if sys.argv[1] == "--mark":
     mark = int(sys.argv[2])
     n = int(sys.argv[sys.argv.index("--n") + 1]) if "--n" in sys.argv else 320

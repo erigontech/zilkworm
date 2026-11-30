@@ -6,7 +6,7 @@
 # that reproduces a bug is worth more than the disk it occupies.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
-Z6M=${Z6M:-build-host/zilk_core/node/cli}
+Z6M=${Z6M:-$PWD/../../build-host/zilk_core/node/cli}
 SNAP=${SNAP:?set SNAP to the snapshot directory}
 DB=${DB:?set DB to the state.mdbx path}
 TMP=${TMP:?set TMP to a scratch directory}

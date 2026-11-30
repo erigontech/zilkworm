@@ -21,7 +21,7 @@ CHAIN="${CHAIN:-hoodi}"
 # for a tail. CATCHUP=el pulls from a peer execution client and is what a large
 # gap needs.
 CATCHUP="${CATCHUP:-cl}"
-BIN=${BIN:-build-host/zilk_core/node/cli/z6m_node}
+BIN=${BIN:-$BASE/../../build-host/zilk_core/node/cli/z6m_node}
 
 case "$CHAIN" in
   hoodi)

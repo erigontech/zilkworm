@@ -744,8 +744,8 @@ workstation. Tools: `tools/integrity/`.
 - **New machine (11-22).** The bench host is now a Z890 / Core Ultra 9 285K / 188 GB desktop booting
   the old OS, cloned file by file onto a Samsung 990 PRO, with the node data at the same paths.
   - **RAM:** checked first (170 GiB pattern and trap tests, clean).
-  - **Catch-up:** ~200 blocks/min, twice the NUC.
-  - **Export:** 6 h 08 min (NUC: 8.7 h), now written to the spare P3 at `<bulk-disk>`.
+  - **Catch-up:** ~200 blocks/min, twice the old bench host.
+  - **Export:** 6 h 08 min (old bench host: 8.7 h), now written to the spare P3 at `<bulk-disk>`.
   - **Caches:** raised to `--node-cache-mb 16384 --flat-cache-mb 8192 --shared-code-cache`. The
     serial pass went 15 -> 11 ms p50 and database reads per block 3,202 -> 3. But every 1-block
     reorg makes the unwind wipe both caches, so they never fill. Selective invalidation is the

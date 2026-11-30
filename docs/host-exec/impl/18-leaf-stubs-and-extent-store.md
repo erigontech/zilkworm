@@ -400,7 +400,7 @@ witness, the dormant hash-keyed table and the old owner index are not copied,
 so the converted store cannot unwind below its head. Keys the source holds out
 of order (the bit flips of §18.3) are filed by value.
 
-### Measured (2026-10-20, Legion NVMe, from checkpoint-20261019 at block 26,233,097)
+### Measured (2026-10-20, the second host's NVMe, from checkpoint-20261019 at block 26,233,097)
 
 Page counts are from `pagestat` (raw `mdbx_dbi_stat`, any schema); every copy
 below is appended in key order, so its pages are full and the 88.7 % fill of
