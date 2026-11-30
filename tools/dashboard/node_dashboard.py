@@ -1,15 +1,25 @@
 #!/usr/bin/env python3
 """Read-only dashboard for a zilkworm-node: terminal view or a local web page. See README.md."""
-import argparse, collections, json, os, re, shutil, subprocess, sys, threading, time
+import argparse, calendar, collections, json, os, re, shutil, subprocess, sys, threading, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
 
 BAD = re.compile(rb'"newPayload":"INVALID"|root mismatch|Segmentation|terminate called|Assertion')
 FOLLOW_MS = 12000  # a block that arrived later than one slot is catch-up, not head-following
 KEEP = 600
+BAD_TTL_S = 1800  # error lines older than this stop counting
 SKIP_PHASES = {"payload", "pipeline", "parts", "untimed"}
+CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 NAME_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]*$")
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def clean(t):
+    return CTRL.sub("?", str(t))
 
 
 def q(xs, p):
@@ -25,11 +35,10 @@ class Feed:
     def __init__(self, log, seed=32 << 20):
         self.log, self.seed = log, seed
         self.rows = collections.OrderedDict()
-        self.bad = collections.deque(maxlen=20)
+        self.bad = collections.deque(maxlen=20)  # (wall time, hh:mm:ssZ, line), live lines only
         self.status = collections.Counter()
         self.off = self.ino = None
         self.lock = threading.Lock()
-        self.live_t = None  # wall time of the last VALID line read live (not from the seed)
 
     def poll(self):
         try:
@@ -59,9 +68,8 @@ class Feed:
                 self._line(raw, live=not seeding)
 
     def _line(self, raw, live):
-        if BAD.search(raw):
-            self.bad.append((time.strftime("%H:%M:%SZ", time.gmtime()) if live else "seed",
-                             raw.decode(errors="replace").strip()[:240]))
+        if live and BAD.search(raw):
+            self.bad.append((time.time(), time.strftime("%H:%M:%SZ", time.gmtime()), raw.decode(errors="replace").strip()[:240]))
         i = raw.find(b'{"newPayload":')
         if i < 0:
             return
@@ -72,19 +80,22 @@ class Feed:
         if not isinstance(d, dict):
             return
         st_ = d.get("newPayload")
+        if not isinstance(st_, str):
+            return
         self.status[st_] += 1
         us = d.get("us")
-        if st_ != "VALID" or not isinstance(us, dict) or "block" not in d:
+        if st_ != "VALID" or not isinstance(us, dict):
             return
-        r = dict(block=d["block"], lag=d.get("arrival_lag_ms", 0), gas=d.get("gas", 0), txs=d.get("txs", 0),
-                 pay=us.get("payload", 0) / 1000,
-                 ph={k: v / 1000 for k, v in us.items() if isinstance(v, (int, float)) and k not in SKIP_PHASES})
+        vals = [num(d.get("block")), num(d.get("arrival_lag_ms", 0)), num(d.get("gas", 0)), num(d.get("txs", 0)), num(us.get("payload"))]
+        if None in vals:
+            return
+        block, lag, gas, txs, pay = vals
+        r = dict(block=block, lag=lag, gas=gas, txs=txs, pay=pay / 1000,
+                 ph={k: v / 1000 for k, v in us.items() if num(v) is not None and k not in SKIP_PHASES})
         self.rows[r["block"]] = r
         self.rows.move_to_end(r["block"])
         while len(self.rows) > KEEP:
             self.rows.popitem(last=False)
-        if live:
-            self.live_t = time.time()
 
 
 def win(rs):
@@ -124,7 +135,7 @@ class Status:
             for line in out.splitlines():
                 n, s, img, started, rc = (line.split("|") + [""] * 5)[:5]
                 try:
-                    up = int(time.time() - (time.mktime(time.strptime(started[:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone))
+                    up = int(time.time() - calendar.timegm(time.strptime(started[:19], "%Y-%m-%dT%H:%M:%S")))
                 except ValueError:
                     up = None
                 cont[n.lstrip("/")] = dict(status=s, image=img, up_s=up if s == "running" else None, restarts=rc)
@@ -136,7 +147,7 @@ class Status:
         for name, path in self.cfg["disks"].items():
             try:
                 du = shutil.disk_usage(path)
-                disk[name] = dict(pct=round(100 * du.used / du.total), free_g=du.free >> 30)
+                disk[name] = dict(pct=round(100 * du.used / (du.used + du.free)), free_g=du.free >> 30)
             except OSError:
                 pass
         self.v = dict(containers=cont, units=units, disk=disk)
@@ -145,16 +156,15 @@ class Status:
 
 
 def sources(cfg):
-    return [dict(id="node", label="Node")] + [dict(id=k, label=k) for k in cfg["logs"]]
+    return [dict(id="node", label="Node")] + [dict(id=k, label=k) for k, p in cfg["logs"].items() if os.path.exists(p)]
 
 
 def snapshot(cfg, feed, status, n=300, phase_n=None):
     """n: the window (blocks) the series and stats cover; phase_n overrides the stages' window."""
     with feed.lock:
         rows = dict(feed.rows)
-        bad = list(feed.bad)
+        bad = [(h, l) for t, h, l in feed.bad if time.time() - t < BAD_TTL_S]
         stat = dict(feed.status)
-        live_t = feed.live_t
     allr = list(rows.values())
     fol = [r for r in allr if r["lag"] < FOLLOW_MS]
     last = allr[-1] if allr else None
@@ -172,7 +182,7 @@ def snapshot(cfg, feed, status, n=300, phase_n=None):
     return dict(now=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), network=cfg["network"],
                 node_container=cfg["node_container"], sources=sources(cfg),
                 last=last and {k: v for k, v in last.items() if k != "ph"},
-                since_valid_s=int(time.time() - live_t) if live_t else None, log_age_s=log_age,
+                log_age_s=log_age,
                 n=n, wn=win(fol[-n:]), w50=win(fol[-50:]), w300=win(fol[-300:]),
                 following=bool(last and last["lag"] < FOLLOW_MS),
                 statuses=stat, bad=bad, phases=phases, series=series, status=status.get())
@@ -202,11 +212,11 @@ def render(S, width):
     L = []
     st_ = S["status"]
     node = st_.get("containers", {}).get(S["node_container"], {}) if S["node_container"] else {}
-    head = f"{C['b']}zilkworm-node · {S['network']}{C['x']}  {S['now']}"
+    head = f"{C['b']}zilkworm-node · {clean(S['network'])}{C['x']}  {S['now']}"
     if node:
         ok = node.get("status") == "running"
-        head += (f"   {C['g'] if ok else C['r']}{S['node_container']} {node.get('status', '?')}{C['x']}"
-                 f"  {node.get('image', '?')}  up {dur(node.get('up_s'))}  restarts {node.get('restarts', '?')}")
+        head += (f"   {C['g'] if ok else C['r']}{clean(S['node_container'])} {clean(node.get('status', '?'))}{C['x']}"
+                 f"  {clean(node.get('image', '?'))}  up {dur(node.get('up_s'))}  restarts {node.get('restarts', '?')}")
     L.append(head)
     last = S["last"]
     if last:
@@ -217,8 +227,8 @@ def render(S, width):
     else:
         L.append("no VALID blocks in the log yet")
     bad = S["bad"]
-    L.append((C["r"] + f"BAD LINES: {len(bad)}  last: {bad[-1][0]} {bad[-1][1][:width - 40]}" if bad
-              else C["g"] + "no INVALID / root mismatch / crash lines") + C["x"] + f"   statuses {S['statuses']}")
+    L.append((C["r"] + f"BAD LINES: {len(bad)}  last: {bad[-1][0]} {clean(bad[-1][1][:width - 40])}" if bad
+              else C["g"] + "no INVALID / root mismatch / crash lines") + C["x"] + f"   statuses {clean(S['statuses'])}")
     L.append("")
     for name, w in (("last 50 ", S["w50"]), ("last 300", S["w300"])):
         if w:
@@ -239,11 +249,11 @@ def render(S, width):
     if ph:
         top = ph[0][1] or 1
         for k, v in ph[:8]:
-            L.append(f"  {k:<10}{v:>7.2f}  " + "█" * max(1, int(v / top * 30)))
+            L.append(f"  {clean(k):<10}{v:>7.2f}  " + "█" * max(1, int(v / top * 30)))
     L.append("")
-    sv = " ".join(f"{(C['g'] if c['status'] == 'running' else C['r'])}{k}{C['x']}" for k, c in st_.get("containers", {}).items())
-    un = " ".join(f"{(C['g'] if v == 'active' else C['y'])}{k}{C['x']}" for k, v in st_.get("units", {}).items())
-    dk = "  ".join(f"{k} {v['pct']}% ({v['free_g']}G free)" for k, v in st_.get("disk", {}).items())
+    sv = " ".join(f"{(C['g'] if c['status'] == 'running' else C['r'])}{clean(k)}{C['x']}" for k, c in st_.get("containers", {}).items())
+    un = " ".join(f"{(C['g'] if v == 'active' else C['y'])}{clean(k)}{C['x']}" for k, v in st_.get("units", {}).items())
+    dk = "  ".join(f"{clean(k)} {v['pct']}% ({v['free_g']}G free)" for k, v in st_.get("disk", {}).items())
     for label, val in (("containers", sv), ("units", un), ("disk", dk)):
         if val:
             L.append(f"{label} {val}")
@@ -293,8 +303,8 @@ def _node_line(l):
                 us = d.get("us", {}) if isinstance(d.get("us"), dict) else {}
                 msg = f"Block {d.get('block')} {st_}"
                 if "gas" in d:
-                    msg += f" · {us.get('payload', 0) / 1000:.1f} ms · {d.get('gas', 0) / 1e6:.1f} Mgas · {d.get('txs', 0)} txs"
-                if "arrival_lag_ms" in d:
+                    msg += f" · {(num(us.get('payload')) or 0) / 1000:.1f} ms · {(num(d.get('gas')) or 0) / 1e6:.1f} Mgas · {num(d.get('txs')) or 0} txs"
+                if num(d.get("arrival_lag_ms")) is not None:
                     msg += f" · arrived {d['arrival_lag_ms'] / 1000:.1f} s after slot start"
                 return ("error" if st_ == "INVALID" else "info"), msg
             if k == "forkchoiceUpdated":
@@ -321,9 +331,9 @@ def log_sources(cfg):
     return out
 
 
-def log_tail(cfg, src, n=300, level="info", q=""):
+def log_tail(cfg, src, n=300, level="info", text=""):
     path, span = log_sources(cfg).get(src, (None, 0))
-    if not path:
+    if not path or (src != "node" and not os.path.exists(path)):
         return []
     try:
         with open(path, "rb") as f:
@@ -337,7 +347,7 @@ def log_tail(cfg, src, n=300, level="info", q=""):
     if size > span:
         raw = raw[1:]
     keep = {"all": {"debug", "info", "warn", "error"}, "info": {"info", "warn", "error"}, "warn": {"warn", "error"}}.get(level, {"info", "warn", "error"})
-    ql = q.lower()
+    ql = text.lower()
     out = []
     for b in reversed(raw):
         l = ANSI.sub("", b.decode(errors="replace")).rstrip()
@@ -358,7 +368,7 @@ def log_tail(cfg, src, n=300, level="info", q=""):
 
 
 # ---------------------------------------------------------------- web
-CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'"
+CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 
 
 def intarg(v, default, lo, hi):
@@ -366,6 +376,13 @@ def intarg(v, default, lo, hi):
         return min(hi, max(lo, int(v)))
     except (TypeError, ValueError):
         return default
+
+
+def host_of(h):
+    h = (h or "").strip().lower()
+    if h.startswith("["):
+        return h[:h.find("]") + 1]
+    return h.rsplit(":", 1)[0] if h.count(":") == 1 else h
 
 
 def web(cfg, feed, status, every):
@@ -381,6 +398,9 @@ def web(cfg, feed, status, every):
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            if host_of(self.headers.get("Host")) not in cfg["allowed_hosts"]:
+                self.send_error(403)
+                return
             u = urlparse(self.path)
             qs = {k: v[0] for k, v in parse_qs(u.query).items()}
             if u.path in ("/api", "/api/"):
@@ -445,8 +465,10 @@ def load_config(a):
         logs={**(c.get("logs") or {}), **pairs(a.log, "--log")},
         containers=names((c.get("containers") or []) + a.container),
         units=names((c.get("units") or []) + a.unit),
+        allowed_hosts=[],
         disks={**(c.get("disks") or {"System": "/"}), **pairs(a.disk, "--disk")},
     )
+    cfg["allowed_hosts"] = {host_of(h) for h in ["127.0.0.1", "localhost", "[::1]", cfg["bind"]] + list(c.get("allowed_hosts") or []) + a.allowed_host}
     nc = a.node_container or c.get("node_container")
     if nc and NAME_OK.match(nc):
         cfg["node_container"] = nc
@@ -456,7 +478,7 @@ def load_config(a):
         sys.exit("no node log: pass --node-log PATH or set node_log in the config")
     ex = os.path.expanduser
     cfg["node_log"] = ex(cfg["node_log"])
-    cfg["logs"] = {str(k): ex(str(v)) for k, v in cfg["logs"].items() if k != "node" and os.path.exists(ex(str(v)))}
+    cfg["logs"] = {str(k): ex(str(v)) for k, v in cfg["logs"].items() if k != "node"}
     cfg["disks"] = {str(k): ex(str(v)) for k, v in cfg["disks"].items()}
     return cfg
 
@@ -470,6 +492,7 @@ def main():
     ap.add_argument("--container", action="append", default=[], help="docker container to list as a service")
     ap.add_argument("--unit", action="append", default=[], help="systemd user unit to list")
     ap.add_argument("--disk", action="append", default=[], metavar="NAME=PATH", help="path whose disk usage to show")
+    ap.add_argument("--allowed-host", action="append", default=[], help="extra Host header value to accept (web)")
     ap.add_argument("--network", help="label shown in the header (default mainnet)")
     ap.add_argument("--bind", help="web bind address (default 127.0.0.1)")
     ap.add_argument("--port", type=int, help="web port (default 8590)")
