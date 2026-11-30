@@ -137,6 +137,7 @@ namespace {
         //! (check()'s two rejections; zilkworm #35/#37).
         bool failed{false};
         unsigned missing{0};
+        bool absent_row{false};
         uint64_t path_checks{0}, path_walk_bad{0}, path_consumed_drift{0};
     };
 
@@ -267,6 +268,7 @@ namespace {
         out.failed = storage_trie.failed() || (!acc_modified && walked != storage_root);
         storage_root = walked;
         out.missing = storage_trie.missing_count();
+        out.absent_row = storage_trie.absent_row();
         const auto& ps = storage_trie.path_stats();
         out.path_checks = ps.checks;
         out.path_walk_bad = ps.walk_bad + ps.bad_walk + ps.key_len_bad;
@@ -457,6 +459,7 @@ DeferredFolds::Totals DeferredFolds::finish(std::vector<mpt::TrieNodeFlat>& acc_
             root = fold_account(m.state, t, *inline_trie, inline_spill, fo);
             tot.failed = tot.failed || fo.failed;
             tot.missing_nodes += fo.missing;
+            tot.absent_row = tot.absent_row || fo.absent_row;
             tot.path_checks += fo.path_checks;
             tot.path_walk_bad += fo.path_walk_bad;
             tot.path_consumed_drift += fo.path_consumed_drift;

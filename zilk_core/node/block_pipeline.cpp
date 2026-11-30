@@ -1558,7 +1558,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.flat_main_acc_hits = rs.account_hits;
             out.flat_main_slot_hits = rs.slot_hits;
             out.flat_main_code_hits = rs.code_hits;
-            // --log-detail (§1.7.3): the ReadStats windows hold the read meter's own cost
+            out.flat_main_acc_hit_us = static_cast<uint32_t>(std::min<uint64_t>(rs.account_hit_ns / 1000, UINT32_MAX));
+            out.flat_main_slot_hit_us = static_cast<uint32_t>(std::min<uint64_t>(rs.slot_hit_ns / 1000, UINT32_MAX));
+            out.flat_main_code_hit_us = static_cast<uint32_t>(std::min<uint64_t>(rs.code_hit_ns / 1000, UINT32_MAX));
+            // ReadStats splits its nanoseconds where it splits its counts, so each db_*
+            // wait here is the time in exactly the reads its db_* count counts: the ones
+            // mdbx answered. What the flat cache answered costs reads_ *_hit_ns and lives
+            // in us.exec only, beside the execution it blocked.
+            // --log-detail (§1.7.3): those miss windows hold the read meter's own cost
             // (the fault samples taken inside them); it leaves the waits it reports, which
             // is a no-op with the flag off (nothing was sampled, own is zero).
             const auto own = backend.miss_own_ns();
@@ -2021,7 +2028,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 // Our database is missing data. NOT an invalid block: answering
                 // INVALID would tell the consensus layer a good block is bad.
                 out.status = Outcome::Status::kInternalError;
-                out.internal = Error::kTrieNodeMissing;
+                out.internal = res.absent_row ? Error::kTrieNodeMissing : Error::kDbCorrupt;
             } else if (res.walk_failed) {
                 // A walk failed with every node found: the store's flat state gave a value (a pre-value, a
                 // claim of absence) that its own trie does not bind. The header's root was never compared,

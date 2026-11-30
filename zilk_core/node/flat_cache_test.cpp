@@ -1627,7 +1627,8 @@ TEST_CASE("DbHostBackend with the flat cache answers what it answers without, an
     CHECK(c.entries(Kind::kCode) == 1);
 
     // The serial pass's meter takes the same counts per kind: the reads that reached the backend (hits and misses), the ones
-    // mdbx answered (the misses), and the time in all of them. A figure under another kind's name would show here.
+    // mdbx answered (the misses), and the time in all of them -- both halves of the ReadStats split, since its counts are
+    // both halves too. A figure under another kind's name would show here.
     using Reads = silkworm::BackendReads;
     auto check_reads = [](const char* what, const silkworm::BackendReads& r, const DbHostBackend::ReadStats& s,
                           const size_t calls[Reads::kKinds], const size_t from_db[Reads::kKinds]) {
@@ -1637,7 +1638,7 @@ TEST_CASE("DbHostBackend with the flat cache answers what it answers without, an
             CHECK(r.calls[k] == calls[k]);
             CHECK(r.db[k] == from_db[k]);
         }
-        CHECK(r.wait_ns == s.account_ns + s.slot_ns + s.code_ns);
+        CHECK(r.wait_ns == s.account_ns + s.slot_ns + s.code_ns + s.account_hit_ns + s.slot_hit_ns + s.code_hit_ns);
         CHECK(r.wait_ns > 0);
     };
     const size_t every[Reads::kKinds] = {4, 12, 2}, last_code[Reads::kKinds] = {0, 0, 1};
@@ -1659,6 +1660,65 @@ TEST_CASE("DbHostBackend with the flat cache answers what it answers without, an
         for (uint64_t i = 100; i < 600; ++i) c.reader().fill_code(h32(i), view(body(i, 100)));
         CHECK(Bytes{code.begin(), code.end()} == body(1, 130));
     }
+}
+
+TEST_CASE("the per-kind database waits cover the reads their counts count",
+          "[node][flatcache][hostdb]") {
+    // The VALID line prints a pair per kind: the reads that reached mdbx
+    // (`db.accounts` and friends) and the time they waited
+    // (`us.parts.db_account`/`db_slot`/`db_code`), and docs/host-exec/valid-line.md
+    // glosses the second as "the time they took". A reader divides one by the
+    // other, so the window has to be the same set of reads the count is. With the
+    // flat cache on the two came apart: the window opened before the hit/miss
+    // switch, so hits' time was charged to the misses.
+    TempDb tmp{"waits"};
+    Universe u;
+    auto db = backend_db(tmp, u);
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+    DbHostBackend::ReadStats cold{}, warm{};
+    {
+        const auto reader = c.reader();
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend be{*db, *rt};
+        be.set_flat_cache(reader);
+        ask(be, u);  // nothing held yet: everything goes to mdbx and fills the cache
+        cold = be.read_stats();
+    }
+    {
+        const auto reader = c.reader();
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend be{*db, *rt};
+        be.set_flat_cache(reader);
+        ask(be, u);  // the cache answers every account and slot, and one of two bodies
+        warm = be.read_stats();
+    }
+    REQUIRE(cold.accounts == 4);
+    REQUIRE(cold.account_hits == 0);
+    REQUIRE(warm.accounts == 0);
+    REQUIRE(warm.slots == 0);
+    REQUIRE(warm.account_hits == 4);
+    REQUIRE(warm.slot_hits == 12);
+
+    // No read of that kind reached the database, so no database wait belongs to it.
+    CHECK(warm.account_ns == 0);
+    CHECK(warm.slot_ns == 0);
+    // The one body the database had to give is not lost with them.
+    CHECK(warm.codes == 1);
+    CHECK(warm.code_ns > 0);
+    // Cold: every read was a database read, so the whole wait is theirs there.
+    CHECK(cold.account_ns > 0);
+    CHECK(cold.slot_ns > 0);
+    // And the time the cache's answers took is kept, under the hits' own names: a
+    // wait is not allowed to vanish just because it was not the database's.
+    CHECK(cold.account_hit_ns == 0);
+    CHECK(cold.slot_hit_ns == 0);
+    CHECK(cold.code_hit_ns == 0);
+    CHECK(warm.account_hit_ns > 0);
+    CHECK(warm.slot_hit_ns > 0);
+    CHECK(warm.code_hit_ns > 0);  // one of the two bodies came from the cache
 }
 
 TEST_CASE("a DirectState first-touch run records the same pre-state with the flat cache, cold or warm",
@@ -2456,7 +2516,12 @@ void check_serial_meter(const BlockPipeline::Outcome& o, bool metered, size_t tx
     CHECK(s.slot_first <= uint64_t{o.db_slots} + o.flat_main_slot_hits);
     CHECK(s.code_first <= uint64_t{o.db_codes} + o.flat_main_code_hits);
     const uint64_t waited = uint64_t{s.validate_db} + s.acc_db + s.slot_db + s.code_db + s.reexec_db + s.nocap_db;
-    CHECK(waited <= uint64_t{o.us.db_account} + o.us.db_slot + o.us.db_code + 2);  // each of those is cut to whole microseconds
+    // The laps' backend time is every read that reached the backend, hits included, so it
+    // fits the block's whole backend window: the database's waits (us.db_*) plus the
+    // cache's answers (flat_main_*_hit_us), which are no longer inside us.db_*.
+    const uint64_t window = uint64_t{o.us.db_account} + o.us.db_slot + o.us.db_code + o.flat_main_acc_hit_us +
+                            o.flat_main_slot_hit_us + o.flat_main_code_hit_us;
+    CHECK(waited <= window + 6);  // each figure on the right is cut to whole microseconds
 }
 
 //! A pipeline as the node runs it: speculative workers with reuse (and deltas), the witness,
