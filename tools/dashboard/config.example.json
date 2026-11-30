@@ -1,0 +1,17 @@
+{
+  "network": "mainnet",
+  "bind": "127.0.0.1",
+  "port": 8590,
+  "allowed_hosts": ["dashboard.example.lan", "192.0.2.10"],
+  "node_log": "/var/log/zilkworm-node/node.log",
+  "logs": {
+    "consensus": "/var/log/consensus-client.log"
+  },
+  "node_container": "zilkworm-node",
+  "containers": ["consensus-client"],
+  "units": ["my-service.timer"],
+  "disks": {
+    "System": "/",
+    "Data": "/var/lib/zilkworm-node"
+  }
+}
