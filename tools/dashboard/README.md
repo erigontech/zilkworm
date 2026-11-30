@@ -1,0 +1,35 @@
+# Node dashboard
+
+Read-only dashboard for a zilkworm-node. It tails the node log and never contacts the node's RPC or engine ports.
+
+Shows:
+- throughput (Mgas/s), block time percentiles, block delay, gas and txs per block, per-stage timings, from the `"newPayload":"VALID"` JSON log lines
+- error detection (`INVALID`, root mismatch, crash lines)
+- a Logs tab (node log plus extra sources) with level filter, search and pause
+- configured docker containers and systemd user units, and disk usage of configured paths
+
+Missing optional sources (logs, containers, units, paths) are hidden.
+
+## Run
+
+    tools/dashboard/node_dashboard.py --node-log PATH --web                  # http://127.0.0.1:8590/
+    tools/dashboard/node_dashboard.py --config config.json --web
+    tools/dashboard/node_dashboard.py --config config.json                   # terminal view
+    tools/dashboard/node_dashboard.py --config config.json --once            # one JSON snapshot
+
+Python 3 stdlib only; the page loads nothing external. It binds to 127.0.0.1 by default; use an SSH tunnel to reach it remotely.
+
+## Config
+
+JSON, see `config.example.json`. Flags override it (`--node-log`, `--log NAME=PATH`, `--container`, `--unit`, `--disk NAME=PATH`, `--network`, `--bind`, `--port`).
+
+| key | meaning |
+|---|---|
+| `node_log` | node log file (required) |
+| `network` | label in the header, default `mainnet` |
+| `bind`, `port` | web address, default `127.0.0.1:8590` |
+| `logs` | name to path, extra sources for the Logs tab |
+| `node_container` | docker container running the node; adds its status and image to the header |
+| `containers` | docker containers listed as services |
+| `units` | systemd user units listed as services |
+| `disks` | name to path, disk usage panel (default: `System` = `/`) |
