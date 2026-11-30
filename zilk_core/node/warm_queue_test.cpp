@@ -741,6 +741,7 @@ namespace {
 
 struct TempDb {
     std::filesystem::path path;
+    bool hash_nodes{true};  //!< HostDb::Options::write_hash_nodes: false makes a hole in the path store a hard failure
     explicit TempDb(const char* tag) {
         static std::atomic<int> seq{0};
         // The process id too: ctest runs each test case as a process of its own, and in parallel.
@@ -758,6 +759,7 @@ struct TempDb {
         HostDb::Options o{};
         o.map_size = 256ull << 20;  // the tests do not need 2 TB of address space
         o.retention = 8;
+        o.write_hash_nodes = hash_nodes;
         if (max_readers != 0) o.max_readers = max_readers;
         auto db = HostDb::open(path, o);
         REQUIRE(db.has_value());
@@ -1025,8 +1027,9 @@ struct Rig {
     //! `width` (if not negative): Config::warm_width; otherwise the node's default.
     //! `rounds_asked` (when not 4): Config::pool_prewarm_threads, to ask the reader budget for more than it holds.
     Rig(const char* tag, unsigned workers, uint32_t max_readers = 0, unsigned reuse = 2, int width = -1,
-        bool skip_warmed = false, unsigned rounds_asked = 4)
+        bool skip_warmed = false, unsigned rounds_asked = 4, bool hash_nodes = true)
         : tmp{tag} {
+        tmp.hash_nodes = hash_nodes;
         db = tmp.open(max_readers);
         auto ws = make_ws(1, evmc::bytes32{}, evmc::bytes32{});
         ws.header = base_header();
@@ -2587,7 +2590,8 @@ struct ExtRootStore {
     std::vector<uint8_t> child_path;  //!< the extension's child's position: the nibbles the two keys share
     evmc::bytes32 child_hash{};       //!< what that row's hash is
 
-    explicit ExtRootStore(const char* tag) : rig{tag, 2} {
+    // No hash-keyed table: a path row that does not serve is then a failure, where the table would answer it quietly.
+    explicit ExtRootStore(const char* tag) : rig{tag, 2, 0, 2, -1, false, 4, /*hash_nodes=*/false} {
         std::map<uint8_t, std::vector<evmc::address>> by_nibble;
         for (uint64_t i = 900; i < 1000 && b == evmc::address{}; ++i) {
             const evmc::address x = addr(i);
