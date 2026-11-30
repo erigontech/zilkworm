@@ -74,30 +74,6 @@ inline bool has_hex_prefix(std::string_view s) {
     return s.length() >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
 }
 
-inline bool is_valid_hex(std::string_view s) {
-    static const std::regex kHexRegex("^0x[0-9a-fA-F]+$");
-    return std::regex_match(s.data(), kHexRegex);
-}
-
-inline bool is_valid_dec(std::string_view s) {
-    static const std::regex kHexRegex("^[0-9]+$");
-    return std::regex_match(s.data(), kHexRegex);
-}
-
-inline bool is_valid_hash(std::string_view s) {
-    if (s.length() != 2 + kHashLength * 2) {
-        return false;
-    }
-    return is_valid_hex(s);
-}
-
-inline bool is_valid_address(std::string_view s) {
-    if (s.length() != 2 + kAddressLength * 2) {
-        return false;
-    }
-    return is_valid_hex(s);
-}
-
 //! \brief Returns a string representing the hex form of provided string of bytes
 std::string to_hex(ByteView bytes, bool with_prefix = false);
 

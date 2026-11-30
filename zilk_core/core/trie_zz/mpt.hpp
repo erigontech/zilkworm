@@ -634,9 +634,6 @@ class GridMPT {
     template <typename NodeType>
     bool transform_line(GridLine& line, NodeType&& node);
 
-    // Compile-time check for deletion support
-    static constexpr bool supports_deletion() noexcept { return DeletionEnabled; }
-
     unsigned missing_count() const noexcept { return missing_count_; }
 
     //! Whether a node ref the walk followed pointed at no row at all — as opposed

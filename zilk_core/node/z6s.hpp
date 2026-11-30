@@ -128,11 +128,8 @@ class Writer {
     Writer(const Writer&) = delete;
     Writer& operator=(const Writer&) = delete;
 
-    //! Create the file and reserve the header. The header's fields may still
-    //! change until close(); `h` is what close() writes unless set_header()
-    //! replaces it.
+    //! Create the file and reserve the header; `h` is what close() writes.
     Result<void> open(const std::filesystem::path&, const Header& h);
-    void set_header(const Header& h) { header_ = h; }
 
     //! Open a section. Fails if one is open or kMaxSections are written.
     Result<void> begin_section(std::string_view kind);

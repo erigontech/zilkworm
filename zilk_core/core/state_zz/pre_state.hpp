@@ -79,11 +79,6 @@ struct alignas(8) BlockHashEntry {
     uint8_t  block_hash[32];
 };
 
-inline constexpr uint32_t inline_account_entry_size(uint32_t slot_count) noexcept {
-    return 8u + static_cast<uint32_t>(sizeof(Account)) +
-           slot_count * static_cast<uint32_t>(sizeof(Slot));
-}
-
 static_assert(std::is_trivially_copyable_v<PreStateMeta>);
 static_assert(std::is_trivially_copyable_v<Slot>);
 static_assert(std::is_trivially_copyable_v<AddrHashEntry>);
