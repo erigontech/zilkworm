@@ -10,6 +10,9 @@
 //   - Every failure names its cause and what to do, once a minute, and the loop backs off (Lighthouse answers HTTP 500 for blocks it
 //     blinded and rebuilds from its execution client, which is us).
 //   - Past the CL's head the loop does not ask for slot after slot as fast as the CL answers 404.
+//
+// No wait holds the engine's lock: the loop takes it only inside EngineApi's own calls (the head, one block's execution,
+// one unwind), and does its HTTP and its sleeping outside them.
 
 #pragma once
 
