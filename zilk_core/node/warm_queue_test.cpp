@@ -2572,3 +2572,100 @@ TEST_CASE("BlockPipeline: blocks of any shape never wait for ever and always agr
     }
     twins.set_delay(0, nullptr);
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// What the pipeline answers when the store cannot give it a trie node, and why (the verdict path)
+// ---------------------------------------------------------------------------------------------------------
+
+namespace {
+
+//! Two accounts whose hashed keys share a first nibble, so that a trie of just those two is an extension (the shared
+//! nibbles) over a branch: the root's one child row is the extension's child.
+struct ExtRootStore {
+    Rig rig;
+    evmc::address a, b;
+    std::vector<uint8_t> child_path;  //!< the extension's child's position: the nibbles the two keys share
+    evmc::bytes32 child_hash{};       //!< what that row's hash is
+
+    explicit ExtRootStore(const char* tag) : rig{tag, 2} {
+        std::map<uint8_t, std::vector<evmc::address>> by_nibble;
+        for (uint64_t i = 900; i < 1000 && b == evmc::address{}; ++i) {
+            const evmc::address x = addr(i);
+            const auto h = silkworm::keccak256(ByteView{x.bytes, 20});
+            auto& v = by_nibble[h.bytes[0] >> 4];
+            v.push_back(x);
+            if (v.size() == 2) {
+                a = v[0];
+                b = v[1];
+            }
+        }
+        REQUIRE(b != evmc::address{});
+        const auto ha = silkworm::keccak256(ByteView{a.bytes, 20});
+        const auto hb = silkworm::keccak256(ByteView{b.bytes, 20});
+        for (size_t i = 0; i < 64; ++i) {
+            const uint8_t na = (i % 2 == 0) ? ha.bytes[i / 2] >> 4 : ha.bytes[i / 2] & 0x0F;
+            const uint8_t nb = (i % 2 == 0) ? hb.bytes[i / 2] >> 4 : hb.bytes[i / 2] & 0x0F;
+            if (na != nb) break;
+            child_path.push_back(na);
+        }
+        REQUIRE_FALSE(child_path.empty());
+        // Block 2 creates the two accounts: the account trie is then root -> extension -> branch -> two leaves.
+        const auto parent = rig.header(1);
+        const auto probe = rig.run(make_tx_block(parent, {{0, 1000, a, 1'000'000'000}, {1, 1001, b, 1'000'000'000}}, {},
+                                                 evmc::bytes32{}));
+        REQUIRE(probe.status == Status::kInvalid);
+        REQUIRE(probe.validation_error == "state root mismatch");
+        const auto out = rig.run(make_tx_block(parent, {{0, 1000, a, 1'000'000'000}, {1, 1001, b, 1'000'000'000}}, {},
+                                               probe.state_root));
+        REQUIRE(out.status == Status::kValid);
+        auto rt = rig.db->begin_read();
+        REQUIRE(rt.has_value());
+        const auto row = rig.db->get_node_at(*rt, evmc::bytes32{}, {child_path.data(), child_path.size()});
+        REQUIRE(row.has_value());
+        child_hash = row->first;
+    }
+
+    //! The row at the extension's child is replaced by `rlp` (a row that is there, but is not a node), or removed.
+    void spoil(const Bytes* rlp) {
+        auto w = rig.db->begin_write();
+        REQUIRE(w.has_value());
+        if (rlp != nullptr) {
+            REQUIRE(rig.db->put_node_at(*w, evmc::bytes32{}, {child_path.data(), child_path.size()}, child_hash,
+                                        ByteView{*rlp})
+                        .has_value());
+        } else {
+            REQUIRE(rig.db->del_node_at(*w, evmc::bytes32{}, {child_path.data(), child_path.size()}).has_value());
+        }
+        REQUIRE(w->commit().has_value());
+        rig.pipe->invalidate_shared_nodes();
+    }
+
+    //! Block 3 pays account `a` again: its fold walks root -> extension -> the row spoiled above.
+    BlockPipeline::Outcome pay_a() {
+        const auto parent = rig.header(2);
+        return rig.run(make_tx_block(parent, {{2, 1002, a, 1'000'000'000}}, {}, evmc::bytes32{}));
+    }
+};
+
+}  // namespace
+
+TEST_CASE("BlockPipeline: an extension's child row that is not a node is a corrupt database, not a missing node",
+          "[node][pipeline][kDbCorrupt]") {
+    ExtRootStore s{"extcorrupt"};
+    const Bytes junk{0x80};  // an RLP empty string: the row is there, and no node unfolds from it
+    s.spoil(&junk);
+    const auto out = s.pay_a();
+    INFO("validation_error: " << out.validation_error);
+    CHECK(out.status == Status::kInternalError);
+    CHECK(out.internal == Error::kDbCorrupt);
+}
+
+TEST_CASE("BlockPipeline: an extension's child row that is gone is a missing node",
+          "[node][pipeline][kDbCorrupt]") {
+    ExtRootStore s{"extabsent"};
+    s.spoil(nullptr);
+    const auto out = s.pay_a();
+    INFO("validation_error: " << out.validation_error);
+    CHECK(out.status == Status::kInternalError);
+    CHECK(out.internal == Error::kTrieNodeMissing);
+}
