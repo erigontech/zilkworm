@@ -219,6 +219,8 @@ namespace {
 
 }  // namespace
 
+bool is_pre_gloas_label(const std::string& version) { return labeled_pre_gloas(version); }
+
 Result<std::string> ClFetch::get(const std::string& path) { return http_.get(path); }
 
 // Gloas (the CL's name; Amsterdam on the execution side) moved the execution
@@ -362,7 +364,13 @@ Result<std::optional<ClPayload>> ClFetch::fetch(const std::string& id, const std
     }
     if (!doc.contains("data")) return std::optional<ClPayload>{};
     const auto& msg = doc["data"]["message"];
-    const auto& body = msg["body"];
+    // A message with no body is the CL's answer not adding up, and `operator[]` on a const object without the key is
+    // undefined: read it through find, as an empty body, which the label logic below then decides about as for any
+    // body without a payload.
+    static const json kNoBody = json::object();
+    const auto body_it = msg.is_object() ? msg.find("body") : msg.end();
+    const bool has_body = msg.is_object() && body_it != msg.end();
+    const json& body = has_body ? *body_it : kNoBody;
     // The body decides, not the label: a body carrying an execution payload is
     // fetched whatever the response's version field names the block -- a
     // BPO-fork block (the spec's version enum is the fork-family name, but a
@@ -393,7 +401,7 @@ Result<std::optional<ClPayload>> ClFetch::fetch(const std::string& id, const std
         // The envelope 404 on a block asked for by root is the payload-less slot the walk steps over, and it will ask for
         // this very block's parent_root next (beacon_parent_root): keep the one this response already carries, so that
         // the block is not requested a second time.
-        if (env && !env->has_value() && block_root) {
+        if (env && !env->has_value() && block_root && has_body) {
             if (const auto pr = hash_of(msg.value("parent_root", json{}))) stepover_ = std::pair{*block_root, *pr};
         }
         return env;

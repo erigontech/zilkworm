@@ -53,6 +53,10 @@ struct ClPayload {
     uint64_t slot{0};
 };
 
+//! Whether a beacon API version label names a fork whose block body carries its execution payload (or its payload header,
+//! blinded) itself, rather than a bid with the payload in an envelope. A label this does not know is read as Gloas+.
+bool is_pre_gloas_label(const std::string& version);
+
 //! What the catch-up reads from a consensus client, as an interface so that a test can stand in for the CL (ClFetch is
 //! the beacon API over HTTP).
 class BeaconSource {

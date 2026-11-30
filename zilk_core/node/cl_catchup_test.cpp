@@ -1863,6 +1863,21 @@ TEST_CASE("ClFetch steps over a payload-less Gloas slot on one block request", "
     REQUIRE(over.has_value());
     CHECK(block_requests == 9);
 
+    // A message with a parent_root and no body at all is no slot to step over, answered or not from what was read: the
+    // payload request finds nothing (no payload, and the envelope 404s) and the step-over says nullopt, as it does when
+    // it asks for the block itself.
+    const evmc::bytes32 root_c = word(0x63);
+    by_id[hex32s(root_c)] = json{{"version", "gloas"},
+                                 {"data", {{"message", {{"slot", "100"}, {"parent_root", hex32s(word(0x73))}}}}}}
+                                .dump();
+    payload = cl.payload_by_root(root_c);
+    REQUIRE(payload.has_value());
+    CHECK_FALSE(payload->has_value());
+    over = cl.beacon_parent_root(root_c);
+    REQUIRE(over.has_value());
+    CHECK_FALSE(over->has_value());
+    CHECK(block_requests == 11);  // the payload ask's block request and the step-over's own: nothing was cached
+
     server.stop();
 }
 
