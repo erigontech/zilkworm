@@ -12,25 +12,16 @@
 //          u64 block ‖ SSZ BlockAccessList. The replay form.
 // plus CODE (new bytecodes, z6s v1 layout) and HDRS (headers from+1..to).
 //
-// The SSZ types are the EIP-7928 draft's SSZ design (u16 index, u128
-// balance, the MAX_* bounds), encoded faithfully (fixed fields inline, 4-byte
-// offsets for variable-size fields, lists of variable-size items as an offset
-// table). The EIP as it stands (Last Call, 2026) carries the list as RLP and
-// hashes it with keccak -- encode_rlp / rlp_hash below are that form; the
-// SSZ form is this store's own, with its hash_tree_root beside it.
+// The SSZ types are the EIP-7928 draft's SSZ design (u16 index, u128 balance, the MAX_* bounds): fixed fields inline, 4-byte offsets for
+// variable-size fields. The EIP as it stands carries the list as RLP and hashes it with keccak (encode_rlp / rlp_hash below); the SSZ form
+// is this store's own, with its hash_tree_root beside it.
 //
 // Two sources of a block's list (block_access_list, ListSource):
-//   stored   recorded during execution (bal_recorder.hpp) and kept in the
-//            `bal` table for the retention window: every address touched,
-//            the slots read, every change attributed to its transaction with
-//            the value the transaction left;
-//   journal  derived from the undo journal when no row exists (an older
-//            store, an imported block): writes only, index 0 everywhere,
-//            `storage_reads` empty, same-value writes dropped.
-//
-// The journal holds PRE-values; a BAL holds POST-values. The post-value of a
-// key at block n is the pre-value the next journal entry after n that touches
-// the key recorded, or the current value when no later entry does.
+//   stored   recorded during execution (bal_recorder.hpp) and kept in the `bal` table for the retention window: every address
+//            touched, the slots read, every change attributed to its transaction with the value the transaction left;
+//   journal  derived from the undo journal when no row exists (an older store, an imported block): writes only, index 0 everywhere,
+//            `storage_reads` empty, same-value writes dropped. The journal holds PRE-values and a BAL POST-values: the post-value of
+//            a key at block n is the pre-value the next journal entry after n that touches it recorded, else the current value.
 
 #pragma once
 

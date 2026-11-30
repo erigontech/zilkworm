@@ -3,17 +3,9 @@
 //
 // Recorder -> MFBD. See docs/host-exec/impl/07-bundle-assembler.md.
 //
-// The algorithm is not new: json_witness_to_flat_bundle.cpp:250-412 already
-// performs exactly this sequence. This is that sequence made callable.
-//
-// PLACEMENT NOTE. The impl doc puts this in core/types_zz/ so the CLI converter
-// and the node share one implementation. It lives in node/ for now because
-// adding a translation unit to silkworm_types_zz or silkworm_dev would add
-// object code to the *guest* link, and the guest-ELF invariance check (unit 14
-// §14.3) cannot run on this machine -- there is no RISC-V/SP1 toolchain here to
-// prove the ELF is unchanged. Move it to core/types_zz and rewire the CLI
-// converter (§7.5) on a machine where `make z6m_guest` runs, so the claim can be
-// checked rather than asserted.
+// The sequence json_witness_to_flat_bundle.cpp:250-412 performs, made callable. It lives in node/, not core/types_zz/ (as the impl doc
+// has it), because a translation unit in silkworm_types_zz or silkworm_dev would add object code to the guest link and the guest-ELF
+// invariance check cannot run without a RISC-V/SP1 toolchain. Move it, and rewire the CLI converter (§7.5), where `make z6m_guest` runs.
 
 #pragma once
 
@@ -41,15 +33,10 @@ struct BundleInputs {
     std::vector<uint8_t> block_flags;
 };
 
-//! Wall time of the last assembly's phases on this thread, in milliseconds, for the
-//! per-block log. The code store, the pre-state (with the account resolution) and the node
-//! store are built side by side -- the node store on the calling thread, the rest on a helper --
-//! so these overlap: code store and pre-state blob are the helper's, `nodes_ms` is the node
-//! store's (the nodes listed, ordered and hashed into the store), and `rest_ms` is what the
-//! calling thread did after that: waited for the helper, if it was not done, and wrote the
-//! envelope. When `rest_ms` is large, which of the two it is shows in the microsecond fields:
-//! `nodes_us`, `chain_us` (everything the helper did), `wait_us` (the calling thread blocked on
-//! the helper) and `tail_us` (the envelope).
+//! Wall time of the last assembly's phases on this thread, ms, for the per-block log. The node store is built on the calling thread and the
+//! code store and pre-state on a helper, so they overlap: `nodes_ms` is the node store's, `rest_ms` what the calling thread did after
+//! (waiting for the helper, writing the envelope). When `rest_ms` is large the microsecond fields show which: `nodes_us`, `chain_us` (the
+//! helper), `wait_us` (blocked on the helper), `tail_us` (the envelope).
 struct AssemblyTiming {
     uint32_t codes_ms{0}, blob_ms{0}, nodes_ms{0}, rest_ms{0};
     uint32_t nodes_us{0}, chain_us{0}, wait_us{0}, tail_us{0};
@@ -81,14 +68,8 @@ struct CodeMismatchReport {
 };
 std::optional<CodeMismatchReport> last_code_mismatch() noexcept;
 
-//! Project a recorder into BundleInputs and assemble.
-//!
-//! Two things this does that the recorder deliberately does not:
-//!   - omits accounts that were read but absent (§6.4) -- including them as
-//!     zero-valued records would make check_root emit a leaf for a
-//!     non-existent account and produce a wrong root;
-//!   - drops zero-valued slots, which are proofs of absence with no pre-trie
-//!     leaf, while keeping them during execution where unit 05 needs them.
+//! Projects a recorder into BundleInputs and assembles. Omits accounts read but absent (§6.4: a zero-valued record would make check_root
+//! emit a leaf for a non-existent account) and zero-valued slots (proofs of absence with no pre-trie leaf; execution keeps them).
 Result<Bytes> assemble_from_recorder(WitnessRecorder&, ByteView block_rlp,
                                      ByteView genesis_rlp,
                                      const std::vector<BlockHeader>& ancestors,

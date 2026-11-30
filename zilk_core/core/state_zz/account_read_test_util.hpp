@@ -1,19 +1,12 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Reusable host-side harness for end-to-end account-read tests driven through the
-// PUBLIC guest entry point (`StateTransition::run` over a real MFBD envelope).
+// Reusable host-side harness for end-to-end account-read tests driven through the PUBLIC guest entry point (`StateTransition::run` over
+// a real MFBD envelope). Header-only so several test TUs share it. It builds genuine bundles, derives the header commitments an honest
+// producer would publish, and exposes two byte-level forgery primitives (`forge_slot_transposition`, `forge_drop_highest_slot`) and a
+// faithful mirror of `StateTransition::check_root` (`mirror_check_root`) so a test can compute the state root the guest will compute.
 //
-// Everything here is `inline` and header-only so several test translation units can
-// share it. Nothing in this header is adversarial by itself: it builds *genuine*
-// bundles, derives the header commitments an honest producer would publish, and
-// exposes two byte-level forgery primitives (`forge_slot_transposition`,
-// `forge_drop_highest_slot`) plus a faithful mirror of
-// `StateTransition::check_root` (`mirror_check_root`) so a test can compute the
-// state root the guest is going to compute.
-//
-// Typical use
-// -----------
+// Typical use:
 //   const auto tx = make_legacy_txn(D, /*gas_limit=*/1'000'000, /*value=*/0);
 //   const evmc::address S = recover_sender(tx);            // sender comes from the sig
 //   ... build leaves / node store / code store / prestate blob ...
@@ -21,45 +14,18 @@
 //   ShadowRun sr = shadow_execute(blob, nodestore, prev_root, chain.base.header, tx);
 //   std::vector<uint8_t> env = make_envelope(chain, sr, blob, nodestore);
 //   StateTransition st{std::span<uint8_t>{env}};
-//   const uint64_t gas = st.run().gas_used;  // run() returns StateTransition::Result
+//   const uint64_t gas = st.run().gas_used;
 //
-// Notes / gotchas encoded here
-// ----------------------------
-// * `Transaction::set_sender` does NOT survive RLP encode/decode, and `run()` decodes
-//   the block, so the sender must be RECOVERED from a fixed valid signature and the
-//   pre-state built around that address. See `make_legacy_txn` / `recover_sender`.
-// * `shadow_execute` sanitizes the very bytes it is handed, exactly like the guest,
-//   and uses `execute_transaction` (not `execute_block`, whose post-validation needs
-//   the gas figure we are trying to learn). For a single-tx post-Merge block with an
-//   empty withdrawals list the resulting state is the same.
-// * `mirror_check_root` reproduces `check_root`'s merge over
-//   (`addr_hashes()` x `created_accounts()`) update-for-update, minus the clash
-//   rejection, so the root it returns is what `check_root` would compare against.
-//   That includes the ANCHORED per-account storage walk (`mirror_storage_root`),
-//   which is NOT interchangeable with `DirectState::account_storage_root` once a
-//   bundle is incomplete — see the comment on `mirror_storage_root`.
-// * The created/existing clash guard lives in `StateTransition::check_root`, which runs
-//   only for the FIRST block of a bundle (`check_root_new_block` repeats it for the later
-//   ones). Every bundle the account-read tests build carries a single block.
-//
-// Running the suite
-// -----------------
-// The account-read files (`account_read_spoof_test.cpp`, `account_read_honest_test.cpp`)
-// and `mphf_map_test.cpp` all feed the top-level `zilkworm.tests` target, and
-// `catch_discover_tests` registers each TEST_CASE with ctest individually. The spoofing
-// file holds two cases: the account-spoofing one (its eight reads are `DYNAMIC_SECTION`s,
-// so it registers as a single test however many reads it covers) and the storage-slot
-// omission one. Adding `-s` also prints the `CAPTURE`d gas figures and occupied-vs-empty
-// splits. Useful filters (assertion / case counts as of this writing):
-//
-//   ninja -C build zilkworm.tests
-//   ./build/zilkworm.tests                             # 1548 assertions, 22 cases (whole target)
-//   ./build/zilkworm.tests "[clash]"                   #  530 assertions,  8 cases
-//   ./build/zilkworm.tests "[clash]~[honest]"          #  308 assertions,  1 case  (the spoof case)
-//   ./build/zilkworm.tests "[honest]"                  #  222 assertions,  7 cases
-//   ./build/zilkworm.tests "[omission]"                #   50 assertions,  1 case
-//   ./build/zilkworm.tests "[mphf]"                    # 1538 assertions, 17 cases
-//   ./build/zilkworm.tests "[mphf]~[state_transition]" #  958 assertions,  8 cases (builder units)
+// Gotchas:
+// * `Transaction::set_sender` does not survive RLP encode/decode and `run()` decodes the block: recover the sender from a fixed valid
+//   signature and build the pre-state around that address (`make_legacy_txn` / `recover_sender`).
+// * `shadow_execute` sanitizes the bytes it is handed like the guest and uses `execute_transaction`, not `execute_block` (whose
+//   post-validation needs the gas figure being learned); for a single-tx post-Merge block with no withdrawals the state is the same.
+// * `mirror_check_root` reproduces `check_root`'s merge over (`addr_hashes()` x `created_accounts()`) update-for-update minus the clash
+//   rejection, including the ANCHORED per-account storage walk (`mirror_storage_root`), which is not interchangeable with
+//   `DirectState::account_storage_root` once a bundle is incomplete.
+// * The created/existing clash guard runs only for the FIRST block of a bundle (`check_root_new_block` repeats it); every bundle the
+//   account-read tests build carries a single block.
 
 #pragma once
 
@@ -283,18 +249,10 @@ struct Prestate {
     bytes32 prev_root{};
 };
 
-/// Builds a complete, self-consistent witness for `specs`: code store, account MPHF blob,
-/// node store and the resulting `prev_root`, with every account's `storage_root` and trie
-/// leaf agreeing with its slots.
-///
-/// Storage roots are not hand-rolled: the blob is built twice, and the first (throwaway)
-/// pass is read back through `DirectState::account_storage_root` — the very function
-/// `check_root` uses — so the committed `storage_root` cannot drift from production code.
-///
-/// The node store holds the account trie's nodes AND every account's storage-trie nodes,
-/// because `check_root` unfolds a second `GridMPT` per account anchored at that account's
-/// `storage_root`; without those nodes the storage walk reports missing nodes (or silently
-/// rebuilds a fresh trie) and no root derived from the bundle would mean anything.
+/// Builds a complete, self-consistent witness for `specs`: code store, account MPHF blob, node store and `prev_root`, every account's
+/// `storage_root` and trie leaf agreeing with its slots. Storage roots come from a throwaway first pass read back through
+/// `DirectState::account_storage_root` (what `check_root` uses). The node store holds the account trie AND every account's storage-trie
+/// nodes: `check_root` unfolds a second `GridMPT` per account anchored at its `storage_root`.
 inline Prestate build_prestate(const std::vector<AcctSpec>& specs) {
     std::vector<std::pair<bytes32, Bytes>> codes;
     for (const auto& s : specs) {
@@ -488,23 +446,13 @@ inline void mirror_absent_read(std::vector<TrieNodeFlat>& ups, const bytes32& ke
     node.self_initial_len = 1;
 }
 
-/// Reproduces `check_root`'s per-account STORAGE root: a `GridMPT` ANCHORED at the record's
-/// committed `storage_root`, fed one update per inline slot (its `initial`, plus its `current`
-/// when the account was modified and the value actually changed), one per overflow slot and
-/// one read-only claim per slot read as zero that the witness does not carry, sorted by
-/// keccak(key) — same construction, same `kEmptyRoot` substitution for a fresh account, same
-/// `reset()`-per-account `GridMPT`.
-///
-/// This is deliberately NOT `DirectState::account_storage_root`, which rebuilds the storage
-/// trie FROM SCRATCH out of the slots the bundle happens to carry. The two agree only when the
-/// bundle carries every slot of the account: anything the bundle omits survives inside the
-/// folded node hashes the anchored walk never unfolds. Mirroring the ANCHORED version is what
-/// lets a test derive the root the guest will actually compute.
-///
-/// `missing_out` accumulates `missing_count()` across accounts, so a storage node absent from
-/// the node store surfaces in `MirrorRoot::missing` instead of hiding behind a matching root;
-/// `rejected_out` is set when `check_root` rejects the walk: it failed, or it did not come back to
-/// the root of an account that was not modified.
+/// Reproduces `check_root`'s per-account STORAGE root: a `GridMPT` ANCHORED at the record's committed `storage_root`, fed one update per
+/// inline slot (`initial`, plus `current` when modified and changed), one per overflow slot and one read-only claim per slot read as zero
+/// that the witness lacks, sorted by keccak(key); same `kEmptyRoot` substitution and `reset()`-per-account as the guest.
+/// Deliberately NOT `DirectState::account_storage_root`, which rebuilds from scratch out of the slots the bundle carries: the two agree
+/// only when the bundle carries every slot, since omitted ones survive inside the folded node hashes the anchored walk never unfolds.
+/// `missing_out` accumulates `missing_count()` so an absent storage node surfaces in `MirrorRoot::missing`; `rejected_out` is set when
+/// `check_root` rejects the walk (it failed, or did not return to the root of an unmodified account).
 inline bytes32 mirror_storage_root(DirectState& ds, const evmc::address& addr, Account& pa,
                                    bool has_existing, bool acc_modified,
                                    GridMPT<true, DirectState>& storage_trie, unsigned& missing_out,
@@ -579,21 +527,12 @@ inline void mirror_wiped_storage(const DirectState& ds, GridMPT<true, DirectStat
     }
 }
 
-/// Recomputes the account root exactly the way `StateTransition::check_root` does,
-/// with the single difference that a created/existing hash clash, or a trie walk `check_root`
-/// rejects (`rejected`), is recorded instead of aborting. Update-for-update faithful: same
-/// merge order over the two sorted sequences, same `ext_initial` (the record's own
-/// `acc_rlp_buf`), same read-only elision (`current_len == 0` when `!pa->modified`), same
-/// `0x80` deletion marker, same read-only claim of absence for the deleted record of an address
-/// the witness does not carry, anchored at the same `prev_root`. `missing` is
-/// `GridMPT::missing_count()` summed over the account trie and every per-account storage trie,
-/// and must be 0 for the derived root to mean anything.
-///
-/// Storage roots come from `mirror_storage_root`, i.e. the anchored per-account storage
-/// `GridMPT` — computed for every non-deleted account with slots even when the account is
-/// read-only, exactly as `check_root` does, so the node lookups counted in `missing` are the
-/// ones the guest performs. The read-only walks of wiped storage (`mirror_wiped_storage`) come
-/// first, as in `check_root`.
+/// Recomputes the account root as `StateTransition::check_root` does, except that a created/existing hash clash or a rejected trie walk
+/// is recorded (`rejected`) instead of aborting. Update-for-update faithful: merge order, `ext_initial`, read-only elision
+/// (`current_len == 0` when `!pa->modified`), `0x80` deletion marker, read-only absence claim for a deleted record the witness lacks,
+/// anchored at `prev_root`. `missing` sums `GridMPT::missing_count()` over the account trie and every storage trie and must be 0 for the
+/// root to mean anything. Storage roots come from `mirror_storage_root` for every non-deleted account with slots, read-only or not; the
+/// read-only walks of wiped storage (`mirror_wiped_storage`) come first, as in `check_root`.
 inline MirrorRoot mirror_check_root(DirectState& ds, const bytes32& prev_root) {
     struct Created {
         bytes32 addr_hash;

@@ -394,21 +394,10 @@ TEST_CASE("cl-catchup walks back several blocks, over empty slots, to the fork p
     for (size_t i = 0; i < a.size(); ++i) CHECK(node.witness_of(5 + i) == a[i].header.hash());
 }
 
-// A Gloas walk back has one shape the pre-Gloas one cannot meet: a beacon block
-// on the CL's canonical chain with no execution payload in it. The builder
-// reveals the payload in the envelope next to the block, and one that never
-// revealed it leaves that slot with a beacon block and nothing to execute -- the
-// spec's "Parent was EMPTY" (process_parent_execution_payload,
-// gloas/beacon-chain.md: a bid whose parent_block_hash is not the previous bid's
-// block_hash means the parent slot carried no payload, and
-// process_execution_payload_bid asserts `bid.parent_block_hash ==
-// state.latest_block_hash`, so the execution chain simply skips that slot: block
-// N+1's execution parent is block N's payload, whichever beacon slots the two
-// sit in). The walk does not need that slot's payload, only its place in the
-// chain, which the block response gives it. A 404 for a root on a chain that
-// names it is therefore two different things, and only one of them is a dead
-// end: retrying "pruned, or not on its chain" forever waits on an answer that
-// will never change.
+// A Gloas walk back meets a beacon block on the CL's canonical chain with no execution payload: the builder never revealed it in the
+// envelope ("Parent was EMPTY": the execution chain skips that slot, block N+1's execution parent is block N's payload). The walk needs
+// only that slot's place in the chain, which the block response gives. A 404 for a root on a chain that names it is therefore two
+// things, and only "pruned, or not on its chain" is a dead end; retrying it forever waits on an answer that never changes.
 TEST_CASE("cl-catchup walks back over a Gloas beacon block that carries no payload", "[node][clcatchup][fork]") {
     const auto common = common_chain();                                                             // blocks 2, 3, 4
     const auto b = build_branch(common, {pay(5, 3, 200), pay(6, 3, 201), pay(7, 3, 202)});           // the node's: 5', 6', 7'
@@ -1169,29 +1158,15 @@ TEST_CASE("ClFetch carries Amsterdam's payload fields into the rebuild", "[node]
     server.stop();
 }
 
-// A Gloas (the CL's name; Amsterdam on the execution side) beacon block has no
-// execution_payload in its body at all: under ePBS the block carries a
-// signed_execution_payload_bid, and the payload with the execution requests that
-// commit to it ride the builder's signed execution payload envelope, which the
-// CL serves beside the block at
-//   GET /eth/v1/beacon/execution_payload_envelopes/{block_id}
-// (consensus-specs gloas/beacon-chain.md #executionpayloadenvelope; beacon-APIs
-// apis/beacon/execution_payload/envelope_get.yaml, whose `data` is the
-// SignedExecutionPayloadEnvelope, so the fields are under data.message). The
-// fetch asks that endpoint with the same block_id it used for the block, maps
-// the envelope's payload into the same Engine-API shape the catch-up already
+// A Gloas (Amsterdam on the execution side) beacon block has no execution_payload in its body: it carries a signed_execution_payload_bid
+// and the payload rides the builder's signed envelope, served at GET /eth/v1/beacon/execution_payload_envelopes/{block_id} (fields under
+// data.message). The fetch asks it with the same block_id as the block, maps the payload into the Engine-API shape the catch-up already
 // consumes, and takes the requests hash from the envelope's execution_requests.
 //
-// What the envelope's answer means, and what must never be confused with what:
-//   * 404 -- the block answered 200, so the slot has a beacon block and the
-//     builder's payload was never revealed: the spec's "Parent was EMPTY" case
-//     (gloas/beacon-chain.md, process_parent_execution_payload). That is a slot
-//     with no execution in it, and it gets the same answer an empty beacon slot
-//     gets, which the catch-up steps over.
-//   * an envelope that is not this block's is not an empty slot either: the
-//     envelope names the beacon block it belongs to (beacon_block_root) and its
-//     parent (parent_beacon_block_root), and either being wrong means the CL's
-//     answers do not add up, which is a failure, never a step forward.
+// What the answer means:
+//   * 404 (the block answered 200): the builder never revealed a payload, an empty slot the catch-up steps over.
+//   * an envelope that is not this block's (beacon_block_root or parent_beacon_block_root wrong) is the CL's answers not adding up: a
+//     failure, never a step forward.
 TEST_CASE("ClFetch fetches a Gloas payload from the execution payload envelope",
           "[node][clcatchup][http]") {
     const auto root_of = [](uint8_t b) {
@@ -1483,22 +1458,11 @@ TEST_CASE("ClFetch fetches a Gloas payload from the execution payload envelope",
     REQUIRE_FALSE(wrong_parent.has_value());
     CHECK(wrong_parent.error() == Error::kUpstream);
 
-    // The payload also has to be the one this block's BID committed to. The two
-    // roots pin the envelope to this position in the chain, and asked by root to
-    // this block as well -- but a by-slot or by-head query never sees the
-    // envelope's beacon_block_root, so ANOTHER payload for the same parent
-    // passes both of them and is taken for this block's. The bid is what binds
-    // them: the beacon chain treats the bid's hash as the execution head it
-    // adopted (apply_parent_execution_payload ends with
-    // `state.latest_block_hash = parent_bid.block_hash`, and
-    // process_execution_payload_bid asserts the bid before that), so a payload
-    // that is not the one bid is not the block the chain adopted, whatever its
-    // own blockHash commits to. block_hash is a required field of the bid
-    // (beacon-APIs types/gloas/execution_payload_bid.yaml).
+    // The payload must also be the one the block's BID committed to: the two roots pin the envelope to this position (and, asked by root,
+    // this block), but a by-slot or by-head query never sees beacon_block_root, so ANOTHER payload for the same parent passes both. The bid
+    // binds them (the chain adopts the bid's hash as its execution head; block_hash is required in the bid).
     //
-    // The envelope below is one the roots accept -- same parent, same beacon
-    // block, and asked by head, where the beacon_block_root check does not run
-    // -- and only its payload is somebody else's.
+    // The envelope below is one the roots accept (same parent and beacon block, asked by head) and only its payload is somebody else's.
     serve("head", envelope_payload(root_of(0x66)), execution_requests, block_root, parent_root,
           hex32s(first_hash));
     const auto wrong_bid = cl.head_payload();
@@ -1577,18 +1541,11 @@ TEST_CASE("ClFetch fetches a Gloas payload from the execution payload envelope",
     server.stop();
 }
 
-// The version label is not the fetch's decision: the body's execution_payload
-// is. The beacon-API's version field names the fork family (the spec's enum is
-// phase0..gloas; a BPO-era block is served as "fulu", its fork family), so a
-// refusal keyed on the label would misfire on every name the pre-Gloas list
-// does not carry -- a future fork, a CL that labels its BPO forks differently --
-// and on the chains that never merged: a phase0/altair body has no execution
-// payload by design, and was getting the Gloas diagnosis (a retry-forever
-// refusal) instead of the empty-slot answer.
-// The body decides: a body carrying an execution payload is fetched whatever
-// the label; a body without one is the empty-slot answer on phase0/altair, the
-// CL's malformed answer on a merged pre-Gloas fork, and a payload envelope
-// asked for on anything else (a Gloas+ body, whose payload rides it).
+// The version label is not the fetch's decision: the body's execution_payload is. The beacon-API's version names the fork family (a
+// BPO-era block is "fulu"), so a refusal keyed on the label would misfire on any name the pre-Gloas list lacks, and on chains that never
+// merged (phase0/altair has no payload by design and was getting the Gloas diagnosis instead of the empty-slot answer). A body carrying a
+// payload is fetched whatever the label; without one it is the empty-slot answer on phase0/altair, the CL's malformed answer on a merged
+// pre-Gloas fork, and a payload envelope asked for on anything else (Gloas+).
 TEST_CASE("ClFetch fetches the body's payload whatever the version label says",
           "[node][clcatchup][http]") {
     const auto z32 = [] { evmc::bytes32 h{}; return h; }();
