@@ -246,6 +246,14 @@ the wall time over all of it. In none of the sums.
 | `cache_evict` | the shared node cache's entries evicted for room while the block ran (the clock's second pass over an entry; the flat cache's own count is flat_evictions) |
 | `acct_fold_mode` | the account trie's fold on the helper pool (Config::parallel_account_fold; dev/parallel_folds.hpp): 0 off for this block, 1 on and the fold ran on the workers, 2 on and it ran on the engine thread (a block with too few account updates, an account deleted, a root that is not a branch, no --parallel-folds, or a part that failed and was folded again), 3 on and the workers' root was not the block's own, so the serial fold ran (never to be seen on a valid block: the split was wrong; the block is answered by the serial fold all the same) |
 | `acct_fold_parts` | the subtries of the root folded by workers (up to 16), 0 when the fold ran on the engine thread |
+| `root_pre_us` | where `us.root` goes, 1 of 4 stretches that add up to it: the stretch's start to the call of the check (the receipts join, `snapshot_acc_rlp()` under root-writes-only) |
+| `root_storage_us` | 2 of 4: the check's storage walk (`RootCheckResult::storage_us`), the whole walk from the check's entry to the start of the account fold |
+| `root_fold_run_us` / `root_fold_merge_us` | parts of `root_storage_us`: the storage folds' workers' wall time (or the folds' own when they ran on the engine thread), and the merge on the engine thread (`FoldStats::run_us`/`merge_us`). Not in the sum |
+| `root_acct_us` | 3 of 4: the account trie's fold (`RootCheckResult::account_us`) |
+| `root_acct_run_us` / `root_acct_merge_us` | parts of `root_acct_us`: the account fold's workers' wall time and its merge (`FoldStats::acct_run_us`/`acct_merge_us`); 0 when the fold ran on the engine thread. Not in the sum |
+| `root_post_us` | 4 of 4: the check's return to the stamp of `us.root` |
+| `note_pre_us` | the pool's stamp (`us.note`'s start, after the head check) to the call of the pipeline: pool senders and the pre-execution help |
+| `note_probe_us` | `take_refault()`: the container's cgroup reads, which run inside `us.note` before the reply's stamp |
 | `wit_defer` | 1 when this block's witness was deferred (Config::witness_defer), 0 when it was built before the reply |
 | `wit_defer_mode` / `wit_defer_us` / `wit_defer_bytes` | the previous block's, read once sync() joined its commit thread, as commit_* are: 0 not deferred, 1 built and stored, 3 assembly failed (the block stays VALID -- its root was checked -- and has no witness); what the assembly took on that thread; and the witness's size |
 | `release` | tail: releasing the snapshot |
