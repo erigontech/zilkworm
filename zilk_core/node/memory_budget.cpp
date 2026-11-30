@@ -185,18 +185,10 @@ size_t MemoryBudget::bytes() {
         const MemSample s = read_mem_sample(root_);
         cached_sample_ = s;
         have_sample_ = true;
-        // The PSI rule with hysteresis (memory_budget.hpp): one hot sample
-        // moves nothing; two in a row do, and the bound then walks down by
-        // halves -- 32 GiB does not go to 256 MiB in one step, which would
-        // land the whole backlog on the flush thread at once. A cool sample
-        // resets the count and the static rule takes over again. The static
-        // rule is derived with the sample's PSI zeroed: auto_mem_budget
-        // floors on a hot sample by itself, and calling it with the raw
-        // sample here would floor the bound on the FIRST hot sample -- the
-        // hysteresis dead on arrival (seen in the smoke: the startup banner
-        // printed the 0.2 GiB floor on a machine that only had a transient
-        // PSI spike, and the bound fired a full-drain wait in the first 300
-        // blocks).
+        // The PSI rule with hysteresis (memory_budget.hpp): one hot sample moves nothing, two in a row do and the bound walks down by halves (32 GiB
+        // does not go to 256 MiB in one step). A cool sample resets the count. The static rule is derived with the sample's PSI zeroed: auto_mem_budget
+        // floors on a hot sample by itself, which would kill the hysteresis (a transient PSI spike printed the floor in the banner and fired a full-drain
+        // wait in the first 300 blocks).
         if (s.psi_some10 >= kAutoMemPressure) {
             if (psi_strikes_ < kAutoMemPressureSamples) ++psi_strikes_;
         } else {

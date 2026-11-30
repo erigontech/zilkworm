@@ -3,19 +3,12 @@
 //
 // Preimages in keccak order, straight from the stub rows of a trie.
 //
-// A stub leaf row (leaf_stub.hpp) holds `fp ‖ 0x01 ‖ address` or
-// `fp ‖ 0x02 ‖ slot`: the key's preimage is the row. An in-order walk of the
-// path-keyed trie visits leaves in keccak order (checkpoint.hpp), so paging
-// "the preimages from hash h" is the same descent read_range makes -- minus
-// the proof, the leaf RLP and the flat-row read behind each stub. That is
-// what makes this the keccak-ordered cursor the HTTP route lacked (impl/19
-// §19.4): one row read per node visited, one keccak per record, nothing
-// synthesized into the transaction's scratch.
+// A stub leaf row (leaf_stub.hpp) holds `fp | 0x01 | address` or `fp | 0x02 | slot`: the key's preimage is the row. An in-order walk of
+// the path-keyed trie visits leaves in keccak order (checkpoint.hpp), so paging "the preimages from hash h" is read_range's descent minus the
+// proof, the leaf RLP and the flat-row read behind each stub: one row read per node, one keccak per record, nothing synthesized.
 //
-// A leaf without a stub -- embedded in its parent (no row of its own) or
-// written in full for want of a preimage -- has no preimage here. Such a leaf
-// is counted and its key reported, not silently passed over, so a client can
-// tell a page of a store with full leaves from the whole truth.
+// A leaf without a stub (embedded in its parent, or written in full for want of a preimage) has no preimage here; it is counted and its key
+// reported, so a client can tell a page of a store with full leaves from the whole truth.
 
 #pragma once
 
@@ -56,15 +49,9 @@ struct PreimagePage {
     std::string stopped_at;
 };
 
-//! Walk one trie from the first leaf with key >= `from`, visiting at most
-//! `limit` leaves. `owner` zero is the account trie; otherwise keccak(address)
-//! of a contract. A trie with no root row is an empty, complete page, as it
-//! is for read_range: the storage of a contract without any, or an owner the
-//! store never wrote.
-//!
-//! Per node visited: one get_node_row_raw (a B-tree point read), a fingerprint
-//! compare against the reference the parent holds, and for a stub one keccak
-//! of its payload. Nothing is synthesized, so no scratch is used.
+//! Walks one trie from the first leaf with key >= `from`, visiting at most `limit` leaves. `owner` zero is the account trie, otherwise
+//! keccak(address). A trie with no root row is an empty, complete page, as for read_range. Per node: one get_node_row_raw, a fingerprint compare
+//! against the parent's reference, and for a stub one keccak of its payload.
 Result<PreimagePage> walk_preimages(const HostDb&, const HostDb::Txn&, const evmc::bytes32& owner,
                                     const evmc::bytes32& from, size_t limit);
 

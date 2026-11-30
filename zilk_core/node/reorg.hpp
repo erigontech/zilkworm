@@ -3,13 +3,8 @@
 //
 // Following the consensus client onto a different branch.
 //
-// engine_forkchoiceUpdated only *reported* until now -- it compared the CL's
-// head to ours and answered VALID or SYNCING without ever acting. So when the
-// chain reorged, the node stayed on the abandoned branch permanently: on hoodi
-// it sat on a block Erigon had never heard of, and no amount of catching up
-// could help, because there was nothing to catch up to. The storage layer could
-// already do this (unwind_to plus the node undo journal, proven by rolling a
-// mainnet database back to an exact state root); the API simply never called it.
+// engine_forkchoiceUpdated compares the CL's head to ours and, when the chain reorged, the node must follow it onto the new branch (unwind_to
+// plus the node undo journal) instead of staying on the abandoned one.
 
 #pragma once
 
@@ -53,16 +48,9 @@ struct ReorgPlan {
     bool is_extension{false};
 };
 
-//! Walk back from `target` until reaching a block this database has canonical at
-//! the same height.
-//!
-//! Bounded by `max_depth`: a divergence deeper than the retention window cannot
-//! be undone, and discovering that early is better than unwinding most of the
-//! way and failing.
-//! `max_unwind` bounds how far back we are willing to roll OUR chain, which is
-//! the retention window. It deliberately does not bound how far the search may
-//! look: those are different distances, and conflating them refuses reorgs that
-//! are one block deep simply because the peer is far ahead.
+//! Walks back from `target` until reaching a block this database has canonical at the same height. `max_depth` bounds the search (a
+//! divergence deeper than the retention window cannot be undone: better to find out early); `max_unwind` bounds how far back OUR chain may be
+//! rolled (the retention window). They differ on purpose: conflating them refuses one-block reorgs just because the peer is far ahead.
 Result<ReorgPlan> plan_reorg(const HostDb&, const HostDb::Txn&, HeaderSource&,
                              const evmc::bytes32& target, uint64_t max_unwind);
 

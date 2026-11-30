@@ -74,15 +74,9 @@ bool batch_trace() {
     return on;
 }
 
-//! Hand the allocator's retained pages back to the kernel. The maps' memory
-//! was freed, but glibc keeps it: RssAnon does not fall on its own -- the bench
-//! runs' rss logs (catchup/runs/*.rss.log) stay flat at ~10.4 GB through every
-//! drain and reclaim -- and the memory budget SUBTRACTS RssAnon, so without
-//! this the bound ratchets down across drain cycles and pins at the floor long
-//! after the overlay is gone. Runs on the husk thread, after the maps' memory
-//! actually went back to the allocator (the engine thread cannot trim what is
-//! still being freed). glibc only; other allocators return the pages
-//! themselves, and a budget wobbling inside its hysteresis is harmless there.
+//! Hands the allocator's retained pages back to the kernel: glibc keeps the maps' freed memory, RssAnon does not fall, and the memory
+//! budget SUBTRACTS RssAnon, so without this the bound ratchets down across drain cycles and pins at the floor. Runs on the husk thread after
+//! the maps' memory went back to the allocator. glibc only.
 void trim_free_pages() noexcept {
 #if defined(__GLIBC__)
     (void)malloc_trim(0);
@@ -166,15 +160,9 @@ void CatchupBatch::append(BlockWriteSet&& ws, bool witness_staged) {
     const size_t add = ws_cost(ws);
     apply_(ws);  // the maps hold what the next block reads, whatever happens below
     if (never_commit()) {
-        // Nothing is ever flushed: the write set has no future beyond the rows
-        // the maps already copied out of it (the undo rides nowhere, the body
-        // and the witness are not served from here). Drop it now, on the
-        // engine thread, so the overlay's memory is the maps' alone and the
-        // bound (over_mem_bound) is a real one. What the per-block commit
-        // would have done when the block landed, the append does here: the
-        // after-commit hooks (the diff saver's notify, the txpool's sweep) and
-        // the last-commit stamp the pool's prewarm window opens on -- the
-        // no-commit rig's timing path is the committing one's.
+        // Nothing is ever flushed: the write set has no future beyond the rows the maps already copied out of it, so it is dropped now on the
+        // engine thread (the overlay's memory is the maps' alone, so over_mem_bound is real). What the per-block commit does when a block lands, the
+        // append does here: the after-commit hooks and the last-commit stamp the pool's prewarm window opens on.
         {
             std::lock_guard lk{mu_};
             bytes_ += add;
@@ -857,16 +845,10 @@ void CatchupBatch::witness_run_() {
             if (!witness_q_.empty() && witness_q_.front() == n) witness_q_.pop_front();
         }
     }
-    // Stopping. The flush thread is joined by stop() before this pass may run
-    // (flush_stopped_), so committed_to_ is final here: a chunk that was in
-    // flight either committed (its blocks are the database's) or is back in
-    // pending_ (fail_), and the chunk in flight at stop is NOT landed until
-    // its transaction commits -- which is exactly the stretch where the
-    // queue's front sits outside pending_. What the flush committed is
-    // persisted (its witness belongs in the log); everything above it is
-    // staged-only and goes with the batch: abandon() (or the destructor's
-    // drop, which is the crash contract) leaves it for the re-execution's
-    // re-staging.
+    // Stopping. The flush thread is joined by stop() before this pass (flush_stopped_), so committed_to_ is final: a chunk in flight either
+    // committed or is back in pending_ (fail_), and one in flight at stop is NOT landed until its transaction commits. What the flush committed
+    // is persisted; everything above it is staged-only and goes with the batch (abandon() or the destructor's drop, the crash contract), left
+    // for the re-execution's re-staging.
     std::unique_lock lk{mu_};
     cv_.wait(lk, [&] { return flush_stopped_.load(std::memory_order_relaxed); });
     while (!witness_q_.empty() && witness_q_.front() <= committed_to_) {

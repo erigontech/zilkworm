@@ -25,21 +25,10 @@ class CollectingNodeSink final : public ::zilkworm::NodeSink {
   public:
     void put(const evmc::bytes32& owner, std::span<const uint8_t> path,
              const evmc::bytes32& hash, ByteView rlp) override {
-        // Dedup by POSITION, not by hash.
-        //
-        // Hash dedup is right for a hash-keyed store, where one row serves every
-        // position that references it. It is wrong for a path-keyed one, where a
-        // position IS the key: two contracts with the same storage layout -- the
-        // same token, the same proxy, anything deployed twice -- emit the same
-        // node under two owners, and dropping the second leaves that position
-        // with no row at all. On hoodi that showed up as 271 wrong positions in
-        // one storage trie against none in 61.7M account-trie positions, every
-        // missing node still present in the hash-keyed table. Nothing was lost;
-        // position was. See impl unit 17 §17.9.
-        //
-        // This is the cost the old comment here predicted: the cross-account
-        // subtree sharing hash-keying gets for free, path-keying has to pay for
-        // in rows.
+        // Dedup by POSITION, not by hash: hash dedup suits a hash-keyed store, but in a path-keyed one a position IS the key, and two contracts
+        // with the same storage layout (the same token or proxy) emit the same node under two owners; dropping the second leaves that position with no
+        // row (271 wrong positions in one hoodi storage trie, every node still in the hash-keyed table). This is the cross-account subtree sharing
+        // that hash-keying gets free and path-keying pays for in rows. See impl unit 17 §17.9.
         uint8_t kbuf[kMemKeyMax];
         const size_t klen = encode_mem_key(owner, path, kbuf);
         std::string key{reinterpret_cast<const char*>(kbuf), klen};
@@ -72,15 +61,10 @@ class CollectingNodeSink final : public ::zilkworm::NodeSink {
     //! off the thread that joins.
     void seal() override { FlatHashMap<std::string, size_t>{}.swap(pos_index_); }
 
-    //! Appends what the fork collected, in its order. The fork's positions are NOT
-    //! entered in this sink's index: a position is (owner, path), and the folds that
-    //! fork are the storage tries of distinct accounts -- distinct owners, none of them
-    //! the account trie's zero owner -- so nothing put to this sink before or after
-    //! (until reset()) can name the same position, and indexing them here would cost
-    //! one string and one map node each on the one thread that has to wait for it.
-    //! Were a position ever to repeat, the two rows would both reach the write set
-    //! (and distinct_positions() would count both), and the later one would win when
-    //! commit_block's stable sort writes them -- the outcome put()'s overwrite gives.
+    //! Appends what the fork collected, in its order. The fork's positions are NOT entered in this sink's index: the folds that fork are storage
+    //! tries of distinct accounts (distinct, non-zero owners), so no other put to this sink can name the same position, and indexing them would
+    //! cost a string and a map node each on the thread that waits. Were a position to repeat, both rows would reach the write set and the later
+    //! would win in commit_block's stable sort, as put()'s overwrite gives.
     void join(::zilkworm::NodeSink& part) override {
         auto& p = static_cast<CollectingNodeSink&>(part);  // fork() made it
         puts_.insert(puts_.end(), std::make_move_iterator(p.puts_.begin()), std::make_move_iterator(p.puts_.end()));
