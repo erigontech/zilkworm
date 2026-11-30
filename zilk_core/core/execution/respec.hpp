@@ -1106,6 +1106,7 @@ class RespecRun {
             if (p.conflict) {
                 predicted_.fetch_add(1, std::memory_order_relaxed);
                 if (p.unmodelled) unmodelled_.fetch_add(1, std::memory_order_relaxed);
+                else if (block_.transactions[cursor_].gas_limit > kMaxJobGas) gas_out_.fetch_add(1, std::memory_order_relaxed);
                 if (p.uncertain) uncertain_.fetch_add(1, std::memory_order_relaxed);
                 table_.predict(cursor_, queue);
             }
@@ -1147,6 +1148,7 @@ class RespecRun {
         if (p.conflict) {
             predicted_.fetch_add(1, std::memory_order_relaxed);
             if (p.unmodelled) unmodelled_.fetch_add(1, std::memory_order_relaxed);
+            else if (txn.gas_limit > kMaxJobGas) gas_out_.fetch_add(1, std::memory_order_relaxed);
             table_.predict(tx, queue);
         }
         if (round3_) map3_.add_lk(tx, cap, p.conflict);  // the same base and the same marking, for the third round
@@ -1288,6 +1290,8 @@ class RespecRun {
     uint32_t queued() const noexcept { return static_cast<uint32_t>(jobs_end_.load(std::memory_order_acquire)); }
     uint32_t unmodelled() const noexcept { return unmodelled_.load(std::memory_order_relaxed); }
     uint32_t uncertain() const noexcept { return uncertain_.load(std::memory_order_relaxed); }
+    //! Predicted conflicts, not unmodelled, that the gas rule kept out of the queue (the plan's and the late sweep's).
+    uint32_t gas_out() const noexcept { return gas_out_.load(std::memory_order_relaxed); }
     uint32_t run() const noexcept { return run_.load(std::memory_order_relaxed); }          //!< captures published
     uint32_t invalid() const noexcept { return invalid_.load(std::memory_order_relaxed); }  //!< the state did not admit them
     uint32_t late() const noexcept { return late_.load(std::memory_order_relaxed); }        //!< the serial pass was past them
@@ -1514,7 +1518,7 @@ class RespecRun {
     std::atomic<uint32_t> r3_run_{0}, r3_invalid_{0}, r3_late_{0}, r3_left_{0}, r3_gated_{0};
     std::atomic<uint32_t> r3_predicted_{0}, r3_clean_{0}, r3_queued_{0};
     std::atomic<uint32_t> r2_started_{0}, r2_done_{0};  //!< the second round's threads, for pick3's wait
-    std::atomic<uint32_t> predicted_{0}, unmodelled_{0}, uncertain_{0};  //!< the plan's and the late sweep's
+    std::atomic<uint32_t> predicted_{0}, unmodelled_{0}, uncertain_{0}, gas_out_{0};  //!< the plan's and the late sweep's
     uint32_t plan_predicted_{0};     //!< what the plan's sweep had predicted (the late sweep's own is the difference)
     uint32_t plan_queued_{0};        //!< ...and queued
     uint64_t map_ns_{0};
