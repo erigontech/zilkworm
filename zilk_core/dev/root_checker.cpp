@@ -717,9 +717,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
 #endif
 
 #ifdef HOST_EXEC  // the node's per-phase timings; the guest has neither the fields nor a clock to spare
-    out.storage_ms = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - t_check0).count());
     const auto t_acc0 = std::chrono::steady_clock::now();
+    out.storage_ms = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(t_acc0 - t_check0).count());
+    out.storage_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_acc0 - t_check0).count());
 #endif
     // acc_updates already sorted: merge of two sorted hash sequences.
     auto prev_root = direct_state.read_header(header.number - 1, header.parent_hash)->state_root;
@@ -749,8 +749,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         out.path_walk_bad += on_workers.path_walk_bad;
         out.path_consumed_drift += on_workers.path_consumed_drift;
     }
-    out.account_ms = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - t_acc0).count());
+    const auto t_acc1 = std::chrono::steady_clock::now();
+    out.account_ms = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(t_acc1 - t_acc0).count());
+    out.account_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_acc1 - t_acc0).count());
 #else
     auto new_root = acc_trie.calc_root_from_updates({acc_updates.data(), acc_updates.size()});
 #endif

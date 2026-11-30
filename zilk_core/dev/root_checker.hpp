@@ -67,6 +67,9 @@ struct RootCheckResult {
     //! Wall time of the storage-trie folds and of the account-trie fold.
     uint32_t storage_ms{0};
     uint32_t account_ms{0};
+    //! The same two spans in microseconds (the ms pair is whole milliseconds, too coarse for a 4 ms stage).
+    uint32_t storage_us{0};
+    uint32_t account_us{0};
     //! The walk itself was wrong. Must be zero -- unit 17 keys the store off it.
     uint64_t path_walk_bad{0};
     //! GridLine::consumed contradicted its own parent. A pre-existing fold
