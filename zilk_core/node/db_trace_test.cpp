@@ -14,12 +14,15 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <filesystem>
 #include <iterator>
+#include <set>
 #include <string>
 #include <thread>
 
@@ -485,6 +488,14 @@ TEST_CASE("db_trace: a traced block's frame carries the VALID line's gas and txs
     CHECK(b.number == with_txs[0].header.number);
     CHECK(b.gas == gas_used);  // gas USED: it was the header's gas_limit (30 M) before
     CHECK(b.txs == 3);         // the payload's count: it was 0 while the pass was decoding
+    // The roles are in the trace: this block's reads came from threads that named their role, none of them
+    // 'other' unless it is a thread no stage names, and every one a role the format defines.
+    std::set<uint8_t> roles;
+    for (const auto& st : b.streams) {
+        for (const auto& e : st.events) roles.insert(e.role);
+    }
+    CHECK_FALSE(roles.empty());
+    CHECK(*roles.rbegin() <= kRoleRpc);
     CHECK(r.frame_count() == 1);
 }
 
@@ -654,4 +665,45 @@ TEST_CASE("db_trace: recording threads and the drain share no unsynchronized sta
     while (r.next(b, why)) ++frames;
     CHECK(why.empty());
     CHECK(frames == 200);
+}
+
+//! The §3.2 header fields the node can read for itself: they are in the header json, as valid JSON, so a
+//! capture says which build, which pages and which cache state it started from, and what each role number is.
+TEST_CASE("db_trace: the header json carries the build, page sizes, role names and the store's resident pages",
+          "[dbtrace]") {
+    Scratch s;
+    {
+        std::FILE* f = std::fopen((s.dir / "store.dat").c_str(), "wb");
+        REQUIRE(f != nullptr);
+        const std::vector<char> page(4096 * 3, 'x');
+        REQUIRE(std::fwrite(page.data(), 1, page.size(), f) == page.size());
+        std::fclose(f);
+    }
+    const std::string ctx = host_context_json({s.dir.string(), ""}, 4096);
+    const auto j = nlohmann::json::parse("{" + ctx + "}");  // throws if not valid JSON
+    CHECK(j.at("node_sha8").is_string());
+    CHECK(j.at("exe_fnv64").get<std::string>().size() == 16);
+    CHECK(j.at("os_page_bytes").get<uint64_t>() >= 4096);
+    CHECK(j.at("store_page_bytes").get<uint64_t>() == 4096);
+    const auto& names = j.at("role_names");
+    REQUIRE(names.size() == kRoleRpc + 1u);  // one name per role number, 0..14
+    CHECK(names[kRoleOther] == "other");
+    CHECK(names[kRoleRespecWorker] == "respec-worker");
+    CHECK(names[kRoleWarmQueue] == "warm-queue");
+    CHECK(names[kRoleLateWork] == "late-work");
+    CHECK(names[kRoleRpc] == "rpc-diff-export");
+    REQUIRE(j.at("fincore").is_array());
+    bool found = false;
+    for (const auto& f : j.at("fincore")) {
+        if (f.at("file").get<std::string>().find("store.dat") == std::string::npos) continue;
+        found = true;
+        CHECK(f.at("bytes").get<uint64_t>() == 4096u * 3);
+        CHECK(f.at("pages").get<uint64_t>() >= 3);
+        CHECK(f.at("resident_pages").get<uint64_t>() <= f.at("pages").get<uint64_t>());
+    }
+    CHECK(found);
+    CHECK(j.contains("cgroup_memory_max"));
+    // A hostile argv does not break the JSON the writer embeds.
+    const std::string esc = json_escape("a\"b\\c\n");
+    CHECK(nlohmann::json::parse("\"" + esc + "\"").get<std::string>() == "a\"b\\c\n");
 }

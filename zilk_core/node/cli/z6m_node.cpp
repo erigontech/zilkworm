@@ -1639,8 +1639,18 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (i > 1) argv_j += " ";
             argv_j += argv[i];
         }
-        std::string info = "{\"argv\":\"" + argv_j + "\",\"store\":\"" + db_path +
-                           "\",\"level\":\"" + db_trace_level + "\",\"faults\":" +
+        // The store's page size: the bytes-per-page of any table that has pages (table_stats carries both).
+        uint32_t db_page_bytes = 0;
+        if (auto rt = (*db)->begin_read(); rt) {
+            for (const auto& [name, ts] : (*db)->table_stats(*rt)) {
+                if (ts.pages != 0) {
+                    db_page_bytes = static_cast<uint32_t>(ts.bytes / ts.pages);
+                    break;
+                }
+            }
+        }
+        std::string info = "{\"argv\":\"" + dbtrace::json_escape(argv_j) + "\",\"store\":\"" +
+                           dbtrace::json_escape(db_path) + "\",\"level\":\"" + db_trace_level + "\",\"faults\":" +
                            (db_trace_faults ? "1" : "0") +
                            ",\"tx_field\":\"not wired in M1a: every event carries 0xFFFF\"";
         // What the frame's own fields mean, so a reader does not have to guess
@@ -1655,9 +1665,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 "dictionary (65,535 entries) was full and that key is NOT in the block's dictionary; for "
                 "owner_ix 0xFFFF also means the account trie, so there the two cannot be told apart; the close "
                 "line's dict_overflow counts them\"";
-        info += ",\"roles_wired\":[\"engine-serial\",\"engine-other\",\"spec-worker\",\"prefetch\","
-                "\"fold-engine\",\"fold-worker\",\"witness\",\"commit\",\"pool-prewarm\",\"txpool\"]";
-        info += ",\"roles_not_wired\":[\"warm-queue\",\"respec-worker\",\"late-work\",\"rpc-diff-export\"]";
+        info += ",\"roles_wired\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14]";  // every role of §3.2; names in role_names
+        info += "," + dbtrace::host_context_json({db_path, extent_dir}, db_page_bytes);
         info += ",\"not_traced\":[\"NodeCursor scans\",\"for_each_* scans\","
                 "\"the two raw-mdbx calls outside host_db.cpp\"]";
         info += ",\"writeset_note\":\"account rows and storage values are the stored bytes (trimmed);"
