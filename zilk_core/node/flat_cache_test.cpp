@@ -3836,13 +3836,13 @@ TEST_CASE("The VALID line carries the account fold's and the deferred witness's 
     CHECK(p["wit_tail_us"] <= p["wit_assemble"]);
     CHECK(p["acct_fold_mode"] == 1);
     CHECK(p["acct_fold_parts"].get<uint64_t>() >= 1);
-    // The root meter: the four stretches add up to us.root (within 10% or 100 us), and the check's parts sit inside it.
+    // The root meter: the four stretches add up to us.root (within 10% or 30 us), and the check's parts sit inside it.
     {
         const auto root = j["us"]["root"].get<int64_t>();
         const auto sum = p["root_pre_us"].get<int64_t>() + p["root_storage_us"].get<int64_t>() +
                          p["root_acct_us"].get<int64_t>() + p["root_post_us"].get<int64_t>();
         INFO("root " << root << " sum " << sum);
-        CHECK(std::abs(root - sum) <= std::max<int64_t>(100, root / 10));
+        CHECK(std::abs(root - sum) <= std::max<int64_t>(30, root / 10));
         CHECK(p["root_storage_us"].get<int64_t>() > 0);
         CHECK(p["root_acct_us"].get<int64_t>() > 0);
         CHECK(p["root_fold_run_us"].get<int64_t>() <= p["root_storage_us"].get<int64_t>());
