@@ -588,7 +588,7 @@ ProbeJournal::Acc& DirectState::peek_account_ref(const evmc::address& addr) noex
         // The database answers, into the journal: no db_probed_ mark, no
         // db_resident_, no created record, no recorder note. A read of this
         // account the real execution makes still goes through
-        // materialize_absent_account_, which records it as it always did.
+        // materialize_absent_account_, which records it.
         if (db_->get_account(addr, acc.rec)) {
             acc.exists = true;
             // A record the block has not touched: has_storage is its storage root's answer (zilkworm #53,

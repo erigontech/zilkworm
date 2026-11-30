@@ -69,7 +69,7 @@ nlohmann::json ChainConfig::to_json() const noexcept {
     member_to_json(ret, "grayGlacierBlock", gray_glacier_block);
 
     if (terminal_total_difficulty) {
-        // TODO(yperbasis): geth probably treats terminalTotalDifficulty as a JSON number
+        // geth probably treats terminalTotalDifficulty as a JSON number
         ret[kTerminalTotalDifficulty] = to_string(*terminal_total_difficulty);
     }
 
@@ -207,7 +207,7 @@ evmc_revision ChainConfig::revision(uint64_t block_num, uint64_t block_time) con
 }
 
 BlobParams ChainConfig::blob_params(uint64_t block_time) const noexcept {
-    // TODO(chfast): duplicate of evmone::test::get_blob_params in test/utils/blob_schedule.cpp.
+    // Duplicate of evmone::test::get_blob_params in test/utils/blob_schedule.cpp.
     if (amsterdam_time && block_time >= amsterdam_time) {
         return {14, 21, 11684671};
     }

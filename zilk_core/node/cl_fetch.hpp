@@ -78,9 +78,7 @@ class BeaconSource {
         bool on_envelope{false};   //!< the last request was that block's payload envelope
     };
 
-    //! The last answer, as described above. A source that does not read beacon
-    //! blocks (a blinded-block source, a test's stand-in) says nothing, and the
-    //! caller describes it as it always did.
+    //! The last answer, as described above; a source that does not read beacon blocks (a blinded-block source, a test's stand-in) says nothing.
     virtual LastAnswer last_answer() const { return {}; }
 
     //! Root of the parent of the beacon block with this root, nothing else: what it takes to step OVER a Gloas+ block whose payload the

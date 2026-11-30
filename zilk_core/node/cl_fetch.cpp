@@ -407,9 +407,7 @@ Result<std::optional<uint64_t>> BeaconSource::slot_for_block(uint64_t number) {
         if (found->slot < n - number) return std::unexpected(Error::kUpstream);
         hi = found->slot - (n - number);
     }
-    // Out of probes. NOT the same as "at or ahead of the head", which is what
-    // this used to return -- the caller reads that as "nothing to do" and sleeps
-    // in a loop forever. Say we failed instead.
+    // Out of probes. NOT "at or ahead of the head": the caller would read that as "nothing to do" and sleep in a loop forever.
     return std::unexpected(Error::kUpstream);
 }
 

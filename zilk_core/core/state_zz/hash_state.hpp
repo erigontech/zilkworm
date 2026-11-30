@@ -436,7 +436,7 @@ class HashState : public BlockState {
     // Leaf changes must set modified (gather skip).
     FlatHashMap<evmc::address, Account> created_accounts_;                                  // every loaded account, read or written
     FlatHashMap<evmc::address, FlatHashMap<evmc::bytes32, evmc::bytes32>> overflow_slots_;  // every storage write (zeros RETAINED — divergence a)
-    FlatHashMap<uint64_t, CreatedCodeEntry> created_code_;                                  // in-block created code (fills the old TODO)
+    FlatHashMap<uint64_t, CreatedCodeEntry> created_code_;                                  // in-block created code
     FlatHashMap<evmc::bytes32, std::vector<uint8_t>> created_code_collisions_;              // key8-collision spill
     FlatHashSet<evmc::address> touched_;                                                    // EIP-158 touch set
     // DIVERGENCE (b): per-account storage-wiped marker replacing DirectState's in-place

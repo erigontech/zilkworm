@@ -198,7 +198,7 @@ void GridMPT<DeletionEnabled, StateT>::delete_leaf(unsigned depth) {
 
         // Compact easily if it's in the middle and shares parent with the last one
         if (depth != grid_.size() - 1 && grid_.back().parent_depth == grid_line.parent_depth) {
-            grid_line = grid_.back();  // TODO: Use smaller copy for leaf
+            grid_line = grid_.back();
             parent.child_depth[grid_line.parent_slot] = depth;
             depth = grid_.size() - 1;
         }
@@ -281,7 +281,6 @@ inline void GridMPT<DeletionEnabled, StateT>::fold_line(unsigned depth) {
             unsigned non_empty_nib = grid_line.branch.first_set_bit();
             depth_ = depth;
             ExtensionNode ext{nibbles64{1, {static_cast<uint8_t>(non_empty_nib)}}};
-            // TODO optimize by checking it's a branch or not
             if (unfold_slot(non_empty_nib) != UnfoldResult::kSuccess) {  // Needed because if it's a leaf this will get extended.
                 failed_ = true;
                 sys_println("Error: fold_line unexpected error unfolding non_emtpy_nib");

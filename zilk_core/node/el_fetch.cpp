@@ -168,9 +168,7 @@ Result<ImportStats> import_witness(HostDb& db, const ExecutionWitness& w,
     auto txn = db.begin_write();
     if (!txn) return std::unexpected(txn.error());
 
-    // Only when the database still keeps a hash-keyed table. The comment below
-    // used to call these "the migration fallback"; with unit 17 §17.12 the
-    // migration is done, and seeding one here would quietly undo it.
+    // Only when the database still keeps a hash-keyed table: seeding one here would undo the move to path-keyed rows.
     if (db.options().write_hash_nodes) {
         for (const auto& [h, rlp] : nodes) {
             if (auto r = db.put_node(*txn, h, rlp); !r) return std::unexpected(r.error());

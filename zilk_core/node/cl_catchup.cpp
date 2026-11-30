@@ -227,9 +227,8 @@ ClCatchup::Step ClCatchup::advance(const BlockPipeline::HeadInfo& h, ClPayload c
     const auto rev = engine_.pipe().config().chain->revision(cp.number, blk_timestamp(cp));
     auto blk = payload_to_block(cp.engine_json, cp.parent_beacon_block_root, cp.requests_hash, claimed,
                                 nullptr, nullptr, &hash_ok, nullptr, payload_version_for(rev));
-    // The verdict rides hash_ok since payload_to_block grew it: a payload whose
-    // blockHash does not commit to its contents is the same rejection it used to
-    // return, and the catch-up must not execute a block the CL misnamed.
+    // hash_ok carries the verdict: a payload whose blockHash does not commit to its contents is rejected, and the catch-up must not
+    // execute a block the CL misnamed.
     if (!blk || !hash_ok) {
         slot_ = 0;
         pending_.clear();
