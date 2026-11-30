@@ -2618,6 +2618,7 @@ struct ExtRootStore {
         const auto out = rig.run(make_tx_block(parent, {{0, 1000, a, 1'000'000'000}, {1, 1001, b, 1'000'000'000}}, {},
                                                probe.state_root));
         REQUIRE(out.status == Status::kValid);
+        REQUIRE(rig.pipe->sync().has_value());  // the commit is async: the rows are in the store before they are read or spoiled
         auto rt = rig.db->begin_read();
         REQUIRE(rt.has_value());
         const auto row = rig.db->get_node_at(*rt, evmc::bytes32{}, {child_path.data(), child_path.size()});
