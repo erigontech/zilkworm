@@ -1446,6 +1446,7 @@ struct GenOptions {
     uint64_t timestamp{kOsaka};
     bool soup{false};              // random programs instead of structured contracts
     bool system_contracts{true};   // EIP-4788 and EIP-2935 contracts in the state, and a contract that reads their slots
+    bool heavy_gas{false};         // some transactions declare more than RespecRun::kMaxJobGas (3 M) and use a fraction of it
 };
 
 //! One block of the campaign: a parent state of senders, EOAs, contracts and delegated EOAs, and
@@ -1521,6 +1522,7 @@ Scenario random_block(uint64_t seed, uint64_t iteration, const GenOptions& opt) 
         c.from = kSenders[si];
         c.priority_fee = g.p(0.15) ? uint64_t{0} : 1'000'000'000 + g.r(2) * 1'000'000'000;
         c.gas_limit = 1'000'000 + 500'000 * g.r(3);
+        if (opt.heavy_gas && g.p(0.4)) c.gas_limit = 3'500'000 + 500'000 * g.r(3);
         if (g.p(0.07)) {
             c.data = initcode_kind(g.r(kInitKinds));
         } else {
@@ -3685,6 +3687,7 @@ struct RespecReport {
     //! The grace and the late sweep over the withheld-capture passes (grace_late): what the sweep kept going
     //! predicted and queued after the plan, and the queued jobs a thread took within the grace.
     uint64_t late_txs{0}, late_queued{0}, grace_claimed{0};
+    uint64_t gas_in{0};  //!< jobs admitted only by --respec-job-gas used, over all the passes
     std::vector<std::string> failures;
 };
 
@@ -3694,7 +3697,7 @@ struct RespecReport {
 //! second round's failures run against the twice-updated overlay, tried by the serial pass exactly where the second failed,
 //! applied in the apply pass and only compared in the shadow one.
 RespecReport run_respec_campaign(uint64_t seed, uint64_t first, uint64_t count, const GenOptions& options,
-                                 bool per_field = false, bool grace_late = false) {
+                                 bool per_field = false, bool grace_late = false, bool job_gas_used = false) {
     std::vector<Pass> passes;
     size_t hold_at = 0;  // where the withheld-capture passes begin, for the report
     passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 3});
@@ -3736,6 +3739,9 @@ RespecReport run_respec_campaign(uint64_t seed, uint64_t first, uint64_t count, 
     if (per_field) {
         for (auto& p : passes) p.per_field = true;
     }
+    if (job_gas_used) {
+        for (auto& p : passes) p.job_gas_used = true;
+    }
     RespecReport rep;
     for (uint64_t it = first; it < first + count; ++it) {
         const Scenario sc = random_block(seed, it, options);
@@ -3758,6 +3764,7 @@ RespecReport run_respec_campaign(uint64_t seed, uint64_t first, uint64_t count, 
         rep.missed += first_pass.stats.r2_missed;
         rep.false_pred += first_pass.stats.r2_false;
         rep.shadow_held += v[1].stats.r2_held;
+        for (const auto& x : v) rep.gas_in += x.respec.gas_in;
         for (const size_t p : {size_t{4}, size_t{5}, size_t{6}, size_t{7}, size_t{8}}) {
             const auto& x = v[p];
             rep.r3_predicted += x.respec.r3_predicted;
@@ -3804,6 +3811,7 @@ TEST_CASE("Respec: random blocks give the plain run's result, state and witness 
         GenOptions options;
         bool per_field{false};
         bool grace_late{false};
+        bool job_gas_used{false};
     };
     const C campaigns[] = {
         {"structured contracts", 41, 800, {}},
@@ -3813,12 +3821,14 @@ TEST_CASE("Respec: random blocks give the plain run's result, state and witness 
         {"per-field", 45, 300, {}, true},
         {"grace and late sweep", 46, 300, {}, false, true},
         {"per-field, grace and late sweep", 47, 300, {}, true, true},
+        {"declared gas over 3 M, admitted on the gas used", 48, 300, {.heavy_gas = true}, false, false, true},
+        {"declared gas over 3 M, admitted on the gas used, with grace and late sweep", 49, 300, {.heavy_gas = true}, true, true, true},
     };
     for (auto c : campaigns) {
         uint64_t first = 0;
         if (!silkworm::test::soak_entry(c.seed, first, c.count)) continue;
         DYNAMIC_SECTION(c.name << " (seed " << c.seed << ")") {
-        const RespecReport rep = run_respec_campaign(c.seed, first, c.count, c.options, c.per_field, c.grace_late);
+        const RespecReport rep = run_respec_campaign(c.seed, first, c.count, c.options, c.per_field, c.grace_late, c.job_gas_used);
             if (std::getenv("RESPEC_REPORT") != nullptr) {  // the figures of a campaign, for whoever wants to read them
                 std::fprintf(stderr,
                              "respec campaign %s: %llu blocks (%llu rejected), %llu txs; first-capture conflicts %llu, applied %llu; predicted %llu, queued %llu, run %llu; "
@@ -3871,6 +3881,7 @@ TEST_CASE("Respec: random blocks give the plain run's result, state and witness 
                 CHECK(rep.r3_run <= rep.r3_queued);
                 // A campaign whose late sweep never queued a revisit, or whose grace never let a thread's run be
                 // taken, tests neither flag: the withheld-capture passes must have exercised both.
+                if (c.job_gas_used) CHECK(rep.gas_in > 0);  // the flag admitted transactions the declared limit would have kept out
                 if (c.grace_late) {
                     CHECK(rep.late_txs > 0);
                     CHECK(rep.late_queued > 0);
