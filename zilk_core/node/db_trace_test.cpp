@@ -87,6 +87,11 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     const evmc::address a1 = addr_of(0x11), a2 = addr_of(0x22);
     const evmc::bytes32 slot = hash_of(0x33), owner = hash_of(0x44), code = hash_of(0x55);
 
+    // Whatever role this thread had when the test began is the role it must have again: the test
+    // does not assume the thread's role is 'other', because which test ran before it is up to Catch2's
+    // --order (random by default). A role LEFT BEHIND by another test is caught by that test.
+    const uint8_t role_at_start = role();
+
     REQUIRE(start(s.dir.string(), "{\"test\":\"db_trace\"}", /*full=*/true, /*faults=*/true, 1337, 3, 4));
 
     // The frame's `gas` is the block's gas USED (not a gas limit), and its `txs`
@@ -130,7 +135,7 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
         record(kClsAccount, a3.bytes, 20, nullptr, 0, kFlagFound, 4242, 30);
     }};
     worker.join();
-    CHECK(role() == kRoleOther);  // the engine thread's role was not left behind
+    CHECK(role() == role_at_start);  // the engine thread's role was not left behind
 
     for (uint8_t m = 0; m < kMarkCount; ++m) mark(m);
 
@@ -463,7 +468,11 @@ TEST_CASE("db_trace: a traced block's frame carries the VALID line's gas and txs
 
     Scratch s;
     REQUIRE(start(s.dir.string(), "{\"test\":\"frame fields\"}", /*full=*/true, /*faults=*/false, 1337, 3, 0));
+    const uint8_t role_before = role();
     CHECK(node.np(with_txs[0])["status"] == "VALID");
+    // execute() runs on this thread and moves it through the engine roles: none of them outlives the call.
+    // (It used to leave 'engine-other' behind, so whichever test ran next saw role 2 on the main thread.)
+    CHECK(role() == role_before);
     node.settle();
     stop();
 
@@ -477,4 +486,172 @@ TEST_CASE("db_trace: a traced block's frame carries the VALID line's gas and txs
     CHECK(b.gas == gas_used);  // gas USED: it was the header's gas_limit (30 M) before
     CHECK(b.txs == 3);         // the payload's count: it was 0 while the pass was decoding
     CHECK(r.frame_count() == 1);
+}
+
+//! One frame per block that never landed: a block begun twice for the same number (a retry, or a
+//! same-height reorg's re-execution after a failure) replaces the earlier attempt's open frame, so the
+//! trace holds one frame for the number, not two. A frame open for ANOTHER number is a block whose
+//! commit never ran (the batched catch-up's path) and is written, as documented.
+TEST_CASE("db_trace: a block begun twice has one frame, a block whose commit never ran keeps its own", "[dbtrace]") {
+    Scratch s;
+    const evmc::address a1 = addr_of(0x11);
+    REQUIRE(start(s.dir.string(), "{\"test\":\"same-height reorg\"}", /*full=*/true, /*faults=*/false, 1, 3, 0));
+    begin_block(10, hash_of(0xA0), 21'000);  // attempt A at height 10: never reaches its commit
+    record(kClsAccount, a1.bytes, 20, nullptr, 0, kFlagFound, 100, 44);
+    record(kClsAccount, a1.bytes, 20, nullptr, 0, kFlagFound, 100, 44);
+    record(kClsAccount, a1.bytes, 20, nullptr, 0, kFlagFound, 100, 44);
+    begin_block(10, hash_of(0xB0), 22'000);  // attempt B, same height
+    record(kClsAccount, a1.bytes, 20, nullptr, 0, kFlagFound, 100, 44);
+    begin_block(11, hash_of(0xC0), 23'000);  // a different number: block 10's frame is written
+    record(kClsAccount, a1.bytes, 20, nullptr, 0, kFlagFound, 100, 44);
+    flush_block();
+    stop();
+
+    Reader r;
+    std::string why;
+    REQUIRE(r.open(s.trace(), why));
+    std::vector<ReadBlock> frames;
+    ReadBlock b;
+    while (r.next(b, why)) frames.push_back(b);
+    CHECK(why.empty());
+    REQUIRE(frames.size() == 2);  // was 3: 10/A, 10/B, 11
+    CHECK(frames[0].number == 10);
+    CHECK(bytes_eq(frames[0].hash, hash_of(0xB0).bytes));  // the attempt that stood, not the one it replaced
+    CHECK(frames[0].gas == 22'000);
+    size_t n0 = 0;
+    for (const auto& st : frames[0].streams) n0 += st.events.size();
+    CHECK(n0 == 1);  // A's three reads were dropped with A, not carried into B's frame
+    CHECK(frames[1].number == 11);
+}
+
+//! The reader enforces the format version: a file of another version is refused with a reason, not decoded
+//! into plausible nonsense.
+TEST_CASE("db_trace: the reader refuses a file of another format version", "[dbtrace]") {
+    Scratch s;
+    const evmc::address a1 = addr_of(0x11);
+    REQUIRE(start(s.dir.string(), "{\"test\":\"version\"}", /*full=*/true, /*faults=*/false, 1, 3, 0));
+    begin_block(5, hash_of(0x05), 1);
+    record(kClsAccount, a1.bytes, 20, nullptr, 0, kFlagFound, 100, 44);
+    flush_block();
+    stop();
+
+    Reader ok;
+    std::string why;
+    REQUIRE(ok.open(s.trace(), why));  // version 1 reads
+    CHECK(ok.header().version == 1);
+
+    {
+        std::FILE* f = std::fopen(s.trace().c_str(), "r+b");
+        REQUIRE(f != nullptr);
+        REQUIRE(std::fseek(f, 4, SEEK_SET) == 0);  // "Z6T1" then u16 version
+        const uint8_t v2[2]{2, 0};
+        REQUIRE(std::fwrite(v2, 1, 2, f) == 2);
+        std::fclose(f);
+    }
+    Reader bad;
+    why.clear();
+    CHECK_FALSE(bad.open(s.trace(), why));
+    CHECK(why.find("version") != std::string::npos);
+}
+
+//! An extent row this transaction staged itself is answered from the transaction's pending set: the store
+//! never saw the read, so it is not an event (it used to be recorded anyway, as a region read).
+TEST_CASE("db_trace: an extent row answered from the transaction's own pending set is not an event",
+          "[dbtrace][node][extent]") {
+    using namespace zilkworm::host::fork_test;
+    Scratch s;
+    TempDb tmp{"z6t-extent"};
+    const auto edir = s.dir / "ext";
+    HostDb::Options o{};
+    o.map_size = 256ull << 20;
+    o.retention = 8;
+    o.write_hash_nodes = false;
+    o.extent_dir = edir;
+    o.extent_k = 1;  // a row with a path of one nibble or more is in the region
+    auto d = HostDb::open(tmp.path, o);
+    REQUIRE(d.has_value());
+    auto& db = *d;
+
+    const uint8_t p_stored[1]{5}, p_pending[1]{9};
+    const std::vector<uint8_t> rlp{0xC2, 0x81, 0x20};
+    {
+        BlockWriteSet ws{};
+        ws.number = 1;
+        ws.header = base_header();
+        ws.block_hash = ws.header.hash();
+        ws.state_root = ws.header.state_root;
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->put_node_at(*w, evmc::bytes32{}, p_stored, hash_of(0x01), ByteView{rlp.data(), rlp.size()}).has_value());
+        REQUIRE(db->commit_block(*w, ws).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+
+    REQUIRE(start(s.dir.string(), "{\"test\":\"extent pending\"}", /*full=*/true, /*faults=*/false, 1, 3, 1));
+    begin_block(2, hash_of(0x02), 1);
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->put_node_at(*w, evmc::bytes32{}, p_pending, hash_of(0x02), ByteView{rlp.data(), rlp.size()}).has_value());
+        // Staged by this transaction: answered from its own pending set, not the region.
+        CHECK(db->get_node_row_raw(*w, evmc::bytes32{}, p_pending).has_value());
+        // Not staged: the region is read.
+        CHECK(db->get_node_row_raw(*w, evmc::bytes32{}, p_stored).has_value());
+        w->abort();
+    }
+    flush_block();
+    stop();
+
+    Reader r;
+    std::string why;
+    REQUIRE(r.open(s.trace(), why));
+    ReadBlock b;
+    REQUIRE(r.next(b, why));
+    std::vector<uint8_t> packed_pending{0x90}, packed_stored{0x50};
+    size_t pending_events = 0, stored_events = 0;
+    for (const auto& st : b.streams) {
+        for (const auto& e : st.events) {
+            if (e.cls != kClsNodeExtent) continue;
+            if (e.packed == packed_pending) ++pending_events;
+            if (e.packed == packed_stored) ++stored_events;
+        }
+    }
+    CHECK(stored_events == 1);   // a read that reached the region is an event
+    CHECK(pending_events == 0);  // was 1: the pending hit was recorded as a region read
+}
+
+//! Recording threads and the commit thread's drain touch the same per-thread buffer: the recorder resets its
+//! fault delta when a new block begins (no lock), the drain reads and clears it under the buffer's mutex.
+//! Plain, that is a data race; TSan reports it on this test. (The values are not asserted -- nothing can force
+//! a major fault here -- the point is that the two threads never touch one plain variable.)
+TEST_CASE("db_trace: recording threads and the drain share no unsynchronized state", "[dbtrace]") {
+    Scratch s;
+    const evmc::address a1 = addr_of(0x11);
+    REQUIRE(start(s.dir.string(), "{\"test\":\"drain race\"}", /*full=*/true, /*faults=*/true, 1, 3, 0));
+    std::atomic<bool> go{true};
+    std::vector<std::thread> recorders;
+    for (int t = 0; t < 2; ++t) {
+        recorders.emplace_back([&] {
+            const RoleScope rs{kRoleSpecWorker};
+            while (go.load(std::memory_order_relaxed)) {
+                Probe p{kClsAccount};
+                p.record(a1.bytes, 20, nullptr, 0, kFlagFound, 44);
+            }
+        });
+    }
+    for (uint64_t n = 1; n <= 200; ++n) {
+        begin_block(n, hash_of(static_cast<uint8_t>(n)), 21'000);
+        flush_block();
+    }
+    go.store(false, std::memory_order_relaxed);
+    for (auto& th : recorders) th.join();
+    stop();
+    Reader r;
+    std::string why;
+    REQUIRE(r.open(s.trace(), why));
+    ReadBlock b;
+    uint64_t frames = 0;
+    while (r.next(b, why)) ++frames;
+    CHECK(why.empty());
+    CHECK(frames == 200);
 }
