@@ -224,22 +224,29 @@ struct Buffer {
     std::vector<uint8_t> arena;
     uint32_t tid{0};
     uint64_t seq{0};
-    uint64_t flt_start{0};   // this thread's majflt at its first event of the block
-    // Written by the owner thread without the mutex, read/reset by the drain: atomic.
+    uint64_t flt_prev{0};    // owner thread only: its majflt at the last event's end (0 = none this block)
+    // Faults added by the owner without the mutex, taken by the drain: atomic, each fault counted once.
     std::atomic<uint64_t> flt_delta{0};
-    std::unordered_set<std::string> seen;  // level `light`: each (thread, key) once per block
+    std::unordered_set<std::string> seen;  // level `light`: each (thread, key) once per drain; under m
+    uint64_t n_events{0};                  // recorded here since start; under m
+    bool retired{false};                   // the owner thread ended; the next drain frees this; under m
 };
 
-thread_local Buffer* t_buf{nullptr};  // leaked on purpose: the registry holds it for the process
+//! The thread's buffer; its thread ending retires the buffer, and the next drain frees it.
+struct BufHolder {
+    Buffer* b{nullptr};
+    ~BufHolder();
+};
+thread_local BufHolder t_hold;
 thread_local uint8_t t_role{kRoleOther};
 thread_local bool t_raw{false};
 thread_local bool t_derived{false};
 
 std::mutex g_mu;               // guards everything below; held only on block edges
-std::vector<Buffer*> g_bufs;   // every thread that ever recorded
+std::vector<Buffer*> g_bufs;   // live threads' buffers plus retired ones not yet drained
 uint32_t g_next_tid{0};
 std::atomic<uint64_t> g_seq{0};
-std::atomic<uint64_t> g_events{0};
+uint64_t g_events_retired{0};  // events recorded in buffers already freed; under g_mu
 // Events that reached a frame; recorded minus framed = dropped tail.
 std::atomic<uint64_t> g_events_framed{0};
 
@@ -311,24 +318,68 @@ void note_error(const char* why) {
 }
 
 Buffer* this_buffer() {
-    if (t_buf == nullptr) {
+    if (t_hold.b == nullptr) {
         auto* b = new Buffer();
         std::lock_guard<std::mutex> g{g_mu};
         b->tid = ++g_next_tid;
         g_bufs.push_back(b);
-        t_buf = b;
+        t_hold.b = b;
     }
-    return t_buf;
+    return t_hold.b;
 }
 
-//! First event of a new block on this thread: reset its key set and faults.
+BufHolder::~BufHolder() {
+    if (b == nullptr) return;
+    {
+        std::lock_guard<std::mutex> bl{b->m};
+        b->retired = true;
+    }
+    b = nullptr;  // a later record on this thread (another TLS destructor) makes a fresh buffer
+}
+
+//! Events recorded since start across live and freed buffers. Caller holds g_mu.
+uint64_t recorded_locked() {
+    uint64_t n = g_events_retired;
+    for (Buffer* b : g_bufs) {
+        std::lock_guard<std::mutex> bl{b->m};
+        n += b->n_events;
+    }
+    return n;
+}
+
+//! Free the retired buffers (their events already taken or dropped). Caller holds g_mu.
+void reap_retired_locked() {
+    size_t keep = 0;
+    for (Buffer* b : g_bufs) {
+        bool dead;
+        {
+            std::lock_guard<std::mutex> bl{b->m};
+            dead = b->retired && b->ev.empty();
+            if (dead) g_events_retired += b->n_events;
+        }
+        if (dead) delete b;
+        else g_bufs[keep++] = b;
+    }
+    g_bufs.resize(keep);
+}
+
+//! The owner's first event of a new block: its fault baseline restarts.
 void rotate(Buffer& b) {
     const uint64_t s = g_seq.load(std::memory_order_relaxed);
     if (b.seq == s) return;
     b.seq = s;
-    b.flt_delta.store(0, std::memory_order_relaxed);
-    b.flt_start = g_faults ? thread_majflt() : 0;
-    if (!g_full) b.seen.clear();
+    b.flt_prev = 0;
+}
+
+//! Adds the faults since the thread's last sample to its buffer; flags a read that took two or more.
+void note_faults(uint64_t flt0, uint8_t& flags) {
+    const uint64_t f1 = thread_majflt();
+    if (f1 - flt0 >= 2) flags |= kFlagMultiFault;
+    Buffer& b = *this_buffer();
+    rotate(b);
+    const uint64_t base = b.flt_prev != 0 ? b.flt_prev : flt0;
+    if (f1 > base) b.flt_delta.fetch_add(f1 - base, std::memory_order_relaxed);
+    b.flt_prev = f1;
 }
 
 void append(uint64_t at_ns, uint8_t cls, const void* k0, size_t n0, const void* k1, size_t n1, uint8_t flags,
@@ -366,7 +417,7 @@ void append(uint64_t at_ns, uint8_t cls, const void* k0, size_t n0, const void* 
         }
     }
     b.ev.push_back(e);
-    g_events.fetch_add(1, std::memory_order_relaxed);
+    ++b.n_events;
 }
 
 // ------------------------------------------------------------------ node kind
@@ -581,9 +632,11 @@ void flush_locked() {
             dr.majflt = b->flt_delta.exchange(0, std::memory_order_relaxed);
             dr.ev.swap(b->ev);
             dr.arena.swap(b->arena);
+            b->seen.clear();
         }
         if (!dr.ev.empty()) drained.push_back(std::move(dr));
     }
+    reap_retired_locked();
 
     // Dictionaries are per block and shared with the write set: encode into scratch first.
     Dicts d;
@@ -648,8 +701,10 @@ void discard_locked() {
         std::lock_guard<std::mutex> bl{b->m};
         b->ev.clear();
         b->arena.clear();
+        b->seen.clear();
         b->flt_delta.store(0, std::memory_order_relaxed);
     }
+    reap_retired_locked();
     g_pending = Pending{};
 }
 
@@ -702,14 +757,17 @@ bool start(const std::string& dir, const std::string& json, bool full, bool faul
         g_extent_k = extent_k;
         g_pending = Pending{};
         g_seq.store(0, std::memory_order_relaxed);
-        g_events.store(0, std::memory_order_relaxed);
+        g_events_retired = 0;
         // A capture starts empty: a previous capture's unframed tail must not land in this one's first frame.
         for (Buffer* b : g_bufs) {
             std::lock_guard<std::mutex> bl{b->m};
             b->ev.clear();
             b->arena.clear();
+            b->seen.clear();
             b->flt_delta.store(0, std::memory_order_relaxed);
+            b->n_events = 0;
         }
+        reap_retired_locked();
     }
     g_on.store(true, std::memory_order_release);
     sys_println(std::string{"{\"db_trace\":\"on\",\"path\":\""} + g_path + "\",\"level\":\"" + (full ? "full" : "light") +
@@ -734,7 +792,7 @@ void stop() noexcept {
     g_pending = Pending{};
     // `events` is what the file holds; unframed records are named beside it.
     const uint64_t framed = g_events_framed.load(std::memory_order_relaxed);
-    const uint64_t recorded = g_events.load(std::memory_order_relaxed);
+    const uint64_t recorded = recorded_locked();
     sys_println(std::string{"{\"db_trace\":\"closed\",\"frames\":"} + std::to_string(frames) +
                 ",\"events\":" + std::to_string(framed) + ",\"events_recorded\":" + std::to_string(recorded) +
                 ",\"events_dropped\":" + std::to_string(recorded >= framed ? recorded - framed : 0) +
@@ -742,11 +800,16 @@ void stop() noexcept {
                 ",\"path\":\"" + g_path + "\"}");
 }
 
+uint64_t now_ns() noexcept { return mono_ns(); }
+
 bool level_full() noexcept { return g_full; }
 bool faults_on() noexcept { return g_faults; }
 
 uint64_t bytes_written() noexcept { return g_file_bytes.load(std::memory_order_relaxed); }
-uint64_t events_recorded() noexcept { return g_events.load(std::memory_order_relaxed); }
+uint64_t events_recorded() noexcept {
+    std::lock_guard<std::mutex> g{g_mu};
+    return recorded_locked();
+}
 
 size_t registered_buffers() noexcept {
     std::lock_guard<std::mutex> g{g_mu};
@@ -757,7 +820,7 @@ uint64_t events_framed() noexcept { return g_events_framed.load(std::memory_orde
 
 namespace detail {
 
-void begin_block(uint64_t number, const evmc::bytes32& hash, uint64_t gas_used) {
+void begin_block(uint64_t number, const evmc::bytes32& hash, uint64_t gas_used, uint64_t t0_ns) {
     if (!g_on.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> g{g_mu};
     // The same number still open: the new attempt replaces it. Another number: its commit never ran, so it is written.
@@ -770,7 +833,7 @@ void begin_block(uint64_t number, const evmc::bytes32& hash, uint64_t gas_used) 
     g_pending.number = number;
     g_pending.hash = hash;
     g_pending.gas = gas_used;  // the header's gas used, the VALID line's `gas`
-    g_pending.t0_ns = mono_ns();
+    g_pending.t0_ns = t0_ns != 0 ? t0_ns : mono_ns();
     g_seq.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -898,13 +961,7 @@ void Probe::record_(const void* k0, size_t n0, const void* k1, size_t n1, uint8_
     const uint64_t now = mono_ns();
     const uint64_t dt = now > t0_ns_ ? now - t0_ns_ : 0;
     uint8_t f = flags;
-    if (g_faults) {
-        const uint64_t f1 = thread_majflt();
-        if (f1 - flt0_ >= 2) f |= kFlagMultiFault;
-        Buffer& b = *this_buffer();
-        rotate(b);
-        if (f1 > b.flt_start) b.flt_delta.store(f1 - b.flt_start, std::memory_order_relaxed);
-    }
+    if (g_faults) note_faults(flt0_, f);
     append(t0_ns_, cls_, k0, n0, k1, n1, f, dt, bytes, nullptr, 0, 0);
     cls_ = 0;
 }
@@ -914,13 +971,7 @@ void Probe::record_node_(const evmc::bytes32& owner, const uint8_t* path, size_t
     const uint64_t now = mono_ns();
     const uint64_t dt = now > t0_ns_ ? now - t0_ns_ : 0;
     uint8_t f = flags | kind_bits(row, row_len);
-    if (g_faults) {
-        const uint64_t f1 = thread_majflt();
-        if (f1 - flt0_ >= 2) f |= kFlagMultiFault;
-        Buffer& b = *this_buffer();
-        rotate(b);
-        if (f1 > b.flt_start) b.flt_delta.store(f1 - b.flt_start, std::memory_order_relaxed);
-    }
+    if (g_faults) note_faults(flt0_, f);
     const size_t pl = plen > 64 ? 64 : plen;
     uint8_t packed[32];
     const size_t pn = pack_path(path, pl, packed);

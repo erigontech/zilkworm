@@ -726,12 +726,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     FaultProbe faults;
     const uint64_t mf_start = faults.sample();
     const uint64_t mf_thread_start = major_faults(false);
-    // Frame opens with the fault probe so t0 matches the VALID window; the hash keccak runs only when armed.
     // set_role_now moves between stages; the scope restores the caller's role on every exit.
     const dbtrace::RoleScope engine_role{dbtrace::kRoleEngineOther};
-    if (dbtrace::enabled()) {
-        dbtrace::begin_block(block.header.number, block.header.hash(), block.header.gas_used);
-    }
+    const uint64_t db_t0 = dbtrace::enabled() ? dbtrace::now_ns() : 0;  // the frame's t0 is this entry
     // --log-detail (§1.7.1): the engine thread's own CPU and the wall, here at execute()'s
     // start; TotalUs's destructor closes the engine class's off-CPU time from them. The
     // only consumer is meas-gated, so off the flag these are two clock reads nobody reads:
@@ -858,6 +855,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // reclaim on the batch one. (This used to read head first and time
     // nothing: the flag-off line's refresh_head slot was ~0 and its commit_wait
     // had absorbed it.)
+    // The previous block's commit (and its frame) has landed: only now does this block's frame open.
+    if (dbtrace::enabled()) dbtrace::begin_block(block.header.number, block.header.hash(), block.header.gas_used, db_t0);
     const auto t_refresh = clock::now();
     if (!batch_this) refresh_head();
     // Between blocks is where the overlay's landed rows may be reclaimed

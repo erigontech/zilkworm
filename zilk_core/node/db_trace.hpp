@@ -123,8 +123,11 @@ uint64_t events_framed() noexcept;
 
 //! ---- block scope -----------------------------------------------------------
 
+//! The tracer's monotonic clock in ns (for `begin_block`'s t0).
+uint64_t now_ns() noexcept;
+
 namespace detail {
-void begin_block(uint64_t number, const evmc::bytes32& hash, uint64_t gas_used);
+void begin_block(uint64_t number, const evmc::bytes32& hash, uint64_t gas_used, uint64_t t0_ns);
 void note_txs(uint32_t txs);
 void mark(uint8_t m);
 void record_writeset(const BlockWriteSet& ws);
@@ -135,10 +138,10 @@ bool raw_swap(bool v) noexcept;
 bool derived_swap(bool v) noexcept;
 }  // namespace detail
 
-//! Opens the frame for `number`; `gas_used` is the header's gas used (the VALID line's `gas`). A frame still open for the
-//! same number is replaced. The tx count arrives later through `note_txs` (--front-overlap decodes beside this call).
-inline void begin_block(uint64_t number, const evmc::bytes32& hash, uint64_t gas_used) {
-    if (enabled()) detail::begin_block(number, hash, gas_used);
+//! Opens the frame for `number` (gas_used = the VALID line's `gas`); call it only once the previous block's commit has landed.
+//! `t0_ns` is `now_ns()` taken at execute()'s entry, 0 = now. A frame still open for the same number is replaced.
+inline void begin_block(uint64_t number, const evmc::bytes32& hash, uint64_t gas_used, uint64_t t0_ns = 0) {
+    if (enabled()) detail::begin_block(number, hash, gas_used, t0_ns);
 }
 
 //! The VALID line's tx count for the open frame.
