@@ -857,10 +857,7 @@ TEST_CASE("reconcile: apply refuses a base with the right number and root but an
     }
 }
 
-// The beacon comparison against a Gloas+ consensus client: a block there has no
-// payload header to be blinded to, its payload rides the execution payload
-// envelope, and the comparison reads that (as ClFetch does). Without it every
-// such slot read as an empty one and the lookup failed on a run of them.
+// A Gloas+ block's payload comes from its envelope; the faulty ones would match if their fault went unchecked.
 TEST_CASE("reconcile: the beacon comparison reads a Gloas+ block's payload from its envelope", "[node][reconcile][http]") {
     Scenario s;
     const Meta src = s.sender_meta();
@@ -872,9 +869,6 @@ TEST_CASE("reconcile: the beacon comparison reads a Gloas+ block's payload from 
     };
     const evmc::bytes32 parent_root = word_of(0x44);
     const evmc::bytes32 block_root = word_of(0x45);
-    // What the CL serves, by case: 0 a good Gloas+ head, 1 the envelope never revealed, 2 an envelope whose payload is not
-    // the one the bid names, 3 an envelope standing on another parent than the block, 4 a Gloas+ body with no bid at all,
-    // 5 an envelope without its execution_requests, 6 a block message with no body.
     enum Mode { kGood, kNeverRevealed, kBidMismatch, kParentMismatch, kNoBid, kNoRequests, kNoBody };
     std::atomic<int> mode{kGood};
     std::atomic<int> envelope_requests{0};
@@ -907,7 +901,7 @@ TEST_CASE("reconcile: the beacon comparison reads a Gloas+ block's payload from 
         if (target == "/eth/v1/beacon/blinded_blocks/head") return GetReply{"application/json", block(m)};
         if (target == "/eth/v1/beacon/execution_payload_envelopes/head") {
             ++envelope_requests;
-            if (m == kNeverRevealed) return std::nullopt;  // the builder never revealed it: 404
+            if (m == kNeverRevealed) return std::nullopt;
             return GetReply{"application/json", envelope(m)};
         }
         return std::nullopt;
@@ -928,8 +922,7 @@ TEST_CASE("reconcile: the beacon comparison reads a Gloas+ block's payload from 
     CHECK((*bl)["slot"] == 4242);
     CHECK(envelope_requests > 0);
 
-    // Every other case is a head the comparison could not read: it says so and does not claim a match. The bad ones would
-    // all MATCH if their fault went unchecked (the payload they carry is the store's), which is what these pin.
+    // Each bad case reads as no match.
     for (const int bad : {kNeverRevealed, kBidMismatch, kParentMismatch, kNoBid, kNoRequests, kNoBody}) {
         CAPTURE(bad);
         mode = bad;

@@ -1769,10 +1769,7 @@ TEST_CASE("ClFetch fetches the body's payload whatever the version label says",
     server.stop();
 }
 
-// The step-over reads a payload-less slot's block once, not twice: the payload
-// request that found it payload-less already carried its parent_root, so the
-// walk's step-over (beacon_parent_root) answers from that and asks no more. What
-// it must not do is answer from a block it did not just read.
+// The step-over of a payload-less slot answers from the block the payload request just read.
 TEST_CASE("ClFetch steps over a payload-less Gloas slot on one block request", "[node][clcatchup][http]") {
     const auto hex32s = [](const evmc::bytes32& h) {
         return "0x" + silkworm::to_hex(silkworm::ByteView{h.bytes, 32});
@@ -1812,7 +1809,7 @@ TEST_CASE("ClFetch steps over a payload-less Gloas slot on one block request", "
     ho.io_timeout_s = 10;
     ClFetch cl{ho};
 
-    // The walk's pair of asks: one block request, one envelope request, and the step-over adds none.
+    // The step-over adds no block request.
     auto payload = cl.payload_by_root(root_a);
     REQUIRE(payload.has_value());
     CHECK_FALSE(payload->has_value());
@@ -1824,14 +1821,14 @@ TEST_CASE("ClFetch steps over a payload-less Gloas slot on one block request", "
     CHECK(**over == parent_a);
     CHECK(block_requests == 1);
 
-    // It was used up: asking again is a request, and the answer is the same.
+    // Used up: the second ask is a request.
     over = cl.beacon_parent_root(root_a);
     REQUIRE(over.has_value());
     REQUIRE(over->has_value());
     CHECK(**over == parent_a);
     CHECK(block_requests == 2);
 
-    // Another root than the one just read is never answered from it.
+    // Another root is never answered from it.
     payload = cl.payload_by_root(root_a);
     REQUIRE(payload.has_value());
     CHECK(block_requests == 3);
@@ -1841,7 +1838,7 @@ TEST_CASE("ClFetch steps over a payload-less Gloas slot on one block request", "
     CHECK(**over == parent_b);
     CHECK(block_requests == 4);
 
-    // A later fetch drops it: root_a's payload was last asked for before root_b's.
+    // A later fetch drops it.
     payload = cl.payload_by_root(root_a);
     REQUIRE(payload.has_value());
     payload = cl.payload_by_root(root_b);
@@ -1853,7 +1850,7 @@ TEST_CASE("ClFetch steps over a payload-less Gloas slot on one block request", "
     CHECK(**over == parent_a);
     CHECK(block_requests == 7);
 
-    // By slot no root is known to keep it for, so nothing is kept.
+    // By slot nothing is kept.
     by_id["100"] = block_of(parent_a);
     payload = cl.payload_at_slot(100);
     REQUIRE(payload.has_value());
@@ -1863,9 +1860,7 @@ TEST_CASE("ClFetch steps over a payload-less Gloas slot on one block request", "
     REQUIRE(over.has_value());
     CHECK(block_requests == 9);
 
-    // A message with a parent_root and no body at all is no slot to step over, answered or not from what was read: the
-    // payload request finds nothing (no payload, and the envelope 404s) and the step-over says nullopt, as it does when
-    // it asks for the block itself.
+    // A message without a body is no slot to step over.
     const evmc::bytes32 root_c = word(0x63);
     by_id[hex32s(root_c)] = json{{"version", "gloas"},
                                  {"data", {{"message", {{"slot", "100"}, {"parent_root", hex32s(word(0x73))}}}}}}
@@ -1876,7 +1871,7 @@ TEST_CASE("ClFetch steps over a payload-less Gloas slot on one block request", "
     over = cl.beacon_parent_root(root_c);
     REQUIRE(over.has_value());
     CHECK_FALSE(over->has_value());
-    CHECK(block_requests == 11);  // the payload ask's block request and the step-over's own: nothing was cached
+    CHECK(block_requests == 11);  // nothing cached
 
     server.stop();
 }

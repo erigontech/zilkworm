@@ -1938,7 +1938,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                          ("d-" + std::to_string(from) + "-" + std::to_string(to))).string();
                     const auto t0 = std::chrono::steady_clock::now();
                     if (!dumper->alive() && !dumper->start()) {
-                        land_pending();  // parked 30 s on the dumper: the batch must not wait it out
+                        land_pending();
                         std::this_thread::sleep_for(std::chrono::seconds(30));
                         continue;
                     }
@@ -1951,7 +1951,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                                      static_cast<unsigned long long>(from),
                                      static_cast<unsigned long long>(to), derr.c_str(),
                                      catchup_dir.c_str());
-                        land_pending();  // parked 30 s on the dump
+                        land_pending();
                         std::this_thread::sleep_for(std::chrono::seconds(30));
                         continue;
                     }
@@ -1998,7 +1998,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 if (!silkworm::rlp::decode(v, blk, silkworm::rlp::Leftover::kProhibit)) {
                     std::fprintf(stderr, "catchup: block %llu did not decode\n",
                                  static_cast<unsigned long long>(next_n));
-                    land_pending();  // parked 5 s on a block we cannot decode
+                    land_pending();
                     std::this_thread::sleep_for(std::chrono::seconds(5));
                     continue;
                 }
@@ -2028,7 +2028,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                                  out.validation_error.c_str(),
                                  out.status == BlockPipeline::Outcome::Status::kInternalError
                                      ? to_string(out.internal) : "");
-                    land_pending();  // parked 10 s: the blocks before this one are still pending
+                    land_pending();
                     std::this_thread::sleep_for(std::chrono::seconds(10));
                     continue;
                 }

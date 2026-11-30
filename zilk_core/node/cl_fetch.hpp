@@ -53,8 +53,7 @@ struct ClPayload {
     uint64_t slot{0};
 };
 
-//! Whether a beacon API version label names a fork whose block body carries its execution payload (or its payload header,
-//! blinded) itself, rather than a bid with the payload in an envelope. A label this does not know is read as Gloas+.
+//! True for a fork whose body carries its payload (or header) itself; an unknown label is Gloas+.
 bool is_pre_gloas_label(const std::string& version);
 
 //! What the catch-up reads from a consensus client, as an interface so that a test can stand in for the CL (ClFetch is
@@ -160,9 +159,7 @@ class ClFetch final : public BeaconSource {
     //! `fetch_envelope` beside the request they make, and read by the caller
     //! only together with `last_status()`, from the same thread that made it.
     LastAnswer last_;
-    //! The block root and the parent_root of the beacon block that the last `fetch` found payload-less on a Gloas+ fork
-    //! (its envelope answered 404), for `beacon_parent_root` to answer from instead of asking for the block again.
-    //! Dropped by the next `fetch` and when used. Same thread as `last_`.
+    //! Root and parent_root of the block the last `fetch` found payload-less (envelope 404); dropped by the next `fetch` or use.
     std::optional<std::pair<evmc::bytes32, evmc::bytes32>> stepover_;
 };
 

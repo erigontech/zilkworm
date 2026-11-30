@@ -364,9 +364,7 @@ Result<std::optional<ClPayload>> ClFetch::fetch(const std::string& id, const std
     }
     if (!doc.contains("data")) return std::optional<ClPayload>{};
     const auto& msg = doc["data"]["message"];
-    // A message with no body is the CL's answer not adding up, and `operator[]` on a const object without the key is
-    // undefined: read it through find, as an empty body, which the label logic below then decides about as for any
-    // body without a payload.
+    // const operator[] on a missing key is undefined: a message without a body reads as an empty one.
     static const json kNoBody = json::object();
     const auto body_it = msg.is_object() ? msg.find("body") : msg.end();
     const bool has_body = msg.is_object() && body_it != msg.end();
@@ -398,9 +396,7 @@ Result<std::optional<ClPayload>> ClFetch::fetch(const std::string& id, const std
             return std::unexpected(Error::kUpstream);
         }
         auto env = fetch_envelope(id, msg, block_root);
-        // The envelope 404 on a block asked for by root is the payload-less slot the walk steps over, and it will ask for
-        // this very block's parent_root next (beacon_parent_root): keep the one this response already carries, so that
-        // the block is not requested a second time.
+        // Kept for beacon_parent_root, so the block is not requested again.
         if (env && !env->has_value() && block_root && has_body) {
             if (const auto pr = hash_of(msg.value("parent_root", json{}))) stepover_ = std::pair{*block_root, *pr};
         }
@@ -455,8 +451,7 @@ Result<std::optional<ClPayload>> ClFetch::payload_by_root(const evmc::bytes32& r
 // payload lives in the body, so a block missing it is a block this source
 // cannot read, which is the answer the caller already gets.
 Result<std::optional<evmc::bytes32>> ClFetch::beacon_parent_root(const evmc::bytes32& root) {
-    // The payload request that just answered nullopt for this very root already read the block (fetch, above): its
-    // parent_root, under the same conditions as below (a body without a payload, of a Gloas+ label), is what it kept.
+    // Same conditions as below, from the block `fetch` just read.
     if (stepover_ && stepover_->first == root) {
         const evmc::bytes32 parent = stepover_->second;
         stepover_.reset();
