@@ -1,22 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-//! The `.z6t` v1 writer and reader (design/db-experiments-recipe.md §3.2, §3.3).
-//!
-//! Shape of the code:
-//!   - one process bool (dbtrace::g_on); every instrumented site reads it once;
-//!   - events go to a thread-local buffer (a mutex each, uncontended): a recording
-//!     thread never touches another thread's state and never writes a file;
-//!   - the commit thread drains every buffer after the block's commit and writes
-//!     one zstd frame per block (pipeline_commit.cpp), so nothing is written
-//!     before the reply;
-//!   - zstd is taken from libzstd at run time (dlopen): the repo vendors no zstd
-//!     and the node build must not grow a dependency for a diagnostic. Without it
-//!     the flag refuses at startup rather than writing something unreadable.
-//!
-//! The per-block dictionaries (addresses, owner hashes) and the write set are
-//! resolved at drain time, so recording a read copies its key bytes and nothing
-//! else.
+//! The `.z6t` v1 writer and reader (design/db-experiments-recipe.md §3.2-3.3); zstd is dlopen'd, no link dependency.
 
 #include "db_trace.hpp"
 
@@ -100,8 +85,7 @@ uint64_t get_u64(const uint8_t* p) {
     return v;
 }
 
-//! Path nibbles → the store's packed form (node_key.hpp): high nibble first,
-//! an odd tail in the high bits.
+//! Path nibbles to the store's packed form (node_key.hpp): high nibble first.
 size_t pack_path(const uint8_t* path, size_t plen, uint8_t* out) {
     size_t n = 0, i = 0;
     for (; i + 1 < plen; i += 2) out[n++] = static_cast<uint8_t>((path[i] << 4) | (path[i + 1] & 0x0F));
@@ -155,9 +139,7 @@ class Cur {
 
 // -------------------------------------------------------------------- zstd shim
 
-//! The handful of libzstd entry points the tracer needs, resolved at run time.
-//! The ABI is stable across 1.x; the repo vendors no zstd source, and a
-//! diagnostic must not add a link dependency to the node.
+//! libzstd entry points resolved at run time (the repo vendors no zstd).
 struct ZstdApi {
     using CompressFn = size_t (*)(void*, size_t, const void*, size_t, int);
     using DecompressFn = size_t (*)(void*, size_t, const void*, size_t);
@@ -226,8 +208,7 @@ bool zstd_decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>& o
 
 // ---------------------------------------------------------------- thread state
 
-//! One recorded access, before the dictionaries exist (its key bytes are raw in
-//! the buffer's arena).
+//! One recorded access; key bytes are raw in the arena until the dictionaries exist.
 struct Event {
     uint64_t at_ns{0};  // start of the store call
     uint32_t dt_ns{0};
@@ -244,9 +225,7 @@ struct Buffer {
     uint32_t tid{0};
     uint64_t seq{0};
     uint64_t flt_start{0};   // this thread's majflt at its first event of the block
-    // The delta to the last event's post-sample (needs --db-trace-faults). Written by the owning thread
-    // WITHOUT the buffer mutex (a read must not wait on the commit thread's drain) and read/reset by
-    // the drain under it: atomic, relaxed (one value, no ordering with the events).
+    // Written by the owner thread without the mutex, read/reset by the drain: atomic.
     std::atomic<uint64_t> flt_delta{0};
     std::unordered_set<std::string> seen;  // level `light`: each (thread, key) once per block
 };
@@ -261,10 +240,7 @@ std::vector<Buffer*> g_bufs;   // every thread that ever recorded
 uint32_t g_next_tid{0};
 std::atomic<uint64_t> g_seq{0};
 std::atomic<uint64_t> g_events{0};
-// Events that actually reached a frame (`g_events` minus the ones recorded after
-// the last block's flush, which belong to no block and are dropped). Only a
-// thread that wrote a frame adds to it, but it is atomic because a reader can ask
-// for it while a block is being framed.
+// Events that reached a frame; recorded minus framed = dropped tail.
 std::atomic<uint64_t> g_events_framed{0};
 
 FILE* g_file{nullptr};         // the trace
@@ -395,12 +371,7 @@ void append(uint64_t at_ns, uint8_t cls, const void* k0, size_t n0, const void* 
 
 // ------------------------------------------------------------------ node kind
 
-//! Flags bits 4-6 from a node's RLP: a stub by its tag, else the hp's terminator
-//! bit (the flag nibble is the HIGH nibble of the hp's first byte: 0/1 =
-//! extension, 2/3 = leaf, EIP-105); a branch is recognized by its empty path,
-//! which is cheaper than counting 17 items and correct for a canonical trie (no
-//! extension or leaf there has an empty path, so anything else reads as "no
-//! kind"). `rlp` is the RLP alone, with no hash prefix.
+//! Kind bits from a node's RLP (no hash prefix); a branch is the empty-path case, hp flag nibble 2/3 = leaf.
 uint8_t kind_bits_payload(const uint8_t* rlp, size_t n) noexcept {
     if (rlp == nullptr || n == 0) return kKindNone << kFlagKindShift;
     if (const ByteView payload{rlp, n}; is_stub_payload(payload))
@@ -489,13 +460,7 @@ void encode_event(const Event& e, const uint8_t* arena, std::vector<uint8_t>& ou
     put_u32(out, g_full ? static_cast<uint32_t>(std::min<uint64_t>(du / 1000, 0xFFFFFFFFull)) : 0u);
     put_u32(out, g_full ? e.dt_ns : 0u);
     const uint8_t* k = arena + e.koff;
-    // §3.2: the key field's size is fixed by the class, and the reader can only
-    // know it from the class — so the field is ALWAYS emitted in full. A short
-    // key (a call site passing fewer bytes than its class needs) is zero-padded:
-    // emitting fewer bytes would shrink this event and desync every event after
-    // it in the frame, which is a corrupt trace that still says "98 frames".
-    // The key bytes start at `k` and run e.klen long; a field at `off` that the
-    // format says is `need` bytes long is zero-padded when the key is short.
+    // The key field is fixed-size per class: a short key is zero-padded, never shrunk (it would desync the frame).
     const auto key_at = [&](size_t off, size_t cap) {
         std::array<uint8_t, 32> b{};
         const size_t have = e.klen > off ? std::min<size_t>(e.klen - off, cap) : 0;
@@ -568,8 +533,7 @@ void encode_writeset(const WriteSetSnap& ws, std::vector<uint8_t>& out, Dicts& d
     put_u32(out, ws.header_bytes);
 }
 
-//! The file's header, written when the first block begins (that is when its
-//! number is known).
+//! Written when the first block begins (its number is the header's first_block).
 void write_header_locked(uint64_t first_block) {
     std::vector<uint8_t> h;
     put_bytes(h, "Z6T1", 4);
@@ -589,10 +553,7 @@ void write_header_locked(uint64_t first_block) {
     g_header_written = true;
 }
 
-//! Drain every thread buffer and write this block's frame. Caller holds g_mu.
-//! Exactly one frame per begun block: begin_block flushes a frame a commit never
-//! reached (a failed block, the batched catch-up's path), so a trace has no
-//! duplicate and no gap for a block that was begun at all.
+//! Drain every buffer and write this block's frame. Caller holds g_mu.
 void flush_locked() {
     if (!g_pending.active) return;
     if (g_file == nullptr) {
@@ -624,9 +585,7 @@ void flush_locked() {
         if (!dr.ev.empty()) drained.push_back(std::move(dr));
     }
 
-    // Pass 1: the dictionaries are per block and shared by the streams and the
-    // write set, so everything is encoded into scratch before the block's bytes
-    // are assembled.
+    // Dictionaries are per block and shared with the write set: encode into scratch first.
     Dicts d;
     std::vector<std::vector<uint8_t>> streams;
     streams.reserve(drained.size());
@@ -676,19 +635,14 @@ void flush_locked() {
     } else {
         g_file_bytes.fetch_add(fr.size(), std::memory_order_relaxed);
         ++g_frames;
-        // Counted here, not where they are recorded: the drained events a frame
-        // did not survive are not in the file either, and the close line has to
-        // be the file's numbers (an event recorded after the last flush and never
-        // framed is the same kind of drop).
+        // Counted when the frame lands, so the close line equals a walk of the file.
         g_events_framed.fetch_add(n_events, std::memory_order_relaxed);
         std::fflush(g_file);
     }
     g_pending = Pending{};
 }
 
-//! Drop the open frame and every event the thread buffers hold for it: the block never landed.
-//! Caller holds g_mu. The events are counted as recorded and never framed, so the close line's
-//! `events_dropped` names them.
+//! Drop the open frame and its buffered events (counted in events_dropped). Caller holds g_mu.
 void discard_locked() {
     for (Buffer* b : g_bufs) {
         std::lock_guard<std::mutex> bl{b->m};
@@ -749,12 +703,7 @@ bool start(const std::string& dir, const std::string& json, bool full, bool faul
         g_pending = Pending{};
         g_seq.store(0, std::memory_order_relaxed);
         g_events.store(0, std::memory_order_relaxed);
-        // A capture starts from nothing. Records a previous capture left in a thread
-        // buffer -- the tail after its last frame, which no frame ever held -- belong
-        // to that capture: drained into this one they would be this block's events
-        // with another capture's times, and the frame would hold more than this
-        // capture ever recorded. (Seen by the tests first: one capture's tail landed
-        // in the next capture's frame.)
+        // A capture starts empty: a previous capture's unframed tail must not land in this one's first frame.
         for (Buffer* b : g_bufs) {
             std::lock_guard<std::mutex> bl{b->m};
             b->ev.clear();
@@ -783,10 +732,7 @@ void stop() noexcept {
         g_codes = nullptr;
     }
     g_pending = Pending{};
-    // `events` is what the FILE holds, so it matches a walk of the frames. The
-    // records that reached no frame -- everything recorded after the last block's
-    // flush (the commit's tail, the pool between blocks, the shutdown path) -- is
-    // named beside it rather than folded into it.
+    // `events` is what the file holds; unframed records are named beside it.
     const uint64_t framed = g_events_framed.load(std::memory_order_relaxed);
     const uint64_t recorded = g_events.load(std::memory_order_relaxed);
     sys_println(std::string{"{\"db_trace\":\"closed\",\"frames\":"} + std::to_string(frames) +
@@ -809,10 +755,7 @@ namespace detail {
 void begin_block(uint64_t number, const evmc::bytes32& hash, uint64_t gas_used) {
     if (!g_on.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> g{g_mu};
-    // A frame still open for this very number is an attempt that never reached its commit (a failed
-    // block, a retry, a same-height reorg re-executing): the new attempt replaces it, so the trace has
-    // one frame for the number, not two. Its events are dropped with it. A frame open for ANOTHER
-    // number is a block whose commit never ran (the batched catch-up's path): that one is written.
+    // The same number still open: the new attempt replaces it. Another number: its commit never ran, so it is written.
     if (g_pending.active) {
         if (g_pending.number == number) discard_locked();
         else flush_locked();
@@ -890,9 +833,7 @@ void record_writeset(const BlockWriteSet& ws) {
         n.owner = np.owner;
         n.plen = np.path_len > 64 ? 64 : np.path_len;
         pack_path(np.path.data(), n.plen, n.packed.data());
-        // nodes_put carries the node's RLP, not a stored row: the fp(8) prefix
-        // the read path's rows carry is added by the store, so the kind comes
-        // from the payload form. (Reading it as a row would skip 8 RLP bytes.)
+        // nodes_put carries the bare RLP (no fp prefix): classify it as a payload, not a row.
         n.kind = kind_bits_payload(np.rlp.data(), np.rlp.size()) >> kFlagKindShift;
         n.len = static_cast<uint16_t>(std::min<size_t>(np.rlp.size(), 0xFFFFu));
         n.off = static_cast<uint32_t>(s.node_arena.size());
@@ -900,8 +841,7 @@ void record_writeset(const BlockWriteSet& ws) {
         std::memcpy(n.fp.data(), np.hash.bytes, 8);
         s.nodes.push_back(n);
     }
-    // undo_bytes: the undo record's payload volume -- the journaled rows and
-    // their keys, and the flat pre-images and theirs.
+    // undo_bytes: journaled rows and keys plus the flat pre-images.
     uint64_t undo = 0;
     if (ws.undo.has_node_journal) {
         for (const auto& n : ws.undo.nodes) undo += n.raw.size() + 32 + 32 + 1;
@@ -1087,8 +1027,7 @@ std::string cgroup_memory_max() {
     return out;
 }
 
-//! Resident pages of a file now (mincore over a read-only shared map, a window at a time so a
-//! multi-TB sparse store does not need a multi-hundred-MB vector). Maps nothing it does not unmap.
+//! Resident pages via mincore over 1 GiB windows (a multi-TB store would need a huge vector at once).
 bool file_resident(const std::string& path, uint64_t& size, uint64_t& res_pages, uint64_t& pages) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
@@ -1201,8 +1140,7 @@ bool Reader::open(const std::string& path, std::string& why) {
         return false;
     }
     hdr_.json.assign(j.begin(), j.end());
-    // The format is versioned so a reader can refuse what it does not know: a layout change bumps this
-    // and an old reader must say so, not decode frames of another shape into plausible nonsense.
+    // A layout change bumps the version; a reader must refuse what it cannot decode.
     if (hdr_.version != kFormatVersion) {
         why = "unsupported .z6t version " + std::to_string(hdr_.version) + " (this reader reads " +
               std::to_string(kFormatVersion) + ")";

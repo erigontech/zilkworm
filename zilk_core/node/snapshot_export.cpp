@@ -68,7 +68,7 @@ namespace {
 
 Result<ExportReport> export_dump(const HostDb& db, const ExportOptions& opt) {
     ExportReport rep{};
-    const dbtrace::RoleScope rpc_role{dbtrace::kRoleRpc};  // --db-trace role 14: RPC, diff, export
+    const dbtrace::RoleScope rpc_role{dbtrace::kRoleRpc};
 
     auto txn = db.begin_read();
     if (!txn) return std::unexpected(txn.error());

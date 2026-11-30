@@ -356,8 +356,7 @@ struct Rig {
     //! memory bound, as the node passes them. `catchup_commit_mem_auto`: --catchup-commit-mem-gb auto (the
     //! bound is the machine's; a test pins it with pipe->batch_mem_sample_for_test). `catchup_commit_batch_auto`:
     //! the node chose the batch (the auto shape) -- the block-start cap wait engages for it, never for an explicit N.
-    //! `front_overlap`: --front-overlap (the node's default is on), so a test can drive the path where the
-    //! payload's transactions are still being decoded when execute() starts.
+    //! `front_overlap`: --front-overlap (the node's default), payload decoding beside execute().
     explicit Rig(const char* tag, uint32_t retention = 8, bool async_commit = false, size_t keep_witness = 0,
                  bool with_pool = false, uint32_t catchup_commit_batch = 1, uint64_t catchup_commit_mem_bytes = 0,
                  bool catchup_commit_mem_auto = false, bool catchup_commit_batch_auto = false,

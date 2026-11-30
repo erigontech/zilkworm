@@ -80,7 +80,7 @@ void DiffSaver::stop() {
 }
 
 void DiffSaver::run_() {
-    const dbtrace::RoleScope rpc_role{dbtrace::kRoleRpc};  // --db-trace role 14: RPC, diff, export
+    const dbtrace::RoleScope rpc_role{dbtrace::kRoleRpc};
     for (;;) {
         uint64_t to = 0;
         {

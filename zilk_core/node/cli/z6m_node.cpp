@@ -1624,9 +1624,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.catchup_commit_batch_auto = cc.batch_auto;  // resolve_catchup_commit's shape, pinned by [automem]
     pc.catchup_commit_mem_bytes = catchup_commit_mem_gb << 30;
     pc.catchup_commit_mem_auto = catchup_commit_mem_auto;
-    // --db-trace: armed before the pipeline exists, so no block can run without
-    // its frame. The header's json says what the tracer does NOT see (§3.3's last
-    // paragraph), so a calibration miss (§3.9) can be traced to a site.
+    // Armed before the pipeline exists so no block runs untraced.
     if (!db_trace_dir.empty()) {
         uint8_t db_schema = 0, db_extent_k = 0;
         if (auto rt = (*db)->begin_read(); rt) {
@@ -1639,7 +1637,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (i > 1) argv_j += " ";
             argv_j += argv[i];
         }
-        // The store's page size: the bytes-per-page of any table that has pages (table_stats carries both).
+        // Page size = bytes/pages of any non-empty table.
         uint32_t db_page_bytes = 0;
         if (auto rt = (*db)->begin_read(); rt) {
             for (const auto& [name, ts] : (*db)->table_stats(*rt)) {
@@ -1653,9 +1651,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                            dbtrace::json_escape(db_path) + "\",\"level\":\"" + db_trace_level + "\",\"faults\":" +
                            (db_trace_faults ? "1" : "0") +
                            ",\"tx_field\":\"not wired in M1a: every event carries 0xFFFF\"";
-        // What the frame's own fields mean, so a reader does not have to guess
-        // (3.2 lists them without a gloss): the gas is gas USED, and a dictionary
-        // index of 0xFFFF is either the account trie or a dictionary that filled up.
         info += ",\"frame_gas\":\"the block's gas USED (the header's gas_used): the same number the VALID line "
                 "prints as gas, so a trace and the node log join on it; NOT the header's gas limit\"";
         info += ",\"frame_txs\":\"the block's transaction count, the count the VALID line prints; recorded once "

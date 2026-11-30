@@ -1,14 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-//! The `.z6t` v1 writer, checked against its reader: every record type the
-//! format has (§3.2 of design/db-experiments-recipe.md) is written, read back,
-//! and compared to what went in. The replayer (M3a) reads the same bytes through
-//! the same reader, so a writer that passes this is a writer it can consume.
-//!
-//! The checks are on values, not on sizes: a frame that parses but loses a key
-//! byte, a dictionary index or a write-set row is exactly the failure the
-//! calibration gate (§3.9) would otherwise have to find.
+//! Round-trip checks of the `.z6t` v1 writer against its reader, on values not sizes.
 
 #include "db_trace.hpp"
 
@@ -73,10 +66,7 @@ evmc::bytes32 hash_of(uint8_t fill) {
     return h;
 }
 
-//! Byte-for-byte equality of two byte sequences: a vector, an array or a pair of
-//! spans of the same length. std::equal's third argument is an iterator, so it
-//! cannot take a container; the length check is what makes passing a shorter
-//! `expected` an assertion failure rather than a silent pass.
+//! Byte equality including length.
 template <class A, class B>
 bool bytes_eq(const A& got, const B& expected) {
     return std::size(got) == std::size(expected) &&
@@ -90,15 +80,12 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     const evmc::address a1 = addr_of(0x11), a2 = addr_of(0x22);
     const evmc::bytes32 slot = hash_of(0x33), owner = hash_of(0x44), code = hash_of(0x55);
 
-    // Whatever role this thread had when the test began is the role it must have again: the test
-    // does not assume the thread's role is 'other', because which test ran before it is up to Catch2's
-    // --order (random by default). A role LEFT BEHIND by another test is caught by that test.
+    // Order-independent: compare against the role this test started with.
     const uint8_t role_at_start = role();
 
     REQUIRE(start(s.dir.string(), "{\"test\":\"db_trace\"}", /*full=*/true, /*faults=*/true, 1337, 3, 4));
 
-    // The frame's `gas` is the block's gas USED (not a gas limit), and its `txs`
-    // the count noted after the frame opened: begin_block cannot know it.
+    // gas is gas USED; txs is noted after the frame opens.
     begin_block(42, hash_of(0x77), 21'000'003);
     note_txs(7);
 
@@ -212,8 +199,7 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     CHECK(b.t0_mono_ns > 0);
     for (uint8_t m = 1; m < kMarkCount; ++m) CHECK(b.marks[m] >= b.marks[m - 1]);
 
-    // Dictionaries: three addresses (a1 twice is one entry) and two owners (the
-    // account trie is not one: it is the reserved index 0xFFFF).
+    // Three addresses (a1 twice) and two owners; the account trie is the reserved 0xFFFF.
     REQUIRE(b.addrs.size() == 3);
     CHECK(bytes_eq(b.addrs[0], std::vector<uint8_t>{a1.bytes, a1.bytes + 20}));
     REQUIRE(b.owners.size() == 1);
@@ -282,8 +268,7 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     CHECK(nod->packed == std::vector<uint8_t>({0x12, 0x30}));  // node_key.hpp's pack
     const ReadEvent* nod_acc = nullptr;
     for (const auto& e : all)
-        // dbtrace:: is needed: zilkworm::host has a kOwnerAccountTrie of its own
-        // (cache_policy.hpp, 0) and this TU now sees both.
+        // Qualified: zilkworm::host has its own kOwnerAccountTrie.
         if (e.cls == kClsNodeTable && e.owner_ix == dbtrace::kOwnerAccountTrie) nod_acc = &e;
     REQUIRE(nod_acc != nullptr);
     CHECK(nod_acc->owner.empty());
@@ -329,9 +314,7 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     CHECK(b.ws.nodes[0].packed == std::vector<uint8_t>({0x12, 0x30}));
     CHECK(b.ws.nodes[0].kind == kKindBranch);
     CHECK(b.ws.nodes[0].rlp == std::vector<uint8_t>({0xC1, 0x80}));
-    // One hash_of: std::vector(begin, end) over two different temporaries makes
-    // the range's endpoints unrelated pointers, which the checker then prints
-    // as a 600-byte "expected".
+    // Bind first: a range over two calls returning by value is two temporaries.
     const evmc::bytes32 np_hash = hash_of(0x99);
     CHECK(bytes_eq(b.ws.nodes[0].fp, std::vector<uint8_t>{np_hash.bytes, np_hash.bytes + 8}));
     CHECK(b.ws.nodes[1].owner_ix == dbtrace::kOwnerAccountTrie);
@@ -382,11 +365,7 @@ TEST_CASE("db_trace: level light keeps one event per (thread, key) and drops the
     CHECK(b.ws.undo_bytes == 0);
 }
 
-//! The close line's counters have to be the FILE's numbers: a reader that walks
-//! the frames must land on the same event count the node printed. Reads recorded
-//! after the last block's frame was written belong to no block (the commit's tail,
-//! the pool between blocks, the shutdown path): they are dropped, and they are
-//! named as dropped rather than counted as framed.
+//! The close line's counters equal the file: a tail recorded after the last frame belongs to no block and is named dropped.
 TEST_CASE("db_trace: the events it counts are the events the frames hold", "[dbtrace]") {
     Scratch s;
     const evmc::address a1 = addr_of(0x11), a2 = addr_of(0x22);
@@ -420,9 +399,7 @@ TEST_CASE("db_trace: the events it counts are the events the frames hold", "[dbt
     CHECK(in_file == 2);
     CHECK(in_file == events_framed());
 
-    // And a capture armed again does not inherit that tail: the two dropped records
-    // are still sitting in this thread's buffer when stop() returns, and they are
-    // not the next capture's events.
+    // A re-armed capture does not inherit the previous tail.
     Scratch s2;
     REQUIRE(start(s2.dir.string(), "{\"test\":\"re-armed capture\"}", /*full=*/true, /*faults=*/false, 1, 3, 0));
     begin_block(8, hash_of(0x88), 21'000);
@@ -441,16 +418,11 @@ TEST_CASE("db_trace: the events it counts are the events the frames hold", "[dbt
     CHECK(r2.frame_count() == 1);
 }
 
-//! The frame's `gas` and `txs` have to be the two numbers the VALID line prints
-//! (its gas is the header's gas USED, its txs the payload's count), because that
-//! line is how a trace is joined to the node's log. Real block, real pipeline, and
-//! --front-overlap on as the node runs it: there the payload is still decoding when
-//! the frame opens, which is what used to leave `txs` at 0.
+//! The frame's gas and txs are the VALID line's, through the real pipeline with --front-overlap on.
 TEST_CASE("db_trace: a traced block's frame carries the VALID line's gas and txs", "[dbtrace][node][engine]") {
     using namespace zilkworm::host::fork_test;
 
-    // Built before the tracer is armed: build_branch() runs a pipeline of its own,
-    // and the tracer is a process-wide switch, so it would frame those blocks too.
+    // Built before arming: build_branch runs a pipeline that the process-wide switch would frame.
     const std::vector<Signer> signers{Signer{1}, Signer{2}, Signer{3}};
     std::vector<silkworm::Withdrawal> fund;
     for (size_t i = 0; i < signers.size(); ++i) {
@@ -473,8 +445,7 @@ TEST_CASE("db_trace: a traced block's frame carries the VALID line's gas and txs
     REQUIRE(start(s.dir.string(), "{\"test\":\"frame fields\"}", /*full=*/true, /*faults=*/false, 1337, 3, 0));
     const uint8_t role_before = role();
     CHECK(node.np(with_txs[0])["status"] == "VALID");
-    // execute() runs on this thread and moves it through the engine roles: none of them outlives the call.
-    // (It used to leave 'engine-other' behind, so whichever test ran next saw role 2 on the main thread.)
+    // No engine role outlives execute().
     CHECK(role() == role_before);
     node.settle();
     stop();
@@ -488,8 +459,7 @@ TEST_CASE("db_trace: a traced block's frame carries the VALID line's gas and txs
     CHECK(b.number == with_txs[0].header.number);
     CHECK(b.gas == gas_used);  // gas USED: it was the header's gas_limit (30 M) before
     CHECK(b.txs == 3);         // the payload's count: it was 0 while the pass was decoding
-    // The roles are in the trace: this block's reads came from threads that named their role, none of them
-    // 'other' unless it is a thread no stage names, and every one a role the format defines.
+    // Roles are recorded, and all are defined ones.
     std::set<uint8_t> roles;
     for (const auto& st : b.streams) {
         for (const auto& e : st.events) roles.insert(e.role);
@@ -499,10 +469,7 @@ TEST_CASE("db_trace: a traced block's frame carries the VALID line's gas and txs
     CHECK(r.frame_count() == 1);
 }
 
-//! One frame per block that never landed: a block begun twice for the same number (a retry, or a
-//! same-height reorg's re-execution after a failure) replaces the earlier attempt's open frame, so the
-//! trace holds one frame for the number, not two. A frame open for ANOTHER number is a block whose
-//! commit never ran (the batched catch-up's path) and is written, as documented.
+//! One frame per number for a block begun twice; a frame open for another number is written.
 TEST_CASE("db_trace: a block begun twice has one frame, a block whose commit never ran keeps its own", "[dbtrace]") {
     Scratch s;
     const evmc::address a1 = addr_of(0x11);
@@ -535,8 +502,7 @@ TEST_CASE("db_trace: a block begun twice has one frame, a block whose commit nev
     CHECK(frames[1].number == 11);
 }
 
-//! The reader enforces the format version: a file of another version is refused with a reason, not decoded
-//! into plausible nonsense.
+//! The reader refuses a file of another format version.
 TEST_CASE("db_trace: the reader refuses a file of another format version", "[dbtrace]") {
     Scratch s;
     const evmc::address a1 = addr_of(0x11);
@@ -565,8 +531,7 @@ TEST_CASE("db_trace: the reader refuses a file of another format version", "[dbt
     CHECK(why.find("version") != std::string::npos);
 }
 
-//! An extent row this transaction staged itself is answered from the transaction's pending set: the store
-//! never saw the read, so it is not an event (it used to be recorded anyway, as a region read).
+//! An extent row answered from the transaction's own pending set is not an event.
 TEST_CASE("db_trace: an extent row answered from the transaction's own pending set is not an event",
           "[dbtrace][node][extent]") {
     using namespace zilkworm::host::fork_test;
@@ -631,10 +596,7 @@ TEST_CASE("db_trace: an extent row answered from the transaction's own pending s
     CHECK(pending_events == 0);  // was 1: the pending hit was recorded as a region read
 }
 
-//! Recording threads and the commit thread's drain touch the same per-thread buffer: the recorder resets its
-//! fault delta when a new block begins (no lock), the drain reads and clears it under the buffer's mutex.
-//! Plain, that is a data race; TSan reports it on this test. (The values are not asserted -- nothing can force
-//! a major fault here -- the point is that the two threads never touch one plain variable.)
+//! TSan: recorders and the drain share no unsynchronized state (values are not asserted).
 TEST_CASE("db_trace: recording threads and the drain share no unsynchronized state", "[dbtrace]") {
     Scratch s;
     const evmc::address a1 = addr_of(0x11);
@@ -667,8 +629,7 @@ TEST_CASE("db_trace: recording threads and the drain share no unsynchronized sta
     CHECK(frames == 200);
 }
 
-//! The §3.2 header fields the node can read for itself: they are in the header json, as valid JSON, so a
-//! capture says which build, which pages and which cache state it started from, and what each role number is.
+//! The header json carries build, page sizes, role names, fincore and the cgroup limit.
 TEST_CASE("db_trace: the header json carries the build, page sizes, role names and the store's resident pages",
           "[dbtrace]") {
     Scratch s;

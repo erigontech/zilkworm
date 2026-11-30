@@ -844,7 +844,7 @@ Result<HostDb::Txn> HostDb::begin_write() {
 namespace {
 const HostDb::Overlay* overlay_of(const HostDb::Txn& t) noexcept { return t.overlay(); }
 
-//! --db-trace: the write-transaction bit of an event's flags (§3.2 flags bit3).
+//! Event flag bit3: a write transaction.
 uint8_t dbtrace_txn_flag(const HostDb::Txn& t) noexcept {
     return t.read_only() ? 0 : dbtrace::kFlagWriteTxn;
 }
@@ -1691,10 +1691,7 @@ Result<void> HostDb::del_node_at(Txn& t, const evmc::bytes32& owner,
 std::optional<ByteView> HostDb::get_node_row_raw(const Txn& t, const evmc::bytes32& owner,
                                                  std::span<const uint8_t> path) const {
     if (extent_covers(owner, path)) {
-        // The row lives in the extent region (cls 5). A row this transaction
-        // staged itself is answered from the pending set and is not a store
-        // read: extent_get_ says so and the probe is cancelled, so only reads
-        // that reach the region are events.
+        // cls 5; a row staged by this transaction is answered from its pending set and is not a store read.
         dbtrace::Probe tr{dbtrace::kClsNodeExtent};
         bool from_pending = false;
         auto hit = extent_get_(t, path, &from_pending);
@@ -1739,8 +1736,7 @@ namespace {
 std::optional<ByteView> HostDb::synthesize_(const Txn& t, const evmc::bytes32& owner,
                                             std::span<const uint8_t> path, const evmc::bytes32& h,
                                             ByteView payload) const {
-    // --db-trace: these flat reads exist only to rebuild a stub leaf, and a
-    // layout without stubs would not make them (§3.2 flags bit1, §2.3 "derived").
+    // Reads made only to rebuild a stub leaf.
     const dbtrace::DerivedScope derived;
     uint8_t* out = nullptr;
     size_t n = 0;

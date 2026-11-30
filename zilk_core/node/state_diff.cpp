@@ -110,7 +110,7 @@ Result<DiffReport> export_diff(const HostDb& db, uint64_t from, uint64_t to,
                                const std::filesystem::path& out_prefix) {
     DiffReport rep{};
     if (to <= from) return std::unexpected(Error::kBadPayload);
-    const dbtrace::RoleScope rpc_role{dbtrace::kRoleRpc};  // --db-trace role 14: RPC, diff, export
+    const dbtrace::RoleScope rpc_role{dbtrace::kRoleRpc};
 
     auto txn = db.begin_read();
     if (!txn) return std::unexpected(txn.error());

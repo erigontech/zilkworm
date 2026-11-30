@@ -25,9 +25,7 @@ namespace zilkworm::host {
 
 Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number) {
     using clock = std::chrono::steady_clock;
-    // --db-trace: this thread is role 12 for the block (§3.2), the commit's two
-    // stage marks bracket the write transaction, and the block's frame is written
-    // here -- after the commit landed, on this thread, never before the reply.
+    // Role 12; the frame is written after the commit landed, never before the reply.
     const dbtrace::RoleScope commit_role{dbtrace::kRoleCommit};
     dbtrace::mark(dbtrace::kMarkCommit0);
     const auto t0 = clock::now();

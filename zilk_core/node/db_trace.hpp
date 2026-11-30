@@ -1,21 +1,8 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-//! The DB access tracer (--db-trace <dir>): what the node asks its state store,
-//! block by block, as a `.z6t` v1 trace (design/db-experiments-recipe.md §3.2)
-//! for the offline replayer (M3a).
-//!
-//! Off -- the default -- every site costs one load of one global bool and one
-//! predictable branch: no clock, no syscall, no lock, no allocation, and no call
-//! out of the caller's translation unit -- every entry point below is an inline
-//! `if (enabled())` around an out-of-line `detail::` body.
-//! On, events go to a thread-local buffer and the commit thread drains every
-//! buffer after the block's commit and writes one zstd frame per block
-//! (db_trace.cpp), so nothing is written before the reply.
-//!
-//! The tracer observes only: no read site changes what it returns, and the
-//! record path cannot make the node fail -- a write error disables tracing and
-//! says so once.
+//! The DB access tracer (--db-trace <dir>): a `.z6t` v1 trace of the store's reads (design/db-experiments-recipe.md §3.2).
+//! Off, every entry point is an inline `enabled()` branch around an out-of-line `detail::` body.
 
 #pragma once
 
@@ -101,29 +88,17 @@ inline constexpr uint16_t kFormatVersion = 1;
 //! The owner id that means the account trie (§3.2: 0xFFFF = account trie).
 inline constexpr uint16_t kOwnerAccountTrie = 0xFFFF;
 
-//! The process-wide switch. Off, `enabled()` is one load of a bool
-//! nobody writes after startup, so every site's branch predicts perfectly.
+//! The process-wide switch; written only at start/stop.
 extern std::atomic<bool> g_on;
 
 //! True while tracing is armed. Read by every instrumented site.
 inline bool enabled() noexcept { return g_on.load(std::memory_order_acquire); }
 
-//! Open `<dir>/z6t-<pid>-<first block>.z6t` and write the header. `json` goes
-//! into the header verbatim (the flag line, the store path, what is not wired).
-//! `full` selects level `full` (times) over level `light`; `faults` adds the
-//! per-read `getrusage(RUSAGE_THREAD)` pair (§3.2 flag bit7, ~1 µs a read).
-//! Returns false and says why if the file or zstd is unavailable: the node then
-//! runs exactly as it does with the flag off.
+//! Opens `<dir>/z6t-<pid>.z6t`; `json` goes into the header verbatim. False (tracing stays off) if the file or zstd is unavailable.
 bool start(const std::string& dir, const std::string& json, bool full, bool faults, uint64_t chain_id,
            uint8_t schema, uint8_t extent_k);
 
-//! The §3.2 header fields the node can read for itself, as JSON members without
-//! the braces (the caller appends them to its own): `node_sha8` (env
-//! Z6M_NODE_SHA8 when the image sets it, else "unset") with `exe_fnv64` (a hash
-//! of the running binary, so two captures can be told to be one build), the OS
-//! page size and the store's, the role names, the resident pages of every file
-//! in each of `store_dirs` at this instant (mincore over a read-only map: `fincore`), and
-//! the cgroup memory limit when one applies. `store_page_bytes` is 0 when unknown.
+//! §3.2 header members (no braces): build id, page sizes, role names, resident pages of each file in `store_dirs`, cgroup limit.
 std::string host_context_json(const std::vector<std::string>& store_dirs, uint32_t store_page_bytes);
 
 //! `s` as the inside of a JSON string literal.
@@ -137,14 +112,10 @@ bool level_full() noexcept;
 bool faults_on() noexcept;
 //! Bytes written so far (the trace's own size, for the VALID line and reports).
 uint64_t bytes_written() noexcept;
-//! Events recorded so far, all threads (the engagement counter). This counts
-//! every record call, including the ones that reached no frame: reads recorded
-//! after the last block's frame was written belong to no block and are dropped.
-//! `events_framed()` is the number the trace actually holds.
+//! Every record call, framed or not; `events_framed()` is what the file holds.
 uint64_t events_recorded() noexcept;
 
-//! Events that reached a frame: what a reader walking the file counts, and what
-//! the close line prints as `events` so the counters equal the file.
+//! Events that reached a frame (the close line's `events`).
 uint64_t events_framed() noexcept;
 
 //! ---- block scope -----------------------------------------------------------
@@ -161,23 +132,13 @@ bool raw_swap(bool v) noexcept;
 bool derived_swap(bool v) noexcept;
 }  // namespace detail
 
-//! Called on the engine thread at the block's start. Rotates the frame: events
-//! recorded after this belong to `number`. A frame still open for the SAME
-//! number (a block begun twice: a retry, or a same-height reorg's re-execution
-//! after a failure) is discarded with its events, not written: a trace holds at
-//! most one frame for a block that never landed.
-//! `gas_used` is the frame's `gas` and is the header's **gas used** -- the same
-//! number the VALID line prints as `gas` -- so a trace and the node's log join on
-//! it (§3.2). It is not the header's gas limit.
-//! The transaction count is NOT knowable here: with `--front-overlap` on (the
-//! default) the payload's transactions are still being decoded when the frame
-//! opens, so the pipeline calls `note_txs` once it has the count.
+//! Opens the frame for `number`; `gas_used` is the header's gas used (the VALID line's `gas`). A frame still open for the
+//! same number is replaced. The tx count arrives later through `note_txs` (--front-overlap decodes beside this call).
 inline void begin_block(uint64_t number, const evmc::bytes32& hash, uint64_t gas_used) {
     if (enabled()) detail::begin_block(number, hash, gas_used);
 }
 
-//! The block's transaction count -- the value the VALID line prints -- for the
-//! frame `begin_block` opened. A frame this was never called for keeps 0.
+//! The VALID line's tx count for the open frame.
 inline void note_txs(uint32_t txs) {
     if (enabled()) detail::note_txs(txs);
 }
@@ -192,19 +153,14 @@ inline void record_writeset(const BlockWriteSet& ws) {
     if (enabled()) detail::record_writeset(ws);
 }
 
-//! Drain every thread buffer and write this block's frame. Called on the commit
-//! thread after the block's commit landed.
+//! Writes the open frame; commit thread, after the commit landed.
 inline void flush_block() {
     if (enabled()) detail::flush_block();
 }
 
 //! ---- roles ----------------------------------------------------------------
 
-//! Sets this thread's role for the scope and puts the previous one back when it
-//! ends, so a role never outlives the work it names. Off, both ends are one
-//! inline branch. A thread whose stages follow one another inside one scope
-//! (the engine thread in execute()) opens a RoleScope for the whole call and
-//! moves between stages with `set_role_now`.
+//! Sets this thread's role for the scope and restores the previous one; `set_role_now` moves between stages inside a scope.
 class RoleScope {
   public:
     explicit RoleScope(uint8_t role) noexcept {
@@ -227,14 +183,12 @@ class RoleScope {
 //! This thread's current role (0 = other).
 uint8_t role() noexcept;
 
-//! Set this thread's role without a scope of its own: for the stages of one
-//! thread inside an enclosing RoleScope, which puts the original role back.
+//! Only inside an enclosing RoleScope, which restores the role.
 inline void set_role_now(uint8_t role) noexcept {
     if (enabled()) detail::role_swap(role);
 }
 
-//! Marks every read recorded in the scope as raw (flag bit2): the journal's
-//! pass over the rows it is about to overwrite.
+//! Marks reads in the scope raw (flag bit2): the journal pass.
 class RawScope {
   public:
     explicit RawScope() noexcept {
@@ -254,8 +208,7 @@ class RawScope {
     bool active_{false};
 };
 
-//! Marks every read recorded in the scope as derived (flag bit1): the flat
-//! reads synthesize_ makes to rebuild a stub leaf.
+//! Marks reads in the scope derived (flag bit1): flat reads inside synthesize_.
 class DerivedScope {
   public:
     explicit DerivedScope() noexcept {
@@ -277,26 +230,15 @@ class DerivedScope {
 
 //! ---- events ---------------------------------------------------------------
 
-//! Record one store access. `k0`/`k1` are the key parts the class needs:
-//!   A: k0 = address(20)          S: k0 = address(20), k1 = slot(32)
-//!   C: k0 = code hash(32)        N: k0 = owner hash(32), k1 = path nibbles (plen)
-//!   O: k0 = owner hash(32)
-//! `dt_ns` is the time inside the store call, `bytes` the row length read (the
-//! frame's `vlen`, saturating at 65535). No-op when the tracer is off or the
-//! probe was never armed.
+//! One store access. k0/k1 by class: A addr; S addr,slot; C hash; N owner,path nibbles; O owner. `bytes` saturates at 65535.
 void record(uint8_t cls, const void* k0, size_t n0, const void* k1, size_t n1, uint8_t flags, uint64_t dt_ns,
             size_t bytes);
 
-//! The same for a trie row: packs the path and derives the node kind from the
-//! row's payload (flags bits 4-6). `row` may be empty (a miss).
+//! A trie row: packs the path, derives the kind (flags bits 4-6) from the payload; `row` empty = miss.
 void record_node(uint8_t cls, const evmc::bytes32& owner, const uint8_t* path, size_t plen, uint8_t flags,
                  const uint8_t* row, size_t row_len, uint64_t dt_ns);
 
-//! Times one store call. Construct it just before the call (after any overlay
-//! or cache check: a hit never reached the store and is not an event), then
-//! `record` once on each way out. Off, the constructor is one inline branch and
-//! `record` is one inline test of `cls_`; nothing leaves the caller's TU. A call
-//! site with arguments worth skipping off also tests `armed()` first.
+//! Times one store call: construct after any overlay/cache check, `record` once per exit. `armed()` lets a site skip argument work.
 class Probe {
   public:
     explicit Probe(uint8_t cls) noexcept {
@@ -312,8 +254,7 @@ class Probe {
                      const uint8_t* row, size_t row_len) noexcept {
         if (cls_ != 0) record_node_(owner, path, plen, flags, row, row_len);
     }
-    //! This access happened; it is not an event (a path that bailed out, or one
-    //! the store never saw: an answer from a transaction's own pending set).
+    //! Not an event (a bailed path, or an answer the store never saw).
     void cancel() noexcept { cls_ = 0; }
     bool armed() const noexcept { return cls_ != 0; }
 
@@ -328,9 +269,7 @@ class Probe {
     uint64_t flt0_{0};
 };
 
-//! The kind bits a row's payload carries (§3.3 "kind from the payload"): stub
-//! by its tag, else branch (empty path) / extension / full leaf by the hp.
-//! Public so a reader or a test can check it; cheap enough to run on a read.
+//! Kind bits of a stored row's payload: stub by tag, else branch/extension/leaf.
 uint8_t node_kind(const uint8_t* row, size_t row_len) noexcept;
 
 //! ---- reading a trace back --------------------------------------------------
@@ -401,8 +340,7 @@ struct ReadBlock {
     ReadWriteSet ws;
 };
 
-//! Sequential reader: the header then the blocks in file order. M3a's replayer
-//! can drive it the same way; the unit test does.
+//! Sequential reader: header, then blocks in file order.
 class Reader {
   public:
     bool open(const std::string& path, std::string& why);

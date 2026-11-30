@@ -30,7 +30,7 @@
 namespace zilkworm::host {
 
 void BlockPipeline::pool_loop_() {
-    const dbtrace::RoleScope role{dbtrace::kRolePoolPrewarm};  // --db-trace role 6
+    const dbtrace::RoleScope role{dbtrace::kRolePoolPrewarm};
     using clock = std::chrono::steady_clock;
     auto window_open = [this] {
         const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
