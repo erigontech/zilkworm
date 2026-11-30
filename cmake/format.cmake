@@ -18,7 +18,6 @@ file(
   "cmd/*.?pp" "silkworm/*.?pp"
 )
 list(FILTER SRC EXCLUDE REGEX "silkworm/interfaces/")
-list(FILTER SRC EXCLUDE REGEX "zilk_core/core/chain/genesis_[a-z_]+.cpp\$")
 list(FILTER SRC EXCLUDE REGEX "zilk_core/core/chain/dao.hpp$")
 list(FILTER SRC EXCLUDE REGEX "silkworm/rpc/json_rpc/specification.cpp\$")
 list(FILTER SRC EXCLUDE REGEX "silkworm/sync/internals/preverified_hashes/preverified_hashes_[a-z]+.cpp\$")
