@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <filesystem>
@@ -699,7 +700,18 @@ TEST_CASE("db_trace: async commits give each block its own frame, number and wri
     Scratch s;
     REQUIRE(start(s.dir.string(), "{\"test\":\"async frames\"}", /*full=*/true, /*faults=*/false, 1, 3, 0));
     const StopGuard stop_guard{};
+    // Block 0's commit is held up on the database's write lock while block 1 arrives: the case a fast commit
+    // only hits by luck.
+    std::atomic<bool> held{false};
+    std::thread holder{[&] {
+        auto w = node.db->begin_write();
+        held.store(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        if (w) w->abort();
+    }};
+    while (!held.load()) std::this_thread::yield();
     feed(node, blocks);  // back to back: no settle between them
+    holder.join();
     node.settle();
     stop();
 
@@ -717,10 +729,8 @@ TEST_CASE("db_trace: async commits give each block its own frame, number and wri
         size_t mine = 0, others = 0;
         for (const auto& a : frames[i].ws.accounts) {
             for (size_t k = 0; k < 3; ++k) {
-                if (bytes_eq(a.addr, std::vector<uint8_t>{addr(static_cast<uint8_t>(0x71 + k)).bytes,
-                                                         addr(static_cast<uint8_t>(0x71 + k)).bytes + 20})) {
-                    (k == i ? mine : others)++;
-                }
+                const evmc::address recipient = addr(0x71 + k);  // bound first: two calls would be two temporaries
+                if (bytes_eq(a.addr, std::vector<uint8_t>{recipient.bytes, recipient.bytes + 20})) (k == i ? mine : others)++;
             }
         }
         CHECK(mine == 1);    // its own withdrawal recipient, in its own frame
