@@ -5,8 +5,10 @@
 //! block by block, as a `.z6t` v1 trace (design/db-experiments-recipe.md §3.2)
 //! for the offline replayer (M3a).
 //!
-//! Off -- the default -- every site costs one relaxed load of one global bool
-//! and one predictable branch: no clock, no syscall, no lock, no allocation.
+//! Off -- the default -- every site costs one load of one global bool and one
+//! predictable branch: no clock, no syscall, no lock, no allocation, and no call
+//! out of the caller's translation unit -- every entry point below is an inline
+//! `if (enabled())` around an out-of-line `detail::` body.
 //! On, events go to a thread-local buffer and the commit thread drains every
 //! buffer after the block's commit and writes one zstd frame per block
 //! (db_trace.cpp), so nothing is written before the reply.
@@ -42,7 +44,7 @@ inline constexpr uint8_t kClsCode = 3;
 inline constexpr uint8_t kClsNodeTable = 4;   //!< nodes_p
 inline constexpr uint8_t kClsNodeExtent = 5;  //!< the extent region
 inline constexpr uint8_t kClsOwner = 6;       //!< the owner index table
-inline constexpr uint8_t kClsNodeHash = 7;    //!< hash-keyed node (dormant)
+inline constexpr uint8_t kClsNodeHash = 7;    //!< hash-keyed node (dormant): key = u16 owner_ix of the node HASH, plen 0
 
 //! Event flags (§3.2 `flags`).
 inline constexpr uint8_t kFlagFound = 1u << 0;
@@ -93,10 +95,13 @@ enum Mark : uint8_t {
     kMarkCount = 8,
 };
 
+//! The `.z6t` format version this build writes and its Reader reads.
+inline constexpr uint16_t kFormatVersion = 1;
+
 //! The owner id that means the account trie (§3.2: 0xFFFF = account trie).
 inline constexpr uint16_t kOwnerAccountTrie = 0xFFFF;
 
-//! The process-wide switch. Off, `enabled()` is one relaxed load of a bool
+//! The process-wide switch. Off, `enabled()` is one load of a bool
 //! nobody writes after startup, so every site's branch predicts perfectly.
 extern std::atomic<bool> g_on;
 
@@ -111,6 +116,18 @@ inline bool enabled() noexcept { return g_on.load(std::memory_order_acquire); }
 //! runs exactly as it does with the flag off.
 bool start(const std::string& dir, const std::string& json, bool full, bool faults, uint64_t chain_id,
            uint8_t schema, uint8_t extent_k);
+
+//! The §3.2 header fields the node can read for itself, as JSON members without
+//! the braces (the caller appends them to its own): `node_sha8` (env
+//! Z6M_NODE_SHA8 when the image sets it, else "unset") with `exe_fnv64` (a hash
+//! of the running binary, so two captures can be told to be one build), the OS
+//! page size and the store's, the role names, the resident pages of every file
+//! in each of `store_dirs` at this instant (mincore over a read-only map: `fincore`), and
+//! the cgroup memory limit when one applies. `store_page_bytes` is 0 when unknown.
+std::string host_context_json(const std::vector<std::string>& store_dirs, uint32_t store_page_bytes);
+
+//! `s` as the inside of a JSON string literal.
+std::string json_escape(const std::string& s);
 
 //! Flush and close. Idempotent.
 void stop() noexcept;
@@ -132,40 +149,75 @@ uint64_t events_framed() noexcept;
 
 //! ---- block scope -----------------------------------------------------------
 
+namespace detail {
+void begin_block(uint64_t number, const evmc::bytes32& hash, uint64_t gas_used);
+void note_txs(uint32_t txs);
+void mark(uint8_t m);
+void record_writeset(const BlockWriteSet& ws);
+void flush_block();
+//! Swap this thread's role / raw / derived state; return the previous value.
+uint8_t role_swap(uint8_t role) noexcept;
+bool raw_swap(bool v) noexcept;
+bool derived_swap(bool v) noexcept;
+}  // namespace detail
+
 //! Called on the engine thread at the block's start. Rotates the frame: events
-//! recorded after this belong to `number`.
+//! recorded after this belong to `number`. A frame still open for the SAME
+//! number (a block begun twice: a retry, or a same-height reorg's re-execution
+//! after a failure) is discarded with its events, not written: a trace holds at
+//! most one frame for a block that never landed.
 //! `gas_used` is the frame's `gas` and is the header's **gas used** -- the same
 //! number the VALID line prints as `gas` -- so a trace and the node's log join on
 //! it (§3.2). It is not the header's gas limit.
 //! The transaction count is NOT knowable here: with `--front-overlap` on (the
 //! default) the payload's transactions are still being decoded when the frame
 //! opens, so the pipeline calls `note_txs` once it has the count.
-void begin_block(uint64_t number, const evmc::bytes32& hash, uint64_t gas_used);
+inline void begin_block(uint64_t number, const evmc::bytes32& hash, uint64_t gas_used) {
+    if (enabled()) detail::begin_block(number, hash, gas_used);
+}
 
 //! The block's transaction count -- the value the VALID line prints -- for the
 //! frame `begin_block` opened. A frame this was never called for keeps 0.
-void note_txs(uint32_t txs);
+inline void note_txs(uint32_t txs) {
+    if (enabled()) detail::note_txs(txs);
+}
 
 //! Stage mark `m`, microseconds since this block's t0.
-void mark(uint8_t m);
+inline void mark(uint8_t m) {
+    if (enabled()) detail::mark(m);
+}
 
 //! Copy the block's write set for the frame. Called at commit_block's entry.
-void record_writeset(const BlockWriteSet& ws);
+inline void record_writeset(const BlockWriteSet& ws) {
+    if (enabled()) detail::record_writeset(ws);
+}
 
 //! Drain every thread buffer and write this block's frame. Called on the commit
 //! thread after the block's commit landed.
-void flush_block();
+inline void flush_block() {
+    if (enabled()) detail::flush_block();
+}
 
 //! ---- roles ----------------------------------------------------------------
 
-//! Sets this thread's role for its lifetime in the scope. Off, both the
-//! constructor and the destructor are one branch.
+//! Sets this thread's role for the scope and puts the previous one back when it
+//! ends, so a role never outlives the work it names. Off, both ends are one
+//! inline branch. A thread whose stages follow one another inside one scope
+//! (the engine thread in execute()) opens a RoleScope for the whole call and
+//! moves between stages with `set_role_now`.
 class RoleScope {
   public:
-    explicit RoleScope(uint8_t role) noexcept;
+    explicit RoleScope(uint8_t role) noexcept {
+        if (enabled()) {
+            prev_ = detail::role_swap(role);
+            active_ = true;
+        }
+    }
     RoleScope(const RoleScope&) = delete;
     RoleScope& operator=(const RoleScope&) = delete;
-    ~RoleScope() noexcept;
+    ~RoleScope() noexcept {
+        if (active_) detail::role_swap(prev_);
+    }
 
   private:
     uint8_t prev_{0};
@@ -175,19 +227,27 @@ class RoleScope {
 //! This thread's current role (0 = other).
 uint8_t role() noexcept;
 
-//! Set this thread's role without a scope: for one thread whose stages run in
-//! sequence and re-set the role at every boundary (the engine thread in
-//! execute()). Off, one branch.
-void set_role_now(uint8_t role) noexcept;
+//! Set this thread's role without a scope of its own: for the stages of one
+//! thread inside an enclosing RoleScope, which puts the original role back.
+inline void set_role_now(uint8_t role) noexcept {
+    if (enabled()) detail::role_swap(role);
+}
 
 //! Marks every read recorded in the scope as raw (flag bit2): the journal's
 //! pass over the rows it is about to overwrite.
 class RawScope {
   public:
-    explicit RawScope() noexcept;
+    explicit RawScope() noexcept {
+        if (enabled()) {
+            prev_ = detail::raw_swap(true);
+            active_ = true;
+        }
+    }
     RawScope(const RawScope&) = delete;
     RawScope& operator=(const RawScope&) = delete;
-    ~RawScope() noexcept;
+    ~RawScope() noexcept {
+        if (active_) detail::raw_swap(prev_);
+    }
 
   private:
     bool prev_{false};
@@ -198,10 +258,17 @@ class RawScope {
 //! reads synthesize_ makes to rebuild a stub leaf.
 class DerivedScope {
   public:
-    explicit DerivedScope() noexcept;
+    explicit DerivedScope() noexcept {
+        if (enabled()) {
+            prev_ = detail::derived_swap(true);
+            active_ = true;
+        }
+    }
     DerivedScope(const DerivedScope&) = delete;
     DerivedScope& operator=(const DerivedScope&) = delete;
-    ~DerivedScope() noexcept;
+    ~DerivedScope() noexcept {
+        if (active_) detail::derived_swap(prev_);
+    }
 
   private:
     bool prev_{false};
@@ -227,22 +294,35 @@ void record_node(uint8_t cls, const evmc::bytes32& owner, const uint8_t* path, s
 
 //! Times one store call. Construct it just before the call (after any overlay
 //! or cache check: a hit never reached the store and is not an event), then
-//! `record` once on each way out. Off, the constructor is one branch and
-//! `record` returns at once.
+//! `record` once on each way out. Off, the constructor is one inline branch and
+//! `record` is one inline test of `cls_`; nothing leaves the caller's TU. A call
+//! site with arguments worth skipping off also tests `armed()` first.
 class Probe {
   public:
-    explicit Probe(uint8_t cls) noexcept;
+    explicit Probe(uint8_t cls) noexcept {
+        if (enabled()) arm_(cls);
+    }
     Probe(const Probe&) = delete;
     Probe& operator=(const Probe&) = delete;
 
-    void record(const void* k0, size_t n0, const void* k1, size_t n1, uint8_t flags, size_t bytes) noexcept;
+    void record(const void* k0, size_t n0, const void* k1, size_t n1, uint8_t flags, size_t bytes) noexcept {
+        if (cls_ != 0) record_(k0, n0, k1, n1, flags, bytes);
+    }
     void record_node(const evmc::bytes32& owner, const uint8_t* path, size_t plen, uint8_t flags,
-                     const uint8_t* row, size_t row_len) noexcept;
-    //! This access happened; it is not an event (a path that bailed out).
+                     const uint8_t* row, size_t row_len) noexcept {
+        if (cls_ != 0) record_node_(owner, path, plen, flags, row, row_len);
+    }
+    //! This access happened; it is not an event (a path that bailed out, or one
+    //! the store never saw: an answer from a transaction's own pending set).
     void cancel() noexcept { cls_ = 0; }
     bool armed() const noexcept { return cls_ != 0; }
 
   private:
+    void arm_(uint8_t cls) noexcept;
+    void record_(const void* k0, size_t n0, const void* k1, size_t n1, uint8_t flags, size_t bytes) noexcept;
+    void record_node_(const evmc::bytes32& owner, const uint8_t* path, size_t plen, uint8_t flags,
+                      const uint8_t* row, size_t row_len) noexcept;
+
     uint8_t cls_{0};
     uint64_t t0_ns_{0};
     uint64_t flt0_{0};

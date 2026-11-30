@@ -21,13 +21,17 @@
 #include "db_trace.hpp"
 
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
@@ -240,7 +244,10 @@ struct Buffer {
     uint32_t tid{0};
     uint64_t seq{0};
     uint64_t flt_start{0};   // this thread's majflt at its first event of the block
-    uint64_t flt_delta{0};   // and the delta to the last event's post-sample (needs --db-trace-faults)
+    // The delta to the last event's post-sample (needs --db-trace-faults). Written by the owning thread
+    // WITHOUT the buffer mutex (a read must not wait on the commit thread's drain) and read/reset by
+    // the drain under it: atomic, relaxed (one value, no ordering with the events).
+    std::atomic<uint64_t> flt_delta{0};
     std::unordered_set<std::string> seen;  // level `light`: each (thread, key) once per block
 };
 
@@ -343,7 +350,7 @@ void rotate(Buffer& b) {
     const uint64_t s = g_seq.load(std::memory_order_relaxed);
     if (b.seq == s) return;
     b.seq = s;
-    b.flt_delta = 0;
+    b.flt_delta.store(0, std::memory_order_relaxed);
     b.flt_start = g_faults ? thread_majflt() : 0;
     if (!g_full) b.seen.clear();
 }
@@ -566,7 +573,7 @@ void encode_writeset(const WriteSetSnap& ws, std::vector<uint8_t>& out, Dicts& d
 void write_header_locked(uint64_t first_block) {
     std::vector<uint8_t> h;
     put_bytes(h, "Z6T1", 4);
-    put_u16(h, 1);                    // version
+    put_u16(h, kFormatVersion);       // version
     put_u16(h, g_full ? 1 : 0);       // level: 1 = full, 0 = light
     put_u64(h, g_chain_id);
     put_u64(h, first_block);
@@ -610,10 +617,9 @@ void flush_locked() {
         {
             std::lock_guard<std::mutex> bl{b->m};
             dr.tid = b->tid;
-            dr.majflt = b->flt_delta;
+            dr.majflt = b->flt_delta.exchange(0, std::memory_order_relaxed);
             dr.ev.swap(b->ev);
             dr.arena.swap(b->arena);
-            b->flt_delta = 0;
         }
         if (!dr.ev.empty()) drained.push_back(std::move(dr));
     }
@@ -680,6 +686,19 @@ void flush_locked() {
     g_pending = Pending{};
 }
 
+//! Drop the open frame and every event the thread buffers hold for it: the block never landed.
+//! Caller holds g_mu. The events are counted as recorded and never framed, so the close line's
+//! `events_dropped` names them.
+void discard_locked() {
+    for (Buffer* b : g_bufs) {
+        std::lock_guard<std::mutex> bl{b->m};
+        b->ev.clear();
+        b->arena.clear();
+        b->flt_delta.store(0, std::memory_order_relaxed);
+    }
+    g_pending = Pending{};
+}
+
 }  // namespace
 
 // ------------------------------------------------------------------ public API
@@ -740,7 +759,7 @@ bool start(const std::string& dir, const std::string& json, bool full, bool faul
             std::lock_guard<std::mutex> bl{b->m};
             b->ev.clear();
             b->arena.clear();
-            b->flt_delta = 0;
+            b->flt_delta.store(0, std::memory_order_relaxed);
         }
     }
     g_on.store(true, std::memory_order_release);
@@ -785,10 +804,19 @@ uint64_t events_recorded() noexcept { return g_events.load(std::memory_order_rel
 
 uint64_t events_framed() noexcept { return g_events_framed.load(std::memory_order_relaxed); }
 
+namespace detail {
+
 void begin_block(uint64_t number, const evmc::bytes32& hash, uint64_t gas_used) {
     if (!g_on.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> g{g_mu};
-    if (g_pending.active) flush_locked();
+    // A frame still open for this very number is an attempt that never reached its commit (a failed
+    // block, a retry, a same-height reorg re-executing): the new attempt replaces it, so the trace has
+    // one frame for the number, not two. Its events are dropped with it. A frame open for ANOTHER
+    // number is a block whose commit never ran (the batched catch-up's path): that one is written.
+    if (g_pending.active) {
+        if (g_pending.number == number) discard_locked();
+        else flush_locked();
+    }
     g_pending = Pending{};
     g_pending.active = true;
     g_pending.number = number;
@@ -897,6 +925,8 @@ void flush_block() {
     flush_locked();
 }
 
+}  // namespace detail
+
 void record(uint8_t cls, const void* k0, size_t n0, const void* k1, size_t n1, uint8_t flags, uint64_t dt_ns,
             size_t bytes) {
     if (!g_on.load(std::memory_order_acquire)) return;
@@ -913,16 +943,13 @@ void record_node(uint8_t cls, const evmc::bytes32& owner, const uint8_t* path, s
            static_cast<uint8_t>(pl));
 }
 
-Probe::Probe(uint8_t cls) noexcept {
-    if (g_on.load(std::memory_order_acquire)) {
-        cls_ = cls;
-        t0_ns_ = mono_ns();
-        if (g_faults) flt0_ = thread_majflt();
-    }
+void Probe::arm_(uint8_t cls) noexcept {
+    cls_ = cls;
+    t0_ns_ = mono_ns();
+    if (g_faults) flt0_ = thread_majflt();
 }
 
-void Probe::record(const void* k0, size_t n0, const void* k1, size_t n1, uint8_t flags, size_t bytes) noexcept {
-    if (cls_ == 0) return;
+void Probe::record_(const void* k0, size_t n0, const void* k1, size_t n1, uint8_t flags, size_t bytes) noexcept {
     const uint64_t now = mono_ns();
     const uint64_t dt = now > t0_ns_ ? now - t0_ns_ : 0;
     uint8_t f = flags;
@@ -931,15 +958,14 @@ void Probe::record(const void* k0, size_t n0, const void* k1, size_t n1, uint8_t
         if (f1 - flt0_ >= 2) f |= kFlagMultiFault;
         Buffer& b = *this_buffer();
         rotate(b);
-        if (f1 > b.flt_start) b.flt_delta = f1 - b.flt_start;
+        if (f1 > b.flt_start) b.flt_delta.store(f1 - b.flt_start, std::memory_order_relaxed);
     }
     append(t0_ns_, cls_, k0, n0, k1, n1, f, dt, bytes, nullptr, 0, 0);
     cls_ = 0;
 }
 
-void Probe::record_node(const evmc::bytes32& owner, const uint8_t* path, size_t plen, uint8_t flags,
-                        const uint8_t* row, size_t row_len) noexcept {
-    if (cls_ == 0) return;
+void Probe::record_node_(const evmc::bytes32& owner, const uint8_t* path, size_t plen, uint8_t flags,
+                         const uint8_t* row, size_t row_len) noexcept {
     const uint64_t now = mono_ns();
     const uint64_t dt = now > t0_ns_ ? now - t0_ns_ : 0;
     uint8_t f = flags | kind_bits(row, row_len);
@@ -948,7 +974,7 @@ void Probe::record_node(const evmc::bytes32& owner, const uint8_t* path, size_t 
         if (f1 - flt0_ >= 2) f |= kFlagMultiFault;
         Buffer& b = *this_buffer();
         rotate(b);
-        if (f1 > b.flt_start) b.flt_delta = f1 - b.flt_start;
+        if (f1 > b.flt_start) b.flt_delta.store(f1 - b.flt_start, std::memory_order_relaxed);
     }
     const size_t pl = plen > 64 ? 64 : plen;
     uint8_t packed[32];
@@ -957,51 +983,179 @@ void Probe::record_node(const evmc::bytes32& owner, const uint8_t* path, size_t 
     cls_ = 0;
 }
 
-RoleScope::RoleScope(uint8_t role) noexcept {
-    if (g_on.load(std::memory_order_acquire)) {
-        prev_ = t_role;
-        t_role = role;
-        active_ = true;
-    }
+namespace detail {
+
+uint8_t role_swap(uint8_t r) noexcept {
+    const uint8_t prev = t_role;
+    t_role = r;
+    return prev;
 }
 
-RoleScope::~RoleScope() noexcept {
-    if (active_) t_role = prev_;
+bool raw_swap(bool v) noexcept {
+    const bool prev = t_raw;
+    t_raw = v;
+    return prev;
 }
+
+bool derived_swap(bool v) noexcept {
+    const bool prev = t_derived;
+    t_derived = v;
+    return prev;
+}
+
+}  // namespace detail
 
 uint8_t role() noexcept { return t_role; }
-
-void set_role_now(uint8_t r) noexcept {
-    if (g_on.load(std::memory_order_acquire)) t_role = r;
-}
-
-RawScope::RawScope() noexcept {
-    if (g_on.load(std::memory_order_acquire)) {
-        prev_ = t_raw;
-        t_raw = true;
-        active_ = true;
-    }
-}
-
-RawScope::~RawScope() noexcept {
-    if (active_) t_raw = prev_;
-}
-
-DerivedScope::DerivedScope() noexcept {
-    if (g_on.load(std::memory_order_acquire)) {
-        prev_ = t_derived;
-        t_derived = true;
-        active_ = true;
-    }
-}
-
-DerivedScope::~DerivedScope() noexcept {
-    if (active_) t_derived = prev_;
-}
 
 //! The kind bits of a row's payload, unshifted: exposed for the reader and tests.
 uint8_t node_kind(const uint8_t* row, size_t row_len) noexcept {
     return kind_bits(row, row_len) >> kFlagKindShift;
+}
+
+// ---------------------------------------------------------------- header context
+
+std::string json_escape(const std::string& in) {
+    std::string o;
+    o.reserve(in.size() + 8);
+    for (const char ch : in) {
+        const auto c = static_cast<unsigned char>(ch);
+        switch (c) {
+            case '"': o += "\\\""; break;
+            case '\\': o += "\\\\"; break;
+            case '\n': o += "\\n"; break;
+            case '\r': o += "\\r"; break;
+            case '\t': o += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char b[8];
+                    std::snprintf(b, sizeof b, "\\u%04x", c);
+                    o += b;
+                } else {
+                    o.push_back(ch);
+                }
+        }
+    }
+    return o;
+}
+
+namespace {
+
+std::string hex64(uint64_t v) {
+    char b[24];
+    std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(v));
+    return b;
+}
+
+//! FNV-1a over a file, 1 MiB at a time; "" when it cannot be read.
+std::string file_fnv64(const char* path) {
+    FILE* f = std::fopen(path, "rb");
+    if (f == nullptr) return {};
+    std::vector<uint8_t> buf(1u << 20);
+    uint64_t h = 1469598103934665603ull;
+    for (;;) {
+        const size_t n = std::fread(buf.data(), 1, buf.size(), f);
+        for (size_t i = 0; i < n; ++i) h = (h ^ buf[i]) * 1099511628211ull;
+        if (n < buf.size()) break;
+    }
+    std::fclose(f);
+    return hex64(h);
+}
+
+//! The cgroup v2 memory limit that applies to this process, as the file says it ("max" = none); "" if unreadable.
+std::string cgroup_memory_max() {
+    std::FILE* f = std::fopen("/proc/self/cgroup", "r");
+    if (f == nullptr) return {};
+    char line[512];
+    std::string path;
+    while (std::fgets(line, sizeof line, f) != nullptr) {
+        const std::string l{line};
+        if (l.rfind("0::", 0) == 0) {
+            path = l.substr(3);
+            while (!path.empty() && (path.back() == '\n' || path.back() == '\r')) path.pop_back();
+            break;
+        }
+    }
+    std::fclose(f);
+    if (path.empty()) return {};
+    std::FILE* m = std::fopen(("/sys/fs/cgroup" + path + "/memory.max").c_str(), "r");
+    if (m == nullptr) return {};
+    char v[64]{};
+    const bool ok = std::fgets(v, sizeof v, m) != nullptr;
+    std::fclose(m);
+    std::string out = ok ? v : "";
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+    return out;
+}
+
+//! Resident pages of a file now (mincore over a read-only shared map, a window at a time so a
+//! multi-TB sparse store does not need a multi-hundred-MB vector). Maps nothing it does not unmap.
+bool file_resident(const std::string& path, uint64_t& size, uint64_t& res_pages, uint64_t& pages) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return false;
+    }
+    size = static_cast<uint64_t>(st.st_size);
+    const auto psz = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
+    pages = (size + psz - 1) / psz;
+    res_pages = 0;
+    constexpr uint64_t kWindow = 1ull << 30;  // 1 GiB of address space at a time
+    std::vector<unsigned char> vec(kWindow / psz);
+    for (uint64_t off = 0; off < size; off += kWindow) {
+        const uint64_t len = std::min<uint64_t>(kWindow, size - off);
+        void* p = ::mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, static_cast<off_t>(off));
+        if (p == MAP_FAILED) {
+            ::close(fd);
+            return false;
+        }
+        if (::mincore(p, len, vec.data()) == 0) {
+            const uint64_t np = (len + psz - 1) / psz;
+            for (uint64_t i = 0; i < np; ++i) res_pages += vec[i] & 1u;
+        }
+        ::munmap(p, len);
+    }
+    ::close(fd);
+    return true;
+}
+
+}  // namespace
+
+std::string host_context_json(const std::vector<std::string>& store_dirs, uint32_t store_page_bytes) {
+    std::string o;
+    const char* sha = std::getenv("Z6M_NODE_SHA8");
+    o += "\"node_sha8\":\"" + json_escape(sha != nullptr && *sha != 0 ? sha : "unset") + "\"";
+    o += ",\"exe_fnv64\":\"" + file_fnv64("/proc/self/exe") + "\"";
+    o += ",\"os_page_bytes\":" + std::to_string(static_cast<long>(::sysconf(_SC_PAGESIZE)));
+    o += ",\"store_page_bytes\":" + std::to_string(store_page_bytes);
+    o += ",\"role_names\":[\"other\",\"engine-serial\",\"engine-other\",\"spec-worker\",\"respec-worker\","
+         "\"warm-queue\",\"pool-prewarm\",\"prefetch\",\"fold-engine\",\"fold-worker\",\"witness\",\"late-work\","
+         "\"commit\",\"txpool\",\"rpc-diff-export\"]";
+    // fincore: the pages of each store file the kernel holds now (the cold-cache start state a replay needs, §3.6).
+    o += ",\"fincore\":[";
+    bool first = true;
+    std::error_code ec;
+    std::vector<std::string> files;
+    for (const auto& dir : store_dirs) {
+        if (dir.empty()) continue;
+        for (const auto& de : std::filesystem::directory_iterator(dir, ec)) {
+            if (de.is_regular_file(ec)) files.push_back(de.path().string());
+        }
+    }
+    std::sort(files.begin(), files.end());
+    for (const auto& f : files) {
+        uint64_t size = 0, res = 0, pages = 0;
+        if (!file_resident(f, size, res, pages)) continue;
+        if (!first) o += ",";
+        first = false;
+        o += "{\"file\":\"" + json_escape(f) + "\",\"bytes\":" + std::to_string(size) +
+             ",\"pages\":" + std::to_string(pages) + ",\"resident_pages\":" + std::to_string(res) + "}";
+    }
+    o += "]";
+    const std::string cg = cgroup_memory_max();
+    o += ",\"cgroup_memory_max\":" + (cg.empty() ? std::string{"null"} : "\"" + json_escape(cg) + "\"");
+    return o;
 }
 
 // --------------------------------------------------------------------- reader
@@ -1047,6 +1201,13 @@ bool Reader::open(const std::string& path, std::string& why) {
         return false;
     }
     hdr_.json.assign(j.begin(), j.end());
+    // The format is versioned so a reader can refuse what it does not know: a layout change bumps this
+    // and an old reader must say so, not decode frames of another shape into plausible nonsense.
+    if (hdr_.version != kFormatVersion) {
+        why = "unsupported .z6t version " + std::to_string(hdr_.version) + " (this reader reads " +
+              std::to_string(kFormatVersion) + ")";
+        return false;
+    }
     pos_ = c.pos();
     return true;
 }
