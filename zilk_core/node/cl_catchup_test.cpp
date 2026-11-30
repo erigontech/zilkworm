@@ -3,20 +3,18 @@
 //
 // --catchup-cl against a fake consensus client (cl_catchup.hpp).
 //
-// What the 2026-10-17 stall was, and what is shown here:
-//   - The node's head was a sibling of a block the CL kept. The loop looked for the fork point by asking the CL for the slot of
-//     the node's own head number, and that search cannot find a block that sits before an empty slot: it stepped forward
-//     over the empty slot, found a later block, corrected back to the same empty slot, and gave up after twelve probes.
-//     Below, the old search is run on the same chain and fails, and the new one finds the block; and the whole loop, on that
-//     chain, walks back by parent root, unwinds to the fork point and follows the CL to its head.
-//   - What the CL could not serve (HTTP 500 for a block it keeps blinded: it asks its execution client for the body, which is
-//     the node asking) was one line, "the CL is not answering", and then fourteen hours of silence. Below, the cause and the
-//     remedy are named, once a minute, with the count of the lines left out; and the loop backs off.
-//   - No wait holds the engine's lock, a head that moves while the CL is being asked is not undone by a decision made about
-//     the head before, and past the CL's head the loop does not ask for slots that cannot exist.
+// What is shown here:
+//   - The node's head was a sibling of a block the CL kept. Asking the CL for the slot of the node's own head number cannot find a block
+//     that sits before an empty slot (it stepped over it, corrected back and gave up after twelve probes). The old search is run on the
+//     same chain and fails, the new one finds the block, and the whole loop walks back by parent root, unwinds to the fork point and
+//     follows the CL to its head.
+//   - What the CL could not serve (HTTP 500 for a block it keeps blinded: it asks its execution client, which is the node) names its
+//     cause and remedy once a minute, with the count of lines left out, and the loop backs off.
+//   - No wait holds the engine's lock, a head that moves while the CL is being asked is not undone by an earlier decision, and past the
+//     CL's head the loop does not ask for slots that cannot exist.
 //
 // The test names say "cl-catchup", not "--catchup-cl" (the flag): catch_discover_tests hands each name to the binary as an
-// argument, and a name that starts with "--" is read by Catch2 as an option ("Unrecognised token"), so ctest failed those tests.
+// argument, and Catch2 reads a name starting with "--" as an option ("Unrecognised token"), so ctest failed those tests.
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>

@@ -563,7 +563,7 @@ std::vector<uint8_t> make_code_store(const bytes32& code_hash, const Bytes& code
     return std::move(cb).finalize();
 }
 
-// R4 regression: a recovered contract must bind its code from the code store,
+// Regression: a recovered contract must bind its code from the code store,
 // not execute as empty code.
 void HiddenContractAccount_CodeBoundFromCodeStore() {
     const evmc::address W = make_addr(0x66, 0x00);
@@ -631,7 +631,7 @@ void HiddenContractAccount_CodeBoundFromCodeStore() {
 }
 #endif
 
-// R6 regression: leaf_A absent, not just preimage.
+// Regression: leaf_A absent, not just preimage.
 void MissingAccountNode_RejectedByValidator() {
     HiddenAccount h = hidden_account();
     MphfBuilder<32> nb{kMphfNodeStoreMagic, kMphfMapVersion};

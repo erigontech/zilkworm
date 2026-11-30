@@ -1,7 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// The durability contract (recipe §6.2, M2) and the F11 order, as tests:
+// The durability contract and the sync order, as tests:
 //
 //   after a power loss the store opens consistent at a head at most N = 64
 //   blocks behind the last block replied VALID, and catches up from the

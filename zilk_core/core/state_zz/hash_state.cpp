@@ -396,7 +396,7 @@ HashState::BuildStatus HashState::build_state_from_trie(const evmc::bytes32& pre
                         storage_roots.emplace_back(addr_hash, sroot);
                 }
             });
-        // A missing ACCOUNT root is the B2 fail-closed case — the anchor of everything.
+        // A missing ACCOUNT root fails closed: it anchors the whole witness.
         if (!root_present) ++missing_count_;
     }
 

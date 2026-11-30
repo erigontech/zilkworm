@@ -81,53 +81,27 @@ class DiffIndex {
     std::vector<Slot> slots_;
 };
 
-//! The account observations of one transaction's capture, ready to be compared with an account.
-//!
-//! Which fields a transaction observed, per account (evmone, Host and
-//! transition; the catalogue is in docs/host-exec/speed-loop.md):
-//!  - a balance is observed exactly by BALANCE/SELFBALANCE and SELFDESTRUCT,
-//!    and as a threshold by the sufficiency checks of a value-carrying call or
-//!    a CREATE endowment; all of these are in balance_reads, and the sender's
-//!    is checked by the transaction itself. Anything else only adds to or
-//!    takes from a balance it never looked at: a delta.
-//!  - a nonce is observed by the sender's own transaction, by an EIP-7702
-//!    authorization, and by CREATE and CREATE2 (Host::get_nonce, in
-//!    nonce_reads): the new address, and the EIP-2681 limit, depend on it.
-//!    The bump that follows is undone with its frame if that reverts, so the
-//!    diff may not show it, and only the recorded read does. Elsewhere only
-//!    "is it zero" matters (collision and emptiness checks).
-//!  - emptiness (nonce 0, balance 0, no code) is observed by the new-account
-//!    gas of a value transfer, EXTCODEHASH, and the EIP-161 deletion of a
-//!    touched account: compared whenever a field is a delta.
-//! Exact means compared for equality; a delta is rebased by rebased_diff.
-//!
-//! The capture's lists are as long as the transaction's gas lets them be, and
-//! each account is asked about them: index them once (sorted, binary search),
-//! so that the work stays O(n log n) in their sizes and not O(n * m).
+//! Account observations of one transaction's capture, ready to compare with an account. Fields observed per account (catalogue:
+//! docs/host-exec/speed-loop.md):
+//!  - balance: exactly by BALANCE/SELFBALANCE and SELFDESTRUCT (balance_reads), as a threshold by the sufficiency checks of a
+//!    value-carrying call or CREATE endowment; the sender's is checked by the transaction itself. Anything else is a delta.
+//!  - nonce: by the sender's transaction, an EIP-7702 authorization, CREATE/CREATE2 (nonce_reads; the bump is undone with a reverted
+//!    frame, so only the read shows it). Elsewhere only "is it zero" matters.
+//!  - emptiness (nonce 0, balance 0, no code): new-account gas of a value transfer, EXTCODEHASH, EIP-161 deletion; compared whenever a
+//!    field is a delta.
+//! Exact means equality; a delta is rebased by rebased_diff. The capture's lists are indexed once (sorted, binary search): O(n log n),
+//! not O(n * m).
 class AccountCheck {
   public:
-    //! `per_field`: compare a field only where the transaction observed it (the node's
-    //! --reuse-per-field). Without it a transaction with EIP-7702 authorizations compares every
-    //! field of every account exactly (the authorities are not known here -- they are recovered
-    //! inside the execution -- so it goes strict for all of them), and the sender's balance is
-    //! always compared exactly. With it:
-    //!  - a balance is compared exactly only where the code observed it (balance_reads: BALANCE,
-    //!    SELFBALANCE, a SELFDESTRUCT's recipient); every other balance is a delta,
-    //!  - the sender's balance carries the one precondition the execution cannot do without and
-    //!    does not observe: its own validation. The transaction ran because its balance covered
-    //!    gas_limit * max_fee_per_gas + value (+ the blob fees) -- the very maximum
-    //!    protocol::validate_transaction refuses a block on (validation.cpp) and evmone's
-    //!    INSUFFICIENT_ACCOUNT_FUNDS checks. That is a sufficiency question, so it is added as a
-    //!    BalanceThreshold with `seen` the balance the validation saw -- the sender's first
-    //!    recorded read, which is the pre-deduction one -- and the threshold re-check below asks
-    //!    today's balance the same question. A cost of 2^256 or more never validates
-    //!    (pre_validate_transaction refuses it, and no balance covers it): such a capture is not
-    //!    one of a validated transaction, and the exact comparison is kept for it.
-    //!  - the EIP-7702 authorities' nonces stay exact (strict_all_): whether an authorization
-    //!    applies turns on the authority's nonce, and only the execution knows which addresses
-    //!    were recovered. Their balances matter only through the refund's emptiness check
-    //!    (EXISTING_AUTHORITY_REFUND iff the authority is not empty), and the delta path below
-    //!    answers emptiness and nonce0 wherever a field is a delta.
+    //! `per_field` (--reuse-per-field): compare a field only where the transaction observed it. Without it a transaction with EIP-7702
+    //! authorizations compares every field of every account exactly (the authorities are recovered inside the execution), and the sender's
+    //! balance is always exact. With it:
+    //!  - a balance is exact only where the code observed it (balance_reads); every other is a delta;
+    //!  - the sender's balance carries the precondition its own validation needs: it covered gas_limit * max_fee_per_gas + value (+ blob fees),
+    //!    the maximum protocol::validate_transaction and evmone's INSUFFICIENT_ACCOUNT_FUNDS check. That is a BalanceThreshold with `seen` the
+    //!    first recorded (pre-deduction) read. A cost of 2^256 or more never validates, so such a capture keeps the exact comparison;
+    //!  - EIP-7702 authorities' nonces stay exact (strict_all_): only the execution knows which addresses were recovered. Their balances matter
+    //!    only through the refund's emptiness check, which the delta path answers.
     AccountCheck(const TxCapture& cap, const Transaction& txn, bool per_field = false)
         : cap_{cap}, per_field_{per_field},
           strict_all_{!txn.authorizations.empty()}, sender_{txn.sender().value_or(evmc::address{})} {

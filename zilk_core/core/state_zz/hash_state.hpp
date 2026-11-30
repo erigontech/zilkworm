@@ -159,7 +159,7 @@ class HashState : public BlockState {
     // Storage leaves reached across all storage passes of the last sweep (diagnostic,
     // parallel to leaf_count_ but for the storage tries).
     std::uint32_t storage_slot_count() const noexcept { return storage_slot_count_; }
-    // Genuinely broken seeding ACCOUNT root the last sweep found ABSENT from the store (B2).
+    // Genuinely broken seeding ACCOUNT root the last sweep found ABSENT from the store.
     // > 0 means the anchor of the whole witness was missing — the accept gate must reject.
     // A pruned CHILD boundary (a bare hash ref into an omitted subtree) is NOT counted here;
     // it is caught at read time (unconfirmed_read_count_) or fold time (non-matching root).

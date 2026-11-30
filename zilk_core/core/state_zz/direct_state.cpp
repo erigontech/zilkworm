@@ -493,9 +493,8 @@ evmc::bytes32 DirectState::read_storage(const Account& pa, const evmc::address& 
             if (!evmc::is_zero(v)) overflow_slots_[addr][key] = v;
             return v;
         }
-        // The host's reads are recorded above (db_initial_slots_ holds each one's pre-block value) and
-        // proven by its own fold of the DB's trie: a slot the DB does not hold reads as zero here with no
-        // AbsentRead note, as before the guest's absence claims existed (see notes/zilkworm-port.md).
+        // The host's reads are recorded above and proven by its own fold of the DB's trie: a slot the DB
+        // does not hold reads as zero here with no AbsentRead note.
         return {};
     }
 #endif
