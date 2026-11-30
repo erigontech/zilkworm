@@ -38,8 +38,8 @@ uint64_t blk_timestamp(const ClPayload& cp) {
 
 //! A step that asks to sleep at least this long is PARKED: it executed nothing
 //! and will execute nothing until it wakes (idle sleeps 4 s; the CL failures
-//! start at 2 s and back off to 2 minutes; a Gloas refusal, 4 s to a minute; a
-//! relocating CL, up to 4 s). A step that executed a block asks for no sleep at
+//! start at 2 s and back off to 2 minutes; a CL that serves a Gloas+ block and
+//! no envelope for it, 4 s to a minute; a relocating CL, up to 4 s). A step that executed a block asks for no sleep at
 //! all (ClCatchup::advance returns wait 0), so a catch-up that is making
 //! progress never trips this and never lands a batch early.
 constexpr std::chrono::milliseconds kParkLand{1000};
@@ -61,8 +61,9 @@ void ClCatchup::run(const std::function<bool()>& stop) {
     while (!stop()) {
         auto left = step().wait;
         // Every park lands here, whatever parked it -- the CL not answering, a
-        // block the CL keeps blinded, the Gloas refusal, a chain that keeps
-        // moving under the loop, and the loop simply being past the CL's head.
+        // block the CL keeps blinded, a Gloas+ block whose envelope the CL will
+        // not give, a chain that keeps moving under the loop, and the loop
+        // simply being past the CL's head.
         // A batched catch-up that is parked has no other way to land what it
         // holds: the append trigger and the byte bound both need another block,
         // the flush thread wakes on neither, and the request handlers stopped
@@ -72,7 +73,7 @@ void ClCatchup::run(const std::function<bool()>& stop) {
         // CL that restarts onto a persisted head inside the batch, or a
         // 1-block reorg right after the catch-up, is answered SYNCING by a node
         // that holds the block and will not write it -- and on a refused chain
-        // (Gloas, or a blinded block) the park never ends.
+        // (a Gloas+ block with no envelope, or a blinded block) the park never ends.
         //
         // The landing ARMS the drain on the batch's own thread and returns: this
         // thread holds no engine lock, but EngineApi::flush_batch would take one
