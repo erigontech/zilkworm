@@ -2450,12 +2450,14 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"acct_fold_parts\":" + std::to_string(out.us.acct_fold_parts) +
                                 // Root and note meters (block_outcome.hpp).
                                 ",\"root_pre_us\":" + std::to_string(out.us.root_pre_us) +
+                                ",\"root_check_us\":" + std::to_string(out.us.root_check_us) +
                                 ",\"root_storage_us\":" + std::to_string(out.us.root_storage_us) +
                                 ",\"root_fold_run_us\":" + std::to_string(out.us.root_fold_run_us) +
                                 ",\"root_fold_merge_us\":" + std::to_string(out.us.root_fold_merge_us) +
                                 ",\"root_acct_us\":" + std::to_string(out.us.root_acct_us) +
                                 ",\"root_acct_run_us\":" + std::to_string(out.us.root_acct_run_us) +
                                 ",\"root_acct_merge_us\":" + std::to_string(out.us.root_acct_merge_us) +
+                                ",\"root_tail_us\":" + std::to_string(out.us.root_tail_us) +
                                 ",\"root_post_us\":" + std::to_string(out.us.root_post_us) +
                                 ",\"note_pre_us\":" + std::to_string(out.us.note_pre_us) +
                                 ",\"note_probe_us\":" + std::to_string(out.us.note_probe_us) +

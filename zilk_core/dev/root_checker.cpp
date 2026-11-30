@@ -790,6 +790,10 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     direct_state.end_recovery();
 #endif
     out.ok = ok;
+#ifdef HOST_EXEC
+    out.tail_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - t_acc1).count());
+#endif
     return out;
 }
 

@@ -70,6 +70,7 @@ struct RootCheckResult {
     //! The two spans above in microseconds.
     uint32_t storage_us{0};
     uint32_t account_us{0};
+    uint32_t tail_us{0};  //!< from the end of the account fold to the return: the closing loop and the journal clear
     //! The walk itself was wrong. Must be zero -- unit 17 keys the store off it.
     uint64_t path_walk_bad{0};
     //! GridLine::consumed contradicted its own parent. A pre-existing fold

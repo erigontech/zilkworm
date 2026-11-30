@@ -2057,6 +2057,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         out.us.root = us_between(t_root, t_root_end);
         out.us.root_pre_us = us_between(t_root, t_check_in);
         out.us.root_post_us = us_between(t_check_out, t_root_end);
+        out.us.root_check_us = us_between(t_check_in, t_check_out);
+        out.us.root_tail_us = res.tail_us;
         out.us.root_storage_us = res.storage_us;
         out.us.root_fold_run_us = res.folds.run_us;
         out.us.root_fold_merge_us = res.folds.merge_us;

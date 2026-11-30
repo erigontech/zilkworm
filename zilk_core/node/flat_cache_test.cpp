@@ -3814,8 +3814,9 @@ TEST_CASE("The VALID line carries the account fold's and the deferred witness's 
     // Then the deferred witness's (--witness-defer).
     const std::vector<std::string> mine{"acct_fold_mode", "acct_fold_parts",
                                         // The root and note meters, right after the fold's two.
-                                        "root_pre_us",         "root_storage_us",  "root_fold_run_us", "root_fold_merge_us",
-                                        "root_acct_us",        "root_acct_run_us", "root_acct_merge_us", "root_post_us",
+                                        "root_pre_us",         "root_check_us",    "root_storage_us",  "root_fold_run_us",
+                                        "root_fold_merge_us",  "root_acct_us",     "root_acct_run_us", "root_acct_merge_us",
+                                        "root_tail_us",        "root_post_us",
                                         "note_pre_us",         "note_probe_us",
                                         "wit_defer",      "wit_defer_mode",  "wit_defer_us",     "wit_defer_bytes"};
     const auto n = static_cast<std::ptrdiff_t>(mine.size());
@@ -3836,15 +3837,16 @@ TEST_CASE("The VALID line carries the account fold's and the deferred witness's 
     CHECK(p["wit_tail_us"] <= p["wit_assemble"]);
     CHECK(p["acct_fold_mode"] == 1);
     CHECK(p["acct_fold_parts"].get<uint64_t>() >= 1);
-    // The root meter: the four stretches add up to us.root (within 10% or 30 us), and the check's parts sit inside it.
+    // pre + check + post add up to us.root (within 10% or 30 us); the check's parts sit inside the check.
     {
         const auto root = j["us"]["root"].get<int64_t>();
-        const auto sum = p["root_pre_us"].get<int64_t>() + p["root_storage_us"].get<int64_t>() +
-                         p["root_acct_us"].get<int64_t>() + p["root_post_us"].get<int64_t>();
+        const auto sum = p["root_pre_us"].get<int64_t>() + p["root_check_us"].get<int64_t>() + p["root_post_us"].get<int64_t>();
         INFO("root " << root << " sum " << sum);
         CHECK(std::abs(root - sum) <= std::max<int64_t>(30, root / 10));
         CHECK(p["root_storage_us"].get<int64_t>() > 0);
         CHECK(p["root_acct_us"].get<int64_t>() > 0);
+        CHECK(p["root_storage_us"].get<int64_t>() + p["root_acct_us"].get<int64_t>() + p["root_tail_us"].get<int64_t>() <=
+              p["root_check_us"].get<int64_t>());
         CHECK(p["root_fold_run_us"].get<int64_t>() <= p["root_storage_us"].get<int64_t>());
         CHECK(p["root_acct_run_us"].get<int64_t>() <= p["root_acct_us"].get<int64_t>());
     }
