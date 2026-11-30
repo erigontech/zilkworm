@@ -11,6 +11,7 @@
 #include <string>
 #include <system_error>
 
+#include <zilk_core/node/db_trace.hpp>  // --db-trace role 14
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/node/bal.hpp>
 #include <zilk_core/node/z6s.hpp>
@@ -79,6 +80,7 @@ void DiffSaver::stop() {
 }
 
 void DiffSaver::run_() {
+    const dbtrace::RoleScope rpc_role{dbtrace::kRoleRpc};
     for (;;) {
         uint64_t to = 0;
         {

@@ -40,6 +40,7 @@
 #include <zilk_core/node/bundle_assembler.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/pipeline_util.hpp>  // leave_engine_cpu, the major-fault readers, lower_io_priority
+#include <zilk_core/node/db_trace.hpp>
 #include <zilk_core/node/pool_fold.hpp>
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/root_mismatch.hpp>
@@ -725,6 +726,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     FaultProbe faults;
     const uint64_t mf_start = faults.sample();
     const uint64_t mf_thread_start = major_faults(false);
+    // set_role_now moves between stages; the scope restores the caller's role on every exit.
+    const dbtrace::RoleScope engine_role{dbtrace::kRoleEngineOther};
+    const uint64_t db_t0 = dbtrace::enabled() ? dbtrace::now_ns() : 0;  // the frame's t0 is this entry
     // --log-detail (§1.7.1): the engine thread's own CPU and the wall, here at execute()'s
     // start; TotalUs's destructor closes the engine class's off-CPU time from them. The
     // only consumer is meas-gated, so off the flag these are two clock reads nobody reads:
@@ -851,6 +855,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // reclaim on the batch one. (This used to read head first and time
     // nothing: the flag-off line's refresh_head slot was ~0 and its commit_wait
     // had absorbed it.)
+    // The previous block's commit (and its frame) has landed: only now does this block's frame open.
+    if (dbtrace::enabled()) dbtrace::begin_block(block.header.number, block.header.hash(), block.header.gas_used, db_t0);
     const auto t_refresh = clock::now();
     if (!batch_this) refresh_head();
     // Between blocks is where the overlay's landed rows may be reclaimed
@@ -946,6 +952,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // move into the block where the senders used to be recovered, below).
         // Nothing before the join touches a transaction but the count.
         const size_t tx_count = front != nullptr ? front->n() : block.transactions.size();
+        // Same count the VALID line prints.
+        dbtrace::note_txs(static_cast<uint32_t>(tx_count > 0xFFFFFFFFull ? 0xFFFFFFFFull : tx_count));
         if (front != nullptr) {
             front->wait_hashes();
             if (front->failed()) {
@@ -1156,6 +1164,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // give the trie paths to prefetch while it runs.
         const uint64_t mf_pre = faults.sample();
         const auto t_pre = clock::now();
+        dbtrace::mark(dbtrace::kMarkSpec);
         out.us.pool_note = us_between(t_note, t_pre);
         // The pass itself (spec_pass.hpp): the workers, their launcher, the barrier and the re-speculation's
         // threads are all members of it, and it is `held`'s last member -- its destructor joins the threads
@@ -1243,6 +1252,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // difference left to pull.
         const uint64_t mf_run = faults.sample();
         const auto t_run = clock::now();
+        dbtrace::mark(dbtrace::kMarkSerial);
+        dbtrace::set_role_now(dbtrace::kRoleEngineSerial);
         {
             const bool launched = sp.t_launch1 != clock::time_point{};
             out.us.prewarm = us_between(t_pre, t_run);
@@ -1624,6 +1635,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // in memory. This is what keeps the disk out of witness generation.
         const uint64_t mf_pf = faults.sample();
         const auto t_pf = clock::now();
+        dbtrace::mark(dbtrace::kMarkPrefetch);
+        dbtrace::set_role_now(dbtrace::kRolePrefetch);
         out.majflt.serial = faults_between(mf_run, mf_pf);
         sp.join_launcher();
         // The workers' classes are complete here: the launcher has joined them (§1.7.1).
@@ -1751,6 +1764,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 std::atomic<uint32_t> skipped{0};
                 const unsigned nt = std::min<unsigned>(pool_threads_->size(), cfg_.prefetch_threads);
                 pool_threads_->parallel_for(nt, [&](unsigned) {
+                    const dbtrace::RoleScope prefetch_role{dbtrace::kRolePrefetch};
                     // The prefetch reads this block's state: on the overlay when
                     // the block is a batch block, mdbx's alone otherwise.
                     auto rt = batch_this ? db_.begin_read_overlay() : db_.begin_read();
@@ -1813,6 +1827,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         out.node_cache_size = node_cache.size();
         out.us.cache_merge = us_since(t_merge);
         const auto t_root = clock::now();
+        dbtrace::mark(dbtrace::kMarkFold);
+        dbtrace::set_role_now(dbtrace::kRoleFoldEngine);
 
         if (!cfg_.dump_reads_path.empty()) {
             if (std::FILE* f = std::fopen(cfg_.dump_reads_path.c_str(), "w")) {
@@ -2102,6 +2118,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         out.node_cache_misses = backend.node_cache_misses() + fold_cache_misses.load();
         out.node_positions = sink_.distinct_positions();
         const auto t_ws = clock::now();
+        dbtrace::mark(dbtrace::kMarkWitness);
+        dbtrace::set_role_now(dbtrace::kRoleWitness);
         BlockWriteSet ws{};
         Bytes deferred_bal_row;  // --root-writes-only: the row the helper built, into the write set after the reply
         if (root_writes_only) {
@@ -2320,6 +2338,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         const bool staged = witness_store_ && !wit.empty();
         const bool dump_due = staged && witness_store_->stage(number, std::move(wit));
         const auto t_staged = clock::now();
+        dbtrace::mark(dbtrace::kMarkReply);
+        dbtrace::set_role_now(dbtrace::kRoleEngineOther);
         // The commit starts next, on a thread of its own, and the page reads it begins with are
         // not this block's: the fault totals close here rather than in the guard, which runs
         // after the thread has started.
@@ -2353,6 +2373,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // reads its state, its node cache and the write set's sink; the caller keeps it alive until this returns.
         auto late_work = [this](BlockHeld& h, Block& blk, evmc_revision rev2,
                                 Bytes bal_row) -> BlockWriteSet {
+            // Runs on whichever thread commits the block.
+            const dbtrace::RoleScope late_role{dbtrace::kRoleLateWork};
             auto& state2 = *h.state;
             auto& rc2 = *h.rc;
             const auto t_fold = std::chrono::steady_clock::now();
