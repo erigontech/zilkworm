@@ -862,7 +862,7 @@ std::optional<AccountRow> HostDb::get_account(const Txn& t, const evmc::address&
     MDBX_val k = val(a.bytes, 20), v{};
     dbtrace::Probe tr{dbtrace::kClsAccount};
     const int rc = mdbx_get(t.raw(), accounts_, &k, &v);
-    tr.record(a.bytes, 20, nullptr, 0,
+    if (tr.armed()) tr.record(a.bytes, 20, nullptr, 0,
               (rc == MDBX_SUCCESS ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
               rc == MDBX_SUCCESS ? v.iov_len : 0);
     if (rc != MDBX_SUCCESS) return std::nullopt;
@@ -893,7 +893,7 @@ std::optional<evmc::bytes32> HostDb::get_storage(const Txn& t, const evmc::addre
     const int rc = mdbx_cursor_get(c, &k, &d, MDBX_GET_BOTH_RANGE);
     const ByteView dv = rc == MDBX_SUCCESS ? view(d) : ByteView{};
     const bool hit = dv.size() >= 32 && std::memcmp(dv.data(), slot.bytes, 32) == 0;
-    tr.record(a.bytes, 20, slot.bytes, 32, (hit ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
+    if (tr.armed()) tr.record(a.bytes, 20, slot.bytes, 32, (hit ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
               hit ? dv.size() : 0);
     if (hit) out = pad_left32(dv.substr(32));
     mdbx_cursor_close(c);
@@ -941,7 +941,7 @@ std::optional<ByteView> HostDb::get_code(const Txn& t, const evmc::bytes32& h) c
     MDBX_val k = val(h.bytes, 32), v{};
     dbtrace::Probe tr{dbtrace::kClsCode};
     const int rc = mdbx_get(t.raw(), code_, &k, &v);
-    tr.record(h.bytes, 32, nullptr, 0, (rc == MDBX_SUCCESS ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
+    if (tr.armed()) tr.record(h.bytes, 32, nullptr, 0, (rc == MDBX_SUCCESS ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
               rc == MDBX_SUCCESS ? v.iov_len : 0);
     if (rc != MDBX_SUCCESS) return std::nullopt;
     return view(v);
@@ -963,7 +963,7 @@ std::optional<ByteView> HostDb::get_node(const Txn& t, const evmc::bytes32& h) c
     std::optional<ByteView> out;
     dbtrace::Probe tr{dbtrace::kClsNodeHash};
     const int rc_hash = mdbx_cursor_get(c, &k, &d, MDBX_SET_KEY);
-    tr.record(h.bytes, 32, nullptr, 0,
+    if (tr.armed()) tr.record(h.bytes, 32, nullptr, 0,
               (rc_hash == MDBX_SUCCESS ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
               rc_hash == MDBX_SUCCESS ? d.iov_len : 0);
     int rc = rc_hash;
@@ -1437,11 +1437,12 @@ Result<void> HostDb::extent_put_(Txn& t, std::span<const uint8_t> path, ByteView
     return {};
 }
 
-std::optional<ByteView> HostDb::extent_get_(const Txn& t, std::span<const uint8_t> path) const {
+std::optional<ByteView> HostDb::extent_get_(const Txn& t, std::span<const uint8_t> path, bool* from_pending) const {
     if (!t.read_only() && !t.pending_extent_index_.empty()) {
         const std::string key{reinterpret_cast<const char*>(path.data()), path.size()};
         auto it = t.pending_extent_index_.find(key);
         if (it != t.pending_extent_index_.end()) {
+            if (from_pending != nullptr) *from_pending = true;
             const Bytes& row = t.pending_extent_[it->second].row;
             if (row.empty()) return std::nullopt;  // deleted in this transaction
             uint8_t* out = t.scratch(row.size());
@@ -1487,7 +1488,7 @@ std::optional<HostDb::OwnerEntry> HostDb::owner_entry_table_(const Txn& t,
     MDBX_val k = val(h.bytes, 32), v{};
     dbtrace::Probe tr{dbtrace::kClsOwner};
     const int rc = mdbx_get(t.raw(), owners_, &k, &v);
-    tr.record(h.bytes, 32, nullptr, 0, (rc == MDBX_SUCCESS ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
+    if (tr.armed()) tr.record(h.bytes, 32, nullptr, 0, (rc == MDBX_SUCCESS ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
               rc == MDBX_SUCCESS ? v.iov_len : 0);
     if (rc != MDBX_SUCCESS) return std::nullopt;
     if (v.iov_len != kOwnerIdLen && v.iov_len != kOwnerIdLen + 20) return std::nullopt;
@@ -1692,11 +1693,13 @@ std::optional<ByteView> HostDb::get_node_row_raw(const Txn& t, const evmc::bytes
     if (extent_covers(owner, path)) {
         // The row lives in the extent region (cls 5). A row this transaction
         // staged itself is answered from the pending set and is not a store
-        // read; the tracer cannot tell the two apart from here, so it records
-        // the region read the getter asks for.
+        // read: extent_get_ says so and the probe is cancelled, so only reads
+        // that reach the region are events.
         dbtrace::Probe tr{dbtrace::kClsNodeExtent};
-        auto hit = extent_get_(t, path);
-        tr.record_node(owner, path.data(), path.size(), dbtrace_txn_flag(t),
+        bool from_pending = false;
+        auto hit = extent_get_(t, path, &from_pending);
+        if (from_pending) tr.cancel();  // answered from this transaction's own pending set: the store never saw it
+        if (tr.armed()) tr.record_node(owner, path.data(), path.size(), dbtrace_txn_flag(t),
                        hit ? hit->data() : nullptr, hit ? hit->size() : 0);
         return hit;
     }
@@ -1707,7 +1710,7 @@ std::optional<ByteView> HostDb::get_node_row_raw(const Txn& t, const evmc::bytes
     MDBX_val k = val(kb, klen), d{};
     dbtrace::Probe tr{dbtrace::kClsNodeTable};
     const int rc = mdbx_get(t.raw(), nodes_p_, &k, &d);
-    tr.record_node(owner, path.data(), path.size(),
+    if (tr.armed()) tr.record_node(owner, path.data(), path.size(),
                    (rc == MDBX_SUCCESS ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
                    rc == MDBX_SUCCESS ? view(d).data() : nullptr, rc == MDBX_SUCCESS ? view(d).size() : 0);
     if (rc != MDBX_SUCCESS) return std::nullopt;

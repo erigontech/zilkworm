@@ -775,7 +775,8 @@ class HostDb {
     //! failure report has one shape and the test hook sees every one of them.
     int env_sync_();
     Result<void> extent_put_(Txn&, std::span<const uint8_t> path, ByteView row);
-    std::optional<ByteView> extent_get_(const Txn&, std::span<const uint8_t> path) const;
+    //! `from_pending` (optional) is set when the answer came from the transaction's own pending set, not the region.
+    std::optional<ByteView> extent_get_(const Txn&, std::span<const uint8_t> path, bool* from_pending = nullptr) const;
     //! pending (write txn) -> cache -> table.
     std::optional<OwnerEntry> owner_entry_(const Txn&, const evmc::bytes32& hashed) const;
     std::optional<OwnerEntry> owner_entry_table_(const Txn&, const evmc::bytes32& hashed) const;
