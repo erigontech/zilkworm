@@ -194,18 +194,11 @@ bool chd_solve(std::span<const uint64_t> distinct_keys,
             }
         }
 
-        // Sidecar invariant: slot_offsets[index_lookup(key)] == 0 for every key
-        // whose body lives in the sidecar.
-        //
-        // A spilled bucket keeps displacement factor 0, so its keys probe the
-        // very index index_lookup() reproduces at runtime — an index a placed
-        // key may already own. MphfMap::find() treats an occupied slot whose
-        // embedded key fails memcmp as a definitive miss and consults the
-        // sidecar only from an empty slot, so such a spilled key would be
-        // unreachable. Spill the slot's owner as well: finalize() writes no
-        // slot for a sidecar body, so the slot stays 0 and both keys resolve
-        // through the sidecar. Placement is injective (slot_owner rejects
-        // taken positions), so clearing the owner frees the index for good.
+        // Sidecar invariant: slot_offsets[index_lookup(key)] == 0 for every key whose body lives in the sidecar. A spilled bucket keeps displacement
+        // factor 0, so its keys probe the very index index_lookup() reproduces at runtime, which a placed key may already own; MphfMap::find() treats an
+        // occupied slot whose embedded key fails memcmp as a definitive miss and consults the sidecar only from an empty slot, so such a spilled key would
+        // be unreachable. Spill the slot's owner as well: finalize() writes no slot for a sidecar body, so the slot stays 0 and both keys resolve through
+        // the sidecar. Placement is injective (slot_owner rejects taken positions), so clearing the owner frees the index for good.
         for (size_t si = 0; si < spilled.size(); ++si) {
             const uint32_t pos = idx[spilled[si]];
             const uint32_t owner = slot_owner[pos];
