@@ -1,44 +1,24 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Extent store: trie rows below a fixed depth, split uniformly by nibble prefix
-// into fixed-size extents, patched in place behind a write-ahead log.
-//
-// The idea (disk report §4, "prefix allocation"): keccak spreads trie positions
-// uniformly, so the first k nibbles of a path split a trie into 16^k buckets
-// of near-equal size -- for the account trie at k = 5, about 560 nodes and
-// 34 KB each, with a standard deviation of ~24 nodes. Give each bucket an
-// extent of its own and a node's address is its prefix: no B-tree descent to
-// find it, no copy-on-write of a six-level ancestor chain to change it, and
-// the owner and prefix bytes are never stored at all because they are the
-// extent's address.
-//
-// This is a hybrid, not a replacement. The crown of the trie (depth < k), the
-// directory and every flat table stay in mdbx; only rows at depth >= k live
-// here. Reads of the crown are a few thousand hot rows; reads below it are one
-// extent lookup.
+// Extent store: trie rows below a fixed depth, split uniformly by nibble prefix into fixed-size extents, patched in place behind a
+// write-ahead log. keccak spreads positions uniformly, so the first k nibbles split a trie into 16^k near-equal buckets (account trie at
+// k = 5: ~560 nodes, 34 KB each, sd ~24 nodes). A node's address is its prefix: no B-tree descent, no copy-on-write of the ancestor chain,
+// and owner and prefix bytes are never stored. A hybrid: the crown (depth < k), the directory and every flat table stay in mdbx.
 //
 // On disk, a region is three files:
 //   <name>.ext   the extents, size classes 64 KB << c, allocated at the end
 //   <name>.dir   16^k directory entries of 8 bytes, rewritten at checkpoint
 //   <name>.wal   append-only; one record per apply(), truncated at checkpoint
 //
-// An extent is a slotted page: a 64-byte header, records growing forward, a
-// table of 4-byte offsets growing backward from the end and kept sorted by
-// key. A record is [klen u8][vlen u16][key][value]; the key is the path's
-// suffix after the prefix, packed, followed by the path length (so a position
-// at depth d and one at depth d+1 that pack alike stay distinct, as in
-// node_key.hpp); the value is hash(32) ‖ payload exactly as nodes_p stores it.
+// An extent is a slotted page: a 64-byte header, records growing forward, a table of 4-byte offsets growing backward and kept sorted by
+// key. Record: [klen u8][vlen u16][key][value]; the key is the path suffix after the prefix, packed, then the path length (as in
+// node_key.hpp); the value is hash(32) | payload exactly as nodes_p stores it.
 //
-// Durability: apply() first appends a WAL record carrying the 4 KB pre-image
-// of every sector it is about to dirty and the logical puts, fsyncs it, then
-// patches the extents in place. A torn in-place write is undone from the
-// pre-images and redone from the puts at recovery; a record wholly applied is
-// recognised by the extent's generation, which is the last field written.
-// checkpoint() fsyncs the region, rewrites the directory and truncates the
-// log. Readers see the extent as it is -- there is no snapshot; the caller
-// (the pipeline) already serialises reads of the block being committed
-// against its own write, and this prototype keeps that rule.
+// Durability: apply() appends a WAL record with the 4 KB pre-image of every sector it will dirty and the logical puts, fsyncs, then
+// patches in place. A torn write is undone from the pre-images and redone from the puts at recovery; a wholly applied record is
+// recognised by the extent's generation (the last field written). checkpoint() fsyncs, rewrites the directory and truncates the log.
+// Readers see the extent as it is (no snapshot): the pipeline serialises reads of the committing block against its own write.
 
 #pragma once
 

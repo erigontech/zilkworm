@@ -1,22 +1,12 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// A pending-transaction pool kept consistent with the node's own state.
-//
-// z6m has no p2p stack; transactions arrive from a feeder (see
-// docs/host-exec/txpool.md) that listens on an Erigon sentry and pushes raw
-// transactions here. The pool validates each one against the node's state
-// (chain id, signature, the head's fork rules and block gas limit, nonce not
-// below the account's, balance covering the worst-case cost), keeps blob
-// sidecars so engine_getBlobs can be answered locally, and hands the pipeline
-// batches of pending transactions to pre-execute between blocks -- so a
-// block's state is already in memory when its payload arrives. Consistency is
-// by construction: every check reads the same database the pipeline executes
-// against, and every block removes what it included and what it made stale.
-//
-// Locking: the engine thread takes the pool's lock for every block
-// (note_block), so under it the pool only updates its maps. Decoding,
-// signature recovery and database reads all happen before it is taken.
+// A pending-transaction pool kept consistent with the node's own state. Transactions arrive from a feeder on an Erigon sentry
+// (docs/host-exec/txpool.md; z6m has no p2p stack). Each is validated against the node's state (chain id, signature, fork rules and block
+// gas limit, nonce, worst-case balance), blob sidecars are kept for engine_getBlobs, and batches of pending transactions are pre-executed
+// between blocks. Every check reads the database the pipeline executes against; every block removes what it included or made stale.
+// Locking: the engine thread takes the pool's lock for every block (note_block), so under it the pool only updates its maps; decoding,
+// signature recovery and database reads happen before it is taken.
 
 #pragma once
 

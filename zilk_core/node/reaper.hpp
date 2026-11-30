@@ -1,39 +1,19 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// A thread that frees what a block held, after the block has been answered.
+// A thread that frees what a block held, after the block has been answered: ~30 k small heap objects (node cache, hash-map nodes,
+// every transaction's capture) took 3.8 ms median to free before VALID could be answered.
 //
-// A block leaves ~30 k small heap objects behind (the per-block node cache's strings and
-// nodes, the state's hash-map nodes, every transaction's capture): freeing them took 3.8 ms
-// at the median on mainnet, between the last line of BlockPipeline::execute() and its
-// return, i.e. before the engine could answer VALID. Nothing needs them any more, so the
-// pipeline hands them to this thread instead and returns.
-//
-// What keeps it from doing harm:
-//   - It never holds more than `max_pending` items (queued and being destroyed together). An
-//     item offered while it holds that many is destroyed by the caller, on the spot, so a
-//     reaper that cannot keep up (a catch-up, a starved thread) costs what the old code cost
-//     and memory stays bounded.
-//   - submit() never waits for the thread: the queue's lock is held for a few instructions at a
-//     time, so it is tried a bounded number of times (yielding between) and, if it stays taken,
-//     the item is destroyed on the spot, so a reaper that was descheduled with the lock in hand
-//     cannot stall the caller.
-//   - It runs at the priority of the threads whose memory it frees, not below it: it frees into
-//     their allocator arenas, behind locks, and a reaper that the scheduler has put behind a crowd
-//     of busy threads while it holds one blocks whichever of them asks next. A reaper 14 nice
-//     levels down stalled the engine thread for 30-180 ms in a few per cent of the blocks once the
-//     CPUs were oversubscribed; at their own priority it never did (BlockPipeline's kReaperNice
-//     has the figures). `nice` is there for callers whose objects belong to no other thread.
-//   - It starts `start_delay` after the hand-over, not at once. The engine thread is answering
-//     VALID just then (the log line, the reply, the consensus client's next request), and the
-//     reaper's frees would take the allocator's locks and cache lines in that very moment:
-//     measured on a mainnet-sized synthetic block, a reaper that started at once made the
-//     reply's own allocations ~0.1-0.2 ms slower (p50, more at p90), and one that started
-//     0.5 ms later did not. Nothing waits for the memory, so the delay costs nothing.
-//   - Without a thread (creation failed) every item is destroyed by the caller.
-//   - The destructor drains what is queued before it returns.
-// An item must be destroyable on any thread: nothing that belongs to the thread that made it
-// (an open mdbx read transaction, a thread_local) may still be in it.
+// Safeguards:
+//   - at most `max_pending` items (queued plus being destroyed); an item offered beyond that is destroyed by the caller on the spot, so a
+//     reaper that cannot keep up costs what the old code cost and memory stays bounded;
+//   - submit() never waits: the lock is tried a bounded number of times (yielding) and then the item is destroyed on the spot;
+//   - runs at the priority of the threads whose arenas it frees into, not below (a reaper 14 nice levels down stalled the engine thread
+//     30-180 ms in a few per cent of blocks once CPUs were oversubscribed; BlockPipeline's kReaperNice has the figures); `nice` is for
+//     callers whose objects belong to no other thread;
+//   - starts `start_delay` after the hand-over: at once it slowed the reply's own allocations ~0.1-0.2 ms, 0.5 ms later it did not;
+//   - without a thread (creation failed) every item is destroyed by the caller; the destructor drains the queue.
+// An item must be destroyable on any thread (no open mdbx read transaction, no thread_local).
 
 #pragma once
 

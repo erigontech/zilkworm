@@ -9,13 +9,13 @@
 // which the leaf's RLP is rebuilt on read -- the hp-encoded path suffix comes
 // from keccak(preimage) past the row's depth, the value from the flat table.
 //
-// Measured on the 2026-10-19 mainnet checkpoint: an account leaf row carries
+// Measured on a mainnet checkpoint: an account leaf row carries
 // ~107 B of RLP, of which ~29 B is the hp path suffix and ~70 B repeats the
 // flat row; the stub is 21 B. A storage leaf carries ~49 B against a 33 B stub.
 //
 // The stored hash still rides along, so every read remains checkable: a reader
 // that recomputes keccak over the synthesized RLP catches a flat row the trie
-// disagrees with -- which is exactly what stage 3a's dual read was for.
+// disagrees with.
 
 #pragma once
 

@@ -4,23 +4,11 @@
 // Blocks that are not on the canonical chain: the payloads the consensus client sent for a branch we are not on, and the
 // canonical blocks an unwind took off it.
 //
-// z6m keeps one state, so it can execute only a block that extends its head. A payload for any other block used to move
-// the head: newPayload unwound to the payload's parent and executed it, and on 2026-10-17 that put the node on a sibling
-// the consensus client then dropped (the first block of the pair stayed canonical, and the unwind had deleted its hash
-// index, body and undo record). The Engine API never asks for that: newPayload only validates, and forkchoiceUpdated
-// moves the head. So a payload that does not extend the head is *kept* here, in memory, decoded, and executed when a
-// forkchoiceUpdated names it (EngineApi::forkchoice_to_nolock), and the canonical blocks an unwind removes are put here
-// too, so a forkchoiceUpdated that goes back to them needs no payload to be sent again.
-//
-// Bounded by count and by bytes, oldest first: a node that is stuck behind its consensus client is sent one payload per
-// slot for as long as it is stuck, and none of them may grow the process. A block too large for the byte bound alone is
-// not kept.
-//
-// Also here: the blocks found invalid (hash -> the latest valid hash above them), so that a descendant of one is answered
-// INVALID, not SYNCING.
-//
-// Thread safety: every member takes the one lock, which is a leaf (nothing is called with it held), so the Engine API
-// can keep a payload while another thread holds its own mutex for a range apply.
+// z6m keeps one state, so it can execute only a block that extends its head. A payload for any other block must not move the head
+// (unwinding to its parent and executing it can leave the node on a sibling the consensus client then drops, with the unwound blocks'
+// hash index, body and undo record deleted). newPayload only validates and forkchoiceUpdated moves the head, so a payload that does not
+// extend the head is kept here, in memory, decoded, and executed when a forkchoiceUpdated names it (EngineApi::forkchoice_to_nolock);
+// the canonical blocks an unwind removes are put here too, so a forkchoiceUpdated that goes back to them needs no new payload.
 
 #pragma once
 

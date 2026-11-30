@@ -3,20 +3,13 @@
 //
 // --catchup-cl: walk the chain forward from the consensus client's beacon blocks, through the Engine API's lock.
 //
-// The loop used to live in z6m_node.cpp. It is here so that a test can drive it against a fake CL, and because what it
-// failed at on 2026-10-17 was exactly what a test can show:
-//   - Our head was a sibling of a block the CL kept. Finding the fork point asked the CL for the slot of OUR head's number
-//     (BeaconSource::slot_for_block), which could not find a block that sits before an empty slot; the loop then waited
-//     for two seconds, forever. It now walks the CL's canonical chain back from the next block, by parent root, until a
-//     block whose hash is in our canonical index inside the undo window, and unwinds to it.
-//   - Every wait was a line that said nothing new or no line at all: "the CL is not answering" for fourteen hours, which
-//     was Lighthouse answering HTTP 500 for blocks it had blinded (it rebuilds them from its execution client, which is us,
-//     and we do not have them). A failure now names its cause and what to do about it, once a minute, and the loop backs
-//     off instead of asking again at once.
-//   - Past the CL's head the loop asked for slot after slot that did not exist, as fast as the CL answered 404.
-//
-// No wait holds the engine's lock: the loop takes it only inside EngineApi's own calls (the head, one block's execution,
-// one unwind), and does its HTTP and its sleeping outside them.
+// Lives here so a test can drive it against a fake CL. Behaviour pinned by cl_catchup_test.cpp:
+//   - Our head was a sibling of a block the CL kept: the fork point is found by walking the CL's canonical chain back from the next
+//     block, by parent root, to a block in our canonical index inside the undo window, and unwinding to it (BeaconSource::slot_for_block
+//     cannot find a block that sits before an empty slot).
+//   - Every failure names its cause and what to do, once a minute, and the loop backs off (Lighthouse answers HTTP 500 for blocks it
+//     blinded and rebuilds from its execution client, which is us).
+//   - Past the CL's head the loop does not ask for slot after slot as fast as the CL answers 404.
 
 #pragma once
 

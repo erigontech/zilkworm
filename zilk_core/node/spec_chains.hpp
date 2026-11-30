@@ -1,38 +1,22 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Sender chains for the speculative pass, claimed by its workers as they free up.
+// Sender chains for the speculative pass, claimed by its workers as they free up. A chain is all the transactions of one sender in index
+// order and is never split (they chain through the sender's nonce and balance on one worker's state). Chains are sorted heaviest first
+// (sum of gas limits, ties by first transaction index) and each worker claims the next it can take when it finishes the last, so the
+// slowest worker ends about when the heaviest chain does instead of when the unluckiest hash bucket does (SpecBuckets, spec_buckets.hpp,
+// is now the txpool prewarm's split; speculation was p50 27 ms, p90 133 ms: docs/host-exec/speed-loop.md).
 //
-// The speculative workers used to be given their transactions before they started: all of a sender's went to the bucket its
-// address hashes to, in index order (SpecBuckets, spec_buckets.hpp -- now the txpool prewarm's split), so that a later transaction's nonce and balance
-// follow the earlier ones. A block has ~150 senders for 64 workers, and the buckets are as even as hashing makes them: the
-// one that holds the sender with the most sequential cold reads also holds whatever else hashed to it, and the engine
-// thread waits for the slowest (docs/host-exec/speed-loop.md: speculation p50 27 ms, p90 133 ms, and in the drive's slow
-// states a tail of ~3 reads in flight while a single bucket drains).
+// The per-worker bound stays and is enforced at the claim: a worker takes at most `cap` gas limits in all. A chain whose own sum exceeds
+// `cap` is left out whole; one that does not fit the claiming worker's room stays for another, and only a chain no worker could take is
+// left out and counted (unclaimed_chains()).
 //
-// Here a *chain* is all the transactions of one sender, in index order, and the unit of work: a chain is never split (its
-// transactions chain through the sender's nonce and balance, so they run on one worker's state, in order). The chains are
-// sorted heaviest first -- by the sum of their gas limits, ties by the index of the first transaction -- and every worker
-// claims the next one it can take as soon as it is done with the last, until none is left. The slowest worker then ends
-// about when the heaviest chain does (the bound no schedule can beat), not when the unluckiest hash bucket does.
-//
-// The bound of e1a1a585 stays, and is enforced at the claim: a worker never takes on more than `cap` of gas limits in all
-// (a worker is a bucket's equivalent: that bounds what one thread can be made to burn at `cap` gas however the payload is
-// built). A chain whose own sum exceeds `cap` is left out as a whole, as today's left_out_ leaves a sender out. A chain
-// that does not fit what is left of the claiming worker's cap is not taken by it and not lost: it stays where it is for
-// another worker, and only a chain that no worker was able to take in the end is left out -- and counted
-// (unclaimed_chains()).
-//
-// Claiming: every chain has a flag, set by whichever worker takes it (one exchange: exactly one wins), and a worker scans
-// from where it last stopped, in claim order, taking the first chain that is free and fits it. Both only ever go one way (a
-// flag is set and stays; a worker's room only shrinks), so a position the scan has passed is either another worker's or too
-// big for this one for good, and a scan that finds nothing says that nothing the worker could take is left. A shared index
-// below which every chain is taken (the cursor, only ever moved forward) lets a worker that starts late skip them. No lock,
-// no list of chains put aside: what no worker took is simply the flags that were never set, which are read once the last
-// worker has stopped claiming.
-//
-// Threads: add() and seal() are called by one thread before any worker starts; after seal() everything but the flags and the
-// cursor is read-only, and any number of threads may claim().
+// Claiming: each chain has a flag set by one exchange; a worker scans from where it last stopped, in claim order, taking the first free
+// chain that fits. Flags only get set and a worker's room only shrinks, so a passed position is another worker's or too big for good; a
+// scan that finds nothing means nothing is left for it. A forward-only cursor below which every chain is taken lets a late starter skip.
+// No lock, no list of leftovers: unset flags are read after the last worker stops.
+// Threads: add() and seal() run on one thread before any worker starts; after seal() only the flags and cursor change, and any number of
+// threads may claim().
 
 #pragma once
 
