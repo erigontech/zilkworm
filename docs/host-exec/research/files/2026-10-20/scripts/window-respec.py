@@ -5,7 +5,8 @@ import sys, json, statistics as st
 # show -- the serial pass's re-execution cost (the thing round 3 removes) and the
 # re-speculation funnel of both rounds. Same stall definition as window3.py so
 # "clean" means the same thing in both printouts.
-P = "/home/somnath/Documents/code/ethnode/logs/z6m-node-mainnet.log"
+import os
+P = os.environ["NODE_LOG"]  # path to the node log
 if sys.argv[1] == "--mark":
     mark = int(sys.argv[2])
     n = int(sys.argv[sys.argv.index("--n") + 1]) if "--n" in sys.argv else 320
