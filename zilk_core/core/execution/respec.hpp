@@ -1074,7 +1074,20 @@ class RespecRun {
     }
     uint64_t late_sweep_ns() const noexcept { return late_sweep_ns_; }
 
+    //! --respec-job-gas used: a job is admitted on the gas its first capture used instead of the gas the transaction
+    //! declares (a declared limit says little about the run). Admission only decides which transactions get a second
+    //! capture; every applied capture still passes the serial pass's hold check. Called before plan(): the late
+    //! sweep and the rounds' threads read it afterwards and never write it.
+    void set_job_gas_by_used(bool v) noexcept { by_used_ = v; }
+
   private:
+    //! The gas rule for a run again (kMaxJobGas): the declared limit, or with set_job_gas_by_used the gas the capture
+    //! (the first one at the plan's and the late sweep's sites, the second one at round three's) used. The three sites
+    //! share it, so a job the plan admits is not refused by round three.
+    bool job_gas_ok(const Transaction& txn, const TxCapture& cap) const noexcept {
+        return (by_used_ ? cap.gas_used : txn.gas_limit) <= kMaxJobGas;
+    }
+
     //! The sweep: predicts each transaction whose first capture is there, queues those
     //! that can be run again, and puts what each writes in the version map -- or, with the third round, in both maps.
     //! To the end. The maps are written under their locks when the sweep
@@ -1097,7 +1110,7 @@ class RespecRun {
                 p = map_.predict(tx, *cap, block_.transactions[cursor_], table_.per_field);
             }
             bool queue = false;
-            if (p.conflict && !p.unmodelled && block_.transactions[cursor_].gas_limit <= kMaxJobGas) {
+            if (p.conflict && !p.unmodelled && job_gas_ok(block_.transactions[cursor_], *cap)) {
                 // It runs after every writer it read from that is itself predicted to conflict, and only if each of them
                 // will be run (else what it reads from them is the stale value).
                 queue = p.deps.size() <= kMaxDeps &&
@@ -1106,11 +1119,12 @@ class RespecRun {
             if (p.conflict) {
                 predicted_.fetch_add(1, std::memory_order_relaxed);
                 if (p.unmodelled) unmodelled_.fetch_add(1, std::memory_order_relaxed);
-                else if (block_.transactions[cursor_].gas_limit > kMaxJobGas) gas_out_.fetch_add(1, std::memory_order_relaxed);
+                else if (!job_gas_ok(block_.transactions[cursor_], *cap)) gas_out_.fetch_add(1, std::memory_order_relaxed);
                 if (p.uncertain) uncertain_.fetch_add(1, std::memory_order_relaxed);
                 table_.predict(cursor_, queue);
             }
             if (queue) {
+                if (by_used_ && block_.transactions[cursor_].gas_limit > kMaxJobGas) gas_in_.fetch_add(1, std::memory_order_relaxed);
                 queued_[cursor_] = 1;
                 jobs_.push_back(tx);
                 deps_.insert(deps_.end(), p.deps.begin(), p.deps.end());
@@ -1144,15 +1158,16 @@ class RespecRun {
         // writes still goes in the maps above, for the predictions that follow (a capture the pass applied is the
         // truth; one it executed it has said to the maps as it happened, and predict_insert leaves that standing).
         const bool queue =
-            p.conflict && !p.unmodelled && txn.gas_limit <= kMaxJobGas && table_.serial_cursor() <= tx;
+            p.conflict && !p.unmodelled && job_gas_ok(txn, cap) && table_.serial_cursor() <= tx;
         if (p.conflict) {
             predicted_.fetch_add(1, std::memory_order_relaxed);
             if (p.unmodelled) unmodelled_.fetch_add(1, std::memory_order_relaxed);
-            else if (txn.gas_limit > kMaxJobGas) gas_out_.fetch_add(1, std::memory_order_relaxed);
+            else if (!job_gas_ok(txn, cap)) gas_out_.fetch_add(1, std::memory_order_relaxed);
             table_.predict(tx, queue);
         }
         if (round3_) map3_.add_lk(tx, cap, p.conflict);  // the same base and the same marking, for the third round
         if (queue) {
+            if (by_used_ && txn.gas_limit > kMaxJobGas) gas_in_.fetch_add(1, std::memory_order_relaxed);
             queued_[tx] = 1;
             jobs_.push_back(tx);
             dep_off_.push_back(static_cast<uint32_t>(deps_.size()));  // no writers named: an empty span
@@ -1234,7 +1249,7 @@ class RespecRun {
                 if (table_.clean3(tx)) r3_clean_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
-            if (p.unmodelled || block_.transactions[tx].gas_limit > kMaxJobGas) {
+            if (p.unmodelled || !job_gas_ok(block_.transactions[tx], table_.slot2(tx))) {
                 // Not to be run again, for the same reasons a first capture's is not (the plan): the parent's value of
                 // an account it read is nobody's to give, the run could outlast the serial pass, or the prediction could
                 // not be made at all (out of memory: predict_sync says unmodelled, and the serial pass judges the second
@@ -1281,6 +1296,8 @@ class RespecRun {
         }
     }
 
+    //! Predicted conflicts queued only because of --respec-job-gas used (declared over kMaxJobGas, used under it).
+    uint32_t gas_in() const noexcept { return gas_in_.load(std::memory_order_relaxed); }
     const VersionMap& map() const noexcept { return map_; }
     //! The twice-updated map (round three): the first captures' predictions with every published second capture -- and
     //! whatever the serial pass has said it did -- in their places.
@@ -1518,7 +1535,8 @@ class RespecRun {
     std::atomic<uint32_t> r3_run_{0}, r3_invalid_{0}, r3_late_{0}, r3_left_{0}, r3_gated_{0};
     std::atomic<uint32_t> r3_predicted_{0}, r3_clean_{0}, r3_queued_{0};
     std::atomic<uint32_t> r2_started_{0}, r2_done_{0};  //!< the second round's threads, for pick3's wait
-    std::atomic<uint32_t> predicted_{0}, unmodelled_{0}, uncertain_{0}, gas_out_{0};  //!< the plan's and the late sweep's
+    std::atomic<uint32_t> predicted_{0}, unmodelled_{0}, uncertain_{0}, gas_out_{0}, gas_in_{0};
+    bool by_used_{false};            //!< --respec-job-gas used (set before plan())  //!< the plan's and the late sweep's
     uint32_t plan_predicted_{0};     //!< what the plan's sweep had predicted (the late sweep's own is the difference)
     uint32_t plan_queued_{0};        //!< ...and queued
     uint64_t map_ns_{0};

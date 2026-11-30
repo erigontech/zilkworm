@@ -515,6 +515,7 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             // revisit -- the flag stands down for the block.
             auto& run = respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
                                        cfg.respec_late_sweep && spec_race);
+            run.set_job_gas_by_used(cfg.respec_job_gas_used);
             reuse_table->round_two_limit = cfg.respec_wait_limit_us;
             reuse_table->round_two_budget = cfg.respec_wait_budget_us;
             reuse_table->claim_grace_us = cfg.respec_claim_grace_us;

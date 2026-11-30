@@ -202,6 +202,9 @@ class BlockPipeline {
         //! re-speculation pool's threads for as long as it runs, so it wants at least two (`--respec-threads`): a pool
         //! of one sweeps first and works only after.
         bool respec_late_sweep{false};
+        //! --respec-job-gas used (respec.hpp, kMaxJobGas): a transaction is run again if its first capture used at most
+        //! 3 M gas, not if it declares at most 3 M. Which transactions get a second capture, never what is applied.
+        bool respec_job_gas_used{false};
         //! How many rounds the re-speculation runs (respec.hpp). 2 (the default): the predicted conflicts are run once
         //! more, against the state the first captures are predicted to leave, and the serial pass tries those second
         //! captures first -- what it has always done. 3: the second captures that the serial pass will find stale are

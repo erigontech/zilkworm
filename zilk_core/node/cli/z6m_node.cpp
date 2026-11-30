@@ -574,6 +574,14 @@ void usage() {
         "                         transaction for having no prediction. Every capture the sweep\n"
         "                         grows the plan by is checked like any other: a late or wrong\n"
         "                         prediction wastes work, never the block\n"
+        "  --respec-job-gas <limit|used>\n"
+        "                         what a transaction must stay under (3 M gas) to be run again by\n"
+        "                         the re-speculation (default limit: the gas it declares). used:\n"
+        "                         the gas its first capture used -- a transaction that declares\n"
+        "                         more but used less is run again too, which the serial pass\n"
+        "                         would otherwise execute when its first capture fails. Only the\n"
+        "                         choice of what is run again changes, never what is applied\n"
+        "                         (refused with --respec off)\n"
         "  --respec-rounds <2|3>  how many rounds the re-speculation runs (default 3, which\n"
         "                         production runs; 2-vs-3 is a later measured step). 3: the\n"
         "                         second captures the serial pass\n"
@@ -788,6 +796,8 @@ int main(int argc, char** argv) {
     bool respec_claim_grace_us_given = false;
     bool respec_late_sweep = false;      // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
+    bool respec_job_gas_used = false;    // --respec-job-gas used: a second capture is admitted on the gas the first used
+    bool respec_job_gas_given = false;
     unsigned respec_rounds = 3;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
     bool respec_rounds_given = false;
     size_t node_cache_mb = 16384;
@@ -1038,6 +1048,13 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else if (v == "off") respec_late_sweep = false;
             else { std::fprintf(stderr, "--respec-late-sweep: on or off\n"); return 2; }
             respec_late_sweep_given = true;
+        }
+        else if (a == "--respec-job-gas") {
+            const std::string v = next("--respec-job-gas");
+            if (v == "used") respec_job_gas_used = true;
+            else if (v == "limit") respec_job_gas_used = false;
+            else { std::fprintf(stderr, "--respec-job-gas: limit or used\n"); return 2; }
+            respec_job_gas_given = true;
         }
         else if (a == "--respec-rounds") {
             if (!num("--respec-rounds", respec_rounds, 2, 3)) return 2;
@@ -1307,11 +1324,15 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                  "(--exec-start-cap-ms releases it early)");
         }
     }
+    if (respec_given && !respec && respec_job_gas_used) {
+        std::fprintf(stderr, "--respec-job-gas used needs the re-speculation: it is refused with --respec off\n");
+        return 2;
+    }
     if (!respec &&
         (respec_threads_given || respec_wait_us != 1000 || respec_rounds_given ||
-         respec_claim_grace_us_given || respec_late_sweep_given)) {
-        warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-claim-grace-us and "
-             "--respec-late-sweep have no effect without --respec on");
+         respec_claim_grace_us_given || respec_late_sweep_given || respec_job_gas_given)) {
+        warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-claim-grace-us, "
+             "--respec-late-sweep and --respec-job-gas have no effect without --respec on");
     } else if (respec_rounds_given && respec_rounds >= 3 && !respec_active) {
         warn("--respec-rounds 3 has no effect without the re-speculation (--respec on, --reuse-speculation, "
              "--prewarm-threads above 1, --respec-threads above 0)");
@@ -1552,6 +1573,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_wait_budget_us = 6 * respec_wait_us;
     pc.respec_claim_grace_us = respec_claim_grace_us;
     pc.respec_late_sweep = respec_late_sweep;
+    pc.respec_job_gas_used = respec_job_gas_used;
     pc.shared_node_cache_bytes = node_cache_mb << 20;
     pc.record_bal = record_bal;
     pc.flat_cache_bytes = flat_cache_mb << 20;

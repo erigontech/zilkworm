@@ -1399,6 +1399,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 r.dead = respec->late() + respec->stale() + respec->invalid() + respec->left();
                 r.unmodelled = respec->unmodelled();
                 r.gas_out = respec->gas_out();
+                r.gas_in = respec->gas_in();
                 r.map_us = us(respec->map_ns());
                 r.wait_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->round_two_waited_us, UINT32_MAX));  // kept without the meter
                 r.check_us = us(reuse_table->ser[silkworm::SerialStats::kRespec].ns);                                // the meter's: 0 without it
