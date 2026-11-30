@@ -66,7 +66,7 @@ XPACK_GCC  ?= $(HOME)/.local/xPacks/xpack-gcc-15.2.0-1
 # Replays a stored real mainnet block (574 txs, 10 of them EIP-7702) through the
 # whole HOST_EXEC path and requires the header's state root. This is the check
 # with proven teeth for the absent-slot update-set bug: it failed before the fix
-# and passes after. Needs the fixtures under ../ethnode/fixtures.
+# and passes after. Needs the fixtures under $(FIXTURES).
 # Fixtures live outside the repo -- a 21 MB Erigon witness does not belong in git.
 # See $(FIXTURES)/README.md for what they are and how to regenerate them.
 FIXTURES ?= /mnt/Nodes_Nuc/z6m-fixtures

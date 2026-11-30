@@ -8,7 +8,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 BASE="$PWD"
-DIR=${DIR:-/mnt/Nodes_Nuc/z6m-hoodi/snap}
+DIR=${DIR:?set DIR to the snapshot directory}
 mkdir -p "$DIR"
 
 TMP="$DIR/.staging"
