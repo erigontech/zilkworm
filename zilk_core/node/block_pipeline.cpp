@@ -2027,8 +2027,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             if (res.missing_nodes > 0) {
                 // Our database is missing data. NOT an invalid block: answering
                 // INVALID would tell the consensus layer a good block is bad.
-                // Which fault: missing_nodes counts a row that is not there and a row that is there and is
-                // no node alike; only the first is missing data, the second is a corrupt store.
                 out.status = Outcome::Status::kInternalError;
                 out.internal = res.absent_row ? Error::kTrieNodeMissing : Error::kDbCorrupt;
             } else if (res.walk_failed) {

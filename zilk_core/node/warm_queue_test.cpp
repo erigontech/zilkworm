@@ -741,7 +741,7 @@ namespace {
 
 struct TempDb {
     std::filesystem::path path;
-    bool hash_nodes{true};  //!< HostDb::Options::write_hash_nodes: false makes a hole in the path store a hard failure
+    bool hash_nodes{true};  //!< write_hash_nodes
     explicit TempDb(const char* tag) {
         static std::atomic<int> seq{0};
         // The process id too: ctest runs each test case as a process of its own, and in parallel.
@@ -2576,21 +2576,16 @@ TEST_CASE("BlockPipeline: blocks of any shape never wait for ever and always agr
     twins.set_delay(0, nullptr);
 }
 
-// ---------------------------------------------------------------------------------------------------------
-// What the pipeline answers when the store cannot give it a trie node, and why (the verdict path)
-// ---------------------------------------------------------------------------------------------------------
-
 namespace {
 
-//! Two accounts whose hashed keys share a first nibble, so that a trie of just those two is an extension (the shared
-//! nibbles) over a branch: the root's one child row is the extension's child.
+//! Two accounts whose hashed keys share a first nibble: the account trie is an extension over a branch.
 struct ExtRootStore {
     Rig rig;
     evmc::address a, b;
-    std::vector<uint8_t> child_path;  //!< the extension's child's position: the nibbles the two keys share
-    evmc::bytes32 child_hash{};       //!< what that row's hash is
+    std::vector<uint8_t> child_path;
+    evmc::bytes32 child_hash{};
 
-    // No hash-keyed table: a path row that does not serve is then a failure, where the table would answer it quietly.
+    // Without the hash-keyed table a bad path row fails instead of falling back to it.
     explicit ExtRootStore(const char* tag) : rig{tag, 2, 0, 2, -1, false, 4, /*hash_nodes=*/false} {
         std::map<uint8_t, std::vector<evmc::address>> by_nibble;
         for (uint64_t i = 900; i < 1000 && b == evmc::address{}; ++i) {
@@ -2613,7 +2608,6 @@ struct ExtRootStore {
             child_path.push_back(na);
         }
         REQUIRE_FALSE(child_path.empty());
-        // Block 2 creates the two accounts: the account trie is then root -> extension -> branch -> two leaves.
         const auto parent = rig.header(1);
         const auto probe = rig.run(make_tx_block(parent, {{0, 1000, a, 1'000'000'000}, {1, 1001, b, 1'000'000'000}}, {},
                                                  evmc::bytes32{}));
@@ -2622,7 +2616,7 @@ struct ExtRootStore {
         const auto out = rig.run(make_tx_block(parent, {{0, 1000, a, 1'000'000'000}, {1, 1001, b, 1'000'000'000}}, {},
                                                probe.state_root));
         REQUIRE(out.status == Status::kValid);
-        REQUIRE(rig.pipe->sync().has_value());  // the Rig commits synchronously (async_commit=false): this only makes sure no commit work is in flight before the rows are read or spoiled
+        REQUIRE(rig.pipe->sync().has_value());
         auto rt = rig.db->begin_read();
         REQUIRE(rt.has_value());
         const auto row = rig.db->get_node_at(*rt, evmc::bytes32{}, {child_path.data(), child_path.size()});
@@ -2630,7 +2624,7 @@ struct ExtRootStore {
         child_hash = row->first;
     }
 
-    //! The row at the extension's child is replaced by `rlp` (a row that is there, but is not a node), or removed.
+    //! Replaces the extension child's row with `rlp`, or removes it.
     void spoil(const Bytes* rlp) {
         auto w = rig.db->begin_write();
         REQUIRE(w.has_value());
@@ -2645,7 +2639,7 @@ struct ExtRootStore {
         rig.pipe->invalidate_shared_nodes();
     }
 
-    //! Block 3 pays account `a` again: its fold walks root -> extension -> the row spoiled above.
+    //! Pays `a` again, so its fold walks the spoiled row.
     BlockPipeline::Outcome pay_a() {
         const auto parent = rig.header(2);
         return rig.run(make_tx_block(parent, {{2, 1002, a, 1'000'000'000}}, {}, evmc::bytes32{}));
@@ -2657,7 +2651,7 @@ struct ExtRootStore {
 TEST_CASE("BlockPipeline: an extension's child row that is not a node is a corrupt database, not a missing node",
           "[node][pipeline][kDbCorrupt]") {
     ExtRootStore s{"extcorrupt"};
-    const Bytes junk{0x80};  // an RLP empty string: the row is there, and no node unfolds from it
+    const Bytes junk{0x80};  // a row that is there and no node unfolds from
     s.spoil(&junk);
     const auto out = s.pay_a();
     INFO("validation_error: " << out.validation_error);
@@ -2677,16 +2671,13 @@ TEST_CASE("BlockPipeline: an extension's child row that is gone is a missing nod
 
 namespace {
 
-//! A contract whose storage trie is an extension over a branch: two slots whose hashed keys share exactly one nibble.
-//! A third call adds a slot under the same first nibble, so its fold walks root -> extension -> the extension's child
-//! row, in the contract's own namespace (the owner is the hash of its address). The root checker folds that serially
-//! here (no --parallel-folds), so this reaches RootChecker::check's per-account storage sum.
+//! A contract whose storage trie is an extension over a branch; the serial storage fold (no --parallel-folds) walks it.
 struct StorageExtStore {
     Rig rig;
     Signer signer{91};
     evmc::address contract;
-    uint8_t s1{0}, s2{0}, s3{0};      //!< the slots: s1, s2 are in the trie, s3 is the call that walks it
-    std::vector<uint8_t> child_path;  //!< the extension's child's position in the contract's storage trie
+    uint8_t s1{0}, s2{0}, s3{0};
+    std::vector<uint8_t> child_path;
     evmc::bytes32 owner{}, child_hash{};
 
     static std::array<uint8_t, 64> nibbles(uint8_t slot) {
@@ -2702,7 +2693,6 @@ struct StorageExtStore {
         return i;
     }
 
-    //! Block `n + 1` on the chain, as Twins::run makes one: found once with a wrong root, then with the right one.
     void land(const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
               const std::vector<uint64_t>& gas) {
         const auto parent = rig.header(number);
@@ -2718,9 +2708,9 @@ struct StorageExtStore {
     }
     uint64_t number{1};
 
-    // No hash-keyed table: a path row that does not serve is then a failure, not a quiet fallback.
+    // Without the hash-keyed table a bad path row fails instead of falling back to it.
     explicit StorageExtStore(const char* tag) : rig{tag, 2, 0, 2, -1, false, 4, /*hash_nodes=*/false} {
-        // s1, s2 share their first nibble and no more; s3 shares that nibble with them.
+        // s1, s2 share exactly one nibble; s3 shares it too, so its insert unfolds the extension's child.
         for (unsigned a = 1; a < 256 && s2 == 0; ++a) {
             for (unsigned b = a + 1; b < 256 && s2 == 0; ++b) {
                 if (shared(static_cast<uint8_t>(a), static_cast<uint8_t>(b)) != 1) continue;
@@ -2745,7 +2735,7 @@ struct StorageExtStore {
         auto rt = rig.db->begin_read();
         REQUIRE(rt.has_value());
         const auto row = rig.db->get_node_at(*rt, owner, {child_path.data(), child_path.size()});
-        REQUIRE(row.has_value());  // the storage trie really is an extension over a branch
+        REQUIRE(row.has_value());
         child_hash = row->first;
     }
 
@@ -2762,7 +2752,6 @@ struct StorageExtStore {
         rig.pipe->invalidate_shared_nodes();
     }
 
-    //! The third slot is set: the contract's storage fold walks the spoiled row.
     BlockPipeline::Outcome set_third() {
         const auto parent = rig.header(number);
         return rig.run(make_tx_block(parent, {}, {call_contract(signer, 3, contract, s3)}, evmc::bytes32{}, {kCallGas}));

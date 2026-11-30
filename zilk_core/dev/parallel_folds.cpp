@@ -137,7 +137,7 @@ namespace {
         //! (check()'s two rejections; zilkworm #35/#37).
         bool failed{false};
         unsigned missing{0};
-        bool absent_row{false};  //!< `missing` includes a row that is absent from the store, not only one that is no node
+        bool absent_row{false};
         uint64_t path_checks{0}, path_walk_bad{0}, path_consumed_drift{0};
     };
 
