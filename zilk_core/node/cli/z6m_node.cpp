@@ -432,20 +432,14 @@ void usage() {
         "                         mdbx, each commit updates it, an unwind or a diff\n"
         "                         drops it (default 8192; 0 = off)\n"
         "  --db-trace <dir>\n"
-        "                         record every state-store read and each block's\n"
-        "                         write set into <dir>/z6t-<pid>.z6t (.z6t v1,\n"
-        "                         design/db-experiments-recipe.md 3.2) for the offline\n"
-        "                         replayer. Off by default; what the node answers\n"
-        "                         does not change with it on; about 2.7 MB a block\n"
-        "                         at level full on mainnet (measured, 98 blocks)\n"
+        "                         record state-store reads and write sets to\n"
+        "                         <dir>/z6t-<pid>.z6t (recipe 3.2); needs per-block commit\n"
+        "                         (default off)\n"
         "  --db-trace-level <full|light>\n"
-        "                         full: one event per read, with the times (the\n"
-        "                         measured windows); light: no times, each\n"
-        "                         (thread,key) once a block (default full)\n"
+        "                         full: every read with times; light: no times,\n"
+        "                         each (thread,key) once a block (default full)\n"
         "  --db-trace-faults <on|off>\n"
-        "                         getrusage(RUSAGE_THREAD) around every store\n"
-        "                         read: flag bit7 and each stream's majflt_delta\n"
-        "                         (section 3.2), about 1 us a read (default off)\n"
+        "                         getrusage around each read (default off)\n"
         "  --flat-cache-persist <dir>\n"
         "                         write the flat state cache (--flat-cache-mb) to\n"
         "                         <dir> at a clean shutdown and read it back at\n"
@@ -1199,6 +1193,16 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                                catchup_commit_mem_auto, catchup_commit_mem_gb_given, verify_account_trie);
     catchup_commit_batch = cc.batch;
     catchup_commit_mem_auto = cc.mem_auto;
+    if (!db_trace_dir.empty()) {
+        // The batched catch-up commits on a flush thread the tracer's frames do not follow.
+        if ((catchup_commit_batch_given && catchup_commit_batch != 1) || catchup_commit_batch_auto ||
+            catchup_commit_mem_gb_given) {
+            std::fprintf(stderr, "--db-trace needs per-block commits (no --catchup-commit-batch/-mem-gb)\n");
+            return 2;
+        }
+        catchup_commit_batch = 1;
+        catchup_commit_mem_auto = false;
+    }
     if (!catchup_erigon.empty() && catchup.empty()) {
         std::fprintf(stderr, "--catchup-erigon needs --catchup-el for the peer's tip\n");
         return 2;
@@ -1650,22 +1654,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::string info = "{\"argv\":\"" + dbtrace::json_escape(argv_j) + "\",\"store\":\"" +
                            dbtrace::json_escape(db_path) + "\",\"level\":\"" + db_trace_level + "\",\"faults\":" +
                            (db_trace_faults ? "1" : "0") +
-                           ",\"tx_field\":\"not wired in M1a: every event carries 0xFFFF\"";
-        info += ",\"frame_gas\":\"the block's gas USED (the header's gas_used): the same number the VALID line "
-                "prints as gas, so a trace and the node log join on it; NOT the header's gas limit\"";
-        info += ",\"frame_txs\":\"the block's transaction count, the count the VALID line prints; recorded once "
-                "the pipeline has it (with --front-overlap on, the default, the payload is still decoding when "
-                "the frame opens), so 0 means the block never reached that point, not an empty block\"";
-        info += ",\"dict_full_index\":\"an addr_ix or owner_ix of 0xFFFF means this block's address/owner "
-                "dictionary (65,535 entries) was full and that key is NOT in the block's dictionary; for "
-                "owner_ix 0xFFFF also means the account trie, so there the two cannot be told apart; the close "
-                "line's dict_overflow counts them\"";
-        info += ",\"roles_wired\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14]";  // every role of §3.2; names in role_names
+                           ",\"tx_field\":\"unwired (0xFFFF)\"";
         info += "," + dbtrace::host_context_json({db_path, extent_dir}, db_page_bytes);
-        info += ",\"not_traced\":[\"NodeCursor scans\",\"for_each_* scans\","
-                "\"the two raw-mdbx calls outside host_db.cpp\"]";
-        info += ",\"writeset_note\":\"account rows and storage values are the stored bytes (trimmed);"
-                " code bodies go to the -codes.bin side file\"}";
+        info += ",\"not_traced\":[\"NodeCursor scans\",\"for_each_* scans\",\"raw mdbx outside host_db.cpp\"]}";
         dbtrace::start(db_trace_dir, info, db_trace_level == "full", db_trace_faults, chain_id, db_schema,
                        db_extent_k);
     }

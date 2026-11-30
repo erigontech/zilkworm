@@ -1695,7 +1695,7 @@ std::optional<ByteView> HostDb::get_node_row_raw(const Txn& t, const evmc::bytes
         dbtrace::Probe tr{dbtrace::kClsNodeExtent};
         bool from_pending = false;
         auto hit = extent_get_(t, path, &from_pending);
-        if (from_pending) tr.cancel();  // answered from this transaction's own pending set: the store never saw it
+        if (from_pending) tr.cancel();
         if (tr.armed()) tr.record_node(owner, path.data(), path.size(), dbtrace_txn_flag(t),
                        hit ? hit->data() : nullptr, hit ? hit->size() : 0);
         return hit;
