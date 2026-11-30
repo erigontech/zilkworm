@@ -559,7 +559,7 @@ std::unique_ptr<ReuseTable> table_of(const Captures& caps, Mode mode, bool meter
     for (size_t i = 0; i < caps.size(); ++i) {
         if (!caps[i]) continue;
         table->slot(i) = *caps[i];
-        if (publish) table->publish(i);  // the plan made early publishes them itself, as the speculation does
+        if (publish) table->publish(i);
     }
     return table;
 }
@@ -661,14 +661,6 @@ struct RespecFigures {
     //! hold (r3_clean), candidates run again (r3_queued), third captures made (r3_run), and the candidates not run for
     //! another reason (r3_skipped: not admitted, refused, the serial pass past them, nobody ran them).
     uint32_t r3_predicted{0}, r3_clean{0}, r3_queued{0}, r3_run{0}, r3_skipped{0};
-    //! The plan made early (Pass::early, respec.hpp): the transactions the sweep had covered when it was finished --
-    //! all of them here, the captures being published while it ran -- and the time the resume after them took.
-    uint32_t swept{0}, after_us{0};
-    std::vector<uint32_t> jobs;  //!< the queued transactions, in the plan's order: the early plan's against the sync one's
-    //! A second capture was superseded into the map while the sweep ran (the second round's threads begin under the
-    //! plan): the sweep's later predictions then read a fresher map than the synchronous plan's, and the two plans may
-    //! differ by design (respec.hpp) -- the twin comparison holds them equal only where this never happened.
-    bool mid_sweep{false};
 };
 
 struct Verdict {
@@ -702,19 +694,10 @@ struct Pass {
     bool round3{false};            // --respec-rounds 3: the second round's failures are run again on the twice-updated overlay
     bool hide_code3{false};        // ...and the third round's parent state alone has lost them: its overlay must fail
                                    // the run cleanly, never as an account that has no code (the review's F6)
-    bool early{false};             // the plan made while the captures are still being published (--respec-early,
-                                   // respec.hpp): the sweep in steps over the published prefix, the threads of the
-                                   // second round begun with the plan's set-up and running beside the serial pass
-    bool early_stop{false};        // ...with the captures published only up to a third of the block before the plan is
-                                   // finished: the sweep stops at an unpublished transaction, and its resume after
-                                   // the last of them is the one that covers the rest
-    bool early_join{false};        // ...with the threads joined once the plan is finished, before the serial pass: what
-                                   // they made (the second round whole, the third round's questions answered) is
-                                   // settled when the pass starts, not a race with it
     uint32_t claim_grace_us{0};    // --respec-claim-grace-us: the pass gives a queued job's threads this long to claim it
-    bool late{false};              // --respec-late-sweep: the plan's sweep kept going (sweep_late); with the plan
-                                   // made early it does nothing (the early plan's sweep finishes before the
-                                   // serial pass starts: nothing for a late sweep to keep going)
+    bool late{false};              // --respec-late-sweep: the plan's sweep kept going (sweep_late), beside the
+                                   // serial pass: first captures that publish while the pass runs are still
+                                   // predicted and queued
     bool late_hold{false};         // ...over random blocks: a scattered subset of the first captures is withheld
                                    // from the table's build and published by a thread during the pass, so the
                                    // sweep kept going really has revisits -- it stands on each until it comes
@@ -920,11 +903,10 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
     for (size_t p = 0; p < passes.size(); ++p) {
         Captures caps = captured;
         if (passes[p].tamper) passes[p].tamper(caps);
-// The plan made early publishes the captures itself, one at a time, as the speculative workers do; the other
-        // passes find them all published, as the table has always been built -- unless a late_hold pass withholds a
-        // scattered subset, for a thread to publish beside the pass.
+        // The passes find every capture published, as the table has always been built -- unless a late_hold
+        // pass withholds a scattered subset, for a thread to publish beside the pass.
         const bool hold_late = passes[p].late_hold;
-        const auto table = table_of(caps, passes[p].mode, passes[p].meter, !passes[p].early && !hold_late);
+        const auto table = table_of(caps, passes[p].mode, passes[p].meter, !hold_late);
         std::vector<size_t> late_held;  // the first captures a thread publishes during the pass (Pass::late_hold)
         if (hold_late) {
             for (size_t i = 0; i < caps.size(); ++i) {
@@ -965,96 +947,43 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
         const zilkworm::HostBackend& third_round_parent =
             passes[p].hide_code3 ? static_cast<const zilkworm::HostBackend&>(hiding3) : second_round_parent;
         if (passes[p].respec != Round2::kNone) {
-            respec = std::make_unique<RespecRun>(*table, block, passes[p].round3, passes[p].early, passes[p].late);
-            if (passes[p].early) {
-                // The plan made while the captures are still being published (--respec-early, respec.hpp): the plan's
-                // set-up first, then the sweep in steps -- each over the contiguous published prefix of first captures,
-                // stopping at the first capture that is not there yet and resumed when the next is published -- while
-                // the threads of the second round, begun with the set-up, take the jobs queued so far. The pass below
-                // starts with the whole plan made, as the node's does at its barrier.
-                respec->plan_begin();
-                for (unsigned t = 0; t < passes[p].respec_threads; ++t) {
-                    threads.emplace_back([&] {
-                        RespecWorker worker{block, silkworm::kMainnetConfig, second_round_parent, respec->map(), {}};
-                        respec->work(worker, cancel);
-                        if (passes[p].round3) {
-                            RespecWorker worker3{block, silkworm::kMainnetConfig, third_round_parent, respec->map3(), {}};
-                            respec->work3(worker3, cancel);
-                        }
-                    });
-                }
-                if (passes[p].early_stop) {
-                    // Published up to a third of the block: the prefix swept, and the sweep held where the captures
-                    // stop -- a second step finds nothing new -- until the rest are published, which the finish then
-                    // covers in one resume.
-                    const size_t stop = caps.size() / 3;
-                    for (size_t i = 0; i < stop; ++i) {
-                        if (caps[i]) {
-                            table->slot(i) = *caps[i];
-                            table->publish(i);
-                        }
+            respec = std::make_unique<RespecRun>(*table, block, passes[p].round3, passes[p].late);
+            respec->plan();
+            table->claim_grace_us = passes[p].claim_grace_us;
+            if (passes[p].late) {
+                // The sweep kept going, on its own thread beside the rounds' threads and the serial pass, as
+                // the node's does: the plan swept to the end and left the first captures that had not
+                // published yet where they stood, and this revisits them, in ascending order, as they publish
+                // -- a gap (a transaction no worker ran) is given up at once, and a transaction the serial
+                // pass has passed is skipped, so the sweep is done on its own, never held by the pass.
+                threads.emplace_back([&] { respec->sweep_late(cancel); });
+            }
+            if (!late_held.empty()) {
+                // The withheld first captures, published beside the pass: the sweep kept going takes each in
+                // as it comes -- a transaction the pass has not passed is predicted and queued for the second
+                // round, one it has passed puts its versions in the maps and queues nothing -- and the pass
+                // takes what is ready when it asks, so the block is the plain run's whatever lands when.
+                threads.emplace_back([&] {
+                    for (const size_t i : late_held) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                        table->publish(i);
                     }
-                    respec->plan_step();
-                    respec->plan_step();
-                    for (size_t i = stop; i < caps.size(); ++i) {
-                        if (caps[i]) {
-                            table->slot(i) = *caps[i];
-                            table->publish(i);
-                        }
+                });
+            }
+            for (unsigned t = 0; t < passes[p].respec_threads; ++t) {
+                threads.emplace_back([&] {
+                    RespecWorker worker{block, silkworm::kMainnetConfig, second_round_parent, respec->map(), {}};
+                    respec->work(worker, cancel);
+                    if (passes[p].round3) {
+                        RespecWorker worker3{block, silkworm::kMainnetConfig, third_round_parent, respec->map3(), {}};
+                        respec->work3(worker3, cancel);
                     }
-                } else {
-                    for (size_t i = 0; i < caps.size(); ++i) {
-                        if (caps[i]) {
-                            table->slot(i) = *caps[i];
-                            table->publish(i);
-                        }
-                        respec->plan_step();  // one capture at a time: the sweep stops and resumes at each
-                    }
-                }
-                respec->plan_finish();
-                if (passes[p].early_join) {
-                    for (auto& t : threads) t.join();
-                    threads.clear();
-                    respec->finish();
-                }
-            } else {
-                respec->plan();
-                table->claim_grace_us = passes[p].claim_grace_us;
-                if (passes[p].late) {
-                    // The sweep kept going, on its own thread beside the rounds' threads and the serial pass, as
-                    // the node's does: the plan swept to the end and left the first captures that had not
-                    // published yet where they stood, and this revisits them, in ascending order, as they publish
-                    // -- a gap (a transaction no worker ran) is given up at once, and a transaction the serial
-                    // pass has passed is skipped, so the sweep is done on its own, never held by the pass.
-                    threads.emplace_back([&] { respec->sweep_late(cancel); });
-                }
-                if (!late_held.empty()) {
-                    // The withheld first captures, published beside the pass: the sweep kept going takes each in
-                    // as it comes -- a transaction the pass has not passed is predicted and queued for the second
-                    // round, one it has passed puts its versions in the maps and queues nothing -- and the pass
-                    // takes what is ready when it asks, so the block is the plain run's whatever lands when.
-                    threads.emplace_back([&] {
-                        for (const size_t i : late_held) {
-                            std::this_thread::sleep_for(std::chrono::microseconds(50));
-                            table->publish(i);
-                        }
-                    });
-                }
-                for (unsigned t = 0; t < passes[p].respec_threads; ++t) {
-                    threads.emplace_back([&] {
-                        RespecWorker worker{block, silkworm::kMainnetConfig, second_round_parent, respec->map(), {}};
-                        respec->work(worker, cancel);
-                        if (passes[p].round3) {
-                            RespecWorker worker3{block, silkworm::kMainnetConfig, third_round_parent, respec->map3(), {}};
-                            respec->work3(worker3, cancel);
-                        }
-                    });
-                }
-                if (passes[p].respec == Round2::kBefore && !passes[p].late) {
-                    for (auto& t : threads) t.join();
-                    threads.clear();
-                    respec->finish();
-                }
+                });
+            }
+            if (passes[p].respec == Round2::kBefore && !passes[p].late) {
+                for (auto& t : threads) t.join();
+                threads.clear();
+                respec->finish();
             }
         }
         TouchedObserver touched;
@@ -1073,10 +1002,6 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
         if (respec) {
             verdicts[p].respec = {respec->predicted(), respec->queued(), respec->run(), respec->invalid(), respec->unmodelled(),
                                   respec->uncertain(), respec->stale(), respec->late()};
-            verdicts[p].respec.swept = respec->early_txs();
-            verdicts[p].respec.after_us = static_cast<uint32_t>(respec->after_ns() / 1000);
-            verdicts[p].respec.jobs = respec->jobs();
-            verdicts[p].respec.mid_sweep = respec->mid_sweep_supersede();
             verdicts[p].respec.late_txs = respec->late_txs();
             verdicts[p].respec.late_queued = respec->late_queued();
             if (respec->round3()) {
@@ -3177,86 +3102,6 @@ TEST_CASE("Respec: independent hot balances are resolved side by side, and a blo
     }
 }
 
-TEST_CASE("Respec: the plan made while the captures are still being published (--respec-early)",
-          "[execution][respec][directed][early]") {
-    // The plan's sweep in steps over the published prefix of first captures, the threads of the second round begun with
-    // the plan's set-up (respec.hpp): what it predicts and queues must be what the synchronous plan predicts and queues
-    // -- the same sweep, in the same order, on the same inputs, made earlier -- and the block must end in the plain
-    // run's, byte for byte, as it does with the plan made before the serial pass.
-    const address hot = addr_of(200);
-    const Scenario sc = token_block(6, {hot});  // a chain of six transfers to one balance: conflicts all the way
-    SECTION("one capture at a time, the threads running beside the sweep") {
-        const auto v = check_all(sc,
-                                 {Pass{.mode = Mode::kApply, .respec = Round2::kBefore},
-                                  Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .early = true},
-                                  Pass{.mode = Mode::kShadow, .respec = Round2::kBefore, .early = true},
-                                  Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .round3 = true, .early = true}});
-        CHECK(v[0].respec.predicted == 5);  // the chain, all but the first
-        CHECK(v[0].stats.applied == 6);
-        for (const size_t p : {size_t{1}, size_t{2}, size_t{3}}) {
-            INFO("pass " << p << ": " << v[p].problems << conflicts_of(v[p].stats));
-            CHECK(v[p].problems.empty());                       // receipts, post-state, witness and BAL of the plain run
-            CHECK(v[p].stats.valid + v[p].stats.conflict == 6);  // and every transaction ended in one of its results
-            CHECK(v[p].respec.predicted == v[0].respec.predicted);  // the same predictions, made earlier
-            CHECK(v[p].respec.queued == v[0].respec.queued);
-            CHECK(v[p].respec.jobs == v[0].respec.jobs);
-            CHECK(v[p].respec.swept == 6);  // the whole block swept before the plan was finished
-        }
-        CHECK(v[0].stats.valid == 6);
-    }
-    SECTION("the sweep stops at an unpublished transaction and resumes") {
-        // The captures are published only up to a third of the block before the plan is finished: the prefix swept,
-        // a second step finding nothing new at the first unpublished transaction, and the finish -- which stands for
-        // the barrier's opening -- covering the rest in one resume. The predictions are still the sync plan's.
-        const auto v = check_all(sc,
-                                 {Pass{.mode = Mode::kApply, .respec = Round2::kBefore},
-                                  Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .early = true, .early_stop = true},
-                                  Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .round3 = true, .early = true,
-                                       .early_stop = true}});
-        CHECK(v[0].respec.predicted == 5);
-        for (const size_t p : {size_t{1}, size_t{2}}) {
-            INFO("pass " << p << ": " << v[p].problems << conflicts_of(v[p].stats));
-            CHECK(v[p].problems.empty());
-            CHECK(v[p].stats.valid + v[p].stats.conflict == 6);
-            CHECK(v[p].respec.predicted == v[0].respec.predicted);
-            CHECK(v[p].respec.queued == v[0].respec.queued);
-            CHECK(v[p].respec.jobs == v[0].respec.jobs);
-            CHECK(v[p].respec.swept == 2);   // two of six covered before the finish
-            CHECK(v[p].respec.after_us > 0);  // ...and the rest covered by it
-        }
-    }
-    SECTION("the third round's candidates asked under the early plan") {
-        // With the threads joined before the serial pass, what they made is settled: every second capture of the chain
-        // is published, every candidate is asked, and the twice-updated map -- which nothing has moved yet -- agrees
-        // with all of them. The pass checks no third capture, and the block is the plain run's.
-        const auto v = check_all(sc,
-                                 {Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .round3 = true},
-                                  Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .round3 = true, .early = true,
-                                       .early_join = true}});
-        CHECK(v[0].respec.predicted == 5);
-        INFO(v[1].problems << conflicts_of(v[1].stats));
-        CHECK(v[1].problems.empty());
-        CHECK(v[1].stats.valid + v[1].stats.conflict == 6);
-        CHECK(v[1].respec.predicted == 5);
-        CHECK(v[1].respec.jobs == v[0].respec.jobs);
-        CHECK(v[1].respec.r3_clean == 5);
-        CHECK(v[1].respec.r3_run == 0);
-        CHECK(v[1].stats.r3_tried == 0);
-        CHECK(v[1].stats.r2_held == 5);
-    }
-    SECTION("a block without conflicts: the early plan queues nothing, and stands") {
-        std::vector<address> recipients;
-        for (uint8_t i = 0; i < 5; ++i) recipients.push_back(addr_of(static_cast<uint8_t>(210 + i)));
-        const Scenario sc2 = token_block(5, recipients);
-        const auto v = check_all(sc2, {Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .early = true}});
-        INFO(v[0].problems << conflicts_of(v[0].stats));
-        CHECK(v[0].problems.empty());
-        CHECK(v[0].respec.predicted == 0);
-        CHECK(v[0].respec.swept == 5);
-        CHECK(v[0].stats.applied == 5);
-    }
-}
-
 namespace {
 
 //! What the captures of a scenario did, counted from the captures themselves: that a campaign tests the cases it is for.
@@ -3501,7 +3346,7 @@ TEST_CASE("Respec: a first capture that publishes after the plan still gets a ro
     const auto late = [&] {
         const auto table = table_of(captured, Mode::kApply, true);
         table->queue(1);  // the worker is still making it
-        silkworm::RespecRun run{*table, block, /*round3=*/false, /*concurrent=*/false, /*late=*/true};
+        silkworm::RespecRun run{*table, block, /*round3=*/false, /*late=*/true};
         run.plan();
         CHECK(run.predicted() == 0);  // transaction 0 holds; the unpublished one is left to the sweep kept going
         CHECK(run.queued() == 0);
@@ -3586,7 +3431,7 @@ TEST_CASE("Respec: the late sweep gives up a capture that never comes, and takes
     const auto given_up = [&] {
         const auto table = table_of(captured, Mode::kApply, true);
         table->queue(1);  // the worker was given it, and is still making it
-        silkworm::RespecRun run{*table, block, /*round3=*/false, /*concurrent=*/false, /*late=*/true};
+        silkworm::RespecRun run{*table, block, /*round3=*/false, /*late=*/true};
         run.plan();  // sweeps to the end: transaction 1 unpublished, a revisit; transaction 2 predicted on the map as it stands
         CHECK(run.predicted() == 1);  // transaction 2 reads what transaction 0 wrote to the recipient
         CHECK(run.queued() == 1);     // ...and is queued: no writer before it is itself predicted
@@ -3610,7 +3455,7 @@ TEST_CASE("Respec: the late sweep gives up a capture that never comes, and takes
     const auto passed = [&] {
         const auto table = table_of(captured, Mode::kApply, true);
         table->queue(1);
-        silkworm::RespecRun run{*table, block, /*round3=*/false, /*concurrent=*/false, /*late=*/true};
+        silkworm::RespecRun run{*table, block, /*round3=*/false, /*late=*/true};
         run.plan();
         REQUIRE(run.predicted() == 1);
         REQUIRE(run.jobs() == std::vector<uint32_t>{2});
@@ -3642,7 +3487,7 @@ TEST_CASE("Respec: the late sweep gives up a capture that never comes, and takes
         REQUIRE(captured3[1].has_value());
         const auto table = table_of(captured3, Mode::kApply, true);
         table->queue(1);
-        silkworm::RespecRun run{*table, block3, /*round3=*/true, /*concurrent=*/false, /*late=*/true};
+        silkworm::RespecRun run{*table, block3, /*round3=*/true, /*late=*/true};
         run.plan();
         CHECK(run.predicted() == 0);  // nothing conflicts
         CHECK(run.queued() == 0);
@@ -3992,167 +3837,6 @@ TEST_CASE("Respec: random blocks give the plain run's result, state and witness 
                     CHECK(rep.late_queued > 0);
                     CHECK(rep.grace_claimed > 0);
                 }
-            }
-        }
-    }
-}
-
-namespace {
-
-//! The early plan's campaign (--respec-early, Pass::early): the plan made while the captures are being published, the
-//! threads of the second round begun with it and running beside the serial pass. Every block goes through the
-//! synchronous plan first, whose predictions and queue the early passes' must be, and then through the early ones --
-//! apply and shadow, one with a third round, and one whose captures are published
-//! only up to a third of the block before the plan is finished (the sweep stops at an unpublished transaction and its
-//! resume covers the rest). The byte-identity against the plain run is the same as ever: receipts, post-state, witness
-//! and BAL.
-struct EarlyReport {
-    uint64_t blocks{0}, skipped{0}, bad{0}, txs{0}, conflicts{0};
-    uint64_t predicted{0}, queued{0}, run{0}, held{0}, failed{0}, shadow_held{0};  // the early apply and shadow passes
-    uint64_t sync_held{0}, sync_shadow_held{0};  // the same, on the synchronous twins: the plan made after the barrier
-    uint64_t r3_held{0}, r3_run{0};
-    //! Compared passes whose early plan ran beside a second-capture supersede (RespecRun::mid_sweep_supersede):
-    //! their plan may differ from the twin's by design, and is not held to it (the twin loop below).
-    uint64_t mid_sweep{0};
-    uint64_t swept_all{0}, swept_stopped{0}, stopped{0};  //!< the blocks whose stopped-prefix sweep covered the whole
-                                                         //!< first part, and how far it got, over those blocks
-    std::vector<std::string> failures;
-};
-
-EarlyReport run_respec_early_campaign(uint64_t seed, uint64_t first, uint64_t count, const GenOptions& options) {
-    std::vector<Pass> passes;
-    // Each early pass is preceded by its synchronous twin -- the same plan made in one sweep -- whose predictions and
-    // queue it must be, made earlier. The pairs: (0, 1) apply, (2, 3) shadow, (4, 5) apply with a third round; 6 is the
-    // stopped-prefix pass, held to 0's twin.
-    passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 3});
-    passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 3, .early = true});
-    passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kBefore, .respec_threads = 2});
-    passes.push_back(Pass{.mode = Mode::kShadow, .respec = Round2::kBefore, .respec_threads = 2, .early = true});
-    passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 3, .round3 = true});
-    passes.push_back(
-        Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 3, .round3 = true, .early = true});
-    passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 3, .early = true,
-                          .early_stop = true});
-    const std::vector<std::pair<size_t, size_t>> twins{{0, 1}, {2, 3}, {4, 5}, {0, 6}};
-    EarlyReport rep;
-    for (uint64_t it = first; it < first + count; ++it) {
-        const Scenario sc = random_block(seed, it, options);
-        std::vector<Verdict> v = check_all(sc, passes);
-        ++rep.blocks;
-        if (v.front().skipped) {
-            ++rep.skipped;
-            continue;
-        }
-        rep.txs += sc.txs.size();
-        rep.conflicts += v[0].stats.conflict;
-        // The early plan is its twin's, made earlier: the same predictions, the same queue, transaction for transaction --
-        // while no second capture was superseded into the map under the sweep. One that is (the second round's threads
-        // begin under the plan, which is the feature) gives the sweep's later predictions a fresher map than the twin's,
-        // whose sweep ran before any second capture existed, so the plans may differ by design; what is still claimed is
-        // the runs' soundness, checked above (respec.hpp, mid_sweep_supersede).
-        for (const auto& [sync_p, early_p] : twins) {
-            if (v[early_p].respec.mid_sweep) {
-                ++rep.mid_sweep;
-                continue;
-            }
-            if (v[early_p].respec.predicted != v[sync_p].respec.predicted || v[early_p].respec.queued != v[sync_p].respec.queued ||
-                v[early_p].respec.jobs != v[sync_p].respec.jobs) {
-                ++rep.bad;
-                if (rep.failures.size() < 3) {
-                    rep.failures.push_back(sc.name + ": pass " + std::to_string(early_p) + " predicted " +
-                                           std::to_string(v[early_p].respec.predicted) + "/" +
-                                           std::to_string(v[sync_p].respec.predicted) + ", queued " +
-                                           std::to_string(v[early_p].respec.queued) + "/" +
-                                           std::to_string(v[sync_p].respec.queued) + ", jobs differ");
-                }
-            }
-        }
-        rep.predicted += v[1].respec.predicted;
-        rep.queued += v[1].respec.queued;
-        rep.run += v[1].respec.run;
-        rep.held += v[1].stats.r2_held;
-        rep.failed += v[1].stats.r2_failed;
-        rep.shadow_held += v[3].stats.r2_held;
-        rep.sync_held += v[0].stats.r2_held;
-        rep.sync_shadow_held += v[2].stats.r2_held;
-        rep.r3_held += v[5].stats.r3_held;
-        rep.r3_run += v[5].respec.r3_run;
-        if (v[6].respec.swept == sc.txs.size()) ++rep.swept_all;  // every capture was there before the prefix stopped
-        rep.swept_stopped += v[6].respec.swept;
-        if (v[6].respec.swept > 0) ++rep.stopped;
-        bool bad = rep.bad > 0;
-        for (size_t p = 0; p < v.size(); ++p) {
-            if (v[p].problems.empty()) continue;
-            bad = true;
-            if (rep.failures.size() < 3) {
-                rep.failures.push_back(sc.name + (passes[p].mode == Mode::kShadow ? " in shadow mode" : "") +
-                                       (passes[p].round3 ? " with a third round" : "") +
-                                       (passes[p].early_stop ? " with the sweep stopped" : "") + v[p].problems);
-            }
-        }
-        if (bad) ++rep.bad;
-    }
-    return rep;
-}
-
-}  // namespace
-
-TEST_CASE("Respec: random blocks give the plain run's result, state and witness with the plan made while the captures are still published",
-          "[execution][respec][campaign][early]") {
-    struct C {
-        const char* name;
-        uint64_t seed, count;
-        GenOptions options;
-    };
-    const C campaigns[] = {
-        {"structured contracts", 61, 250, {}},
-        {"byte-soup contracts", 62, 120, {.soup = true}},
-        {"no system contracts", 63, 120, {.system_contracts = false}},
-    };
-    for (auto c : campaigns) {
-        uint64_t first = 0;
-        if (!silkworm::test::soak_entry(c.seed, first, c.count)) continue;
-        DYNAMIC_SECTION(c.name << " (seed " << c.seed << ")") {
-            const EarlyReport rep = run_respec_early_campaign(c.seed, first, c.count, c.options);
-            if (std::getenv("RESPEC_REPORT") != nullptr) {
-                std::fprintf(stderr,
-                             "respec-early campaign %s: %llu blocks (%llu rejected), %llu txs; conflicts %llu; predicted %llu, queued %llu, "
-                             "run %llu; second captures held %llu, failed %llu (shadow held %llu; the sync twins held %llu, shadow %llu); third round held %llu, run %llu; "
-                             "the stopped-prefix pass swept %llu of them in all over %llu blocks (%llu swept the whole block early); the early plan ran beside a second-capture supersede on %llu of the compared passes\n",
-                             c.name, static_cast<unsigned long long>(rep.blocks), static_cast<unsigned long long>(rep.skipped),
-                             static_cast<unsigned long long>(rep.txs), static_cast<unsigned long long>(rep.conflicts),
-                             static_cast<unsigned long long>(rep.predicted), static_cast<unsigned long long>(rep.queued),
-                             static_cast<unsigned long long>(rep.run), static_cast<unsigned long long>(rep.held),
-                             static_cast<unsigned long long>(rep.failed), static_cast<unsigned long long>(rep.shadow_held),
-                             static_cast<unsigned long long>(rep.sync_held), static_cast<unsigned long long>(rep.sync_shadow_held),
-                             static_cast<unsigned long long>(rep.r3_held), static_cast<unsigned long long>(rep.r3_run),
-                             static_cast<unsigned long long>(rep.swept_stopped), static_cast<unsigned long long>(rep.stopped),
-                             static_cast<unsigned long long>(rep.swept_all), static_cast<unsigned long long>(rep.mid_sweep));
-            }
-            INFO(rep.blocks << " blocks, " << rep.skipped << " rejected by the plain run, " << rep.txs << " transactions, "
-                            << rep.conflicts << " conflicted; predicted " << rep.predicted << ", queued " << rep.queued
-                            << ", run " << rep.run << ", second captures held " << rep.held << ", failed " << rep.failed
-                            << ", shadow held " << rep.shadow_held << "; third round held " << rep.r3_held << ", run " << rep.r3_run
-                            << "; the stopped-prefix pass swept " << rep.swept_stopped << " over " << rep.stopped
-                            << " blocks (" << rep.swept_all << " whole blocks early); the early plan ran beside a second-capture"
-                            << " supersede on " << rep.mid_sweep << " of the compared passes");
-            std::string failure_text;
-            for (const auto& f : rep.failures) failure_text += "\n" + f;
-            INFO(failure_text);
-            CHECK(rep.bad == 0);
-            if (!silkworm::test::soak().replay) {
-                CHECK(rep.skipped * 10 <= rep.blocks);
-                // The early plan predicts and queues what the synchronous one does, and the second round still runs.
-                CHECK(rep.predicted > rep.txs / 40);
-                CHECK(rep.queued > 0);
-                CHECK(rep.held + rep.shadow_held > 0);
-                // The third round runs beside a pass that a toy block is over before (its questions and its runs are the
-                // machine's to decide); what is not is that the blocks it ran ended in the plain run's, checked above.
-                // The stopped-prefix pass really did stop: it never swept a whole block before the finish, and it swept
-                // something.
-                CHECK(rep.swept_all == 0);
-                CHECK(rep.stopped == rep.blocks - rep.skipped);
-                CHECK(rep.swept_stopped > 0);
             }
         }
     }

@@ -27,18 +27,6 @@ std::string num(uint64_t v) { return std::to_string(v); }
 
 std::string hex_root(const evmc::bytes32& h) { return "0x" + silkworm::to_hex(ByteView{h.bytes, sizeof h.bytes}); }
 
-//! A Gloas+ beacon block keeps its execution payload in the payload envelope
-//! (/eth/v1/beacon/execution_payload_envelopes), which the catch-up does not
-//! fetch -- fetching it is its own task, not this endpoint's. ClFetch refuses
-//! the block (it is not an empty slot, and "empty slot" would walk the probe
-//! budget out one slot at a time and then claim we are at the chain head), and
-//! this is the line that names the refusal.
-std::string gloas_refusal(uint64_t slot) {
-    return "Gloas block " + num(slot) +
-           ": the execution payload is in the payload envelope "
-           "(/eth/v1/beacon/execution_payload_envelopes), not supported yet";
-}
-
 //! The payload's timestamp, from the Engine-API-shaped JSON it rides (the CL's
 //! decimal was mapped to hex by to_engine_shape).
 uint64_t blk_timestamp(const ClPayload& cp) {
@@ -48,16 +36,15 @@ uint64_t blk_timestamp(const ClPayload& cp) {
     return std::strtoull(ts.c_str(), nullptr, 16);
 }
 
-}  // namespace
+//! A step that asks to sleep at least this long is PARKED: it executed nothing
+//! and will execute nothing until it wakes (idle sleeps 4 s; the CL failures
+//! start at 2 s and back off to 2 minutes; a Gloas refusal, 4 s to a minute; a
+//! relocating CL, up to 4 s). A step that executed a block asks for no sleep at
+//! all (ClCatchup::advance returns wait 0), so a catch-up that is making
+//! progress never trips this and never lands a batch early.
+constexpr std::chrono::milliseconds kParkLand{1000};
 
-ClCatchup::Step ClCatchup::fail_gloas_or_cl(Error e, uint64_t at, const std::string& what, uint64_t number) {
-    // The Gloas refusal is the source's own error kind, not the CL's: name
-    // its sentence, with the slot the refusing read knew, instead of
-    // diagnosing the HTTP status (a Gloas block is served with 200). Any
-    // other failure is the CL's, and gets the old line.
-    if (e == Error::kGloasNotSupported) return fail("gloas", at, gloas_refusal(cl_.last_gloas_slot()), 4, 60);
-    return fail_cl(what, number);
-}
+}  // namespace
 
 ClCatchup::ClCatchup(BeaconSource& cl, EngineApi& engine, HostDb& db, Options o)
     : cl_{cl}, engine_{engine}, db_{db}, o_{std::move(o)}, limiter_{o_.report_every, o_.now} {
@@ -73,6 +60,32 @@ ClCatchup::ClCatchup(BeaconSource& cl, EngineApi& engine, HostDb& db, Options o)
 void ClCatchup::run(const std::function<bool()>& stop) {
     while (!stop()) {
         auto left = step().wait;
+        // Every park lands here, whatever parked it -- the CL not answering, a
+        // block the CL keeps blinded, the Gloas refusal, a chain that keeps
+        // moving under the loop, and the loop simply being past the CL's head.
+        // A batched catch-up that is parked has no other way to land what it
+        // holds: the append trigger and the byte bound both need another block,
+        // the flush thread wakes on neither, and the request handlers stopped
+        // landing it for the asking (engine_api.cpp, a payload or forkchoice
+        // below our head is answered from the DATABASE, where a block the batch
+        // holds is simply not found). Left alone that is a stall, not a wait: a
+        // CL that restarts onto a persisted head inside the batch, or a
+        // 1-block reorg right after the catch-up, is answered SYNCING by a node
+        // that holds the block and will not write it -- and on a refused chain
+        // (Gloas, or a blinded block) the park never ends.
+        //
+        // The landing ARMS the drain on the batch's own thread and returns: this
+        // thread holds no engine lock, but EngineApi::flush_batch would take one
+        // and hold it across every chunk commit of the backlog -- minutes on a
+        // 1024-block batch -- behind every newPayload and forkchoiceUpdated
+        // (EngineApi::arm_batch_landing). A landing that had already failed is
+        // reaped here too, since a parked loop is the only thing left to take it.
+        if (left >= kParkLand) {
+            if (auto e = engine_.arm_batch_landing()) {
+                report("park_flush", engine_.head_locked().number,
+                       std::string{"the pending batch would not land: "} + to_string(*e) + "; the catch-up re-executes it");
+            }
+        }
         while (left.count() > 0 && !stop()) {
             const auto slice = std::min(left, std::chrono::milliseconds{250});
             std::this_thread::sleep_for(slice);
@@ -117,13 +130,37 @@ ClCatchup::Step ClCatchup::fail_cl(const std::string& what, uint64_t at) {
                             what,
                         2, 30);
         case 200:
-        case 404:
+        case 404: {
+            const auto answer = cl_.last_answer();
+            if (status == 404 && answer.on_envelope) {
+                // The block was answered; the request that came back 404 was its
+                // execution payload envelope. Those two are different complaints
+                // from the ones above, and one of them is not a complaint about
+                // the CL's chain at all: a builder that never revealed a payload
+                // leaves that slot with a beacon block and no execution in it,
+                // which is ordinary. What the operator needs to be able to tell
+                // apart is that, and a CL that serves blocks of this fork while
+                // answering 404 for the envelope route on every slot -- which is
+                // exactly as invisible, and is the end of the catch-up. One slot
+                // cannot decide between them; the line can say which request
+                // failed and what the block it belongs to was called.
+                return fail("cl_no_envelope", at,
+                            o_.cl_name + " served a " + (answer.version.empty() ? std::string{"post-Gloas"} : answer.version) +
+                                " block for " + what + " and then answered HTTP 404 for its execution payload envelope: either "
+                                "the builder never revealed that slot's payload (which is ordinary on that fork, and leaves the "
+                                "slot with no execution in it), or this CL does not serve GET "
+                                "/eth/v1/beacon/execution_payload_envelopes at all, which looks the same for every slot it has. "
+                                "If every slot looks like this, it cannot be the catch-up's source. " +
+                                kRemedy,
+                            4, 60);
+            }
             // The last request was answered, and the answers do not add up: a block that does not parse, or slots that do
             // not locate the one wanted (the CL's chain changed while we looked, or it has no such block).
             return fail("cl_confused", at,
                         o_.cl_name + " answered, but not with what locates " + what +
                             " (its blocks do not add up: the chain may have changed while we looked, or it has no such block)",
                         4, 60);
+        }
         default:
             return fail("cl_http", at,
                         o_.cl_name + " answered HTTP " + num(static_cast<uint64_t>(status)) + " when asked for " + what, 4, 60);
@@ -134,6 +171,11 @@ ClCatchup::Step ClCatchup::idle(uint64_t at) {
     slot_ = 0;
     failures_ = 0;
     relocations_ = 0;
+    // Nothing is landed here. The 4 s sleep this returns is a park, and run()
+    // lands what the batch still holds on the way into every park -- the one
+    // place that covers this and every failure that parks the loop, and it ARMS
+    // the drain rather than waiting for it (see run(), and CatchupBatch::arm_flush
+    // for why waiting here held EngineApi::mu_ across the whole backlog).
     report("idle", at, "nothing past our head on the CL yet");
     Step s;
     s.wait = std::chrono::seconds{4};
@@ -162,7 +204,7 @@ ClCatchup::Step ClCatchup::step() {
         // is O(gap) full-block fetches repeated each time and cannot converge if the chain outruns the walk.)
         if (slot_ == 0) {
             auto s = cl_.slot_for_block(h.number + 1);
-            if (!s) return fail_gloas_or_cl(s.error(), h.number, "the slot of block " + num(h.number + 1), h.number);
+            if (!s) return fail_cl("the slot of block " + num(h.number + 1), h.number);
             if (!s->has_value()) return idle(h.number);  // at or ahead of the CL head: newPayload has it from here
             slot_ = **s;
             if (located_number_ != h.number + 1 || located_slot_ != slot_) {
@@ -173,16 +215,17 @@ ClCatchup::Step ClCatchup::step() {
         }
         auto got = cl_.payload_at_slot(slot_);
         if (!got) {
-            // Not an empty slot -- that is the has_value() case below. The CL refusing, or a block the catch-up
-            // cannot take: a Gloas+ one keeps its payload in the envelope endpoint this loop does not fetch,
-            // and its refusal is named for what it is.
-            return fail_gloas_or_cl(got.error(), slot_, "the block at slot " + num(slot_), h.number);
+            // Not an empty slot -- that is the has_value() case below. A Gloas+ slot whose payload the builder revealed
+            // comes back through the envelope endpoint (cl_fetch.cpp); one it never revealed is that has_value() case,
+            // because the slot has a beacon block and no execution payload. What is left here is the CL refusing, or a
+            // block the catch-up cannot take.
+            return fail_cl("the block at slot " + num(slot_), h.number);
         }
         if (!got->has_value()) {
             // An empty slot is ordinary, and the next one is asked for -- unless this is past the CL's head, where every
             // slot is empty and walking on is asking for slots that do not exist as fast as the CL says no.
             auto hd = cl_.head_block_and_slot();
-            if (!hd) return fail_gloas_or_cl(hd.error(), h.number, "its head", h.number);
+            if (!hd) return fail_cl("its head", h.number);
             if (slot_ >= hd->second) return idle(h.number);
             ++slot_;
             return Step{};
@@ -302,6 +345,13 @@ ClCatchup::Step ClCatchup::fork(const BlockPipeline::HeadInfo& h, const ClPayloa
     // at is one of ours. Every step is one request, and none of them is made with the engine's lock held.
     std::vector<ClPayload> walk{next};  // newest first
     ForkPoint fp;
+    // The beacon root the next request asks about. It is the parent root of the
+    // payload at the back of `walk`, except while the walk steps over a Gloas+
+    // beacon block that carries no payload: the block under such a slot is still
+    // that slot's child, so the ask moves on from the block response and not from
+    // a payload that there is no such thing as.
+    evmc::bytes32 probe = next.parent_beacon_block_root;
+    size_t stepped = 0;  // payload-less beacon blocks walked past, for the line that says so
     for (size_t fetched = 0;;) {
         const ClPayload& cur = walk.back();
         if (auto f = fork_point_of(cur, h)) {
@@ -320,12 +370,41 @@ ClCatchup::Step ClCatchup::fork(const BlockPipeline::HeadInfo& h, const ClPayloa
                             num(o_.max_walk) + " of the CL's blocks. " + kRemedy,
                         30, 120);
         }
-        auto parent = cl_.payload_by_root(cur.parent_beacon_block_root);
-        const std::string what = "block " + hex_root(cur.parent_beacon_block_root) + " (the parent of block " +
-                                 num(cur.number) + "), looking for the fork point";
-        if (!parent) return fail_gloas_or_cl(parent.error(), h.number, what, h.number);
+        auto parent = cl_.payload_by_root(probe);
+        const std::string what = "block " + hex_root(probe) + " (the parent of block " + num(cur.number) +
+                                 "), looking for the fork point";
+        if (!parent) return fail_cl(what, h.number);
         if (!parent->has_value()) {
-            // 404 for a root that a block of its own chain names: the CL has pruned it, or it is not on its chain.
+            // Two answers come back alike here, and only one of them is a dead
+            // end. The CL may have no beacon block with that root at all: pruned,
+            // or not on its chain. A walk that follows the CL's own chain by
+            // parent root cannot go past that, and says so.
+            //
+            // Or the block may be there and carry no execution payload, which on
+            // Gloas+ is ordinary rather than broken: the builder reveals the
+            // payload in the envelope beside the block, and one that never
+            // revealed it leaves the slot with a beacon block and nothing to
+            // execute -- the spec's "Parent was EMPTY"
+            // (process_parent_execution_payload, gloas/beacon-chain.md, returns
+            // without applying anything when `bid.parent_block_hash !=
+            // parent_bid.block_hash`, and process_execution_payload_bid requires
+            // `bid.parent_block_hash == state.latest_block_hash`, so the next
+            // block's execution parent is simply the last payload that WAS
+            // revealed). This walk does not want that slot's payload -- nothing
+            // ran there -- only its place in the chain, which the block response
+            // gives. Asking again for the parent_root it names is one request on
+            // a rare path, and the payload this walk does find is still checked
+            // against the child's parent_hash and number, so stepping over the
+            // wrong block cannot pass quietly. Refusing this 404 instead waits
+            // for an answer that will never change.
+            auto over = cl_.beacon_parent_root(probe);
+            if (!over) return fail_cl(what, h.number);
+            if (over->has_value()) {
+                probe = **over;
+                ++stepped;
+                ++fetched;  // it was a request: it counts against the walk's budget
+                continue;
+            }
             return fail("cl_404", h.number, "the CL has no " + what + " (HTTP 404): pruned, or not on its chain. " + kRemedy,
                         15, 120);
         }
@@ -336,6 +415,7 @@ ClCatchup::Step ClCatchup::fork(const BlockPipeline::HeadInfo& h, const ClPayloa
                         15, 120);
         }
         ++fetched;
+        probe = (*parent)->parent_beacon_block_root;
         walk.push_back(**parent);
     }
 
@@ -343,7 +423,13 @@ ClCatchup::Step ClCatchup::fork(const BlockPipeline::HeadInfo& h, const ClPayloa
     switch (engine_.unwind_if_head_locked(h.hash, fp.number, fp.hash)) {
         case EngineApi::UnwindIf::kUnwound:
             say("cl-catchup: our " + num(h.number) + " is not the CL's; unwound " + num(h.number - fp.number) +
-                " blocks to " + num(fp.number) + ", replaying " + num(walk.size()) + " from the CL");
+                " blocks to " + num(fp.number) + ", replaying " + num(walk.size()) + " from the CL" +
+                // Why one more beacon block was fetched than there were blocks to
+                // replay: the chain had a slot in it with nothing executed.
+                (stepped == 0 ? std::string{}
+                               : ", " + num(stepped) +
+                                     (stepped == 1 ? " beacon slot on the way carried no payload"
+                                                   : " beacon slots on the way carried no payload")));
             pending_.assign(walk.rbegin(), walk.rend());  // oldest first: the first one's parent is the fork point
             failures_ = 0;
             return Step{};

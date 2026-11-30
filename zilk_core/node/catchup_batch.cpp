@@ -12,9 +12,13 @@
 #ifdef __linux__
 #include <sys/syscall.h>
 #endif
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 
@@ -59,6 +63,31 @@ size_t ws_cost(const BlockWriteSet& ws) noexcept {
 }
 
 std::string num(uint64_t v) { return std::to_string(v); }
+
+//! Z6M_BATCH_TRACE=1: one line per flush-thread step (wake, chunk, drain end),
+//! so a run's flush cadence can be read off the log. Off by default.
+bool batch_trace() {
+    static const bool on = [] {
+        const char* v = std::getenv("Z6M_BATCH_TRACE");
+        return v != nullptr && *v != '\0' && !(v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
+}
+
+//! Hand the allocator's retained pages back to the kernel. The maps' memory
+//! was freed, but glibc keeps it: RssAnon does not fall on its own -- the bench
+//! runs' rss logs (catchup/runs/*.rss.log) stay flat at ~10.4 GB through every
+//! drain and reclaim -- and the memory budget SUBTRACTS RssAnon, so without
+//! this the bound ratchets down across drain cycles and pins at the floor long
+//! after the overlay is gone. Runs on the husk thread, after the maps' memory
+//! actually went back to the allocator (the engine thread cannot trim what is
+//! still being freed). glibc only; other allocators return the pages
+//! themselves, and a budget wobbling inside its hysteresis is harmless there.
+void trim_free_pages() noexcept {
+#if defined(__GLIBC__)
+    (void)malloc_trim(0);
+#endif
+}
 
 }  // namespace
 
@@ -123,6 +152,9 @@ void CatchupBatch::start(Deps deps, const Limits& limits) {
         } else {
             std::string line = "cl-catchup-commit: batching every " + num(lim_.max_blocks) + " blocks";
             if (lim_.max_bytes != 0) line += " or " + num(lim_.max_bytes) + " bytes of overlay";
+            if (lim_.auto_mem) {
+                line += " (auto: the bound follows the machine's memory, re-derived as the catch-up runs)";
+            }
             d_.log(line);
         }
     }
@@ -182,6 +214,10 @@ void CatchupBatch::append(BlockWriteSet&& ws, bool witness_staged) {
             (pending_.size() >= lim_.max_blocks || (lim_.max_bytes != 0 && bytes_ >= lim_.max_bytes))) {
             flush_due_ = true;
             wake = true;
+            if (batch_trace() && d_.log) {
+                d_.log("cl-catchup-commit trace: trigger at block " + num(ws.number) + " pending " +
+                       num(pending_.size()) + " bytes " + num(bytes_));
+            }
         }
     }
     if (wake) cv_.notify_all();
@@ -371,7 +407,15 @@ void CatchupBatch::clear_maps_() {
     nonempty_.store(false, std::memory_order_relaxed);
     if (!husks || held < 4096) return;  // the husk (or nothing) frees here
     try {
-        std::thread{[h = std::move(husks)]() mutable { h.reset(); }}.detach();
+        // The husk frees on a thread of its own (~100 ms for a full batch's
+        // maps), and the trim follows it on the same thread: the retained
+        // pages must be the allocator's before the trim can return them
+        // (catchup_batch.cpp trim_free_pages -- the budget's RssAnon term
+        // ratchets without it).
+        std::thread{[h = std::move(husks)]() mutable {
+            h.reset();
+            trim_free_pages();
+        }}.detach();
     } catch (...) {
         // No thread: the husk frees here, as the caches do.
     }
@@ -495,6 +539,71 @@ Result<void> CatchupBatch::flush_pending() {
     return {};
 }
 
+Result<void> CatchupBatch::flush_to_bound() {
+    if (!active() || never_commit()) return {};
+    {
+        std::lock_guard lk{mu_};
+        flush_due_ = true;
+    }
+    cv_.notify_all();
+    std::unique_lock lk{mu_};
+    // The predicate is the bound, not the queue: the flush thread notifies on
+    // every chunk it lands (commit_pending_), and bytes_ drops when a chunk
+    // leaves pending (the pop), so this returns after at most one chunk --
+    // whatever is still pending keeps draining beside the next block. The
+    // pause (test only) releases the wait: a held flush cannot answer a
+    // backpressure wait, and production never sets it.
+    cv_.wait(lk, [&] {
+        return stop_.load(std::memory_order_relaxed) || halted_.load(std::memory_order_relaxed) ||
+               paused_.load(std::memory_order_relaxed) || err_.has_value() ||
+               lim_.max_bytes == 0 || bytes_ < lim_.max_bytes;
+    });
+    if (err_) return std::unexpected(*err_);
+    return {};
+}
+
+Result<void> CatchupBatch::flush_to_cap() {
+    if (!active() || never_commit()) return {};
+    {
+        std::lock_guard lk{mu_};
+        flush_due_ = true;
+    }
+    cv_.notify_all();
+    std::unique_lock lk{mu_};
+    // The predicate is the cap, not the queue: a chunk's pop moves its blocks
+    // out of pending but not into the database -- the count that a crash
+    // would lose drops only when the transaction commits, which is the
+    // notify this wait wakes on. The pause (test only) releases the wait:
+    // a held flush cannot answer a backpressure wait, and production never
+    // sets it.
+    cv_.wait(lk, [&] {
+        return stop_.load(std::memory_order_relaxed) || halted_.load(std::memory_order_relaxed) ||
+               paused_.load(std::memory_order_relaxed) || err_.has_value() ||
+               pending_.size() + inflight_.size() < lim_.max_blocks;
+    });
+    if (err_) return std::unexpected(*err_);
+    return {};
+}
+
+void CatchupBatch::arm_flush() {
+    // The parked loop's landing: the same trigger append() pulls, and nothing
+    // more. The wait belongs to the backpressure calls (flush_to_bound,
+    // flush_to_cap) and to the paths that act on the database (flush_pending);
+    // a loop that has nothing to execute has no reason to stand here for the
+    // drain, and even less reason to hold the engine's lock while it does.
+    if (!active() || never_commit()) return;
+    {
+        std::lock_guard lk{mu_};
+        if (pending_.empty()) return;  // nothing to land: do not wake the flush thread for it
+        flush_due_ = true;
+        if (batch_trace() && d_.log) {
+            d_.log("cl-catchup-commit trace: a parked loop arms the drain, pending " + num(pending_.size()) +
+                   " bytes " + num(bytes_));
+        }
+    }
+    cv_.notify_all();
+}
+
 void CatchupBatch::flush_run_() {
     lower_io_priority();
     using clock = std::chrono::steady_clock;
@@ -518,6 +627,11 @@ void CatchupBatch::flush_run_() {
                 continue;
             }
             flush_due_ = false;
+        }
+        if (batch_trace() && d_.log) {
+            std::lock_guard lk{mu_};
+            d_.log("cl-catchup-commit trace: drain begin, pending " + num(pending_.size()) + " bytes " +
+                   num(bytes_));
         }
         for (;;) {
             size_t have = 0, bytes0 = 0, gas0 = 0;
@@ -618,6 +732,9 @@ bool CatchupBatch::commit_pending_() {
             inflight_.clear();
             inflight_.reserve(n);
             for (const BlockWriteSet& ws : chunk) inflight_.push_back(ws.number);
+            // A bound waiter (flush_to_bound) reads bytes_ here: the pop is
+            // the moment the bound is back under what is pending.
+            cv_.notify_all();
         }
         const auto t0 = std::chrono::steady_clock::now();
         auto w = d_.db->begin_write();
@@ -635,6 +752,10 @@ bool CatchupBatch::commit_pending_() {
             std::lock_guard lk{mu_};
             if (chunk.back().number > committed_to_) committed_to_ = chunk.back().number;
             inflight_.clear();
+            // A landed chunk is a chunk's worth of backlog gone: a bound or
+            // cap waiter (flush_to_bound, and the block cap that waits on the
+            // landed count) wakes per chunk, not at the end of the drain.
+            cv_.notify_all();
         }
         const auto t_txn = std::chrono::steady_clock::now();
         const uint32_t ms = static_cast<uint32_t>(
@@ -669,6 +790,19 @@ bool CatchupBatch::commit_pending_() {
         phases.syncs = w->syncs();
         phases.sync_us = w->sync_us();
         phases.sync_fails = w->sync_fails();
+        if (batch_trace() && d_.log) {
+            // bytes_ moves under mu_ (appends add, the drain subtracts); the
+            // trace reads it under the lock like every other reader.
+            size_t tr_bytes = 0, tr_pending = 0;
+            {
+                std::lock_guard lk{mu_};
+                tr_bytes = bytes_;
+                tr_pending = pending_.size();
+            }
+            d_.log("cl-catchup-commit trace: chunk " + num(chunk.front().number) + ".." + num(chunk.back().number) +
+                   " ms " + num(static_cast<uint64_t>(ms)) + " bytes " + num(tr_bytes) + " pending " +
+                   num(tr_pending));
+        }
         if (d_.on_landed) d_.on_landed(landed_now, ms, phases);
         chunk.clear();  // the write sets free on this thread, not the engine's
     }

@@ -126,6 +126,72 @@ struct SvEq {
 //! how long a flush holds the database and how far back a crash lands.
 inline constexpr uint64_t kBatchChunkBlocks = 64;
 
+//! Auto mode's block cap (--catchup-commit-batch auto): the memory bound is
+//! the real limit; this only bounds how far the batch may run ahead of the
+//! database when memory never binds -- a crash replays at most this many
+//! blocks, and a batched head that far above the database stays within the
+//! store's undo/witness reach. The chunk (one transaction) stays 64 blocks:
+//! the cap shapes when the flush thread starts, the chunks shape each
+//! transaction.
+inline constexpr uint32_t kAutoBatchBlocks = 1024;
+
+//! The CLI's catch-up-commit resolution (z6m_node.cpp): what the two flags
+//! mean together. Pure, so the default matrix is testable
+//! (catchup_batch_test.cpp). The inputs are the parsed flags -- `_given` true
+//! when the flag was on the command line at all, `_auto` true when its LAST
+//! value was 'auto' (a repeated flag's last value wins; a number after
+//! 'auto' cleared the _auto flag in the parse). The rules:
+//! - a bare command line is the auto shape: the batch is the auto cap, the
+//!   bound follows the machine;
+//! - --catchup-commit-mem-gb auto ALONE (no --catchup-commit-batch on the
+//!   line) turns batching on at the auto cap too -- the bound only matters
+//!   when something pends, and this is the batching default's shape;
+//! - an explicit batch keeps its value: 0 stays no-commit, 1 per-block,
+//!   N batches of N with the fixed bound it always had (an explicit mem-gb
+//!   number with an auto batch is the fixed-bound mix);
+//! - --verify-account-trie demotes the DEFAULTED auto batch to per-block --
+//!   the cross-check needs the database's root under every block, and only
+//!   the node's own default is demoted (the caller refuses an explicit one).
+//!   The auto bound goes with the demote: with per-block commits nothing
+//!   pends.
+struct CatchupCommitChoice {
+    uint32_t batch{1};     //!< the batch value the run gets
+    bool mem_auto{false};  //!< the bound follows the machine
+    bool demoted{false};   //!< --verify-account-trie demoted the auto batch
+    //! The batch's SHAPE: the auto shape is the node's own choice (a bare line, an 'auto' on the
+    //! batch flag, or the auto bound alone), and it is the one that holds the block-cap promise at
+    //! every block start (CatchupBatch::Limits::auto_batch, over_block_cap/flush_to_cap). An
+    //! explicit number is the flag's own shape: batches of N with the flush overlapping, no wait.
+    //! z6m_node.cpp wires this straight to Config::catchup_commit_batch_auto; it lives here so the
+    //! matrix test below pins the whole shape and not only the number.
+    bool batch_auto{false};
+};
+inline CatchupCommitChoice resolve_catchup_commit(uint32_t batch, bool batch_auto, bool batch_given,
+                                                  bool mem_auto, bool mem_given,
+                                                  bool verify_account_trie) {
+    const bool batch_auto_given = batch_auto;  // the flag's own value, before the default below
+    if (!batch_given && !mem_given && !batch_auto && !mem_auto) {
+        batch_auto = true;  // the node's default
+    }
+    if (batch_auto) {
+        batch = kAutoBatchBlocks;
+        if (!mem_auto && !mem_given) mem_auto = true;  // the bound auto-derives with the cap
+    } else if (mem_auto && !batch_given) {
+        batch = kAutoBatchBlocks;  // a bound alone is the batching shape
+    }
+    bool demoted = false;
+    if (verify_account_trie && batch != 1 && !batch_given) {
+        batch = 1;
+        mem_auto = false;
+        demoted = true;
+    }
+    // The shape is what the CALLER asked for, not what the default above filled in: no batch flag
+    // on the line means the node chose the shape (the bare line, or the bound alone at the auto
+    // cap), and an 'auto' on the batch flag says so directly. A demoted batch is per-block, where
+    // the shape cannot be seen at all (the batch never runs), so leaving it set costs nothing.
+    return CatchupCommitChoice{batch, mem_auto, demoted, !batch_given || batch_auto_given};
+}
+
 class CatchupBatch final : public HostDb::Overlay {
   public:
     //! What the flush needs from the pipeline. `after_commit` is the same
@@ -177,6 +243,17 @@ class CatchupBatch final : public HostDb::Overlay {
         //! (the block count is then the only bound -- and in no-commit mode
         //! neither applies).
         size_t max_bytes{0};
+        //! The bound is the machine's live memory, re-derived as the catch-up
+        //! runs (memory_budget.hpp) -- the startup banner says so. The value
+        //! in max_bytes is the first derivation; set_max_bytes replaces it.
+        bool auto_mem{false};
+        //! The run's batch is the auto shape: the NODE chose the cap (the
+        //! bare line, `--catchup-commit-batch auto`, or `auto` on the mem-gb
+        //! flag alone), not the user. Only the auto shape holds the block cap
+        //! as a hard promise at every block start (over_block_cap); an
+        //! explicit N is a trigger as it always was, and its overlap with the
+        //! flush is what the flag's usage text promises.
+        bool auto_batch{false};
     };
 
     CatchupBatch() = default;  //!< idle: not started, the overlay answers nothing
@@ -220,6 +297,45 @@ class CatchupBatch final : public HostDb::Overlay {
         return pending_bytes() >= lim_.max_bytes;
     }
 
+    //! How many blocks the database does not hold yet: pending, plus a chunk
+    //! that is landing right now (out of pending between the drain's pop and
+    //! its transaction's commit -- catchup_batch.hpp inflight_). A crash
+    //! loses exactly this many blocks; the cap promises a bound on it.
+    size_t unlanded_blocks() const {
+        std::lock_guard lk{mu_};
+        return pending_.size() + inflight_.size();
+    }
+
+    //! The block cap as a cap, not only a trigger -- but for the AUTO shape
+    //! only (Limits::auto_batch): the catch-up may not run more than
+    //! max_blocks ahead of the database -- a crash replays at most max_blocks
+    //! blocks, which is the promise the auto cap makes (kAutoBatchBlocks).
+    //! The append trigger alone let the flush's lag carry pending past it.
+    //! An EXPLICIT N keeps the base's shape (zilkworm-port 672b7dc8): the cap
+    //! is the append trigger, the flush lags execution freely and the chunk's
+    //! transaction overlaps the next blocks -- the wait here would hold the
+    //! engine at every (N+1)th block start for the previous chunk's commit,
+    //! which on a store whose commits are slow is most of the catch-up's
+    //! time. There the byte bound (over_mem_bound) is what keeps the overlay
+    //! bounded, as it always was. False in no-commit mode (nothing can land;
+    //! the byte bound is the caller's refusal there) and on the per-block
+    //! path. Engine thread only.
+    bool over_block_cap() const {
+        if (!active() || never_commit()) return false;
+        if (lim_.max_blocks <= 1) return false;
+        if (!lim_.auto_batch) return false;  // an explicit N: the cap is the trigger, not a block-start wait
+        return unlanded_blocks() >= lim_.max_blocks;
+    }
+
+    //! Auto memory mode: the pipeline re-derives the bound from the machine's
+    //! live memory as the catch-up runs (memory_budget.hpp) and replaces it
+    //! here, on the engine thread, before the block-start check. The engine
+    //! thread is the only reader of `lim` (over_mem_bound, the append
+    //! trigger), so no lock is needed; 0 keeps unbounded.
+    void set_max_bytes(size_t bytes) noexcept { lim_.max_bytes = bytes; }
+    //! Test only: the bound the last set_max_bytes (or start) installed.
+    size_t max_bytes() const noexcept { return lim_.max_bytes; }
+
     //! The write set of one valid block joins the batch. `witness_staged`
     //! says a witness was staged for it (WitnessStore::stage), which the
     //! witness thread then persists in block order.
@@ -235,6 +351,58 @@ class CatchupBatch final : public HostDb::Overlay {
     //! that move the head call.
     Result<void> flush_pending();
 
+    //! The byte bound as backpressure, not a full drain: arm the flush and
+    //! wait only until the overlay's accounted bytes are under the bound
+    //! again -- the flush thread notifies on every chunk it lands, and
+    //! nothing here waits for pending to be empty. A budget that falls below
+    //! what is pending (auto mode re-derives it at every block start) arms
+    //! the flush and lets the catch-up resume the moment the drain has
+    //! caught up with the bound: waiting for the whole backlog on the engine
+    //! thread held EngineApi::mu_ with it, and every newPayload, forkchoice
+    //! and SIGTERM queued behind minutes of chunk commits (the 114 s stall
+    //! of the review round). The flush thread goes on draining after the
+    //! wait -- a falling budget arms the flush, it does not size the wait.
+    //! The failure of a chunk while waiting is this call's error (the caller
+    //! abandons, as sync() does). No-commit mode: nothing, success (the
+    //! caller refuses at the bound instead). Engine thread, between blocks;
+    //! a test holding the flush (paused_) also holds this wait -- the engine
+    //! proceeds, since production never sets the pause.
+    Result<void> flush_to_bound();
+
+    //! The block cap as backpressure, the count twin of flush_to_bound: arm
+    //! the flush and wait until fewer than max_blocks blocks are unlanded
+    //! (pending plus the chunk in flight) -- the cap promise (a crash replays
+    //! at most max_blocks) is then true at every block start, not only when
+    //! the flush happens to keep up. The AUTO shape's wait: over_block_cap
+    //! is its only caller, and an explicit N never asks (the base's overlap
+    //! is what that flag means). The flush thread notifies when a chunk
+    //! commits; a chunk's POP does not release this wait, because the popped
+    //! chunk is not in the database until its transaction commits. Errors:
+    //! the flush's failure while waiting. Never called in no-commit mode
+    //! (over_block_cap is false there: nothing can land, and the wait would
+    //! never end). Engine thread, between blocks; a test holding the flush
+    //! (paused_) also holds this wait -- the engine proceeds, since
+    //! production never sets the pause.
+    Result<void> flush_to_cap();
+
+    //! Arm the drain and go: the flush thread commits everything pending, chunk
+    //! after chunk, and this returns without waiting for any of it. What a
+    //! PARKED catch-up loop calls, because a parked loop is the only thing that
+    //! can still land a batch that stayed under the cap: the append trigger and
+    //! the byte bound both need another block, and the request handlers no
+    //! longer land it for the asking (engine_api.cpp) -- left alone, a batch
+    //! that size hangs over the node for as long as the loop is parked, and a
+    //! payload or forkchoiceUpdated naming a block inside it is answered
+    //! SYNCING. Waiting for the drain here instead is what the callers used to
+    //! do, and it is the other half of the finding: they took EngineApi::mu_ to
+    //! call it, so every newPayload and forkchoiceUpdated queued behind the
+    //! whole backlog's chunk commits (114-221 s on bench2). An armed drain needs
+    //! no waiter, so this holds the batch's own lock for one flag.
+    //! A drain that fails is NOT this call's error: it stands in err_ for
+    //! take_error(), and the parked loop reaps it there (EngineApi::arm_batch_landing).
+    //! No-op in no-commit mode and with nothing pending.
+    void arm_flush();
+
     //! The error of the flush that failed, once, and the abandoning that goes
     //! with it: pending, the overlay maps and the staged witnesses of
     //! everything uncommitted are dropped here, on the calling thread. What
@@ -244,13 +412,27 @@ class CatchupBatch final : public HostDb::Overlay {
     //! thread is already asleep on its failure and is halted before it could
     //! look again -- see abandon_uncommitted), so nothing else can observe the
     //! error twice.
+    //! flush_due_ is cleared here ONLY when an error is taken: a take means an
+    //! abandon is about to run on this same thread, and a chunk committing in
+    //! between would land blocks the abandon is dropping -- and erase the
+    //! staged witnesses of blocks the database then holds. The window is
+    //! otherwise real: appends between the failure and the take may re-arm the
+    //! trigger (the flush thread cannot consume it while err_ stands -- its
+    //! wait requires no error), and the moment the take clears err_ the armed
+    //! trigger becomes consumable, in the microseconds between this unlock and
+    //! abandon_uncommitted's halt. A take WITHOUT an error -- every block's
+    //! start -- touches nothing: clearing the trigger there raced the flush
+    //! thread's cv wait (the engine reaches the next block's start before the
+    //! woken thread gets the lock, the wait then finds the predicate false and
+    //! the catch-up never flushed until the run's end), which is what the
+    //! trigger fix removed.
     std::optional<Error> take_error() {
         std::optional<Error> e;
         {
             std::lock_guard lk{mu_};
             e = std::move(err_);
             err_.reset();
-            flush_due_ = false;
+            if (e) flush_due_ = false;
         }
         if (e) abandon_uncommitted();
         return e;

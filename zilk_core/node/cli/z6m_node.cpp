@@ -236,6 +236,8 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--reuse-fallback-every", "0", nullptr, "a test hook, set by the tests only"},
     {"--respec-chain", "on", nullptr,
      "chain mode is the only one: a transaction that reads what a predicted conflict wrote waits for that writer's second capture"},
+    {"--respec-early", "off", nullptr,
+     "the plan made during the speculation was measured to stand apart from the synchronous one (a second capture its threads put in the map while its sweep still ran is the design's own, inherent), and is removed: the plan is made on the engine thread after the barrier, as --respec-early off ran"},
     {"--pool-nice", "0", nullptr, "the helper threads keep their default priority (measured no gain)"},
     {"--pool-cpus", "", nullptr,
      "the pool's workers keep the startup mask; only the launcher, commit, reaper and BAL threads leave the engine's CPU (--engine-cpu)"},
@@ -374,21 +376,45 @@ void usage() {
         "  --catchup-commit-batch <n>\n"
         "                         catch-up blocks between database commits, executed\n"
         "                         back to back on an in-memory overlay of the writes\n"
-        "                         they have not landed yet (catchup_batch.hpp). 1\n"
-        "                         commits every block, as ever. >= 2 lands batches of\n"
-        "                         N in the background, in chunks of 64, while the next\n"
-        "                         blocks execute on the overlay; a payload the CL\n"
-        "                         sends at the head commits per block, after the\n"
-        "                         pending batch has landed. 0 is no-commit mode:\n"
-        "                         every block -- catch-up and newPayload alike --\n"
-        "                         joins the overlay and NOTHING is ever written to\n"
-        "                         the database, on exit or kill either; the node says\n"
-        "                         so loudly at startup. It is the A/B rig: kill,\n"
-        "                         swap images, run the same payloads again.\n"
+        "                         they have not landed yet (catchup_batch.hpp).\n"
+        "                         'auto' (the default) sets the cap to 1024 blocks\n"
+        "                         and the bound to the machine's live memory: the\n"
+        "                         memory bound is the real limit, the cap only bounds\n"
+        "                         how far the batch may run ahead of the database (a\n"
+        "                         crash replays at most 1024 blocks). A number N\n"
+        "                         lands batches of N in the background, in chunks\n"
+        "                         of 64, while the next blocks execute on the\n"
+        "                         overlay: the flush may lag execution freely (the\n"
+        "                         byte bound below is what holds the overlay), and\n"
+        "                         no block start waits for a chunk's commit -- the\n"
+        "                         cap-wait is the auto shape's promise, not this\n"
+        "                         flag's. A payload the CL sends at the head commits\n"
+        "                         per block, after the pending batch has landed. 1\n"
+        "                         commits every block, as the node did before this\n"
+        "                         default. 0 is no-commit mode: every block --\n"
+        "                         catch-up and newPayload alike -- joins the overlay\n"
+        "                         and NOTHING is ever written to the database, on\n"
+        "                         exit or kill either; the node says so loudly at\n"
+        "                         startup. It is the A/B rig: kill, swap images, run\n"
+        "                         the same payloads again.\n"
         "  --catchup-commit-mem-gb <g>\n"
         "                         with batching: the overlay's accounted bytes that\n"
-        "                         force a commit before the block count does\n"
-        "                         (default 8; 0 = unbounded)\n"
+        "                         force a commit before the block count does. 'auto'\n"
+        "                         (the default, with the auto batch) derives the\n"
+        "                         bound from the machine's live memory as the\n"
+        "                         catch-up runs (memory_budget.hpp): a quarter of\n"
+        "                         the cgroup limit, or MemTotal when none applies,\n"
+        "                         less the process's RssAnon and a reserve, clamped\n"
+        "                         to [256 MiB, 32 GiB]; it drops to the floor while\n"
+        "                         the kernel reports memory-pressure stalls. Tight,\n"
+        "                         the batch lands early and the page cache execution\n"
+        "                         reads through survives; with memory to spare the\n"
+        "                         catch-up keeps batching. A number sets a fixed\n"
+        "                         bound (8 unless the batch is auto; 0 = unbounded).\n"
+        "                         'auto' here alone -- --catchup-commit-batch\n"
+        "                         never passed -- turns batching on at the auto\n"
+        "                         cap (1024); an explicit batch keeps its value\n"
+        "                         (0 no-commit, 1 per-block, N batches of N).\n"
         "  --prefetch-threads <n> readers that pull a block's touched trie paths\n"
         "                         into the page cache before the fold (default\n"
         "                         32; 0 = off)\n"
@@ -575,24 +601,6 @@ void usage() {
         "                         drained it, and its waits share the second's budget, so nothing\n"
         "                         here can stretch a payload beyond that budget; a third capture\n"
         "                         that fails or is missing falls back exactly as without it\n"
-        "  --respec-early <on|off>\n"
-        "                         EXPERIMENTAL, off by default: the early plan is not always the\n"
-        "                         plan the synchronous one makes -- the second round's threads\n"
-        "                         begin under it (by design), and a second capture they put in\n"
-        "                         the map while its sweep still runs gives the sweep's later\n"
-        "                         predictions a fresher map than the synchronous sweep had, so\n"
-        "                         its figures are not the synchronous ones and need\n"
-        "                         re-measuring. off: the re-speculation's plan -- the pass over\n"
-        "                         the first captures that predicts the conflicts and queues the\n"
-        "                         second round -- runs on the engine thread after the speculation\n"
-        "                         has released it (respec_map_us on the VALID line). on: the plan\n"
-        "                         begins under the speculation -- the engine thread sweeps the\n"
-        "                         published prefix of first captures while it waits at the barrier\n"
-        "                         (respec_early_txs of them, respec_early_us) -- and the second\n"
-        "                         round's threads start on the jobs queued so far when only one\n"
-        "                         worker is left; what the sweep has not covered when the barrier\n"
-        "                         opens it finishes then (respec_after_us), and the serial pass\n"
-        "                         starts with the plan complete, as always\n"
         "  --exec-start-cap-ms <n> release the serial execution once the speculation has run <n> ms\n"
         "                         (default 0 = no cap)\n"
         "  --spec-race <on|off>   with --reuse-speculation on: release the serial pass\n"
@@ -742,7 +750,7 @@ void usage() {
         "Flags not listed with a default keep their old one: --engine-cpu\n"
         "(machine-specific), --cache-persist (a path), --shared-code-cache,\n"
         "--coalesce-meter (owner decision pending), --prefetch-skip-warmed (pending\n"
-        "measurement), the experiment --respec-early and the store-layout flags\n"
+        "measurement) and the store-layout flags\n"
         "(--retention, --extent-dir, --stub-storage-leaves, --no-hash-nodes,\n"
         "--verify-stub-reads).\n"
         "\n"
@@ -778,6 +786,10 @@ int main(int argc, char** argv) {
     uint64_t catchup_log_every = 50;
     uint32_t catchup_commit_batch = 1;   // blocks between commits in catch-up mode; 0 = never commit
     uint64_t catchup_commit_mem_gb = 8;  // the overlay's memory bound; 0 = unbounded
+    bool catchup_commit_batch_auto = false;  // --catchup-commit-batch auto: a large cap, the bound from memory
+    bool catchup_commit_mem_auto = false;    // --catchup-commit-mem-gb auto: the bound follows the machine
+    bool catchup_commit_batch_given = false;
+    bool catchup_commit_mem_gb_given = false;
     unsigned prefetch_threads = 32;
     bool prefetch_skip_warmed = false;  // --prefetch-skip-warmed: the prefetch leaves out what the warming walked
     unsigned prewarm_threads = 64;
@@ -794,8 +806,6 @@ int main(int argc, char** argv) {
     bool respec_late_sweep_given = false;
     unsigned respec_rounds = 3;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
     bool respec_rounds_given = false;
-    bool respec_early = false;  // --respec-early: the plan's sweep begun under the speculation (respec.hpp)
-    bool respec_early_given = false;
     size_t node_cache_mb = 16384;
     bool node_cache_mb_given = false;
 std::string cache_persist;       // --cache-persist <dir>; empty = off
@@ -1069,13 +1079,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!num("--respec-rounds", respec_rounds, 2, 3)) return 2;
             respec_rounds_given = true;
         }
-        else if (a == "--respec-early") {
-            const std::string v = next("--respec-early");
-            if (v == "on") respec_early = true;
-            else if (v == "off") respec_early = false;
-            else { std::fprintf(stderr, "--respec-early: on or off\n"); return 2; }
-            respec_early_given = true;
-        }
         else if (a == "--exec-start-cap-ms") { if (!num("--exec-start-cap-ms", exec_start_cap_ms, 0, kAnyValue)) return 2; }
         else if (a == "--spec-race") {
             spec_race_given = true;
@@ -1129,9 +1132,27 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--pool-prewarm-threads") { if (!num("--pool-prewarm-threads", pool_prewarm_threads, 0, kMaxThreads)) return 2; }
         else if (a == "--catchup-log-every") { if (!num("--catchup-log-every", catchup_log_every, 0, kAnyValue)) return 2; }
         else if (a == "--catchup-commit-batch") {
-            if (!num("--catchup-commit-batch", catchup_commit_batch, 0, kAnyValue)) return 2;
+            const std::string v = next("--catchup-commit-batch");
+            catchup_commit_batch_given = true;
+            if (v == "auto") {
+                catchup_commit_batch_auto = true;
+            } else {
+                catchup_commit_batch_auto = false;  // a number after 'auto': the last value wins
+                if (!uint_flag("--catchup-commit-batch", v, 0, kAnyValue, catchup_commit_batch)) {
+                    return 2;
+                }
+            }
         } else if (a == "--catchup-commit-mem-gb") {
-            if (!num("--catchup-commit-mem-gb", catchup_commit_mem_gb, 0, kAnyValue)) return 2;
+            const std::string v = next("--catchup-commit-mem-gb");
+            catchup_commit_mem_gb_given = true;
+            if (v == "auto") {
+                catchup_commit_mem_auto = true;
+            } else {
+                catchup_commit_mem_auto = false;  // a number after 'auto': the last value wins
+                if (!uint_flag("--catchup-commit-mem-gb", v, 0, kAnyValue, catchup_commit_mem_gb)) {
+                    return 2;
+                }
+            }
         }
         else if (a == "--verify-account-trie") verify_account_trie = true;
         else if (a == "-h" || a == "--help") { usage(); return 0; }
@@ -1159,6 +1180,25 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         usage();
         return 2;
     }
+    // The auto shape: a large block cap, with the memory bound doing the real
+    // work. The cap only binds when memory never does -- it bounds how far the
+    // batch may run ahead of the database (a crash replays at most this many
+    // blocks; a paused catch-up's staged witnesses stay within the store's
+    // reach), not the steady state, which is the flush thread's chunks. The
+    // bound auto-derives with it: a batch size that ignores memory is what the
+    // mode exists to replace. 'auto' on EITHER flag is that shape; a bare
+    // command line is the default's shape, which is auto: the bench A/B showed
+    // the memory-derived batch at least as fast as 64 with 0 mismatches, and
+    // 64's mid-run writes are what stalls a loaded machine. An explicit number
+    // keeps its meaning: a cap with the 8 GiB bound it always had, a bound
+    // with per-block commits. The whole matrix (and the verify-account-trie
+    // demote below) is resolve_catchup_commit, pure, tested in
+    // catchup_batch_test.cpp.
+    const CatchupCommitChoice cc =
+        resolve_catchup_commit(catchup_commit_batch, catchup_commit_batch_auto, catchup_commit_batch_given,
+                               catchup_commit_mem_auto, catchup_commit_mem_gb_given, verify_account_trie);
+    catchup_commit_batch = cc.batch;
+    catchup_commit_mem_auto = cc.mem_auto;
     if (!catchup_erigon.empty() && catchup.empty()) {
         std::fprintf(stderr, "--catchup-erigon needs --catchup-el for the peer's tip\n");
         return 2;
@@ -1304,24 +1344,15 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
     }
     if (!respec &&
-        (respec_threads_given || respec_wait_us != 1000 || respec_rounds_given || respec_early_given ||
+        (respec_threads_given || respec_wait_us != 1000 || respec_rounds_given ||
          respec_claim_grace_us_given || respec_late_sweep_given)) {
-        warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-early, --respec-claim-grace-us and "
+        warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-claim-grace-us and "
              "--respec-late-sweep have no effect without --respec on");
     } else if (respec_rounds_given && respec_rounds >= 3 && !respec_active) {
         warn("--respec-rounds 3 has no effect without the re-speculation (--respec on, --reuse-speculation, "
              "--prewarm-threads above 1, --respec-threads above 0)");
     }
-    if (respec_early && respec_active && spec_race) {
-        warn("--respec-early plans during the barrier wait, which --spec-race opens at the cap with workers "
-             "still running: a worker outlasting the cap by more than a millisecond stands the early plan "
-             "down for the block (respec mode 2 on the VALID line) -- the early figures predate the race and "
-             "need re-measuring under it");
-    }
-    if (respec_active && respec_early && respec_late_sweep) {
-        warn("--respec-late-sweep has no effect with --respec-early: the early plan's sweep is done before the "
-             "serial pass starts, and nothing is left for a sweep kept going");
-    } else if (respec_active && respec_late_sweep && !spec_race) {
+    if (respec_active && respec_late_sweep && !spec_race) {
         warn("--respec-late-sweep has no effect without --spec-race: the plan waits for every speculative "
              "worker, so every capture it can have is published, and a sweep kept going would find nothing "
              "to revisit");
@@ -1395,6 +1426,17 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         if (keep_witness > 0) warn("--keep-witness has no effect with --catchup-commit-batch 0 (no-commit mode): "
                                    "the witness store is not opened");
     }
+    if (cc.demoted) {
+        // The cross-check needs the per-block commits it was built against: the
+        // auto batch (the node's default, which this run did not ask for)
+        // would refuse it. Demote the default, not the flag, and say so. The
+        // auto bound goes with it: with per-block commits nothing pends.
+        // (resolve_catchup_commit set the values; an EXPLICIT batched run is
+        // refused below, not demoted.)
+        warn("--verify-account-trie with the auto catch-up batch (the node's default) would be refused -- the root it "
+             "checks against is the database's, and the batched catch-up's blocks are not in it; the node commits "
+             "every block for this run");
+    }
     if (catchup_commit_batch != 1 && verify_account_trie) {
         // The cross-check reads the trie root out of the database's meta, which
         // a batched catch-up's unlanded blocks do not reach: every read of the
@@ -1405,12 +1447,21 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                      catchup_commit_batch);
         return 2;
     }
-    if (catchup_commit_batch >= 2 && catchup.empty() && catchup_cl.empty() && catchup_erigon.empty()) {
+    if (catchup_commit_batch >= 2 && catchup_commit_batch_given && catchup.empty() && catchup_cl.empty() &&
+        catchup_erigon.empty()) {
         warn("--catchup-commit-batch only batches the catch-up's blocks; without a catch-up it does nothing");
     }
-    if (catchup_commit_batch >= 2 && witness_defer) {
+    if (catchup_commit_batch >= 2 && witness_defer && catchup_commit_batch_given) {
+        // Only when the batch was passed: the auto default is the node's own
+        // shape, and a line that never asked for batching (the rig's, which
+        // passes --witness-defer on as production does) must stay silent
+        // about a flag it never passed.
         warn("--witness-defer has no effect with --catchup-commit-batch >= 2: the batched catch-up builds its "
              "witness before the reply, as the default path does");
+    }
+    if (catchup_commit_mem_auto && catchup_commit_batch == 1) {
+        warn("--catchup-commit-mem-gb auto names a bound for the batched catch-up's overlay, and the node commits "
+             "every block (--catchup-commit-batch is 1): nothing pends, so the bound never fires");
     }
     parallel_folds_setting().store(parallel_folds);
     if (sync_commit && txpool_on) {
@@ -1533,7 +1584,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec = respec;
     pc.respec_threads = respec_threads;
     pc.respec_rounds = static_cast<uint8_t>(respec_rounds);
-    pc.respec_early = respec_early;
     pc.respec_wait_limit_us = respec_wait_us;
     pc.respec_wait_budget_us = 6 * respec_wait_us;
     pc.respec_claim_grace_us = respec_claim_grace_us;
@@ -1566,7 +1616,14 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.witness_defer = witness_defer;
     pc.root_writes_only = root_writes_only;
     pc.catchup_commit_batch = catchup_commit_batch;
+    // The auto shape is the node's own choice: the bare line's default, an
+    // 'auto' on the batch flag, or 'auto' on the mem-gb flag alone (which
+    // turns batching on at the auto cap). An explicit number keeps the flag's
+    // own shape -- batches of N in the background, the flush overlapping the
+    // next blocks -- and holds no block-cap promise at the block starts.
+    pc.catchup_commit_batch_auto = cc.batch_auto;  // resolve_catchup_commit's shape, pinned by [automem]
     pc.catchup_commit_mem_bytes = catchup_commit_mem_gb << 30;
+    pc.catchup_commit_mem_auto = catchup_commit_mem_auto;
     // --db-trace: armed before the pipeline exists, so no block can run without
     // its frame. The header's json says what the tracer does NOT see (§3.3's last
     // paragraph), so a calibration miss (§3.9) can be traced to a site.
@@ -1840,14 +1897,36 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                     catchup_dump_bin, catchup_erigon, chain_name,
                     (std::filesystem::path{catchup_dir} / "dump.log").string());
             }
+            // The loop is parked: there is no block to execute right now. Land what the batched
+            // catch-up still holds (ClCatchup::run does the same for --catchup-cl). Nothing else
+            // will: the flush thread wakes on the append trigger or the byte bound, and both need
+            // another block, so a batch under the cap would stay pending while we wait -- and
+            // since the request handlers stopped landing it for the asking, a forkchoiceUpdated or
+            // side payload naming a block inside it is answered SYNCING forever (catchup_batch.hpp).
+            // The landing ARMS the drain on the batch's own thread and reaps a flush that had
+            // already failed; it does not wait. Waiting (EngineApi::flush_batch, what this
+            // replaces) took EngineApi::mu_ for every chunk commit of the backlog -- minutes on a
+            // 1024-block batch -- behind every newPayload and forkchoiceUpdated the CL sends while
+            // this loop sleeps its 2-5 s. In this mode the loop is also the only thing that follows
+            // a reorg the CL asks for (no ClCatchup runs here), so it must not be the thing that
+            // locks the engine out.
+            auto land_pending = [&engine] {
+                if (auto e = engine.arm_batch_landing()) {
+                    std::fprintf(stderr, "catchup: the pending batch would not land (%s); re-executing it\n",
+                                 to_string(*e));
+                    std::fflush(stderr);
+                }
+            };
             while (g_stop == 0) {
                 auto peer = el.block_number();
                 if (!peer) {
+                    land_pending();
                     std::this_thread::sleep_for(std::chrono::seconds(5));
                     continue;
                 }
                 auto h = engine.head_locked();
                 if (h.number + 1 > *peer) {
+                    land_pending();  // we are at the peer's tip: nothing more to execute
                     std::this_thread::sleep_for(std::chrono::seconds(4));
                     continue;
                 }
@@ -1985,6 +2064,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 const uint64_t next_n = h.number + 1;
                 auto raw = el.raw_block(next_n);
                 if (!raw) {
+                    land_pending();  // the peer has no such block yet: parked, not behind
                     std::this_thread::sleep_for(std::chrono::seconds(2));
                     continue;
                 }
@@ -2006,6 +2086,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                     std::fprintf(stderr,
                                  "catchup: parent mismatch at %llu; waiting for the CL\n",
                                  static_cast<unsigned long long>(next_n));
+                    std::fflush(stderr);
+                    land_pending();  // waiting for the CL, which may name a block inside the batch
                     std::this_thread::sleep_for(std::chrono::seconds(5));
                     continue;
                 }
@@ -2123,6 +2205,23 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if (catcher.joinable()) catcher.join();
     if (cl_catcher.joinable()) cl_catcher.join();
+    if (catchup_commit_batch != 0) {
+        // A clean stop lands the batch. The catchers are joined (the catch-up
+        // loop is over), the engine has stopped serving, and what the catch-up
+        // executed but the flush has not landed yet belongs in the database:
+        // the drop-what-is-pending contract is for a crash or a kill, not for
+        // the SIGTERM an operator (or docker stop) sent. The cache dumps'
+        // sync() used to be the only flush on this path, and only when
+        // --cache-persist was set -- a bare clean stop left every landed-but-
+        // unlanded block on the table. The drain runs at the flush thread's
+        // chunk pace; docker stop's grace (900 s on the rigs) covers a full
+        // cap of pending (4 GB drained in ~3 min on the slow bench drive).
+        if (auto r = pipe.flush_batch(); !r) {
+            std::printf("cl-catchup-commit: the pending batch did not land on stop (%s); the head is the "
+                        "database's and the catch-up re-executes the rest\n",
+                        to_string(r.error()));
+        }
+    }
     if (diff_saver) {
         diff_saver->stop();
         const auto ds = diff_saver->stats();

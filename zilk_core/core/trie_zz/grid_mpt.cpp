@@ -341,6 +341,11 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
                             if (!rlp_opt) [[unlikely]] {
                                 ++missing_count_;
                                 failed_ = true;
+#ifdef HOST_EXEC
+                                // The hash and the path to it, as a branch child's miss reports:
+                                // an ext child sits at the ext path's end, in no branch slot.
+                                report_missing_(grid_line.ext.child, 16);
+#endif
                                 sys_println("ERROR: missing ext child rlp in node store (witness incomplete)");
                                 return {};
                             }
@@ -652,6 +657,10 @@ void GridMPT<DeletionEnabled, StateT>::init_from_root(bytes32 previous_root_hash
             // missing_count() to tell those apart.
             ++missing_count_;
             failed_ = true;
+#ifdef HOST_EXEC
+            // The root's own position is the empty path; name the root that is gone.
+            report_missing_(previous_root_hash, 0);
+#endif
             sys_println("{\"err\":\"no_rlp\"}");
             return;
         }

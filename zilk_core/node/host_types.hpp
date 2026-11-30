@@ -37,6 +37,11 @@ enum class Error {
     kBadSnapshot,
     kRootMismatch,
     kWitnessIncomplete,
+    //! A trie node hash a parent referenced is absent from the database (the
+    //! state_diff.cpp folds; a store a crash left inconsistent). Kept apart
+    //! from kWitnessIncomplete, which names a witness problem: this one is a
+    //! database fault, and a message that says so saves the diagnosis.
+    kTrieNodeMissing,
     //! A code entry of the assembled witness does not hash to its key: the one
     //! failure mode the stateless sanitize the guest runs rejects a witness
     //! for. Never seen from a correct run; the pipeline re-runs the block
@@ -54,12 +59,6 @@ enum class Error {
     kBadPayload,
     kUnauthorized,
     kUpstream,
-    //! The CL's answer is a shape this read cannot take a payload from -- a
-    //! Gloas+ beacon block, whose execution payload rides the payload envelope
-    //! endpoint the catch-up does not fetch (cl_fetch.cpp). Distinct from
-    //! kUpstream so the catch-up names the refusal instead of diagnosing the
-    //! CL's HTTP status.
-    kGloasNotSupported,
 };
 
 const char* to_string(Error) noexcept;

@@ -36,12 +36,12 @@ const char* to_string(Error e) noexcept {
         case Error::kBadSnapshot: return "bad snapshot";
         case Error::kRootMismatch: return "state root mismatch";
         case Error::kWitnessIncomplete: return "witness incomplete";
+        case Error::kTrieNodeMissing: return "trie node missing from the database";
         case Error::kWitnessCodeMismatch: return "witness code-hash mismatch";
         case Error::kBadRlp: return "bad rlp";
         case Error::kBadPayload: return "bad payload";
         case Error::kUnauthorized: return "unauthorized";
         case Error::kUpstream: return "upstream error";
-        case Error::kGloasNotSupported: return "gloas block: the payload envelope is not fetched yet";
     }
     return "unknown";
 }

@@ -22,6 +22,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -29,7 +30,9 @@
 #include <fstream>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <zilk_core/node/block_pipeline.hpp>
@@ -864,6 +867,69 @@ TEST_CASE("cl-catchup-commit 0: forkchoices, forks, unwinds and exits write noth
     }
 }
 
+
+
+TEST_CASE("cl-catchup-commit batch: a request below the head is answered from the database -- the batch does not land for it",
+          "[node][catchup][batch][flush]") {
+    // A forkchoiceUpdated that does not name our head and a newPayload whose
+    // parent is not our head are decided on the database and the kept chains
+    // (forkchoice_to_nolock / side_payload_nolock): every row those decisions
+    // read is a landed one, and a block the batch still holds simply is not
+    // found, which answers SYNCING (the payload kept) -- legal, and the CL
+    // retries once the catch-up's chunks have landed it. Landing the batch for
+    // the request was the reviewed defect: a slot's forkchoice or a side
+    // payload drained the whole pending batch (up to the auto cap, ~4 GB)
+    // synchronously under EngineApi::mu_, at every such request, while a
+    // catch-up ran. The pin: after each request the batch is exactly what it
+    // was -- pending 2, the database head still at the landed prefix -- and
+    // the ancestor forkchoice still answers VALID with the head staying.
+    const auto chain = withdrawal_chain(11, 14);
+    REQUIRE(chain.size() == 12);  // blocks 2..13
+    Rig r{"req-land", 512, false, 0, false, /*catchup_commit_batch=*/4};
+    // Blocks 2..9 commit per block (catchup=false: the batch is not engaged);
+    // 10 and 11 join the batch and stay pending -- 2 < the cap of 4, so the
+    // append trigger never arms and nothing can land. No pause hook, no
+    // timing: the state at the request is exact.
+    for (size_t i = 0; i < 8; ++i) {
+        REQUIRE(r.engine->execute_locked(silkworm::Block{chain[i]}).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.db_head() == 9);
+    for (size_t i = 8; i < 10; ++i) {
+        REQUIRE(r.engine->execute_locked(silkworm::Block{chain[i]}, true).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.pipe->batch_pending_blocks() == 2);
+    REQUIRE(r.db_head() == 9);  // the database is behind the overlay head
+    REQUIRE(r.head().number == 11);
+    // A forkchoice naming a landed ancestor: VALID, the head stays -- and the
+    // batch must still be pending (before the fix the request landed it).
+    const auto a = r.fcu(chain[7].header.hash());  // block 9
+    INFO("fcu ancestor -> " << a.dump());
+    REQUIRE(a["status"] == "VALID");
+    REQUIRE(r.pipe->batch_pending_blocks() == 2);  // FAILS before the fix: 0
+    REQUIRE(r.db_head() == 9);
+    REQUIRE(r.head().number == 11);  // the head stays either way
+    // A payload whose parent is held nowhere: SYNCING, kept -- the batch is
+    // still exactly what it was.
+    silkworm::BlockHeader ghost{};
+    ghost.number = 12;
+    ghost.timestamp = 1000 + 12 * 12;
+    ghost.gas_limit = 30'000'000;
+    ghost.base_fee_per_gas = 1'000'000'000;
+    ghost.gas_used = 15'000'000;
+    const silkworm::Block stranger = make_block(ghost, pay(90, 91, 7'000'000'000), base_header().state_root);
+    const auto p = r.np(stranger);
+    INFO("np stranger -> " << p.dump());
+    REQUIRE(p["status"] == "SYNCING");
+    REQUIRE(r.pipe->batch_pending_blocks() == 2);  // FAILS before the fix: 0
+    REQUIRE(r.db_head() == 9);
+    // The catch-up's own landing is untouched: the run's blocks land at the stop.
+    REQUIRE(r.pipe->flush_batch().has_value());
+    REQUIRE(r.db_head() == 11);
+    REQUIRE(r.pipe->batch_pending_blocks() == 0);
+}
+
 TEST_CASE("cl-catchup-commit batch: the memory bound lands what is pending and the accounting follows it",
           "[node][catchup][batch][bound]") {
     // A bound of one byte makes every block land before the next begins: the
@@ -917,6 +983,294 @@ TEST_CASE("cl-catchup-commit batch: the memory bound lands what is pending and t
         const auto row = n.db->get_account(*n.db->begin_read_overlay(), s.address);
         REQUIRE(row.has_value());  // funded by block 2, on the overlay
     }
+}
+
+
+TEST_CASE("cl-catchup-commit batch: the flush thread lands chunks while the catch-up runs",
+          "[node][catchup][batch][bgflush]") {
+    // The block-count trigger alone (no mem bound): blocks 8, 16, 24 of a
+    // 30-block chain each arm the flush thread. The engine thread must not be
+    // able to swallow the trigger: take_error() at the next block's start once
+    // cleared flush_due_ before the flush thread's wait ever saw it, and then
+    // nothing landed until the run's end -- the whole catch-up rode the
+    // overlay (seen on the bench: one drain, at shutdown, of every block).
+    // What must hold here: past two triggers, what is pending is under the
+    // chunk size, and the chunks are IN THE DATABASE, not dropped.
+    const auto chain = withdrawal_chain(30, 8);
+    Rig r{"bgflush", 512, false, 0, false, /*catchup_commit_batch=*/8};
+    // A small sleep between blocks is the window the engine thread gives the
+    // flush thread on a real catch-up (the payload fetch); without it the
+    // engine reaches the next block's take_error before the woken thread gets
+    // the lock at all. What must hold DURING the run: a trigger's chunks land
+    // while blocks keep executing -- the old take_error cleared flush_due_
+    // under this window and nothing landed until the run's end (the bench's
+    // single drain, of every block, at shutdown).
+    size_t min_pending = SIZE_MAX;
+    for (size_t i = 0; i < 20; ++i) {
+        const auto o = r.engine->execute_locked(silkworm::Block{chain[i]}, true);
+        INFO("batched " << chain[i].header.number << " -> " << static_cast<int>(o.status));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        min_pending = std::min(min_pending, r.pipe->batch_pending_blocks());
+    }
+    CHECK(min_pending < 8);  // a mid-run flush landed something while blocks kept coming
+    // The flush is asynchronous: wait it out, then the trigger's chunks must
+    // have landed. A dead trigger leaves every block pending forever.
+    bool landed = false;
+    for (int i = 0; i < 200 && !landed; ++i) {  // ~2 s
+        if (r.pipe->batch_pending_blocks() < 8) landed = true;
+        else std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    CHECK(landed);
+    CHECK(r.pipe->batch_pending_blocks() < 8);
+    CHECK(r.db_head() >= 8);  // the landed chunks are in the database
+    for (size_t i = 20; i < chain.size(); ++i) {
+        const auto o = r.engine->execute_locked(silkworm::Block{chain[i]}, true);
+        INFO("batched " << chain[i].header.number << " -> " << static_cast<int>(o.status));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.pipe->flush_batch().has_value());
+    REQUIRE(r.db_head() == chain.back().header.number);
+    Rig ref{"bgflush-ref", 512};
+    for (const auto& b : chain) {
+        REQUIRE(ref.engine->execute_locked(silkworm::Block{b}).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(store_digest(*r.db, /*with_stats=*/false) == store_digest(*ref.db, /*with_stats=*/false));
+}
+
+TEST_CASE("cl-catchup-commit batch: take_error keeps the armed trigger -- a rejected block loses nothing",
+          "[node][catchup][batch][bgflush]") {
+    // Deterministic pin of the take_error fix: the flush is HELD while 8
+    // blocks arm the trigger (pending == the 8-block cap); the next block is
+    // REJECTED, so it runs take_error() at its start and appends nothing --
+    // nothing re-arms the trigger after it. Past the unpause the trigger must
+    // still be set and the 8 blocks must be IN the database. The old
+    // take_error cleared flush_due_ on every take -- the engine reaches the
+    // next block's start before the woken flush thread ever sees the trigger
+    // -- so there nothing ever landed until the run's end, and this test
+    // fails (pending stays 8, the database head stays at genesis).
+    const auto chain = withdrawal_chain(9, 8);
+    REQUIRE(chain.size() == 10);  // numbers 2..11: 8 to batch, then one to reject
+    Rig r{"bgflush-take", 512, false, 0, false, /*catchup_commit_batch=*/8};
+    r.pipe->pause_batch_flush_for_test(true);
+    for (size_t i = 0; i < 8; ++i) {
+        const auto o = r.engine->execute_locked(silkworm::Block{chain[i]}, true);
+        INFO("batched " << chain[i].header.number << " -> " << static_cast<int>(o.status));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.pipe->batch_pending_blocks() == 8);  // the 8th armed the trigger; the flush is held
+    // The rejected block: a state root the block does not produce -- the
+    // pipeline executes it, finds the mismatch, and appends nothing.
+    silkworm::Block wrong{chain[8]};
+    wrong.header.state_root.bytes[0] ^= 0xff;
+    const auto o = r.engine->execute_locked(std::move(wrong), true);
+    INFO("rejected " << chain[8].header.number << " -> " << static_cast<int>(o.status) << " " << o.validation_error);
+    REQUIRE(o.status == BlockPipeline::Outcome::Status::kInvalid);
+    REQUIRE(r.pipe->batch_pending_blocks() == 8);  // still nothing landed: the armed trigger is what lands it
+    r.pipe->pause_batch_flush_for_test(false);
+    // The flush thread wakes with the trigger still set and lands the 8.
+    bool landed = false;
+    for (int i = 0; i < 500 && !landed; ++i) {  // ~5 s, generously
+        if (r.pipe->batch_pending_blocks() == 0) {
+            landed = true;
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+    }
+    REQUIRE(landed);
+    REQUIRE(r.db_head() == 9);  // genesis 1 + the 8 blocks; genesis 1 alone is the old code's answer
+    REQUIRE(r.pipe->flush_batch().has_value());
+}
+
+
+TEST_CASE("cl-catchup-commit: the CLI's flag resolution (the default matrix)",
+          "[node][catchup][automem]") {
+    // resolve_catchup_commit is z6m_node.cpp's resolution, pure. The inputs
+    // are the parsed flags: `_given` true when the flag was on the line at
+    // all, `_auto` true when its last value was 'auto' (a repeated flag's
+    // last value wins -- a number after 'auto' cleared the _auto flag in the
+    // parse, which is why the auto shapes below arrive with batch_auto true
+    // or false exactly as the parse leaves them).
+    // Bare line: the auto shape -- the cap is the auto cap, the bound follows
+    // the machine, nothing is demoted.
+    {
+        const auto c = resolve_catchup_commit(1, false, false, false, false, false);
+        CHECK(c.batch == kAutoBatchBlocks);
+        CHECK(c.mem_auto);
+        CHECK_FALSE(c.demoted);
+    }
+    // --catchup-commit-mem-gb auto alone: batching turns on at the cap too.
+    {
+        const auto c = resolve_catchup_commit(1, false, false, true, true, false);
+        CHECK(c.batch == kAutoBatchBlocks);
+        CHECK(c.mem_auto);
+        CHECK_FALSE(c.demoted);
+    }
+    // Explicit numbers keep their meanings.
+    {
+        const auto c = resolve_catchup_commit(8, false, true, false, false, false);
+        CHECK(c.batch == 8);  // batches of 8, the fixed 8 GiB bound it always had
+        CHECK_FALSE(c.mem_auto);
+        CHECK_FALSE(c.demoted);
+    }
+    CHECK(resolve_catchup_commit(0, false, true, false, false, false).batch == 0);  // no-commit
+    CHECK(resolve_catchup_commit(1, false, true, false, false, false).batch == 1);  // per-block
+    // The legal mixes: an auto cap with a fixed bound, both auto.
+    CHECK(resolve_catchup_commit(1, true, true, false, true, false).batch == kAutoBatchBlocks);
+    CHECK_FALSE(resolve_catchup_commit(1, true, true, false, true, false).mem_auto);
+    CHECK(resolve_catchup_commit(1, true, true, true, true, false).mem_auto);
+    // The parse rule the resolution rides on: a number after 'auto' on the
+    // same flag cleared batch_auto (last value wins) -- the resolution then
+    // sees an explicit number, exactly like the explicit case above.
+    CHECK(resolve_catchup_commit(8, false, true, false, false, false).batch == 8);
+    // --verify-account-trie demotes the defaulted auto batch (and the auto
+    // bound with it), never an explicit one.
+    {
+        const auto c = resolve_catchup_commit(1, false, false, false, false, true);
+        CHECK(c.batch == 1);
+        CHECK_FALSE(c.mem_auto);
+        CHECK(c.demoted);
+    }
+    {
+        const auto c = resolve_catchup_commit(8, false, true, false, false, true);
+        CHECK(c.batch == 8);  // explicit: not demoted; the caller refuses it
+        CHECK_FALSE(c.demoted);
+    }
+    // mem-auto alone with the cross-check: the promotion happens first, the
+    // demote lands on the promoted batch.
+    {
+        const auto c = resolve_catchup_commit(1, false, false, true, true, true);
+        CHECK(c.batch == 1);
+        CHECK_FALSE(c.mem_auto);
+        CHECK(c.demoted);
+    }
+    // The SHAPE each case gives Config::catchup_commit_batch_auto (z6m_node.cpp assigns
+    // cc.batch_auto straight to it). The shape is the block-cap promise: only the auto shape waits
+    // at a block start for a chunk to commit (CatchupBatch::Limits::auto_batch, and the [cap] case
+    // pins what the flag does inside the batch); an explicit N keeps the flag's own shape, batches
+    // of N with the flush overlapping. A demoted batch is per-block, where the shape is invisible
+    // either way, so it keeps the caller's.
+    CHECK(resolve_catchup_commit(1, false, false, false, false, false).batch_auto);   // bare line
+    CHECK(resolve_catchup_commit(1, false, false, true, true, false).batch_auto);     // bound alone
+    CHECK_FALSE(resolve_catchup_commit(8, false, true, false, false, false).batch_auto);  // explicit N
+    CHECK_FALSE(resolve_catchup_commit(0, false, true, false, false, false).batch_auto);  // no-commit
+    CHECK(resolve_catchup_commit(1, true, true, false, true, false).batch_auto);      // auto cap, fixed bound
+    CHECK(resolve_catchup_commit(1, true, true, true, true, false).batch_auto);       // both auto
+    CHECK(resolve_catchup_commit(1, false, false, false, false, true).batch_auto);    // demoted default
+    CHECK_FALSE(resolve_catchup_commit(8, false, true, false, false, true).batch_auto);
+    // And the wiring as a whole: main's old in-place expression, over every combination of the two
+    // flags. This is what a dropped or flipped wiring line trips.
+    for (unsigned i = 0; i < 16; ++i) {
+        const bool batch_given = i & 1, batch_auto = i & 2, mem_given = i & 4, mem_auto = i & 8;
+        const auto c = resolve_catchup_commit(7, batch_auto, batch_given, mem_auto, mem_given, false);
+        INFO("batch_given=" << batch_given << " batch_auto=" << batch_auto << " mem_given=" << mem_given
+                             << " mem_auto=" << mem_auto << " batch=" << c.batch);
+        CHECK(c.batch_auto == (!batch_given || batch_auto));
+    }
+}
+
+TEST_CASE("cl-catchup-commit batch: the block-cap wait is the auto shape's -- an explicit N keeps executing",
+          "[node][catchup][batch][cap]") {
+    // over_block_cap is the block-start wait's gate (block_pipeline execute():
+    // over_block_cap -> flush_to_cap, and only a chunk's COMMIT releases the
+    // wait). The AUTO shape holds the cap as a promise at every block start: a
+    // crash replays at most the auto cap. An explicit --catchup-commit-batch N
+    // never made that promise -- on the base this branch came from
+    // (zilkworm-port 672b7dc8) the engine never waited at a block start, the
+    // flush lagged execution freely, and every chunk's transaction overlapped
+    // the blocks after it. With the wait ungated (the reviewed defect) the
+    // engine sat at every (N+1)th block start for the previous chunk's commit,
+    // which on a store whose commits are slow is most of the catch-up's time.
+    // The pin, at the gate itself: with unlanded == max_blocks the explicit-N
+    // gate is FALSE (the append trigger arms the flush as ever; the byte bound
+    // is what holds the overlay), the auto gate is TRUE -- and the engine may
+    // append past an explicit cap that nothing is landing from.
+    // CatchupBatch is neither copyable nor movable: the batch is passed in.
+    auto arm = [](CatchupBatch& b, uint32_t cap, bool auto_batch) {
+        b.pause_flush_for_test(true);  // the flush never runs: nothing lands, no database behind the batch
+        CatchupBatch::Limits lim{};
+        lim.max_blocks = cap;
+        lim.auto_batch = auto_batch;
+        b.start(CatchupBatch::Deps{}, lim);  // no db, no witness store: the paused flush never touches either
+    };
+    auto append = [](CatchupBatch& b, uint64_t n) {
+        BlockWriteSet ws{};
+        ws.number = n;
+        ws.header.number = n;
+        b.append(std::move(ws), false);
+    };
+    {
+        // An explicit N=8: the 8th block armed the append trigger (the flush
+        // is held), and the cap is that trigger and nothing more.
+        CatchupBatch b;
+        arm(b, 8, false);
+        for (uint64_t n = 2; n <= 9; ++n) append(b, n);
+        REQUIRE(b.pending_blocks() == 8);
+        CHECK_FALSE(b.over_block_cap());  // FAILS before the fix: the wait fired here
+        CHECK(b.unlanded_blocks() == 8);
+        for (uint64_t n = 10; n <= 13; ++n) append(b, n);  // the engine keeps executing; nothing waits
+        CHECK(b.pending_blocks() == 12);
+        CHECK_FALSE(b.over_block_cap());
+    }
+    {
+        // The auto shape, same state: the cap promise holds -- this is the
+        // block start that must wait for the chunk's commit.
+        CatchupBatch b;
+        arm(b, 8, true);
+        for (uint64_t n = 2; n <= 9; ++n) append(b, n);
+        REQUIRE(b.pending_blocks() == 8);
+        CHECK(b.over_block_cap());
+    }
+}
+
+TEST_CASE("cl-catchup-commit batch auto: the bound is the machine's and follows it",
+          "[node][catchup][batch][automem]") {
+    // --catchup-commit-mem-gb auto: the pipeline re-derives the bound from the
+    // machine's sample at each block start (the sample is pinned here), and
+    // the catch-up on the auto path lands the same store the per-block path
+    // does. The machine's numbers move: a sample change at block 3 is the
+    // bound block 4 reads.
+    const auto chain = withdrawal_chain(6, 13);
+    Rig r{"automem", 512, false, 0, false, /*catchup_commit_batch=*/kAutoBatchBlocks, /*mem_bytes=*/0,
+          /*mem_auto=*/true};
+    MemSample s{};
+    s.total = 40ull << 30;  // a cgroup'd container: total/4 - rss - reserve
+    s.rss = 4ull << 30;
+    s.psi_some10 = 0;
+    r.pipe->batch_mem_sample_for_test(s);
+    const auto o0 = r.engine->execute_locked(silkworm::Block{chain[0]}, true);
+    INFO("auto " << chain[0].header.number << " -> " << static_cast<int>(o0.status));
+    REQUIRE(o0.status == BlockPipeline::Outcome::Status::kValid);
+    REQUIRE(r.pipe->batch_mem_bound() == (40ull << 30) / 4 - (4ull << 30) - kAutoMemReserve);
+    // Tighter: below the floor, the bound is the floor.
+    s.total = 16ull << 30;
+    s.rss = 14ull << 30;
+    r.pipe->batch_mem_sample_for_test(s);
+    const auto o1 = r.engine->execute_locked(silkworm::Block{chain[1]}, true);
+    REQUIRE(o1.status == BlockPipeline::Outcome::Status::kValid);
+    REQUIRE(r.pipe->batch_mem_bound() == kAutoMemMin);
+    // The kernel reports stalls: the floor even on a fat machine.
+    s.total = 188ull << 30;
+    s.rss = 30ull << 30;
+    s.psi_some10 = kAutoMemPressure;
+    r.pipe->batch_mem_sample_for_test(s);
+    const auto o2 = r.engine->execute_locked(silkworm::Block{chain[2]}, true);
+    REQUIRE(o2.status == BlockPipeline::Outcome::Status::kValid);
+    REQUIRE(r.pipe->batch_mem_bound() == kAutoMemMin);
+    for (size_t i = 3; i < chain.size(); ++i) {
+        const auto o = r.engine->execute_locked(silkworm::Block{chain[i]}, true);
+        INFO("auto " << chain[i].header.number << " -> " << static_cast<int>(o.status));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.pipe->flush_batch().has_value());
+    REQUIRE(r.db_head() == chain.back().header.number);
+    Rig ref{"automem-ref", 512};
+    for (const auto& b : chain) {
+        REQUIRE(ref.engine->execute_locked(silkworm::Block{b}).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(store_digest(*r.db, /*with_stats=*/false) == store_digest(*ref.db, /*with_stats=*/false));
 }
 
 
@@ -1122,21 +1476,30 @@ TEST_CASE("cl-catchup-commit batch: a split store (extent region) lands the same
             REQUIRE(w->commit().has_value());
         }
         silkworm::ChainConfig chain_cfg = test_chain();
-        BlockPipeline::Config pc{};
-        pc.chain = &chain_cfg;
-        pc.network = "Mainnet";
-        pc.emit_witness = true;
-        pc.prefetch_threads = 4;
-        pc.prewarm_threads = 2;
-        BlockPipeline pipe{db, pc};
-        pipe.refresh_head();
-        EngineApi engine{pipe, db, chain_cfg};
-        engine.set_log_interval(std::chrono::milliseconds{0});
-        for (const auto& b : chain) {
-            REQUIRE(engine.execute_locked(silkworm::Block{b}).status ==
-                    BlockPipeline::Outcome::Status::kValid);
+        {
+            // The pipeline lives in its own scope: it is DESTROYED before the
+            // digest below walks the store. The dtor joins the flush, witness,
+            // pool and commit threads and unhooks the overlay, so the digest
+            // reads a store nothing can write to any more -- no scheduling can
+            // slip a write in behind its snapshot (a load-sensitive digest
+            // flake was reported on this comparison; with the pipeline gone it
+            // cannot be timing any more).
+            BlockPipeline::Config pc{};
+            pc.chain = &chain_cfg;
+            pc.network = "Mainnet";
+            pc.emit_witness = true;
+            pc.prefetch_threads = 4;
+            pc.prewarm_threads = 2;
+            BlockPipeline pipe{db, pc};
+            pipe.refresh_head();
+            EngineApi engine{pipe, db, chain_cfg};
+            engine.set_log_interval(std::chrono::milliseconds{0});
+            for (const auto& b : chain) {
+                REQUIRE(engine.execute_locked(silkworm::Block{b}).status ==
+                        BlockPipeline::Outcome::Status::kValid);
+            }
+            REQUIRE(pipe.sync().has_value());
         }
-        REQUIRE(pipe.sync().has_value());
         {
             // One transaction per thread (host_db.hpp): the snapshot is closed
             // before the digest opens its own.
@@ -1188,23 +1551,28 @@ TEST_CASE("cl-catchup-commit batch: a split store (extent region) lands the same
             REQUIRE(w->commit().has_value());
         }
         silkworm::ChainConfig chain_cfg = test_chain();
-        BlockPipeline::Config pc{};
-        pc.chain = &chain_cfg;
-        pc.network = "Mainnet";
-        pc.emit_witness = true;
-        pc.prefetch_threads = 4;
-        pc.prewarm_threads = 2;
-        pc.catchup_commit_batch = 3;
-        BlockPipeline pipe{db, pc};
-        pipe.refresh_head();
-        EngineApi engine{pipe, db, chain_cfg};
-        engine.set_log_interval(std::chrono::milliseconds{0});
-        for (const auto& b : chain) {
-            const auto out = engine.execute_locked(silkworm::Block{b}, true);
-            INFO("extent batched " << b.header.number << " -> " << static_cast<int>(out.status));
-            REQUIRE(out.status == BlockPipeline::Outcome::Status::kValid);
+        {
+            // Same barrier as the reference leg: the pipeline (its flush and
+            // witness threads included) is destroyed before anything below
+            // reads the store.
+            BlockPipeline::Config pc{};
+            pc.chain = &chain_cfg;
+            pc.network = "Mainnet";
+            pc.emit_witness = true;
+            pc.prefetch_threads = 4;
+            pc.prewarm_threads = 2;
+            pc.catchup_commit_batch = 3;
+            BlockPipeline pipe{db, pc};
+            pipe.refresh_head();
+            EngineApi engine{pipe, db, chain_cfg};
+            engine.set_log_interval(std::chrono::milliseconds{0});
+            for (const auto& b : chain) {
+                const auto out = engine.execute_locked(silkworm::Block{b}, true);
+                INFO("extent batched " << b.header.number << " -> " << static_cast<int>(out.status));
+                REQUIRE(out.status == BlockPipeline::Outcome::Status::kValid);
+            }
+            REQUIRE(pipe.flush_batch().has_value());
         }
-        REQUIRE(pipe.flush_batch().has_value());
         // Rows only, no page counts: the region's batches and mdbx's chunk
         // boundaries allocate differently from the per-block commits'.
         REQUIRE(store_digest(db, /*with_stats=*/false) == reference);
@@ -1499,4 +1867,38 @@ TEST_CASE("cl-catchup-commit batch: a block's parallel folds read the same state
         REQUIRE(batched.head().number == chain.back().header.number);
         REQUIRE(store_digest(*batched.db) == store_digest(*per_block.db));
     }
+}
+
+TEST_CASE("cl-catchup-commit batch: a payload on the batch's tip lands the batch",
+          "[node][catchup][batch][flush]") {
+    // The other door where a batch meets the live chain, and the one that was always open: a payload
+    // that EXTENDS the head is executed, and execute() lands the pending batch before its per-block
+    // commit (block_pipeline.cpp, the !batch_this branch's sync()). The request handlers stopped
+    // flushing for a request below the head (7155ed49), so this is where a batched catch-up hands
+    // over to the live chain -- and it has to stay true after the idle paths gained their own
+    // landing. Honest scope: this holds on the pre-fix tree as well. It is a guard on the fix, not a
+    // repro of the stall; the repros are the two [clcatchup][batch] cases (an idle loop that leaves
+    // a forkchoice or a side payload parked on a block the batch holds).
+    const auto chain = withdrawal_chain(11, 14);
+    REQUIRE(chain.size() == 12);  // blocks 2..13
+    Rig r{"tip-land", 512, false, 0, false, /*catchup_commit_batch=*/4};
+    for (size_t i = 0; i < 8; ++i) {  // blocks 2..9: per-block commits, the database follows
+        REQUIRE(r.engine->execute_locked(silkworm::Block{chain[i]}).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.db_head() == 9);
+    for (size_t i = 8; i < 10; ++i) {  // blocks 10, 11: the catch-up's, into the batch
+        REQUIRE(r.engine->execute_locked(silkworm::Block{chain[i]}, true).status ==
+                BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.pipe->batch_pending_blocks() == 2);  // under the cap of 4: nothing armed
+    REQUIRE(r.head().number == 11);
+    REQUIRE(r.db_head() == 9);
+    // Block 12 on the batch's tip: our head, so it is executed -- and the execution lands the batch.
+    const auto p = r.np(chain[10]);
+    INFO("np at the batch tip -> " << p.dump());
+    REQUIRE(p["status"] == "VALID");
+    CHECK(r.pipe->batch_pending_blocks() == 0);
+    CHECK(r.db_head() == 12);  // 10 and 11 landed first, then 12 per block
+    CHECK(r.head().number == 12);
 }

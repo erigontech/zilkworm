@@ -457,7 +457,7 @@ TEST_CASE("db_trace: a traced block's frame carries the VALID line's gas and txs
     REQUIRE(gas_used == 63'000ull);                           // 3 transfers
     REQUIRE(gas_used != with_txs[0].header.gas_limit);        // else the check below says nothing
 
-    Rig node{"z6t-frame", 8, /*async_commit=*/false, 0, /*with_pool=*/false, 1, 0, /*front_overlap=*/true};
+    Rig node{"z6t-frame", 8, /*async_commit=*/false, 0, /*with_pool=*/false, 1, 0, false, false, /*front_overlap=*/true};
     feed(node, funded);
     node.settle();
 
