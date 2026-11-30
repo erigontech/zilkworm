@@ -69,7 +69,7 @@ namespace {
         Result<std::optional<ClPayload>> head_payload() override { return fetch("head"); }
         Result<std::optional<ClPayload>> payload_at_slot(uint64_t slot) override { return fetch(std::to_string(slot)); }
         Result<std::optional<ClPayload>> payload_by_root(const evmc::bytes32& root) override {
-            return fetch("0x" + silkworm::to_hex(ByteView{root.bytes, 32}));
+            return fetch("0x" + silkworm::to_hex(ByteView{root.bytes, 32}), root);
         }
         int last_status() const noexcept override { return http_.last_status(); }
 
@@ -97,7 +97,8 @@ namespace {
             return std::strtoull(j.get_ref<const std::string&>().c_str(), nullptr, 10);
         }
 
-        Result<std::optional<ClPayload>> fetch(const std::string& id) {
+        Result<std::optional<ClPayload>> fetch(const std::string& id,
+                                               const std::optional<evmc::bytes32>& block_root = std::nullopt) {
             auto raw = http_.get("/eth/v1/beacon/blinded_blocks/" + id);
             if (!raw) {
                 if (last_status() == 404) return std::optional<ClPayload>{};  // an empty slot
@@ -110,10 +111,20 @@ namespace {
                 return std::unexpected(Error::kUpstream);
             }
             if (!doc.contains("data")) return std::optional<ClPayload>{};
-            const auto& msg = doc["data"]["message"];
-            const auto& body = msg["body"];
-            if (!body.contains("execution_payload_header")) return std::optional<ClPayload>{};
-            const auto& p = body["execution_payload_header"];
+            const auto msg_it = doc["data"].find("message");
+            if (msg_it == doc["data"].end() || !msg_it->is_object()) return std::unexpected(Error::kUpstream);
+            const json& msg = *msg_it;
+            const auto body_it = msg.find("body");
+            if (body_it == msg.end() || !body_it->is_object()) return std::unexpected(Error::kUpstream);
+            const json& body = *body_it;
+            const auto header_it = body.find("execution_payload_header");
+            if (header_it == body.end()) {
+                // As ClFetch: by label, pre-Gloas is an empty slot; Gloas+ reads the envelope (404 = empty), and no bid is kUpstream.
+                if (is_pre_gloas_label(doc.value("version", ""))) return std::optional<ClPayload>{};
+                if (!body.contains("signed_execution_payload_bid")) return std::unexpected(Error::kUpstream);
+                return fetch_envelope(id, msg, block_root);
+            }
+            const auto& p = *header_it;
             Header h{};
             const auto bh = hash_of(p.value("block_hash", json{}));
             const auto sr = hash_of(p.value("state_root", json{}));
@@ -124,6 +135,55 @@ namespace {
             h.parent_hash = *ph;
             h.number = dec_of(p.value("block_number", json{}));
             h.slot = dec_of(msg.value("slot", json{}));
+            return record(h);
+        }
+
+        //! A Gloas+ block's header fields from its envelope, with ClFetch's checks.
+        Result<std::optional<ClPayload>> fetch_envelope(const std::string& id, const json& msg,
+                                                        const std::optional<evmc::bytes32>& block_root) {
+            auto raw = http_.get("/eth/v1/beacon/execution_payload_envelopes/" + id);
+            if (!raw) {
+                if (last_status() == 404) return std::optional<ClPayload>{};  // never revealed
+                return std::unexpected(Error::kUpstream);
+            }
+            json doc;
+            try {
+                doc = json::parse(*raw);
+            } catch (...) {
+                return std::unexpected(Error::kUpstream);
+            }
+            if (!doc.contains("data") || !doc["data"].is_object() || !doc["data"].contains("message"))
+                return std::unexpected(Error::kUpstream);
+            const auto& env = doc["data"]["message"];
+            if (!env.is_object() || !env.contains("payload") || !env["payload"].is_object() ||
+                !env.contains("execution_requests"))
+                return std::unexpected(Error::kUpstream);
+            const auto env_parent = hash_of(env.value("parent_beacon_block_root", json{}));
+            const auto env_root = hash_of(env.value("beacon_block_root", json{}));
+            const auto msg_parent = hash_of(msg.value("parent_root", json{}));
+            if (!env_parent || !env_root || !msg_parent || *env_parent != *msg_parent) return std::unexpected(Error::kUpstream);
+            if (block_root && *env_root != *block_root) return std::unexpected(Error::kUpstream);
+            const auto& p = env["payload"];
+            const auto bh = hash_of(p.value("block_hash", json{}));
+            const auto sr = hash_of(p.value("state_root", json{}));
+            const auto ph = hash_of(p.value("parent_hash", json{}));
+            if (!bh || !sr || !ph) return std::unexpected(Error::kUpstream);
+            std::optional<evmc::bytes32> bid_hash;
+            const json& signed_bid = msg["body"]["signed_execution_payload_bid"];
+            if (signed_bid.is_object() && signed_bid.contains("message") && signed_bid["message"].is_object()) {
+                bid_hash = hash_of(signed_bid["message"].value("block_hash", json{}));
+            }
+            if (!bid_hash || *bid_hash != *bh) return std::unexpected(Error::kUpstream);
+            Header h{};
+            h.block_hash = *bh;
+            h.state_root = *sr;
+            h.parent_hash = *ph;
+            h.number = dec_of(p.value("block_number", json{}));
+            h.slot = dec_of(msg.value("slot", json{}));
+            return record(h);
+        }
+
+        std::optional<ClPayload> record(const Header& h) {
             seen_[h.slot] = h;
             ClPayload cp{};
             cp.number = h.number;

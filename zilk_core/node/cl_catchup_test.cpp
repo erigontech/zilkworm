@@ -1769,6 +1769,113 @@ TEST_CASE("ClFetch fetches the body's payload whatever the version label says",
     server.stop();
 }
 
+// The step-over of a payload-less slot answers from the block the payload request just read.
+TEST_CASE("ClFetch steps over a payload-less Gloas slot on one block request", "[node][clcatchup][http]") {
+    const auto hex32s = [](const evmc::bytes32& h) {
+        return "0x" + silkworm::to_hex(silkworm::ByteView{h.bytes, 32});
+    };
+    const evmc::bytes32 root_a = word(0x61), root_b = word(0x62), parent_a = word(0x71), parent_b = word(0x72);
+    const auto block_of = [&](const evmc::bytes32& parent) {
+        return json{{"version", "gloas"},
+                    {"data", {{"message", {{"slot", "100"},
+                                           {"parent_root", hex32s(parent)},
+                                           {"body", json::object()}}}}}}
+            .dump();
+    };
+    std::map<std::string, std::string> by_id{{hex32s(root_a), block_of(parent_a)}, {hex32s(root_b), block_of(parent_b)}};
+    std::atomic<int> block_requests{0};
+    std::atomic<int> envelope_requests{0};
+
+    ServerConfig sc{};
+    sc.port = 0;
+    sc.workers = 2;
+    HttpServer server{sc, [](std::string_view) { return std::string{"{}"}; }};
+    server.set_get_handler([&](std::string_view target) -> std::optional<GetReply> {
+        const std::string prefix = "/eth/v2/beacon/blocks/";
+        if (target.starts_with("/eth/v1/beacon/execution_payload_envelopes/")) {
+            ++envelope_requests;  // never revealed: not served, so 404
+            return std::nullopt;
+        }
+        if (!target.starts_with(prefix)) return std::nullopt;
+        ++block_requests;
+        const auto it = by_id.find(std::string{target.substr(prefix.size())});
+        if (it == by_id.end()) return std::nullopt;
+        return GetReply{"application/json", it->second};
+    });
+    REQUIRE(server.start().has_value());
+
+    HttpClient::Options ho{};
+    ho.port = server.port();
+    ho.io_timeout_s = 10;
+    ClFetch cl{ho};
+
+    // The step-over adds no block request.
+    auto payload = cl.payload_by_root(root_a);
+    REQUIRE(payload.has_value());
+    CHECK_FALSE(payload->has_value());
+    REQUIRE(block_requests == 1);
+    REQUIRE(envelope_requests == 1);
+    auto over = cl.beacon_parent_root(root_a);
+    REQUIRE(over.has_value());
+    REQUIRE(over->has_value());
+    CHECK(**over == parent_a);
+    CHECK(block_requests == 1);
+
+    // Used up: the second ask is a request.
+    over = cl.beacon_parent_root(root_a);
+    REQUIRE(over.has_value());
+    REQUIRE(over->has_value());
+    CHECK(**over == parent_a);
+    CHECK(block_requests == 2);
+
+    // Another root is never answered from it.
+    payload = cl.payload_by_root(root_a);
+    REQUIRE(payload.has_value());
+    CHECK(block_requests == 3);
+    over = cl.beacon_parent_root(root_b);
+    REQUIRE(over.has_value());
+    REQUIRE(over->has_value());
+    CHECK(**over == parent_b);
+    CHECK(block_requests == 4);
+
+    // A later fetch drops it.
+    payload = cl.payload_by_root(root_a);
+    REQUIRE(payload.has_value());
+    payload = cl.payload_by_root(root_b);
+    REQUIRE(payload.has_value());
+    CHECK(block_requests == 6);
+    over = cl.beacon_parent_root(root_a);
+    REQUIRE(over.has_value());
+    REQUIRE(over->has_value());
+    CHECK(**over == parent_a);
+    CHECK(block_requests == 7);
+
+    // By slot nothing is kept.
+    by_id["100"] = block_of(parent_a);
+    payload = cl.payload_at_slot(100);
+    REQUIRE(payload.has_value());
+    CHECK_FALSE(payload->has_value());
+    CHECK(block_requests == 8);
+    over = cl.beacon_parent_root(root_a);
+    REQUIRE(over.has_value());
+    CHECK(block_requests == 9);
+
+    // A message without a body is no slot to step over.
+    const evmc::bytes32 root_c = word(0x63);
+    by_id[hex32s(root_c)] = json{{"version", "gloas"},
+                                 {"data", {{"message", {{"slot", "100"}, {"parent_root", hex32s(word(0x73))}}}}}}
+                                .dump();
+    payload = cl.payload_by_root(root_c);
+    REQUIRE(payload.has_value());
+    CHECK_FALSE(payload->has_value());
+    over = cl.beacon_parent_root(root_c);
+    REQUIRE(over.has_value());
+    CHECK_FALSE(over->has_value());
+    CHECK(block_requests == 11);  // nothing cached
+
+    server.stop();
+}
+
 TEST_CASE("cl-catchup: a loop parked on an idle CL lands the batch, so a forkchoice inside it is answered",
           "[node][clcatchup][batch]") {
     // The batch has no idle trigger: the append trigger and the byte bound both need another block,

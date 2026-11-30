@@ -24,6 +24,7 @@
 #ifdef HOST_EXEC
 
 #include <optional>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -51,6 +52,9 @@ struct ClPayload {
     uint64_t number{0};
     uint64_t slot{0};
 };
+
+//! True for a fork whose body carries its payload (or header) itself; an unknown label is Gloas+.
+bool is_pre_gloas_label(const std::string& version);
 
 //! What the catch-up reads from a consensus client, as an interface so that a test can stand in for the CL (ClFetch is
 //! the beacon API over HTTP).
@@ -155,6 +159,8 @@ class ClFetch final : public BeaconSource {
     //! `fetch_envelope` beside the request they make, and read by the caller
     //! only together with `last_status()`, from the same thread that made it.
     LastAnswer last_;
+    //! Root and parent_root of the block the last `fetch` found payload-less (envelope 404); dropped by the next `fetch` or use.
+    std::optional<std::pair<evmc::bytes32, evmc::bytes32>> stepover_;
 };
 
 }  // namespace zilkworm::host

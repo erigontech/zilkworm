@@ -219,6 +219,8 @@ namespace {
 
 }  // namespace
 
+bool is_pre_gloas_label(const std::string& version) { return labeled_pre_gloas(version); }
+
 Result<std::string> ClFetch::get(const std::string& path) { return http_.get(path); }
 
 // Gloas (the CL's name; Amsterdam on the execution side) moved the execution
@@ -340,6 +342,7 @@ Result<std::optional<ClPayload>> ClFetch::fetch_envelope(const std::string& id, 
 
 Result<std::optional<ClPayload>> ClFetch::fetch(const std::string& id, const std::optional<evmc::bytes32>& block_root) {
     last_ = LastAnswer{};
+    stepover_.reset();
     auto raw = get("/eth/v2/beacon/blocks/" + id);
     if (!raw) {
         // 404 is an empty slot: ordinary, and the caller steps forward.
@@ -361,7 +364,11 @@ Result<std::optional<ClPayload>> ClFetch::fetch(const std::string& id, const std
     }
     if (!doc.contains("data")) return std::optional<ClPayload>{};
     const auto& msg = doc["data"]["message"];
-    const auto& body = msg["body"];
+    // const operator[] on a missing key is undefined: a message without a body reads as an empty one.
+    static const json kNoBody = json::object();
+    const auto body_it = msg.is_object() ? msg.find("body") : msg.end();
+    const bool has_body = msg.is_object() && body_it != msg.end();
+    const json& body = has_body ? *body_it : kNoBody;
     // The body decides, not the label: a body carrying an execution payload is
     // fetched whatever the response's version field names the block -- a
     // BPO-fork block (the spec's version enum is the fork-family name, but a
@@ -388,7 +395,12 @@ Result<std::optional<ClPayload>> ClFetch::fetch(const std::string& id, const std
             if (version == "phase0" || version == "altair") return std::optional<ClPayload>{};
             return std::unexpected(Error::kUpstream);
         }
-        return fetch_envelope(id, msg, block_root);
+        auto env = fetch_envelope(id, msg, block_root);
+        // Kept for beacon_parent_root, so the block is not requested again.
+        if (env && !env->has_value() && block_root && has_body) {
+            if (const auto pr = hash_of(msg.value("parent_root", json{}))) stepover_ = std::pair{*block_root, *pr};
+        }
+        return env;
     }
     const auto& p = body["execution_payload"];
 
@@ -439,6 +451,12 @@ Result<std::optional<ClPayload>> ClFetch::payload_by_root(const evmc::bytes32& r
 // payload lives in the body, so a block missing it is a block this source
 // cannot read, which is the answer the caller already gets.
 Result<std::optional<evmc::bytes32>> ClFetch::beacon_parent_root(const evmc::bytes32& root) {
+    // Same conditions as below, from the block `fetch` just read.
+    if (stepover_ && stepover_->first == root) {
+        const evmc::bytes32 parent = stepover_->second;
+        stepover_.reset();
+        return std::optional<evmc::bytes32>{parent};
+    }
     last_ = LastAnswer{};
     auto raw = get("/eth/v2/beacon/blocks/0x" + silkworm::to_hex(ByteView{root.bytes, sizeof root.bytes}));
     if (!raw) {
