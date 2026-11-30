@@ -2227,7 +2227,7 @@ std::string EngineApi::handle(std::string_view body) {
                 pool_warmed = warmed.size();
                 pipe_.skip_prewarm(std::move(warmed));
             }
-            const auto t_pipe_in = std::chrono::steady_clock::now();
+            const auto t_pipe_in = pipe_.config().log_detail ? std::chrono::steady_clock::now() : t_note;
             auto out = pipe_.execute(std::move(*blk), front.active() ? &front : nullptr, pipe_.batch_never_commit(),
                                      pipe_.config().log_detail ? &pool_stamped : nullptr);
             // --log-detail (§1.7.4): the container's own cgroup counters, read after the
@@ -2458,6 +2458,12 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"root_acct_run_us\":" + std::to_string(out.us.root_acct_run_us) +
                                 ",\"root_acct_merge_us\":" + std::to_string(out.us.root_acct_merge_us) +
                                 ",\"root_tail_us\":" + std::to_string(out.us.root_tail_us) +
+                                ",\"root_tail_pre_us\":" + std::to_string(out.us.root_tail_pre_us) +
+                                ",\"root_tail_print_us\":" + std::to_string(out.us.root_tail_print_us) +
+                                ",\"root_tail_absent_us\":" + std::to_string(out.us.root_tail_absent_us) +
+                                ",\"root_tail_rlp_us\":" + std::to_string(out.us.root_tail_rlp_us) +
+                                ",\"root_tail_journal_us\":" + std::to_string(out.us.root_tail_journal_us) +
+                                ",\"root_tail_recovery_us\":" + std::to_string(out.us.root_tail_recovery_us) +
                                 ",\"root_post_us\":" + std::to_string(out.us.root_post_us) +
                                 ",\"note_pre_us\":" + std::to_string(out.us.note_pre_us) +
                                 ",\"note_probe_us\":" + std::to_string(out.us.note_probe_us) +

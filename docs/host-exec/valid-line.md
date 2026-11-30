@@ -246,13 +246,19 @@ the wall time over all of it. In none of the sums.
 | `cache_evict` | the shared node cache's entries evicted for room while the block ran (the clock's second pass over an entry; the flat cache's own count is flat_evictions) |
 | `acct_fold_mode` | the account trie's fold on the helper pool (Config::parallel_account_fold; dev/parallel_folds.hpp): 0 off for this block, 1 on and the fold ran on the workers, 2 on and it ran on the engine thread (a block with too few account updates, an account deleted, a root that is not a branch, no --parallel-folds, or a part that failed and was folded again), 3 on and the workers' root was not the block's own, so the serial fold ran (never to be seen on a valid block: the split was wrong; the block is answered by the serial fold all the same) |
 | `acct_fold_parts` | the subtries of the root folded by workers (up to 16), 0 when the fold ran on the engine thread |
-| `root_pre_us` | where `us.root` goes, 1 of 3 stretches that add up to it: the stretch's start to the call of the check (the receipts join, `snapshot_acc_rlp()` under root-writes-only) |
+| `root_pre_us` | 1 of 3 stretches that add up to `us.root`: its start to the call of the check (the receipts join, `snapshot_acc_rlp()`, dump-reads, `make_parallel_folds`, the emplace) |
 | `root_check_us` | 2 of 3: the call of the check, entry to return; `root_pre_us + root_check_us + root_post_us == us.root` |
 | `root_storage_us` | part of `root_check_us`: the storage walk from the check's entry to the start of the account fold (`RootCheckResult::storage_us`) |
-| `root_fold_run_us` / `root_fold_merge_us` | parts of `root_storage_us`: the storage folds' workers' wall time (or the folds' own when they ran on the engine thread), and the merge on the engine thread (`FoldStats::run_us`/`merge_us`). Not in the sum |
-| `root_acct_us` | part of `root_check_us`: the account trie's fold (`RootCheckResult::account_us`) |
+| `root_fold_run_us` / `root_fold_merge_us` | parts of `root_storage_us` (`FoldStats::run_us`/`merge_us`): the workers' wall time (0 for folds that ran on the engine thread), and the merge, which includes those inline folds. Not in the sum |
+| `root_acct_us` | part of `root_check_us`: the account fold, from after the storage walk: `read_header`, the GridMPT build, the fold (`RootCheckResult::account_us`) |
 | `root_acct_run_us` / `root_acct_merge_us` | parts of `root_acct_us`: the account fold's workers' wall time and its merge (`FoldStats::acct_run_us`/`acct_merge_us`); 0 when the fold ran on the engine thread. Not in the sum |
-| `root_tail_us` | part of `root_check_us`: the end of the account fold to the check's return (the closing rlp loop, journal clear). What is left of `root_check_us` is the check's locals' destructors |
+| `root_tail_us` | part of `root_check_us`: the end of the account fold to the check's return; the six members below add up to it exactly. What is left of `root_check_us` is the check's locals' destructors |
+| `root_tail_pre_us` | tail: the trie's stats and the `computed_root` store, up to the print |
+| `root_tail_print_us` | tail: the `New Root` line (`to_hex` and `sys_println`) |
+| `root_tail_absent_us` | tail: the root compare, `walk_failed`, `clear_absent_reads()` |
+| `root_tail_rlp_us` | tail: the `rlp_into_cache` loop over the changed accounts |
+| `root_tail_journal_us` | tail: `clear_change_journal()` (skipped when the journal is retained) |
+| `root_tail_recovery_us` | tail: `end_recovery()` to the return |
 | `root_post_us` | 3 of 3: the check's return to the stamp of `us.root` |
 | `note_pre_us` | the pool's stamp (`us.note`'s start, after the head check) to the call of the pipeline: pool senders and the pre-execution help |
 | `note_probe_us` | `take_refault()`: the container's cgroup reads, which run inside `us.note` before the reply's stamp |

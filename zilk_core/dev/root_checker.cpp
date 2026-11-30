@@ -766,7 +766,13 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
 #endif
 
     out.computed_root = new_root;
+#ifdef HOST_EXEC
+    const auto t_print0 = std::chrono::steady_clock::now();
+#endif
     sys_println(("New Root: " + to_hex(new_root)).c_str());
+#ifdef HOST_EXEC
+    const auto t_print1 = std::chrono::steady_clock::now();
+#endif
     // A failed walk returns a zero root, which would match a header committing to one.
     const bool ok = !acc_trie.failed() && new_root == header.state_root;
 #ifdef HOST_EXEC
@@ -774,6 +780,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
 #endif
     // Walked: every record's list was taken in the walks above (a deleted record's with its wiped storage).
     direct_state.clear_absent_reads();
+#ifdef HOST_EXEC
+    const auto t_absent1 = std::chrono::steady_clock::now();
+#endif
     for (const auto& addr : direct_state.changed_addresses_journal()) {
         if (direct_state.is_deleted(addr) || (clear_empty && direct_state.is_empty_account(addr))) continue;
         Account* pa = direct_state.read_account(addr);
@@ -782,17 +791,34 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         pa->rlp_into_cache(storage_root);
     }
 #ifdef HOST_EXEC
+    const auto t_rlp1 = std::chrono::steady_clock::now();
     if (!retain_journal_)
 #endif
         direct_state.clear_change_journal();
+#ifdef HOST_EXEC
+    const auto t_journal1 = std::chrono::steady_clock::now();
+#endif
 #if USE_HASH_KEY
     // The node store holds the tries of the state before this block, not of the one it leaves.
     direct_state.end_recovery();
 #endif
     out.ok = ok;
 #ifdef HOST_EXEC
-    out.tail_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now() - t_acc1).count());
+    {
+        // Cumulative microseconds from t_acc1, so the six spans add up to tail_us exactly.
+        const auto t_end = std::chrono::steady_clock::now();
+        auto at = [&](std::chrono::steady_clock::time_point t) {
+            return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(t - t_acc1).count());
+        };
+        const uint32_t c[6] = {at(t_print0), at(t_print1), at(t_absent1), at(t_rlp1), at(t_journal1), at(t_end)};
+        out.tail_pre_us = c[0];
+        out.tail_print_us = c[1] - c[0];
+        out.tail_absent_us = c[2] - c[1];
+        out.tail_rlp_us = c[3] - c[2];
+        out.tail_journal_us = c[4] - c[3];
+        out.tail_recovery_us = c[5] - c[4];
+        out.tail_us = c[5];
+    }
 #endif
     return out;
 }

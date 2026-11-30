@@ -3812,13 +3812,31 @@ TEST_CASE("The VALID line carries the account fold's and the deferred witness's 
     // "release".
     const std::vector<std::string> split{"wit_nodes_us", "wit_chain_us", "wit_wait_us", "wit_tail_us", "cache_evict"};
     // Then the deferred witness's (--witness-defer).
-    const std::vector<std::string> mine{"acct_fold_mode", "acct_fold_parts",
-                                        // The root and note meters, right after the fold's two.
-                                        "root_pre_us",         "root_check_us",    "root_storage_us",  "root_fold_run_us",
-                                        "root_fold_merge_us",  "root_acct_us",     "root_acct_run_us", "root_acct_merge_us",
-                                        "root_tail_us",        "root_post_us",
-                                        "note_pre_us",         "note_probe_us",
-                                        "wit_defer",      "wit_defer_mode",  "wit_defer_us",     "wit_defer_bytes"};
+    const std::vector<std::string> mine{
+        "acct_fold_mode",
+        "acct_fold_parts",
+        "root_pre_us",
+        "root_check_us",
+        "root_storage_us",
+        "root_fold_run_us",
+        "root_fold_merge_us",
+        "root_acct_us",
+        "root_acct_run_us",
+        "root_acct_merge_us",
+        "root_tail_us",
+        "root_tail_pre_us",
+        "root_tail_print_us",
+        "root_tail_absent_us",
+        "root_tail_rlp_us",
+        "root_tail_journal_us",
+        "root_tail_recovery_us",
+        "root_post_us",
+        "note_pre_us",
+        "note_probe_us",
+        "wit_defer",
+        "wit_defer_mode",
+        "wit_defer_us",
+        "wit_defer_bytes"};
     const auto n = static_cast<std::ptrdiff_t>(mine.size());
     const auto at = std::find(parts.begin(), parts.end(), "acct_fold_mode");
     REQUIRE(at != parts.end());
@@ -3837,14 +3855,16 @@ TEST_CASE("The VALID line carries the account fold's and the deferred witness's 
     CHECK(p["wit_tail_us"] <= p["wit_assemble"]);
     CHECK(p["acct_fold_mode"] == 1);
     CHECK(p["acct_fold_parts"].get<uint64_t>() >= 1);
-    // pre + check + post add up to us.root (within 10% or 30 us); the check's parts sit inside the check.
+    // pre + check + post share their time points with us.root: they add up to it within the three truncations.
     {
         const auto root = j["us"]["root"].get<int64_t>();
         const auto sum = p["root_pre_us"].get<int64_t>() + p["root_check_us"].get<int64_t>() + p["root_post_us"].get<int64_t>();
         INFO("root " << root << " sum " << sum);
-        CHECK(std::abs(root - sum) <= std::max<int64_t>(30, root / 10));
-        CHECK(p["root_storage_us"].get<int64_t>() > 0);
-        CHECK(p["root_acct_us"].get<int64_t>() > 0);
+        CHECK(root - sum >= 0);
+        CHECK(root - sum <= 2);
+        CHECK(p["root_tail_pre_us"].get<int64_t>() + p["root_tail_print_us"].get<int64_t>() + p["root_tail_absent_us"].get<int64_t>() +
+                  p["root_tail_rlp_us"].get<int64_t>() + p["root_tail_journal_us"].get<int64_t>() +
+                  p["root_tail_recovery_us"].get<int64_t>() == p["root_tail_us"].get<int64_t>());
         CHECK(p["root_storage_us"].get<int64_t>() + p["root_acct_us"].get<int64_t>() + p["root_tail_us"].get<int64_t>() <=
               p["root_check_us"].get<int64_t>());
         CHECK(p["root_fold_run_us"].get<int64_t>() <= p["root_storage_us"].get<int64_t>());
