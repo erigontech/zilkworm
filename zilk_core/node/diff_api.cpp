@@ -16,6 +16,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <zilk_core/node/db_trace.hpp>  // --db-trace role 14
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/node/bal.hpp>
 #include <zilk_core/node/checkpoint.hpp>
@@ -203,6 +204,7 @@ void DiffApi::evict_locked() {
 }
 
 std::string DiffApi::handle(std::string_view body) {
+    const dbtrace::RoleScope rpc_role{dbtrace::kRoleRpc};  // --db-trace role 14: RPC, diff, export
     json req;
     try {
         req = json::parse(body);
@@ -510,6 +512,7 @@ Result<void> DiffApi::with_pin(const PinJob& job) {
 }
 
 void DiffApi::pin_loop() {
+    const dbtrace::RoleScope rpc_role{dbtrace::kRoleRpc};  // --db-trace role 14: RPC, diff, export
     using clock = std::chrono::steady_clock;
     std::unique_lock lk{pin_mu_};
     // The reader lives here, on this thread's stack, because mdbx binds it to
@@ -632,6 +635,7 @@ namespace {
 }  // namespace
 
 std::optional<GetReply> DiffApi::get(std::string_view target) {
+    const dbtrace::RoleScope rpc_role{dbtrace::kRoleRpc};  // --db-trace role 14: RPC, diff, export
     constexpr std::string_view kWitness = "/witness/";
     constexpr std::string_view kDiffBlock = "/diff/block/";
     // The server does not guard these routes: an allocation for a ~10 MB body

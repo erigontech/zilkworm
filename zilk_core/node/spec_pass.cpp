@@ -77,7 +77,9 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
     try {
         *respec_launcher = std::thread([this, &run] {
             leave_engine_cpu(cfg.engine_cpu);  // not the engine's pin
+            const dbtrace::RoleScope launcher_role{dbtrace::kRoleRespecWorker};  // --db-trace role 4 (the sweep)
             const auto work_unit = [&](unsigned) {
+                const dbtrace::RoleScope respec_role{dbtrace::kRoleRespecWorker};  // the pool's threads: role 4
                 // The block can be over before this task's turn comes (a short queue, a sweep that ended the
                 // waiting): nothing it would run is wanted -- and no reader is opened for it.
                 if (respec_cancel.load(std::memory_order_relaxed)) return;
@@ -148,6 +150,7 @@ void SpecPass::worker(unsigned t) {
         const BlockPipeline::TestHooks* const th = cfg.test_hooks;
         const HostDb::Txn* const snap = &txn;
         return [this, snap, th](const prefetch::PathJob& j) -> size_t {
+            const dbtrace::RoleScope warm_role{dbtrace::kRoleWarmQueue};  // --db-trace role 5: the queue's paths
             const unsigned level = warm_inflight.fetch_add(1, std::memory_order_relaxed) + 1;
             struct InFlight {
                 std::atomic<unsigned>& n;

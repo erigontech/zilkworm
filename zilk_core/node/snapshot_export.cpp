@@ -12,6 +12,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <zilk_core/node/db_trace.hpp>  // --db-trace role 14
 #include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/common/empty_hashes.hpp>
 #include <zilk_core/core/common/util.hpp>
@@ -67,6 +68,7 @@ namespace {
 
 Result<ExportReport> export_dump(const HostDb& db, const ExportOptions& opt) {
     ExportReport rep{};
+    const dbtrace::RoleScope rpc_role{dbtrace::kRoleRpc};  // --db-trace role 14: RPC, diff, export
 
     auto txn = db.begin_read();
     if (!txn) return std::unexpected(txn.error());

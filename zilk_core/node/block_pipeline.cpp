@@ -736,7 +736,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // The header's hash is a keccak, so it is only taken when the tracer is on:
     // off, this line costs the one branch begin_block cost anyway (§3.3 "flag off,
     // each site costs one predictable branch").
-    dbtrace::set_role_now(dbtrace::kRoleEngineOther);
+    // The engine thread is 'engine-other' for the whole call and moves between stages with set_role_now; the
+    // scope puts the thread's own role back on every way out, so a role never outlives execute().
+    const dbtrace::RoleScope engine_role{dbtrace::kRoleEngineOther};
     if (dbtrace::enabled()) {
         dbtrace::begin_block(block.header.number, block.header.hash(), block.header.gas_used);
     }
@@ -1768,6 +1770,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 std::atomic<uint32_t> skipped{0};
                 const unsigned nt = std::min<unsigned>(pool_threads_->size(), cfg_.prefetch_threads);
                 pool_threads_->parallel_for(nt, [&](unsigned) {
+                    const dbtrace::RoleScope prefetch_role{dbtrace::kRolePrefetch};  // --db-trace role 7
                     // The prefetch reads this block's state: on the overlay when
                     // the block is a batch block, mdbx's alone otherwise.
                     auto rt = batch_this ? db_.begin_read_overlay() : db_.begin_read();
@@ -2376,6 +2379,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // reads its state, its node cache and the write set's sink; the caller keeps it alive until this returns.
         auto late_work = [this](BlockHeld& h, Block& blk, evmc_revision rev2,
                                 Bytes bal_row) -> BlockWriteSet {
+            // --db-trace role 11: the fold and the collection the reply did not wait for, on whichever thread
+            // commits the block (the scope puts that thread's own role back).
+            const dbtrace::RoleScope late_role{dbtrace::kRoleLateWork};
             auto& state2 = *h.state;
             auto& rc2 = *h.rc;
             const auto t_fold = std::chrono::steady_clock::now();
