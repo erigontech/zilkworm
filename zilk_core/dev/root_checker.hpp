@@ -56,6 +56,8 @@ struct RootCheckResult {
     //! Some walk met a hash ref whose row is ABSENT from the store (GridMPT::absent_row()), ORed over every trie the
     //! check folded. missing_nodes also counts a row that is there and is not a node, so it cannot tell missing data
     //! (kTrieNodeMissing) from a corrupt row (kDbCorrupt): the verdict asks this. Never read for a rerun decision.
+    //! When one check meets both an absent row and a malformed row, the bit is set and absent wins: the verdict is
+    //! kTrieNodeMissing (the store is short a node, which a retry can repair; the corrupt row is named once that is).
     bool absent_row{false};
 
 #ifdef HOST_EXEC
