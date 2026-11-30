@@ -47,10 +47,5 @@ namespace abi {
         return &BuildConfig<kHostExecBuild>::tag;
     }
 
-    // Human-readable form, for --version output and log banners.
-    inline const char* build_config_name() noexcept {
-        return kHostExecBuild ? "HOST_EXEC" : "guest";
-    }
-
 }  // namespace abi
 }  // namespace zilkworm
