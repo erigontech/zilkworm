@@ -1206,6 +1206,7 @@ class RespecRun {
                 made = false;
             }
             if (made) {
+                if (table_.slot2(tx).gas_used > kMaxJobGas) heavy_.fetch_add(1, std::memory_order_relaxed);
                 table_.publish2(tx);
                 // The third round takes what the second leaves: the capture takes its transaction's first capture's
                 // place in the twice-updated map, and the transaction becomes a candidate -- the map is asked whether
@@ -1293,6 +1294,8 @@ class RespecRun {
 
     //! Jobs queued only by --respec-job-gas used.
     uint32_t gas_in() const noexcept { return gas_in_.load(std::memory_order_relaxed); }
+    //! Second captures that used more than kMaxJobGas: what the join at stop_respec waits for.
+    uint32_t heavy() const noexcept { return heavy_.load(std::memory_order_relaxed); }
     const VersionMap& map() const noexcept { return map_; }
     //! The twice-updated map (round three): the first captures' predictions with every published second capture -- and
     //! whatever the serial pass has said it did -- in their places.
@@ -1530,8 +1533,11 @@ class RespecRun {
     std::atomic<uint32_t> r3_run_{0}, r3_invalid_{0}, r3_late_{0}, r3_left_{0}, r3_gated_{0};
     std::atomic<uint32_t> r3_predicted_{0}, r3_clean_{0}, r3_queued_{0};
     std::atomic<uint32_t> r2_started_{0}, r2_done_{0};  //!< the second round's threads, for pick3's wait
-    std::atomic<uint32_t> predicted_{0}, unmodelled_{0}, uncertain_{0}, gas_out_{0}, gas_in_{0};
-    bool by_used_{false};  //!< the plan's and the late sweep's
+    std::atomic<uint32_t> predicted_{0}, unmodelled_{0}, uncertain_{0};  //!< the plan's and the late sweep's
+    std::atomic<uint32_t> gas_out_{0};  //!< modelled conflicts the gas rule kept out of the queue (plan, late sweep)
+    std::atomic<uint32_t> gas_in_{0};   //!< jobs queued only because by_used_ (declared over kMaxJobGas)
+    std::atomic<uint32_t> heavy_{0};    //!< second captures that used more than kMaxJobGas
+    bool by_used_{false};               //!< --respec-job-gas used; read by the plan, the late sweep and round three
     uint32_t plan_predicted_{0};     //!< what the plan's sweep had predicted (the late sweep's own is the difference)
     uint32_t plan_queued_{0};        //!< ...and queued
     uint64_t map_ns_{0};

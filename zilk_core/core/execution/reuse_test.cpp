@@ -2911,7 +2911,7 @@ Scenario round3_scenario() {
 //! second asking, and the serial pass over `table`, whose figures and whose comparison with the plain run come back.
 //! `third_parent`: the parent state the third round's workers read (the poisoned one of the F6 case).
 Round3Driven drive_round3(const Scenario& sc, Mode mode, const zilkworm::HostBackend& third_parent,
-                          const std::function<void(ReuseTable&)>& report) {
+                          const std::function<void(ReuseTable&)>& report, bool job_gas_used = false) {
     const MemBackend backend{sc.parent};
     const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
     REQUIRE(rules != nullptr);
@@ -2926,6 +2926,7 @@ Round3Driven drive_round3(const Scenario& sc, Mode mode, const zilkworm::HostBac
     const auto table = table_of(caps, mode);
     out.table_round_three = false;
     silkworm::RespecRun run{*table, block, /*round3=*/true};
+    run.set_job_gas_by_used(job_gas_used);
     run.plan();
     out.table_round_three = table->round_three();
     std::atomic<bool> cancel{false};
@@ -3076,6 +3077,41 @@ TEST_CASE("Respec: a third round runs the second round's failures on the twice-u
         CHECK(d.stats.conflict == 2);    // and both first captures with it: the pass executed both transactions
         CHECK(d.stats.valid == 0);
     }
+}
+
+TEST_CASE("Respec --respec-job-gas used: round three admits a heavy-declared candidate on the gas its second capture used",
+          "[execution][respec][directed][round3][jobgas]") {
+    // round3_scenario with the second transaction declaring 3.5 M: by the declared limit it is neither queued nor, if it
+    // were, run a third time; by the gas used it is both.
+    Scenario sc = round3_scenario();
+    sc.txs[1].gas_limit = 3'500'000;
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    REQUIRE(rules != nullptr);
+    TxCapture real0;
+    {
+        Block first = make_block(sc, Seal{});
+        first.transactions.resize(1);
+        Env env{backend};
+        ExecutionProcessor proc{first, *rules, env.state(), silkworm::kMainnetConfig};
+        proc.set_capture(&real0);
+        std::vector<Receipt> scratch;
+        (void)proc.execute_block(scratch);
+    }
+    const auto feed = [&](ReuseTable& table) { table.fed(0, &real0); };
+    const Round3Driven off = drive_round3(sc, Mode::kApply, backend, feed, /*job_gas_used=*/false);
+    CHECK(off.problems.empty());
+    CHECK(off.queued == 0);
+    CHECK(off.r3_run == 0);
+    const Round3Driven on = drive_round3(sc, Mode::kApply, backend, feed, /*job_gas_used=*/true);
+    INFO(on.problems);
+    CHECK(on.problems.empty());
+    CHECK(on.queued == 1);
+    CHECK(on.r3_predicted == 1);
+    CHECK(on.r3_queued == 1);  // not gated
+    CHECK(on.r3_run == 1);
+    CHECK(on.r3_skipped == 0);
+    CHECK(on.stats.r3_applied == 1);
 }
 
 TEST_CASE("Respec: without --respec-rounds 3 there is no third round", "[execution][respec][directed][round3]") {
@@ -3440,6 +3476,79 @@ TEST_CASE("Respec: a first capture that publishes after the plan still gets a ro
         CHECK(run.run() == 0);
     };
     missed();
+}
+
+TEST_CASE("Respec --respec-job-gas used: the late sweep queues a heavy-declared revisit on the gas its capture used",
+          "[execution][respec][directed][jobgas]") {
+    // The plan has no capture for transaction 1 (it declares 3.5 M and uses a transfer's gas), so only the late sweep's own
+    // site decides its admission.
+    const address hot = addr_of(200);
+    const Scenario sc = token_block(2, {hot}, 10, /*heavy=*/1);
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr);
+    REQUIRE(ran_every_transaction(plain.err));
+    const Block block = make_block(sc, seal_of(plain.receipts));
+    const Captures captured = speculate(backend, sc, block, *rules);
+    REQUIRE(captured[1].has_value());
+    for (const bool by_used : {false, true}) {
+        CAPTURE(by_used);
+        const auto table = table_of(captured, Mode::kApply, true);
+        table->queue(1);
+        silkworm::RespecRun run{*table, block, /*round3=*/false, /*late=*/true};
+        run.set_job_gas_by_used(by_used);
+        run.plan();
+        CHECK(run.predicted() == 0);
+        table->publish(1);
+        std::atomic<bool> cancel{false};
+        run.sweep_late(cancel);
+        CHECK(run.predicted() == 1);
+        CHECK(run.late_queued() == (by_used ? 1u : 0u));
+        CHECK(run.gas_in() == (by_used ? 1u : 0u));
+        CHECK(run.gas_out() == (by_used ? 0u : 1u));
+        {
+            silkworm::RespecWorker worker{block, silkworm::kMainnetConfig, backend, run.map(), {}};
+            run.work(worker, cancel);
+        }
+        run.finish();
+        Run run_pass = run_block(backend, block, *rules, table.get());
+        INFO(against_plain(sc, plain, run_pass));
+        CHECK(against_plain(sc, plain, run_pass).empty());
+        CHECK(table->stats.r2_held == (by_used ? 1u : 0u));
+    }
+}
+
+TEST_CASE("Respec --respec-job-gas used: a transaction that really burns over 3 M stays out",
+          "[execution][respec][directed][jobgas]") {
+    // The second transaction reads the slot the first one writes (a predicted conflict) and then spins until it runs out
+    // of its 3.5 M: its first capture says it used all of it, so `used` keeps it out as the declared limit does -- and
+    // the block is still the plain run's.
+    const address c = addr_of(150);
+    Scenario sc;
+    sc.name = "a transaction that burns its whole gas";
+    sc.coinbase = addr_of(2);
+    sc.parent[sc.coinbase] = eoa(1'000'000);
+    for (const address& a : {addr_of(100), addr_of(101)}) sc.parent[a] = eoa(rich());
+    Asm code;  // old = slot 1; if calldata[0] != 0 spin; else slot 1 = old + 1
+    const Asm::Label spin = code.label();
+    code.push(1).op(SLOAD).push(0).op(CALLDATALOAD).jumpi(spin);
+    code.push(1).op(ADD).push(1).op(SSTORE).op(STOP);
+    code.place(spin).jump(spin);
+    sc.parent[c] = contract(code.build());
+    const bytes32 one = word(1);
+    sc.add({.from = addr_of(100), .to = c, .gas_limit = 200'000, .worker = 0});
+    sc.add({.from = addr_of(101), .to = c, .data = Bytes{one.bytes, sizeof one.bytes}, .gas_limit = 3'500'000, .worker = 1});
+    const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .respec = Round2::kBefore},
+                                  Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .job_gas_used = true}});
+    for (const auto& x : v) {
+        INFO(x.problems << conflicts_of(x.stats));
+        REQUIRE_FALSE(x.skipped);
+        CHECK(x.problems.empty());
+    }
+    CHECK(v[1].respec.predicted == 1);
+    CHECK(v[1].respec.queued == 0);
+    CHECK(v[1].respec.gas_in == 0);
+    CHECK(v[1].respec.gas_out == 1);
 }
 
 TEST_CASE("Respec: the late sweep gives up a capture that never comes, and takes a passed one's versions into the maps",
@@ -3816,7 +3925,7 @@ TEST_CASE("Respec: random blocks give the plain run's result, state and witness 
         {"grace and late sweep", 46, 300, {}, false, true},
         {"per-field, grace and late sweep", 47, 300, {}, true, true},
         {"declared gas over 3 M, admitted on the gas used", 48, 300, {.heavy_gas = true}, false, false, true},
-        {"declared gas over 3 M, admitted on the gas used, with grace and late sweep", 49, 300, {.heavy_gas = true}, true, true, true},
+        {"declared gas over 3 M, admitted on the gas used, per-field, with grace and late sweep", 49, 300, {.heavy_gas = true}, true, true, true},
     };
     for (auto c : campaigns) {
         uint64_t first = 0;
@@ -3873,9 +3982,9 @@ TEST_CASE("Respec: random blocks give the plain run's result, state and witness 
                 CHECK(rep.r3_tried == rep.r3_held + rep.r3_failed);
                 CHECK(rep.r3_applied <= rep.r3_held);
                 CHECK(rep.r3_run <= rep.r3_queued);
+                if (c.job_gas_used) CHECK(rep.gas_in > 0);
                 // A campaign whose late sweep never queued a revisit, or whose grace never let a thread's run be
                 // taken, tests neither flag: the withheld-capture passes must have exercised both.
-                if (c.job_gas_used) CHECK(rep.gas_in > 0);
                 if (c.grace_late) {
                     CHECK(rep.late_txs > 0);
                     CHECK(rep.late_queued > 0);

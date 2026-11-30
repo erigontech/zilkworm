@@ -123,7 +123,7 @@ struct Outcome {
         //! Glossary: docs/host-exec/valid-line.md.
         struct Respec {
             uint32_t mode{0}, predicted{0}, queued{0}, run{0}, held{0}, failed{0}, missed{0}, false_pred{0}, stolen{0},
-                     late{0}, fed{0}, dead{0}, unmodelled{0}, gas_out{0}, gas_in{0}, map_us{0}, wait_us{0}, check_us{0};
+                     late{0}, fed{0}, dead{0}, unmodelled{0}, gas_out{0}, gas_in{0}, heavy{0}, stop_us{0}, map_us{0}, wait_us{0}, check_us{0};
             //! The grace (--respec-claim-grace-us), beside `stolen`: queued second captures the serial pass gave the
             //! threads a moment to claim (grace_n), of which a thread took within it (grace_claimed -- the pass then
             //! waits for the run instead of executing the transaction), and the time those waits took (grace_us,

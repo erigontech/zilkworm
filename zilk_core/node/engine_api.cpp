@@ -543,6 +543,8 @@ std::string respec_parts_json(const BlockPipeline::Outcome& out) {
     put("unmodelled", r.unmodelled);
     put("gas_out", r.gas_out);
     put("gas_in", r.gas_in);
+    put("heavy", r.heavy);
+    put("stop_us", r.stop_us);
     put("map_us", r.map_us);
     put("wait_us", r.wait_us);
     put("check_us", r.check_us);

@@ -294,8 +294,10 @@ first capture not published when the serial pass was to start).
 | `respec_fed` | executions of the serial pass that it reported to the transactions waiting for them (chain) |
 | `respec_dead` | queued transactions that were not run because a writer they read from made no second capture, or the serial pass was past them |
 | `respec_unmodelled` | predicted conflicts the version map could not model (the run is left to the serial pass) |
-| `respec_gas_out` | predicted conflicts, not unmodelled, whose declared gas limit is over 3 M (`kMaxJobGas`), so they are not queued (the plan's and the late sweep's) |
-| `respec_gas_in` | predicted conflicts queued only because of `--respec-job-gas used`: declared over 3 M, first capture used at most 3 M (0 with the default `limit`) |
+| `respec_gas_out` | predicted conflicts, not unmodelled, kept out of the queue by the gas rule: declared limit over 3 M (`kMaxJobGas`), or with `--respec-job-gas used` the first capture's gas used over 3 M (the plan's and the late sweep's) |
+| `respec_gas_in` | jobs queued only because of `--respec-job-gas used`: declared limit over 3 M, first capture used at most 3 M (0 with the default `limit`) |
+| `respec_heavy` | second captures that used more than 3 M gas (what the `stop_respec` join can wait for) |
+| `respec_stop_us` | the `stop_respec()` join after the serial pass, on the engine thread |
 | `respec_map_us` | the sweep (map and prediction) before the serial pass starts |
 | `respec_wait_us` | the serial pass waiting for second captures that threads were making (kept with the serial meter off, too) |
 | `respec_check_us` | its checks of the second captures it was given (the serial meter's: 0 with the meter off) |

@@ -3683,7 +3683,9 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
     // After the speculative warming's figures, in this order, and nothing but the serial pass's meter after them.
     const std::vector<std::string> respec{"respec_mode",   "respec_predicted", "respec_queued",    "respec_run",
                                           "respec_held",     "respec_failed",    "respec_missed",    "respec_false",
-                                          "respec_stolen",   "respec_late",      "respec_fed",       "respec_dead", "respec_unmodelled", "respec_gas_out", "respec_gas_in",
+                                          "respec_stolen",   "respec_late",      "respec_fed",       "respec_dead",
+                                          "respec_unmodelled", "respec_gas_out", "respec_gas_in", "respec_heavy",
+                                          "respec_stop_us",
                                           "respec_map_us",   "respec_wait_us",   "respec_check_us",  "respec_grace_n",
                                           "respec_grace_claimed", "respec_grace_us", "respec_late_txs",
                                           "respec_late_queued", "respec_late_us"};
