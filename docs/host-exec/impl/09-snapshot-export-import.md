@@ -228,7 +228,7 @@ is now against a 75% larger store than assumed, so treat it as a floor until mea
 
 **Done.** Go 1.27.0 builds Erigon fine. The command lives at
 `temp/erigon/dump_state_full.go`, built against tag **v3.5.5** in a worktree at
-`/mnt/Nodes_Nuc/erigon-v355`, because the node runs `3.5.5-2e779ab0` and `cmd/integration` opens
+`<erigon-src>/v355`, because the node runs `3.5.5-2e779ab0` and `cmd/integration` opens
 the datadir directly — the source has to match the binary that wrote it. Note `dump_state.go`,
 which §9.5 was written against, exists only on `main`; v3.5.5 has no such command, so this is a
 new file rather than a variant of an existing one. `RangeLatest` does exist at the tag.

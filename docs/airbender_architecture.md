@@ -193,7 +193,7 @@ Options:
 prover/prover_airbender/target/release/z6m_prover_airbender execute \
     --test-service \
     --start-block 24522000 --end-block 24522010 \
-    --data-dir /mnt/nodes_wd_8tb/benchmark_blocks
+    --data-dir <data-disk>/benchmark_blocks
 ```
 
 ### Running EEST Test Fixtures

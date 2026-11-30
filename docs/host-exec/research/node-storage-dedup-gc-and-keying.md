@@ -215,7 +215,7 @@ Integration checks: https://github.com/base/op-geth (no triedb/ directory; still
 
 ### z6m
 
-Code (all under /home/somnath/Documents/code/z6m):
+Code (all under <repo>):
 - zilk_core/node/host_db.cpp — nodes_p/nodes schema (:338-341), node_key8 (:213-217), make_node_datum [refs][rlp] (:75-82), key8-collision comment (:485-486), find_exact_node (:746-758), get_node walk (:467-502), put/get_node_at (:638-679), node_link (:761-783), node_unlink + gc candidates (:785-826), sweep (:934-980), commit_block put/unlink gating + undo journaling (:1009-1171; puts-before-unlinks :1034-1035), chunked undo (:1182-1228), unwind_to (:1236-1314), verify_head_root (:1316-1322)
 - zilk_core/node/host_db.hpp — ~3.5 MB undo record (:37, :220), rp_augment_limit/LIFORECLAIM (:36-48), retention{512} (:50), refcount-lower-bound comment (:229-234), sweep signature (:267)
 - zilk_core/node/node_key.hpp (:25-41) · host_types.hpp — UndoRecord::NodeUndo (:114-122), BlockWriteSet (:152-160) · collecting_node_sink.hpp — position dedup (:28-63), unlink (:65) · prefetch.hpp — 840 GB note (:5), NodeCache/SharedNodeCache (:55-490), warm_path (:416-477) · state_diff.cpp — apply_diff (:695-742, :736-738) · snapshot_import.cpp (:366) · host_db_test.cpp — only sweep callers (:368, :394)
@@ -230,7 +230,7 @@ Docs:
 
 ## Measurement (2026-10-19): the distinct-content count — in flight
 
-A read-only scanner over the SATA checkpoint (`/mnt/Nodes_Nuc/z6m-state/checkpoint-20261019/state.mdbx`,
+A read-only scanner over the SATA checkpoint (`$SATA_DIR/checkpoint-20261019/state.mdbx`,
 704 GB, mtime-verified untouched; live NVMe never opened) is walking all of `nodes_p`:
 rows, account-vs-storage split, and a per-class HyperLogLog over the value's leading
 hash32 (= keccak(rlp) — the content identity, so no extra hashing is needed; m=2^18

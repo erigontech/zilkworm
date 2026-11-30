@@ -107,7 +107,7 @@ account-trie walk of `z6m_dbstat --walk account` is the full check and now
 exercises every stub.
 
 **Two single-bit flips in the checkpoint, found by the pairing.** Both are in
-the pristine copy on nuc-t too, so they are in the production lineage, and
+the pristine copy on the bench host too, so they are in the production lineage, and
 both flip bit 3 (0x08) of one byte inside a code hash:
 
 - account `0x4c9ac845d3c38a7be06bf5ba161e368cd9ee823e`, trie leaf at depth 8
@@ -129,7 +129,7 @@ The import builds the leaf and the flat row from the same dump record through
 two separate sort streams, so a disagreement between them is a flip that
 happened in memory or in a temp file during import, not in the dump. With the
 key flip in §18.2's compacting copy below, that is three flips of the same
-bit (0x08) in three different places on one host: run a memory test on nuc-t
+bit (0x08) in three different places on one host: run a memory test on the bench host
 before trusting another import or rebuild from it.
 
 ## 18.2 Extent store: k-nibble prefix → fixed extents
@@ -224,14 +224,14 @@ view of the same change).
 ## 18.3 Integrity findings in checkpoint-20261019
 
 Everything here was seen on the local copy and confirmed byte for byte on the
-pristine nuc-t copy where checked, so it is in the production lineage. Every
+pristine bench-host copy where checked, so it is in the production lineage. Every
 damaged byte has bit 3 (0x08) cleared -- in a leaf's RLP, in a flat row, in
 four different owner hashes inside keys, and in one stored node hash. Seven
 flips of the same bit in seven places is a hardware signature (a memory
-channel or a storage path on nuc-t), not a software one; run a memory test
+channel or a storage path on the bench host), not a software one; run a memory test
 before trusting another import or rebuild from that machine.
 
-A sequential key-order scan of nodes_p (`/mnt/nodes_legion/z6m-tools/keyorder`,
+A sequential key-order scan of nodes_p (`<tools-dir>/keyorder`,
 2,861,369,013 rows, 2 h) found 5 adjacent pairs out of order. A key with a
 flipped bit sorts away from where mdbx filed it, so the page's order is
 broken: the row itself is unreachable by its true key, and the in-page
@@ -256,20 +256,20 @@ The row's RLP is presumably fine; only the integrity check fails.
 A ninth flip, found on 2026-10-21 by the checkpoint walk (unit 19 §19.6): USDT's
 storage trie (`0xdac17f95…`, owner `ab14d688…`) at `d56624ba` holds a leaf whose RLP
 keccaks to exactly the reference its parent carries, while the stored hash has byte 7
-changed 0x79 → 0x71 (bit 3 cleared). The nuc-t checkpoint copy has the same wrong
+changed 0x79 → 0x71 (bit 3 cleared). The bench host checkpoint copy has the same wrong
 hash over the same correct payload, so it is lineage, not conversion. **Repaired
 2026-10-21** on the live store: the row is a storage stub (0x02 ‖ slot, 41 bytes with its
 fingerprint), so the fix was to rewrite the fingerprint to the first 8 bytes of the
 keccak of the rebuilt leaf, `eac7252ef477792b`, with the node stopped
-(`/mnt/nodes_legion/z6m-tools/fixfp3 <db> 19020217 d56624ba --set-fp eac7252ef477792b --write`,
-dry run first, verified with `z6m_dbstat --node-at` after). The nuc-t production store
+(`<tools-dir>/fixfp3 <db> 19020217 d56624ba --set-fp eac7252ef477792b --write`,
+dry run first, verified with `z6m_dbstat --node-at` after). The bench host production store
 still carries the flip.
 
 **Six more, found 2026-10-21 evening by naming the audit's remaining findings** (the
 streaming audit prints every owner with orphans or unpaired slots and the slot's keccak
-and flat value; `/mnt/nodes_legion/z6m-tools/flatslot` recovers the plain slot;
+and flat value; `<tools-dir>/flatslot` recovers the plain slot;
 `z6m_dbstat --walk` showed every one of these tries consistent with its root). Every
-flat-side and trie-side byte is in the nuc-t checkpoint copy too.
+flat-side and trie-side byte is in the bench host checkpoint copy too.
 
 | owner | what | where the flip is | repair |
 |---|---|---|---|
@@ -454,7 +454,7 @@ one row whose key was flipped is still missing at its true position.
 ### The node on the converted store
 
 `z6m_node --db s3/state.mdbx --extent-dir … --no-hash-nodes --stub-storage-leaves
---verify-stub-reads --catchup-el 192.168.1.203:8545`, 2026-10-20 evening:
+--verify-stub-reads --catchup-el <el-host>:8545`, 2026-10-20 evening:
 1,700 blocks caught up from Erigon, then live from Lighthouse. Per block at
 p50 over the first 107 live blocks (the 16 KB copy was streaming the same
 disk; the schema-2 column is the morning's run on a quiet disk, 382 blocks):
@@ -593,7 +593,7 @@ at 2 MB a block, with `perf top` on the commit thread; not in this round.
 
 Verdict for this box: `--node-cache-mb 512` without `--cache-persist` is
 free (90 ms, the baseline's figure, with the cache's full hit rate), and
-`--node-cache-mb 2048 --cache-persist` -- the setting tuned on nuc-t's SATA
+`--node-cache-mb 2048 --cache-persist` -- the setting tuned on the bench host's SATA
 drive, where every avoided read was worth more -- costs 65-95 ms a block on
 the commit. The speed loop's default should not follow this box's drive
 either way; the two settings are per-machine.
@@ -661,7 +661,7 @@ bytes (a 28-byte hex-prefix path and a one-byte value, 31 bytes in all) is
 embedded in the parent branch by the MPT rules and has no row of its own.
 The audit pairs them now (`embedded` per owner). Nothing is missing; the
 flat storage table has no duplicate datums and no zero-length values either
-(`/mnt/nodes_legion/z6m-tools/dupcheck`).
+(`<tools-dir>/dupcheck`).
 
 **The final rerun** (embedded leaves paired, disagreements split; 28,468,964
 owners, 2,273,699,573 rows, 2 h 4 min at idle priority beside the live
@@ -678,7 +678,7 @@ The two orphans are a flat value and a trie leaf that disagree with no
 row (full, stub or embedded) matching the flat side; they and the 6
 unlocated slots are in owners outside the top-40 list (the per-owner
 lookups above ran `z6m_audit --from-id N --limit-owners 1`, ids from
-`/mnt/nodes_legion/z6m-tools/ownerid`), so they are unidentified: either a stale row whose
+`<tools-dir>/ownerid`), so they are unidentified: either a stale row whose
 live leaf the audit could not see, or two damaged bytes not in §18.3's
 list. Naming them takes one line in `z6m_audit` (print each orphan as it is
 found) and a 2 h rerun. Not done to the store itself: the

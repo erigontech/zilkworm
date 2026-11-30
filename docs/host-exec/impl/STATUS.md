@@ -35,8 +35,8 @@ to mainnet is history rather than a running system.
 ## Continuous service
 
 `z6m_witness_service` follows the local Erigon and generates a witness for every block, requiring
-the header's state root each time. Started via `../ethnode/run-witness-service.sh`; witnesses and
-any failures land under `/mnt/Nodes_Nuc/z6m-service/`.
+the header's state root each time. Started via `<ops-dir>/run-witness-service.sh`; witnesses and
+any failures land under `$SERVICE_DIR/`.
 
 **Currently down.** It followed mainnet Erigon, which no longer exists. Pointing it at
 erigon-hoodi would restart it; nobody has. See [16-witness-service.md](16-witness-service.md).
@@ -192,7 +192,7 @@ This is design §12 R1 landing in practice on day one, which is roughly what R1 
 
 ### Node infrastructure
 
-`../ethnode/` — Erigon v3.5.5 (`--prune.mode=minimal --externalcl`) + Lighthouse v8.2.2
+`<ops-dir>/` — Erigon v3.5.5 (`--prune.mode=minimal --externalcl`) + Lighthouse v8.2.2
 (checkpoint sync), both under `setsid nohup`, with `run-*.sh` / `status.sh` / `stop.sh` and a
 README recording every decision. See that README; the two non-obvious ones were Erigon's default
 private-API port 9090 being occupied on this host, and the guide's `beaconstate.info` checkpoint
@@ -546,7 +546,7 @@ depend on a 21 MB fixture and a running Erigon. Not done.
 
 ### Fixtures — settled
 
-`/mnt/Nodes_Nuc/z6m-fixtures/` (33 MB, on the 7.3 TB node-data mount) holds block 25773447's raw
+`$FIXTURES/` (33 MB, on the 7.3 TB node-data mount) holds block 25773447's raw
 RLP, its Erigon witness, and the derived MFBD, with a README covering what each file is and how
 to regenerate. `make replay-fixture` reads `FIXTURES`, which defaults there and is overridable;
 a missing directory produces an explanatory failure rather than a confusing one.

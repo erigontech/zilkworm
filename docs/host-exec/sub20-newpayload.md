@@ -1,7 +1,7 @@
 # newPayload → VALID under 20 ms: where the time goes (2026-11-25)
 
 Target: payload arrival → `VALID` reply (witness included) under **20 ms** mean
-per mainnet block. Today it is 47 ms on nuc-t and 94 ms on the laptop. This
+per mainnet block. Today it is 47 ms on the bench host and 94 ms on the laptop. This
 page records the measurements, an analysis of the critical path, the design
 direction, and the loop that follows. It continues [speed-loop.md](speed-loop.md).
 
@@ -10,7 +10,7 @@ direction, and the loop that follows. It continues [speed-loop.md](speed-loop.md
 Means over the last 300 live `VALID` lines of each node (~31 M gas per block),
 from the `ms`, `majflt`, `flat_cache` and pool fields of the newPayload log line.
 
-| stage (ms) | nuc-t (285K, 24 cores) | laptop (16 threads, fresh import) |
+| stage (ms) | the bench host (285K, 24 cores) | laptop (16 threads, fresh import) |
 |---|---|---|
 | **payload in → VALID** (`exec_ms`) | **47** (p50 44) | **94** (p50 84) |
 | speculative pass (`prewarm`) | 15.7 | 47.8 |
@@ -36,7 +36,7 @@ The log line's `cache_hits` / `cache_misses` (~11,000 / ~28) describe the fold's
 state is cold:
 
 - **~1,500–2,000 major page faults per block**, each a 4 KiB read from NVMe.
-  `majflt.spec` is 1,475 mean (verified on nuc-t), almost all inside the
+  `majflt.spec` is 1,475 mean (verified on the bench host), almost all inside the
   speculative pass.
 - The speculative pass's cost tracks those faults and not gas: prewarm ≈ 3.9 ms +
   7 us × faults (589 blocks, R² 0.6). In one gas band (25–36 M) it is
@@ -49,7 +49,7 @@ state is cold:
   - Both are dropped whole on any unwind or diff apply (`engine_api.cpp:529-530`,
     `:545-546`): 3 clears in 535 blocks, one for a 1-block reorg at 26491897.
   - The flat cache does not survive a restart.
-- **The txpool has been empty on nuc-t since about block 26277168 (~2026-10-29).**
+- **The txpool has been empty on the bench host since about block 26277168 (~2026-10-29).**
   The last non-zero `txpool pending=` line is at that block; every status line
   since reads `pending=0 … prewarm rounds=0`, and `pool_hits` is 0 on every
   block. The Erigon sentry and z6m-txfeed are separate processes
@@ -99,7 +99,7 @@ What that requires, from the analysis:
    what make the serial pass 12 ms instead of a full serial run (well over
    100 ms with cold reads).
 
-Even with warming at zero, the other stages sum to ~28 ms on nuc-t. So the CPU
+Even with warming at zero, the other stages sum to ~28 ms on the bench host. So the CPU
 stages need work as well.
 
 ## Ranked changes
@@ -108,7 +108,7 @@ Savings are estimates from the means above. None of these can produce a wrong
 `VALID`: every path still ends in the root and receipt check, and reruns from
 the database on failure (`block_pipeline.cpp:2241`, `:2513`).
 
-| # | change | saves (nuc-t) | risk | effort |
+| # | change | saves (the bench host) | risk | effort |
 |---|---|---|---|---|
 | B1 | sender recovery and ECRECOVER with libsecp256k1 on host builds, on all cores (was evmone `evmmax`, ≤16 threads); best available libraries for the other primitives | ~3.5 ms | low; differential test against evmmax | **done**: host-exec 3ef66648, 01cd1c04; senders 2.2 → 0.7 ms on the laptop |
 | B2 | prefetch walks only paths the speculative warmers did not publish, or the fold reads the shared node cache directly (3.0 of its 3.5 ms is a re-walk, `:2392-2422`) | ~2.5–3 ms | none | **built**: `--prefetch-skip-warmed` (e9041528), loop row 7 |
@@ -165,19 +165,19 @@ Survey of the other primitives (single thread, laptop):
 
 ## The loop (laptop first)
 
-Handover to nuc-t, the loop tools (`tools/loop/`), CL-side numbers comparable to ethPandaOps and benchmarkoor:
+Handover to the bench host, the loop tools (`tools/loop/`), CL-side numbers comparable to ethPandaOps and benchmarkoor:
 [benchmarking-handover.md](benchmarking-handover.md).
 
 From 2026-11-25 the loop runs on the laptop (thinkpadp1g8, 16 threads, 60 GB,
 store imported from `state-26472353`), not on the producer:
 
-- Lighthouse on 5054, z6m_node on 8553/8573 (`/mnt/nodes_legion/z6m-fresh/start-node.sh`).
+- Lighthouse on 5054, z6m_node on 8553/8573 (`<loop-dir>/start-node.sh`).
 - The sentry (gRPC 9091, p2p 30304) and z6m-txfeed (`-cl :5054 -z6m :8573`), as
   user units `z6m-fresh-sentry` / `z6m-fresh-txfeed`; logs in
-  `/mnt/nodes_legion/z6m-fresh/logs/`.
+  `<loop-dir>/logs/`.
 
 Each iteration is one change and one measurement window. The baseline is the
-94 ms laptop row above, without a pool. nuc-t changes only once a change has
+94 ms laptop row above, without a pool. the bench host changes only once a change has
 proven itself here.
 
 | # | change | result | note |
@@ -188,7 +188,7 @@ proven itself here.
 | 3 | `--prefetch-threads 1` (E2) | 65.1 mean / 54 p50 / 120 p90 (prefetch 2.4, **root 14.7**, fold faults 150 vs 20); rejected | 300 blocks 26493197–26493496, busier (393 txs). The prefetch is what loads the fold's trie paths: without it the root check reads them from disk. Keep 16 threads; cut the re-walk instead (B2) |
 | 4 | `--shared-code-cache` off (new baseline; 16 prefetch threads) | 63.8 mean / 54 p50 / 115 p90 (prewarm 18.6, exec 19.4, root 9.0, wit 7.6, pf 3.9); majflt 1,689 (spec 1,252) | 300 blocks 26493554–26493853, 318 txs. Same binary and flags as row 2 but for a flag that does not change speed: the 7.7 ms gap is window-to-window variance (more txs, 23 % more faults) |
 | 5 | + `--witness-defer on` (B8) | 53.6 mean / 42 p50 / 94 p90 (prewarm 20.8, exec 17.6, root 7.5, **wit 0.0**, pf 3.3); majflt 1,522 | 94 blocks 26493908–26494001 (stopped early: the witness stage is gone from the first block; built 4–22 ms after the reply on the commit thread, 0 failures) |
-| 6–7 | + jemalloc; + `--prefetch-skip-warmed on` | not run: the laptop loop stopped 2026-11-25 18:35 UTC | to be measured on nuc-t with a same-blocks replay A/B ([benchmarking-handover.md](benchmarking-handover.md)) |
+| 6–7 | + jemalloc; + `--prefetch-skip-warmed on` | not run: the laptop loop stopped 2026-11-25 18:35 UTC | to be measured on the bench host with a same-blocks replay A/B ([benchmarking-handover.md](benchmarking-handover.md)) |
 
 ### Micro-steps after iteration 2 (laptop, us counters, mean per block)
 

@@ -1,6 +1,6 @@
 # Benchmarking newPayload: the live loop, ethPandaOps' numbers and benchmarkoor (handover, 2026-11-25)
 
-The sub-20 ms work ([sub20-newpayload.md](sub20-newpayload.md)) moves from the laptop to nuc-t. This page covers:
+The sub-20 ms work ([sub20-newpayload.md](sub20-newpayload.md)) moves from the laptop to the bench host. This page covers:
 - how the loop measures;
 - how to get numbers comparable to the ethPandaOps Lab table;
 - what benchmarkoor would take.
@@ -48,13 +48,13 @@ change, compared block by block), which answers in minutes. The live loop then o
 | `stats.py <log> <start-line> [n]` | Prints, over `n` blocks: exec_ms mean/p50/p90/max, the `ms.*` stages, page faults, txs, and pool hits. |
 | `micro.py <log> <start1> <start2> [n]` | Prints every `us.*`, `us.parts.*`, `majflt.*` and `reuse.*` counter, as a mean per block, for two windows side by side. This is the micro-step view. |
 
-`start-node.sh` (on the laptop at `/mnt/nodes_legion/z6m-fresh/`) turns each env var into a flag:
+`start-node.sh` (on the laptop at `<loop-dir>/`) turns each env var into a flag:
 - `${WITNESS_DEFER:+--witness-defer on}`
 - `${PREFETCH_SKIP:+--prefetch-skip-warmed on}`
 - `${SHARED_CODE_CACHE:+--shared-code-cache}`
 - `exec env ${MALLOC_PRELOAD:+LD_PRELOAD=…}`
 
-The nuc-t start script needs the same hooks before the loop can drive it.
+The bench host start script needs the same hooks before the loop can drive it.
 
 A typical iteration:
 
@@ -73,14 +73,14 @@ Chain several iterations in one script, run as a `systemd-run --user` unit, so t
   - Row 4 had more transactions per block (318 vs 304) and 23 % more page faults.
   - A change worth less than ~5 ms needs either several windows, or an A/B inside one window: interleave the two runs block by block, as the replay rig does (the flags' own `alternate` modes, which did that in-run, were removed).
 - **A restart empties the flat cache.** Windows that start after a restart compare with each other, but not with a window from a long-running node.
-- **The pool must be fed.** On nuc-t the sentry and z6m-txfeed have not run since ~2026-10-29, and `start-s3-node.sh` does not start them. Without them the between-slots pre-execution does nothing. Feeding the pool took the laptop from 94 to 66.5 ms. Start both before measuring anything.
+- **The pool must be fed.** On the bench host the sentry and z6m-txfeed have not run since ~2026-10-29, and `start-s3-node.sh` does not start them. Without them the between-slots pre-execution does nothing. Feeding the pool took the laptop from 94 to 66.5 ms. Start both before measuring anything.
 - **The prefetch stage is what loads the fold's trie paths.** With one prefetch thread, the root check doubled. Cut what it re-walks (B2) rather than its threads.
-- **nuc-t's `start-s3-node.sh` passes `--shared-code-cache`.** Before a7263981 that cache could keep the analysis of empty or wrong code. It is safe on a build that has the fix. It gave no measurable gain, so dropping it is also fine.
+- **The bench host's `start-s3-node.sh` passes `--shared-code-cache`.** Before a7263981 that cache could keep the analysis of empty or wrong code. It is safe on a build that has the fix. It gave no measurable gain, so dropping it is also fine.
 
-### Moving the loop to nuc-t
+### Moving the loop to the bench host
 
 1. Build host-exec with `ZILK_HOST_EXEC` (`build-host`). Start the sentry (gRPC 9091, p2p 30304) and z6m-txfeed (`-cl <LH http> -z6m <diff port>`), as in [txpool.md](txpool.md).
-2. Add the env-var hooks above to nuc-t's start script, then run row 0 (the current flags) for a baseline on that machine.
+2. Add the env-var hooks above to the bench host's start script, then run row 0 (the current flags) for a baseline on that machine.
 3. Run one flag per window: `--witness-defer on`, then `--prefetch-skip-warmed on`, then jemalloc. The remaining ranked changes (B3–B9 and Fable's list) are in sub20-newpayload.md.
 4. Add the CL-side measurement below, so every window also reports a number comparable to the Lab table.
 
@@ -121,7 +121,7 @@ z6m's `exec_ms` runs from the payload's arrival inside the node to the reply. It
    google-chrome --headless=new --disable-gpu --virtual-time-budget=25000 --user-data-dir=$TMP/prof2 \
      --dump-dom 'https://lab.ethpandaops.io/ethereum/execution/timings?range=7days' > dom.html
    ```
-   The DOM dump has the client table as text. The reference hardware panel (EIP-7870) is collapsed in the snapshot. Read it in a browser before comparing machines: nuc-t is a 285K with 24 cores, the laptop a 265H with 16 threads.
+   The DOM dump has the client table as text. The reference hardware panel (EIP-7870) is collapsed in the snapshot. Read it in a browser before comparing machines: the bench host is a 285K with 24 cores, the laptop a 265H with 16 threads.
 
 ## benchmarkoor
 
@@ -152,7 +152,7 @@ make build-core
 make run-ui   # or: make docker-run (UI on 8080, API on 9090; default login admin/changeme)
 ```
 
-The example config runs only the `bn128` subset by default. Widen `tests.filter` for a full suite. A nethermind or reth run on nuc-t gives a same-hardware reference for any z6m figure.
+The example config runs only the `bn128` subset by default. Widen `tests.filter` for a full suite. A nethermind or reth run on the bench host gives a same-hardware reference for any z6m figure.
 
 ### What z6m needs before it can run there (open questions)
 

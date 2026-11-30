@@ -1,6 +1,6 @@
 # Finding bit flips: checkpoints, stores and the machine
 
-These are the tools that tracked down a hardware fault on the producer host (nuc-t, November 2026),
+These are the tools that tracked down a hardware fault on the producer host (the bench host, November 2026),
 and the damage it left in the store. They are standalone C. Build each with `gcc -O2 -o <name> <name>.c`.
 The keccak ones need `keccak_tiny.h` from this directory. The store repair tool is
 `zilk_core/node/cli/codefix.cpp` (`z6m_codefix`), built with the node.
