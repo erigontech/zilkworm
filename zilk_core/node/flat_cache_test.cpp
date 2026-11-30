@@ -2614,7 +2614,7 @@ struct TxPair {
         return txs;
     }
 
-    //! chained_txs with a declared gas limit of `gas` each (the transfers still use 21,000).
+    //! chained_txs declaring `gas` each (they still use 21,000).
     std::vector<silkworm::Transaction> chained_txs_gas(std::mt19937_64& rng, size_t n, uint64_t gas) {
         std::vector<silkworm::Transaction> txs;
         for (size_t i = 0; i < n; ++i) {
@@ -2934,9 +2934,6 @@ TEST_CASE("BlockPipeline with the re-speculation: blocks whose senders pay each 
 
 TEST_CASE("BlockPipeline with --respec-job-gas used: transactions that declare 5 M gas and use 21,000 are run again, and the blocks are the same",
           "[node][respec][pipeline][jobgas]") {
-    // Without the flag a transaction that declares more than 3 M gas is not run again (respec_gas_out); with it, it is, on the
-    // gas its first capture used (respec_gas_in). Either way the block, its state, witness and header are the plain run's (TxPair::run
-    // holds each to that) -- and the two flagged and unflagged pipelines end byte for byte alike.
     const std::function<void(BlockPipeline::Config&)> by_used = [](BlockPipeline::Config& c) { c.respec_job_gas_used = true; };
     TxPair off{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true};
     TxPair on{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true, 2, 0, BlockPipeline::Config{}.parallel_account_fold,
@@ -2957,8 +2954,8 @@ TEST_CASE("BlockPipeline with --respec-job-gas used: transactions that declare 5
     CHECK(off.predicted > 0);
     CHECK(off.gas_out > 0);
     CHECK(off.gas_in == 0);
-    CHECK(off.respec_run == 0);  // every transaction declared too much: nothing was run again
-    CHECK(on.gas_in > 0);        // engagement: second captures made only because of the flag
+    CHECK(off.respec_run == 0);
+    CHECK(on.gas_in > 0);
     CHECK(on.gas_out == 0);
     CHECK(on.respec_run > 0);
     CHECK(on.respec_held > 0);

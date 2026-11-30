@@ -575,13 +575,10 @@ void usage() {
         "                         grows the plan by is checked like any other: a late or wrong\n"
         "                         prediction wastes work, never the block\n"
         "  --respec-job-gas <limit|used>\n"
-        "                         what a transaction must stay under (3 M gas) to be run again by\n"
-        "                         the re-speculation (default limit: the gas it declares). used:\n"
-        "                         the gas its first capture used -- a transaction that declares\n"
-        "                         more but used less is run again too, which the serial pass\n"
-        "                         would otherwise execute when its first capture fails. Only the\n"
-        "                         choice of what is run again changes, never what is applied\n"
-        "                         (refused with --respec off)\n"
+        "                         what must be under 3 M gas for a transaction to be run again:\n"
+        "                         the gas it declares (default limit) or the gas its first\n"
+        "                         capture used (used). Changes what is run, never what is\n"
+        "                         applied; refused with --respec off\n"
         "  --respec-rounds <2|3>  how many rounds the re-speculation runs (default 3, which\n"
         "                         production runs; 2-vs-3 is a later measured step). 3: the\n"
         "                         second captures the serial pass\n"
@@ -796,7 +793,7 @@ int main(int argc, char** argv) {
     bool respec_claim_grace_us_given = false;
     bool respec_late_sweep = false;      // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
-    bool respec_job_gas_used = false;    // --respec-job-gas used: a second capture is admitted on the gas the first used
+    bool respec_job_gas_used = false;    // --respec-job-gas used
     bool respec_job_gas_given = false;
     unsigned respec_rounds = 3;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
     bool respec_rounds_given = false;

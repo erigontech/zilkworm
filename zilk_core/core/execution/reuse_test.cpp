@@ -654,7 +654,7 @@ void compare_states(DirectState& want, DirectState& got, const std::set<address>
 //! What the re-speculation of a pass did (RespecRun), when it had one.
 struct RespecFigures {
     uint32_t predicted{0}, queued{0}, run{0}, invalid{0}, unmodelled{0}, uncertain{0}, stale{0}, late{0};
-    uint32_t gas_out{0}, gas_in{0};  //!< left out by the gas rule / admitted only by --respec-job-gas used
+    uint32_t gas_out{0}, gas_in{0};
     //! The sweep kept going (--respec-late-sweep, Pass::late): the first captures it predicted and queued after
     //! the plan -- the plan's own sweep is what these are the difference from.
     uint32_t late_txs{0}, late_queued{0};
@@ -702,7 +702,7 @@ struct Pass {
     bool late_hold{false};         // ...over random blocks: a scattered subset of the first captures is withheld
                                    // from the table's build and published by a thread during the pass, so the
                                    // sweep kept going really has revisits -- it stands on each until it comes
-    bool job_gas_used{false};      // --respec-job-gas used: admission on the gas the first capture used
+    bool job_gas_used{false};
 };
 
 //! The result of a block whose every transaction ran (what is left to fail is the sealing of an
@@ -1446,7 +1446,7 @@ struct GenOptions {
     uint64_t timestamp{kOsaka};
     bool soup{false};              // random programs instead of structured contracts
     bool system_contracts{true};   // EIP-4788 and EIP-2935 contracts in the state, and a contract that reads their slots
-    bool heavy_gas{false};         // some transactions declare more than RespecRun::kMaxJobGas (3 M) and use a fraction of it
+    bool heavy_gas{false};         // some transactions declare over 3 M
 };
 
 //! One block of the campaign: a parent state of senders, EOAs, contracts and delegated EOAs, and
@@ -2676,10 +2676,6 @@ TEST_CASE("Respec: a transaction that declares a lot of gas is left to the seria
 
 TEST_CASE("Respec --respec-job-gas used: a transaction that declares a lot of gas and uses little is run again",
           "[execution][respec][directed]") {
-    // The twin of the case above with the flag on: admission looks at the gas the first capture used (a transfer, far
-    // under 3 M) instead of the 3.5 M the transaction declares. Admission decides which transactions get a second
-    // capture, never whether one is applied: every pass is compared with the plain run, as always, and the state,
-    // receipts and BAL of the block are the plain run's.
     const address hot = addr_of(200);
     const Scenario sc = token_block(4, {hot}, 10, /*heavy=*/2);
     const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .respec = Round2::kBefore},
@@ -2692,17 +2688,15 @@ TEST_CASE("Respec --respec-job-gas used: a transaction that declares a lot of ga
         CHECK(x.problems.empty());
         CHECK(x.stats.mismatch == 0);
     }
-    // Off: as above. The heavy one's prediction is counted as left out by the gas rule, and nothing is admitted by `used`.
     CHECK(v[0].respec.queued == 1);
     CHECK(v[0].respec.gas_out == 1);
     CHECK(v[0].respec.gas_in == 0);
-    // On: the heavy one IS queued, and so is the one after it in the chain.
     CHECK(v[1].respec.predicted == 3);
     CHECK(v[1].respec.queued == 3);
     CHECK(v[1].respec.gas_out == 0);
     CHECK(v[1].respec.gas_in == 1);
-    CHECK(v[1].stats.r2_held == 3);   // all three second captures are applied (the hold check passed on each)
-    CHECK(v[1].stats.conflict == 0);  // the serial pass executed none of them
+    CHECK(v[1].stats.r2_held == 3);
+    CHECK(v[1].stats.conflict == 0);
     CHECK(v[2].respec.queued == 3);
     CHECK(v[4].respec.queued == 3);
     CHECK(v[4].respec.gas_in == 1);
@@ -3687,7 +3681,7 @@ struct RespecReport {
     //! The grace and the late sweep over the withheld-capture passes (grace_late): what the sweep kept going
     //! predicted and queued after the plan, and the queued jobs a thread took within the grace.
     uint64_t late_txs{0}, late_queued{0}, grace_claimed{0};
-    uint64_t gas_in{0};  //!< jobs admitted only by --respec-job-gas used, over all the passes
+    uint64_t gas_in{0};
     std::vector<std::string> failures;
 };
 
@@ -3881,7 +3875,7 @@ TEST_CASE("Respec: random blocks give the plain run's result, state and witness 
                 CHECK(rep.r3_run <= rep.r3_queued);
                 // A campaign whose late sweep never queued a revisit, or whose grace never let a thread's run be
                 // taken, tests neither flag: the withheld-capture passes must have exercised both.
-                if (c.job_gas_used) CHECK(rep.gas_in > 0);  // the flag admitted transactions the declared limit would have kept out
+                if (c.job_gas_used) CHECK(rep.gas_in > 0);
                 if (c.grace_late) {
                     CHECK(rep.late_txs > 0);
                     CHECK(rep.late_queued > 0);
