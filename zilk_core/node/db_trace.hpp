@@ -115,6 +115,9 @@ uint64_t bytes_written() noexcept;
 //! Every record call, framed or not; `events_framed()` is what the file holds.
 uint64_t events_recorded() noexcept;
 
+//! Per-thread buffers the registry holds now (a test hook: threads that ended are freed at the next drain).
+size_t registered_buffers() noexcept;
+
 //! Events that reached a frame (the close line's `events`).
 uint64_t events_framed() noexcept;
 

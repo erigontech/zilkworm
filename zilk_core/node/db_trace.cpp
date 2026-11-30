@@ -748,6 +748,11 @@ bool faults_on() noexcept { return g_faults; }
 uint64_t bytes_written() noexcept { return g_file_bytes.load(std::memory_order_relaxed); }
 uint64_t events_recorded() noexcept { return g_events.load(std::memory_order_relaxed); }
 
+size_t registered_buffers() noexcept {
+    std::lock_guard<std::mutex> g{g_mu};
+    return g_bufs.size();
+}
+
 uint64_t events_framed() noexcept { return g_events_framed.load(std::memory_order_relaxed); }
 
 namespace detail {
