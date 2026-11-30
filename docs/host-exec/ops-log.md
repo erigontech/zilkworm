@@ -4,7 +4,7 @@ Operational notes for the running z6m stack. Newest first.
 
 ## 2026-10-20 (early) — iteration 6 deployed; 1.63 TB dead data deleted; Erigon HTTP on the LAN
 
-- ~02:03: **iteration 6 (warm-start) deployed**: `--cache-persist /home/somnath/z6m-state/cache-persist`
+- ~02:03: **iteration 6 (warm-start) deployed**: `--cache-persist $DATADIR/cache-persist`
   (pid 3141429). Provenance: drafter workflow wedged 3 h → tree salvaged as a5c64b8d; reviewer-fixer
   ac2b385c (six soundness fixes); independent verifier deploy-ready. Field: dump 68,148 entries /
   26 MB in 56 ms at SIGTERM; load 68,148/68,148 in 37 ms on the matching head. Window (steady
@@ -14,7 +14,7 @@ Operational notes for the running z6m stack. Newest first.
   copies (330 GB), stale NVMe witness logs (1.07 GB), old witnesses.dat. NVMe free 796 GB → 1.8 TB.
 - 23:51-00:14: Erigon HTTP moved to the LAN at the user's request: --http.addr=0.0.0.0,
   --http.vhosts='*', full API set (eth,net,web3,debug,erigon,trace), authrpc stays localhost.
-  Verified answering from 192.168.1.203:8545. 192.168.2.* reachability is router routing (one NIC
+  Verified answering from <el-host>:8545. Other-subnet reachability is router routing (one NIC
   on this host). Footgun en route: a # comment inside a backslash-newline continuation silently
   truncated the erigon command (11 args, no debug/trace) — caught via ss//proc cmdline, script
   fixed, process replaced; ~23 min Erigon downtime, node unaffected.
@@ -38,19 +38,19 @@ Operational notes for the running z6m stack. Newest first.
 
 ## 2026-10-19 (afternoon) — 10-iteration speed loop: iterations 3 and 4 deployed, checkpoint made
 
-- 04:02: full checkpoint copied to SATA (`/mnt/Nodes_Nuc/z6m-state/checkpoint-20261019`,
+- 04:02: full checkpoint copied to SATA (`$SATA_DIR/checkpoint-20261019`,
   704 GB, CHECKPOINT-OK) during the 77-min stop. This is the fast-restart point for the loop.
 - 07:48: node restarted after the checkpoint stop (see catchup-status for the MEV-blinding
   strand and the bridge recovery); iteration-1 config deployed. From here the loop runs
   flag-only deploys: stop node (`kill` + pidfile rm), relaunch with modified `EXTRA_FLAGS`,
-  save the VALID mark to `ethnode/valid_markNN.txt`, and a window waiter runs
+  save the VALID mark to `<ops-dir>/valid_markNN.txt`, and a window waiter runs
   `window3.py` over 320 blocks after an 8-block skip.
 - 12:33: iteration-3 window done (`logs/iteration45-window.txt`), instrumentation verified.
 - ~15:10: **iteration 3** deployed: `--warm-io-threads 8` (extra IO threads drain the warm
   queue during the speculative pass). 16:06: window (`logs/iteration46-window.txt`) shows a
   **regression — DROPPED** (speed-loop.md row 46): warm_tail p50 9.0 -> 14.3 ms, stalled
   48 % -> 68 %, all p50 210 -> 360. The warm path is drive-latency-bound, not thread-bound.
-- ~16:25: **iteration 4** deployed via `ethnode/deploy-iter4.sh`: `--warm-width 24 -> 32`
+- ~16:25: **iteration 4** deployed via `<ops-dir>/deploy-iter4.sh`: `--warm-width 24 -> 32`
   (warm-io-threads reverted to 0). Node green (pid 1884746), `warm_width:32` confirmed on
   the VALID line; window waiter `run-window-iter47.sh` (mark 60 = 32582) running into
   `logs/iteration47-window.txt`.
@@ -219,7 +219,7 @@ pages) sets `MDBX_opt_rp_augment_limit`, so a large value stops scanning
 after 256 MB of free pages and goes to the end of the file instead of
 reaching the damaged record. The record stays until the database is
 compacted (`mdbx_copy -c`, ~1 TB, offline) or rebuilt from a snapshot.
-`ethnode/bin/mdbx_chk` (built from the vendored sources) checks GC in ~1 s
+`<ops-dir>/bin/mdbx_chk` (built from the vendored sources) checks GC in ~1 s
 with `-c -d -v`. Consider upgrading libmdbx.
 
 ### engine_getPayloadBodiesBy{Hash,Range}V1 (commit `ab7aef21`)
@@ -250,7 +250,7 @@ ceiling (~20 k IOPS, 77 MB/s); on the NVMe mainnet file expect the writer
 run it overnight against the live database (the read snapshot pins pages;
 the node keeps running and the file grows by what it writes), then stop
 z6m, swap the files, and close the gap with `CATCHUP=el`. The SATA copy
-(`/mnt/Nodes_Nuc/z6m-state/state.mdbx`, 26,186,900) checks clean and is the
+(`$SATA_DIR/state.mdbx`, 26,186,900) checks clean and is the
 fallback.
 
 ### Rebuild in progress (started 20:39 local, 14 Oct)
@@ -264,9 +264,9 @@ append speed. The copy compacts: hoodi 166 → 97 GB.
 Mainnet: first attempt read the live NVMe file and saturated the drive at
 ~11 k random reads/s (DRAM-less QLC), ~100 k rows/s on `nodes_p`, i.e. ~11 h,
 while slowing the live node. Restarted at 21:30 reading the clean SATA copy
-instead (`--src /mnt/Nodes_Nuc/z6m-state/state.mdbx`, head 26,186,900, GC
+instead (`--src $SATA_DIR/state.mdbx`, head 26,186,900, GC
 checks clean; SATA does ~20 k reads/s) into
-`/home/somnath/z6m-state/state.clean.mdbx`; the gap to tip (~5,300 blocks)
+`$DATADIR/state.clean.mdbx`; the gap to tip (~5,300 blocks)
 is a few range-mode cycles afterwards. Log: session scratchpad
 `dbcopy_mainnet.log`. Swap procedure when it reports `done`:
 
@@ -459,7 +459,7 @@ then takes over.
   write is ~300 k positions/s. A 40-block range applied in 4.3 s end to end
   (plus 6 s dump from the resident tool). Projection for 2,048 blocks on
   SATA: ~2.5 min → ~14 blocks/s. See design review §9.1. The SATA copy
-  (`/mnt/Nodes_Nuc/z6m-state/state.mdbx`, now at 26,186,900) carries a
+  (`$SATA_DIR/state.mdbx`, now at 26,186,900) carries a
   stray 2.4 GB `nodes` table from those runs; harmless, nothing reads it.
 
 ### Witness latency, mainnet (block timestamp → MFBD in memory)
@@ -494,7 +494,7 @@ store that does not pay a page per position).
 ### Base snapshot
 
 `mainnet-z6m-snapshot.sh` exported z6m's own verifiable base snapshot while
-the node ran at tip: `/mnt/Nodes_Nuc/z6m-state/snap/z6m-base-26186939.*`
+the node ran at tip: `$SATA_DIR/snap/z6m-base-26186939.*`
 (acct 39.1 GB, stor 140.4 GB, code 44.8 GB, hdrs, meta.json; ~224 GB). A fresh
 z6m imports it to reach 26,186,939 and then range-diffs forward. The export
 took ~1.3 h with the live node sharing the NVMe (vs ~0.5 h idle); the old
@@ -503,7 +503,7 @@ took ~1.3 h with the live node sharing the NVMe (vs ~0.5 h idle); the old
 ### State of the stack
 
 z6m-mainnet restarted at 02:51 on the rewired binary (`NO_HASH_NODES=1
-CHAIN=mainnet CATCHUP=el`), DB on NVMe (`/home/somnath/z6m-state/state.mdbx`),
+CHAIN=mainnet CATCHUP=el`), DB on NVMe (`$DATADIR/state.mdbx`),
 driven by Lighthouse-3 (5053). Erigon 3.7.1 mainnet (Lighthouse-1, 5052) is the
 diff source. All hoodi stopped.
 
@@ -644,7 +644,7 @@ delivering `newPayload`; even the 0.549 s minimum is mostly that. The >2 s tail
 ### Mainnet comparison (from the Aug witness-service soak, no live mainnet now)
 
 Mainnet state was deleted earlier; these are from the earlier continuous soak
-(`/mnt/Nodes_Nuc/z6m-service/`, 13,756 witnesses, through block ~25.82 M):
+(`$SERVICE_DIR/`, 13,756 witnesses, through block ~25.82 M):
 
 - MFBD size: median **8.06 MB**, max 24.7 MB (vs hoodi sub-MB). e.g. block
   25,817,945: 271 txns, 34.8 M gas → **9.73 MB** witness.
@@ -661,7 +661,7 @@ mainnet stack (a ~day Erigon resync + multi-hour z6m import).
 
 ## 2026-10-20 (afternoon) — iteration 7 to production, the shadow control that was not, iteration 8
 
-Two restarts, both through `ethnode/deploy-*.sh` (never a direct relaunch: the permission
+Two restarts, both through `<ops-dir>/deploy-*.sh` (never a direct relaunch: the permission
 classifier denies an env-prefixed node start, and the script is also what makes the stop a
 SIGTERM -- the `--cache-persist` dump hangs off the clean-shutdown path, so `-9` silently
 loses the warm start).
@@ -716,11 +716,11 @@ ms, stalled 45 % -> 34 %) -- a real result, found by an invalid experiment. Chec
   its message, the not-below-width warning fires at `==` and at `>`.
 - **`z6m/z6m-node-mainnet.pid` is tracked in the repo** and a manual launch from the repo cwd
   overwrites it; it currently named two dead pids. It was restored, not committed. Deploys read
-  `ethnode/z6m-node-mainnet.pid` -- never kill by the repo's copy.
+  `<ops-dir>/z6m-node-mainnet.pid` -- never kill by the repo's copy.
 
-## 2026-11-19 .. 24 — nuc-t: a bad RAM cell, a flipped bytecode, a new machine, the first fresh import
+## 2026-11-19 .. 24 — the bench host: a bad RAM cell, a flipped bytecode, a new machine, the first fresh import
 
-The producer (nuc-t, which publishes `erigontech/z6m-state`), from a stalled node to a published
+The producer (the bench host, which publishes `erigontech/z6m-state`), from a stalled node to a published
 checkpoint that a second machine imports. Day-by-day journal: `z6m-state-ci/STATUS.md` on the
 workstation. Tools: `tools/integrity/`.
 
@@ -741,11 +741,11 @@ workstation. Tools: `tools/integrity/`.
     `soft_offline_page` fenced it for that boot.
 
   The copies were repaired from the originals, block by block, with an rsync delta.
-- **New machine (11-22).** `nuc-t` is now a Z890 / Core Ultra 9 285K / 188 GB desktop booting
+- **New machine (11-22).** The bench host is now a Z890 / Core Ultra 9 285K / 188 GB desktop booting
   the old OS, cloned file by file onto a Samsung 990 PRO, with the node data at the same paths.
   - **RAM:** checked first (170 GiB pattern and trap tests, clean).
-  - **Catch-up:** ~200 blocks/min, twice the NUC.
-  - **Export:** 6 h 08 min (NUC: 8.7 h), now written to the spare P3 at `/mnt/Nodes_Nuc`.
+  - **Catch-up:** ~200 blocks/min, twice the old bench host.
+  - **Export:** 6 h 08 min (old bench host: 8.7 h), now written to the spare P3 at `<bulk-disk>`.
   - **Caches:** raised to `--node-cache-mb 16384 --flat-cache-mb 8192 --shared-code-cache`. The
     serial pass went 15 -> 11 ms p50 and database reads per block 3,202 -> 3. But every 1-block
     reorg makes the unwind wipe both caches, so they never fill. Selective invalidation is the

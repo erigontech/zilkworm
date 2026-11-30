@@ -3632,7 +3632,7 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
 
     // Every leaf's slot, by sort-merge rather than a PRES lookup per leaf. A
     // lookup is a random read into a section larger than a mainnet host's
-    // memory (72 GB for 1.13 G slots): measured on nuc-t (62 GB) the storage
+    // memory (72 GB for 1.13 G slots): measured on the bench host (62 GB) the storage
     // pass was still in its first of 42 chunks after 75 min, 908 GiB read,
     // PRES holding 44 GB of the page cache. Instead each leaf's key and its
     // position in STRR order are sorted by key and merged against PRES in
@@ -3879,7 +3879,7 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
                     const uint64_t seq = leaf_seq++;
                     if (pending == nullptr) pending = slots.next();
                     // A record behind this leaf cannot belong to any later one.
-                    // None should exist; one did on nuc-t (run 4 of 26,276,965:
+                    // None should exist; one did on the bench host (run 4 of 26,276,965:
                     // every leaf after one point missed, where run 3 over the same
                     // files had matched them), so they are dropped, not trusted.
                     while (pending != nullptr && get_be64(pending) < seq) {

@@ -387,7 +387,7 @@ It is not compute. Measured while catching up:
 | | |
 |---|---|
 | z6m_node CPU | **8.8%** |
-| `/mnt/Nodes_Nuc` utilisation | **92.6%** |
+| `<bulk-disk>` utilisation | **92.6%** |
 | random read IOPS | **4,216** |
 | read throughput | 16.8 MB/s |
 | RAM / database | 62 GB / 968 GB |

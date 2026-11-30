@@ -97,7 +97,7 @@ class PreimageMap {
     //! zeroes every bucket (libstdc++: 2.6 ms per clear after 20 M entries).
     //! The importer clears once per owner, so after 0x06450dee… (172 M slots)
     //! each of the millions of small owners after it paid for wiping that
-    //! array (measured on nuc-t: 6 MB of STRR a minute, one core at 100%).
+    //! array (measured on the bench host: 6 MB of STRR a minute, one core at 100%).
     //! Past kShrinkBuckets the map is replaced instead.
     void clear() {
         shrink_clear(acct_);

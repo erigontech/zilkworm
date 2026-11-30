@@ -27,7 +27,7 @@ case "$CL" in
   *) echo "CL must be internal or external" >&2; exit 2 ;;
 esac
 
-# HTTP serves the LAN (192.168.1.* directly; 192.168.2.* via the router's
+# HTTP serves the LAN (the local subnet directly; other subnets via the router's
 # inter-subnet routing). 0.0.0.0 + wildcard vhosts: a numeric-IP Host header
 # from another subnet must not be rejected. No auth — this is a trusted LAN
 # by the operator's explicit choice; authrpc stays localhost-only.

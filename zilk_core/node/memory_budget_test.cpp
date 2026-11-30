@@ -63,7 +63,7 @@ TEST_CASE("auto memory budget: a quarter of the machine less the process and a r
     // Plenty of memory (the owner's case: ~120 GB spare, a 1024-block batch is
     // ~4 GiB of overlay): the budget is deep, the block cap binds first.
     MemSample s{};
-    s.total = 188ull << 30;  // nuc-t
+    s.total = 188ull << 30;  // bench host
     s.rss = 30ull << 30;
     s.psi_some10 = 0;
     CHECK(auto_mem_budget(s) == (188ull << 30) / 4 - (30ull << 30) - kAutoMemReserve);

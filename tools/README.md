@@ -185,7 +185,7 @@ Requires `pycryptodome` (`pip install pycryptodome`).
 
 - [`integrity/`](integrity/README.md): finding bit flips. It checks a chunked checkpoint the way
   the importer's first stage does (`z6scheck`), finds the single-bit repair of a record
-  (`flipcheck`), and has the RAM, disk and per-CPU tests that located nuc-t's bad memory cell. The
+  (`flipcheck`), and has the RAM, disk and per-CPU tests that located the bench host's bad memory cell. The
   store-side repair tool is `z6m_codefix` (`zilk_core/node/cli/codefix.cpp`).
 - [`root-mismatch/`](root-mismatch/README.md): finding what a failed state root got wrong,
   against archive proofs.
