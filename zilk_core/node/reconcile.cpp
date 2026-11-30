@@ -69,9 +69,31 @@ namespace {
         Result<std::optional<ClPayload>> head_payload() override { return fetch("head"); }
         Result<std::optional<ClPayload>> payload_at_slot(uint64_t slot) override { return fetch(std::to_string(slot)); }
         Result<std::optional<ClPayload>> payload_by_root(const evmc::bytes32& root) override {
-            return fetch("0x" + silkworm::to_hex(ByteView{root.bytes, 32}));
+            return fetch("0x" + silkworm::to_hex(ByteView{root.bytes, 32}), root);
         }
         int last_status() const noexcept override { return http_.last_status(); }
+
+        //! The step-over ask, as ClFetch answers it: the parent root of a Gloas+ block that carries no payload header (its
+        //! payload rides the envelope), nullopt for any other block or for one the CL has not got.
+        Result<std::optional<evmc::bytes32>> beacon_parent_root(const evmc::bytes32& root) override {
+            auto raw = http_.get("/eth/v1/beacon/blinded_blocks/0x" + silkworm::to_hex(ByteView{root.bytes, 32}));
+            if (!raw) {
+                if (last_status() == 404) return std::optional<evmc::bytes32>{};
+                return std::unexpected(Error::kUpstream);
+            }
+            json doc;
+            try {
+                doc = json::parse(*raw);
+            } catch (...) {
+                return std::unexpected(Error::kUpstream);
+            }
+            if (!doc.contains("data") || !doc["data"].contains("message")) return std::optional<evmc::bytes32>{};
+            const auto& msg = doc["data"]["message"];
+            if (!msg.contains("body") || !is_envelope_body(msg["body"])) return std::optional<evmc::bytes32>{};
+            const auto pr = hash_of(msg.value("parent_root", json{}));
+            if (!pr) return std::unexpected(Error::kUpstream);
+            return std::optional<evmc::bytes32>{*pr};
+        }
 
         //! The header of the last block fetched at `slot`, when one was.
         std::optional<Header> header_at(uint64_t slot) const {
@@ -97,7 +119,14 @@ namespace {
             return std::strtoull(j.get_ref<const std::string&>().c_str(), nullptr, 10);
         }
 
-        Result<std::optional<ClPayload>> fetch(const std::string& id) {
+        //! A Gloas+ body: no payload header in it (its payload rides the execution payload envelope), a bid in its place.
+        static bool is_envelope_body(const json& body) {
+            return body.is_object() && !body.contains("execution_payload_header") &&
+                   body.contains("signed_execution_payload_bid");
+        }
+
+        Result<std::optional<ClPayload>> fetch(const std::string& id,
+                                               const std::optional<evmc::bytes32>& block_root = std::nullopt) {
             auto raw = http_.get("/eth/v1/beacon/blinded_blocks/" + id);
             if (!raw) {
                 if (last_status() == 404) return std::optional<ClPayload>{};  // an empty slot
@@ -112,6 +141,11 @@ namespace {
             if (!doc.contains("data")) return std::optional<ClPayload>{};
             const auto& msg = doc["data"]["message"];
             const auto& body = msg["body"];
+            // A Gloas+ block has no payload header to be blinded to: the bid in its body names the payload, and the payload
+            // itself, state root included, is in the envelope the builder revealed. That route is what ClFetch reads for
+            // such a block, and what this source reads too; the CL that never got an envelope has no payload for the slot
+            // (404, an empty slot, as everywhere else).
+            if (is_envelope_body(body)) return fetch_envelope(id, msg, block_root);
             if (!body.contains("execution_payload_header")) return std::optional<ClPayload>{};
             const auto& p = body["execution_payload_header"];
             Header h{};
@@ -124,6 +158,57 @@ namespace {
             h.parent_hash = *ph;
             h.number = dec_of(p.value("block_number", json{}));
             h.slot = dec_of(msg.value("slot", json{}));
+            return record(h);
+        }
+
+        //! The execution payload envelope of a Gloas+ block, read for the header's fields. The checks are ClFetch's: the
+        //! envelope stands where the block does (same parent beacon root, and the block's own root when asked by root), and
+        //! its payload is the one the block's bid names.
+        Result<std::optional<ClPayload>> fetch_envelope(const std::string& id, const json& msg,
+                                                        const std::optional<evmc::bytes32>& block_root) {
+            auto raw = http_.get("/eth/v1/beacon/execution_payload_envelopes/" + id);
+            if (!raw) {
+                if (last_status() == 404) return std::optional<ClPayload>{};  // never revealed: no payload at all
+                return std::unexpected(Error::kUpstream);
+            }
+            json doc;
+            try {
+                doc = json::parse(*raw);
+            } catch (...) {
+                return std::unexpected(Error::kUpstream);
+            }
+            if (!doc.contains("data") || !doc["data"].is_object() || !doc["data"].contains("message"))
+                return std::unexpected(Error::kUpstream);
+            const auto& env = doc["data"]["message"];
+            if (!env.is_object() || !env.contains("payload") || !env["payload"].is_object())
+                return std::unexpected(Error::kUpstream);
+            const auto env_parent = hash_of(env.value("parent_beacon_block_root", json{}));
+            const auto env_root = hash_of(env.value("beacon_block_root", json{}));
+            const auto msg_parent = hash_of(msg.value("parent_root", json{}));
+            if (!env_parent || !env_root || !msg_parent || *env_parent != *msg_parent) return std::unexpected(Error::kUpstream);
+            if (block_root && *env_root != *block_root) return std::unexpected(Error::kUpstream);
+            const auto& p = env["payload"];
+            const auto bh = hash_of(p.value("block_hash", json{}));
+            const auto sr = hash_of(p.value("state_root", json{}));
+            const auto ph = hash_of(p.value("parent_hash", json{}));
+            if (!bh || !sr || !ph) return std::unexpected(Error::kUpstream);
+            std::optional<evmc::bytes32> bid_hash;
+            const auto& body = msg["body"];
+            if (body["signed_execution_payload_bid"].is_object() && body["signed_execution_payload_bid"].contains("message") &&
+                body["signed_execution_payload_bid"]["message"].is_object()) {
+                bid_hash = hash_of(body["signed_execution_payload_bid"]["message"].value("block_hash", json{}));
+            }
+            if (!bid_hash || *bid_hash != *bh) return std::unexpected(Error::kUpstream);
+            Header h{};
+            h.block_hash = *bh;
+            h.state_root = *sr;
+            h.parent_hash = *ph;
+            h.number = dec_of(p.value("block_number", json{}));
+            h.slot = dec_of(msg.value("slot", json{}));
+            return record(h);
+        }
+
+        std::optional<ClPayload> record(const Header& h) {
             seen_[h.slot] = h;
             ClPayload cp{};
             cp.number = h.number;

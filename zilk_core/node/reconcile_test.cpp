@@ -36,6 +36,7 @@
 #include <zilk_core/core/types_zz/account.hpp>
 #include <zilk_core/node/bal.hpp>
 #include <zilk_core/node/checkpoint.hpp>
+#include <zilk_core/node/http_server.hpp>
 #include <zilk_core/node/reconcile.hpp>
 #include <zilk_core/node/snapshot_import.hpp>
 #include <zilk_core/node/trie_test_util.hpp>
@@ -854,6 +855,80 @@ TEST_CASE("reconcile: apply refuses a base with the right number and root but an
         REQUIRE(rt.has_value());
         CHECK(other->get_meta(*rt).head == 1004);
     }
+}
+
+// The beacon comparison against a Gloas+ consensus client: a block there has no
+// payload header to be blinded to, its payload rides the execution payload
+// envelope, and the comparison reads that (as ClFetch does). Without it every
+// such slot read as an empty one and the lookup failed on a run of them.
+TEST_CASE("reconcile: the beacon comparison reads a Gloas+ block's payload from its envelope", "[node][reconcile][http]") {
+    Scenario s;
+    const Meta src = s.sender_meta();
+    const auto hex = [](const evmc::bytes32& h) { return "0x" + silkworm::to_hex(silkworm::ByteView{h.bytes, 32}); };
+    const auto word_of = [](uint8_t b) {
+        evmc::bytes32 w{};
+        std::memset(w.bytes, b, 32);
+        return w;
+    };
+    const evmc::bytes32 parent_root = word_of(0x44);
+    const evmc::bytes32 block_root = word_of(0x45);
+    std::atomic<bool> revealed{true};
+    std::atomic<int> envelope_requests{0};
+    const auto block = json{{"version", "gloas"},
+                            {"data", {{"message", {{"slot", "4242"},
+                                                   {"parent_root", hex(parent_root)},
+                                                   {"body", {{"signed_execution_payload_bid",
+                                                              {{"message", {{"block_hash", hex(src.head_hash)}}}}}}}}}}}}
+                           .dump();
+    const auto envelope = json{{"data", {{"message", {{"parent_beacon_block_root", hex(parent_root)},
+                                                      {"beacon_block_root", hex(block_root)},
+                                                      {"execution_requests", json::object()},
+                                                      {"payload", {{"block_hash", hex(src.head_hash)},
+                                                                   {"state_root", hex(src.state_root)},
+                                                                   {"parent_hash", hex(word_of(0x46))},
+                                                                   {"block_number", std::to_string(src.head)}}}}}}}}
+                              .dump();
+    ServerConfig sc{};
+    sc.port = 0;
+    sc.workers = 2;
+    HttpServer server{sc, [](std::string_view) { return std::string{"{}"}; }};
+    server.set_get_handler([&](std::string_view target) -> std::optional<GetReply> {
+        if (target == "/eth/v1/beacon/blinded_blocks/head") return GetReply{"application/json", block};
+        if (target == "/eth/v1/beacon/execution_payload_envelopes/head") {
+            ++envelope_requests;
+            if (!revealed) return std::nullopt;  // the builder never revealed it: 404
+            return GetReply{"application/json", envelope};
+        }
+        return std::nullopt;
+    });
+    REQUIRE(server.start().has_value());
+
+    std::vector<json> lines;
+    auto o = s.options("recv", &lines);
+    o.beacon_url = "127.0.0.1:" + std::to_string(server.port());
+    reconcile::Report rep{};
+    REQUIRE(reconcile::run(o, &rep) == reconcile::kDone);
+    REQUIRE(rep.head == src.head);
+    REQUIRE(rep.beacon_ok.has_value());
+    CHECK(*rep.beacon_ok);
+    const auto* bl = find_line(lines, "beacon");
+    REQUIRE(bl != nullptr);
+    CHECK((*bl)["ok"] == true);
+    CHECK((*bl)["slot"] == 4242);
+    CHECK(envelope_requests > 0);
+
+    // The envelope the builder never revealed is a head with no payload: the comparison says it could not look, and does
+    // not claim a match.
+    revealed = false;
+    lines.clear();
+    reconcile::Report again{};
+    REQUIRE(reconcile::run(o, &again) == reconcile::kDone);
+    CHECK_FALSE(again.beacon_ok.has_value());
+    bl = find_line(lines, "beacon");
+    REQUIRE(bl != nullptr);
+    CHECK((*bl)["ok"] == false);
+
+    server.stop();
 }
 
 #endif  // HOST_EXEC
