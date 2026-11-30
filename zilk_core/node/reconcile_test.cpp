@@ -872,32 +872,43 @@ TEST_CASE("reconcile: the beacon comparison reads a Gloas+ block's payload from 
     };
     const evmc::bytes32 parent_root = word_of(0x44);
     const evmc::bytes32 block_root = word_of(0x45);
-    std::atomic<bool> revealed{true};
+    // What the CL serves, by case: 0 a good Gloas+ head, 1 the envelope never revealed, 2 an envelope whose payload is not
+    // the one the bid names, 3 an envelope standing on another parent than the block, 4 a Gloas+ body with no bid at all,
+    // 5 an envelope without its execution_requests, 6 a block message with no body.
+    enum Mode { kGood, kNeverRevealed, kBidMismatch, kParentMismatch, kNoBid, kNoRequests, kNoBody };
+    std::atomic<int> mode{kGood};
     std::atomic<int> envelope_requests{0};
-    const auto block = json{{"version", "gloas"},
-                            {"data", {{"message", {{"slot", "4242"},
-                                                   {"parent_root", hex(parent_root)},
-                                                   {"body", {{"signed_execution_payload_bid",
-                                                              {{"message", {{"block_hash", hex(src.head_hash)}}}}}}}}}}}}
-                           .dump();
-    const auto envelope = json{{"data", {{"message", {{"parent_beacon_block_root", hex(parent_root)},
-                                                      {"beacon_block_root", hex(block_root)},
-                                                      {"execution_requests", json::object()},
-                                                      {"payload", {{"block_hash", hex(src.head_hash)},
-                                                                   {"state_root", hex(src.state_root)},
-                                                                   {"parent_hash", hex(word_of(0x46))},
-                                                                   {"block_number", std::to_string(src.head)}}}}}}}}
-                              .dump();
+    const auto block = [&](int m) {
+        json body = json::object();
+        if (m != kNoBid) {
+            const auto bid = m == kBidMismatch ? word_of(0x47) : src.head_hash;
+            body["signed_execution_payload_bid"] = {{"message", {{"block_hash", hex(bid)}}}};
+        }
+        json message{{"slot", "4242"}, {"parent_root", hex(parent_root)}};
+        if (m != kNoBody) message["body"] = body;
+        return json{{"version", "gloas"}, {"data", {{"message", message}}}}.dump();
+    };
+    const auto envelope = [&](int m) {
+        json message{{"parent_beacon_block_root", hex(m == kParentMismatch ? word_of(0x48) : parent_root)},
+                     {"beacon_block_root", hex(block_root)},
+                     {"payload", {{"block_hash", hex(src.head_hash)},
+                                  {"state_root", hex(src.state_root)},
+                                  {"parent_hash", hex(word_of(0x46))},
+                                  {"block_number", std::to_string(src.head)}}}};
+        if (m != kNoRequests) message["execution_requests"] = json::object();
+        return json{{"data", {{"message", message}}}}.dump();
+    };
     ServerConfig sc{};
     sc.port = 0;
     sc.workers = 2;
     HttpServer server{sc, [](std::string_view) { return std::string{"{}"}; }};
     server.set_get_handler([&](std::string_view target) -> std::optional<GetReply> {
-        if (target == "/eth/v1/beacon/blinded_blocks/head") return GetReply{"application/json", block};
+        const int m = mode;
+        if (target == "/eth/v1/beacon/blinded_blocks/head") return GetReply{"application/json", block(m)};
         if (target == "/eth/v1/beacon/execution_payload_envelopes/head") {
             ++envelope_requests;
-            if (!revealed) return std::nullopt;  // the builder never revealed it: 404
-            return GetReply{"application/json", envelope};
+            if (m == kNeverRevealed) return std::nullopt;  // the builder never revealed it: 404
+            return GetReply{"application/json", envelope(m)};
         }
         return std::nullopt;
     });
@@ -917,16 +928,19 @@ TEST_CASE("reconcile: the beacon comparison reads a Gloas+ block's payload from 
     CHECK((*bl)["slot"] == 4242);
     CHECK(envelope_requests > 0);
 
-    // The envelope the builder never revealed is a head with no payload: the comparison says it could not look, and does
-    // not claim a match.
-    revealed = false;
-    lines.clear();
-    reconcile::Report again{};
-    REQUIRE(reconcile::run(o, &again) == reconcile::kDone);
-    CHECK_FALSE(again.beacon_ok.has_value());
-    bl = find_line(lines, "beacon");
-    REQUIRE(bl != nullptr);
-    CHECK((*bl)["ok"] == false);
+    // Every other case is a head the comparison could not read: it says so and does not claim a match. The bad ones would
+    // all MATCH if their fault went unchecked (the payload they carry is the store's), which is what these pin.
+    for (const int bad : {kNeverRevealed, kBidMismatch, kParentMismatch, kNoBid, kNoRequests, kNoBody}) {
+        CAPTURE(bad);
+        mode = bad;
+        lines.clear();
+        reconcile::Report again{};
+        REQUIRE(reconcile::run(o, &again) == reconcile::kDone);
+        CHECK_FALSE(again.beacon_ok.has_value());
+        bl = find_line(lines, "beacon");
+        REQUIRE(bl != nullptr);
+        CHECK((*bl)["ok"] == false);
+    }
 
     server.stop();
 }
