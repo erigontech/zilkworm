@@ -640,7 +640,6 @@ class DirectState : public BlockState {
         host_code_cache_.clear();
         missing_node_hashes_.clear();
         probe_journal_.clear();
-        acc_rlp_snapshot_.clear();
         clear_change_journal();
     }
 
@@ -819,26 +818,9 @@ class DirectState : public BlockState {
     void note_nodes(bool v) noexcept { note_nodes_ = v; }
     bool note_nodes() const noexcept { return note_nodes_; }
 
-    //! --root-writes-only: check() ends by stamping every journaled account's
-    //! cached leaf RLP (Account::rlp_into_cache) with the post-block encoding,
-    //! and a second check on this state -- the one that runs after the reply for
-    //! the witness's notes -- must see the pre-block leaves the first one saw:
-    //! they are what its updates' initial values point into. Take the cached
-    //! encoding of every journaled account before the first check, put it back
-    //! before the second.
-    void snapshot_acc_rlp();
-    void restore_acc_rlp();
-
   private:
     mutable NodeSourceStats node_src_{};
     bool note_nodes_{true};
-    //! The cached leaf RLPs snapshot_acc_rlp() took (the account's, with the buffer).
-    struct AccRlp {
-        uint8_t buf[kAccRlpBufSize];
-        uint8_t len;
-        uint8_t sroot_off;
-    };
-    FlatHashMap<evmc::address, AccRlp> acc_rlp_snapshot_;
 #endif
 };
 
