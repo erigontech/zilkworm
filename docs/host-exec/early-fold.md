@@ -8,13 +8,15 @@ An account's storage fold starts once its last writing transaction is applied, o
 | plan | `EarlyFolds` (node/early_fold.cpp): `pred_last[A]` = last tx whose published first capture writes A's storage; `unknown` = last tx with no capture yet |
 | start | after tx t: A is written, `max(pred_last[A], unknown) <= t`, not tainted -> `FoldSlots::capture` (engine thread), queue to a fold thread |
 | copy | `FoldSlots`: the written keys with pre-value and value (journal x db_initial x overflow); fold thread reads nothing of the live state |
-| fold | `fold_rows` = `fold_account` over a copy; `EarlyFoldWorker` = one thread's snapshot (`open_early_backend`: no per-block node cache, which is read without a lock) |
+| fold | `fold_rows` = `fold_account` over a copy; `EarlyFoldWorker` = one thread's snapshot (`open_early_backend`: the block's node cache, read with `NodeCache::get_locked` while the warming threads insert) |
 | take | `DeferredFolds::finish`: `claim` per task (none / ready / running), non-early tasks run on the pool, `take` waits for running ones; merged as a worker's fold in walk order |
 
 Invalidation (a started fold is void, the check folds the account as before):
 - a later applied diff writes A's storage, gives A code, or deletes A (`late`, never an error)
 - the fold ends unclean (missing node, stale position)
 - the block's writes-only condition changed between the start and the check (`early` is not offered then)
+
+The block's folds end before it is freed (`EarlyFolds::end` drains): they read its node cache. Fold threads stay off the engine's CPU and its SMT siblings.
 
 Preconditions (else `early_fold_mode` 2): `--parallel-folds`, reuse table (a block of >= 4 txs), writes-only fold, host-backed state, forking sink.
 
