@@ -96,12 +96,6 @@ class NodeCache {
     }
 
   private:
-    //! The pair under `sh`, absent as nullopt; the caller decides whether the shard's lock is held.
-    static std::optional<std::pair<evmc::bytes32, ByteView>> find(const Shard& sh, const std::string_view key) noexcept {
-        const auto it = sh.map.find(key);
-        if (it == sh.map.end()) return std::nullopt;
-        return std::make_pair(it->second.first, ByteView{it->second.second});
-    }
     struct SvHash {
         using is_transparent = void;
         size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
@@ -119,6 +113,13 @@ class NodeCache {
         std::unordered_map<std::string, std::pair<evmc::bytes32, Bytes>, SvHash, SvEq> map;
     };
     std::array<Shard, kShards> shards_;
+
+    //! The pair under `sh`, absent as nullopt; the caller decides whether the shard's lock is held.
+    static std::optional<std::pair<evmc::bytes32, ByteView>> find(const Shard& sh, const std::string_view key) noexcept {
+        const auto it = sh.map.find(key);
+        if (it == sh.map.end()) return std::nullopt;
+        return std::make_pair(it->second.first, ByteView{it->second.second});
+    }
 };
 
 //! Trie nodes that outlive a block: the hot top of the account trie and busy contracts' storage tries, so warm_path finds them here
