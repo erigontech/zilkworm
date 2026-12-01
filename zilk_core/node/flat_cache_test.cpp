@@ -4045,6 +4045,8 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
         // Off, the flag leaves no trace; on, the block ran with it and every fold it started is accounted for.
         CHECK(a.us.early_fold_mode == 0);
         CHECK(a.us.early_fold_started == 0);
+        INFO("fallback " << b.reuse_fallback << " reuse_used " << b.reuse_used << " ready " << b.reuse_ready << " applied "
+                         << b.reuse_applied << " txs " << txs.size());
         CHECK(b.us.early_fold_mode == (txs.empty() ? b.us.early_fold_mode : 1u));  // 2: nothing was speculated
         CHECK(b.us.early_fold_mode != 0);
         CHECK(b.us.early_fold_used + b.us.early_fold_redone == b.us.early_fold_started);
