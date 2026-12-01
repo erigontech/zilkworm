@@ -83,6 +83,18 @@ class NodeCache {
         if (it == sh.map.end()) return std::nullopt;
         return std::make_pair(it->second.first, ByteView{it->second.second});
     }
+    //! get() for a reader that runs beside the inserts (nodes are never erased or replaced: the view stays valid).
+    std::optional<std::pair<evmc::bytes32, ByteView>> get_locked(const evmc::bytes32& owner,
+                                                                  std::span<const uint8_t> path) const noexcept {
+        uint8_t kb[kMemKeyMax];
+        const size_t klen = encode_mem_key(owner, path, kb);
+        const std::string_view key{reinterpret_cast<const char*>(kb), klen};
+        const auto& sh = shards_[shard_of(key)];
+        std::lock_guard lk{sh.mu};
+        auto it = sh.map.find(key);
+        if (it == sh.map.end()) return std::nullopt;
+        return std::make_pair(it->second.first, ByteView{it->second.second});
+    }
     size_t size() const noexcept {
         size_t n = 0;
         for (const auto& sh : shards_) n += sh.map.size();
@@ -103,7 +115,7 @@ class NodeCache {
         return std::hash<std::string_view>{}(key) % kShards;
     }
     struct Shard {
-        std::mutex mu;
+        mutable std::mutex mu;
         std::unordered_map<std::string, std::pair<evmc::bytes32, Bytes>, SvHash, SvEq> map;
     };
     std::array<Shard, kShards> shards_;

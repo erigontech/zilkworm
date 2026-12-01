@@ -45,6 +45,8 @@
 
 namespace zilkworm::host {
 
+class EarlyFoldPool;
+
 using ::silkworm::Block;
 using ::silkworm::ChainConfig;
 
@@ -87,6 +89,12 @@ class BlockPipeline {
         //! Treat every Nth block whose execution applied captures (or used the node cache)
         //! as failed after the fold, so the re-run path is exercised on real blocks. 0 = never.
         uint32_t reuse_fallback_every{0};
+        //! An early fold starts at the account's first write, so every later write voids it.
+        bool early_fold_first_write{false};
+        //! A fold thread waits this long before each early fold.
+        uint32_t early_fold_delay_us{0};
+        //! The serial pass waits for every early fold started, so the check finds them done.
+        bool early_fold_settle{false};
     };
 
     struct Config {
@@ -407,6 +415,10 @@ class BlockPipeline {
         //! counted on the next line as rwo_root_bad) instead of forcing a re-run. Only with witness_defer, and only with a
         //! commit thread (async_commit) does it take work off the reply's path.
         bool root_writes_only{false};
+        //! --early-storage-fold (docs/host-exec/early-fold.md); needs the parallel folds, the captures and root_writes_only.
+        bool early_storage_fold{false};
+        //! The early-fold threads (not a flag of the node).
+        unsigned early_fold_threads{3};
         //! How much of the VALID line to print (--log-detail): true, the full line (the
         //! default, and the tests' line); false, the short one -- verdict, block,
         //! arrival/exec, gas, witness bytes, txs, the cache hit/miss and reuse totals,
@@ -831,6 +843,8 @@ class BlockPipeline {
     //! pool runs one batch at a time and the engine thread must not be the one to wait for it.
     std::unique_ptr<ThreadPool> respec_pool_;
     std::thread respec_launcher_;
+    //! The early-fold threads (null when --early-storage-fold is off).
+    std::unique_ptr<EarlyFoldPool> early_pool_;
     //! Frees what a block held, after its VALID (Config::reap_teardown). Null when that is off or there
     //! is no thread for it. The destructor drains and joins it (after the commit thread), before anything
     //! its items may refer to goes.

@@ -2467,6 +2467,22 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"root_post_us\":" + std::to_string(out.us.root_us.post) +
                                 ",\"note_pre_us\":" + std::to_string(out.us.note_pre_us) +
                                 ",\"note_probe_us\":" + std::to_string(out.us.note_probe_us) +
+                                // --early-storage-fold (early_fold.hpp): present only on a run that asked for it.
+                                (out.us.early_fold_mode == 0
+                                     ? std::string{}
+                                     : ",\"early_fold_mode\":" + std::to_string(out.us.early_fold_mode) +
+                                           ",\"early_fold_started\":" + std::to_string(out.us.early_fold_started) +
+                                           ",\"early_fold_used\":" + std::to_string(out.us.early_fold_used) +
+                                           ",\"early_fold_redone\":" + std::to_string(out.us.early_fold_redone) +
+                                           ",\"early_fold_late\":" + std::to_string(out.us.early_fold_late) +
+                                           ",\"early_fold_hook_us\":" + std::to_string(out.us.early_fold_hook_us) +
+                                           ",\"early_fold_snap_us\":" + std::to_string(out.us.early_fold_snap_us) +
+                                           ",\"early_fold_work_us\":" + std::to_string(out.us.early_fold_work_us) +
+                                           ",\"early_fold_wait_us\":" + std::to_string(out.us.early_fold_wait_us) +
+                                           ",\"early_fold_writers\":" + std::to_string(out.us.early_fold_writers) +
+                                           ",\"early_fold_unknown\":" + std::to_string(out.us.early_fold_unknown) +
+                                           ",\"early_fold_unknown_begin\":" + std::to_string(out.us.early_fold_unknown_begin) +
+                                           ",\"early_fold_pf_skip\":" + std::to_string(out.us.early_fold_pf_skip)) +
                                 // --witness-defer: "wit_defer" 1 when this block's witness is built after the reply; the
                                 // previous block's deferred assembly: "wit_defer_mode" (0 none, 1 built, 3 failed), its us and bytes.
                                 ",\"wit_defer\":" + std::to_string(out.us.wit_defer) +

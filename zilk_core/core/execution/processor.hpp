@@ -54,6 +54,14 @@ struct AccessObserver {
 };
 #endif
 
+#ifdef HOST_EXEC
+//! Told after each state diff the block's execution has applied: the block_access_index of AccessObserver, then the diff.
+struct AppliedObserver {
+    virtual ~AppliedObserver() = default;
+    virtual void on_applied(uint32_t block_access_index, const evmone::state::StateDiff&) noexcept = 0;
+};
+#endif
+
 class ExecutionProcessor {
   public:
     ExecutionProcessor(const ExecutionProcessor&) = delete;
@@ -87,6 +95,9 @@ class ExecutionProcessor {
 
     //! Told of every state diff this block applies, with its block_access_index. Null: nothing is told.
     void set_access_observer(AccessObserver* o) noexcept { observer_ = o; }
+
+    //! Told of every state diff after it is applied. Null: nothing is told.
+    void set_applied_observer(AppliedObserver* o) noexcept { applied_ = o; }
 
     //! Where the block's last two checks (the receipts root and the logs
     //! bloom) are computed when the caller wants them off the executing
@@ -170,6 +181,7 @@ class ExecutionProcessor {
     TxCapture* capture_{nullptr};
     ReuseTable* reuse_{nullptr};
     AccessObserver* observer_{nullptr};
+    AppliedObserver* applied_{nullptr};
     uint32_t access_index_{0};  //!< the EIP-7928 index of the work in progress, for observer_
     DeferredJobs* deferred_{nullptr};
     std::atomic<ValidationResult>* deferred_receipts_{nullptr};

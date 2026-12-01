@@ -23,6 +23,7 @@ using ::zilkworm::ActiveState;
 namespace silkworm {
 class ReuseTable;
 struct AccessObserver;
+struct AppliedObserver;
 class DeferredJobs;
 }  // namespace silkworm
 #endif
@@ -54,6 +55,8 @@ class Blockchain {
     void set_reuse(ReuseTable* t) noexcept { reuse_ = t; }
     //! Told of every state diff the block's execution applies (ExecutionProcessor::set_access_observer).
     void set_access_observer(AccessObserver* o) noexcept { observer_ = o; }
+    //! Told of every state diff after it is applied (ExecutionProcessor::set_applied_observer).
+    void set_applied_observer(AppliedObserver* o) noexcept { applied_ = o; }
     //! Where the block's receipts-root and logs-bloom checks are computed when
     //! they are deferred (ExecutionProcessor::set_deferred): null, the checks
     //! run on the executing thread as they always did. With one set,
@@ -81,6 +84,7 @@ class Blockchain {
 #ifdef HOST_EXEC
     ReuseTable* reuse_{nullptr};
     AccessObserver* observer_{nullptr};
+    AppliedObserver* applied_{nullptr};
     DeferredJobs* deferred_{nullptr};
     //! What the deferred checks found (ExecutionProcessor writes it from its
     //! helper before the caller's wait; read after finish_deferred_checks()

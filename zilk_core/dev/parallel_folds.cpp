@@ -130,6 +130,8 @@ namespace {
         std::unique_ptr<NodeSink> sink;  //!< the fork this fold put into
         unsigned worker{0};
         size_t note_begin{0}, note_end{0};  //!< its range in that worker's NoteLog
+        EarlyFoldSource::Claim early{EarlyFoldSource::kNone};
+        std::unique_ptr<EarlyResult> early_res;  //!< a fold made before the check, taken in finish()
     };
 
     //! What one fold adds to the check's totals.
@@ -142,39 +144,21 @@ namespace {
         uint64_t path_checks{0}, path_walk_bad{0}, path_consumed_drift{0};
     };
 
-    //! One account's storage fold: the update set from the slots the block touched, then
-    //! the trie. This is the body of RootChecker::check()'s loop, host variant, for one
-    //! account -- the same statements, reading `state` (the real DirectState, which a
-    //! worker only reads) for the slots and `trie` for the nodes. The two must be kept in
-    //! step: the serial path stays as it was so that it is the reference, and
-    //! chain_replay_test.cpp folds random blocks both ways and compares everything.
-    bytes32 fold_account(const DirectState& state, const Task& t, mpt::GridMPT<true>& storage_trie,
-                         std::vector<mpt::TrieNodeFlat>& storage_spill, FoldOut& out) {
-        const evmc::address& addr = t.addr;
-        const Account* pa = t.pa;
-        const bool acc_modified = t.acc_modified;
-
-        std::span<const zilkworm::Slot> existing_slots;
-        if (t.has_existing && pa->slot_count > 0) {
-            existing_slots = state.slots_for(*pa).first(pa->slot_count);
-        }
-        const auto* created_slots = state.overflow_slots_for(addr);
-
-        bytes32 storage_root = std::bit_cast<bytes32>(pa->storage_root);
+    //! One account's storage fold, from the slots the block touched: the update set, then the trie. The body of
+    //! RootChecker::check()'s loop (host variant) for one account; `rows` are the slots of db_initial and of the
+    //! written values, `existing_slots` the witness's (null `journaled`: no filter on them).
+    bytes32 fold_rows(const evmc::address& addr, bytes32 storage_root, bool acc_modified,
+                      std::span<const zilkworm::Slot> existing_slots,
+                      const ::silkworm::FlatHashSet<evmc::bytes32>* journaled, std::span<const FoldSlots::Row> rows,
+                      mpt::GridMPT<true>& storage_trie, std::vector<mpt::TrieNodeFlat>& storage_spill, FoldOut& out) {
         // Claims of absence (check()): none under an empty root, where every key is absent.
         const bool claims = !mpt::is_zero_quick(storage_root) && storage_root != kEmptyRoot;
-        const auto* db_init = state.db_initial_slots_for(addr);
-        // An upper bound on the updates below (InlineVec writes past `need` unchecked): a destructed or recreated
-        // account's reads are no longer in overflow_slots_.
-        const std::size_t need = existing_slots.size() + (created_slots != nullptr ? created_slots->size() : 0) +
-                                 (db_init != nullptr ? db_init->size() : 0);
-        zilkworm::InlineVec<mpt::TrieNodeFlat, 32> storage_updates(need, storage_spill);
+        // An upper bound on the updates below (InlineVec writes past `need` unchecked).
+        zilkworm::InlineVec<mpt::TrieNodeFlat, 32> storage_updates(existing_slots.size() + rows.size(), storage_spill);
         for (const auto& slot : existing_slots) {
-            // --root-writes-only: an unchanged slot (its pre-value is what the fold
-            // proves) is the second check's work, like a slot the block never wrote.
-            if (t.journaled != nullptr &&
-                (t.journaled->find(*reinterpret_cast<const evmc::bytes32*>(slot.key)) ==
-                     t.journaled->end() ||
+            // --root-writes-only: an unchanged slot is the second check's work, like a slot the block never wrote.
+            if (journaled != nullptr &&
+                (journaled->find(*reinterpret_cast<const evmc::bytes32*>(slot.key)) == journaled->end() ||
                  zilkworm::eq_hash32(slot.initial, slot.current)))
                 continue;
             const auto& key = *reinterpret_cast<const bytes32*>(slot.key);
@@ -187,36 +171,25 @@ namespace {
                     node.buf + 40, zeroless_view(ByteView{slot.current, 32})));
             }
         }
-        if (db_init != nullptr) {
-            // Every slot the block READ, carrying its pre-block value (check() has the
-            // reasoning; unit 05 §5.3b).
-            for (const auto& [k, init] : *db_init) {
-                // --root-writes-only: a slot that is not in the journal was only read:
-                // its current value is its initial one (nothing wrote it), so its update
-                // is a proof walk, and the check that keeps it runs after the reply.
-                if (t.journaled != nullptr && t.journaled->find(k) == t.journaled->end()) continue;
-                evmc::bytes32 cur0{};
-                if (created_slots != nullptr) {
-                    if (const auto it = created_slots->find(k); it != created_slots->end()) {
-                        cur0 = it->second;
-                    }
-                }
-                if (evmc::is_zero(init) && evmc::is_zero(cur0)) {
+        for (const auto& r : rows) {
+            if (r.in_init) {
+                // A slot the block READ, carrying its pre-block value (check() has the reasoning; unit 05 5.3b).
+                const evmc::bytes32 cur = r.in_cur ? r.cur : evmc::bytes32{};
+                if (evmc::is_zero(r.init) && evmc::is_zero(cur)) {
                     // Read as zero and left so: the claim that the key is absent, walked read-only (check()).
                     if (claims) {
-                        auto& claim = storage_updates.emplace_back(keccak_bytes32(k));
+                        auto& claim = storage_updates.emplace_back(keccak_bytes32(r.key));
                         claim.buf[0] = 0x80;
                         claim.self_initial_len = 1;
                     }
                     continue;
                 }
-                auto& node = storage_updates.emplace_back(keccak_bytes32(k));
-                if (!evmc::is_zero(init)) {
+                auto& node = storage_updates.emplace_back(keccak_bytes32(r.key));
+                if (!evmc::is_zero(r.init)) {
                     node.self_initial_len = static_cast<uint8_t>(rlp::encode_into_small(
-                        node.buf + 0, zeroless_view(ByteView{init.bytes, 32})));
+                        node.buf + 0, zeroless_view(ByteView{r.init.bytes, 32})));
                 }
-                const evmc::bytes32 cur = cur0;
-                if (cur != init) {
+                if (cur != r.init) {
                     if (evmc::is_zero(cur)) {
                         node.buf[40] = 0x80;  // leaf deletion
                         node.current_off = 40;
@@ -227,17 +200,12 @@ namespace {
                             node.buf + 40, zeroless_view(ByteView{cur.bytes, 32})));
                     }
                 }
-            }
-        }
-        if (created_slots != nullptr) {
-            for (const auto& [k, v] : *created_slots) {
-                // Slots written without ever being read: pure insertions.
-                if (db_init != nullptr && db_init->contains(k)) continue;
-                if (evmc::is_zero(v)) continue;
-                auto& node = storage_updates.emplace_back(keccak_bytes32(k));
+            } else if (r.in_cur && !evmc::is_zero(r.cur)) {
+                // Written without ever being read: a pure insertion.
+                auto& node = storage_updates.emplace_back(keccak_bytes32(r.key));
                 node.current_off = 40;
                 node.current_len = static_cast<uint8_t>(rlp::encode_into_small(
-                    node.buf + 40, zeroless_view(ByteView{v.bytes, 32})));
+                    node.buf + 40, zeroless_view(ByteView{r.cur.bytes, 32})));
             }
         }
         // Raw-key order != keccak(key) order; sort required.
@@ -264,17 +232,60 @@ namespace {
         // Before reset(), which reads the root node: see check().
         storage_trie.set_owner(std::bit_cast<bytes32>(keccak_bytes(addr.bytes)));
         storage_trie.reset(storage_root);
-        const bytes32 walked = storage_trie.calc_root_from_updates(
-            {storage_updates.data(), storage_updates.size()});
+        const bytes32 walked = storage_trie.calc_root_from_updates({storage_updates.data(), storage_updates.size()});
         out.failed = storage_trie.failed() || (!acc_modified && walked != storage_root);
-        storage_root = walked;
         out.missing = storage_trie.missing_count();
         out.fault = storage_trie.fault();
         const auto& ps = storage_trie.path_stats();
         out.path_checks = ps.checks;
         out.path_walk_bad = ps.walk_bad + ps.bad_walk + ps.key_len_bad;
         out.path_consumed_drift = ps.consumed_drift;
-        return storage_root;
+        return walked;
+    }
+
+    //! fold_rows for `t` over the real state's slots (which a worker only reads). chain_replay_test.cpp folds random
+    //! blocks through check() and through here and compares everything.
+    bytes32 fold_account(const DirectState& state, const Task& t, mpt::GridMPT<true>& storage_trie,
+                         std::vector<mpt::TrieNodeFlat>& storage_spill, FoldOut& out) {
+        const Account* pa = t.pa;
+        std::span<const zilkworm::Slot> existing_slots;
+        if (t.has_existing && pa->slot_count > 0) {
+            existing_slots = state.slots_for(*pa).first(pa->slot_count);
+        }
+        const auto* created_slots = state.overflow_slots_for(t.addr);
+        const auto* db_init = state.db_initial_slots_for(t.addr);
+        std::vector<FoldSlots::Row> rows;
+        rows.reserve((created_slots != nullptr ? created_slots->size() : 0) + (db_init != nullptr ? db_init->size() : 0));
+        if (db_init != nullptr) {
+            for (const auto& [k, init] : *db_init) {
+                // --root-writes-only: a slot that is not in the journal was only read; the check that keeps it runs
+                // after the reply.
+                if (t.journaled != nullptr && t.journaled->find(k) == t.journaled->end()) continue;
+                FoldSlots::Row r;
+                r.key = k;
+                r.init = init;
+                r.in_init = true;
+                if (created_slots != nullptr) {
+                    if (const auto it = created_slots->find(k); it != created_slots->end()) {
+                        r.cur = it->second;
+                        r.in_cur = true;
+                    }
+                }
+                rows.push_back(r);
+            }
+        }
+        if (created_slots != nullptr) {
+            for (const auto& [k, v] : *created_slots) {
+                if (db_init != nullptr && db_init->contains(k)) continue;
+                FoldSlots::Row r;
+                r.key = k;
+                r.cur = v;
+                r.in_cur = true;
+                rows.push_back(r);
+            }
+        }
+        return fold_rows(t.addr, std::bit_cast<bytes32>(pa->storage_root), t.acc_modified, existing_slots, t.journaled,
+                         rows, storage_trie, storage_spill, out);
     }
 
 }  // namespace
@@ -358,6 +369,88 @@ namespace {
 DeferredFolds::DeferredFolds(std::unique_ptr<Impl> m) : m_{std::move(m)} {}
 DeferredFolds::~DeferredFolds() = default;
 
+bool FoldSlots::capture(const DirectState& state, const evmc::address& addr, FoldSlots& out) {
+    const auto& created_accounts = state.created_accounts();
+    const auto ait = created_accounts.find(addr);
+    if (ait == created_accounts.end()) return false;
+    const Account& pa = ait->second;
+    if (pa.deleted || pa.slot_count > 0 || pa.absent_reads != 0) return false;
+    const auto& journals = state.changed_storage_journal();
+    const auto jit = journals.find(addr);
+    if (jit == journals.end() || jit->second.empty()) return false;
+    const auto* created = state.overflow_slots_for(addr);
+    const auto* db_init = state.db_initial_slots_for(addr);
+    out.addr = addr;
+    out.storage_root = std::bit_cast<bytes32>(pa.storage_root);
+    out.rows.clear();
+    out.rows.reserve(jit->second.size());
+    // A created slot the journal lacks is a DB read kept beside its pre-value (db_initial): the writes-only fold skips it.
+    for (const auto& k : jit->second) {
+        FoldSlots::Row r;
+        r.key = k;
+        if (db_init != nullptr) {
+            if (const auto it = db_init->find(k); it != db_init->end()) {
+                r.in_init = true;
+                r.init = it->second;
+            }
+        }
+        if (created != nullptr) {
+            if (const auto it = created->find(k); it != created->end()) {
+                r.in_cur = true;
+                r.cur = it->second;
+            }
+        }
+        out.rows.push_back(r);
+    }
+    return true;
+}
+
+struct EarlyFoldWorker::Impl {
+    std::unique_ptr<::zilkworm::HostBackend> backend;  // outlives `wk`, which reads through it
+    Worker wk;
+    std::vector<mpt::TrieNodeFlat> spill;
+};
+
+EarlyFoldWorker::EarlyFoldWorker(std::unique_ptr<::zilkworm::HostBackend> backend) : m_{std::make_unique<Impl>()} {
+    m_->backend = std::move(backend);
+    m_->wk.state->attach_host(*m_->backend, m_->wk.notes);
+    m_->wk.notes.set_record(false);
+}
+
+EarlyFoldWorker::~EarlyFoldWorker() = default;
+
+bool EarlyFoldWorker::run(const FoldSlots& in, NodeSink* parent, EarlyResult& out) noexcept {
+    try {
+        const auto t0 = clock::now();
+        Worker& wk = m_->wk;
+        wk.state->reset_for_block();
+        const auto before = wk.state->node_source_stats();
+        out.sink.reset();
+        if (parent != nullptr) out.sink = parent->fork();
+        wk.trie->set_node_sink(out.sink.get());
+        FoldOut fo;
+        out.root = fold_rows(in.addr, in.storage_root, /*acc_modified=*/true, {}, nullptr, in.rows, *wk.trie, m_->spill, fo);
+        const auto& after = wk.state->node_source_stats();
+        const bool clean = !wk.trie->failed() && !fo.failed && fo.missing == 0 && wk.state->missing_node_hashes().empty() &&
+                           !wk.notes.bad() && after.path_hash_bad == before.path_hash_bad &&
+                           after.hash_fallbacks == before.hash_fallbacks && (parent == nullptr || out.sink != nullptr);
+        if (!clean) {
+            out.sink.reset();
+            return false;
+        }
+        if (out.sink) out.sink->seal();
+        out.path_checks = fo.path_checks;
+        out.path_walk_bad = fo.path_walk_bad;
+        out.path_consumed_drift = fo.path_consumed_drift;
+        out.path_hits = after.path_hits - before.path_hits;
+        out.run_us = us_since(t0);
+        return true;
+    } catch (...) {
+        out.sink.reset();
+        return false;
+    }
+}
+
 std::unique_ptr<DeferredFolds> DeferredFolds::make(DirectState& state, NodeSink* sink,
                                                    const ParallelFolds* cfg, bool writes_only) {
     if (cfg == nullptr || cfg->threads == 0 || !cfg->run || !cfg->open_backend ||
@@ -403,17 +496,33 @@ DeferredFolds::Totals DeferredFolds::finish(std::vector<mpt::TrieNodeFlat>& acc_
     tot.stats.tasks = static_cast<uint32_t>(m.tasks.size());
     tot.stats.updates = static_cast<uint32_t>(m.total_need);
 
+    // ---- folds made before the check ---------------------------------------------------
+    const bool use_early = m.cfg.early != nullptr && m.writes_only && !m.cfg.notes;
+    size_t left_tasks = m.tasks.size(), left_need = m.total_need;
+    if (use_early) {
+        for (Task& t : m.tasks) {
+            t.early = m.cfg.early->claim(t.addr);
+            if (t.early != EarlyFoldSource::kNone) {
+                --left_tasks;
+                left_need -= t.need;
+            }
+        }
+    }
+
     // ---- the folds, on the pool ----------------------------------------------------
     const auto t_run = clock::now();
     std::vector<std::unique_ptr<Worker>> workers;
-    if (m.tasks.size() >= 2 && m.total_need >= m.cfg.min_updates) {
+    if (left_tasks >= 2 && left_need >= m.cfg.min_updates) {
         // Largest first: a block's cost is one or two contracts with hundreds of slots and a
         // tail of accounts with one, and the longest fold is what the run waits for.
-        std::vector<uint32_t> order(m.tasks.size());
-        std::iota(order.begin(), order.end(), 0u);
+        std::vector<uint32_t> order;
+        order.reserve(left_tasks);
+        for (uint32_t i = 0; i < m.tasks.size(); ++i) {
+            if (m.tasks[i].early == EarlyFoldSource::kNone) order.push_back(i);
+        }
         std::stable_sort(order.begin(), order.end(),
                          [&](uint32_t a, uint32_t b) { return m.tasks[a].need > m.tasks[b].need; });
-        const unsigned n = static_cast<unsigned>(std::min<size_t>(m.cfg.threads, m.tasks.size()));
+        const unsigned n = static_cast<unsigned>(std::min<size_t>(m.cfg.threads, left_tasks));
         workers.resize(n);
         std::atomic<size_t> next{0};
         m.cfg.run(n, [&](unsigned w) { run_worker(m, workers, w, order, next); });
@@ -421,6 +530,15 @@ DeferredFolds::Totals DeferredFolds::finish(std::vector<mpt::TrieNodeFlat>& acc_
             if (wk && wk->claimed > 0) ++tot.stats.workers;
         }
         tot.stats.run_us = us_since(t_run);
+    }
+    if (use_early) {
+        const auto t_wait = clock::now();
+        for (Task& t : m.tasks) {
+            if (t.early == EarlyFoldSource::kNone) continue;
+            t.early_res = m.cfg.early->take(t.addr);
+            if (!t.early_res) t.res = Task::Res::kRedo;
+        }
+        tot.stats.early_wait_us = us_since(t_wait);
     }
 
     // ---- in the order the walk met the accounts -------------------------------------
@@ -435,7 +553,17 @@ DeferredFolds::Totals DeferredFolds::finish(std::vector<mpt::TrieNodeFlat>& acc_
             t.sink.reset();
             t.res = Task::Res::kRedo;
         }
-        if (t.res == Task::Res::kClean) {
+        if (t.early_res) {
+            // Made before the check, from the account's final slots.
+            if (m.sink != nullptr && t.early_res->sink) m.sink->join(*t.early_res->sink);
+            t.early_res->sink.reset();
+            tot.path_checks += t.early_res->path_checks;
+            tot.path_walk_bad += t.early_res->path_walk_bad;
+            tot.path_consumed_drift += t.early_res->path_consumed_drift;
+            tot.stats.path_hits += t.early_res->path_hits;
+            ++tot.stats.early;
+            root = t.early_res->root;
+        } else if (t.res == Task::Res::kClean) {
             // What the fold did to the sink and the recorder, as if it had done it here.
             if (m.sink != nullptr && t.sink) m.sink->join(*t.sink);
             t.sink.reset();

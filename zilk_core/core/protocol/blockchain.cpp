@@ -41,6 +41,7 @@ ValidationResult Blockchain::execute_block(const Block& block, bool check_state_
 #ifdef HOST_EXEC
     processor.set_reuse(reuse_);
     processor.set_access_observer(observer_);
+    processor.set_applied_observer(applied_);
     processor.set_deferred(deferred_, &deferred_err_);
 #endif
 

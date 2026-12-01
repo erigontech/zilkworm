@@ -253,7 +253,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     std::optional<std::pair<evmc::bytes32, ByteView>>
     get_node_at(const evmc::bytes32& owner, std::span<const uint8_t> path) const noexcept override {
         if (node_cache_ != nullptr) {
-            if (auto hit = node_cache_->get(owner, path)) {
+            if (auto hit = cache_locked_ ? node_cache_->get_locked(owner, path) : node_cache_->get(owner, path)) {
                 ++cache_hits_;
                 return hit;
             }
@@ -271,7 +271,11 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     }
 
     //! Per-block cache of trie nodes the prefetch read, served before mdbx.
-    void set_node_cache(const prefetch::NodeCache* c) noexcept { node_cache_ = c; }
+    //! `locked`: the cache is still being filled by other threads (its reads take the shard's lock).
+    void set_node_cache(const prefetch::NodeCache* c, bool locked = false) noexcept {
+        node_cache_ = c;
+        cache_locked_ = locked;
+    }
     size_t node_cache_hits() const noexcept { return cache_hits_; }
     size_t node_cache_misses() const noexcept { return cache_misses_; }
 
@@ -428,6 +432,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     const HostDb::Txn& txn_;
     bool verify_trie_{false};
     const prefetch::NodeCache* node_cache_{nullptr};
+    bool cache_locked_{false};
     mutable size_t cache_hits_{0}, cache_misses_{0};
     FlatCache::Reader flat_;
     mutable std::vector<std::shared_ptr<const Bytes>> held_codes_;
