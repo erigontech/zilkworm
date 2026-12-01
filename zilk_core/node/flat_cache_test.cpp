@@ -3920,6 +3920,184 @@ TEST_CASE("BlockPipeline: the account fold across a fall-back, an invalid block 
     }
 }
 
+// --early-storage-fold: a block's storage folds start under the serial pass, from the captures' write sets. Every block ends as it
+// does with the flag off: root, header, witness, state, access list. With `first_write` the plan takes each account's first
+// write for its last, so every later write is one it did not foresee: the fold already started is void, and the check folds the
+// account itself.
+TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they do with the flag off",
+          "[node][flatcache][pipeline][early-fold]") {
+    const bool first_write = GENERATE(false, true);
+    const uint8_t defer_mode = GENERATE(uint8_t{1}, uint8_t{2});
+    CAPTURE(first_write, defer_mode);
+    const FoldThreads fold_threads{4};
+    // The contract of spec_chains_test: storage[calldata] = 1. What a create and a first set of a fresh slot cost (Shanghai).
+    const Bytes kRuntime{0x5f, 0x35, 0x80, 0x54, 0x50, 0x60, 0x01, 0x90, 0x55, 0x00};
+    Bytes kInit{0x60, 0x0a, 0x60, 0x0a, 0x5f, 0x39, 0x60, 0x0a, 0x5f, 0xf3};
+    kInit += kRuntime;
+    constexpr uint64_t kCreateGas = 55'332;
+    constexpr uint64_t kSetGas = 43'256;
+    constexpr uint64_t kTransferGas = 21'000;
+    const Signer creators[]{Signer{21}, Signer{22}, Signer{23}};
+    const Signer callers[]{Signer{31}, Signer{32}, Signer{33}, Signer{34}};
+    evmc::address contracts[3];
+    for (size_t i = 0; i < 3; ++i) contracts[i] = silkworm::create_address(creators[i].address, 0);
+
+    struct Pair {
+        TxRig off, on;
+        explicit Pair(uint8_t defer_mode, bool first_write)
+            : off{"early_off", kAmple, false, true, true, 0, false, 2, 0, true, 2, defer_mode, /*root_writes_only=*/true,
+                  true},
+              on{"early_on", kAmple, false, true, true, 0, false, 2, 0, true, 2, defer_mode, /*root_writes_only=*/true,
+                 true, [](BlockPipeline::Config& pc) { pc.early_storage_fold = true; }} {
+            on.hooks.early_fold_first_write = first_write;
+            on.hooks.early_fold_settle = true;  // the check finds every fold done, so that what it took is what was made
+        }
+    } rig{defer_mode, first_write};
+
+    auto tx_base = [](uint64_t nonce, uint64_t gas) {
+        silkworm::Transaction tx;
+        tx.type = silkworm::TransactionType::kDynamicFee;
+        tx.chain_id = intx::uint256{1337};
+        tx.nonce = nonce;
+        tx.max_priority_fee_per_gas = 1'000'000'000;
+        tx.max_fee_per_gas = 50'000'000'000ull;
+        tx.gas_limit = gas;
+        return tx;
+    };
+    auto create_tx = [&](const Signer& from, uint64_t nonce) {
+        auto tx = tx_base(nonce, 100'000);
+        tx.set_data(kInit);
+        from.sign(tx);
+        return tx;
+    };
+    uint64_t caller_nonce[4]{};
+    // A fresh slot of contract `c`, so that every set costs the same.
+    auto call_tx = [&](size_t who, size_t c, uint8_t slot) {
+        auto tx = tx_base(caller_nonce[who]++, 60'000);
+        tx.to = contracts[c];
+        Bytes d(32, 0);
+        d[31] = slot;
+        tx.set_data(std::move(d));
+        callers[who].sign(tx);
+        return tx;
+    };
+    auto block_using = [&](const silkworm::BlockHeader& parent, std::vector<silkworm::Withdrawal> w,
+                           std::vector<silkworm::Transaction> txs, const std::vector<uint64_t>& used,
+                           const evmc::bytes32& state_root) {
+        silkworm::Block b = make_tx_block(parent, std::move(w), std::move(txs), state_root);
+        std::vector<silkworm::Receipt> receipts;
+        uint64_t cumulative = 0;
+        for (size_t i = 0; i < b.transactions.size(); ++i) {
+            cumulative += used[i];
+            silkworm::Receipt r;
+            r.type = b.transactions[i].type;
+            r.success = true;
+            r.cumulative_gas_used = cumulative;
+            receipts.push_back(r);
+        }
+        b.header.gas_used = cumulative;
+        static constexpr auto kEncoder = [](Bytes& to, const silkworm::Receipt& r) { silkworm::rlp::encode(to, r); };
+        b.header.receipts_root = receipts.empty() ? silkworm::kEmptyRoot : silkworm::trie::root_hash(receipts, kEncoder);
+        return b;
+    };
+
+    std::vector<evmc::address> universe{contracts[0], contracts[1], contracts[2], addr(7)};
+    for (const auto& s : creators) universe.push_back(s.address);
+    for (const auto& s : callers) universe.push_back(s.address);
+    uint64_t number = 1;
+    BlockPipeline::Outcome last_on;
+    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
+                   const std::vector<uint64_t>& used) {
+        const auto parent = rig.off.header(number);
+        REQUIRE(parent == rig.on.header(number));
+        const auto probe = rig.off.pipe->execute(block_using(parent, w, txs, used, evmc::bytes32{}));
+        INFO("probe: " << probe.validation_error);
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        // A block that names another root: INVALID on the early pipeline too, whatever its folds did (the re-run without
+        // reuse starts no folds, and the ones the first run started are void).
+        const auto bad = rig.on.pipe->execute(block_using(parent, w, txs, used, evmc::bytes32{}));
+        REQUIRE(bad.status == BlockPipeline::Outcome::Status::kInvalid);
+        CHECK(bad.validation_error == "state root mismatch");
+        const auto a = rig.off.pipe->execute(block_using(parent, w, txs, used, probe.state_root));
+        REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
+        const auto b = rig.on.pipe->execute(block_using(parent, w, txs, used, probe.state_root));
+        INFO("block " << number + 1 << ": " << b.validation_error);
+        REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(rig.on.pipe->sync());
+        ++number;
+        CHECK(b.state_root == a.state_root);
+        CHECK(rig.on.header(number) == rig.off.header(number));
+        CHECK(rig.on.witness(number) == rig.off.witness(number));
+        CHECK_FALSE(rig.on.witness(number).empty());
+        CHECK(b.witness_bytes == a.witness_bytes);
+        CHECK(rig.on.state(universe) == rig.off.state(universe));
+        {
+            auto rt = rig.on.db->begin_read();
+            auto rt2 = rig.off.db->begin_read();
+            REQUIRE(rt.has_value());
+            REQUIRE(rt2.has_value());
+            const auto bal_on = rig.on.db->get_bal(*rt, number);
+            const auto bal_off = rig.off.db->get_bal(*rt2, number);
+            REQUIRE(bal_on.has_value());
+            REQUIRE(bal_off.has_value());
+            CHECK(*bal_on == *bal_off);
+        }
+        // Off, the flag leaves no trace; on, the block ran with it and every fold it started is accounted for.
+        CHECK(a.us.early_fold_mode == 0);
+        CHECK(a.us.early_fold_started == 0);
+        CHECK(b.us.early_fold_mode == (txs.empty() ? b.us.early_fold_mode : 1u));  // 2: nothing was speculated
+        CHECK(b.us.early_fold_mode != 0);
+        CHECK(b.us.early_fold_used + b.us.early_fold_redone == b.us.early_fold_started);
+        CHECK(b.us.early_fold_late <= b.us.early_fold_redone);
+        last_on = b;
+    };
+
+    // The senders and the creators are paid; three contracts are made.
+    std::vector<silkworm::Withdrawal> fund;
+    uint64_t wi = 0;
+    for (const auto& s : creators) fund.push_back({wi++, 1, s.address, 100'000'000});
+    for (const auto& s : callers) fund.push_back({wi++, 1, s.address, 100'000'000});
+    run(fund, {}, {});
+    run({}, {create_tx(creators[0], 0), create_tx(creators[1], 0), create_tx(creators[2], 0)},
+        {kCreateGas, kCreateGas, kCreateGas});
+    CHECK(last_on.us.early_fold_started == 0);  // creations: the accounts are given code, and no early fold
+
+    // Block 4: contract 0 is written by transactions 0, 2 and 6, contract 1 by 1, 4 and 7, contract 2 by 3 and 5.
+    run({},
+        {call_tx(0, 0, 1), call_tx(1, 1, 1), call_tx(2, 0, 2), call_tx(3, 2, 1), call_tx(0, 1, 2), call_tx(1, 2, 2),
+         call_tx(2, 0, 3), call_tx(3, 1, 3)},
+        std::vector<uint64_t>(8, kSetGas));
+    if (first_write) {
+        // Each account's fold starts at its first write; its next write voids it.
+        CHECK(last_on.us.early_fold_started == 3);
+        CHECK(last_on.us.early_fold_late == 3);
+        CHECK(last_on.us.early_fold_used == 0);
+        CHECK(last_on.us.early_fold_redone == 3);
+    } else {
+        // Each starts at its last write, and the check takes all three.
+        CHECK(last_on.us.early_fold_started == 3);
+        CHECK(last_on.us.early_fold_late == 0);
+        CHECK(last_on.us.early_fold_used == 3);
+        CHECK(last_on.us.early_fold_redone == 0);
+        CHECK(last_on.us.early_fold_work_us > 0);
+    }
+
+    // More blocks on tries that hold storage now: transfers among the calls, an account written once, one written twice.
+    run({},
+        {call_tx(0, 0, 4), call_tx(1, 1, 4), call_tx(2, 0, 5), call_tx(3, 2, 3), call_tx(0, 1, 5), call_tx(1, 2, 4)},
+        std::vector<uint64_t>(6, kSetGas));
+    CHECK(last_on.us.early_fold_started == 3);
+    CHECK(last_on.us.early_fold_used + last_on.us.early_fold_redone == 3);
+    {
+        auto tr = tx_base(caller_nonce[2]++, 21'000);
+        tr.to = addr(900);
+        tr.value = 7;
+        callers[2].sign(tr);
+        run({}, {call_tx(3, 0, 6), std::move(tr), call_tx(0, 2, 5)}, {kSetGas, kTransferGas, kSetGas});
+        CHECK(last_on.us.early_fold_started == 2);
+    }
+}
+
 TEST_CASE("The VALID line carries the account fold's and the deferred witness's figures after the witness's, us and majflt still last",
           "[node][flatcache][pipeline][engine][account-fold]") {
     const FoldThreads fold_threads{4};

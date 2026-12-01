@@ -125,6 +125,8 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
     void begin();
     //! No more folds: the threads leave. Idempotent. The meters are final after it.
     void end() noexcept;
+    //! Tests: waits until every fold started has run (or been taken back).
+    void settle() noexcept;
     const EarlyFoldMeters& meters() const noexcept { return meters_; }
 
     void on_applied(uint32_t block_access_index, const evmone::state::StateDiff& diff) noexcept override;

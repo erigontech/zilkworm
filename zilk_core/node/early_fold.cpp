@@ -163,6 +163,12 @@ void EarlyFolds::end() noexcept {
     meters_.snap_us = us32(snap_ns_);
 }
 
+void EarlyFolds::settle() noexcept {
+    for (auto& [addr, a] : accts_) {
+        if (a.task != nullptr && a.task->state.load(std::memory_order_acquire) != EarlyFoldSet::kStolen) set_->wait_done(*a.task);
+    }
+}
+
 EarlyFolds::Acct& EarlyFolds::acct(const evmc::address& a) {
     auto [it, fresh] = accts_.try_emplace(a);
     if (fresh) it->second.addr = a;
@@ -305,7 +311,7 @@ void EarlyFolds::on_applied(uint32_t idx, const evmone::state::StateDiff& diff) 
     hook_ns_ += ns_since(t0);
 }
 
-EarlyFoldSource::Claim EarlyFolds::claim(const evmc::address& addr) noexcept {
+EarlyFolds::Claim EarlyFolds::claim(const evmc::address& addr) noexcept {
     const auto it = accts_.find(addr);
     if (it == accts_.end() || it->second.task == nullptr || it->second.dirty) return kNone;
     Acct& a = it->second;

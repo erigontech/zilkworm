@@ -19,6 +19,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -1512,6 +1513,40 @@ struct PfRun {
     std::vector<std::string> leaves_before, leaves_after;
 };
 
+//! The early folds of --early-storage-fold made from the state as it stands (the block's last): one thread, one snapshot, a
+//! fold of every account with written slots that FoldSlots can copy. The check takes them as it takes the node's.
+struct PfEarly final : silkworm::cmd::state_transition::EarlyFoldSource {
+    std::map<evmc::address, std::unique_ptr<silkworm::cmd::state_transition::EarlyResult>, PfAddrLess> done;
+    uint32_t made{0};
+    Claim claim(const evmc::address& a) noexcept override { return done.count(a) != 0 ? kReady : kNone; }
+    std::unique_ptr<silkworm::cmd::state_transition::EarlyResult> take(const evmc::address& a) noexcept override {
+        const auto it = done.find(a);
+        if (it == done.end()) return nullptr;
+        auto r = std::move(it->second);
+        done.erase(it);
+        return r;
+    }
+    void make(const DirectState& s, const HostDb& db, ::zilkworm::NodeSink* sink) {
+        std::thread th([&] {
+            std::atomic<size_t> hits{0}, misses{0};
+            const prefetch::NodeCache empty;
+            auto be = PoolFoldBackend::open(db, empty, hits, misses);
+            if (!be) return;
+            silkworm::cmd::state_transition::EarlyFoldWorker w{std::move(be)};
+            for (const auto& [a, keys] : s.changed_storage_journal()) {
+                (void)keys;
+                silkworm::cmd::state_transition::FoldSlots slots;
+                if (!silkworm::cmd::state_transition::FoldSlots::capture(s, a, slots)) continue;
+                auto r = std::make_unique<silkworm::cmd::state_transition::EarlyResult>();
+                if (!w.run(slots, sink, *r)) continue;
+                done.emplace(a, std::move(r));
+                ++made;
+            }
+        });
+        th.join();
+    }
+};
+
 //! Folds `ops` on the database as `parent` left it, serially or with `pf`, through
 //! everything the pipeline does after the check: the write set, the undo record, and the
 //! witness the recorder yields. The read transaction is gone when it returns, so another
@@ -1527,7 +1562,8 @@ struct PfRun {
 //! known yet: the check says what it found.
 void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const std::vector<PfOp>& ops,
                   const ParallelFolds* pf, const prefetch::NodeCache* cache, PfRun& r,
-                  const evmc::bytes32* known_root = nullptr, bool writes_only = false, bool last_check = true) {
+                  const evmc::bytes32* known_root = nullptr, bool writes_only = false, bool last_check = true,
+                  bool early = false) {
     r.blob = DirectState::build_blob_from_accounts({}, {}, {});
     r.s = std::make_unique<DirectState>(std::span<uint8_t>{r.blob.data(), r.blob.size()});
     REQUIRE(r.s->sanitize());
@@ -1568,6 +1604,12 @@ void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const
         if (pf != nullptr) {
             none = *pf;
             none.notes = false;
+        }
+        PfEarly early_folds;
+        if (early && pf != nullptr) {
+            early_folds.make(*r.s, db, &r.sink);
+            REQUIRE(early_folds.made > 0);
+            none.early = &early_folds;
         }
         if (pf != nullptr) rc.set_parallel_folds(&none);
         rc.set_writes_only(true);
@@ -2182,6 +2224,10 @@ TEST_CASE("parallel storage folds change nothing: random blocks", "[node][chain]
 // shapes that stress the split: reads that change nothing, a destructed account, slots
 // written blind and to zero.
 TEST_CASE("root writes-only changes nothing: random blocks", "[node][chain][root-writes-only]") {
+    // `early`: the folds are made before the check (--early-storage-fold, from FoldSlots) and the check takes them.
+    const bool early = GENERATE(false, true);
+    CAPTURE(early);
+    uint32_t early_taken = 0;
     PfCfg c;
     c.seed = 1;
     c.shape.write = 30;
@@ -2214,7 +2260,14 @@ TEST_CASE("root writes-only changes nothing: random blocks", "[node][chain][root
         pf_warm_written(*db, model, ops, rng, cache);
         std::atomic<size_t> hits{0}, misses{0};
         auto pf = make_parallel_folds(pool, *db, cache, rwo.rec, 4, hits, misses);
-        pf_run_block(*db, parent, n, ops, &pf, &cache, rwo, nullptr, /*writes_only=*/true);
+        pf_run_block(*db, parent, n, ops, &pf, &cache, rwo, nullptr, /*writes_only=*/true, /*last_check=*/true, early);
+        {
+            const auto& f = rwo.pre_res.folds;
+            CHECK(f.parallel + f.inlined + f.redo + f.early == f.tasks);
+            CHECK(f.redo == 0);
+            if (!early) CHECK(f.early == 0);
+            early_taken += f.early;
+        }
         INFO("ser root " << silkworm::to_hex(ser.res.computed_root) << " rwo pre "
                          << silkworm::to_hex(rwo.pre_res.computed_root) << " rwo late "
                          << silkworm::to_hex(rwo.res.computed_root) << " ser missing "
@@ -2372,6 +2425,7 @@ TEST_CASE("root writes-only changes nothing: random blocks", "[node][chain][root
         REQUIRE(w->commit().has_value());
         parent = header_at(n, ser.res.computed_root);
     }
+    if (early) CHECK(early_taken > 0);  // the check took folds it did not make: the comparisons above covered them
 }
 
 // The same comparison over many more chains: different seeds, worker counts, cache coverage, shapes

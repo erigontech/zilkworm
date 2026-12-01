@@ -94,6 +94,8 @@ class BlockPipeline {
         bool early_fold_first_write{false};
         //! A fold thread waits this long before each early fold, so the check finds folds still running.
         uint32_t early_fold_delay_us{0};
+        //! The serial pass waits for every early fold it started before the block goes on, so that the check finds them done.
+        bool early_fold_settle{false};
     };
 
     struct Config {

@@ -1299,6 +1299,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         }
         const auto err = chain.insert_block(block, /*check_state_root=*/false);
         chain.set_applied_observer(nullptr);
+        if (early && cfg_.test_hooks != nullptr && cfg_.test_hooks->early_fold_settle) early->settle();
         // The serial pass is over: what the re-speculation has not run is of no use, and its threads must be gone before
         // anything they read (the table, the block, which a re-run moves) is touched again.
         sp.stop_respec();
