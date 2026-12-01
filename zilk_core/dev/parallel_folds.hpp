@@ -94,7 +94,7 @@ struct FoldStats {
     uint32_t updates{0};   //!< slot updates in them, the cost the threshold is set against
     uint32_t workers{0};   //!< workers that took part
     uint64_t path_hits{0};  //!< nodes the used workers read by position: DirectState's own counter never sees them
-    uint32_t run_us{0};    //!< the workers' wall time, or the folds' when they ran here
+    uint32_t run_us{0};    //!< the workers' wall time; 0 for folds that ran here (they are in merge_us)
     uint32_t merge_us{0};  //!< the merge, including any fold that ran here
     //! The account trie's fold (run_account_fold). `acct_parts` is the number of subtries of the root folded by
     //! workers, 0 when the fold ran on the calling thread, and then `acct_why` says why (AccountFoldWhy). The
