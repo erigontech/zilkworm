@@ -76,12 +76,8 @@ class NodeCache {
         uint8_t kb[kMemKeyMax];
         const size_t klen = encode_mem_key(owner, path, kb);
         const std::string_view key{reinterpret_cast<const char*>(kb), klen};
-        const auto& sh = shards_[shard_of(key)];
-        // Read side runs after all inserts (the fold starts once the warming
-        // threads are joined), so no lock is taken here.
-        auto it = sh.map.find(key);
-        if (it == sh.map.end()) return std::nullopt;
-        return std::make_pair(it->second.first, ByteView{it->second.second});
+        // Read side runs after all inserts (the fold joins the warming threads): no lock.
+        return find(shards_[shard_of(key)], key);
     }
     //! get() for a reader that runs beside the inserts (nodes are never erased or replaced: the view stays valid).
     std::optional<std::pair<evmc::bytes32, ByteView>> get_locked(const evmc::bytes32& owner,
@@ -91,9 +87,7 @@ class NodeCache {
         const std::string_view key{reinterpret_cast<const char*>(kb), klen};
         const auto& sh = shards_[shard_of(key)];
         std::lock_guard lk{sh.mu};
-        auto it = sh.map.find(key);
-        if (it == sh.map.end()) return std::nullopt;
-        return std::make_pair(it->second.first, ByteView{it->second.second});
+        return find(sh, key);
     }
     size_t size() const noexcept {
         size_t n = 0;
@@ -102,6 +96,12 @@ class NodeCache {
     }
 
   private:
+    //! The pair under `sh`, absent as nullopt; the caller decides whether the shard's lock is held.
+    static std::optional<std::pair<evmc::bytes32, ByteView>> find(const Shard& sh, const std::string_view key) noexcept {
+        const auto it = sh.map.find(key);
+        if (it == sh.map.end()) return std::nullopt;
+        return std::make_pair(it->second.first, ByteView{it->second.second});
+    }
     struct SvHash {
         using is_transparent = void;
         size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
