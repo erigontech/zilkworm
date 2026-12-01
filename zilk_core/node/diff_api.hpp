@@ -1,27 +1,15 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Serves state diffs to other nodes over JSON-RPC.
+// Serves state diffs to other nodes over JSON-RPC: a receiver takes base-<N> once, out of band, then asks a running node
+// for the diff from N to the head (format: state_diff.hpp).
 //
-// A base snapshot is stale the moment it is written, and re-exporting one is
-// half an hour and 219 GB on mainnet. This is the other half of the answer: a
-// receiver takes base-<N> once, out of band, then asks a running node for the
-// diff from N to wherever the chain is now. See state_diff.hpp for the format.
+// Paged: `prepare` materialises the diff once and reports its section sizes; `chunk` reads byte ranges out of it. A prepared
+// diff stays pinned on disk until released or evicted.
 //
-// Transfer is paged rather than one response, because a diff over a few
-// thousand mainnet blocks is far larger than anything worth holding in a single
-// std::string on either side. `prepare` materialises the diff once and reports
-// its section sizes; `chunk` reads byte ranges out of it. A prepared diff is
-// pinned on disk until it is released or evicted, so the bytes a caller pages
-// through cannot shift underneath it.
-//
-// Beside the JSON-RPC body the same port answers GET routes: /witness/<n>, and
-// the checkpoint and diff API of design-state-checkpoint-format.md §4
-// (/checkpoint, /checkpoint/accounts, /checkpoint/storage, /checkpoint/code,
-// /checkpoint/preimages, /diff, /diff/block/<n>). Ranges are served from one
-// read transaction pinned at a block, so a client pulling thousands of ranges
-// sees one state; see DiffApi::with_pin for how the pin is held and why it
-// expires.
+// The same port answers GET routes: /witness/<n>, and the checkpoint and diff API of
+// design-state-checkpoint-format.md §4 (/checkpoint[/accounts|/storage|/code|/preimages], /diff, /diff/block/<n>).
+// Ranges come from one read transaction pinned at a block (DiffApi::with_pin), so a client sees one state.
 
 #pragma once
 

@@ -310,31 +310,13 @@ class HostDb {
     //! -- that no healthy filesystem reaches. Production never calls it.
     void set_test_fail_syncs(uint32_t n) noexcept { test_sync_fails_ = n; }
 
-    //! A read-through overlay over this database: the rows of the blocks a
-    //! batched catch-up has executed but not committed (catchup_batch.hpp).
-    //!
-    //! The overlay is OPT-IN, per transaction: set_overlay() arms it and
-    //! begin_read_overlay() captures it into the transaction, whose reads then
-    //! ask it first and fall through to mdbx only for a key no pending block
-    //! wrote. Only the block pipeline's own readers arm it (see
-    //! begin_read_overlay). Everything else -- a write transaction, the diff
-    //! saver and the diff API, unwind/apply, the RPC readers -- sees mdbx
-    //! alone, which is the committed store and never stale. The overlay
-    //! answers only what those blocks wrote -- the database is never stale
-    //! underneath it, so a read past it is as good as it ever was. A read's
-    //! answer is the state as of the last block appended, which is exactly the
-    //! state a block in the batch executes on.
-    //!
-    //! Implementation shape: one atomic pointer, stored once at batch start
-    //! and cleared when the pipeline stops; a transaction captures it at
-    //! begin, and a read consults the transaction's member -- a null check,
-    //! no lock. The overlay's maps are mutated only between blocks (the
-    //! engine thread, which holds the engine's mutex across a block) and read
-    //! by many threads under per-shard locks; the database itself does not
-    //! move while it is set, because the only writer is the batch's own
-    //! flush. Write transactions never see it: they must read the rows they
-    //! themselves are accumulating, and the flush's blocks land in order
-    //! inside them.
+    //! A read-through overlay: the rows of the blocks a batched catch-up has executed but not committed
+    //! (catchup_batch.hpp; docs/host-exec/catchup-batch.md).
+    //! - Opt-in per transaction: set_overlay() arms it, begin_read_overlay() captures it, and only the block
+    //!   pipeline's readers do; write transactions, diff, unwind/apply and RPC readers see mdbx alone.
+    //! - A read tries the overlay, then mdbx: the state as of the last appended block.
+    //! - One atomic pointer (set at batch start, cleared at stop), captured at begin: a null check, no lock. The maps
+    //!   change only between blocks and are read under per-shard locks; mdbx moves only by the batch's own flush.
     class Overlay {
       public:
         virtual ~Overlay() = default;

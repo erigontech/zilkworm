@@ -1,15 +1,10 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// The .z6s container: one self-describing file of checksummed sections.
-// See docs/host-exec/design-state-checkpoint-format.md and impl/09 §9.1.
-//
-// A checkpoint ("Z6SN") and a diff ("Z6SD") are the same container with
-// different section kinds. The header names the chain, the block (and for a
-// diff the block the change starts after), the block hash and the state root
-// the sections are claimed against; every section carries its byte length,
-// its record count and its SHA-256, so a truncated or altered file is caught
-// section by section before anything is imported.
+// The .z6s container: one file of checksummed sections (docs/host-exec/design-state-checkpoint-format.md).
+// A checkpoint ("Z6SN") and a diff ("Z6SD") share it, with different section kinds. The header names the chain, the block
+// (a diff: also the block it starts after), its hash and state root; every section carries its byte length, record count
+// and SHA-256, so a truncated or altered file is caught section by section before import.
 //
 // Layout (all integers little-endian):
 //
@@ -28,9 +23,8 @@
 //   +1084  (padding to 8)
 //   +1088  section bodies, each starting 8-byte aligned, then the metadata
 //
-// The writer streams: a section is opened, records are appended (hashed as
-// they go, so a 100 GB section is never held), and closed; the table and the
-// header are patched at the end. The reader maps the file and hands out views.
+// The writer streams (a section is opened, records appended and hashed as they go, then closed; the table and header are
+// patched at the end); the reader maps the file and hands out views.
 
 #pragma once
 
