@@ -88,7 +88,7 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
 }
 
 Result<void> BlockPipeline::commit_or_append(const BlockWriteSet& ws, uint64_t number, BlockPlan::Commit kind) {
-    if (commit_fault_for_test.exchange(false)) return std::unexpected(Error::kDbIo);
+    if (take_commit_fault()) return std::unexpected(Error::kDbIo);
     if (kind == BlockPlan::Commit::per_block) return commit_now(ws, number);
     assert(kind == BlockPlan::Commit::overlay_only && batch_.never_commit());
     try {
