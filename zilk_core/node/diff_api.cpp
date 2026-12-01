@@ -463,6 +463,14 @@ bool DiffApi::on_canonical_chain(uint64_t n, const WitnessBlock& block) const {
         return false;
     }
     const Meta meta = db_.get_meta(*txn);
+    if (n > meta.head && db_.never_commit()) {
+        // No-commit: the head is frozen; blocks above it are the overlay's hash index.
+        txn->abort();  // one read transaction per thread
+        auto ov = db_.begin_read_overlay();
+        if (!ov) return false;
+        const auto num = db_.block_number_by_hash(*ov, block.hash);
+        return num && *num == n;
+    }
     if (n > meta.head) return n == meta.head + 1 && block.parent_hash == meta.head_hash;
     // No canonical row (older than the retention window) is not a contradiction.
     const auto canonical = db_.get_canonical(*txn, n);

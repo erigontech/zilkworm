@@ -1233,6 +1233,43 @@ TEST_CASE("z6m_getWitness names the block the witness is for", "[node][witness][
     CHECK(call(*s.api, get_witness(9))["result"].is_null());
 }
 
+//! An overlay that knows only a hash index, as the no-commit overlay does for the blocks it executed.
+struct HashIndexOverlay final : HostDb::Overlay {
+    std::map<evmc::bytes32, uint64_t> index;
+    Hit account(const evmc::address&, AccountRow&) const noexcept override { return Hit::kNone; }
+    Hit storage(const evmc::address&, const evmc::bytes32&, evmc::bytes32&) const noexcept override { return Hit::kNone; }
+    std::shared_ptr<const Bytes> code(const evmc::bytes32&) const noexcept override { return nullptr; }
+    std::shared_ptr<const Bytes> node(const evmc::bytes32&) const noexcept override { return nullptr; }
+    NodeAt node_at(const evmc::bytes32&, std::span<const uint8_t>) const noexcept override { return {}; }
+    std::shared_ptr<const Bytes> body(const evmc::bytes32&) const noexcept override { return nullptr; }
+    std::optional<uint64_t> number_by_hash(const evmc::bytes32& h) const noexcept override {
+        const auto it = index.find(h);
+        if (it == index.end()) return std::nullopt;
+        return it->second;
+    }
+};
+
+TEST_CASE("no-commit mode serves the witnesses of blocks the overlay holds above the frozen database head",
+          "[node][witness][diff][nocommit]") {
+    Served s;  // head 10, never moves
+    HashIndexOverlay ov;
+    ov.index[s.w11.hash] = 11;
+    ov.index[s.w12.hash] = 12;
+    s.held[12] = s.w12.mfbd;
+    CHECK_FALSE(s.api->get("/witness/12").has_value());  // committing node: only head+1
+    s.db.db->set_never_commit(true);
+    s.db.db->set_overlay(&ov);
+    CHECK(call(*s.api, get_witness(12))["result"].is_object());
+    CHECK(s.api->get("/witness/12").has_value());
+    s.held.clear();
+    s.held[12] = s.w11.mfbd;  // not the block that was asked for
+    CHECK_FALSE(s.api->get("/witness/12").has_value());
+    s.held[12] = s.w12.mfbd;
+    ov.index.erase(s.w12.hash);  // a block the overlay does not hold
+    CHECK_FALSE(s.api->get("/witness/12").has_value());
+    s.db.db->set_overlay(nullptr);
+}
+
 TEST_CASE("the diff port refuses a witness for a block the database does not hold canonical",
           "[node][witness][diff][reorg]") {
     Served s;  // canonical 8..10, head 10
