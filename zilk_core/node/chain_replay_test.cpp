@@ -2266,6 +2266,7 @@ TEST_CASE("root writes-only changes nothing: random blocks", "[node][chain][root
             CHECK(f.parallel + f.inlined + f.redo + f.early == f.tasks);
             CHECK(f.redo == 0);
             if (!early) CHECK(f.early == 0);
+            else CHECK(f.early == f.tasks);  // every deferred account has a copy to fold from
             early_taken += f.early;
         }
         INFO("ser root " << silkworm::to_hex(ser.res.computed_root) << " rwo pre "

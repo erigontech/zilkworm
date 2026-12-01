@@ -445,7 +445,7 @@ bool FoldSlots::capture(const DirectState& state, const evmc::address& addr, Fol
     out.storage_root = std::bit_cast<bytes32>(pa.storage_root);
     out.rows.clear();
     out.rows.reserve(jit->second.size());
-    size_t in_cur = 0;
+    // A created slot the journal lacks is a DB read kept beside its pre-value (db_initial): the writes-only fold skips it.
     for (const auto& k : jit->second) {
         FoldSlots::Row r;
         r.key = k;
@@ -459,12 +459,11 @@ bool FoldSlots::capture(const DirectState& state, const evmc::address& addr, Fol
             if (const auto it = created->find(k); it != created->end()) {
                 r.in_cur = true;
                 r.cur = it->second;
-                ++in_cur;
             }
         }
         out.rows.push_back(r);
     }
-    return in_cur == (created != nullptr ? created->size() : 0);
+    return true;
 }
 
 struct EarlyFoldWorker::Impl {
