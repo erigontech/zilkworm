@@ -43,7 +43,6 @@ struct EarlyFoldMeters {
     uint32_t hook_us{0};  //!< the engine thread's time in the observer (copies included)
     uint32_t snap_us{0};  //!< ...of which copying the slots and queueing
     uint32_t work_us{0};  //!< the used folds' own wall time, which the check did not spend
-    uint32_t wait_us{0};  //!< the check's wait for folds still running
 };
 
 //! A fold thread's node source: the block's own view, over the block's node cache (read under its locks). Null: no snapshot.
@@ -96,7 +95,6 @@ class EarlyFoldSet {
 class EarlyFoldPool {
   public:
     explicit EarlyFoldPool(unsigned threads) : pool_{threads}, threads_{threads} {}
-    unsigned threads() const noexcept { return threads_; }
     void launch(std::shared_ptr<EarlyFoldSet> set);
 
   private:

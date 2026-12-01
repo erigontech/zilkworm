@@ -2471,6 +2471,27 @@ silkworm::Block make_tx_block(const silkworm::BlockHeader& parent, std::vector<s
     return b;
 }
 
+//! make_tx_block with each tx's own gas (`used`, per tx) instead of the flat 21,000: gas_used and the receipts root follow it.
+silkworm::Block make_gas_block(const silkworm::BlockHeader& parent, std::vector<silkworm::Withdrawal> w,
+                               std::vector<silkworm::Transaction> txs, const std::vector<uint64_t>& used,
+                               const evmc::bytes32& state_root) {
+    silkworm::Block b = make_tx_block(parent, std::move(w), std::move(txs), state_root);
+    std::vector<silkworm::Receipt> receipts;
+    uint64_t cumulative = 0;
+    for (size_t i = 0; i < b.transactions.size(); ++i) {
+        cumulative += used[i];
+        silkworm::Receipt r;
+        r.type = b.transactions[i].type;
+        r.success = true;
+        r.cumulative_gas_used = cumulative;
+        receipts.push_back(r);
+    }
+    b.header.gas_used = cumulative;
+    static constexpr auto kEncoder = [](Bytes& to, const silkworm::Receipt& r) { silkworm::rlp::encode(to, r); };
+    b.header.receipts_root = receipts.empty() ? silkworm::kEmptyRoot : silkworm::trie::root_hash(receipts, kEncoder);
+    return b;
+}
+
 //! What a block's serial-pass meter (Outcome::Micros::Serial) must say whatever the speculative workers did: nothing, if the
 //! meter is off or the block had no table of captures; else figures that agree with the block's reuse statistics, with
 //! each other (the laps cannot add up to more than the loop, which is inside the block, which is inside "exec") and with
@@ -3978,25 +3999,6 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
         callers[who].sign(tx);
         return tx;
     };
-    auto block_using = [&](const silkworm::BlockHeader& parent, std::vector<silkworm::Withdrawal> w,
-                           std::vector<silkworm::Transaction> txs, const std::vector<uint64_t>& used,
-                           const evmc::bytes32& state_root) {
-        silkworm::Block b = make_tx_block(parent, std::move(w), std::move(txs), state_root);
-        std::vector<silkworm::Receipt> receipts;
-        uint64_t cumulative = 0;
-        for (size_t i = 0; i < b.transactions.size(); ++i) {
-            cumulative += used[i];
-            silkworm::Receipt r;
-            r.type = b.transactions[i].type;
-            r.success = true;
-            r.cumulative_gas_used = cumulative;
-            receipts.push_back(r);
-        }
-        b.header.gas_used = cumulative;
-        static constexpr auto kEncoder = [](Bytes& to, const silkworm::Receipt& r) { silkworm::rlp::encode(to, r); };
-        b.header.receipts_root = receipts.empty() ? silkworm::kEmptyRoot : silkworm::trie::root_hash(receipts, kEncoder);
-        return b;
-    };
 
     std::vector<evmc::address> universe{contracts[0], contracts[1], contracts[2], addr(7)};
     for (const auto& s : creators) universe.push_back(s.address);
@@ -4007,16 +4009,16 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
                    const std::vector<uint64_t>& used) {
         const auto parent = rig.off.header(number);
         REQUIRE(parent == rig.on.header(number));
-        const auto probe = rig.off.pipe->execute(block_using(parent, w, txs, used, evmc::bytes32{}));
+        const auto probe = rig.off.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
         INFO("probe: " << probe.validation_error);
         REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
         // A block that names another root is INVALID on the early pipeline too; its re-run starts no folds.
-        const auto bad = rig.on.pipe->execute(block_using(parent, w, txs, used, evmc::bytes32{}));
+        const auto bad = rig.on.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
         REQUIRE(bad.status == BlockPipeline::Outcome::Status::kInvalid);
         CHECK(bad.validation_error == "state root mismatch");
-        const auto a = rig.off.pipe->execute(block_using(parent, w, txs, used, probe.state_root));
+        const auto a = rig.off.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
         REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
-        const auto b = rig.on.pipe->execute(block_using(parent, w, txs, used, probe.state_root));
+        const auto b = rig.on.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
         INFO("block " << number + 1 << ": " << b.validation_error);
         REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
         REQUIRE(rig.on.pipe->sync());
@@ -4443,26 +4445,6 @@ TEST_CASE("BlockPipeline: a reorg over contracts, storage and created/destroyed 
         from.sign(tx);
         return tx;
     };
-    auto block_using = [&](const silkworm::BlockHeader& parent, std::vector<silkworm::Withdrawal> w,
-                           std::vector<silkworm::Transaction> txs, const std::vector<uint64_t>& used,
-                           const evmc::bytes32& state_root) {
-        silkworm::Block b = make_tx_block(parent, std::move(w), std::move(txs), state_root);
-        std::vector<silkworm::Receipt> receipts;
-        uint64_t cumulative = 0;
-        for (size_t i = 0; i < b.transactions.size(); ++i) {
-            cumulative += used[i];
-            silkworm::Receipt r;
-            r.type = b.transactions[i].type;
-            r.success = true;
-            r.cumulative_gas_used = cumulative;
-            receipts.push_back(r);
-        }
-        b.header.gas_used = cumulative;
-        static constexpr auto kEncoder = [](Bytes& to, const silkworm::Receipt& r) { silkworm::rlp::encode(to, r); };
-        b.header.receipts_root =
-            receipts.empty() ? silkworm::kEmptyRoot : silkworm::trie::root_hash(receipts, kEncoder);
-        return b;
-    };
 
     // The pipelines: plain (no caches), wholesale (caches, no targeted unwind)
     // and targeted (caches and the unwind).
@@ -4484,20 +4466,20 @@ TEST_CASE("BlockPipeline: a reorg over contracts, storage and created/destroyed 
     auto run_all = [&](uint64_t n, const std::vector<silkworm::Withdrawal>& w,
                        std::vector<silkworm::Transaction> txs, const std::vector<uint64_t>& used) {
         const auto parent = plain.header(n - 1);
-        auto probe = plain.pipe->execute(block_using(parent, w, txs, used, evmc::bytes32{}));
+        auto probe = plain.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
         INFO("block " << n << " probe: " << probe.validation_error);
         REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
         REQUIRE(probe.validation_error == "state root mismatch");
         Ran r;
         r.root = probe.state_root;
-        r.out = plain.pipe->execute(block_using(parent, w, txs, used, r.root));
+        r.out = plain.pipe->execute(make_gas_block(parent, w, txs, used, r.root));
         REQUIRE(r.out.status == BlockPipeline::Outcome::Status::kValid);
         for (const auto& p : pipes) {
             if (p.rig == &plain) continue;
             const auto par = p.rig->header(n - 1);
             REQUIRE(par == parent);
             const auto o =
-                p.rig->pipe->execute(block_using(par, w, txs, used, r.root));
+                p.rig->pipe->execute(make_gas_block(par, w, txs, used, r.root));
             INFO(p.name << " block " << n << ": " << o.validation_error);
             REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
             CHECK(o.state_root == r.root);
