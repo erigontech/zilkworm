@@ -9,6 +9,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <thread>
 
 #include <zilk_core/node/pipeline_util.hpp>
@@ -30,6 +33,47 @@ uint64_t ns_since(clock::time_point t) {
 }
 
 uint32_t us32(uint64_t ns) { return static_cast<uint32_t>(std::min<uint64_t>(ns / 1000, UINT32_MAX)); }
+
+#ifdef __linux__
+//! The CPUs of the thread's startup mask less the engine's core: its CPU and the siblings that share it (SMT).
+void leave_engine_core(int engine_cpu) noexcept {
+    if (engine_cpu < 0) return;
+    try {
+        cpu_set_t set = cpus::startup();
+        if (CPU_COUNT(&set) == 0) return leave_engine_cpu(engine_cpu);
+        cpu_set_t drop;
+        CPU_ZERO(&drop);
+        CPU_SET(static_cast<size_t>(engine_cpu), &drop);
+        std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(engine_cpu) + "/topology/thread_siblings_list";
+        if (std::FILE* f = std::fopen(path.c_str(), "r")) {
+            char buf[256]{};
+            if (std::fgets(buf, sizeof buf, f) != nullptr) {
+                for (const char* p = buf; *p != '\0';) {  // "4,68" or "4-5"
+                    char* end = nullptr;
+                    const long a = std::strtol(p, &end, 10);
+                    if (end == p) break;
+                    long b = a;
+                    if (*end == '-') b = std::strtol(end + 1, &end, 10);
+                    for (long c = a; c <= b && c < CPU_SETSIZE; ++c) CPU_SET(static_cast<size_t>(c), &drop);
+                    p = *end == ',' ? end + 1 : end;
+                    if (*end != ',') break;
+                }
+            }
+            std::fclose(f);
+        }
+        cpu_set_t keep;
+        CPU_ZERO(&keep);
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (CPU_ISSET(c, &set) && !CPU_ISSET(c, &drop)) CPU_SET(c, &keep);
+        }
+        if (CPU_COUNT(&keep) > 0) (void)sched_setaffinity(0, sizeof(keep), &keep);
+        else leave_engine_cpu(engine_cpu);
+    } catch (...) {
+    }
+}
+#else
+void leave_engine_core(int) noexcept {}
+#endif
 
 //! How long an idle fold thread polls for the next fold before it sleeps: a wake-up costs the engine thread a syscall.
 constexpr auto kSpin = std::chrono::microseconds{150};
@@ -87,7 +131,7 @@ void EarlyFoldSet::drain() noexcept {
 }
 
 void EarlyFoldSet::work() noexcept {
-    leave_engine_cpu(engine_cpu_);  // a thread of the pool takes the CPUs of its creator, whose pin is the engine's
+    leave_engine_core(engine_cpu_);  // a thread of the pool takes the CPUs of its creator, whose pin is the engine's
     std::unique_ptr<EarlyFoldWorker> wk;  // this thread's read snapshot and state, made at its first fold
     bool no_backend = false;
     for (;;) {
