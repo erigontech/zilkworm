@@ -256,7 +256,7 @@ the wall time over all of it. In none of the sums.
 | `root_tail_pre_us` | tail: the trie's stats and the `computed_root` store, up to the print |
 | `root_tail_print_us` | tail: the `New Root` line (`to_hex` and `sys_println`) |
 | `root_tail_absent_us` | tail: the root compare, `walk_failed`, `clear_absent_reads()` |
-| `root_tail_rlp_us` | tail: the `rlp_into_cache` loop over the changed accounts (skipped under root-writes-only) |
+| `root_tail_rlp_us` | tail: the `rlp_into_cache` loop over the changed accounts (skipped under root-writes-only and on a state's last check; the node's checks are always one or the other, so 0) |
 | `root_tail_journal_us` | tail: `clear_change_journal()` (skipped when the journal is retained: always, in the pipeline) |
 | `root_tail_recovery_us` | tail: `end_recovery()` to the return |
 | `root_post_us` | 3 of 3: the check's return to the stamp of `us.root` |
