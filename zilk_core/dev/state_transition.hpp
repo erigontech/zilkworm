@@ -25,10 +25,6 @@ namespace silkworm::cmd::state_transition {
 //! against the validationError a payload answer names.
 bool eest_exception_match(ValidationResult got, std::string_view expectation);
 
-//! Same match for a rejection that never reached insert_block (bad hex, oversize
-//! block, RLP decode): true iff some alternative covers the pre-insert path.
-bool eest_exception_match_pre_insert(std::string_view expectation);
-
 class StateTransition {
   private:
     std::span<uint8_t> envelope_;
@@ -50,9 +46,6 @@ class StateTransition {
     static constexpr uint64_t kRunSkipped = UINT64_MAX - 1;
 
     explicit StateTransition(std::span<uint8_t> envelope) noexcept;
-
-    static evmc::address to_evmc_address(const std::string& address);
-    std::unique_ptr<evmc::address> sender_to_address(const std::string& sender);
 
     // Transition summary committed to the guest public values.
     struct Result {

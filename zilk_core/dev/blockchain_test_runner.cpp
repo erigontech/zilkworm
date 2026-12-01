@@ -43,19 +43,6 @@
 
 namespace silkworm::cmd::state_transition {
 
-evmc::address StateTransition::to_evmc_address(const std::string& address) {
-    evmc::address out;
-    if (!address.empty()) {
-        out = hex_to_address(address);
-    }
-
-    return out;
-}
-
-std::unique_ptr<evmc::address> StateTransition::sender_to_address(const std::string& sender) {
-    return std::make_unique<evmc::address>(hex_to_address(sender));
-}
-
 namespace {
     using namespace silkworm::protocol;
     enum class Status {
@@ -683,10 +670,6 @@ namespace {
 // answer names: exported here, beside the map (state_transition.hpp).
 bool eest_exception_match(ValidationResult got, std::string_view expectation) {
     return strict_exception_match(got, expectation);
-}
-
-bool eest_exception_match_pre_insert(std::string_view expectation) {
-    return strict_exception_match_pre_insert(expectation);
 }
 
 uint64_t StateTransition::run_ejsn() {

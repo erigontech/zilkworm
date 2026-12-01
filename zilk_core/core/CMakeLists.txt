@@ -25,14 +25,6 @@ FetchContent_MakeAvailable(nlohmann_json)
 
 add_subdirectory(types_zz)
 
-if(SILKWORM_CORE_ONLY)
-  if(MSVC)
-    add_compile_options(/EHsc)
-  else()
-    add_compile_options(-fno-exceptions)
-  endif()
-endif()
-
 set(SILKWORM_CORE_PUBLIC_LIBS
     evmc
     evmone
@@ -58,11 +50,3 @@ silkworm_library(
 )
 
 target_compile_features(silkworm_core PUBLIC cxx_std_23)
-
-if(SILKWORM_CORE_ONLY)
-  if(MSVC)
-    target_compile_options(${TEST_TARGET} PRIVATE /EHa- /EHsc)
-  else()
-    target_compile_options(${TEST_TARGET} PRIVATE -fno-exceptions)
-  endif()
-endif()

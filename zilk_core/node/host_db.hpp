@@ -310,31 +310,13 @@ class HostDb {
     //! -- that no healthy filesystem reaches. Production never calls it.
     void set_test_fail_syncs(uint32_t n) noexcept { test_sync_fails_ = n; }
 
-    //! A read-through overlay over this database: the rows of the blocks a
-    //! batched catch-up has executed but not committed (catchup_batch.hpp).
-    //!
-    //! The overlay is OPT-IN, per transaction: set_overlay() arms it and
-    //! begin_read_overlay() captures it into the transaction, whose reads then
-    //! ask it first and fall through to mdbx only for a key no pending block
-    //! wrote. Only the block pipeline's own readers arm it (see
-    //! begin_read_overlay). Everything else -- a write transaction, the diff
-    //! saver and the diff API, unwind/apply, the RPC readers -- sees mdbx
-    //! alone, which is the committed store and never stale. The overlay
-    //! answers only what those blocks wrote -- the database is never stale
-    //! underneath it, so a read past it is as good as it ever was. A read's
-    //! answer is the state as of the last block appended, which is exactly the
-    //! state a block in the batch executes on.
-    //!
-    //! Implementation shape: one atomic pointer, stored once at batch start
-    //! and cleared when the pipeline stops; a transaction captures it at
-    //! begin, and a read consults the transaction's member -- a null check,
-    //! no lock. The overlay's maps are mutated only between blocks (the
-    //! engine thread, which holds the engine's mutex across a block) and read
-    //! by many threads under per-shard locks; the database itself does not
-    //! move while it is set, because the only writer is the batch's own
-    //! flush. Write transactions never see it: they must read the rows they
-    //! themselves are accumulating, and the flush's blocks land in order
-    //! inside them.
+    //! A read-through overlay: the rows of the blocks a batched catch-up has executed but not committed
+    //! (catchup_batch.hpp; docs/host-exec/catchup-batch.md).
+    //! - Opt-in per transaction: set_overlay() arms it, begin_read_overlay() captures it, and only the block
+    //!   pipeline's readers do; write transactions, diff, unwind/apply and RPC readers see mdbx alone.
+    //! - A read tries the overlay, then mdbx: the state as of the last appended block.
+    //! - One atomic pointer (set at batch start, cleared at stop), captured at begin: a null check, no lock. The maps
+    //!   change only between blocks and are read under per-shard locks; mdbx moves only by the batch's own flush.
     class Overlay {
       public:
         virtual ~Overlay() = default;
@@ -416,8 +398,6 @@ class HostDb {
     std::optional<OwnerById> owner_by_id(const Txn&, uint64_t id) const;
     //! Allocate (or look up) the id of keccak(address), recording the address.
     Result<uint64_t> ensure_owner(Txn&, const evmc::address&);
-    //! The same for an owner only known by its keccak (tests, converters).
-    Result<uint64_t> ensure_owner_hashed(Txn&, const evmc::bytes32& hashed_addr);
     //! Ids allocated so far: the next one is this.
     uint64_t next_owner_id() const noexcept { return next_owner_id_.load(std::memory_order_relaxed); }
 
@@ -433,7 +413,6 @@ class HostDb {
     //! is attributed (kSiteOther = everything else, e.g. the pipeline's fold).
     enum ReadSite : uint8_t { kSiteOther = 0, kSitePrefetch = 1, kSiteBackend = 2, kSiteWalk = 3 };
     static void set_read_site(ReadSite s) noexcept { t_site_ = s; }
-    static ReadSite read_site() noexcept { return t_site_; }
 
     struct StubStats {
         uint64_t leaves_stubbed{0};           //!< leaf writes that became stubs
@@ -514,20 +493,10 @@ class HostDb {
     //! at comes back so it can.
     Result<uint64_t> unwind_to(Txn&, uint64_t target, std::vector<UndoRecord>* records = nullptr);
 
-    //! Does the trie on disk agree with the head the meta names?
-    //!
-    //! A node row is keyed by position, so "the root the meta claims" and "the
-    //! node sitting at the root position" are two separate facts. They came
-    //! apart once for real: a reorg unwound over undo records written before
-    //! node journaling existed, which moved the meta back a block and left every
-    //! trie row on the newer branch. Nothing noticed. The hash-keyed table
-    //! answered the reads the path store got wrong, so the database limped on
-    //! for 284,032 stale positions before failing on a node neither store had --
-    //! by which point the cause was a day and a reorg away.
-    //!
-    //! An ABSENT root row is not an error here: a trie whose root RLP is under
-    //! 32 bytes is inlined rather than stored, so tiny tries legitimately have
-    //! nothing at the root position. Only a row that disagrees is a fault.
+    //! Does the trie on disk agree with the head the meta names? Rows are keyed by position, so the meta's root and the node
+    //! at the root position are separate facts (a reorg unwound over undo records without node journaling moved the meta
+    //! back and left the newer branch's rows). An ABSENT root row is fine: a root RLP under 32 bytes is inlined, not
+    //! stored. Only a row that disagrees is a fault.
     Result<void> verify_head_root(const Txn&) const;
 
     //! The undo record for a block, if it is still inside the retention window.
@@ -813,8 +782,6 @@ class HostDb {
     MDBX_dbi bal_{0};  //!< block access lists, retention window; 0 on an older read-only store
     MDBX_dbi gc_{0};
     MDBX_dbi meta_{0};
-
-    uint32_t since_sync_{0};
 };
 
 }  // namespace zilkworm::host

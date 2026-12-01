@@ -106,21 +106,6 @@ struct ChainConfig {
     //! \brief Return the JSON representation of this object
     nlohmann::json to_json() const noexcept;
 
-    /*Sample JSON input:
-    {
-            "chainId":1,
-            "homesteadBlock":1150000,
-            "daoForkBlock":1920000,
-            "eip150Block":2463000,
-            "eip155Block":2675000,
-            "byzantiumBlock":4370000,
-            "constantinopleBlock":7280000,
-            "petersburgBlock":7280000,
-            "istanbulBlock":9069000,
-            "muirGlacierBlock":9200000,
-            "berlinBlock":12244000
-    }
-    */
     //! \brief Try parse a JSON object into strongly typed ChainConfig
     //! \remark Should this return std::nullopt the parsing has failed
     static std::optional<ChainConfig> from_json(const nlohmann::json& json) noexcept;

@@ -388,31 +388,17 @@ Result<void> HostDb::Txn::commit() {
     }
     const bool checkpoint_due =
         seq != 0 && ++db_->extent_applies_ >= db_->opts_.extent_checkpoint_every;
-    // The order of the two stores' durable points is the crash design
-    // (recipe §6.4, F11): the region's checkpoint truncates its log, so
-    // everything it kept must be durable in mdbx FIRST. This commit's
-    // meta names extent_seq == seq; a steady point made here puts mdbx's
-    // durable tag past the batch the region is about to fix in place,
-    // and recovery can then redo or undo every record the region holds.
-    // Without it (MDBX_SAFE_NOSYNC commits are weak) a power loss could
-    // reopen mdbx at a tag OLDER than the region's checkpoint, and the
-    // region would hold batches it can no longer undo.
-    //
-    // The same sync is the periodic steady point of the durability
-    // contract (recipe §6.2, Options::sync_every): every N committed
-    // blocks, on the committing thread, after the commit -- for EVERY
-    // write commit, not only one that carried region batches (a block
-    // whose rows all land above depth k has none, and it must still
-    // steady the Nth block). In batched catch-up the flush's chunk is one
-    // transaction carrying up to kBatchChunkBlocks blocks, so the same
-    // check lands a steady point every N landed blocks there too.
+    // Crash order: the region's checkpoint truncates its log, so what it kept must be durable in mdbx FIRST. This
+    // commit's meta names extent_seq == seq; a steady point here puts mdbx's durable tag past the batch the region is
+    // about to fix in place (MDBX_SAFE_NOSYNC commits are weak: without it a power loss could reopen mdbx at a tag
+    // older than the checkpoint, and the region would hold batches it can no longer undo).
+    // The same sync is the periodic steady point (Options::sync_every): every N committed blocks, on the committing
+    // thread, for EVERY write commit (a batched flush chunk counts its blocks, up to kBatchChunkBlocks).
     const bool sync_due = checkpoint_due ||
         (db_->opts_.sync_every != 0 &&
          db_->blocks_since_sync_.load(std::memory_order_relaxed) >= db_->opts_.sync_every);
-    // This commit's own sync result gates the checkpoint. Not syncs_: Txn's move
-    // operations do not carry syncs_/sync_us_, so a Txn variable reused by move
-    // assignment keeps the count from its previous commit, and a failed sync here
-    // would then still checkpoint past a steady point that never happened (F11).
+    // This commit's own sync result gates the checkpoint, not syncs_: Txn's moves do not carry syncs_, so a reused Txn
+    // would keep the previous commit's count and a failed sync here would still checkpoint.
     bool synced_now = false;
     if (sync_due) {
         const auto t_sync = std::chrono::steady_clock::now();
@@ -425,17 +411,8 @@ Result<void> HostDb::Txn::commit() {
         if (src == MDBX_SUCCESS || src == MDBX_RESULT_TRUE) {
             ++syncs_;
             synced_now = true;
-            // The reset cannot lose a concurrent bump: the bump (commit_block)
-            // runs under the write transaction and this reset right after
-            // mdbx_txn_commit released the writer lock, but the committing
-            // paths do not overlap -- a batch flush drains before per-block
-            // commits resume (execute()'s sync() joins it first, and while a
-            // batch is active its blocks join the overlay instead of
-            // committing), unwind and apply_diff both go through sync() first
-            // (engine_api.cpp), and mdbx's single-writer rule covers whatever
-            // is left: only one thread is ever in this tail. A plain store(0)
-            // is exact; an exchange or fetch_sub would paper over a race the
-            // pipeline already closes by design.
+            // Committing paths never overlap (a batch flush drains before per-block commits resume; unwind and
+            // apply_diff go through sync() first; mdbx has one writer): no bump can be lost, so a plain store(0) is exact.
             db_->blocks_since_sync_.store(0, std::memory_order_relaxed);
             db_->sync_fails_.store(0, std::memory_order_relaxed);
         } else {
@@ -1587,10 +1564,6 @@ Result<void> HostDb::put_owner(Txn& t, const evmc::address& a) {
 Result<uint64_t> HostDb::ensure_owner(Txn& t, const evmc::address& a) {
     const auto h = std::bit_cast<evmc::bytes32>(::silkworm::keccak256(ByteView{a.bytes, 20}));
     return owner_id_for_write_(t, h, &a);
-}
-
-Result<uint64_t> HostDb::ensure_owner_hashed(Txn& t, const evmc::bytes32& h) {
-    return owner_id_for_write_(t, h, nullptr);
 }
 
 std::optional<evmc::address> HostDb::get_owner(const Txn& t, const evmc::bytes32& h) const {

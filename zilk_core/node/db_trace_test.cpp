@@ -1,7 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-//! Round-trip checks of the `.z6t` v1 writer against its reader, on values not sizes.
+//! Round-trip checks of the `.z6t` writer against its reader, on values not sizes.
 
 #include "db_trace.hpp"
 #include "db_trace_reader_test_util.hpp"
@@ -82,7 +82,7 @@ bool bytes_eq(const A& got, const B& expected) {
 
 }  // namespace
 
-TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", "[dbtrace]") {
+TEST_CASE("db_trace: every .z6t record type round-trips through the writer", "[dbtrace]") {
     Scratch s;
     const evmc::address a1 = addr_of(0x11), a2 = addr_of(0x22);
     const evmc::bytes32 slot = hash_of(0x33), owner = hash_of(0x44), code = hash_of(0x55);
@@ -260,7 +260,7 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     const ReadEvent* cod = first_cls(kClsCode);
     REQUIRE(cod != nullptr);
     CHECK(bytes_eq(cod->hash, std::vector<uint8_t>{code.bytes, code.bytes + 32}));
-    CHECK(cod->vlen == 65535);  // saturated, as §3.2 says of code
+    CHECK(cod->vlen == 65535);  // saturated
 
     const ReadEvent* own = first_cls(kClsOwner);
     REQUIRE(own != nullptr);
@@ -699,9 +699,7 @@ TEST_CASE("db_trace: async commits give each block its own frame, number and wri
     Scratch s;
     REQUIRE(start(s.dir.string(), "{\"test\":\"async frames\"}", /*full=*/true, /*faults=*/false, 1, 3, 0));
     const StopGuard stop_guard{};
-    // This thread holds the write lock, so block 0's commit waits on it while block 1 arrives. The lock is released as
-    // soon as block 1's frame has opened (the old order, in which the frame opens before the join), or after 2 s
-    // (the new order, in which block 1 waits for the commit).
+    // Hold the write lock so block 0's commit waits while block 1 arrives; release once block 1's frame opens or after 2 s.
     auto hold = node.db->begin_write();
     REQUIRE(hold.has_value());
     std::vector<json> answers(3);

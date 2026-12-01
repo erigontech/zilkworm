@@ -9,28 +9,22 @@
 #include <evmone_precompiles/keccak.hpp>
 #include <zilk_core/core/common_zz/mphf_map.hpp>
 
-// Keccak states of the leading blocks of trie branches, saved while a witness node is verified
-// and resumed when the same branch is hashed again after an update. A branch of 16 hash children
-// is 532 bytes: three 136-byte blocks and a last one of 124. An update rewrites the 32 hash bytes of
-// some slots, and the blocks before the first one it rewrites are the witness bytes still. A branch
-// with empty or embedded slots (136 to 531 bytes) is hashed as a copy of the witness node with the
-// items of its dirty slots rewritten, and the blocks before the first such item are the node's too.
+// Keccak states of the leading blocks of trie branches, saved while a witness node is verified and resumed when the
+// same branch is rehashed after an update: a 16-hash-child branch is 532 bytes (three 136-byte blocks and a 124-byte
+// last), and the blocks before the first rewritten slot are still the witness bytes. A branch with empty or embedded
+// slots (136..531 bytes) is hashed as the witness copy with its dirty items rewritten; its blocks before the first one are the node's too.
 //
-// Invariant: while tag_orig[i] is not null, pool[i] holds the Keccak state after the first
-// 136 * tag_sb[i] bytes of the witness node at tag_orig[i], of 136 to 532 bytes (rows 0..24; the
-// delegation's scratch lanes after them are meaningless), those bytes being verified against their
-// hash, and tag_sb[i] is 1..3 (take_resumable_blocks() masks it with 3 all the same, see there).
-// Everything that writes a pool row clears its tag first and sets it again only once the node
-// hashed to the hash it was looked up by, and a resume clears the tag as it permutes the row in
-// place. Witness bytes do not change, so a tag never goes stale, and it names the node by its
-// bytes' address, not by where the node sits in the grid: whatever row a tag is found in, the
-// state is that of the node it names.
+// Invariant: while tag_orig[i] is not null, pool[i] holds the Keccak state after the first 136 * tag_sb[i] bytes of the
+// witness node at tag_orig[i] (136..532 bytes; rows 0..24, the delegation's scratch lanes after them are meaningless),
+// those bytes verified against their hash; tag_sb[i] is 1..3 (take_resumable_blocks() masks it with 3 all the same).
+// A pool-row writer clears the tag first and sets it only once the node hashed to the hash it was looked up by; a resume
+// clears it as it permutes the row in place. Witness bytes never change, and a tag names the node by its bytes' address,
+// not its grid row, so a tag never goes stale.
 //
-// The pool holds the states saved while check_root's walks verify nodes, in the row of the grid line a node
-// is unfolded to. The node-store walks of USE_HASH_KEY run during execution, before any grid exists: they save
-// in a table of DirectState's instead (kAddrRow), a row per node address, which lives as long as the node store
-// it names nodes of. Both keep the invariant above: verify_and_snap() writes every row, and a fold that finds
-// a node in neither hashes it in full.
+// The pool holds the states saved while check_root's walks verify nodes, in the row of the grid line a node is unfolded
+// to. USE_HASH_KEY's node-store walks run during execution, before any grid exists: they save in DirectState's kAddrRow
+// table (a row per node address, living as long as the node store). Both keep the invariant; a fold that finds a node
+// in neither hashes it in full.
 namespace zilkworm::kprefix {
 
 inline constexpr size_t kRows = 128;

@@ -24,7 +24,7 @@ struct BlockWriteSet;
 
 namespace dbtrace {
 
-//! Event classes (§3.2 `cls`).
+//! Event classes (`cls`).
 inline constexpr uint8_t kClsAccount = 1;
 inline constexpr uint8_t kClsStorage = 2;
 inline constexpr uint8_t kClsCode = 3;
@@ -32,7 +32,7 @@ inline constexpr uint8_t kClsNodeTable = 4;   //!< nodes_p
 inline constexpr uint8_t kClsNodeExtent = 5;  //!< the extent region
 inline constexpr uint8_t kClsOwner = 6;       //!< the owner index table
 
-//! Event flags (§3.2 `flags`).
+//! Event flags (`flags`).
 inline constexpr uint8_t kFlagFound = 1u << 0;
 inline constexpr uint8_t kFlagDerived = 1u << 1;  //!< inside synthesize_
 inline constexpr uint8_t kFlagRaw = 1u << 2;      //!< journal/position touch
@@ -41,7 +41,7 @@ inline constexpr uint8_t kFlagMultiFault = 1u << 7;  //!< needs --db-trace-fault
 inline constexpr uint8_t kFlagKindShift = 4;
 inline constexpr uint8_t kFlagKindMask = 7u << kFlagKindShift;
 
-//! Node kinds, flags bits 4-6 (§3.2).
+//! Node kinds, flags bits 4-6.
 inline constexpr uint8_t kKindNone = 0;
 inline constexpr uint8_t kKindBranch = 1;
 inline constexpr uint8_t kKindExtension = 2;
@@ -49,7 +49,7 @@ inline constexpr uint8_t kKindFullLeaf = 3;
 inline constexpr uint8_t kKindAccountStub = 4;
 inline constexpr uint8_t kKindStorageStub = 5;
 
-//! Roles (§3.2): what the thread was doing. A thread changes role with the stage.
+//! What the thread was doing; a thread changes role with the stage.
 enum Role : uint8_t {
     kRoleOther = 0,
     kRoleEngineSerial = 1,
@@ -68,7 +68,7 @@ enum Role : uint8_t {
     kRoleRpc = 14,
 };
 
-//! Stage marks (§3.2 `mark_us[8]`), microseconds since the block's t0.
+//! Stage marks (`mark_us[8]`), microseconds since the block's t0.
 enum Mark : uint8_t {
     kMarkSpec = 0,
     kMarkSerial = 1,
@@ -84,7 +84,7 @@ enum Mark : uint8_t {
 //! The `.z6t` format version this build writes and its Reader reads.
 inline constexpr uint16_t kFormatVersion = 2;
 
-//! The owner id that means the account trie (§3.2: 0xFFFF = account trie).
+//! The owner id that means the account trie.
 inline constexpr uint16_t kOwnerAccountTrie = 0xFFFF;
 
 //! The process-wide switch; written only at start/stop.
@@ -97,7 +97,7 @@ inline bool enabled() noexcept { return g_on.load(std::memory_order_acquire); }
 bool start(const std::string& dir, const std::string& json, bool full, bool faults, uint64_t chain_id,
            uint8_t schema, uint8_t extent_k);
 
-//! §3.2 header members (no braces): build id, page sizes, role names, resident pages of each file in `store_dirs`, cgroup limit.
+//! Header json members (no braces): build id, page sizes, role names, resident pages of each file in `store_dirs`, cgroup limit.
 std::string host_context_json(const std::vector<std::string>& store_dirs, uint32_t store_page_bytes);
 
 //! `s` as the inside of a JSON string literal.
@@ -106,9 +106,6 @@ std::string json_escape(const std::string& s);
 //! Flush and close. Idempotent.
 void stop() noexcept;
 
-//! Level/faults, for the sites that behave differently (dedup under `light`).
-bool level_full() noexcept;
-bool faults_on() noexcept;
 //! Every record call, framed or not; `events_framed()` is what the file holds.
 uint64_t events_recorded() noexcept;
 
@@ -277,9 +274,6 @@ class Probe {
     uint64_t t0_ns_{0};
     uint64_t flt0_{0};
 };
-
-//! Kind bits of a stored row's payload: stub by tag, else branch/extension/leaf.
-uint8_t node_kind(const uint8_t* row, size_t row_len) noexcept;
 
 }  // namespace dbtrace
 }  // namespace zilkworm::host

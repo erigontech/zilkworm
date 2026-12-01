@@ -1150,22 +1150,14 @@ class FlatCache {
         }
     }
 
-    //! Every key the undo records name, back to what the database holds at the
-    //! head the unwind leaves. The records are applied head first into one
-    //! batch, so a key named by two of them ends on the oldest block's value --
-    //! the last one written, as unwind_to's own order leaves it. Accounts and
-    //! slots get their exact pre-values, each key visited where it sits (no
-    //! walk of a table). A held PRESENT slot of a named account that no record
-    //! names the value of is erased in place: a delete the unwind undoes took
-    //! the account's untouched slots from the database's flat tables, and the
-    //! record cannot tell a deleted account from a modified one -- a miss asks
-    //! the database. Absent entries keep answering: no row before the unwind
-    //! is no row after, named or not. Only named accounts with present rows
-    //! held (the slot registry says which) need that sweep, and it is a walk
-    //! of the whole slot table however few they are; when that walk would cost
-    //! seconds, false comes back and the caller drops the cache whole -- a
-    //! cold start cannot disagree with the database either. The shells the
-    //! sweep leaves stay in their queue slots until the hand reaches them.
+    //! Every key the undo records name, back to what the database holds at the head the unwind leaves.
+    //! - Records apply head first into one batch: a key named twice ends on the oldest block's value (unwind_to's order).
+    //! - Accounts and slots get their exact pre-values, each visited where it sits.
+    //! - A held PRESENT slot of a named account that no record names is erased in place (an undone delete took the
+    //!   account's untouched slots, and a record cannot tell a deleted account from a modified one); a miss asks the database.
+    //! - Absent entries keep answering. Only named accounts with present rows held (the slot registry) need the sweep, a
+    //!   walk of the whole slot table; when that would cost seconds, false comes back and the caller drops the cache whole.
+    //! - The sweep's shells stay queued until the hand reaches them.
     bool unwind_keys_locked(const std::vector<UndoRecord>& records) {
         struct Batch {
             std::unordered_map<evmc::address, std::optional<AccountRow>, flat_cache_detail::KeyHash> accounts;

@@ -586,8 +586,8 @@ void flush_locked() {
     std::vector<uint8_t> blk;
     put_u64(blk, g_pending.number);
     put_bytes(blk, g_pending.hash.bytes, 32);
-    put_u64(blk, g_pending.gas);  // §3.2 `gas`: the block's gas USED (see begin_block)
-    put_u32(blk, g_pending.txs);   // §3.2 `txs`: noted by the pipeline once it knows (note_txs)
+    put_u64(blk, g_pending.gas);
+    put_u32(blk, g_pending.txs);
     put_u64(blk, g_pending.t0_ns);
     for (const uint32_t m : g_pending.marks) put_u32(blk, m);
     put_u16(blk, d.addr_n);
@@ -748,9 +748,6 @@ void stop() noexcept {
 }
 
 uint64_t now_ns() noexcept { return mono_ns(); }
-
-bool level_full() noexcept { return g_full; }
-bool faults_on() noexcept { return g_faults; }
 
 uint64_t blocks_begun() noexcept { return g_seq.load(std::memory_order_relaxed); }
 
@@ -953,11 +950,6 @@ bool derived_swap(bool v) noexcept {
 
 uint8_t role() noexcept { return t_role; }
 
-//! The kind bits of a row's payload, unshifted: exposed for the reader and tests.
-uint8_t node_kind(const uint8_t* row, size_t row_len) noexcept {
-    return kind_bits(row, row_len) >> kFlagKindShift;
-}
-
 // ---------------------------------------------------------------- header context
 
 std::string json_escape(const std::string& in) {
@@ -1077,7 +1069,7 @@ std::string host_context_json(const std::vector<std::string>& store_dirs, uint32
     o += ",\"role_names\":[\"other\",\"engine-serial\",\"engine-other\",\"spec-worker\",\"respec-worker\","
          "\"warm-queue\",\"pool-prewarm\",\"prefetch\",\"fold-engine\",\"fold-worker\",\"witness\",\"late-work\","
          "\"commit\",\"txpool\",\"rpc-diff-export\"]";
-    // fincore: the pages of each store file the kernel holds now (the cold-cache start state a replay needs, §3.6).
+    // fincore: the pages of each store file the kernel holds now (the cold-cache start state a replay needs).
     o += ",\"fincore\":[";
     bool first = true;
     std::error_code ec;

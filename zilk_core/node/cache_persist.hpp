@@ -1,11 +1,10 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// The shared node cache (prefetch.hpp SharedNodeCache) across restarts: streamed to one file per head at clean shutdown and loaded at
-// startup, so a restart on the same head resumes warm (it used to run 8-12 blocks "tainted").
-// The head-tag invariant made durable: the file carries the head the cache was tagged with (block number, hash, state root) and loads
-// only if the node resumes at exactly that head. Anything else (no file, another head, bad checksum, unknown format) discards silently
-// and starts cold. Equality is exact on purpose: a weaker rule would have to re-derive the positions the blocks in between wrote.
+// The shared node cache (prefetch.hpp SharedNodeCache) across restarts: streamed to one file per head at clean shutdown and
+// loaded at startup, so a restart on the same head resumes warm.
+// The file carries the head the cache was tagged with (number, hash, state root) and loads only if the node resumes at exactly
+// that head; anything else (no file, another head, bad checksum, unknown format) discards silently and starts cold.
 //
 // Layout (little-endian; the header is checksummed on its own so its fields can be trusted before they size anything, as in
 // witness_store's log):
