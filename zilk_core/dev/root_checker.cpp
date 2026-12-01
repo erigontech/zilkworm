@@ -788,8 +788,8 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     const auto t_absent1 = std::chrono::steady_clock::now();
 #endif
 #ifdef HOST_EXEC
-    // writes_only_: the state's one later check (non-writes-only) is the only reader of cached leaf RLP, and it must see pre-block leaves.
-    if (!writes_only_)
+    // writes_only_: the later check reads pre-block leaves. last_check_: nothing reads them again.
+    if (!writes_only_ && !last_check_)
 #endif
     for (const auto& addr : direct_state.changed_addresses_journal()) {
         if (direct_state.is_deleted(addr) || (clear_empty && direct_state.is_empty_account(addr))) continue;
