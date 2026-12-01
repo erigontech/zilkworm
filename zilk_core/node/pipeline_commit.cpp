@@ -90,9 +90,9 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
 Result<void> BlockPipeline::commit_or_append(BlockWriteSet& ws, uint64_t number, BlockPlan::Commit kind) {
     if (commit_fault_for_test.exchange(false)) return std::unexpected(Error::kDbIo);
     if (kind == BlockPlan::Commit::per_block) return commit_now(ws, number);
-    assert(kind == BlockPlan::Commit::overlay_only && batch_.never_commit());  // a real batch's append moves ws
+    assert(kind == BlockPlan::Commit::overlay_only && batch_.never_commit());
     try {
-        batch_.append(std::move(ws), /*witness_staged=*/false);  // before the caches: a pool round reads the overlay
+        batch_.append_overlay(ws);  // before the caches: a pool round reads the overlay
     } catch (...) {
         return std::unexpected(Error::kDbIo);
     }

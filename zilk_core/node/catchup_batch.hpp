@@ -172,6 +172,8 @@ class CatchupBatch final : public HostDb::Overlay {
 
     //! One valid block's write set joins the batch; witness_staged: a witness was staged for it (persisted in block order).
     void append(BlockWriteSet&& ws, bool witness_staged);
+    //! No-commit only: the maps take the rows, the landing hooks fire; ws is left intact (nothing moves, nothing lands).
+    void append_overlay(const BlockWriteSet& ws);
 
     //! Uncommitted blocks and the overlay's accounted bytes.
     size_t pending_blocks() const;

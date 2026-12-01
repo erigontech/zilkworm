@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cassert>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -928,6 +929,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // success path (held.defer(), at the end) it is handed to the reaper and freed after VALID has been
         // answered; on every other exit it is destroyed right there, as the locals were. The names below are
         // references into it.
+        assert(!plan.on_overlay() || !commit_.joinable());  // the overlay is complete only once the last commit is joined
         HeldBlock held{db_, reaper_.get(), out.us.reap_inline, plan.on_overlay()};
         // A read snapshot, not a write transaction: nothing is written until
         // the block has been executed and its root verified, and by then the

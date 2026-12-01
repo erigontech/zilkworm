@@ -17,6 +17,7 @@
 #endif
 
 #include <algorithm>
+#include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -154,37 +155,39 @@ void CatchupBatch::start(Deps deps, const Limits& limits) {
     }
 }
 
+void CatchupBatch::append_overlay(const BlockWriteSet& ws) {
+    assert(never_commit());
+    const size_t add = ws_cost(ws);
+    apply_(ws);  // the maps are the only copy: over_mem_bound is real
+    {
+        std::lock_guard lk{mu_};
+        bytes_ += add;
+        gas_ += ws.header.gas_used;
+        if (window_start_ == std::chrono::steady_clock::time_point{}) {
+            window_start_ = std::chrono::steady_clock::now();
+        }
+    }
+    // What a per-block landing does: the last-commit stamp the pool's prewarm window opens on, the after-commit hooks.
+    if (d_.on_append) {
+        try {
+            d_.on_append(ws.number, ws.header);
+        } catch (...) {
+        }
+    }
+    if (d_.after_commit) {
+        try {
+            d_.after_commit(ws.number);
+        } catch (...) {
+        }
+    }
+}
+
 void CatchupBatch::append(BlockWriteSet&& ws, bool witness_staged) {
     if (!active()) return;
+    if (never_commit()) return append_overlay(ws);
     const uint64_t gas = ws.header.gas_used;
     const size_t add = ws_cost(ws);
     apply_(ws);  // the maps hold what the next block reads, whatever happens below
-    if (never_commit()) {
-        // Nothing is ever flushed: the write set has no future beyond the rows the maps already copied out of it, so it is dropped now on the
-        // engine thread (the overlay's memory is the maps' alone, so over_mem_bound is real). What the per-block commit does when a block lands, the
-        // append does here: the after-commit hooks and the last-commit stamp the pool's prewarm window opens on.
-        {
-            std::lock_guard lk{mu_};
-            bytes_ += add;
-            gas_ += gas;
-            if (window_start_ == std::chrono::steady_clock::time_point{}) {
-                window_start_ = std::chrono::steady_clock::now();
-            }
-        }
-        if (d_.on_append) {
-            try {
-                d_.on_append(ws.number, ws.header);
-            } catch (...) {
-            }
-        }
-        if (d_.after_commit) {
-            try {
-                d_.after_commit(ws.number);
-            } catch (...) {
-            }
-        }
-        return;
-    }
     bool wake = false;
     {
         std::lock_guard lk{mu_};
