@@ -196,12 +196,6 @@ namespace sh
             std::size_t len = (n - off) >= block_size ? block_size : (n - off);
             std::size_t got = read_handle(handle, static_cast<char*>(buf) + off, len);
 
-            // if (got == 0)
-            // {
-            //     sys_println("read_exact_tty - got 0, probable EOF");
-            //     continue;
-            //     // break;
-            // }
             off += got;
         }
         return off;
