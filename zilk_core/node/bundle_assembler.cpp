@@ -30,17 +30,11 @@ namespace {
     std::atomic<size_t> g_helper_min_nodes{kHelperMinNodes};
 
     // ---- the code-identity check (the node's own sanitize of the witness) ----
-    // The stateless sanitize the guest runs over the served witness begins by
-    // binding every code entry's identity to its trie-key hash, and a witness
-    // that fails it is rejected by the prover: a code entry whose bytes do not
-    // hash to its key is our bug, never the block's. The check runs where the
-    // code store is built -- on the assembler's helper thread, inside the
-    // codes_ms window the VALID line already carries -- and costs one keccak
-    // pass over the code bytes the block read, fanned out over short-lived
-    // threads when the store is big so that its wall time stays under half a
-    // millisecond. The last mismatch the process saw is kept for the pipeline's
-    // log, which sends the block through rerun_without_reuse so that the witness
-    // that is served is one a plain execution produced.
+    // The guest's stateless sanitize begins by binding every code entry's identity to its trie-key hash, and the prover rejects a witness that
+    // fails it: a code entry whose bytes do not hash to its key is our bug, never the block's. The check runs where the code store is built (the
+    // assembler's helper thread, inside the codes_ms window the VALID line carries): one keccak pass over the code bytes the block read, fanned
+    // out over short-lived threads when the store is big (< 0.5 ms). The last mismatch the process saw is kept for the pipeline's log, which
+    // sends the block through rerun_without_reuse so the served witness is one a plain execution produced.
     std::mutex g_mismatch_mu;
     CodeMismatchReport g_mismatch;
     bool g_mismatch_set{false};
@@ -402,16 +396,9 @@ namespace {
                         return std::memcmp(p.first.bytes, k.bytes, 32) < 0;
                     });
                 if (it == in.codes.end() || it->first != ch) {
-                    // Not an error: the recorder only holds code that was actually
-                    // READ, and a contract can appear in the read set without its code
-                    // being fetched -- receiving value touches the account, not the
-                    // code. Leaving code_store_len at 0 is correct and keeps the
-                    // witness smaller.
-                    //
-                    // Safe because the guest performs the same execution over the same
-                    // block and pre-state, so any code it reads is code the host read,
-                    // and is therefore present. The account's code_hash lives in its
-                    // leaf RLP either way, so the root is unaffected.
+                    // Not an error: the recorder only holds code that was actually READ, and a contract can appear in the read set without its code being
+                    // fetched (receiving value touches the account, not the code). Leaving code_store_len at 0 keeps the witness smaller and is safe: the guest
+                    // performs the same execution over the same pre-state, so any code it reads the host read, and the code_hash lives in the leaf RLP either way.
                     continue;
                 }
                 a.account.code_store_len = static_cast<uint32_t>(it->second.size());
@@ -530,14 +517,10 @@ namespace {
     // nodes -- so the same input gets the same error: here that is the helper's result first (it
     // runs the validation), the node store's after.
     Result<Bytes> assemble(const Fixed& fx, const Gather& gather, NodeSource&& nodes) {
-        // The node store is the longest of the work, so this thread builds it and a helper builds
-        // the rest. It matters which: the same node store (11k nodes, 4.4 MB) took 5.5 ms on a thread
-        // started for it and 3.6 ms on the calling one, and with every thread pinned to one kind of
-        // core the difference was gone. The machine has 4 performance and 8 efficiency cores, and a
-        // new thread often lands on an efficiency core; the engine thread has been on a fast one.
-        // The helper's work has slack to give.
-        // The helper reads `fx` and the recorder and this thread owns `nodes`; neither touches the
-        // other's until the join. If no thread can be created, the same work runs inline.
+        // The node store is the longest of the work, so this thread builds it and a helper builds the rest. It matters which: the same node store
+        // (11k nodes, 4.4 MB) took 5.5 ms on a thread started for it and 3.6 ms on the calling one (a new thread often lands on an efficiency core; the
+        // engine thread is on a fast one). The helper reads `fx` and the recorder and this thread owns `nodes`; neither touches the other's until the
+        // join. If no thread can be created, the same work runs inline.
         Chain chain;
         std::thread helper;
         // A small witness is not worth a thread. The ancestors alone are ~0.4 ms of work every

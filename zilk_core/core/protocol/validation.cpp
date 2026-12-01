@@ -183,7 +183,7 @@ ValidationResult pre_validate_common_forks(const Transaction& txn, evmc_revision
                                            size_t non_zero_bytes) noexcept {
     // EIP-3860: Limit and meter initcode.
     // EIP-7954 (Amsterdam): MAX_INITCODE_SIZE doubles to 2 * 0x10000.
-    // TODO(chfast): duplicate of evmone lib/evmone/constants.hpp.
+    // Duplicate of evmone lib/evmone/constants.hpp.
     const bool contract_creation{!txn.to};
     const size_t max_initcode =
         (rev >= EVMC_AMSTERDAM) ? size_t{evmone::MAX_INITCODE_SIZE_AMSTERDAM} : kMaxInitCodeSize;
@@ -232,7 +232,7 @@ ValidationResult pre_validate_common_forks(const Transaction& txn, evmc_revision
         }
     }
 
-    // TODO(chfast): duplicate of evmone::state validation in state.cpp.
+    // Duplicate of evmone::state validation in state.cpp.
     if (rev >= EVMC_OSAKA && rev < EVMC_AMSTERDAM) {
         /// The maximum allowed gas limit for a transaction (EIP-7825).
         constexpr auto MAX_TX_GAS_LIMIT = 0x1000000;  // 2**24

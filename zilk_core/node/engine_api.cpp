@@ -2232,12 +2232,20 @@ std::string EngineApi::handle(std::string_view body) {
                 pool_warmed = warmed.size();
                 pipe_.skip_prewarm(std::move(warmed));
             }
+            const auto t_pipe_in = pipe_.config().log_detail ? std::chrono::steady_clock::now() : t_note;
             auto out = pipe_.execute(std::move(*blk), front.active() ? &front : nullptr, pipe_.batch_never_commit(),
                                      pipe_.config().log_detail ? &pool_stamped : nullptr);
             // --log-detail (§1.7.4): the container's own cgroup counters, read after the
             // block's work (the reply prints them): the deltas over this block. Nothing is
             // read with the flag off.
-            if (pipe_.config().log_detail) out.refault = pipe_.take_refault();
+            if (pipe_.config().log_detail) {
+                const auto t_probe = std::chrono::steady_clock::now();
+                out.refault = pipe_.take_refault();
+                out.us.note_probe_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t_probe).count());
+                out.us.note_pre_us = static_cast<uint32_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(t_pipe_in - t_note).count());
+            }
             note_reads(out);
             switch (out.status) {
                 case BlockPipeline::Outcome::Status::kValid: {
@@ -2445,6 +2453,25 @@ std::string EngineApi::handle(std::string_view body) {
                                 // The account trie's fold on the helper pool (--parallel-account-fold).
                                 ",\"acct_fold_mode\":" + std::to_string(out.us.acct_fold_mode) +
                                 ",\"acct_fold_parts\":" + std::to_string(out.us.acct_fold_parts) +
+                                // Root and note meters (block_outcome.hpp).
+                                ",\"root_pre_us\":" + std::to_string(out.us.root_pre_us) +
+                                ",\"root_check_us\":" + std::to_string(out.us.root_check_us) +
+                                ",\"root_storage_us\":" + std::to_string(out.us.root_storage_us) +
+                                ",\"root_fold_run_us\":" + std::to_string(out.us.root_fold_run_us) +
+                                ",\"root_fold_merge_us\":" + std::to_string(out.us.root_fold_merge_us) +
+                                ",\"root_acct_us\":" + std::to_string(out.us.root_acct_us) +
+                                ",\"root_acct_run_us\":" + std::to_string(out.us.root_acct_run_us) +
+                                ",\"root_acct_merge_us\":" + std::to_string(out.us.root_acct_merge_us) +
+                                ",\"root_tail_us\":" + std::to_string(out.us.root_tail_us) +
+                                ",\"root_tail_pre_us\":" + std::to_string(out.us.root_tail_pre_us) +
+                                ",\"root_tail_print_us\":" + std::to_string(out.us.root_tail_print_us) +
+                                ",\"root_tail_absent_us\":" + std::to_string(out.us.root_tail_absent_us) +
+                                ",\"root_tail_rlp_us\":" + std::to_string(out.us.root_tail_rlp_us) +
+                                ",\"root_tail_journal_us\":" + std::to_string(out.us.root_tail_journal_us) +
+                                ",\"root_tail_recovery_us\":" + std::to_string(out.us.root_tail_recovery_us) +
+                                ",\"root_post_us\":" + std::to_string(out.us.root_post_us) +
+                                ",\"note_pre_us\":" + std::to_string(out.us.note_pre_us) +
+                                ",\"note_probe_us\":" + std::to_string(out.us.note_probe_us) +
                                 // --witness-defer: "wit_defer" 1 when this block's witness is built after the reply; the
                                 // previous block's deferred assembly: "wit_defer_mode" (0 none, 1 built, 3 failed), its us and bytes.
                                 ",\"wit_defer\":" + std::to_string(out.us.wit_defer) +

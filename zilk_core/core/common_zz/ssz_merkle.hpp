@@ -43,7 +43,6 @@ Node mix_in_active_fields(const Node& root, size_t num_fields);
 
 // Hash tree roots of the schema's types.
 Node root_u64(uint64_t v);
-Node root_bool(bool v);
 /// Vector[byte, N]: the bytes as one chunk up to 32, the root of their chunks beyond.
 Node root_bytes_fixed(ByteView bytes);
 /// List[byte, limit].

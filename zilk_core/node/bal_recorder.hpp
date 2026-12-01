@@ -4,22 +4,14 @@
 // Recording a block's EIP-7928 access list as the block runs. See
 // docs/host-exec/impl/19-state-checkpoint-and-diff.md §19.3.
 //
-// Two observers see a block, and the list is their union at block end:
-//   - the WitnessRecorder (witness_recorder.hpp) sees every account and slot
-//     execution loads from the database -- once per block, on first use --
-//     which is the EIP's "accessed" set: the addresses, present or absent,
-//     and the slots read;
-//   - this recorder is the ExecutionProcessor's AccessObserver: it is handed
-//     every StateDiff the block applies, tagged with its block_access_index,
-//     BEFORE the diff lands, and compares each field with the state as of
-//     just before -- so a balance a transaction moved and moved back, or a
-//     slot written with the value it held, is no change (the EIP's rule), and
-//     the value recorded is the one the transaction left. The withdrawals do
-//     not travel as a diff (the rule set adds them to the state directly), so
-//     on_finalized walks the block's withdrawals at n + 1.
-//
-// The hot path appends to vectors; nothing is sorted or deduplicated until
-// build(), which runs once, off the serial pass, in the write-set phase.
+// Two observers see a block; the list is their union at block end:
+//   - the WitnessRecorder (witness_recorder.hpp) sees every account and slot execution loads from the database, once per block: the EIP's
+//     "accessed" set (addresses present or absent, slots read);
+//   - this recorder is the ExecutionProcessor's AccessObserver: it is handed every StateDiff the block applies, tagged with its
+//     block_access_index, BEFORE it lands, and compares each field with the state just before (a balance moved and moved back, or a slot
+//     written with the value it held, is no change; the value recorded is the one the transaction left). Withdrawals do not travel as a
+//     diff, so on_finalized walks them at n + 1.
+// The hot path appends to vectors; nothing is sorted or deduplicated until build(), once, off the serial pass, in the write-set phase.
 
 #pragma once
 

@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Adversarial tests of the fork handling (engine_api.cpp: side_payload_nolock, forkchoice_to_nolock; cl_fetch.cpp:
-// slot_for_block), written by the reviewer of the F8-fork change. What the drafter's tests (engine_fork_test.cpp,
-// cl_catchup_test.cpp) show for one fork at a time, these show for sequences nobody wrote down:
+// slot_for_block). engine_fork_test.cpp and cl_catchup_test.cpp show one fork at a time; these show sequences:
 //   - forkchoiceUpdated flipping between two branches, many times, while the other branch is only ever kept in memory;
 //   - the side chains too small to hold what a reorg takes off the chain and puts there at once, and too small to hold a branch;
 //   - the canonical twin arriving after the sibling (the sibling is the head, the twin is ACCEPTED);

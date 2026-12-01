@@ -9,13 +9,13 @@
 // which the leaf's RLP is rebuilt on read -- the hp-encoded path suffix comes
 // from keccak(preimage) past the row's depth, the value from the flat table.
 //
-// Measured on the 2026-10-19 mainnet checkpoint: an account leaf row carries
+// Measured on a mainnet checkpoint: an account leaf row carries
 // ~107 B of RLP, of which ~29 B is the hp path suffix and ~70 B repeats the
 // flat row; the stub is 21 B. A storage leaf carries ~49 B against a 33 B stub.
 //
 // The stored hash still rides along, so every read remains checkable: a reader
 // that recomputes keccak over the synthesized RLP catches a flat row the trie
-// disagrees with -- which is exactly what stage 3a's dual read was for.
+// disagrees with.
 
 #pragma once
 
@@ -97,7 +97,7 @@ class PreimageMap {
     //! zeroes every bucket (libstdc++: 2.6 ms per clear after 20 M entries).
     //! The importer clears once per owner, so after 0x06450dee… (172 M slots)
     //! each of the millions of small owners after it paid for wiping that
-    //! array (measured on nuc-t: 6 MB of STRR a minute, one core at 100%).
+    //! array (measured on the bench host: 6 MB of STRR a minute, one core at 100%).
     //! Past kShrinkBuckets the map is replaced instead.
     void clear() {
         shrink_clear(acct_);

@@ -1,15 +1,8 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Flat state (accounts, storage slots, bytecode) kept across blocks: the flat
-// counterpart of prefetch::SharedNodeCache. A block's speculative workers, its
-// serial pass and the pool's rounds between blocks each
-// ask mdbx for the rows they need -- a row several workers share is read once
-// per worker -- and the busy contracts, routers and wallets are the same rows
-// block after block. A row held here costs one hash lookup under one of 64
-// locks instead of a B-tree descent through the mapped file, and a page the
-// kernel evicted is not faulted back in for it. Pure cache: a hit is the answer
-// mdbx would give, byte for byte.
+// Flat state (accounts, storage slots, bytecode) kept across blocks; pure cache, a hit is the answer mdbx would give.
+// Design, tag operations and the reader epoch: docs/host-exec/flat-cache.md.
 
 #pragma once
 
@@ -125,27 +118,10 @@ struct SlotOwner {
     }
 };
 
-//! A sharded hash table held to a byte budget by one of two policies (the
-//! eviction SharedNodeCache uses as well): a clock (second chance), the
-//! default, or S3-FIFO. A clock entry used since the hand last passed it is
-//! kept once more, the rest go. S3-FIFO takes every new entry into a probation
-//! queue of a tenth of the shard: a key seen once leaves through it without
-//! displacing anything, a key seen twice is promoted to the main queue, which
-//! evicts from its front after demoting a used entry (its two-bit counter
-//! drops). Entries are fixed-size apart from code, so the accounting is exact.
-//! `Charge::of(key, entry)` is what one costs against its shard's share of the
-//! budget; `Observer` hears of every insertion and every eviction (the slot
-//! table counts rows per account with it).
-//!
-//! The per-owner cap (TrackOwner + `OwnerOf`): no single owner -- one
-//! contract's slots -- may hold more than `owner_cap_bytes` of a shard; beyond
-//! it, that owner's own oldest entries go first (an insert of its entries
-//! evicts them, and an eviction pass evicts an over-cap owner's entry without
-//! its second chance). The cap is off by default.
-//!
-//! A targeted unwind takes entries out in place (`mark_dead_locked`): the shell
-//! stays in its queue until the hand reaches it, so no mid-queue surgery is
-//! needed; it answers nothing and holds no bytes while it waits.
+//! Sharded hash table held to a byte budget by clock (default) or S3-FIFO eviction (also used by SharedNodeCache).
+//! `Charge::of(key, entry)` is an entry's cost against its shard's budget; `Observer` hears every insertion and eviction.
+//! TrackOwner + `OwnerOf`: optional per-owner byte cap per shard (off by default). A targeted unwind kills entries in place
+//! (`mark_dead_locked`); the shell stays queued until the hand reaches it. Details: docs/host-exec/flat-cache.md.
 template <typename Key, typename Entry, typename Charge, typename Observer, typename OwnerOf = void,
           typename Hash = KeyHash>
 class ClockMap {
@@ -565,15 +541,8 @@ struct NoObserver {
     void removed(const auto&, const auto&) const noexcept {}
 };
 
-//! How many PRESENT slot rows the slot table holds for each account, exactly: the
-//! slot table's observer keeps it, and FlatCache's own changes of a row between
-//! present and absent. A deleted account's slots must go (mdbx's del_account takes
-//! them), and without this every deletion would scan the whole table; with it a scan
-//! is made only for an account that has a present row held -- a row held as an
-//! absence is already what the delete leaves, so an account created and destroyed in
-//! one transaction, the usual deletion, costs none. Every change is made under the
-//! lock of the slot shard the row is in, so a count is never behind its rows.
-//! Memory: about 60 bytes per account with a row held, outside the budget.
+//! Exact count of PRESENT slot rows per account, so deleting an account scans only when a present row is held;
+//! changes are made under the slot shard's lock (docs/host-exec/flat-cache.md). About 60 bytes per account, outside the budget.
 class SlotRegistry {
   public:
     //! May throw std::bad_alloc, changing nothing.
@@ -619,57 +588,11 @@ class SlotRegistry {
 
 }  // namespace flat_cache_detail
 
-//! Flat rows that outlive a block. The pipeline's reads of accounts, storage
-//! slots and bytecode ask it first and offer it what mdbx answered; each commit
-//! updates it from the block's write set.
-//!
-//! Invariant: every entry equals what the database holds for its key as of the
-//! head the cache is tagged with. Five operations change entries, and
-//! BlockPipeline is the only caller:
-//!   - apply(ws): after the block's transaction has committed successfully.
-//!     Replays what HostDb::commit_block did to the flat tables, in its order:
-//!     the account puts and deletes in vector order, then the storage puts in
-//!     vector order (a delete of an account also removes every slot it had, so a
-//!     slot put after it re-creates the row), and moves the tag.
-//!   - write_through(ws): at VALID, before the commit (--cache-write-through).
-//!     Like apply, but it also inserts: the write set is the block's
-//!     definitive change to its parent state, so a row not held yet is a row
-//!     the database will hold once the commit lands. If the commit fails, the
-//!     next refresh_head() drops the cache.
-//!   - targeted_unwind(records, ...): a reorg (--cache-targeted-unwind): the
-//!     keys the rolled-back blocks' undo records name go back to what the
-//!     database is restored to, and the tag moves to the head the unwind
-//!     leaves; a sweep its records cannot vouch for drops the cache whole
-//!     instead.
-//!   - bind(number, hash): with the database head, before a block executes.
-//!     Drops everything unless the cache is already tagged with that head.
-//!   - invalidate(): before any database write that is not a block commit
-//!     (unwind, apply_diff), and when a block is run again after a failed check.
-//!     Drops everything and stays untagged until bind().
-//!
-//! apply() updates only rows already held: an entry that was not read since it
-//! was last evicted cannot be wrong, and a miss is always answered by mdbx.
-//! (A block writes only rows it read -- writing one requires reading it -- so
-//! after a commit the rows it changed are the ones held, and current.) Code is
-//! content-addressed and immutable, so a held body needs no update, and an
-//! absent one is never recorded: a later commit may add it.
-//!
-//! Which reads may use it: a Reader. A reader notes the cache's epoch when it is
-//! taken, which must be BEFORE the reader opens its read transaction; the cache
-//! serves it and takes its fills only while that epoch is current, i.e. while
-//! nothing has changed under the cache since. A fill from a reader that began
-//! before a commit would otherwise put a pre-commit value back after apply() had
-//! moved on. The tag's operations (apply, write_through, targeted_unwind, bind,
-//! invalidate) make the epoch 0 (nothing is served, nothing is taken) before they
-//! touch an entry and publish a new one when they are done; every lookup and fill
-//! checks the epoch under the lock of the shard it touches, so an apply cannot
-//! interleave with a fill of the same shard. A reader taken while one of them runs
-//! is inert for good. A reader that is still running when the cache moves on (a
-//! pool round across a commit) just stops being served.
-//!
-//! Thread safety: lookups and fills (through a Reader) are safe from any number of
-//! threads, at any time. The tag's operations are serialised by a lock of their
-//! own and may overlap readers, which they stop as above.
+//! Flat rows that outlive a block: the pipeline asks it first and offers it what mdbx answered; commits update it from the write set.
+//! Invariant: every entry equals the database's row as of the tagged head. BlockPipeline is the only caller of apply, write_through,
+//! targeted_unwind, bind and invalidate; a Reader is served and fills only while the epoch it noted (before opening its read
+//! transaction) is current. Thread safety: lookups and fills from any thread; tag operations serialised by their own lock.
+//! Full protocol: docs/host-exec/flat-cache.md.
 class FlatCache {
   public:
     static constexpr size_t kShards = flat_cache_detail::kShards;
@@ -760,16 +683,8 @@ class FlatCache {
         }
     }
 
-    //! The block's written rows go into the cache at VALID, before the commit
-    //! (H1's write-through): the next block reads them hot instead of from
-    //! pages the commit thread is still writing. Unlike apply() this inserts:
-    //! the write set is the block's definitive change to its parent state, so
-    //! a row the cache does not hold yet is a row it will answer. The tag
-    //! moves to the block's head here; the commit-time apply() finds it there
-    //! and keeps everything. If the commit fails, the tag is wrong, and the
-    //! next refresh_head() drops the cache as it always did on a failed
-    //! commit. Callers: the engine thread, once the root check has passed and
-    //! before the reply.
+    //! Inserts the block's written rows at VALID, before the commit, so the next block reads them hot. Moves the tag; the
+    //! commit-time apply() finds it there. A failed commit leaves a wrong tag and the next refresh_head() drops the cache. Engine thread.
     void write_through(const BlockWriteSet& ws) {
         if (!enabled()) return;
         if (ws.number == 0) return;  // no block: never a tag (a root-writes-only block's empty set)
@@ -795,17 +710,9 @@ class FlatCache {
         }
     }
 
-    //! An unwind of `records` (one per block rolled back, head first) without
-    //! dropping the cache: every key the records name is brought back to the
-    //! value it held before the oldest rolled-back block that touched it --
-    //! exactly what HostDb::unwind_to puts back into the database -- and every
-    //! other held row of an account the records name is let go (whether the
-    //! database still holds it is not in the records: a deleted account's
-    //! untouched slots are gone from the flat tables; a modified account's are
-    //! not). A miss refills from the database, which is the truth either way.
-    //! Only from a tag that matches the head the unwind starts at: from any
-    //! other, this does nothing and the next bind() drops the cache. The tag
-    //! moves to the head the unwind leaves.
+    //! Unwind of `records` (one per rolled-back block, head first) without dropping the cache: named keys go back to their pre-block
+    //! value, other held rows of a named account are let go. Only from a tag matching the unwind's start head, else nothing (the
+    //! next bind() drops the cache). The tag moves to the head the unwind leaves.
     void targeted_unwind(const std::vector<UndoRecord>& records, uint64_t old_number,
                          const evmc::bytes32& old_hash, uint64_t new_number, const evmc::bytes32& new_hash) {
         if (!enabled() || records.empty()) return;
@@ -1243,22 +1150,14 @@ class FlatCache {
         }
     }
 
-    //! Every key the undo records name, back to what the database holds at the
-    //! head the unwind leaves. The records are applied head first into one
-    //! batch, so a key named by two of them ends on the oldest block's value --
-    //! the last one written, as unwind_to's own order leaves it. Accounts and
-    //! slots get their exact pre-values, each key visited where it sits (no
-    //! walk of a table). A held PRESENT slot of a named account that no record
-    //! names the value of is erased in place: a delete the unwind undoes took
-    //! the account's untouched slots from the database's flat tables, and the
-    //! record cannot tell a deleted account from a modified one -- a miss asks
-    //! the database. Absent entries keep answering: no row before the unwind
-    //! is no row after, named or not. Only named accounts with present rows
-    //! held (the slot registry says which) need that sweep, and it is a walk
-    //! of the whole slot table however few they are; when that walk would cost
-    //! seconds, false comes back and the caller drops the cache whole -- a
-    //! cold start cannot disagree with the database either. The shells the
-    //! sweep leaves stay in their queue slots until the hand reaches them.
+    //! Every key the undo records name, back to what the database holds at the head the unwind leaves.
+    //! - Records apply head first into one batch: a key named twice ends on the oldest block's value (unwind_to's order).
+    //! - Accounts and slots get their exact pre-values, each visited where it sits.
+    //! - A held PRESENT slot of a named account that no record names is erased in place (an undone delete took the
+    //!   account's untouched slots, and a record cannot tell a deleted account from a modified one); a miss asks the database.
+    //! - Absent entries keep answering. Only named accounts with present rows held (the slot registry) need the sweep, a
+    //!   walk of the whole slot table; when that would cost seconds, false comes back and the caller drops the cache whole.
+    //! - The sweep's shells stay queued until the hand reaches them.
     bool unwind_keys_locked(const std::vector<UndoRecord>& records) {
         struct Batch {
             std::unordered_map<evmc::address, std::optional<AccountRow>, flat_cache_detail::KeyHash> accounts;

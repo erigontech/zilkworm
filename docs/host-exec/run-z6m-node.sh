@@ -21,16 +21,16 @@ CHAIN="${CHAIN:-hoodi}"
 # for a tail. CATCHUP=el pulls from a peer execution client and is what a large
 # gap needs.
 CATCHUP="${CATCHUP:-cl}"
-BIN=${BIN:-/home/somnath/Documents/code/z6m/build-host/zilk_core/node/cli/z6m_node}
+BIN=${BIN:-$BASE/../../build-host/zilk_core/node/cli/z6m_node}
 
 case "$CHAIN" in
   hoodi)
-    DB=${DB:-/mnt/Nodes_Nuc/z6m-hoodi/state.mdbx}
+    DB=${DB:?set DB to the state.mdbx path}
     JWT="$BASE/jwt/jwt-hoodi.hex"; PORT=8562; CL=127.0.0.1:5062; EL=127.0.0.1:8555
     DIFF_PORT=${DIFF_PORT:-8572}; BLOBS_EL=${BLOBS_EL:-127.0.0.1:8561}
     ERIGON_DATADIR="$BASE/data/erigon-hoodi" ;;
   mainnet)
-    DB=${DB:-/home/somnath/z6m-state/state.mdbx}   # NVMe (Crucial P3); moved off the SATA 870 for witness-commit latency
+    DB=${DB:?set DB to the state.mdbx path}   # keep it on NVMe: witness-commit latency
     # CL is the Lighthouse that drives z6m (5053), not Erigon's (5052): with
     # CATCHUP=cl a restart gap is backfilled from it, so z6m runs with Erigon off.
     JWT="$BASE/jwt/jwt.hex"; PORT=8552; CL=127.0.0.1:5053; EL=127.0.0.1:8545

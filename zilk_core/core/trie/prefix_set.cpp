@@ -42,30 +42,6 @@ bool PrefixSet::contains(ByteView prefix) {
     }
 }
 
-std::pair<bool, ByteView> PrefixSet::contains_and_next_marked(ByteView prefix, size_t invariant_prefix_len) {
-    bool is_contained{contains(prefix)};
-    ByteView next_created{};
-
-    invariant_prefix_len = std::min(invariant_prefix_len, prefix.size());
-
-    // Lookup next marked created key
-    for (size_t i{index_}, e{keys_.size()}; i < e; ++i) {
-        auto& item{keys_[i]};
-
-        // Check we're in the same invariant part of the prefix
-        if (invariant_prefix_len && std::memcmp(&prefix[0], &item.first[0], invariant_prefix_len) != 0) {
-            break;
-        }
-
-        if (item.second) {
-            next_created = ByteView(item.first);
-            break;
-        }
-    }
-
-    return {is_contained, next_created};
-}
-
 void PrefixSet::ensure_sorted() {
     if (!sorted_) {
         std::ranges::sort(keys_);

@@ -89,19 +89,6 @@ void HashBuilder::add_leaf(Bytes key, ByteView value) {
     value_ = value;
 }
 
-void HashBuilder::add_branch_node(Bytes nibbled_key, const evmc::bytes32& hash, bool is_in_db_trie) {
-    // SILKWORM_ASSERT(nibbled_key > key_ || (key_.empty() && nibbled_key.empty()));
-    if (!key_.empty()) {
-        gen_struct_step(key_, nibbled_key);
-    } else if (nibbled_key.empty()) {
-        // known root hash
-        stack_.push_back(wrap_hash(hash.bytes));
-    }
-    key_ = std::move(nibbled_key);
-    value_ = hash;
-    is_in_db_trie_ = is_in_db_trie;
-}
-
 void HashBuilder::finalize() {
     if (!key_.empty()) {
         gen_struct_step(key_, {});
@@ -175,10 +162,6 @@ void HashBuilder::gen_struct_step(ByteView current, const ByteView succeeding) {
             } else {
                 stack_.push_back(wrap_hash(std::get<evmc::bytes32>(value_).bytes));
                 if (node_collector) {
-                    if (is_in_db_trie_) {
-                        // keep track of existing records in DB
-                        tree_masks_[current.size() - 1] |= 1u << current.back();
-                    }
                     // register myself in parent's bitmaps
                     hash_masks_[current.size() - 1] |= 1u << current.back();
                 }
@@ -318,7 +301,6 @@ std::vector<Bytes> HashBuilder::branch_ref(ByteView path, uint16_t state_mask,
 void HashBuilder::reset() {
     key_.clear();
     value_ = ByteView{};
-    is_in_db_trie_ = false;
     groups_.clear();
     tree_masks_.clear();
     hash_masks_.clear();

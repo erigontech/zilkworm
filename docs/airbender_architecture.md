@@ -92,7 +92,7 @@ run_rlp(unified_rlp_)
   → Blockchain::insert_block(block):
       → validate_block_header()
       → pre_validate_block_body()
-      → execute_block() → ExecutionProcessor::execute_block_no_post_validation()
+      → execute_block() → ExecutionProcessor::execute_block()
           → For each transaction:
               evmone::state::transition() → Host::call() → EVM dispatch loop
       → apply_state_diff()
@@ -193,7 +193,7 @@ Options:
 prover/prover_airbender/target/release/z6m_prover_airbender execute \
     --test-service \
     --start-block 24522000 --end-block 24522010 \
-    --data-dir /mnt/nodes_wd_8tb/benchmark_blocks
+    --data-dir <data-disk>/benchmark_blocks
 ```
 
 ### Running EEST Test Fixtures

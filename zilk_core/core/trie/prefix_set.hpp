@@ -33,13 +33,6 @@ class PrefixSet {
     //! concurrently. \see Erigon's RetainList::Retain
     bool contains(ByteView prefix);
 
-    //! \brief Returns the next key with marker==true in the list
-    //! \see Erigon's RetainList::RetainWithMarker
-    //! \param [in] prefix : the prefix to search for
-    //! \param [in] invariant_prefix_len : when searching for next marked the scanned items must begin with this number
-    //! of identical bytes
-    std::pair<bool, ByteView> contains_and_next_marked(ByteView prefix, size_t invariant_prefix_len = 0);
-
     size_t size() const { return keys_.size(); }
     bool empty() const { return keys_.empty(); }
 

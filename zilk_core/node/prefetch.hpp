@@ -1,13 +1,8 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Parallel readers that pull the pages a serial walk is about to touch into
-// the page cache first. The trie is 840 GB on mainnet, every position the fold
-// visits is one random 4 KB read, and the walker in the write path issues them
-// one at a time with the drive mostly idle. The set of paths is known before
-// the walk starts, mdbx read transactions are concurrent, and the drive has
-// queue depth: so N readers touch the set first and the walk finds it in
-// memory. Pure prefetch -- no effect on any result.
+// Parallel readers that pull the pages a serial walk is about to touch into the page cache first (mainnet's trie is 840 GB; each fold
+// position is one random 4 KB read). The set of paths is known before the walk, so N readers touch it first. Pure prefetch: no effect on any result.
 
 #pragma once
 
@@ -114,41 +109,13 @@ class NodeCache {
     std::array<Shard, kShards> shards_;
 };
 
-//! Trie nodes that outlive a block. The per-block NodeCache above is dropped when
-//! its block ends; this one keeps the hot top of the account trie and the storage
-//! tries of busy contracts from one block to the next, so warm_path finds them
-//! here rather than in mdbx.
-//!
-//! Invariant: every entry equals what the database holds at that position as of
-//! the head the cache is tagged with. Three operations change it, and
-//! BlockPipeline is the only caller:
-//!   - apply(ws): after the block's transaction has committed successfully.
-//!     Overwrites the positions the block wrote, in the order commit_block
-//!     writes them (so the last write to a position wins), and moves the tag.
-//!   - write_through_nodes(ws): at VALID, before the commit
-//!     (--cache-write-through). Like apply, but it also inserts: the write set
-//!     is the block's definitive change to its parent state, so a position
-//!     not held yet is a position the database will hold once the commit
-//!     lands. If the commit fails, the next refresh_head() drops the cache.
-//!   - targeted_unwind(records, ...): a reorg (--cache-targeted-unwind): the
-//!     positions the rolled-back blocks' undo records name go back to what
-//!     the database is restored to, and the tag moves to the head the unwind
-//!     leaves.
-//!   - bind(number, hash): with the database head, before a block executes.
-//!     Drops everything unless the cache is already tagged with that head.
-//!   - invalidate(): before any database write that is not a block commit
-//!     (unwind, apply_diff). Drops everything and stays untagged until bind().
-//! Reads and fills are valid only while the database is at the tagged head; the
-//! pipeline never runs them across a commit (sync() joins the commit first).
-//! lookup() and fill() may run on many threads at once. The tag's operations
-//! take the tag lock and then every shard, and must not overlap a lookup or
-//! fill on another thread: BlockPipeline orders them so (sync() joins the
-//! commit before any read, and the engine holds its mutex across unwind and
-//! apply_diff).
-//!
-//! apply() overwrites only positions already held, and an absent position is
-//! never recorded by it. So a later write that creates a position cannot leave
-//! a stale "absent" behind, and a miss is always answered by mdbx.
+//! Trie nodes that outlive a block: the hot top of the account trie and busy contracts' storage tries, so warm_path finds them here
+//! rather than in mdbx. Invariant and tag operations are those of FlatCache (docs/host-exec/flat-cache.md), over node positions:
+//! apply(ws) after the commit, write_through_nodes(ws) at VALID before it, targeted_unwind, bind, invalidate; BlockPipeline is the only
+//! caller. Reads and fills are valid only while the database is at the tagged head. lookup()/fill() run on many threads; the tag
+//! operations take the tag lock and every shard and must not overlap them (sync() joins the commit before any read; the engine holds
+//! its mutex across unwind and apply_diff). apply() overwrites only held positions and never records an absence, so a miss is always
+//! answered by mdbx.
 class SharedNodeCache {
   public:
     static constexpr size_t kShards = 64;
@@ -244,15 +211,9 @@ class SharedNodeCache {
         }
     }
 
-    //! The block's written trie nodes go into the cache at VALID, before the
-    //! commit (H1's write-through): the next block's fold and the pool's walks
-    //! read them hot, and a node held is one random read the commit thread's
-    //! page writes cannot evict. Unlike apply() this inserts: a position the
-    //! block created is a position the database holds once the commit lands,
-    //! and the tag moves at once. The commit-time apply() finds the tag there
-    //! and keeps everything; if the commit fails, the next refresh_head()
-    //! drops the cache as it always did on a failed commit. The node's hash is
-    //! the fingerprint a read from mdbx hands back (schema 3).
+    //! Inserts the block's written trie nodes at VALID, before the commit, so the next block's fold and the pool's walks read them hot.
+    //! The tag moves at once; the commit-time apply() finds it there. A failed commit makes the next refresh_head() drop the cache. The
+    //! node's hash is the fingerprint a read from mdbx hands back (schema 3).
     void write_through_nodes(const BlockWriteSet& ws) {
         if (!enabled()) return;
         if (ws.number == 0) return;  // no block: never a tag (a root-writes-only block's empty set)
@@ -276,15 +237,9 @@ class SharedNodeCache {
         }
     }
 
-    //! An unwind of `records` (one per block rolled back, head first) without
-    //! dropping the cache: every position the records name is brought back to
-    //! what it held before the oldest rolled-back block that touched it -- the
-    //! row the unwind puts back into the database, verbatim (a stub stays a
-    //! stub) -- or emptied where the position was empty. A miss then reads the
-    //! database, which is the truth either way. Only from a tag that matches
-    //! the head the unwind starts at; from any other this does nothing and the
-    //! next bind() drops the cache. The tag moves to the head the unwind
-    //! leaves.
+    //! Unwind of `records` (one per rolled-back block, head first) without dropping the cache: every named position goes back to what it held
+    //! before the oldest rolled-back block that touched it (the row the unwind restores, verbatim) or is emptied. Only from a tag matching
+    //! the unwind's start head, else nothing (the next bind() drops the cache). The tag moves to the head the unwind leaves.
     void targeted_unwind(const std::vector<UndoRecord>& records, uint64_t old_number,
                          const evmc::bytes32& old_hash, uint64_t new_number, const evmc::bytes32& new_hash) {
         if (!enabled() || records.empty()) return;
@@ -329,15 +284,9 @@ class SharedNodeCache {
         drop_all_locked();
     }
 
-    //! Offers a node that a dump of a cache tagged with this head holds
-    //! (cache_persist.hpp). The key is already encoded, which lookup() and
-    //! fill() build from (owner, path) and a dump stores as it is. Everything
-    //! else is fill() exactly: inserted only while the cache is tagged, and
-    //! only if the position is not already held; accounted, the eviction's
-    //! newest entry, evicted for room. The entries go in as seen twice
-    //! already: a dump is the working set of the run that wrote it, and a dump
-    //! that fits the budget must survive the load whole. True if the entry
-    //! went in.
+    //! Offers a node from a dump of a cache tagged with this head (cache_persist.hpp); `key` is already encoded. Otherwise fill():
+    //! inserted only while tagged and not already held, accounted, evicted for room. Entries go in as seen twice, so a dump that fits the
+    //! budget survives the load whole. True if inserted.
     bool restore(std::string_view key, const evmc::bytes32& hash, ByteView rlp) {
         if (!enabled() || !valid_.load(std::memory_order_acquire)) return false;
         return insert_new_(std::string{key}, hash, rlp, 1);
@@ -864,14 +813,8 @@ class SharedNodeCache {
         note_owner(sh, it->first, now);
     }
 
-    //! Empties every shard. Caller holds tag_mu_.
-    //!
-    //! A full 512 MiB cache is about 1.3 M entries of three heap objects each:
-    //! freeing them took ~160 ms, and this runs under the engine's mutex (a
-    //! reorg's unwind, a failed fold, a head the cache was not built for), so
-    //! the shards are swapped for empty ones and another thread does the
-    //! freeing. Nothing here throws: if there is no memory for the swap, or no
-    //! thread, the entries are freed in place as they always were.
+    //! Empties every shard; caller holds tag_mu_. The shards are swapped for empty ones and another thread frees the old (~160 ms for a
+    //! full 512 MiB cache, under the engine's mutex); if there is no memory or thread the entries are freed in place.
     void drop_all_locked() {
         std::unique_ptr<Husks> dead;
         try {
@@ -931,16 +874,9 @@ class SharedNodeCache {
     std::atomic<uint64_t> owner_evictions_{0};  //!< one owner's entries taken for the cap
 };
 
-//! Walk the stored trie `owner` along `key`, reading every node position on
-//! the way. Positions are root-relative nibble paths, as the path store keys
-//! them; an extension's nibbles are consumed, a branch takes the key's next
-//! nibble, a leaf or a divergence ends the walk -- exactly where a fold stops
-//! too. Returns how many positions were read.
-//!
-//! With `shared`, a position the shared cache holds is taken from it instead of
-//! mdbx, and a position read from mdbx is offered to it. The walk is the same
-//! either way, and so is what lands in the per-block cache: a node is the same
-//! node whichever store gave it.
+//! Walks the stored trie `owner` along `key`, reading every node position on the way (root-relative nibble paths; ends where a fold
+//! would stop). Returns the positions read. With `shared`, a held position is taken from it and one read from mdbx is offered to it; the
+//! walk and the per-block cache are the same either way.
 inline size_t warm_path(const HostDb& db, const HostDb::Txn& rt, const evmc::bytes32& owner,
                         const evmc::bytes32& key, std::vector<CachedNode>* capture = nullptr,
                         NodeCache* cache = nullptr, SharedNodeCache* shared = nullptr) {
@@ -1096,19 +1032,6 @@ inline size_t read_position(const HostDb& db, const HostDb::Txn& rt, const Block
 }
 using PositionPrefetcher = Prefetcher<const BlockWriteSet::NodePut*,
                                       size_t (*)(const HostDb&, const HostDb::Txn&, const BlockWriteSet::NodePut*)>;
-
-//! Flat-state rows a capture will read.
-struct RowJob {
-    evmc::address addr{};
-    evmc::bytes32 slot{};
-    bool is_slot{false};
-};
-inline size_t read_row(const HostDb& db, const HostDb::Txn& rt, const RowJob& j) {
-    if (j.is_slot) (void)db.get_storage(rt, j.addr, j.slot);
-    else (void)db.get_account(rt, j.addr);
-    return 1;
-}
-using RowPrefetcher = Prefetcher<RowJob, size_t (*)(const HostDb&, const HostDb::Txn&, const RowJob&)>;
 
 }  // namespace zilkworm::host::prefetch
 

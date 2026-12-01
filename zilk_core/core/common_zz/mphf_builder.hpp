@@ -37,9 +37,7 @@ class MphfBuilder {
     // Test-only overrides. 0 = use production defaults (kMaxSeedRetries /
     // kMaxDisplacement). Per-instance — no process-wide state.
     void set_max_retries_for_test(uint32_t v) noexcept { max_retries_override_ = v; }
-    uint32_t max_retries_for_test() const noexcept { return max_retries_override_; }
     void set_max_displacement_for_test(uint32_t v) noexcept { max_displacement_override_ = v; }
-    uint32_t max_displacement_for_test() const noexcept { return max_displacement_override_; }
 
   private:
     uint32_t magic_;

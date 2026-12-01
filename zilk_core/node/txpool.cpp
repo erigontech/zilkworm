@@ -11,6 +11,7 @@
 
 #include <evmone_precompiles/sha256.hpp>
 
+#include <zilk_core/node/db_trace.hpp>  // --db-trace role 13
 #include <zilk_core/core/protocol/param.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
 #include <zilk_core/core/rlp/decode.hpp>
@@ -183,6 +184,7 @@ void merge_rejections(TxPool::Stats& into, const TxPool::Stats& from) {
 }  // namespace
 
 size_t TxPool::add(const std::vector<Submission>& items) {
+    const dbtrace::RoleScope role{dbtrace::kRoleTxPool};
     auto txn = db_.begin_read();
     if (!txn) return 0;
     const uint64_t head_number = db_.get_meta(*txn).head;
@@ -383,6 +385,7 @@ size_t TxPool::stamp_block(silkworm::Block& block, uint64_t head, std::vector<ev
 size_t TxPool::stamp_hashes(const std::vector<evmc::bytes32>& hashes, uint64_t head,
                             std::vector<evmc::bytes32>* warmed, std::vector<evmc::bytes32>* hits,
                             std::vector<uint8_t>* stamped) {
+    const dbtrace::RoleScope role{dbtrace::kRoleTxPool};
     std::lock_guard lk{mu_};
     size_t n = 0;
     if (stamped != nullptr) stamped->assign(hashes.size(), 0);
@@ -422,6 +425,7 @@ void TxPool::on_block(const silkworm::Block& block) {
 }
 
 void TxPool::sweep() {
+    const dbtrace::RoleScope role{dbtrace::kRoleTxPool};
     // The reads come first and take no lock: a nonce that is not in the page
     // cache costs milliseconds, and the engine thread needs the lock for every
     // block. Under it only the maps are walked and updated.
@@ -488,6 +492,7 @@ void TxPool::sweep() {
 
 std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head, size_t max,
                                                                    const intx::uint256& base_fee) const {
+    const dbtrace::RoleScope role{dbtrace::kRoleTxPool};
     // Senders in the order a builder would take them: by the effective tip of
     // their first pending transaction, the fresh ones (accepted within the
     // last kFreshBlocks) before the rest. A pool at its cap is mostly an old,

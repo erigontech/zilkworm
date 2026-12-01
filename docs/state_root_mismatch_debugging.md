@@ -70,7 +70,7 @@ Non-zero `missing_nodes`, `path_hash_bad` or `path_walk_bad` in the first line p
 ## When it is the hardware
 
 The rule above, start from software, held for block 26,309,079. It does not mean hardware never
-fails. In November 2026 the producer host nuc-t was shown to have a weak RAM cell. The
+fails. In November 2026 the producer host the bench host was shown to have a weak RAM cell. The
 procedure is in `tools/integrity/README.md`; the timeline is in `docs/host-exec/ops-log.md`
 (2026-11-19..24).
 - **What it did:** writes through the page cache sometimes cleared bit 0x08 of byte 2813 of one
@@ -101,7 +101,7 @@ about 3 min) safely beside the running node.
 
 ## Case study: mainnet block 26,309,079
 
-**Symptom.** nuc-t's node stopped advancing at 26,309,078 on 2026-10-31. All 12,220 attempts at the next block computed `0x0f554e3b…` against the header's `0x58338a53…`, with speculation on and off. No diffs were published for 8 days.
+**Symptom.** the bench host's node stopped advancing at 26,309,078 on 2026-10-31. All 12,220 attempts at the next block computed `0x0f554e3b…` against the header's `0x58338a53…`, with speculation on and off. No diffs were published for 8 days.
 
 **Layers cleared.**
 

@@ -3,27 +3,19 @@
 //
 // The ancestors of the block being executed, kept from one block to the next.
 //
-// A block needs its predecessors for two things: BLOCKHASH (a number and a hash for each of the
-// 256 before it) and the parent's header, for the header check and for the root check's pre-state
-// root. BlockPipeline used to read the 256 headers from mdbx, decode them and hash each one twice
-// on every block, and every speculative worker (64 a block) then hashed each of them twice more
-// to fill its own DirectState: ~2.8 us per header, ~0.75 ms per worker at idle, more on a busy
-// machine. What a block's window holds is what the previous block's held, less its oldest header
-// and plus the previous block's own, so each header is decoded and hashed once, when it first
-// enters the window.
+// A block needs its predecessors for BLOCKHASH (a number and hash for each of the 256 before it) and the parent's header (header check, root
+// check's pre-state root). Each header is decoded and hashed once, when it first enters the window: a block's window is the previous block's
+// less its oldest header plus the previous block's own (reading and hashing all 256 per block, and again per speculative worker, cost
+// ~2.8 us per header, ~0.75 ms per worker at idle).
 //
-// What keeps a cached window correct, since nothing else enforces it:
-//   - a set is for one head (number and hash) and is used only for a block whose parent is exactly
-//     that head, as the database's meta named it when the block started. An unwind, a reorg, a
-//     catch-up or a restart leaves the database at a head the set is not for, so it does not match
-//     and the window is read again from mdbx, as it always was. (A commit that failed never called
-//     advance(), and the database is still at the head the set is for.);
-//   - a set is kept only if it is a chain: each header is the child of the one before it and the
-//     last one hashes to the head's hash. The head's hash then commits to every header below it, so
-//     "same head" means "same 256 ancestors" without looking at the other 255;
-//   - advance() carries a set forward only with the header of a block that has landed (the commit
-//     calls it), only if that header is the child of the set's head, and only if it is the header
-//     the database now holds (it comes back equal from its own RLP).
+// What keeps a cached window correct:
+//   - a set is for one head (number and hash), used only for a block whose parent is exactly that head as the database's meta named it at
+//     block start; after an unwind, reorg, catch-up or restart it does not match and the window is re-read from mdbx (a failed commit never
+//     called advance());
+//   - a set is kept only if it is a chain (each header the child of the one before, the last hashing to the head's hash), so "same head" means
+//     "same 256 ancestors";
+//   - advance() carries a set forward only with the header of a landed block (called by the commit), only if it is the child of the set's
+//     head, and only if it is the header the database now holds (equal from its own RLP).
 
 #pragma once
 

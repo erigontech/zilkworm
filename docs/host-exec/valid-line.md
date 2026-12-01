@@ -75,7 +75,7 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 | `shared_targeted` | targeted unwinds the caches took, over the process's life (`--cache-targeted-unwind`) |
 | `shared_load` | the startup reload of the shared node cache (`--cache-persist`), the same figures every VALID line while the flag is on: after a restart the loop reads these to see that the run began warm (kept near the entries the last shutdown dumped) and how much of the cold-start tax the load paid for. `kept`/`seen`/`bytes` what it took, `ms` the load's own time, `dump_ms` the previous shutdown's dump replayed, `discarded` 1 when it was thrown away (a head mismatch) |
 | `pool_hits` / `pool_warmed` | transactions served from the node's txpool (stamp_block) and of them pre-warmed ones; the pool's included transactions leave it once the block is VALID |
-| `db` | database reads execution issued: `accounts`/`slots`/`codes`, unique keys (DirectState dedups). With the flat cache on, the reads it answered are not database reads: only the misses count. The time they took is `us.parts.db_account`/`db_slot`/`db_code` |
+| `db` | database reads execution issued: `accounts`/`slots`/`codes`, unique keys (DirectState dedups). With the flat cache on, the reads it answered are not database reads: only the misses count, and so does their time -- `us.parts.db_account`/`db_slot`/`db_code` are the waits of these reads and of nothing else, which is what lets `db_account`/`db.accounts` be read as the drive's latency. What the cache answered is `flat_cache.serial`'s counts, and the (short) time those took is in `exec` alone, beside the execution they blocked |
 | `coalesce` | the write-coalescing meter (write_coalescing.hpp): what share of this node's row writes a commit every K blocks would save. Its "block" is the last whose commit has landed, the previous one while the commit runs in the background; absent until one has |
 
 ## us (both shapes): the pipeline's stretches
@@ -217,7 +217,7 @@ All of the race figures are 0 until a mode has the pass wait.
 
 | member | meaning |
 |---|---|
-| `db_account` / `db_slot` / `db_code` | the part of `exec` spent waiting on database reads, per kind (DirectState dedups, so only the keys the serial pass fetched) |
+| `db_account` / `db_slot` / `db_code` | the part of `exec` spent waiting on database reads, per kind (DirectState dedups, so only the keys the serial pass fetched). Per kind means per `db.accounts`/`db.slots`/`db.codes` too: these are the misses' waits, the same reads those counts count, so dividing one by the other is the drive's latency. The flat cache's answers cost `DbHostBackend` `*_hit_ns`, which are in `exec` and in no `db_*` figure |
 | `pf_join` | prefetch: joining the launcher |
 | `pf_jobs` | building the job list (a keccak per account and slot) |
 | `pf_warm` | warming it |
@@ -246,6 +246,22 @@ the wall time over all of it. In none of the sums.
 | `cache_evict` | the shared node cache's entries evicted for room while the block ran (the clock's second pass over an entry; the flat cache's own count is flat_evictions) |
 | `acct_fold_mode` | the account trie's fold on the helper pool (Config::parallel_account_fold; dev/parallel_folds.hpp): 0 off for this block, 1 on and the fold ran on the workers, 2 on and it ran on the engine thread (a block with too few account updates, an account deleted, a root that is not a branch, no --parallel-folds, or a part that failed and was folded again), 3 on and the workers' root was not the block's own, so the serial fold ran (never to be seen on a valid block: the split was wrong; the block is answered by the serial fold all the same) |
 | `acct_fold_parts` | the subtries of the root folded by workers (up to 16), 0 when the fold ran on the engine thread |
+| `root_pre_us` | 1 of 3 stretches that add up to `us.root`: its start to the call of the check (the receipts join, dump-reads, `make_parallel_folds`, the emplace) |
+| `root_check_us` | 2 of 3: the call of the check, entry to return; `us.root - (root_pre_us + root_check_us + root_post_us)` in [0, 2] (truncation) |
+| `root_storage_us` | part of `root_check_us`: the storage walk from the check's entry to the start of the account fold (`RootCheckResult::storage_us`) |
+| `root_fold_run_us` / `root_fold_merge_us` | parts of `root_storage_us` (`FoldStats::run_us`/`merge_us`): the workers' wall time (0 for folds that ran on the engine thread), and the merge, which includes those inline folds. Not in the sum |
+| `root_acct_us` | part of `root_check_us`: the account fold, from after the storage walk: `read_header`, the GridMPT build, the fold (`RootCheckResult::account_us`) |
+| `root_acct_run_us` / `root_acct_merge_us` | parts of `root_acct_us`: the account fold's workers' wall time and its merge (`FoldStats::acct_run_us`/`acct_merge_us`); 0 when the fold ran on the engine thread. Not in the sum |
+| `root_tail_us` | part of `root_check_us`: the end of the account fold to the check's return; the six members below add up to it exactly. What is left of `root_check_us` is the check's locals' destructors |
+| `root_tail_pre_us` | tail: the trie's stats and the `computed_root` store, up to the print |
+| `root_tail_print_us` | tail: the `New Root` line (`to_hex` and `sys_println`) |
+| `root_tail_absent_us` | tail: the root compare, `walk_failed`, `clear_absent_reads()` |
+| `root_tail_rlp_us` | tail: the `rlp_into_cache` loop over the changed accounts (skipped under root-writes-only and on a state's last check; the node's checks are always one or the other, so 0) |
+| `root_tail_journal_us` | tail: `clear_change_journal()` (skipped when the journal is retained: always, in the pipeline) |
+| `root_tail_recovery_us` | tail: `end_recovery()` to the return |
+| `root_post_us` | 3 of 3: the check's return to the stamp of `us.root` |
+| `note_pre_us` | the pool's stamp (`us.note`'s start, after the head check) to the call of the pipeline: pool senders and the pre-execution help |
+| `note_probe_us` | `take_refault()`: the container's cgroup reads, which run inside `us.note` before the reply's stamp |
 | `wit_defer` | 1 when this block's witness was deferred (Config::witness_defer), 0 when it was built before the reply |
 | `wit_defer_mode` / `wit_defer_us` / `wit_defer_bytes` | the previous block's, read once sync() joined its commit thread, as commit_* are: 0 not deferred, 1 built and stored, 3 assembly failed (the block stays VALID -- its root was checked -- and has no witness); what the assembly took on that thread; and the witness's size |
 | `release` | tail: releasing the snapshot |
@@ -487,7 +503,7 @@ them.
 | member | meaning |
 |---|---|
 | `n` | reads that reached mdbx for that table, all threads |
-| `us` | what they waited, in microseconds -- the mean is `us`/`n`: the drive's latency under the node's real queue depth (the flat `db_*` members cover the hits too; this is the misses alone) |
+| `us` | what they waited, in microseconds -- the mean is `us`/`n`: the drive's latency under the node's real queue depth (the misses alone, here and in the flat `db_*` members, which are the serial pass's share of the same reads) |
 | `h` | `[h0,h1,h2,h3]`: reads that took 0, 1, 2, 3-or-more major faults of the reading thread. A 0 is a read that waited without faulting (the page was mapped already, or another thread's read brought it in); 1 is one page; 2-3+ are the leaf plus interior pages, or the storage table's main-tree leaf |
 
 Zero with the flag off: nothing is sampled around any read.

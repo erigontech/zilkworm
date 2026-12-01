@@ -7,6 +7,7 @@
 
 #include <cstdlib>
 
+#include <zilk_core/node/db_trace.hpp>
 #include <zilk_core/node/node_key.hpp>
 
 #include <algorithm>
@@ -387,31 +388,17 @@ Result<void> HostDb::Txn::commit() {
     }
     const bool checkpoint_due =
         seq != 0 && ++db_->extent_applies_ >= db_->opts_.extent_checkpoint_every;
-    // The order of the two stores' durable points is the crash design
-    // (recipe §6.4, F11): the region's checkpoint truncates its log, so
-    // everything it kept must be durable in mdbx FIRST. This commit's
-    // meta names extent_seq == seq; a steady point made here puts mdbx's
-    // durable tag past the batch the region is about to fix in place,
-    // and recovery can then redo or undo every record the region holds.
-    // Without it (MDBX_SAFE_NOSYNC commits are weak) a power loss could
-    // reopen mdbx at a tag OLDER than the region's checkpoint, and the
-    // region would hold batches it can no longer undo.
-    //
-    // The same sync is the periodic steady point of the durability
-    // contract (recipe §6.2, Options::sync_every): every N committed
-    // blocks, on the committing thread, after the commit -- for EVERY
-    // write commit, not only one that carried region batches (a block
-    // whose rows all land above depth k has none, and it must still
-    // steady the Nth block). In batched catch-up the flush's chunk is one
-    // transaction carrying up to kBatchChunkBlocks blocks, so the same
-    // check lands a steady point every N landed blocks there too.
+    // Crash order: the region's checkpoint truncates its log, so what it kept must be durable in mdbx FIRST. This
+    // commit's meta names extent_seq == seq; a steady point here puts mdbx's durable tag past the batch the region is
+    // about to fix in place (MDBX_SAFE_NOSYNC commits are weak: without it a power loss could reopen mdbx at a tag
+    // older than the checkpoint, and the region would hold batches it can no longer undo).
+    // The same sync is the periodic steady point (Options::sync_every): every N committed blocks, on the committing
+    // thread, for EVERY write commit (a batched flush chunk counts its blocks, up to kBatchChunkBlocks).
     const bool sync_due = checkpoint_due ||
         (db_->opts_.sync_every != 0 &&
          db_->blocks_since_sync_.load(std::memory_order_relaxed) >= db_->opts_.sync_every);
-    // This commit's own sync result gates the checkpoint. Not syncs_: Txn's move
-    // operations do not carry syncs_/sync_us_, so a Txn variable reused by move
-    // assignment keeps the count from its previous commit, and a failed sync here
-    // would then still checkpoint past a steady point that never happened (F11).
+    // This commit's own sync result gates the checkpoint, not syncs_: Txn's moves do not carry syncs_, so a reused Txn
+    // would keep the previous commit's count and a failed sync here would still checkpoint.
     bool synced_now = false;
     if (sync_due) {
         const auto t_sync = std::chrono::steady_clock::now();
@@ -424,17 +411,8 @@ Result<void> HostDb::Txn::commit() {
         if (src == MDBX_SUCCESS || src == MDBX_RESULT_TRUE) {
             ++syncs_;
             synced_now = true;
-            // The reset cannot lose a concurrent bump: the bump (commit_block)
-            // runs under the write transaction and this reset right after
-            // mdbx_txn_commit released the writer lock, but the committing
-            // paths do not overlap -- a batch flush drains before per-block
-            // commits resume (execute()'s sync() joins it first, and while a
-            // batch is active its blocks join the overlay instead of
-            // committing), unwind and apply_diff both go through sync() first
-            // (engine_api.cpp), and mdbx's single-writer rule covers whatever
-            // is left: only one thread is ever in this tail. A plain store(0)
-            // is exact; an exchange or fetch_sub would paper over a race the
-            // pipeline already closes by design.
+            // Committing paths never overlap (a batch flush drains before per-block commits resume; unwind and
+            // apply_diff go through sync() first; mdbx has one writer): no bump can be lost, so a plain store(0) is exact.
             db_->blocks_since_sync_.store(0, std::memory_order_relaxed);
             db_->sync_fails_.store(0, std::memory_order_relaxed);
         } else {
@@ -842,6 +820,11 @@ Result<HostDb::Txn> HostDb::begin_write() {
 //! outside the getters has business asking.
 namespace {
 const HostDb::Overlay* overlay_of(const HostDb::Txn& t) noexcept { return t.overlay(); }
+
+//! Event flag bit3: a write transaction.
+uint8_t dbtrace_txn_flag(const HostDb::Txn& t) noexcept {
+    return t.read_only() ? 0 : dbtrace::kFlagWriteTxn;
+}
 }  // namespace
 
 std::optional<AccountRow> HostDb::get_account(const Txn& t, const evmc::address& a) const {
@@ -854,7 +837,12 @@ std::optional<AccountRow> HostDb::get_account(const Txn& t, const evmc::address&
         }
     }
     MDBX_val k = val(a.bytes, 20), v{};
-    if (mdbx_get(t.raw(), accounts_, &k, &v) != MDBX_SUCCESS) return std::nullopt;
+    dbtrace::Probe tr{dbtrace::kClsAccount};
+    const int rc = mdbx_get(t.raw(), accounts_, &k, &v);
+    if (tr.armed()) tr.record(a.bytes, 20, nullptr, 0,
+              (rc == MDBX_SUCCESS ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
+              rc == MDBX_SUCCESS ? v.iov_len : 0);
+    if (rc != MDBX_SUCCESS) return std::nullopt;
     auto row = decode_account_row(view(v));
     if (!row) return std::nullopt;
     return *row;
@@ -878,12 +866,13 @@ std::optional<evmc::bytes32> HostDb::get_storage(const Txn& t, const evmc::addre
     MDBX_val d = val(probe, 32);
     // MDBX_GET_BOTH_RANGE positions at the first datum >= probe within the key.
     std::optional<evmc::bytes32> out;
-    if (mdbx_cursor_get(c, &k, &d, MDBX_GET_BOTH_RANGE) == MDBX_SUCCESS) {
-        const ByteView dv = view(d);
-        if (dv.size() >= 32 && std::memcmp(dv.data(), slot.bytes, 32) == 0) {
-            out = pad_left32(dv.substr(32));
-        }
-    }
+    dbtrace::Probe tr{dbtrace::kClsStorage};
+    const int rc = mdbx_cursor_get(c, &k, &d, MDBX_GET_BOTH_RANGE);
+    const ByteView dv = rc == MDBX_SUCCESS ? view(d) : ByteView{};
+    const bool hit = dv.size() >= 32 && std::memcmp(dv.data(), slot.bytes, 32) == 0;
+    if (tr.armed()) tr.record(a.bytes, 20, slot.bytes, 32, (hit ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
+              hit ? dv.size() : 0);
+    if (hit) out = pad_left32(dv.substr(32));
     mdbx_cursor_close(c);
     return out;
 }
@@ -927,7 +916,11 @@ std::optional<ByteView> HostDb::get_code(const Txn& t, const evmc::bytes32& h) c
         }
     }
     MDBX_val k = val(h.bytes, 32), v{};
-    if (mdbx_get(t.raw(), code_, &k, &v) != MDBX_SUCCESS) return std::nullopt;
+    dbtrace::Probe tr{dbtrace::kClsCode};
+    const int rc = mdbx_get(t.raw(), code_, &k, &v);
+    if (tr.armed()) tr.record(h.bytes, 32, nullptr, 0, (rc == MDBX_SUCCESS ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
+              rc == MDBX_SUCCESS ? v.iov_len : 0);
+    if (rc != MDBX_SUCCESS) return std::nullopt;
     return view(v);
 }
 
@@ -1416,11 +1409,12 @@ Result<void> HostDb::extent_put_(Txn& t, std::span<const uint8_t> path, ByteView
     return {};
 }
 
-std::optional<ByteView> HostDb::extent_get_(const Txn& t, std::span<const uint8_t> path) const {
+std::optional<ByteView> HostDb::extent_get_(const Txn& t, std::span<const uint8_t> path, bool* from_pending) const {
     if (!t.read_only() && !t.pending_extent_index_.empty()) {
         const std::string key{reinterpret_cast<const char*>(path.data()), path.size()};
         auto it = t.pending_extent_index_.find(key);
         if (it != t.pending_extent_index_.end()) {
+            if (from_pending != nullptr) *from_pending = true;
             const Bytes& row = t.pending_extent_[it->second].row;
             if (row.empty()) return std::nullopt;  // deleted in this transaction
             uint8_t* out = t.scratch(row.size());
@@ -1464,7 +1458,11 @@ std::optional<HostDb::OwnerEntry> HostDb::owner_entry_table_(const Txn& t,
                                                             const evmc::bytes32& h) const {
     if (owners_ == 0) return std::nullopt;
     MDBX_val k = val(h.bytes, 32), v{};
-    if (mdbx_get(t.raw(), owners_, &k, &v) != MDBX_SUCCESS) return std::nullopt;
+    dbtrace::Probe tr{dbtrace::kClsOwner};
+    const int rc = mdbx_get(t.raw(), owners_, &k, &v);
+    if (tr.armed()) tr.record(h.bytes, 32, nullptr, 0, (rc == MDBX_SUCCESS ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
+              rc == MDBX_SUCCESS ? v.iov_len : 0);
+    if (rc != MDBX_SUCCESS) return std::nullopt;
     if (v.iov_len != kOwnerIdLen && v.iov_len != kOwnerIdLen + 20) return std::nullopt;
     OwnerEntry e{};
     e.id = get_owner_id(static_cast<const uint8_t*>(v.iov_base));
@@ -1568,10 +1566,6 @@ Result<uint64_t> HostDb::ensure_owner(Txn& t, const evmc::address& a) {
     return owner_id_for_write_(t, h, &a);
 }
 
-Result<uint64_t> HostDb::ensure_owner_hashed(Txn& t, const evmc::bytes32& h) {
-    return owner_id_for_write_(t, h, nullptr);
-}
-
 std::optional<evmc::address> HostDb::get_owner(const Txn& t, const evmc::bytes32& h) const {
     auto e = owner_entry_(t, h);
     if (!e || !e->has_addr) return std::nullopt;
@@ -1664,13 +1658,27 @@ Result<void> HostDb::del_node_at(Txn& t, const evmc::bytes32& owner,
 
 std::optional<ByteView> HostDb::get_node_row_raw(const Txn& t, const evmc::bytes32& owner,
                                                  std::span<const uint8_t> path) const {
-    if (extent_covers(owner, path)) return extent_get_(t, path);
+    if (extent_covers(owner, path)) {
+        // cls 5; a row staged by this transaction is answered from its pending set and is not a store read.
+        dbtrace::Probe tr{dbtrace::kClsNodeExtent};
+        bool from_pending = false;
+        auto hit = extent_get_(t, path, &from_pending);
+        if (from_pending) tr.cancel();
+        if (tr.armed()) tr.record_node(owner, path.data(), path.size(), dbtrace_txn_flag(t),
+                       hit ? hit->data() : nullptr, hit ? hit->size() : 0);
+        return hit;
+    }
     const auto id = owner_id(t, owner);
     if (!id) return std::nullopt;
     uint8_t kb[kNodeKeyMax];
     const size_t klen = encode_node_key(*id, path, kb);
     MDBX_val k = val(kb, klen), d{};
-    if (mdbx_get(t.raw(), nodes_p_, &k, &d) != MDBX_SUCCESS) return std::nullopt;
+    dbtrace::Probe tr{dbtrace::kClsNodeTable};
+    const int rc = mdbx_get(t.raw(), nodes_p_, &k, &d);
+    if (tr.armed()) tr.record_node(owner, path.data(), path.size(),
+                   (rc == MDBX_SUCCESS ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
+                   rc == MDBX_SUCCESS ? view(d).data() : nullptr, rc == MDBX_SUCCESS ? view(d).size() : 0);
+    if (rc != MDBX_SUCCESS) return std::nullopt;
     const ByteView dv = view(d);
     if (dv.size() < kRowHash) return std::nullopt;
     return dv;
@@ -1696,6 +1704,8 @@ namespace {
 std::optional<ByteView> HostDb::synthesize_(const Txn& t, const evmc::bytes32& owner,
                                             std::span<const uint8_t> path, const evmc::bytes32& h,
                                             ByteView payload) const {
+    // Reads made only to rebuild a stub leaf.
+    const dbtrace::DerivedScope derived;
     uint8_t* out = nullptr;
     size_t n = 0;
     if (payload[0] == kStubAccount && payload.size() == 21 && evmc::is_zero(owner)) {
@@ -2099,32 +2109,8 @@ Result<size_t> HostDb::sweep(Txn& t, uint64_t horizon, size_t budget) {
 
 // ---- commit / unwind -------------------------------------------------------
 
-namespace {
-
-//! Z6M_TRACE_OWNER=<64 hex> logs every position written for that owner.
-//!
-//! §17.9 comes down to one question the walk cannot answer: a position that
-//! ends up with no row -- was it emitted and lost on the way to the database,
-//! or never emitted at all? Those have different causes, and guessing between
-//! them has already cost three wrong hypotheses. This logs what actually
-//! reaches the write, so the two can be told apart by diffing against the
-//! positions a later walk reports missing.
-const evmc::bytes32* trace_owner() {
-    static const evmc::bytes32* cached = [] () -> const evmc::bytes32* {
-        static evmc::bytes32 owner{};
-        const char* env = std::getenv("Z6M_TRACE_OWNER");
-        if (env == nullptr) return nullptr;
-        const auto b = silkworm::from_hex(env);
-        if (!b || b->size() != 32) return nullptr;
-        std::memcpy(owner.bytes, b->data(), 32);
-        return &owner;
-    }();
-    return cached;
-}
-
-}  // namespace
-
 Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
+    dbtrace::record_writeset(s);  // off: one branch
     // Superseded trie rows, collected as they are overwritten below and written
     // into this block's undo record.
     std::vector<UndoRecord::NodeUndo> undo_nodes;
@@ -2202,6 +2188,7 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
         // being overwritten also names a preimage this block may need for the
         // same leaf at its new position, and with `len` last in the key that
         // new position can sort before this one, hence a pass of its own.
+        const dbtrace::RawScope journal_raw;
         for (const auto* np : order) {
             const std::span<const uint8_t> path{np->path.data(), np->path_len};
             UndoRecord::NodeUndo nu{};
@@ -2220,15 +2207,6 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
         for (const auto* np : order) {
             const std::span<const uint8_t> path{np->path.data(), np->path_len};
             const ByteView rlp{np->rlp.data(), np->rlp.size()};
-
-            if (const auto* to = trace_owner(); to != nullptr && np->owner == *to) {
-                std::string ph;
-                for (uint8_t nib : path) ph.push_back("0123456789abcdef"[nib & 0x0F]);
-                sys_println(std::string{"{\"wrote_pos\":{\"block\":"} +
-                            std::to_string(s.number) + ",\"path\":\"" + ph + "\",\"hash\":\"" +
-                            silkworm::to_hex(ByteView{np->hash.bytes, 32}) + "\",\"len\":" +
-                            std::to_string(rlp.size()) + "}}");
-            }
 
             if (auto r = put_node_at(t, np->owner, path, np->hash, rlp, pre); !r) return r;
 

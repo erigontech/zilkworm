@@ -30,6 +30,7 @@
 #include <zilk_core/core/trie_zz/mpt.hpp>
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/core/types_zz/account.hpp>
+#include <zilk_core/node/db_trace.hpp>  // --db-trace role 14
 #include <zilk_core/node/bal.hpp>
 #include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
@@ -109,6 +110,7 @@ Result<DiffReport> export_diff(const HostDb& db, uint64_t from, uint64_t to,
                                const std::filesystem::path& out_prefix) {
     DiffReport rep{};
     if (to <= from) return std::unexpected(Error::kBadPayload);
+    const dbtrace::RoleScope rpc_role{dbtrace::kRoleRpc};
 
     auto txn = db.begin_read();
     if (!txn) return std::unexpected(txn.error());
@@ -466,6 +468,7 @@ Result<DiffReport> apply_diff_set(HostDb& db, const bal::DiffSet& ds, unsigned w
         std::vector<std::thread> readers;
         for (unsigned t = 0; t < warm_threads; ++t) {
             readers.emplace_back([&] {
+                const dbtrace::RoleScope reader_role{dbtrace::kRoleRpc};
                 auto rt = db.begin_read();
                 if (!rt) return;
                 for (;;) {
@@ -567,11 +570,15 @@ Result<DiffReport> apply_diff_set(HostDb& db, const bal::DiffSet& ds, unsigned w
         storage_trie.set_trie_label("storage");
 
         // Both folds here read the database, never a witness: a failure is a
-        // store fault. missing_count() names which one -- a node ref the fold
-        // could not resolve is kTrieNodeMissing (the crash-inconsistent store's
-        // answer), anything else is a row that does not decode (kDbCorrupt).
+        // store fault. Which store fault matters to the caller -- a node ref that
+        // pointed at no row at all is kTrieNodeMissing (the crash-inconsistent
+        // store's answer, and retryable once the row lands), while a row that is
+        // there and does not decode is corruption (kDbCorrupt). missing_count()
+        // cannot tell those apart: it counts both, so a malformed row would be
+        // reported as a missing node. absent_row() is the positive signal for the
+        // first kind only.
         auto fold_error = [](const ::zilkworm::GridMPT<true>& trie) noexcept {
-            return trie.missing_count() > 0 ? Error::kTrieNodeMissing : Error::kDbCorrupt;
+            return trie.absent_row() ? Error::kTrieNodeMissing : Error::kDbCorrupt;
         };
 
         std::vector<::zilkworm::TrieNodeFlat> acc_updates;

@@ -9,10 +9,10 @@
 # exporting and re-importing is a repair, not a resync, and it needs no peer.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
-Z6M=/home/somnath/Documents/code/z6m/build-host/zilk_core/node/cli
-DB=${DB:-/mnt/Nodes_Nuc/z6m-hoodi/state.mdbx}
-SNAP=${SNAP:-/mnt/Nodes_Nuc/z6m-hoodi/snap}
-TMP=${TMP:-/mnt/Nodes_Nuc/z6m-hoodi/tmp}
+Z6M=${Z6M:-$PWD/../../build-host/zilk_core/node/cli}
+DB=${DB:?set DB to the state.mdbx path}
+SNAP=${SNAP:?set SNAP to the snapshot directory}
+TMP=${TMP:?set TMP to a scratch directory}
 mkdir -p "$SNAP" "$TMP"
 
 ./stop-z6m-node.sh 2>/dev/null || true

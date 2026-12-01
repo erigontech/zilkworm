@@ -94,15 +94,6 @@ class SmallMap {
         return nullptr;
     }
 
-    template <std::constructible_from<Key> NewKeyType = Key>
-    std::map<NewKeyType, T> to_std_map() const {
-        std::map<NewKeyType, T> ret;
-        for (const auto& [key, val] : *this) {
-            ret[NewKeyType(key)] = val;
-        }
-        return ret;
-    }
-
   private:
     constexpr void sort() {
         std::sort(data_.begin(), data_.begin() + size_,

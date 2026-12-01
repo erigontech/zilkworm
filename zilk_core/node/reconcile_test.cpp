@@ -36,6 +36,7 @@
 #include <zilk_core/core/types_zz/account.hpp>
 #include <zilk_core/node/bal.hpp>
 #include <zilk_core/node/checkpoint.hpp>
+#include <zilk_core/node/http_server.hpp>
 #include <zilk_core/node/reconcile.hpp>
 #include <zilk_core/node/snapshot_import.hpp>
 #include <zilk_core/node/trie_test_util.hpp>
@@ -854,6 +855,87 @@ TEST_CASE("reconcile: apply refuses a base with the right number and root but an
         REQUIRE(rt.has_value());
         CHECK(other->get_meta(*rt).head == 1004);
     }
+}
+
+// A Gloas+ block's payload comes from its envelope; the faulty ones would match if their fault went unchecked.
+TEST_CASE("reconcile: the beacon comparison reads a Gloas+ block's payload from its envelope", "[node][reconcile][http]") {
+    Scenario s;
+    const Meta src = s.sender_meta();
+    const auto hex = [](const evmc::bytes32& h) { return "0x" + silkworm::to_hex(silkworm::ByteView{h.bytes, 32}); };
+    const auto word_of = [](uint8_t b) {
+        evmc::bytes32 w{};
+        std::memset(w.bytes, b, 32);
+        return w;
+    };
+    const evmc::bytes32 parent_root = word_of(0x44);
+    const evmc::bytes32 block_root = word_of(0x45);
+    enum Mode { kGood, kNeverRevealed, kBidMismatch, kParentMismatch, kNoBid, kNoRequests, kNoBody };
+    std::atomic<int> mode{kGood};
+    std::atomic<int> envelope_requests{0};
+    const auto block = [&](int m) {
+        json body = json::object();
+        if (m != kNoBid) {
+            const auto bid = m == kBidMismatch ? word_of(0x47) : src.head_hash;
+            body["signed_execution_payload_bid"] = {{"message", {{"block_hash", hex(bid)}}}};
+        }
+        json message{{"slot", "4242"}, {"parent_root", hex(parent_root)}};
+        if (m != kNoBody) message["body"] = body;
+        return json{{"version", "gloas"}, {"data", {{"message", message}}}}.dump();
+    };
+    const auto envelope = [&](int m) {
+        json message{{"parent_beacon_block_root", hex(m == kParentMismatch ? word_of(0x48) : parent_root)},
+                     {"beacon_block_root", hex(block_root)},
+                     {"payload", {{"block_hash", hex(src.head_hash)},
+                                  {"state_root", hex(src.state_root)},
+                                  {"parent_hash", hex(word_of(0x46))},
+                                  {"block_number", std::to_string(src.head)}}}};
+        if (m != kNoRequests) message["execution_requests"] = json::object();
+        return json{{"data", {{"message", message}}}}.dump();
+    };
+    ServerConfig sc{};
+    sc.port = 0;
+    sc.workers = 2;
+    HttpServer server{sc, [](std::string_view) { return std::string{"{}"}; }};
+    server.set_get_handler([&](std::string_view target) -> std::optional<GetReply> {
+        const int m = mode;
+        if (target == "/eth/v1/beacon/blinded_blocks/head") return GetReply{"application/json", block(m)};
+        if (target == "/eth/v1/beacon/execution_payload_envelopes/head") {
+            ++envelope_requests;
+            if (m == kNeverRevealed) return std::nullopt;
+            return GetReply{"application/json", envelope(m)};
+        }
+        return std::nullopt;
+    });
+    REQUIRE(server.start().has_value());
+
+    std::vector<json> lines;
+    auto o = s.options("recv", &lines);
+    o.beacon_url = "127.0.0.1:" + std::to_string(server.port());
+    reconcile::Report rep{};
+    REQUIRE(reconcile::run(o, &rep) == reconcile::kDone);
+    REQUIRE(rep.head == src.head);
+    REQUIRE(rep.beacon_ok.has_value());
+    CHECK(*rep.beacon_ok);
+    const auto* bl = find_line(lines, "beacon");
+    REQUIRE(bl != nullptr);
+    CHECK((*bl)["ok"] == true);
+    CHECK((*bl)["slot"] == 4242);
+    CHECK(envelope_requests > 0);
+
+    // Each bad case reads as no match.
+    for (const int bad : {kNeverRevealed, kBidMismatch, kParentMismatch, kNoBid, kNoRequests, kNoBody}) {
+        CAPTURE(bad);
+        mode = bad;
+        lines.clear();
+        reconcile::Report again{};
+        REQUIRE(reconcile::run(o, &again) == reconcile::kDone);
+        CHECK_FALSE(again.beacon_ok.has_value());
+        bl = find_line(lines, "beacon");
+        REQUIRE(bl != nullptr);
+        CHECK((*bl)["ok"] == false);
+    }
+
+    server.stop();
 }
 
 #endif  // HOST_EXEC

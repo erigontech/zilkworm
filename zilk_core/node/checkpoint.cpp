@@ -1420,15 +1420,10 @@ namespace {
         return "proof path too deep";
     }
 
-    // ---- the reconstruction ---------------------------------------------------
-    //
-    // What geth's trie.VerifyRangeProof does, on this unit's primitives: the
-    // trie is rebuilt from the range's leaves plus one opaque reference per
-    // subtree outside the range (the sibling references on the two boundary
-    // paths), encoded bottom-up with rlp_sw.hpp's node encoders, and must
-    // hash to the expected root. Every node inside the range is recomputed
-    // from the leaves, so the root pins them all; the references stand in for
-    // what the proof did not carry, exactly as their parents held them.
+    // ---- the reconstruction ----
+    // As geth's trie.VerifyRangeProof: the trie is rebuilt from the range's leaves plus one opaque reference per subtree outside the range (the
+    // sibling references on the two boundary paths), encoded bottom-up with rlp_sw.hpp's encoders, and must hash to the expected root, so the root
+    // pins every node inside the range.
 
     //! One item of the rebuilt trie at a nibble path: a leaf of the range
     //! (its value RLP) or a sibling reference (hash or embedded RLP).
@@ -1688,17 +1683,9 @@ namespace {
 }  // namespace
 
 ProofCheck check_range(const Range& r, const evmc::bytes32& root, bool allow_unproven) {
-    // What this establishes: the leaves ascend strictly; the proof's first
-    // node hashes to `root`; from it, following the first leaf's key and the
-    // last leaf's key, every hash reference resolves to a proof node with
-    // that hash (so each node on the two paths is the one its parent names)
-    // and ends at a leaf whose path and value are the range's boundary leaf.
-    //
-    // What it does not establish: anything about the leaves strictly between
-    // the boundaries (a dropped, altered or invented interior leaf passes),
-    // that nothing lies beyond the last leaf when `complete` is set, or that
-    // the range belongs to the trie its owner field names. verify_range is
-    // the check that covers the first two.
+    // Establishes: leaves ascend strictly; the proof's first node hashes to `root`; following the first and last leaf's keys every hash
+    // reference resolves to a proof node with that hash and ends at a leaf whose path and value are the range's boundary leaf. Does not
+    // establish interior leaves, `complete`, or that the range belongs to the owner's trie (verify_range covers the first two).
     ProofCheck out{};
     if (auto why = ascending(r.leaves); !why.empty()) {
         out.why = std::move(why);
@@ -2034,14 +2021,10 @@ namespace {
         }
 
       private:
-        //! The subtree under `prefix` -- a position the walk could not resolve
-        //! -- from the owner's flat slots whose key starts with it. The node at
-        //! `prefix` is rebuilt from them and must hash to `ref`, the reference
-        //! the parent row holds, before any of its leaves is emitted (unproven
-        //! ranges; the walk then resumes past the prefix). Local: the rest of
-        //! the owner's flat side is not consulted, so a flat row wrong
-        //! elsewhere (0x06450dee… has hundreds) does not refuse it. False, with
-        //! nothing emitted, when the rebuilt node is not the one referenced.
+        //! The subtree under `prefix` (a position the walk could not resolve), rebuilt from the owner's flat slots whose key starts with it; it must
+        //! hash to `ref`, the reference the parent row holds, before any leaf is emitted (unproven ranges; the walk then resumes past the prefix).
+        //! Local: a flat row wrong elsewhere (0x06450dee... has hundreds) does not refuse it. False, with nothing emitted, when the node is not the
+        //! one referenced.
         template <class Emit>
         Result<bool> fill_hole(uint64_t id, const HostDb::OwnerById& ob, std::span<const uint8_t> prefix,
                                const std::array<uint8_t, 32>& ref, Emit& emit, uint64_t& owner_ranges,
@@ -2161,14 +2144,10 @@ namespace {
             return true;
         }
 
-        //! The rest of owner `id` from its flat slots, after the walk stopped
-        //! on a row it could not resolve. Every flat slot is sorted by key and
-        //! hashed into a root; only when that root is the account's
-        //! storage_root are the leaves past `after` (the walked part's last
-        //! key; nullptr when nothing was walked) emitted, as ranges without
-        //! proofs, the last one complete. The same pass resolves the walked
-        //! part's full leaves to their slots. False, with nothing emitted and
-        //! nothing resolved, when the flat root disagrees too.
+        //! The rest of owner `id` from its flat slots after the walk stopped on a row it could not resolve: all flat slots are sorted and hashed
+        //! into a root, and only when that equals the account's storage_root are the leaves past `after` (the walked part's last key; nullptr when
+        //! nothing was walked) emitted, as ranges without proofs, the last complete; the same pass resolves the walked part's full leaves to their
+        //! slots. False, with nothing emitted or resolved, when the flat root disagrees too.
         template <class Emit>
         Result<bool> finish_from_flat(uint64_t id, const HostDb::OwnerById& ob, const evmc::bytes32& expected,
                                       const evmc::bytes32* after, Emit& emit, uint64_t& owner_ranges,
@@ -2979,14 +2958,9 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
         if (auto r = out.begin(); !r) return std::unexpected(r.error());
         uint64_t count = 0;
         if (opt.accounts_from_flat) {
-            // The account section from the flat table (ExportOptions). The
-            // table is in address order; an external sort puts it in keccak
-            // order, which is the trie's leaf order, and each leaf's RLP is
-            // rebuilt from its flat row by synth_account_leaf -- the function
-            // a stub read rebuilds it with, so the bytes are the trie's own
-            // (AccountRow carries the storage root; nothing is looked up). The
-            // ranges are cut at the walker's budget and carry no proof: the
-            // importer's recomputed root is their check.
+            // The account section from the flat table (ExportOptions): address order, put in keccak (= trie leaf) order by an external sort, each
+            // leaf's RLP rebuilt by synth_account_leaf (what a stub read uses, so the bytes are the trie's own). Ranges are cut at the walker's budget
+            // and carry no proof: the importer's recomputed root is their check.
             log_json("{\"export\":\"accounts from flat\",\"why\":\"extent region is patched in place; unproven ranges\"}");
             // keccak(addr) ‖ addr ‖ nonce (u64 le) ‖ balance (be) ‖ code_hash ‖ storage_root; the
             // first 52 bytes are a PREA record.
@@ -3185,14 +3159,10 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
                  ",\"ranges\":" + std::to_string(count) + "}");
     }
 
-    // ---- STRR -------------------------------------------------------------
-    // Per owner in id order, so a store whose ids were allocated in keccak
-    // order (the import's) writes its rows out in the order they sit on disk.
-    // An owner's ranges may straddle two chunk files; `from` is the owner's
-    // and the chunking never sees it. One thread walks the ids in order;
-    // N threads (StoragePool) walk blocks of storage_block_ids ids, each on
-    // its own transaction of the same snapshot, and this thread writes the
-    // blocks in id order (StorageBlocks), so the bytes are the same.
+    // ---- STRR ----
+    // Per owner in id order, so a store whose ids were allocated in keccak order (the import's) writes its rows in disk order. An owner's ranges
+    // may straddle two chunk files; `from` is the owner's. One thread walks the ids; N threads (StoragePool) walk blocks of storage_block_ids
+    // ids, each on its own transaction of the same snapshot, and this thread writes the blocks in id order (StorageBlocks): same bytes.
     {
         SectionOut out = section(z6s::kind::kStorRange);
         if (auto r = out.begin(); !r) return std::unexpected(r.error());
@@ -3630,15 +3600,10 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
     ExternalSorter stor_sort{opt.tmp_dir / "stor", kFlatStorRec, 20 + 32, opt.sort_buffer_bytes};
     ExternalSorter sroot_sort{opt.tmp_dir / "sroot", kSrootRec, 32, opt.sort_buffer_bytes};
 
-    // Every leaf's slot, by sort-merge rather than a PRES lookup per leaf. A
-    // lookup is a random read into a section larger than a mainnet host's
-    // memory (72 GB for 1.13 G slots): measured on nuc-t (62 GB) the storage
-    // pass was still in its first of 42 chunks after 75 min, 908 GiB read,
-    // PRES holding 44 GB of the page cache. Instead each leaf's key and its
-    // position in STRR order are sorted by key and merged against PRES in
-    // one sequential pass (pres.find sees ascending keys, what its galloping
-    // search is built for); the slots, sorted back into STRR order, are read
-    // beside the leaves below. Positions are big-endian, so memcmp orders them.
+    // Every leaf's slot by sort-merge, not a PRES lookup per leaf: a lookup is a random read into a section larger than a host's memory (72 GB
+    // for 1.13 G slots; the storage pass was still in chunk 1 of 42 after 75 min on a 62 GB host). Each leaf's key and STRR position are sorted
+    // by key and merged against PRES in one sequential pass (pres.find sees ascending keys, what its galloping search wants); the slots, sorted
+    // back into STRR order, are read beside the leaves below. Positions are big-endian, so memcmp orders them.
     constexpr size_t kKeySeqRec = 32 + 8;
     constexpr size_t kSeqSlotRec = 8 + 32;
     const auto put_be64 = [](uint8_t* p, uint64_t v) {
@@ -3795,14 +3760,9 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
         };
 
         ChunkCursor cur{src->of(z6s::kind::kStorRange)};
-        // The batch's reading side: where each range's proof check starts.
-        // Where the owner's next range must start is 0, then the last key + 1,
-        // verified against each range's proof, so the ranges of one owner
-        // chain without a gap. A range after an unproven one (a hole or tail
-        // the exporter filled from flat) is checked without it: that range's
-        // proof cannot rule out the keys between its end and the next start,
-        // whose subtree it never held; the owner's rebuilt root, bound to its
-        // account below, covers them instead.
+        // The batch's reading side: where each range's proof check starts. An owner's next range starts at 0, then the last key + 1, verified against
+        // each range's proof, so ranges chain without a gap. A range after an unproven one (a hole or tail filled from flat) is checked without it:
+        // its proof cannot rule out the keys between its end and the next start; the owner's rebuilt root, bound to its account below, covers them.
         bool c_have_owner = false, c_prev_unproven = false;
         evmc::bytes32 c_owner{}, c_from{};
         bool eof = false;
@@ -3879,7 +3839,7 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
                     const uint64_t seq = leaf_seq++;
                     if (pending == nullptr) pending = slots.next();
                     // A record behind this leaf cannot belong to any later one.
-                    // None should exist; one did on nuc-t (run 4 of 26,276,965:
+                    // None should exist; one did on the bench host (run 4 of 26,276,965:
                     // every leaf after one point missed, where run 3 over the same
                     // files had matched them), so they are dropped, not trusted.
                     while (pending != nullptr && get_be64(pending) < seq) {
@@ -4067,15 +4027,9 @@ Result<ImportReport> import_checkpoint(HostDb& db, const ImportOptions& opt) {
             evmc::bytes32 key{};
             const bool is_leaf = parse_leaf(rlp, leaf) && leaf_full_key(p, leaf, key);
             if (ext_builder && p.size() >= opt.extent_k) {
-                // Below the split: the row goes to the region, never to
-                // nodes_p, exactly the row HostDb::put_node_at would have
-                // written -- fp(8) ‖ payload (node_key.hpp), the payload a
-                // stub when the leaf's preimage is known (leaf_stub.hpp),
-                // which here it always is: PREA was required complete.
-                // The builder wants its rows prefix by prefix: HashBuilder
-                // emits every node under a prefix before it reads a leaf of
-                // the next, so they arrive that way; within a prefix the
-                // builder sorts.
+                // Below the split: the row goes to the region, never to nodes_p, exactly the row HostDb::put_node_at would have written: fp(8) | payload
+                // (node_key.hpp), a stub when the leaf's preimage is known (always here: PREA was required complete). HashBuilder emits every node under a
+                // prefix before it reads a leaf of the next, so rows arrive prefix by prefix; within a prefix the builder sorts.
                 stub_payload(o, p, rlp, pre, /*allow_storage=*/false, payload);
                 ext_row.clear();
                 ext_row.append(h.bytes, kRowHash);

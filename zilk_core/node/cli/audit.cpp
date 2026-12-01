@@ -11,23 +11,12 @@
 //
 //   z6m_audit <state.mdbx> [--extent-dir D] [--from-id N] [--limit-owners N] [--top N] [--tmp D]
 //
-// Memory. The audit streams: per owner it holds the owner's sorted
-// (keccak(slot), value) set, built when the owner's first row arrives, and two
-// bitmaps over it; each trie row is paired as the node cursor yields it and
-// nothing per leaf is kept. For the largest mainnet owner (0x06450dee…, id
-// 2404248: 172 M slots, 230 M rows) the peak is
-//   bitmaps          2 × ⌈n/8⌉ B                       = 43 MB
-//   the slot set     ≤ kInMemory slots (2 M × 64 B)     = 128 MiB, in memory; past that
-//                    the converter's external sort under --tmp: a 512 MiB
-//                    sorter buffer, freed before pairing starts, and the merged
-//                    file (n × 64 B = 11 GB for that owner) mapped read-only --
-//                    clean page cache the kernel reclaims under pressure, never
-//                    anonymous memory, never swapped.
-// So anonymous memory per owner stays under ~600 MiB (sorter buffer + bitmaps)
-// where the previous version held every leaf's key + RLP (14 GB+) plus the
-// whole materialised, sorted slot vector (11 GB) at once.
-// --tmp defaults to <db dir>/audit-tmp-<pid>: /tmp is often tmpfs, which would
-// put the merged file back into RAM.
+// Memory: the audit streams. Per owner it holds the owner's sorted (keccak(slot), value) set, built when the owner's first row arrives, and
+// two bitmaps over it; each trie row is paired as the cursor yields it and nothing per leaf is kept. Largest mainnet owner (0x06450dee...,
+// id 2404248: 172 M slots, 230 M rows): bitmaps 2 x ceil(n/8) B = 43 MB; the slot set is in memory up to kInMemory slots (2 M x 64 B = 128
+// MiB), past that the converter's external sort under --tmp (a 512 MiB sorter buffer, freed before pairing, and the merged file, n x 64 B =
+// 11 GB here, mapped read-only: reclaimable page cache, never anonymous or swapped). Anonymous memory per owner stays under ~600 MiB.
+// --tmp defaults to <db dir>/audit-tmp-<pid>: /tmp is often tmpfs, which would put the merged file back into RAM.
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -74,17 +63,11 @@ struct OwnerReport {
     uint64_t bad() const noexcept { return leaf_no_slot + slot_no_leaf + orphan + stub_slot_missing; }
 };
 
-//! One owner's slots sorted by keccak(slot): rec = keccak(slot)(32) ‖ value(32).
-//! Read straight from the storage table's DUPSORT datums for the address, so
-//! the slots are never all in memory as decoded pairs. Up to kInMemory slots
-//! the sorted records live in a vector; past that they go through the
-//! converter's ExternalSorter (dbcopy.cpp's SlotSet does the same) and the
-//! merged file is mapped read-only and binary-searched.
-//!
-//! Unlike dbcopy's SlotSet, find() has no side effect: the audit marks a slot
-//! taken (a stub, or a full leaf that rebuilds to its RLP) or claimed (a full
-//! leaf that does not) itself, so a slot one row pairs cleanly and another
-//! disagrees on is a stale duplicate whichever row the cursor yields first.
+//! One owner's slots sorted by keccak(slot): rec = keccak(slot)(32) | value(32), read from the storage table's DUPSORT datums. Up to
+//! kInMemory slots they live in a vector; past that they go through the converter's ExternalSorter (as dbcopy.cpp's SlotSet) and the merged
+//! file is mapped read-only and binary-searched. Unlike SlotSet, find() has no side effect: the audit marks a slot taken (a stub, or a full
+//! leaf that rebuilds to its RLP) or claimed (a full leaf that does not) itself, so a slot one row pairs cleanly and another disagrees on is a
+//! stale duplicate whichever row the cursor yields first.
 constexpr size_t kSlotRec = 32 + 32;
 constexpr size_t kSorterBytes = 512ull << 20;
 

@@ -41,12 +41,6 @@ class Node {
 
     friend bool operator==(const Node&, const Node&) = default;
 
-    //! \see Erigon's MarshalTrieNodeTyped
-    Bytes encode_for_storage() const;
-
-    //! \see Erigon's UnmarshalTrieNodeTyped
-    static DecodingResult decode_from_storage(ByteView raw, Node& node);
-
   protected:
     uint16_t state_mask_{0};  // Each bit set indicates parenting of a hashed state
     uint16_t tree_mask_{0};   // Each bit set indicates parenting of a child

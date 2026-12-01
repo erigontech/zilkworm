@@ -1627,7 +1627,8 @@ TEST_CASE("DbHostBackend with the flat cache answers what it answers without, an
     CHECK(c.entries(Kind::kCode) == 1);
 
     // The serial pass's meter takes the same counts per kind: the reads that reached the backend (hits and misses), the ones
-    // mdbx answered (the misses), and the time in all of them. A figure under another kind's name would show here.
+    // mdbx answered (the misses), and the time in all of them -- both halves of the ReadStats split, since its counts are
+    // both halves too. A figure under another kind's name would show here.
     using Reads = silkworm::BackendReads;
     auto check_reads = [](const char* what, const silkworm::BackendReads& r, const DbHostBackend::ReadStats& s,
                           const size_t calls[Reads::kKinds], const size_t from_db[Reads::kKinds]) {
@@ -1637,7 +1638,7 @@ TEST_CASE("DbHostBackend with the flat cache answers what it answers without, an
             CHECK(r.calls[k] == calls[k]);
             CHECK(r.db[k] == from_db[k]);
         }
-        CHECK(r.wait_ns == s.account_ns + s.slot_ns + s.code_ns);
+        CHECK(r.wait_ns == s.account_ns + s.slot_ns + s.code_ns + s.account_hit_ns + s.slot_hit_ns + s.code_hit_ns);
         CHECK(r.wait_ns > 0);
     };
     const size_t every[Reads::kKinds] = {4, 12, 2}, last_code[Reads::kKinds] = {0, 0, 1};
@@ -1659,6 +1660,65 @@ TEST_CASE("DbHostBackend with the flat cache answers what it answers without, an
         for (uint64_t i = 100; i < 600; ++i) c.reader().fill_code(h32(i), view(body(i, 100)));
         CHECK(Bytes{code.begin(), code.end()} == body(1, 130));
     }
+}
+
+TEST_CASE("the per-kind database waits cover the reads their counts count",
+          "[node][flatcache][hostdb]") {
+    // The VALID line prints a pair per kind: the reads that reached mdbx
+    // (`db.accounts` and friends) and the time they waited
+    // (`us.parts.db_account`/`db_slot`/`db_code`), and docs/host-exec/valid-line.md
+    // glosses the second as "the time they took". A reader divides one by the
+    // other, so the window has to be the same set of reads the count is. With the
+    // flat cache on the two came apart: the window opened before the hit/miss
+    // switch, so hits' time was charged to the misses.
+    TempDb tmp{"waits"};
+    Universe u;
+    auto db = backend_db(tmp, u);
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+    DbHostBackend::ReadStats cold{}, warm{};
+    {
+        const auto reader = c.reader();
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend be{*db, *rt};
+        be.set_flat_cache(reader);
+        ask(be, u);  // nothing held yet: everything goes to mdbx and fills the cache
+        cold = be.read_stats();
+    }
+    {
+        const auto reader = c.reader();
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend be{*db, *rt};
+        be.set_flat_cache(reader);
+        ask(be, u);  // the cache answers every account and slot, and one of two bodies
+        warm = be.read_stats();
+    }
+    REQUIRE(cold.accounts == 4);
+    REQUIRE(cold.account_hits == 0);
+    REQUIRE(warm.accounts == 0);
+    REQUIRE(warm.slots == 0);
+    REQUIRE(warm.account_hits == 4);
+    REQUIRE(warm.slot_hits == 12);
+
+    // No read of that kind reached the database, so no database wait belongs to it.
+    CHECK(warm.account_ns == 0);
+    CHECK(warm.slot_ns == 0);
+    // The one body the database had to give is not lost with them.
+    CHECK(warm.codes == 1);
+    CHECK(warm.code_ns > 0);
+    // Cold: every read was a database read, so the whole wait is theirs there.
+    CHECK(cold.account_ns > 0);
+    CHECK(cold.slot_ns > 0);
+    // And the time the cache's answers took is kept, under the hits' own names: a
+    // wait is not allowed to vanish just because it was not the database's.
+    CHECK(cold.account_hit_ns == 0);
+    CHECK(cold.slot_hit_ns == 0);
+    CHECK(cold.code_hit_ns == 0);
+    CHECK(warm.account_hit_ns > 0);
+    CHECK(warm.slot_hit_ns > 0);
+    CHECK(warm.code_hit_ns > 0);  // one of the two bodies came from the cache
 }
 
 TEST_CASE("a DirectState first-touch run records the same pre-state with the flat cache, cold or warm",
@@ -2457,7 +2517,12 @@ void check_serial_meter(const BlockPipeline::Outcome& o, bool metered, size_t tx
     CHECK(s.slot_first <= uint64_t{o.db_slots} + o.flat_main_slot_hits);
     CHECK(s.code_first <= uint64_t{o.db_codes} + o.flat_main_code_hits);
     const uint64_t waited = uint64_t{s.validate_db} + s.acc_db + s.slot_db + s.code_db + s.reexec_db + s.nocap_db;
-    CHECK(waited <= uint64_t{o.us.db_account} + o.us.db_slot + o.us.db_code + 2);  // each of those is cut to whole microseconds
+    // The laps' backend time is every read that reached the backend, hits included, so it
+    // fits the block's whole backend window: the database's waits (us.db_*) plus the
+    // cache's answers (flat_main_*_hit_us), which are no longer inside us.db_*.
+    const uint64_t window = uint64_t{o.us.db_account} + o.us.db_slot + o.us.db_code + o.flat_main_acc_hit_us +
+                            o.flat_main_slot_hit_us + o.flat_main_code_hit_us;
+    CHECK(waited <= window + 6);  // each figure on the right is cut to whole microseconds
 }
 
 //! A pipeline as the node runs it: speculative workers with reuse (and deltas), the witness,
@@ -2904,6 +2969,94 @@ TEST_CASE("BlockPipeline with --root-writes-only: the same blocks end as they do
     CHECK(done.us.rwo_root_bad == 0);        // its root was the reply's
     CHECK(done.us.rwo_ws_us > 0);            // the write set was collected there
     CHECK(done.us.rwo_ws_put > 0);
+}
+
+// No-commit mode takes prod's late path: the reply after the root, the witness and the late check on the commit thread,
+// the write set into the overlay. Same blocks as a per-block-commit pipeline: same roots, same witness bytes.
+TEST_CASE("BlockPipeline in no-commit mode defers the witness and runs root-writes-only like per-block commits",
+          "[node][flatcache][pipeline][root-writes-only][nocommit]") {
+    const uint8_t defer_mode = GENERATE(uint8_t{1}, uint8_t{2});
+    CAPTURE(defer_mode);
+    TxRig ref{"nc_ref", kAmple, false, true, true, 0, true, 2, 0, true, 2, defer_mode, true};
+    // With the pool: its prewarm rounds read the overlay while the commit thread appends to it.
+    TxRig nc{"nc_nc", kAmple, true, true, true, 0, true, 2, 0, true, 2, defer_mode, true, true,
+             [](BlockPipeline::Config& c) {
+                 c.catchup_commit_batch = 0;
+                 c.keep_witness = 32;
+             }};
+    REQUIRE(nc.pipe->batch_never_commit());
+    std::vector<Signer> signers;
+    for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
+    std::vector<uint64_t> nonces(signers.size(), 0);
+    std::vector<evmc::address> recipients;
+    for (uint64_t i = 0; i < 12; ++i) recipients.push_back(addr(500 + i));
+    std::mt19937_64 rng{23};
+    uint64_t number = 1;
+    uint64_t unchecked = 0;  // a block whose late work has not been joined yet
+    const auto base_head = [&] {
+        auto rt = nc.db->begin_read();
+        REQUIRE(rt.has_value());
+        return nc.db->get_meta(*rt).head;
+    };
+    const auto check_witness = [&](uint64_t n) {
+        const auto got = nc.pipe->witness(n);
+        REQUIRE(got.has_value());
+        CHECK_FALSE(got->empty());
+        CHECK(*got == ref.witness(n));
+        CHECK(nc.witness(n).empty());  // nothing reached the database
+        CHECK(base_head() == 1);
+    };
+    int runs = 0;
+    const auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs) {
+        const auto parent = ref.header(number);
+        if (!txs.empty()) {
+            std::vector<TxPool::Submission> subs;
+            for (const auto& tx : txs) {
+                Bytes raw;
+                silkworm::rlp::encode(raw, tx, /*wrap_eip2718_into_string=*/false);
+                subs.push_back(TxPool::Submission{std::move(raw), std::nullopt, 0});
+            }
+            (void)nc.pool->add(subs);  // the pool reads the frozen database: later nonces may be refused
+        }
+        const auto probe = ref.pipe->execute(make_tx_block(parent, w, txs, evmc::bytes32{}));
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        const auto a = ref.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
+        REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
+        const auto b = nc.pipe->execute(make_tx_block(parent, w, txs, probe.state_root), nullptr, /*catchup=*/true);
+        INFO("block " << number + 1 << ": " << b.validation_error);
+        REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(ref.pipe->sync());
+        ++number;
+        CHECK(b.state_root == a.state_root);
+        CHECK(b.us.wit_defer == 1);
+        CHECK(b.us.rwo == 1);
+        CHECK(b.us.rwo_root_bad == 0);
+        CHECK(a.us.root_tail_rlp_us <= 50);  // set_last_check(false) under rwo: no leaf RLP in the reply's check
+        CHECK(b.us.root_tail_rlp_us <= 50);
+        // This execute() joined the previous block's late work; sync() only on some blocks, so that join is exercised.
+        if (unchecked != 0) check_witness(unchecked);
+        unchecked = number;
+        if (++runs % 3 == 0) {
+            REQUIRE(nc.pipe->sync());
+            check_witness(unchecked);
+            unchecked = 0;
+        }
+        if (!txs.empty()) nc.pool->on_block(make_tx_block(parent, w, txs, probe.state_root));
+    };
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
+    run(fund, {});
+    for (int blk = 0; blk < 9; ++blk) {
+        std::vector<silkworm::Transaction> txs;
+        const size_t n = 5 + rng() % 8;
+        for (size_t i = 0; i < n; ++i) {
+            const size_t sg = rng() % signers.size();
+            txs.push_back(transfer(signers[sg], nonces[sg]++, recipients[rng() % recipients.size()], 1 + rng() % 1000));
+        }
+        run({}, txs);
+    }
+    REQUIRE(nc.pipe->sync());
+    if (unchecked != 0) check_witness(unchecked);
 }
 
 TEST_CASE("BlockPipeline with the re-speculation: blocks whose senders pay each other end as they do without it",
@@ -3864,8 +4017,31 @@ TEST_CASE("The VALID line carries the account fold's and the deferred witness's 
     // "release".
     const std::vector<std::string> split{"wit_nodes_us", "wit_chain_us", "wit_wait_us", "wit_tail_us", "cache_evict"};
     // Then the deferred witness's (--witness-defer).
-    const std::vector<std::string> mine{"acct_fold_mode", "acct_fold_parts",
-                                        "wit_defer",      "wit_defer_mode",  "wit_defer_us",     "wit_defer_bytes"};
+    const std::vector<std::string> mine{
+        "acct_fold_mode",
+        "acct_fold_parts",
+        "root_pre_us",
+        "root_check_us",
+        "root_storage_us",
+        "root_fold_run_us",
+        "root_fold_merge_us",
+        "root_acct_us",
+        "root_acct_run_us",
+        "root_acct_merge_us",
+        "root_tail_us",
+        "root_tail_pre_us",
+        "root_tail_print_us",
+        "root_tail_absent_us",
+        "root_tail_rlp_us",
+        "root_tail_journal_us",
+        "root_tail_recovery_us",
+        "root_post_us",
+        "note_pre_us",
+        "note_probe_us",
+        "wit_defer",
+        "wit_defer_mode",
+        "wit_defer_us",
+        "wit_defer_bytes"};
     const auto n = static_cast<std::ptrdiff_t>(mine.size());
     const auto at = std::find(parts.begin(), parts.end(), "acct_fold_mode");
     REQUIRE(at != parts.end());
@@ -3884,6 +4060,21 @@ TEST_CASE("The VALID line carries the account fold's and the deferred witness's 
     CHECK(p["wit_tail_us"] <= p["wit_assemble"]);
     CHECK(p["acct_fold_mode"] == 1);
     CHECK(p["acct_fold_parts"].get<uint64_t>() >= 1);
+    // pre + check + post share their time points with us.root: they add up to it within the three truncations.
+    {
+        const auto root = j["us"]["root"].get<int64_t>();
+        const auto sum = p["root_pre_us"].get<int64_t>() + p["root_check_us"].get<int64_t>() + p["root_post_us"].get<int64_t>();
+        INFO("root " << root << " sum " << sum);
+        CHECK(root - sum >= 0);
+        CHECK(root - sum <= 2);
+        CHECK(p["root_tail_pre_us"].get<int64_t>() + p["root_tail_print_us"].get<int64_t>() + p["root_tail_absent_us"].get<int64_t>() +
+                  p["root_tail_rlp_us"].get<int64_t>() + p["root_tail_journal_us"].get<int64_t>() +
+                  p["root_tail_recovery_us"].get<int64_t>() == p["root_tail_us"].get<int64_t>());
+        CHECK(p["root_storage_us"].get<int64_t>() + p["root_acct_us"].get<int64_t>() + p["root_tail_us"].get<int64_t>() <=
+              p["root_check_us"].get<int64_t>());
+        CHECK(p["root_fold_run_us"].get<int64_t>() <= p["root_storage_us"].get<int64_t>());
+        CHECK(p["root_acct_run_us"].get<int64_t>() <= p["root_acct_us"].get<int64_t>());
+    }
     // The explicit slow-block classifier (the window scripts' prefetch > 100 or prewarm > 150,
     // the same us/1000 figures and thresholds), printed instead of derived.
     CHECK(j["io_stall"] == (j["us"]["prefetch"].get<uint64_t>() / 1000 > 100 ||

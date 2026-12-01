@@ -741,6 +741,7 @@ namespace {
 
 struct TempDb {
     std::filesystem::path path;
+    bool hash_nodes{true};  //!< write_hash_nodes
     explicit TempDb(const char* tag) {
         static std::atomic<int> seq{0};
         // The process id too: ctest runs each test case as a process of its own, and in parallel.
@@ -758,6 +759,7 @@ struct TempDb {
         HostDb::Options o{};
         o.map_size = 256ull << 20;  // the tests do not need 2 TB of address space
         o.retention = 8;
+        o.write_hash_nodes = hash_nodes;
         if (max_readers != 0) o.max_readers = max_readers;
         auto db = HostDb::open(path, o);
         REQUIRE(db.has_value());
@@ -1025,8 +1027,9 @@ struct Rig {
     //! `width` (if not negative): Config::warm_width; otherwise the node's default.
     //! `rounds_asked` (when not 4): Config::pool_prewarm_threads, to ask the reader budget for more than it holds.
     Rig(const char* tag, unsigned workers, uint32_t max_readers = 0, unsigned reuse = 2, int width = -1,
-        bool skip_warmed = false, unsigned rounds_asked = 4)
+        bool skip_warmed = false, unsigned rounds_asked = 4, bool hash_nodes = true)
         : tmp{tag} {
+        tmp.hash_nodes = hash_nodes;
         db = tmp.open(max_readers);
         auto ws = make_ws(1, evmc::bytes32{}, evmc::bytes32{});
         ws.header = base_header();
@@ -2571,4 +2574,209 @@ TEST_CASE("BlockPipeline: blocks of any shape never wait for ever and always agr
         twins.run({}, txs);
     }
     twins.set_delay(0, nullptr);
+}
+
+namespace {
+
+//! Two accounts whose hashed keys share a first nibble: the account trie is an extension over a branch.
+struct ExtRootStore {
+    Rig rig;
+    evmc::address a, b;
+    std::vector<uint8_t> child_path;
+    evmc::bytes32 child_hash{};
+
+    // Without the hash-keyed table a bad path row fails instead of falling back to it.
+    explicit ExtRootStore(const char* tag) : rig{tag, 2, 0, 2, -1, false, 4, /*hash_nodes=*/false} {
+        std::map<uint8_t, std::vector<evmc::address>> by_nibble;
+        for (uint64_t i = 900; i < 1000 && b == evmc::address{}; ++i) {
+            const evmc::address x = addr(i);
+            const auto h = silkworm::keccak256(ByteView{x.bytes, 20});
+            auto& v = by_nibble[h.bytes[0] >> 4];
+            v.push_back(x);
+            if (v.size() == 2) {
+                a = v[0];
+                b = v[1];
+            }
+        }
+        REQUIRE(b != evmc::address{});
+        const auto ha = silkworm::keccak256(ByteView{a.bytes, 20});
+        const auto hb = silkworm::keccak256(ByteView{b.bytes, 20});
+        for (size_t i = 0; i < 64; ++i) {
+            const uint8_t na = (i % 2 == 0) ? ha.bytes[i / 2] >> 4 : ha.bytes[i / 2] & 0x0F;
+            const uint8_t nb = (i % 2 == 0) ? hb.bytes[i / 2] >> 4 : hb.bytes[i / 2] & 0x0F;
+            if (na != nb) break;
+            child_path.push_back(na);
+        }
+        REQUIRE_FALSE(child_path.empty());
+        const auto parent = rig.header(1);
+        const auto probe = rig.run(make_tx_block(parent, {{0, 1000, a, 1'000'000'000}, {1, 1001, b, 1'000'000'000}}, {},
+                                                 evmc::bytes32{}));
+        REQUIRE(probe.status == Status::kInvalid);
+        REQUIRE(probe.validation_error == "state root mismatch");
+        const auto out = rig.run(make_tx_block(parent, {{0, 1000, a, 1'000'000'000}, {1, 1001, b, 1'000'000'000}}, {},
+                                               probe.state_root));
+        REQUIRE(out.status == Status::kValid);
+        REQUIRE(rig.pipe->sync().has_value());
+        auto rt = rig.db->begin_read();
+        REQUIRE(rt.has_value());
+        const auto row = rig.db->get_node_at(*rt, evmc::bytes32{}, {child_path.data(), child_path.size()});
+        REQUIRE(row.has_value());
+        child_hash = row->first;
+    }
+
+    //! Replaces the extension child's row with `rlp`, or removes it.
+    void spoil(const Bytes* rlp) {
+        auto w = rig.db->begin_write();
+        REQUIRE(w.has_value());
+        if (rlp != nullptr) {
+            REQUIRE(rig.db->put_node_at(*w, evmc::bytes32{}, {child_path.data(), child_path.size()}, child_hash,
+                                        ByteView{*rlp})
+                        .has_value());
+        } else {
+            REQUIRE(rig.db->del_node_at(*w, evmc::bytes32{}, {child_path.data(), child_path.size()}).has_value());
+        }
+        REQUIRE(w->commit().has_value());
+        rig.pipe->invalidate_shared_nodes();
+    }
+
+    //! Pays `a` again, so its fold walks the spoiled row.
+    BlockPipeline::Outcome pay_a() {
+        const auto parent = rig.header(2);
+        return rig.run(make_tx_block(parent, {{2, 1002, a, 1'000'000'000}}, {}, evmc::bytes32{}));
+    }
+};
+
+}  // namespace
+
+TEST_CASE("BlockPipeline: an extension's child row that is not a node is a corrupt database, not a missing node",
+          "[node][pipeline][kDbCorrupt]") {
+    ExtRootStore s{"extcorrupt"};
+    const Bytes junk{0x80};  // a row that is there and no node unfolds from
+    s.spoil(&junk);
+    const auto out = s.pay_a();
+    INFO("validation_error: " << out.validation_error);
+    CHECK(out.status == Status::kInternalError);
+    CHECK(out.internal == Error::kDbCorrupt);
+}
+
+TEST_CASE("BlockPipeline: an extension's child row that is gone is a missing node",
+          "[node][pipeline][kDbCorrupt]") {
+    ExtRootStore s{"extabsent"};
+    s.spoil(nullptr);
+    const auto out = s.pay_a();
+    INFO("validation_error: " << out.validation_error);
+    CHECK(out.status == Status::kInternalError);
+    CHECK(out.internal == Error::kTrieNodeMissing);
+}
+
+namespace {
+
+//! A contract whose storage trie is an extension over a branch; the serial storage fold (no --parallel-folds) walks it.
+struct StorageExtStore {
+    Rig rig;
+    Signer signer{91};
+    evmc::address contract;
+    uint8_t s1{0}, s2{0}, s3{0};
+    std::vector<uint8_t> child_path;
+    evmc::bytes32 owner{}, child_hash{};
+
+    static std::array<uint8_t, 64> nibbles(uint8_t slot) {
+        const auto h = silkworm::keccak256(ByteView{word(slot).bytes, 32});
+        std::array<uint8_t, 64> n{};
+        for (size_t i = 0; i < 64; ++i) n[i] = (i % 2 == 0) ? h.bytes[i / 2] >> 4 : h.bytes[i / 2] & 0x0F;
+        return n;
+    }
+    static size_t shared(uint8_t x, uint8_t y) {
+        const auto a = nibbles(x), b = nibbles(y);
+        size_t i = 0;
+        while (i < 64 && a[i] == b[i]) ++i;
+        return i;
+    }
+
+    void land(const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
+              const std::vector<uint64_t>& gas) {
+        const auto parent = rig.header(number);
+        const auto probe = rig.run(make_tx_block(parent, w, txs, evmc::bytes32{}, gas));
+        INFO("probe: " << probe.validation_error);
+        REQUIRE(probe.status == Status::kInvalid);
+        REQUIRE(probe.validation_error == "state root mismatch");
+        const auto out = rig.run(make_tx_block(parent, w, txs, probe.state_root, gas));
+        INFO("block " << number + 1 << ": " << out.validation_error);
+        REQUIRE(out.status == Status::kValid);
+        REQUIRE(rig.pipe->sync().has_value());
+        ++number;
+    }
+    uint64_t number{1};
+
+    // Without the hash-keyed table a bad path row fails instead of falling back to it.
+    explicit StorageExtStore(const char* tag) : rig{tag, 2, 0, 2, -1, false, 4, /*hash_nodes=*/false} {
+        // s1, s2 share exactly one nibble; s3 shares it too, so its insert unfolds the extension's child.
+        for (unsigned a = 1; a < 256 && s2 == 0; ++a) {
+            for (unsigned b = a + 1; b < 256 && s2 == 0; ++b) {
+                if (shared(static_cast<uint8_t>(a), static_cast<uint8_t>(b)) != 1) continue;
+                for (unsigned c = 1; c < 256; ++c) {
+                    if (c == a || c == b || nibbles(static_cast<uint8_t>(c))[0] != nibbles(static_cast<uint8_t>(a))[0]) continue;
+                    s1 = static_cast<uint8_t>(a);
+                    s2 = static_cast<uint8_t>(b);
+                    s3 = static_cast<uint8_t>(c);
+                    break;
+                }
+                if (s3 == 0) s2 = 0;
+            }
+        }
+        REQUIRE(s2 != 0);
+        child_path = {nibbles(s1)[0]};
+        contract = silkworm::create_address(signer.address, 0);
+        owner = std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{contract.bytes, 20}));
+        land({{0, 1000, signer.address, 1'000'000'000}}, {}, {});
+        land({}, {create_contract(signer, 0)}, {kCreateGas});
+        land({}, {call_contract(signer, 1, contract, s1), call_contract(signer, 2, contract, s2)},
+             {kCallGas, kCallGas});
+        auto rt = rig.db->begin_read();
+        REQUIRE(rt.has_value());
+        const auto row = rig.db->get_node_at(*rt, owner, {child_path.data(), child_path.size()});
+        REQUIRE(row.has_value());
+        child_hash = row->first;
+    }
+
+    void spoil(const Bytes* rlp) {
+        auto w = rig.db->begin_write();
+        REQUIRE(w.has_value());
+        if (rlp != nullptr) {
+            REQUIRE(rig.db->put_node_at(*w, owner, {child_path.data(), child_path.size()}, child_hash, ByteView{*rlp})
+                        .has_value());
+        } else {
+            REQUIRE(rig.db->del_node_at(*w, owner, {child_path.data(), child_path.size()}).has_value());
+        }
+        REQUIRE(w->commit().has_value());
+        rig.pipe->invalidate_shared_nodes();
+    }
+
+    BlockPipeline::Outcome set_third() {
+        const auto parent = rig.header(number);
+        return rig.run(make_tx_block(parent, {}, {call_contract(signer, 3, contract, s3)}, evmc::bytes32{}, {kCallGas}));
+    }
+};
+
+}  // namespace
+
+TEST_CASE("BlockPipeline: a storage trie's extension child row that is not a node is a corrupt database",
+          "[node][pipeline][kDbCorrupt]") {
+    StorageExtStore s{"stextcorrupt"};
+    const Bytes junk{0x80};
+    s.spoil(&junk);
+    const auto out = s.set_third();
+    INFO("validation_error: " << out.validation_error);
+    CHECK(out.status == Status::kInternalError);
+    CHECK(out.internal == Error::kDbCorrupt);
+}
+
+TEST_CASE("BlockPipeline: a storage trie's extension child row that is gone is a missing node",
+          "[node][pipeline][kDbCorrupt]") {
+    StorageExtStore s{"stextabsent"};
+    s.spoil(nullptr);
+    const auto out = s.set_third();
+    INFO("validation_error: " << out.validation_error);
+    CHECK(out.status == Status::kInternalError);
+    CHECK(out.internal == Error::kTrieNodeMissing);
 }

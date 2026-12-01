@@ -6,10 +6,10 @@
 # that reproduces a bug is worth more than the disk it occupies.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
-Z6M=/home/somnath/Documents/code/z6m/build-host/zilk_core/node/cli
-SNAP=${SNAP:-/mnt/Nodes_Nuc/z6m-hoodi/snap}
-DB=${DB:-/mnt/Nodes_Nuc/z6m-hoodi/state.mdbx}
-TMP=${TMP:-/mnt/Nodes_Nuc/z6m-hoodi/tmp}
+Z6M=${Z6M:-$PWD/../../build-host/zilk_core/node/cli}
+SNAP=${SNAP:?set SNAP to the snapshot directory}
+DB=${DB:?set DB to the state.mdbx path}
+TMP=${TMP:?set TMP to a scratch directory}
 
 BASE_FILE=$(ls -1 "$SNAP"/base-*.meta.json 2>/dev/null | sort -V | tail -1)
 [ -n "$BASE_FILE" ] || { echo "no base-*.meta.json under $SNAP" >&2; exit 1; }

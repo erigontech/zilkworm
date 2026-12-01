@@ -35,6 +35,7 @@ extern char** environ;
 #include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/execution/processor.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
+#include <zilk_core/node/db_trace.hpp>  // --db-trace
 #include <zilk_core/node/diff_api.hpp>
 #include <zilk_core/node/diff_saver.hpp>
 #include <zilk_core/node/engine_api.hpp>
@@ -430,6 +431,16 @@ void usage() {
         "                         across blocks, up to <n> MiB: reads ask it before\n"
         "                         mdbx, each commit updates it, an unwind or a diff\n"
         "                         drops it (default 8192; 0 = off)\n"
+        "  --db-trace <dir>\n"
+        "                         record state-store reads and write sets to\n"
+        "                         <dir>/z6t-<pid>.z6t (docs/host-exec/db-trace.md); needs\n"
+        "                         per-block commit\n"
+        "                         (default off)\n"
+        "  --db-trace-level <full|light>\n"
+        "                         full: every read with times; light: no times,\n"
+        "                         each (thread,key) once a block (default full)\n"
+        "  --db-trace-faults <on|off>\n"
+        "                         getrusage around each read (default off)\n"
         "  --flat-cache-persist <dir>\n"
         "                         write the flat state cache (--flat-cache-mb) to\n"
         "                         <dir> at a clean shutdown and read it back at\n"
@@ -801,6 +812,9 @@ int main(int argc, char** argv) {
     bool node_cache_mb_given = false;
 std::string cache_persist;       // --cache-persist <dir>; empty = off
     std::string flat_cache_persist;  // --flat-cache-persist <dir>; empty = off
+    std::string db_trace_dir;              // --db-trace <dir>; empty = off
+    std::string db_trace_level = "full";   // --db-trace-level <full|light>
+    bool db_trace_faults = false;          // --db-trace-faults <on|off>
     unsigned parallel_folds = 8;
     bool parallel_account_fold_given = false;
     bool parallel_account_fold = true;  // --parallel-account-fold: the node's default on (Config's is off)
@@ -940,6 +954,23 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--cache-persist") cache_persist = next("--cache-persist");
         else if (a == "--flat-cache-persist") flat_cache_persist = next("--flat-cache-persist");
+        else if (a == "--db-trace") db_trace_dir = next("--db-trace");
+        else if (a == "--db-trace-level") {
+            db_trace_level = next("--db-trace-level");
+            if (db_trace_level != "full" && db_trace_level != "light") {
+                std::fprintf(stderr, "--db-trace-level: full or light\n");
+                return 2;
+            }
+        }
+        else if (a == "--db-trace-faults") {
+            const std::string v = next("--db-trace-faults");
+            if (v == "on") db_trace_faults = true;
+            else if (v == "off") db_trace_faults = false;
+            else {
+                std::fprintf(stderr, "--db-trace-faults: on or off\n");
+                return 2;
+            }
+        }
         else if (a == "--flat-cache-mb") {
             // In MiB, and shifted into bytes below: past this the shift wraps.
             if (!num("--flat-cache-mb", flat_cache_mb, 0, std::numeric_limits<size_t>::max() >> 20)) return 2;
@@ -1177,6 +1208,16 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                                catchup_commit_mem_auto, catchup_commit_mem_gb_given, verify_account_trie);
     catchup_commit_batch = cc.batch;
     catchup_commit_mem_auto = cc.mem_auto;
+    if (!db_trace_dir.empty()) {
+        // The batched catch-up commits on a flush thread the tracer's frames do not follow.
+        if ((catchup_commit_batch_given && catchup_commit_batch != 1) || catchup_commit_batch_auto ||
+            catchup_commit_mem_gb_given) {
+            std::fprintf(stderr, "--db-trace needs per-block commits (no --catchup-commit-batch/-mem-gb)\n");
+            return 2;
+        }
+        catchup_commit_batch = 1;
+        catchup_commit_mem_auto = false;
+    }
     if (!catchup_erigon.empty() && catchup.empty()) {
         std::fprintf(stderr, "--catchup-erigon needs --catchup-el for the peer's tip\n");
         return 2;
@@ -1282,8 +1323,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         warn("--cache-write-through has no effect without --node-cache-mb or --flat-cache-mb, "
              "the caches it writes into");
     }
-    // Where --root-writes-only can act at all: a deferred witness, blocks that commit (no-commit mode batches every one).
-    const bool rwo_live = witness_defer && emit_witness && catchup_commit_batch != 0;
+    // Where --root-writes-only can act at all: a deferred, emitted witness.
+    const bool rwo_live = witness_defer && emit_witness;
     if (cache_write_through && root_writes_only && rwo_live && !root_writes_only_given) {
         warn("--cache-write-through needs the write set before the reply, which the default --root-writes-only on "
              "collects after it: --root-writes-only off for this run");
@@ -1378,7 +1419,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                  "a newPayload's senders come from the front pass");
         }
     }
-    if (root_writes_only && !witness_defer && emit_witness && catchup_commit_batch != 0) {
+    if (root_writes_only && !witness_defer && emit_witness) {
         if (!root_writes_only_given) {  // the default rides the deferred witness; this run builds it before the reply
             warn("--root-writes-only on rides the deferred witness, which --witness-defer off turns off: off for this run");
             root_writes_only = false;
@@ -1403,10 +1444,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         if (!save_diff_dir.empty()) warn("--save-diff with --catchup-commit-batch 0 (no-commit mode): no block ever "
                                          "lands, so no boundary ever fires and nothing is written");
         if (sync_commit) warn("--sync-commit has no effect with --catchup-commit-batch 0 (no-commit mode)");
-        if (witness_defer) warn("--witness-defer has no effect with --catchup-commit-batch 0 (no-commit mode): "
-                                "the witness store is not opened, so nothing is staged or deferred");
-        if (keep_witness > 0) warn("--keep-witness has no effect with --catchup-commit-batch 0 (no-commit mode): "
-                                   "the witness store is not opened");
     }
     if (cc.demoted) {
         // The cross-check needs the per-block commits it was built against: the
@@ -1607,6 +1644,40 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.catchup_commit_batch_auto = cc.batch_auto;  // resolve_catchup_commit's shape, pinned by [automem]
     pc.catchup_commit_mem_bytes = catchup_commit_mem_gb << 30;
     pc.catchup_commit_mem_auto = catchup_commit_mem_auto;
+    // Armed before the pipeline exists so no block runs untraced.
+    if (!db_trace_dir.empty()) {
+        uint8_t db_schema = 0, db_extent_k = 0;
+        if (auto rt = (*db)->begin_read(); rt) {
+            const auto m = (*db)->get_meta(*rt);
+            db_schema = static_cast<uint8_t>(m.schema_version);
+            db_extent_k = m.extent_k;
+        }
+        std::string argv_j;
+        for (int i = 1; i < argc; ++i) {
+            if (i > 1) argv_j += " ";
+            argv_j += argv[i];
+        }
+        // Page size = bytes/pages of any non-empty table.
+        uint32_t db_page_bytes = 0;
+        if (auto rt = (*db)->begin_read(); rt) {
+            for (const auto& [name, ts] : (*db)->table_stats(*rt)) {
+                if (ts.pages != 0) {
+                    db_page_bytes = static_cast<uint32_t>(ts.bytes / ts.pages);
+                    break;
+                }
+            }
+        }
+        std::string info = "{\"argv\":\"" + dbtrace::json_escape(argv_j) + "\",\"store\":\"" +
+                           dbtrace::json_escape(db_path) + "\",\"level\":\"" + db_trace_level + "\",\"faults\":" +
+                           (db_trace_faults ? "1" : "0");
+        info += "," + dbtrace::host_context_json({db_path, extent_dir}, db_page_bytes);
+        info += ",\"not_traced\":[\"NodeCursor scans\",\"for_each_* scans\",\"hash-keyed nodes\",\"raw mdbx outside host_db.cpp\"]}";
+        if (!dbtrace::start(db_trace_dir, info, db_trace_level == "full", db_trace_faults, chain_id, db_schema,
+                            db_extent_k)) {
+            std::fprintf(stderr, "--db-trace: cannot start the trace in %s\n", db_trace_dir.c_str());
+            return 2;
+        }
+    }
     // Before the pipeline, so that the commit thread (which calls notify) is
     // gone before the saver's worker is joined, and the database outlives both.
     std::optional<DiffSaver> diff_saver;
@@ -1725,13 +1796,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::printf("getBlobs passthrough -> %s\n", blobs_el.c_str());
     }
 
-    // statelessInputBytes is answered from the pipeline's witness store: the
-    // same retention the diff port's witness source reads. Handed over here,
-    // the one point where the node holds both ends -- the engine does not own
-    // the store (the unwind reaches it without the node, through the static
-    // WitnessStore::unwound_to). Null when witnesses are off or kept in the
-    // database (--keep-witness 0), which the method reports as no witness
-    // source, the way the diff port answers null there.
+    // statelessInputBytes reads the pipeline's witness store (as the diff port does; memory only in no-commit).
+    // Null when witnesses are off or kept in the database (--keep-witness 0).
     engine.set_witness_store(pipe.witness_store());
     engine.set_payload_sax(payload_sax);  // --payload-sax (default off)
 
@@ -1957,6 +2023,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                          ("d-" + std::to_string(from) + "-" + std::to_string(to))).string();
                     const auto t0 = std::chrono::steady_clock::now();
                     if (!dumper->alive() && !dumper->start()) {
+                        land_pending();
                         std::this_thread::sleep_for(std::chrono::seconds(30));
                         continue;
                     }
@@ -1969,6 +2036,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                                      static_cast<unsigned long long>(from),
                                      static_cast<unsigned long long>(to), derr.c_str(),
                                      catchup_dir.c_str());
+                        land_pending();
                         std::this_thread::sleep_for(std::chrono::seconds(30));
                         continue;
                     }
@@ -2015,6 +2083,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 if (!silkworm::rlp::decode(v, blk, silkworm::rlp::Leftover::kProhibit)) {
                     std::fprintf(stderr, "catchup: block %llu did not decode\n",
                                  static_cast<unsigned long long>(next_n));
+                    land_pending();
                     std::this_thread::sleep_for(std::chrono::seconds(5));
                     continue;
                 }
@@ -2044,6 +2113,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                                  out.validation_error.c_str(),
                                  out.status == BlockPipeline::Outcome::Status::kInternalError
                                      ? to_string(out.internal) : "");
+                    land_pending();
                     std::this_thread::sleep_for(std::chrono::seconds(10));
                     continue;
                 }
@@ -2202,6 +2272,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         std::fflush(stdout);
     }
+    dbtrace::stop();  // --db-trace: flushes the last frame and says how much it wrote
     print_stub_stats(**db);
     std::puts("stopped");
     return 0;

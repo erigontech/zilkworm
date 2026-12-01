@@ -16,6 +16,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <zilk_core/node/db_trace.hpp>  // --db-trace role 14
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/node/bal.hpp>
 #include <zilk_core/node/checkpoint.hpp>
@@ -203,6 +204,7 @@ void DiffApi::evict_locked() {
 }
 
 std::string DiffApi::handle(std::string_view body) {
+    const dbtrace::RoleScope rpc_role{dbtrace::kRoleRpc};
     json req;
     try {
         req = json::parse(body);
@@ -461,6 +463,14 @@ bool DiffApi::on_canonical_chain(uint64_t n, const WitnessBlock& block) const {
         return false;
     }
     const Meta meta = db_.get_meta(*txn);
+    if (n > meta.head && db_.never_commit()) {
+        // No-commit: the head is frozen; blocks above it are the overlay's hash index.
+        txn->abort();  // one read transaction per thread
+        auto ov = db_.begin_read_overlay();
+        if (!ov) return false;
+        const auto num = db_.block_number_by_hash(*ov, block.hash);
+        return num && *num == n;
+    }
     if (n > meta.head) return n == meta.head + 1 && block.parent_hash == meta.head_hash;
     // No canonical row (older than the retention window) is not a contradiction.
     const auto canonical = db_.get_canonical(*txn, n);
@@ -510,6 +520,7 @@ Result<void> DiffApi::with_pin(const PinJob& job) {
 }
 
 void DiffApi::pin_loop() {
+    const dbtrace::RoleScope rpc_role{dbtrace::kRoleRpc};
     using clock = std::chrono::steady_clock;
     std::unique_lock lk{pin_mu_};
     // The reader lives here, on this thread's stack, because mdbx binds it to
@@ -632,6 +643,7 @@ namespace {
 }  // namespace
 
 std::optional<GetReply> DiffApi::get(std::string_view target) {
+    const dbtrace::RoleScope rpc_role{dbtrace::kRoleRpc};
     constexpr std::string_view kWitness = "/witness/";
     constexpr std::string_view kDiffBlock = "/diff/block/";
     // The server does not guard these routes: an allocation for a ~10 MB body

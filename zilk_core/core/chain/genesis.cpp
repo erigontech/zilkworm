@@ -10,11 +10,7 @@
 #include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/common_zz/mphf_builder.hpp>
 #include <zilk_core/core/common_zz/mphf_map.hpp>
-#include <zilk_core/core/chain/genesis_holesky.hpp>
-#include <zilk_core/core/chain/genesis_mainnet.hpp>
-#include <zilk_core/core/chain/genesis_sepolia.hpp>
 #include <zilk_core/core/common/assert.hpp>
-#include <zilk_core/core/common/bytes_to_string.hpp>
 #include <zilk_core/core/common/empty_hashes.hpp>
 #include <zilk_core/core/protocol/param.hpp>
 #include <zilk_core/core/rlp/decode.hpp>
@@ -27,62 +23,6 @@
 using ::zilkworm::DirectState;
 
 namespace silkworm {
-
-std::string_view read_genesis_data(ChainId chain_id) {
-    switch (chain_id) {
-        case *kKnownChainNameToId.find("mainnet"):
-            return kGenesisMainnetJson;
-        case *kKnownChainNameToId.find("holesky"):
-            return kGenesisHoleskyJson;
-        case *kKnownChainNameToId.find("sepolia"):
-            return kGenesisSepoliaJson;
-        default:
-            return "{";  // <- Won't be lately parsed as valid json value
-    }
-}
-
-BlockHeader read_genesis_header(const nlohmann::json& genesis, const evmc::bytes32& state_root) {
-    BlockHeader header;
-
-    if (genesis.contains("extraData")) {
-        const std::string extra_data_str{genesis["extraData"].get<std::string>()};
-        if (has_hex_prefix(extra_data_str)) {
-            const std::optional<Bytes> extra_data_hex{from_hex(extra_data_str)};
-            // SILKWORM_ASSERT(extra_data_hex.has_value());
-            header.extra_data = *extra_data_hex;
-        } else {
-            header.extra_data = string_view_to_byte_view(extra_data_str);
-        }
-    }
-    if (genesis.contains("mixHash")) {
-        const std::optional<Bytes> mix_hash{from_hex(genesis["mixHash"].get<std::string>())};
-        // SILKWORM_ASSERT(mix_hash.has_value());
-        std::memcpy(header.prev_randao.bytes, mix_hash->data(), mix_hash->size());
-    }
-    if (genesis.contains("nonce")) {
-        const uint64_t nonce{std::stoull(genesis["nonce"].get<std::string>(), nullptr, 0)};
-        endian::store_big_u64(header.nonce.data(), nonce);
-    }
-    if (genesis.contains("difficulty")) {
-        const auto difficulty_str{genesis["difficulty"].get<std::string>()};
-        header.difficulty = intx::from_string<intx::uint256>(difficulty_str);
-    }
-
-    header.ommers_hash = kEmptyListHash;
-    header.state_root = state_root;
-    header.transactions_root = kEmptyRoot;
-    header.receipts_root = kEmptyRoot;
-    header.gas_limit = std::stoull(genesis["gasLimit"].get<std::string>(), nullptr, 0);
-    header.timestamp = std::stoull(genesis["timestamp"].get<std::string>(), nullptr, 0);
-
-    const std::optional<ChainConfig> chain_config{ChainConfig::from_json(genesis["config"])};
-    // SILKWORM_ASSERT(chain_config.has_value());
-    if (chain_config->revision(0, header.timestamp) >= EVMC_LONDON) {
-        header.base_fee_per_gas = protocol::kInitialBaseFee;
-    }
-
-    return header;
-}
 
 std::vector<uint8_t> read_genesis_allocation(const nlohmann::json& alloc) {
     std::vector<DirectState::AccountInfo> infos;

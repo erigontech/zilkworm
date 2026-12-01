@@ -20,6 +20,7 @@
 #include <zilk_core/core/execution/task_meter.hpp>  // TaskMeter (--log-detail §1.7.1)
 #include <zilk_core/dev/parallel_folds.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
+#include <zilk_core/node/db_trace.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/thread_pool.hpp>
@@ -34,24 +35,12 @@ inline std::atomic<unsigned>& parallel_folds_setting() noexcept {
     return n;
 }
 
-//! A fold worker's node source: the block's node cache first, then mdbx through a read
-//! transaction of its own. The pipeline's DbHostBackend reads mdbx with the engine
-//! thread's transaction, which a pool thread may not use, and counts its cache hits in
-//! plain integers, which several threads may not share; this is that backend, one per
-//! worker, over a transaction of the worker's.
-//!
-//! Made on the worker's thread and dropped on it: the transaction belongs to the thread
-//! that began it. Which database state it reads follows the block's own snapshot
-//! (BlockHeld): `on_overlay`, a batched catch-up's block, reads the batch's overlay
-//! first (begin_read_overlay captures the same provider pointer the block's snapshot
-//! did), so the workers see exactly the rows the block executes on -- the rows of
-//! earlier unlanded batch blocks included, whose trie positions the fold walks.
-//! Without it a worker's reads would go to mdbx at the database's head, behind the
-//! overlay, and every fold that touched a position an unlanded block wrote would come
-//! back stale (path_hash_bad or a missing node) and be folded again on the engine
-//! thread -- never a wrong verdict (a worker's result is used only when clean), but
-//! the parallelism lost on every such block. With the flag off the worker reads mdbx
-//! alone, the state the engine thread's own transaction holds.
+//! A fold worker's node source: the block's node cache first, then mdbx through a read transaction of its own
+//! (DbHostBackend's engine-thread transaction and plain-integer hit counters are not shareable by a pool thread).
+//! Made and dropped on the worker's thread: the transaction belongs to the thread that began it.
+//! It follows the block's snapshot (BlockHeld): with `on_overlay` (a batched catch-up's block) it reads the batch's overlay
+//! first, so it sees the earlier unlanded blocks' trie positions (mdbx alone would answer stale: path_hash_bad or a missing
+//! node, and the fold would re-run on the engine thread; a worker's result is used only when clean).
 class PoolFoldBackend final : public ::zilkworm::HostBackend {
   public:
     //! Null when no read transaction can be had (no reader slot left): that worker then
@@ -121,6 +110,7 @@ inline ::silkworm::cmd::state_transition::ParallelFolds make_parallel_folds(
     // thread can hold only one (ThreadPool::parallel_for).
     pf.run = [&pool, klass](unsigned n, const std::function<void(unsigned)>& fn) {
         pool.parallel_for(n, [&](unsigned t) {
+            const dbtrace::RoleScope role{dbtrace::kRoleFoldWorker};
             // --log-detail: one task of the fold's class, one sample pair; nothing sampled
             // without a class.
             const TaskMeter tm{klass};

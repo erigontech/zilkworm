@@ -304,7 +304,15 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
                     break;
                 } else if (unfold_res == UnfoldResult::kMissing || unfold_res == UnfoldResult::kUndefined) {
                     failed_ = true;
+#ifdef HOST_EXEC
+                    // A host walk over our own database has no witness to be incomplete: this is either
+                    // no row for the ref or a row that is not a node (unfold_slot says which, and
+                    // report_missing_ has just named the hash and the path). The guest's wording, which
+                    // is true of a witness, stays below.
+                    sys_println("ERROR: missing hash ref in node store (no usable node row)");
+#else
                     sys_println("ERROR: missing hash ref in node store (witness incomplete)");
+#endif
                     return {};
                 }
                 search_nib_cursor_++;
@@ -340,18 +348,27 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
 #endif
                             if (!rlp_opt) [[unlikely]] {
                                 ++missing_count_;
+                                note_absent_row_();
                                 failed_ = true;
 #ifdef HOST_EXEC
                                 // The hash and the path to it, as a branch child's miss reports:
                                 // an ext child sits at the ext path's end, in no branch slot.
                                 report_missing_(grid_line.ext.child, 16);
-#endif
+                                // A host walk over our own database has no witness to be incomplete;
+                                // the guest's wording, which is right there, stays below.
+                                sys_println("ERROR: missing ext child rlp in node store (no row for the hash)");
+#else
                                 sys_println("ERROR: missing ext child rlp in node store (witness incomplete)");
+#endif
                                 return {};
                             }
                             rlp = *rlp_opt;
                         }
                         if (!unfold_node_from_rlp(rlp, grid_line.ext.path[m - 1], depth_)) [[unlikely]] {
+                            // Counted with the missing refs because the walk stops for the same reason —
+                            // it has no node to go on with — but it is NOT an absent row: the row is
+                            // there and is not a node, so absent_row() stays false and whoever names the
+                            // fault calls this corruption, not a store short a node.
                             ++missing_count_;
                             failed_ = true;
                             sys_println("ERROR: malformed ext child rlp in node store");
@@ -574,17 +591,11 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
         // A failed walk puts no root row and reports no root, as the gate the code these host paths came from
         // had (its callers check failed() as well).
         if (failed_) [[unlikely]] return {};
-        // An unchanged root is the row the store already holds, the one its account leaf binds -- but only
-        // where the root row is bound (root_row_bound_): a fold that changed no node -- a read-only proof of
-        // a slot's pre-value, or a claim of absence walked -- must not put it again, that rewrote an
-        // identical row (an undo record for a write that changes nothing) and, with the hash-node table on
-        // (the default), linked one more reference to the node than anything will ever unlink -- a refcount
-        // that drifted up one such fold at a time. When the fold read the root from the hash-keyed table
-        // instead -- the row at the empty path absent or stale, see init_from_root -- the store holds no
-        // root row to speak of, the put is the only thing that ever repairs the position, and skipping it
-        // made every later fold of the trie pay the fallback. The reads the walk made have already gone to
-        // the witness recorder. The no-sink paths below keep their shortcut: nothing there writes, so there
-        // is no position to repair.
+        // An unchanged root is the row the store already holds, the one its account leaf binds, but only where the root row is bound
+        // (root_row_bound_): a fold that changed no node (a read-only proof, a claim of absence) must not put it again, which rewrote an identical row
+        // (an undo record for nothing) and, with the hash-node table on, linked one more reference than anything will unlink. When the fold read the
+        // root from the hash-keyed table instead (the row at the empty path absent or stale, see init_from_root) the put is what repairs the position,
+        // and skipping it made every later fold pay the fallback. The no-sink paths below keep their shortcut: nothing there writes.
         if (root_unfolded_ && !grid_[0].modified && root_row_bound_) {
             return prev_root_;
         }
@@ -654,8 +665,10 @@ void GridMPT<DeletionEnabled, StateT>::init_from_root(bytes32 previous_root_hash
         if (!rlp) [[unlikely]] {
             // Counted like any other absent node ref: a root we cannot unfold is
             // a missing-data fault, not an invalid block, and callers use
-            // missing_count() to tell those apart.
+            // missing_count() to tell those apart. This one is absence proper:
+            // no row answered for the root's own position.
             ++missing_count_;
+            note_absent_row_();
             failed_ = true;
 #ifdef HOST_EXEC
             // The root's own position is the empty path; name the root that is gone.

@@ -27,20 +27,9 @@ std::optional<Bytes> extract_deposit(const Bytes& data) {
     if (data.size() != 576)
         return std::nullopt;
 
-    // Deposit log definition
-    // https://github.com/ethereum/consensus-specs/blob/dev/solidity_deposit_contract/deposit_contract.sol
-    // event DepositEvent(
-    //     bytes pubkey,
-    //     bytes withdrawal_credentials,
-    //     bytes amount,
-    //     bytes signature,
-    //     bytes index
-    // );
-    //
-    // In ABI a word with its size prepends every bytes array.
-    // Skip over the first 5 words (offsets of the values) and the pubkey size.
-    // Read and validate the ABI offsets and lengths for the dynamic fields
-    // according to EIP-6110. If any check fails, collection is considered failed.
+    // DepositEvent(bytes pubkey, bytes withdrawal_credentials, bytes amount, bytes signature, bytes index): the deposit
+    // contract in consensus-specs. ABI prepends a size word to every bytes array. Validate the dynamic fields' offsets and
+    // lengths per EIP-6110; any failed check fails the collection.
 
     const auto read_word_as_size = [&](size_t pos) -> std::optional<uint32_t> {
         assert(data.size() >= pos + 32);

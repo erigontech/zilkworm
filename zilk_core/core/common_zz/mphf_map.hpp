@@ -151,9 +151,6 @@ inline constexpr uint32_t kMphfMapVersion = 3u;
 [[gnu::always_inline]] inline constexpr uint32_t mphf_align8(uint32_t v) noexcept {
     return (v + 7u) & ~uint32_t{7u};
 }
-[[gnu::always_inline]] inline constexpr uint32_t mphf_align4(uint32_t v) noexcept {
-    return (v + 3u) & ~uint32_t{3u};
-}
 
 struct alignas(8) MphfMapHeader {
     uint32_t magic;

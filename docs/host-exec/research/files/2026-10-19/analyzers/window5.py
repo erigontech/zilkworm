@@ -1,7 +1,9 @@
 import sys,json,statistics as st
+import os
+NODE_LOG = os.environ.get("NODE_LOG") or sys.exit("set NODE_LOG to the node log path")
 # usage: window5.py <mark> [n=200] [skip=8]  -- microsecond phases and major faults (needs the 9095c17a log fields)
 mark=int(sys.argv[1]); n=int(sys.argv[2]) if len(sys.argv)>2 else 200; skip=int(sys.argv[3]) if len(sys.argv)>3 else 8
-L=[l for l in open("/home/somnath/Documents/code/ethnode/logs/z6m-node-mainnet.log") if '"newPayload":"VALID"' in l]
+L=[l for l in open(NODE_LOG) if '"newPayload":"VALID"' in l]
 rows=[json.loads(l.split("stdout: ",1)[1]) for l in L[mark+skip:mark+skip+n]]
 rows=[r for r in rows if 0<r["arrival_lag_ms"]<30000 and "us" in r]
 def q(v,p): v=sorted(v); return v[min(len(v)-1,max(0,int(round(p*len(v)))-1))]

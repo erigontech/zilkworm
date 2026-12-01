@@ -36,9 +36,7 @@ function(guess_conan_profile)
 
 
 
-  if(SILKWORM_WASM_API)
-    set(PROFILE wasi_release)
-  elseif(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND ARCH_NAME)
+  if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND ARCH_NAME)
     set(PROFILE linux_${ARCH_NAME}_gcc_11_release)
   elseif(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin" AND ARCH_NAME)
     set(PROFILE macos_${ARCH_NAME}_clang_13_release)
@@ -161,10 +159,6 @@ if(SILKWORM_USE_MIMALLOC)
   if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT SILKWORM_SANITIZE)
     list(APPEND CONAN_OPTIONS "mimalloc/*:override=True")
   endif()
-endif()
-
-if(SILKWORM_CORE_ONLY)
-  list(APPEND CONAN_CONF "catch2/*:tools.build:cxxflags=[\"-fno-exceptions\"]")
 endif()
 
 # cmake-format: off

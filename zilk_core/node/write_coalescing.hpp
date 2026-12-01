@@ -1,63 +1,10 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Write-coalescing meter: how much of a block's database writes would a node that commits the trie only every K
-// blocks still have to do?
-//
-// z6m commits every block to mdbx, and the path-keyed trie node table is most of what a block dirties. A position
-// (owner, path) that block N rewrites is very often one that blocks N-1 .. N-7 rewrote too: the top of the account
-// trie is written by every block, and so are the storage tries of the hot contracts. Commit every K blocks and each
-// of those is written once per batch instead of once per block. What is left is the positions that no neighbouring
-// block touches (the cold tail: the leaf and the few nodes above it of an account or a slot that is written once).
-// This meter counts, on the live node and for every block that lands, how big each of the two parts is.
-//
-//   nodes       distinct trie positions the block wrote (BlockWriteSet::nodes_put; one mdbx row each)
-//   new8        ...of those, the positions none of the previous 8 blocks wrote
-//   new32       ...none of the previous 32
-//   age[a-1]    ...of those, the positions whose previous write was exactly a blocks ago (a = 1..32);
-//               nodes - sum(age) = new32, and new8 = nodes - sum(age[0..7])
-//   acct, slot  the same for the flat account rows and the storage rows (acct_new8, acct_new32, slot_new8, ...)
-//   unlink      BlockWriteSet::nodes_unlink.size(). Not metered: an unlink is the hash of a node that went away, not
-//               a position, and HostDb::commit_block acts on it only with the hash-keyed table on (--no-hash-nodes:
-//               never)
-//   dirty_kb    the bytes of pages mdbx says this block's commit dirtied (every table; mdbx_txn_info, read before
-//               the commit); retired_kb the bytes of pages it replaced. The measured baseline the shares scale. It is
-//               the dirty list at that moment: pages mdbx spilled to disk early (a transaction past its dirty-page
-//               limit, which a mainnet block does not reach) are not in it, and neither are the freelist and meta
-//               pages the commit itself then writes (a few hundred KB).
-//   hist        how many blocks immediately before this one the meter saw (0..32). new8 over-counts below 8 and
-//               new32 below 32: take windows of blocks with hist == 32 (a restart, a reorg, a failed commit or a gap
-//               starts it over)
-//
-// Reading it. Over a window of consecutive blocks, sum(new8)/sum(nodes) is the share of node-row writes that remains
-// if every write is merged with a write of the same position in the 8 blocks before it, and 1 minus it is the saving.
-// That is the best a K = 8 batch could do, and a batch does worse: it commits at a fixed block, so its i-th block
-// (i = 0..K-1) can only merge with the i blocks before it in the batch, not with 8. The writes of an aligned K-batch,
-// per block on average, are CoalesceReport::batched_writes(K) / K, from the age histogram; that is the number to
-// quote. Rows are not bytes: the positions are scattered over the table, so a row is about a page of its own, and
-// a block's dirty pages are close to its positions plus the B-tree pages above them (which a batch also shares); but
-// which leaf page a key is on is not something the meter can see (mdbx does not say, and a page moves at every
-// copy-on-write), so dirty_kb x the share is the estimate of what a K-batch would dirty, not a count of pages.
-//
-// How. One table maps a 64-bit hash of a row's key to the number of the last block that wrote it (8 bytes a slot: 40
-// bits of the hash and 24 of the block number); a row's age is the distance to that block. That is the information of
-// the last 32 blocks' sets of hashes kept in a ring, in about twice the memory (the table is at most half full) and
-// with one probe per row instead of a merge against each of the 32 sets (~10 ms for 30 k positions). Entries older
-// than the window stay until the table is next rebuilt (they answer "not in the window", like a missing one); the
-// rebuild keeps the live ones and grows or shrinks the table to hold them at half full. Memory is bounded by the
-// limits below (8 MB for the node table to begin with, 64 at most). The work is one pass over the block's rows:
-// about 1 ms for 24 k positions, 2 k accounts and 3 k slots, and a rebuild, every few dozen blocks, ~15 ms.
-//
-// Where. observe() runs on the commit thread after the block has landed, so it adds nothing to the payload's latency
-// and counts only blocks the database holds; the VALID line of the next block carries the report (BlockPipeline::
-// execute reads it after joining the commit; "block" in the object says which one it is). That join is also why the
-// meter is off the critical path only while a block's commit ends before the next payload arrives (a node at the tip,
-// 12 s apart): with blocks back to back (a catch-up) the next execute() waits for the commit thread, and the meter's ms
-// is part of that wait (us.parts.commit_wait; prev_commit is not, it is taken before the meter runs). That is why it
-// is off unless --coalesce-meter on asks for it. With --sync-commit the commit is the engine thread's, the meter's ~1 ms comes before
-// VALID, and the line carries the block's own report.
-// A block that does not follow the last (a reorg, a replay) starts the window over; a gap leaves the history as it
-// is, with hist at 0. Nothing here can throw into the caller.
+// Write-coalescing meter: how much of a block's database writes a node that commits the trie only every K blocks would still do.
+// Per landed block it counts positions (owner, path) not written by the previous 8 / 32 blocks, with an age histogram, plus
+// dirty-page bytes. Off unless --coalesce-meter on. Members, how to read them, the table and where it runs:
+// docs/host-exec/write-coalescing-meter.md.
 
 #pragma once
 
@@ -150,20 +97,10 @@ inline uint64_t storage_row_hash(const evmc::address& a, const evmc::bytes32& sl
     return finish(hash_bytes(slot.bytes, sizeof slot.bytes, h));
 }
 
-//! A 64-bit key's last block, for the keys of the last kCoalesceWindow blocks.
-//!
-//! Open addressing, linear probing, one 64-bit slot a key: the high 40 bits of the key's hash (the key's identity here)
-//! and the low 24 of the block number it was last touched at, the age being their difference. A slot of 0 is empty. The
-//! home slot comes from the same 40 bits, so a rebuild can place an entry without the key.
-//!
-//! Two keys of the same 40 bits are one: a key that is not in the table is taken for one that is, and given that
-//! entry's age, when some entry has its 40 bits. That is entries / 2^40 of such lookups, about 1 in 10^6 for a table of
-//! a million entries. At a mainnet block's 15-20 k new positions it is about one position in every hundred blocks
-//! counted as old when it was new, which moves any share by about 10^-6. A model that keeps the exact keys finds that
-//! difference (the test's model does not meet it: its universe is a few thousand keys).
-//!
-//! A block calls begin_block() once, with the number of keys it is about to touch, and then touch() for each. Not
-//! thread-safe.
+//! A 64-bit key's last block for the keys of the last kCoalesceWindow blocks. Open addressing, linear probing, one slot per key:
+//! high 40 bits of the key's hash (its identity here; the home slot comes from them) and the low 24 of the block number last
+//! touched at; 0 is empty. Equal 40 bits are one key (about 1 in 10^6 lookups at a million entries; share error ~1e-6).
+//! begin_block(n keys) once per block, then touch() per key. Not thread-safe.
 class RecencyTable {
   public:
     //! touch()'s answer for a key with no entry or one older than the window.

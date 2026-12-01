@@ -630,8 +630,8 @@ contradicts its parent" -- **a ninth flipped byte, not previously known**: the r
 RLP (a leaf holding a max allowance) keccaks to exactly the reference its parent holds,
 `eac7252ef477792b…`, while the stored fingerprint reads `eac7252ef477712b`: byte 7,
 0x79 → 0x71, bit 3 cleared, the same signature as every other flip. The schema-2
-checkpoint copy from nuc-t holds the same wrong 32-byte hash over the same correct
-payload (`/mnt/nodes_legion/z6m-tools/rowat2`), so it is in the production lineage,
+checkpoint copy from the bench host holds the same wrong 32-byte hash over the same correct
+payload (`<tools-dir>/rowat2`), so it is in the production lineage,
 not a conversion artefact. The audit could not see it (the leaf pairs with its slot);
 the walk did, because a walk checks every row against its parent. Repaired the same day
 (§18.3: the row is a stub; its fingerprint was rewritten to `eac7252ef477792b` with the

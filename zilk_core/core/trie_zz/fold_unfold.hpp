@@ -198,7 +198,7 @@ void GridMPT<DeletionEnabled, StateT>::delete_leaf(unsigned depth) {
 
         // Compact easily if it's in the middle and shares parent with the last one
         if (depth != grid_.size() - 1 && grid_.back().parent_depth == grid_line.parent_depth) {
-            grid_line = grid_.back();  // TODO: Use smaller copy for leaf
+            grid_line = grid_.back();
             parent.child_depth[grid_line.parent_slot] = depth;
             depth = grid_.size() - 1;
         }
@@ -281,7 +281,6 @@ inline void GridMPT<DeletionEnabled, StateT>::fold_line(unsigned depth) {
             unsigned non_empty_nib = grid_line.branch.first_set_bit();
             depth_ = depth;
             ExtensionNode ext{nibbles64{1, {static_cast<uint8_t>(non_empty_nib)}}};
-            // TODO optimize by checking it's a branch or not
             if (unfold_slot(non_empty_nib) != UnfoldResult::kSuccess) {  // Needed because if it's a leaf this will get extended.
                 failed_ = true;
                 sys_println("Error: fold_line unexpected error unfolding non_emtpy_nib");
@@ -349,18 +348,10 @@ inline void GridMPT<DeletionEnabled, StateT>::fold_line(unsigned depth) {
                     delete_line(depth);
                     return;
                 }
-                // An extension's own contribution to `consumed` IS its path
-                // length, so growing the path must advance consumed by the same
-                // amount. Omitting this left the merged line claiming a position
-                // one nibble too shallow for every nibble absorbed, breaking
-                // consumed(d) == consumed(parent) + own(d). It never corrupted a
-                // root -- the stale line was always folded straight after -- but
-                // seek_with_last_insert bounds an LCP and derives
-                // search_nib_cursor_ from consumed, so a surviving stale value
-                // could mis-position a seek. Found by unit 17's path
-                // cross-check, which disagreed roughly once per 700 mainnet
-                // blocks; the leaf->ext merge below never had the bug because it
-                // routes through transform_line, which recomputes consumed.
+                // An extension's own contribution to `consumed` is its path length, so growing the path must advance consumed by the same amount
+                // (consumed(d) == consumed(parent) + own(d)). A stale value never corrupted a root (the line was folded straight after) but could
+                // mis-position a seek: seek_with_last_insert derives search_nib_cursor_ from consumed. The leaf->ext merge below routes through
+                // transform_line, which recomputes it.
                 parent.consumed =
                     static_cast<uint8_t>(parent.consumed + grid_line.ext.path.len);
                 parent.ext.path.append(grid_line.ext.path);
@@ -844,7 +835,10 @@ inline UnfoldResult GridMPT<DeletionEnabled, StateT>::unfold_slot(unsigned slot)
         });
 #endif
         if (!rlp_opt) [[unlikely]] {
+            // No row answered for this hash: absence proper, not a row that is
+            // there and decodes to nothing usable.
             ++missing_count_;
+            note_absent_row_();
             failed_ = true;
 #ifdef HOST_EXEC
             // A missing node localises to a trie and a path; without those the

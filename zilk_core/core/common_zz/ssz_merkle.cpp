@@ -101,12 +101,6 @@ Node root_u64(uint64_t v) {
     return n;
 }
 
-Node root_bool(bool v) {
-    Node n{};
-    n[0] = v ? 1 : 0;
-    return n;
-}
-
 Node root_bytes_fixed(ByteView bytes) {
     if (bytes.size() <= 32) {
         Node n{};

@@ -81,18 +81,25 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     //! What execution asked the database for, and how long it waited. With a
     //! flat cache, `accounts`, `slots` and `codes` count the reads that reached
     //! mdbx (the cache's misses) and the `*_hits` the ones it answered; without
-    //! one, every read is a database read, as before. The nanoseconds cover
-    //! both: the time execution waited for the row, wherever it came from.
+    //! one, every read is a database read, as before.
+    //!
+    //! The nanoseconds are split along the same line as the counts: `*_ns` is the
+    //! time in the reads that reached mdbx and pairs with the counts above it,
+    //! `*_hit_ns` the time in the ones the cache answered. It has to be this way
+    //! round: a block whose every read the cache served has zero database reads,
+    //! and its wait for them is not time spent in the database. backend_reads()
+    //! still reports the time in all of them, since its counts do.
     struct ReadStats {
         size_t accounts{0}, slots{0}, codes{0};
         size_t account_hits{0}, slot_hits{0}, code_hits{0};
         uint64_t account_ns{0}, slot_ns{0}, code_ns{0};
+        uint64_t account_hit_ns{0}, slot_hit_ns{0}, code_hit_ns{0};
     };
     const ReadStats& read_stats() const noexcept { return reads_; }
 
     //! The same counters as the serial pass's meter takes them (silkworm::SerialStats::probe), per kind: the reads that
     //! reached this backend (the flat cache's hits and misses; all of them without a cache), the ones the database answered
-    //! (its misses), and the time spent in all of them.
+    //! (its misses), and the time spent in all of them (both halves of the ns split, so that it matches those counts).
     ::silkworm::BackendReads backend_reads() const noexcept {
         using Reads = ::silkworm::BackendReads;
         Reads r;
@@ -102,7 +109,8 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         r.db[Reads::kAccount] = reads_.accounts;
         r.db[Reads::kSlot] = reads_.slots;
         r.db[Reads::kCode] = reads_.codes;
-        r.wait_ns = reads_.account_ns + reads_.slot_ns + reads_.code_ns;
+        r.wait_ns = reads_.account_ns + reads_.slot_ns + reads_.code_ns +
+                    reads_.account_hit_ns + reads_.slot_hit_ns + reads_.code_hit_ns;
         return r;
     }
 
@@ -117,6 +125,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         const auto t0 = std::chrono::steady_clock::now();
         std::optional<AccountRow> row;
         AccountRow held;
+        bool from_db = false;
         switch (flat_.account(addr, held)) {
             case FlatCache::Hit::kPresent:
                 row = held;
@@ -133,11 +142,16 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
                 m.end();
                 flat_.fill_account(addr, row);
                 ++reads_.accounts;
+                from_db = true;
                 break;
             }
         }
         if (verify_trie_) verify_against_trie_(addr, row);
-        reads_.account_ns += static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
+        // The whole window (meter and any trie cross-check included) goes to the
+        // half it belongs to: account_ns when mdbx answered, so that it pairs with
+        // the accounts count above, and account_hit_ns when the cache did.
+        const auto ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
+        if (from_db) reads_.account_ns += ns; else reads_.account_hit_ns += ns;
         if (!row) return false;
         out = row->to_pod(addr);  // stamps the pre-block leaf RLP (seam A)
         return true;
@@ -166,6 +180,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         const auto t0 = std::chrono::steady_clock::now();
         std::optional<evmc::bytes32> v;
         evmc::bytes32 held{};
+        bool from_db = false;
         switch (flat_.storage(addr, key, held)) {
             case FlatCache::Hit::kPresent:
                 v = held;
@@ -180,10 +195,12 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
                 m.end();
                 flat_.fill_storage(addr, key, v);
                 ++reads_.slots;
+                from_db = true;
                 break;
             }
         }
-        reads_.slot_ns += static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
+        const auto ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
+        if (from_db) reads_.slot_ns += ns; else reads_.slot_hit_ns += ns;
         if (!v) {
             out = evmc::bytes32{};
             return false;
@@ -195,6 +212,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     ByteView get_code(const evmc::bytes32& code_hash) const noexcept override {
         const auto t0 = std::chrono::steady_clock::now();
         ByteView out{};
+        bool from_db = false;
         // A body the cache holds is kept alive by this backend, not by the cache,
         // which may evict it at once: the port promises a view that stays valid for
         // the block, and the mdbx view it replaces did so for the transaction.
@@ -212,12 +230,14 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             const auto c = db_.get_code(txn_, code_hash);
             m.end();
             ++reads_.codes;
+            from_db = true;
             if (c) {
                 flat_.fill_code(code_hash, *c);
                 out = *c;
             }
         }
-        reads_.code_ns += static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
+        const auto ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
+        if (from_db) reads_.code_ns += ns; else reads_.code_hit_ns += ns;
         return out;
     }
 
@@ -269,7 +289,8 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     }
 
     //! --log-detail (§1.7.3): the meter's own measured cost, per table -- the wall around
-    //! each read's fault sample, which the ReadStats windows of this backend contain.
+    //! each read's fault sample, which the ReadStats miss windows of this backend contain
+    //! (the meter only runs on the reads that reached mdbx, and so does this cost).
     //! Whoever reports those windows' waits subtracts it, so no reported wait carries the
     //! meter. Zero with the flag off (nothing was sampled); plain members, the owner's
     //! thread only.
@@ -282,10 +303,10 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
 
     //! --log-detail (§1.7.2): the cold-read sums as the meter's own brackets hold them
     //! (accounts, slots, codes), for the awaited capture: `n` and `ns` are exactly what
-    //! the run's reads counted and waited, with no meter inside -- the ReadStats windows
-    //! cover the meter too -- and `own_ns` (all four tables) is the meter's own measured
-    //! cost inside the run, for whoever reports the run's wall and CPU. The worker's
-    //! backend is one thread's, so the deltas taken around a run are that run's.
+    //! the run's reads counted and waited, with no meter inside -- the ReadStats miss
+    //! windows cover the meter too -- and `own_ns` (all four tables) is the meter's own
+    //! measured cost inside the run, for whoever reports the run's wall and CPU. The
+    //! worker's backend is one thread's, so the deltas taken around a run are that run's.
     struct MissRun {
         uint64_t ns{0};
         uint64_t own_ns{0};

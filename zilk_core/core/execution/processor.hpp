@@ -124,7 +124,6 @@ class ExecutionProcessor {
 
     /// Apply an evmone StateDiff to DirectState.
     void apply_state_diff(const evmone::state::StateDiff& diff);
-    ValidationResult execute_block_no_post_validation(std::vector<Receipt>& receipts) noexcept;
 
     //! Re-asks every question `cap` recorded against the current state. True if
     //! every answer is unchanged; a field the transaction did not observe is

@@ -14,7 +14,7 @@ barrier -- the wait that 25-34 % of blocks are made of.
 
 ## Lens result: the A/B as pre-registered cannot answer the question. Six breaks, ranked.
 
-Verified against the working tree at `36492fed` (both commits), the live node's flags (`/proc/2541022/cmdline`), and the scorer `/home/somnath/Documents/code/ethnode/window-ab.py`.
+Verified against the working tree at `36492fed` (both commits), the live node's flags (`/proc/2541022/cmdline`), and the scorer `window-ab.py`.
 
 ---
 

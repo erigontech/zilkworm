@@ -74,30 +74,6 @@ inline bool has_hex_prefix(std::string_view s) {
     return s.length() >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
 }
 
-inline bool is_valid_hex(std::string_view s) {
-    static const std::regex kHexRegex("^0x[0-9a-fA-F]+$");
-    return std::regex_match(s.data(), kHexRegex);
-}
-
-inline bool is_valid_dec(std::string_view s) {
-    static const std::regex kHexRegex("^[0-9]+$");
-    return std::regex_match(s.data(), kHexRegex);
-}
-
-inline bool is_valid_hash(std::string_view s) {
-    if (s.length() != 2 + kHashLength * 2) {
-        return false;
-    }
-    return is_valid_hex(s);
-}
-
-inline bool is_valid_address(std::string_view s) {
-    if (s.length() != 2 + kAddressLength * 2) {
-        return false;
-    }
-    return is_valid_hex(s);
-}
-
 //! \brief Returns a string representing the hex form of provided string of bytes
 std::string to_hex(ByteView bytes, bool with_prefix = false);
 
@@ -119,22 +95,7 @@ std::string to_hex(T value, bool with_prefix = false) {
     return hexed;
 }
 
-//! \brief Abridges a string to given length and eventually adds an ellipsis if input length is gt required length
-std::string abridge(std::string_view input, size_t length);
-
-std::optional<uint8_t> decode_hex_digit(char ch) noexcept;
-
 std::optional<Bytes> from_hex(std::string_view hex) noexcept;
-
-// Parses a string input value representing a size in
-// human-readable format with qualifiers. eg "256MB"
-std::optional<uint64_t> parse_size(const std::string& sizestr);
-
-// Converts a number of bytes in a human-readable format
-std::string human_size(uint64_t bytes, const char* unit = "B");
-
-// Compares two strings for equality with case insensitivity
-bool iequals(std::string_view a, std::string_view b);
 
 // The length of the longest common prefix of a and b.
 size_t prefix_length(ByteView a, ByteView b);
@@ -231,9 +192,5 @@ inline std::ostream& operator<<(std::ostream& out, const Bytes& bytes) {
     out << to_hex(bytes);
     return out;
 }
-
-float to_float(const intx::uint256&) noexcept;
-
-std::string snake_to_camel(std::string_view snake);
 
 }  // namespace silkworm

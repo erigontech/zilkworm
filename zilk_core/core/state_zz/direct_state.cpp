@@ -493,9 +493,8 @@ evmc::bytes32 DirectState::read_storage(const Account& pa, const evmc::address& 
             if (!evmc::is_zero(v)) overflow_slots_[addr][key] = v;
             return v;
         }
-        // The host's reads are recorded above (db_initial_slots_ holds each one's pre-block value) and
-        // proven by its own fold of the DB's trie: a slot the DB does not hold reads as zero here with no
-        // AbsentRead note, as before the guest's absence claims existed (see notes/zilkworm-port.md).
+        // The host's reads are recorded above and proven by its own fold of the DB's trie: a slot the DB
+        // does not hold reads as zero here with no AbsentRead note.
         return {};
     }
 #endif
@@ -589,7 +588,7 @@ ProbeJournal::Acc& DirectState::peek_account_ref(const evmc::address& addr) noex
         // The database answers, into the journal: no db_probed_ mark, no
         // db_resident_, no created record, no recorder note. A read of this
         // account the real execution makes still goes through
-        // materialize_absent_account_, which records it as it always did.
+        // materialize_absent_account_, which records it.
         if (db_->get_account(addr, acc.rec)) {
             acc.exists = true;
             // A record the block has not touched: has_storage is its storage root's answer (zilkworm #53,
@@ -1153,32 +1152,6 @@ std::optional<evmc::bytes32> DirectState::state_root_hash() const {
     }
     return hb.root_hash();
 }
-
-#ifdef HOST_EXEC
-void DirectState::snapshot_acc_rlp() {
-    acc_rlp_snapshot_.clear();
-    for (const auto& addr : changed_addresses_journal_) {
-        Account* pa = lookup_account_(addr);
-        if (pa == nullptr) pa = find_created_account(addr);
-        if (pa == nullptr) continue;
-        auto& s = acc_rlp_snapshot_[addr];
-        std::memcpy(s.buf, pa->acc_rlp_buf, kAccRlpBufSize);
-        s.len = pa->acc_rlp_len;
-        s.sroot_off = pa->acc_rlp_sroot_off;
-    }
-}
-
-void DirectState::restore_acc_rlp() {
-    for (const auto& [addr, s] : acc_rlp_snapshot_) {
-        Account* pa = lookup_account_(addr);
-        if (pa == nullptr) pa = find_created_account(addr);
-        if (pa == nullptr) continue;
-        std::memcpy(pa->acc_rlp_buf, s.buf, kAccRlpBufSize);
-        pa->acc_rlp_len = s.len;
-        pa->acc_rlp_sroot_off = s.sroot_off;
-    }
-}
-#endif  // HOST_EXEC
 
 void DirectState::apply_state_diff(const evmone::state::StateDiff& diff) {
     for (const auto& m : diff.modified_accounts) {

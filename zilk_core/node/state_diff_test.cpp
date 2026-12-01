@@ -24,6 +24,7 @@
 #include <vector>
 
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/rlp/decode.hpp>
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/core/types_zz/account.hpp>
@@ -642,6 +643,120 @@ TEST_CASE("apply_diff names a trie node the database lacks (kTrieNodeMissing)",
         REQUIRE(rt.has_value());
         const auto m = db_base->get_meta(*rt);
         CHECK(m.state_root == root_n);
+    }
+}
+
+TEST_CASE("apply_diff calls a row that is there but is not a node kDbCorrupt",
+          "[node][diff][unit17]") {
+    // The store's two faults, kept apart: a position whose row is GONE is missing
+    // data (the test above), a position whose row is there but is not a node is
+    // CORRUPT data. GridMPT counts both into missing_count() -- an extension's
+    // child that fetches but does not unfold increments it too (grid_mpt.cpp's
+    // ext-child path) -- so a corrupt row was reported as "trie node missing from
+    // the database", the wrong fault and the wrong next diagnosis. The kind has to
+    // rest on whether an ABSENT row was hit, not on the count.
+    Temp t{"corruptrow"};
+    const World w_n = make_world(120);
+    const World w_m = advance(w_n);
+    evmc::bytes32 root_n{}, root_m{};
+    auto db_base = import_world(t, "base", w_n, 1000, root_n);
+    write_diff(t, "d", w_n, w_m, 1000, 1100, root_n, world_root(w_m));
+    root_m = world_root(w_m);
+
+    // Descend the account trie by position, as the fold reads it, and take every
+    // extension whose child is a 32-byte hash ref: that child's row is the one to
+    // spoil. A row's stored hash is an 8-byte fingerprint (node_key.hpp kRowHash),
+    // so the position is this trie's own when those 8 bytes are the ref's.
+    std::vector<std::pair<std::vector<uint8_t>, evmc::bytes32>> ext_children;
+    {
+        auto rt = db_base->begin_read();
+        REQUIRE(rt.has_value());
+        struct Step {
+            std::vector<uint8_t> path;
+            evmc::bytes32 hash;
+        };
+        std::vector<Step> queue{{{}, root_n}};
+        while (!queue.empty()) {
+            const Step s = std::move(queue.back());
+            queue.pop_back();
+            const auto row = db_base->get_node_at(*rt, evmc::bytes32{},
+                                                  {s.path.data(), s.path.size()});
+            if (!row) continue;  // nothing at this position: the walk ends here
+            if (std::memcmp(row->first.bytes, s.hash.bytes, 8) != 0) continue;  // stale: not this test's fault
+            ByteView v{row->second};
+            const auto lh = silkworm::rlp::decode_header(v);
+            if (!lh || !lh->list) continue;
+            std::vector<ByteView> items;
+            while (!v.empty() && items.size() < 17) {
+                const auto ih = silkworm::rlp::decode_header(v);
+                if (!ih || ih->list || ih->payload_length > v.size()) break;
+                items.emplace_back(v.data(), ih->payload_length);
+                v.remove_prefix(ih->payload_length);
+            }
+            auto descend = [&](std::vector<uint8_t> child_path, ByteView ref) {
+                if (ref.size() != 32) return;  // an embedded child: no row below it
+                evmc::bytes32 child{};
+                std::memcpy(child.bytes, ref.data(), 32);
+                queue.push_back({std::move(child_path), child});
+            };
+            if (items.size() == 17) {  // a branch: its children sit at path + slot
+                for (size_t i = 0; i < 16; ++i) {
+                    std::vector<uint8_t> child_path = s.path;
+                    child_path.push_back(static_cast<uint8_t>(i));
+                    descend(std::move(child_path), items[i]);
+                }
+                continue;
+            }
+            if (items.size() != 2 || items[0].empty()) continue;  // a leaf (1 item) or not a node
+            const uint8_t prefix = items[0][0] >> 4;
+            if (prefix > 1) continue;  // 2/3 is a leaf: it has no child row
+            std::vector<uint8_t> child_path = s.path;
+            for (size_t i = 0; i < items[0].size(); ++i) {
+                const uint8_t b = items[0][i];
+                if (i != 0 || prefix == 0) child_path.push_back(b >> 4);
+                child_path.push_back(b & 0x0F);
+            }
+            if (child_path.size() <= s.path.size()) continue;  // a degenerate path: nothing below
+            if (items[1].size() == 32) {
+                ext_children.emplace_back(child_path, [&] {
+                    evmc::bytes32 child{};
+                    std::memcpy(child.bytes, items[1].data(), 32);
+                    return child;
+                }());
+            }
+            descend(std::move(child_path), items[1]);
+        }
+    }
+
+    // Spoil them: the row stays, and keeps the hash its parent names, but its
+    // bytes are no longer a node. (An RLP empty string: `unfold_node_from_rlp`
+    // refuses anything that is not a list.)
+    size_t spoiled = 0;
+    {
+        auto wt = db_base->begin_write();
+        REQUIRE(wt.has_value());
+        const Bytes junk{0x80};
+        for (const auto& [path, hash] : ext_children) {
+            REQUIRE(db_base->put_node_at(*wt, evmc::bytes32{}, {path.data(), path.size()}, hash,
+                                         ByteView{junk})
+                        .has_value());
+            ++spoiled;
+        }
+        REQUIRE(wt->commit().has_value());
+    }
+    // 120 accounts give a trie with extensions; if this world had none the test
+    // would pass without ever reaching the fold's ext-child path.
+    REQUIRE(spoiled > 0);
+
+    auto rep = apply_diff(*db_base, t.dir / "d");
+    REQUIRE_FALSE(rep.has_value());
+    // Corrupt data, not missing data: no row is absent from this database.
+    CHECK(rep.error() == Error::kDbCorrupt);
+    // The refused diff changed nothing: the meta still says the base.
+    {
+        auto rt = db_base->begin_read();
+        REQUIRE(rt.has_value());
+        CHECK(db_base->get_meta(*rt).state_root == root_n);
     }
 }
 

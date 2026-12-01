@@ -22,6 +22,7 @@ Usage: rpc-bridge.py <listen-port> <upstream-host> [upstream-port] [--translate]
 import http.client
 import http.server
 import json
+import os
 import ssl
 import subprocess
 import sys
@@ -181,7 +182,7 @@ class Bridge(http.server.BaseHTTPRequestHandler):
         if n:
             body = self.rfile.read(n)
         try:
-            with open("/home/somnath/Documents/code/ethnode/logs/rpc-bridge-requests.log", "a") as lf:
+            with open(os.environ.get("BRIDGE_LOG", "rpc-bridge-requests.log"), "a") as lf:
                 lf.write(json.dumps({"method": self.command, "path": self.path,
                                      "body": (body[:160].decode("utf-8", "replace") if body else "")}) + "\n")
         except Exception:  # noqa: BLE001 - logging must never break the bridge

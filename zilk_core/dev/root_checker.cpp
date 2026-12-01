@@ -225,6 +225,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         const auto t = deferred->finish(acc_updates, storage_roots_);
         folds_failed = t.failed;
         out.missing_nodes += t.missing_nodes;
+        out.absent_row = out.absent_row || t.absent_row;
         out.path_checks += t.path_checks;
         out.path_walk_bad += t.path_walk_bad;
         out.path_consumed_drift += t.path_consumed_drift;
@@ -552,6 +553,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
             const bytes32 walked = storage_trie.calc_root_from_updates(
                 std::span<const mpt::TrieNodeFlat* const>{order.data(), order.size()});
             out.missing_nodes += storage_trie.missing_count();
+            out.absent_row = out.absent_row || storage_trie.absent_row();
 #ifdef HOST_EXEC
             {
                 const auto& ps = storage_trie.path_stats();
@@ -717,9 +719,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
 #endif
 
 #ifdef HOST_EXEC  // the node's per-phase timings; the guest has neither the fields nor a clock to spare
-    out.storage_ms = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - t_check0).count());
     const auto t_acc0 = std::chrono::steady_clock::now();
+    out.storage_ms = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(t_acc0 - t_check0).count());
+    out.storage_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_acc0 - t_check0).count());
 #endif
     // acc_updates already sorted: merge of two sorted hash sequences.
     auto prev_root = direct_state.read_header(header.number - 1, header.parent_hash)->state_root;
@@ -745,16 +747,19 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
                                 : acc_trie.calc_root_from_updates({acc_updates.data(), acc_updates.size()});
     if (split) {
         out.missing_nodes += on_workers.missing_nodes;
+        out.absent_row = out.absent_row || on_workers.absent_row;
         out.path_checks += on_workers.path_checks;
         out.path_walk_bad += on_workers.path_walk_bad;
         out.path_consumed_drift += on_workers.path_consumed_drift;
     }
-    out.account_ms = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - t_acc0).count());
+    const auto t_acc1 = std::chrono::steady_clock::now();
+    out.account_ms = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(t_acc1 - t_acc0).count());
+    out.account_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_acc1 - t_acc0).count());
 #else
     auto new_root = acc_trie.calc_root_from_updates({acc_updates.data(), acc_updates.size()});
 #endif
     out.missing_nodes += acc_trie.missing_count();
+    out.absent_row = out.absent_row || acc_trie.absent_row();
 #ifdef HOST_EXEC
     {
         const auto& ps = acc_trie.path_stats();
@@ -765,7 +770,13 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
 #endif
 
     out.computed_root = new_root;
+#ifdef HOST_EXEC
+    const auto t_print0 = std::chrono::steady_clock::now();
+#endif
     sys_println(("New Root: " + to_hex(new_root)).c_str());
+#ifdef HOST_EXEC
+    const auto t_print1 = std::chrono::steady_clock::now();
+#endif
     // A failed walk returns a zero root, which would match a header committing to one.
     const bool ok = !acc_trie.failed() && new_root == header.state_root;
 #ifdef HOST_EXEC
@@ -773,6 +784,13 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
 #endif
     // Walked: every record's list was taken in the walks above (a deleted record's with its wiped storage).
     direct_state.clear_absent_reads();
+#ifdef HOST_EXEC
+    const auto t_absent1 = std::chrono::steady_clock::now();
+#endif
+#ifdef HOST_EXEC
+    // writes_only_: the later check reads pre-block leaves. last_check_: nothing reads them again.
+    if (!writes_only_ && !last_check_)
+#endif
     for (const auto& addr : direct_state.changed_addresses_journal()) {
         if (direct_state.is_deleted(addr) || (clear_empty && direct_state.is_empty_account(addr))) continue;
         Account* pa = direct_state.read_account(addr);
@@ -781,14 +799,35 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         pa->rlp_into_cache(storage_root);
     }
 #ifdef HOST_EXEC
+    const auto t_rlp1 = std::chrono::steady_clock::now();
     if (!retain_journal_)
 #endif
         direct_state.clear_change_journal();
+#ifdef HOST_EXEC
+    const auto t_journal1 = std::chrono::steady_clock::now();
+#endif
 #if USE_HASH_KEY
     // The node store holds the tries of the state before this block, not of the one it leaves.
     direct_state.end_recovery();
 #endif
     out.ok = ok;
+#ifdef HOST_EXEC
+    {
+        // Cumulative microseconds from t_acc1, so the six spans add up to tail_us exactly.
+        const auto t_end = std::chrono::steady_clock::now();
+        auto at = [&](std::chrono::steady_clock::time_point t) {
+            return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(t - t_acc1).count());
+        };
+        const uint32_t c[6] = {at(t_print0), at(t_print1), at(t_absent1), at(t_rlp1), at(t_journal1), at(t_end)};
+        out.tail_pre_us = c[0];
+        out.tail_print_us = c[1] - c[0];
+        out.tail_absent_us = c[2] - c[1];
+        out.tail_rlp_us = c[3] - c[2];
+        out.tail_journal_us = c[4] - c[3];
+        out.tail_recovery_us = c[5] - c[4];
+        out.tail_us = c[5];
+    }
+#endif
     return out;
 }
 

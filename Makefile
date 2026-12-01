@@ -66,16 +66,14 @@ XPACK_GCC  ?= $(HOME)/.local/xPacks/xpack-gcc-15.2.0-1
 # Replays a stored real mainnet block (574 txs, 10 of them EIP-7702) through the
 # whole HOST_EXEC path and requires the header's state root. This is the check
 # with proven teeth for the absent-slot update-set bug: it failed before the fix
-# and passes after. Needs the fixtures under ../ethnode/fixtures.
-# Fixtures live outside the repo -- a 21 MB Erigon witness does not belong in git.
-# See $(FIXTURES)/README.md for what they are and how to regenerate them.
-FIXTURES ?= /mnt/Nodes_Nuc/z6m-fixtures
+# and passes after. Needs the fixtures under $(FIXTURES).
+# Fixtures are a gitignored cache, not in git: a 21 MB Erigon witness.
+FIXTURES ?= test-fixtures-cache/z6m-fixtures
 replay-fixture:
 	@test -f $(FIXTURES)/BLOCK || { \
 	   echo "replay-fixture: no fixtures at $(FIXTURES)"; \
 	   echo "  override with: make replay-fixture FIXTURES=/path/to/them"; \
-	   echo "  regenerate per $(FIXTURES)/README.md (needs a synced Erigon with"; \
-	   echo "  --prune.include-commitment-history)"; exit 1; }
+	   echo "  fixtures are a real mainnet block plus its Erigon witness (BLOCK file)"; exit 1; }
 	@N=$$(cat $(FIXTURES)/BLOCK); \
 	 rm -f /tmp/z6m_replay_fixture.mdbx*; \
 	 $(BUILD_HOST)/zilk_core/node/cli/z6m_replay_block \

@@ -1,27 +1,13 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// The shared node cache (prefetch.hpp SharedNodeCache) across restarts. Every
-// restart used to begin cold: the first 8-12 blocks ran "tainted" while the
-// working set filled the cache again. This streams the cache to one file per
-// head at clean shutdown and loads it back at startup, so a restart that lands
-// on the same head resumes warm.
+// The shared node cache (prefetch.hpp SharedNodeCache) across restarts: streamed to one file per head at clean shutdown and
+// loaded at startup, so a restart on the same head resumes warm.
+// The file carries the head the cache was tagged with (number, hash, state root) and loads only if the node resumes at exactly
+// that head; anything else (no file, another head, bad checksum, unknown format) discards silently and starts cold.
 //
-// The rule that keeps it correct is the cache's own head-tag invariant, made
-// durable: the file carries the head the cache was tagged with (block number,
-// block hash, state root) and is loaded only if the node resumes at exactly
-// that head. Anything else -- no file, another head, a bad checksum, a format
-// this code did not write -- discards silently and starts cold, which is what
-// a node without this file always did. The equality is exact on purpose: an
-// entry is what the database holds at the tagged head and nothing else, and
-// any weaker rule (an ancestor of the head, a near miss) would have to re-derive
-// which positions the blocks in between wrote -- the work apply() cannot do for
-// a cache it did not hold.
-//
-// The file layout (a 128-byte header, then the records; integers little-endian)
-// follows witness_store's log: a header checksummed on its own, so its fields
-// can be trusted before they size anything, and a checksum over the records, so
-// a torn or stale-by-content file is recognised without loading it.
+// Layout (little-endian; the header is checksummed on its own so its fields can be trusted before they size anything, as in
+// witness_store's log):
 //
 //    0   8  magic "Z6MSNC1"
 //    8   2  version (1)
@@ -37,9 +23,7 @@
 //  112   4  how long the dump took, milliseconds (a note for the next startup)
 //  116  12  reserved
 //
-// One record is: u16 key length, the key (encode_node_key's bytes), 32 bytes of
-// node hash, u16 rlp length, the rlp. A key or an rlp is at most what the store
-// and one trie node produce, which a u16 holds with room to spare.
+// Record: u16 key length, the key (encode_node_key's bytes), 32 bytes of node hash, u16 rlp length, the rlp.
 
 #pragma once
 
@@ -296,16 +280,9 @@ using detail::read_exact;
 using detail::remove_other_dumps;
 using detail::write_exact;
 
-//! Streams every entry `cache` holds into <dir>/shared-nodes-<head>.dat, tagged
-//! with (head_number, head_hash, state_root), and deletes the dumps of other
-//! heads. Never throws, and never fails the caller: on any error the temp file
-//! is removed and the previous dump, if any, stands.
-//!
-//! The writers of the cache must be stopped. The dump walks the shards one
-//! after another, so an entry filled after its shard was visited would miss the
-//! file -- harmless -- but an entry the tag's next block WROTE would not be,
-//! and a file of mixed heads is a file that must not load. The node dumps after
-//! the engine has stopped serving and any background commit has landed.
+//! Streams every entry `cache` holds into <dir>/shared-nodes-<head>.dat tagged with (head_number, head_hash, state_root) and deletes
+//! other heads' dumps. Never throws or fails the caller (on error the temp file is removed and the previous dump stands). The cache's
+//! writers must be stopped: a file of mixed heads must not load; the node dumps after the engine stopped and any commit landed.
 inline Report dump(const prefetch::SharedNodeCache& cache, const std::filesystem::path& dir,
                    uint64_t head_number, const evmc::bytes32& head_hash,
                    const evmc::bytes32& state_root) {
@@ -416,18 +393,9 @@ inline Report dump(const prefetch::SharedNodeCache& cache, const std::filesystem
     return rep;
 }
 
-//! Loads <dir>/shared-nodes-<head_number>.dat into `cache` if it is tagged with
-//! exactly this head -- the number, hash and state root the node resumes at.
-//! Entries go in as fill() would put them (restore()), so the byte budget and
-//! the clock's eviction hold: never more of the cache than --node-cache-mb pays
-//! for. Anything else -- no file, another head, a bad checksum -- leaves the
-//! cache as a cold start left it and says why. Deletes the dumps of other heads
-//! on the way.
-//!
-//! Startup only, before anything can read the cache: the entries go in while no
-//! other thread is looking, and a load that fails part-way -- a damaged record,
-//! a bad checksum -- leaves the cache as a cold start left it: empty, tagged
-//! with the head the load was for.
+//! Loads <dir>/shared-nodes-<head_number>.dat into `cache` if tagged with exactly this head. Entries go in through restore(), so
+//! the byte budget and eviction hold. Anything else (no file, another head, bad checksum, a damaged record part-way) leaves the cache
+//! as a cold start left it (empty, tagged with this head) and says why; other heads' dumps are deleted. Startup only.
 inline Report load(prefetch::SharedNodeCache& cache, const std::filesystem::path& dir,
                    uint64_t head_number, const evmc::bytes32& head_hash,
                    const evmc::bytes32& state_root) {
@@ -586,22 +554,13 @@ inline Report load(prefetch::SharedNodeCache& cache, const std::filesystem::path
 
 }  // namespace zilkworm::host::cache_persist
 
-//! ---- the flat cache across restarts (--flat-cache-persist) ---------------
-//!
-//! The same rule as the shared node cache's, made durable for the flat rows:
-//! the file carries the head the cache was tagged with and is loaded only if
-//! the node resumes at exactly that head. One record per entry, typed and
-//! length-prefixed throughout:
-//!
-//!    u8    kind (0 account, 1 slot, 2 code)
-//!   account: 20 bytes of address, u8 present, u16 row length, the encoded row
-//!            (encode(AccountRow); no row when present is 0)
-//!   slot:    20 bytes of address, 32 bytes of slot, u8 present, u16 value
-//!            length (32 or 0), the value
-//!   code:    32 bytes of hash, u16 length, the bytes
-//!
-//! Absences go in the file: the cache answers them, and a row the next block
-//! does not read is an answer it would otherwise re-read.
+//! ---- the flat cache across restarts (--flat-cache-persist) ----
+//! The same rule as the node cache's: loaded only if the node resumes at exactly the tagged head. One typed, length-prefixed record per entry:
+//!    u8 kind (0 account, 1 slot, 2 code)
+//!    account: 20 bytes address, u8 present, u16 row length, the encoded row (encode(AccountRow); none when present is 0)
+//!    slot:    20 bytes address, 32 bytes slot, u8 present, u16 value length (32 or 0), the value
+//!    code:    32 bytes hash, u16 length, the bytes
+//! Absences go in the file: the cache answers them, and a row the next block does not read would otherwise be re-read.
 
 namespace zilkworm::host::cache_persist {
 

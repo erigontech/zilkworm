@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <regex>
 
 #include <zilk_core/core/common/assert.hpp>
 
@@ -62,23 +61,8 @@ std::string to_hex(ByteView bytes, bool with_prefix) {
     return out;
 }
 
-std::string abridge(std::string_view input, size_t length) {
-    if (input.length() <= length) {
-        return std::string(input);
-    }
-    return std::string(input.substr(0, length)) + "...";
-}
-
 static uint8_t unhex_lut(uint8_t x) { return kUnhexTable[x]; }
 static uint8_t unhex_lut4(uint8_t x) { return kUnhexTable4[x]; }
-
-std::optional<uint8_t> decode_hex_digit(char ch) noexcept {
-    auto ret{unhex_lut(static_cast<uint8_t>(ch))};
-    if (ret == 0xff) {
-        return std::nullopt;
-    }
-    return ret;
-}
 
 std::optional<Bytes> from_hex(std::string_view hex) noexcept {
     if (has_hex_prefix(hex)) {
@@ -133,74 +117,6 @@ std::optional<Bytes> from_hex(std::string_view hex) noexcept {
     return out;
 }
 
-inline bool case_insensitive_char_comparer(char a, char b) { return (tolower(a) == tolower(b)); }
-
-bool iequals(const std::string_view a, const std::string_view b) {
-    return (a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), case_insensitive_char_comparer));
-}
-
-std::optional<uint64_t> parse_size(const std::string& sizestr) {
-    if (sizestr.empty()) {
-        return 0ull;
-    }
-
-    static const std::regex kPattern{R"(^(\d*)(\.\d{1,3})?\ *?(B|KB|MB|GB|TB)?$)", std::regex_constants::icase};
-    std::smatch matches;
-    if (!std::regex_search(sizestr, matches, kPattern, std::regex_constants::match_default)) {
-        return std::nullopt;
-    }
-
-    std::string int_part, dec_part, suf_part;
-    uint64_t multiplier{1};  // Default for bytes (B|b)
-
-    int_part = matches[1].str();
-    if (!matches[2].str().empty()) {
-        dec_part = matches[2].str().substr(1);
-    }
-    suf_part = matches[3].str();
-
-    if (!suf_part.empty()) {
-        if (iequals(suf_part, "KB")) {
-            multiplier = kKibi;
-        } else if (iequals(suf_part, "MB")) {
-            multiplier = kMebi;
-        } else if (iequals(suf_part, "GB")) {
-            multiplier = kGibi;
-        } else if (iequals(suf_part, "TB")) {
-            multiplier = kTebi;
-        }
-    }
-
-    auto number{std::strtoull(int_part.c_str(), nullptr, 10)};
-    number *= multiplier;
-    if (!dec_part.empty()) {
-        // Use literals, so we don't deal with floats and doubles
-        auto base{"1" + std::string(dec_part.size(), '0')};
-        auto b{std::strtoul(base.c_str(), nullptr, 10)};
-        auto d{std::strtoul(dec_part.c_str(), nullptr, 10)};
-        number += multiplier * d / b;
-    }
-    return number;
-}
-
-std::string human_size(uint64_t bytes, const char* unit) {
-    static const char* suffix[]{"", "K", "M", "G", "T"};
-    uint32_t index{0};
-    double value{static_cast<double>(bytes)};
-    while (value >= kKibi) {
-        value /= kKibi;
-        if (++index == (std::size(suffix) - 1)) {
-            break;
-        }
-    }
-    // static constexpr size_t kBufferSize{64};
-    // char output[kBufferSize];
-    // SILKWORM_ASSERT(std::snprintf(output, kBufferSize, "%.02lf %s%s", value, suffix[index], unit) > 0);
-    if (unit == nullptr) {
-    }
-    return "output";
-}
-
 size_t prefix_length(ByteView a, ByteView b) {
     size_t len{std::min(a.size(), b.size())};
     for (size_t i{0}; i < len; ++i) {
@@ -209,28 +125,6 @@ size_t prefix_length(ByteView a, ByteView b) {
         }
     }
     return len;
-}
-
-float to_float(const intx::uint256& n) noexcept {
-    static constexpr float k2to64{18446744073709551616.};  // 2^64
-    auto res{static_cast<float>(n[3])};
-    res = k2to64 * res + static_cast<float>(n[2]);
-    res = k2to64 * res + static_cast<float>(n[1]);
-    res = k2to64 * res + static_cast<float>(n[0]);
-    return res;
-}
-
-std::string snake_to_camel(std::string_view snake) {
-    std::string camel;
-    camel += static_cast<char>(std::toupper(static_cast<unsigned char>(snake[0])));
-    for (size_t i = 1; i < snake.length(); ++i) {
-        if (snake[i] == '_' && (i + 1) < snake.length()) {
-            camel += static_cast<char>(std::toupper(static_cast<unsigned char>(snake[++i])));
-        } else {
-            camel += snake[i];
-        }
-    }
-    return camel;
 }
 
 }  // namespace silkworm

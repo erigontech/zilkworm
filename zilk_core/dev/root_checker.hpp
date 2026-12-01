@@ -53,6 +53,8 @@ struct RootCheckResult {
     //! invalid -- the host path must not answer a consensus client INVALID on
     //! account of its own missing data.
     unsigned missing_nodes{0};
+    //! Some fold met an absent row (missing_nodes also counts a malformed one); with both in one check absent wins: kTrieNodeMissing.
+    bool absent_row{false};
 
 #ifdef HOST_EXEC
     //! A walk failed with every node it asked for found: a value the store's flat state gave (a pre-value, a claim
@@ -67,6 +69,11 @@ struct RootCheckResult {
     //! Wall time of the storage-trie folds and of the account-trie fold.
     uint32_t storage_ms{0};
     uint32_t account_ms{0};
+    //! The two spans above in microseconds.
+    uint32_t storage_us{0};
+    uint32_t account_us{0};
+    uint32_t tail_us{0};  //!< end of the account fold to the return; the six spans below add up to it exactly
+    uint32_t tail_pre_us{0}, tail_print_us{0}, tail_absent_us{0}, tail_rlp_us{0}, tail_journal_us{0}, tail_recovery_us{0};
     //! The walk itself was wrong. Must be zero -- unit 17 keys the store off it.
     uint64_t path_walk_bad{0};
     //! GridLine::consumed contradicted its own parent. A pre-existing fold
@@ -119,22 +126,15 @@ class RootChecker {
     //! set, same witness either way; `p` must outlive the check.
     void set_parallel_folds(const ParallelFolds* p) noexcept { parallel_ = p; }
 
-    //! --root-writes-only: fold only the keys the block writes, and note no nodes.
-    //!
-    //! The walk leaves out every update that changes nothing -- a read-only
-    //! account's leaf (a db-resident, unmodified account) and a read-only
-    //! slot's (a slot the block read and did not write: not in the change
-    //! journal) -- and the storage fold of an account with no written slot.
-    //! Those updates exist to prove pre-values and to make the fold read the
-    //! nodes the witness will carry; they replace nothing, so the root, and
-    //! every row the fold puts (fold_line emits only for a modified line), are
-    //! exactly what they were. What the witness needs of them -- the node
-    //! reads and the checks they make -- runs after the reply instead, in a
-    //! second check with the flag off (block_pipeline.cpp); a read-only
-    //! pre-value the flat state got wrong is then caught there rather than
-    //! before the reply. The DirectState's own note switch (note_nodes) must
-    //! be off for the first check and on for the second.
+    //! --root-writes-only: fold only the keys the block writes, and note no nodes. Skipped: a read-only account's or slot's
+    //! update (it only proves a pre-value and makes the fold read the witness's nodes; root and fold_line's puts are
+    //! unchanged) and the storage fold of an account with no written slot. Their node reads and checks run after the
+    //! reply in a second check with the flag off (block_pipeline.cpp), so a wrong read-only pre-value is caught there.
+    //! DirectState's note switch (note_nodes) must be off for the first check and on for the second.
     void set_writes_only(bool v) noexcept { writes_only_ = v; }
+
+    //! No later check on this state, and nothing else reads its cached leaf RLP after this one: the stamp is skipped.
+    void set_last_check(bool v) noexcept { last_check_ = v; }
 #endif
 
     RootChecker(const RootChecker&) = delete;
@@ -157,6 +157,7 @@ class RootChecker {
     ::silkworm::FlatHashMap<evmc::address, evmc::bytes32> storage_roots_;
     const ParallelFolds* parallel_{nullptr};
     bool writes_only_{false};
+    bool last_check_{false};
 #endif
 };
 

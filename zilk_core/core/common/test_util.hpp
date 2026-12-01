@@ -648,7 +648,4 @@ inline const std::map<std::string, ChainConfig> kNetworkConfig{
      }},
 };
 
-std::vector<Transaction> sample_transactions();
-std::vector<Receipt> sample_receipts();
-
 }  // namespace silkworm::test

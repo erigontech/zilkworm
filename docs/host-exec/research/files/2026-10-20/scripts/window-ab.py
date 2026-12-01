@@ -14,7 +14,8 @@ import sys, json, statistics as st
 # figures measure (pf_join is the join that wait is, warm_tail is warming that ended after the last transaction, and
 # prewarm > 150 is one of io_stall's two terms). Read as revert lines they undo the change on the arm where it works, so
 # they are printed as a budget to state before the run, not as guards.
-P = "/home/somnath/Documents/code/ethnode/logs/z6m-node-mainnet.log"
+import os
+P = os.environ.get("NODE_LOG") or sys.exit("set NODE_LOG to the node log path")
 a, b = int(sys.argv[1]), int(sys.argv[2])
 bit = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 rows, no_arm_field, fell_back, no_queue = [], 0, 0, 0

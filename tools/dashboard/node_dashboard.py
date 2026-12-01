@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""Read-only dashboard for a zilkworm-node: terminal view or a local web page. See README.md."""
+import argparse, calendar, collections, json, os, re, shutil, subprocess, sys, threading, time
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import parse_qs, urlparse
+
+BAD = re.compile(rb'"newPayload":"INVALID"|root mismatch|Segmentation|terminate called|Assertion')
+FOLLOW_MS = 12000  # a block that arrived later than one slot is catch-up, not head-following
+KEEP = 600
+BAD_TTL_S = 1800  # error lines older than this stop counting
+SKIP_PHASES = {"payload", "pipeline", "parts", "untimed"}
+CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+NAME_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]*$")
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def clean(t):
+    return CTRL.sub("?", str(t))
+
+
+def q(xs, p):
+    if not xs:
+        return None
+    s = sorted(xs)
+    return s[min(len(s) - 1, max(0, round(p / 100 * (len(s) - 1))))]
+
+
+class Feed:
+    """Incremental reader of the node log: keeps the last KEEP VALID blocks and the bad lines."""
+
+    def __init__(self, log, seed=32 << 20):
+        self.log, self.seed = log, seed
+        self.rows = collections.OrderedDict()
+        self.bad = collections.deque(maxlen=20)  # (wall time, hh:mm:ssZ, line), live lines only
+        self.status = collections.Counter()
+        self.off = self.ino = None
+        self.lock = threading.Lock()
+
+    def poll(self):
+        try:
+            stt = os.stat(self.log)
+        except OSError:
+            return
+        seeding = self.off is None or stt.st_ino != self.ino or stt.st_size < self.off
+        if seeding:
+            self.ino, self.off = stt.st_ino, max(0, stt.st_size - self.seed)
+        if stt.st_size <= self.off:
+            return
+        try:
+            with open(self.log, "rb") as f:
+                f.seek(self.off)
+                if seeding and self.off > 0:
+                    f.readline()  # drop the partial first line
+                start = f.tell()
+                data = f.read(stt.st_size - start)
+        except OSError:
+            return
+        cut = data.rfind(b"\n")
+        if cut < 0:
+            return
+        self.off = start + cut + 1
+        with self.lock:
+            for raw in data[:cut].split(b"\n"):
+                self._line(raw, live=not seeding)
+
+    def _line(self, raw, live):
+        if live and BAD.search(raw):
+            self.bad.append((time.time(), time.strftime("%H:%M:%SZ", time.gmtime()), raw.decode(errors="replace").strip()[:240]))
+        i = raw.find(b'{"newPayload":')
+        if i < 0:
+            return
+        try:
+            d = json.loads(raw[i:])
+        except ValueError:
+            return
+        if not isinstance(d, dict):
+            return
+        st_ = d.get("newPayload")
+        if not isinstance(st_, str):
+            return
+        self.status[st_] += 1
+        us = d.get("us")
+        if st_ != "VALID" or not isinstance(us, dict):
+            return
+        vals = [num(d.get("block")), num(d.get("arrival_lag_ms", 0)), num(d.get("gas", 0)), num(d.get("txs", 0)), num(us.get("payload"))]
+        if None in vals:
+            return
+        block, lag, gas, txs, pay = vals
+        r = dict(block=block, lag=lag, gas=gas, txs=txs, pay=pay / 1000,
+                 ph={k: v / 1000 for k, v in us.items() if num(v) is not None and k not in SKIP_PHASES})
+        self.rows[r["block"]] = r
+        self.rows.move_to_end(r["block"])
+        while len(self.rows) > KEEP:
+            self.rows.popitem(last=False)
+
+
+def win(rs):
+    if not rs:
+        return None
+    pay = [r["pay"] for r in rs]
+    gas = sum(r["gas"] for r in rs)
+    tot = sum(pay)
+    return dict(n=len(rs), first=rs[0]["block"], last=rs[-1]["block"],
+                mgas_s=round(gas / 1e6 / (tot / 1000), 1) if tot else None,  # sum(gas) / sum(payload time)
+                mean=round(tot / len(pay), 1), p50=round(q(pay, 50), 1), p90=round(q(pay, 90), 1),
+                p99=round(q(pay, 99), 1), mgas_blk=round(gas / 1e6 / len(rs), 1))
+
+
+def sh(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+class Status:
+    """Container, unit and disk state, refreshed at most every 10 s."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.t, self.v = 0, {}
+
+    def get(self):
+        if time.time() - self.t < 10:
+            return self.v
+        cont, units, disk = {}, {}, {}
+        if self.cfg["containers"]:
+            out = sh("docker", "inspect", "-f",
+                     "{{.Name}}|{{.State.Status}}|{{.Config.Image}}|{{.State.StartedAt}}|{{.RestartCount}}",
+                     *self.cfg["containers"])
+            for line in out.splitlines():
+                n, s, img, started, rc = (line.split("|") + [""] * 5)[:5]
+                try:
+                    up = int(time.time() - calendar.timegm(time.strptime(started[:19], "%Y-%m-%dT%H:%M:%S")))
+                except ValueError:
+                    up = None
+                cont[n.lstrip("/")] = dict(status=s, image=img, up_s=up if s == "running" else None, restarts=rc)
+        for u in self.cfg["units"]:
+            out = sh("systemctl", "--user", "show", "-p", "LoadState", "-p", "ActiveState", u)
+            kv = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+            if kv.get("LoadState") not in (None, "not-found"):
+                units[u] = kv.get("ActiveState", "?")
+        for name, path in self.cfg["disks"].items():
+            try:
+                du = shutil.disk_usage(path)
+                disk[name] = dict(pct=round(100 * du.used / (du.used + du.free)), free_g=du.free >> 30)
+            except OSError:
+                pass
+        self.v = dict(containers=cont, units=units, disk=disk)
+        self.t = time.time()
+        return self.v
+
+
+def sources(cfg):
+    return [dict(id="node", label="Node")] + [dict(id=k, label=k) for k, p in cfg["logs"].items() if os.path.exists(p)]
+
+
+def snapshot(cfg, feed, status, n=300, phase_n=None):
+    """n: the window (blocks) the series and stats cover; phase_n overrides the stages' window."""
+    with feed.lock:
+        rows = dict(feed.rows)
+        bad = [(h, l) for t, h, l in feed.bad if time.time() - t < BAD_TTL_S]
+        stat = dict(feed.status)
+    allr = list(rows.values())
+    fol = [r for r in allr if r["lag"] < FOLLOW_MS]
+    last = allr[-1] if allr else None
+    recent = fol[-(phase_n or n):]
+    phases = {}
+    for r in recent:
+        for k, v in r["ph"].items():
+            phases[k] = phases.get(k, 0) + v / len(recent)
+    phases = sorted(((k, round(v, 2)) for k, v in phases.items() if v >= 0.05), key=lambda kv: -kv[1])[:10]
+    series = [[r["block"], round(r["pay"], 1), r["lag"], round(r["gas"] / 1e6, 2), r["txs"]] for r in allr[-max(n, 300):]]
+    try:
+        log_age = int(time.time() - os.path.getmtime(cfg["node_log"]))
+    except OSError:
+        log_age = None
+    return dict(now=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), network=cfg["network"],
+                node_container=cfg["node_container"], sources=sources(cfg),
+                last=last and {k: v for k, v in last.items() if k != "ph"},
+                log_age_s=log_age,
+                n=n, wn=win(fol[-n:]), w50=win(fol[-50:]), w300=win(fol[-300:]),
+                following=bool(last and last["lag"] < FOLLOW_MS),
+                statuses=stat, bad=bad, phases=phases, series=series, status=status.get())
+
+
+# ---------------------------------------------------------------- terminal
+C = dict(g="\x1b[32m", y="\x1b[33m", r="\x1b[31m", b="\x1b[1m", d="\x1b[2m", c="\x1b[36m", x="\x1b[0m")
+SPARK = " ▁▂▃▄▅▆▇█"
+
+
+def spark(vals, cap):
+    if not vals or not cap:
+        return ""
+    return "".join(SPARK[min(8, int(v / cap * 8))] if v < cap else "█" for v in vals)
+
+
+def dur(s):
+    if s is None:
+        return "-"
+    d, s = divmod(int(s), 86400)
+    h, s = divmod(s, 3600)
+    m, s = divmod(s, 60)
+    return (f"{d}d" if d else "") + (f"{h}h" if d or h else "") + f"{m:02d}m" + ("" if d else f"{s:02d}s")
+
+
+def render(S, width):
+    L = []
+    st_ = S["status"]
+    node = st_.get("containers", {}).get(S["node_container"], {}) if S["node_container"] else {}
+    head = f"{C['b']}zilkworm-node · {clean(S['network'])}{C['x']}  {S['now']}"
+    if node:
+        ok = node.get("status") == "running"
+        head += (f"   {C['g'] if ok else C['r']}{clean(S['node_container'])} {clean(node.get('status', '?'))}{C['x']}"
+                 f"  {clean(node.get('image', '?'))}  up {dur(node.get('up_s'))}  restarts {node.get('restarts', '?')}")
+    L.append(head)
+    last = S["last"]
+    if last:
+        L.append(f"head {C['b']}{last['block']}{C['x']}  delay {last['lag'] / 1000:.1f}s  "
+                 f"{C['g'] + 'FOLLOWING' if S['following'] else C['y'] + 'CATCHING UP'}{C['x']}  "
+                 f"last block {last['pay']:.1f} ms, {last['gas'] / 1e6:.1f} Mgas, {last['txs']} txs   "
+                 f"log written {S['log_age_s']}s ago")
+    else:
+        L.append("no VALID blocks in the log yet")
+    bad = S["bad"]
+    L.append((C["r"] + f"BAD LINES: {len(bad)}  last: {bad[-1][0]} {clean(bad[-1][1][:width - 40])}" if bad
+              else C["g"] + "no INVALID / root mismatch / crash lines") + C["x"] + f"   statuses {clean(S['statuses'])}")
+    L.append("")
+    for name, w in (("last 50 ", S["w50"]), ("last 300", S["w300"])):
+        if w:
+            L.append(f"{name}  {C['c']}{C['b']}{w['mgas_s']:>7} Mgas/s{C['x']}   ms mean {w['mean']:>5}  p50 {w['p50']:>5}"
+                     f"  p90 {w['p90']:>5}  p99 {w['p99']:>6}   {w['mgas_blk']} Mgas/blk  ({w['first']}..{w['last']})")
+    ser = S["series"]
+    n = max(10, width - 14)
+    pays = [p[1] for p in ser[-n:]]
+    if pays:
+        cap = max(1.0, (q(pays, 95) or 1) * 1.2)
+        L.append(f"block time ms {C['d']}(cap {cap:.0f}){C['x']}")
+        L.append("  " + spark(pays, cap))
+        L.append(f"block delay s {C['d']}(cap 12){C['x']}")
+        L.append("  " + spark([p[2] / 1000 for p in ser[-n:]], 12))
+    L.append("")
+    L.append(f"{C['b']}stages{C['x']} mean ms over the last 50 (they overlap)")
+    ph = S["phases"]
+    if ph:
+        top = ph[0][1] or 1
+        for k, v in ph[:8]:
+            L.append(f"  {clean(k):<10}{v:>7.2f}  " + "█" * max(1, int(v / top * 30)))
+    L.append("")
+    sv = " ".join(f"{(C['g'] if c['status'] == 'running' else C['r'])}{clean(k)}{C['x']}" for k, c in st_.get("containers", {}).items())
+    un = " ".join(f"{(C['g'] if v == 'active' else C['y'])}{clean(k)}{C['x']}" for k, v in st_.get("units", {}).items())
+    dk = "  ".join(f"{clean(k)} {v['pct']}% ({v['free_g']}G free)" for k, v in st_.get("disk", {}).items())
+    for label, val in (("containers", sv), ("units", un), ("disk", dk)):
+        if val:
+            L.append(f"{label} {val}")
+    L.append(f"{C['d']}Ctrl-C to quit; web view: node_dashboard.py --web{C['x']}")
+    return L
+
+
+def terminal(cfg, feed, status, every):
+    out = sys.stdout
+    out.write("\x1b[?1049h\x1b[?25l")
+    try:
+        while True:
+            feed.poll()
+            w, h = shutil.get_terminal_size((120, 40))
+            lines = render(snapshot(cfg, feed, status, 300, 50), w)[:h - 1]
+            out.write("\x1b[H" + "\n".join(l + "\x1b[K" for l in lines) + "\x1b[J")
+            out.flush()
+            time.sleep(every)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        out.write("\x1b[?25h\x1b[?1049l")
+        out.flush()
+
+
+# ---------------------------------------------------------------- logs (tab)
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+LVL = {"CRIT": "error", "ERRO": "error", "ERROR": "error", "EROR": "error", "WARN": "warn", "WARNING": "warn",
+       "INFO": "info", "DEBG": "debug", "DEBUG": "debug", "TRCE": "debug"}
+ERRWORD = re.compile(r"\bINVALID\b(?![=:])|root mismatch|\bpanic|\bfatal\b|terminate called|Segmentation fault|Assertion|\bERROR\b|\b[Ee]rror:|\bfailed\b(?![=:]\s*0)")
+NODE_DEBUG = {"flat_cache", "stub_fault", "diff_saver", "ancestor_cache", "coalesce", "reuse_fallback"}
+
+
+def _node_line(l):
+    body = l[8:] if l.startswith("stdout: ") or l.startswith("stderr: ") else l
+    if body.startswith("New Root:"):
+        return "debug", "State root " + body[10:].strip()
+    if body.startswith("{"):
+        try:
+            d = json.loads(body)
+        except ValueError:
+            d = None
+        if isinstance(d, dict) and d:
+            k = next(iter(d))
+            if k == "newPayload":
+                st_ = d.get("newPayload")
+                us = d.get("us", {}) if isinstance(d.get("us"), dict) else {}
+                msg = f"Block {d.get('block')} {st_}"
+                if "gas" in d:
+                    msg += f" · {(num(us.get('payload')) or 0) / 1000:.1f} ms · {(num(d.get('gas')) or 0) / 1e6:.1f} Mgas · {num(d.get('txs')) or 0} txs"
+                if num(d.get("arrival_lag_ms")) is not None:
+                    msg += f" · arrived {d['arrival_lag_ms'] / 1000:.1f} s after slot start"
+                return ("error" if st_ == "INVALID" else "info"), msg
+            if k == "forkchoiceUpdated":
+                rest = {a: b for a, b in d.items() if a != k and not isinstance(b, (dict, list))}
+                return "info", f"Fork choice {d[k]}" + "".join(f" · {a} {b}" for a, b in list(rest.items())[:4])
+            if k in NODE_DEBUG:
+                return "debug", f"{k.replace('_', ' ')}: " + body[len(k) + 4:]
+    return ("error" if ERRWORD.search(body) else "info"), body
+
+
+def _other_line(l):
+    m = re.match(r"^\[(\w+)\]\s*\[[\d-]+\|([\d:.]+)\]\s*(.*)$", l)  # [INFO] [11-30|20:14:14.728] msg
+    if m:
+        return m.group(2)[:8], LVL.get(m.group(1).upper(), "info"), m.group(3)
+    m = re.match(r"^\w{3} \d+ ([\d:]{8})\.\d+\s+(\w+)\s+(.*)$", l)  # Nov 30 20:20:41.000 INFO  msg
+    if m:
+        return m.group(1), LVL.get(m.group(2).upper(), "info"), m.group(3)
+    return "", ("error" if ERRWORD.search(l) else "info"), l
+
+
+def log_sources(cfg):
+    out = {"node": (cfg["node_log"], 4 << 20)}
+    out.update({k: (p, 1 << 20) for k, p in cfg["logs"].items()})
+    return out
+
+
+def log_tail(cfg, src, n=300, level="info", text=""):
+    path, span = log_sources(cfg).get(src, (None, 0))
+    if not path or (src != "node" and not os.path.exists(path)):
+        return []
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - span))
+            data = f.read()
+    except OSError as e:
+        return [dict(t="", lvl="error", msg=f"cannot read {os.path.basename(path)}: {e.strerror}")]
+    raw = data.split(b"\n")
+    if size > span:
+        raw = raw[1:]
+    keep = {"all": {"debug", "info", "warn", "error"}, "info": {"info", "warn", "error"}, "warn": {"warn", "error"}}.get(level, {"info", "warn", "error"})
+    ql = text.lower()
+    out = []
+    for b in reversed(raw):
+        l = ANSI.sub("", b.decode(errors="replace")).rstrip()
+        if not l.strip():
+            continue
+        if src == "node":
+            t, (lv, msg) = "", _node_line(l)
+        else:
+            t, lv, msg = _other_line(l)
+        msg = re.sub(r"\s{2,}", "  ", msg)
+        if lv not in keep or (ql and ql not in msg.lower()):
+            continue
+        out.append(dict(t=t, lvl=lv, msg=msg[:400], full=msg[:4000] if len(msg) > 400 else None))
+        if len(out) >= n:
+            break
+    out.reverse()
+    return out
+
+
+# ---------------------------------------------------------------- web
+CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+
+
+def intarg(v, default, lo, hi):
+    try:
+        return min(hi, max(lo, int(v)))
+    except (TypeError, ValueError):
+        return default
+
+
+def host_of(h):
+    h = (h or "").strip().lower()
+    if h.startswith("["):
+        return h[:h.find("]") + 1]
+    return h.rsplit(":", 1)[0] if h.count(":") == 1 else h
+
+
+def web(cfg, feed, status, every):
+    def loop():
+        while True:
+            try:
+                feed.poll()
+            except Exception as e:
+                print("poll:", e, file=sys.stderr)
+            time.sleep(every)
+
+    threading.Thread(target=loop, daemon=True).start()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if host_of(self.headers.get("Host")) not in cfg["allowed_hosts"]:
+                self.send_error(403)
+                return
+            u = urlparse(self.path)
+            qs = {k: v[0] for k, v in parse_qs(u.query).items()}
+            if u.path in ("/api", "/api/"):
+                body, ctype = json.dumps(snapshot(cfg, feed, status, intarg(qs.get("n"), 300, 20, KEEP))).encode(), "application/json"
+            elif u.path == "/api/logs":
+                body = json.dumps(log_tail(cfg, qs.get("src", "node"), intarg(qs.get("n"), 300, 10, 1000),
+                                           qs.get("level", "info"), qs.get("q", "")[:200])).encode()
+                ctype = "application/json"
+            elif u.path in ("/", "/index.html"):
+                with open(os.path.join(HERE, "index.html"), "rb") as f:  # read per request: edits show on reload
+                    body, ctype = f.read(), "text/html; charset=utf-8"
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", CSP)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    print(f"node_dashboard: http://{cfg['bind']}:{cfg['port']}/", flush=True)
+    ThreadingHTTPServer((cfg["bind"], cfg["port"]), Handler).serve_forever()
+
+
+# ---------------------------------------------------------------- config
+def pairs(items, what):
+    out = {}
+    for it in items:
+        name, sep, path = it.partition("=")
+        if not sep or not name or not path:
+            sys.exit(f"{what}: expected NAME=PATH, got {it!r}")
+        out[name] = path
+    return out
+
+
+def names(xs):
+    return [x for x in xs if isinstance(x, str) and NAME_OK.match(x)]
+
+
+def load_config(a):
+    c = {}
+    if a.config:
+        try:
+            with open(a.config) as f:
+                c = json.load(f)
+        except (OSError, ValueError) as e:
+            sys.exit(f"cannot read config {a.config}: {e}")
+        if not isinstance(c, dict):
+            sys.exit("config must be a JSON object")
+    cfg = dict(
+        network=str(a.network or c.get("network") or "mainnet"),
+        bind=a.bind or c.get("bind") or "127.0.0.1",
+        port=a.port or int(c.get("port") or 8590),
+        node_log=a.node_log or c.get("node_log"),
+        node_container=None,
+        logs={**(c.get("logs") or {}), **pairs(a.log, "--log")},
+        containers=names((c.get("containers") or []) + a.container),
+        units=names((c.get("units") or []) + a.unit),
+        allowed_hosts=[],
+        disks={**(c.get("disks") or {"System": "/"}), **pairs(a.disk, "--disk")},
+    )
+    cfg["allowed_hosts"] = {host_of(h) for h in ["127.0.0.1", "localhost", "[::1]", cfg["bind"]] + list(c.get("allowed_hosts") or []) + a.allowed_host}
+    nc = a.node_container or c.get("node_container")
+    if nc and NAME_OK.match(nc):
+        cfg["node_container"] = nc
+        if nc not in cfg["containers"]:
+            cfg["containers"].insert(0, nc)
+    if not cfg["node_log"]:
+        sys.exit("no node log: pass --node-log PATH or set node_log in the config")
+    ex = os.path.expanduser
+    cfg["node_log"] = ex(cfg["node_log"])
+    cfg["logs"] = {str(k): ex(str(v)) for k, v in cfg["logs"].items() if k != "node"}
+    cfg["disks"] = {str(k): ex(str(v)) for k, v in cfg["disks"].items()}
+    return cfg
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--config", help="JSON config file (see config.example.json)")
+    ap.add_argument("--node-log", help="zilkworm-node log file")
+    ap.add_argument("--log", action="append", default=[], metavar="NAME=PATH", help="extra log source for the Logs tab")
+    ap.add_argument("--node-container", help="docker container running the node")
+    ap.add_argument("--container", action="append", default=[], help="docker container to list as a service")
+    ap.add_argument("--unit", action="append", default=[], help="systemd user unit to list")
+    ap.add_argument("--disk", action="append", default=[], metavar="NAME=PATH", help="path whose disk usage to show")
+    ap.add_argument("--allowed-host", action="append", default=[], help="extra Host header value to accept (web)")
+    ap.add_argument("--network", help="label shown in the header (default mainnet)")
+    ap.add_argument("--bind", help="web bind address (default 127.0.0.1)")
+    ap.add_argument("--port", type=int, help="web port (default 8590)")
+    ap.add_argument("--web", action="store_true", help="serve the web page instead of the terminal view")
+    ap.add_argument("--once", action="store_true", help="print one JSON snapshot and exit")
+    ap.add_argument("--every", type=float, default=2.0, help="refresh interval in seconds")
+    a = ap.parse_args()
+    cfg = load_config(a)
+    feed, status = Feed(cfg["node_log"]), Status(cfg)
+    feed.poll()
+    if a.once:
+        s = snapshot(cfg, feed, status)
+        s["series"] = s["series"][-3:]
+        print(json.dumps(s, indent=1))
+    elif a.web:
+        web(cfg, feed, status, a.every)
+    else:
+        terminal(cfg, feed, status, a.every)
+
+
+if __name__ == "__main__":
+    main()

@@ -16,6 +16,7 @@
 #include <zilk_core/core/common/util.hpp>  // to_hex
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/node/bundle_assembler.hpp>  // assemble_from_recorder, last_code_mismatch
+#include <zilk_core/node/db_trace.hpp>    // --db-trace: the frame flush and the commit marks
 #include <zilk_core/node/host_types.hpp>  // to_string(Error)
 #include <zilk_core/node/pipeline_util.hpp>  // phase_us
 #include <zilk_core/print.hpp>  // sys_println
@@ -24,6 +25,9 @@ namespace zilkworm::host {
 
 Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number) {
     using clock = std::chrono::steady_clock;
+    // Role 12; the frame is written after the commit landed, never before the reply.
+    const dbtrace::RoleScope commit_role{dbtrace::kRoleCommit};
+    dbtrace::mark(dbtrace::kMarkCommit0);
     const auto t0 = clock::now();
     auto w = db_.begin_write();
     if (!w) return std::unexpected(w.error());
@@ -42,6 +46,7 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
     }
     if (auto r = w->commit(); !r) return std::unexpected(r.error());
     const auto t_txn = clock::now();
+    dbtrace::mark(dbtrace::kMarkCommit1);
     // The steady point this commit made (Options::sync_every, or F11's
     // pre-checkpoint sync), for the next block's line; zeros when it made
     // none. Read from the transaction while it still lives: no other commit
@@ -82,6 +87,21 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
     // After the commit's own figure is taken: the meter's time is not the commit's. Only blocks that landed are
     // metered.
     if (cfg_.coalesce_meter) coalesce_.observe(ws, dirty_bytes, retired_bytes);
+    dbtrace::flush_block();  // off: one branch; on: the drain and the frame write
+    return {};
+}
+
+Result<void> BlockPipeline::commit_or_append(BlockWriteSet& ws, uint64_t number, bool no_commit) {
+    if (!no_commit) return commit_now(ws, number);
+    try {
+        // Before the caches (a pool round reads the overlay); never_commit's append leaves ws intact.
+        batch_.append(std::move(ws), /*witness_staged=*/false);
+    } catch (...) {
+        return std::unexpected(Error::kDbIo);
+    }
+    shared_nodes_.apply(ws);
+    ancestor_cache_.advance(ws.header);
+    flat_cache_.apply(ws);
     return {};
 }
 

@@ -1,7 +1,9 @@
 import sys,json,statistics as st
+import os
+NODE_LOG = os.environ.get("NODE_LOG") or sys.exit("set NODE_LOG to the node log path")
 # usage: window4.py <mark> [n=200] [skip=8]   tail-aware summary for long windows
 mark=int(sys.argv[1]); n=int(sys.argv[2]) if len(sys.argv)>2 else 200; skip=int(sys.argv[3]) if len(sys.argv)>3 else 8
-L=[l for l in open("/home/somnath/Documents/code/ethnode/logs/z6m-node-mainnet.log") if '"newPayload":"VALID"' in l]
+L=[l for l in open(NODE_LOG) if '"newPayload":"VALID"' in l]
 rows=[json.loads(l.split("stdout: ",1)[1]) for l in L[mark+skip:mark+skip+n]]
 rows=[r for r in rows if 0<r["arrival_lag_ms"]<30000 and "exec" in r["ms"]]
 if not rows: sys.exit("no rows")

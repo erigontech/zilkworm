@@ -3,7 +3,7 @@
 # Z6M_LOOP_DIR: the node's directory (start-node.sh, logs/, loop/); Z6M_UNIT: the unit name;
 # Z6M_MEMORY_MAX: the unit's memory cap. The env vars listed below reach start-node.sh.
 set -euo pipefail
-F=${Z6M_LOOP_DIR:-/mnt/nodes_legion/z6m-fresh}; BIN=$1; UNIT=${Z6M_UNIT:-z6m-fresh-node}
+F=${Z6M_LOOP_DIR:?set Z6M_LOOP_DIR}; BIN=$1; UNIT=${Z6M_UNIT:-z6m-fresh-node}
 ENVS=(-E Z6M_NODE_BIN=$BIN -E PREFETCH=${PREFETCH:-16} -E PREWARM=${PREWARM:-32})
 for v in SHARED_CODE_CACHE MALLOC_PRELOAD GLIBC_TUNABLES WITNESS_DEFER PREFETCH_SKIP; do [ -n "${!v:-}" ] && ENVS+=(-E "$v=${!v}"); done
 systemctl --user stop $UNIT

@@ -1,16 +1,10 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Seam D (docs/host-exec/impl/15-integration.md §15.2): the flat state and the trie must
-// agree about storage roots and empty accounts.
-//
-// Why a chain and not a single block: a wrong storage_root in the accounts table
-// does not fail the block that wrote it. It fails the NEXT block, whose account
-// leaf is rebuilt from that row -- GridMPT rejects it with "Pre value mismatch
-// in existing leaf", or worse computes a plausible wrong root. So the test runs
-// several blocks in sequence, each reading what its predecessor committed, and
-// compares the whole flat state against an independently maintained reference
-// after every one.
+// Seam D (docs/host-exec/impl/15-integration.md §15.2): the flat state and the trie must agree about storage roots and empty accounts.
+// A wrong storage_root in the accounts table fails the NEXT block (its account leaf is rebuilt from that row: GridMPT rejects "Pre value
+// mismatch in existing leaf", or computes a plausible wrong root), so the test runs several blocks in sequence and compares the whole flat
+// state against an independently maintained reference after every one.
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -554,39 +548,15 @@ TEST_CASE("unwind restores byte-identical state, twice", "[node][chain][reorg][s
     CHECK(run_block(4, r3, addr_of(1), 333, word(23)) == r4);
 }
 
-// Unit 02 §2.7: the sweeper must reclaim superseded nodes without ever removing
-// a live one. "Live" is checked the only way that matters -- the chain keeps
-// advancing afterwards, which requires every node the next block unfolds.
-//
-// The leaked-row count is *characterised*, not asserted to zero: structural
-// rewrites drop subtrees whose interiors are never visited, so those rows leak
-// by design (§2.4). Recording the number here makes a regression visible.
-// The sweeper test that lived here is gone, and this time for a reason that
-// holds: blocks no longer write the hash-keyed node row at all, so nothing
-// supersedes anything and there are no GC candidates to reclaim.
-//
-// It was removed once before on the same reasoning and had to be restored,
-// because that table was quietly serving as the reorg history -- an in-place
-// path-keyed update leaves no trace of what it replaced. That job now belongs to
-// the node undo journal (UndoRecord::nodes), which "unwind restores
-// byte-identical state, twice" covers directly. HostDb::node_link, node_unlink,
-// sweep and the gc table are unreferenced by the block path and can be deleted;
-// that is its own change.
+// No sweeper test: blocks no longer write the hash-keyed node row, so nothing supersedes anything and there are no GC candidates.
+// The hash-keyed table's old job as reorg history belongs to the node undo journal (UndoRecord::nodes), covered by "unwind restores
+// byte-identical state, twice". HostDb::node_link, node_unlink, sweep and the gc table are unreferenced by the block path and can be
+// deleted in their own change.
 
-// Does the path-keyed store stay self-sufficient across a chain that actually
-// restructures the trie?
-//
-// Unit 17 §17.9: on mainnet, chained execution asked for storage nodes the path
-// store did not hold, at trie depths 6 and 11. It never failed a block, because
-// find_node_at falls through to the hash-keyed table and gets the right answer
-// by a slower route -- so the symptom is a nonzero fallback count, not a wrong
-// root, and nothing surfaced it.
-//
-// The existing chain test does not reproduce it: three slots and a single
-// deletion never restructure anything. This one churns a wide storage trie hard
-// enough to force branch collapses, extension merges and leaves moving between
-// depths, and asserts after every block that every node read came from its
-// position.
+// Does the path-keyed store stay self-sufficient across a chain that restructures the trie? On mainnet, chained execution asked for storage
+// nodes the path store did not hold (depths 6 and 11); find_node_at falls through to the hash-keyed table and answers right by a slower
+// route, so the symptom is a nonzero fallback count, not a wrong root. This test churns a wide storage trie hard enough to force branch
+// collapses, extension merges and leaves moving between depths, and asserts after every block that every node read came from its position.
 TEST_CASE("a churning storage trie keeps the path store self-sufficient",
           "[node][chain][unit17]") {
     TempDb tmp{"churn"};
@@ -757,17 +727,10 @@ TEST_CASE("a churning storage trie keeps the path store self-sufficient",
     }
 }
 
-// Does an account's storage survive its own death?
-//
-// The remaining untested dimension for unit 17 §17.9. A storage trie is keyed by
-// owner = keccak(address), which does not change when an account is destroyed
-// and recreated at the same address -- CREATE2 makes that ordinary. Nothing
-// deletes a dead account's subtree, so the recreated account's trie shares a
-// namespace with rows from its predecessor, and any position the new trie does
-// not happen to overwrite still holds the old node.
-//
-// If that is the mainnet gap, this fails on the block after the recreation with
-// a stale position rather than an absent one.
+// Does an account's storage survive its own death? A storage trie is keyed by owner = keccak(address), unchanged when an account is
+// destroyed and recreated at the same address (CREATE2 makes that ordinary), and nothing deletes a dead account's subtree, so any position
+// the new trie does not overwrite still holds the old node. If that is the mainnet gap, this fails on the block after the recreation with a
+// stale position rather than an absent one.
 TEST_CASE("a destroyed and recreated account does not inherit stale storage rows",
           "[node][chain][unit17]") {
     TempDb tmp{"rebirth"};
@@ -936,17 +899,9 @@ TEST_CASE("a destroyed and recreated account does not inherit stale storage rows
     }
 }
 
-// Many small storage tries, churned -- the shape unit 17 §17.9 actually shows.
-//
-// The stale positions on mainnet were all depth 1-4 holding 39 to 66 byte nodes.
-// At depth 3 a storage leaf still has 61 nibbles of remaining path, which
-// HP-encodes to 31 bytes, so a 39-byte node there is a LEAF: these are tries
-// with a handful of slots, not the 400-slot trie the churn test above uses. And
-// the same paths recurred across unrelated owners, which is what many accounts
-// sharing a storage layout looks like.
-//
-// So: dozens of accounts with two to five slots each, churned so their leaves
-// move between depths every block.
+// Many small storage tries, churned. The stale mainnet positions were depth 1-4 holding 39 to 66 byte nodes: at depth 3 a leaf has 61
+// nibbles left (31 bytes HP-encoded), so a 39-byte node there is a LEAF, i.e. tries with a handful of slots, recurring across unrelated
+// owners. So: dozens of accounts with two to five slots each, churned so their leaves move between depths every block.
 TEST_CASE("many small storage tries keep the path store self-sufficient",
           "[node][chain][unit17]") {
     TempDb tmp{"smalltries"};
@@ -1553,6 +1508,8 @@ struct PfRun {
     RootCheckResult pre_res;
     size_t pre_nodes_before{0}, late_nodes_after{0};
     size_t late_wit_nodes{0};
+    //! The journaled accounts' cached leaf RLPs (buffer, length, storage-root offset) before the first check and after the last.
+    std::vector<std::string> leaves_before, leaves_after;
 };
 
 //! Folds `ops` on the database as `parent` left it, serially or with `pf`, through
@@ -1570,7 +1527,7 @@ struct PfRun {
 //! known yet: the check says what it found.
 void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const std::vector<PfOp>& ops,
                   const ParallelFolds* pf, const prefetch::NodeCache* cache, PfRun& r,
-                  const evmc::bytes32* known_root = nullptr, bool writes_only = false) {
+                  const evmc::bytes32* known_root = nullptr, bool writes_only = false, bool last_check = true) {
     r.blob = DirectState::build_blob_from_accounts({}, {}, {});
     r.s = std::make_unique<DirectState>(std::span<uint8_t>{r.blob.data(), r.blob.size()});
     REQUIRE(r.s->sanitize());
@@ -1590,6 +1547,20 @@ void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const
     RootChecker rc{*r.s};
     rc.set_node_sink(&r.sink);
     rc.retain_journal(true);
+    const auto leaf_rlps = [&] {
+        std::vector<std::string> v;
+        for (const auto& a : r.s->changed_addresses_journal()) {
+            const Account* pa = r.s->read_account(a);
+            if (pa == nullptr) continue;
+            v.emplace_back(reinterpret_cast<const char*>(pa->acc_rlp_buf), sizeof pa->acc_rlp_buf);
+            v.back() += static_cast<char>(pa->acc_rlp_len);
+            v.back() += static_cast<char>(pa->acc_rlp_sroot_off);
+        }
+        return v;
+    };
+    r.leaves_before = leaf_rlps();
+    const auto& leaves_before = r.leaves_before;
+    rc.set_last_check(last_check && !writes_only);
     if (pf != nullptr) rc.set_parallel_folds(pf);
     if (writes_only) {
         // The pre-reply check: the written keys' updates, no node notes.
@@ -1601,13 +1572,14 @@ void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const
         if (pf != nullptr) rc.set_parallel_folds(&none);
         rc.set_writes_only(true);
         r.s->note_nodes(false);
-        r.s->snapshot_acc_rlp();
         const auto ns0 = r.s->node_source_stats();
         r.pre_res = rc.check(r.block, EVMC_PRAGUE);
+        CHECK(leaf_rlps() == leaves_before);  // a writes-only check leaves the cached leaf RLPs pre-block
         const auto& ns1 = r.s->node_source_stats();
         r.pre_nodes_before = ns1.path_hits - ns0.path_hits + r.pre_res.folds.path_hits;
         r.s->note_nodes(false);  // nothing between; the late check turns it on
         rc.set_writes_only(false);
+        rc.set_last_check(last_check);
         rc.set_node_sink(nullptr);  // the rows are the pre-reply sink's; a second check must not add to them
         rc.set_parallel_folds(nullptr);  // serial, as the pipeline's after-reply check is
         // The after-reply check, where the commit thread would run it: serial, on a read of
@@ -1623,9 +1595,6 @@ void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const
         }
         auto fb = PoolFoldBackend::open(db, *late_cache, hits, misses);
         REQUIRE(fb != nullptr);
-        // The first check stamped the cached leaf RLPs post-block; the pre-block
-        // leaves come back for this one.
-        r.s->restore_acc_rlp();
         r.s->note_nodes(true);
         r.s->attach_host(*fb, r.rec);
         const auto ns2 = r.s->node_source_stats();
@@ -1638,6 +1607,7 @@ void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const
     } else {
         r.res = rc.check(r.block, EVMC_PRAGUE);
     }
+    r.leaves_after = leaf_rlps();
     r.block.state_root = r.res.computed_root;
     r.roots = rc.computed_storage_roots();
     // Before the write set takes the sink's rows and the witness the recorder's nodes.
@@ -2257,6 +2227,15 @@ TEST_CASE("root writes-only changes nothing: random blocks", "[node][chain][root
         CHECK(rwo.res.computed_root == ser.res.computed_root);
         CHECK(rwo.pre_res.missing_nodes == 0);
         CHECK(rwo.res.missing_nodes == 0);
+        // The state's last check does not stamp; a check not told so does (the guest's incremental check reads the stamp).
+        CHECK(ser.leaves_after == ser.leaves_before);
+        CHECK(rwo.leaves_after == rwo.leaves_before);
+        {
+            PfRun stamped;
+            pf_run_block(*db, parent, n, ops, nullptr, nullptr, stamped, nullptr, false, /*last_check=*/false);
+            CHECK(stamped.res.computed_root == ser.res.computed_root);
+            CHECK(stamped.leaves_after != stamped.leaves_before);
+        }
         // The rows the pre-reply fold put: the serial fold's, less the root rows of the
         // accounts it did not fold (a read-only account's serial fold re-emits its
         // unchanged root row, which the database holds already; the writes-only run

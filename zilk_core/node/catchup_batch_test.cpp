@@ -873,16 +873,11 @@ TEST_CASE("cl-catchup-commit batch: a request below the head is answered from th
           "[node][catchup][batch][flush]") {
     // A forkchoiceUpdated that does not name our head and a newPayload whose
     // parent is not our head are decided on the database and the kept chains
-    // (forkchoice_to_nolock / side_payload_nolock): every row those decisions
-    // read is a landed one, and a block the batch still holds simply is not
-    // found, which answers SYNCING (the payload kept) -- legal, and the CL
-    // retries once the catch-up's chunks have landed it. Landing the batch for
-    // the request was the reviewed defect: a slot's forkchoice or a side
-    // payload drained the whole pending batch (up to the auto cap, ~4 GB)
-    // synchronously under EngineApi::mu_, at every such request, while a
-    // catch-up ran. The pin: after each request the batch is exactly what it
-    // was -- pending 2, the database head still at the landed prefix -- and
-    // the ancestor forkchoice still answers VALID with the head staying.
+    // (forkchoice_to_nolock / side_payload_nolock): every row those decisions read is a landed one, and a block the batch still holds is not
+    // found, which answers SYNCING (the payload kept) -- legal, and the CL retries once the chunks have landed it. A request must not land
+    // the batch: that drained the whole pending batch (up to the auto cap, ~4 GB) under EngineApi::mu_ at every such request. The pin: after
+    // each request the batch is exactly what it was -- pending 2, the database head still at the landed prefix -- and the ancestor forkchoice
+    // still answers VALID with the head staying.
     const auto chain = withdrawal_chain(11, 14);
     REQUIRE(chain.size() == 12);  // blocks 2..13
     Rig r{"req-land", 512, false, 0, false, /*catchup_commit_batch=*/4};
@@ -1173,19 +1168,12 @@ TEST_CASE("cl-catchup-commit: the CLI's flag resolution (the default matrix)",
 TEST_CASE("cl-catchup-commit batch: the block-cap wait is the auto shape's -- an explicit N keeps executing",
           "[node][catchup][batch][cap]") {
     // over_block_cap is the block-start wait's gate (block_pipeline execute():
-    // over_block_cap -> flush_to_cap, and only a chunk's COMMIT releases the
-    // wait). The AUTO shape holds the cap as a promise at every block start: a
-    // crash replays at most the auto cap. An explicit --catchup-commit-batch N
-    // never made that promise -- on the base this branch came from
-    // (zilkworm-port 672b7dc8) the engine never waited at a block start, the
-    // flush lagged execution freely, and every chunk's transaction overlapped
-    // the blocks after it. With the wait ungated (the reviewed defect) the
-    // engine sat at every (N+1)th block start for the previous chunk's commit,
-    // which on a store whose commits are slow is most of the catch-up's time.
-    // The pin, at the gate itself: with unlanded == max_blocks the explicit-N
-    // gate is FALSE (the append trigger arms the flush as ever; the byte bound
-    // is what holds the overlay), the auto gate is TRUE -- and the engine may
-    // append past an explicit cap that nothing is landing from.
+    // over_block_cap -> flush_to_cap, and only a chunk's COMMIT releases the wait). The AUTO shape holds the cap as a promise at every
+    // block start: a crash replays at most the auto cap. An explicit --catchup-commit-batch N never made that promise: the engine never waits
+    // at a block start, the flush lags execution freely and every chunk's transaction overlaps the blocks after it (a wait there would stall
+    // every (N+1)th block start behind the previous chunk's commit). The pin, at the gate itself: with unlanded == max_blocks the explicit-N
+    // gate is FALSE (the append trigger arms the flush; the byte bound holds the overlay), the auto gate is TRUE -- and the engine may append
+    // past an explicit cap that nothing is landing from.
     // CatchupBatch is neither copyable nor movable: the batch is passed in.
     auto arm = [](CatchupBatch& b, uint32_t cap, bool auto_batch) {
         b.pause_flush_for_test(true);  // the flush never runs: nothing lands, no database behind the batch
@@ -1803,15 +1791,10 @@ std::vector<Block> two_contract_chain(uint64_t seed, const char* oracle_tag) {
 
 TEST_CASE("cl-catchup-commit batch: a block's parallel folds read the same state as its snapshot",
           "[node][catchup][batch][folds]") {
-    // The re-review's N1: a batched block's fold workers opened their read
-    // transaction with plain begin_read (pool_fold.hpp), so their reads went to
-    // mdbx at the database's head -- behind the block's own overlay for
-    // everything the batch has executed but not landed. On the warmed node the
-    // per-block node cache answers them first (the prefetch walks the same
-    // paths the fold does), so the stale window only shows without the warmers;
-    // this rig runs exactly that shape. The block's workers must see the same
-    // rows its snapshot sees: every fold a worker runs is then clean and used,
-    // none is thrown away and folded again on the engine thread.
+    // A batched block's fold workers must read through the block's overlay snapshot, not plain begin_read (pool_fold.hpp), which goes to mdbx
+    // at the database's head, behind everything the batch has executed but not landed. On the warmed node the per-block node cache answers
+    // first, so the stale window only shows without the warmers; this rig runs exactly that shape. The block's workers must see the same rows its
+    // snapshot sees: every fold a worker runs is then clean and used, none is thrown away and folded again on the engine thread.
     const auto chain = two_contract_chain(21, "folds-oracle");
     REQUIRE(chain.size() == 6);
 

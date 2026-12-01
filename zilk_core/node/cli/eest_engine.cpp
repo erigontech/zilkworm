@@ -1,34 +1,19 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// EEST blockchain_tests_engine runner: drives the node's real Engine API path
-// with the fixtures' engineNewPayloads. Each fixture file holds HiveFixture
-// subtests (blockchain_tests_engine format, execution-spec-tests v5): a pre
-// alloc, a genesisBlockHeader, a list of engine_newPayloadVx directives and the
-// expected post-state. For every subtest this builds a HostDb from the alloc,
-// instantiates BlockPipeline + EngineApi with the production configuration, and
-// answers each directive through EngineApi::handle -- the same handler a
-// JSON-RPC newPayload hits -- then checks:
-//
+// EEST blockchain_tests_engine runner (execution-spec-tests v5 HiveFixture subtests): per subtest it builds a HostDb from
+// the pre alloc, runs BlockPipeline + EngineApi with the production configuration, and answers each engineNewPayloads
+// directive through EngineApi::handle (the handler a JSON-RPC newPayload hits), then checks:
 //   1. forkchoiceUpdated to the genesis block answers VALID;
-//   2. each engineNewPayloads entry answers VALID, or INVALID with a
-//      validationError of the class the fixture pins (same exception map the
-//      state-transition runner matches expectException with);
-//   3. a payload answered VALID is followed by forkchoiceUpdatedVy naming its
-//      own hash, which answers VALID (a sibling-branch payload is kept by the
-//      engine and executed by that forkchoice -- the node's reorg path);
-//   4. after all payloads the head is `lastblockhash` and its state root is
-//      the root of the fixture's postState alloc.
+//   2. each payload answers VALID, or INVALID with a validationError of the class the fixture pins (the state-transition
+//      runner's exception map);
+//   3. a VALID payload is followed by forkchoiceUpdatedVy naming its hash, answering VALID (a sibling branch is executed by
+//      that forkchoice: the reorg path);
+//   4. at the end the head is `lastblockhash` and its state root is the postState alloc's.
+// Follows execution-spec-tests' hive consumer (simulator_logic/test_via_engine.py). Skipped with the reason on its line: a
+// network that is not ours, a payload directive version outside 1..5, a forkchoice version outside 1..4.
 //
-// The behavior follows execution-spec-tests' own hive consumer
-// (src/pytest_plugins/consume/simulators/simulator_logic/test_via_engine.py).
-// Fixtures a node that advertises only these directives cannot receive are
-// skipped, not failed: a subtest whose network is not one of ours, and any
-// engine directive version outside 1..5 (payload) or 1..4 (forkchoice) is
-// skipped with the reason on its line.
-//
-// Exit codes, for ctest (SKIP_RETURN_CODE 2): 0 all subtests passed (skips
-// allowed), 1 any failed, 2 every subtest skipped.
+// Exit codes, for ctest (SKIP_RETURN_CODE 2): 0 all subtests passed (skips allowed), 1 any failed, 2 every subtest skipped.
 //
 // Usage:
 //   z6m_eest_engine [flags] <fixture.json> [<fixture2> ...]
