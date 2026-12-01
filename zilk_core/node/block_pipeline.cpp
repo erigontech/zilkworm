@@ -291,7 +291,7 @@ void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
     const unsigned pool = std::max({cfg.prewarm_threads, cfg.prefetch_threads, 2u});
     // The re-speculation's threads are kept for life too.
     const unsigned asked_respec = respec_enabled(cfg) ? cfg.respec_threads : 0u;
-    // --early-storage-fold's threads are kept for life as well.
+    // The early-fold threads are kept for life.
     const unsigned early = cfg.early_storage_fold ? cfg.early_fold_threads : 0u;
     if (pool + cfg.pool_prewarm_threads + asked_respec + early <= room) return;
     const unsigned asked_pool = pool, asked_rounds = cfg.pool_prewarm_threads;
@@ -465,7 +465,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         const unsigned t = cfg_.respec_threads;
         respec_pool_ = std::make_unique<ThreadPool>(t);
     }
-    // --early-storage-fold: made here, not by the engine thread at its first block, whose one-CPU pin its threads would inherit.
+    // Made here: threads made by the engine thread inherit its one-CPU pin.
     if (cfg_.early_storage_fold && cfg_.early_fold_threads > 0) early_pool_ = std::make_unique<EarlyFoldPool>(cfg_.early_fold_threads);
 }
 
@@ -1278,12 +1278,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // lifts the first half: the plan sweeps to the end here, and the sweep kept going beside the pass predicts
         // the captures that publish after it as they come).
         silkworm::RespecRun* respec = sp.respec_plan();
-        // --early-storage-fold (early_fold.hpp): the folds start under the serial pass. A local after `held`: it is gone
-        // before the state it watches, and its threads hold only copies.
+        // Declared after `held`: gone before the state it watches.
         std::optional<EarlyFolds> early;
         const bool early_rwo = plan.root_writes_only && !recorder_.over_budget();
         if (cfg_.early_storage_fold) {
-            out.us.early_fold_mode = 2;  // asked for, not running: no captures, no parallel folds, or no writes-only fold
+            out.us.early_fold_mode = 2;  // asked for, not running
             const unsigned fold_threads_now =
                 no_reuse_once_ ? 0u : std::min(parallel_folds_setting().load(), pool_threads_->size());
             if (early_pool_ && fold_threads_now > 0 && reuse_table && early_rwo && state.host_backed() &&
@@ -1433,7 +1432,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // block's: before any verdict, the block runs again from scratch
         // without reuse, and that run's answer is the answer.
         auto rerun_without_reuse = [&](const std::string& why) -> Outcome {
-            if (early) early->end();  // its folds are of this run's slots
+            if (early) early->end();
             (void)finish_deferred();  // its jobs read the receipts, which the re-run refills
             bal_job.reset();  // its thread reads both recorders, which the re-run resets
             sp.stop_respec();  // before the block moves: its threads read it
@@ -1847,7 +1846,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             // --root-writes-only: the workers copy no nodes and the merge replays none;
             // the witness gets them from the after-reply check.
             folds_cfg.notes = !root_writes_only;
-            // The early folds are the writes-only fold's: a check that is not one takes none of them.
+            // The early folds are the writes-only fold's.
             if (early && root_writes_only) folds_cfg.early = &*early;
         }
 

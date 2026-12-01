@@ -1,13 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// --early-storage-fold: an account's storage fold starts as soon as its last writing transaction is applied, on a fold
-// thread, so the check after the serial loop only folds the late accounts (docs/host-exec/early-fold.md).
-//
-// EarlyFolds watches the diffs the serial pass applies (AppliedObserver). An account written by transaction t whose last
-// predicted writer (the published first captures' write sets) is <= t, with every later capture known, is copied (FoldSlots)
-// and handed to a thread. A later write, deletion or code change of a started account marks its fold dirty. The check asks
-// (EarlyFoldSource): a clean fold is merged as a worker's would be, anything else is folded by the check as before.
+// --early-storage-fold: storage folds start under the serial pass. Design and invariants: docs/host-exec/early-fold.md.
 
 #pragma once
 
@@ -41,7 +35,7 @@ struct EarlyFoldMeters {
     uint32_t started{0};  //!< folds handed to a thread
     uint32_t used{0};     //!< ...whose result the check merged
     uint32_t redone{0};   //!< ...that the check folded itself: started - used
-    uint32_t late{0};     //!< ...of which a later diff wrote, deleted or re-coded the account after the copy
+    uint32_t late{0};     //!< ...of which a later diff wrote, deleted or re-coded the account after its copy
     uint32_t writers{0};  //!< accounts the block's diffs wrote storage of
     uint32_t unknown{0};  //!< transactions that had no published capture when the serial pass ended
     uint32_t hook_us{0};  //!< the engine thread's time in the observer (copies included)
@@ -50,11 +44,10 @@ struct EarlyFoldMeters {
     uint32_t wait_us{0};  //!< the check's wait for folds still running
 };
 
-//! A node source for a fold thread's snapshot: the block's own view, no per-block node cache (which is filled while the
-//! serial pass runs and read without a lock). Null if no snapshot can be had.
+//! A fold thread's node source: the block's own view, no per-block node cache (it is read without a lock). Null: no snapshot.
 std::unique_ptr<::zilkworm::HostBackend> open_early_backend(const HostDb& db, bool on_overlay);
 
-//! One block's folds in flight, shared with the fold threads (which may outlive the block by one fold).
+//! One block's folds in flight, shared with the fold threads.
 class EarlyFoldSet {
   public:
     using OpenBackend = std::function<std::unique_ptr<::zilkworm::HostBackend>()>;
@@ -69,13 +62,13 @@ class EarlyFoldSet {
     EarlyFoldSet(OpenBackend open, ::zilkworm::NodeSink* sink, uint32_t delay_us, int engine_cpu)
         : open_{std::move(open)}, sink_{sink}, delay_us_{delay_us}, engine_cpu_{engine_cpu} {}
 
-    //! Engine thread. The task stays valid until the set is destroyed.
+    //! Engine thread; the task lives as long as the set.
     Task* submit(::silkworm::cmd::state_transition::FoldSlots&& slots);
     //! Engine thread: takes a queued task back; false if a thread has begun it.
     bool steal(Task& t) noexcept;
     //! Engine thread: waits until a running task is done.
     void wait_done(Task& t) noexcept;
-    //! The threads leave once the queue is empty (or at once, abandoned).
+    //! The threads leave once the queue is empty, or at once if abandoned.
     void close(bool abandon) noexcept;
     //! A fold thread's loop: returns after close().
     void work() noexcept;
@@ -94,8 +87,7 @@ class EarlyFoldSet {
     std::atomic<bool> queued_{false};  //!< something to look at: a task or the close; what an idle thread polls
 };
 
-//! The fold threads, kept across blocks. One block's set runs on them at a time (the pool's batches are exclusive; the next
-//! block's set waits for the last one's threads to leave, which they do once it is closed).
+//! The fold threads, kept across blocks; one block's set runs on them at a time.
 class EarlyFoldPool {
   public:
     explicit EarlyFoldPool(unsigned threads) : pool_{threads}, threads_{threads} {}
@@ -108,7 +100,7 @@ class EarlyFoldPool {
     std::deque<ThreadPool::ErrandHandle> launchers_;  //!< the blocks' launchers, oldest first, until they have returned
 };
 
-//! One block's early-fold plan and tap. Engine thread only, except for what EarlyFoldSet says.
+//! One block's early-fold plan and tap; engine thread only.
 class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::cmd::state_transition::EarlyFoldSource {
   public:
     struct Env {
@@ -118,7 +110,7 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
         ::silkworm::ReuseTable& table;
         size_t txs{0};
         ::zilkworm::NodeSink* sink{nullptr};
-        bool first_write{false};  //!< tests: an account's last writer is taken to be its first (every later write is unpredicted)
+        bool first_write{false};  //!< tests: an account's last writer is taken to be its first
         uint32_t delay_us{0};     //!< tests: a fold thread waits this long before each fold
         int engine_cpu{-1};       //!< the fold threads stay off it
     };
@@ -127,7 +119,7 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
 
     //! Starts the threads and reads the captures published so far.
     void begin();
-    //! No more folds: the threads leave. Idempotent. The meters are final after it.
+    //! No more folds: the threads leave. Idempotent; the meters are final after it.
     void end() noexcept;
     //! Tests: waits until every fold started has run (or been taken back).
     void settle() noexcept;
@@ -139,10 +131,10 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
 
   private:
     static constexpr int32_t kNever = INT32_MAX;
-    static constexpr int32_t kUnset = -2;  //!< tx indexes are >= -1 (-1: the block-start system calls)
+    static constexpr int32_t kUnset = -2;  //!< tx indexes are >= -1 (-1: the block-start calls)
     struct Acct {
         evmc::address addr;
-        int32_t pred_last{kUnset};  //!< the last transaction a published capture writes its storage in; kNever: do not fold early
+        int32_t pred_last{kUnset};  //!< last tx whose published capture writes its storage; kNever: no early fold
         int32_t wlast{kUnset};      //!< the last transaction whose applied diff wrote it
         uint32_t gen{0};            //!< of the queue entry that counts
         bool tainted{false};        //!< deleted or given code in this block: never folded early
@@ -168,12 +160,12 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
 
     Env env_;
     std::shared_ptr<EarlyFoldSet> set_;
-    std::unordered_map<evmc::address, Acct> accts_;  // nodes keep their address: Due and the queue point into it
+    std::unordered_map<evmc::address, Acct> accts_;  // node based: Due and waiting_ point into it
     std::priority_queue<Due, std::vector<Due>, std::greater<Due>> due_;
-    std::vector<Acct*> waiting_;      //!< written, not started (entries that have started are dropped at the next rescan)
+    std::vector<Acct*> waiting_;      //!< written, not started; started ones are dropped at the next requeue
     std::vector<Acct*> moved_;        //!< accounts whose predicted last writer a rescan moved
     std::vector<Acct*> wrote_now_;    //!< accounts the diff being observed wrote
-    std::vector<uint32_t> unscanned_;  //!< transactions whose capture has not been read
+    std::vector<uint32_t> unscanned_;  //!< txs whose capture has not been read
     int32_t unknown_{-1};              //!< the last of them, -1 if none
     int32_t last_rescan_{-100};
     bool began_{false}, ended_{false}, loop_done_{false}, seeded_{false};

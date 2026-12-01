@@ -278,8 +278,7 @@ namespace {
         return storage_root;
     }
 
-    //! fold_account over a copy of the slots (FoldSlots): the same updates, the same walk. The two must be kept in step;
-    //! account_fold_test.cpp folds random accounts both ways.
+    //! fold_account over a copy of the slots; keep the two in step ([root-writes-only] in chain_replay_test folds both ways).
     bytes32 fold_rows(const FoldSlots& in, mpt::GridMPT<true>& storage_trie, std::vector<mpt::TrieNodeFlat>& storage_spill,
                       FoldOut& out) {
         bytes32 storage_root = in.storage_root;
@@ -559,7 +558,7 @@ DeferredFolds::Totals DeferredFolds::finish(std::vector<mpt::TrieNodeFlat>& acc_
     tot.stats.tasks = static_cast<uint32_t>(m.tasks.size());
     tot.stats.updates = static_cast<uint32_t>(m.total_need);
 
-    // ---- folds made before the check (--early-storage-fold) -------------------------
+    // ---- folds made before the check ---------------------------------------------------
     const bool use_early = m.cfg.early != nullptr && m.writes_only && !m.cfg.notes;
     size_t left_tasks = m.tasks.size(), left_need = m.total_need;
     if (use_early) {
@@ -617,7 +616,7 @@ DeferredFolds::Totals DeferredFolds::finish(std::vector<mpt::TrieNodeFlat>& acc_
             t.res = Task::Res::kRedo;
         }
         if (t.early_res) {
-            // A fold made before the check, from the account's final slots.
+            // Made before the check, from the account's final slots.
             if (m.sink != nullptr && t.early_res->sink) m.sink->join(*t.early_res->sink);
             t.early_res->sink.reset();
             tot.path_checks += t.early_res->path_checks;

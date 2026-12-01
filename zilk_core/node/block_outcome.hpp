@@ -160,12 +160,7 @@ struct Outcome {
             note_probe_us{0};
         uint32_t root_tail_pre_us{0}, root_tail_print_us{0}, root_tail_absent_us{0}, root_tail_rlp_us{0},
             root_tail_journal_us{0}, root_tail_recovery_us{0};
-        //! --early-storage-fold (early_fold.hpp), printed only when on. mode: 1 the block ran with it, 2 asked for and not
-        //! running (no captures, no --parallel-folds, no writes-only fold). started: folds handed to a thread; used: merged by
-        //! the check; redone: folded by the check instead; late: started folds written or deleted again after their copy
-        //! (in redone); hook_us: the serial pass's time in the observer, of which snap_us copying and queueing; work_us: the
-        //! used folds' own time (what the check did not spend); wait_us: the check's wait for a fold still running; writers:
-        //! accounts whose storage the diffs wrote; unknown: transactions with no published capture when the pass ended.
+        //! --early-storage-fold, printed only when on; the members are in docs/host-exec/valid-line.md.
         uint32_t early_fold_mode{0}, early_fold_started{0}, early_fold_used{0}, early_fold_redone{0}, early_fold_late{0},
             early_fold_hook_us{0}, early_fold_snap_us{0}, early_fold_work_us{0}, early_fold_wait_us{0},
             early_fold_writers{0}, early_fold_unknown{0};

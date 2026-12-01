@@ -1514,8 +1514,7 @@ struct PfRun {
     std::vector<std::string> leaves_before, leaves_after;
 };
 
-//! The early folds of --early-storage-fold made from the state as it stands (the block's last): one thread, one snapshot, a
-//! fold of every account with written slots that FoldSlots can copy. The check takes them as it takes the node's.
+//! Early folds (--early-storage-fold) of every account FoldSlots can copy, made from the state as it stands.
 struct PfEarly final : silkworm::cmd::state_transition::EarlyFoldSource {
     std::map<evmc::address, std::unique_ptr<silkworm::cmd::state_transition::EarlyResult>, PfAddrLess> done;
     uint32_t made{0};
@@ -2225,7 +2224,7 @@ TEST_CASE("parallel storage folds change nothing: random blocks", "[node][chain]
 // shapes that stress the split: reads that change nothing, a destructed account, slots
 // written blind and to zero.
 TEST_CASE("root writes-only changes nothing: random blocks", "[node][chain][root-writes-only]") {
-    // `early`: the folds are made before the check (--early-storage-fold, from FoldSlots) and the check takes them.
+    // `early`: the check takes folds made before it (--early-storage-fold).
     const bool early = GENERATE(false, true);
     CAPTURE(early);
     uint32_t early_taken = 0;
@@ -2426,7 +2425,7 @@ TEST_CASE("root writes-only changes nothing: random blocks", "[node][chain][root
         REQUIRE(w->commit().has_value());
         parent = header_at(n, ser.res.computed_root);
     }
-    if (early) CHECK(early_taken > 0);  // the check took folds it did not make: the comparisons above covered them
+    if (early) CHECK(early_taken > 0);
 }
 
 // The same comparison over many more chains: different seeds, worker counts, cache coverage, shapes

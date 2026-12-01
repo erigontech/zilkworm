@@ -3920,17 +3920,14 @@ TEST_CASE("BlockPipeline: the account fold across a fall-back, an invalid block 
     }
 }
 
-// --early-storage-fold: a block's storage folds start under the serial pass, from the captures' write sets. Every block ends as it
-// does with the flag off: root, header, witness, state, access list. With `first_write` the plan takes each account's first
-// write for its last, so every later write is one it did not foresee: the fold already started is void, and the check folds the
-// account itself.
+// --early-storage-fold: same root, header, witness, state and access list as with the flag off; `first_write` makes every later write unpredicted.
 TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they do with the flag off",
           "[node][flatcache][pipeline][early-fold]") {
     const bool first_write = GENERATE(false, true);
     const uint8_t defer_mode = GENERATE(uint8_t{1}, uint8_t{2});
     CAPTURE(first_write, defer_mode);
     const FoldThreads fold_threads{4};
-    // The contract of spec_chains_test: storage[calldata] = 1. What a create and a first set of a fresh slot cost (Shanghai).
+    // The contract of spec_chains_test (storage[calldata] = 1) and what a create and a set of a fresh slot cost.
     const Bytes kRuntime{0x5f, 0x35, 0x80, 0x54, 0x50, 0x60, 0x01, 0x90, 0x55, 0x00};
     Bytes kInit{0x60, 0x0a, 0x60, 0x0a, 0x5f, 0x39, 0x60, 0x0a, 0x5f, 0xf3};
     kInit += kRuntime;
@@ -3950,7 +3947,7 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
               on{"early_on", kAmple, false, true, true, 0, false, 2, 0, true, 2, defer_mode, /*root_writes_only=*/true,
                  true, [](BlockPipeline::Config& pc) { pc.early_storage_fold = true; }} {
             on.hooks.early_fold_first_write = first_write;
-            on.hooks.early_fold_settle = true;  // the check finds every fold done, so that what it took is what was made
+            on.hooks.early_fold_settle = true;  // the check finds every fold done
         }
     } rig{defer_mode, first_write};
 
@@ -3971,7 +3968,7 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
         return tx;
     };
     uint64_t caller_nonce[4]{};
-    // A fresh slot of contract `c`, so that every set costs the same.
+    // A fresh slot of contract `c`: every set costs the same.
     auto call_tx = [&](size_t who, size_t c, uint8_t slot) {
         auto tx = tx_base(caller_nonce[who]++, 60'000);
         tx.to = contracts[c];
@@ -4013,8 +4010,7 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
         const auto probe = rig.off.pipe->execute(block_using(parent, w, txs, used, evmc::bytes32{}));
         INFO("probe: " << probe.validation_error);
         REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
-        // A block that names another root: INVALID on the early pipeline too, whatever its folds did (the re-run without
-        // reuse starts no folds, and the ones the first run started are void).
+        // A block that names another root is INVALID on the early pipeline too; its re-run starts no folds.
         const auto bad = rig.on.pipe->execute(block_using(parent, w, txs, used, evmc::bytes32{}));
         REQUIRE(bad.status == BlockPipeline::Outcome::Status::kInvalid);
         CHECK(bad.validation_error == "state root mismatch");
@@ -4042,12 +4038,12 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
             REQUIRE(bal_off.has_value());
             CHECK(*bal_on == *bal_off);
         }
-        // Off, the flag leaves no trace; on, the block ran with it and every fold it started is accounted for.
+        // Off: no trace. On: every fold started is accounted for.
         CHECK(a.us.early_fold_mode == 0);
         CHECK(a.us.early_fold_started == 0);
         INFO("fallback " << b.reuse_fallback << " reuse_used " << b.reuse_used << " ready " << b.reuse_ready << " applied "
                          << b.reuse_applied << " txs " << txs.size());
-        // A block of fewer than four transactions is not speculated, and has no captures to plan from (mode 2).
+        // A block of fewer than four txs is not speculated: no captures, mode 2.
         if (txs.size() >= 4) CHECK(b.us.early_fold_mode == 1);
         CHECK(b.us.early_fold_mode != 0);
         CHECK(b.us.early_fold_used + b.us.early_fold_redone == b.us.early_fold_started);
@@ -4055,7 +4051,7 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
         last_on = b;
     };
 
-    // The senders and the creators are paid; three contracts are made.
+    // Fund the senders; make three contracts.
     std::vector<silkworm::Withdrawal> fund;
     uint64_t wi = 0;
     for (const auto& s : creators) fund.push_back({wi++, 1, s.address, 100'000'000});
@@ -4063,21 +4059,21 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
     run(fund, {}, {});
     run({}, {create_tx(creators[0], 0), create_tx(creators[1], 0), create_tx(creators[2], 0)},
         {kCreateGas, kCreateGas, kCreateGas});
-    CHECK(last_on.us.early_fold_started == 0);  // creations: the accounts are given code, and no early fold
+    CHECK(last_on.us.early_fold_started == 0);  // creations give code: no early fold
 
-    // Block 4: contract 0 is written by transactions 0, 2 and 6, contract 1 by 1, 4 and 7, contract 2 by 3 and 5.
+    // Contract 0 is written by txs 0, 2, 6; contract 1 by 1, 4, 7; contract 2 by 3, 5.
     run({},
         {call_tx(0, 0, 1), call_tx(1, 1, 1), call_tx(2, 0, 2), call_tx(3, 2, 1), call_tx(0, 1, 2), call_tx(1, 2, 2),
          call_tx(2, 0, 3), call_tx(3, 1, 3)},
         std::vector<uint64_t>(8, kSetGas));
     if (first_write) {
-        // Each account's fold starts at its first write; its next write voids it.
+        // Each fold starts at the first write; the next voids it.
         CHECK(last_on.us.early_fold_started == 3);
         CHECK(last_on.us.early_fold_late == 3);
         CHECK(last_on.us.early_fold_used == 0);
         CHECK(last_on.us.early_fold_redone == 3);
     } else {
-        // Each starts at its last write, and the check takes all three.
+        // Each starts at its last write; the check takes all three.
         CHECK(last_on.us.early_fold_started == 3);
         CHECK(last_on.us.early_fold_late == 0);
         CHECK(last_on.us.early_fold_used == 3);
@@ -4085,7 +4081,7 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
         CHECK(last_on.us.early_fold_work_us > 0);
     }
 
-    // More blocks on tries that hold storage now: transfers among the calls, an account written once, one written twice.
+    // Tries that hold storage now; a transfer among the calls; an account written once.
     run({},
         {call_tx(0, 0, 4), call_tx(1, 1, 4), call_tx(2, 0, 5), call_tx(3, 2, 3), call_tx(0, 1, 5), call_tx(1, 2, 4)},
         std::vector<uint64_t>(6, kSetGas));
