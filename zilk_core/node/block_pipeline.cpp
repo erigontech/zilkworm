@@ -739,8 +739,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     const auto t_sync = clock::now();
     if (plan.on_overlay()) {
         if (commit_.joinable()) commit_.join();  // as sync(): the previous block's commit or no-commit late work
-        if (auto e = batch_.take_error()) {
-            fail_block(out, true, *e);
+        if (auto e = batch_.take_error()) {  // take_error already abandoned (on_reset refreshed the head)
+            out.status = Outcome::Status::kInternalError;
+            out.internal = *e;
             return out;
         }
         if (commit_err_) {
