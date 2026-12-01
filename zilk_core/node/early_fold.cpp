@@ -63,7 +63,7 @@ void leave_engine_core(int engine_cpu) noexcept {
         }
         cpu_set_t keep;
         CPU_ZERO(&keep);
-        for (int c = 0; c < CPU_SETSIZE; ++c) {
+        for (size_t c = 0; c < CPU_SETSIZE; ++c) {
             if (CPU_ISSET(c, &set) && !CPU_ISSET(c, &drop)) CPU_SET(c, &keep);
         }
         if (CPU_COUNT(&keep) > 0) (void)sched_setaffinity(0, sizeof(keep), &keep);
@@ -200,6 +200,7 @@ EarlyFolds::EarlyFolds(Env env) : env_{std::move(env)} {}
 void EarlyFolds::begin() {
     const auto t0 = clock::now();
     set_ = std::make_shared<EarlyFoldSet>(env_.open_backend, env_.sink, env_.delay_us, env_.engine_cpu);
+    accts_.reserve(1024);
     unscanned_.reserve(env_.txs);
     for (uint32_t i = 0; i < env_.txs; ++i) unscanned_.push_back(i);
     unknown_ = env_.txs == 0 ? -1 : static_cast<int32_t>(env_.txs) - 1;
@@ -287,6 +288,8 @@ void EarlyFolds::requeue_waiting(int32_t t) {
 void EarlyFolds::queue_due(Acct& a, int32_t t) {
     if (a.task != nullptr || a.tainted) return;
     const int32_t at = env_.first_write ? t : std::max({a.pred_last, unknown_, t});
+    if (a.heap_at == at) return;  // queued for it already
+    a.heap_at = at;
     ++a.gen;
     due_.push(Due{at, a.gen, &a});
 }

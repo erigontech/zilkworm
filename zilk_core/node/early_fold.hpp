@@ -142,6 +142,7 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
         int32_t pred_last{kUnset};  //!< last tx whose published capture writes its storage; kNever: no early fold
         int32_t wlast{kUnset};      //!< the last transaction whose applied diff wrote it
         uint32_t gen{0};            //!< of the queue entry that counts
+        int32_t heap_at{-3};        //!< the transaction that entry is for
         bool tainted{false};        //!< deleted or given code in this block: never folded early
         bool dirty{false};          //!< written after its copy
         bool queued{false};         //!< written and not started
