@@ -1914,12 +1914,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         if (root_writes_only) {
             // The fold's node reads do not feed the witness: they are made again,
             // with the proofs, after the reply. The workers' own note switch is
-            // folds_cfg.notes above. The cached leaf RLPs are taken too: the check
-            // stamps them with the post-block encoding when it ends, and the
-            // after-reply check must see the pre-block leaves this one saw.
+            // folds_cfg.notes above. A writes-only check leaves the cached leaf RLPs
+            // pre-block, which the after-reply check's updates read.
             rc.set_writes_only(true);
             state.note_nodes(false);
-            state.snapshot_acc_rlp();
         }
         const auto ns_fold0 = state.node_source_stats();
         const auto t_check_in = clock::now();
@@ -2407,10 +2405,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 auto fb = PoolFoldBackend::open(db_, h.node_cache, late_hits, late_misses);
                 if (fb) {
                     const auto ns0 = state2.node_source_stats();
-                    // The first check stamped the cached leaf RLPs with the post-block
-                    // encoding when it ended; the pre-block leaves it walked with come
-                    // back for this one (its updates' initial values point into them).
-                    state2.restore_acc_rlp();
                     state2.note_nodes(true);
                     state2.attach_host(*fb, recorder_);
                     rc2.set_node_sink(nullptr);       // the write set's rows are the pre-reply fold's

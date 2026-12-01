@@ -1556,9 +1556,21 @@ void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const
         if (pf != nullptr) rc.set_parallel_folds(&none);
         rc.set_writes_only(true);
         r.s->note_nodes(false);
-        r.s->snapshot_acc_rlp();
+        const auto leaf_rlps = [&] {
+            std::vector<std::string> v;
+            for (const auto& a : r.s->changed_addresses_journal()) {
+                const Account* pa = r.s->read_account(a);
+                if (pa == nullptr) continue;
+                v.emplace_back(reinterpret_cast<const char*>(pa->acc_rlp_buf), sizeof pa->acc_rlp_buf);
+                v.back() += static_cast<char>(pa->acc_rlp_len);
+                v.back() += static_cast<char>(pa->acc_rlp_sroot_off);
+            }
+            return v;
+        };
+        const auto leaves_before = leaf_rlps();
         const auto ns0 = r.s->node_source_stats();
         r.pre_res = rc.check(r.block, EVMC_PRAGUE);
+        CHECK(leaf_rlps() == leaves_before);  // a writes-only check leaves the cached leaf RLPs pre-block
         const auto& ns1 = r.s->node_source_stats();
         r.pre_nodes_before = ns1.path_hits - ns0.path_hits + r.pre_res.folds.path_hits;
         r.s->note_nodes(false);  // nothing between; the late check turns it on
@@ -1578,9 +1590,6 @@ void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const
         }
         auto fb = PoolFoldBackend::open(db, *late_cache, hits, misses);
         REQUIRE(fb != nullptr);
-        // The first check stamped the cached leaf RLPs post-block; the pre-block
-        // leaves come back for this one.
-        r.s->restore_acc_rlp();
         r.s->note_nodes(true);
         r.s->attach_host(*fb, r.rec);
         const auto ns2 = r.s->node_source_stats();
