@@ -41,6 +41,7 @@
 #include <zilk_core/dev/root_checker.hpp>
 #include <zilk_core/node/bundle_assembler.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
+#include <zilk_core/node/early_fold.hpp>
 #include <zilk_core/node/pipeline_util.hpp>  // leave_engine_cpu, the major-fault readers, lower_io_priority
 #include <zilk_core/node/db_trace.hpp>
 #include <zilk_core/node/pool_fold.hpp>
@@ -290,12 +291,14 @@ void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
     const unsigned pool = std::max({cfg.prewarm_threads, cfg.prefetch_threads, 2u});
     // The re-speculation's threads are kept for life too.
     const unsigned asked_respec = respec_enabled(cfg) ? cfg.respec_threads : 0u;
-    if (pool + cfg.pool_prewarm_threads + asked_respec <= room) return;
+    // --early-storage-fold's threads are kept for life as well.
+    const unsigned early = cfg.early_storage_fold ? cfg.early_fold_threads : 0u;
+    if (pool + cfg.pool_prewarm_threads + asked_respec + early <= room) return;
     const unsigned asked_pool = pool, asked_rounds = cfg.pool_prewarm_threads;
     cfg.pool_prewarm_threads = std::min(cfg.pool_prewarm_threads, room / 4);
     if (asked_respec != 0) cfg.respec_threads = std::min(cfg.respec_threads, room / 8);
     const unsigned using_respec = respec_enabled(cfg) ? cfg.respec_threads : 0u;
-    const unsigned pool_room = std::max(room - cfg.pool_prewarm_threads - using_respec, 2u);
+    const unsigned pool_room = std::max(room - cfg.pool_prewarm_threads - using_respec - early, 2u);
     cfg.prewarm_threads = std::min(cfg.prewarm_threads, pool_room);
     cfg.prefetch_threads = std::min(cfg.prefetch_threads, pool_room);
     sys_println(std::string{"{\"reader_budget\":{\"slots\":"} + std::to_string(slots) +
@@ -1273,7 +1276,29 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // lifts the first half: the plan sweeps to the end here, and the sweep kept going beside the pass predicts
         // the captures that publish after it as they come).
         silkworm::RespecRun* respec = sp.respec_plan();
+        // --early-storage-fold (early_fold.hpp): the folds start under the serial pass. A local after `held`: it is gone
+        // before the state it watches, and its threads hold only copies.
+        std::optional<EarlyFolds> early;
+        const bool early_rwo = plan.root_writes_only && !recorder_.over_budget();
+        if (cfg_.early_storage_fold) {
+            out.us.early_fold_mode = 2;  // asked for, not running: no captures, no parallel folds, or no writes-only fold
+            const unsigned fold_threads_now =
+                no_reuse_once_ ? 0u : std::min(parallel_folds_setting().load(), pool_threads_->size());
+            if (fold_threads_now > 0 && reuse_table && early_rwo && state.host_backed() && sink_.fork() != nullptr) {
+                if (!early_pool_) early_pool_ = std::make_unique<EarlyFoldPool>(cfg_.early_fold_threads);
+                const TestHooks* const eth = cfg_.test_hooks;
+                early.emplace(EarlyFolds::Env{
+                    *early_pool_,
+                    [this, on_overlay = plan.on_overlay()] { return open_early_backend(db_, on_overlay); },
+                    state, *reuse_table, block.transactions.size(), &sink_,
+                    eth != nullptr && eth->early_fold_first_write, eth != nullptr ? eth->early_fold_delay_us : 0u});
+                early->begin();
+                chain.set_applied_observer(&*early);
+                out.us.early_fold_mode = 1;
+            }
+        }
         const auto err = chain.insert_block(block, /*check_state_root=*/false);
+        chain.set_applied_observer(nullptr);
         // The serial pass is over: what the re-speculation has not run is of no use, and its threads must be gone before
         // anything they read (the table, the block, which a re-run moves) is touched again.
         sp.stop_respec();
@@ -1404,6 +1429,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // block's: before any verdict, the block runs again from scratch
         // without reuse, and that run's answer is the answer.
         auto rerun_without_reuse = [&](const std::string& why) -> Outcome {
+            if (early) early->end();  // its folds are of this run's slots
             (void)finish_deferred();  // its jobs read the receipts, which the re-run refills
             bal_job.reset();  // its thread reads both recorders, which the re-run resets
             sp.stop_respec();  // before the block moves: its threads read it
@@ -1817,6 +1843,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             // --root-writes-only: the workers copy no nodes and the merge replays none;
             // the witness gets them from the after-reply check.
             folds_cfg.notes = !root_writes_only;
+            // The early folds are the writes-only fold's: a check that is not one takes none of them.
+            if (early && root_writes_only) folds_cfg.early = &*early;
         }
 
         // The receipts root and the logs bloom, computed beside the prefetch
@@ -1870,6 +1898,19 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         const auto t_check_in = clock::now();
         const auto res = rc.check(block.header, rev);
         const auto t_check_out = clock::now();
+        if (early) {
+            early->end();
+            const auto& em = early->meters();
+            auto& u = out.us;
+            u.early_fold_started = em.started;
+            u.early_fold_used = em.used;
+            u.early_fold_redone = em.redone;
+            u.early_fold_late = em.late;
+            u.early_fold_hook_us = em.hook_us;
+            u.early_fold_snap_us = em.snap_us;
+            u.early_fold_work_us = em.work_us;
+            u.early_fold_wait_us = res.folds.early_wait_us;
+        }
         if (root_writes_only) {
             // What the pre-reply fold read: position-served node reads, the
             // workers' included -- the count out.node_path_hits would have been.

@@ -45,6 +45,8 @@
 
 namespace zilkworm::host {
 
+class EarlyFoldPool;
+
 using ::silkworm::Block;
 using ::silkworm::ChainConfig;
 
@@ -87,6 +89,11 @@ class BlockPipeline {
         //! Treat every Nth block whose execution applied captures (or used the node cache)
         //! as failed after the fold, so the re-run path is exercised on real blocks. 0 = never.
         uint32_t reuse_fallback_every{0};
+        //! --early-storage-fold: an account's fold starts at its first write (every later write is one the plan did not
+        //! foresee), so the redo path runs on real blocks.
+        bool early_fold_first_write{false};
+        //! A fold thread waits this long before each early fold, so the check finds folds still running.
+        uint32_t early_fold_delay_us{0};
     };
 
     struct Config {
@@ -407,6 +414,12 @@ class BlockPipeline {
         //! counted on the next line as rwo_root_bad) instead of forcing a re-run. Only with witness_defer, and only with a
         //! commit thread (async_commit) does it take work off the reply's path.
         bool root_writes_only{false};
+        //! --early-storage-fold: with --parallel-folds, the captures and --root-writes-only, an account's storage fold starts
+        //! on a fold thread once the last transaction that writes it has been applied (early_fold.hpp); the check takes the
+        //! fold unless a later diff wrote the account after its copy was taken. Same root, rows and witness.
+        bool early_storage_fold{false};
+        //! The fold threads of --early-storage-fold (not a flag of the node).
+        unsigned early_fold_threads{3};
         //! How much of the VALID line to print (--log-detail): true, the full line (the
         //! default, and the tests' line); false, the short one -- verdict, block,
         //! arrival/exec, gas, witness bytes, txs, the cache hit/miss and reuse totals,
@@ -831,6 +844,8 @@ class BlockPipeline {
     //! pool runs one batch at a time and the engine thread must not be the one to wait for it.
     std::unique_ptr<ThreadPool> respec_pool_;
     std::thread respec_launcher_;
+    //! The threads of --early-storage-fold, made at the first block that wants them.
+    std::unique_ptr<EarlyFoldPool> early_pool_;
     //! Frees what a block held, after its VALID (Config::reap_teardown). Null when that is off or there
     //! is no thread for it. The destructor drains and joins it (after the commit thread), before anything
     //! its items may refer to goes.

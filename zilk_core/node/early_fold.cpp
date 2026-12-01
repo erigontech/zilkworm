@@ -1,0 +1,337 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// See early_fold.hpp.
+
+#include "early_fold.hpp"
+
+#ifdef HOST_EXEC
+
+#include <algorithm>
+#include <chrono>
+#include <thread>
+
+#include <zilk_core/node/pool_fold.hpp>
+#include <zilk_core/print.hpp>
+
+namespace zilkworm::host {
+
+using ::silkworm::cmd::state_transition::EarlyFoldWorker;
+using ::silkworm::cmd::state_transition::EarlyResult;
+using ::silkworm::cmd::state_transition::FoldSlots;
+
+namespace {
+
+using clock = std::chrono::steady_clock;
+
+uint64_t ns_since(clock::time_point t) {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t).count());
+}
+
+uint32_t us32(uint64_t ns) { return static_cast<uint32_t>(std::min<uint64_t>(ns / 1000, UINT32_MAX)); }
+
+//! How long an idle fold thread polls for the next fold before it sleeps: a wake-up costs the engine thread a syscall.
+constexpr auto kSpin = std::chrono::microseconds{150};
+
+}  // namespace
+
+std::unique_ptr<::zilkworm::HostBackend> open_early_backend(const HostDb& db, bool on_overlay) {
+    // Nothing is ever put into this cache: a lookup of it is a miss, and a miss reads the snapshot.
+    static const prefetch::NodeCache empty;
+    static std::atomic<size_t> hits{0}, misses{0};
+    return PoolFoldBackend::open(db, empty, hits, misses, on_overlay);
+}
+
+// ---- EarlyFoldSet ----------------------------------------------------------------------------------------------------
+
+EarlyFoldSet::Task* EarlyFoldSet::submit(FoldSlots&& slots) {
+    auto t = std::make_unique<Task>();
+    t->slots = std::move(slots);
+    Task* p = t.get();
+    bool wake = false;
+    {
+        std::lock_guard lk{mu_};
+        tasks_.push_back(std::move(t));
+        queue_.push_back(p);
+        queued_.store(true, std::memory_order_relaxed);
+        wake = sleeping_ > 0;
+    }
+    if (wake) cv_.notify_one();
+    return p;
+}
+
+bool EarlyFoldSet::steal(Task& t) noexcept {
+    uint8_t q = kQueued;
+    return t.state.compare_exchange_strong(q, kStolen, std::memory_order_acq_rel);
+}
+
+void EarlyFoldSet::wait_done(Task& t) noexcept {
+    if (t.state.load(std::memory_order_acquire) == kDone) return;
+    std::unique_lock lk{mu_};
+    done_cv_.wait(lk, [&] { return t.state.load(std::memory_order_acquire) == kDone; });
+}
+
+void EarlyFoldSet::close(bool abandon) noexcept {
+    {
+        std::lock_guard lk{mu_};
+        closed_ = true;
+        abandoned_ = abandoned_ || abandon;
+        queued_.store(true, std::memory_order_relaxed);  // wakes the pollers
+    }
+    cv_.notify_all();
+}
+
+void EarlyFoldSet::work() noexcept {
+    std::unique_ptr<EarlyFoldWorker> wk;  // this thread's read snapshot and state, made at its first fold
+    bool no_backend = false;
+    for (;;) {
+        // Poll first: a submit finds no sleeper and costs the engine thread no wake-up.
+        const auto t_poll = clock::now();
+        for (unsigned i = 0; !queued_.load(std::memory_order_relaxed); ++i) {
+            if ((i & 63) == 63 && clock::now() - t_poll > kSpin) break;
+            std::this_thread::yield();
+        }
+        Task* t = nullptr;
+        {
+            std::unique_lock lk{mu_};
+            ++sleeping_;
+            cv_.wait(lk, [&] { return closed_ || !queue_.empty(); });
+            --sleeping_;
+            if (abandoned_ || queue_.empty()) {
+                if (closed_) break;
+                continue;
+            }
+            t = queue_.front();
+            queue_.pop_front();
+            if (queue_.empty() && !closed_) queued_.store(false, std::memory_order_relaxed);
+        }
+        uint8_t q = kQueued;
+        if (!t->state.compare_exchange_strong(q, kRunning, std::memory_order_acq_rel)) continue;  // taken back
+        bool ok = false;
+        try {
+            if (delay_us_ != 0) std::this_thread::sleep_for(std::chrono::microseconds{delay_us_});
+            if (!wk && !no_backend) {
+                if (auto be = open_()) wk = std::make_unique<EarlyFoldWorker>(std::move(be));
+                else no_backend = true;
+            }
+            if (wk) ok = wk->run(t->slots, sink_, t->result);
+        } catch (...) {
+            ok = false;
+        }
+        t->clean = ok;
+        t->state.store(kDone, std::memory_order_release);
+        { std::lock_guard lk{mu_}; }  // a waiter that has checked the state is on done_cv_ before this notify
+        done_cv_.notify_all();
+    }
+}
+
+// ---- EarlyFoldPool ---------------------------------------------------------------------------------------------------
+
+void EarlyFoldPool::launch(std::shared_ptr<EarlyFoldSet> set) {
+    // Launchers of earlier blocks that have returned are dropped; one still running (its set closed, a fold finishing)
+    // is waited for only if several are behind.
+    while (!launchers_.empty() && (launchers_.front()->done.load(std::memory_order_acquire) || launchers_.size() > 3)) {
+        launchers_.pop_front();
+    }
+    launchers_.push_back(pool_.submit([this, set = std::move(set)] {
+        pool_.parallel_for(threads_, [&set](unsigned) { set->work(); });
+    }));
+}
+
+// ---- EarlyFolds ------------------------------------------------------------------------------------------------------
+
+EarlyFolds::EarlyFolds(Env env) : env_{std::move(env)} {}
+
+void EarlyFolds::begin() {
+    const auto t0 = clock::now();
+    set_ = std::make_shared<EarlyFoldSet>(env_.open_backend, env_.sink, env_.delay_us);
+    unscanned_.reserve(env_.txs);
+    for (uint32_t i = 0; i < env_.txs; ++i) unscanned_.push_back(i);
+    unknown_ = env_.txs == 0 ? -1 : static_cast<int32_t>(env_.txs) - 1;
+    rescan(-1);
+    env_.pool.launch(set_);
+    began_ = true;
+    hook_ns_ += ns_since(t0);
+}
+
+void EarlyFolds::end() noexcept {
+    if (ended_) return;
+    ended_ = true;
+    if (set_) set_->close(/*abandon=*/true);
+    meters_.redone = meters_.started - std::min(meters_.started, meters_.used);
+    meters_.hook_us = us32(hook_ns_);
+    meters_.snap_us = us32(snap_ns_);
+}
+
+EarlyFolds::Acct& EarlyFolds::acct(const evmc::address& a) {
+    auto [it, fresh] = accts_.try_emplace(a);
+    if (fresh) it->second.addr = a;
+    return it->second;
+}
+
+void EarlyFolds::scan_capture(uint32_t i, const ::silkworm::TxCapture& c) {
+    for (const auto& m : c.diff.modified_accounts) {
+        if (m.modified_storage.empty() && !m.code) continue;
+        Acct& a = acct(m.addr);
+        const int32_t before = a.pred_last;
+        if (m.code) a.pred_last = kNever;  // created: no early fold
+        else if (a.pred_last != kNever) a.pred_last = std::max(a.pred_last, static_cast<int32_t>(i));
+        if (a.pred_last != before && a.queued) moved_.push_back(&a);
+    }
+    for (const auto& d : c.diff.deleted_accounts) {
+        Acct& a = acct(d);
+        if (a.pred_last != kNever && a.queued) moved_.push_back(&a);
+        a.pred_last = kNever;
+    }
+}
+
+void EarlyFolds::rescan(int32_t t) {
+    last_rescan_ = t;
+    moved_.clear();
+    size_t keep = 0;
+    for (const uint32_t i : unscanned_) {
+        if (env_.table.capture_state(i) == ::silkworm::ReuseTable::CaptureState::kPublished) {
+            if (const auto* c = env_.table.ready(i)) {
+                scan_capture(i, *c);
+                continue;
+            }
+        }
+        unscanned_[keep++] = i;
+    }
+    unscanned_.resize(keep);
+    const int32_t u = unscanned_.empty() ? -1 : static_cast<int32_t>(unscanned_.back());
+    if (u < unknown_) {
+        unknown_ = u;
+        requeue_waiting(t);  // the plan moved earlier for every account waiting
+    } else {
+        for (Acct* a : moved_) queue_due(*a, t);
+    }
+}
+
+void EarlyFolds::requeue_waiting(int32_t t) {
+    size_t keep = 0;
+    for (Acct* a : waiting_) {
+        if (!a->queued) continue;
+        waiting_[keep++] = a;
+        queue_due(*a, t);
+    }
+    waiting_.resize(keep);
+}
+
+void EarlyFolds::queue_due(Acct& a, int32_t t) {
+    if (a.task != nullptr || a.tainted) return;
+    const int32_t at = env_.first_write ? t : std::max({a.pred_last, unknown_, t});
+    ++a.gen;
+    due_.push(Due{at, a.gen, &a});
+}
+
+void EarlyFolds::taint(Acct& a) {
+    a.tainted = true;
+    if (a.task != nullptr && !a.dirty) {
+        a.dirty = true;
+        ++meters_.late;
+        (void)set_->steal(*a.task);
+    }
+}
+
+void EarlyFolds::note_write(Acct& a, int32_t t) {
+    a.wlast = std::max(a.wlast, t);
+    if (a.task != nullptr) {
+        if (!a.dirty) {
+            a.dirty = true;
+            ++meters_.late;
+            (void)set_->steal(*a.task);  // not begun: no thread spends the time
+        }
+        return;
+    }
+    if (!a.queued) {
+        a.queued = true;
+        waiting_.push_back(&a);
+    }
+}
+
+void EarlyFolds::start(Acct& a) {
+    const auto t0 = clock::now();
+    a.queued = false;
+    FoldSlots slots;
+    if (!FoldSlots::capture(env_.state, a.addr, slots)) {
+        a.tainted = true;  // not foldable from a copy: the check does it
+        return;
+    }
+    a.task = set_->submit(std::move(slots));
+    ++meters_.started;
+    snap_ns_ += ns_since(t0);
+}
+
+void EarlyFolds::on_applied(uint32_t idx, const evmone::state::StateDiff& diff) noexcept {
+    if (!began_ || ended_) return;
+    const auto t0 = clock::now();
+    try {
+        const int32_t t = static_cast<int32_t>(idx) - 1;  // the transaction; -1 the block-start calls, txs the block-end ones
+        const bool in_loop = idx >= 1 && idx <= env_.txs && !loop_done_;
+        wrote_now_.clear();
+        for (const auto& m : diff.modified_accounts) {
+            const bool wrote = !m.modified_storage.empty();
+            if (!wrote && !m.code) continue;
+            Acct& a = acct(m.addr);
+            if (m.code) taint(a);
+            if (wrote) {
+                note_write(a, t);
+                if (a.task == nullptr) wrote_now_.push_back(&a);
+            }
+        }
+        for (const auto& d : diff.deleted_accounts) taint(acct(d));
+        if (in_loop) {
+            if (unknown_ >= 0 && t - last_rescan_ >= 4) rescan(t);
+            if (!seeded_) {
+                seeded_ = true;  // what the block-start calls wrote
+                requeue_waiting(t);
+            }
+            // The accounts this diff wrote are placed (again) at the first transaction no later capture can touch them in.
+            for (Acct* a : wrote_now_) {
+                if (a->queued) queue_due(*a, t);
+            }
+            while (!due_.empty() && due_.top().at <= t) {
+                const Due d = due_.top();
+                due_.pop();
+                if (d.gen != d.a->gen || d.a->task != nullptr || d.a->tainted || !d.a->queued) continue;
+                start(*d.a);
+            }
+        }
+        if (idx > env_.txs) loop_done_ = true;
+    } catch (...) {
+        // Out of memory: the check folds what was not started.
+    }
+    hook_ns_ += ns_since(t0);
+}
+
+EarlyFoldSource::Claim EarlyFolds::claim(const evmc::address& addr) noexcept {
+    const auto it = accts_.find(addr);
+    if (it == accts_.end() || it->second.task == nullptr || it->second.dirty) return kNone;
+    Acct& a = it->second;
+    auto& task = *a.task;
+    const uint8_t s = task.state.load(std::memory_order_acquire);
+    if (s == EarlyFoldSet::kDone) return task.clean ? kReady : kNone;
+    if (s == EarlyFoldSet::kQueued && set_->steal(task)) return kNone;  // no thread has begun it: the check's pool is as good
+    return s == EarlyFoldSet::kStolen ? kNone : kRunning;
+}
+
+std::unique_ptr<EarlyResult> EarlyFolds::take(const evmc::address& addr) noexcept {
+    const auto it = accts_.find(addr);
+    if (it == accts_.end() || it->second.task == nullptr) return nullptr;
+    auto& task = *it->second.task;
+    set_->wait_done(task);
+    if (!task.clean) return nullptr;
+    try {
+        auto r = std::make_unique<EarlyResult>(std::move(task.result));
+        ++meters_.used;
+        meters_.work_us += r->run_us;
+        return r;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+}  // namespace zilkworm::host
+
+#endif  // HOST_EXEC

@@ -396,6 +396,9 @@ void ExecutionProcessor::apply_state_diff(const evmone::state::StateDiff& diff) 
     if (observer_ != nullptr) observer_->on_state_diff(access_index_, diff);  // before: the state is as of just before
 #endif
     direct_.apply_state_diff(diff);
+#ifdef HOST_EXEC
+    if (applied_ != nullptr) applied_->on_applied(access_index_, diff);
+#endif
 }
 
 #ifdef HOST_EXEC

@@ -12,6 +12,9 @@
 // re-runs the fold on the calling thread against the real state, so the answer, diagnostics and counters are the serial pass's.
 // A fold that cannot read a node must come back as a failure (see calc_root_from_updates).
 //
+// Early folds (--early-storage-fold): an account's fold may be made before the check, from a copy of its slots taken between two
+// transactions (FoldSlots); the check uses it only if the account was not written after the copy (EarlyFoldSource).
+//
 // Account trie (--parallel-account-fold): the fold from the previous root is split over the root's children on the same workers
 // and used only for a branch root and a block that deletes no account; the merged root is compared with the header's before
 // anything is applied, else the serial fold decides. Argument: docs/host-exec/parallel-account-fold.md.
@@ -52,6 +55,57 @@ inline constexpr size_t kParallelFoldMinUpdates = 128;
 //! mainnet block has ~650.
 inline constexpr size_t kParallelAccountFoldMinUpdates = 96;
 
+//! The slots one account's storage fold reads, copied from the state at a point between two transactions, so that the fold can
+//! run on a thread that does not see the state change. Only for an account of the host's created set with no witness slots.
+struct FoldSlots {
+    //! One slot the fold touches: `in_init` it is in the block's pre-values (db_initial_slots), `in_cur` it has a value written.
+    struct Row {
+        evmc::bytes32 key{}, init{}, cur{};
+        bool in_init{false}, in_cur{false};
+    };
+    evmc::address addr{};
+    evmc::bytes32 storage_root{};  //!< the account record's, pre-block
+    std::vector<Row> rows;         //!< the written keys (change journal) in no order
+    //! False when the fold cannot be made from a copy: no record, deleted, witness slots or absent reads, no journaled slot,
+    //! or a written slot the journal lacks.
+    static bool capture(const ::zilkworm::DirectState& state, const evmc::address& addr, FoldSlots& out);
+};
+
+//! What an early fold hands the check, in place of the fold it would have run.
+struct EarlyResult {
+    evmc::bytes32 root{};
+    uint64_t path_checks{0}, path_walk_bad{0}, path_consumed_drift{0}, path_hits{0};
+    std::unique_ptr<::zilkworm::NodeSink> sink;  //!< a sealed fork of the check's sink, null if it had none
+    uint32_t run_us{0};                          //!< the fold's wall time on its thread
+};
+
+//! One thread's early folds: a state of its own on `backend`, which must be made and destroyed on that thread.
+class EarlyFoldWorker {
+  public:
+    explicit EarlyFoldWorker(std::unique_ptr<::zilkworm::HostBackend> backend);
+    ~EarlyFoldWorker();
+    EarlyFoldWorker(const EarlyFoldWorker&) = delete;
+    EarlyFoldWorker& operator=(const EarlyFoldWorker&) = delete;
+    //! Folds `in` against the backend's snapshot. True with `out` filled in if the fold was clean (as DeferredFolds' workers
+    //! mean it); false if not, and nothing of it is to be used. `parent` is the check's sink (forked), or null.
+    bool run(const FoldSlots& in, ::zilkworm::NodeSink* parent, EarlyResult& out) noexcept;
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> m_;
+};
+
+//! Where DeferredFolds::finish looks for folds made before the check. Called on the checking thread only.
+class EarlyFoldSource {
+  public:
+    virtual ~EarlyFoldSource() = default;
+    enum Claim : uint8_t { kNone = 0, kReady = 1, kRunning = 2 };
+    //! Whether `addr` has a fold made from its final slots: kReady, kRunning (take() waits for it), or kNone (fold it now).
+    virtual Claim claim(const evmc::address& addr) noexcept = 0;
+    //! The fold claim() named. Null if it turned out unclean: fold it now.
+    virtual std::unique_ptr<EarlyResult> take(const evmc::address& addr) noexcept = 0;
+};
+
 //! Where the storage folds of a check() may run besides the calling thread. dev/ cannot
 //! see node/ (tools/lint/check_layering.sh), so the pool and the database arrive as
 //! callables.
@@ -83,6 +137,8 @@ struct ParallelFolds {
     bool account_fold{false};
     //! Fewer account updates than this in the block and its account fold stays on the calling thread.
     size_t account_min_updates{kParallelAccountFoldMinUpdates};
+    //! --early-storage-fold: folds made before the check. Used only with `notes` off (the early folds note no nodes).
+    EarlyFoldSource* early{nullptr};
 };
 
 //! What the parallel folds did in one check, for the node's log and for tests.
@@ -96,6 +152,8 @@ struct FoldStats {
     uint64_t path_hits{0};  //!< nodes the used workers read by position: DirectState's own counter never sees them
     uint32_t run_us{0};    //!< the workers' wall time; 0 for folds that ran here (they are in merge_us)
     uint32_t merge_us{0};  //!< the merge, including any fold that ran here
+    uint32_t early{0};     //!< ...folds taken from EarlyFoldSource (not in `parallel`)
+    uint32_t early_wait_us{0};  //!< the check's wait for early folds still running
     //! The account trie's fold (run_account_fold). `acct_parts` is the number of subtries of the root folded by
     //! workers, 0 when the fold ran on the calling thread, and then `acct_why` says why (AccountFoldWhy). The
     //! workers' node reads are in `path_hits` above, as the storage folds' are.
