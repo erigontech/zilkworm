@@ -163,10 +163,6 @@ if(SILKWORM_USE_MIMALLOC)
   endif()
 endif()
 
-if(SILKWORM_CORE_ONLY)
-  list(APPEND CONAN_CONF "catch2/*:tools.build:cxxflags=[\"-fno-exceptions\"]")
-endif()
-
 # cmake-format: off
 set(CONAN_INSTALL_ARGS
     -v ${CONAN_VERBOSITY}
