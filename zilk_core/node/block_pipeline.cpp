@@ -504,8 +504,9 @@ std::optional<Bytes> BlockPipeline::witness(uint64_t block) const {
 }
 
 void BlockPipeline::fail_block(bool on_overlay) {
-    if (on_overlay) batch_.abandon_uncommitted();
-    refresh_head();
+    assert(!on_overlay || batch_.active());
+    if (on_overlay) batch_.abandon_uncommitted();  // its on_reset refreshes the head: the only owner on this path
+    else refresh_head();
 }
 
 void BlockPipeline::fail_block(Outcome& out, bool on_overlay, Error e) {
@@ -738,17 +739,15 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     const auto t_sync = clock::now();
     if (plan.on_overlay()) {
         if (commit_.joinable()) commit_.join();  // as sync(): the previous block's commit or no-commit late work
-        if (auto e = batch_.take_error()) {
+        if (auto e = batch_.take_error()) {  // take_error already abandoned (on_reset refreshed the head)
             out.status = Outcome::Status::kInternalError;
             out.internal = *e;
             return out;
         }
         if (commit_err_) {
-            batch_.abandon_uncommitted();
             const Error e = *commit_err_;
             commit_err_.reset();
-            out.status = Outcome::Status::kInternalError;
-            out.internal = e;
+            fail_block(out, true, e);
             return out;
         }
         // Land what is pending before this block's snapshot opens; no-commit cannot land, so it stops loudly here.
@@ -2391,7 +2390,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             return ws2;
         };
 
-        if (plan.on_overlay() && !defer_witness) {
+        if (plan.commit == BlockPlan::Commit::batch) {
+            assert(!defer_witness);
             // The batch owns the commit: the caches follow now (to the same values), the write set joins the overlay.
             apply_caches(ws);
             clear_deferred_witness();   // nothing was deferred on this path
@@ -2401,9 +2401,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 batch_.append(std::move(ws), staged);
             } catch (...) {
                 // No memory: the maps may hold rows of this block, so the whole batch goes; staged_guard still owns the witness.
-                batch_.abandon_uncommitted();
-                out.status = Outcome::Status::kInternalError;
-                out.internal = Error::kDbIo;
+                fail_block(out, true, Error::kDbIo);
                 return out;
             }
             staged_guard.armed = false;  // the batch owns the witness from here

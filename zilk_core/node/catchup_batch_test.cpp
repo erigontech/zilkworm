@@ -20,6 +20,7 @@
 //     run ended on.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
 #include <condition_variable>
@@ -328,6 +329,8 @@ TEST_CASE("cl-catchup-commit batch N keeps witnesses identical", "[node][catchup
 TEST_CASE("cl-catchup-commit 0 writes nothing, and the same payloads replay identically",
           "[node][catchup][batch][nocommit]") {
     const auto chain = withdrawal_chain(12, 3);
+    const bool async = GENERATE(false, true);  // true: no deferred witness takes the commit thread
+    CAPTURE(async);
 
     // What the store looked like before anything ran. The rig's environment is
     // closed here (mdbx refuses a second environment on the same file while
@@ -344,7 +347,7 @@ TEST_CASE("cl-catchup-commit 0 writes nothing, and the same payloads replay iden
     // A no-commit node: every payload answers VALID, the forkchoice that names
     // the head it built answers VALID from the overlay, the store never moves.
     {
-        Rig r{"nocommit", 512, false, 0, false, /*catchup_commit_batch=*/0};
+        Rig r{"nocommit", 512, async, /*keep_witness=*/async ? 16u : 0u, false, /*catchup_commit_batch=*/0};
         REQUIRE(r.pipe->batch_never_commit());
         for (const auto& b : chain) {
             const json s = r.np(b);
@@ -353,6 +356,10 @@ TEST_CASE("cl-catchup-commit 0 writes nothing, and the same payloads replay iden
             REQUIRE(r.fcu(b.header.hash())["status"] == "VALID");
         }
         REQUIRE(r.head().number == chain.back().header.number);
+        if (async) {
+            r.settle();
+            for (const auto& b : chain) REQUIRE(r.witness_of(b.header.number) == b.header.hash());
+        }
         // The last block's body lives in the overlay (the database does not
         // hold it): a reader that opts in to the overlay sees it, a plain
         // read does not -- the RPC readers answer null for a block whose

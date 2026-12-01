@@ -90,7 +90,7 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
 Result<void> BlockPipeline::commit_or_append(const BlockWriteSet& ws, uint64_t number, BlockPlan::Commit kind) {
     if (take_commit_fault()) return std::unexpected(Error::kDbIo);
     if (kind == BlockPlan::Commit::per_block) return commit_now(ws, number);
-    assert(kind == BlockPlan::Commit::overlay_only && batch_.never_commit());
+    if (kind != BlockPlan::Commit::overlay_only || !batch_.never_commit()) return std::unexpected(Error::kDbIo);
     try {
         batch_.append_overlay(ws);  // before the caches: a pool round reads the overlay
     } catch (...) {

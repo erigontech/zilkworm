@@ -2228,7 +2228,7 @@ std::string EngineApi::handle(std::string_view body) {
                 pipe_.skip_prewarm(std::move(warmed));
             }
             const auto t_pipe_in = pipe_.config().log_detail ? std::chrono::steady_clock::now() : t_note;
-            auto out = pipe_.execute(std::move(*blk), front.active() ? &front : nullptr, pipe_.batch_never_commit(),
+            auto out = pipe_.execute(std::move(*blk), front.active() ? &front : nullptr, false,
                                      pipe_.config().log_detail ? &pool_stamped : nullptr);
             // --log-detail (§1.7.4): the container's own cgroup counters, read after the
             // block's work (the reply prints them): the deltas over this block. Nothing is
