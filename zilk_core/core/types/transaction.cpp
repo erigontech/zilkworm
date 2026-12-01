@@ -689,11 +689,6 @@ intx::uint512 UnsignedTransaction::maximum_gas_cost() const {
     return max_gas_cost;
 }
 
-intx::uint256 UnsignedTransaction::priority_fee_per_gas(const intx::uint256& base_fee_per_gas) const {
-    // SILKWORM_ASSERT(max_fee_per_gas >= base_fee_per_gas);
-    return std::min(max_priority_fee_per_gas, max_fee_per_gas - base_fee_per_gas);
-}
-
 uint64_t UnsignedTransaction::total_blob_gas() const {
     return protocol::kGasPerBlob * blob_versioned_hashes.size();
 }

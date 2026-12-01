@@ -92,7 +92,7 @@ run_rlp(unified_rlp_)
   → Blockchain::insert_block(block):
       → validate_block_header()
       → pre_validate_block_body()
-      → execute_block() → ExecutionProcessor::execute_block_no_post_validation()
+      → execute_block() → ExecutionProcessor::execute_block()
           → For each transaction:
               evmone::state::transition() → Host::call() → EVM dispatch loop
       → apply_state_diff()
