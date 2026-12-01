@@ -645,7 +645,7 @@ class BlockPipeline {
     //! in it, which is otherwise reachable only through a corrupted run (flat_cache_test.cpp
     //! drives the fallback end to end through it). Consumed once, then false again.
     std::atomic<bool> witness_code_fault_for_test{false};
-    //! Test only: the next commit or overlay append fails (kDbIo). Consumed once.
+    //! Test only: the next commit or overlay append fails (kDbIo): commit_or_append, or the batch arm's append. Consumed once.
     std::atomic<bool> commit_fault_for_test{false};
 
   private:
@@ -765,6 +765,9 @@ class BlockPipeline {
 
     //! Commit one write set in the calling thread; records timing.
     Result<void> commit_now(const BlockWriteSet& ws, uint64_t number);
+    bool take_commit_fault() noexcept {
+        return commit_fault_for_test.load(std::memory_order_relaxed) && commit_fault_for_test.exchange(false);
+    }
     //! The caches follow a block, in one order. t_shared: when shared_nodes_ was done (commit_now's phase split).
     void apply_caches(const BlockWriteSet& ws, std::chrono::steady_clock::time_point* t_shared = nullptr);
     //! Error exit: the overlay (if the block used it) and the head go back to the database's.

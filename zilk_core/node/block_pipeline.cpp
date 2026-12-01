@@ -13,6 +13,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <thread>
 #include <unordered_map>
@@ -2415,6 +2416,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             clear_deferred_witness();   // nothing was deferred on this path
             clear_root_writes_only();
             try {
+                if (take_commit_fault()) throw std::bad_alloc{};
                 batch_.append(std::move(ws), staged);
             } catch (...) {
                 // No memory: the maps may hold rows of this block, so the whole batch goes; staged_guard still owns the witness.
