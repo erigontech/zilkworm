@@ -9,7 +9,7 @@
 // and every later consumer read it instead of re-encoding) and sender
 // recovery -- while the engine thread goes on to the withdrawals, the
 // transactions root, the header hash and the ancestors. execute() joins the
-// pass where the serial pass used to recover the senders, so speculation
+// pass where the serial pass would recover the senders, so speculation
 // starts as soon as they are in.
 
 #pragma once

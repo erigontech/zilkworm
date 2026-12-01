@@ -1,11 +1,9 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// A fixed set of worker threads for the per-block parallel passes. The node
-// used to spawn and join ~60 threads per block (senders, speculative workers,
-// prefetchers); creating a thread costs tens of microseconds and the first
-// touch of its stack more, which added up to a few milliseconds on the
-// critical path. The pool keeps the threads and hands them batches.
+// A fixed set of worker threads for the per-block parallel passes: spawning and joining ~60 threads per block (senders, speculative
+// workers, prefetchers) costs tens of microseconds each plus the first touch of the stack, a few ms on the critical path. The pool
+// keeps the threads and hands them batches.
 
 #pragma once
 

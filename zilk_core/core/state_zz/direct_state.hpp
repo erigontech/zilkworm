@@ -130,22 +130,12 @@ struct WipedStorage {
     uint32_t absent_reads;
 };
 #ifdef HOST_EXEC
-//! What the hold check's probes loaded (ExecutionProcessor::capture_holds, DirectState::peek_*).
-//!
-//! The check re-asks a capture's recorded questions to decide whether the
-//! capture still holds. Asked through the recording paths, each probe would
-//! materialize the account it is about and note it into the witness -- and a
-//! capture whose check then fails is followed by a real execution that asks
-//! only its own questions, so the noted accounts of the failed check become
-//! witness and BAL entries of their own, and which ones that is is decided
-//! per run by which captures conflict. So the check asks through peek_*:
-//! answered from the state's memory where it holds it, from the database
-//! otherwise, materializing nothing and recording nothing -- and what the
-//! database answered is kept here. A capture whose check holds and that is
-//! applied commits the journal (DirectState::commit_probe_journal): its
-//! probes are materialized and recorded exactly as a real execution's first
-//! touches of the same keys would have been. A refused one drops it, and in
-//! shadow mode the real execution that follows records its own reads.
+//! What the hold check's probes loaded (ExecutionProcessor::capture_holds, DirectState::peek_*). The check re-asks a capture's
+//! recorded questions through peek_*: answered from the state's memory or else the database, materializing and recording nothing (asked
+//! through the recording paths, a failed check would leave its probed accounts in the witness and BAL, decided per run by which captures
+//! conflict), and what the database answered is kept here. A capture that holds and is applied commits the journal
+//! (DirectState::commit_probe_journal): its probes are materialized and recorded as a real execution's first touches of the same keys would
+//! have been. A refused one drops it, and in shadow mode the real execution that follows records its own reads.
 struct ProbeJournal {
     //! One account the check asked about: `known` says the state's own memory
     //! answered (nothing to commit; it was recorded when it arrived), else
@@ -1133,19 +1123,11 @@ DirectState::lookup_account_(const evmc::address& addr) const noexcept {
     if (const auto* rec = recover_account_from_nodestore(addr)) [[unlikely]] return rec;
 #endif
 #ifdef HOST_EXEC
-    // On the host path the blob is empty, so a miss here is the FIRST touch of
-    // this account -- including through the deliberately NON-materializing
-    // accessors (get_nonce, get_balance, is_empty_account, is_dead), which
-    // resolve via lookup_account_ precisely so they do not insert. That design
-    // is right for the guest, where the blob already holds every account; here
-    // it means a transaction sender whose first read is get_nonce sees nonce 0
-    // and the block dies with kWrongNonce.
-    //
-    // Loading here rather than in each accessor keeps it to one place. The
-    // guard exists because check_root_new_block() and state_root_hash() call
-    // is_deleted()/is_empty_account() WHILE iterating created_accounts_, and an
-    // insert mid-iteration invalidates their iterator. Neither runs on the host
-    // path, but the flag makes that safe rather than merely true today.
+    // On the host path the blob is empty, so a miss here is the FIRST touch of this account, including through the deliberately
+    // non-materializing accessors (get_nonce, get_balance, is_empty_account, is_dead): right for the guest, whose blob holds every account, but here
+    // a sender whose first read is get_nonce would see nonce 0 and die with kWrongNonce. Loading here keeps it to one place. host_no_load_ guards
+    // check_root_new_block() and state_root_hash(), which call is_deleted()/is_empty_account() WHILE iterating created_accounts_ (an insert
+    // mid-iteration would invalidate the iterator); neither runs on the host path.
     if (db_ != nullptr && !host_no_load_ && !db_probed_.contains(addr)) {
         const Account* loaded = materialize_absent_account_(addr);
         return loaded->deleted ? nullptr : loaded;  // preserve "absent" semantics

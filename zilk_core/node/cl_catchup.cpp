@@ -60,26 +60,12 @@ ClCatchup::ClCatchup(BeaconSource& cl, EngineApi& engine, HostDb& db, Options o)
 void ClCatchup::run(const std::function<bool()>& stop) {
     while (!stop()) {
         auto left = step().wait;
-        // Every park lands here, whatever parked it -- the CL not answering, a
-        // block the CL keeps blinded, a missing envelope, a chain that keeps
-        // moving under the loop, and the loop simply being past the CL's head.
-        // A batched catch-up that is parked has no other way to land what it
-        // holds: the append trigger and the byte bound both need another block,
-        // the flush thread wakes on neither, and the request handlers stopped
-        // landing it for the asking (engine_api.cpp, a payload or forkchoice
-        // below our head is answered from the DATABASE, where a block the batch
-        // holds is simply not found). Left alone that is a stall, not a wait: a
-        // CL that restarts onto a persisted head inside the batch, or a
-        // 1-block reorg right after the catch-up, is answered SYNCING by a node
-        // that holds the block and will not write it -- and on a refused chain
-        // (a missing envelope, or a blinded block) the park never ends.
-        //
-        // The landing ARMS the drain on the batch's own thread and returns: this
-        // thread holds no engine lock, but EngineApi::flush_batch would take one
-        // and hold it across every chunk commit of the backlog -- minutes on a
-        // 1024-block batch -- behind every newPayload and forkchoiceUpdated
-        // (EngineApi::arm_batch_landing). A landing that had already failed is
-        // reaped here too, since a parked loop is the only thing left to take it.
+        // Every park lands here (CL not answering, blinded block, missing envelope, a moving chain, the loop past the CL's head). A parked
+        // batched catch-up has no other way to land what it holds: the append trigger and byte bound need another block, and the request
+        // handlers answer from the DATABASE (a block the batch holds is not found), so a CL restarting onto a persisted head inside the batch
+        // would get SYNCING forever.
+        // The landing ARMS the drain on the batch's thread and returns: EngineApi::flush_batch would hold an engine lock across every chunk
+        // commit (minutes) behind every newPayload and forkchoiceUpdated (EngineApi::arm_batch_landing). A failed landing is reaped here too.
         if (left >= kParkLand) {
             if (auto e = engine_.arm_batch_landing()) {
                 report("park_flush", engine_.head_locked().number,
@@ -133,17 +119,9 @@ ClCatchup::Step ClCatchup::fail_cl(const std::string& what, uint64_t at) {
         case 404: {
             const auto answer = cl_.last_answer();
             if (status == 404 && answer.on_envelope) {
-                // The block was answered; the request that came back 404 was its
-                // execution payload envelope. Those two are different complaints
-                // from the ones above, and one of them is not a complaint about
-                // the CL's chain at all: a builder that never revealed a payload
-                // leaves that slot with a beacon block and no execution in it,
-                // which is ordinary. What the operator needs to be able to tell
-                // apart is that, and a CL that serves blocks of this fork while
-                // answering 404 for the envelope route on every slot -- which is
-                // exactly as invisible, and is the end of the catch-up. One slot
-                // cannot decide between them; the line can say which request
-                // failed and what the block it belongs to was called.
+                // The block was answered; the 404 was its execution payload envelope. That is either ordinary (a builder that never revealed a
+                // payload) or a CL that 404s the envelope route on every slot (the end of the catch-up); one slot cannot tell, so the line says which
+                // request failed and which block it belongs to.
                 return fail("cl_no_envelope", at,
                             o_.cl_name + " served a " + (answer.version.empty() ? std::string{"post-Gloas"} : answer.version) +
                                 " block for " + what + " and then answered HTTP 404 for its execution payload envelope: either "
@@ -249,9 +227,8 @@ ClCatchup::Step ClCatchup::advance(const BlockPipeline::HeadInfo& h, ClPayload c
     const auto rev = engine_.pipe().config().chain->revision(cp.number, blk_timestamp(cp));
     auto blk = payload_to_block(cp.engine_json, cp.parent_beacon_block_root, cp.requests_hash, claimed,
                                 nullptr, nullptr, &hash_ok, nullptr, payload_version_for(rev));
-    // The verdict rides hash_ok since payload_to_block grew it: a payload whose
-    // blockHash does not commit to its contents is the same rejection it used to
-    // return, and the catch-up must not execute a block the CL misnamed.
+    // hash_ok carries the verdict: a payload whose blockHash does not commit to its contents is rejected, and the catch-up must not
+    // execute a block the CL misnamed.
     if (!blk || !hash_ok) {
         slot_ = 0;
         pending_.clear();
@@ -327,15 +304,9 @@ std::optional<ClCatchup::ForkPoint> ClCatchup::fork_point_of(const ClPayload& cu
 ClCatchup::Step ClCatchup::fork(const BlockPipeline::HeadInfo& h, const ClPayload& next) {
     pending_.clear();
     slot_ = 0;
-    // The fork point is looked for in the canonical index and the undo window,
-    // which a batched catch-up has not written yet: its blocks land before the
-    // walk (and before the unwind below reads them). No-commit mode has
-    // nothing to land and a database that cannot reach the fork point past its
-    // own head; the walk then fails as it always does, with the remedy named.
-    // Under the engine's lock, taken here: the call runs on the catch-up
-    // thread, which holds no lock of the engine's -- a payload must not move
-    // the head while the flush decides what lands (flush_batch_locked's
-    // contract is that mu_ is held).
+    // The fork point is looked for in the canonical index and undo window, which a batched catch-up has not written yet: its blocks land
+    // first. No-commit mode has nothing to land (the walk then fails as always, naming the remedy). Taken under the engine's lock here: this
+    // thread holds none, and flush_batch_locked needs mu_ held so a payload cannot move the head meanwhile.
     if (auto r = engine_.flush_batch(); !r) {
         return fail("unwind", h.number,
                     std::string{"cannot follow the CL: the pending batch would not land ("} + to_string(r.error()) + ")",
@@ -375,28 +346,11 @@ ClCatchup::Step ClCatchup::fork(const BlockPipeline::HeadInfo& h, const ClPayloa
                                  "), looking for the fork point";
         if (!parent) return fail_cl(what, h.number);
         if (!parent->has_value()) {
-            // Two answers come back alike here, and only one of them is a dead
-            // end. The CL may have no beacon block with that root at all: pruned,
-            // or not on its chain. A walk that follows the CL's own chain by
-            // parent root cannot go past that, and says so.
-            //
-            // Or the block may be there and carry no execution payload, which on
-            // Gloas+ is ordinary rather than broken: the builder reveals the
-            // payload in the envelope beside the block, and one that never
-            // revealed it leaves the slot with a beacon block and nothing to
-            // execute -- the spec's "Parent was EMPTY"
-            // (process_parent_execution_payload, gloas/beacon-chain.md, returns
-            // without applying anything when `bid.parent_block_hash !=
-            // parent_bid.block_hash`, and process_execution_payload_bid requires
-            // `bid.parent_block_hash == state.latest_block_hash`, so the next
-            // block's execution parent is simply the last payload that WAS
-            // revealed). This walk does not want that slot's payload -- nothing
-            // ran there -- only its place in the chain, which the block response
-            // gives; the source may answer the ask for the parent_root it names from
-            // the block it just read. The payload this walk does find is still checked
-            // against the child's parent_hash and number, so stepping over the
-            // wrong block cannot pass quietly. Refusing this 404 instead waits
-            // for an answer that will never change.
+            // Two answers look alike here. No beacon block with that root (pruned, or not on the CL's chain) is a dead end for a walk that follows
+            // the CL's chain by parent root. A block with no execution payload is ordinary on Gloas+ ("Parent was EMPTY": the builder never revealed
+            // it, so the next block's execution parent is the last payload that WAS revealed); the walk needs only its place in the chain, which the
+            // block response gives. The payload found is still checked against the child's parent_hash and number. Refusing this 404 would wait for
+            // an answer that never changes.
             auto over = cl_.beacon_parent_root(probe);
             if (!over) return fail_cl(what, h.number);
             if (over->has_value()) {

@@ -242,7 +242,7 @@ namespace {
                 return Status::kPassed;
             }
 
-            // TODO: Ignore big blocks before Osaka because we don't have fork config here.
+            // Big blocks before Osaka are skipped: there is no fork config here.
             return Status::kSkipped;
         }
 

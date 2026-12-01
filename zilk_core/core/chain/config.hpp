@@ -91,8 +91,6 @@ struct ChainConfig {
 
     // The Shanghai hard fork has withdrawals, but Agra does not
     bool withdrawals_activated(BlockTime block_time) const noexcept;
-    bool is_london(BlockNum block_num) const noexcept;
-    bool is_prague(BlockNum block_num, BlockTime block_time) const noexcept;
 
     //! \brief Returns the revision level at given block number
     //! \details In other words, on behalf of Json chain config data
@@ -101,10 +99,6 @@ struct ChainConfig {
 
     /// Returns the blob parameters for a given block time.
     BlobParams blob_params(uint64_t block_time) const noexcept;
-
-    std::vector<BlockNum> distinct_fork_block_nums() const;
-    std::vector<BlockTime> distinct_fork_times() const;
-    std::vector<uint64_t> distinct_fork_points() const;
 
     //! \brief Check invariant on pre-Merge config validity
     bool valid_pre_merge_config() const noexcept;
@@ -138,15 +132,12 @@ std::ostream& operator<<(std::ostream& out, const ChainConfig& obj);
 
 using namespace evmc::literals;
 
-inline constexpr evmc::bytes32 kMainnetGenesisHash{0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3_bytes32};
 constinit extern const ChainConfig kMainnetConfig;
 
-inline constexpr evmc::bytes32 kHoleskyGenesisHash{0xb5f7f912443c940f21fd611f12828d75b534364ed9e95ca4e307729a4661bde4_bytes32};
 constinit extern const ChainConfig kHoleskyConfig;
 
 constinit extern const ChainConfig kHoodiConfig;
 
-inline constexpr evmc::bytes32 kSepoliaGenesisHash{0x25a5cc106eea7138acab33231d7160d69cb777ee0c2c553fcddf5138993e6dd9_bytes32};
 constinit extern const ChainConfig kSepoliaConfig;
 
 //! \brief Known chain names mapped to their respective chain IDs

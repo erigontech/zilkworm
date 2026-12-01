@@ -2614,7 +2614,7 @@ TEST_CASE("check_root_hashstate rejects a BLOCKHASH read of an omitted in-range 
 // avoids it ACCEPTS. But a write whose fold MUST descend into the boundary is still caught:
 // GridMPT cannot unfold the absent node, records a missing node, and recomputes a degenerate
 // (zero) root, so new_root == header_state_root fails with NO fourth accept condition. This
-// is the B3 degenerate-root reject, preserved on top of the partial-witness change; it also
+// is the degenerate-root reject, preserved on top of the partial-witness change; it also
 // confirms GridMPT does NOT silently mis-fold over a boundary.
 TEST_CASE("check_root_hashstate accepts an off-boundary write but rejects a fold through a "
           "pruned boundary", "[hash_state][accept]") {

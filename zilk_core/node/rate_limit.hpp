@@ -3,11 +3,8 @@
 //
 // At most one log line per key per interval, and a count of the ones refused in between.
 //
-// A node that is stuck has to say so, and not a thousand times. On 2026-10-17 the --catchup-cl thread logged one line and
-// then nothing for fourteen hours (its stall() printed only when the reason changed), and before that repeated another line
-// every two seconds for eighteen minutes. The Engine API's SYNCING and ACCEPTED answers had no line at all. One key per kind of
-// line, a minute between the lines of a kind, and the number that were left out printed with the next one: a stuck node is
-// then visible in the log without the log filling up.
+// A node that is stuck has to say so, and not a thousand times: one key per kind of line, a minute between the lines of a kind, and
+// the number left out printed with the next one, so a stuck node is visible in the log without filling it.
 
 #pragma once
 

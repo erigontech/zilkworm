@@ -378,7 +378,7 @@ TEST_CASE("WitnessStore incremental mode appends after a cut torn tail", "[node]
     CHECK(s2.get(2)->size() == 41);
 }
 
-// ---- finding 22: a reorg must not leave the old branch's witnesses behind ----
+// ---- a reorg must not leave the old branch's witnesses behind ----
 
 TEST_CASE("WitnessStore an unwind drops the witnesses above it, and a restart agrees with the process",
           "[node][witness][reorg]") {
@@ -500,7 +500,7 @@ TEST_CASE("WitnessStore::unwound_to reaches every live store, and only what is a
     CHECK(sa.get(6).has_value());
 }
 
-// ---- finding 23: the active segment is the newest, not the one with the highest block ----
+// ---- the active segment is the newest, not the one with the highest block ----
 
 TEST_CASE("WitnessStore a reorg at a rotation boundary survives restarts", "[node][witness][reorg]") {
     Tmp t;
@@ -576,7 +576,7 @@ TEST_CASE("WitnessStore the active segment is picked by append order when the lo
     }
 }
 
-// ---- finding 24: zeros, tears and legacy files are never data ----
+// ---- zeros, tears and legacy files are never data ----
 
 TEST_CASE("WitnessStore a zero-filled tail is cut, and does not rotate or truncate anything",
           "[node][witness][crash]") {
@@ -744,7 +744,7 @@ TEST_CASE("WitnessStore applies a log in append order: tombstones, supersession,
     CHECK(size_of(seg(t, 1)) == 3 * rec_size(30));
 }
 
-// ---- finding 25: a length from the disk sizes nothing until it has been checked ----
+// ---- a length from the disk sizes nothing until it has been checked ----
 
 TEST_CASE("WitnessStore a damaged length allocates nothing, at load or on a read", "[node][witness][crash]") {
     Tmp t;
@@ -780,7 +780,7 @@ TEST_CASE("WitnessStore a damaged length allocates nothing, at load or on a read
     CHECK(size_of(seg(t, 0)) == good);
 }
 
-// ---- finding 27: a miss costs nothing, a hit one record ----
+// ---- a miss costs nothing, a hit one record ----
 
 #ifdef __linux__
 TEST_CASE("WitnessStore a miss reads no file and a hit reads one record", "[node][witness]") {
@@ -831,7 +831,7 @@ TEST_CASE("WitnessStore a block that has rolled out of the log costs no read eit
 }
 #endif
 
-// ---- finding 30: a block below the resident range is not the one that goes ----
+// ---- a block below the resident range is not the one that goes ----
 
 TEST_CASE("WitnessStore evicts in the order blocks were staged, not by block number", "[node][witness]") {
     Tmp t;
@@ -883,7 +883,7 @@ TEST_CASE("WitnessStore persist says so when the block is not resident or was ne
     CHECK_FALSE(s.get(7).has_value());
 }
 
-// ---- finding 31: one buffer, shared ----
+// ---- one buffer, shared ----
 
 TEST_CASE("WitnessStore residents are shared, not copied, and get() copies outside the locks", "[node][witness]") {
     Tmp t;
@@ -903,7 +903,7 @@ TEST_CASE("WitnessStore residents are shared, not copied, and get() copies outsi
     CHECK(a->size() == 1000);
 }
 
-// ---- finding 33: put(), the counter, the legacy dump ----
+// ---- put(), the counter, the legacy dump ----
 
 TEST_CASE("WitnessStore put() persists in incremental mode", "[node][witness]") {
     Tmp t;
@@ -932,7 +932,7 @@ TEST_CASE("WitnessStore removes the legacy dump when it goes incremental", "[nod
     CHECK_FALSE(s.get(2).has_value());
 }
 
-// ---- finding 56: a failed write must not strand the records after it ----
+// ---- a failed write must not strand the records after it ----
 
 #ifdef __linux__
 TEST_CASE("WitnessStore a short write is cut back and later records stay readable", "[node][witness][crash]") {

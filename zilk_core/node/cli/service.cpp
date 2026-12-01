@@ -12,20 +12,11 @@
 // the header's state root. The MFBD witness the pipeline records is the product;
 // the root match is the check.
 //
-// WHY THIS SHAPE, AND WHAT IT IS NOT
-//
-// This is a continuously running validator of the HOST_EXEC path, not the
-// finished node. It sources its pre-state from a *third party's* witness rather
-// than from its own full state, which means:
-//
-//   - it cannot serve debug_executionWitness for arbitrary history, and
-//   - the witness it receives is minimal for the producer's traversal, so any
-//     divergence in ours shows up as a missing node.
-//
-// That second property is the reason to keep it even after full-state sync
-// lands (unit 09): it is the only configuration in which the absent-slot class
-// of bug is observable at all. Against a complete node store the damage is
-// self-correcting and invisible. See docs/host-exec/impl/STATUS.md.
+// A continuously running validator of the HOST_EXEC path, not the finished node: it sources its pre-state from a third party's
+// witness, not from its own full state, so it cannot serve debug_executionWitness for arbitrary history, and the witness it receives is
+// minimal for the producer's traversal, so any divergence in ours shows up as a missing node. That is why it stays after full-state sync
+// lands: it is the only configuration where the absent-slot class of bug is observable (against a complete node store the damage is
+// self-correcting and invisible). See docs/host-exec/impl/STATUS.md.
 
 #include <atomic>
 #include <csignal>

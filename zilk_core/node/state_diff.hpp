@@ -4,15 +4,9 @@
 // State diffs over a block range, so a base snapshot can be brought forward
 // without re-exporting all of it.
 //
-// A full export of mainnet is 219 GB and takes half an hour; the state that
-// actually changes over a few thousand blocks is a rounding error beside it. So
-// a receiver takes base-<N> once and then diff-<N+1>-<M> to reach M, which is
-// what makes a snapshot reusable instead of stale the moment it is written.
-//
-// Where the diff comes from: the undo journal already records WHICH keys each
-// block touched -- it has to, to roll them back -- and the database holds their
-// CURRENT values. The pair is the diff, so nothing new has to be recorded during
-// execution.
+// A full export of mainnet is 219 GB and half an hour, while a few thousand blocks change a rounding error of it: a receiver takes base-<N>
+// once and then diff-<N+1>-<M>. The diff comes from the undo journal (WHICH keys each block touched) paired with the database's CURRENT values,
+// so nothing new is recorded during execution.
 
 #pragma once
 
@@ -54,16 +48,9 @@ struct DiffReport {
 Result<DiffReport> export_diff(const HostDb&, uint64_t from, uint64_t to,
                                const std::filesystem::path& out_prefix);
 
-//! Apply a diff to a database sitting at the diff's `from_block`.
-//!
-//! Refuses unless the database's head and state root are exactly the diff's
-//! base: applying a diff to the wrong state silently produces a state that never
-//! existed on any chain. A DiffSet that names its base's hash
-//! (bal::DiffSet::from_block_hash, the Z6SD form) must also match the head hash.
-//!
-//! `warm_threads`: readers that touch the flat rows and trie paths the apply
-//! will read, before it reads them, so the serial fold finds them in the page
-//! cache. 0 picks a default from the core count; 1 disables the prefetch.
+//! Applies a diff to a database sitting at the diff's `from_block`. Refuses unless the head and state root are exactly the diff's base (a
+//! DiffSet naming its base hash, bal::DiffSet::from_block_hash, must match the head hash too). `warm_threads` readers touch the rows the apply
+//! will read first; 0 picks a default from the core count, 1 disables the prefetch.
 Result<DiffReport> apply_diff(HostDb&, const std::filesystem::path& in_prefix,
                               unsigned warm_threads = 0);
 

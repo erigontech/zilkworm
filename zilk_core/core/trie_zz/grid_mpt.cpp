@@ -591,17 +591,11 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
         // A failed walk puts no root row and reports no root, as the gate the code these host paths came from
         // had (its callers check failed() as well).
         if (failed_) [[unlikely]] return {};
-        // An unchanged root is the row the store already holds, the one its account leaf binds -- but only
-        // where the root row is bound (root_row_bound_): a fold that changed no node -- a read-only proof of
-        // a slot's pre-value, or a claim of absence walked -- must not put it again, that rewrote an
-        // identical row (an undo record for a write that changes nothing) and, with the hash-node table on
-        // (the default), linked one more reference to the node than anything will ever unlink -- a refcount
-        // that drifted up one such fold at a time. When the fold read the root from the hash-keyed table
-        // instead -- the row at the empty path absent or stale, see init_from_root -- the store holds no
-        // root row to speak of, the put is the only thing that ever repairs the position, and skipping it
-        // made every later fold of the trie pay the fallback. The reads the walk made have already gone to
-        // the witness recorder. The no-sink paths below keep their shortcut: nothing there writes, so there
-        // is no position to repair.
+        // An unchanged root is the row the store already holds, the one its account leaf binds, but only where the root row is bound
+        // (root_row_bound_): a fold that changed no node (a read-only proof, a claim of absence) must not put it again, which rewrote an identical row
+        // (an undo record for nothing) and, with the hash-node table on, linked one more reference than anything will unlink. When the fold read the
+        // root from the hash-keyed table instead (the row at the empty path absent or stale, see init_from_root) the put is what repairs the position,
+        // and skipping it made every later fold pay the fallback. The no-sink paths below keep their shortcut: nothing there writes.
         if (root_unfolded_ && !grid_[0].modified && root_row_bound_) {
             return prev_root_;
         }

@@ -19,45 +19,25 @@
 //   List[fixed]     the items, packed
 //   BlockAccessList List[AccountChanges]
 //
-// The decoder is strict: the first offset of a list is 4n and a multiple of
-// 4, the first offset of a container is its fixed size, offsets never go
-// backwards or past the end, fixed-item lists are whole multiples, addresses
-// and slots strictly ascend, block_access_index strictly ascends within a
-// change list, and every list is within its bound. Anything else is nullopt.
-// hash_tree_root merkleizes the same containers per the SSZ spec (below);
-// rlp_hash is the keccak of the RLP form the EIP carries today.
+// The decoder is strict: offsets are 4n / the fixed size for the first, never go backwards or past the end; fixed-item lists are whole
+// multiples; addresses and slots strictly ascend, block_access_index strictly ascends within a change list; every list is within its
+// bound. Anything else is nullopt. hash_tree_root merkleizes the same containers per the SSZ spec; rlp_hash is the keccak of the RLP form.
 //
-// The collapsed form (BALX) is one BlockAccessList for the range, index 0
-// everywhere, with these conventions (from_collapsed enforces them):
-//   - a live row carries exactly one BalanceChange and one NonceChange, so a
-//     decoder without a database can rebuild the row;
-//   - code_changes is present only when the code changed over the range: the
-//     new bytecode, or empty when the account ended without code. Absent,
-//     the row keeps the receiver's code (DiffSet code_hash = zero sentinel);
-//   - an AccountChanges with no changes at all is a deletion (DiffSet row =
-//     nullopt). Its slots are not listed: the deletion implies them. This
-//     reading holds ONLY for the collapsed form; a per-block list renders a
-//     deletion as balance 0 / nonce 0 / empty code / cleared slots instead;
-//   - a cleared slot is a StorageChange whose new_value is zero;
-//   - storage_reads is always empty (the journal records writes only).
+// The collapsed form (BALX) is one BlockAccessList for the range, index 0 everywhere (from_collapsed enforces):
+//   - a live row carries exactly one BalanceChange and one NonceChange, so a decoder without a database can rebuild the row;
+//   - code_changes is present only when the code changed over the range (new bytecode, or empty when the account ended without code);
+//     absent, the row keeps the receiver's code (DiffSet code_hash = zero sentinel);
+//   - an AccountChanges with no changes is a deletion (DiffSet row = nullopt; its slots are implied). Only in the collapsed form: a
+//     per-block list renders a deletion as balance 0 / nonce 0 / empty code / cleared slots;
+//   - a cleared slot is a StorageChange whose new_value is zero; storage_reads is always empty (the journal records writes only).
 //
-// Post-values. The journal holds pre-values. One pass walks the journal from
-// the head down to from+1 keeping, per key, the pre-value of the most recent
-// entry seen; at block n the post-value of a key is that (the next entry
-// after n) or, when nothing later touched it, the current database value.
-// That yields every per-block list and, at the last block of the range that
-// touches a key, its value at `to`. Keys the range touched but left as it
-// found them (created and destroyed, set and cleared) are dropped: the net
-// change is empty and feeding them to the fold is wrong (state_diff.cpp).
+// Post-values: the journal holds pre-values. One pass from the head down to from+1 keeps, per key, the pre-value of the most recent
+// entry seen; the post-value at block n is that, or the current database value when nothing later touched the key. Keys the range
+// left as it found them (created and destroyed, set and cleared) are dropped: the net change is empty (state_diff.cpp).
 //
-// Bounds. A per-block list is decoded with the EIP's bounds (kMax*). A
-// collapsed list over a range outgrows MAX_ACCOUNTS and MAX_SLOTS by design
-// (a 2048-block mainnet range touches millions of keys), so read_diff decodes
-// BALX with those two bounds lifted (decode_ssz_collapsed); the per-key
-// bounds stay. A balance that
-// does not fit uint128 cannot be carried (EIP-7928's post_balance) and fails
-// the export with kBadPayload. Offsets are 32-bit, so a single list is under
-// 4 GiB; a range that would exceed it needs splitting.
+// Bounds: a per-block list uses the EIP's kMax*; a collapsed list over a range outgrows MAX_ACCOUNTS / MAX_SLOTS by design, so read_diff
+// decodes BALX with those two lifted (decode_ssz_collapsed); per-key bounds stay. A balance over uint128 fails the export with
+// kBadPayload. Offsets are 32-bit: one list is under 4 GiB, a larger range needs splitting.
 
 #include "bal.hpp"
 

@@ -1,56 +1,30 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// End-to-end soundness proof for the created/existing hash clash check:
-// a READ-ONLY account access whose witness routing has been sabotaged must be rejected,
-// even when the block header is forged so that every other check passes.
+// End-to-end soundness proof for the created/existing hash clash check: a READ-ONLY account access whose witness routing has been
+// sabotaged must be rejected even when the header is forged so every other check passes.
 //
-// Why read-only accesses are the hard case
-// ----------------------------------------
-// An account that is only READ is not constrained by the post-state root: its leaf is
-// unchanged, so the root the guest recomputes is the same whether the account was read
-// as "present with its genuine values" or as "absent". Every read in this file funnels
-// through `State::find` -> `DirectStateView::get_account`, and on Berlin+
-// `Host::access_account` materializes the account via `get_or_insert` before its
-// `is_precompile` early return, so ONE probe per address per block is enough to trip the
-// routing. The opcodes covered here (BALANCE, EXTCODESIZE, EXTCODEHASH, EXTCODECOPY,
-// STATICCALL, DELEGATECALL and a value-bearing CALL) are exactly the reads whose gas
-// charge does not depend on whether the account exists, so gas is not a defense either.
-// (The probes below DO show a gas difference, but only because the probe itself stores
-// what it read; the last case removes even that by discarding the value, and then the
-// honest and spoofed bundles are byte-for-byte identical outside the witness.)
-// The value-bearing CALL is included as the loud counter-example: spoofing absence costs
-// an extra ~25000 gas, which the attacker must (and here does) commit honestly — the
-// clash check still rejects, independent of the gas checks.
+// Read-only accesses are the hard case: the leaf is unchanged, so the recomputed root is the same whether the account was read as
+// present or absent. Every read here funnels through `State::find` -> `DirectStateView::get_account`, and on Berlin+
+// `Host::access_account` materializes the account via `get_or_insert` before its `is_precompile` early return, so one probe per address
+// per block trips the routing. The opcodes covered (BALANCE, EXTCODESIZE, EXTCODEHASH, EXTCODECOPY, STATICCALL, DELEGATECALL and a
+// value-bearing CALL) are reads whose gas charge does not depend on whether the account exists, so gas is not a defense either (the
+// probes show a gas difference only because they store what they read; the last case discards the value and the honest and spoofed
+// bundles are then byte-identical outside the witness). The value-bearing CALL is the loud counter-example: spoofing absence costs an
+// extra ~25000 gas the attacker must commit honestly, and the clash check still rejects.
 //
-// The forgery: MPHF slot transposition
-// ------------------------------------
-// C's and C2's `slot_offsets` entries are swapped in the serialized pre-state. `find(C)`
-// then lands on C2's body, the 20-byte key comparison fails, and the lookup misses.
-// Transposition (rather than slot zeroing) is deliberate: both bodies are still visited
-// exactly once by `for_each`, so `sanitize()` resolves code offsets, refills both RLP
-// caches with genuine values, and its modified-flag parity still balances. The pre-state
-// leaves `GridMPT` sees are genuine, so no downstream RLP or root mismatch fires. The
-// only trace left is `find_or_create_account` materializing a `deleted=true` record for
-// C in `created_accounts_` — which `check_root` catches because keccak(C) is also an
-// `addr_hashes` entry ("Created and existing hashes clash").
+// The forgery: C's and C2's `slot_offsets` are swapped in the serialized pre-state, so `find(C)` lands on C2's body, the 20-byte key
+// comparison fails and the lookup misses. Transposition (not zeroing) keeps both bodies visited once by `for_each`, so `sanitize()`
+// resolves code offsets and the modified-flag parity balances; the leaves `GridMPT` sees are genuine, so no RLP or root mismatch fires.
+// The only trace is `find_or_create_account` materializing a `deleted=true` record for C in `created_accounts_`, which `check_root`
+// catches because keccak(C) is also an `addr_hashes` entry ("Created and existing hashes clash"). C's record also claims keccak(C) is
+// absent from the account trie, and `check_root` walks that claim to C's leaf, where it fails.
 //
-// Adversarial header
-// ------------------
-// For every case the block committed to the guest carries the gas, receipts root, logs
-// bloom and state root of the SPOOFED execution, derived by shadow-running the very
-// bundle the guest receives and mirroring `check_root` minus the clash rejection
-// (`mirror_check_root`). Each case additionally runs the GENUINE bundle with its own
-// honestly derived header and asserts it is ACCEPTED: that is what proves the header
-// derivation is faithful rather than accidentally wrong.
+// Adversarial header: each case commits the gas, receipts root, logs bloom and state root of the SPOOFED execution (shadow-run on the
+// bundle the guest receives, `mirror_check_root` minus the clash rejection), and also runs the GENUINE bundle with its honest header and
+// asserts ACCEPT, which proves the header derivation is faithful.
 //
-// The genuine-bundle acceptance above makes the header derivation known-faithful. The clash is
-// not the only check left: C's record also claims that keccak(C) is absent from the account
-// trie, and `check_root` walks that claim to C's leaf, where it fails.
-//
-// NOTE: some helpers in `account_read_test_util.hpp` intentionally duplicate the private
-// helpers of `addr_hash_orphan_test.cpp` (PR #101, branch canepat/account_routing_check).
-// They can be deduped once that PR lands.
+// Some helpers in `account_read_test_util.hpp` duplicate private helpers of `addr_hash_orphan_test.cpp`; dedupe when convenient.
 
 #include <cstdint>
 #include <string>

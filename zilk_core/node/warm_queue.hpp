@@ -1,38 +1,21 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// One queue for the trie-path warming of a block's speculative workers.
+// One queue for the trie-path warming of a block's speculative workers. A worker publishes the paths of the keys a transaction touched as
+// soon as it has run; a path two workers touched is queued once; every thread with nothing else to do takes paths in chunks and warms
+// them until the queue is empty and every worker has said it has nothing more to publish. (Per-worker warming left the slowest list on
+// one thread: p90 330 ms, p99 over a second.)
 //
-// Each speculative worker used to warm the paths of the keys it had touched alone, one after another, once all of its
-// transactions had run. Two things followed. A worker whose transactions touched many cold keys warmed them on one
-// thread while the others, done, sat idle, and the join before the fold waited for the longest list (p90 330 ms, p99
-// above a second on a drive whose queue depth averaged 3.7 in its slow states). And a worker published nothing until its
-// last transaction had run, so the keys of the slowest worker only began to warm at the very end.
+// Width: a thread warming a cold path has one read in flight, so the threads inside the warm function ARE the queue depth the warming adds;
+// the drive is slower past 16-32 reads in flight (docs/host-exec/speed-loop.md, "Drive queue-depth probe"). At most `width` threads hold a
+// chunk; the rest wait for a place (no CPU, no read). The limit is on chunks: a place passes to the same thread's next chunk.
 //
-// Here a worker publishes the paths of the keys a transaction touched as soon as that transaction has run; a path that
-// two workers touched (the token contracts, the fee recipient) is queued once; and every thread with nothing else to do
-// -- a worker that has run its transactions, or one that was given none -- takes paths off the queue in chunks and warms
-// them, until the queue is empty and every worker has said that it has nothing more to publish.
+// Threads: any number may publish, take and drain; every field is behind the queue's mutex or atomic. A worker's last publish happens-before
+// its producer_done(), so a drainer that sees the queue empty AND every producer done under the mutex has seen every path. A place is held
+// only inside the warm function and a publisher never waits for one, so the width cannot deadlock.
 //
-// Width: a thread that is warming a cold path has one read in flight on the drive, so the threads inside the warm
-// function ARE the queue depth the warming adds. The drive this runs on answers at its normal latency up to some 16-32
-// reads in flight and slower past that (docs/host-exec/speed-loop.md, "Drive queue-depth probe": at 64 the slow state's
-// reads took 2.7 times as long for 47 percent more of them, and two of its three onsets began inside the 64-deep bursts),
-// and a worker per core would otherwise all drain at once. So at most `width` threads hold a chunk at a time and the
-// rest wait for a place, which costs no CPU and no read. The limit is on chunks, not on paths: a place is taken with a
-// chunk and handed straight on to the next chunk of the same thread, so a thread that has work goes on without waking
-// the ones that have none.
-//
-// Threads: any number may publish, take and drain at once; every field a thread reads is behind the queue's mutex or
-// atomic. A worker's last publish happens-before its producer_done() (one thread, one mutex), so a drainer that sees
-// the queue empty AND every producer done under the mutex has seen every path that was ever published: no path is lost
-// to the order in which the two are checked. A place is held only inside the warm function, which waits for nothing
-// the queue owns, and a publisher never waits for one: the width cannot make a thread wait for a thread that waits for
-// it.
-//
-// Cancellation is the caller's flag (BlockPipeline's spec_cancel). The queue never owns a thread: whoever sets the flag
-// calls wake(), and a waiter that was not woken looks again after kBackstop, so a missed wake-up delays a stop by a few
-// milliseconds and never hangs it.
+// Cancellation is the caller's flag (BlockPipeline's spec_cancel): the queue owns no thread; whoever sets it calls wake(), and a waiter
+// that missed it looks again after kBackstop.
 
 #pragma once
 
@@ -233,20 +216,11 @@ class WarmQueue {
         cv_.notify_all();
     }
 
-    //! Moves the next chunk of paths into `out`, waiting while there are none and some producer may yet publish, and
-    //! while as many threads as the width already hold a chunk. False: nothing more will come (the queue is empty and
-    //! every producer done), or the pass was cancelled.
-    //!
-    //! With a limit, a take() that returns true gives the caller one of the places, and `place` -- the caller's own record
-    //! of whether it holds one -- is how it is told: take() writes it under the same lock that moves the count, so the
-    //! caller never holds an answer that is older or newer than the accounting it describes. That is what a thread leaving
-    //! by a throw needs, since such a thread reaches its guard without executing another line: a report read after the
-    //! call is the one that never arrives, and the guard is left holding the answer to the question the call did not
-    //! answer -- the place it has already given back, which it then gives back a second time. A thread that leaves without
-    //! calling take() again gives back what the flag says it holds and no more. The call that returns false has given the
-    //! place up, and the flag says so. A thread that leaves in between calls release(). A caller that passes no flag takes
-    //! a place it is never told about -- an unlimited queue, or a thread that means to call release() itself, as the
-    //! harness's do. (drain() does all of this.)
+    //! Moves the next chunk of paths into `out`, waiting while there are none and a producer may yet publish, and while `width` threads already
+    //! hold a chunk. False: nothing more will come (queue empty and every producer done) or the pass was cancelled.
+    //! With a limit, a true return gives the caller a place and `place` (the caller's record of holding one) is written under the same lock that
+    //! moves the count, so a thread leaving by a throw gives back exactly what the flag says. The false return has given the place up; a thread
+    //! leaving between calls release()s. No flag: an unlimited queue, or a thread that calls release() itself. (drain() does all of this.)
     bool take(std::vector<PathJob>& out, bool* place = nullptr) {
         out.clear();
         std::unique_lock lk{mu_};

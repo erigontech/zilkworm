@@ -1,23 +1,10 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Backfill execution payloads from a consensus client's beacon API.
-//
-// Without this a node that falls behind cannot rejoin: the Engine API only ever
-// offers the current head, newPayload correctly refuses anything that does not
-// extend our head, and a node with no p2p has nowhere else to look. The beacon
-// blocks the CL already holds carry the execution payloads, so the client that
-// drives us can also be the one that catches us up.
-//
-// **This only reaches back as far as the CL retains full payloads.** Lighthouse
-// prunes execution payloads from older beacon blocks and reconstructs them on
-// demand by asking the execution layer for the bodies -- so beyond that window
-// the CL is asking *us* for what we are trying to get from it, and the request
-// fails. Measured on hoodi: the head slot served fine, head-2000 did not.
-//
-// So this closes a tail, not a large gap. A node far behind needs a peer
-// execution client (--catchup-el) or p2p; there is no way around the
-// circularity.
+// Backfill execution payloads from a consensus client's beacon API: the beacon blocks the CL holds carry the payloads the Engine API
+// never offers behind the head. Reaches back only as far as the CL retains full payloads (Lighthouse prunes older ones and rebuilds
+// them by asking the execution layer, i.e. us; on hoodi head-2000 failed). So it closes a tail, not a large gap: a node far behind needs
+// a peer execution client (--catchup-el) or p2p.
 
 #pragma once
 
@@ -91,21 +78,12 @@ class BeaconSource {
         bool on_envelope{false};   //!< the last request was that block's payload envelope
     };
 
-    //! The last answer, as described above. A source that does not read beacon
-    //! blocks (a blinded-block source, a test's stand-in) says nothing, and the
-    //! caller describes it as it always did.
+    //! The last answer, as described above; a source that does not read beacon blocks (a blinded-block source, a test's stand-in) says nothing.
     virtual LastAnswer last_answer() const { return {}; }
 
-    //! The root of the parent of the beacon block with this root, and nothing
-    //! else: what it takes to step OVER a Gloas+ beacon block whose payload the
-    //! builder never revealed. Such a slot has a beacon block and no execution
-    //! payload -- `payload_by_root` answers nullopt for it, like for a block the
-    //! CL has not got -- and the chain does not stop there: the child proceeds
-    //! from the last payload that WAS revealed, so the walk past it needs the
-    //! block's place in the chain, not its payload. nullopt when the CL has no
-    //! such block, or when the block is one whose payload belongs in its own
-    //! body (a pre-Gloas or pre-merge block): that is not a slot to step over,
-    //! it is a block the source cannot read.
+    //! Root of the parent of the beacon block with this root, nothing else: what it takes to step OVER a Gloas+ block whose payload the
+    //! builder never revealed (`payload_by_root` answers nullopt for it; the child proceeds from the last payload that WAS revealed).
+    //! nullopt when the CL has no such block or when its payload belongs in its own body (pre-Gloas, pre-merge): not a slot to step over.
     virtual Result<std::optional<evmc::bytes32>> beacon_parent_root(const evmc::bytes32& /*root*/) {
         return std::optional<evmc::bytes32>{};
     }
@@ -113,19 +91,10 @@ class BeaconSource {
     //! Execution block number and slot at the CL's head.
     Result<std::pair<uint64_t, uint64_t>> head_block_and_slot();
 
-    //! The beacon slot carrying execution block `number`, or nullopt if it is
-    //! beyond the CL's head.
-    //!
-    //! Found by estimating from the head and correcting, rather than by binary
-    //! search: slot minus execution block number is the number of empty slots so
-    //! far, which changes slowly, so the first estimate is usually within a few
-    //! and converges in two or three probes. The estimate is where the block would
-    //! be if no slot between it and the head were empty, so it is never below the
-    //! block's slot, and every correction moves it DOWN: an empty slot is skipped
-    //! downward, to the nearest block below, never forward. (It used to step forward
-    //! over an empty slot, find a later block, correct back to the same empty slot,
-    //! and fail after twelve probes whenever the block sat before an empty slot --
-    //! which is exactly where a reorg leaves one.)
+    //! Beacon slot carrying execution block `number`, or nullopt beyond the CL's head. Estimated from the head and corrected (slot minus
+    //! block number is the empty-slot count, which changes slowly): the estimate is never below the block's slot and every correction
+    //! moves DOWN, skipping an empty slot to the nearest block below (stepping forward failed after twelve probes for a block before an
+    //! empty slot, which is where a reorg leaves one).
     Result<std::optional<uint64_t>> slot_for_block(uint64_t number);
 };
 

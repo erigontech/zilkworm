@@ -47,9 +47,6 @@ alignas(32) inline thread_local uint8_t static_buffer[kNodeBufferSize];
 alignas(32) inline uint8_t static_buffer[kNodeBufferSize];
 #endif
 
-// Kept for tests that reset state between runs; the buffer holds nothing between calls.
-inline void clear_static_buffer() {}
-
 inline const Bytes empty{silkworm::rlp::kEmptyStringCode};
 
 // Writes an RLP list header for a payload of `len` bytes at `out`, returns the position after it.
@@ -64,8 +61,6 @@ inline uint8_t* encode_list_header(uint8_t* out, size_t len) noexcept {
     }
     return out;
 }
-
-inline size_t hp_size(size_t nibbles) noexcept { return 1 + ((nibbles + 1) >> 1); }
 
 inline uint8_t* encode_hp_path(uint8_t* out, const uint8_t* nib, size_t n, bool leaf) noexcept {
     const bool odd = (n & 1);

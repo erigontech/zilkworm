@@ -37,12 +37,6 @@ class HashBuilder {
     //! Value is borrowed until the next add_*/root_hash.
     void add_leaf(Bytes nibbled_key, ByteView value);
 
-    //! \details Entries (leaves, nodes) must be added in the strictly increasing lexicographic order (by key).
-    //! Consequently, duplicate keys are not allowed.
-    //! The key should be unpacked, i.e. have one nibble per byte.
-    //! Nodes whose RLP is shorter than 32 bytes may not be added.
-    void add_branch_node(Bytes nibbled_key, const evmc::bytes32& hash, bool is_in_db_trie = false);
-
     //! \brief Returns the root hash computed on behalf of added entries
     //! \remarks If no entries in the stack_ the kEmptyRoot is returned
     evmc::bytes32 root_hash();
@@ -91,7 +85,6 @@ class HashBuilder {
 
     Bytes key_;                                 // unpacked – one nibble per byte
     std::variant<ByteView, evmc::bytes32> value_;  // leaf value (borrowed) or node hash
-    bool is_in_db_trie_{false};
 
     std::vector<uint16_t> groups_;
     std::vector<uint16_t> tree_masks_;

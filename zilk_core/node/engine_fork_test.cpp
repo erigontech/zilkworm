@@ -3,14 +3,13 @@
 //
 // Forks through the Engine API.
 //
-// On 2026-10-17 at 10:21 the node executed block 26210446 (VALID), and the consensus client then sent engine_newPayload for a
-// competing block 26210446, a sibling. newPayload unwound the head to the parent and executed the sibling -- the head moved
-// with no forkchoiceUpdated -- the chain went on from the first block, the unwind had deleted that block's hash index, body
-// and undo record, and the node sat on the orphan for fourteen hours. The Engine API does not ask for that: newPayload
-// validates (a payload that does not extend the canonical chain is ACCEPTED), and forkchoiceUpdated moves the head. What is
-// shown here is that a payload that does not extend the head never moves it, that a forkchoiceUpdated that names a block
-// the node has kept does (unwinding to the fork point and executing the kept blocks, witnesses and all), that a branch that
-// fails leaves the node where the CL last had it, and the exact sequence of that morning.
+// The scenario: the node executed block 26210446 (VALID), and the consensus client then sent engine_newPayload for a competing sibling
+// 26210446. newPayload unwound the head to the parent and executed the sibling (the head moved with no forkchoiceUpdated), the chain
+// went on from the first block, the unwind had deleted that block's hash index, body and undo record, and the node sat on the orphan.
+// The Engine API does not ask for that: newPayload validates (a payload that does not extend the canonical chain is ACCEPTED) and
+// forkchoiceUpdated moves the head. Shown here: a payload that does not extend the head never moves it; a forkchoiceUpdated naming a
+// kept block does (unwinding to the fork point and executing the kept blocks, witnesses and all); a branch that fails leaves the node
+// where the CL last had it; and that exact sequence.
 //
 // The blocks are real: each executes on the node, and a branch is built in a database of its own (fork_test_util.hpp).
 
@@ -527,8 +526,8 @@ TEST_CASE("the sequence of 2026-10-17 10:21 ends on the chain the CL kept", "[no
 }
 
 TEST_CASE("a payload for a block that is already canonical is VALID and unwinds nothing", "[node][engine][fork]") {
-    // 2026-10-15: Lighthouse re-sent the payload for a block 32 behind the head; its parent was a known canonical block, the
-    // cache-reorg took it for a fork and unwound 32 valid blocks. (No test covered the fix; this is it.)
+    // Lighthouse re-sends payloads for blocks behind the head; one whose parent is a known canonical block must not be taken for a
+    // fork (it once unwound 32 valid blocks).
     const auto common = common_chain();
     const auto a = build_branch(common, {pay(4, 2, 100), pay(5, 2, 101), pay(6, 2, 102)});  // blocks 5, 6, 7
     const Reference ref{cat(common, a)};
