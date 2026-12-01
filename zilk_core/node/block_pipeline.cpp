@@ -349,24 +349,14 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         }
     }
     if (cfg_.serial_meter) serial_mark_ns_ = measure_mark_ns();
-    if (cfg_.catchup_commit_batch == 0) {
-        // The no-commit mode's own guard, before anything of the pipeline can
-        // run: the database refuses writes from here on (Options::never_commit
-        // is the other half of the same guard, set by the node at open).
-        db_.set_never_commit(true);
-    }
-    if (cfg_.keep_witness > 0 && cfg_.emit_witness && cfg_.catchup_commit_batch == 0) {
-        // No-commit mode: witnesses stay servable from memory; no file is read or written.
-        witness_store_ = std::make_unique<WitnessStore>(cfg_.keep_witness, std::filesystem::path{}, /*incremental=*/true);
-    }
-    if (cfg_.keep_witness > 0 && cfg_.emit_witness && cfg_.catchup_commit_batch != 0) {
-        witness_store_ = std::make_unique<WitnessStore>(cfg_.keep_witness, cfg_.witness_dir,
+    const bool no_commit = cfg_.catchup_commit_batch == 0;  // per block, plan_block decides
+    if (no_commit) db_.set_never_commit(true);  // before anything can run: the database refuses writes from here on
+    if (cfg_.keep_witness > 0 && cfg_.emit_witness) {
+        // No-commit: witnesses stay servable from memory; no file is read or written.
+        witness_store_ = std::make_unique<WitnessStore>(cfg_.keep_witness, no_commit ? std::filesystem::path{} : cfg_.witness_dir,
                                                         /*incremental=*/true);
-        // A kill between a commit (per-block or a batch's flush) and the
-        // witness thread's persist leaves the log holding witnesses of blocks
-        // the database does not hold; cut them to the head the database has,
-        // so a restart serves a witness only for a row it can prove.
-        {
+        if (!no_commit) {
+            // A kill between a commit and the persist leaves witnesses of blocks the database does not hold: cut them to its head.
             uint64_t db_head = 0;
             if (auto rt = db_.begin_read()) db_head = db_.get_meta(*rt).head;
             witness_store_->trim_to(db_head);
@@ -435,7 +425,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
             ancestor_cache_.clear();
             refresh_head();
         };
-        if (cfg_.catchup_commit_batch == 0) sys_println("*** NO-COMMIT MODE (--catchup-commit-batch 0): nothing is ever "
+        if (no_commit) sys_println("*** NO-COMMIT MODE (--catchup-commit-batch 0): nothing is ever "
                                                        "written to the database; every block is lost on exit or kill ***");
         // Auto memory mode: the first derivation seeds the bound; execute()
         // re-derives it at each block start (the same thread, no lock).
