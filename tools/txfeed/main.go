@@ -1,13 +1,5 @@
-// z6m-txfeed: feeds pending transactions from an Erigon standalone sentry into
-// a z6m node's pool.
-//
-// It plays the EL side of the sentry protocol: sets the status (genesis, forks,
-// head -- the head is read from the consensus client that drives z6m), listens
-// for transaction gossip and announcements, requests announced transactions,
-// and pushes everything it receives to z6m's JSON-RPC
-// (z6m_pendingTransactions). z6m validates against its own state; this
-// program only moves bytes. Blob sidecars travel with the transactions so z6m
-// can answer engine_getBlobs itself.
+// Command txfeed (built as z6m-txfeed) feeds pending transactions from an Erigon sentry into a zilkworm-node's pool.
+// It plays the EL side of the sentry protocol and only moves bytes; the node validates, package feed buffers and retries.
 package main
 
 import (
@@ -17,14 +9,15 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
-	"strings"
-	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
+	"github.com/erigontech/erigon/cmd/txfeed/feed"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -37,21 +30,14 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-type submission struct {
-	Rlp         string   `json:"rlp"`
-	Blobs       []string `json:"blobs,omitempty"`
-	Commitments []string `json:"commitments,omitempty"`
-	Proofs      []string `json:"proofs,omitempty"`
-}
-
 type head struct {
 	hash   common.Hash
 	number uint64
 	time   uint64
 }
 
-func beaconHead(cl string) (head, error) {
-	resp, err := http.Get(cl + "/eth/v2/beacon/blocks/head")
+func beaconHead(hc *http.Client, cl string) (head, error) {
+	resp, err := hc.Get(cl + "/eth/v2/beacon/blocks/head")
 	if err != nil {
 		return head{}, err
 	}
@@ -107,145 +93,161 @@ func statusFor(h head) *sentryproto.StatusData {
 	}
 }
 
-type feeder struct {
-	z6m     string
-	mu      sync.Mutex
-	seen    map[[32]byte]struct{}
-	pending []submission
-	stats   struct{ received, sent, accepted, requested uint64 }
+// submissionOf encodes a parsed tx, with its blob sidecar, for the node's RPC.
+func submissionOf(s *txpool.TxnSlot) (feed.Submission, bool) {
+	var buf bytes.Buffer
+	if err := s.Txn.MarshalBinary(&buf); err != nil {
+		return feed.Submission{}, false
+	}
+	sub := feed.Submission{Rlp: "0x" + hex.EncodeToString(buf.Bytes())}
+	for _, b := range s.BlobBundles {
+		sub.Blobs = append(sub.Blobs, "0x"+hex.EncodeToString(b.Blob))
+		sub.Commitments = append(sub.Commitments, "0x"+hex.EncodeToString(b.Commitment[:]))
+		for _, p := range b.Proofs {
+			sub.Proofs = append(sub.Proofs, "0x"+hex.EncodeToString(p[:]))
+		}
+	}
+	return sub, true
 }
 
-func (f *feeder) markSeen(h [32]byte) bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if _, ok := f.seen[h]; ok {
-		return false
-	}
-	if len(f.seen) > 300000 {
-		f.seen = make(map[[32]byte]struct{}, 300000)
-	}
-	f.seen[h] = struct{}{}
-	return true
+// handler turns sentry messages into feeder calls.
+type handler struct {
+	f    *feed.Feeder
+	pctx *txpool.TxnParseContext
 }
 
-func (f *feeder) addSlots(slots *txpool.TxnSlots) {
+func (h *handler) add(slots *txpool.TxnSlots) {
 	for _, s := range slots.Txns {
-		if !f.markSeen(s.IDHash) {
-			continue
-		}
-		var buf bytes.Buffer
-		if err := s.Txn.MarshalBinary(&buf); err != nil {
-			continue
-		}
-		sub := submission{Rlp: "0x" + hex.EncodeToString(buf.Bytes())}
-		for _, b := range s.BlobBundles {
-			sub.Blobs = append(sub.Blobs, "0x"+hex.EncodeToString(b.Blob))
-			sub.Commitments = append(sub.Commitments, "0x"+hex.EncodeToString(b.Commitment[:]))
-			for _, p := range b.Proofs {
-				sub.Proofs = append(sub.Proofs, "0x"+hex.EncodeToString(p[:]))
-			}
-		}
-		f.mu.Lock()
-		f.pending = append(f.pending, sub)
-		f.stats.received++
-		f.mu.Unlock()
+		h.f.Add(s.IDHash, func() (feed.Submission, bool) { return submissionOf(s) })
 	}
 }
 
-func (f *feeder) flush() {
-	f.mu.Lock()
-	batch := f.pending
-	f.pending = nil
-	f.mu.Unlock()
-	if len(batch) == 0 {
-		return
-	}
-	for i := 0; i < len(batch); i += 256 {
-		j := i + 256
-		if j > len(batch) {
-			j = len(batch)
+func (h *handler) handle(msg *sentryproto.InboundMessage) {
+	noCheck := func([]byte) error { return nil }
+	switch msg.Id {
+	case sentryproto.MessageId_TRANSACTIONS_66:
+		var slots txpool.TxnSlots
+		if _, err := txpool.ParseTransactions(msg.Data, 0, h.pctx, &slots, noCheck); err == nil {
+			h.add(&slots)
 		}
-		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1,
-			"method": "z6m_pendingTransactions", "params": []any{batch[i:j]}})
-		resp, err := http.Post(f.z6m, "application/json", bytes.NewReader(body))
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "z6m post: %v\n", err)
+	case sentryproto.MessageId_POOLED_TRANSACTIONS_66:
+		var slots txpool.TxnSlots
+		if _, _, err := txpool.ParsePooledTransactions66(msg.Data, 0, h.pctx, &slots, noCheck); err == nil {
+			h.add(&slots)
+		}
+	case sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_66, sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_68:
+		var hashes []common.Hash
+		if msg.Id == sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_68 {
+			var ann struct {
+				Types  []byte
+				Sizes  []uint32
+				Hashes []common.Hash
+			}
+			if err := rlp.DecodeBytes(msg.Data, &ann); err != nil {
+				return
+			}
+			hashes = ann.Hashes
+		} else if err := rlp.DecodeBytes(msg.Data, &hashes); err != nil {
 			return
 		}
-		var r struct {
-			Result struct {
-				Accepted uint64 `json:"accepted"`
-			} `json:"result"`
+		hs := make([]feed.Hash, len(hashes))
+		for i, x := range hashes {
+			hs[i] = feed.Hash(x)
 		}
-		b, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		_ = json.Unmarshal(b, &r)
-		f.mu.Lock()
-		f.stats.sent += uint64(j - i)
-		f.stats.accepted += r.Result.Accepted
-		f.mu.Unlock()
+		h.f.Announce(string(gointerfaces.ConvertH512ToBytes(msg.PeerId)), hs)
 	}
 }
 
-func main() {
-	sentryAddr := flag.String("sentry", "127.0.0.1:9091", "sentry gRPC address")
-	clURL := flag.String("cl", "http://127.0.0.1:5053", "beacon API of the consensus client driving z6m (for the head)")
-	z6mURL := flag.String("z6m", "http://127.0.0.1:8571", "z6m JSON-RPC (diff/txpool port)")
-	flag.Parse()
+type options struct {
+	sentry, cl, node string
+	cfg              feed.Config
+	postTimeout      time.Duration
+	statusEvery      time.Duration
+	statsEvery       time.Duration
+}
 
-	conn, err := grpc.NewClient(*sentryAddr, grpc.WithTransportCredentials(insecure.NewCredentials()),
+// run feeds until ctx ends; it returns only for a setup error or on cancellation.
+func run(ctx context.Context, o options) error {
+	conn, err := grpc.NewClient(o.sentry, grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64<<20)))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "sentry dial: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("sentry dial: %w", err)
 	}
+	defer conn.Close()
 	client := sentryproto.NewSentryClient(conn)
-	ctx := context.Background()
+	clHTTP := &http.Client{Timeout: 10 * time.Second}
 
 	setStatus := func() error {
-		h, err := beaconHead(*clURL)
+		h, err := beaconHead(clHTTP, o.cl)
 		if err != nil {
 			return err
 		}
-		_, err = client.SetStatus(ctx, statusFor(h))
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		_, err = client.SetStatus(cctx, statusFor(h))
 		return err
 	}
 	for {
 		if err := setStatus(); err != nil {
-			fmt.Fprintf(os.Stderr, "set status: %v (retrying)\n", err)
-			time.Sleep(5 * time.Second)
+			feed.Logf("set status: %v (retrying)", err)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(5 * time.Second):
+			}
 			continue
 		}
 		break
 	}
-	fmt.Println("status set; listening")
+	feed.Logf("status set; listening")
 
-	f := &feeder{z6m: *z6mURL, seen: make(map[[32]byte]struct{}, 300000)}
+	var reqID atomic.Uint64
+	requester := func(peer string, hashes []feed.Hash) error {
+		want := make([]byte, 0, 32*len(hashes))
+		for _, h := range hashes {
+			want = append(want, h[:]...)
+		}
+		enc, err := txpool.EncodeGetPooledTransactions66(want, reqID.Add(1), nil)
+		if err != nil {
+			return err
+		}
+		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		_, err = client.SendMessageById(cctx, &sentryproto.SendMessageByIdRequest{
+			PeerId: gointerfaces.ConvertBytesToH512([]byte(peer)),
+			Data:   &sentryproto.OutboundMessageData{Id: sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66, Data: enc},
+		})
+		return err
+	}
+	f := feed.New(o.cfg, feed.HTTPPoster(&http.Client{Timeout: o.postTimeout}, o.node), requester)
+
+	every := func(d time.Duration, fn func()) {
+		go func() {
+			t := time.NewTicker(d)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					fn()
+				}
+			}
+		}()
+	}
+	go f.Run(ctx)        // flusher: posts to the node
+	go f.RunSweeper(ctx) // re-requests unanswered hashes
+	every(o.statusEvery, func() {
+		if err := setStatus(); err != nil {
+			feed.Logf("set status: %v", err)
+		}
+	})
+	every(o.statsEvery, f.LogStats)
+
 	pctx := txpool.NewTxnParseContext(*uint256.NewInt(1))
 	pctx.WithSender(false)
-	noCheck := func([]byte) error { return nil }
-
-	go func() {
-		t := time.NewTicker(200 * time.Millisecond)
-		s := time.NewTicker(30 * time.Second)
-		for {
-			select {
-			case <-t.C:
-				f.flush()
-			case <-s.C:
-				if err := setStatus(); err != nil {
-					fmt.Fprintf(os.Stderr, "set status: %v\n", err)
-				}
-				f.mu.Lock()
-				st := f.stats
-				f.mu.Unlock()
-				fmt.Printf("received=%d requested=%d sent=%d accepted=%d\n", st.received, st.requested, st.sent, st.accepted)
-			}
-		}
-	}()
-
-	var reqID uint64 = 1
-	for {
+	h := &handler{f: f, pctx: pctx}
+	for ctx.Err() == nil {
 		stream, err := client.Messages(ctx, &sentryproto.MessagesRequest{Ids: []sentryproto.MessageId{
 			sentryproto.MessageId_TRANSACTIONS_66,
 			sentryproto.MessageId_POOLED_TRANSACTIONS_66,
@@ -253,75 +255,69 @@ func main() {
 			sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_68,
 		}})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "messages: %v (retrying)\n", err)
+			feed.Logf("messages: %v (retrying)", err)
 			time.Sleep(2 * time.Second)
 			continue
 		}
 		for {
 			msg, err := stream.Recv()
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "stream: %v (reconnecting)\n", err)
+				if ctx.Err() == nil {
+					feed.Logf("stream: %v (reconnecting)", err)
+				}
 				break
 			}
-			switch msg.Id {
-			case sentryproto.MessageId_TRANSACTIONS_66:
-				var slots txpool.TxnSlots
-				if _, err := txpool.ParseTransactions(msg.Data, 0, pctx, &slots, noCheck); err == nil {
-					f.addSlots(&slots)
-				}
-			case sentryproto.MessageId_POOLED_TRANSACTIONS_66:
-				var slots txpool.TxnSlots
-				if _, _, err := txpool.ParsePooledTransactions66(msg.Data, 0, pctx, &slots, noCheck); err == nil {
-					f.addSlots(&slots)
-				}
-			case sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_66, sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_68:
-				var hashes []common.Hash
-				if msg.Id == sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_68 {
-					var ann struct {
-						Types  []byte
-						Sizes  []uint32
-						Hashes []common.Hash
-					}
-					if err := rlp.DecodeBytes(msg.Data, &ann); err != nil {
-						continue
-					}
-					hashes = ann.Hashes
-				} else if err := rlp.DecodeBytes(msg.Data, &hashes); err != nil {
-					continue
-				}
-				var want []byte
-				n := 0
-				for _, h := range hashes {
-					f.mu.Lock()
-					_, known := f.seen[h]
-					f.mu.Unlock()
-					if known {
-						continue
-					}
-					want = append(want, h[:]...)
-					n++
-					if n >= 256 {
-						break
-					}
-				}
-				if n == 0 {
-					continue
-				}
-				enc, err := txpool.EncodeGetPooledTransactions66(want, reqID, nil)
-				reqID++
-				if err != nil {
-					continue
-				}
-				if _, err := client.SendMessageById(ctx, &sentryproto.SendMessageByIdRequest{
-					PeerId: msg.PeerId,
-					Data:   &sentryproto.OutboundMessageData{Id: sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66, Data: enc},
-				}); err == nil {
-					f.mu.Lock()
-					f.stats.requested += uint64(n)
-					f.mu.Unlock()
-				}
-			}
+			h.handle(msg)
 		}
-		_ = strings.TrimSpace
+	}
+	f.LogStats()
+	return ctx.Err()
+}
+
+// parseFlags reads the command line; -z6m is the old name of -node.
+func parseFlags(fs *flag.FlagSet, args []string) (options, error) {
+	d := feed.DefaultConfig()
+	var o options
+	var maxBlobMB int
+	fs.StringVar(&o.sentry, "sentry", "127.0.0.1:9091", "sentry gRPC address")
+	fs.StringVar(&o.cl, "cl", "http://127.0.0.1:5053", "beacon API of the consensus client driving the zilkworm-node (for the head)")
+	fs.StringVar(&o.node, "node", "", "zilkworm-node JSON-RPC URL (its txpool port); required")
+	fs.StringVar(&o.node, "z6m", "", "old name of -node")
+	fs.DurationVar(&o.cfg.MaxAge, "max-age", d.MaxAge, "drop a buffered tx not posted within this long")
+	fs.IntVar(&o.cfg.MaxTxs, "max-txs", d.MaxTxs, "buffered tx cap")
+	fs.IntVar(&maxBlobMB, "max-blob-mb", d.MaxBlobBytes>>20, "buffered blob bytes cap (MiB, hex encoded)")
+	fs.DurationVar(&o.postTimeout, "post-timeout", 2*time.Second, "HTTP timeout of one post to the node")
+	fs.DurationVar(&o.cfg.InflightTTL, "inflight-ttl", d.InflightTTL, "re-request an unanswered hash from another announcer after this long")
+	fs.DurationVar(&o.statusEvery, "status-every", 30*time.Second, "sentry status refresh interval")
+	fs.DurationVar(&o.statsEvery, "stats-every", 30*time.Second, "counters log interval")
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "usage: %s -node URL [flags]\nfeeds pending transactions from a sentry into a zilkworm-node's pool\n", fs.Name())
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return o, err
+	}
+	if o.node == "" {
+		return o, fmt.Errorf("-node (zilkworm-node JSON-RPC URL) is required")
+	}
+	o.cfg.MaxBlobBytes = maxBlobMB << 20
+	return o, nil
+}
+
+func main() {
+	o, err := parseFlags(flag.CommandLine, os.Args[1:])
+	if err != nil {
+		if err != flag.ErrHelp {
+			fmt.Fprintf(os.Stderr, "txfeed: %v\n", err)
+			flag.CommandLine.Usage()
+			os.Exit(2)
+		}
+		os.Exit(0)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, o); err != nil && ctx.Err() == nil {
+		fmt.Fprintf(os.Stderr, "txfeed: %v\n", err)
+		os.Exit(1)
 	}
 }
