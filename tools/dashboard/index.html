@@ -126,8 +126,9 @@ svg text{font:11px system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-nu
 .bars{display:grid;grid-template-columns:auto 1fr;gap:7px 10px;align-items:center;font-size:12.5px}
 .bars .n{color:var(--ink2)}
 .bars .track{display:flex;align-items:center;gap:8px;min-width:0}
+.bars .fill{flex:1;min-width:0}
 .bars .bar{height:10px;background:var(--s1);border-radius:0 4px 4px 0;min-width:2px}
-.bars .v{font-variant-numeric:tabular-nums;white-space:nowrap}
+.bars .v{font-variant-numeric:tabular-nums;white-space:nowrap;min-width:44px;text-align:right}
 
 .svc{display:grid;gap:8px;font-size:13px}
 .svc .r{display:flex;align-items:center;gap:8px;min-width:0}
@@ -534,7 +535,7 @@ function render(){
 
   const ph = S.phases || [], top = ph.length ? ph[0][1] : 1;
   clear($("phases")).append(...ph.flatMap(([k, v]) => [h("span", {class:"n", title:k}, STAGES[k] || k),
-    h("div", {class:"track"}, h("div", {class:"bar", style:`width:calc(${Math.max(1, v/top*100)}% - 56px)`}), h("span", {class:"v"}, fmt(v, 2)))]));
+    h("div", {class:"track"}, h("div", {class:"fill"}, h("div", {class:"bar", style:`width:${Math.max(0.5, v/top*100)}%`})), h("span", {class:"v"}, fmt(v, 2)))]));
 
   const out = [], conts = Object.entries(cont), units = Object.entries(st.units || {}), disks = Object.entries(st.disk || {});
   if (conts.length) out.push(h("h3", null, "Containers"));
