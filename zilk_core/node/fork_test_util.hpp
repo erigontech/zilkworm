@@ -356,11 +356,11 @@ struct Rig {
     //! memory bound, as the node passes them. `catchup_commit_mem_auto`: --catchup-commit-mem-gb auto (the
     //! bound is the machine's; a test pins it with pipe->batch_mem_sample_for_test). `catchup_commit_batch_auto`:
     //! the node chose the batch (the auto shape) -- the block-start cap wait engages for it, never for an explicit N.
-    //! `front_overlap`: --front-overlap (the node's default), payload decoding beside execute().
+    //! `front_overlap`: --front-overlap (the node's default), payload decoding beside execute(). `witness_defer`: --witness-defer.
     explicit Rig(const char* tag, uint32_t retention = 8, bool async_commit = false, size_t keep_witness = 0,
                  bool with_pool = false, uint32_t catchup_commit_batch = 1, uint64_t catchup_commit_mem_bytes = 0,
                  bool catchup_commit_mem_auto = false, bool catchup_commit_batch_auto = false,
-                 bool front_overlap = false)
+                 bool front_overlap = false, bool witness_defer = false)
         : tmp{tag} {
         HostDb::Options o{};
         o.map_size = 256ull << 20;  // the tests do not need 2 TB of address space
@@ -393,6 +393,7 @@ struct Rig {
         pc.catchup_commit_mem_auto = catchup_commit_mem_auto;
         pc.catchup_commit_batch_auto = catchup_commit_batch_auto;
         pc.front_overlap = front_overlap;
+        pc.witness_defer = witness_defer;
         pipe = std::make_unique<BlockPipeline>(*db, pc);
         pipe->refresh_head();
         engine = std::make_unique<EngineApi>(*pipe, *db, chain);

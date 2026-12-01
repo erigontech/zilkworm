@@ -7,6 +7,7 @@
 
 #include "block_pipeline.hpp"
 
+#include <cassert>
 #include <chrono>
 #include <filesystem>
 #include <string>
@@ -54,14 +55,9 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
     last_commit_phases_.syncs.store(w->syncs(), std::memory_order_relaxed);
     last_commit_phases_.sync_us.store(w->sync_us(), std::memory_order_relaxed);
     last_commit_phases_.sync_fails.store(w->sync_fails(), std::memory_order_relaxed);
-    // The database holds this block now, and only now may the shared node cache and
-    // the flat cache follow it. A failed commit returned above and leaves them tagged
-    // with the parent head, which is still what the database holds.
-    shared_nodes_.apply(ws);
-    const auto t_shared = clock::now();
-    // Likewise the ancestors: the next block's window is this one's plus this block.
-    ancestor_cache_.advance(ws.header);
-    flat_cache_.apply(ws);
+    // Only now may the caches follow: a failed commit returned above and left them tagged with the parent head.
+    clock::time_point t_shared;
+    apply_caches(ws, &t_shared);
     const auto t_flat = clock::now();
     if (cfg_.after_commit) {
         try { cfg_.after_commit(number); } catch (...) {}
@@ -91,18 +87,24 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
     return {};
 }
 
-Result<void> BlockPipeline::commit_or_append(BlockWriteSet& ws, uint64_t number, bool no_commit) {
-    if (!no_commit) return commit_now(ws, number);
+Result<void> BlockPipeline::commit_or_append(const BlockWriteSet& ws, uint64_t number, BlockPlan::Commit kind) {
+    if (commit_fault_for_test.exchange(false)) return std::unexpected(Error::kDbIo);
+    if (kind == BlockPlan::Commit::per_block) return commit_now(ws, number);
+    assert(kind == BlockPlan::Commit::overlay_only && batch_.never_commit());
     try {
-        // Before the caches (a pool round reads the overlay); never_commit's append leaves ws intact.
-        batch_.append(std::move(ws), /*witness_staged=*/false);
+        batch_.append_overlay(ws);  // before the caches: a pool round reads the overlay
     } catch (...) {
         return std::unexpected(Error::kDbIo);
     }
+    apply_caches(ws);
+    return {};
+}
+
+void BlockPipeline::apply_caches(const BlockWriteSet& ws, std::chrono::steady_clock::time_point* t_shared) {
     shared_nodes_.apply(ws);
+    if (t_shared != nullptr) *t_shared = std::chrono::steady_clock::now();
     ancestor_cache_.advance(ws.header);
     flat_cache_.apply(ws);
-    return {};
 }
 
 void BlockPipeline::read_commit_phases(Outcome::Micros& us) const noexcept {

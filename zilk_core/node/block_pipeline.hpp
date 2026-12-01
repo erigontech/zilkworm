@@ -7,6 +7,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
@@ -46,6 +47,16 @@ namespace zilkworm::host {
 
 using ::silkworm::Block;
 using ::silkworm::ChainConfig;
+
+//! How one block's write set lands, resolved once per block (BlockPipeline::plan_block).
+struct BlockPlan {
+    //! per_block: commit_now; batch: the batch's flush thread lands it; overlay_only: no-commit, nothing lands.
+    enum class Commit : uint8_t { per_block, batch, overlay_only };
+    Commit commit{Commit::per_block};
+    bool defer_witness{false};     //!< before the recorder's over_budget
+    bool root_writes_only{false};  //!< before the recorder's over_budget
+    bool on_overlay() const noexcept { return commit != Commit::per_block; }
+};
 
 //! How the speculative pass gives out a block's transactions (spec_chains.hpp): sender chains, claimed by its
 //! workers as they free up.
@@ -435,13 +446,11 @@ class BlockPipeline {
     //! arrival: execute() joins it where the senders used to be recovered (its
     //! transactions move into the block there), and its header check runs on the
     //! front pool beside the senders. Null (or an empty pass): everything
-    //! happens here, as it always did. `catchup` marks a block the catch-up
-    //! thread pulled (the batched commit engages for those when
-    //! --catchup-commit-batch says so; a payload at the head always takes the
-    //! per-block commit -- unless the flag is 0, the no-commit mode, where
-    //! every block joins the overlay and nothing is ever written).
+    //! happens here, as it always did.
     Outcome execute(Block&& block, FrontPass* front = nullptr, bool catchup = false,
                      const std::vector<uint8_t>* pool_stamped = nullptr);
+    //! Pure. The late path (deferred witness, root-writes-only) needs the write set complete before it lands: never a real batch.
+    static BlockPlan plan_block(const Config& cfg, bool catchup, bool batch_active) noexcept;
 
     //! --log-detail (redesign-r2-io.md §1.7.4): one reading of the container's own cgroup
     //! counters (the engine API calls it after the reply), as the deltas against the
@@ -636,6 +645,8 @@ class BlockPipeline {
     //! in it, which is otherwise reachable only through a corrupted run (flat_cache_test.cpp
     //! drives the fallback end to end through it). Consumed once, then false again.
     std::atomic<bool> witness_code_fault_for_test{false};
+    //! Test only: the next commit or overlay append fails (kDbIo). Consumed once.
+    std::atomic<bool> commit_fault_for_test{false};
 
   private:
     HostDb& db_;
@@ -661,14 +672,6 @@ class BlockPipeline {
     //! The auto memory budget (memory_budget.hpp): the machine's figures, read
     //! rate-limited, when Config::catchup_commit_mem_auto. Else untouched.
     MemoryBudget mem_budget_;
-    //! The block's execute() wants the batch: --catchup-commit-batch 0 makes
-    //! every block do so; otherwise a catch-up block does when the flag says
-    //! batches and the batch is still armed (a failed flush disarms it until
-    //! execute() has surfaced the error).
-    bool batch_for(bool catchup) const noexcept {
-        if (cfg_.catchup_commit_batch == 0) return batch_.active();
-        return catchup && cfg_.catchup_commit_batch >= 2 && batch_.active();
-    }
     //! The head block's base fee (low 64 bits, ample for mainnet), for the
     //! pool's estimate of what the next block can include.
     std::atomic<uint64_t> head_base_fee_lo_{0};
@@ -762,8 +765,13 @@ class BlockPipeline {
 
     //! Commit one write set in the calling thread; records timing.
     Result<void> commit_now(const BlockWriteSet& ws, uint64_t number);
-    //! no_commit: overlay append + caches, no db write; else commit_now.
-    Result<void> commit_or_append(BlockWriteSet& ws, uint64_t number, bool no_commit);
+    //! The caches follow a block, in one order. t_shared: when shared_nodes_ was done (commit_now's phase split).
+    void apply_caches(const BlockWriteSet& ws, std::chrono::steady_clock::time_point* t_shared = nullptr);
+    //! Error exit: the overlay (if the block used it) and the head go back to the database's.
+    void fail_block(bool on_overlay);
+    void fail_block(Outcome& out, bool on_overlay, Error e);
+    //! per_block: commit_now; overlay_only: overlay append + caches, no db write.
+    Result<void> commit_or_append(const BlockWriteSet& ws, uint64_t number, BlockPlan::Commit kind);
     //! What settling a block's witness cost the thread that committed it: the witness appended to the
     //! log and the resident set dumped, both 0 when there was nothing to write -- a block that was
     //! never staged, or one that did not land and had its witness erased instead.
