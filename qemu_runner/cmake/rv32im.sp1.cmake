@@ -22,7 +22,6 @@ set(CMAKE_CXX_FLAGS "${common_flags} ${debug_flags} -fno-exceptions -fno-rtti -f
 
 
 set(BUILD_TESTING OFF CACHE BOOL "Disable Silkworm tests")
-set(SILKWORM_WASM_API OFF CACHE BOOL "No WASM for bare-metal")
 
 set(LIBFF_WITH_GMP "OFF")
 set(CATCH_BUILD_TESTING "OFF")

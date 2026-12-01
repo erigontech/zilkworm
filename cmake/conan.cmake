@@ -36,9 +36,7 @@ function(guess_conan_profile)
 
 
 
-  if(SILKWORM_WASM_API)
-    set(PROFILE wasi_release)
-  elseif(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND ARCH_NAME)
+  if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND ARCH_NAME)
     set(PROFILE linux_${ARCH_NAME}_gcc_11_release)
   elseif(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin" AND ARCH_NAME)
     set(PROFILE macos_${ARCH_NAME}_clang_13_release)

@@ -39,7 +39,6 @@ set(PROJECT_VERSION_MAJOR ${CMAKE_MATCH_1})
 set(PROJECT_VERSION_MINOR ${CMAKE_MATCH_2})
 set(PROJECT_VERSION_PATCH ${CMAKE_MATCH_3})
 
-option(SILKWORM_WASM_API "Build WebAssembly API" OFF)
 option(SILKWORM_CORE_USE_ABSEIL "Allow use of Abseil in Silkworm Core" OFF)
 option(SILKWORM_CLANG_COVERAGE "Clang instrumentation for code coverage reports" OFF)
 option(SILKWORM_CLANG_TIDY "Clang-Tidy linter" OFF)

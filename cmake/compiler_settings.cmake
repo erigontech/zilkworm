@@ -56,9 +56,7 @@ if(MSVC)
 elseif("${CMAKE_CXX_COMPILER_ID}" MATCHES "GNU")
 
   # coroutines support
-  if(NOT SILKWORM_WASM_API)
-    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fcoroutines>)
-  endif()
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fcoroutines>)
 
 elseif("${CMAKE_CXX_COMPILER_ID}" MATCHES ".*Clang$")
 
@@ -68,7 +66,7 @@ elseif("${CMAKE_CXX_COMPILER_ID}" MATCHES ".*Clang$")
   endif()
 
   # configure libc++ (skip for bare-metal cross-compilation)
-  if(NOT SILKWORM_WASM_API AND NOT CMAKE_SYSTEM_NAME STREQUAL "Generic")
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Generic")
     add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-stdlib=libc++>)
     # std::views::join is experimental on clang < 18 and Apple clang < 16
     if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 18)
@@ -118,7 +116,6 @@ else()
 
   # https://clang.llvm.org/docs/SafeStack.html
   if("${CMAKE_CXX_COMPILER_ID}" MATCHES ".*Clang$"
-     AND NOT SILKWORM_WASM_API
      AND NOT SILKWORM_SANITIZE
      AND NOT SILKWORM_FUZZER
      AND NOT CMAKE_SYSTEM_NAME STREQUAL "Generic"
