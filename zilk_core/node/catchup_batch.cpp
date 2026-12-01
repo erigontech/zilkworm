@@ -9,9 +9,6 @@
 #ifdef HOST_EXEC
 
 #include <unistd.h>
-#ifdef __linux__
-#include <sys/syscall.h>
-#endif
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -24,23 +21,12 @@
 #include <utility>
 
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/node/pipeline_util.hpp>
 #include <zilk_core/node/witness_store.hpp>
 
 namespace zilkworm::host {
 
 namespace {
-
-//! The flush thread's IO in the idle class, so the block's reads (speculation,
-//! prefetch, the fold) are served first -- the same call the per-block commit
-//! thread makes (block_pipeline.cpp).
-void lower_io_priority() noexcept {
-#ifdef __linux__
-    constexpr int kIoprioWhoProcess = 1;
-    constexpr int kIoprioClassIdle = 3;
-    constexpr int kIoprioClassShift = 13;
-    (void)syscall(SYS_ioprio_set, kIoprioWhoProcess, 0, kIoprioClassIdle << kIoprioClassShift);
-#endif
-}
 
 //! What one write set will cost in memory while it is uncommitted: the rows
 //! themselves, its undo record, and the overlay's copies of the node rows and
