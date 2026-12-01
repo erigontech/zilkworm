@@ -161,6 +161,15 @@ struct FoldStats {
     uint8_t acct_why{0};        //!< AccountFoldWhy; 0 when the fold ran on workers or was not asked for
 };
 
+//! One root check's spans in microseconds: the VALID line's root_* members (docs/host-exec/valid-line.md).
+struct RootUs {
+    uint32_t pre{0}, check{0}, post{0};  //!< the pipeline's: before, in and after the check() call
+    uint32_t storage{0}, acct{0};        //!< in check(): the storage walk, then the account fold
+    uint32_t fold_run{0}, fold_merge{0}, acct_run{0}, acct_merge{0};  //!< FoldStats's, under the same names
+    uint32_t tail{0};                    //!< end of the account fold to the return; the six below add up to it exactly
+    uint32_t tail_pre{0}, tail_print{0}, tail_absent{0}, tail_rlp{0}, tail_journal{0}, tail_recovery{0};
+};
+
 //! Why an account fold that was asked for ran on the calling thread (FoldStats::acct_why).
 enum class AccountFoldWhy : uint8_t {
     kNone = 0,
@@ -203,7 +212,7 @@ class DeferredFolds {
         //! account's walk left its root: the check rejects, as its serial walk does.
         bool failed{false};
         unsigned missing_nodes{0};
-        bool absent_row{false};
+        ::zilkworm::TrieFault fault{::zilkworm::TrieFault::none};
         uint64_t path_checks{0}, path_walk_bad{0}, path_consumed_drift{0};
         FoldStats stats;
     };
@@ -225,9 +234,7 @@ class DeferredFolds {
 //! returned and counted.
 struct AccountFoldOut {
     evmc::bytes32 root{};
-    unsigned missing_nodes{0};
-    //! Always false today: a part with anything missing is not kept, it is folded again serially.
-    bool absent_row{false};
+    unsigned missing_nodes{0};  //!< 0 today: a part with anything missing is not kept, it is folded again serially
     uint64_t path_checks{0}, path_walk_bad{0}, path_consumed_drift{0};
 };
 

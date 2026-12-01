@@ -3015,8 +3015,8 @@ TEST_CASE("BlockPipeline in no-commit mode defers the witness and runs root-writ
         CHECK(b.us.wit_defer == 1);
         CHECK(b.us.rwo == 1);
         CHECK(b.us.rwo_root_bad == 0);
-        CHECK(a.us.root_tail_rlp_us <= 50);  // set_last_check(false) under rwo: no leaf RLP in the reply's check
-        CHECK(b.us.root_tail_rlp_us <= 50);
+        CHECK(a.us.root_us.tail_rlp <= 50);  // Stamp::none_reread under rwo: no leaf RLP in the reply's check
+        CHECK(b.us.root_us.tail_rlp <= 50);
         // This execute() joined the previous block's late work; sync() only on some blocks, so that join is exercised.
         if (unchecked != 0) check_witness(unchecked);
         unchecked = number;

@@ -40,18 +40,10 @@ namespace {
 
 using silkworm::ByteView;
 using silkworm::Bytes;
+using silkworm::nibbles_to_bytes32;
 
 evmc::bytes32 keccak_view(ByteView v) {
     return std::bit_cast<evmc::bytes32>(silkworm::keccak256(v));
-}
-
-evmc::bytes32 nibbles_to_bytes32(std::span<const uint8_t> nibs) {
-    evmc::bytes32 out{};
-    if (nibs.size() != 64) return out;
-    for (size_t i = 0; i < 32; ++i) {
-        out.bytes[i] = static_cast<uint8_t>((nibs[2 * i] << 4) | (nibs[2 * i + 1] & 0x0F));
-    }
-    return out;
 }
 
 bool decode_storage_value(ByteView leaf_value, evmc::bytes32& out) {

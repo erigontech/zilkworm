@@ -248,9 +248,9 @@ the wall time over all of it. In none of the sums.
 | `acct_fold_parts` | the subtries of the root folded by workers (up to 16), 0 when the fold ran on the engine thread |
 | `root_pre_us` | 1 of 3 stretches that add up to `us.root`: its start to the call of the check (the receipts join, dump-reads, `make_parallel_folds`, the emplace) |
 | `root_check_us` | 2 of 3: the call of the check, entry to return; `us.root - (root_pre_us + root_check_us + root_post_us)` in [0, 2] (truncation) |
-| `root_storage_us` | part of `root_check_us`: the storage walk from the check's entry to the start of the account fold (`RootCheckResult::storage_us`) |
-| `root_fold_run_us` / `root_fold_merge_us` | parts of `root_storage_us` (`FoldStats::run_us`/`merge_us`): the workers' wall time (0 for folds that ran on the engine thread), and the merge, which includes those inline folds. Not in the sum |
-| `root_acct_us` | part of `root_check_us`: the account fold, from after the storage walk: `read_header`, the GridMPT build, the fold (`RootCheckResult::account_us`) |
+| `root_storage_us` | part of `root_check_us`: the storage walk from the check's entry to the start of the account fold (`RootUs::storage`) |
+| `root_fold_run_us` / `root_fold_merge_us` | parts of `root_storage_us` (`FoldStats::run_us`/`merge_us`, copied to `RootUs`): the workers' wall time (0 for folds that ran on the engine thread), and the merge, which includes those inline folds. Not in the sum |
+| `root_acct_us` | part of `root_check_us`: the account fold, from after the storage walk: `read_header`, the GridMPT build, the fold (`RootUs::acct`) |
 | `root_acct_run_us` / `root_acct_merge_us` | parts of `root_acct_us`: the account fold's workers' wall time and its merge (`FoldStats::acct_run_us`/`acct_merge_us`); 0 when the fold ran on the engine thread. Not in the sum |
 | `root_tail_us` | part of `root_check_us`: the end of the account fold to the check's return; the six members below add up to it exactly. What is left of `root_check_us` is the check's locals' destructors |
 | `root_tail_pre_us` | tail: the trie's stats and the `computed_root` store, up to the print |

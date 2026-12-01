@@ -9,7 +9,6 @@
 #include <concepts>
 #include <initializer_list>
 #include <iterator>
-#include <map>
 #include <utility>
 
 #include <zilk_core/core/common/assert.hpp>

@@ -314,6 +314,7 @@ class HostDb {
     //! (catchup_batch.hpp; docs/host-exec/catchup-batch.md).
     //! - Opt-in per transaction: set_overlay() arms it, begin_read_overlay() captures it, and only the block
     //!   pipeline's readers do; write transactions, diff, unwind/apply and RPC readers see mdbx alone.
+    //! - Invariant: a write txn never sees the overlay (the engine thread mutates its maps).
     //! - A read tries the overlay, then mdbx: the state as of the last appended block.
     //! - One atomic pointer (set at batch start, cleared at stop), captured at begin: a null check, no lock. The maps
     //!   change only between blocks and are read under per-shard locks; mdbx moves only by the batch's own flush.

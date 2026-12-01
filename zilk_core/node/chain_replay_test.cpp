@@ -43,6 +43,7 @@ using zilkworm::Account;
 using zilkworm::DirectState;
 using silkworm::BlockHeader;
 using silkworm::cmd::state_transition::RootChecker;
+using silkworm::cmd::state_transition::Stamp;
 
 namespace {
 
@@ -1596,7 +1597,7 @@ void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const
     };
     r.leaves_before = leaf_rlps();
     const auto& leaves_before = r.leaves_before;
-    rc.set_last_check(last_check && !writes_only);
+    rc.set_stamp(writes_only ? Stamp::none_reread : last_check ? Stamp::none_last : Stamp::stamp);
     if (pf != nullptr) rc.set_parallel_folds(pf);
     if (writes_only) {
         // The pre-reply check: the written keys' updates, no node notes.
@@ -1612,7 +1613,6 @@ void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const
             none.early = &early_folds;
         }
         if (pf != nullptr) rc.set_parallel_folds(&none);
-        rc.set_writes_only(true);
         r.s->note_nodes(false);
         const auto ns0 = r.s->node_source_stats();
         r.pre_res = rc.check(r.block, EVMC_PRAGUE);
@@ -1620,8 +1620,7 @@ void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const
         const auto& ns1 = r.s->node_source_stats();
         r.pre_nodes_before = ns1.path_hits - ns0.path_hits + r.pre_res.folds.path_hits;
         r.s->note_nodes(false);  // nothing between; the late check turns it on
-        rc.set_writes_only(false);
-        rc.set_last_check(last_check);
+        rc.set_stamp(last_check ? Stamp::none_last : Stamp::stamp);
         rc.set_node_sink(nullptr);  // the rows are the pre-reply sink's; a second check must not add to them
         rc.set_parallel_folds(nullptr);  // serial, as the pipeline's after-reply check is
         // The after-reply check, where the commit thread would run it: serial, on a read of
@@ -2282,8 +2281,15 @@ TEST_CASE("root writes-only changes nothing: random blocks", "[node][chain][root
         CHECK(rwo.pre_res.missing_nodes == 0);
         CHECK(rwo.res.missing_nodes == 0);
         // The state's last check does not stamp; a check not told so does (the guest's incremental check reads the stamp).
+#ifdef NDEBUG
         CHECK(ser.leaves_after == ser.leaves_before);
         CHECK(rwo.leaves_after == rwo.leaves_before);
+#else  // assert builds also empty the cached length, so a reader of the pre-block RLP after the last check trips
+        for (const auto* run : {&ser, &rwo}) {
+            CHECK(!run->leaves_after.empty());
+            for (const auto& l : run->leaves_after) CHECK(l[sizeof(Account::acc_rlp_buf)] == 0);
+        }
+#endif
         {
             PfRun stamped;
             pf_run_block(*db, parent, n, ops, nullptr, nullptr, stamped, nullptr, false, /*last_check=*/false);

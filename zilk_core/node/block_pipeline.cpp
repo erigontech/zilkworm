@@ -56,6 +56,7 @@
 namespace zilkworm::host {
 
 using ::silkworm::cmd::state_transition::RootChecker;
+using ::silkworm::cmd::state_transition::Stamp;
 
 namespace {
 
@@ -1895,15 +1896,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // collect_write_set reads the change journal and must run after the
         // check, which is what computes the storage roots (§8.3).
         rc.retain_journal(true);
-        rc.set_last_check(!root_writes_only);  // the state dies after its last check
-        if (root_writes_only) {
-            // The fold's node reads do not feed the witness: they are made again,
-            // with the proofs, after the reply. The workers' own note switch is
-            // folds_cfg.notes above. A writes-only check leaves the cached leaf RLPs
-            // pre-block, which the after-reply check's updates read.
-            rc.set_writes_only(true);
-            state.note_nodes(false);
-        }
+        rc.set_stamp(root_writes_only ? Stamp::none_reread : Stamp::none_last);
+        if (root_writes_only) state.note_nodes(false);  // the reads are made again after the reply; the workers' switch is folds_cfg.notes
         const auto ns_fold0 = state.node_source_stats();
         const auto t_check_in = clock::now();
         const auto res = rc.check(block.header, rev);
@@ -2045,7 +2039,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 // Our database is missing data. NOT an invalid block: answering
                 // INVALID would tell the consensus layer a good block is bad.
                 out.status = Outcome::Status::kInternalError;
-                out.internal = res.absent_row ? Error::kTrieNodeMissing : Error::kDbCorrupt;
+                out.internal = error_of(res.fault);
             } else if (res.walk_failed) {
                 // A walk failed with every node found: the store's flat state gave a value (a pre-value, a
                 // claim of absence) that its own trie does not bind. The header's root was never compared,
@@ -2077,22 +2071,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
 
         const auto t_root_end = clock::now();
         out.us.root = us_between(t_root, t_root_end);
-        out.us.root_pre_us = us_between(t_root, t_check_in);
-        out.us.root_post_us = us_between(t_check_out, t_root_end);
-        out.us.root_check_us = us_between(t_check_in, t_check_out);
-        out.us.root_tail_us = res.tail_us;
-        out.us.root_tail_pre_us = res.tail_pre_us;
-        out.us.root_tail_print_us = res.tail_print_us;
-        out.us.root_tail_absent_us = res.tail_absent_us;
-        out.us.root_tail_rlp_us = res.tail_rlp_us;
-        out.us.root_tail_journal_us = res.tail_journal_us;
-        out.us.root_tail_recovery_us = res.tail_recovery_us;
-        out.us.root_storage_us = res.storage_us;
-        out.us.root_fold_run_us = res.folds.run_us;
-        out.us.root_fold_merge_us = res.folds.merge_us;
-        out.us.root_acct_us = res.account_us;
-        out.us.root_acct_run_us = res.folds.acct_run_us;
-        out.us.root_acct_merge_us = res.folds.acct_merge_us;
+        out.us.root_us = res.us;
+        out.us.root_us.pre = us_between(t_root, t_check_in);
+        out.us.root_us.check = us_between(t_check_in, t_check_out);
+        out.us.root_us.post = us_between(t_check_out, t_root_end);
         out.majflt.fold = faults_between(mf_prefetch_end, faults.sample());
         // The fold's class and the block's cold-read histogram, complete with the check
         // (its tasks all joined inside it, §1.7.1/§1.7.3). Nothing copied with the flag off.
@@ -2399,8 +2381,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                     state2.attach_host(*fb, recorder_);
                     rc2.set_node_sink(nullptr);       // the write set's rows are the pre-reply fold's
                     rc2.set_parallel_folds(nullptr);  // serial: nothing on this thread waits for a worker
-                    rc2.set_writes_only(false);
-                    rc2.set_last_check(true);
+                    rc2.set_stamp(Stamp::none_last);
                     const auto res2 = rc2.check(blk.header, rev2);
                     state2.note_nodes(false);  // nothing reads through the state after this; keep the switch as it was
                     state2.attach_host(*h.backend, recorder_);  // the fresh backend's transaction ends with it below

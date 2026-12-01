@@ -2449,22 +2449,22 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"acct_fold_mode\":" + std::to_string(out.us.acct_fold_mode) +
                                 ",\"acct_fold_parts\":" + std::to_string(out.us.acct_fold_parts) +
                                 // Root and note meters (block_outcome.hpp).
-                                ",\"root_pre_us\":" + std::to_string(out.us.root_pre_us) +
-                                ",\"root_check_us\":" + std::to_string(out.us.root_check_us) +
-                                ",\"root_storage_us\":" + std::to_string(out.us.root_storage_us) +
-                                ",\"root_fold_run_us\":" + std::to_string(out.us.root_fold_run_us) +
-                                ",\"root_fold_merge_us\":" + std::to_string(out.us.root_fold_merge_us) +
-                                ",\"root_acct_us\":" + std::to_string(out.us.root_acct_us) +
-                                ",\"root_acct_run_us\":" + std::to_string(out.us.root_acct_run_us) +
-                                ",\"root_acct_merge_us\":" + std::to_string(out.us.root_acct_merge_us) +
-                                ",\"root_tail_us\":" + std::to_string(out.us.root_tail_us) +
-                                ",\"root_tail_pre_us\":" + std::to_string(out.us.root_tail_pre_us) +
-                                ",\"root_tail_print_us\":" + std::to_string(out.us.root_tail_print_us) +
-                                ",\"root_tail_absent_us\":" + std::to_string(out.us.root_tail_absent_us) +
-                                ",\"root_tail_rlp_us\":" + std::to_string(out.us.root_tail_rlp_us) +
-                                ",\"root_tail_journal_us\":" + std::to_string(out.us.root_tail_journal_us) +
-                                ",\"root_tail_recovery_us\":" + std::to_string(out.us.root_tail_recovery_us) +
-                                ",\"root_post_us\":" + std::to_string(out.us.root_post_us) +
+                                ",\"root_pre_us\":" + std::to_string(out.us.root_us.pre) +
+                                ",\"root_check_us\":" + std::to_string(out.us.root_us.check) +
+                                ",\"root_storage_us\":" + std::to_string(out.us.root_us.storage) +
+                                ",\"root_fold_run_us\":" + std::to_string(out.us.root_us.fold_run) +
+                                ",\"root_fold_merge_us\":" + std::to_string(out.us.root_us.fold_merge) +
+                                ",\"root_acct_us\":" + std::to_string(out.us.root_us.acct) +
+                                ",\"root_acct_run_us\":" + std::to_string(out.us.root_us.acct_run) +
+                                ",\"root_acct_merge_us\":" + std::to_string(out.us.root_us.acct_merge) +
+                                ",\"root_tail_us\":" + std::to_string(out.us.root_us.tail) +
+                                ",\"root_tail_pre_us\":" + std::to_string(out.us.root_us.tail_pre) +
+                                ",\"root_tail_print_us\":" + std::to_string(out.us.root_us.tail_print) +
+                                ",\"root_tail_absent_us\":" + std::to_string(out.us.root_us.tail_absent) +
+                                ",\"root_tail_rlp_us\":" + std::to_string(out.us.root_us.tail_rlp) +
+                                ",\"root_tail_journal_us\":" + std::to_string(out.us.root_us.tail_journal) +
+                                ",\"root_tail_recovery_us\":" + std::to_string(out.us.root_us.tail_recovery) +
+                                ",\"root_post_us\":" + std::to_string(out.us.root_us.post) +
                                 ",\"note_pre_us\":" + std::to_string(out.us.note_pre_us) +
                                 ",\"note_probe_us\":" + std::to_string(out.us.note_probe_us) +
                                 // --early-storage-fold (early_fold.hpp): present only on a run that asked for it.

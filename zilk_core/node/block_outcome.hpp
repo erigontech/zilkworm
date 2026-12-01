@@ -14,6 +14,7 @@
 
 #include <evmc/evmc.hpp>
 
+#include <zilk_core/dev/parallel_folds.hpp>  // RootUs
 #include <zilk_core/node/host_types.hpp>  // Error
 #include <zilk_core/node/write_coalescing.hpp>  // CoalesceReport
 
@@ -155,11 +156,8 @@ struct Outcome {
         //! parts the subtries the workers folded.
         uint32_t acct_fold_mode{0}, acct_fold_parts{0};
         //! Root and note meters (docs/host-exec/valid-line.md), in none of the sums.
-        uint32_t root_pre_us{0}, root_check_us{0}, root_storage_us{0}, root_fold_run_us{0}, root_fold_merge_us{0},
-            root_acct_us{0}, root_acct_run_us{0}, root_acct_merge_us{0}, root_tail_us{0}, root_post_us{0}, note_pre_us{0},
-            note_probe_us{0};
-        uint32_t root_tail_pre_us{0}, root_tail_print_us{0}, root_tail_absent_us{0}, root_tail_rlp_us{0},
-            root_tail_journal_us{0}, root_tail_recovery_us{0};
+        ::silkworm::cmd::state_transition::RootUs root_us;
+        uint32_t note_pre_us{0}, note_probe_us{0};
         //! --early-storage-fold, printed only when on; the members are in docs/host-exec/valid-line.md.
         uint32_t early_fold_mode{0}, early_fold_started{0}, early_fold_used{0}, early_fold_redone{0}, early_fold_late{0},
             early_fold_hook_us{0}, early_fold_snap_us{0}, early_fold_work_us{0}, early_fold_wait_us{0},
