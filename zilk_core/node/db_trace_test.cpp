@@ -4,6 +4,7 @@
 //! Round-trip checks of the `.z6t` v1 writer against its reader, on values not sizes.
 
 #include "db_trace.hpp"
+#include "db_trace_reader_test_util.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -122,12 +123,14 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     record_node(kClsNodeTable, owner, path3, 3, kFlagFound | kFlagDerived, leaf.data(), leaf.size(), 900);
     record_node(kClsNodeExtent, owner, path3, 3, kFlagFound, acct_stub.data(), acct_stub.size(), 1000);
     record_node(kClsNodeTable, evmc::bytes32{}, path3, 3, 0, stor_stub.data(), stor_stub.size(), 1100);
-    record_node(kClsNodeHash, owner, path3, 3, kFlagFound, branch.data(), branch.size(), 1200);
 
     // A second thread: the frame's streams are per thread, and its role is the thread's.
     const evmc::address a3 = addr_of(0x66);
+    const uint32_t main_tid = thread_tid();
+    uint32_t worker_tid = 0;
     std::thread worker{[&] {
         const RoleScope rs{kRoleSpecWorker};
+        worker_tid = thread_tid();
         CHECK(role() == kRoleSpecWorker);
         record(kClsAccount, a3.bytes, 20, nullptr, 0, kFlagFound, 4242, 30);
     }};
@@ -178,9 +181,7 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     flush_block();
     stop();
 
-    // 11 records on this thread + 1 on the worker = 12 events, one per record.
-    CHECK(events_recorded() >= 12);  // stray threads of earlier tests may add to it
-    CHECK(bytes_written() > 0);
+    CHECK(events_recorded() >= 11);  // 10 here + 1 on the worker, plus any stray thread's
 
     // ---- read it back
     Reader r;
@@ -188,7 +189,7 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     REQUIRE(r.open(s.trace(), why));
     REQUIRE(why.empty());
     const ReadHeader& h = r.header();
-    CHECK(h.version == 1);
+    CHECK(h.version == kFormatVersion);
     CHECK(h.level == 1);  // full
     CHECK(h.chain_id == 1337);
     CHECK(h.first_block == 42);
@@ -213,21 +214,20 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     CHECK(bytes_eq(b.owners[0], std::vector<uint8_t>{owner.bytes, owner.bytes + 32}));
 
     // Streams: the recording thread and the worker, each with its own events.
-    REQUIRE(b.streams.size() >= 2);
-    size_t total = 0;
-    for (const auto& st : b.streams) total += st.events.size();
-    CHECK(total >= 12);  // 11 here + 1 on the worker
-
+    REQUIRE(main_tid != worker_tid);
     std::vector<ReadEvent> all;
-    uint32_t spec_worker_events = 0;
+    size_t main_events = 0, worker_events = 0;
     for (const auto& st : b.streams) {
         CHECK(st.majflt_delta <= 1000000);  // sampled, not garbage
+        if (st.tid != main_tid && st.tid != worker_tid) continue;  // a stray thread of an earlier test
+        (st.tid == main_tid ? main_events : worker_events) += st.events.size();
         for (const auto& e : st.events) {
             all.push_back(e);
-            if (e.role == kRoleSpecWorker) ++spec_worker_events;
+            CHECK((e.role == kRoleSpecWorker) == (st.tid == worker_tid));
         }
     }
-    CHECK(spec_worker_events >= 1);
+    CHECK(main_events == 10);  // exact: a duplicate or a loss fails
+    CHECK(worker_events == 1);
 
     auto first_cls = [&](uint8_t cls) -> const ReadEvent* {
         for (const auto& e : all)
@@ -293,9 +293,9 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     auto kind_of = [](const ReadEvent& e) { return (e.flags & kFlagKindMask) >> kFlagKindShift; };
     std::vector<int> kinds;
     for (const auto& e : all)
-        if (e.cls == kClsNodeTable || e.cls == kClsNodeExtent || e.cls == kClsNodeHash) kinds.push_back(kind_of(e));
-    REQUIRE(kinds.size() == 6);
-    CHECK(std::count(kinds.begin(), kinds.end(), kKindBranch) == 2);
+        if (e.cls == kClsNodeTable || e.cls == kClsNodeExtent) kinds.push_back(kind_of(e));
+    REQUIRE(kinds.size() == 5);
+    CHECK(std::count(kinds.begin(), kinds.end(), kKindBranch) == 1);
     CHECK(std::count(kinds.begin(), kinds.end(), kKindExtension) == 1);
     CHECK(std::count(kinds.begin(), kinds.end(), kKindFullLeaf) == 1);
     CHECK(std::count(kinds.begin(), kinds.end(), kKindAccountStub) == 1);
@@ -527,15 +527,15 @@ TEST_CASE("db_trace: the reader refuses a file of another format version", "[dbt
 
     Reader ok;
     std::string why;
-    REQUIRE(ok.open(s.trace(), why));  // version 1 reads
-    CHECK(ok.header().version == 1);
+    REQUIRE(ok.open(s.trace(), why));  // the current version reads
+    CHECK(ok.header().version == kFormatVersion);
 
     {
         std::FILE* f = std::fopen(s.trace().c_str(), "r+b");
         REQUIRE(f != nullptr);
         REQUIRE(std::fseek(f, 4, SEEK_SET) == 0);  // "Z6T1" then u16 version
-        const uint8_t v2[2]{2, 0};
-        REQUIRE(std::fwrite(v2, 1, 2, f) == 2);
+        const uint8_t other[2]{static_cast<uint8_t>(kFormatVersion + 1), 0};
+        REQUIRE(std::fwrite(other, 1, 2, f) == 2);
         std::fclose(f);
     }
     Reader bad;
@@ -685,8 +685,7 @@ TEST_CASE("db_trace: the header json carries the build, page sizes, role names a
     CHECK(nlohmann::json::parse("\"" + esc + "\"").get<std::string>() == "a\"b\\c\n");
 }
 
-//! Frames follow their blocks when the commit is asynchronous (the node's default): block N's commit runs while N+1
-//! arrives, and N+1's frame must not take N's write set or flush N's frame early.
+//! Frames follow their blocks when the commit is asynchronous (the node's default): N's commit must not leak into N+1's frame.
 TEST_CASE("db_trace: async commits give each block its own frame, number and write set", "[dbtrace][node][engine]") {
     using namespace zilkworm::host::fork_test;
     std::vector<BlockSpec> specs;
@@ -700,18 +699,23 @@ TEST_CASE("db_trace: async commits give each block its own frame, number and wri
     Scratch s;
     REQUIRE(start(s.dir.string(), "{\"test\":\"async frames\"}", /*full=*/true, /*faults=*/false, 1, 3, 0));
     const StopGuard stop_guard{};
-    // Block 0's commit is held up on the database's write lock while block 1 arrives: the case a fast commit
-    // only hits by luck.
-    std::atomic<bool> held{false};
-    std::thread holder{[&] {
-        auto w = node.db->begin_write();
-        held.store(true);
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        if (w) w->abort();
+    // This thread holds the write lock, so block 0's commit waits on it while block 1 arrives. The lock is released as
+    // soon as block 1's frame has opened (the old order, in which the frame opens before the join), or after 2 s
+    // (the new order, in which block 1 waits for the commit).
+    auto hold = node.db->begin_write();
+    REQUIRE(hold.has_value());
+    std::vector<json> answers(3);
+    std::thread feeder{[&] {
+        for (size_t i = 0; i < 3; ++i) answers[i] = node.call(new_payload_request(blocks[i]));
     }};
-    while (!held.load()) std::this_thread::yield();
-    feed(node, blocks);  // back to back: no settle between them
-    holder.join();
+    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (blocks_begun() < 2 && std::chrono::steady_clock::now() < give_up) std::this_thread::yield();
+    hold->abort();
+    feeder.join();
+    for (const auto& a : answers) {
+        REQUIRE(a.contains("result"));
+        CHECK(a["result"]["status"] == "VALID");
+    }
     node.settle();
     stop();
 
@@ -768,4 +772,9 @@ TEST_CASE("db_trace: buffers of ended threads are freed at the drain", "[dbtrace
     for (const auto& st : b2.streams) n2 += st.events.size();
     CHECK(n1 >= 40);  // each thread's one read; light keeps one per (thread, key)
     CHECK(n2 >= 1);   // this thread's key is new again in the next block
+}
+
+TEST_CASE("db_trace: start() reports a directory it cannot create", "[dbtrace]") {
+    CHECK_FALSE(start("/proc/z6t-no-such-dir/x", "{}", /*full=*/true, /*faults=*/false, 1, 3, 0));
+    CHECK_FALSE(enabled());
 }

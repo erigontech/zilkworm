@@ -855,8 +855,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // reclaim on the batch one. (This used to read head first and time
     // nothing: the flag-off line's refresh_head slot was ~0 and its commit_wait
     // had absorbed it.)
-    // The previous block's commit (and its frame) has landed: only now does this block's frame open.
-    if (dbtrace::enabled()) dbtrace::begin_block(block.header.number, block.header.hash(), block.header.gas_used, db_t0);
     const auto t_refresh = clock::now();
     if (!batch_this) refresh_head();
     // Between blocks is where the overlay's landed rows may be reclaimed
@@ -946,6 +944,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         out.status = Outcome::Status::kSyncing;
         return out;
     }
+    // The previous commit has landed and the parent matches: only now does this block's frame open.
+    if (dbtrace::enabled()) dbtrace::begin_block(block.header.number, block.header.hash(), block.header.gas_used, db_t0);
 
     try {
         // --front-overlap: the pass joins its decode here (the transactions

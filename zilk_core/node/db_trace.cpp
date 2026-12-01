@@ -1,7 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-//! The `.z6t` v1 writer and reader (design/db-experiments-recipe.md §3.2-3.3); zstd is dlopen'd, no link dependency.
+//! The `.z6t` writer (docs/host-exec/db-trace.md); zstd is dlopen'd, no link dependency.
 
 #include "db_trace.hpp"
 
@@ -73,18 +73,6 @@ void put_bytes(std::vector<uint8_t>& o, const void* p, size_t n) {
     o.insert(o.end(), b, b + n);
 }
 
-uint16_t get_u16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (uint16_t{p[1]} << 8)); }
-
-uint32_t get_u32(const uint8_t* p) {
-    return uint32_t{p[0]} | (uint32_t{p[1]} << 8) | (uint32_t{p[2]} << 16) | (uint32_t{p[3]} << 24);
-}
-
-uint64_t get_u64(const uint8_t* p) {
-    uint64_t v = 0;
-    for (int i = 0; i < 8; ++i) v |= uint64_t{p[i]} << (8 * i);
-    return v;
-}
-
 //! Path nibbles to the store's packed form (node_key.hpp): high nibble first.
 size_t pack_path(const uint8_t* path, size_t plen, uint8_t* out) {
     size_t n = 0, i = 0;
@@ -92,50 +80,6 @@ size_t pack_path(const uint8_t* path, size_t plen, uint8_t* out) {
     if (i < plen) out[n++] = static_cast<uint8_t>(path[i] << 4);
     return n;
 }
-
-//! A cursor over a decompressed frame; every read is bounded.
-class Cur {
-  public:
-    Cur(const uint8_t* p, size_t n) : p_(p), n_(n) {}
-    bool left(size_t k) const { return pos_ + k <= n_; }
-    uint8_t u8() {
-        if (pos_ >= n_) { bad_ = true; return 0; }
-        return p_[pos_++];
-    }
-    uint16_t u16() {
-        if (!left(2)) { bad_ = true; return 0; }
-        const uint16_t v = get_u16(p_ + pos_);
-        pos_ += 2;
-        return v;
-    }
-    uint32_t u32() {
-        if (!left(4)) { bad_ = true; return 0; }
-        const uint32_t v = get_u32(p_ + pos_);
-        pos_ += 4;
-        return v;
-    }
-    uint64_t u64() {
-        if (!left(8)) { bad_ = true; return 0; }
-        const uint64_t v = get_u64(p_ + pos_);
-        pos_ += 8;
-        return v;
-    }
-    std::vector<uint8_t> bytes(size_t k) {
-        if (!left(k)) { bad_ = true; return {}; }
-        std::vector<uint8_t> out{p_ + pos_, p_ + pos_ + k};
-        pos_ += k;
-        return out;
-    }
-    size_t pos() const { return pos_; }
-    bool bad() const { return bad_; }
-    void fail() { bad_ = true; }
-
-  private:
-    const uint8_t* p_;
-    size_t n_;
-    size_t pos_{0};
-    bool bad_{false};
-};
 
 // -------------------------------------------------------------------- zstd shim
 
@@ -186,25 +130,6 @@ bool zstd_compress(const std::vector<uint8_t>& in, std::vector<uint8_t>& out) {
     return true;
 }
 
-bool zstd_decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out) {
-    const ZstdApi& a = zstd_api();
-    if (!a.ok()) return false;
-    const unsigned long long want = a.frame_size(src, src_len);
-    const bool known = want != static_cast<unsigned long long>(-1) && want != static_cast<unsigned long long>(-2);
-    size_t cap = known ? static_cast<size_t>(want) + 1 : src_len * 16 + 4096;
-    for (int attempt = 0; attempt < 6; ++attempt) {
-        out.resize(cap);
-        const size_t n = a.decompress(out.data(), out.size(), src, src_len);
-        if (!a.is_err(n)) {
-            out.resize(n);
-            return true;
-        }
-        if (known && attempt > 0) break;
-        cap = cap * 4 + 4096;
-        if (cap > (size_t{1} << 31)) break;
-    }
-    return false;
-}
 
 // ---------------------------------------------------------------- thread state
 
@@ -224,7 +149,8 @@ struct Buffer {
     std::vector<uint8_t> arena;
     uint32_t tid{0};
     uint64_t seq{0};
-    uint64_t flt_prev{0};    // owner thread only: its majflt at the last event's end (0 = none this block)
+    uint64_t flt_prev{0};    // owner thread only: its majflt at the last event's end
+    bool flt_have{false};    // flt_prev is set this block
     // Faults added by the owner without the mutex, taken by the drain: atomic, each fault counted once.
     std::atomic<uint64_t> flt_delta{0};
     std::unordered_set<std::string> seen;  // level `light`: each (thread, key) once per drain; under m
@@ -368,7 +294,7 @@ void rotate(Buffer& b) {
     const uint64_t s = g_seq.load(std::memory_order_relaxed);
     if (b.seq == s) return;
     b.seq = s;
-    b.flt_prev = 0;
+    b.flt_have = false;
 }
 
 //! Adds the faults since the thread's last sample to its buffer; flags a read that took two or more.
@@ -377,9 +303,10 @@ void note_faults(uint64_t flt0, uint8_t& flags) {
     if (f1 - flt0 >= 2) flags |= kFlagMultiFault;
     Buffer& b = *this_buffer();
     rotate(b);
-    const uint64_t base = b.flt_prev != 0 ? b.flt_prev : flt0;
+    const uint64_t base = b.flt_have ? b.flt_prev : flt0;
     if (f1 > base) b.flt_delta.fetch_add(f1 - base, std::memory_order_relaxed);
     b.flt_prev = f1;
+    b.flt_have = true;
 }
 
 void append(uint64_t at_ns, uint8_t cls, const void* k0, size_t n0, const void* k1, size_t n1, uint8_t flags,
@@ -505,7 +432,6 @@ void encode_event(const Event& e, const uint8_t* arena, std::vector<uint8_t>& ou
     put_u8(out, e.flags);
     put_u8(out, e.role);
     put_u8(out, e.plen);
-    put_u16(out, 0xFFFF);  // tx: not wired in M1a; the header json says so
     put_u16(out, static_cast<uint16_t>(std::min<uint32_t>(e.bytes, 0xFFFFu)));
     const uint64_t du = e.at_ns > t0 ? e.at_ns - t0 : 0;
     put_u32(out, g_full ? static_cast<uint32_t>(std::min<uint64_t>(du / 1000, 0xFFFFFFFFull)) : 0u);
@@ -540,7 +466,6 @@ void encode_event(const Event& e, const uint8_t* arena, std::vector<uint8_t>& ou
             break;
         case kClsNodeTable:
         case kClsNodeExtent:
-        case kClsNodeHash:
             put_u16(out, d.add_owner(key_at(0, 32).data()));
             put_span(32, (static_cast<size_t>(e.plen) + 1) / 2);
             break;
@@ -712,6 +637,28 @@ void discard_locked() {
 
 // ------------------------------------------------------------------ public API
 
+//! Decompresses one zstd frame with the same dlopen'd libzstd (the test reader's).
+bool zstd_decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out) {
+    const ZstdApi& a = zstd_api();
+    if (!a.ok()) return false;
+    const unsigned long long want = a.frame_size(src, src_len);
+    const bool known = want != static_cast<unsigned long long>(-1) && want != static_cast<unsigned long long>(-2);
+    size_t cap = known ? static_cast<size_t>(want) + 1 : src_len * 16 + 4096;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        out.resize(cap);
+        const size_t n = a.decompress(out.data(), out.size(), src, src_len);
+        if (!a.is_err(n)) {
+            out.resize(n);
+            return true;
+        }
+        if (known && attempt > 0) break;
+        cap = cap * 4 + 4096;
+        if (cap > (size_t{1} << 31)) break;
+    }
+    return false;
+}
+
+
 bool start(const std::string& dir, const std::string& json, bool full, bool faults, uint64_t chain_id,
            uint8_t schema, uint8_t extent_k) {
     if (g_on.load(std::memory_order_acquire)) return true;
@@ -805,7 +752,10 @@ uint64_t now_ns() noexcept { return mono_ns(); }
 bool level_full() noexcept { return g_full; }
 bool faults_on() noexcept { return g_faults; }
 
-uint64_t bytes_written() noexcept { return g_file_bytes.load(std::memory_order_relaxed); }
+uint64_t blocks_begun() noexcept { return g_seq.load(std::memory_order_relaxed); }
+
+uint32_t thread_tid() noexcept { return this_buffer()->tid; }
+
 uint64_t events_recorded() noexcept {
     std::lock_guard<std::mutex> g{g_mu};
     return recorded_locked();
@@ -1151,192 +1101,6 @@ std::string host_context_json(const std::vector<std::string>& store_dirs, uint32
     const std::string cg = cgroup_memory_max();
     o += ",\"cgroup_memory_max\":" + (cg.empty() ? std::string{"null"} : "\"" + json_escape(cg) + "\"");
     return o;
-}
-
-// --------------------------------------------------------------------- reader
-
-bool Reader::open(const std::string& path, std::string& why) {
-    buf_.clear();
-    pos_ = 0;
-    frames_ = 0;
-    hdr_ = ReadHeader{};
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (f == nullptr) {
-        why = "cannot open " + path;
-        return false;
-    }
-    std::fseek(f, 0, SEEK_END);
-    const long sz = std::ftell(f);
-    std::fseek(f, 0, SEEK_SET);
-    if (sz < 28) {
-        std::fclose(f);
-        why = "file shorter than a .z6t header";
-        return false;
-    }
-    buf_.resize(static_cast<size_t>(sz));
-    const size_t got = std::fread(buf_.data(), 1, buf_.size(), f);
-    std::fclose(f);
-    buf_.resize(got);
-    if (got < 28 || std::memcmp(buf_.data(), "Z6T1", 4) != 0) {
-        why = "not a .z6t file (no Z6T1 magic)";
-        return false;
-    }
-    Cur c{reinterpret_cast<const uint8_t*>(buf_.data()), buf_.size()};
-    c.bytes(4);
-    hdr_.version = c.u16();
-    hdr_.level = c.u16();
-    hdr_.chain_id = c.u64();
-    hdr_.first_block = c.u64();
-    hdr_.schema = c.u8();
-    hdr_.extent_k = c.u8();
-    const uint32_t jl = c.u32();
-    const std::vector<uint8_t> j = c.bytes(jl);
-    if (c.bad()) {
-        why = "truncated .z6t header";
-        return false;
-    }
-    hdr_.json.assign(j.begin(), j.end());
-    // A layout change bumps the version; a reader must refuse what it cannot decode.
-    if (hdr_.version != kFormatVersion) {
-        why = "unsupported .z6t version " + std::to_string(hdr_.version) + " (this reader reads " +
-              std::to_string(kFormatVersion) + ")";
-        return false;
-    }
-    pos_ = c.pos();
-    return true;
-}
-
-bool Reader::next(ReadBlock& out, std::string& why) {
-    out = ReadBlock{};
-    if (pos_ >= buf_.size()) return false;  // a clean end
-    if (buf_.size() - pos_ < 8 || std::memcmp(buf_.data() + pos_, "BLK1", 4) != 0) {
-        why = "bad frame magic at offset " + std::to_string(pos_);
-        return false;
-    }
-    const uint32_t zlen = get_u32(reinterpret_cast<const uint8_t*>(buf_.data()) + pos_ + 4);
-    if (buf_.size() - pos_ - 8 < zlen) {
-        why = "truncated frame at offset " + std::to_string(pos_);
-        return false;
-    }
-    std::vector<uint8_t> blk;
-    if (!zstd_decompress(reinterpret_cast<const uint8_t*>(buf_.data()) + pos_ + 8, zlen, blk)) {
-        why = "zstd decompress failed at offset " + std::to_string(pos_);
-        return false;
-    }
-    pos_ += 8 + zlen;
-    ++frames_;
-
-    Cur c{blk.data(), blk.size()};
-    out.number = c.u64();
-    const std::vector<uint8_t> h = c.bytes(32);
-    if (h.size() == 32) std::memcpy(out.hash.data(), h.data(), 32);
-    out.gas = c.u64();
-    out.txs = c.u32();
-    out.t0_mono_ns = c.u64();
-    for (uint32_t& m : out.marks) m = c.u32();
-    const uint16_t n_addr = c.u16();
-    out.addrs.reserve(n_addr);
-    for (uint16_t i = 0; i < n_addr && !c.bad(); ++i) out.addrs.push_back(c.bytes(20));
-    const uint16_t n_owner = c.u16();
-    out.owners.reserve(n_owner);
-    for (uint16_t i = 0; i < n_owner && !c.bad(); ++i) out.owners.push_back(c.bytes(32));
-    const uint16_t n_streams = c.u16();
-    out.streams.reserve(n_streams);
-    for (uint16_t si = 0; si < n_streams && !c.bad(); ++si) {
-        ReadStream s;
-        s.tid = c.u32();
-        s.majflt_delta = c.u64();
-        const uint32_t n_events = c.u32();
-        s.events.reserve(std::min<uint32_t>(n_events, 4000000u));
-        for (uint32_t ei = 0; ei < n_events && !c.bad(); ++ei) {
-            ReadEvent e;
-            e.cls = c.u8();
-            e.flags = c.u8();
-            e.role = c.u8();
-            e.plen = c.u8();
-            e.tx = c.u16();
-            e.vlen = c.u16();
-            e.t_us = c.u32();
-            e.dt_ns = c.u32();
-            const auto addr_at = [&](uint16_t ix) {
-                if (ix < out.addrs.size()) e.addr = out.addrs[ix];  // 0xFFFF = the block's dictionary was full
-            };
-            const auto owner_at = [&](uint16_t ix) {
-                e.owner_ix = ix;
-                if (ix != kOwnerAccountTrie && ix < out.owners.size()) e.owner = out.owners[ix];
-            };
-            switch (e.cls) {
-                case kClsAccount: addr_at(c.u16()); break;
-                case kClsStorage:
-                    addr_at(c.u16());
-                    e.slot = c.bytes(32);
-                    break;
-                case kClsCode: e.hash = c.bytes(32); break;
-                case kClsOwner: owner_at(c.u16()); break;
-                case kClsNodeTable:
-                case kClsNodeExtent:
-                case kClsNodeHash:
-                    owner_at(c.u16());
-                    e.packed = c.bytes((static_cast<size_t>(e.plen) + 1) / 2);
-                    break;
-                default:
-                    c.fail();
-                    break;
-            }
-            s.events.push_back(std::move(e));
-        }
-        out.streams.push_back(std::move(s));
-    }
-    // write set
-    const uint32_t n_acc = c.u32();
-    for (uint32_t i = 0; i < n_acc && !c.bad(); ++i) {
-        ReadWriteSet::Account a;
-        const uint16_t ix = c.u16();
-        if (ix < out.addrs.size()) a.addr = out.addrs[ix];
-        const uint8_t len = c.u8();
-        a.row = c.bytes(len);
-        out.ws.accounts.push_back(std::move(a));
-    }
-    const uint32_t n_slot = c.u32();
-    for (uint32_t i = 0; i < n_slot && !c.bad(); ++i) {
-        ReadWriteSet::Slot s2;
-        const uint16_t ix = c.u16();
-        if (ix < out.addrs.size()) s2.addr = out.addrs[ix];
-        s2.slot = c.bytes(32);
-        const uint8_t len = c.u8();
-        s2.value = c.bytes(len);
-        out.ws.slots.push_back(std::move(s2));
-    }
-    const uint32_t n_code = c.u32();
-    for (uint32_t i = 0; i < n_code && !c.bad(); ++i) {
-        ReadWriteSet::Code cc;
-        cc.hash = c.bytes(32);
-        cc.len = c.u32();
-        out.ws.code.push_back(std::move(cc));
-    }
-    const uint32_t n_node = c.u32();
-    for (uint32_t i = 0; i < n_node && !c.bad(); ++i) {
-        ReadWriteSet::Node n;
-        const uint16_t ix = c.u16();
-        n.owner_ix = ix;
-        if (ix != kOwnerAccountTrie && ix < out.owners.size()) n.owner = out.owners[ix];
-        n.plen = c.u8();
-        n.packed = c.bytes((static_cast<size_t>(n.plen) + 1) / 2);
-        n.kind = c.u8();
-        const uint16_t rlp_len = c.u16();
-        n.fp = c.bytes(8);
-        n.rlp = c.bytes(rlp_len);
-        out.ws.nodes.push_back(std::move(n));
-    }
-    out.ws.undo_bytes = c.u32();
-    out.ws.bal_bytes = c.u32();
-    out.ws.body_bytes = c.u32();
-    out.ws.header_bytes = c.u32();
-    if (c.bad()) {
-        why = "malformed block frame for block " + std::to_string(out.number);
-        return false;
-    }
-    return true;
 }
 
 }  // namespace zilkworm::host::dbtrace

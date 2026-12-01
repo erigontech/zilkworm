@@ -433,7 +433,8 @@ void usage() {
         "                         drops it (default 8192; 0 = off)\n"
         "  --db-trace <dir>\n"
         "                         record state-store reads and write sets to\n"
-        "                         <dir>/z6t-<pid>.z6t (recipe 3.2); needs per-block commit\n"
+        "                         <dir>/z6t-<pid>.z6t (docs/host-exec/db-trace.md); needs\n"
+        "                         per-block commit\n"
         "                         (default off)\n"
         "  --db-trace-level <full|light>\n"
         "                         full: every read with times; light: no times,\n"
@@ -1653,12 +1654,14 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         std::string info = "{\"argv\":\"" + dbtrace::json_escape(argv_j) + "\",\"store\":\"" +
                            dbtrace::json_escape(db_path) + "\",\"level\":\"" + db_trace_level + "\",\"faults\":" +
-                           (db_trace_faults ? "1" : "0") +
-                           ",\"tx_field\":\"unwired (0xFFFF)\"";
+                           (db_trace_faults ? "1" : "0");
         info += "," + dbtrace::host_context_json({db_path, extent_dir}, db_page_bytes);
-        info += ",\"not_traced\":[\"NodeCursor scans\",\"for_each_* scans\",\"raw mdbx outside host_db.cpp\"]}";
-        dbtrace::start(db_trace_dir, info, db_trace_level == "full", db_trace_faults, chain_id, db_schema,
-                       db_extent_k);
+        info += ",\"not_traced\":[\"NodeCursor scans\",\"for_each_* scans\",\"hash-keyed nodes\",\"raw mdbx outside host_db.cpp\"]}";
+        if (!dbtrace::start(db_trace_dir, info, db_trace_level == "full", db_trace_faults, chain_id, db_schema,
+                            db_extent_k)) {
+            std::fprintf(stderr, "--db-trace: cannot start the trace in %s\n", db_trace_dir.c_str());
+            return 2;
+        }
     }
     // Before the pipeline, so that the commit thread (which calls notify) is
     // gone before the saver's worker is joined, and the database outlives both.
