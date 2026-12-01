@@ -1233,6 +1233,20 @@ TEST_CASE("z6m_getWitness names the block the witness is for", "[node][witness][
     CHECK(call(*s.api, get_witness(9))["result"].is_null());
 }
 
+TEST_CASE("no-commit mode serves the witnesses of blocks above the frozen database head",
+          "[node][witness][diff][nocommit]") {
+    Served s;  // head 10, never moves
+    s.held[12] = s.w12.mfbd;
+    CHECK(call(*s.api, get_witness(12))["result"].is_null());
+    CHECK_FALSE(s.api->get("/witness/12").has_value());
+    s.db.db->set_never_commit(true);
+    CHECK(call(*s.api, get_witness(12))["result"].is_object());
+    CHECK(s.api->get("/witness/12").has_value());
+    s.held.clear();
+    s.held[12] = s.w11.mfbd;  // still the block that was asked for
+    CHECK_FALSE(s.api->get("/witness/12").has_value());
+}
+
 TEST_CASE("the diff port refuses a witness for a block the database does not hold canonical",
           "[node][witness][diff][reorg]") {
     Served s;  // canonical 8..10, head 10

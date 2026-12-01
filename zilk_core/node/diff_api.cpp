@@ -457,6 +457,7 @@ std::optional<Bytes> DiffApi::servable_witness(uint64_t n, std::optional<Witness
 }
 
 bool DiffApi::on_canonical_chain(uint64_t n, const WitnessBlock& block) const {
+    if (db_.never_commit()) return true;  // no-commit: the database head never moves; the store holds what this node executed
     auto txn = db_.begin_read();
     if (!txn) {
         sys_println("{\"diff_api\":\"witness check: database unavailable\"}");
