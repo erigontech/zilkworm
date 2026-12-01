@@ -1378,6 +1378,62 @@ TEST_CASE("a failed commit or append puts the head back on the database's", "[no
     }
 }
 
+TEST_CASE("cl-catchup-commit batch 64 with the late-path flags on lands the same store as per-block commits",
+          "[node][catchup][batch][plan][batchlate]") {
+    // A batch block on the late path (deferred witness, root-writes-only) would append without queueing: the blocks never land.
+    const auto chain = withdrawal_chain(70, 3);
+    Rig ref{"batchlate-ref", 512, false, /*keep_witness=*/16};
+    for (const auto& b : chain) {
+        REQUIRE(ref.engine->execute_locked(silkworm::Block{b}).status == BlockPipeline::Outcome::Status::kValid);
+    }
+    for (const bool async : {false, true}) {
+        INFO("async=" << async);
+        const std::string tag = async ? "batchlate-a" : "batchlate-s";
+        Rig r{tag.c_str(), 512, async, /*keep_witness=*/16, false, /*catchup_commit_batch=*/64, 0, false, false, false,
+              /*witness_defer=*/true, /*root_writes_only=*/true};
+        REQUIRE(r.pipe->batch_active());
+        for (const auto& b : chain) {
+            const auto o = r.engine->execute_locked(silkworm::Block{b}, /*catchup=*/true);
+            INFO("block " << b.header.number << " -> " << static_cast<int>(o.status));
+            REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+            REQUIRE(o.us.wit_defer == 0);  // the batch never takes the late path
+            REQUIRE(o.us.rwo == 0);
+        }
+        REQUIRE(r.pipe->flush_batch().has_value());
+        REQUIRE(r.db_head() == chain.back().header.number);
+        REQUIRE(store_digest(*r.db, /*with_stats=*/false) == store_digest(*ref.db, /*with_stats=*/false));
+        REQUIRE(r.witness(chain.back().header.number) == ref.witness(chain.back().header.number));
+    }
+}
+
+TEST_CASE("cl-catchup-commit batch: a failed append mid-batch drops the batch and the catch-up re-executes it",
+          "[node][catchup][batch][failblock]") {
+    const auto chain = withdrawal_chain(70, 6);
+    Rig ref{"appendfail-ref", 512, false, /*keep_witness=*/16};
+    for (const auto& b : chain) {
+        REQUIRE(ref.engine->execute_locked(silkworm::Block{b}).status == BlockPipeline::Outcome::Status::kValid);
+    }
+    Rig r{"appendfail", 512, false, /*keep_witness=*/16, false, /*catchup_commit_batch=*/64};
+    const auto run = [&](size_t i) { return r.engine->execute_locked(silkworm::Block{chain[i]}, /*catchup=*/true); };
+    for (size_t i = 0; i < 32; ++i) REQUIRE(run(i).status == BlockPipeline::Outcome::Status::kValid);
+    REQUIRE(r.pipe->batch_pending_blocks() == 32);  // half a batch, nothing landed
+    r.pipe->commit_fault_for_test.store(true);
+    REQUIRE(run(32).status == BlockPipeline::Outcome::Status::kInternalError);
+    REQUIRE_FALSE(r.pipe->commit_fault_for_test.load());
+    // The batch is gone and the head is the database's: the catch-up re-executes from there.
+    REQUIRE(r.pipe->batch_pending_blocks() == 0);
+    REQUIRE(r.db_head() == 1);
+    REQUIRE(r.head().number == 1);
+    for (size_t i = 0; i < chain.size(); ++i) {
+        INFO("re-executed " << chain[i].header.number);
+        REQUIRE(run(i).status == BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.pipe->flush_batch().has_value());
+    REQUIRE(r.db_head() == chain.back().header.number);
+    REQUIRE(store_digest(*r.db, /*with_stats=*/false) == store_digest(*ref.db, /*with_stats=*/false));
+    REQUIRE(r.witness(chain.back().header.number) == ref.witness(chain.back().header.number));
+}
+
 //! A chain that exercises every table a batch's flush writes: a contract
 //! creation whose init code returns runtime (the code table, the account row,
 //! the trie), a call that writes a storage slot (storage rows), then a plain
