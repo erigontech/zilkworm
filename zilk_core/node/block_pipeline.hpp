@@ -771,7 +771,7 @@ class BlockPipeline {
     void fail_block(bool on_overlay);
     void fail_block(Outcome& out, bool on_overlay, Error e);
     //! per_block: commit_now; overlay_only: overlay append + caches, no db write.
-    Result<void> commit_or_append(BlockWriteSet& ws, uint64_t number, BlockPlan::Commit kind);
+    Result<void> commit_or_append(const BlockWriteSet& ws, uint64_t number, BlockPlan::Commit kind);
     //! What settling a block's witness cost the thread that committed it: the witness appended to the
     //! log and the resident set dumped, both 0 when there was nothing to write -- a block that was
     //! never staged, or one that did not land and had its witness erased instead.
