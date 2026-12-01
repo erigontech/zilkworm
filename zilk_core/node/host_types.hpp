@@ -77,8 +77,6 @@ struct AccountRow {
     evmc::bytes32 code_hash{::silkworm::kEmptyHash};
     evmc::bytes32 storage_root{::silkworm::kEmptyRoot};
 
-    bool is_eoa() const noexcept { return code_hash == ::silkworm::kEmptyHash; }
-
     //! DB row -> executable POD. The single place an Account is constructed
     //! from storage, and the single place acc_rlp_buf is stamped with the
     //! PRE-block leaf RLP -- which is what makes the initial-aware branch in

@@ -97,7 +97,6 @@ struct UnsignedTransaction {
     intx::uint512 maximum_gas_cost() const;
 
     intx::uint256 priority_fee_per_gas(const intx::uint256& base_fee_per_gas) const;  // EIP-1559
-    intx::uint256 effective_gas_price(const intx::uint256& base_fee_per_gas) const;   // EIP-1559
 
     uint64_t total_blob_gas() const;  // EIP-4844
 

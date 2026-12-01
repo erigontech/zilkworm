@@ -106,9 +106,6 @@ std::string json_escape(const std::string& s);
 //! Flush and close. Idempotent.
 void stop() noexcept;
 
-//! Level/faults, for the sites that behave differently (dedup under `light`).
-bool level_full() noexcept;
-bool faults_on() noexcept;
 //! Every record call, framed or not; `events_framed()` is what the file holds.
 uint64_t events_recorded() noexcept;
 
@@ -277,9 +274,6 @@ class Probe {
     uint64_t t0_ns_{0};
     uint64_t flt0_{0};
 };
-
-//! Kind bits of a stored row's payload: stub by tag, else branch/extension/leaf.
-uint8_t node_kind(const uint8_t* row, size_t row_len) noexcept;
 
 }  // namespace dbtrace
 }  // namespace zilkworm::host

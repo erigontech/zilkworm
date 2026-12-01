@@ -416,8 +416,6 @@ class HostDb {
     std::optional<OwnerById> owner_by_id(const Txn&, uint64_t id) const;
     //! Allocate (or look up) the id of keccak(address), recording the address.
     Result<uint64_t> ensure_owner(Txn&, const evmc::address&);
-    //! The same for an owner only known by its keccak (tests, converters).
-    Result<uint64_t> ensure_owner_hashed(Txn&, const evmc::bytes32& hashed_addr);
     //! Ids allocated so far: the next one is this.
     uint64_t next_owner_id() const noexcept { return next_owner_id_.load(std::memory_order_relaxed); }
 
@@ -433,7 +431,6 @@ class HostDb {
     //! is attributed (kSiteOther = everything else, e.g. the pipeline's fold).
     enum ReadSite : uint8_t { kSiteOther = 0, kSitePrefetch = 1, kSiteBackend = 2, kSiteWalk = 3 };
     static void set_read_site(ReadSite s) noexcept { t_site_ = s; }
-    static ReadSite read_site() noexcept { return t_site_; }
 
     struct StubStats {
         uint64_t leaves_stubbed{0};           //!< leaf writes that became stubs

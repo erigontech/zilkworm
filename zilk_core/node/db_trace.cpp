@@ -749,9 +749,6 @@ void stop() noexcept {
 
 uint64_t now_ns() noexcept { return mono_ns(); }
 
-bool level_full() noexcept { return g_full; }
-bool faults_on() noexcept { return g_faults; }
-
 uint64_t blocks_begun() noexcept { return g_seq.load(std::memory_order_relaxed); }
 
 uint32_t thread_tid() noexcept { return this_buffer()->tid; }
@@ -952,11 +949,6 @@ bool derived_swap(bool v) noexcept {
 }  // namespace detail
 
 uint8_t role() noexcept { return t_role; }
-
-//! The kind bits of a row's payload, unshifted: exposed for the reader and tests.
-uint8_t node_kind(const uint8_t* row, size_t row_len) noexcept {
-    return kind_bits(row, row_len) >> kFlagKindShift;
-}
 
 // ---------------------------------------------------------------- header context
 

@@ -17,7 +17,6 @@ struct AccountRow {
     evmc::bytes32 code_hash;     // kEmptyHash for an EOA
     evmc::bytes32 storage_root;  // kEmptyRoot for an EOA
 
-    bool is_eoa() const noexcept;                 // code_hash == kEmptyHash
     Account to_pod(const evmc::address&) const;   // + deleted=false, rlp_into_cache()
     static AccountRow from_pod(const Account&);
 };

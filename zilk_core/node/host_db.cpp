@@ -1589,10 +1589,6 @@ Result<uint64_t> HostDb::ensure_owner(Txn& t, const evmc::address& a) {
     return owner_id_for_write_(t, h, &a);
 }
 
-Result<uint64_t> HostDb::ensure_owner_hashed(Txn& t, const evmc::bytes32& h) {
-    return owner_id_for_write_(t, h, nullptr);
-}
-
 std::optional<evmc::address> HostDb::get_owner(const Txn& t, const evmc::bytes32& h) const {
     auto e = owner_entry_(t, h);
     if (!e || !e->has_addr) return std::nullopt;
