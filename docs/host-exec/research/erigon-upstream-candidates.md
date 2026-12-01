@@ -50,7 +50,7 @@ Zero source patches are carried: the Erigon build tree is a pristine clone at re
 
 ### 5. z6m-txfeed and the planned historical body fetcher — NO UPSTREAM CHANGES NEEDED
 
-- Today: docs/host-exec/erigon/z6m-txfeed/main.go (327 lines) plays the EL side against the stock sentry gRPC: SetStatus with ForkData from `forkid.GatherForks` (eth/68 status, lines 87-108), subscribes Messages for TRANSACTIONS_66 / POOLED_TRANSACTIONS_66 / NEW_POOLED_TRANSACTION_HASHES_66/68 (lines 249-254), requests announced txs via SendMessageById with GET_POOLED_TRANSACTIONS_66 (lines 315-317), forwards to z6m's `z6m_pendingTransactions` JSON-RPC with blob sidecars.
+- Today: tools/txfeed/main.go (327 lines before the buffering rewrite; line numbers below are of that version) plays the EL side against the stock sentry gRPC: SetStatus with ForkData from `forkid.GatherForks` (eth/68 status, lines 87-108), subscribes Messages for TRANSACTIONS_66 / POOLED_TRANSACTIONS_66 / NEW_POOLED_TRANSACTION_HASHES_66/68 (lines 249-254), requests announced txs via SendMessageById with GET_POOLED_TRANSACTIONS_66 (lines 315-317), forwards to z6m's `z6m_pendingTransactions` JSON-RPC with blob sidecars.
 - For the planned GetBlockBodies_66 extension, everything required already exists in 3.7.1 and current master:
   - MessageId_GET_BLOCK_BODIES_66 = 23 (node/gointerfaces/sentryproto/sentry.pb.go:54).
   - SendMessageById accepts ANY resolvable message id — no allowlist (p2p/sentry/sentry_grpc_server.go:1136-1163); SendMessageByMinBlock explicitly allows GetBlockBodiesMsg (line ~1116) so peer selection by height also works.
