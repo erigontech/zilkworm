@@ -792,8 +792,6 @@ class HostDb {
     MDBX_dbi bal_{0};  //!< block access lists, retention window; 0 on an older read-only store
     MDBX_dbi gc_{0};
     MDBX_dbi meta_{0};
-
-    uint32_t since_sync_{0};
 };
 
 }  // namespace zilkworm::host
