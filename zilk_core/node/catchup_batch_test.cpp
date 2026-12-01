@@ -1702,7 +1702,7 @@ struct FoldSetting {
 //! speculative pass and the trie-path prefetch both off, --parallel-folds on.
 //! With no warmer the per-block node cache is empty, so every node read the
 //! fold makes reaches the reader's own transaction -- the workers' read mdbx,
-//! the engine's reads the block's overlay (batch_this snapshot). That is the
+//! the engine's reads the block's overlay (plan.on_overlay() snapshot). That is the
 //! shape --parallel-folds 8 hits on a node configured without its warmers; the
 //! default rig warms every position the fold reads into the cache, which is
 //! why the workers' stale transaction never shows on warmed runs.
@@ -1932,7 +1932,7 @@ TEST_CASE("cl-catchup-commit batch: a payload on the batch's tip lands the batch
           "[node][catchup][batch][flush]") {
     // The other door where a batch meets the live chain, and the one that was always open: a payload
     // that EXTENDS the head is executed, and execute() lands the pending batch before its per-block
-    // commit (block_pipeline.cpp, the !batch_this branch's sync()). The request handlers stopped
+    // commit (block_pipeline.cpp, the !plan.on_overlay() branch's sync()). The request handlers stopped
     // flushing for a request below the head (7155ed49), so this is where a batched catch-up hands
     // over to the live chain -- and it has to stay true after the idle paths gained their own
     // landing. Honest scope: this holds on the pre-fix tree as well. It is a guard on the fix, not a
