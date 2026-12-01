@@ -474,11 +474,10 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
 
 BlockPipeline::~BlockPipeline() {
     stop_.store(true);
-    // The batch's threads first: the flush and witness threads read d_.db,
-    // d_.witness_store and d_.after_commit -- nothing about this object's
-    // remaining members is guaranteed once the body ends. stop() joins them
-    // (and persists the landed blocks' queued witnesses), so the batch's own
-    // destructor finds them already gone.
+    // The commit thread appends to the batch (no-commit): join it before the batch stops.
+    if (commit_.joinable()) commit_.join();
+    // The batch's threads: the flush and witness threads read d_.db, d_.witness_store and d_.after_commit,
+    // so they are joined before the rest goes; stop() persists the landed blocks' queued witnesses.
     batch_.stop();
     // The overlay goes next: a reader that had not yet captured it (the pool
     // thread is joined below and reads begin_read_overlay) sees none, and the
@@ -537,6 +536,7 @@ Result<void> BlockPipeline::sync() {
     if (commit_err_) {
         const Error e = *commit_err_;
         commit_err_.reset();
+        if (batch_.never_commit()) batch_.abandon_uncommitted();  // no-commit: overlay rows above the frozen head go too
         refresh_head();  // the database is the truth; the failed block is not in it
         return std::unexpected(e);
     }
@@ -744,16 +744,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     bool faults_closed = false;
     const auto t_sync = clock::now();
     if (batch_this) {
-        // The overlay stands in for the commits that have not landed: the head
-        // is the last block's (set when it was answered), the caches are tagged
-        // with it, and nothing needs joining -- EXCEPT the per-block commit of
-        // the block before this one: a payload answered VALID hands its write
-        // set to commit_, and the catch-up's first block must not open its
-        // snapshot (or its write transaction, through any of its reads) before
-        // that landing is in. Joined exactly as the per-block branch's sync()
-        // joins it, including the failure: a commit that failed puts the head
-        // back to the database's and this block answers the error, so the CL
-        // re-sends.
+        // The overlay stands in for unlanded commits: head and caches follow the last block already.
+        // Join commit_ (the previous block's per-block commit, or its no-commit late work) as sync() does,
+        // failure included: the head goes back to the database's and this block answers the error.
         if (commit_.joinable()) commit_.join();
         if (auto e = batch_.take_error()) {
             out.status = Outcome::Status::kInternalError;

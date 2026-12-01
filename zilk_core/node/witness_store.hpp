@@ -59,8 +59,8 @@ class WitnessStore {
     //! whole resident set (~1.1 GB at keep = 128) every `keep` blocks and at
     //! shutdown, a burst that stalled reads on the drive for seconds. In this
     //! mode stage() never reports a dump due and the destructor writes nothing.
+    //! An empty `dir` here means memory only: nothing is read, created or written, persist() is a no-op.
     WitnessStore(size_t keep, std::filesystem::path dir, bool incremental);
-    //! An empty `dir` with incremental: memory only. Nothing is read, created or written; persist() is a no-op.
 
     WitnessStore(const WitnessStore&) = delete;
     WitnessStore& operator=(const WitnessStore&) = delete;

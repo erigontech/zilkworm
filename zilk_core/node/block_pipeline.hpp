@@ -762,8 +762,7 @@ class BlockPipeline {
 
     //! Commit one write set in the calling thread; records timing.
     Result<void> commit_now(const BlockWriteSet& ws, uint64_t number);
-    //! commit_now, or (no_commit: the block ran on the no-commit overlay) the caches and the overlay take the write set
-    //! and nothing reaches the database.
+    //! no_commit: overlay append + caches, no db write; else commit_now.
     Result<void> commit_or_append(BlockWriteSet& ws, uint64_t number, bool no_commit);
     //! What settling a block's witness cost the thread that committed it: the witness appended to the
     //! log and the resident set dumped, both 0 when there was nothing to write -- a block that was

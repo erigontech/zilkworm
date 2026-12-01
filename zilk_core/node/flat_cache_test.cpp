@@ -2962,7 +2962,8 @@ TEST_CASE("BlockPipeline in no-commit mode defers the witness and runs root-writ
     const uint8_t defer_mode = GENERATE(uint8_t{1}, uint8_t{2});
     CAPTURE(defer_mode);
     TxRig ref{"nc_ref", kAmple, false, true, true, 0, true, 2, 0, true, 2, defer_mode, true};
-    TxRig nc{"nc_nc", kAmple, false, true, true, 0, true, 2, 0, true, 2, defer_mode, true, true,
+    // With the pool: its prewarm rounds read the overlay while the commit thread appends to it.
+    TxRig nc{"nc_nc", kAmple, true, true, true, 0, true, 2, 0, true, 2, defer_mode, true, true,
              [](BlockPipeline::Config& c) {
                  c.catchup_commit_batch = 0;
                  c.keep_witness = 32;
@@ -2975,13 +2976,32 @@ TEST_CASE("BlockPipeline in no-commit mode defers the witness and runs root-writ
     for (uint64_t i = 0; i < 12; ++i) recipients.push_back(addr(500 + i));
     std::mt19937_64 rng{23};
     uint64_t number = 1;
+    uint64_t unchecked = 0;  // a block whose late work has not been joined yet
     const auto base_head = [&] {
         auto rt = nc.db->begin_read();
         REQUIRE(rt.has_value());
         return nc.db->get_meta(*rt).head;
     };
+    const auto check_witness = [&](uint64_t n) {
+        const auto got = nc.pipe->witness(n);
+        REQUIRE(got.has_value());
+        CHECK_FALSE(got->empty());
+        CHECK(*got == ref.witness(n));
+        CHECK(nc.witness(n).empty());  // nothing reached the database
+        CHECK(base_head() == 1);
+    };
+    int runs = 0;
     const auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs) {
         const auto parent = ref.header(number);
+        if (!txs.empty()) {
+            std::vector<TxPool::Submission> subs;
+            for (const auto& tx : txs) {
+                Bytes raw;
+                silkworm::rlp::encode(raw, tx, /*wrap_eip2718_into_string=*/false);
+                subs.push_back(TxPool::Submission{std::move(raw), std::nullopt, 0});
+            }
+            (void)nc.pool->add(subs);  // the pool reads the frozen database: later nonces may be refused
+        }
         const auto probe = ref.pipe->execute(make_tx_block(parent, w, txs, evmc::bytes32{}));
         REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
         const auto a = ref.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
@@ -2990,7 +3010,6 @@ TEST_CASE("BlockPipeline in no-commit mode defers the witness and runs root-writ
         INFO("block " << number + 1 << ": " << b.validation_error);
         REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
         REQUIRE(ref.pipe->sync());
-        REQUIRE(nc.pipe->sync());
         ++number;
         CHECK(b.state_root == a.state_root);
         CHECK(b.us.wit_defer == 1);
@@ -2998,17 +3017,20 @@ TEST_CASE("BlockPipeline in no-commit mode defers the witness and runs root-writ
         CHECK(b.us.rwo_root_bad == 0);
         CHECK(a.us.root_tail_rlp_us <= 50);  // set_last_check(false) under rwo: no leaf RLP in the reply's check
         CHECK(b.us.root_tail_rlp_us <= 50);
-        const auto got = nc.pipe->witness(number);
-        REQUIRE(got.has_value());
-        CHECK_FALSE(got->empty());
-        CHECK(*got == ref.witness(number));
-        CHECK(nc.witness(number).empty());  // nothing reached the database
-        CHECK(base_head() == 1);
+        // This execute() joined the previous block's late work; sync() only on some blocks, so that join is exercised.
+        if (unchecked != 0) check_witness(unchecked);
+        unchecked = number;
+        if (++runs % 3 == 0) {
+            REQUIRE(nc.pipe->sync());
+            check_witness(unchecked);
+            unchecked = 0;
+        }
+        if (!txs.empty()) nc.pool->on_block(make_tx_block(parent, w, txs, probe.state_root));
     };
     std::vector<silkworm::Withdrawal> fund;
     for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
     run(fund, {});
-    for (int blk = 0; blk < 8; ++blk) {
+    for (int blk = 0; blk < 9; ++blk) {
         std::vector<silkworm::Transaction> txs;
         const size_t n = 5 + rng() % 8;
         for (size_t i = 0; i < n; ++i) {
@@ -3017,6 +3039,8 @@ TEST_CASE("BlockPipeline in no-commit mode defers the witness and runs root-writ
         }
         run({}, txs);
     }
+    REQUIRE(nc.pipe->sync());
+    if (unchecked != 0) check_witness(unchecked);
 }
 
 TEST_CASE("BlockPipeline with the re-speculation: blocks whose senders pay each other end as they do without it",

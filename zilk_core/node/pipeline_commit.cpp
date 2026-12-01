@@ -93,14 +93,15 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
 
 Result<void> BlockPipeline::commit_or_append(BlockWriteSet& ws, uint64_t number, bool no_commit) {
     if (!no_commit) return commit_now(ws, number);
-    shared_nodes_.apply(ws);
-    ancestor_cache_.advance(ws.header);
-    flat_cache_.apply(ws);
     try {
+        // Before the caches (a pool round reads the overlay); never_commit's append leaves ws intact.
         batch_.append(std::move(ws), /*witness_staged=*/false);
     } catch (...) {
         return std::unexpected(Error::kDbIo);
     }
+    shared_nodes_.apply(ws);
+    ancestor_cache_.advance(ws.header);
+    flat_cache_.apply(ws);
     return {};
 }
 

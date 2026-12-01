@@ -1426,7 +1426,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         if (!save_diff_dir.empty()) warn("--save-diff with --catchup-commit-batch 0 (no-commit mode): no block ever "
                                          "lands, so no boundary ever fires and nothing is written");
         if (sync_commit) warn("--sync-commit has no effect with --catchup-commit-batch 0 (no-commit mode)");
-        if (keep_witness > 0) warn("--keep-witness with --catchup-commit-batch 0 (no-commit mode) keeps the witnesses in memory only");
     }
     if (cc.demoted) {
         // The cross-check needs the per-block commits it was built against: the
@@ -1778,13 +1777,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::printf("getBlobs passthrough -> %s\n", blobs_el.c_str());
     }
 
-    // statelessInputBytes is answered from the pipeline's witness store: the
-    // same retention the diff port's witness source reads. Handed over here,
-    // the one point where the node holds both ends -- the engine does not own
-    // the store (the unwind reaches it without the node, through the static
-    // WitnessStore::unwound_to). Null when witnesses are off or kept in the
-    // database (--keep-witness 0), which the method reports as no witness
-    // source, the way the diff port answers null there.
+    // statelessInputBytes reads the pipeline's witness store (as the diff port does; memory only in no-commit).
+    // Null when witnesses are off or kept in the database (--keep-witness 0).
     engine.set_witness_store(pipe.witness_store());
     engine.set_payload_sax(payload_sax);  // --payload-sax (default off)
 
