@@ -348,7 +348,7 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
 #endif
                             if (!rlp_opt) [[unlikely]] {
                                 ++missing_count_;
-                                note_absent_row_();
+                                note_fault_(TrieFault::absent);
                                 failed_ = true;
 #ifdef HOST_EXEC
                                 // The hash and the path to it, as a branch child's miss reports:
@@ -365,11 +365,9 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
                             rlp = *rlp_opt;
                         }
                         if (!unfold_node_from_rlp(rlp, grid_line.ext.path[m - 1], depth_)) [[unlikely]] {
-                            // Counted with the missing refs because the walk stops for the same reason —
-                            // it has no node to go on with — but it is NOT an absent row: the row is
-                            // there and is not a node, so absent_row() stays false and whoever names the
-                            // fault calls this corruption, not a store short a node.
+                            // Counted with the missing refs (the walk has no node to go on with), but the row is there.
                             ++missing_count_;
+                            note_fault_(TrieFault::corrupt);
                             failed_ = true;
                             sys_println("ERROR: malformed ext child rlp in node store");
                             return {};
@@ -668,7 +666,7 @@ void GridMPT<DeletionEnabled, StateT>::init_from_root(bytes32 previous_root_hash
             // missing_count() to tell those apart. This one is absence proper:
             // no row answered for the root's own position.
             ++missing_count_;
-            note_absent_row_();
+            note_fault_(TrieFault::absent);
             failed_ = true;
 #ifdef HOST_EXEC
             // The root's own position is the empty path; name the root that is gone.

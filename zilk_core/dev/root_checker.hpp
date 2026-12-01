@@ -19,6 +19,7 @@
 #include <evmc/evmc.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/core/trie_zz/node_sink.hpp>
+#include <zilk_core/core/trie_zz/trie_fault.hpp>
 #include <zilk_core/core/types/block.hpp>
 #ifdef HOST_EXEC
 #include <zilk_core/dev/parallel_folds.hpp>
@@ -53,8 +54,8 @@ struct RootCheckResult {
     //! invalid -- the host path must not answer a consensus client INVALID on
     //! account of its own missing data.
     unsigned missing_nodes{0};
-    //! Some fold met an absent row (missing_nodes also counts a malformed one); with both in one check absent wins: kTrieNodeMissing.
-    bool absent_row{false};
+    //! The worst fault of the folds counted in missing_nodes: absent (no row) beats corrupt (a row that is no node).
+    ::zilkworm::TrieFault fault{::zilkworm::TrieFault::none};
 
 #ifdef HOST_EXEC
     //! A walk failed with every node it asked for found: a value the store's flat state gave (a pre-value, a claim
@@ -66,14 +67,7 @@ struct RootCheckResult {
     //! `mismatch`/`bad_walk` must be zero: they mean path_to() does not name the
     //! node being read, and every later stage keys the store off that path.
     uint64_t path_checks{0};
-    //! Wall time of the storage-trie folds and of the account-trie fold.
-    uint32_t storage_ms{0};
-    uint32_t account_ms{0};
-    //! The two spans above in microseconds.
-    uint32_t storage_us{0};
-    uint32_t account_us{0};
-    uint32_t tail_us{0};  //!< end of the account fold to the return; the six spans below add up to it exactly
-    uint32_t tail_pre_us{0}, tail_print_us{0}, tail_absent_us{0}, tail_rlp_us{0}, tail_journal_us{0}, tail_recovery_us{0};
+    RootUs us;  //!< the check's own spans; pre/check/post are the caller's
     //! The walk itself was wrong. Must be zero -- unit 17 keys the store off it.
     uint64_t path_walk_bad{0};
     //! GridLine::consumed contradicted its own parent. A pre-existing fold
@@ -85,6 +79,9 @@ struct RootCheckResult {
     FoldStats folds;
 #endif
 };
+
+//! stamp: write post-block leaf RLPs; none_reread: --root-writes-only's written-keys-only check, a later check re-reads pre-block leaves; none_last: nothing reads them after.
+enum class Stamp : uint8_t { stamp, none_reread, none_last };
 
 class RootChecker {
   public:
@@ -126,15 +123,8 @@ class RootChecker {
     //! set, same witness either way; `p` must outlive the check.
     void set_parallel_folds(const ParallelFolds* p) noexcept { parallel_ = p; }
 
-    //! --root-writes-only: fold only the keys the block writes, and note no nodes. Skipped: a read-only account's or slot's
-    //! update (it only proves a pre-value and makes the fold read the witness's nodes; root and fold_line's puts are
-    //! unchanged) and the storage fold of an account with no written slot. Their node reads and checks run after the
-    //! reply in a second check with the flag off (block_pipeline.cpp), so a wrong read-only pre-value is caught there.
-    //! DirectState's note switch (note_nodes) must be off for the first check and on for the second.
-    void set_writes_only(bool v) noexcept { writes_only_ = v; }
-
-    //! No later check on this state, and nothing else reads its cached leaf RLP after this one: the stamp is skipped.
-    void set_last_check(bool v) noexcept { last_check_ = v; }
+    //! none_reread needs note_nodes off here and on in the later check.
+    void set_stamp(Stamp s) noexcept { stamp_ = s; }
 #endif
 
     RootChecker(const RootChecker&) = delete;
@@ -156,9 +146,9 @@ class RootChecker {
     bool retain_journal_{false};
     ::silkworm::FlatHashMap<evmc::address, evmc::bytes32> storage_roots_;
     const ParallelFolds* parallel_{nullptr};
-    bool writes_only_{false};
-    bool last_check_{false};
 #endif
+    Stamp stamp_{Stamp::stamp};
+    bool writes_only() const noexcept { return stamp_ == Stamp::none_reread; }
 };
 
 }  // namespace silkworm::cmd::state_transition

@@ -25,6 +25,7 @@
 #include <zilk_core/core/state_zz/active_state.hpp>
 #include <zilk_core/core/types/evmc_bytes32.hpp>
 #include <zilk_core/core/trie_zz/node_sink.hpp>
+#include <zilk_core/core/trie_zz/trie_fault.hpp>
 #include <zilk_core/print.hpp>
 
 namespace zilkworm {
@@ -496,12 +497,8 @@ class GridMPT {
     // of lookups the walk could not resolve, of two different kinds.
     unsigned missing_count_{0};
 
-    // Whether one of those lookups found NO ROW where a hash ref pointed, as
-    // opposed to a row that is there and does not decode. The two faults have
-    // different causes and different answers — a store short a node against a
-    // store whose node is broken — so whoever names the fault (state_diff.cpp's
-    // error kind) asks this, not missing_count().
-    bool absent_row_{false};
+    // The kind of the faults counted above: no row where a ref pointed (absent), or a row that is no node (corrupt).
+    TrieFault fault_{TrieFault::none};
 
 #ifdef HOST_EXEC
     // Collects the block's node write set. Null means "not collecting", which
@@ -591,7 +588,7 @@ class GridMPT {
         search_nib_cursor_ = 0;
         last_was_delete_ = false;
         missing_count_ = 0;
-        absent_row_ = false;
+        fault_ = TrieFault::none;
         failed_ = false;
 #ifdef HOST_EXEC
         path_stats_ = PathStats{};
@@ -636,10 +633,7 @@ class GridMPT {
 
     unsigned missing_count() const noexcept { return missing_count_; }
 
-    //! Whether a node ref the walk followed pointed at no row at all — as opposed
-    //! to a row that is there and is not a node, which `missing_count_` counts the
-    //! same. See absent_row_.
-    bool absent_row() const noexcept { return absent_row_; }
+    TrieFault fault() const noexcept { return fault_; }
 
 #ifdef HOST_EXEC
     //! Nibble path from the root to grid_[depth], reconstructed by walking up
@@ -742,10 +736,7 @@ class GridMPT {
     unsigned cascade_delete(unsigned depth);
 
   private:
-    //! A hash ref the walk followed pointed at no row at all; see absent_row_.
-    //! Called at every lookup's absent branch — and NOT at the one place that
-    //! counts a row it did get and could not unfold.
-    void note_absent_row_() noexcept { absent_row_ = true; }
+    void note_fault_(TrieFault f) noexcept { merge_fault(fault_, f); }
 
     // The walk of both calc_root_from_updates(), over the nodes or pointers to them (grid_mpt.cpp).
     template <typename It>

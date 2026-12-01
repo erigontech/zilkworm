@@ -19,6 +19,7 @@
 
 #include <zilk_core/core/common/bytes.hpp>
 #include <zilk_core/core/common/empty_hashes.hpp>
+#include <zilk_core/core/trie_zz/trie_fault.hpp>
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/core/types_zz/account.hpp>
 
@@ -62,6 +63,11 @@ enum class Error {
 };
 
 const char* to_string(Error) noexcept;
+
+//! A trie walk's store fault as an error: no row where a ref pointed is a missing node, the rest is corruption.
+inline Error error_of(::zilkworm::TrieFault f) noexcept {
+    return f == ::zilkworm::TrieFault::absent ? Error::kTrieNodeMissing : Error::kDbCorrupt;
+}
 
 template <typename T>
 using Result = std::expected<T, Error>;
