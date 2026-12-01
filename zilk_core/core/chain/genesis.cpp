@@ -11,7 +11,6 @@
 #include <zilk_core/core/common_zz/mphf_builder.hpp>
 #include <zilk_core/core/common_zz/mphf_map.hpp>
 #include <zilk_core/core/common/assert.hpp>
-#include <zilk_core/core/common/bytes_to_string.hpp>
 #include <zilk_core/core/common/empty_hashes.hpp>
 #include <zilk_core/core/protocol/param.hpp>
 #include <zilk_core/core/rlp/decode.hpp>
