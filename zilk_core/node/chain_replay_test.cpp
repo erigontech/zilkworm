@@ -1508,6 +1508,8 @@ struct PfRun {
     RootCheckResult pre_res;
     size_t pre_nodes_before{0}, late_nodes_after{0};
     size_t late_wit_nodes{0};
+    //! The journaled accounts' cached leaf RLPs (buffer, length, storage-root offset) before the first check and after the last.
+    std::vector<std::string> leaves_before, leaves_after;
 };
 
 //! Folds `ops` on the database as `parent` left it, serially or with `pf`, through
@@ -1525,7 +1527,7 @@ struct PfRun {
 //! known yet: the check says what it found.
 void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const std::vector<PfOp>& ops,
                   const ParallelFolds* pf, const prefetch::NodeCache* cache, PfRun& r,
-                  const evmc::bytes32* known_root = nullptr, bool writes_only = false) {
+                  const evmc::bytes32* known_root = nullptr, bool writes_only = false, bool last_check = true) {
     r.blob = DirectState::build_blob_from_accounts({}, {}, {});
     r.s = std::make_unique<DirectState>(std::span<uint8_t>{r.blob.data(), r.blob.size()});
     REQUIRE(r.s->sanitize());
@@ -1545,6 +1547,20 @@ void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const
     RootChecker rc{*r.s};
     rc.set_node_sink(&r.sink);
     rc.retain_journal(true);
+    const auto leaf_rlps = [&] {
+        std::vector<std::string> v;
+        for (const auto& a : r.s->changed_addresses_journal()) {
+            const Account* pa = r.s->read_account(a);
+            if (pa == nullptr) continue;
+            v.emplace_back(reinterpret_cast<const char*>(pa->acc_rlp_buf), sizeof pa->acc_rlp_buf);
+            v.back() += static_cast<char>(pa->acc_rlp_len);
+            v.back() += static_cast<char>(pa->acc_rlp_sroot_off);
+        }
+        return v;
+    };
+    r.leaves_before = leaf_rlps();
+    const auto& leaves_before = r.leaves_before;
+    rc.set_last_check(last_check && !writes_only);
     if (pf != nullptr) rc.set_parallel_folds(pf);
     if (writes_only) {
         // The pre-reply check: the written keys' updates, no node notes.
@@ -1556,18 +1572,6 @@ void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const
         if (pf != nullptr) rc.set_parallel_folds(&none);
         rc.set_writes_only(true);
         r.s->note_nodes(false);
-        const auto leaf_rlps = [&] {
-            std::vector<std::string> v;
-            for (const auto& a : r.s->changed_addresses_journal()) {
-                const Account* pa = r.s->read_account(a);
-                if (pa == nullptr) continue;
-                v.emplace_back(reinterpret_cast<const char*>(pa->acc_rlp_buf), sizeof pa->acc_rlp_buf);
-                v.back() += static_cast<char>(pa->acc_rlp_len);
-                v.back() += static_cast<char>(pa->acc_rlp_sroot_off);
-            }
-            return v;
-        };
-        const auto leaves_before = leaf_rlps();
         const auto ns0 = r.s->node_source_stats();
         r.pre_res = rc.check(r.block, EVMC_PRAGUE);
         CHECK(leaf_rlps() == leaves_before);  // a writes-only check leaves the cached leaf RLPs pre-block
@@ -1575,6 +1579,7 @@ void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const
         r.pre_nodes_before = ns1.path_hits - ns0.path_hits + r.pre_res.folds.path_hits;
         r.s->note_nodes(false);  // nothing between; the late check turns it on
         rc.set_writes_only(false);
+        rc.set_last_check(last_check);
         rc.set_node_sink(nullptr);  // the rows are the pre-reply sink's; a second check must not add to them
         rc.set_parallel_folds(nullptr);  // serial, as the pipeline's after-reply check is
         // The after-reply check, where the commit thread would run it: serial, on a read of
@@ -1602,6 +1607,7 @@ void pf_run_block(const HostDb& db, const BlockHeader& parent, uint64_t n, const
     } else {
         r.res = rc.check(r.block, EVMC_PRAGUE);
     }
+    r.leaves_after = leaf_rlps();
     r.block.state_root = r.res.computed_root;
     r.roots = rc.computed_storage_roots();
     // Before the write set takes the sink's rows and the witness the recorder's nodes.
@@ -2221,6 +2227,15 @@ TEST_CASE("root writes-only changes nothing: random blocks", "[node][chain][root
         CHECK(rwo.res.computed_root == ser.res.computed_root);
         CHECK(rwo.pre_res.missing_nodes == 0);
         CHECK(rwo.res.missing_nodes == 0);
+        // The state's last check does not stamp; a check not told so does (the guest's incremental check reads the stamp).
+        CHECK(ser.leaves_after == ser.leaves_before);
+        CHECK(rwo.leaves_after == rwo.leaves_before);
+        {
+            PfRun stamped;
+            pf_run_block(*db, parent, n, ops, nullptr, nullptr, stamped, nullptr, false, /*last_check=*/false);
+            CHECK(stamped.res.computed_root == ser.res.computed_root);
+            CHECK(stamped.leaves_after != stamped.leaves_before);
+        }
         // The rows the pre-reply fold put: the serial fold's, less the root rows of the
         // accounts it did not fold (a read-only account's serial fold re-emits its
         // unchanged root row, which the database holds already; the writes-only run

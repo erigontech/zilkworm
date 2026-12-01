@@ -142,6 +142,9 @@ class RootChecker {
     //! before the reply. The DirectState's own note switch (note_nodes) must
     //! be off for the first check and on for the second.
     void set_writes_only(bool v) noexcept { writes_only_ = v; }
+
+    //! No later check on this state, and nothing else reads its cached leaf RLP after this one: the stamp is skipped.
+    void set_last_check(bool v) noexcept { last_check_ = v; }
 #endif
 
     RootChecker(const RootChecker&) = delete;
@@ -164,6 +167,7 @@ class RootChecker {
     ::silkworm::FlatHashMap<evmc::address, evmc::bytes32> storage_roots_;
     const ParallelFolds* parallel_{nullptr};
     bool writes_only_{false};
+    bool last_check_{false};
 #endif
 };
 
