@@ -792,6 +792,12 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         const auto storage_root = direct_state.account_storage_root(addr);
         pa->rlp_into_cache(storage_root);
     }
+#if defined(HOST_EXEC) && !defined(NDEBUG)
+    // Nothing reads the leaf RLP after the last check: a reader that does finds it empty.
+    if (stamp_ == Stamp::none_last)
+        for (const auto& addr : direct_state.changed_addresses_journal())
+            if (Account* pa = direct_state.read_account(addr)) pa->acc_rlp_len = 0;
+#endif
 #ifdef HOST_EXEC
     const auto t_rlp1 = std::chrono::steady_clock::now();
     if (!retain_journal_)

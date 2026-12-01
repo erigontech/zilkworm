@@ -2227,8 +2227,15 @@ TEST_CASE("root writes-only changes nothing: random blocks", "[node][chain][root
         CHECK(rwo.pre_res.missing_nodes == 0);
         CHECK(rwo.res.missing_nodes == 0);
         // The state's last check does not stamp; a check not told so does (the guest's incremental check reads the stamp).
+#ifdef NDEBUG
         CHECK(ser.leaves_after == ser.leaves_before);
         CHECK(rwo.leaves_after == rwo.leaves_before);
+#else  // assert builds also empty the cached length, so a reader of the pre-block RLP after the last check trips
+        for (const auto* run : {&ser, &rwo}) {
+            CHECK(!run->leaves_after.empty());
+            for (const auto& l : run->leaves_after) CHECK(l[sizeof(Account::acc_rlp_buf)] == 0);
+        }
+#endif
         {
             PfRun stamped;
             pf_run_block(*db, parent, n, ops, nullptr, nullptr, stamped, nullptr, false, /*last_check=*/false);
