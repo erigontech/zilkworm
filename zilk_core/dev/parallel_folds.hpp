@@ -158,7 +158,7 @@ class DeferredFolds {
         //! account's walk left its root: the check rejects, as its serial walk does.
         bool failed{false};
         unsigned missing_nodes{0};
-        bool absent_row{false};
+        ::zilkworm::TrieFault fault{::zilkworm::TrieFault::none};
         uint64_t path_checks{0}, path_walk_bad{0}, path_consumed_drift{0};
         FoldStats stats;
     };
@@ -180,9 +180,7 @@ class DeferredFolds {
 //! returned and counted.
 struct AccountFoldOut {
     evmc::bytes32 root{};
-    unsigned missing_nodes{0};
-    //! Always false today: a part with anything missing is not kept, it is folded again serially.
-    bool absent_row{false};
+    unsigned missing_nodes{0};  //!< 0 today: a part with anything missing is not kept, it is folded again serially
     uint64_t path_checks{0}, path_walk_bad{0}, path_consumed_drift{0};
 };
 

@@ -225,7 +225,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         const auto t = deferred->finish(acc_updates, storage_roots_);
         folds_failed = t.failed;
         out.missing_nodes += t.missing_nodes;
-        out.absent_row = out.absent_row || t.absent_row;
+        merge_fault(out.fault, t.fault);
         out.path_checks += t.path_checks;
         out.path_walk_bad += t.path_walk_bad;
         out.path_consumed_drift += t.path_consumed_drift;
@@ -553,7 +553,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
             const bytes32 walked = storage_trie.calc_root_from_updates(
                 std::span<const mpt::TrieNodeFlat* const>{order.data(), order.size()});
             out.missing_nodes += storage_trie.missing_count();
-            out.absent_row = out.absent_row || storage_trie.absent_row();
+            merge_fault(out.fault, storage_trie.fault());
 #ifdef HOST_EXEC
             {
                 const auto& ps = storage_trie.path_stats();
@@ -746,7 +746,6 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
                                 : acc_trie.calc_root_from_updates({acc_updates.data(), acc_updates.size()});
     if (split) {
         out.missing_nodes += on_workers.missing_nodes;
-        out.absent_row = out.absent_row || on_workers.absent_row;
         out.path_checks += on_workers.path_checks;
         out.path_walk_bad += on_workers.path_walk_bad;
         out.path_consumed_drift += on_workers.path_consumed_drift;
@@ -757,7 +756,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     auto new_root = acc_trie.calc_root_from_updates({acc_updates.data(), acc_updates.size()});
 #endif
     out.missing_nodes += acc_trie.missing_count();
-    out.absent_row = out.absent_row || acc_trie.absent_row();
+    merge_fault(out.fault, acc_trie.fault());
 #ifdef HOST_EXEC
     {
         const auto& ps = acc_trie.path_stats();

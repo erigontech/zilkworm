@@ -569,17 +569,7 @@ Result<DiffReport> apply_diff_set(HostDb& db, const bal::DiffSet& ds, unsigned w
         storage_trie.set_node_sink(&sink);
         storage_trie.set_trie_label("storage");
 
-        // Both folds here read the database, never a witness: a failure is a
-        // store fault. Which store fault matters to the caller -- a node ref that
-        // pointed at no row at all is kTrieNodeMissing (the crash-inconsistent
-        // store's answer, and retryable once the row lands), while a row that is
-        // there and does not decode is corruption (kDbCorrupt). missing_count()
-        // cannot tell those apart: it counts both, so a malformed row would be
-        // reported as a missing node. absent_row() is the positive signal for the
-        // first kind only.
-        auto fold_error = [](const ::zilkworm::GridMPT<true>& trie) noexcept {
-            return trie.absent_row() ? Error::kTrieNodeMissing : Error::kDbCorrupt;
-        };
+        // Both folds read the database, never a witness: a failure is a store fault.
 
         std::vector<::zilkworm::TrieNodeFlat> acc_updates;
         std::vector<Bytes> leaf_keep;  // ext_initial views must outlive the fold
@@ -687,7 +677,7 @@ Result<DiffReport> apply_diff_set(HostDb& db, const bal::DiffSet& ds, unsigned w
                         ::silkworm::keccak256(ByteView{addr.bytes, 20})));
                     storage_trie.reset(before.storage_root);
                     new_sroot = storage_trie.calc_root_from_updates({supd.data(), supd.size()});
-                    if (storage_trie.failed()) return std::unexpected(fold_error(storage_trie));
+                    if (storage_trie.failed()) return std::unexpected(error_of(storage_trie.fault()));
                     if (evmc::is_zero(new_sroot)) new_sroot = silkworm::kEmptyRoot;
                 }
             }
@@ -751,7 +741,7 @@ Result<DiffReport> apply_diff_set(HostDb& db, const bal::DiffSet& ds, unsigned w
         acc_trie.set_trie_label("account");
         const auto computed = acc_trie.calc_root_from_updates(
             {acc_updates.data(), acc_updates.size()});
-        if (acc_trie.failed()) return std::unexpected(fold_error(acc_trie));
+        if (acc_trie.failed()) return std::unexpected(error_of(acc_trie.fault()));
         if (computed != rep.to_state_root) {
             sys_println(std::string{"{\"apply_diff\":\"root mismatch\",\"computed\":\""} +
                         silkworm::to_hex(ByteView{computed.bytes, 32}) + "\",\"expected\":\"" +

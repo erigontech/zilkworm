@@ -19,6 +19,7 @@
 #include <evmc/evmc.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/core/trie_zz/node_sink.hpp>
+#include <zilk_core/core/trie_zz/trie_fault.hpp>
 #include <zilk_core/core/types/block.hpp>
 #ifdef HOST_EXEC
 #include <zilk_core/dev/parallel_folds.hpp>
@@ -53,8 +54,8 @@ struct RootCheckResult {
     //! invalid -- the host path must not answer a consensus client INVALID on
     //! account of its own missing data.
     unsigned missing_nodes{0};
-    //! Some fold met an absent row (missing_nodes also counts a malformed one); with both in one check absent wins: kTrieNodeMissing.
-    bool absent_row{false};
+    //! The worst fault of the folds counted in missing_nodes: absent (no row) beats corrupt (a row that is no node).
+    ::zilkworm::TrieFault fault{::zilkworm::TrieFault::none};
 
 #ifdef HOST_EXEC
     //! A walk failed with every node it asked for found: a value the store's flat state gave (a pre-value, a claim
