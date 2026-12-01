@@ -184,14 +184,14 @@ void CatchupBatch::append_overlay(const BlockWriteSet& ws) {
 
 void CatchupBatch::append(BlockWriteSet&& ws, bool witness_staged) {
     if (!active()) return;
-    if (never_commit()) return append_overlay(ws);
+    assert(!never_commit());
     const uint64_t gas = ws.header.gas_used;
     const size_t add = ws_cost(ws);
     apply_(ws);  // the maps hold what the next block reads, whatever happens below
     bool wake = false;
     {
         std::lock_guard lk{mu_};
-        if (witness_staged && d_.witness_store != nullptr && !never_commit()) {
+        if (witness_staged && d_.witness_store != nullptr) {
             witness_q_.push_back(ws.number);
             wake = true;  // the witness thread persists it now, not at the next flush trigger
         }
@@ -201,8 +201,7 @@ void CatchupBatch::append(BlockWriteSet&& ws, bool witness_staged) {
         if (window_start_ == std::chrono::steady_clock::time_point{}) {
             window_start_ = std::chrono::steady_clock::now();
         }
-        if (!never_commit() &&
-            (pending_.size() >= lim_.max_blocks || (lim_.max_bytes != 0 && bytes_ >= lim_.max_bytes))) {
+        if (pending_.size() >= lim_.max_blocks || (lim_.max_bytes != 0 && bytes_ >= lim_.max_bytes)) {
             flush_due_ = true;
             wake = true;
             if (batch_trace() && d_.log) {
