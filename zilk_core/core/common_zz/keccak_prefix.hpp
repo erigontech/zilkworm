@@ -11,6 +11,7 @@
 
 // Keccak states of a trie branch's leading 136-byte blocks, resumed when it is rehashed after an update.
 // Invariant: tag_orig[i] != null => pool[i] holds the state after 136 * tag_sb[i] bytes of the hash-verified node at tag_orig[i].
+// Never stale: a tag names a node by its bytes' address, and those bytes never change while the pool or table lives.
 namespace zilkworm::kprefix {
 
 inline constexpr size_t kRows = 128;
