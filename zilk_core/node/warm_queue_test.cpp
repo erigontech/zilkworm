@@ -2578,6 +2578,9 @@ TEST_CASE("BlockPipeline: blocks of any shape never wait for ever and always agr
 
 namespace {
 
+//! One fault injected into the row a fold walks.
+enum class Fault { absent, unusable, corrupt, wrong_hash };
+
 //! Two accounts whose hashed keys share a first nibble: the account trie is an extension over a branch.
 struct ExtRootStore {
     Rig rig;
@@ -2624,16 +2627,53 @@ struct ExtRootStore {
         child_hash = row->first;
     }
 
-    //! Replaces the extension child's row with `rlp`, or removes it.
-    void spoil(const Bytes* rlp) {
+    //! Injects one fault into the row the fold walks. wrong_hash keeps the fingerprint and corrupts the payload
+    //! in place, which a reference compare cannot see; unusable leaves a row that names another node.
+    void spoil(Fault f) {
+        evmc::bytes32 child_fp{};
+        Bytes child_rlp, root_rlp;
+        evmc::bytes32 root_fp{};
+        {
+            auto rt = rig.db->begin_read();
+            REQUIRE(rt.has_value());
+            const auto row = rig.db->get_node_at(*rt, evmc::bytes32{}, {child_path.data(), child_path.size()});
+            REQUIRE(row.has_value());
+            child_fp = row->first;
+            child_rlp = Bytes{row->second.begin(), row->second.end()};
+            if (f == Fault::wrong_hash) {
+                const auto root = rig.db->get_node_at(*rt, evmc::bytes32{}, {});
+                REQUIRE(root.has_value());
+                root_fp = root->first;
+                root_rlp = Bytes{root->second.begin(), root->second.end()};
+            }
+            rt->abort();
+        }
         auto w = rig.db->begin_write();
         REQUIRE(w.has_value());
-        if (rlp != nullptr) {
-            REQUIRE(rig.db->put_node_at(*w, evmc::bytes32{}, {child_path.data(), child_path.size()}, child_hash,
-                                        ByteView{*rlp})
-                        .has_value());
-        } else {
-            REQUIRE(rig.db->del_node_at(*w, evmc::bytes32{}, {child_path.data(), child_path.size()}).has_value());
+        switch (f) {
+            case Fault::absent:
+                REQUIRE(rig.db->del_node_at(*w, evmc::bytes32{}, {child_path.data(), child_path.size()}).has_value());
+                break;
+            case Fault::unusable: {
+                evmc::bytes32 other = child_fp;
+                other.bytes[0] ^= 0x01;
+                REQUIRE(rig.db->put_node_at(*w, evmc::bytes32{}, {child_path.data(), child_path.size()}, other,
+                                            ByteView{child_rlp})
+                            .has_value());
+                break;
+            }
+            case Fault::corrupt: {
+                const Bytes junk{0x80};
+                REQUIRE(rig.db->put_node_at(*w, evmc::bytes32{}, {child_path.data(), child_path.size()}, child_fp,
+                                            ByteView{junk})
+                            .has_value());
+                break;
+            }
+            case Fault::wrong_hash:
+                // Still decodes, but not the node the stored fingerprint names: flip the root's first path nibble.
+                if ((root_rlp[0] >> 4) & 1) root_rlp[0] ^= 0x01; else root_rlp[1] ^= 0x01;
+                REQUIRE(rig.db->put_node_at(*w, evmc::bytes32{}, {}, root_fp, ByteView{root_rlp}).has_value());
+                break;
         }
         REQUIRE(w->commit().has_value());
         rig.pipe->invalidate_shared_nodes();
@@ -2648,25 +2688,29 @@ struct ExtRootStore {
 
 }  // namespace
 
-TEST_CASE("BlockPipeline: an extension's child row that is not a node is a corrupt database, not a missing node",
-          "[node][pipeline][kDbCorrupt]") {
-    ExtRootStore s{"extcorrupt"};
-    const Bytes junk{0x80};  // a row that is there and no node unfolds from
-    s.spoil(&junk);
-    const auto out = s.pay_a();
-    INFO("validation_error: " << out.validation_error);
-    CHECK(out.status == Status::kInternalError);
-    CHECK(out.internal == Error::kDbCorrupt);
-}
-
-TEST_CASE("BlockPipeline: an extension's child row that is gone is a missing node",
-          "[node][pipeline][kDbCorrupt]") {
-    ExtRootStore s{"extabsent"};
-    s.spoil(nullptr);
-    const auto out = s.pay_a();
-    INFO("validation_error: " << out.validation_error);
-    CHECK(out.status == Status::kInternalError);
-    CHECK(out.internal == Error::kTrieNodeMissing);
+TEST_CASE("BlockPipeline: an injected store fault at the account trie is a store fault, never INVALID",
+          "[node][pipeline][kDbCorrupt][triefault]") {
+    const std::array<std::pair<Fault, Error>, 4> faults{
+        std::pair{Fault::absent, Error::kTrieNodeMissing},
+        std::pair{Fault::unusable, Error::kDbCorrupt},
+        std::pair{Fault::corrupt, Error::kDbCorrupt},
+        std::pair{Fault::wrong_hash, Error::kDbCorrupt},
+    };
+    for (const auto& [fault, want] : faults) {
+        INFO("fault: " << static_cast<int>(fault));
+        ExtRootStore s{"extfault"};
+        const uint64_t head_before = s.rig.pipe->head().number;
+        s.spoil(fault);
+        const auto out = s.pay_a();
+        INFO("validation_error: " << out.validation_error);
+        CHECK(out.status == Status::kInternalError);
+        CHECK(out.internal == want);
+        CHECK(s.rig.pipe->head().number == head_before);
+        auto rt = s.rig.db->begin_read();
+        REQUIRE(rt.has_value());
+        CHECK_FALSE(s.rig.db->get_header_rlp(*rt, head_before + 1).has_value());  // nothing committed
+        rt->abort();
+    }
 }
 
 namespace {
@@ -2739,14 +2783,52 @@ struct StorageExtStore {
         child_hash = row->first;
     }
 
-    void spoil(const Bytes* rlp) {
+    //! Injects one fault into the row the storage fold walks; wrong_hash keeps the fingerprint and corrupts the
+    //! payload in place.
+    void spoil(Fault f) {
+        evmc::bytes32 child_fp{};
+        Bytes child_rlp, root_rlp;
+        evmc::bytes32 root_fp{};
+        {
+            auto rt = rig.db->begin_read();
+            REQUIRE(rt.has_value());
+            const auto row = rig.db->get_node_at(*rt, owner, {child_path.data(), child_path.size()});
+            REQUIRE(row.has_value());
+            child_fp = row->first;
+            child_rlp = Bytes{row->second.begin(), row->second.end()};
+            if (f == Fault::wrong_hash) {
+                const auto root = rig.db->get_node_at(*rt, owner, {});
+                REQUIRE(root.has_value());
+                root_fp = root->first;
+                root_rlp = Bytes{root->second.begin(), root->second.end()};
+            }
+            rt->abort();
+        }
         auto w = rig.db->begin_write();
         REQUIRE(w.has_value());
-        if (rlp != nullptr) {
-            REQUIRE(rig.db->put_node_at(*w, owner, {child_path.data(), child_path.size()}, child_hash, ByteView{*rlp})
-                        .has_value());
-        } else {
-            REQUIRE(rig.db->del_node_at(*w, owner, {child_path.data(), child_path.size()}).has_value());
+        switch (f) {
+            case Fault::absent:
+                REQUIRE(rig.db->del_node_at(*w, owner, {child_path.data(), child_path.size()}).has_value());
+                break;
+            case Fault::unusable: {
+                evmc::bytes32 other = child_fp;
+                other.bytes[0] ^= 0x01;
+                REQUIRE(rig.db->put_node_at(*w, owner, {child_path.data(), child_path.size()}, other,
+                                            ByteView{child_rlp})
+                            .has_value());
+                break;
+            }
+            case Fault::corrupt: {
+                const Bytes junk{0x80};
+                REQUIRE(rig.db->put_node_at(*w, owner, {child_path.data(), child_path.size()}, child_fp,
+                                            ByteView{junk})
+                            .has_value());
+                break;
+            }
+            case Fault::wrong_hash:
+                if ((root_rlp[0] >> 4) & 1) root_rlp[0] ^= 0x01; else root_rlp[1] ^= 0x01;
+                REQUIRE(rig.db->put_node_at(*w, owner, {}, root_fp, ByteView{root_rlp}).has_value());
+                break;
         }
         REQUIRE(w->commit().has_value());
         rig.pipe->invalidate_shared_nodes();
@@ -2760,23 +2842,27 @@ struct StorageExtStore {
 
 }  // namespace
 
-TEST_CASE("BlockPipeline: a storage trie's extension child row that is not a node is a corrupt database",
-          "[node][pipeline][kDbCorrupt]") {
-    StorageExtStore s{"stextcorrupt"};
-    const Bytes junk{0x80};
-    s.spoil(&junk);
-    const auto out = s.set_third();
-    INFO("validation_error: " << out.validation_error);
-    CHECK(out.status == Status::kInternalError);
-    CHECK(out.internal == Error::kDbCorrupt);
-}
-
-TEST_CASE("BlockPipeline: a storage trie's extension child row that is gone is a missing node",
-          "[node][pipeline][kDbCorrupt]") {
-    StorageExtStore s{"stextabsent"};
-    s.spoil(nullptr);
-    const auto out = s.set_third();
-    INFO("validation_error: " << out.validation_error);
-    CHECK(out.status == Status::kInternalError);
-    CHECK(out.internal == Error::kTrieNodeMissing);
+TEST_CASE("BlockPipeline: an injected store fault at a storage trie is a store fault, never INVALID",
+          "[node][pipeline][kDbCorrupt][triefault]") {
+    const std::array<std::pair<Fault, Error>, 4> faults{
+        std::pair{Fault::absent, Error::kTrieNodeMissing},
+        std::pair{Fault::unusable, Error::kDbCorrupt},
+        std::pair{Fault::corrupt, Error::kDbCorrupt},
+        std::pair{Fault::wrong_hash, Error::kDbCorrupt},
+    };
+    for (const auto& [fault, want] : faults) {
+        INFO("fault: " << static_cast<int>(fault));
+        StorageExtStore s{"stextfault"};
+        const uint64_t head_before = s.rig.pipe->head().number;
+        s.spoil(fault);
+        const auto out = s.set_third();
+        INFO("validation_error: " << out.validation_error);
+        CHECK(out.status == Status::kInternalError);
+        CHECK(out.internal == want);
+        CHECK(s.rig.pipe->head().number == head_before);
+        auto rt = s.rig.db->begin_read();
+        REQUIRE(rt.has_value());
+        CHECK_FALSE(s.rig.db->get_header_rlp(*rt, head_before + 1).has_value());  // nothing committed
+        rt->abort();
+    }
 }

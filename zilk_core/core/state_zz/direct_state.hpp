@@ -777,9 +777,11 @@ class DirectState : public BlockState {
     //! format and its fast path are untouched; the path row is the new
     //! authority; the hash row is the migration fallback whose hit count must
     //! reach zero before it can be deleted.
-    inline std::optional<ByteView> find_node_at(const evmc::bytes32& owner,
-                                                std::span<const uint8_t> path,
-                                                const evmc::bytes32& node_hash) const noexcept;
+    //! The row, or the fault that kept it back: absent (nothing answered) or corrupt (a row is there and is not
+    //! the node the reference named).
+    inline std::expected<ByteView, TrieFault> find_node_at(const evmc::bytes32& owner,
+                                                         std::span<const uint8_t> path,
+                                                         const evmc::bytes32& node_hash) const noexcept;
 
     //! Shared by both lookups so the diagnostic cannot drift between them.
     inline void report_missing_node_(const evmc::bytes32& node_hash) const noexcept;
@@ -930,17 +932,20 @@ inline void DirectState::report_missing_node_(const evmc::bytes32& node_hash) co
     }
 }
 
-inline std::optional<ByteView>
+inline std::expected<ByteView, TrieFault>
 DirectState::find_node_at(const evmc::bytes32& owner, std::span<const uint8_t> path,
                           const evmc::bytes32& node_hash) const noexcept {
     // A witness node goes through the guest's lookup, which uses a node only once its keccak matched the hash it
     // was asked for (find_node_rlp_impl): a position read must not be a way around that check.
-    if (node_store_map_.find<32, 0, &hash_key8>(node_hash.bytes)) return find_node_rlp(node_hash);
+    if (node_store_map_.find<32, 0, &hash_key8>(node_hash.bytes)) {
+        if (auto v = find_node_rlp(node_hash)) return *v;
+        return std::unexpected(TrieFault::absent);
+    }
 
-    if (db_ == nullptr) return std::nullopt;
+    if (db_ == nullptr) return std::unexpected(TrieFault::absent);
 
     bool row_present = false;
-    if (auto row = db_->get_node_at(owner, path)) {
+    if (auto row = db_->node_at(owner, path)) {
         // The row carries an 8-byte fingerprint of its hash (schema 3,
         // node_key.hpp kRowHash); the reference we followed is the full hash.
         if (std::memcmp(row->first.bytes, node_hash.bytes, 8) == 0) {
@@ -982,13 +987,15 @@ DirectState::find_node_at(const evmc::bytes32& owner, std::span<const uint8_t> p
                              : std::string{"none"}) +
                         "\"}}");
         }
+    } else if (row.error() == TrieFault::corrupt) {
+        row_present = true;  // a row is there and was not the node the position names
     }
 
     if (auto v = db_->get_node(node_hash)) {
         ++node_src_.hash_fallbacks;
         ++node_src_.node_serves;
         if (recorder_ != nullptr && note_nodes_) recorder_->note_node(node_hash, *v);
-        return v;
+        return *v;
     }
 
     // Neither store had it. Which of the two ways the position failed is the
@@ -1022,7 +1029,8 @@ DirectState::find_node_at(const evmc::bytes32& owner, std::span<const uint8_t> p
                     std::to_string(found_len) + "}}");
     }
     report_missing_node_(node_hash);
-    return std::nullopt;
+    // A position that held a different node is our store's damage, not a node someone else has to supply.
+    return std::unexpected(row_present ? TrieFault::corrupt : TrieFault::absent);
 }
 #endif
 

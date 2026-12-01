@@ -18,12 +18,14 @@
 
 #ifdef HOST_EXEC
 
+#include <expected>
 #include <optional>
 #include <utility>
 #include <span>
 
 #include <evmc/evmc.hpp>
 #include <zilk_core/core/common/bytes.hpp>
+#include <zilk_core/core/trie_zz/trie_fault.hpp>
 #include <zilk_core/core/types_zz/account.hpp>
 
 namespace zilkworm {
@@ -63,6 +65,15 @@ struct HostBackend {
     get_node_at(const evmc::bytes32& /*owner*/,
                 std::span<const uint8_t> /*path*/) const noexcept {
         return std::nullopt;
+    }
+
+    //! get_node_at with the reason of a miss: absent (no row answered) or corrupt (a row is there and is not
+    //! the node the reference named). Defaulted to the optional form so a backend with no way to tell keeps
+    //! its misses absent.
+    virtual std::expected<std::pair<evmc::bytes32, ByteView>, TrieFault>
+    node_at(const evmc::bytes32& owner, std::span<const uint8_t> path) const noexcept {
+        if (auto row = get_node_at(owner, path)) return *row;
+        return std::unexpected(TrieFault::absent);
     }
 };
 

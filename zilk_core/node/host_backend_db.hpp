@@ -245,9 +245,9 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         // --catchup-commit-batch: the catch-up overlay answers before mdbx (HostDb::get_node),
         // and what it answers is not a cold read. One extra lookup per node read on a batch
         // block, none otherwise (the transaction holds no overlay).
-        if (const auto* o = txn_.overlay(); o != nullptr && o->node(h) != nullptr) return db_.get_node(txn_, h);
+        if (const auto* o = txn_.overlay(); o != nullptr && o->node(h) != nullptr) return db_.get_node(txn_, h, verify_payloads_);
         MissMeter m{miss_meter_(miss_node_), &mf_last_};
-        return db_.get_node(txn_, h);
+        return db_.get_node(txn_, h, verify_payloads_);
     }
 
     std::optional<std::pair<evmc::bytes32, ByteView>>
@@ -261,14 +261,33 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         }
         // The overlay's covered paths are not cold reads either (batch blocks only).
         if (const auto* o = txn_.overlay(); o != nullptr && o->node_at(owner, path).rlp != nullptr)
-            return db_.get_node_at(txn_, owner, path);
+            return db_.get_node_at(txn_, owner, path, verify_payloads_);
         HostDb::set_read_site(HostDb::kSiteBackend);
         MissMeter m{miss_meter_(miss_node_), &mf_last_};
-        auto r = db_.get_node_at(txn_, owner, path);
+        auto r = db_.get_node_at(txn_, owner, path, verify_payloads_);
         m.end();
         HostDb::set_read_site(HostDb::kSiteOther);
         return r;
     }
+
+    //! get_node_at with the reason of a miss. A row that is there and was not served is corrupt, not absent: the
+    //! walk must not report our own store's damage as a node someone else has to supply.
+    std::expected<std::pair<evmc::bytes32, ByteView>, TrieFault>
+    node_at(const evmc::bytes32& owner, std::span<const uint8_t> path) const noexcept override {
+        if (auto row = get_node_at(owner, path)) {
+            if (verify_payloads_ && !node_hash_matches(row->first, std::bit_cast<evmc::bytes32>(::silkworm::keccak256(row->second)))) {
+                sys_println(std::string{"{\"node_payload_bad\":{\"where\":\"row\",\"path_len\":"} +
+                            std::to_string(path.size()) + "}}");
+                return std::unexpected(TrieFault::corrupt);
+            }
+            return *row;
+        }
+        if (db_.get_node_row_raw(txn_, owner, path)) return std::unexpected(TrieFault::corrupt);
+        return std::unexpected(TrieFault::absent);
+    }
+
+    //! The verdict rerun hashes every payload it serves before the answer stands.
+    void set_verify_payloads(bool on) noexcept { verify_payloads_ = on; }
 
     //! Per-block cache of trie nodes the prefetch read, served before mdbx.
     //! `locked`: the cache is still being filled by other threads (its reads take the shard's lock).
@@ -443,6 +462,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     //! --log-detail (§1.7.3): the cold reads this backend made, by table; all zero
     //! (and never written) with the flag off.
     bool detail_{false};
+    bool verify_payloads_{false};
     mutable MissHist miss_acc_, miss_slot_, miss_code_, miss_node_;
 };
 

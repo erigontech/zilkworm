@@ -946,6 +946,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // Every value the recorder sees is as of the parent block.
         auto& backend = held->backend.emplace(db_, *w, cfg_.verify_account_trie);
         backend.set_flat_cache(flat_reader);
+        // The re-run is the verdict: every payload it serves is hashed against its row before the answer stands.
+        backend.set_verify_payloads(no_reuse_once_);
         // --log-detail (§1.7.3): the serial backend's cold reads join the block's histogram
         // when the exec stretch closes (below, at the read counts).
         backend.set_detail(cfg_.log_detail);
@@ -2034,17 +2036,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                             ",\"nodes_put\":" + std::to_string(mws.nodes_put.size()) + ",\"dump\":\"" +
                             (where ? where->string() : std::string{"unwritten"}) + "\"}");
             }
-            if (res.missing_nodes > 0) {
-                // Our database is missing data. NOT an invalid block: answering
-                // INVALID would tell the consensus layer a good block is bad.
+            if (res.fault != TrieFault::none) {
+                // The store disagreed with itself: a missing node, a row that is no node, or a walk that
+                // could not go on. NOT an invalid block: answering INVALID would tell the consensus layer
+                // a good block is bad.
                 out.status = Outcome::Status::kInternalError;
                 out.internal = error_of(res.fault);
-            } else if (res.walk_failed) {
-                // A walk failed with every node found: the store's flat state gave a value (a pre-value, a
-                // claim of absence) that its own trie does not bind. The header's root was never compared,
-                // and the block is not what failed: not INVALID either.
-                out.status = Outcome::Status::kInternalError;
-                out.internal = Error::kDbCorrupt;
             } else if (state.ancestor_missing()) {
                 // Execution read the hash of an ancestor this store has no header of -- a legal BLOCKHASH,
                 // older than the store's reach: right after a snapshot import the window is shorter than
@@ -2061,6 +2058,20 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.status = Outcome::Status::kInternalError;
                 out.internal = Error::kWitnessIncomplete;
             } else {
+                // The verdict. A root that differs is the block's only if every node our store served is the
+                // node its hash names. A payload corrupted in place keeps the stored fingerprint the reference
+                // compare sees, so only a rehash can tell; a mismatch is our store's damage, never the block's.
+                for (const auto& [hash, rlp] : recorder_.nodes()) {
+                    const auto got = std::bit_cast<evmc::bytes32>(
+                        silkworm::keccak256(ByteView{rlp.data(), rlp.size()}));
+                    if (std::memcmp(got.bytes, hash.bytes, 32) != 0) {
+                        sys_println(std::string{"{\"node_payload_bad\":{\"where\":\"verdict\",\"hash\":\""} +
+                                    silkworm::to_hex(ByteView{hash.bytes, 32}) + "\"}}");
+                        out.status = Outcome::Status::kInternalError;
+                        out.internal = Error::kDbCorrupt;
+                        return out;
+                    }
+                }
                 out.status = Outcome::Status::kInvalid;
                 out.latest_valid_hash = head_.hash;
                 out.validation_error = "state root mismatch";

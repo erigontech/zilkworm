@@ -519,3 +519,38 @@ TEST_CASE("two positions holding the same node each need a row",
         CHECK(w.absent == 0);
     }
 }
+
+TEST_CASE("path store: the verdict rerun's payload check rejects a row corrupted in place",
+          "[node][pathstore][triefault]") {
+    TempDb tmp{"payload"};
+    auto db = tmp.open();
+    const evmc::bytes32 owner{};
+    bool failed = false;
+    const auto root = fold_and_store(*db, owner, silkworm::kEmptyRoot,
+                                     {{be32(1), evmc::bytes32{}, be32(2)}, {be32(2), evmc::bytes32{}, be32(3)}},
+                                     failed);
+    REQUIRE_FALSE(failed);
+    REQUIRE(root != silkworm::kEmptyRoot);
+
+    auto rt = db->begin_read();
+    REQUIRE(rt.has_value());
+    const auto row = db->get_node_at(*rt, owner, {});
+    REQUIRE(row.has_value());
+    Bytes bad{row->second.begin(), row->second.end()};
+    const auto fp = row->first;  // the fingerprint a reference compare sees
+    rt->abort();
+    bad[0] ^= 0x01;  // payload corrupted in place, fingerprint untouched
+
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->put_node_at(*w, owner, {}, fp, ByteView{bad}).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+
+    auto r = db->begin_read();
+    REQUIRE(r.has_value());
+    CHECK(db->get_node_at(*r, owner, {}).has_value());  // the fingerprint still matches the reference
+    CHECK_FALSE(db->get_node_at(*r, owner, {}, /*verify*/true).has_value());  // the rehash does not
+    r->abort();
+}

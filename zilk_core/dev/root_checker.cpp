@@ -251,7 +251,8 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
             [[unlikely]] {
             sys_println("ERROR: storage walk of a wiped account failed");
 #ifdef HOST_EXEC
-            out.walk_failed = true;
+            merge_fault(out.fault, storage_trie.fault());
+            merge_fault(out.fault, ::zilkworm::TrieFault::walk);
 #endif
             return out;  // ok=false, prev_root_valid=false: nothing to anchor on
         }
@@ -566,8 +567,8 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
             if (storage_trie.failed()) [[unlikely]] {
                 sys_println("ERROR: storage trie walk failed");
 #ifdef HOST_EXEC
-                finish_folds();  // the deferred folds' missing nodes still count (a missing-data fault, not INVALID)
-                out.walk_failed = true;
+                finish_folds();  // the deferred folds' missing nodes still count (a store fault, not INVALID)
+                merge_fault(out.fault, storage_trie.fault());
 #endif
                 return out;
             }
@@ -579,7 +580,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
                 sys_println("ERROR: storage walk of an unmodified account left its root");
 #ifdef HOST_EXEC
                 finish_folds();
-                out.walk_failed = true;
+                merge_fault(out.fault, ::zilkworm::TrieFault::walk);
 #endif
                 return out;
             }
@@ -641,7 +642,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     if (folds_failed) [[unlikely]] {
         // A deferred fold's walk failed, as the serial walk above rejects at once.
         sys_println("ERROR: storage trie walk failed");
-        out.walk_failed = true;
+        merge_fault(out.fault, ::zilkworm::TrieFault::walk);
         return out;
     }
 #endif
@@ -777,7 +778,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     // A failed walk returns a zero root, which would match a header committing to one.
     const bool ok = !acc_trie.failed() && new_root == header.state_root;
 #ifdef HOST_EXEC
-    out.walk_failed = acc_trie.failed();
+    merge_fault(out.fault, acc_trie.fault());  // a failed walk that named no fault lands as walk
 #endif
     // Walked: every record's list was taken in the walks above (a deleted record's with its wiped storage).
     direct_state.clear_absent_reads();
