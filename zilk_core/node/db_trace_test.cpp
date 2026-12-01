@@ -4,6 +4,7 @@
 //! Round-trip checks of the `.z6t` v1 writer against its reader, on values not sizes.
 
 #include "db_trace.hpp"
+#include "db_trace_reader_test_util.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -122,7 +123,6 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     record_node(kClsNodeTable, owner, path3, 3, kFlagFound | kFlagDerived, leaf.data(), leaf.size(), 900);
     record_node(kClsNodeExtent, owner, path3, 3, kFlagFound, acct_stub.data(), acct_stub.size(), 1000);
     record_node(kClsNodeTable, evmc::bytes32{}, path3, 3, 0, stor_stub.data(), stor_stub.size(), 1100);
-    record_node(kClsNodeHash, owner, path3, 3, kFlagFound, branch.data(), branch.size(), 1200);
 
     // A second thread: the frame's streams are per thread, and its role is the thread's.
     const evmc::address a3 = addr_of(0x66);
@@ -181,8 +181,7 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     flush_block();
     stop();
 
-    CHECK(events_recorded() >= 12);  // 11 here + 1 on the worker, plus any stray thread's
-    CHECK(bytes_written() > 0);
+    CHECK(events_recorded() >= 11);  // 10 here + 1 on the worker, plus any stray thread's
 
     // ---- read it back
     Reader r;
@@ -190,7 +189,7 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     REQUIRE(r.open(s.trace(), why));
     REQUIRE(why.empty());
     const ReadHeader& h = r.header();
-    CHECK(h.version == 1);
+    CHECK(h.version == kFormatVersion);
     CHECK(h.level == 1);  // full
     CHECK(h.chain_id == 1337);
     CHECK(h.first_block == 42);
@@ -227,7 +226,7 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
             CHECK((e.role == kRoleSpecWorker) == (st.tid == worker_tid));
         }
     }
-    CHECK(main_events == 11);  // exact: a duplicate or a loss fails
+    CHECK(main_events == 10);  // exact: a duplicate or a loss fails
     CHECK(worker_events == 1);
 
     auto first_cls = [&](uint8_t cls) -> const ReadEvent* {
@@ -294,9 +293,9 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     auto kind_of = [](const ReadEvent& e) { return (e.flags & kFlagKindMask) >> kFlagKindShift; };
     std::vector<int> kinds;
     for (const auto& e : all)
-        if (e.cls == kClsNodeTable || e.cls == kClsNodeExtent || e.cls == kClsNodeHash) kinds.push_back(kind_of(e));
-    REQUIRE(kinds.size() == 6);
-    CHECK(std::count(kinds.begin(), kinds.end(), kKindBranch) == 2);
+        if (e.cls == kClsNodeTable || e.cls == kClsNodeExtent) kinds.push_back(kind_of(e));
+    REQUIRE(kinds.size() == 5);
+    CHECK(std::count(kinds.begin(), kinds.end(), kKindBranch) == 1);
     CHECK(std::count(kinds.begin(), kinds.end(), kKindExtension) == 1);
     CHECK(std::count(kinds.begin(), kinds.end(), kKindFullLeaf) == 1);
     CHECK(std::count(kinds.begin(), kinds.end(), kKindAccountStub) == 1);
@@ -528,15 +527,15 @@ TEST_CASE("db_trace: the reader refuses a file of another format version", "[dbt
 
     Reader ok;
     std::string why;
-    REQUIRE(ok.open(s.trace(), why));  // version 1 reads
-    CHECK(ok.header().version == 1);
+    REQUIRE(ok.open(s.trace(), why));  // the current version reads
+    CHECK(ok.header().version == kFormatVersion);
 
     {
         std::FILE* f = std::fopen(s.trace().c_str(), "r+b");
         REQUIRE(f != nullptr);
         REQUIRE(std::fseek(f, 4, SEEK_SET) == 0);  // "Z6T1" then u16 version
-        const uint8_t v2[2]{2, 0};
-        REQUIRE(std::fwrite(v2, 1, 2, f) == 2);
+        const uint8_t other[2]{static_cast<uint8_t>(kFormatVersion + 1), 0};
+        REQUIRE(std::fwrite(other, 1, 2, f) == 2);
         std::fclose(f);
     }
     Reader bad;
@@ -773,4 +772,9 @@ TEST_CASE("db_trace: buffers of ended threads are freed at the drain", "[dbtrace
     for (const auto& st : b2.streams) n2 += st.events.size();
     CHECK(n1 >= 40);  // each thread's one read; light keeps one per (thread, key)
     CHECK(n2 >= 1);   // this thread's key is new again in the next block
+}
+
+TEST_CASE("db_trace: start() reports a directory it cannot create", "[dbtrace]") {
+    CHECK_FALSE(start("/proc/z6t-no-such-dir/x", "{}", /*full=*/true, /*faults=*/false, 1, 3, 0));
+    CHECK_FALSE(enabled());
 }

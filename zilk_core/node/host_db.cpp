@@ -961,12 +961,7 @@ std::optional<ByteView> HostDb::get_node(const Txn& t, const evmc::bytes32& h) c
     if (mdbx_cursor_open(t.raw(), nodes_, &c) != MDBX_SUCCESS) return std::nullopt;
     MDBX_val k = val(&k8, sizeof k8), d{};
     std::optional<ByteView> out;
-    dbtrace::Probe tr{dbtrace::kClsNodeHash};
-    const int rc_hash = mdbx_cursor_get(c, &k, &d, MDBX_SET_KEY);
-    if (tr.armed()) tr.record(h.bytes, 32, nullptr, 0,
-              (rc_hash == MDBX_SUCCESS ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
-              rc_hash == MDBX_SUCCESS ? d.iov_len : 0);
-    int rc = rc_hash;
+    int rc = mdbx_cursor_get(c, &k, &d, MDBX_SET_KEY);
     if (rc == MDBX_SUCCESS) {
         size_t n = 0;
         mdbx_cursor_count(c, &n);
@@ -2141,31 +2136,6 @@ Result<size_t> HostDb::sweep(Txn& t, uint64_t horizon, size_t budget) {
 
 // ---- commit / unwind -------------------------------------------------------
 
-namespace {
-
-//! Z6M_TRACE_OWNER=<64 hex> logs every position written for that owner.
-//!
-//! §17.9 comes down to one question the walk cannot answer: a position that
-//! ends up with no row -- was it emitted and lost on the way to the database,
-//! or never emitted at all? Those have different causes, and guessing between
-//! them has already cost three wrong hypotheses. This logs what actually
-//! reaches the write, so the two can be told apart by diffing against the
-//! positions a later walk reports missing.
-const evmc::bytes32* trace_owner() {
-    static const evmc::bytes32* cached = [] () -> const evmc::bytes32* {
-        static evmc::bytes32 owner{};
-        const char* env = std::getenv("Z6M_TRACE_OWNER");
-        if (env == nullptr) return nullptr;
-        const auto b = silkworm::from_hex(env);
-        if (!b || b->size() != 32) return nullptr;
-        std::memcpy(owner.bytes, b->data(), 32);
-        return &owner;
-    }();
-    return cached;
-}
-
-}  // namespace
-
 Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
     dbtrace::record_writeset(s);  // off: one branch
     // Superseded trie rows, collected as they are overwritten below and written
@@ -2264,15 +2234,6 @@ Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
         for (const auto* np : order) {
             const std::span<const uint8_t> path{np->path.data(), np->path_len};
             const ByteView rlp{np->rlp.data(), np->rlp.size()};
-
-            if (const auto* to = trace_owner(); to != nullptr && np->owner == *to) {
-                std::string ph;
-                for (uint8_t nib : path) ph.push_back("0123456789abcdef"[nib & 0x0F]);
-                sys_println(std::string{"{\"wrote_pos\":{\"block\":"} +
-                            std::to_string(s.number) + ",\"path\":\"" + ph + "\",\"hash\":\"" +
-                            silkworm::to_hex(ByteView{np->hash.bytes, 32}) + "\",\"len\":" +
-                            std::to_string(rlp.size()) + "}}");
-            }
 
             if (auto r = put_node_at(t, np->owner, path, np->hash, rlp, pre); !r) return r;
 

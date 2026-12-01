@@ -1,7 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-//! The DB access tracer (--db-trace <dir>): a `.z6t` v1 trace of the store's reads (design/db-experiments-recipe.md §3.2).
+//! The DB access tracer (--db-trace <dir>): a `.z6t` trace of the store's reads (format: docs/host-exec/db-trace.md).
 //! Off, every entry point is an inline `enabled()` branch around an out-of-line `detail::` body.
 
 #pragma once
@@ -31,7 +31,6 @@ inline constexpr uint8_t kClsCode = 3;
 inline constexpr uint8_t kClsNodeTable = 4;   //!< nodes_p
 inline constexpr uint8_t kClsNodeExtent = 5;  //!< the extent region
 inline constexpr uint8_t kClsOwner = 6;       //!< the owner index table
-inline constexpr uint8_t kClsNodeHash = 7;    //!< hash-keyed node (dormant): key = u16 owner_ix of the node HASH, plen 0
 
 //! Event flags (§3.2 `flags`).
 inline constexpr uint8_t kFlagFound = 1u << 0;
@@ -83,7 +82,7 @@ enum Mark : uint8_t {
 };
 
 //! The `.z6t` format version this build writes and its Reader reads.
-inline constexpr uint16_t kFormatVersion = 1;
+inline constexpr uint16_t kFormatVersion = 2;
 
 //! The owner id that means the account trie (§3.2: 0xFFFF = account trie).
 inline constexpr uint16_t kOwnerAccountTrie = 0xFFFF;
@@ -110,14 +109,15 @@ void stop() noexcept;
 //! Level/faults, for the sites that behave differently (dedup under `light`).
 bool level_full() noexcept;
 bool faults_on() noexcept;
-//! Bytes written so far (the trace's own size, for the VALID line and reports).
-uint64_t bytes_written() noexcept;
 //! Every record call, framed or not; `events_framed()` is what the file holds.
 uint64_t events_recorded() noexcept;
 
 //! Blocks opened since start, and this thread's stream id in the frames (test hooks).
 uint64_t blocks_begun() noexcept;
 uint32_t thread_tid() noexcept;
+
+//! One zstd frame through the dlopen'd libzstd; false when it is missing or the frame is bad (the test reader uses it).
+bool zstd_decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out);
 
 //! Per-thread buffers the registry holds now (a test hook: threads that ended are freed at the next drain).
 size_t registered_buffers() noexcept;
@@ -280,90 +280,6 @@ class Probe {
 
 //! Kind bits of a stored row's payload: stub by tag, else branch/extension/leaf.
 uint8_t node_kind(const uint8_t* row, size_t row_len) noexcept;
-
-//! ---- reading a trace back --------------------------------------------------
-
-//! One event as read from the frame, with the per-block dictionaries resolved.
-struct ReadEvent {
-    uint8_t cls{0}, flags{0}, role{0}, plen{0};
-    uint16_t tx{0xFFFF}, vlen{0};
-    uint32_t t_us{0}, dt_ns{0};
-    std::vector<uint8_t> addr;    // A, S
-    std::vector<uint8_t> slot;    // S
-    std::vector<uint8_t> hash;    // C
-    uint16_t owner_ix{kOwnerAccountTrie};  // N, O
-    std::vector<uint8_t> owner;   // N, O: the resolved 32-byte owner hash, empty for the account trie
-    std::vector<uint8_t> packed;  // N: the packed path
-};
-
-struct ReadStream {
-    uint32_t tid{0};
-    uint64_t majflt_delta{0};
-    std::vector<ReadEvent> events;
-};
-
-struct ReadWriteSet {
-    struct Account {
-        std::vector<uint8_t> addr;  // 20
-        std::vector<uint8_t> row;   // empty = delete
-    };
-    struct Slot {
-        std::vector<uint8_t> addr;  // 20
-        std::vector<uint8_t> slot;  // 32
-        std::vector<uint8_t> value;  // empty = erase
-    };
-    struct Code {
-        std::vector<uint8_t> hash;  // 32
-        uint32_t len{0};
-    };
-    struct Node {
-        uint16_t owner_ix{kOwnerAccountTrie};
-        std::vector<uint8_t> owner;  // resolved, empty for the account trie
-        uint8_t plen{0}, kind{0};
-        std::vector<uint8_t> packed;
-        std::vector<uint8_t> fp;  // 8
-        std::vector<uint8_t> rlp;
-    };
-    std::vector<Account> accounts;
-    std::vector<Slot> slots;
-    std::vector<Code> code;
-    std::vector<Node> nodes;
-    uint32_t undo_bytes{0}, bal_bytes{0}, body_bytes{0}, header_bytes{0};
-};
-
-struct ReadHeader {
-    uint16_t version{0}, level{0};
-    uint64_t chain_id{0}, first_block{0};
-    uint8_t schema{0}, extent_k{0};
-    std::string json;
-};
-
-struct ReadBlock {
-    uint64_t number{0}, gas{0}, t0_mono_ns{0};
-    uint32_t txs{0};
-    std::array<uint8_t, 32> hash{};
-    std::array<uint32_t, kMarkCount> marks{};
-    std::vector<std::vector<uint8_t>> addrs;   // 20 B each
-    std::vector<std::vector<uint8_t>> owners;  // 32 B each
-    std::vector<ReadStream> streams;
-    ReadWriteSet ws;
-};
-
-//! Sequential reader: header, then blocks in file order.
-class Reader {
-  public:
-    bool open(const std::string& path, std::string& why);
-    //! false at end of file or on a malformed frame (`why` says which).
-    bool next(ReadBlock& out, std::string& why);
-    const ReadHeader& header() const noexcept { return hdr_; }
-    uint64_t frame_count() const noexcept { return frames_; }
-
-  private:
-    ReadHeader hdr_{};
-    std::string buf_;       // the whole file
-    size_t pos_{0};
-    uint64_t frames_{0};
-};
 
 }  // namespace dbtrace
 }  // namespace zilkworm::host
