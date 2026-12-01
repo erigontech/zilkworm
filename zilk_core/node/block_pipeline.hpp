@@ -644,6 +644,8 @@ class BlockPipeline {
     //! in it, which is otherwise reachable only through a corrupted run (flat_cache_test.cpp
     //! drives the fallback end to end through it). Consumed once, then false again.
     std::atomic<bool> witness_code_fault_for_test{false};
+    //! Test only: the next commit or overlay append fails (kDbIo). Consumed once.
+    std::atomic<bool> commit_fault_for_test{false};
 
   private:
     HostDb& db_;
@@ -762,6 +764,9 @@ class BlockPipeline {
 
     //! Commit one write set in the calling thread; records timing.
     Result<void> commit_now(const BlockWriteSet& ws, uint64_t number);
+    //! Error exit: the overlay (if the block used it) and the head go back to the database's.
+    void fail_block(bool on_overlay);
+    void fail_block(Outcome& out, bool on_overlay, Error e);
     //! per_block: commit_now; overlay_only: overlay append + caches, no db write.
     Result<void> commit_or_append(BlockWriteSet& ws, uint64_t number, BlockPlan::Commit kind);
     //! What settling a block's witness cost the thread that committed it: the witness appended to the

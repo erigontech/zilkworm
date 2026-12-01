@@ -510,34 +510,32 @@ std::optional<Bytes> BlockPipeline::witness(uint64_t block) const {
     return witness_store_ ? witness_store_->get(block) : std::nullopt;
 }
 
+void BlockPipeline::fail_block(bool on_overlay) {
+    if (on_overlay) batch_.abandon_uncommitted();
+    refresh_head();
+}
+
+void BlockPipeline::fail_block(Outcome& out, bool on_overlay, Error e) {
+    fail_block(on_overlay);
+    out.status = Outcome::Status::kInternalError;
+    out.internal = e;
+}
+
 Result<void> BlockPipeline::sync() {
-    // A batched catch-up's blocks are not in the database yet: anything that
-    // wants the database at the head -- a payload, a forkchoice, an unwind --
-    // has them land first. In no-commit mode this is a deliberate no-op.
+    // Whoever needs the database at the head has a batched catch-up land first (no-op in no-commit mode).
     if (batch_.active()) {
         if (auto r = batch_.flush_pending(); !r) {
-            // The batch is abandoned (take_error would abandon it at the next
-            // execute(), but this caller needs the database at its head now):
-            // the head goes back to the database's and the catch-up re-executes.
-            batch_.abandon_uncommitted();
-            refresh_head();
+            fail_block(true);
             return r;
         }
-        // The flush landed everything: the maps hold only rows the database
-        // now holds. Drop them here as well as between blocks -- an unwind
-        // after a batch reads through a write transaction, which never sees
-        // the overlay, so the maps would otherwise hold memory for nothing
-        // until the next block ran. The flat cache's epoch moves with it: a
-        // pool round whose fills straddle the clear must not fill from a read
-        // of the world the clear swapped out.
+        // The maps hold only landed rows now; the flat cache's epoch moves with the clear (pool fills must not straddle it).
         if (batch_.reclaim()) flat_cache_.bump_epoch();
     }
     if (commit_.joinable()) commit_.join();
     if (commit_err_) {
         const Error e = *commit_err_;
         commit_err_.reset();
-        if (batch_.never_commit()) batch_.abandon_uncommitted();  // no-commit: overlay rows above the frozen head go too
-        refresh_head();  // the database is the truth; the failed block is not in it
+        fail_block(batch_.never_commit());  // no-commit: the overlay rows above the frozen head go too
         return std::unexpected(e);
     }
     return {};
@@ -576,12 +574,7 @@ std::vector<silkworm::Transaction> FrontPass::take_txs() noexcept {
 Result<void> BlockPipeline::flush_batch() {
     if (!batch_.active()) return {};
     if (auto r = batch_.flush_pending(); !r) {
-        // The caller asked for the database at its head and did not get it:
-        // the batch is dropped and the head goes back to the database's, as
-        // sync() does -- the catch-up re-executes what was pending (the error
-        // path of block_pipeline.hpp's flush_batch contract).
-        batch_.abandon_uncommitted();
-        refresh_head();
+        fail_block(true);
         return r;
     }
     return {};
@@ -791,20 +784,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             }
             // Backpressure: wait only until under the bound, never for the whole backlog (EngineApi::mu_ is held).
             if (auto r = batch_.flush_to_bound(); !r) {
-                batch_.abandon_uncommitted();
-                refresh_head();
-                out.status = Outcome::Status::kInternalError;
-                out.internal = r.error();
+                fail_block(out, true, r.error());
                 return out;
             }
         }
         // The auto shape's block cap; an explicit N never waits here (over_block_cap).
         if (batch_.over_block_cap()) {
             if (auto r = batch_.flush_to_cap(); !r) {
-                batch_.abandon_uncommitted();
-                refresh_head();
-                out.status = Outcome::Status::kInternalError;
-                out.internal = r.error();
+                fail_block(out, true, r.error());
                 return out;
             }
         }
@@ -2543,14 +2530,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                     });
                 }
             } catch (...) {
-                // No thread, so no commit: the block is not in the database, and
-                // head_ (moved on above) must say so. The CL sends it again. A hand-off
-                // that never started a thread freed what it held with the lambda's
-                // captures, so there is nothing to give back.
-                if (plan.on_overlay()) batch_.abandon_uncommitted();  // no-commit: head and overlay go back to the database's
-                refresh_head();
-                out.status = Outcome::Status::kInternalError;
-                out.internal = Error::kDbIo;
+                // No thread, so no commit: head_ must say the block is not in the database; the CL sends it again.
+                fail_block(out, plan.on_overlay(), Error::kDbIo);
                 return out;
             }
             staged_guard.armed = false;  // the commit thread settles it
@@ -2562,10 +2543,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                     try {
                         ws = late_work(*held.operator->(), block, rev, std::move(deferred_bal_row));
                     } catch (...) {
-                        if (plan.on_overlay()) batch_.abandon_uncommitted();
-                        refresh_head();
-                        out.status = Outcome::Status::kInternalError;
-                        out.internal = Error::kDbIo;
+                        fail_block(out, plan.on_overlay(), Error::kDbIo);
                         return out;
                     }
                     silkworm::rlp::encode(deferred_block_rlp, block);
@@ -2582,10 +2560,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             staged_guard.armed = false;
             const auto settled = settle_witness(number, staged_now, dump_now, r.has_value());
             if (!r) {
-                if (plan.on_overlay()) batch_.abandon_uncommitted();
-                refresh_head();
-                out.status = Outcome::Status::kInternalError;
-                out.internal = r.error();
+                fail_block(out, plan.on_overlay(), r.error());
                 return out;
             }
             publish_witness_settle(settled);

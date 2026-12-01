@@ -1346,6 +1346,38 @@ TEST_CASE("cl-catchup-commit batch: a flush that fails drops the batch and the c
     REQUIRE(store_digest(*r.db, /*with_stats=*/false) == store_digest(*ref.db, /*with_stats=*/false));
 }
 
+TEST_CASE("a failed commit or append puts the head back on the database's", "[node][catchup][nocommit][failblock]") {
+    const auto chain = withdrawal_chain(5, 7);
+    const uint64_t first = chain.front().header.number;
+    for (const uint32_t batch : {1u, 0u}) {  // per-block, no-commit
+        for (const bool async : {false, true}) {
+            INFO("batch=" << batch << " async=" << async);
+            const std::string tag = "failblock-" + std::to_string(batch) + (async ? "a" : "s");
+            Rig r{tag.c_str(), 512, async, /*keep_witness=*/16, false, batch, 0, false, false, false, /*witness_defer=*/true};
+            const auto run = [&](size_t i) { return r.engine->execute_locked(silkworm::Block{chain[i]}, true); };
+            REQUIRE(run(0).status == BlockPipeline::Outcome::Status::kValid);
+            REQUIRE(run(1).status == BlockPipeline::Outcome::Status::kValid);
+            r.settle();  // block 1's commit has landed: the fault hits block 2's
+            r.pipe->commit_fault_for_test.store(true);
+            if (async) {  // the commit thread fails after VALID; the next block surfaces it
+                REQUIRE(run(2).status == BlockPipeline::Outcome::Status::kValid);
+                REQUIRE(run(3).status == BlockPipeline::Outcome::Status::kInternalError);
+            } else {
+                REQUIRE(run(2).status == BlockPipeline::Outcome::Status::kInternalError);
+            }
+            // The next block answers on the database's head: per-block keeps the landed blocks, no-commit has none.
+            const uint64_t db_head = r.db_head();
+            REQUIRE(db_head == (batch == 0 ? 1 : chain[1].header.number));
+            REQUIRE(r.head().number == db_head);
+            for (size_t i = db_head + 1 - first; i < chain.size(); ++i) {
+                INFO("block " << chain[i].header.number);
+                REQUIRE(run(i).status == BlockPipeline::Outcome::Status::kValid);
+            }
+            REQUIRE(r.head().number == chain.back().header.number);
+        }
+    }
+}
+
 //! A chain that exercises every table a batch's flush writes: a contract
 //! creation whose init code returns runtime (the code table, the account row,
 //! the trie), a call that writes a storage slot (storage rows), then a plain
