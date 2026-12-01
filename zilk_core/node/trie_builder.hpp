@@ -21,16 +21,8 @@ namespace zilkworm::host {
 //! Builds one trie from leaves supplied in strictly ascending hashed-key order,
 //! writing each emitted node at its own trie position.
 //!
-//! Streaming, O(depth) memory: HashBuilder emits a node as soon as its subtree
-//! is complete, and the path-keyed row can be written immediately because the
-//! position is known at that moment. This is why path-keying removes §9.4's
-//! mandatory global sort of nodes -- with hash keys the emission order is random
-//! in key order and ~2.2 B rows had to be sorted before loading; here a node and
-//! its children share a long key prefix, so the writes are already clustered.
-//!
-//! Writes are UPSERT, not APPEND: emission is bottom-up, so a parent is written
-//! after its children and the order is not strictly ascending. Clustered, but
-//! not sorted.
+//! Streaming, O(depth) memory: a node is written as soon as its subtree is complete, at its path key, so writes cluster
+//! and no global sort is needed. Writes are UPSERT, not APPEND: emission is bottom-up, so key order is not ascending.
 class BulkTrieBuilder {
   public:
     //! Where rows go. Indirected rather than holding a Txn&, because a mainnet

@@ -159,19 +159,11 @@ class RangeWarmers {
 };
 
 // ---- schema 3 conversion -----------------------------------------------------
-// --to-schema 3 rewrites nodes_p from the schema-2 layout
-//     owner_keccak(32) ‖ packed_path ‖ len  ->  hash(32) ‖ payload
-// into the schema-3 layout (node_key.hpp)
-//     owner_id(6) ‖ packed_path ‖ len       ->  fp(8) ‖ payload
-// assigning owner ids in the order the owners appear (keccak order, so the
-// destination keys stay sorted and APPEND holds), filling the `owners` and
-// `owners_rev` indexes, and -- with --storage-stubs -- replacing every storage
-// leaf whose slot is known with `0x02 ‖ slot` (leaf_stub.hpp). Every such
-// replacement is checked: the leaf rebuilt from the flat slot must equal the
-// stored RLP byte for byte, exactly as z6m_restub checks account leaves.
-// undo, witness, the dormant hash-keyed `nodes` table and the old owner index
-// are not copied: an undo record of the old format cannot be unwound across
-// the format change, so the converted store starts its history at its head.
+// --to-schema 3: nodes_p  owner_keccak(32) ‖ packed_path ‖ len -> hash(32) ‖ payload
+//            into (node_key.hpp)  owner_id(6) ‖ packed_path ‖ len -> fp(8) ‖ payload
+// Owner ids follow keccak order (keys stay sorted, APPEND holds); fills `owners`, `owners_rev`.
+// --storage-stubs: known-slot storage leaves become `0x02 ‖ slot` (leaf_stub.hpp), each checked byte for byte against the stored RLP.
+// undo, witness, `nodes` and the old owner index are not copied: history restarts at the head.
 
 evmc::bytes32 keccak_of(ByteView v) { return std::bit_cast<evmc::bytes32>(::silkworm::keccak256(v)); }
 

@@ -43,20 +43,12 @@ inline int payload_version_for(evmc_revision rev) noexcept {
     }
 }
 
-//! Rebuilds a block from an Engine API execution payload. parent_beacon_block_root and requests_hash arrive as separate
-//! call parameters. The recomputed hash is checked against the payload's blockHash; `hash_ok` (when given) carries that
-//! verdict instead of a failed result, so the Engine API can run its own -32602 answers first. Every caller that gets a
-//! block must treat a false hash_ok as a rejection.
-//! `block_rlp_size` (when given): RLP length of the full block measured from the payload's raw transaction bytes, for the
-//! EIP-7934 size check (valid in both --front-overlap modes).
-//! The json form takes an already parsed payload; the string form parses and forwards (`const std::string&`: a string_view
-//! would be ambiguous beside the json form). The deleted string_view / C-string overloads make a silent json-string-value
-//! call a compile error; write std::string{view} to parse text.
-//! `version`: the newPayload version whose structure the JSON names; Amsterdam's slotNumber / blockAccessList are read for V5
-//! only, and fields a version does not define are ignored. No default arguments (a default cannot precede one without).
-//! `bal_rlp_ok`: when given, receives whether blockAccessList is exactly one RLP list instead of failing the decode, so the
-//! handler can answer its -32602 structure errors first and the malformed-BAL INVALID after the structure and before the
-//! hash verdict. Other callers pass nothing and the decode fails on a non-RLP BAL.
+//! Rebuilds a block from an Engine API payload; parent_beacon_block_root and requests_hash are separate parameters.
+//! - hash_ok (if given) receives the blockHash check instead of a failed result; a false value must be treated as a rejection.
+//! - block_rlp_size (if given): full-block RLP length from the raw tx bytes, for the EIP-7934 size check.
+//! - version: the newPayload version (slotNumber / blockAccessList are read for V5 only). No default arguments.
+//! - bal_rlp_ok (if given): whether blockAccessList is one RLP list, instead of failing the decode.
+//! The string form parses and forwards; the string_view / C-string overloads are deleted (json-string-value ambiguity).
 Result<Block> payload_to_block(const nlohmann::json& payload,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,

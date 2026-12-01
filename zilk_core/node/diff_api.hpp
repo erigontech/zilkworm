@@ -106,7 +106,6 @@ class DiffApi {
 
     uint64_t prepared() const noexcept { return prepared_; }
     uint64_t chunks_served() const noexcept { return chunks_; }
-    uint64_t bytes_served() const noexcept { return bytes_; }
 
   private:
     struct Prepared {
@@ -175,7 +174,7 @@ class DiffApi {
     std::mutex mu_;
     std::map<std::string, Prepared> prepared_diffs_;
     uint64_t seq_{0};
-    uint64_t prepared_{0}, chunks_{0}, bytes_{0};
+    uint64_t prepared_{0}, chunks_{0};
 
     std::mutex pin_mu_;
     std::condition_variable pin_cv_;
