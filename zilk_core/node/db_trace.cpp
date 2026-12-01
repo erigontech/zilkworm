@@ -586,8 +586,8 @@ void flush_locked() {
     std::vector<uint8_t> blk;
     put_u64(blk, g_pending.number);
     put_bytes(blk, g_pending.hash.bytes, 32);
-    put_u64(blk, g_pending.gas);  // §3.2 `gas`: the block's gas USED (see begin_block)
-    put_u32(blk, g_pending.txs);   // §3.2 `txs`: noted by the pipeline once it knows (note_txs)
+    put_u64(blk, g_pending.gas);
+    put_u32(blk, g_pending.txs);
     put_u64(blk, g_pending.t0_ns);
     for (const uint32_t m : g_pending.marks) put_u32(blk, m);
     put_u16(blk, d.addr_n);
@@ -1077,7 +1077,7 @@ std::string host_context_json(const std::vector<std::string>& store_dirs, uint32
     o += ",\"role_names\":[\"other\",\"engine-serial\",\"engine-other\",\"spec-worker\",\"respec-worker\","
          "\"warm-queue\",\"pool-prewarm\",\"prefetch\",\"fold-engine\",\"fold-worker\",\"witness\",\"late-work\","
          "\"commit\",\"txpool\",\"rpc-diff-export\"]";
-    // fincore: the pages of each store file the kernel holds now (the cold-cache start state a replay needs, §3.6).
+    // fincore: the pages of each store file the kernel holds now (the cold-cache start state a replay needs).
     o += ",\"fincore\":[";
     bool first = true;
     std::error_code ec;
