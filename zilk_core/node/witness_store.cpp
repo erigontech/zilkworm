@@ -344,9 +344,11 @@ WitnessStore::WitnessStore(size_t keep, std::filesystem::path dir, bool incremen
     : keep_{keep == 0 ? 1 : keep}, dir_{std::move(dir)}, file_{dir_ / "witnesses.dat"} {
     incremental_ = incremental;
     std::error_code ec;
-    std::filesystem::create_directories(dir_, ec);
+    if (!dir_.empty()) std::filesystem::create_directories(dir_, ec);
     try {
-        if (incremental_) {
+        if (dir_.empty()) {
+            // memory only: nothing to load
+        } else if (incremental_) {
             load_segments();
         } else {
             load_last_dump();
@@ -537,7 +539,7 @@ void WitnessStore::rotate_locked() {
 }
 
 bool WitnessStore::persist(uint64_t block) {
-    if (!incremental_) return false;
+    if (!incremental_ || dir_.empty()) return false;
     // Runs on the commit thread, after the block has landed: nothing in here may
     // throw, and the copy that used to sit under mu_ is a shared pointer now.
     try {

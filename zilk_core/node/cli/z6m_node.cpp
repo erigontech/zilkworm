@@ -1309,8 +1309,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         warn("--cache-write-through has no effect without --node-cache-mb or --flat-cache-mb, "
              "the caches it writes into");
     }
-    // Where --root-writes-only can act at all: a deferred witness, blocks that commit (no-commit mode batches every one).
-    const bool rwo_live = witness_defer && emit_witness && catchup_commit_batch != 0;
+    // Where --root-writes-only can act at all: a deferred, emitted witness.
+    const bool rwo_live = witness_defer && emit_witness;
     if (cache_write_through && root_writes_only && rwo_live && !root_writes_only_given) {
         warn("--cache-write-through needs the write set before the reply, which the default --root-writes-only on "
              "collects after it: --root-writes-only off for this run");
@@ -1401,7 +1401,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                  "a newPayload's senders come from the front pass");
         }
     }
-    if (root_writes_only && !witness_defer && emit_witness && catchup_commit_batch != 0) {
+    if (root_writes_only && !witness_defer && emit_witness) {
         if (!root_writes_only_given) {  // the default rides the deferred witness; this run builds it before the reply
             warn("--root-writes-only on rides the deferred witness, which --witness-defer off turns off: off for this run");
             root_writes_only = false;
@@ -1426,10 +1426,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         if (!save_diff_dir.empty()) warn("--save-diff with --catchup-commit-batch 0 (no-commit mode): no block ever "
                                          "lands, so no boundary ever fires and nothing is written");
         if (sync_commit) warn("--sync-commit has no effect with --catchup-commit-batch 0 (no-commit mode)");
-        if (witness_defer) warn("--witness-defer has no effect with --catchup-commit-batch 0 (no-commit mode): "
-                                "the witness store is not opened, so nothing is staged or deferred");
-        if (keep_witness > 0) warn("--keep-witness has no effect with --catchup-commit-batch 0 (no-commit mode): "
-                                   "the witness store is not opened");
+        if (keep_witness > 0) warn("--keep-witness with --catchup-commit-batch 0 (no-commit mode) keeps the witnesses in memory only");
     }
     if (cc.demoted) {
         // The cross-check needs the per-block commits it was built against: the
