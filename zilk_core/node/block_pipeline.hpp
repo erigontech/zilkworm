@@ -7,6 +7,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
@@ -764,6 +765,8 @@ class BlockPipeline {
 
     //! Commit one write set in the calling thread; records timing.
     Result<void> commit_now(const BlockWriteSet& ws, uint64_t number);
+    //! The caches follow a block, in one order. t_shared: when shared_nodes_ was done (commit_now's phase split).
+    void apply_caches(const BlockWriteSet& ws, std::chrono::steady_clock::time_point* t_shared = nullptr);
     //! Error exit: the overlay (if the block used it) and the head go back to the database's.
     void fail_block(bool on_overlay);
     void fail_block(Outcome& out, bool on_overlay, Error e);

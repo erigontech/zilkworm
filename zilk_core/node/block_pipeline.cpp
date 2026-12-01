@@ -2427,16 +2427,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         };
 
         if (plan.on_overlay() && !defer_witness) {
-            // The batch owns the commit (catchup_batch.hpp). The caches follow
-            // the block now instead of after its commit -- they would only
-            // follow it later, to the same values -- and the write set joins
-            // the overlay, which the next block's reads go through and which
-            // the flush thread lands in chunks on its own. A witness staged
-            // for the block is persisted by the batch's witness thread as it
-            // was staged; a flush that fails erases the range it staged.
-            shared_nodes_.apply(ws);
-            flat_cache_.apply(ws);
-            ancestor_cache_.advance(block.header);
+            // The batch owns the commit: the caches follow now (to the same values), the write set joins the overlay.
+            apply_caches(ws);
             clear_deferred_witness();   // nothing was deferred on this path
             clear_root_writes_only();
             try {
