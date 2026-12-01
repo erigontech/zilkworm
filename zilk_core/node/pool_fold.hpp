@@ -49,11 +49,11 @@ class PoolFoldBackend final : public ::zilkworm::HostBackend {
     static std::unique_ptr<::zilkworm::HostBackend> open(const HostDb& db, const prefetch::NodeCache& cache,
                                                          std::atomic<size_t>& hits,
                                                          std::atomic<size_t>& misses, bool on_overlay = false,
-                                                         MissHistTotals* hist = nullptr) {
+                                                         MissHistTotals* hist = nullptr, bool locked_cache = false) {
         auto txn = on_overlay ? db.begin_read_overlay() : db.begin_read();
         if (!txn) return nullptr;
         return std::unique_ptr<::zilkworm::HostBackend>(
-            new PoolFoldBackend{db, std::move(*txn), cache, hits, misses, hist});
+            new PoolFoldBackend{db, std::move(*txn), cache, hits, misses, hist, locked_cache});
     }
 
     //! What this worker's reads found in the cache and what they had to ask mdbx for,
@@ -80,9 +80,9 @@ class PoolFoldBackend final : public ::zilkworm::HostBackend {
 
   private:
     PoolFoldBackend(const HostDb& db, HostDb::Txn&& txn, const prefetch::NodeCache& cache,
-                    std::atomic<size_t>& hits, std::atomic<size_t>& misses, MissHistTotals* hist)
+                    std::atomic<size_t>& hits, std::atomic<size_t>& misses, MissHistTotals* hist, bool locked_cache)
         : txn_{std::move(txn)}, be_{db, txn_}, hits_{hits}, misses_{misses}, hist_{hist} {
-        be_.set_node_cache(&cache);
+        be_.set_node_cache(&cache, locked_cache);
         be_.set_detail(hist_ != nullptr);
     }
 

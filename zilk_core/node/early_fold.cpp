@@ -36,11 +36,10 @@ constexpr auto kSpin = std::chrono::microseconds{150};
 
 }  // namespace
 
-std::unique_ptr<::zilkworm::HostBackend> open_early_backend(const HostDb& db, bool on_overlay) {
-    // Nothing is ever put into this cache: a lookup of it is a miss, and a miss reads the snapshot.
-    static const prefetch::NodeCache empty;
+std::unique_ptr<::zilkworm::HostBackend> open_early_backend(const HostDb& db, bool on_overlay,
+                                                            const prefetch::NodeCache& cache) {
     static std::atomic<size_t> hits{0}, misses{0};
-    return PoolFoldBackend::open(db, empty, hits, misses, on_overlay);
+    return PoolFoldBackend::open(db, cache, hits, misses, on_overlay, nullptr, /*locked_cache=*/true);
 }
 
 // ---- EarlyFoldSet ----------------------------------------------------------------------------------------------------
@@ -82,6 +81,11 @@ void EarlyFoldSet::close(bool abandon) noexcept {
     cv_.notify_all();
 }
 
+void EarlyFoldSet::drain() noexcept {
+    std::unique_lock lk{mu_};
+    done_cv_.wait(lk, [&] { return running_ == 0; });
+}
+
 void EarlyFoldSet::work() noexcept {
     leave_engine_cpu(engine_cpu_);  // a thread of the pool takes the CPUs of its creator, whose pin is the engine's
     std::unique_ptr<EarlyFoldWorker> wk;  // this thread's read snapshot and state, made at its first fold
@@ -105,10 +109,15 @@ void EarlyFoldSet::work() noexcept {
             }
             t = queue_.front();
             queue_.pop_front();
+            ++running_;
             if (queue_.empty() && !closed_) queued_.store(false, std::memory_order_relaxed);
         }
         uint8_t q = kQueued;
-        if (!t->state.compare_exchange_strong(q, kRunning, std::memory_order_acq_rel)) continue;  // taken back
+        if (!t->state.compare_exchange_strong(q, kRunning, std::memory_order_acq_rel)) {  // taken back
+            { std::lock_guard lk{mu_}; --running_; }
+            done_cv_.notify_all();
+            continue;
+        }
         bool ok = false;
         try {
             if (delay_us_ != 0) std::this_thread::sleep_for(std::chrono::microseconds{delay_us_});
@@ -122,7 +131,7 @@ void EarlyFoldSet::work() noexcept {
         }
         t->clean = ok;
         t->state.store(kDone, std::memory_order_release);
-        { std::lock_guard lk{mu_}; }  // a waiter that has checked the state is on done_cv_ before this notify
+        { std::lock_guard lk{mu_}; --running_; }  // a waiter that has checked the state is on done_cv_ before this notify
         done_cv_.notify_all();
     }
 }
@@ -159,7 +168,10 @@ void EarlyFolds::begin() {
 void EarlyFolds::end() noexcept {
     if (ended_) return;
     ended_ = true;
-    if (set_) set_->close(/*abandon=*/true);
+    if (set_) {
+        set_->close(/*abandon=*/true);
+        set_->drain();  // the block's node cache is read by the folds: none may outlive the block
+    }
     meters_.redone = meters_.started - std::min(meters_.started, meters_.used);
     meters_.unknown = static_cast<uint32_t>(unscanned_.size());
     for (const auto& [addr, a] : accts_) meters_.writers += a.wlast != kUnset ? 1u : 0u;

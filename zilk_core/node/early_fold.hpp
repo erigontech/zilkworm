@@ -26,6 +26,7 @@
 #include <zilk_core/core/trie_zz/node_sink.hpp>
 #include <zilk_core/dev/parallel_folds.hpp>
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/thread_pool.hpp>
 
 namespace zilkworm::host {
@@ -44,8 +45,9 @@ struct EarlyFoldMeters {
     uint32_t wait_us{0};  //!< the check's wait for folds still running
 };
 
-//! A fold thread's node source: the block's own view, no per-block node cache (it is read without a lock). Null: no snapshot.
-std::unique_ptr<::zilkworm::HostBackend> open_early_backend(const HostDb& db, bool on_overlay);
+//! A fold thread's node source: the block's own view, over the block's node cache (read under its locks). Null: no snapshot.
+std::unique_ptr<::zilkworm::HostBackend> open_early_backend(const HostDb& db, bool on_overlay,
+                                                            const prefetch::NodeCache& cache);
 
 //! One block's folds in flight, shared with the fold threads.
 class EarlyFoldSet {
@@ -70,6 +72,8 @@ class EarlyFoldSet {
     void wait_done(Task& t) noexcept;
     //! The threads leave once the queue is empty, or at once if abandoned.
     void close(bool abandon) noexcept;
+    //! After close(true): waits until no thread is in a fold.
+    void drain() noexcept;
     //! A fold thread's loop: returns after close().
     void work() noexcept;
 
@@ -84,6 +88,7 @@ class EarlyFoldSet {
     std::vector<std::unique_ptr<Task>> tasks_;
     bool closed_{false}, abandoned_{false};
     unsigned sleeping_{0};              //!< threads in cv_.wait; under mu_
+    unsigned running_{0};               //!< tasks popped and not done; under mu_
     std::atomic<bool> queued_{false};  //!< something to look at: a task or the close; what an idle thread polls
 };
 

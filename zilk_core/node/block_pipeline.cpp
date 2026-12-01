@@ -1290,7 +1290,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 const TestHooks* const eth = cfg_.test_hooks;
                 early.emplace(EarlyFolds::Env{
                     *early_pool_,
-                    [this, on_overlay = plan.on_overlay()] { return open_early_backend(db_, on_overlay); },
+                    [this, &node_cache, on_overlay = plan.on_overlay()] { return open_early_backend(db_, on_overlay, node_cache); },
                     state, *reuse_table, block.transactions.size(), &sink_,
                     eth != nullptr && eth->early_fold_first_write, eth != nullptr ? eth->early_fold_delay_us : 0u,
                     cfg_.engine_cpu});
