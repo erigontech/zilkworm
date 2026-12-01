@@ -465,6 +465,8 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         const unsigned t = cfg_.respec_threads;
         respec_pool_ = std::make_unique<ThreadPool>(t);
     }
+    // --early-storage-fold: made here, not by the engine thread at its first block, whose one-CPU pin its threads would inherit.
+    if (cfg_.early_storage_fold && cfg_.early_fold_threads > 0) early_pool_ = std::make_unique<EarlyFoldPool>(cfg_.early_fold_threads);
 }
 
 BlockPipeline::~BlockPipeline() {
@@ -1284,14 +1286,15 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.us.early_fold_mode = 2;  // asked for, not running: no captures, no parallel folds, or no writes-only fold
             const unsigned fold_threads_now =
                 no_reuse_once_ ? 0u : std::min(parallel_folds_setting().load(), pool_threads_->size());
-            if (fold_threads_now > 0 && reuse_table && early_rwo && state.host_backed() && sink_.fork() != nullptr) {
-                if (!early_pool_) early_pool_ = std::make_unique<EarlyFoldPool>(cfg_.early_fold_threads);
+            if (early_pool_ && fold_threads_now > 0 && reuse_table && early_rwo && state.host_backed() &&
+                sink_.fork() != nullptr) {
                 const TestHooks* const eth = cfg_.test_hooks;
                 early.emplace(EarlyFolds::Env{
                     *early_pool_,
                     [this, on_overlay = plan.on_overlay()] { return open_early_backend(db_, on_overlay); },
                     state, *reuse_table, block.transactions.size(), &sink_,
-                    eth != nullptr && eth->early_fold_first_write, eth != nullptr ? eth->early_fold_delay_us : 0u});
+                    eth != nullptr && eth->early_fold_first_write, eth != nullptr ? eth->early_fold_delay_us : 0u,
+                    cfg_.engine_cpu});
                 early->begin();
                 chain.set_applied_observer(&*early);
                 out.us.early_fold_mode = 1;
@@ -1907,6 +1910,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.early_fold_used = em.used;
             u.early_fold_redone = em.redone;
             u.early_fold_late = em.late;
+            u.early_fold_writers = em.writers;
+            u.early_fold_unknown = em.unknown;
             u.early_fold_hook_us = em.hook_us;
             u.early_fold_snap_us = em.snap_us;
             u.early_fold_work_us = em.work_us;

@@ -164,9 +164,11 @@ struct Outcome {
         //! running (no captures, no --parallel-folds, no writes-only fold). started: folds handed to a thread; used: merged by
         //! the check; redone: folded by the check instead; late: started folds written or deleted again after their copy
         //! (in redone); hook_us: the serial pass's time in the observer, of which snap_us copying and queueing; work_us: the
-        //! used folds' own time (what the check did not spend); wait_us: the check's wait for a fold still running.
+        //! used folds' own time (what the check did not spend); wait_us: the check's wait for a fold still running; writers:
+        //! accounts whose storage the diffs wrote; unknown: transactions with no published capture when the pass ended.
         uint32_t early_fold_mode{0}, early_fold_started{0}, early_fold_used{0}, early_fold_redone{0}, early_fold_late{0},
-            early_fold_hook_us{0}, early_fold_snap_us{0}, early_fold_work_us{0}, early_fold_wait_us{0};
+            early_fold_hook_us{0}, early_fold_snap_us{0}, early_fold_work_us{0}, early_fold_wait_us{0},
+            early_fold_writers{0}, early_fold_unknown{0};
         //! The storage folds of this check (dev/parallel_folds.hpp FoldStats), in none
         //! of the sums: parallel the folds a worker ran whose result was used, redo
         //! the ones a worker ran that were thrown away and folded again on the engine

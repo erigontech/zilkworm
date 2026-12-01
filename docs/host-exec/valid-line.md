@@ -262,7 +262,7 @@ the wall time over all of it. In none of the sums.
 | `root_post_us` | 3 of 3: the check's return to the stamp of `us.root` |
 | `note_pre_us` | the pool's stamp (`us.note`'s start, after the head check) to the call of the pipeline: pool senders and the pre-execution help |
 | `note_probe_us` | `take_refault()`: the container's cgroup reads, which run inside `us.note` before the reply's stamp |
-| `early_fold_mode` | only with `--early-storage-fold`: 1 the block ran with it, 2 asked for and not running (see docs/host-exec/early-fold.md); followed by `early_fold_started`, `_used`, `_redone`, `_late`, `_hook_us`, `_snap_us`, `_work_us`, `_wait_us` |
+| `early_fold_mode` | only with `--early-storage-fold`: 1 the block ran with it, 2 asked for and not running (see docs/host-exec/early-fold.md); followed by `early_fold_started`, `_used`, `_redone`, `_late`, `_hook_us`, `_snap_us`, `_work_us`, `_wait_us`, `_writers`, `_unknown` |
 | `wit_defer` | 1 when this block's witness was deferred (Config::witness_defer), 0 when it was built before the reply |
 | `wit_defer_mode` / `wit_defer_us` / `wit_defer_bytes` | the previous block's, read once sync() joined its commit thread, as commit_* are: 0 not deferred, 1 built and stored, 3 assembly failed (the block stays VALID -- its root was checked -- and has no witness); what the assembly took on that thread; and the witness's size |
 | `release` | tail: releasing the snapshot |

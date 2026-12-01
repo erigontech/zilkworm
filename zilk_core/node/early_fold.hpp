@@ -42,6 +42,8 @@ struct EarlyFoldMeters {
     uint32_t used{0};     //!< ...whose result the check merged
     uint32_t redone{0};   //!< ...that the check folded itself: started - used
     uint32_t late{0};     //!< ...of which a later diff wrote, deleted or re-coded the account after the copy
+    uint32_t writers{0};  //!< accounts the block's diffs wrote storage of
+    uint32_t unknown{0};  //!< transactions that had no published capture when the serial pass ended
     uint32_t hook_us{0};  //!< the engine thread's time in the observer (copies included)
     uint32_t snap_us{0};  //!< ...of which copying the slots and queueing
     uint32_t work_us{0};  //!< the used folds' own wall time, which the check did not spend
@@ -64,8 +66,8 @@ class EarlyFoldSet {
         ::silkworm::cmd::state_transition::EarlyResult result;
     };
 
-    EarlyFoldSet(OpenBackend open, ::zilkworm::NodeSink* sink, uint32_t delay_us)
-        : open_{std::move(open)}, sink_{sink}, delay_us_{delay_us} {}
+    EarlyFoldSet(OpenBackend open, ::zilkworm::NodeSink* sink, uint32_t delay_us, int engine_cpu)
+        : open_{std::move(open)}, sink_{sink}, delay_us_{delay_us}, engine_cpu_{engine_cpu} {}
 
     //! Engine thread. The task stays valid until the set is destroyed.
     Task* submit(::silkworm::cmd::state_transition::FoldSlots&& slots);
@@ -82,6 +84,7 @@ class EarlyFoldSet {
     const OpenBackend open_;
     ::zilkworm::NodeSink* const sink_;
     const uint32_t delay_us_;
+    const int engine_cpu_;
     std::mutex mu_;
     std::condition_variable cv_, done_cv_;
     std::deque<Task*> queue_;
@@ -117,6 +120,7 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
         ::zilkworm::NodeSink* sink{nullptr};
         bool first_write{false};  //!< tests: an account's last writer is taken to be its first (every later write is unpredicted)
         uint32_t delay_us{0};     //!< tests: a fold thread waits this long before each fold
+        int engine_cpu{-1};       //!< the fold threads stay off it
     };
     explicit EarlyFolds(Env env);
     ~EarlyFolds() override { end(); }

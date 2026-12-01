@@ -23,6 +23,6 @@ Safe because:
 - a wrong prediction costs a fold's CPU, not a wrong root: `late` / `redone` count it
 - the fold thread holds only its copy, its own read snapshot and a fork of the sink; the sink is joined on the engine thread in walk order
 
-Meters (`us.parts`, only with the flag on): `early_fold_mode`, `_started`, `_used`, `_redone` (= started - used), `_late`, `_hook_us` (engine thread in the tap, `_snap_us` of it copying), `_work_us` (fold wall of used folds), `_wait_us` (check waiting for a running fold).
+Meters (`us.parts`, only with the flag on): `early_fold_mode`, `_started`, `_used`, `_redone` (= started - used), `_late`, `_hook_us` (engine thread in the tap, `_snap_us` of it copying), `_work_us` (fold wall of used folds), `_wait_us` (check waiting for a running fold), `_writers` (accounts with storage writes in the loop), `_unknown` (txs with no published capture at the loop's end).
 
 Tests: `[early-fold]` (flat_cache_test: flag on/off pair, `first_write` hook makes every later write unpredicted, wrong-root probe), `[root-writes-only]` (chain_replay_test: random blocks, early folds from `FoldSlots` vs the serial fold, row for row).

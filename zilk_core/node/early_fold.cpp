@@ -11,6 +11,7 @@
 #include <chrono>
 #include <thread>
 
+#include <zilk_core/node/pipeline_util.hpp>
 #include <zilk_core/node/pool_fold.hpp>
 #include <zilk_core/print.hpp>
 
@@ -82,6 +83,7 @@ void EarlyFoldSet::close(bool abandon) noexcept {
 }
 
 void EarlyFoldSet::work() noexcept {
+    leave_engine_cpu(engine_cpu_);  // a thread of the pool takes the CPUs of its creator, whose pin is the engine's
     std::unique_ptr<EarlyFoldWorker> wk;  // this thread's read snapshot and state, made at its first fold
     bool no_backend = false;
     for (;;) {
@@ -144,7 +146,7 @@ EarlyFolds::EarlyFolds(Env env) : env_{std::move(env)} {}
 
 void EarlyFolds::begin() {
     const auto t0 = clock::now();
-    set_ = std::make_shared<EarlyFoldSet>(env_.open_backend, env_.sink, env_.delay_us);
+    set_ = std::make_shared<EarlyFoldSet>(env_.open_backend, env_.sink, env_.delay_us, env_.engine_cpu);
     unscanned_.reserve(env_.txs);
     for (uint32_t i = 0; i < env_.txs; ++i) unscanned_.push_back(i);
     unknown_ = env_.txs == 0 ? -1 : static_cast<int32_t>(env_.txs) - 1;
@@ -159,6 +161,8 @@ void EarlyFolds::end() noexcept {
     ended_ = true;
     if (set_) set_->close(/*abandon=*/true);
     meters_.redone = meters_.started - std::min(meters_.started, meters_.used);
+    meters_.unknown = static_cast<uint32_t>(unscanned_.size());
+    for (const auto& [addr, a] : accts_) meters_.writers += a.wlast != kUnset ? 1u : 0u;
     meters_.hook_us = us32(hook_ns_);
     meters_.snap_us = us32(snap_ns_);
 }
