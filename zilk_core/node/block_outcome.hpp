@@ -14,6 +14,7 @@
 
 #include <evmc/evmc.hpp>
 
+#include <zilk_core/dev/parallel_folds.hpp>  // RootUs
 #include <zilk_core/node/host_types.hpp>  // Error
 #include <zilk_core/node/write_coalescing.hpp>  // CoalesceReport
 
@@ -155,11 +156,8 @@ struct Outcome {
         //! parts the subtries the workers folded.
         uint32_t acct_fold_mode{0}, acct_fold_parts{0};
         //! Root and note meters (docs/host-exec/valid-line.md), in none of the sums.
-        uint32_t root_pre_us{0}, root_check_us{0}, root_storage_us{0}, root_fold_run_us{0}, root_fold_merge_us{0},
-            root_acct_us{0}, root_acct_run_us{0}, root_acct_merge_us{0}, root_tail_us{0}, root_post_us{0}, note_pre_us{0},
-            note_probe_us{0};
-        uint32_t root_tail_pre_us{0}, root_tail_print_us{0}, root_tail_absent_us{0}, root_tail_rlp_us{0},
-            root_tail_journal_us{0}, root_tail_recovery_us{0};
+        ::silkworm::cmd::state_transition::RootUs root_us;
+        uint32_t note_pre_us{0}, note_probe_us{0};
         //! The storage folds of this check (dev/parallel_folds.hpp FoldStats), in none
         //! of the sums: parallel the folds a worker ran whose result was used, redo
         //! the ones a worker ran that were thrown away and folded again on the engine

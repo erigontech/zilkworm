@@ -720,8 +720,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
 
 #ifdef HOST_EXEC  // the node's per-phase timings; the guest has neither the fields nor a clock to spare
     const auto t_acc0 = std::chrono::steady_clock::now();
-    out.storage_ms = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(t_acc0 - t_check0).count());
-    out.storage_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_acc0 - t_check0).count());
+    out.us.storage = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_acc0 - t_check0).count());
 #endif
     // acc_updates already sorted: merge of two sorted hash sequences.
     auto prev_root = direct_state.read_header(header.number - 1, header.parent_hash)->state_root;
@@ -753,8 +752,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         out.path_consumed_drift += on_workers.path_consumed_drift;
     }
     const auto t_acc1 = std::chrono::steady_clock::now();
-    out.account_ms = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(t_acc1 - t_acc0).count());
-    out.account_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_acc1 - t_acc0).count());
+    out.us.acct = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_acc1 - t_acc0).count());
 #else
     auto new_root = acc_trie.calc_root_from_updates({acc_updates.data(), acc_updates.size()});
 #endif
@@ -810,19 +808,24 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     out.ok = ok;
 #ifdef HOST_EXEC
     {
-        // Cumulative microseconds from t_acc1, so the six spans add up to tail_us exactly.
+        // Cumulative microseconds from t_acc1, so the six spans add up to us.tail exactly.
         const auto t_end = std::chrono::steady_clock::now();
         auto at = [&](std::chrono::steady_clock::time_point t) {
             return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(t - t_acc1).count());
         };
         const uint32_t c[6] = {at(t_print0), at(t_print1), at(t_absent1), at(t_rlp1), at(t_journal1), at(t_end)};
-        out.tail_pre_us = c[0];
-        out.tail_print_us = c[1] - c[0];
-        out.tail_absent_us = c[2] - c[1];
-        out.tail_rlp_us = c[3] - c[2];
-        out.tail_journal_us = c[4] - c[3];
-        out.tail_recovery_us = c[5] - c[4];
-        out.tail_us = c[5];
+        auto& u = out.us;
+        u.tail_pre = c[0];
+        u.tail_print = c[1] - c[0];
+        u.tail_absent = c[2] - c[1];
+        u.tail_rlp = c[3] - c[2];
+        u.tail_journal = c[4] - c[3];
+        u.tail_recovery = c[5] - c[4];
+        u.tail = c[5];
+        u.fold_run = out.folds.run_us;
+        u.fold_merge = out.folds.merge_us;
+        u.acct_run = out.folds.acct_run_us;
+        u.acct_merge = out.folds.acct_merge_us;
     }
 #endif
     return out;

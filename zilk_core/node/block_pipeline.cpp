@@ -2017,22 +2017,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
 
         const auto t_root_end = clock::now();
         out.us.root = us_between(t_root, t_root_end);
-        out.us.root_pre_us = us_between(t_root, t_check_in);
-        out.us.root_post_us = us_between(t_check_out, t_root_end);
-        out.us.root_check_us = us_between(t_check_in, t_check_out);
-        out.us.root_tail_us = res.tail_us;
-        out.us.root_tail_pre_us = res.tail_pre_us;
-        out.us.root_tail_print_us = res.tail_print_us;
-        out.us.root_tail_absent_us = res.tail_absent_us;
-        out.us.root_tail_rlp_us = res.tail_rlp_us;
-        out.us.root_tail_journal_us = res.tail_journal_us;
-        out.us.root_tail_recovery_us = res.tail_recovery_us;
-        out.us.root_storage_us = res.storage_us;
-        out.us.root_fold_run_us = res.folds.run_us;
-        out.us.root_fold_merge_us = res.folds.merge_us;
-        out.us.root_acct_us = res.account_us;
-        out.us.root_acct_run_us = res.folds.acct_run_us;
-        out.us.root_acct_merge_us = res.folds.acct_merge_us;
+        out.us.root_us = res.us;
+        out.us.root_us.pre = us_between(t_root, t_check_in);
+        out.us.root_us.check = us_between(t_check_in, t_check_out);
+        out.us.root_us.post = us_between(t_check_out, t_root_end);
         out.majflt.fold = faults_between(mf_prefetch_end, faults.sample());
         // The fold's class and the block's cold-read histogram, complete with the check
         // (its tasks all joined inside it, §1.7.1/§1.7.3). Nothing copied with the flag off.

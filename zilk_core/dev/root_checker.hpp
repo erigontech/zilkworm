@@ -66,14 +66,7 @@ struct RootCheckResult {
     //! `mismatch`/`bad_walk` must be zero: they mean path_to() does not name the
     //! node being read, and every later stage keys the store off that path.
     uint64_t path_checks{0};
-    //! Wall time of the storage-trie folds and of the account-trie fold.
-    uint32_t storage_ms{0};
-    uint32_t account_ms{0};
-    //! The two spans above in microseconds.
-    uint32_t storage_us{0};
-    uint32_t account_us{0};
-    uint32_t tail_us{0};  //!< end of the account fold to the return; the six spans below add up to it exactly
-    uint32_t tail_pre_us{0}, tail_print_us{0}, tail_absent_us{0}, tail_rlp_us{0}, tail_journal_us{0}, tail_recovery_us{0};
+    RootUs us;  //!< the check's own spans; pre/check/post are the caller's
     //! The walk itself was wrong. Must be zero -- unit 17 keys the store off it.
     uint64_t path_walk_bad{0};
     //! GridLine::consumed contradicted its own parent. A pre-existing fold
