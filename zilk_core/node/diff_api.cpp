@@ -415,7 +415,6 @@ std::string DiffApi::handle(std::string_view body) {
             {
                 std::lock_guard lk{mu_};
                 ++chunks_;
-                bytes_ += n;
             }
             return rpc_ok(id, json{{"data", "0x" + silkworm::to_hex(
                                                   silkworm::ByteView{buf.data(), buf.size()})},

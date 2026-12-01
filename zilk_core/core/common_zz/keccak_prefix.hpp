@@ -9,22 +9,8 @@
 #include <evmone_precompiles/keccak.hpp>
 #include <zilk_core/core/common_zz/mphf_map.hpp>
 
-// Keccak states of the leading blocks of trie branches, saved while a witness node is verified and resumed when the
-// same branch is rehashed after an update: a 16-hash-child branch is 532 bytes (three 136-byte blocks and a 124-byte
-// last), and the blocks before the first rewritten slot are still the witness bytes. A branch with empty or embedded
-// slots (136..531 bytes) is hashed as the witness copy with its dirty items rewritten; its blocks before the first one are the node's too.
-//
-// Invariant: while tag_orig[i] is not null, pool[i] holds the Keccak state after the first 136 * tag_sb[i] bytes of the
-// witness node at tag_orig[i] (136..532 bytes; rows 0..24, the delegation's scratch lanes after them are meaningless),
-// those bytes verified against their hash; tag_sb[i] is 1..3 (take_resumable_blocks() masks it with 3 all the same).
-// A pool-row writer clears the tag first and sets it only once the node hashed to the hash it was looked up by; a resume
-// clears it as it permutes the row in place. Witness bytes never change, and a tag names the node by its bytes' address,
-// not its grid row, so a tag never goes stale.
-//
-// The pool holds the states saved while check_root's walks verify nodes, in the row of the grid line a node is unfolded
-// to. USE_HASH_KEY's node-store walks run during execution, before any grid exists: they save in DirectState's kAddrRow
-// table (a row per node address, living as long as the node store). Both keep the invariant; a fold that finds a node
-// in neither hashes it in full.
+// Keccak states of a trie branch's leading 136-byte blocks, resumed when it is rehashed after an update.
+// Invariant: tag_orig[i] != null => pool[i] holds the state after 136 * tag_sb[i] bytes of the hash-verified node at tag_orig[i].
 namespace zilkworm::kprefix {
 
 inline constexpr size_t kRows = 128;
