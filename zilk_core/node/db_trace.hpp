@@ -115,6 +115,10 @@ uint64_t bytes_written() noexcept;
 //! Every record call, framed or not; `events_framed()` is what the file holds.
 uint64_t events_recorded() noexcept;
 
+//! Blocks opened since start, and this thread's stream id in the frames (test hooks).
+uint64_t blocks_begun() noexcept;
+uint32_t thread_tid() noexcept;
+
 //! Per-thread buffers the registry holds now (a test hook: threads that ended are freed at the next drain).
 size_t registered_buffers() noexcept;
 
@@ -138,8 +142,7 @@ bool raw_swap(bool v) noexcept;
 bool derived_swap(bool v) noexcept;
 }  // namespace detail
 
-//! Opens the frame for `number` (gas_used = the VALID line's `gas`); call it only once the previous block's commit has landed.
-//! `t0_ns` is `now_ns()` taken at execute()'s entry, 0 = now. A frame still open for the same number is replaced.
+//! Opens the frame (gas_used = the VALID line's `gas`) once the previous commit landed; `t0_ns` = `now_ns()` at entry, 0 = now.
 inline void begin_block(uint64_t number, const evmc::bytes32& hash, uint64_t gas_used, uint64_t t0_ns = 0) {
     if (enabled()) detail::begin_block(number, hash, gas_used, t0_ns);
 }

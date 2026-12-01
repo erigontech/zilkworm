@@ -224,7 +224,8 @@ struct Buffer {
     std::vector<uint8_t> arena;
     uint32_t tid{0};
     uint64_t seq{0};
-    uint64_t flt_prev{0};    // owner thread only: its majflt at the last event's end (0 = none this block)
+    uint64_t flt_prev{0};    // owner thread only: its majflt at the last event's end
+    bool flt_have{false};    // flt_prev is set this block
     // Faults added by the owner without the mutex, taken by the drain: atomic, each fault counted once.
     std::atomic<uint64_t> flt_delta{0};
     std::unordered_set<std::string> seen;  // level `light`: each (thread, key) once per drain; under m
@@ -368,7 +369,7 @@ void rotate(Buffer& b) {
     const uint64_t s = g_seq.load(std::memory_order_relaxed);
     if (b.seq == s) return;
     b.seq = s;
-    b.flt_prev = 0;
+    b.flt_have = false;
 }
 
 //! Adds the faults since the thread's last sample to its buffer; flags a read that took two or more.
@@ -377,9 +378,10 @@ void note_faults(uint64_t flt0, uint8_t& flags) {
     if (f1 - flt0 >= 2) flags |= kFlagMultiFault;
     Buffer& b = *this_buffer();
     rotate(b);
-    const uint64_t base = b.flt_prev != 0 ? b.flt_prev : flt0;
+    const uint64_t base = b.flt_have ? b.flt_prev : flt0;
     if (f1 > base) b.flt_delta.fetch_add(f1 - base, std::memory_order_relaxed);
     b.flt_prev = f1;
+    b.flt_have = true;
 }
 
 void append(uint64_t at_ns, uint8_t cls, const void* k0, size_t n0, const void* k1, size_t n1, uint8_t flags,
@@ -806,6 +808,10 @@ bool level_full() noexcept { return g_full; }
 bool faults_on() noexcept { return g_faults; }
 
 uint64_t bytes_written() noexcept { return g_file_bytes.load(std::memory_order_relaxed); }
+uint64_t blocks_begun() noexcept { return g_seq.load(std::memory_order_relaxed); }
+
+uint32_t thread_tid() noexcept { return this_buffer()->tid; }
+
 uint64_t events_recorded() noexcept {
     std::lock_guard<std::mutex> g{g_mu};
     return recorded_locked();

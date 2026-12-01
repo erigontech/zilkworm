@@ -126,8 +126,11 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
 
     // A second thread: the frame's streams are per thread, and its role is the thread's.
     const evmc::address a3 = addr_of(0x66);
+    const uint32_t main_tid = thread_tid();
+    uint32_t worker_tid = 0;
     std::thread worker{[&] {
         const RoleScope rs{kRoleSpecWorker};
+        worker_tid = thread_tid();
         CHECK(role() == kRoleSpecWorker);
         record(kClsAccount, a3.bytes, 20, nullptr, 0, kFlagFound, 4242, 30);
     }};
@@ -178,8 +181,7 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     flush_block();
     stop();
 
-    // 11 records on this thread + 1 on the worker = 12 events, one per record.
-    CHECK(events_recorded() >= 12);  // stray threads of earlier tests may add to it
+    CHECK(events_recorded() >= 12);  // 11 here + 1 on the worker, plus any stray thread's
     CHECK(bytes_written() > 0);
 
     // ---- read it back
@@ -213,21 +215,20 @@ TEST_CASE("db_trace: every .z6t v1 record type round-trips through the writer", 
     CHECK(bytes_eq(b.owners[0], std::vector<uint8_t>{owner.bytes, owner.bytes + 32}));
 
     // Streams: the recording thread and the worker, each with its own events.
-    REQUIRE(b.streams.size() >= 2);
-    size_t total = 0;
-    for (const auto& st : b.streams) total += st.events.size();
-    CHECK(total >= 12);  // 11 here + 1 on the worker
-
+    REQUIRE(main_tid != worker_tid);
     std::vector<ReadEvent> all;
-    uint32_t spec_worker_events = 0;
+    size_t main_events = 0, worker_events = 0;
     for (const auto& st : b.streams) {
         CHECK(st.majflt_delta <= 1000000);  // sampled, not garbage
+        if (st.tid != main_tid && st.tid != worker_tid) continue;  // a stray thread of an earlier test
+        (st.tid == main_tid ? main_events : worker_events) += st.events.size();
         for (const auto& e : st.events) {
             all.push_back(e);
-            if (e.role == kRoleSpecWorker) ++spec_worker_events;
+            CHECK((e.role == kRoleSpecWorker) == (st.tid == worker_tid));
         }
     }
-    CHECK(spec_worker_events >= 1);
+    CHECK(main_events == 11);  // exact: a duplicate or a loss fails
+    CHECK(worker_events == 1);
 
     auto first_cls = [&](uint8_t cls) -> const ReadEvent* {
         for (const auto& e : all)
@@ -685,8 +686,7 @@ TEST_CASE("db_trace: the header json carries the build, page sizes, role names a
     CHECK(nlohmann::json::parse("\"" + esc + "\"").get<std::string>() == "a\"b\\c\n");
 }
 
-//! Frames follow their blocks when the commit is asynchronous (the node's default): block N's commit runs while N+1
-//! arrives, and N+1's frame must not take N's write set or flush N's frame early.
+//! Frames follow their blocks when the commit is asynchronous (the node's default): N's commit must not leak into N+1's frame.
 TEST_CASE("db_trace: async commits give each block its own frame, number and write set", "[dbtrace][node][engine]") {
     using namespace zilkworm::host::fork_test;
     std::vector<BlockSpec> specs;
@@ -700,18 +700,23 @@ TEST_CASE("db_trace: async commits give each block its own frame, number and wri
     Scratch s;
     REQUIRE(start(s.dir.string(), "{\"test\":\"async frames\"}", /*full=*/true, /*faults=*/false, 1, 3, 0));
     const StopGuard stop_guard{};
-    // Block 0's commit is held up on the database's write lock while block 1 arrives: the case a fast commit
-    // only hits by luck.
-    std::atomic<bool> held{false};
-    std::thread holder{[&] {
-        auto w = node.db->begin_write();
-        held.store(true);
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        if (w) w->abort();
+    // This thread holds the write lock, so block 0's commit waits on it while block 1 arrives. The lock is released as
+    // soon as block 1's frame has opened (the old order, in which the frame opens before the join), or after 2 s
+    // (the new order, in which block 1 waits for the commit).
+    auto hold = node.db->begin_write();
+    REQUIRE(hold.has_value());
+    std::vector<json> answers(3);
+    std::thread feeder{[&] {
+        for (size_t i = 0; i < 3; ++i) answers[i] = node.call(new_payload_request(blocks[i]));
     }};
-    while (!held.load()) std::this_thread::yield();
-    feed(node, blocks);  // back to back: no settle between them
-    holder.join();
+    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (blocks_begun() < 2 && std::chrono::steady_clock::now() < give_up) std::this_thread::yield();
+    hold->abort();
+    feeder.join();
+    for (const auto& a : answers) {
+        REQUIRE(a.contains("result"));
+        CHECK(a["result"]["status"] == "VALID");
+    }
     node.settle();
     stop();
 
