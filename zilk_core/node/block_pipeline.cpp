@@ -676,16 +676,23 @@ void BlockPipeline::front_run_(FrontPass::State& st) {
     st.flag(st.done);
 }
 
+BlockPlan BlockPipeline::plan_block(const Config& cfg, bool catchup, bool batch_active) noexcept {
+    BlockPlan p;
+    if (cfg.catchup_commit_batch == 0) {
+        if (batch_active) p.commit = BlockPlan::Commit::overlay_only;
+    } else if (catchup && cfg.catchup_commit_batch >= 2 && batch_active) {
+        p.commit = BlockPlan::Commit::batch;
+    }
+    p.defer_witness = cfg.witness_defer && cfg.emit_witness && p.commit != BlockPlan::Commit::batch;
+    p.root_writes_only = cfg.root_writes_only && p.defer_witness;
+    return p;
+}
+
 BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, bool catchup,
                                               const std::vector<uint8_t>* pool_stamped) {
     Outcome out{};
     if (reaper_) out.us.reap = reaper_->last_us();
-    // Whether this block joins the batched catch-up's overlay instead of the
-    // per-block commit: a catch-up block does when --catchup-commit-batch says
-    // so, and every block does in no-commit mode (--catchup-commit-batch 0).
-    const bool batch_this = batch_for(catchup);
-    // No-commit mode keeps the per-block late path: the overlay only grows, and the next block joins commit_ first.
-    const bool late_path_ok = !batch_this || batch_.never_commit();
+    const BlockPlan plan = plan_block(cfg_, catchup, batch_.active());
 #ifdef __linux__
     // Whichever thread runs the block is pinned for the call, and has its own
     // mask back after it. The pin used to stay for the thread's life, on the
@@ -743,24 +750,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     clock::time_point t_leave{};
     bool faults_closed = false;
     const auto t_sync = clock::now();
-    if (batch_this) {
-        // The overlay stands in for unlanded commits: head and caches follow the last block already.
-        // Join commit_ (the previous block's per-block commit, or its no-commit late work) as sync() does,
-        // failure included: the head goes back to the database's and this block answers the error.
-        if (commit_.joinable()) commit_.join();
+    if (plan.on_overlay()) {
+        if (commit_.joinable()) commit_.join();  // as sync(): the previous block's commit or no-commit late work
         if (auto e = batch_.take_error()) {
             out.status = Outcome::Status::kInternalError;
             out.internal = *e;
             return out;
         }
         if (commit_err_) {
-            // The per-block commit failed: the head goes back to the database
-            // and the batch goes with it. Any pending blocks in it were
-            // executed on the head the failed block had claimed; a batch block
-            // that follows a per-block one always arrives here with the batch
-            // already drained (the per-block branch's sync() flushed it), so
-            // this is a plain drop -- but it is halting and drain-safe either
-            // way (catchup_batch.hpp abandon_uncommitted).
             batch_.abandon_uncommitted();
             const Error e = *commit_err_;
             commit_err_.reset();
@@ -768,20 +765,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.internal = e;
             return out;
         }
-        // The overlay's memory bound: land what is pending before this
-        // block's snapshot opens, so the bound is a bound (catchup_batch.hpp
-        // over_mem_bound). In no-commit mode nothing can land -- the bound is
-        // then where the catch-up stops, loudly, instead of the process
-        // growing until the OOM killer ends it.
+        // Land what is pending before this block's snapshot opens; no-commit cannot land, so it stops loudly here.
         if (cfg_.catchup_commit_mem_auto) {
-            // Auto mode: the bound is the machine's live memory, re-derived
-            // here (rate-limited inside MemoryBudget -- a /proc pass every
-            // couple of seconds, nothing between). Tight, the budget
-            // collapses to the floor and the batch lands early, sparing the
-            // page cache this block reads through; flush with memory to
-            // spare, it stays deep. The bound is a live number, so the line
-            // below carries it beside the overlay's own accounting.
-            batch_.set_max_bytes(mem_budget_.bytes());
+            batch_.set_max_bytes(mem_budget_.bytes());  // auto: the live-memory bound, re-derived per block
             if (block.header.number % kAutoMemLogEvery == 0) {
                 const MemSample s = mem_budget_.sample();
                 sys_println("cl-catchup-commit: auto block " + std::to_string(block.header.number) +
@@ -793,7 +779,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             }
         }
         if (batch_.over_mem_bound()) {
-            if (batch_.never_commit()) {
+            if (plan.commit == BlockPlan::Commit::overlay_only) {
                 sys_println(std::string{"{\"catchup_commit_refused\":{\"block\":"} +
                             std::to_string(block.header.number) +
                             ",\"bytes\":" + std::to_string(batch_.pending_bytes()) +
@@ -803,14 +789,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.internal = Error::kOverlayFull;
                 return out;
             }
-            // The bound as backpressure (catchup_batch.hpp flush_to_bound):
-            // wait only until the overlay is under the bound, not for the
-            // whole backlog -- a full drain here was minutes of chunk commits
-            // on the engine thread with EngineApi::mu_ held, queueing every
-            // newPayload, forkchoice and SIGTERM behind it. The flush thread
-            // notifies per landed chunk; whatever is still pending keeps
-            // draining beside the next block. The failure abandons exactly
-            // as sync()'s would.
+            // Backpressure: wait only until under the bound, never for the whole backlog (EngineApi::mu_ is held).
             if (auto r = batch_.flush_to_bound(); !r) {
                 batch_.abandon_uncommitted();
                 refresh_head();
@@ -819,15 +798,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 return out;
             }
         }
-        // The block cap as a cap (catchup_batch.hpp over_block_cap) -- the
-        // AUTO shape's promise: the catch-up may not run more than max_blocks
-        // ahead of the database, and the append trigger alone let the flush's
-        // lag carry pending past it. Proportionate like the bound: wait until
-        // the unlanded count is under the cap (a chunk's commit is what drops
-        // it), then go on. An explicit N never waits here -- the wait would
-        // hold the engine at every (N+1)th block start for the previous
-        // chunk's commit and end the exec/commit overlap the flag promises;
-        // there the byte bound above is the bound, as it always was.
+        // The auto shape's block cap; an explicit N never waits here (over_block_cap).
         if (batch_.over_block_cap()) {
             if (auto r = batch_.flush_to_cap(); !r) {
                 batch_.abandon_uncommitted();
@@ -852,7 +823,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // nothing: the flag-off line's refresh_head slot was ~0 and its commit_wait
     // had absorbed it.)
     const auto t_refresh = clock::now();
-    if (!batch_this) refresh_head();
+    if (!plan.on_overlay()) refresh_head();
     // Between blocks is where the overlay's landed rows may be reclaimed
     // (catchup_batch.hpp reclaim()): no block is executing, so no reader holds
     // a snapshot older than a commit whose rows the maps still carry. After a
@@ -970,7 +941,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // success path (held.defer(), at the end) it is handed to the reaper and freed after VALID has been
         // answered; on every other exit it is destroyed right there, as the locals were. The names below are
         // references into it.
-        HeldBlock held{db_, reaper_.get(), out.us.reap_inline, batch_this};
+        HeldBlock held{db_, reaper_.get(), out.us.reap_inline, plan.on_overlay()};
         // A read snapshot, not a write transaction: nothing is written until
         // the block has been executed and its root verified, and by then the
         // write set is self-contained and can be committed by another thread.
@@ -1172,7 +1143,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                            shared_nodes_.enabled() ? &shared_nodes_ : nullptr, skip_prewarm_,
                                            held->spec_jobs, held->spec_chains, held->node_cache, held->reuse_table,
                                            held->warm_queue, held->respec, held->anc_set,
-                                           batch_this ? db_.overlay() : nullptr);
+                                           plan.on_overlay() ? db_.overlay() : nullptr);
         auto& spec_jobs = held->spec_jobs;  // the workers' read set, consumed by the prefetch below
         // Nodes the warming threads read go straight into the per-block
         // cache (sharded; no merge).
@@ -1460,7 +1431,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             if (sp.warm_queue) sp.warm_queue->wake();  // threads waiting for paths stop too
             sp.join_launcher();
             w->abort();  // one read transaction per thread; the re-run opens its own
-            if (!batch_this) {
+            if (!plan.on_overlay()) {
                 // In the batch the headers above the database's head exist
                 // only in the ancestor window: clearing it would send the
                 // re-run to read them from a database that does not have
@@ -1599,8 +1570,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // and the body RLP, which the root does not need either. Nothing between here
         // and the fold can change any of the three conditions: the recorder's node
         // notes are what over_budget reads, and with the flag on the fold makes none.
-        const bool root_writes_only = cfg_.root_writes_only && cfg_.witness_defer && cfg_.emit_witness &&
-                                      !recorder_.over_budget() && late_path_ok;
+        const bool root_writes_only = plan.root_writes_only && !recorder_.over_budget();
         if (cfg_.record_bal) {
             bal_job.emplace();
             auto work = [this, job = &*bal_job] {
@@ -1763,7 +1733,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                     const dbtrace::RoleScope prefetch_role{dbtrace::kRolePrefetch};
                     // The prefetch reads this block's state: on the overlay when
                     // the block is a batch block, mdbx's alone otherwise.
-                    auto rt = batch_this ? db_.begin_read_overlay() : db_.begin_read();
+                    auto rt = plan.on_overlay() ? db_.begin_read_overlay() : db_.begin_read();
                     if (!rt) return;
                     size_t mine = 0;
                     uint32_t mine_skipped = 0;
@@ -1859,7 +1829,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         const bool acct_fold_on = cfg_.parallel_account_fold;
         if (fold_threads > 0) {
             folds_cfg = make_parallel_folds(*pool_threads_, db_, node_cache, recorder_, fold_threads,
-                                            fold_cache_hits, fold_cache_misses, batch_this,
+                                            fold_cache_hits, fold_cache_misses, plan.on_overlay(),
                                             cfg_.log_detail ? &k_fold : nullptr,
                                             cfg_.log_detail ? &sp.hist : nullptr);
             folds_cfg.account_fold = acct_fold_on;
@@ -2196,9 +2166,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // --witness-defer: the commit thread assembles it after the reply, from the block's RLP made here. With
         // --root-writes-only the same thread runs the after-reply check first and collects the write set, so it takes
         // the block itself and encodes both RLPs there; none of that is on the reply's path.
-        const bool defer_witness = root_writes_only ||
-                                   (cfg_.witness_defer && cfg_.emit_witness && !recorder_.over_budget() &&
-                                    late_path_ok);
+        const bool defer_witness = root_writes_only || (plan.defer_witness && !recorder_.over_budget());
         Bytes deferred_block_rlp;
         if (defer_witness) {
             if (!root_writes_only) silkworm::rlp::encode(deferred_block_rlp, block);
@@ -2385,7 +2353,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // the flat state got wrong, caught late -- the trade the flag accepts). The write set, its undo journal and
         // the body RLP need no part of the root and are collected here too. `h` is the block's BlockHeld: the fold
         // reads its state, its node cache and the write set's sink; the caller keeps it alive until this returns.
-        auto late_work = [this, on_overlay = batch_this](BlockHeld& h, Block& blk, evmc_revision rev2,
+        auto late_work = [this, plan](BlockHeld& h, Block& blk, evmc_revision rev2,
                                                          Bytes bal_row) -> BlockWriteSet {
             // Runs on whichever thread commits the block.
             const dbtrace::RoleScope late_role{dbtrace::kRoleLateWork};
@@ -2399,7 +2367,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 // through a transaction of its own, which sees the same state -- this block's commit starts below, and
                 // no other block can land meanwhile (the next execute() syncs this thread first). The node cache is
                 // the block's, shared read-only from here on.
-                auto fb = PoolFoldBackend::open(db_, h.node_cache, late_hits, late_misses, on_overlay);
+                auto fb = PoolFoldBackend::open(db_, h.node_cache, late_hits, late_misses, plan.on_overlay());
                 if (fb) {
                     const auto ns0 = state2.node_source_stats();
                     state2.note_nodes(true);
@@ -2471,7 +2439,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             return ws2;
         };
 
-        if (batch_this && !defer_witness) {
+        if (plan.on_overlay() && !defer_witness) {
             // The batch owns the commit (catchup_batch.hpp). The caches follow
             // the block now instead of after its commit -- they would only
             // follow it later, to the same values -- and the write set joins
@@ -2512,7 +2480,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                     // write set's sink: the commit thread owns what the block held until it
                     // is done with them, and hands it to the reaper -- or frees it -- then.
                     // The reply has long gone by then, so nothing waits for the freeing.
-                    commit_ = std::thread([this, no_commit = batch_this, heldb = held.hand_off(), blk = std::move(block), rev, number,
+                    commit_ = std::thread([this, plan, heldb = held.hand_off(), blk = std::move(block), rev, number,
                                            bal_row = std::move(deferred_bal_row), staged_w = staged, due_w = dump_due,
                                            anc = anc_set, late_work]() mutable {
                         leave_engine_cpu(cfg_.engine_cpu);  // not the engine's pin
@@ -2533,7 +2501,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                         silkworm::rlp::encode(block_rlp, blk);
                         build_deferred_witness(ws2, number, block_rlp, anc->headers, staged_w, due_w);
                         lower_io_priority();
-                        const auto r = commit_or_append(ws2, number, no_commit);
+                        const auto r = commit_or_append(ws2, number, plan.commit);
                         const auto settled = settle_witness(number, staged_w, due_w, r.has_value());
                         if (r) {
                             publish_witness_settle(settled);  // the write the next block's sync() waits for
@@ -2551,7 +2519,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                         }
                     });
                 } else {
-                    commit_ = std::thread([this, no_commit = batch_this, ws = std::move(ws), number, staged_w = staged, due_w = dump_due, defer_witness,
+                    commit_ = std::thread([this, plan, ws = std::move(ws), number, staged_w = staged, due_w = dump_due, defer_witness,
                                            block_rlp = std::move(deferred_block_rlp), anc = anc_set]() mutable {
                         leave_engine_cpu(cfg_.engine_cpu);  // not the engine's pin
                         if (defer_witness) {
@@ -2562,7 +2530,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                             clear_root_writes_only();
                         }
                         lower_io_priority();
-                        const auto r = commit_or_append(ws, number, no_commit);
+                        const auto r = commit_or_append(ws, number, plan.commit);
                         const auto settled = settle_witness(number, staged_w, due_w, r.has_value());
                         if (r) {
                             publish_witness_settle(settled);  // the write the next block's sync() waits for
@@ -2579,7 +2547,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 // head_ (moved on above) must say so. The CL sends it again. A hand-off
                 // that never started a thread freed what it held with the lambda's
                 // captures, so there is nothing to give back.
-                if (batch_this) batch_.abandon_uncommitted();  // no-commit: head and overlay go back to the database's
+                if (plan.on_overlay()) batch_.abandon_uncommitted();  // no-commit: head and overlay go back to the database's
                 refresh_head();
                 out.status = Outcome::Status::kInternalError;
                 out.internal = Error::kDbIo;
@@ -2594,7 +2562,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                     try {
                         ws = late_work(*held.operator->(), block, rev, std::move(deferred_bal_row));
                     } catch (...) {
-                        if (batch_this) batch_.abandon_uncommitted();
+                        if (plan.on_overlay()) batch_.abandon_uncommitted();
                         refresh_head();
                         out.status = Outcome::Status::kInternalError;
                         out.internal = Error::kDbIo;
@@ -2610,11 +2578,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 clear_deferred_witness();
                 clear_root_writes_only();
             }
-            const auto r = commit_or_append(ws, number, batch_this);
+            const auto r = commit_or_append(ws, number, plan.commit);
             staged_guard.armed = false;
             const auto settled = settle_witness(number, staged_now, dump_now, r.has_value());
             if (!r) {
-                if (batch_this) batch_.abandon_uncommitted();
+                if (plan.on_overlay()) batch_.abandon_uncommitted();
                 refresh_head();
                 out.status = Outcome::Status::kInternalError;
                 out.internal = r.error();

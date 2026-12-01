@@ -7,6 +7,7 @@
 
 #include "block_pipeline.hpp"
 
+#include <cassert>
 #include <chrono>
 #include <filesystem>
 #include <string>
@@ -91,8 +92,9 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
     return {};
 }
 
-Result<void> BlockPipeline::commit_or_append(BlockWriteSet& ws, uint64_t number, bool no_commit) {
-    if (!no_commit) return commit_now(ws, number);
+Result<void> BlockPipeline::commit_or_append(BlockWriteSet& ws, uint64_t number, BlockPlan::Commit kind) {
+    if (kind == BlockPlan::Commit::per_block) return commit_now(ws, number);
+    assert(kind == BlockPlan::Commit::overlay_only && batch_.never_commit());  // a real batch's append moves ws
     try {
         // Before the caches (a pool round reads the overlay); never_commit's append leaves ws intact.
         batch_.append(std::move(ws), /*witness_staged=*/false);

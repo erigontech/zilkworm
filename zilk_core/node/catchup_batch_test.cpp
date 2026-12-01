@@ -1165,6 +1165,50 @@ TEST_CASE("cl-catchup-commit: the CLI's flag resolution (the default matrix)",
     }
 }
 
+TEST_CASE("block plan: commit kind and late path per mode", "[node][catchup][nocommit][plan]") {
+    using C = BlockPlan::Commit;
+    struct Row {
+        uint32_t batch;
+        bool catchup, active, defer, rwo, emit;
+        C commit;
+        bool exp_defer, exp_rwo;
+    };
+    const Row rows[] = {
+        // per-block: the late path follows the flags, catch-up or not, armed or not
+        {1, false, false, true, true, true, C::per_block, true, true},
+        {1, true, false, true, true, true, C::per_block, true, true},
+        {1, true, false, true, false, true, C::per_block, true, false},
+        {1, true, false, false, true, true, C::per_block, false, false},  // rwo needs the deferred witness
+        {1, true, false, true, true, false, C::per_block, false, false},  // no witness to defer
+        // N >= 2: only catch-up blocks batch, and the batch never takes the late path
+        {64, true, true, true, true, true, C::batch, false, false},
+        {2, true, true, true, false, true, C::batch, false, false},
+        {64, false, true, true, true, true, C::per_block, true, true},  // a payload at the head
+        {64, true, false, true, true, true, C::per_block, true, true},  // the flush failed: disarmed
+        // no-commit: every block is overlay_only; defer and rwo follow the flags
+        {0, false, true, true, true, true, C::overlay_only, true, true},
+        {0, true, true, true, true, true, C::overlay_only, true, true},
+        {0, true, true, true, false, true, C::overlay_only, true, false},
+        {0, true, true, false, true, true, C::overlay_only, false, false},
+        {0, true, true, true, true, false, C::overlay_only, false, false},
+        {0, true, false, true, true, true, C::per_block, true, true},  // not armed
+    };
+    for (const auto& r : rows) {
+        BlockPipeline::Config cfg;
+        cfg.catchup_commit_batch = r.batch;
+        cfg.witness_defer = r.defer;
+        cfg.root_writes_only = r.rwo;
+        cfg.emit_witness = r.emit;
+        const auto p = BlockPipeline::plan_block(cfg, r.catchup, r.active);
+        INFO("batch=" << r.batch << " catchup=" << r.catchup << " active=" << r.active << " defer=" << r.defer
+                      << " rwo=" << r.rwo << " emit=" << r.emit);
+        CHECK(p.commit == r.commit);
+        CHECK(p.defer_witness == r.exp_defer);
+        CHECK(p.root_writes_only == r.exp_rwo);
+        CHECK(p.on_overlay() == (r.commit != C::per_block));
+    }
+}
+
 TEST_CASE("cl-catchup-commit batch: the block-cap wait is the auto shape's -- an explicit N keeps executing",
           "[node][catchup][batch][cap]") {
     // over_block_cap is the block-start wait's gate (block_pipeline execute():
