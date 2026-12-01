@@ -4047,7 +4047,8 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
         CHECK(a.us.early_fold_started == 0);
         INFO("fallback " << b.reuse_fallback << " reuse_used " << b.reuse_used << " ready " << b.reuse_ready << " applied "
                          << b.reuse_applied << " txs " << txs.size());
-        CHECK(b.us.early_fold_mode == (txs.empty() ? b.us.early_fold_mode : 1u));  // 2: nothing was speculated
+        // A block of fewer than four transactions is not speculated, and has no captures to plan from (mode 2).
+        if (txs.size() >= 4) CHECK(b.us.early_fold_mode == 1);
         CHECK(b.us.early_fold_mode != 0);
         CHECK(b.us.early_fold_used + b.us.early_fold_redone == b.us.early_fold_started);
         CHECK(b.us.early_fold_late <= b.us.early_fold_redone);
@@ -4095,8 +4096,9 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
         tr.to = addr(900);
         tr.value = 7;
         callers[2].sign(tr);
-        run({}, {call_tx(3, 0, 6), std::move(tr), call_tx(0, 2, 5)}, {kSetGas, kTransferGas, kSetGas});
-        CHECK(last_on.us.early_fold_started == 2);
+        run({}, {call_tx(3, 0, 6), std::move(tr), call_tx(0, 2, 5), call_tx(1, 1, 6)},
+            {kSetGas, kTransferGas, kSetGas, kSetGas});
+        CHECK(last_on.us.early_fold_started == 3);
     }
 }
 
