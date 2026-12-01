@@ -218,7 +218,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     // --parallel-folds: the storage folds below are collected as the walk meets the
     // accounts and run together after it, on other threads (parallel_folds.hpp). Null:
     // they run here, one after another, exactly as written below.
-    const auto deferred = DeferredFolds::make(direct_state, node_sink_, parallel_, writes_only_);
+    const auto deferred = DeferredFolds::make(direct_state, node_sink_, parallel_, writes_only());
     bool folds_failed = false;
     const auto finish_folds = [&] {
         if (!deferred) return;
@@ -310,7 +310,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
                     // does not hold, or one created and destructed again: its walk notes the nodes that show
                     // the key absent into the witness. --root-writes-only leaves the walk to the second check,
                     // as it leaves every read.
-                    if (writes_only_) {
+                    if (writes_only()) {
                         ++it_created_hashes;
                         continue;
                     }
@@ -339,20 +339,20 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         // after the reply; here it takes no update and no fold. Deleted accounts and
         // absent ones are dealt with above; created-and-destructed ones below.
 #ifdef HOST_EXEC
-        if (writes_only_ && !pa->modified && !has_existing && direct_state.is_db_resident(addr)) {
+        if (writes_only() && !pa->modified && !has_existing && direct_state.is_db_resident(addr)) {
             ++it_created_hashes;
             continue;
         }
-        if (writes_only_ && has_existing && !pa->modified) {
+        if (writes_only() && has_existing && !pa->modified) {
             ++it_existing_hashes;
             continue;
         }
 #endif
-        // The block's written slots of this account, if it wrote any (writes_only_):
+        // The block's written slots of this account, if it wrote any (writes-only):
         // what keeps read-only slot proofs out of the storage fold below.
         const silkworm::FlatHashSet<evmc::bytes32>* journaled = nullptr;
 #ifdef HOST_EXEC
-        if (writes_only_) {
+        if (writes_only()) {
             const auto& js = direct_state.changed_storage_journal();
             if (const auto jit = js.find(addr); jit != js.end()) journaled = &jit->second;
         }
@@ -381,7 +381,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         // The host's reads of slots the store does not hold (read as zero and left so) under a non-empty root:
         // its claims that the keys are absent, which the guest makes for them as well (a witness slot of value
         // zero, or a read the witness does not carry) and walks, so the walk below notes the nodes that show it.
-        const bool host_claims = host_absence_claims(direct_state, addr, *pa, created_slots, journaled, writes_only_);
+        const bool host_claims = host_absence_claims(direct_state, addr, *pa, created_slots, journaled, writes_only());
 #else
         constexpr bool host_claims = false;
 #endif
@@ -396,7 +396,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         // AbsentRead, which the copy does not make) folds here; the host's (host_claims) the copy
         // makes too.
         const bool fold_deferred = deferred && (has_pre_slots || has_created || host_claims) && !has_absent_reads &&
-                                   (!writes_only_ || journaled != nullptr);
+                                   (!writes_only() || journaled != nullptr);
         if (fold_deferred) {
             deferred->add(addr, pa, has_existing, acc_modified, acc_updates.size());
             storage_root = bytes32{};
@@ -787,10 +787,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
 #ifdef HOST_EXEC
     const auto t_absent1 = std::chrono::steady_clock::now();
 #endif
-#ifdef HOST_EXEC
-    // writes_only_: the later check reads pre-block leaves. last_check_: nothing reads them again.
-    if (!writes_only_ && !last_check_)
-#endif
+    if (stamp_ == Stamp::stamp)
     for (const auto& addr : direct_state.changed_addresses_journal()) {
         if (direct_state.is_deleted(addr) || (clear_empty && direct_state.is_empty_account(addr))) continue;
         Account* pa = direct_state.read_account(addr);

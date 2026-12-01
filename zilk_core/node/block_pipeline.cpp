@@ -55,6 +55,7 @@
 namespace zilkworm::host {
 
 using ::silkworm::cmd::state_transition::RootChecker;
+using ::silkworm::cmd::state_transition::Stamp;
 
 namespace {
 
@@ -1857,15 +1858,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // collect_write_set reads the change journal and must run after the
         // check, which is what computes the storage roots (§8.3).
         rc.retain_journal(true);
-        rc.set_last_check(!root_writes_only);  // the state dies after its last check
-        if (root_writes_only) {
-            // The fold's node reads do not feed the witness: they are made again,
-            // with the proofs, after the reply. The workers' own note switch is
-            // folds_cfg.notes above. A writes-only check leaves the cached leaf RLPs
-            // pre-block, which the after-reply check's updates read.
-            rc.set_writes_only(true);
-            state.note_nodes(false);
-        }
+        rc.set_stamp(root_writes_only ? Stamp::none_reread : Stamp::none_last);
+        if (root_writes_only) state.note_nodes(false);  // the reads are made again after the reply; the workers' switch is folds_cfg.notes
         const auto ns_fold0 = state.node_source_stats();
         const auto t_check_in = clock::now();
         const auto res = rc.check(block.header, rev);
@@ -2345,8 +2339,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                     state2.attach_host(*fb, recorder_);
                     rc2.set_node_sink(nullptr);       // the write set's rows are the pre-reply fold's
                     rc2.set_parallel_folds(nullptr);  // serial: nothing on this thread waits for a worker
-                    rc2.set_writes_only(false);
-                    rc2.set_last_check(true);
+                    rc2.set_stamp(Stamp::none_last);
                     const auto res2 = rc2.check(blk.header, rev2);
                     state2.note_nodes(false);  // nothing reads through the state after this; keep the switch as it was
                     state2.attach_host(*h.backend, recorder_);  // the fresh backend's transaction ends with it below
