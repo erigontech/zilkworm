@@ -493,20 +493,10 @@ class HostDb {
     //! at comes back so it can.
     Result<uint64_t> unwind_to(Txn&, uint64_t target, std::vector<UndoRecord>* records = nullptr);
 
-    //! Does the trie on disk agree with the head the meta names?
-    //!
-    //! A node row is keyed by position, so "the root the meta claims" and "the
-    //! node sitting at the root position" are two separate facts. They came
-    //! apart once for real: a reorg unwound over undo records written before
-    //! node journaling existed, which moved the meta back a block and left every
-    //! trie row on the newer branch. Nothing noticed. The hash-keyed table
-    //! answered the reads the path store got wrong, so the database limped on
-    //! for 284,032 stale positions before failing on a node neither store had --
-    //! by which point the cause was a day and a reorg away.
-    //!
-    //! An ABSENT root row is not an error here: a trie whose root RLP is under
-    //! 32 bytes is inlined rather than stored, so tiny tries legitimately have
-    //! nothing at the root position. Only a row that disagrees is a fault.
+    //! Does the trie on disk agree with the head the meta names? Rows are keyed by position, so the meta's root and the node
+    //! at the root position are separate facts (a reorg unwound over undo records without node journaling moved the meta
+    //! back and left the newer branch's rows). An ABSENT root row is fine: a root RLP under 32 bytes is inlined, not
+    //! stored. Only a row that disagrees is a fault.
     Result<void> verify_head_root(const Txn&) const;
 
     //! The undo record for a block, if it is still inside the retention window.

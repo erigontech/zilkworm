@@ -609,20 +609,11 @@ void Transaction::set_sender(const evmc::address& sender) {
 
 #ifdef HOST_EXEC
 void Transaction::recover_senders(Transaction* const* txs, size_t n) {
-    // The signing RLPs of the transactions that still need a sender are hashed
-    // in 4-way batches (ethash::keccak256_x4; four scalar hashes where the CPU
-    // has no AVX2). Only transactions whose sender is unset are taken: the
-    // pool may have stamped some already, and re-recovering a cached sender
-    // would redo a signature for the same value. A batch forms only from four
-    // unrecovered transactions whose signing RLPs came out the same length --
-    // the same keccak block count; in a mixed batch the short lanes finish
-    // their own input early yet ride the shared permutations until the
-    // longest lane is done, and that measured 1.7-2x slower than scalar, so
-    // unequal lanes hash separately (their RLPs are already encoded for the
-    // check). The
-    // recoveries are the scalar calls sender() makes, one per transaction;
-    // same results, and each tx keeps its cached sender_ / sender_recovered_
-    // state.
+    // Signing RLPs of the unrecovered transactions (a pool-stamped sender is not redone) are hashed in 4-way batches
+    // (ethash::keccak256_x4; scalar where the CPU has no AVX2). A batch needs four unrecovered txs whose signing RLPs have
+    // the same length (same keccak block count): unequal lanes ride the longest lane's permutations and measured 1.7-2x
+    // slower than scalar, so they hash separately. The recoveries are sender()'s scalar calls, one per tx, with the same
+    // results and the same cached sender_ / sender_recovered_ state.
     size_t i = 0;
     while (i < n) {
         // The stamped transactions are skipped where they sit, and the
