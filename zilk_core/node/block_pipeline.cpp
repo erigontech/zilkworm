@@ -1301,6 +1301,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         }
         const auto err = chain.insert_block(block, /*check_state_root=*/false);
         chain.set_applied_observer(nullptr);
+        if (early) early->finish_loop();
         if (early && cfg_.test_hooks != nullptr && cfg_.test_hooks->early_fold_settle) early->settle();
         // The serial pass is over: what the re-speculation has not run is of no use, and its threads must be gone before
         // anything they read (the table, the block, which a re-run moves) is touched again.
@@ -1706,15 +1707,21 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 // each changed one and a slot for each of its changed slots.
                 const auto& changed = state.changed_storage_journal();
                 const auto& changed_addrs = state.changed_addresses_journal();
+                // An account whose early fold has read its slots' paths needs no warming of them.
                 size_t n = 0;
                 for (const auto& addr : changed_addrs) {
                     n += 1;
-                    if (const auto js = changed.find(addr); js != changed.end()) n += js->second.size();
+                    if (const auto js = changed.find(addr); js != changed.end() && !(early && early->covers(addr)))
+                        n += js->second.size();
                 }
                 raw.reserve(n);
                 for (const auto& addr : changed_addrs) {
                     raw.push_back(RawJob{addr, false, {}});
                     if (const auto js = changed.find(addr); js != changed.end()) {
+                        if (early && early->covers(addr)) {
+                            out.us.early_fold_pf_skip += static_cast<uint32_t>(js->second.size());
+                            continue;
+                        }
                         for (const auto& slot : js->second) {
                             raw.push_back(RawJob{addr, true, slot});
                         }
@@ -1911,6 +1918,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.early_fold_late = em.late;
             u.early_fold_writers = em.writers;
             u.early_fold_unknown = em.unknown;
+            u.early_fold_unknown_begin = em.unknown_begin;
             u.early_fold_hook_us = em.hook_us;
             u.early_fold_snap_us = em.snap_us;
             u.early_fold_work_us = em.work_us;

@@ -39,6 +39,7 @@ struct EarlyFoldMeters {
     uint32_t late{0};     //!< ...of which a later diff wrote, deleted or re-coded the account after its copy
     uint32_t writers{0};  //!< accounts the block's diffs wrote storage of
     uint32_t unknown{0};  //!< transactions that had no published capture when the serial pass ended
+    uint32_t unknown_begin{0};  //!< ...when it began
     uint32_t hook_us{0};  //!< the engine thread's time in the observer (copies included)
     uint32_t snap_us{0};  //!< ...of which copying the slots and queueing
     uint32_t work_us{0};  //!< the used folds' own wall time, which the check did not spend
@@ -72,7 +73,7 @@ class EarlyFoldSet {
     void wait_done(Task& t) noexcept;
     //! The threads leave once the queue is empty, or at once if abandoned.
     void close(bool abandon) noexcept;
-    //! After close(true): waits until no thread is in a fold.
+    //! After close(true): waits until no thread is in a fold or holds a read snapshot.
     void drain() noexcept;
     //! A fold thread's loop: returns after close().
     void work() noexcept;
@@ -87,9 +88,8 @@ class EarlyFoldSet {
     std::deque<Task*> queue_;
     std::vector<std::unique_ptr<Task>> tasks_;
     bool closed_{false}, abandoned_{false};
-    unsigned sleeping_{0};              //!< threads in cv_.wait; under mu_
     unsigned running_{0};               //!< tasks popped and not done; under mu_
-    std::atomic<bool> queued_{false};  //!< something to look at: a task or the close; what an idle thread polls
+    unsigned sessions_{0};              //!< threads holding a read snapshot; under mu_
 };
 
 //! The fold threads, kept across blocks; one block's set runs on them at a time.
@@ -124,8 +124,12 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
 
     //! Starts the threads and reads the captures published so far.
     void begin();
+    //! The serial pass is over: no fold starts, the threads leave once the queue is empty.
+    void finish_loop() noexcept;
     //! No more folds: the threads leave. Idempotent; the meters are final after it.
     void end() noexcept;
+    //! Whether `addr` has a fold started that no later write voided (the prefetch need not warm its slots).
+    bool covers(const evmc::address& addr) const noexcept;
     //! Tests: waits until every fold started has run (or been taken back).
     void settle() noexcept;
     const EarlyFoldMeters& meters() const noexcept { return meters_; }

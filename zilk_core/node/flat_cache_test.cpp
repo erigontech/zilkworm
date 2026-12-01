@@ -4072,6 +4072,7 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
         CHECK(last_on.us.early_fold_late == 3);
         CHECK(last_on.us.early_fold_used == 0);
         CHECK(last_on.us.early_fold_redone == 3);
+        CHECK(last_on.us.early_fold_pf_skip == 0);  // voided folds: the prefetch warms their slots
     } else {
         // Each starts at its last write; the check takes all three.
         CHECK(last_on.us.early_fold_started == 3);
@@ -4079,6 +4080,7 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
         CHECK(last_on.us.early_fold_used == 3);
         CHECK(last_on.us.early_fold_redone == 0);
         CHECK(last_on.us.early_fold_work_us > 0);
+        CHECK(last_on.us.early_fold_pf_skip == 8);  // the eight slots written: their folds read the paths already
     }
 
     // Tries that hold storage now; a transfer among the calls; an account written once.

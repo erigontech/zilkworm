@@ -75,8 +75,15 @@ void leave_engine_core(int engine_cpu) noexcept {
 void leave_engine_core(int) noexcept {}
 #endif
 
-//! How long an idle fold thread polls for the next fold before it sleeps: a wake-up costs the engine thread a syscall.
-constexpr auto kSpin = std::chrono::microseconds{150};
+//! An idle fold thread looks for a fold this often: a submit then costs the engine thread no wake-up.
+constexpr auto kPoll = std::chrono::microseconds{100};
+
+void leave_engine_core_once(int engine_cpu) noexcept {
+    thread_local int done_for = -2;
+    if (done_for == engine_cpu) return;
+    done_for = engine_cpu;
+    leave_engine_core(engine_cpu);
+}
 
 }  // namespace
 
@@ -92,15 +99,11 @@ EarlyFoldSet::Task* EarlyFoldSet::submit(FoldSlots&& slots) {
     auto t = std::make_unique<Task>();
     t->slots = std::move(slots);
     Task* p = t.get();
-    bool wake = false;
     {
         std::lock_guard lk{mu_};
         tasks_.push_back(std::move(t));
         queue_.push_back(p);
-        queued_.store(true, std::memory_order_relaxed);
-        wake = sleeping_ > 0;
     }
-    if (wake) cv_.notify_one();
     return p;
 }
 
@@ -120,33 +123,24 @@ void EarlyFoldSet::close(bool abandon) noexcept {
         std::lock_guard lk{mu_};
         closed_ = true;
         abandoned_ = abandoned_ || abandon;
-        queued_.store(true, std::memory_order_relaxed);  // wakes the pollers
     }
     cv_.notify_all();
 }
 
 void EarlyFoldSet::drain() noexcept {
     std::unique_lock lk{mu_};
-    done_cv_.wait(lk, [&] { return running_ == 0; });
+    done_cv_.wait(lk, [&] { return running_ == 0 && sessions_ == 0; });
 }
 
 void EarlyFoldSet::work() noexcept {
-    leave_engine_core(engine_cpu_);  // a thread of the pool takes the CPUs of its creator, whose pin is the engine's
+    leave_engine_core_once(engine_cpu_);  // a pool thread has its creator's CPUs, whose pin is the engine's
     std::unique_ptr<EarlyFoldWorker> wk;  // this thread's read snapshot and state, made at its first fold
     bool no_backend = false;
     for (;;) {
-        // Poll first: a submit finds no sleeper and costs the engine thread no wake-up.
-        const auto t_poll = clock::now();
-        for (unsigned i = 0; !queued_.load(std::memory_order_relaxed); ++i) {
-            if ((i & 63) == 63 && clock::now() - t_poll > kSpin) break;
-            std::this_thread::yield();
-        }
         Task* t = nullptr;
         {
             std::unique_lock lk{mu_};
-            ++sleeping_;
-            cv_.wait(lk, [&] { return closed_ || !queue_.empty(); });
-            --sleeping_;
+            cv_.wait_for(lk, kPoll, [&] { return closed_ || !queue_.empty(); });
             if (abandoned_ || queue_.empty()) {
                 if (closed_) break;
                 continue;
@@ -154,7 +148,6 @@ void EarlyFoldSet::work() noexcept {
             t = queue_.front();
             queue_.pop_front();
             ++running_;
-            if (queue_.empty() && !closed_) queued_.store(false, std::memory_order_relaxed);
         }
         uint8_t q = kQueued;
         if (!t->state.compare_exchange_strong(q, kRunning, std::memory_order_acq_rel)) {  // taken back
@@ -166,8 +159,13 @@ void EarlyFoldSet::work() noexcept {
         try {
             if (delay_us_ != 0) std::this_thread::sleep_for(std::chrono::microseconds{delay_us_});
             if (!wk && !no_backend) {
-                if (auto be = open_()) wk = std::make_unique<EarlyFoldWorker>(std::move(be));
-                else no_backend = true;
+                if (auto be = open_()) {
+                    wk = std::make_unique<EarlyFoldWorker>(std::move(be));
+                    std::lock_guard lk{mu_};
+                    ++sessions_;
+                } else {
+                    no_backend = true;
+                }
             }
             if (wk) ok = wk->run(t->slots, sink_, t->result);
         } catch (...) {
@@ -176,6 +174,11 @@ void EarlyFoldSet::work() noexcept {
         t->clean = ok;
         t->state.store(kDone, std::memory_order_release);
         { std::lock_guard lk{mu_}; --running_; }  // a waiter that has checked the state is on done_cv_ before this notify
+        done_cv_.notify_all();
+    }
+    if (wk) {
+        wk.reset();  // the snapshot is closed on this thread, before the block's end() returns
+        { std::lock_guard lk{mu_}; --sessions_; }
         done_cv_.notify_all();
     }
 }
@@ -205,9 +208,21 @@ void EarlyFolds::begin() {
     for (uint32_t i = 0; i < env_.txs; ++i) unscanned_.push_back(i);
     unknown_ = env_.txs == 0 ? -1 : static_cast<int32_t>(env_.txs) - 1;
     rescan(-1);
+    meters_.unknown_begin = static_cast<uint32_t>(unscanned_.size());
     env_.pool.launch(set_);
     began_ = true;
     hook_ns_ += ns_since(t0);
+}
+
+void EarlyFolds::finish_loop() noexcept {
+    if (!began_ || ended_) return;
+    loop_done_ = true;
+    set_->close(/*abandon=*/false);
+}
+
+bool EarlyFolds::covers(const evmc::address& addr) const noexcept {
+    const auto it = accts_.find(addr);
+    return it != accts_.end() && it->second.task != nullptr && !it->second.dirty;
 }
 
 void EarlyFolds::end() noexcept {

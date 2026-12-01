@@ -143,39 +143,21 @@ namespace {
         uint64_t path_checks{0}, path_walk_bad{0}, path_consumed_drift{0};
     };
 
-    //! One account's storage fold: the update set from the slots the block touched, then
-    //! the trie. This is the body of RootChecker::check()'s loop, host variant, for one
-    //! account -- the same statements, reading `state` (the real DirectState, which a
-    //! worker only reads) for the slots and `trie` for the nodes. The two must be kept in
-    //! step: the serial path stays as it was so that it is the reference, and
-    //! chain_replay_test.cpp folds random blocks both ways and compares everything.
-    bytes32 fold_account(const DirectState& state, const Task& t, mpt::GridMPT<true>& storage_trie,
-                         std::vector<mpt::TrieNodeFlat>& storage_spill, FoldOut& out) {
-        const evmc::address& addr = t.addr;
-        const Account* pa = t.pa;
-        const bool acc_modified = t.acc_modified;
-
-        std::span<const zilkworm::Slot> existing_slots;
-        if (t.has_existing && pa->slot_count > 0) {
-            existing_slots = state.slots_for(*pa).first(pa->slot_count);
-        }
-        const auto* created_slots = state.overflow_slots_for(addr);
-
-        bytes32 storage_root = std::bit_cast<bytes32>(pa->storage_root);
+    //! One account's storage fold, from the slots the block touched: the update set, then the trie. The body of
+    //! RootChecker::check()'s loop (host variant) for one account; `rows` are the slots of db_initial and of the
+    //! written values, `existing_slots` the witness's (null `journaled`: no filter on them).
+    bytes32 fold_rows(const evmc::address& addr, bytes32 storage_root, bool acc_modified,
+                      std::span<const zilkworm::Slot> existing_slots,
+                      const ::silkworm::FlatHashSet<evmc::bytes32>* journaled, std::span<const FoldSlots::Row> rows,
+                      mpt::GridMPT<true>& storage_trie, std::vector<mpt::TrieNodeFlat>& storage_spill, FoldOut& out) {
         // Claims of absence (check()): none under an empty root, where every key is absent.
         const bool claims = !mpt::is_zero_quick(storage_root) && storage_root != kEmptyRoot;
-        const auto* db_init = state.db_initial_slots_for(addr);
-        // An upper bound on the updates below (InlineVec writes past `need` unchecked): a destructed or recreated
-        // account's reads are no longer in overflow_slots_.
-        const std::size_t need = existing_slots.size() + (created_slots != nullptr ? created_slots->size() : 0) +
-                                 (db_init != nullptr ? db_init->size() : 0);
-        zilkworm::InlineVec<mpt::TrieNodeFlat, 32> storage_updates(need, storage_spill);
+        // An upper bound on the updates below (InlineVec writes past `need` unchecked).
+        zilkworm::InlineVec<mpt::TrieNodeFlat, 32> storage_updates(existing_slots.size() + rows.size(), storage_spill);
         for (const auto& slot : existing_slots) {
-            // --root-writes-only: an unchanged slot (its pre-value is what the fold
-            // proves) is the second check's work, like a slot the block never wrote.
-            if (t.journaled != nullptr &&
-                (t.journaled->find(*reinterpret_cast<const evmc::bytes32*>(slot.key)) ==
-                     t.journaled->end() ||
+            // --root-writes-only: an unchanged slot is the second check's work, like a slot the block never wrote.
+            if (journaled != nullptr &&
+                (journaled->find(*reinterpret_cast<const evmc::bytes32*>(slot.key)) == journaled->end() ||
                  zilkworm::eq_hash32(slot.initial, slot.current)))
                 continue;
             const auto& key = *reinterpret_cast<const bytes32*>(slot.key);
@@ -188,36 +170,25 @@ namespace {
                     node.buf + 40, zeroless_view(ByteView{slot.current, 32})));
             }
         }
-        if (db_init != nullptr) {
-            // Every slot the block READ, carrying its pre-block value (check() has the
-            // reasoning; unit 05 §5.3b).
-            for (const auto& [k, init] : *db_init) {
-                // --root-writes-only: a slot that is not in the journal was only read:
-                // its current value is its initial one (nothing wrote it), so its update
-                // is a proof walk, and the check that keeps it runs after the reply.
-                if (t.journaled != nullptr && t.journaled->find(k) == t.journaled->end()) continue;
-                evmc::bytes32 cur0{};
-                if (created_slots != nullptr) {
-                    if (const auto it = created_slots->find(k); it != created_slots->end()) {
-                        cur0 = it->second;
-                    }
-                }
-                if (evmc::is_zero(init) && evmc::is_zero(cur0)) {
+        for (const auto& r : rows) {
+            if (r.in_init) {
+                // A slot the block READ, carrying its pre-block value (check() has the reasoning; unit 05 5.3b).
+                const evmc::bytes32 cur = r.in_cur ? r.cur : evmc::bytes32{};
+                if (evmc::is_zero(r.init) && evmc::is_zero(cur)) {
                     // Read as zero and left so: the claim that the key is absent, walked read-only (check()).
                     if (claims) {
-                        auto& claim = storage_updates.emplace_back(keccak_bytes32(k));
+                        auto& claim = storage_updates.emplace_back(keccak_bytes32(r.key));
                         claim.buf[0] = 0x80;
                         claim.self_initial_len = 1;
                     }
                     continue;
                 }
-                auto& node = storage_updates.emplace_back(keccak_bytes32(k));
-                if (!evmc::is_zero(init)) {
+                auto& node = storage_updates.emplace_back(keccak_bytes32(r.key));
+                if (!evmc::is_zero(r.init)) {
                     node.self_initial_len = static_cast<uint8_t>(rlp::encode_into_small(
-                        node.buf + 0, zeroless_view(ByteView{init.bytes, 32})));
+                        node.buf + 0, zeroless_view(ByteView{r.init.bytes, 32})));
                 }
-                const evmc::bytes32 cur = cur0;
-                if (cur != init) {
+                if (cur != r.init) {
                     if (evmc::is_zero(cur)) {
                         node.buf[40] = 0x80;  // leaf deletion
                         node.current_off = 40;
@@ -228,17 +199,12 @@ namespace {
                             node.buf + 40, zeroless_view(ByteView{cur.bytes, 32})));
                     }
                 }
-            }
-        }
-        if (created_slots != nullptr) {
-            for (const auto& [k, v] : *created_slots) {
-                // Slots written without ever being read: pure insertions.
-                if (db_init != nullptr && db_init->contains(k)) continue;
-                if (evmc::is_zero(v)) continue;
-                auto& node = storage_updates.emplace_back(keccak_bytes32(k));
+            } else if (r.in_cur && !evmc::is_zero(r.cur)) {
+                // Written without ever being read: a pure insertion.
+                auto& node = storage_updates.emplace_back(keccak_bytes32(r.key));
                 node.current_off = 40;
                 node.current_len = static_cast<uint8_t>(rlp::encode_into_small(
-                    node.buf + 40, zeroless_view(ByteView{v.bytes, 32})));
+                    node.buf + 40, zeroless_view(ByteView{r.cur.bytes, 32})));
             }
         }
         // Raw-key order != keccak(key) order; sort required.
@@ -265,81 +231,8 @@ namespace {
         // Before reset(), which reads the root node: see check().
         storage_trie.set_owner(std::bit_cast<bytes32>(keccak_bytes(addr.bytes)));
         storage_trie.reset(storage_root);
-        const bytes32 walked = storage_trie.calc_root_from_updates(
-            {storage_updates.data(), storage_updates.size()});
-        out.failed = storage_trie.failed() || (!acc_modified && walked != storage_root);
-        storage_root = walked;
-        out.missing = storage_trie.missing_count();
-        out.absent_row = storage_trie.absent_row();
-        const auto& ps = storage_trie.path_stats();
-        out.path_checks = ps.checks;
-        out.path_walk_bad = ps.walk_bad + ps.bad_walk + ps.key_len_bad;
-        out.path_consumed_drift = ps.consumed_drift;
-        return storage_root;
-    }
-
-    //! fold_account over a copy of the slots; keep the two in step ([root-writes-only] in chain_replay_test folds both ways).
-    bytes32 fold_rows(const FoldSlots& in, mpt::GridMPT<true>& storage_trie, std::vector<mpt::TrieNodeFlat>& storage_spill,
-                      FoldOut& out) {
-        bytes32 storage_root = in.storage_root;
-        const bool claims = !mpt::is_zero_quick(storage_root) && storage_root != kEmptyRoot;
-        zilkworm::InlineVec<mpt::TrieNodeFlat, 32> storage_updates(in.rows.size(), storage_spill);
-        for (const auto& r : in.rows) {
-            if (r.in_init) {
-                const evmc::bytes32 cur = r.in_cur ? r.cur : evmc::bytes32{};
-                if (evmc::is_zero(r.init) && evmc::is_zero(cur)) {
-                    if (claims) {
-                        auto& claim = storage_updates.emplace_back(keccak_bytes32(r.key));
-                        claim.buf[0] = 0x80;
-                        claim.self_initial_len = 1;
-                    }
-                    continue;
-                }
-                auto& node = storage_updates.emplace_back(keccak_bytes32(r.key));
-                if (!evmc::is_zero(r.init)) {
-                    node.self_initial_len = static_cast<uint8_t>(rlp::encode_into_small(
-                        node.buf + 0, zeroless_view(ByteView{r.init.bytes, 32})));
-                }
-                if (cur != r.init) {
-                    if (evmc::is_zero(cur)) {
-                        node.buf[40] = 0x80;
-                        node.current_off = 40;
-                        node.current_len = 1;
-                    } else {
-                        node.current_off = 40;
-                        node.current_len = static_cast<uint8_t>(rlp::encode_into_small(
-                            node.buf + 40, zeroless_view(ByteView{cur.bytes, 32})));
-                    }
-                }
-            } else if (r.in_cur && !evmc::is_zero(r.cur)) {
-                auto& node = storage_updates.emplace_back(keccak_bytes32(r.key));
-                node.current_off = 40;
-                node.current_len = static_cast<uint8_t>(rlp::encode_into_small(
-                    node.buf + 40, zeroless_view(ByteView{r.cur.bytes, 32})));
-            }
-        }
-        if (storage_updates.size() > 1) [[likely]] {
-            auto* const data = storage_updates.data();
-            const std::size_t n = storage_updates.size();
-            if (n <= 16) [[likely]] {
-                for (std::size_t i = 1; i < n; ++i) {
-                    mpt::TrieNodeFlat key = std::move(data[i]);
-                    std::size_t j = i;
-                    while (j > 0 && key < data[j - 1]) {
-                        data[j] = std::move(data[j - 1]);
-                        --j;
-                    }
-                    data[j] = std::move(key);
-                }
-            } else {
-                std::sort(data, data + n);
-            }
-        }
-        if (mpt::is_zero_quick(storage_root)) storage_root = kEmptyRoot;
-        storage_trie.set_owner(std::bit_cast<bytes32>(keccak_bytes(in.addr.bytes)));
-        storage_trie.reset(storage_root);
         const bytes32 walked = storage_trie.calc_root_from_updates({storage_updates.data(), storage_updates.size()});
-        out.failed = storage_trie.failed();
+        out.failed = storage_trie.failed() || (!acc_modified && walked != storage_root);
         out.missing = storage_trie.missing_count();
         out.absent_row = storage_trie.absent_row();
         const auto& ps = storage_trie.path_stats();
@@ -347,6 +240,51 @@ namespace {
         out.path_walk_bad = ps.walk_bad + ps.bad_walk + ps.key_len_bad;
         out.path_consumed_drift = ps.consumed_drift;
         return walked;
+    }
+
+    //! fold_rows for `t` over the real state's slots (which a worker only reads). chain_replay_test.cpp folds random
+    //! blocks through check() and through here and compares everything.
+    bytes32 fold_account(const DirectState& state, const Task& t, mpt::GridMPT<true>& storage_trie,
+                         std::vector<mpt::TrieNodeFlat>& storage_spill, FoldOut& out) {
+        const Account* pa = t.pa;
+        std::span<const zilkworm::Slot> existing_slots;
+        if (t.has_existing && pa->slot_count > 0) {
+            existing_slots = state.slots_for(*pa).first(pa->slot_count);
+        }
+        const auto* created_slots = state.overflow_slots_for(t.addr);
+        const auto* db_init = state.db_initial_slots_for(t.addr);
+        std::vector<FoldSlots::Row> rows;
+        rows.reserve((created_slots != nullptr ? created_slots->size() : 0) + (db_init != nullptr ? db_init->size() : 0));
+        if (db_init != nullptr) {
+            for (const auto& [k, init] : *db_init) {
+                // --root-writes-only: a slot that is not in the journal was only read; the check that keeps it runs
+                // after the reply.
+                if (t.journaled != nullptr && t.journaled->find(k) == t.journaled->end()) continue;
+                FoldSlots::Row r;
+                r.key = k;
+                r.init = init;
+                r.in_init = true;
+                if (created_slots != nullptr) {
+                    if (const auto it = created_slots->find(k); it != created_slots->end()) {
+                        r.cur = it->second;
+                        r.in_cur = true;
+                    }
+                }
+                rows.push_back(r);
+            }
+        }
+        if (created_slots != nullptr) {
+            for (const auto& [k, v] : *created_slots) {
+                if (db_init != nullptr && db_init->contains(k)) continue;
+                FoldSlots::Row r;
+                r.key = k;
+                r.cur = v;
+                r.in_cur = true;
+                rows.push_back(r);
+            }
+        }
+        return fold_rows(t.addr, std::bit_cast<bytes32>(pa->storage_root), t.acc_modified, existing_slots, t.journaled,
+                         rows, storage_trie, storage_spill, out);
     }
 
 }  // namespace
@@ -490,7 +428,7 @@ bool EarlyFoldWorker::run(const FoldSlots& in, NodeSink* parent, EarlyResult& ou
         if (parent != nullptr) out.sink = parent->fork();
         wk.trie->set_node_sink(out.sink.get());
         FoldOut fo;
-        out.root = fold_rows(in, *wk.trie, m_->spill, fo);
+        out.root = fold_rows(in.addr, in.storage_root, /*acc_modified=*/true, {}, nullptr, in.rows, *wk.trie, m_->spill, fo);
         const auto& after = wk.state->node_source_stats();
         const bool clean = !wk.trie->failed() && !fo.failed && fo.missing == 0 && wk.state->missing_node_hashes().empty() &&
                            !wk.notes.bad() && after.path_hash_bad == before.path_hash_bad &&
