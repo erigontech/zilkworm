@@ -1,4 +1,4 @@
-# --early-storage-fold (default off)
+# --early-storage-fold (default on; off where its prerequisites are off)
 
 An account's storage fold starts once its last writing transaction is applied, on a fold thread, so the check after the serial pass folds only the late accounts.
 

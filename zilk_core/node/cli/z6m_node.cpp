@@ -548,7 +548,7 @@ void usage() {
         "                         applied (the published captures' write sets say which),\n"
         "                         so the fold after the serial pass is left with the late\n"
         "                         accounts; a later write voids the fold and the check\n"
-        "                         folds that account as before. default off; needs\n"
+        "                         folds that account as before. default on; needs\n"
         "                         --parallel-folds, --reuse and --root-writes-only (an\n"
         "                         early_fold member on the VALID line)\n"
         "  --prewarm-threads <n>  speculatively execute the block's transactions on\n"
@@ -824,7 +824,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool witness_defer_given = false;
     bool root_writes_only = true;       // --root-writes-only: the pre-reply fold on the written keys' paths only
     bool root_writes_only_given = false;
-    bool early_storage_fold = false;    // --early-storage-fold: storage folds start under the serial pass
+    bool early_storage_fold = true;     // --early-storage-fold: storage folds start under the serial pass
+    bool early_fold_given = false;
     size_t flat_cache_mb = 8192;
     bool flat_cache_mb_given = false;
     bool cache_write_through = false;        // --cache-write-through: rows and nodes in at VALID, not at the commit
@@ -952,6 +953,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--early-storage-fold") {
             const std::string v = next("--early-storage-fold");
+            early_fold_given = true;
             if (v == "off") early_storage_fold = false;
             else if (v == "on") early_storage_fold = true;
             else { std::fprintf(stderr, "--early-storage-fold: on or off\n"); return 2; }
@@ -1426,7 +1428,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
     }
     if (early_storage_fold && (parallel_folds == 0 || reuse_mode == 0 || !root_writes_only || !rwo_live)) {
-        warn("--early-storage-fold has no effect without --parallel-folds, --reuse and --root-writes-only (with the "
+        if (!early_fold_given) early_storage_fold = false;  // default on: off quietly where it cannot run
+        else warn("--early-storage-fold has no effect without --parallel-folds, --reuse and --root-writes-only (with the "
              "deferred witness): early_fold_mode 2 on the VALID line");
     }
     if (catchup_commit_batch == 0) {
