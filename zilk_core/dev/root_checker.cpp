@@ -149,7 +149,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     // beside the fold's own hashing). With the fold workers up
     // (--parallel-folds), the slices are hashed on them; either way the
     // entries are the same, in the map's order, and sorted below as always.
-    for (auto& [addr, _] : direct_state.created_accounts()) {
+    for (auto& [addr, acct] : direct_state.created_accounts()) {
+        // --root-writes-only leaves an untouched DB-resident account to the second check (the walk's own skip below): no hash, no sort.
+        if (writes_only() && !acct.deleted && !acct.modified && direct_state.is_db_resident(addr)) continue;
         auto& e = created_acc_hashes.emplace_back();
         std::memcpy(e.addr, addr.bytes, 20);
     }
