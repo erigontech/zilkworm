@@ -3971,6 +3971,51 @@ TEST_CASE("BlockPipeline: a wrong account fold on the workers re-runs the block 
     CHECK(count_reruns(log) == 1);
 }
 
+// The verdict's refold of a root-writes-only block: a fault or the header's root in it is our data's fault, never INVALID.
+TEST_CASE("BlockPipeline root-writes-only: the verdict's refold finding a fault or the header's root is an internal error",
+          "[node][flatcache][pipeline][root-writes-only][refold]") {
+    const FoldThreads fold_threads{0};
+    const int seam = GENERATE(0, 1, 2);
+    CAPTURE(seam);
+    TxRig rig{"refold_seam", 0, false, true, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true,
+              [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; }};
+    const Signer from{41};
+    uint64_t number = 1;
+    std::vector<silkworm::Withdrawal> fund{{0, 1, from.address, 100'000'000}};
+    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
+                   const std::vector<uint64_t>& used, uint8_t s) {
+        const auto parent = rig.header(number);
+        rig.hooks.verdict_refold_seam = 0;
+        const auto probe = rig.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        rig.hooks.verdict_refold_seam = s;
+        auto b = rig.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        REQUIRE(rig.pipe->sync());
+        return b;
+    };
+    REQUIRE(run(fund, {}, {}, 0).status == BlockPipeline::Outcome::Status::kValid);
+    ++number;
+    silkworm::Transaction tx;
+    tx.type = silkworm::TransactionType::kDynamicFee;
+    tx.chain_id = intx::uint256{1337};
+    tx.nonce = 0;
+    tx.max_priority_fee_per_gas = 1'000'000'000;
+    tx.max_fee_per_gas = 50'000'000'000ull;
+    tx.gas_limit = 21'000;
+    tx.to = addr(900);
+    tx.value = 7;
+    from.sign(tx);
+    const auto b = run({}, {tx}, {21'000}, static_cast<uint8_t>(seam));
+    INFO("validation_error: " << b.validation_error);
+    CHECK(b.us.rwo == 1);  // the block ran the root-writes-only check
+    if (seam == 0) {
+        CHECK(b.status == BlockPipeline::Outcome::Status::kValid);
+    } else {
+        CHECK(b.status == BlockPipeline::Outcome::Status::kInternalError);
+        CHECK(b.internal == (seam == 1 ? Error::kRootMismatch : Error::kTrieNodeMissing));
+    }
+}
+
 // --early-storage-fold: same root, header, witness, state and access list as with the flag off; `first_write` makes every later write unpredicted.
 TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they do with the flag off",
           "[node][flatcache][pipeline][early-fold]") {
