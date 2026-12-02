@@ -498,6 +498,7 @@ DeferredFolds::Totals DeferredFolds::finish(std::vector<mpt::TrieNodeFlat>& acc_
 
     // ---- folds made before the check ---------------------------------------------------
     const bool use_early = m.cfg.early != nullptr && m.writes_only && !m.cfg.notes;
+    const auto t_claim = clock::now();
     size_t left_tasks = m.tasks.size(), left_need = m.total_need;
     if (use_early) {
         for (Task& t : m.tasks) {
@@ -511,6 +512,7 @@ DeferredFolds::Totals DeferredFolds::finish(std::vector<mpt::TrieNodeFlat>& acc_
 
     // ---- the folds, on the pool ----------------------------------------------------
     const auto t_run = clock::now();
+    tot.stats.claim_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_run - t_claim).count());
     std::vector<std::unique_ptr<Worker>> workers;
     if (left_tasks >= 2 && left_need >= m.cfg.min_updates) {
         // Largest first: a block's cost is one or two contracts with hundreds of slots and a

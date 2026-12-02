@@ -2455,6 +2455,13 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"root_storage_us\":" + std::to_string(out.us.root_us.storage) +
                                 ",\"root_fold_run_us\":" + std::to_string(out.us.root_us.fold_run) +
                                 ",\"root_fold_merge_us\":" + std::to_string(out.us.root_us.fold_merge) +
+                                ",\"root_fold_claim_us\":" + std::to_string(out.us.root_us.fold_claim) +
+                                ",\"root_fold_wait_us\":" + std::to_string(out.us.root_us.fold_wait) +
+                                ",\"root_stor_hash_us\":" + std::to_string(out.us.root_us.s_hash) +
+                                ",\"root_stor_prep_us\":" + std::to_string(out.us.root_us.s_prep) +
+                                ",\"root_stor_walk_us\":" + std::to_string(out.us.root_us.s_walk) +
+                                ",\"root_stor_fin_us\":" + std::to_string(out.us.root_us.s_fin) +
+                                ",\"root_stor_post_us\":" + std::to_string(out.us.root_us.s_post) +
                                 ",\"root_acct_us\":" + std::to_string(out.us.root_us.acct) +
                                 ",\"root_acct_run_us\":" + std::to_string(out.us.root_us.acct_run) +
                                 ",\"root_acct_merge_us\":" + std::to_string(out.us.root_us.acct_merge) +

@@ -200,6 +200,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         }
     }
 
+#ifdef HOST_EXEC
+    const auto t_hash1 = std::chrono::steady_clock::now();
+#endif
     std::vector<mpt::TrieNodeFlat> acc_updates;
     acc_updates.reserve(direct_state.addr_hashes().size() + created_acc_hashes.size());
 
@@ -264,6 +267,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     storage_trie.set_trie_label("storage");
 #endif
 
+#ifdef HOST_EXEC
+    const auto t_walk0 = std::chrono::steady_clock::now();
+#endif
     while (it_existing_hashes != end_it_existing || it_created_hashes != end_created_hashes) {
         // Blob and created addr sets should be disjoint.
         int cur_cmp = 0;
@@ -638,7 +644,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     }
 
 #ifdef HOST_EXEC
+    const auto t_fin0 = std::chrono::steady_clock::now();
     finish_folds();
+    const auto t_fin1 = std::chrono::steady_clock::now();
     if (folds_failed) [[unlikely]] {
         // A deferred fold's walk failed, as the serial walk above rejects at once.
         sys_println("ERROR: storage trie walk failed");
@@ -722,6 +730,16 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
 #ifdef HOST_EXEC  // the node's per-phase timings; the guest has neither the fields nor a clock to spare
     const auto t_acc0 = std::chrono::steady_clock::now();
     out.us.storage = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_acc0 - t_check0).count());
+    {
+        auto d = [](auto a, auto b) {
+            return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
+        };
+        out.us.s_hash = d(t_check0, t_hash1);
+        out.us.s_prep = d(t_hash1, t_walk0);
+        out.us.s_walk = d(t_walk0, t_fin0);
+        out.us.s_fin = d(t_fin0, t_fin1);
+        out.us.s_post = d(t_fin1, t_acc0);
+    }
 #endif
     // acc_updates already sorted: merge of two sorted hash sequences.
     auto prev_root = direct_state.read_header(header.number - 1, header.parent_hash)->state_root;
@@ -830,6 +848,8 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         u.tail = c[5];
         u.fold_run = out.folds.run_us;
         u.fold_merge = out.folds.merge_us;
+        u.fold_claim = out.folds.claim_us;
+        u.fold_wait = out.folds.early_wait_us;
         u.acct_run = out.folds.acct_run_us;
         u.acct_merge = out.folds.acct_merge_us;
     }
