@@ -131,6 +131,9 @@ class ExtentRegion {
     //! Make everything durable and truncate the log.
     Result<void> checkpoint();
 
+    //! Directory fsyncs done by any region so far (test seam).
+    static uint64_t dir_syncs() noexcept;
+
     //! Bulk build from rows in key order (owner fixed, path-major as nodes_p
     //! delivers them). Each extent is sealed when its prefix changes; a prefix
     //! that outgrows the base class is placed in the smallest class that holds

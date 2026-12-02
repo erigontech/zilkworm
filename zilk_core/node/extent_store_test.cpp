@@ -505,3 +505,22 @@ TEST_CASE("extent store: undo_last puts back a prefix that the batch moved to a 
     REQUIRE(again.has_value());
     check_model(**again, before);
 }
+
+TEST_CASE("extent store: checkpoint fsyncs the parent directory after the .dir rename", "[node][extent]") {
+    TempDir tmp{"dirsync"};
+    auto r = ExtentRegion::open(tmp.dir, "t", small_opts());
+    REQUIRE(r.has_value());
+    const auto before = ExtentRegion::dir_syncs();
+    REQUIRE((*r)->checkpoint().has_value());
+    CHECK(ExtentRegion::dir_syncs() == before + 1);
+    REQUIRE((*r)->checkpoint().has_value());
+    CHECK(ExtentRegion::dir_syncs() == before + 2);
+}
+
+TEST_CASE("extent store: opening for write fsyncs the directory that holds the new .wal", "[node][extent]") {
+    TempDir tmp{"opensync"};
+    const auto before = ExtentRegion::dir_syncs();
+    auto r = ExtentRegion::open(tmp.dir, "t", small_opts());
+    REQUIRE(r.has_value());
+    CHECK(ExtentRegion::dir_syncs() > before);
+}

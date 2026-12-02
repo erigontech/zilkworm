@@ -45,6 +45,19 @@ namespace {
     };
     static_assert(sizeof(Header) == kHeader);
 
+    std::atomic<uint64_t> g_dir_syncs{0};
+
+    // Makes a create/rename in `dir` survive power loss.
+    Result<void> fsync_dir(const std::filesystem::path& dir) {
+        const int fd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_DIRECTORY);
+        if (fd < 0) return std::unexpected(Error::kDbIo);
+        const int rc = ::fsync(fd);
+        ::close(fd);
+        if (rc != 0) return std::unexpected(Error::kDbIo);
+        g_dir_syncs.fetch_add(1, std::memory_order_relaxed);
+        return {};
+    }
+
     inline uint16_t ld16(const uint8_t* p) noexcept {
         uint16_t v;
         std::memcpy(&v, p, 2);
@@ -275,6 +288,8 @@ Result<void> ExtentRegion::open_files_(const std::filesystem::path& dir, const s
     if (!opts_.read_only) {
         wal_fd_ = ::open(wal_path_.c_str(), O_RDWR | O_CREAT | O_APPEND, 0644);
         if (wal_fd_ < 0) return std::unexpected(Error::kDbIo);
+        // The WAL is fdatasync'd per batch: its directory entry must be durable first.
+        if (auto x = fsync_dir(dir); !x) return x;
     }
 
     const uint64_t entries = uint64_t{1} << (4 * opts_.prefix_nibbles);
@@ -396,8 +411,10 @@ Result<void> ExtentRegion::write_dir_() {
     ::close(fd);
     if (!x) return x;
     if (::rename(tmp.c_str(), dir_path_.c_str()) != 0) return std::unexpected(Error::kDbIo);
-    return {};
+    return fsync_dir(dir_path_.parent_path());
 }
+
+uint64_t ExtentRegion::dir_syncs() noexcept { return g_dir_syncs.load(std::memory_order_relaxed); }
 
 Result<void> ExtentRegion::wal_append_(ByteView rec) {
     if (replaying_) return {};
