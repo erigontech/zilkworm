@@ -1844,6 +1844,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                             cfg_.log_detail ? &sp.hist : nullptr);
             folds_cfg.account_fold = acct_fold_on;
             folds_cfg.account_min_updates = cfg_.account_fold_min_updates;
+            folds_cfg.account_wrong_root = cfg_.test_hooks != nullptr && cfg_.test_hooks->account_fold_wrong_root;
             // --root-writes-only: the workers copy no nodes and the merge replays none;
             // the witness gets them from the after-reply check.
             folds_cfg.notes = !root_writes_only;
@@ -1893,7 +1894,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         if (root_writes_only) state.note_nodes(false);  // the reads are made again after the reply; the workers' switch is folds_cfg.notes
         const auto ns_fold0 = state.node_source_stats();
         const auto t_check_in = clock::now();
-        const auto res = rc.check(block.header, rev);
+        auto res = rc.check(block.header, rev);
+        if (root_writes_only && cfg_.test_hooks != nullptr && cfg_.test_hooks->verdict_refold_seam != 0) {
+            res.ok = false;
+            res.computed_root.bytes[0] ^= 1;
+        }
         const auto t_check_out = clock::now();
         if (early) {
             early->end();
@@ -1987,7 +1992,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             }
             // Folds that ran on other threads are the new code here: before any verdict
             // the block is folded again one after another, which is what decides.
-            if ((res.folds.parallel > 0 || res.folds.early > 0) && !no_reuse_once_) {
+            if ((res.folds.parallel > 0 || res.folds.early > 0 || res.folds.acct_parts > 0) && !no_reuse_once_) {
                 out = rerun_without_reuse("state root (parallel or early folds)");
                 return out;
             }
@@ -2060,7 +2065,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                     rc.set_parallel_folds(nullptr);
                     rc.set_node_sink(nullptr);
                     rc.set_stamp(Stamp::none_last);
-                    const auto again = rc.check(block.header, rev);  // the same walk as above: it found no fault then
+                    auto again = rc.check(block.header, rev);  // the same walk as above: it found no fault then
+                    if (th && th->verdict_refold_seam == 2) { again.fault = TrieFault::absent; again.ok = false; }
                     state.note_nodes(false);
                     if (again.fault != TrieFault::none || again.ok) {  // ok: the serial fold has the header's root, so the first fold was wrong
                         out.status = Outcome::Status::kInternalError;

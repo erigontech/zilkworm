@@ -97,6 +97,10 @@ class BlockPipeline {
         bool early_fold_settle{false};
         //! Every early fold the check takes names a wrong storage root.
         bool early_fold_wrong_root{false};
+        //! The account fold on the workers, when used, names a wrong root.
+        bool account_fold_wrong_root{false};
+        //! 1: the root-writes-only check names a wrong root, so the verdict's refold finds the header's; 2: and the refold meets a fault.
+        uint8_t verdict_refold_seam{0};
     };
 
     struct Config {
