@@ -2581,7 +2581,22 @@ TEST_CASE("BlockPipeline: blocks of any shape never wait for ever and always agr
 namespace {
 
 //! One fault injected into the row a fold walks.
-enum class Fault { absent, unusable, corrupt, wrong_hash };
+enum class Fault { absent, unusable, corrupt, wrong_hash, leaf_corrupt };  // leaf_corrupt: the account trie only
+
+//! The row a fault replaced, as it was.
+struct SpoiledRow {
+    evmc::bytes32 owner{}, fp{};
+    std::vector<uint8_t> path;
+    Bytes rlp;
+};
+
+//! Puts the row back. The shared node cache is NOT cleared: whatever a failed block left in it stays.
+void restore_row(Rig& rig, const SpoiledRow& r) {
+    auto w = rig.db->begin_write();
+    REQUIRE(w.has_value());
+    REQUIRE(rig.db->put_node_at(*w, r.owner, {r.path.data(), r.path.size()}, r.fp, ByteView{r.rlp}).has_value());
+    REQUIRE(w->commit().has_value());
+}
 
 //! Offset of the first byte of a hashed child in a branch, other than the child at `a`'s nibble (depth `depth`).
 size_t sibling_ref_byte(const Bytes& branch, size_t depth, const evmc::address& a) {
@@ -2605,6 +2620,7 @@ struct ExtRootStore {
     evmc::address a, b;
     std::vector<uint8_t> child_path;
     evmc::bytes32 child_hash{};
+    SpoiledRow orig;
 
     // Without the hash-keyed table a bad path row fails instead of falling back to it.
     ExtRootStore(const char* tag, bool rwo) : rig{tag, 2, 0, 2, -1, false, 4, /*hash_nodes=*/false, rwo} {
@@ -2648,6 +2664,7 @@ struct ExtRootStore {
     //! Injects one fault into the row the fold walks. wrong_hash keeps the fingerprint and corrupts the payload
     //! in place, which a reference compare cannot see; unusable leaves a row that names another node.
     void spoil(Fault f) {
+        if (f == Fault::leaf_corrupt) return spoil_leaf();
         evmc::bytes32 child_fp{};
         Bytes child_rlp;
         {
@@ -2657,6 +2674,7 @@ struct ExtRootStore {
             REQUIRE(row.has_value());
             child_fp = row->first;
             child_rlp = Bytes{row->second.begin(), row->second.end()};
+            orig = SpoiledRow{evmc::bytes32{}, child_fp, child_path, child_rlp};
             rt->abort();
         }
         auto w = rig.db->begin_write();
@@ -2680,6 +2698,8 @@ struct ExtRootStore {
                             .has_value());
                 break;
             }
+            case Fault::leaf_corrupt:
+                break;  // spoil_leaf
             case Fault::wrong_hash: {
                 // Still decodes and walks, but not the node the stored fingerprint names: flip a byte of the
                 // sibling's hash in the branch the fold unfolds, so only a rehash can say why the root differs.
@@ -2696,6 +2716,30 @@ struct ExtRootStore {
         rig.pipe->invalidate_shared_nodes();
     }
 
+    //! A row too short to be a hashed node under the branch, at `a`'s leaf: the branch's child fails to unfold and no
+    //! missing node is counted.
+    void spoil_leaf() {
+        const auto h = silkworm::keccak256(ByteView{a.bytes, 20});
+        const size_t d = child_path.size();
+        auto leaf_path = child_path;
+        leaf_path.push_back((d % 2 == 0) ? h.bytes[d / 2] >> 4 : h.bytes[d / 2] & 0x0F);
+        {
+            auto rt = rig.db->begin_read();
+            REQUIRE(rt.has_value());
+            const auto row = rig.db->get_node_at(*rt, evmc::bytes32{}, {leaf_path.data(), leaf_path.size()});
+            REQUIRE(row.has_value());
+            orig = SpoiledRow{evmc::bytes32{}, row->first, leaf_path, Bytes{row->second.begin(), row->second.end()}};
+            rt->abort();
+        }
+        auto w = rig.db->begin_write();
+        REQUIRE(w.has_value());
+        const Bytes junk{0x80};
+        REQUIRE(rig.db->put_node_at(*w, evmc::bytes32{}, {leaf_path.data(), leaf_path.size()}, orig.fp, ByteView{junk})
+                    .has_value());
+        REQUIRE(w->commit().has_value());
+        rig.pipe->invalidate_shared_nodes();
+    }
+
     //! Pays `a` again, so its fold walks the spoiled row.
     BlockPipeline::Outcome pay_a() {
         const auto parent = rig.header(2);
@@ -2707,11 +2751,12 @@ struct ExtRootStore {
 
 TEST_CASE("BlockPipeline: an injected store fault at the account trie is a store fault, never INVALID",
           "[node][pipeline][kDbCorrupt][triefault]") {
-    const std::array<std::pair<Fault, Error>, 4> faults{
+    const std::array<std::pair<Fault, Error>, 5> faults{
         std::pair{Fault::absent, Error::kTrieNodeMissing},
         std::pair{Fault::unusable, Error::kDbCorrupt},
         std::pair{Fault::corrupt, Error::kDbCorrupt},
         std::pair{Fault::wrong_hash, Error::kDbCorrupt},
+        std::pair{Fault::leaf_corrupt, Error::kDbCorrupt},
     };
     const bool rwo = GENERATE(false, true);
     // A cold ancestor cache skips the re-run that checks payloads, so the verdict's own rehash decides.
@@ -2746,6 +2791,7 @@ struct StorageExtStore {
     std::vector<uint8_t> child_path;
     evmc::bytes32 owner{}, owner_b{}, child_hash{};
     bool twin{false};
+    SpoiledRow orig;
 
     static std::array<uint8_t, 64> nibbles(uint8_t slot) {
         const auto h = silkworm::keccak256(ByteView{word(slot).bytes, 32});
@@ -2829,11 +2875,13 @@ struct StorageExtStore {
             REQUIRE(row.has_value());
             child_fp = row->first;
             child_rlp = Bytes{row->second.begin(), row->second.end()};
+            orig = SpoiledRow{owner, child_fp, child_path, child_rlp};
             if (f == Fault::wrong_hash) {
                 const auto root = rig.db->get_node_at(*rt, owner, {});
                 REQUIRE(root.has_value());
                 root_fp = root->first;
                 root_rlp = Bytes{root->second.begin(), root->second.end()};
+                orig = SpoiledRow{owner, root_fp, {}, root_rlp};
             }
             rt->abort();
         }
@@ -2858,6 +2906,9 @@ struct StorageExtStore {
                             .has_value());
                 break;
             }
+            case Fault::leaf_corrupt:
+                FAIL("the account trie only");
+                break;
             case Fault::wrong_hash:
                 if ((root_rlp[0] >> 4) & 1) root_rlp[0] ^= 0x01; else root_rlp[1] ^= 0x01;
                 REQUIRE(rig.db->put_node_at(*w, owner, {}, root_fp, ByteView{root_rlp}).has_value());
@@ -2925,4 +2976,36 @@ TEST_CASE("BlockPipeline: a corrupt copy of a node whose hash another trie alrea
     CHECK(out.status == Status::kInternalError);
     CHECK(out.internal == Error::kDbCorrupt);
     CHECK(s.rig.pipe->head().number == head_before);
+}
+
+TEST_CASE("BlockPipeline: a store fault leaves no suspect node in the shared cache, so the healed store answers again",
+          "[node][pipeline][kDbCorrupt][triefault]") {
+    // The prefetch fills the shared cache from the store unverified: after a fault verdict what it holds is suspect.
+    // The row is put back WITHOUT clearing the cache; the same block must then reach its own verdict.
+    const bool rwo = GENERATE(false, true);
+    const Fault fault = GENERATE(Fault::unusable, Fault::corrupt, Fault::wrong_hash, Fault::leaf_corrupt);
+    const bool storage = GENERATE(false, true);
+    CAPTURE(rwo, static_cast<int>(fault), storage);
+    if (storage && fault == Fault::leaf_corrupt) return;
+    if (storage) {
+        StorageExtStore s{"stpoison", rwo};
+        s.spoil(fault);
+        const auto bad = s.set_third();
+        CHECK(bad.status == Status::kInternalError);
+        restore_row(s.rig, s.orig);
+        const auto out = s.set_third();
+        INFO("validation_error: " << out.validation_error);
+        CHECK(out.status == Status::kInvalid);
+        CHECK(out.validation_error == "state root mismatch");
+    } else {
+        ExtRootStore s{"expoison", rwo};
+        s.spoil(fault);
+        const auto bad = s.pay_a();
+        CHECK(bad.status == Status::kInternalError);
+        restore_row(s.rig, s.orig);
+        const auto out = s.pay_a();
+        INFO("validation_error: " << out.validation_error);
+        CHECK(out.status == Status::kInvalid);
+        CHECK(out.validation_error == "state root mismatch");
+    }
 }
