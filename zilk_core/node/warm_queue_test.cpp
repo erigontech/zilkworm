@@ -2741,10 +2741,11 @@ namespace {
 struct StorageExtStore {
     Rig rig;
     Signer signer{91};
-    evmc::address contract;
+    evmc::address contract, contract_b;  //!< contract_b: a clone with the same storage, only when `twin`
     uint8_t s1{0}, s2{0}, s3{0};
     std::vector<uint8_t> child_path;
-    evmc::bytes32 owner{}, child_hash{};
+    evmc::bytes32 owner{}, owner_b{}, child_hash{};
+    bool twin{false};
 
     static std::array<uint8_t, 64> nibbles(uint8_t slot) {
         const auto h = silkworm::keccak256(ByteView{word(slot).bytes, 32});
@@ -2775,7 +2776,8 @@ struct StorageExtStore {
     uint64_t number{1};
 
     // Without the hash-keyed table a bad path row fails instead of falling back to it.
-    StorageExtStore(const char* tag, bool rwo) : rig{tag, 2, 0, 2, -1, false, 4, /*hash_nodes=*/false, rwo} {
+    StorageExtStore(const char* tag, bool rwo, bool twin_ = false)
+        : rig{tag, 2, 0, 2, -1, false, 4, /*hash_nodes=*/false, rwo}, twin{twin_} {
         // s1, s2 share exactly one nibble; s3 shares it too, so its insert unfolds the extension's child.
         for (unsigned a = 1; a < 256 && s2 == 0; ++a) {
             for (unsigned b = a + 1; b < 256 && s2 == 0; ++b) {
@@ -2795,9 +2797,18 @@ struct StorageExtStore {
         contract = silkworm::create_address(signer.address, 0);
         owner = std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{contract.bytes, 20}));
         land({{0, 1000, signer.address, 1'000'000'000}}, {}, {});
-        land({}, {create_contract(signer, 0)}, {kCreateGas});
-        land({}, {call_contract(signer, 1, contract, s1), call_contract(signer, 2, contract, s2)},
-             {kCallGas, kCallGas});
+        if (twin) {
+            contract_b = silkworm::create_address(signer.address, 1);
+            owner_b = std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{contract_b.bytes, 20}));
+            land({}, {create_contract(signer, 0), create_contract(signer, 1)}, {kCreateGas, kCreateGas});
+            land({}, {call_contract(signer, 2, contract, s1), call_contract(signer, 3, contract, s2),
+                      call_contract(signer, 4, contract_b, s1), call_contract(signer, 5, contract_b, s2)},
+                 {kCallGas, kCallGas, kCallGas, kCallGas});
+        } else {
+            land({}, {create_contract(signer, 0)}, {kCreateGas});
+            land({}, {call_contract(signer, 1, contract, s1), call_contract(signer, 2, contract, s2)},
+                 {kCallGas, kCallGas});
+        }
         auto rt = rig.db->begin_read();
         REQUIRE(rt.has_value());
         const auto row = rig.db->get_node_at(*rt, owner, {child_path.data(), child_path.size()});
@@ -2858,6 +2869,9 @@ struct StorageExtStore {
 
     BlockPipeline::Outcome set_third() {
         const auto parent = rig.header(number);
+        if (twin)
+            return rig.run(make_tx_block(parent, {}, {call_contract(signer, 6, contract, s3), call_contract(signer, 7, contract_b, s3)},
+                                         evmc::bytes32{}, {kCallGas, kCallGas}));
         return rig.run(make_tx_block(parent, {}, {call_contract(signer, 3, contract, s3)}, evmc::bytes32{}, {kCallGas}));
     }
 };
@@ -2892,4 +2906,23 @@ TEST_CASE("BlockPipeline: an injected store fault at a storage trie is a store f
         CHECK_FALSE(s.rig.db->get_header_rlp(*rt, head_before + 1).has_value());  // nothing committed
         rt->abort();
     }
+}
+
+TEST_CASE("BlockPipeline: a corrupt copy of a node whose hash another trie already recorded is a store fault",
+          "[node][pipeline][kDbCorrupt][triefault]") {
+    // Two contracts with the same storage: their tries hold the same nodes under different owners. One owner's root
+    // row is corrupted in place; whichever trie the fold reads first, the other's good copy must not hide it.
+    const bool rwo = GENERATE(false, true);
+    const bool spoil_b = GENERATE(false, true);
+    CAPTURE(rwo, spoil_b);
+    StorageExtStore s{"stdup", rwo, /*twin=*/true};
+    const uint64_t head_before = s.rig.pipe->head().number;
+    if (spoil_b) s.owner = s.owner_b;
+    s.spoil(Fault::wrong_hash);
+    s.rig.pipe->ancestor_cache_for_test().clear();
+    const auto out = s.set_third();
+    INFO("validation_error: " << out.validation_error);
+    CHECK(out.status == Status::kInternalError);
+    CHECK(out.internal == Error::kDbCorrupt);
+    CHECK(s.rig.pipe->head().number == head_before);
 }

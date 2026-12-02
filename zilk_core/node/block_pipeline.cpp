@@ -2075,6 +2075,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                         return out;
                     }
                 }
+                if (recorder_.node_conflict()) {
+                    sys_println("{\"node_payload_bad\":{\"where\":\"verdict\",\"conflict\":true}}");
+                    out.status = Outcome::Status::kInternalError;
+                    out.internal = Error::kDbCorrupt;
+                    return out;
+                }
                 for (const auto& [hash, rlp] : recorder_.nodes()) {
                     const auto got = std::bit_cast<evmc::bytes32>(
                         silkworm::keccak256(ByteView{rlp.data(), rlp.size()}));
