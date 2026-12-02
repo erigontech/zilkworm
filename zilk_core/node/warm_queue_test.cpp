@@ -2583,6 +2583,22 @@ namespace {
 //! One fault injected into the row a fold walks.
 enum class Fault { absent, unusable, corrupt, wrong_hash };
 
+//! Offset of the first byte of a hashed child in a branch, other than the child at `a`'s nibble (depth `depth`).
+size_t sibling_ref_byte(const Bytes& branch, size_t depth, const evmc::address& a) {
+    const auto h = silkworm::keccak256(ByteView{a.bytes, 20});
+    const uint8_t mine = (depth % 2 == 0) ? h.bytes[depth / 2] >> 4 : h.bytes[depth / 2] & 0x0F;
+    size_t pos = branch[0] >= 0xf8 ? 1 + (branch[0] - 0xf7) : 1;
+    for (uint8_t i = 0; i < 16 && pos < branch.size(); ++i) {
+        if (branch[pos] != 0xa0) {
+            ++pos;
+            continue;
+        }
+        if (i != mine) return pos + 1;
+        pos += 33;
+    }
+    return SIZE_MAX;
+}
+
 //! Two accounts whose hashed keys share a first nibble: the account trie is an extension over a branch.
 struct ExtRootStore {
     Rig rig;
@@ -2633,8 +2649,7 @@ struct ExtRootStore {
     //! in place, which a reference compare cannot see; unusable leaves a row that names another node.
     void spoil(Fault f) {
         evmc::bytes32 child_fp{};
-        Bytes child_rlp, root_rlp;
-        evmc::bytes32 root_fp{};
+        Bytes child_rlp;
         {
             auto rt = rig.db->begin_read();
             REQUIRE(rt.has_value());
@@ -2642,12 +2657,6 @@ struct ExtRootStore {
             REQUIRE(row.has_value());
             child_fp = row->first;
             child_rlp = Bytes{row->second.begin(), row->second.end()};
-            if (f == Fault::wrong_hash) {
-                const auto root = rig.db->get_node_at(*rt, evmc::bytes32{}, {});
-                REQUIRE(root.has_value());
-                root_fp = root->first;
-                root_rlp = Bytes{root->second.begin(), root->second.end()};
-            }
             rt->abort();
         }
         auto w = rig.db->begin_write();
@@ -2671,11 +2680,17 @@ struct ExtRootStore {
                             .has_value());
                 break;
             }
-            case Fault::wrong_hash:
-                // Still decodes, but not the node the stored fingerprint names: flip the root's first path nibble.
-                if ((root_rlp[0] >> 4) & 1) root_rlp[0] ^= 0x01; else root_rlp[1] ^= 0x01;
-                REQUIRE(rig.db->put_node_at(*w, evmc::bytes32{}, {}, root_fp, ByteView{root_rlp}).has_value());
+            case Fault::wrong_hash: {
+                // Still decodes and walks, but not the node the stored fingerprint names: flip a byte of the
+                // sibling's hash in the branch the fold unfolds, so only a rehash can say why the root differs.
+                const size_t at = sibling_ref_byte(child_rlp, child_path.size(), a);
+                REQUIRE(at < child_rlp.size());
+                child_rlp[at] ^= 0x01;
+                REQUIRE(rig.db->put_node_at(*w, evmc::bytes32{}, {child_path.data(), child_path.size()}, child_fp,
+                                            ByteView{child_rlp})
+                            .has_value());
                 break;
+            }
         }
         REQUIRE(w->commit().has_value());
         rig.pipe->invalidate_shared_nodes();
