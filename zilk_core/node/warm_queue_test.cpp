@@ -2699,12 +2699,15 @@ TEST_CASE("BlockPipeline: an injected store fault at the account trie is a store
         std::pair{Fault::wrong_hash, Error::kDbCorrupt},
     };
     const bool rwo = GENERATE(false, true);
-    CAPTURE(rwo);
+    // A cold ancestor cache skips the re-run that checks payloads, so the verdict's own rehash decides.
+    const bool cold = GENERATE(false, true);
+    CAPTURE(rwo, cold);
     for (const auto& [fault, want] : faults) {
         INFO("fault: " << static_cast<int>(fault));
         ExtRootStore s{"extfault", rwo};
         const uint64_t head_before = s.rig.pipe->head().number;
         s.spoil(fault);
+        if (cold) s.rig.pipe->ancestor_cache_for_test().clear();
         const auto out = s.pay_a();
         INFO("validation_error: " << out.validation_error);
         CHECK(out.status == Status::kInternalError);
@@ -2855,12 +2858,15 @@ TEST_CASE("BlockPipeline: an injected store fault at a storage trie is a store f
         std::pair{Fault::wrong_hash, Error::kDbCorrupt},
     };
     const bool rwo = GENERATE(false, true);
-    CAPTURE(rwo);
+    // A cold ancestor cache skips the re-run that checks payloads, so the verdict's own rehash decides.
+    const bool cold = GENERATE(false, true);
+    CAPTURE(rwo, cold);
     for (const auto& [fault, want] : faults) {
         INFO("fault: " << static_cast<int>(fault));
         StorageExtStore s{"stextfault", rwo};
         const uint64_t head_before = s.rig.pipe->head().number;
         s.spoil(fault);
+        if (cold) s.rig.pipe->ancestor_cache_for_test().clear();
         const auto out = s.set_third();
         INFO("validation_error: " << out.validation_error);
         CHECK(out.status == Status::kInternalError);
