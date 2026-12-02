@@ -27,6 +27,7 @@
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/core/types_zz/flat_bundle.hpp>
 #include <zilk_core/node/engine_api.hpp>
+#include <zilk_core/node/node_defaults.hpp>
 #include <zilk_core/node/witness_store.hpp>
 
 using namespace zilkworm::host;
@@ -1144,4 +1145,20 @@ TEST_CASE("The io_stall figures name the three kinds of slow block, and the old 
         CHECK(j["io_stall"] == 0);
         CHECK(j["io_stall_commit"] == 0);
     }
+}
+
+TEST_CASE("node_defaults::apply sets the node's speed features on a bare Config", "[node][defaults]") {
+    BlockPipeline::Config pc{};
+    CHECK_FALSE(pc.early_storage_fold);
+    node_defaults::apply(pc);
+    CHECK(pc.root_writes_only);
+    CHECK(pc.early_storage_fold);
+    CHECK(pc.witness_defer);
+    CHECK(pc.parallel_account_fold);
+    CHECK(pc.reuse_per_field);
+    CHECK(pc.front_overlap);
+    CHECK(pc.spec_race);
+    CHECK(pc.spec_race_reexec_max_gas == 500000);
+    CHECK(pc.reuse_mode == 2);
+    CHECK(node_defaults::kParallelFolds == 8);
 }

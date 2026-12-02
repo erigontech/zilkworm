@@ -62,6 +62,8 @@
 #include <zilk_core/node/engine_api.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/host_types.hpp>
+#include <zilk_core/node/node_defaults.hpp>
+#include <zilk_core/node/pool_fold.hpp>
 #include <zilk_core/print.hpp>
 
 using namespace zilkworm::host;
@@ -412,7 +414,55 @@ struct EngineOptions {
     uint64_t spec_race_reexec_max_gas{0};
     bool front_overlap{false};  // --front-overlap: the payload's front work on the pool
     bool payload_sax{false};    // --payload-sax: the request body parsed in one pass
+    bool root_writes_only{false};
+    bool early_storage_fold{false};
+    bool parallel_account_fold{false};
+    bool witness_defer{false};
+    bool reuse_per_field{false};
+    unsigned parallel_folds{0};
+    std::string stats_file;  // --stats-file: one engagement line appended per run
 };
+
+//! The z6m_node CLI defaults (node_defaults.hpp); --legacy-config starts from EngineOptions{} instead.
+EngineOptions node_options() {
+    namespace nd = zilkworm::host::node_defaults;
+    EngineOptions o{};
+    o.reuse_mode = nd::kReuseMode;
+    o.spec_race = nd::kSpecRace;
+    o.spec_race_reexec_max_gas = nd::kSpecRaceReexecMaxGas;
+    o.front_overlap = nd::kFrontOverlap;
+    o.root_writes_only = nd::kRootWritesOnly;
+    o.early_storage_fold = nd::kEarlyStorageFold;
+    o.parallel_account_fold = nd::kParallelAccountFold;
+    o.witness_defer = nd::kWitnessDefer;
+    o.reuse_per_field = nd::kReusePerField;
+    o.parallel_folds = nd::kParallelFolds;
+    return o;
+}
+
+//! What the pipeline reported over the run's newPayload blocks (Outcome fields), for a gate that must show the
+//! configuration was live.
+struct Engagement {
+    uint64_t blocks{0}, reuse_used{0}, early_mode1{0}, early_mode2{0}, early_used{0}, rwo{0}, folds_parallel{0},
+        acct_fold_mode1{0};
+    void note(const BlockPipeline::Outcome& out) {
+        ++blocks;
+        reuse_used += out.reuse_used;
+        early_mode1 += out.us.early_fold_mode == 1;
+        early_mode2 += out.us.early_fold_mode == 2;
+        early_used += out.us.early_fold_used > 0;
+        rwo += out.us.rwo == 1;
+        folds_parallel += out.us.folds_parallel > 0;
+        acct_fold_mode1 += out.us.acct_fold_mode == 1;
+    }
+    std::string line() const {
+        return "engaged: blocks=" + std::to_string(blocks) + " reuse_used=" + std::to_string(reuse_used) +
+               " early_fold_mode1=" + std::to_string(early_mode1) + " early_fold_mode2=" + std::to_string(early_mode2) +
+               " early_fold_used=" + std::to_string(early_used) + " rwo=" + std::to_string(rwo) +
+               " folds_parallel=" + std::to_string(folds_parallel) + " acct_fold_mode1=" + std::to_string(acct_fold_mode1);
+    }
+};
+Engagement g_engaged;
 
 struct TempDbPath {
     fs::path path;
@@ -494,11 +544,17 @@ SubResult run_subtest([[maybe_unused]] const std::string& name, const json& test
     pc.spec_race = opts.spec_race;
     pc.spec_race_reexec_max_gas = opts.spec_race ? opts.spec_race_reexec_max_gas : 0;
     pc.front_overlap = opts.front_overlap;
+    pc.root_writes_only = opts.root_writes_only;
+    pc.early_storage_fold = opts.early_storage_fold;
+    pc.parallel_account_fold = opts.parallel_account_fold;
+    pc.witness_defer = opts.witness_defer;
+    pc.reuse_per_field = opts.reuse_per_field;
     BlockPipeline pipe{**db, pc};
     pipe.refresh_head();
 
     EngineApi api{pipe, **db, net_it->second};
     api.set_payload_sax(opts.payload_sax);
+    api.set_outcome_observer([](const BlockPipeline::Outcome& out) { g_engaged.note(out); });
 
     // 1. forkchoiceUpdated to the genesis must answer VALID (the consumer's
     // first step; safe and finalized stay zero as its ForkchoiceState leaves them).
@@ -634,36 +690,57 @@ SubResult run_subtest([[maybe_unused]] const std::string& name, const json& test
 // main
 // ---------------------------------------------------------------------------
 
+bool on_off(std::string_view flag, const std::string& v) {
+    if (v == "on") return true;
+    if (v == "off") return false;
+    std::cerr << flag << ": on or off\n";
+    exit(2);
+}
+
 EngineOptions parse_flags(int argc, char** argv, int& first_file) {
-    EngineOptions o{};
+    bool legacy = false;
+    for (int i = first_file; i < argc && std::string_view{argv[i]}.rfind("--", 0) == 0; ++i)
+        if (std::string_view{argv[i]} == "--legacy-config") legacy = true;
+    EngineOptions o = legacy ? EngineOptions{} : node_options();
+    const auto val = [&](std::string_view flag) -> std::string {
+        if (first_file + 1 >= argc) {
+            std::cerr << flag << ": needs a value\n";
+            exit(2);
+        }
+        return argv[++first_file];
+    };
     for (; first_file < argc; ++first_file) {
         const std::string a = argv[first_file];
-        if (a == "--no-witness") o.emit_witness = false;
+        if (a == "--legacy-config") continue;
+        else if (a == "--no-witness") o.emit_witness = false;
         else if (a == "--no-bal") o.record_bal = false;
         else if (a == "--reuse-deltas") o.reuse_deltas = true;
-        else if (a == "--reuse" && first_file + 1 < argc) {
-            const std::string v = argv[++first_file];
-            o.reuse_mode = v == "on" ? 2 : 0;
-        } else if (a == "--spec-race" && first_file + 1 < argc) {
-            const std::string v = argv[++first_file];
-            o.spec_race = v == "on";
-        } else if (a == "--spec-race-reexec-max-gas" && first_file + 1 < argc) {
-            o.spec_race_reexec_max_gas = std::stoull(argv[++first_file]);
-        } else if (a == "--front-overlap" && first_file + 1 < argc && std::string_view{argv[first_file + 1]} == "on") {
-            o.front_overlap = true;
-            ++first_file;  // the value rides, like --spec-race's
-        } else if (a == "--payload-sax" && first_file + 1 < argc && std::string_view{argv[first_file + 1]} == "on") {
-            o.payload_sax = true;
-            ++first_file;
-        } else if (a == "--front-overlap") {
-            o.front_overlap = true;
-        } else if (a == "--payload-sax") {
-            o.payload_sax = true;
+        else if (a == "--reuse") o.reuse_mode = on_off(a, val(a)) ? 2 : 0;
+        else if (a == "--spec-race") o.spec_race = on_off(a, val(a));
+        else if (a == "--spec-race-reexec-max-gas") o.spec_race_reexec_max_gas = std::stoull(val(a));
+        else if (a == "--root-writes-only") o.root_writes_only = on_off(a, val(a));
+        else if (a == "--early-storage-fold") o.early_storage_fold = on_off(a, val(a));
+        else if (a == "--parallel-account-fold") o.parallel_account_fold = on_off(a, val(a));
+        else if (a == "--witness-defer") o.witness_defer = on_off(a, val(a));
+        else if (a == "--parallel-folds") o.parallel_folds = static_cast<unsigned>(std::stoul(val(a)));
+        else if (a == "--stats-file") o.stats_file = val(a);
+        else if (a == "--reuse-per-field" || a == "--front-overlap" || a == "--payload-sax") {
+            // bare = on; an on|off value rides when given
+            bool v = true;
+            if (first_file + 1 < argc && (std::string_view{argv[first_file + 1]} == "on" ||
+                                          std::string_view{argv[first_file + 1]} == "off"))
+                v = std::string_view{argv[++first_file]} == "on";
+            (a == "--reuse-per-field" ? o.reuse_per_field : a == "--front-overlap" ? o.front_overlap : o.payload_sax) = v;
         } else if (a.rfind("--", 0) == 0) {
             std::cerr << "unknown flag: " << a << "\n";
             exit(2);
         } else break;  // the first file
     }
+    // As the node: the deferred witness and the speculation the folds ride on come with their own switches.
+    if (!o.emit_witness) o.witness_defer = false;
+    if (!o.witness_defer) o.root_writes_only = false;
+    if (o.parallel_folds == 0 || o.reuse_mode == 0 || !o.root_writes_only) o.early_storage_fold = false;
+    if (o.parallel_folds == 0) o.parallel_account_fold = false;
     return o;
 }
 
@@ -677,6 +754,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    zilkworm::host::parallel_folds_setting().store(opts.parallel_folds);
     size_t passed = 0, failed = 0, skipped = 0, files = 0;
     for (int i = first_file; i < argc; ++i) {
         const fs::path p{argv[i]};
@@ -720,6 +798,11 @@ int main(int argc, char** argv) {
     sys_println(("eest-engine: files=" + std::to_string(files) + " passed=" + std::to_string(passed) +
                  " failed=" + std::to_string(failed) + " skipped=" + std::to_string(skipped))
                     .c_str());
+    sys_println(g_engaged.line().c_str());
+    if (!opts.stats_file.empty()) {
+        std::ofstream sf(opts.stats_file, std::ios::app);  // one short line: appends of parallel runs do not interleave
+        sf << g_engaged.line() << "\n";
+    }
     if (failed > 0) return 1;
     if (passed == 0) return 2;  // every subtest skipped
     return 0;
