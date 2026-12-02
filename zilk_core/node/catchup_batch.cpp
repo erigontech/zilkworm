@@ -350,7 +350,7 @@ size_t CatchupBatch::overlay_blocks_for_test() const {
     size_t n = 0;
     for (const Shard& sh : shards_) {
         std::lock_guard lk{sh.mu};
-        n += sh.cur.hash2num.size();
+        n += sh.cur.hash2num.size() + sh.old.hash2num.size();
     }
     return n;
 }
@@ -413,9 +413,7 @@ void CatchupBatch::rotate_() {
 void CatchupBatch::release_(std::unique_ptr<std::array<Maps, 2 * kShards>> husks, size_t held) {
     if (!husks || held < 4096) return;  // the husk (or nothing) frees here
     try {
-        // The husk frees on a thread of its own (~100 ms for a full batch's maps), and the trim follows it on the same thread: the
-        // retained pages must be the allocator's before the trim can return them (trim_free_pages: the budget's RssAnon term
-        // ratchets without it).
+        // Free then trim on one thread: the pages must be the allocator's before the trim can return them.
         std::thread{[h = std::move(husks)]() mutable {
             h.reset();
             trim_free_pages();

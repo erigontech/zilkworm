@@ -30,6 +30,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -686,6 +687,22 @@ TEST_CASE("cl-catchup-commit batch: the first catch-up block joins the per-block
     REQUIRE(store_digest(*r.db) == store_digest(*ref.db));
 }
 
+namespace {
+
+//! The file with its trailer's generated_at value (YYYY-MM-DDTHH:MM:SSZ) blanked.
+std::string mask_generated_at(std::string s) {
+    const std::string key = "\"generated_at\":\"";
+    const auto p = s.find(key);
+    REQUIRE(p != std::string::npos);
+    const size_t v = p + key.size();
+    REQUIRE(s.size() >= v + 20);
+    REQUIRE((s[v + 4] == '-' && s[v + 10] == 'T' && s[v + 13] == ':' && s[v + 19] == 'Z'));
+    s.replace(v, 20, std::string(20, '#'));
+    return s;
+}
+
+}  // namespace
+
 TEST_CASE("cl-catchup-commit batch: a diff written during a batch matches the per-block mode's",
           "[node][catchup][batch][diff]") {
     // The diff saver writes on the flush's after_commit and the diff API reads
@@ -727,15 +744,24 @@ TEST_CASE("cl-catchup-commit batch: a diff written during a batch matches the pe
         REQUIRE(rep.has_value());
     }
     REQUIRE(store_digest(*r.db, /*with_stats=*/false) == reference);
-    // The two files, byte for byte.
-    std::ifstream a{path_of("ref.z6sd"), std::ios::binary};
-    std::ifstream b{batched_dir.path / "batch.z6sd", std::ios::binary};
-    REQUIRE(a.good());
-    REQUIRE(b.good());
-    std::string sa{std::istreambuf_iterator<char>{a}, std::istreambuf_iterator<char>{}};
-    std::string sb{std::istreambuf_iterator<char>{b}, std::istreambuf_iterator<char>{}};
+    // The two files, byte for byte, but for the trailer's generated_at (the write time, whole seconds).
+    const auto slurp = [](const std::filesystem::path& p) {
+        std::ifstream f{p, std::ios::binary};
+        REQUIRE(f.good());
+        return std::string{std::istreambuf_iterator<char>{f}, std::istreambuf_iterator<char>{}};
+    };
+    const std::string sa = slurp(path_of("ref.z6sd")), sb = slurp(batched_dir.path / "batch.z6sd");
     REQUIRE(sa.size() == sb.size());
-    REQUIRE(sa == sb);
+    const bool same = mask_generated_at(sa) == mask_generated_at(sb);  // a bool: a failed REQUIRE would print both binary files
+    REQUIRE(same);
+    // A write a second later differs in that stamp alone: a second boundary between two writes (slow TSan runs) is not a diff.
+    std::this_thread::sleep_for(std::chrono::milliseconds{1100});
+    REQUIRE(bal::write_diff(*r.db, bal::WriteOptions{batched_dir.path / "later.z6sd", 3, 12}).has_value());
+    const std::string sc = slurp(batched_dir.path / "later.z6sd");
+    REQUIRE(sc.size() == sb.size());
+    CHECK(sc != sb);
+    const bool same_later = mask_generated_at(sc) == mask_generated_at(sb);
+    CHECK(same_later);
 }
 
 //! A whole file's bytes, hashed the same way the store digest is.
@@ -1810,10 +1836,11 @@ TEST_CASE("cl-catchup-commit batch: the overlay's maps follow the unlanded block
     Rig r{"reclaim-lag", 512, false, 0, false, /*catchup_commit_batch=*/4};
     const Signer sender{21};
     const LagStats st = run_lagging(r, chain, /*chunk=*/4, /*window=*/12, &sender.address);
-    INFO("blocks " << chain.size() << " peak unlanded " << st.peak_unlanded << " peak overlay " << st.peak_overlay);
+    INFO("blocks " << chain.size() << " peak unlanded " << st.peak_unlanded << " peak overlay " << st.peak_overlay
+                   << " end overlay " << st.end_overlay);
     CHECK(st.peak_unlanded >= 12);
-    CHECK(st.peak_overlay <= 3 * st.peak_unlanded);
-    CHECK(st.end_overlay <= 3 * st.peak_unlanded);
+    CHECK(st.peak_overlay <= 2 * st.peak_unlanded + 4);  // cur + old, in blocks; 4 = the chunk
+    CHECK(st.end_overlay <= 2 * st.peak_unlanded + 4);
     r.pipe->batch_step_flush_for_test(-1);
     REQUIRE(r.pipe->flush_batch().has_value());
     REQUIRE(r.db_head() == chain.back().header.number);
@@ -1830,7 +1857,7 @@ TEST_CASE("cl-catchup-commit batch: storage and contracts read right while the f
     Rig r{"reclaim-contract", 512, false, 0, false, /*catchup_commit_batch=*/2};
     const LagStats st = run_lagging(r, chain, /*chunk=*/2, /*window=*/4);
     INFO("blocks " << chain.size() << " peak unlanded " << st.peak_unlanded << " peak overlay " << st.peak_overlay);
-    CHECK(st.peak_overlay <= 3 * st.peak_unlanded);
+    CHECK(st.peak_overlay <= 2 * st.peak_unlanded + 2);  // cur + old, in blocks; 2 = the chunk
     r.pipe->batch_step_flush_for_test(-1);
     REQUIRE(r.pipe->flush_batch().has_value());
     Rig ref{"reclaim-contract-ref", 512};
@@ -1906,6 +1933,164 @@ TEST_CASE("cl-catchup-commit batch: a read falls through the generations, and a 
     CHECK(b.storage(B, s3, v) == HostDb::Overlay::Hit::kPresent);
     CHECK(b.storage(B, s2, v) == HostDb::Overlay::Hit::kAbsent);  // the old slot the delete wiped
     CHECK(b.storage(B, s1, v) == HostDb::Overlay::Hit::kAbsent);
+}
+
+namespace {
+
+//! A batch over a real database (block 1 committed), one block per chunk, the flush held until land(): the database trails by hand.
+struct HandBatch {
+    TempDb tmp;
+    std::unique_ptr<HostDb> db;
+    CatchupBatch b;
+    explicit HandBatch(const char* tag) : tmp{tag} {
+        HostDb::Options o{};
+        o.map_size = 256ull << 20;
+        o.retention = 512;
+        auto d = HostDb::open(tmp.path, o);
+        REQUIRE(d.has_value());
+        db = std::move(*d);
+        BlockWriteSet ws{};
+        ws.number = 1;
+        ws.header = base_header();
+        ws.block_hash = ws.header.hash();
+        ws.state_root = ws.header.state_root;
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->commit_block(*w, ws).has_value());
+        REQUIRE(w->commit().has_value());
+        CatchupBatch::Deps deps{};
+        deps.db = db.get();
+        CatchupBatch::Limits lim{};
+        lim.max_blocks = 64;
+        b.start(std::move(deps), lim);
+        b.set_chunk_blocks_for_test(1);
+        b.step_flush_for_test(0);
+        db->set_overlay(&b);
+    }
+    ~HandBatch() {
+        db->set_overlay(nullptr);
+        b.step_flush_for_test(-1);
+        b.stop();
+    }
+    void block(uint64_t n, const std::function<void(BlockWriteSet&)>& fill) {
+        BlockWriteSet ws{};
+        ws.number = n;
+        ws.header.number = n;
+        ws.block_hash = word(100 + n);
+        fill(ws);
+        b.append(std::move(ws), false);
+    }
+    //! Lands chunks, one at a time, until at most `unlanded` blocks remain.
+    void land(size_t unlanded) {
+        while (b.unlanded_blocks() > unlanded) {
+            const size_t before = b.unlanded_blocks();
+            b.step_flush_for_test(1);
+            for (int i = 0; i < 5000 && b.unlanded_blocks() >= before; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            }
+            REQUIRE(b.unlanded_blocks() < before);
+        }
+    }
+    //! Lands everything and waits for the flush to go idle.
+    void land_all() {
+        b.step_flush_for_test(-1);
+        REQUIRE(b.flush_pending().has_value());
+        b.step_flush_for_test(0);
+    }
+};
+
+AccountRow nonce_row(uint64_t nonce) {
+    AccountRow r{};
+    r.nonce = nonce;
+    return r;
+}
+
+}  // namespace
+
+TEST_CASE("cl-catchup-commit batch: reclaim moves the flat cache's epoch before any row leaves the maps",
+          "[node][catchup][batch][reclaim][epoch]") {
+    // A pool round that noted the epoch earlier and fills after a drop would cache a database row the drop made visible too early.
+    const auto A = addr(1001);
+    for (const bool lagging : {false, true}) {
+        CAPTURE(lagging);
+        HandBatch h{lagging ? "epoch-lag" : "epoch-clear"};
+        FlatCache fc{1u << 20};
+        fc.bind(1, evmc::bytes32{});
+        h.block(2, [&](BlockWriteSet& ws) { ws.accounts.push_back({A, nonce_row(1)}); });
+        h.block(3, [&](BlockWriteSet& ws) { ws.accounts.push_back({A, nonce_row(2)}); });
+        if (lagging) {
+            REQUIRE_FALSE(h.b.reclaim());  // nothing landed: the maps freeze as the old generation
+            h.block(4, [&](BlockWriteSet& ws) { ws.accounts.push_back({A, nonce_row(3)}); });
+            h.land(1);  // blocks 2 and 3 landed, block 4 pending: the old generation may go
+        } else {
+            h.land_all();
+        }
+        const size_t held = h.b.overlay_blocks_for_test();
+        REQUIRE(held == (lagging ? 3u : 2u));
+        const FlatCache::Reader stale = fc.reader();  // the pool's round: noted before the drop
+        const uint64_t epoch_before = fc.epoch();
+        size_t held_at_bump = 0;
+        uint64_t epoch_at_bump = 0;
+        const bool dropped = h.b.reclaim([&] {
+            fc.bump_epoch();
+            held_at_bump = h.b.overlay_blocks_for_test();
+            epoch_at_bump = fc.epoch();
+        });
+        CHECK(dropped);
+        CHECK(held_at_bump == held);  // the rows were still there when the epoch moved
+        CHECK(epoch_at_bump != epoch_before);
+        CHECK(h.b.overlay_blocks_for_test() == (lagging ? 1u : 0u));
+        stale.fill_account(A, nonce_row(1));
+        AccountRow out{};
+        const FlatCache::Reader fresh = fc.reader();
+        CHECK(fresh.account(A, out) == FlatCache::Hit::kMiss);  // the stale fill was refused
+        fresh.fill_account(A, nonce_row(1));
+        CHECK(fresh.account(A, out) == FlatCache::Hit::kPresent);
+    }
+}
+
+TEST_CASE("cl-catchup-commit batch: a delete's wipe holds while the database trails and the generations turn",
+          "[node][catchup][batch][reclaim][wipe]") {
+    // The database holds A's slots s1, s2 (landed); a delete and a re-create of A sit in the maps, unlanded and across a rotation.
+    // Reads through the overlay must never show a slot the delete cleared, whichever layer holds the delete.
+    const auto A = addr(1001);
+    const auto s1 = word(1), s2 = word(2), s3 = word(3);
+    HandBatch h{"wipe-lag"};
+    h.block(2, [&](BlockWriteSet& ws) {
+        ws.accounts.push_back({A, nonce_row(1)});
+        ws.storage.push_back({A, s1, word(5)});
+        ws.storage.push_back({A, s2, word(6)});
+    });
+    h.land_all();
+    CHECK(h.b.reclaim());  // landed: the maps are empty, the database holds s1, s2
+    const auto read = [&](const char* when, uint64_t nonce, bool has_s3) {
+        INFO(when);
+        auto rt = h.db->begin_read_overlay();
+        REQUIRE(rt.has_value());
+        const auto row = h.db->get_account(*rt, A);
+        REQUIRE(row.has_value());
+        CHECK(row->nonce == nonce);
+        const auto v = [&](const evmc::bytes32& k) { return h.db->get_storage(*rt, A, k).value_or(evmc::bytes32{}); };
+        CHECK(v(s1) == evmc::bytes32{});
+        CHECK(v(s2) == evmc::bytes32{});
+        CHECK(v(s3) == (has_s3 ? word(8) : evmc::bytes32{}));
+    };
+    h.block(3, [&](BlockWriteSet& ws) { ws.accounts.push_back({A, std::nullopt}); });
+    REQUIRE_FALSE(h.b.reclaim());  // the delete freezes as the old generation
+    h.block(4, [&](BlockWriteSet& ws) {
+        ws.accounts.push_back({A, nonce_row(9)});
+        ws.storage.push_back({A, s3, word(8)});
+    });
+    read("delete in old, re-create in cur", 9, true);
+    h.block(5, [&](BlockWriteSet& ws) { ws.accounts.push_back({A, nonce_row(10)}); });
+    read("slot-only/row-only block over both", 10, true);
+    h.land(2);  // the delete landed; 4 and 5 pending
+    read("delete landed", 10, true);
+    CHECK(h.b.reclaim());  // old (blocks 2..3) is landed and goes
+    read("old retired", 10, true);
+    h.land_all();
+    CHECK(h.b.reclaim());
+    read("all landed", 10, true);
 }
 
 // ---- --parallel-folds under a batched catch-up --------------------------------------
