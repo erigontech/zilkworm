@@ -447,8 +447,21 @@ Result<void> HostDb::Txn::commit() {
 
 // ---- open / close ----------------------------------------------------------
 
+const char* HostDb::unsupported_option(StoreLayout l, const Options& o) noexcept {
+    const LayoutCaps c = caps_of(l);
+    if (!c.extent && !o.extent_dir.empty()) return "--extent-dir";
+    if (!c.stubs && o.stub_storage_leaves) return "--stub-storage-leaves";
+    if (!c.stubs && o.verify_stub_reads) return "--verify-stub-reads";
+    return nullptr;  // --no-hash-nodes on a layout without the table is a no-op, not a refusal
+}
+
 Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
                                              const Options& opts) {
+    if (const char* bad = unsupported_option(opts.schema, opts)) {
+        sys_println(std::string{"{\"db\":\"option_unsupported\",\"schema\":"} +
+                    std::to_string(static_cast<unsigned>(opts.schema)) + ",\"option\":\"" + bad + "\"}");
+        return std::unexpected(Error::kDbCorrupt);
+    }
     auto db = std::unique_ptr<HostDb>(new HostDb());
     db->opts_ = opts;
     db->never_commit_.store(opts.never_commit, std::memory_order_release);

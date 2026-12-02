@@ -1056,3 +1056,14 @@ TEST_CASE("write_hash_nodes=false writes positions and nothing else",
     CHECK(db->node_row_count(*r) == 0);
     CHECK_FALSE(db->get_node(*r, np.hash).has_value());
 }
+
+TEST_CASE("layout capabilities: schema 3 has every capability and refuses no option", "[node][hostdb][layout]") {
+    const auto c = caps_of(StoreLayout::kSchema3);
+    CHECK((c.extent && c.stubs && c.hash_nodes && c.owner_ids));
+    HostDb::Options o;
+    o.extent_dir = "/x";
+    o.stub_storage_leaves = true;
+    o.verify_stub_reads = true;
+    o.write_hash_nodes = false;
+    CHECK(HostDb::unsupported_option(StoreLayout::kSchema3, o) == nullptr);
+}

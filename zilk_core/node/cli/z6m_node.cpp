@@ -766,7 +766,8 @@ void usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string db_path, jwt_path, addr{"127.0.0.1"}, extent_dir;
+    std::string db_path, jwt_path, addr{"127.0.0.1"};
+    HostDb::Options dbo{};
     uint16_t port = 8551;
     size_t workers = 4;
     bool emit_witness = true;
@@ -776,10 +777,6 @@ int main(int argc, char** argv) {
     bool retention_given = false;
     std::string save_diff_dir;  // empty = off
     uint64_t save_diff_every = 1000, save_diff_lag = 96;
-    bool write_hash_nodes = true;
-    bool verify_stub_reads = false;
-    bool stub_storage_leaves = false;
-    bool extent_prefault = true;
     bool mdbx_writemap = false, mdbx_nordahead = false;
     std::string catchup, catchup_cl, diff_addr{"127.0.0.1"}, diff_cache, blobs_el;
     // The host:port flags, split once at the command line: the catch-up threads used
@@ -901,11 +898,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--keep-witness") { if (!num("--keep-witness", keep_witness, 0, kAnyValue)) return 2; }
         else if (a == "--witness-dir") witness_dir = next("--witness-dir");
         else if (a == "--no-witness") emit_witness = false;
-        else if (a == "--no-hash-nodes") write_hash_nodes = false;
-        else if (a == "--extent-dir") extent_dir = next("--extent-dir");
-        else if (a == "--verify-stub-reads") verify_stub_reads = true;
-        else if (a == "--stub-storage-leaves") stub_storage_leaves = true;
-        else if (a == "--no-extent-prefault") extent_prefault = false;
+        else if (a == "--no-hash-nodes") dbo.write_hash_nodes = false;
+        else if (a == "--extent-dir") dbo.extent_dir = next("--extent-dir");
+        else if (a == "--verify-stub-reads") dbo.verify_stub_reads = true;
+        else if (a == "--stub-storage-leaves") dbo.stub_storage_leaves = true;
+        else if (a == "--no-extent-prefault") dbo.extent_prefault = false;
         else if (a == "--mdbx-writemap") mdbx_writemap = true;
         else if (a == "--mdbx-nordahead") mdbx_nordahead = true;
         else if (a == "--diff-port") { if (!num("--diff-port", diff_port, 0, 65535)) return 2; }
@@ -1499,7 +1496,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         return 2;
     }
 #endif
-    HostDb::Options dbo{};
     {
         // Reader slots (HostDb::Options::max_readers). libmdbx binds one to every thread
         // that has begun a read transaction -- the environment is opened without
@@ -1546,11 +1542,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
 
     if (retention != 0) dbo.retention = retention;
-    dbo.write_hash_nodes = write_hash_nodes;
-    dbo.extent_dir = extent_dir;
-    dbo.verify_stub_reads = verify_stub_reads;
-    dbo.stub_storage_leaves = stub_storage_leaves;
-    dbo.extent_prefault = extent_prefault;
+    if (const char* bad = HostDb::unsupported_option(dbo.schema, dbo)) {
+        std::fprintf(stderr, "%s: not supported by a schema %u store\n", bad, static_cast<unsigned>(dbo.schema));
+        return 2;
+    }
     dbo.mdbx_writemap = mdbx_writemap;
     dbo.mdbx_nordahead = mdbx_nordahead;
     // No-commit mode opens the store's side channels read-only as well: the
@@ -1675,7 +1670,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::string info = "{\"argv\":\"" + dbtrace::json_escape(argv_j) + "\",\"store\":\"" +
                            dbtrace::json_escape(db_path) + "\",\"level\":\"" + db_trace_level + "\",\"faults\":" +
                            (db_trace_faults ? "1" : "0");
-        info += "," + dbtrace::host_context_json({db_path, extent_dir}, db_page_bytes);
+        info += "," + dbtrace::host_context_json({db_path, dbo.extent_dir.string()}, db_page_bytes);
         info += ",\"not_traced\":[\"NodeCursor scans\",\"for_each_* scans\",\"hash-keyed nodes\",\"raw mdbx outside host_db.cpp\"]}";
         if (!dbtrace::start(db_trace_dir, info, db_trace_level == "full", db_trace_faults, chain_id, db_schema,
                             db_extent_k)) {

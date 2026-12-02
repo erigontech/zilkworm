@@ -28,6 +28,7 @@
 
 #include <zilk_core/node/node_key.hpp>
 #include <zilk_core/node/extent_store.hpp>
+#include <zilk_core/node/store_layout.hpp>
 
 namespace zilkworm::host {
 
@@ -137,7 +138,12 @@ class HostDb {
         //! for a random-read workload.
         bool mdbx_writemap{false};
         bool mdbx_nordahead{false};
+        //! Layout of a fresh store (store_layout.hpp).
+        StoreLayout schema{StoreLayout::kSchema3};
     };
+
+    //! The first option `l` cannot honor, as its CLI flag; null if all are supported (store_layout.hpp caps_of).
+    static const char* unsupported_option(StoreLayout l, const Options& o) noexcept;
 
     //! What the `owners` index knows about keccak(address): the 6-byte id its
     //! trie rows are keyed by (node_key.hpp) and, once some write named it,
@@ -675,6 +681,7 @@ class HostDb {
     Result<size_t> sweep(Txn&, uint64_t horizon, size_t budget = 200000);
 
     const Options& options() const noexcept { return opts_; }
+    StoreLayout layout() const noexcept { return opts_.schema; }
 
     //! Truncated node key: the first 8 bytes of the hash, matching
     //! zilkworm::hash_key8 so the host store and the witness MPHF agree on what
