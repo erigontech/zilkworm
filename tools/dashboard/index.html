@@ -371,7 +371,7 @@ $("tableToggle").onclick = () => { tableView = !tableView; $("tableToggle").setA
 function rows(){
   const ser = (S.series || []).slice(-N), win = []; let g = 0, t = 0;
   return ser.map(p => {
-    const r = {block:p[0], pay:p[1], lag:p[2]/1000, gas:p[3], txs:p[4], follow:p[2] < 12000, roll:null};
+    const r = {block:p[0], pay:p[1], lag:p[2]/1000, gas:p[3], txs:p[4], follow:p[2] < 12000 && !p[5], warm:!!p[5], roll:null};
     if (r.follow){ win.push(r); g += r.gas; t += r.pay; if (win.length > 50){ const o = win.shift(); g -= o.gas; t -= o.pay; } }
     if (win.length >= 10 && t > 0) r.roll = g / (t/1000);
     return r;
@@ -494,7 +494,9 @@ function render(){
   renderChrome();
   const st = S.status || {}, cont = st.containers || {}, bad = S.bad || [], wn = S.wn, data = rows(); DATA = data;
   clear($("heroV")).append(wn && wn.mgas_s != null ? fmt(wn.mgas_s) : "–", h("small", null, "Mgas/s"));
-  $("heroS").textContent = wn ? `average over the last ${wn.n} blocks` : "";
+  const stl = (S.stalls || []).slice(-3).map(x => `${x[0]} +${x[1]} blocks (${Math.round(x[2] / 60)} min)`).join(", ");
+  $("heroS").textContent = (wn ? `average over the last ${wn.n} steady blocks` : "")
+    + (S.warm_left ? ` · warming up: ${S.warm_left} blocks left, not counted` : "") + (stl ? ` · stalled at ${stl}` : "");
   $("miniGas").textContent = wn ? fmt(wn.mgas_blk) + " M" : "–";
   const live = data.filter(r => r.follow);
   $("miniTxs").textContent = live.length ? fmt(live.reduce((a, r) => a + r.txs, 0) / live.length, 0) : "–";
