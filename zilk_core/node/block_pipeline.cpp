@@ -1287,7 +1287,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                     [this, &node_cache, on_overlay = plan.on_overlay()] { return open_early_backend(db_, on_overlay, node_cache); },
                     state, *reuse_table, block.transactions.size(), &sink_,
                     eth != nullptr && eth->early_fold_first_write, eth != nullptr ? eth->early_fold_delay_us : 0u,
-                    cfg_.engine_cpu});
+                    cfg_.engine_cpu, eth != nullptr && eth->early_fold_wrong_root});
                 early->begin();
                 chain.set_applied_observer(&*early);
                 out.us.early_fold_mode = 1;
@@ -1987,8 +1987,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             }
             // Folds that ran on other threads are the new code here: before any verdict
             // the block is folded again one after another, which is what decides.
-            if (res.folds.parallel > 0 && !no_reuse_once_) {
-                out = rerun_without_reuse("state root (parallel folds)");
+            if ((res.folds.parallel > 0 || res.folds.early > 0) && !no_reuse_once_) {
+                out = rerun_without_reuse("state root (parallel or early folds)");
                 return out;
             }
             // Nothing above re-runs it: this is the verdict, and the last moment the block's write set exists.
@@ -2060,8 +2060,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                     rc.set_parallel_folds(nullptr);
                     rc.set_node_sink(nullptr);
                     rc.set_stamp(Stamp::none_last);
-                    rc.check(block.header, rev);  // the same walk as above: it found no fault then
+                    const auto again = rc.check(block.header, rev);  // the same walk as above: it found no fault then
                     state.note_nodes(false);
+                    if (again.fault != TrieFault::none || again.ok) {  // ok: the serial fold has the header's root, so the first fold was wrong
+                        out.status = Outcome::Status::kInternalError;
+                        out.internal = again.ok ? Error::kRootMismatch : error_of(again.fault);
+                        return out;
+                    }
                 }
                 if (recorder_.node_conflict()) {
                     sys_println("{\"node_payload_bad\":{\"where\":\"verdict\",\"conflict\":true}}");

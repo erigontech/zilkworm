@@ -116,6 +116,7 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
         bool first_write{false};  //!< tests: an account's last writer is taken to be its first
         uint32_t delay_us{0};     //!< tests: a fold thread waits this long before each fold
         int engine_cpu{-1};       //!< the fold threads stay off it
+        bool wrong_root{false};   //!< tests: every fold taken names a wrong root
     };
     explicit EarlyFolds(Env env);
     ~EarlyFolds() override { end(); }

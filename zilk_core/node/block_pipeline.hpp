@@ -95,6 +95,8 @@ class BlockPipeline {
         uint32_t early_fold_delay_us{0};
         //! The serial pass waits for every early fold started, so the check finds them done.
         bool early_fold_settle{false};
+        //! Every early fold the check takes names a wrong storage root.
+        bool early_fold_wrong_root{false};
     };
 
     struct Config {
