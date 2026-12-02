@@ -182,6 +182,7 @@ void CatchupBatch::append(BlockWriteSet&& ws, bool witness_staged) {
             wake = true;  // the witness thread persists it now, not at the next flush trigger
         }
         pending_.push_back(std::move(ws));
+        ++blocks_appended_;
         bytes_ += add;
         gas_ += gas;
         if (window_start_ == std::chrono::steady_clock::time_point{}) {
@@ -245,6 +246,8 @@ void CatchupBatch::abandon() {
         }
         inflight_.clear();
         pending_.clear();
+        blocks_appended_ = blocks_landed_;
+        old_mark_ = 0;
         bytes_ = 0;
         gas_ = 0;
         window_start_ = std::chrono::steady_clock::time_point{};
@@ -272,13 +275,14 @@ void CatchupBatch::apply_(const BlockWriteSet& ws) {
     for (const auto& [addr, row] : ws.accounts) {
         Shard& sh = shard_w_(addr.bytes, sizeof addr.bytes);
         std::lock_guard lk{sh.mu};
-        AccountState& st = sh.accounts[addr];
+        AccountState& st = sh.cur.accounts[addr];
         if (row) {
             st.row = *row;
             st.deleted = false;
         } else {
             st.row.reset();
             st.deleted = true;
+            st.wiped = true;
             st.slots.clear();
         }
         any = true;
@@ -286,7 +290,7 @@ void CatchupBatch::apply_(const BlockWriteSet& ws) {
     for (const auto& [addr, slot, value] : ws.storage) {
         Shard& sh = shard_w_(addr.bytes, sizeof addr.bytes);
         std::lock_guard lk{sh.mu};
-        AccountState& st = sh.accounts[addr];
+        AccountState& st = sh.cur.accounts[addr];
         if (st.deleted) continue;  // its slots are gone from the database too
         if (evmc::is_zero(value)) {
             st.slots.insert_or_assign(slot, std::optional<evmc::bytes32>{});
@@ -300,7 +304,7 @@ void CatchupBatch::apply_(const BlockWriteSet& ws) {
         auto held = std::make_shared<const Bytes>(body.begin(), body.end());
         Shard& sh = shard_w_(h.bytes, sizeof h.bytes);
         std::lock_guard lk{sh.mu};
-        sh.codes.insert_or_assign(h, std::move(held));
+        sh.cur.codes.insert_or_assign(h, std::move(held));
         any = true;
     }
     const bool hash_nodes = d_.db == nullptr || d_.db->options().write_hash_nodes;
@@ -311,7 +315,7 @@ void CatchupBatch::apply_(const BlockWriteSet& ws) {
         {
             Shard& sh = shard_w_(kb, klen);
             std::lock_guard lk{sh.mu};
-            sh.nodes_path.insert_or_assign(std::string{reinterpret_cast<const char*>(kb), klen},
+            sh.cur.nodes_path.insert_or_assign(std::string{reinterpret_cast<const char*>(kb), klen},
                                            PathNode{np.hash, held});
         }
         if (hash_nodes) {
@@ -319,7 +323,7 @@ void CatchupBatch::apply_(const BlockWriteSet& ws) {
             // overlay does not hold them (see node() above).
             Shard& sh = shard_w_(np.hash.bytes, sizeof np.hash.bytes);
             std::lock_guard lk{sh.mu};
-            sh.nodes_hash.insert_or_assign(np.hash, held);
+            sh.cur.nodes_hash.insert_or_assign(np.hash, held);
         }
         any = true;
     }
@@ -327,66 +331,90 @@ void CatchupBatch::apply_(const BlockWriteSet& ws) {
         auto held = std::make_shared<const Bytes>(ws.body_rlp.begin(), ws.body_rlp.end());
         Shard& sh = shard_w_(ws.block_hash.bytes, sizeof ws.block_hash.bytes);
         std::lock_guard lk{sh.mu};
-        sh.bodies.insert_or_assign(ws.block_hash, std::move(held));
+        sh.cur.bodies.insert_or_assign(ws.block_hash, std::move(held));
         any = true;
     }
     {
         Shard& sh = shard_w_(ws.block_hash.bytes, sizeof ws.block_hash.bytes);
         std::lock_guard lk{sh.mu};
-        sh.hash2num.insert_or_assign(ws.block_hash, ws.number);
+        sh.cur.hash2num.insert_or_assign(ws.block_hash, ws.number);
         any = true;
     }
-    if (any) nonempty_.store(true, std::memory_order_relaxed);
+    if (any) {
+        cur_any_.store(true, std::memory_order_relaxed);
+        nonempty_.store(true, std::memory_order_relaxed);
+    }
+}
+
+size_t CatchupBatch::overlay_blocks_for_test() const {
+    size_t n = 0;
+    for (const Shard& sh : shards_) {
+        std::lock_guard lk{sh.mu};
+        n += sh.cur.hash2num.size();
+    }
+    return n;
 }
 
 void CatchupBatch::clear_maps_() {
-    //! What the shards held, until it is freed. The maps are swapped out one
-    //! by one, not the shards (a shard's mutex cannot move); a reader that
-    //! took the lock before the swap reads the husk's maps and has already
-    //! copied what it found.
-    struct Husk {
-        std::unordered_map<evmc::address, AccountState, MemHash<evmc::address>> accounts;
-        std::unordered_map<evmc::bytes32, std::shared_ptr<const Bytes>, MemHash<evmc::bytes32>> codes;
-        std::unordered_map<std::string, PathNode, SvHash, SvEq> nodes_path;
-        std::unordered_map<evmc::bytes32, std::shared_ptr<const Bytes>, MemHash<evmc::bytes32>> nodes_hash;
-        std::unordered_map<evmc::bytes32, std::shared_ptr<const Bytes>, MemHash<evmc::bytes32>> bodies;
-        std::unordered_map<evmc::bytes32, uint64_t, MemHash<evmc::bytes32>> hash2num;
-    };
-    std::unique_ptr<std::array<Husk, kShards>> husks;
+    // Swapped out one by one (a shard's mutex cannot move); a reader that took the lock before the swap reads the husk's maps and
+    // has already copied what it found.
+    std::unique_ptr<std::array<Maps, 2 * kShards>> husks;
     size_t held = 0;
     try {
-        husks = std::make_unique<std::array<Husk, kShards>>();
+        husks = std::make_unique<std::array<Maps, 2 * kShards>>();
     } catch (...) {
     }
     for (size_t i = 0; i < kShards; ++i) {
         Shard& sh = shards_[i];
         std::lock_guard lk{sh.mu};
+        held += sh.cur.rows() + sh.old.rows();
         if (husks) {
-            Husk& h = (*husks)[i];
-            held += sh.accounts.size() + sh.codes.size() + sh.nodes_path.size() + sh.nodes_hash.size() +
-                    sh.bodies.size() + sh.hash2num.size();
-            h.accounts.swap(sh.accounts);
-            h.codes.swap(sh.codes);
-            h.nodes_path.swap(sh.nodes_path);
-            h.nodes_hash.swap(sh.nodes_hash);
-            h.bodies.swap(sh.bodies);
-            h.hash2num.swap(sh.hash2num);
+            (*husks)[2 * i].swap(sh.cur);
+            (*husks)[2 * i + 1].swap(sh.old);
         } else {
-            sh.accounts.clear();
-            sh.codes.clear();
-            sh.nodes_path.clear();
-            sh.nodes_hash.clear();
-            sh.bodies.clear();
-            sh.hash2num.clear();
+            sh.cur = Maps{};
+            sh.old = Maps{};
         }
     }
+    cur_any_.store(false, std::memory_order_relaxed);
+    old_any_.store(false, std::memory_order_relaxed);
     nonempty_.store(false, std::memory_order_relaxed);
+    release_(std::move(husks), held);
+}
+
+void CatchupBatch::retire_old_() {
+    std::unique_ptr<std::array<Maps, 2 * kShards>> husks;
+    size_t held = 0;
+    try {
+        husks = std::make_unique<std::array<Maps, 2 * kShards>>();
+    } catch (...) {
+    }
+    for (size_t i = 0; i < kShards; ++i) {
+        Shard& sh = shards_[i];
+        std::lock_guard lk{sh.mu};
+        held += sh.old.rows();
+        if (husks) (*husks)[i].swap(sh.old);
+        else sh.old = Maps{};
+    }
+    old_any_.store(false, std::memory_order_relaxed);
+    nonempty_.store(cur_any_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    release_(std::move(husks), held);
+}
+
+void CatchupBatch::rotate_() {
+    for (Shard& sh : shards_) {
+        std::lock_guard lk{sh.mu};
+        sh.old.swap(sh.cur);  // old was empty
+    }
+    old_any_.store(true, std::memory_order_relaxed);
+    cur_any_.store(false, std::memory_order_relaxed);
+}
+
+void CatchupBatch::release_(std::unique_ptr<std::array<Maps, 2 * kShards>> husks, size_t held) {
     if (!husks || held < 4096) return;  // the husk (or nothing) frees here
     try {
-        // The husk frees on a thread of its own (~100 ms for a full batch's
-        // maps), and the trim follows it on the same thread: the retained
-        // pages must be the allocator's before the trim can return them
-        // (catchup_batch.cpp trim_free_pages -- the budget's RssAnon term
+        // The husk frees on a thread of its own (~100 ms for a full batch's maps), and the trim follows it on the same thread: the
+        // retained pages must be the allocator's before the trim can return them (trim_free_pages: the budget's RssAnon term
         // ratchets without it).
         std::thread{[h = std::move(husks)]() mutable {
             h.reset();
@@ -398,23 +426,24 @@ void CatchupBatch::clear_maps_() {
 }
 
 // ---- the read side (HostDb::Overlay) ---------------------------------------
-// Each one: the fast path, the shard lock, the answer. A reader either takes
-// the lock and copies or shares, or it misses and reads the database -- which
-// holds the same bytes for anything the overlay has already landed, and is a
-// step older only for the pool's between-blocks round, whose speculation is
-// discarded.
+// Each one: the fast path, the shard lock, the answer from the current generation, else the old one. A reader either finds the row
+// or misses and reads the database, which holds the same bytes for anything already landed (the old generation goes only once its
+// blocks have), and is a step older only for the pool's between-blocks round, whose speculation is discarded.
 
 CatchupBatch::Hit CatchupBatch::account(const evmc::address& a, AccountRow& out) const noexcept {
     if (!nonempty_.load(std::memory_order_relaxed)) return Hit::kNone;
     const Shard& sh = shard_(a.bytes, sizeof a.bytes);
     std::lock_guard lk{sh.mu};
-    const auto it = sh.accounts.find(a);
-    if (it == sh.accounts.end()) return Hit::kNone;
-    if (it->second.row) {
-        out = *it->second.row;
-        return Hit::kPresent;
+    for (const Maps* m : {&sh.cur, &sh.old}) {
+        const auto it = m->accounts.find(a);
+        if (it == m->accounts.end()) continue;
+        if (it->second.row) {
+            out = *it->second.row;
+            return Hit::kPresent;
+        }
+        if (it->second.deleted) return Hit::kAbsent;
     }
-    return it->second.deleted ? Hit::kAbsent : Hit::kNone;
+    return Hit::kNone;
 }
 
 CatchupBatch::Hit CatchupBatch::storage(const evmc::address& a, const evmc::bytes32& slot,
@@ -422,38 +451,45 @@ CatchupBatch::Hit CatchupBatch::storage(const evmc::address& a, const evmc::byte
     if (!nonempty_.load(std::memory_order_relaxed)) return Hit::kNone;
     const Shard& sh = shard_(a.bytes, sizeof a.bytes);
     std::lock_guard lk{sh.mu};
-    const auto it = sh.accounts.find(a);
-    if (it == sh.accounts.end()) return Hit::kNone;
-    if (it->second.deleted) return Hit::kAbsent;
-    const auto s = it->second.slots.find(slot);
-    if (s == it->second.slots.end()) return Hit::kNone;
-    if (s->second) {
-        out = *s->second;
-        return Hit::kPresent;
+    for (const Maps* m : {&sh.cur, &sh.old}) {
+        const auto it = m->accounts.find(a);
+        if (it == m->accounts.end()) continue;
+        if (it->second.deleted) return Hit::kAbsent;
+        const auto s = it->second.slots.find(slot);
+        if (s != it->second.slots.end()) {
+            if (!s->second) return Hit::kAbsent;
+            out = *s->second;
+            return Hit::kPresent;
+        }
+        if (it->second.wiped) return Hit::kAbsent;
     }
-    return Hit::kAbsent;
+    return Hit::kNone;
 }
 
 std::shared_ptr<const Bytes> CatchupBatch::code(const evmc::bytes32& h) const noexcept {
     if (!nonempty_.load(std::memory_order_relaxed)) return nullptr;
     const Shard& sh = shard_(h.bytes, sizeof h.bytes);
     std::lock_guard lk{sh.mu};
-    const auto it = sh.codes.find(h);
-    return it == sh.codes.end() ? nullptr : it->second;
+    for (const Maps* m : {&sh.cur, &sh.old}) {
+        const auto it = m->codes.find(h);
+        if (it != m->codes.end()) return it->second;
+    }
+    return nullptr;
 }
 
 std::shared_ptr<const Bytes> CatchupBatch::node(const evmc::bytes32& h) const noexcept {
     if (!nonempty_.load(std::memory_order_relaxed)) return nullptr;
-    // --no-hash-nodes: the database will not hold these rows once the batch
-    // lands (commit_block skips the hash-keyed table), so the overlay must
-    // not serve them either -- a reader whose snapshot predates the landing
-    // would be answered from rows that vanish at the reclaim, which is the
-    // mode's contract turned inside out.
+    // --no-hash-nodes: the database will not hold these rows once the batch lands (commit_block skips the hash-keyed table), so
+    // the overlay must not serve them either: a reader whose snapshot predates the landing would be answered from rows that vanish
+    // at the reclaim, which is the mode's contract turned inside out.
     if (d_.db != nullptr && !d_.db->options().write_hash_nodes) return nullptr;
     const Shard& sh = shard_(h.bytes, sizeof h.bytes);
     std::lock_guard lk{sh.mu};
-    const auto it = sh.nodes_hash.find(h);
-    return it == sh.nodes_hash.end() ? nullptr : it->second;
+    for (const Maps* m : {&sh.cur, &sh.old}) {
+        const auto it = m->nodes_hash.find(h);
+        if (it != m->nodes_hash.end()) return it->second;
+    }
+    return nullptr;
 }
 
 CatchupBatch::NodeAt CatchupBatch::node_at(const evmc::bytes32& owner,
@@ -463,26 +499,34 @@ CatchupBatch::NodeAt CatchupBatch::node_at(const evmc::bytes32& owner,
     const size_t klen = encode_mem_key(owner, path, kb);
     const Shard& sh = shard_(kb, klen);
     std::lock_guard lk{sh.mu};
-    const auto it = sh.nodes_path.find(std::string_view{reinterpret_cast<const char*>(kb), klen});
-    if (it == sh.nodes_path.end()) return {};
-    return NodeAt{it->second.hash, it->second.rlp};
+    const std::string_view key{reinterpret_cast<const char*>(kb), klen};
+    for (const Maps* m : {&sh.cur, &sh.old}) {
+        const auto it = m->nodes_path.find(key);
+        if (it != m->nodes_path.end()) return NodeAt{it->second.hash, it->second.rlp};
+    }
+    return {};
 }
 
 std::shared_ptr<const Bytes> CatchupBatch::body(const evmc::bytes32& h) const noexcept {
     if (!nonempty_.load(std::memory_order_relaxed)) return nullptr;
     const Shard& sh = shard_(h.bytes, sizeof h.bytes);
     std::lock_guard lk{sh.mu};
-    const auto it = sh.bodies.find(h);
-    return it == sh.bodies.end() ? nullptr : it->second;
+    for (const Maps* m : {&sh.cur, &sh.old}) {
+        const auto it = m->bodies.find(h);
+        if (it != m->bodies.end()) return it->second;
+    }
+    return nullptr;
 }
 
 std::optional<uint64_t> CatchupBatch::number_by_hash(const evmc::bytes32& h) const noexcept {
     if (!nonempty_.load(std::memory_order_relaxed)) return std::nullopt;
     const Shard& sh = shard_(h.bytes, sizeof h.bytes);
     std::lock_guard lk{sh.mu};
-    const auto it = sh.hash2num.find(h);
-    if (it == sh.hash2num.end()) return std::nullopt;
-    return it->second;
+    for (const Maps* m : {&sh.cur, &sh.old}) {
+        const auto it = m->hash2num.find(h);
+        if (it != m->hash2num.end()) return it->second;
+    }
+    return std::nullopt;
 }
 
 // ---- the flush ------------------------------------------------------------
@@ -619,7 +663,7 @@ void CatchupBatch::flush_run_() {
                 gas0 = gas_;
                 window0 = window_start_;
             }
-            if (have == 0 || paused_.load(std::memory_order_relaxed)) break;
+            if (have == 0 || paused_.load(std::memory_order_relaxed) || flush_budget_.load(std::memory_order_relaxed) == 0) break;
             if (!commit_pending_()) break;  // failed: err_ waits for execute() to take it
             if (d_.log) {
                 const auto window = clock::now() - window0;
@@ -684,10 +728,12 @@ bool CatchupBatch::commit_pending_() {
     } clear_flushing{flushing_};
     uint64_t landed_now = 0;
     while (!stop_.load(std::memory_order_relaxed) && !paused_.load(std::memory_order_relaxed)) {
+        if (const int b = flush_budget_.load(std::memory_order_relaxed); b == 0) break;
+        else if (b > 0) flush_budget_.store(b - 1, std::memory_order_relaxed);
         std::vector<BlockWriteSet> chunk;
         {
             std::lock_guard lk{mu_};
-            const size_t n = std::min<size_t>(kBatchChunkBlocks, pending_.size());
+            const size_t n = std::min<size_t>(chunk_blocks_.load(std::memory_order_relaxed), pending_.size());
             if (n == 0) break;
             chunk.reserve(n);
             size_t cost = 0;
@@ -727,6 +773,7 @@ bool CatchupBatch::commit_pending_() {
         {
             std::lock_guard lk{mu_};
             if (chunk.back().number > committed_to_) committed_to_ = chunk.back().number;
+            blocks_landed_ += chunk.size();
             inflight_.clear();
             // A landed chunk is a chunk's worth of backlog gone: a bound or
             // cap waiter (flush_to_bound, and the block cap that waits on the
