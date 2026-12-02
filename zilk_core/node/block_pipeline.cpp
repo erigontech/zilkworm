@@ -2066,8 +2066,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                     rc.set_parallel_folds(nullptr);
                     rc.set_node_sink(nullptr);
                     rc.set_stamp(Stamp::none_last);
-                    rc.check(block.header, rev);  // the same walk as above: it found no fault then
+                    const auto again = rc.check(block.header, rev);  // the same walk as above: it found no fault then
                     state.note_nodes(false);
+                    if (again.fault != TrieFault::none) { out.status = Outcome::Status::kInternalError; out.internal = error_of(again.fault); return out; }
                 }
                 if (recorder_.node_conflict()) {
                     sys_println("{\"node_payload_bad\":{\"where\":\"verdict\",\"conflict\":true}}");
