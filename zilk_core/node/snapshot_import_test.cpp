@@ -17,6 +17,8 @@
 #include <string>
 #include <vector>
 
+#include <unistd.h>
+
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/core/types_zz/account.hpp>
@@ -38,7 +40,7 @@ struct Temp {
     explicit Temp(const char* tag) {
         static std::atomic<int> seq{0};
         dir = std::filesystem::temp_directory_path() /
-              ("z6m_import_" + std::string{tag} + "_" + std::to_string(seq++));
+              ("z6m_import_" + std::string{tag} + "_" + std::to_string(::getpid()) + "_" + std::to_string(seq++));
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
         std::filesystem::create_directories(dir, ec);
