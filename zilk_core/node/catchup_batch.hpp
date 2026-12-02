@@ -208,12 +208,8 @@ class CatchupBatch final : public HostDb::Overlay {
         return e;
     }
 
-    //! Between blocks, on the engine thread: drops the rows the database holds. Nothing in flight and nothing pending: everything.
-    //! Otherwise generations: the maps rotate (current -> old) and the old generation goes once every block in it has landed, so the
-    //! maps hold at most about twice the unlanded window. A block's snapshot opens after this returns, so it holds every drop; only
-    //! an older reader (the pool's round) can miss one, and its speculation is discarded. Never in no-commit mode (the maps are the
-    //! only state there). Returns whether rows were dropped.
-    bool reclaim() {
+    //! Engine thread, between blocks: drops landed rows; before_drop (the flat cache's bump_epoch) runs under mu_ just before each drop. True if dropped.
+    bool reclaim(const std::function<void()>& before_drop = {}) {
         if (!nonempty_.load(std::memory_order_relaxed)) return false;
         if (never_commit()) return false;
         std::lock_guard lk{mu_};
@@ -221,11 +217,13 @@ class CatchupBatch final : public HostDb::Overlay {
             gas_ = 0;
             window_start_ = std::chrono::steady_clock::time_point{};
             old_mark_ = 0;
+            if (before_drop) before_drop();
             clear_maps_();  // holds mu_: an append must not join the maps mid-swap
             return true;
         }
         bool dropped = false;
         if (old_any_.load(std::memory_order_relaxed) && blocks_landed_ >= old_mark_) {
+            if (before_drop) before_drop();
             retire_old_();
             dropped = true;
         }
@@ -262,7 +260,7 @@ class CatchupBatch final : public HostDb::Overlay {
         }
         cv_.notify_all();
     }
-    //! Test only: blocks the overlay's maps hold rows for (the hash index has one row per block).
+    //! Test only: blocks the maps hold rows for, both generations (the hash index has one row per block).
     size_t overlay_blocks_for_test() const;
 
     //! Test only: holds the flush thread (a chunk in flight finishes); whatever is pending then is what a crash loses.
@@ -389,8 +387,7 @@ class CatchupBatch final : public HostDb::Overlay {
     //! False while the maps are empty: reads then pay one relaxed load and no lock.
     std::atomic<bool> nonempty_{false};
     std::atomic<bool> cur_any_{false}, old_any_{false};  //!< the generations hold rows
-    //! Blocks appended / landed since start (landed in append order; abandon sets appended back to landed). old_mark_: blocks
-    //! appended when the old generation froze; it may go once that many have landed. Under mu_.
+    //! Under mu_; old_mark_ = blocks_appended_ at the freeze: old goes once that many have landed.
     uint64_t blocks_appended_{0}, blocks_landed_{0}, old_mark_{0};
 
     std::array<Shard, kShards> shards_;

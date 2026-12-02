@@ -527,8 +527,8 @@ Result<void> BlockPipeline::sync() {
             fail_block(true);
             return r;
         }
-        // The maps hold only landed rows now; the flat cache's epoch moves with the clear (pool fills must not straddle it).
-        if (batch_.reclaim()) flat_cache_.bump_epoch();
+        // The epoch moves inside reclaim, before the drop (a pool fill must not straddle it).
+        batch_.reclaim([this] { flat_cache_.bump_epoch(); });
     }
     if (commit_.joinable()) commit_.join();
     if (commit_err_) {
@@ -808,14 +808,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // had absorbed it.)
     const auto t_refresh = clock::now();
     if (!plan.on_overlay()) refresh_head();
-    // Between blocks is where the overlay's landed rows may be reclaimed
-    // (catchup_batch.hpp reclaim()): no block is executing, so no reader holds
-    // a snapshot older than a commit whose rows the maps still carry. After a
-    // per-block sync() this also drops what a catch-up with batching left in
-    // the maps, so the per-block path's commits are never shadowed by it. The
-    // flat cache's epoch moves with it: a pool round whose fills straddle the
-    // clear must not fill from a read of the world the clear swapped out.
-    if (batch_.reclaim()) flat_cache_.bump_epoch();
+    // Between blocks, no reader older than a landed commit; also after a per-block sync(), so the maps never shadow its commits.
+    batch_.reclaim([this] { flat_cache_.bump_epoch(); });
     const auto t_setup = clock::now();
     out.us.commit_wait = us_between(t_sync, t_refresh);
     out.us.refresh_head = us_between(t_refresh, t_setup);
