@@ -2976,7 +2976,7 @@ TEST_CASE("BlockPipeline with --root-writes-only: the same blocks end as they do
     CHECK(done.us.rwo_ws_put > 0);
 }
 
-// No-commit mode takes prod's late path: the reply after the root, the witness and the late check on the commit thread,
+// No-commit mode takes test1's late path: the reply after the root, the witness and the late check on the commit thread,
 // the write set into the overlay. Same blocks as a per-block-commit pipeline: same roots, same witness bytes.
 TEST_CASE("BlockPipeline in no-commit mode defers the witness and runs root-writes-only like per-block commits",
           "[node][flatcache][pipeline][root-writes-only][nocommit]") {
