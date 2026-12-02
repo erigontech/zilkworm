@@ -30,6 +30,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -1906,6 +1907,120 @@ TEST_CASE("cl-catchup-commit batch: a read falls through the generations, and a 
     CHECK(b.storage(B, s3, v) == HostDb::Overlay::Hit::kPresent);
     CHECK(b.storage(B, s2, v) == HostDb::Overlay::Hit::kAbsent);  // the old slot the delete wiped
     CHECK(b.storage(B, s1, v) == HostDb::Overlay::Hit::kAbsent);
+}
+
+namespace {
+
+//! A batch over a real database (block 1 committed), one block per chunk, the flush held until land(): the database trails by hand.
+struct HandBatch {
+    TempDb tmp;
+    std::unique_ptr<HostDb> db;
+    CatchupBatch b;
+    explicit HandBatch(const char* tag) : tmp{tag} {
+        HostDb::Options o{};
+        o.map_size = 256ull << 20;
+        o.retention = 512;
+        auto d = HostDb::open(tmp.path, o);
+        REQUIRE(d.has_value());
+        db = std::move(*d);
+        BlockWriteSet ws{};
+        ws.number = 1;
+        ws.header = base_header();
+        ws.block_hash = ws.header.hash();
+        ws.state_root = ws.header.state_root;
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->commit_block(*w, ws).has_value());
+        REQUIRE(w->commit().has_value());
+        CatchupBatch::Deps deps{};
+        deps.db = db.get();
+        CatchupBatch::Limits lim{};
+        lim.max_blocks = 64;
+        b.start(std::move(deps), lim);
+        b.set_chunk_blocks_for_test(1);
+        b.step_flush_for_test(0);
+        db->set_overlay(&b);
+    }
+    ~HandBatch() {
+        db->set_overlay(nullptr);
+        b.step_flush_for_test(-1);
+        b.stop();
+    }
+    void block(uint64_t n, const std::function<void(BlockWriteSet&)>& fill) {
+        BlockWriteSet ws{};
+        ws.number = n;
+        ws.header.number = n;
+        ws.block_hash = word(100 + n);
+        fill(ws);
+        b.append(std::move(ws), false);
+    }
+    //! Lands chunks, one at a time, until at most `unlanded` blocks remain.
+    void land(size_t unlanded) {
+        while (b.unlanded_blocks() > unlanded) {
+            const size_t before = b.unlanded_blocks();
+            b.step_flush_for_test(1);
+            for (int i = 0; i < 5000 && b.unlanded_blocks() >= before; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            }
+            REQUIRE(b.unlanded_blocks() < before);
+        }
+    }
+    //! Lands everything and waits for the flush to go idle.
+    void land_all() {
+        b.step_flush_for_test(-1);
+        REQUIRE(b.flush_pending().has_value());
+        b.step_flush_for_test(0);
+    }
+};
+
+AccountRow nonce_row(uint64_t nonce) {
+    AccountRow r{};
+    r.nonce = nonce;
+    return r;
+}
+
+}  // namespace
+
+TEST_CASE("cl-catchup-commit batch: reclaim moves the flat cache's epoch before any row leaves the maps",
+          "[node][catchup][batch][reclaim][epoch]") {
+    // A pool round that noted the epoch earlier and fills after a drop would cache a database row the drop made visible too early.
+    const auto A = addr(1001);
+    for (const bool lagging : {false, true}) {
+        CAPTURE(lagging);
+        HandBatch h{lagging ? "epoch-lag" : "epoch-clear"};
+        FlatCache fc{1u << 20};
+        fc.bind(1, evmc::bytes32{});
+        h.block(2, [&](BlockWriteSet& ws) { ws.accounts.push_back({A, nonce_row(1)}); });
+        h.block(3, [&](BlockWriteSet& ws) { ws.accounts.push_back({A, nonce_row(2)}); });
+        if (lagging) {
+            REQUIRE_FALSE(h.b.reclaim());  // nothing landed: the maps freeze as the old generation
+            h.block(4, [&](BlockWriteSet& ws) { ws.accounts.push_back({A, nonce_row(3)}); });
+            h.land(1);  // blocks 2 and 3 landed, block 4 pending: the old generation may go
+        } else {
+            h.land_all();
+        }
+        const size_t held = h.b.overlay_blocks_for_test();
+        REQUIRE(held == (lagging ? 3u : 2u));
+        const FlatCache::Reader stale = fc.reader();  // the pool's round: noted before the drop
+        const uint64_t epoch_before = fc.epoch();
+        size_t held_at_bump = 0;
+        uint64_t epoch_at_bump = 0;
+        const bool dropped = h.b.reclaim([&] {
+            fc.bump_epoch();
+            held_at_bump = h.b.overlay_blocks_for_test();
+            epoch_at_bump = fc.epoch();
+        });
+        CHECK(dropped);
+        CHECK(held_at_bump == held);  // the rows were still there when the epoch moved
+        CHECK(epoch_at_bump != epoch_before);
+        CHECK(h.b.overlay_blocks_for_test() == (lagging ? 1u : 0u));
+        stale.fill_account(A, nonce_row(1));
+        AccountRow out{};
+        const FlatCache::Reader fresh = fc.reader();
+        CHECK(fresh.account(A, out) == FlatCache::Hit::kMiss);  // the stale fill was refused
+        fresh.fill_account(A, nonce_row(1));
+        CHECK(fresh.account(A, out) == FlatCache::Hit::kPresent);
+    }
 }
 
 // ---- --parallel-folds under a batched catch-up --------------------------------------

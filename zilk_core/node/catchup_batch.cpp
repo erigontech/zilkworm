@@ -350,7 +350,7 @@ size_t CatchupBatch::overlay_blocks_for_test() const {
     size_t n = 0;
     for (const Shard& sh : shards_) {
         std::lock_guard lk{sh.mu};
-        n += sh.cur.hash2num.size();
+        n += sh.cur.hash2num.size() + sh.old.hash2num.size();
     }
     return n;
 }

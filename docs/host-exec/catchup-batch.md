@@ -19,7 +19,7 @@ writes; the overlay lands in batches of N blocks (or at a memory bound) on a flu
   `reclaim()`: nothing pending or in flight -> drop both; else drop `old` once `blocks_landed >= old_mark` (blocks appended when it
   froze), then freeze `cur` as the new `old`. Memory <= ~2x the unlanded window, however far the flush lags.
 - Snapshot rule: a block's snapshot opens after `reclaim()` returns, so it sees every landed commit; the pool's older round may
-  read a stale database row, but its speculation is discarded and its flat fills are epoch-guarded (`bump_epoch` on a drop).
+  read a stale database row, but its speculation is discarded and its flat fills are epoch-guarded (`reclaim` runs `bump_epoch` under `mu_` after the landed check, before each drop).
 - `AccountState::wiped` (a delete cleared the slots) stops a slot read falling through to an older generation or the database.
 
 ## Failure and crash
