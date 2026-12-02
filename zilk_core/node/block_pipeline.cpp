@@ -2061,6 +2061,20 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 // The verdict. A root that differs is the block's only if every node our store served is the
                 // node its hash names. A payload corrupted in place keeps the stored fingerprint the reference
                 // compare sees, so only a rehash can tell; a mismatch is our store's damage, never the block's.
+                if (root_writes_only) {
+                    // The fold above noted nothing: read it again with the notes on, so the rehash sees what it served.
+                    state.note_nodes(true);
+                    rc.set_parallel_folds(nullptr);
+                    rc.set_node_sink(nullptr);
+                    rc.set_stamp(Stamp::none_last);
+                    const auto again = rc.check(block.header, rev);
+                    state.note_nodes(false);
+                    if (again.fault != TrieFault::none) {
+                        out.status = Outcome::Status::kInternalError;
+                        out.internal = error_of(again.fault);
+                        return out;
+                    }
+                }
                 for (const auto& [hash, rlp] : recorder_.nodes()) {
                     const auto got = std::bit_cast<evmc::bytes32>(
                         silkworm::keccak256(ByteView{rlp.data(), rlp.size()}));
