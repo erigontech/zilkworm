@@ -46,9 +46,13 @@ namespace {
     static_assert(sizeof(Header) == kHeader);
 
     std::atomic<uint64_t> g_dir_syncs{0};
+    std::atomic<int64_t> g_dir_sync_fail_in{0};  // test seam: the Nth next fsync_dir fails; 0 = off
 
     // Makes a create/rename in `dir` survive power loss.
     Result<void> fsync_dir(const std::filesystem::path& dir) {
+        if (g_dir_sync_fail_in.load(std::memory_order_relaxed) > 0 &&
+            g_dir_sync_fail_in.fetch_sub(1, std::memory_order_relaxed) == 1)
+            return std::unexpected(Error::kDbIo);
         const int fd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_DIRECTORY);
         if (fd < 0) return std::unexpected(Error::kDbIo);
         const int rc = ::fsync(fd);
@@ -415,6 +419,8 @@ Result<void> ExtentRegion::write_dir_() {
 }
 
 uint64_t ExtentRegion::dir_syncs() noexcept { return g_dir_syncs.load(std::memory_order_relaxed); }
+
+void ExtentRegion::fail_dir_sync_in(int64_t n) noexcept { g_dir_sync_fail_in.store(n, std::memory_order_relaxed); }
 
 Result<void> ExtentRegion::wal_append_(ByteView rec) {
     if (replaying_) return {};

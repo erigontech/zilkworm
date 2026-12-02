@@ -524,3 +524,26 @@ TEST_CASE("extent store: opening for write fsyncs the directory that holds the n
     REQUIRE(r.has_value());
     CHECK(ExtentRegion::dir_syncs() > before);
 }
+
+TEST_CASE("extent store: a failed directory fsync fails the checkpoint and leaves the WAL", "[node][extent]") {
+    TempDir tmp{"dirsyncfail"};
+    auto r = ExtentRegion::open(tmp.dir, "t", small_opts());
+    REQUIRE(r.has_value());
+    ExtentRegion::Put put{};
+    put.path_len = 3;
+    put.path[0] = 1, put.path[1] = 2, put.path[2] = 3;
+    put.row = Bytes(40, 0xAB);
+    REQUIRE((*r)->apply({put}).has_value());
+    const auto wal = tmp.dir / "t.wal";
+    REQUIRE(std::filesystem::file_size(wal) > 0);
+
+    ExtentRegion::fail_dir_sync_in(1);
+    auto bad = (*r)->checkpoint();
+    ExtentRegion::fail_dir_sync_in(0);
+    REQUIRE(!bad.has_value());
+    CHECK(bad.error() == Error::kDbIo);
+    CHECK(std::filesystem::file_size(wal) > 0);  // not truncated: the new .dir is not durable
+
+    REQUIRE((*r)->checkpoint().has_value());
+    CHECK(std::filesystem::file_size(wal) == 0);
+}
