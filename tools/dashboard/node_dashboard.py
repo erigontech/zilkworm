@@ -7,6 +7,8 @@ from urllib.parse import parse_qs, urlparse
 BAD = re.compile(rb'"newPayload":"INVALID"|root mismatch|Segmentation|terminate called|Assertion')
 FOLLOW_MS = 12000  # a block that arrived later than one slot is catch-up, not head-following
 KEEP = 600
+STALL_MIN = 3  # this many late blocks in a row = a stall (node down, restart, catch-up)
+WARM_N = 50  # head-following blocks after a stall run on cold caches; kept out of the averages
 BAD_TTL_S = 1800  # error lines older than this stop counting
 SKIP_PHASES = {"payload", "pipeline", "parts", "untimed"}
 CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -110,6 +112,32 @@ def win(rs):
                 p99=round(q(pay, 99), 1), mgas_blk=round(gas / 1e6 / len(rs), 1))
 
 
+def split(allr):
+    """(steady, warm, stalls, warm_left): following blocks outside / inside a post-stall warm-up, stalls as [first, blocks, s]."""
+    steady, warm, stalls, run, left, prev = [], [], [], [], 0, None
+    for r in sorted(allr, key=lambda r: r["block"]):
+        gap = r["block"] - prev - 1 if prev is not None and r["block"] > prev + 1 else 0
+        prev = r["block"]
+        if gap:
+            stalls.append([r["block"] - gap, gap, gap * 12])
+            left, run = WARM_N, []
+        if r["lag"] >= FOLLOW_MS:
+            run.append(r)
+            continue
+        if len(run) >= STALL_MIN:
+            stalls.append([run[0]["block"], len(run), round(max(x["lag"] for x in run) / 1000)])
+            left = WARM_N
+        run = []
+        if left:
+            warm.append(r)
+            left -= 1
+        else:
+            steady.append(r)
+    if len(run) >= STALL_MIN:
+        stalls.append([run[0]["block"], len(run), round(max(x["lag"] for x in run) / 1000)])
+    return steady, warm, stalls, left
+
+
 def sh(*cmd):
     try:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout.strip()
@@ -166,7 +194,7 @@ def snapshot(cfg, feed, status, n=300, phase_n=None):
         bad = [(h, l) for t, h, l in feed.bad if time.time() - t < BAD_TTL_S]
         stat = dict(feed.status)
     allr = list(rows.values())
-    fol = [r for r in allr if r["lag"] < FOLLOW_MS]
+    fol, warm, stalls, warm_left = split(allr)
     last = allr[-1] if allr else None
     recent = fol[-(phase_n or n):]
     phases = {}
@@ -174,7 +202,9 @@ def snapshot(cfg, feed, status, n=300, phase_n=None):
         for k, v in r["ph"].items():
             phases[k] = phases.get(k, 0) + v / len(recent)
     phases = sorted(((k, round(v, 2)) for k, v in phases.items() if v >= 0.05), key=lambda kv: -kv[1])[:10]
-    series = [[r["block"], round(r["pay"], 1), r["lag"], round(r["gas"] / 1e6, 2), r["txs"]] for r in allr[-max(n, 300):]]
+    view, warm_b = allr[-max(n, 300):], {r["block"] for r in warm}
+    series = [[r["block"], round(r["pay"], 1), r["lag"], round(r["gas"] / 1e6, 2), r["txs"], int(r["block"] in warm_b)] for r in view]
+    stalls = [x for x in stalls if view and x[0] + x[1] > view[0]["block"]]
     try:
         log_age = int(time.time() - os.path.getmtime(cfg["node_log"]))
     except OSError:
@@ -184,7 +214,7 @@ def snapshot(cfg, feed, status, n=300, phase_n=None):
                 last=last and {k: v for k, v in last.items() if k != "ph"},
                 log_age_s=log_age,
                 n=n, wn=win(fol[-n:]), w50=win(fol[-50:]), w300=win(fol[-300:]),
-                following=bool(last and last["lag"] < FOLLOW_MS),
+                following=bool(last and last["lag"] < FOLLOW_MS), stalls=stalls, warm_left=warm_left,
                 statuses=stat, bad=bad, phases=phases, series=series, status=status.get())
 
 
@@ -234,6 +264,10 @@ def render(S, width):
         if w:
             L.append(f"{name}  {C['c']}{C['b']}{w['mgas_s']:>7} Mgas/s{C['x']}   ms mean {w['mean']:>5}  p50 {w['p50']:>5}"
                      f"  p90 {w['p90']:>5}  p99 {w['p99']:>6}   {w['mgas_blk']} Mgas/blk  ({w['first']}..{w['last']})")
+    if S["stalls"]:
+        L.append(C["y"] + "stalls in view: " + ", ".join(f"{b} +{k} blocks ({dur(t)})" for b, k, t in S["stalls"][-4:]) + C["x"])
+    if S["warm_left"]:
+        L.append(C["y"] + f"warming up after a stall: {S['warm_left']} blocks left, kept out of the averages" + C["x"])
     ser = S["series"]
     n = max(10, width - 14)
     pays = [p[1] for p in ser[-n:]]
