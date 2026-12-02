@@ -408,6 +408,7 @@ std::unique_ptr<EarlyResult> EarlyFolds::take(const evmc::address& addr) noexcep
     if (!task.clean) return nullptr;
     try {
         auto r = std::make_unique<EarlyResult>(std::move(task.result));
+        if (env_.wrong_root) r->root.bytes[0] ^= 1;
         ++meters_.used;
         meters_.work_us += r->run_us;
         return r;

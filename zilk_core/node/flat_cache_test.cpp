@@ -4102,6 +4102,72 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
     }
 }
 
+// A wrong early fold with the flat, ancestor and capture nets off: the block is re-run, never answered INVALID.
+TEST_CASE("BlockPipeline with --early-storage-fold: a wrong early fold re-runs the block, never INVALID",
+          "[node][flatcache][pipeline][early-fold]") {
+    const FoldThreads fold_threads{4};
+    const Bytes kRuntime{0x5f, 0x35, 0x80, 0x54, 0x50, 0x60, 0x01, 0x90, 0x55, 0x00};
+    Bytes kInit{0x60, 0x0a, 0x60, 0x0a, 0x5f, 0x39, 0x60, 0x0a, 0x5f, 0xf3};
+    kInit += kRuntime;
+    const Signer creator{21};
+    const Signer callers[]{Signer{31}, Signer{32}, Signer{33}, Signer{34}};
+    const evmc::address contract = silkworm::create_address(creator.address, 0);
+    auto tune_off = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; };
+    // flat cache off, shadow captures (none applied), no ancestor cache: no net but the early one.
+    TxRig off{"early_wr_off", 0, false, true, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true, tune_off};
+    TxRig on{"early_wr_on", 0, false, true, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true,
+             [&](BlockPipeline::Config& pc) { tune_off(pc); pc.early_storage_fold = true; }};
+    auto tx_base = [](uint64_t nonce, uint64_t gas) {
+        silkworm::Transaction tx;
+        tx.type = silkworm::TransactionType::kDynamicFee;
+        tx.chain_id = intx::uint256{1337};
+        tx.nonce = nonce;
+        tx.max_priority_fee_per_gas = 1'000'000'000;
+        tx.max_fee_per_gas = 50'000'000'000ull;
+        tx.gas_limit = gas;
+        return tx;
+    };
+    on.hooks.early_fold_settle = true;  // the check finds every fold done
+    uint64_t number = 1;
+    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
+                   const std::vector<uint64_t>& used, bool wrong) {
+        const auto parent = off.header(number);
+        const auto probe = off.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        const auto a = off.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
+        on.hooks.early_fold_wrong_root = wrong;
+        auto b = on.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        REQUIRE(on.pipe->sync());
+        ++number;
+        return b;
+    };
+    std::vector<silkworm::Withdrawal> fund;
+    uint64_t wi = 0;
+    fund.push_back({wi++, 1, creator.address, 100'000'000});
+    for (const auto& c : callers) fund.push_back({wi++, 1, c.address, 100'000'000});
+    run(fund, {}, {}, false);
+    auto create = tx_base(0, 100'000);
+    create.set_data(kInit);
+    creator.sign(create);
+    run({}, {create}, {55'332}, false);
+    std::vector<silkworm::Transaction> txs;
+    for (size_t i = 0; i < 4; ++i) {
+        auto tx = tx_base(0, 60'000);
+        tx.to = contract;
+        Bytes d(32, 0);
+        d[31] = static_cast<uint8_t>(i + 1);
+        tx.set_data(std::move(d));
+        callers[i].sign(tx);
+        txs.push_back(std::move(tx));
+    }
+    const auto b = run({}, txs, std::vector<uint64_t>(4, 43'256), true);
+    INFO("validation_error: " << b.validation_error);
+    CHECK(b.status != BlockPipeline::Outcome::Status::kInvalid);
+    CHECK(b.status == BlockPipeline::Outcome::Status::kValid);
+    CHECK(b.reuse_fallback);  // the early fold was taken, found wrong, and the block ran again without it
+}
+
 TEST_CASE("The VALID line carries the account fold's and the deferred witness's figures after the witness's, us and majflt still last",
           "[node][flatcache][pipeline][engine][account-fold]") {
     const FoldThreads fold_threads{4};
