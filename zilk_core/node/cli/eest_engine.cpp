@@ -692,7 +692,7 @@ bool on_off(std::string_view flag, const std::string& v) {
 
 EngineOptions parse_flags(int argc, char** argv, int& first_file) {
     EngineOptions o{};
-    for (int i = first_file; i < argc && std::string_view{argv[i]}.rfind("--", 0) == 0; ++i)
+    for (int i = first_file; i < argc; ++i)  // anywhere: a flag's value is not a file either way
         if (std::string_view{argv[i]} == "--legacy-config") o.legacy = true;
     const auto val = [&](std::string_view flag) -> std::string {
         if (first_file + 1 >= argc) {
