@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstring>
+#include <expected>
 #include <filesystem>
 #include <memory>
 #include <functional>
@@ -27,6 +28,7 @@
 
 #include <zilk_core/node/node_key.hpp>
 #include <zilk_core/node/extent_store.hpp>
+#include <zilk_core/node/store_layout.hpp>
 
 namespace zilkworm::host {
 
@@ -136,7 +138,12 @@ class HostDb {
         //! for a random-read workload.
         bool mdbx_writemap{false};
         bool mdbx_nordahead{false};
+        //! Layout of a fresh store (store_layout.hpp).
+        StoreLayout schema{StoreLayout::kSchema3};
     };
+
+    //! The first option `l` cannot honor, as its CLI flag; null if all are supported (store_layout.hpp caps_of).
+    static const char* unsupported_option(StoreLayout l, const Options& o) noexcept;
 
     //! What the `owners` index knows about keccak(address): the 6-byte id its
     //! trie rows are keyed by (node_key.hpp) and, once some write named it,
@@ -165,6 +172,15 @@ class HostDb {
         Txn& operator=(const Txn&) = delete;
         Txn(Txn&&) noexcept;
         Txn& operator=(Txn&&) noexcept;
+
+        //! Wraps a transaction begun on a bare mdbx env (a store that is not a HostDb); owned: commit() and the
+        //! destructor end it. Its reads carry no overlay and its commit no region batch.
+        static Txn adopt(MDBX_txn* t, bool read_only) noexcept {
+            Txn x;
+            x.txn_ = t;
+            x.read_only_ = read_only;
+            return x;
+        }
 
         Result<void> commit();
         void abort() noexcept;
@@ -374,6 +390,11 @@ class HostDb {
     //! check, and the caller compares it against the reference it followed.
     std::optional<std::pair<evmc::bytes32, ByteView>>
     get_node_at(const Txn&, const evmc::bytes32& owner, std::span<const uint8_t> path) const;
+
+    //! get_node_at with the reason of a miss: absent (no row answered) or corrupt (a row is there and was not served,
+    //! e.g. a stub its flat row contradicts). The one entry point for trie node reads that need the classification.
+    std::expected<std::pair<evmc::bytes32, ByteView>, TrieFault>
+    node_at(const Txn&, const evmc::bytes32& owner, std::span<const uint8_t> path) const;
 
     //! The row at a position as stored: hash(32) ‖ payload, the payload being
     //! the node's RLP or a stub (leaf_stub.hpp). For the undo journal, unwind
@@ -669,6 +690,7 @@ class HostDb {
     Result<size_t> sweep(Txn&, uint64_t horizon, size_t budget = 200000);
 
     const Options& options() const noexcept { return opts_; }
+    StoreLayout layout() const noexcept { return opts_.schema; }
 
     //! Truncated node key: the first 8 bytes of the hash, matching
     //! zilkworm::hash_key8 so the host store and the witness MPHF agree on what

@@ -292,6 +292,9 @@ TEST_CASE("HostDb stores a leaf as a stub and serves the exact RLP", "[node][stu
         CHECK(full->size() == kRowHash + cwant.size());
         auto cnode = db->get_node_at(*r, evmc::bytes32{}, cpos);
         REQUIRE(cnode.has_value());
+        const auto served = db->node_at(*r, evmc::bytes32{}, cpos);
+        REQUIRE(served.has_value());
+        CHECK(served->second == cnode->second);
         CHECK(cnode->second == ByteView{cwant});
 
         auto node = db->get_node_at(*r, evmc::bytes32{}, pos);
@@ -327,6 +330,12 @@ TEST_CASE("HostDb stores a leaf as a stub and serves the exact RLP", "[node][stu
         CHECK_FALSE(db->get_node_at(*r, evmc::bytes32{}, pos).has_value());
         CHECK(db->stub_stats().stub_hash_bad == 1);
         // A row that is there and not served is the store's damage; no row at all is an absent node.
+        const auto dbad = db->node_at(*r, evmc::bytes32{}, pos);
+        REQUIRE_FALSE(dbad.has_value());
+        CHECK(dbad.error() == ::zilkworm::TrieFault::corrupt);
+        const auto dnone = db->node_at(*r, evmc::bytes32{}, std::span<const uint8_t>{nibs.nib.data(), 3});
+        REQUIRE_FALSE(dnone.has_value());
+        CHECK(dnone.error() == ::zilkworm::TrieFault::absent);
         DbHostBackend be{*db, *r};
         const auto bad = be.node_at(evmc::bytes32{}, pos);
         REQUIRE_FALSE(bad.has_value());

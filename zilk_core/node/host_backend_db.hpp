@@ -252,31 +252,15 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
 
     std::optional<std::pair<evmc::bytes32, ByteView>>
     get_node_at(const evmc::bytes32& owner, std::span<const uint8_t> path) const noexcept override {
-        if (node_cache_ != nullptr) {
-            if (auto hit = cache_locked_ ? node_cache_->get_locked(owner, path) : node_cache_->get(owner, path)) {
-                ++cache_hits_;
-                return hit;
-            }
-            ++cache_misses_;
-        }
-        // The overlay's covered paths are not cold reads either (batch blocks only).
-        if (const auto* o = txn_.overlay(); o != nullptr && o->node_at(owner, path).rlp != nullptr)
-            return db_.get_node_at(txn_, owner, path);
-        HostDb::set_read_site(HostDb::kSiteBackend);
-        MissMeter m{miss_meter_(miss_node_), &mf_last_};
-        auto r = db_.get_node_at(txn_, owner, path);
-        m.end();
-        HostDb::set_read_site(HostDb::kSiteOther);
-        return r;
+        return node_read_<std::optional<std::pair<evmc::bytes32, ByteView>>>(
+            owner, path, [&] { return db_.get_node_at(txn_, owner, path); });
     }
 
-    //! get_node_at with the reason of a miss. A row that is there and was not served (a stub whose leaf the flat row
-    //! contradicts) is corrupt, not absent.
+    //! get_node_at with the reason of a miss (HostDb::node_at), behind the same cache and meter.
     std::expected<std::pair<evmc::bytes32, ByteView>, TrieFault>
     node_at(const evmc::bytes32& owner, std::span<const uint8_t> path) const noexcept override {
-        if (auto row = get_node_at(owner, path)) return *row;
-        if (db_.get_node_row_raw(txn_, owner, path)) return std::unexpected(TrieFault::corrupt);
-        return std::unexpected(TrieFault::absent);
+        return node_read_<std::expected<std::pair<evmc::bytes32, ByteView>, TrieFault>>(
+            owner, path, [&] { return db_.node_at(txn_, owner, path); });
     }
 
     //! Per-block cache of trie nodes the prefetch read, served before mdbx.
@@ -332,6 +316,25 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     }
 
   private:
+    //! A node read behind the prefetch cache, then the overlay (not a cold read), then the metered store read.
+    template <class R, class Read>
+    R node_read_(const evmc::bytes32& owner, std::span<const uint8_t> path, Read&& read) const noexcept {
+        if (node_cache_ != nullptr) {
+            if (auto hit = cache_locked_ ? node_cache_->get_locked(owner, path) : node_cache_->get(owner, path)) {
+                ++cache_hits_;
+                return R{*hit};
+            }
+            ++cache_misses_;
+        }
+        if (const auto* o = txn_.overlay(); o != nullptr && o->node_at(owner, path).rlp != nullptr) return read();
+        HostDb::set_read_site(HostDb::kSiteBackend);
+        MissMeter m{miss_meter_(miss_node_), &mf_last_};
+        auto r = read();
+        m.end();
+        HostDb::set_read_site(HostDb::kSiteOther);
+        return r;
+    }
+
     //! The reading thread's majflt as of the last metered sample on it: one backend is
     //! one thread's, and all of the thread's database reads are metered, so the faults
     //! between two samples are the read in between. Shared by all four tables (a fault
