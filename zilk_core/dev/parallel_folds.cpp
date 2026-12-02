@@ -942,6 +942,7 @@ bool run_account_fold(DirectState& state, NodeSink* sink, const ParallelFolds& c
     stats.acct_parts = static_cast<uint32_t>(nparts);
     stats.acct_merge_us = us_since(t_merge);
     stats.acct_why = static_cast<uint8_t>(AccountFoldWhy::kNone);
+    if (cfg.account_wrong_root) out.root.bytes[0] ^= 1;
     return true;
 }
 

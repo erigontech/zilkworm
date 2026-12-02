@@ -135,6 +135,7 @@ struct ParallelFolds {
     size_t account_min_updates{kParallelAccountFoldMinUpdates};
     //! Folds made before the check; used only with `notes` off (they note no nodes).
     EarlyFoldSource* early{nullptr};
+    bool account_wrong_root{false};  //!< tests: the account fold, once it is used, names a wrong root
 };
 
 //! What the parallel folds did in one check, for the node's log and for tests.

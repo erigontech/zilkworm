@@ -3941,6 +3941,36 @@ TEST_CASE("BlockPipeline: the account fold across a fall-back, an invalid block 
     }
 }
 
+//! Runs the block on the cached pipeline of `pair` with a root that is right or wrong, and counts the re-run lines it printed.
+size_t count_reruns(const std::string& log) {
+    size_t n = 0;
+    for (size_t at = 0; (at = log.find("\"reuse_fallback\"", at)) != std::string::npos; ++at) ++n;
+    return n;
+}
+
+// A wrong account fold on the workers, with the flat, ancestor and capture nets off: the block is re-run once, never an error.
+TEST_CASE("BlockPipeline: a wrong account fold on the workers re-runs the block once, never an error",
+          "[node][flatcache][pipeline][account-fold]") {
+    const FoldThreads fold_threads{4};
+    TxPair pair{0, false, 0, 0, /*reuse_mode=*/1, 0, /*acct_fold=*/true, 2, 0, true,
+                [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; }};
+    std::mt19937_64 rng{12};
+    pair.run(fund_all(pair), {});
+    pair.run({}, pair.random_txs(rng, 6));
+    const auto txs = pair.random_txs(rng, 8);
+    const auto parent = pair.plain.header(pair.number);
+    const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));
+    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+    pair.cached.hooks.account_fold_wrong_root = true;
+    CoutCapture cap;
+    const auto b = pair.cached.pipe->execute(make_tx_block(parent, {}, txs, probe.state_root));
+    const auto log = cap.text();
+    INFO("validation_error: " << b.validation_error);
+    CHECK(b.status == BlockPipeline::Outcome::Status::kValid);
+    CHECK(b.reuse_fallback);
+    CHECK(count_reruns(log) == 1);
+}
+
 // --early-storage-fold: same root, header, witness, state and access list as with the flag off; `first_write` makes every later write unpredicted.
 TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they do with the flag off",
           "[node][flatcache][pipeline][early-fold]") {
