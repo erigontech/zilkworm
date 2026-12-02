@@ -19,6 +19,7 @@
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/core/trie_zz/mpt.hpp>
 #include <zilk_core/core/trie_zz/rlp_sw.hpp>
+#include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/node_key.hpp>
 #include <zilk_core/node/leaf_stub.hpp>
@@ -215,7 +216,9 @@ TEST_CASE("stub_payload chooses by preimage and owner", "[node][stub]") {
 
     // Harvesting a stub gives the preimage back.
     PreimageMap again;
-    again.harvest(evmc::bytes32{}, ByteView{Bytes{kStubAccount} + Bytes{a.bytes, a.bytes + 20}});
+    Bytes stub_bytes{kStubAccount};
+    stub_bytes.append(a.bytes, 20);
+    again.harvest(evmc::bytes32{}, ByteView{stub_bytes});
     REQUIRE(again.account(hk) != nullptr);
     CHECK(*again.account(hk) == a);
 
@@ -323,6 +326,14 @@ TEST_CASE("HostDb stores a leaf as a stub and serves the exact RLP", "[node][stu
         REQUIRE(r.has_value());
         CHECK_FALSE(db->get_node_at(*r, evmc::bytes32{}, pos).has_value());
         CHECK(db->stub_stats().stub_hash_bad == 1);
+        // A row that is there and not served is the store's damage; no row at all is an absent node.
+        DbHostBackend be{*db, *r};
+        const auto bad = be.node_at(evmc::bytes32{}, pos);
+        REQUIRE_FALSE(bad.has_value());
+        CHECK(bad.error() == ::zilkworm::TrieFault::corrupt);
+        const auto none = be.node_at(evmc::bytes32{}, std::span<const uint8_t>{nibs.nib.data(), 3});
+        REQUIRE_FALSE(none.has_value());
+        CHECK(none.error() == ::zilkworm::TrieFault::absent);
     }
 
     SECTION("a storage stub goes through the owners index") {

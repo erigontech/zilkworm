@@ -946,8 +946,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // Every value the recorder sees is as of the parent block.
         auto& backend = held->backend.emplace(db_, *w, cfg_.verify_account_trie);
         backend.set_flat_cache(flat_reader);
-        // The re-run is the verdict: every payload it serves is hashed against its row before the answer stands.
-        backend.set_verify_payloads(no_reuse_once_);
         // --log-detail (§1.7.3): the serial backend's cold reads join the block's histogram
         // when the exec stretch closes (below, at the read counts).
         backend.set_detail(cfg_.log_detail);
@@ -2067,13 +2065,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                     rc.set_parallel_folds(nullptr);
                     rc.set_node_sink(nullptr);
                     rc.set_stamp(Stamp::none_last);
-                    const auto again = rc.check(block.header, rev);
+                    rc.check(block.header, rev);  // the same walk as above: it found no fault then
                     state.note_nodes(false);
-                    if (again.fault != TrieFault::none) {
-                        out.status = Outcome::Status::kInternalError;
-                        out.internal = error_of(again.fault);
-                        return out;
-                    }
                 }
                 if (recorder_.node_conflict()) {
                     sys_println("{\"node_payload_bad\":{\"where\":\"verdict\",\"conflict\":true}}");

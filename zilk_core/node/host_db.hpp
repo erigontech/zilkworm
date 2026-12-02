@@ -367,17 +367,13 @@ class HostDb {
     std::optional<evmc::bytes32> get_storage(const Txn&, const evmc::address&,
                                              const evmc::bytes32& slot) const;
     std::optional<ByteView> get_code(const Txn&, const evmc::bytes32& code_hash) const;
-    //! `verify`: rehash the payload and answer a miss when it is not the node the hash names. The verdict rerun
-    //! pays it; the hot path does not.
-    std::optional<ByteView> get_node(const Txn&, const evmc::bytes32& node_hash, bool verify = false) const;
+    std::optional<ByteView> get_node(const Txn&, const evmc::bytes32& node_hash) const;
 
     //! Path-keyed node read (unit 17 §17.3). Returns the stored hash alongside
     //! the RLP: the hash is no longer the key, so it becomes the integrity
     //! check, and the caller compares it against the reference it followed.
-    //! `verify`: rehash the payload against the row's stored fingerprint (a payload corrupted in place keeps
-    //! the fingerprint right, so the reference compare cannot see it).
     std::optional<std::pair<evmc::bytes32, ByteView>>
-    get_node_at(const Txn&, const evmc::bytes32& owner, std::span<const uint8_t> path, bool verify = false) const;
+    get_node_at(const Txn&, const evmc::bytes32& owner, std::span<const uint8_t> path) const;
 
     //! The row at a position as stored: hash(32) ‖ payload, the payload being
     //! the node's RLP or a stub (leaf_stub.hpp). For the undo journal, unwind

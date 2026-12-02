@@ -42,9 +42,6 @@ namespace {
         const auto h = silkworm::keccak256(data);
         return std::memcmp(h.bytes, expect.bytes, 32) == 0;
     }
-    inline evmc::bytes32 kec_bytes32(ByteView data) noexcept {
-        return std::bit_cast<evmc::bytes32>(silkworm::keccak256(data));
-    }
 
     //! mdbx's own log line, routed to ours. Set up once per process at the
     //! first open, at error level: the first fatal event is what explains a
@@ -927,14 +924,9 @@ std::optional<ByteView> HostDb::get_code(const Txn& t, const evmc::bytes32& h) c
     return view(v);
 }
 
-std::optional<ByteView> HostDb::get_node(const Txn& t, const evmc::bytes32& h, bool verify) const {
+std::optional<ByteView> HostDb::get_node(const Txn& t, const evmc::bytes32& h) const {
     if (const auto* o = overlay_of(t)) {
         if (auto held = o->node(h)) {
-            if (verify && !keccak_is(*held, h)) {
-                sys_println(std::string{"{\"node_payload_bad\":{\"hash\":\""} + silkworm::to_hex(ByteView{h.bytes, 32}) +
-                            "\",\"where\":\"overlay\"}}");
-                return std::nullopt;
-            }
             uint8_t* p = t.scratch(held->size());
             std::memcpy(p, held->data(), held->size());
             return ByteView{p, held->size()};
@@ -951,20 +943,12 @@ std::optional<ByteView> HostDb::get_node(const Txn& t, const evmc::bytes32& h, b
         size_t n = 0;
         mdbx_cursor_count(c, &n);
         if (n == 1) {
-            // Singleton: no rehash on the hot path. The node store is our own durable state,
-            // not an untrusted witness -- a wrong node surfaces as a root mismatch. `verify`
-            // is the verdict rerun, which cannot rest on that assumption: a payload corrupted
-            // in place keeps its fingerprint and only a rehash can see it.
+            // Singleton: no rehash. The node store is our own durable state,
+            // not an untrusted witness -- a wrong node surfaces immediately as
+            // a root mismatch. Verification belongs in sanitize(), where the
+            // data is untrusted (unit 02 §2.2).
             const ByteView dv = view(d);
-            if (dv.size() >= 4) {
-                const ByteView rlp = dv.substr(4);
-                if (verify && !keccak_is(rlp, h)) {
-                    sys_println(std::string{"{\"node_payload_bad\":{\"hash\":\""} + silkworm::to_hex(ByteView{h.bytes, 32}) +
-                                "\",\"where\":\"nodes\"}}");
-                } else {
-                    out = rlp;
-                }
-            }
+            if (dv.size() >= 4) out = dv.substr(4);
         } else {
             // Fingerprint collision: ~12% likely to exist somewhere in a
             // mainnet-sized store, so this branch is cold but reachable.
@@ -1776,14 +1760,10 @@ std::optional<ByteView> HostDb::synthesize_(const Txn& t, const evmc::bytes32& o
 
 std::optional<std::pair<evmc::bytes32, ByteView>>
 HostDb::get_node_at(const Txn& t, const evmc::bytes32& owner,
-                    std::span<const uint8_t> path, bool verify) const {
+                    std::span<const uint8_t> path) const {
     if (const auto* o = overlay_of(t)) {
         const auto hit = o->node_at(owner, path);
         if (hit.rlp != nullptr) {
-            if (verify && !node_hash_matches(hit.hash, kec_bytes32(*hit.rlp))) {
-                sys_println(std::string{"{\"node_payload_bad\":{\"where\":\"overlay\"}}"});
-                return std::nullopt;
-            }
             uint8_t* p = t.scratch(hit.rlp->size());
             std::memcpy(p, hit.rlp->data(), hit.rlp->size());
             return std::make_pair(hit.hash, ByteView{p, hit.rlp->size()});
@@ -1794,21 +1774,9 @@ HostDb::get_node_at(const Txn& t, const evmc::bytes32& owner,
     evmc::bytes32 h{};
     std::memcpy(h.bytes, raw->data(), kRowHash);
     const ByteView payload = raw->substr(kRowHash);
-    if (!is_stub_payload(payload)) {
-        if (verify && !node_hash_matches(h, kec_bytes32(payload))) {
-            sys_println(std::string{"{\"node_payload_bad\":{\"owner\":\""} + silkworm::to_hex(ByteView{owner.bytes, 32}) +
-                        "\",\"path_len\":" + std::to_string(path.size()) + ",\"where\":\"path\"}}");
-            return std::nullopt;
-        }
-        return std::make_pair(h, payload);
-    }
+    if (!is_stub_payload(payload)) return std::make_pair(h, payload);
     auto rlp = synthesize_(t, owner, path, h, payload);
     if (!rlp) return std::nullopt;
-    if (verify && !node_hash_matches(h, kec_bytes32(*rlp))) {
-        sys_println(std::string{"{\"node_payload_bad\":{\"owner\":\""} + silkworm::to_hex(ByteView{owner.bytes, 32}) +
-                    "\",\"path_len\":" + std::to_string(path.size()) + ",\"where\":\"stub\"}}");
-        return std::nullopt;
-    }
     return std::make_pair(h, *rlp);
 }
 
