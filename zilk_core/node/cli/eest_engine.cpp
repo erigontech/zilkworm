@@ -405,39 +405,43 @@ auto set_deltas(Config& pc, bool on, int) -> decltype(void(pc.reuse_general_delt
 template <typename Config>
 void set_deltas(Config&, bool, long = 0) {}
 
+//! Flags over the base configuration: the z6m_node defaults (node_defaults.hpp), or Config{} with --legacy-config.
 struct EngineOptions {
+    bool legacy{false};
     bool emit_witness{true};
     bool record_bal{true};
-    uint8_t reuse_mode{0};
     bool reuse_deltas{false};
-    bool spec_race{false};
-    uint64_t spec_race_reexec_max_gas{0};
-    bool front_overlap{false};  // --front-overlap: the payload's front work on the pool
-    bool payload_sax{false};    // --payload-sax: the request body parsed in one pass
-    bool root_writes_only{false};
-    bool early_storage_fold{false};
-    bool parallel_account_fold{false};
-    bool witness_defer{false};
-    bool reuse_per_field{false};
-    unsigned parallel_folds{0};
+    bool payload_sax{false};  // --payload-sax: the request body parsed in one pass
+    std::optional<uint8_t> reuse_mode;
+    std::optional<bool> spec_race, front_overlap, root_writes_only, early_storage_fold, parallel_account_fold,
+        witness_defer, reuse_per_field;
+    std::optional<uint64_t> spec_race_reexec_max_gas;
+    std::optional<unsigned> parallel_folds;
     std::string stats_file;  // --stats-file: one engagement line appended per run
 };
 
-//! The z6m_node CLI defaults (node_defaults.hpp); --legacy-config starts from EngineOptions{} instead.
-EngineOptions node_options() {
+unsigned parallel_folds_of(const EngineOptions& o) {
+    return o.parallel_folds.value_or(o.legacy ? 0u : zilkworm::host::node_defaults::kParallelFolds);
+}
+
+//! One mapping: the node's defaults (not with --legacy-config), then the flags, then the node's demotions.
+void configure(BlockPipeline::Config& pc, const EngineOptions& o) {
     namespace nd = zilkworm::host::node_defaults;
-    EngineOptions o{};
-    o.reuse_mode = nd::kReuseMode;
-    o.spec_race = nd::kSpecRace;
-    o.spec_race_reexec_max_gas = nd::kSpecRaceReexecMaxGas;
-    o.front_overlap = nd::kFrontOverlap;
-    o.root_writes_only = nd::kRootWritesOnly;
-    o.early_storage_fold = nd::kEarlyStorageFold;
-    o.parallel_account_fold = nd::kParallelAccountFold;
-    o.witness_defer = nd::kWitnessDefer;
-    o.reuse_per_field = nd::kReusePerField;
-    o.parallel_folds = nd::kParallelFolds;
-    return o;
+    if (!o.legacy) nd::apply(pc);
+    pc.emit_witness = o.emit_witness;
+    pc.record_bal = o.record_bal;
+    set_deltas(pc, o.reuse_deltas);
+    if (o.reuse_mode) pc.reuse_mode = *o.reuse_mode;
+    if (o.spec_race) pc.spec_race = *o.spec_race;
+    if (o.spec_race_reexec_max_gas) pc.spec_race_reexec_max_gas = *o.spec_race_reexec_max_gas;
+    if (o.front_overlap) pc.front_overlap = *o.front_overlap;
+    if (o.root_writes_only) pc.root_writes_only = *o.root_writes_only;
+    if (o.early_storage_fold) pc.early_storage_fold = *o.early_storage_fold;
+    if (o.parallel_account_fold) pc.parallel_account_fold = *o.parallel_account_fold;
+    if (o.witness_defer) pc.witness_defer = *o.witness_defer;
+    if (o.reuse_per_field) pc.reuse_per_field = *o.reuse_per_field;
+    if (o.legacy) pc.spec_race_reexec_max_gas = pc.spec_race ? pc.spec_race_reexec_max_gas : 0;
+    else nd::demote(pc, parallel_folds_of(o));
 }
 
 //! What the pipeline reported over the run's newPayload blocks (Outcome fields), for a gate that must show the
@@ -537,18 +541,7 @@ SubResult run_subtest([[maybe_unused]] const std::string& name, const json& test
     pc.chain = &net_it->second;
     pc.network = test.value("network", std::string{"Mainnet"});
     pc.genesis.header = *header;
-    pc.emit_witness = opts.emit_witness;
-    pc.record_bal = opts.record_bal;
-    pc.reuse_mode = opts.reuse_mode;
-    set_deltas(pc, opts.reuse_deltas);
-    pc.spec_race = opts.spec_race;
-    pc.spec_race_reexec_max_gas = opts.spec_race ? opts.spec_race_reexec_max_gas : 0;
-    pc.front_overlap = opts.front_overlap;
-    pc.root_writes_only = opts.root_writes_only;
-    pc.early_storage_fold = opts.early_storage_fold;
-    pc.parallel_account_fold = opts.parallel_account_fold;
-    pc.witness_defer = opts.witness_defer;
-    pc.reuse_per_field = opts.reuse_per_field;
+    configure(pc, opts);
     BlockPipeline pipe{**db, pc};
     pipe.refresh_head();
 
@@ -698,10 +691,9 @@ bool on_off(std::string_view flag, const std::string& v) {
 }
 
 EngineOptions parse_flags(int argc, char** argv, int& first_file) {
-    bool legacy = false;
+    EngineOptions o{};
     for (int i = first_file; i < argc && std::string_view{argv[i]}.rfind("--", 0) == 0; ++i)
-        if (std::string_view{argv[i]} == "--legacy-config") legacy = true;
-    EngineOptions o = legacy ? EngineOptions{} : node_options();
+        if (std::string_view{argv[i]} == "--legacy-config") o.legacy = true;
     const auto val = [&](std::string_view flag) -> std::string {
         if (first_file + 1 >= argc) {
             std::cerr << flag << ": needs a value\n";
@@ -730,17 +722,14 @@ EngineOptions parse_flags(int argc, char** argv, int& first_file) {
             if (first_file + 1 < argc && (std::string_view{argv[first_file + 1]} == "on" ||
                                           std::string_view{argv[first_file + 1]} == "off"))
                 v = std::string_view{argv[++first_file]} == "on";
-            (a == "--reuse-per-field" ? o.reuse_per_field : a == "--front-overlap" ? o.front_overlap : o.payload_sax) = v;
+            if (a == "--reuse-per-field") o.reuse_per_field = v;
+            else if (a == "--front-overlap") o.front_overlap = v;
+            else o.payload_sax = v;
         } else if (a.rfind("--", 0) == 0) {
             std::cerr << "unknown flag: " << a << "\n";
             exit(2);
         } else break;  // the first file
     }
-    // As the node: the deferred witness and the speculation the folds ride on come with their own switches.
-    if (!o.emit_witness) o.witness_defer = false;
-    if (!o.witness_defer) o.root_writes_only = false;
-    if (o.parallel_folds == 0 || o.reuse_mode == 0 || !o.root_writes_only) o.early_storage_fold = false;
-    if (o.parallel_folds == 0) o.parallel_account_fold = false;
     return o;
 }
 
@@ -754,7 +743,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    zilkworm::host::parallel_folds_setting().store(opts.parallel_folds);
+    zilkworm::host::parallel_folds_setting().store(parallel_folds_of(opts));
     size_t passed = 0, failed = 0, skipped = 0, files = 0;
     for (int i = first_file; i < argc; ++i) {
         const fs::path p{argv[i]};
