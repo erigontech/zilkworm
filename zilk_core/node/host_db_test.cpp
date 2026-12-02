@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <random>
 #include <thread>
+#include <unistd.h>
 #include <string>
 
 #include <zilk_core/core/common_zz/mphf_map.hpp>
@@ -1066,4 +1067,45 @@ TEST_CASE("layout capabilities: schema 3 has every capability and refuses no opt
     o.verify_stub_reads = true;
     o.write_hash_nodes = false;
     CHECK(HostDb::unsupported_option(StoreLayout::kSchema3, o) == nullptr);
+}
+
+TEST_CASE("Txn::adopt wraps a bare env's transaction: commit lands, destruction aborts", "[node][hostdb][layout]") {
+    const auto path = std::filesystem::temp_directory_path() / ("z6m_adopt_" + std::to_string(::getpid()) + ".mdbx");
+    std::filesystem::remove(path);
+    std::filesystem::remove(path.string() + "-lck");
+    MDBX_env* env = nullptr;
+    REQUIRE(mdbx_env_create(&env) == MDBX_SUCCESS);
+    REQUIRE(mdbx_env_set_maxdbs(env, 2) == MDBX_SUCCESS);
+    REQUIRE(mdbx_env_open(env, path.c_str(), static_cast<MDBX_env_flags_t>(MDBX_NOSUBDIR | MDBX_SAFE_NOSYNC), 0644) ==
+            MDBX_SUCCESS);
+    MDBX_dbi dbi = 0;
+    const char k[] = "k", v[] = "v";
+    MDBX_val key{const_cast<char*>(k), 1}, dat{const_cast<char*>(v), 1}, got{};
+    {
+        MDBX_txn* t = nullptr;
+        REQUIRE(mdbx_txn_begin(env, nullptr, MDBX_TXN_READWRITE, &t) == MDBX_SUCCESS);
+        auto w = HostDb::Txn::adopt(t, false);
+        CHECK_FALSE(w.read_only());
+        CHECK(w.raw() == t);
+        REQUIRE(mdbx_dbi_open(w.raw(), "t", MDBX_CREATE, &dbi) == MDBX_SUCCESS);
+        REQUIRE(mdbx_put(w.raw(), dbi, &key, &dat, MDBX_UPSERT) == MDBX_SUCCESS);
+        CHECK(w.overlay() == nullptr);
+        REQUIRE(w.commit().has_value());
+    }
+    {
+        MDBX_txn* t = nullptr;
+        REQUIRE(mdbx_txn_begin(env, nullptr, MDBX_TXN_RDONLY, &t) == MDBX_SUCCESS);
+        auto r = HostDb::Txn::adopt(t, true);
+        CHECK(r.read_only());
+        CHECK(mdbx_get(r.raw(), dbi, &key, &got) == MDBX_SUCCESS);
+    }  // the destructor aborted the read txn: a second one can open on this thread
+    {
+        MDBX_txn* t = nullptr;
+        REQUIRE(mdbx_txn_begin(env, nullptr, MDBX_TXN_RDONLY, &t) == MDBX_SUCCESS);
+        auto r = HostDb::Txn::adopt(t, true);
+        CHECK(r);
+    }
+    mdbx_env_close(env);
+    std::filesystem::remove(path);
+    std::filesystem::remove(path.string() + "-lck");
 }

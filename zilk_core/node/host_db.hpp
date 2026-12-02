@@ -173,6 +173,15 @@ class HostDb {
         Txn(Txn&&) noexcept;
         Txn& operator=(Txn&&) noexcept;
 
+        //! Wraps a transaction begun on a bare mdbx env (a store that is not a HostDb); owned: commit() and the
+        //! destructor end it. Its reads carry no overlay and its commit no region batch.
+        static Txn adopt(MDBX_txn* t, bool read_only) noexcept {
+            Txn x;
+            x.txn_ = t;
+            x.read_only_ = read_only;
+            return x;
+        }
+
         Result<void> commit();
         void abort() noexcept;
 
