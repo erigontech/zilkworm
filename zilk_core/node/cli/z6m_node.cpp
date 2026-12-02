@@ -1475,13 +1475,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         catchup_erigon.empty()) {
         warn("--catchup-commit-batch only batches the catch-up's blocks; without a catch-up it does nothing");
     }
-    if (catchup_commit_batch >= 2 && witness_defer && catchup_commit_batch_given) {
-        // Only when the batch was passed: the auto default is the node's own
-        // shape, and a line that never asked for batching (the rig's, which
-        // passes --witness-defer on as production does) must stay silent
-        // about a flag it never passed.
-        warn("--witness-defer has no effect with --catchup-commit-batch >= 2: the batched catch-up builds its "
-             "witness before the reply, as the default path does");
+    if (catchup_commit_batch >= 2 && witness_defer && witness_defer_given &&
+        (catchup_commit_batch_given || catchup_commit_mem_gb_given) &&
+        (!catchup.empty() || !catchup_cl.empty() || !catchup_erigon.empty())) {
+        // Batching asked for (a batch flag, or a mem bound that promotes it), defer given, a catch-up to batch.
+        warn("--witness-defer has no effect on the batched catch-up's blocks (they build the witness before the "
+             "reply; newPayload blocks still defer)");
     }
     if (catchup_commit_mem_auto && catchup_commit_batch == 1) {
         warn("--catchup-commit-mem-gb auto names a bound for the batched catch-up's overlay, and the node commits "
