@@ -22,6 +22,7 @@
 
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/core/common_zz/inline_vec.hpp>
+#include <zilk_core/core/common_zz/keccak_memo.hpp>
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/core/trie/hash_builder.hpp>
 #include <zilk_core/core/trie/nibbles.hpp>
@@ -154,11 +155,20 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     }
     {
         const std::size_t n_created = created_acc_hashes.size();
+        // The memo's 4-way AVX2 batch, in chunks: the same hashes as keccak_bytes, one lane per address.
         auto hash_slice = [&](std::size_t b, std::size_t e) {
-            for (std::size_t i = b; i < e; ++i) {
-                auto& entry = created_acc_hashes[i];
-                const auto h = keccak_bytes(ByteView{entry.addr, 20});
-                std::memcpy(entry.addr_hash, h.bytes, 32);
+            constexpr std::size_t kChunk = 64;
+            const uint8_t* ptr[kChunk];
+            std::size_t sz[kChunk];
+            ethash::hash256 h[kChunk];
+            for (std::size_t i = b; i < e; i += kChunk) {
+                const std::size_t m = std::min(kChunk, e - i);
+                for (std::size_t k = 0; k < m; ++k) {
+                    ptr[k] = created_acc_hashes[i + k].addr;
+                    sz[k] = 20;
+                }
+                zilkworm::keccak256_memo_batch(ptr, sz, h, m);
+                for (std::size_t k = 0; k < m; ++k) std::memcpy(created_acc_hashes[i + k].addr_hash, h[k].bytes, 32);
             }
         };
         // With the fold workers up (--parallel-folds), the slices are hashed
@@ -850,6 +860,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         u.fold_merge = out.folds.merge_us;
         u.fold_claim = out.folds.claim_us;
         u.fold_wait = out.folds.early_wait_us;
+        u.fold_join = out.folds.join_us;
         u.acct_run = out.folds.acct_run_us;
         u.acct_merge = out.folds.acct_merge_us;
     }

@@ -2457,6 +2457,7 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"root_fold_merge_us\":" + std::to_string(out.us.root_us.fold_merge) +
                                 ",\"root_fold_claim_us\":" + std::to_string(out.us.root_us.fold_claim) +
                                 ",\"root_fold_wait_us\":" + std::to_string(out.us.root_us.fold_wait) +
+                                ",\"root_fold_join_us\":" + std::to_string(out.us.root_us.fold_join) +
                                 ",\"root_stor_hash_us\":" + std::to_string(out.us.root_us.s_hash) +
                                 ",\"root_stor_prep_us\":" + std::to_string(out.us.root_us.s_prep) +
                                 ",\"root_stor_walk_us\":" + std::to_string(out.us.root_us.s_walk) +

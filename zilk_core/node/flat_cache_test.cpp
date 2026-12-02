@@ -4157,6 +4157,7 @@ TEST_CASE("The VALID line carries the account fold's and the deferred witness's 
         "root_fold_merge_us",
         "root_fold_claim_us",
         "root_fold_wait_us",
+        "root_fold_join_us",
         "root_stor_hash_us",
         "root_stor_prep_us",
         "root_stor_walk_us",
@@ -4221,6 +4222,7 @@ TEST_CASE("The VALID line carries the account fold's and the deferred witness's 
             CHECK(p["root_fold_claim_us"].get<int64_t>() + p["root_fold_run_us"].get<int64_t>() +
                       p["root_fold_wait_us"].get<int64_t>() + p["root_fold_merge_us"].get<int64_t>() <=
                   p["root_stor_fin_us"].get<int64_t>() + 4);
+            CHECK(p["root_fold_join_us"].get<int64_t>() <= p["root_fold_merge_us"].get<int64_t>() + 1);
         }
         CHECK(p["root_acct_run_us"].get<int64_t>() <= p["root_acct_us"].get<int64_t>());
     }

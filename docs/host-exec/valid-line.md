@@ -252,6 +252,7 @@ the wall time over all of it. In none of the sums.
 | `root_fold_run_us` / `root_fold_merge_us` | parts of `root_storage_us` (`FoldStats::run_us`/`merge_us`, copied to `RootUs`): the workers' wall time (0 for folds that ran on the engine thread), and the merge, which includes those inline folds. Not in the sum |
 | `root_stor_hash_us` / `_prep_us` / `_walk_us` / `_fin_us` / `_post_us` | the five cuts of `root_storage_us` (within 5 us of it): the created accounts' hashes and sort; set-up (`reserve`, `DeferredFolds::make`, wiped walks); the walk of the accounts (deferred adds, inline folds); `finish_folds`; the recovered accounts to the span's end |
 | `root_fold_claim_us` / `root_fold_wait_us` | parts of `root_stor_fin_us` with run and merge: claiming the early folds, and waiting for those still running (`FoldStats::claim_us`/`early_wait_us`) |
+| `root_fold_join_us` | part of `root_fold_merge_us`: the folds' sink joins and frees (`FoldStats::join_us`) |
 | `root_acct_us` | part of `root_check_us`: the account fold, from after the storage walk: `read_header`, the GridMPT build, the fold (`RootUs::acct`) |
 | `root_acct_run_us` / `root_acct_merge_us` | parts of `root_acct_us`: the account fold's workers' wall time and its merge (`FoldStats::acct_run_us`/`acct_merge_us`); 0 when the fold ran on the engine thread. Not in the sum |
 | `root_tail_us` | part of `root_check_us`: the end of the account fold to the check's return; the six members below add up to it exactly. What is left of `root_check_us` is the check's locals' destructors |

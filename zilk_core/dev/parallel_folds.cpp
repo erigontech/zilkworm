@@ -557,8 +557,10 @@ DeferredFolds::Totals DeferredFolds::finish(std::vector<mpt::TrieNodeFlat>& acc_
         }
         if (t.early_res) {
             // Made before the check, from the account's final slots.
+            const auto t_join = clock::now();
             if (m.sink != nullptr && t.early_res->sink) m.sink->join(*t.early_res->sink);
             t.early_res->sink.reset();
+            tot.stats.join_us += us_since(t_join);
             tot.path_checks += t.early_res->path_checks;
             tot.path_walk_bad += t.early_res->path_walk_bad;
             tot.path_consumed_drift += t.early_res->path_consumed_drift;
@@ -567,8 +569,10 @@ DeferredFolds::Totals DeferredFolds::finish(std::vector<mpt::TrieNodeFlat>& acc_
             root = t.early_res->root;
         } else if (t.res == Task::Res::kClean) {
             // What the fold did to the sink and the recorder, as if it had done it here.
+            const auto t_join = clock::now();
             if (m.sink != nullptr && t.sink) m.sink->join(*t.sink);
             t.sink.reset();
+            tot.stats.join_us += us_since(t_join);
             Worker& wk = *workers[t.worker];
             if (m.cfg.notes) {
                 for (size_t i = t.note_begin; i < t.note_end; ++i) wk.notes.replay(i, *m.cfg.recorder);
