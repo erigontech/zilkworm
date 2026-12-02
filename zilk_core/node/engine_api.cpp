@@ -2292,6 +2292,7 @@ std::string EngineApi::handle(std::string_view body) {
                                            ",\"prewarm_keys\":" + std::to_string(out.prewarm_keys) +
                                            ",\"spec_left\":" + std::to_string(out.spec_left)
                                      : std::string{}) +
+                                (out.exec_cap_us ? ",\"cap_us\":" + std::to_string(*out.exec_cap_us) : std::string{}) +
                                 (out.code_hits + out.code_misses > 0
                                      ? ",\"code_cache\":{\"hits\":" + std::to_string(out.code_hits) +
                                            ",\"misses\":" + std::to_string(out.code_misses) + "}"

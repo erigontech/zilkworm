@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <optional>
 #include <vector>
 
 #include <evmc/evmc.hpp>
@@ -288,6 +289,8 @@ struct Outcome {
     //! Speculated transactions not yet run when the serial execution was
     //! released (0 = it waited for all of them).
     size_t spec_left{0};
+    //! The release cap asked for by --exec-start-cap-us(-choices) for this block; unset when neither is given.
+    std::optional<uint32_t> exec_cap_us;
     //! Reuse of the speculative pass (ReuseTable::Stats); used = a table existed
     //! -- or, after a fallback, did: the re-run has none of its own, so it
     //! carries the first run's figures and both flags.
