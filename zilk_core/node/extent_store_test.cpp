@@ -505,3 +505,53 @@ TEST_CASE("extent store: undo_last puts back a prefix that the batch moved to a 
     REQUIRE(again.has_value());
     check_model(**again, before);
 }
+
+TEST_CASE("extent store: checkpoint fsyncs the parent directory after the .dir rename", "[node][extent]") {
+    TempDir tmp{"dirsync"};
+    auto r = ExtentRegion::open(tmp.dir, "t", small_opts());
+    REQUIRE(r.has_value());
+    const auto before = ExtentRegion::dir_syncs();
+    REQUIRE((*r)->checkpoint().has_value());
+    CHECK(ExtentRegion::dir_syncs() == before + 1);
+    REQUIRE((*r)->checkpoint().has_value());
+    CHECK(ExtentRegion::dir_syncs() == before + 2);
+}
+
+TEST_CASE("extent store: opening for write fsyncs the directory that holds the new .wal", "[node][extent]") {
+    TempDir tmp{"opensync"};
+    const auto before = ExtentRegion::dir_syncs();
+    auto r = ExtentRegion::open(tmp.dir, "t", small_opts());
+    REQUIRE(r.has_value());
+    CHECK(ExtentRegion::dir_syncs() > before);
+}
+
+TEST_CASE("extent store: a failed directory fsync fails the checkpoint and leaves the WAL", "[node][extent]") {
+    TempDir tmp{"dirsyncfail"};
+    auto r = ExtentRegion::open(tmp.dir, "t", small_opts());
+    REQUIRE(r.has_value());
+    ExtentRegion::Put put{};
+    put.path_len = 3;
+    put.path[0] = 1, put.path[1] = 2, put.path[2] = 3;
+    put.row = Bytes(40, 0xAB);
+    REQUIRE((*r)->apply({put}).has_value());
+    const auto wal = tmp.dir / "t.wal";
+    REQUIRE(std::filesystem::file_size(wal) > 0);
+
+    ExtentRegion::fail_dir_sync_in(1);
+    auto bad = (*r)->checkpoint();
+    ExtentRegion::fail_dir_sync_in(0);
+    REQUIRE(!bad.has_value());
+    CHECK(bad.error() == Error::kDbIo);
+    CHECK(std::filesystem::file_size(wal) > 0);  // not truncated: the new .dir is not durable
+
+    REQUIRE((*r)->checkpoint().has_value());
+    CHECK(std::filesystem::file_size(wal) == 0);
+}
+
+TEST_CASE("extent store: a fresh region directory's own entry is synced", "[node][extent]") {
+    TempDir tmp{"freshdir"};
+    const auto before = ExtentRegion::dir_syncs();
+    auto r = ExtentRegion::open(tmp.dir / "sub" / "region", "t", small_opts());
+    REQUIRE(r.has_value());
+    CHECK(ExtentRegion::dir_syncs() == before + 3);  // entries of sub and region, then the files' directory
+}
