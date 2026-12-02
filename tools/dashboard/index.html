@@ -214,7 +214,7 @@ th:first-child,td:first-child,.l{text-align:left}
           <svg class="spark" id="sparkLag" aria-label="Block delay trend"></svg><div class="sc">delay · last 60 blocks</div>
         </section>
         <section class="card tile">
-          <div class="label">Block time p50 · p90</div>
+          <div class="label">Block time mean · p50 · p95</div>
           <div class="tilev" id="pqV">–</div>
           <div class="tiles" id="pqS"></div>
           <svg class="spark" id="sparkPay" aria-label="Block time trend"></svg><div class="sc">ms · last 60 blocks</div>
@@ -473,7 +473,7 @@ pnl.addEventListener("keydown", e => {
 });
 pnl.addEventListener("blur", () => setHover(null));
 
-const STAGES = {exec:"Execution", reap:"Commit", prewarm:"State prewarm", root:"State root", prefetch:"Prefetch", bal:"Access list",
+const STAGES = {exec:"Execution", reap:"Memory cleanup (after reply)", prewarm:"State prewarm", root:"State root", prefetch:"Prefetch", bal:"Access list",
   front:"Pre-processing", parse:"Parse payload", decode:"Decode", sync:"Sync wait", note:"Bookkeeping", senders:"Sender recovery",
   setup:"Setup", ancestors:"Ancestors", hdr:"Header checks", tail:"Finalize", witness:"Witness", probe:"Probe", teardown:"Teardown",
   cache_merge:"Cache merge", writeset:"Write set", body_enc:"Body encoding", undo_proj:"Undo log", pool_note:"Tx pool", reap_inline:"Commit (inline)"};
@@ -509,7 +509,7 @@ function render(){
     clear($("lastV")).append(fmt(L.pay), h("small", null, "ms"));
     $("lastS").textContent = `${fmt(L.gas/1e6)} Mgas · ${L.txs} txs`;
   }
-  if (wn){ clear($("pqV")).append(`${fmt(wn.p50)} · ${fmt(wn.p90)}`, h("small", null, "ms")); $("pqS").textContent = `p99 ${fmt(wn.p99)} ms`; }
+  if (wn){ clear($("pqV")).append(`${fmt(wn.mean)} · ${fmt(wn.p50)} · ${fmt(wn.p95)}`, h("small", null, "ms")); $("pqS").textContent = `p99 ${fmt(wn.p99)} ms`; }
   const tail = data.slice(-60);
   spark($("sparkRoll"), data.map(r => r.roll)); $("sparkRollS").textContent = `throughput · last ${data.length} blocks`;
   spark($("sparkLag"), tail.map(r => r.lag)); spark($("sparkPay"), tail.map(r => r.pay)); spark($("sparkGas"), tail.map(r => r.gas));
@@ -522,7 +522,7 @@ function render(){
   if (!tableView){
     const pays = data.filter(r => r.follow).map(r => r.pay), p99 = q(pays, 99) || 1, pmax = Math.max(...data.map(r => r.pay), 1);
     panel($("cPay"), data, {height:170, clipEl:$("clipNote"), gapLabels:true, max: pmax > p99*2.2 ? p99*1.6 : pmax*1.08, value:r => r.pay, area:true, endFmt:v => fmt(v) + " ms",
-      refs: wn ? [{v:wn.p50, label:`p50 ${fmt(wn.p50)}`}, {v:wn.p90, label:`p90 ${fmt(wn.p90)}`}] : []});
+      refs: wn ? [{v:wn.p50, label:`p50 ${fmt(wn.p50)}`}, {v:wn.p95, label:`p95 ${fmt(wn.p95)}`}] : []});
     const rolls = data.map(r => r.roll).filter(v => v != null);
     panel($("cMgas"), data, {height:130, max: Math.max(1, ...rolls)*1.1, value:r => r.roll, area:true, endFmt:v => fmt(v, 0)});
     panel($("cLag"), data, {height:110, max: Math.max(13, ...data.map(r => r.lag))*1.05, value:r => r.lag, area:false, showX:true, ticks:3,
