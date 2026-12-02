@@ -1811,10 +1811,11 @@ TEST_CASE("cl-catchup-commit batch: the overlay's maps follow the unlanded block
     Rig r{"reclaim-lag", 512, false, 0, false, /*catchup_commit_batch=*/4};
     const Signer sender{21};
     const LagStats st = run_lagging(r, chain, /*chunk=*/4, /*window=*/12, &sender.address);
-    INFO("blocks " << chain.size() << " peak unlanded " << st.peak_unlanded << " peak overlay " << st.peak_overlay);
+    INFO("blocks " << chain.size() << " peak unlanded " << st.peak_unlanded << " peak overlay " << st.peak_overlay
+                   << " end overlay " << st.end_overlay);
     CHECK(st.peak_unlanded >= 12);
-    CHECK(st.peak_overlay <= 3 * st.peak_unlanded);
-    CHECK(st.end_overlay <= 3 * st.peak_unlanded);
+    CHECK(st.peak_overlay <= 2 * st.peak_unlanded + 4);  // cur + old, in blocks; 4 = the chunk
+    CHECK(st.end_overlay <= 2 * st.peak_unlanded + 4);
     r.pipe->batch_step_flush_for_test(-1);
     REQUIRE(r.pipe->flush_batch().has_value());
     REQUIRE(r.db_head() == chain.back().header.number);
@@ -1831,7 +1832,7 @@ TEST_CASE("cl-catchup-commit batch: storage and contracts read right while the f
     Rig r{"reclaim-contract", 512, false, 0, false, /*catchup_commit_batch=*/2};
     const LagStats st = run_lagging(r, chain, /*chunk=*/2, /*window=*/4);
     INFO("blocks " << chain.size() << " peak unlanded " << st.peak_unlanded << " peak overlay " << st.peak_overlay);
-    CHECK(st.peak_overlay <= 3 * st.peak_unlanded);
+    CHECK(st.peak_overlay <= 2 * st.peak_unlanded + 2);  // cur + old, in blocks; 2 = the chunk
     r.pipe->batch_step_flush_for_test(-1);
     REQUIRE(r.pipe->flush_batch().has_value());
     Rig ref{"reclaim-contract-ref", 512};
@@ -2021,6 +2022,50 @@ TEST_CASE("cl-catchup-commit batch: reclaim moves the flat cache's epoch before 
         fresh.fill_account(A, nonce_row(1));
         CHECK(fresh.account(A, out) == FlatCache::Hit::kPresent);
     }
+}
+
+TEST_CASE("cl-catchup-commit batch: a delete's wipe holds while the database trails and the generations turn",
+          "[node][catchup][batch][reclaim][wipe]") {
+    // The database holds A's slots s1, s2 (landed); a delete and a re-create of A sit in the maps, unlanded and across a rotation.
+    // Reads through the overlay must never show a slot the delete cleared, whichever layer holds the delete.
+    const auto A = addr(1001);
+    const auto s1 = word(1), s2 = word(2), s3 = word(3);
+    HandBatch h{"wipe-lag"};
+    h.block(2, [&](BlockWriteSet& ws) {
+        ws.accounts.push_back({A, nonce_row(1)});
+        ws.storage.push_back({A, s1, word(5)});
+        ws.storage.push_back({A, s2, word(6)});
+    });
+    h.land_all();
+    CHECK(h.b.reclaim());  // landed: the maps are empty, the database holds s1, s2
+    const auto read = [&](const char* when, uint64_t nonce, bool has_s3) {
+        INFO(when);
+        auto rt = h.db->begin_read_overlay();
+        REQUIRE(rt.has_value());
+        const auto row = h.db->get_account(*rt, A);
+        REQUIRE(row.has_value());
+        CHECK(row->nonce == nonce);
+        const auto v = [&](const evmc::bytes32& k) { return h.db->get_storage(*rt, A, k).value_or(evmc::bytes32{}); };
+        CHECK(v(s1) == evmc::bytes32{});
+        CHECK(v(s2) == evmc::bytes32{});
+        CHECK(v(s3) == (has_s3 ? word(8) : evmc::bytes32{}));
+    };
+    h.block(3, [&](BlockWriteSet& ws) { ws.accounts.push_back({A, std::nullopt}); });
+    REQUIRE_FALSE(h.b.reclaim());  // the delete freezes as the old generation
+    h.block(4, [&](BlockWriteSet& ws) {
+        ws.accounts.push_back({A, nonce_row(9)});
+        ws.storage.push_back({A, s3, word(8)});
+    });
+    read("delete in old, re-create in cur", 9, true);
+    h.block(5, [&](BlockWriteSet& ws) { ws.accounts.push_back({A, nonce_row(10)}); });
+    read("slot-only/row-only block over both", 10, true);
+    h.land(2);  // the delete landed; 4 and 5 pending
+    read("delete landed", 10, true);
+    CHECK(h.b.reclaim());  // old (blocks 2..3) is landed and goes
+    read("old retired", 10, true);
+    h.land_all();
+    CHECK(h.b.reclaim());
+    read("all landed", 10, true);
 }
 
 // ---- --parallel-folds under a batched catch-up --------------------------------------
