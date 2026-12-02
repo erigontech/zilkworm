@@ -570,7 +570,7 @@ void usage() {
         "                         checks are the same: only the work moves). on (the default:\n"
         "                         the serial pass -17 % on mainnet, matched by gas); off.\n"
         "                         Needs --reuse-speculation shadow or on and\n"
-        "                         no --exec-start-cap-ms\n"
+        "                         no --exec-start-cap-ms/-us/-us-choices\n"
         "  --respec-threads <n>   threads for it (default 8), kept for life, each with a reader\n"
         "                         slot\n"
         "  --respec-wait-us <n>   the serial pass waits for a second capture that a thread is\n"
@@ -608,13 +608,17 @@ void usage() {
         "                         that fails or is missing falls back exactly as without it\n"
         "  --exec-start-cap-ms <n> release the serial execution once the speculation has run <n> ms\n"
         "                         (default 0 = no cap)\n"
+        "                         (--exec-start-cap-ms 0 is the same as unset)\n"
         "  --exec-start-cap-us <n> the same cap in microseconds; 0 = release at once (the workers\n"
-        "                         run beside the serial pass). Unset: the ms cap, else 4 ms with the\n"
-        "                         race. Not together with --exec-start-cap-ms\n"
+        "                         run beside the serial pass). Counted from the start of the\n"
+        "                         speculation stage (before its setup: read us.spec_setup with it).\n"
+        "                         Unset: the ms cap, else 4 ms with the race. At most one of the\n"
+        "                         three cap flags\n"
         "  --exec-start-cap-us-choices <a,b,..> each block draws one of these caps (us; a hash of its\n"
-        "                         number) and its VALID line has cap_us. For A/B in one run\n"
+        "                         number) and its VALID line has cap_us (none on a block that is\n"
+        "                         not speculated). For A/B in one run\n"
         "  --spec-race <on|off>   with --reuse-speculation on: release the serial pass\n"
-        "                         at the cap (--exec-start-cap-ms, 4 ms when unset)\n"
+        "                         at the cap (--exec-start-cap-ms/-us/-us-choices, 4 ms when unset)\n"
         "                         and let it run beside the workers still going: it\n"
         "                         takes each capture as it is published, waits -- at\n"
         "                         most --spec-race-wait-us, and a budget for the block\n"
@@ -1392,7 +1396,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                  "published (the runs it starts for the rest are wasted, never wrong)");
         } else if (exec_start_cap_ms != 0 || ((exec_start_cap_us_given || !exec_start_cap_us_choices.empty()) && !spec_race)) {
             warn("--respec runs only the blocks whose speculative workers have all run when the serial pass starts "
-                 "(--exec-start-cap-ms releases it early)");
+                 "(--exec-start-cap-ms/-us/-us-choices release it early)");
         }
     }
     if (!respec &&

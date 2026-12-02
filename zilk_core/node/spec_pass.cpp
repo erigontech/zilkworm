@@ -462,7 +462,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     // pass, which goes on behind the stragglers. With the race the
     // cap alone bounds the wait: past it the serial pass takes what has published as it
     // goes and executes what no worker has begun.
-    // Cap in us: --exec-start-cap-us, else --exec-start-cap-ms, else the race's 4 ms; none: no cap.
+    // Cap in us from t_pre (the stage's start, setup included): choices, --exec-start-cap-us, else --exec-start-cap-ms, else the race's 4 ms; none: no cap.
     std::optional<uint64_t> cap_us;
     const auto asked_us = exec_cap_us_for(cfg, block.header.number);
     out.exec_cap_us = asked_us;

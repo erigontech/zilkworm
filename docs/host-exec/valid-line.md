@@ -65,6 +65,7 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 |---|---|
 | `prefetched` | trie positions the prefetch touched |
 | `prewarm_keys` | trie paths the speculative pass produced |
+| `cap_us` | the serial-pass release cap asked for this block (`--exec-start-cap-us`, or the one `--exec-start-cap-us-choices` drew), counted from the start of the speculation stage, so read `us.spec_setup` beside it. Absent when neither flag is given, and on a block that is not speculated |
 | `spec_left` | speculated transactions not yet run when the serial execution was released (0 = it waited for all of them) |
 | `witness_code_fallback` | the witness the run assembled had a code entry whose bytes did not hash to its key, and the block was re-run without reuse for it (one per block; set next to `reuse.fallback`, which the same fallback sets) |
 | `node_cache` | what the per-block node cache holds after the block |
