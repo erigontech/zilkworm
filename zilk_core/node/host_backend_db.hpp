@@ -120,6 +120,8 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     //! must have been taken before the transaction was begun (FlatCache). Inert by
     //! default.
     void set_flat_cache(FlatCache::Reader r) noexcept { flat_ = r; }
+    //! --ser-trace: the database reads from now on are appended to `v` (null: stop).
+    void set_cold_log(std::vector<::silkworm::ColdRead>* v) noexcept { cold_log_ = v; }
 
     bool get_account(const evmc::address& addr, ::zilkworm::Account& out) const noexcept override {
         const auto t0 = std::chrono::steady_clock::now();
@@ -140,6 +142,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
                 MissMeter m{miss_meter_(miss_acc_), &mf_last_};
                 row = db_.get_account(txn_, addr);
                 m.end();
+                if (cold_log_ != nullptr) log_cold_(0, addr, {}, t0);
                 flat_.fill_account(addr, row);
                 ++reads_.accounts;
                 from_db = true;
@@ -193,6 +196,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
                 MissMeter m{miss_meter_(miss_slot_), &mf_last_};
                 v = db_.get_storage(txn_, addr, key);
                 m.end();
+                if (cold_log_ != nullptr) log_cold_(1, addr, key, t0);
                 flat_.fill_storage(addr, key, v);
                 ++reads_.slots;
                 from_db = true;
@@ -229,6 +233,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             MissMeter m{miss_meter_(miss_code_), &mf_last_};
             const auto c = db_.get_code(txn_, code_hash);
             m.end();
+            if (cold_log_ != nullptr) log_cold_(2, {}, code_hash, t0);
             ++reads_.codes;
             from_db = true;
             if (c) {
@@ -455,6 +460,15 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     //! --log-detail (§1.7.3): the cold reads this backend made, by table; all zero
     //! (and never written) with the flag off.
     bool detail_{false};
+    void log_cold_(uint8_t kind, const evmc::address& a, const evmc::bytes32& k,
+                   std::chrono::steady_clock::time_point t0) const noexcept {
+        const auto ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
+        try {
+            cold_log_->push_back({kind, a, k, static_cast<uint32_t>(std::min<uint64_t>(ns, UINT32_MAX))});
+        } catch (...) {
+        }
+    }
+    std::vector<::silkworm::ColdRead>* cold_log_{nullptr};
     mutable MissHist miss_acc_, miss_slot_, miss_code_, miss_node_;
 };
 

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -22,6 +23,20 @@
 #include <zilk_core/core/types/receipt.hpp>
 
 namespace silkworm {
+
+//! --ser-trace: where the serial pass writes one JSON line per transaction (null: off). Set once, before any block.
+inline std::FILE*& ser_trace_file() noexcept {
+    static std::FILE* f = nullptr;
+    return f;
+}
+
+//! --ser-trace: a read that reached the database during a speculative run (kind 0 account, 1 slot, 2 code: key = hash).
+struct ColdRead {
+    uint8_t kind;
+    evmc::address addr;
+    evmc::bytes32 key;
+    uint32_t ns;
+};
 
 //! A set of addresses, kept as a sorted vector: membership in O(log n), and no
 //! hashing of keys that a transaction chooses (std::hash<evmc::address> is a
@@ -107,6 +122,7 @@ struct TxCapture {
         uint32_t db_us{0};   //!< what those reads waited, in microseconds
     };
     Meas meas{};
+    std::vector<ColdRead> cold;  //!< --ser-trace only
 
     void clear() {
         accounts.clear();
@@ -119,6 +135,7 @@ struct TxCapture {
         nonce_reads.clear();
         balance_thresholds.clear();
         meas = {};
+        cold.clear();
     }
 };
 

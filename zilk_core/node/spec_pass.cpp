@@ -336,7 +336,9 @@ void SpecPass::worker(unsigned t) {
                     if (th && th->spec_run_probe_for_test) th->spec_run_probe_for_test(i);
                     silkworm::Receipt r;
                     if (reuse_table) proc.set_capture(&reuse_table->slot(i));
+                    if (reuse_table && ::silkworm::ser_trace_file() != nullptr) be.set_cold_log(&reuse_table->slot(i).cold);
                     proc.execute_transaction(block.transactions[i], r);
+                    be.set_cold_log(nullptr);
                     if (meas_tx) {
                         const TaskSample t1 = TaskSample::take();
                         const auto ms1 = be.miss_run();

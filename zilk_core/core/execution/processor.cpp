@@ -24,6 +24,7 @@
 #ifdef HOST_EXEC
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/core/execution/capture_check.hpp>
+#include <zilk_core/core/execution/ser_trace.hpp>
 #endif
 #include <zilk_core/core/protocol/intrinsic_gas.hpp>
 #include <zilk_core/core/protocol/param.hpp>
@@ -503,6 +504,8 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
 #ifdef HOST_EXEC
     size_t tx_index = 0;
     SerialLap lap{ser};  // the laps of the loop, each closed by a mark
+    std::optional<SerTrace> trace;
+    if (reuse_ != nullptr && ser_trace_file() != nullptr) trace.emplace(ser_trace_file(), block_);
 #endif
     for (const auto& txn : block_.transactions) {
         if (rev >= EVMC_AMSTERDAM) {
@@ -526,6 +529,9 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         }
 #ifdef HOST_EXEC
         lap.mark(SerialStats::kValidate);
+        SerTrace::Row row;
+        const auto trace_t0 = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const uint64_t trace_gas0 = cumulative_gas_used_;
         access_index_ = static_cast<uint32_t>(tx_index) + 1;
         // --spec-race: a capture a worker is still making is waited for (within bounds), one nobody has
         // begun is taken as absent: the pass executes the transaction itself. With
@@ -538,6 +544,13 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                                                            txn.gas_limit)
                               : reuse_->ready(tx_index);
         lap.mark(SerialStats::kWait);
+        if (trace) {
+            row.i = tx_index;
+            row.wait_ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - trace_t0).count());
+            row.predicted = reuse_->predicted(tx_index);
+            row.s2_before = reuse_->state2(tx_index);
+            row.first = spec;
+        }
         // Round two: the transaction's second capture, which the prediction made against the state its predecessors were
         // expected to leave (ReuseTable::enable_round_two). It is looked for when the transaction has a first one; a
         // transaction that was predicted to fail and has a second one waits for it, within bounds that never stall the block.
@@ -549,6 +562,10 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 lap.mark(SerialStats::kRespecWait);
             }
         }
+        if (trace) {
+            row.s2_after = reuse_->state2(tx_index);
+            row.has2 = spec2 != nullptr;
+        }
         bool done = false;
         if (spec != nullptr) {
             ++reuse_->stats.ready;
@@ -559,7 +576,9 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 if (use_capture(*spec2, txn, *receipt_it, tx_index, lap, &why2, SerialStats::kRespec, "round two")) {
                     ++reuse_->stats.r2_held;
                     done = true;
+                    row.path = "c2";
                 } else {
+                    row.why[1] = why2;
                     ++reuse_->stats.r2_failed;
                     if (!why2.empty()) ++reuse_->stats.conflict_keys["2:" + why2];
                     // Round three (--respec-rounds 3): the transaction's third capture, which the twice-updated map
@@ -578,6 +597,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                             ++reuse_->stats.r3_missed;  // the map said the second capture would hold, and it did not
                         }
                     }
+                    row.has3 = spec3 != nullptr;
                     if (spec3 != nullptr) {
                         ++reuse_->stats.r3_tried;
                         std::string why3;
@@ -595,7 +615,9 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                                 }
                             }
                             done = true;
+                            row.path = "c3";
                         } else {
+                            row.why[2] = why3;
                             ++reuse_->stats.r3_failed;
                             if (!why3.empty()) ++reuse_->stats.conflict_keys["3:" + why3];
                         }
@@ -608,6 +630,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                     done = true;
                     if (reuse_->predicted(tx_index)) ++reuse_->stats.r2_false;
                 } else {
+                    row.why[0] = why;
                     if (reuse_->stats.conflict++ == 0) reuse_->stats.first_conflict = static_cast<uint32_t>(tx_index);
                     if (!why.empty()) ++reuse_->stats.conflict_keys[why];
                     if (reuse_->round_two() && !reuse_->predicted(tx_index)) ++reuse_->stats.r2_missed;
@@ -615,6 +638,8 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             }
         }
         if (!done) {
+            row.path = spec != nullptr ? "re" : "no";
+            const auto trace_r0 = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (reuse_ != nullptr && spec == nullptr) ++reuse_->stats.missing;  // no capture to try: the pass runs the transaction itself
             if (reuse_ != nullptr && (reuse_->round_three() || (spec != nullptr && reuse_->wants_fed(tx_index)))) {
                 // The transactions that read from this one are waiting for what it does (they run on its result, not on what its
@@ -630,8 +655,13 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 execute_transaction(txn, *receipt_it);
             }
             lap.mark(spec != nullptr ? SerialStats::kReexec : SerialStats::kNocap);
+            if (trace) row.reexec_ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - trace_r0).count());
         } else if (reuse_ != nullptr && reuse_->round_two()) {
             reuse_->fed(tx_index, nullptr);  // a capture did it: if the second one was taken from the queue, say it is done
+        }
+        if (trace) {
+            row.gas_used = cumulative_gas_used_ - trace_gas0;
+            trace->tx(row, *reuse_);
         }
         ++tx_index;
 #else
