@@ -220,6 +220,7 @@ class CatchupBatch final : public HostDb::Overlay {
         if (pending_.empty() && !flushing_.load(std::memory_order_relaxed)) {
             gas_ = 0;
             window_start_ = std::chrono::steady_clock::time_point{};
+            old_mark_ = 0;
             clear_maps_();  // holds mu_: an append must not join the maps mid-swap
             return true;
         }

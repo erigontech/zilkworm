@@ -378,7 +378,6 @@ void CatchupBatch::clear_maps_() {
     }
     cur_any_.store(false, std::memory_order_relaxed);
     old_any_.store(false, std::memory_order_relaxed);
-    old_mark_ = 0;
     nonempty_.store(false, std::memory_order_relaxed);
     release_(std::move(husks), held);
 }
