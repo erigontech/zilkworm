@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <cassert>
 #include <cstdint>
 #include <expected>
 #include <optional>
@@ -66,6 +67,7 @@ const char* to_string(Error) noexcept;
 
 //! A trie walk's store fault as an error: no row where a ref pointed is a missing node, the rest is corruption.
 inline Error error_of(::zilkworm::TrieFault f) noexcept {
+    assert(f != ::zilkworm::TrieFault::none);  // a caller reports a fault only where there is one
     return f == ::zilkworm::TrieFault::absent ? Error::kTrieNodeMissing : Error::kDbCorrupt;
 }
 

@@ -1968,18 +1968,19 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             // header's, with every node found and every position as expected, is
             // the payload's, not the cache's: it keeps the cache and is answered
             // below, without a second execution.
+            // A fault with no missing count (a branch child that would not unfold) is the same kind of loss.
+            const bool lost = res.missing_nodes > 0 || res.fault != TrieFault::none;
             if (shared_nodes_.enabled() && !no_reuse_once_ &&
-                (res.missing_nodes > 0 || state.node_source_stats().path_hash_bad > 0)) {
+                (lost || state.node_source_stats().path_hash_bad > 0)) {
                 // Drop the cache and run the block again from the database
                 // before any verdict.
                 shared_nodes_.invalidate();
-                out = rerun_without_reuse(res.missing_nodes > 0 ? "missing nodes (node cache cleared)"
-                                                                : "stale node (node cache cleared)");
+                out = rerun_without_reuse(lost ? "missing nodes (node cache cleared)" : "stale node (node cache cleared)");
                 return out;
             }
             if ((reuse_table && reuse_table->stats.applied > 0) || flat_served()) {
                 out = rerun_without_reuse(
-                    std::string{res.missing_nodes > 0 ? "missing nodes" : "state root"} + flat_note);
+                    std::string{lost ? "missing nodes" : "state root"} + flat_note);
                 return out;
             }
             if (anc_how == AncestorCache::How::kHit && !no_reuse_once_) {
@@ -1987,8 +1988,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 // fold starts from a root that is not there), not as a root that differs; when the fold
                 // goes on regardless (a stale position, then the node found there), the witness check
                 // below is what refuses the parent.
-                out = rerun_without_reuse(res.missing_nodes > 0 ? "missing nodes (ancestors read again)"
-                                                                : "state root (ancestors read again)");
+                out = rerun_without_reuse(lost ? "missing nodes (ancestors read again)" : "state root (ancestors read again)");
                 return out;
             }
             // Folds that ran on other threads are the new code here: before any verdict
@@ -2034,17 +2034,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                             ",\"nodes_put\":" + std::to_string(mws.nodes_put.size()) + ",\"dump\":\"" +
                             (where ? where->string() : std::string{"unwritten"}) + "\"}");
             }
-            if (res.missing_nodes > 0) {
-                // Our database is missing data. NOT an invalid block: answering
-                // INVALID would tell the consensus layer a good block is bad.
+            if (res.fault != TrieFault::none) {
+                // The store disagreed with itself: a missing node, a row that is no node, or a walk that
+                // could not go on. NOT an invalid block: answering INVALID would tell the consensus layer
+                // a good block is bad.
                 out.status = Outcome::Status::kInternalError;
                 out.internal = error_of(res.fault);
-            } else if (res.walk_failed) {
-                // A walk failed with every node found: the store's flat state gave a value (a pre-value, a
-                // claim of absence) that its own trie does not bind. The header's root was never compared,
-                // and the block is not what failed: not INVALID either.
-                out.status = Outcome::Status::kInternalError;
-                out.internal = Error::kDbCorrupt;
             } else if (state.ancestor_missing()) {
                 // Execution read the hash of an ancestor this store has no header of -- a legal BLOCKHASH,
                 // older than the store's reach: right after a snapshot import the window is shorter than
@@ -2061,6 +2056,38 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.status = Outcome::Status::kInternalError;
                 out.internal = Error::kWitnessIncomplete;
             } else {
+                // The verdict. (The prefetch fills the shared cache unverified: a corrupt verdict drops it.)
+                // A root that differs is the block's only if every node our store served is the
+                // node its hash names. A payload corrupted in place keeps the stored fingerprint the reference
+                // compare sees, so only a rehash can tell; a mismatch is our store's damage, never the block's.
+                if (root_writes_only) {
+                    // The fold above noted nothing: read it again with the notes on, so the rehash sees what it served.
+                    state.note_nodes(true);
+                    rc.set_parallel_folds(nullptr);
+                    rc.set_node_sink(nullptr);
+                    rc.set_stamp(Stamp::none_last);
+                    rc.check(block.header, rev);  // the same walk as above: it found no fault then
+                    state.note_nodes(false);
+                }
+                if (recorder_.node_conflict()) {
+                    sys_println("{\"node_payload_bad\":{\"where\":\"verdict\",\"conflict\":true}}");
+                    if (shared_nodes_.enabled()) shared_nodes_.invalidate();
+                    out.status = Outcome::Status::kInternalError;
+                    out.internal = Error::kDbCorrupt;
+                    return out;
+                }
+                for (const auto& [hash, rlp] : recorder_.nodes()) {
+                    const auto got = std::bit_cast<evmc::bytes32>(
+                        silkworm::keccak256(ByteView{rlp.data(), rlp.size()}));
+                    if (std::memcmp(got.bytes, hash.bytes, 32) != 0) {
+                        sys_println(std::string{"{\"node_payload_bad\":{\"where\":\"verdict\",\"hash\":\""} +
+                                    silkworm::to_hex(ByteView{hash.bytes, 32}) + "\"}}");
+                        if (shared_nodes_.enabled()) shared_nodes_.invalidate();
+                        out.status = Outcome::Status::kInternalError;
+                        out.internal = Error::kDbCorrupt;
+                        return out;
+                    }
+                }
                 out.status = Outcome::Status::kInvalid;
                 out.latest_valid_hash = head_.hash;
                 out.validation_error = "state root mismatch";

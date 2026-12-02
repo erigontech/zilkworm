@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <cstring>
 #include <vector>
 
 #include <zilk_core/core/common/hash_maps.hpp>
@@ -62,7 +63,10 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
     }
 
     void note_node(const evmc::bytes32& hash, ByteView rlp) noexcept override {
-        if (nodes_.contains(hash)) return;
+        if (const auto it = nodes_.find(hash); it != nodes_.end()) {
+            note_copy_(it->second, rlp);
+            return;
+        }
         // Copies: the argument is a view into the mdbx map, valid only for the
         // transaction (seam C).
         nodes_.emplace(hash, Bytes{rlp.data(), rlp.size()});
@@ -73,7 +77,10 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
     void adopt_node(const evmc::bytes32& hash, Bytes&& rlp) noexcept override {
         const size_t n = rlp.size();
         const auto [it, inserted] = nodes_.try_emplace(hash);
-        if (!inserted) return;
+        if (!inserted) {
+            note_copy_(it->second, ByteView{rlp.data(), rlp.size()});
+            return;
+        }
         it->second = std::move(rlp);
         node_bytes_ += n;
     }
@@ -87,6 +94,8 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
     const FlatHashMap<evmc::address, AccRec>& accounts() const noexcept { return accounts_; }
     const FlatHashMap<evmc::bytes32, Bytes>& codes() const noexcept { return codes_; }
     const FlatHashMap<evmc::bytes32, Bytes>& nodes() const noexcept { return nodes_; }
+    //! Two different payloads were served under one hash: at least one is not the node, whatever the first one hashes to.
+    bool node_conflict() const noexcept { return node_conflict_; }
     //! Move the recorded bytes out (the recorder is reset before the next
     //! block anyway); saves copying ~8 MB per mainnet block into the witness.
     FlatHashMap<evmc::bytes32, Bytes> take_codes() noexcept { return std::move(codes_); }
@@ -126,15 +135,21 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
         nodes_.clear();
         node_bytes_ = 0;
         code_bytes_ = 0;
+        node_conflict_ = false;
         read_set_generation_ = 0;
     }
 
   private:
+    void note_copy_(const Bytes& kept, ByteView again) noexcept {
+        if (kept.size() != again.size() || std::memcmp(kept.data(), again.data(), again.size()) != 0) node_conflict_ = true;
+    }
+
     FlatHashMap<evmc::address, AccRec> accounts_;
     FlatHashMap<evmc::bytes32, Bytes> codes_;
     FlatHashMap<evmc::bytes32, Bytes> nodes_;
     size_t node_bytes_{0};
     size_t code_bytes_{0};
+    bool node_conflict_{false};
     uint64_t read_set_generation_{0};
 };
 

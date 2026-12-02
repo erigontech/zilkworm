@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstring>
 #include <deque>
+#include <expected>
 #include <memory>
 #include <optional>
 #include <span>
@@ -497,7 +498,8 @@ class GridMPT {
     // of lookups the walk could not resolve, of two different kinds.
     unsigned missing_count_{0};
 
-    // The kind of the faults counted above: no row where a ref pointed (absent), or a row that is no node (corrupt).
+    // The kind of the faults counted above: absent (no row where a ref pointed), corrupt (a row that is no node),
+    // or walk (a failure that named none, see fault()).
     TrieFault fault_{TrieFault::none};
 
 #ifdef HOST_EXEC
@@ -633,7 +635,9 @@ class GridMPT {
 
     unsigned missing_count() const noexcept { return missing_count_; }
 
-    TrieFault fault() const noexcept { return fault_; }
+    //! The worst fault the walk met. A failed walk that named no fault is a walk fault, so a caller never has to
+    //! read failed() and fault() side by side.
+    TrieFault fault() const noexcept { return failed_ && fault_ == TrieFault::none ? TrieFault::walk : fault_; }
 
 #ifdef HOST_EXEC
     //! Nibble path from the root to grid_[depth], reconstructed by walking up
@@ -650,8 +654,8 @@ class GridMPT {
     //! one child slot for a branch, the whole path for an extension, none for
     //! the root. Single place the read path is built, so the three call sites
     //! cannot disagree about what a node's position is.
-    std::optional<ByteView> fetch_child_(const bytes32& child_hash, unsigned depth,
-                                         const uint8_t* extra, unsigned extra_len) const;
+    std::expected<ByteView, TrieFault> fetch_child_(const bytes32& child_hash, unsigned depth,
+                                                  const uint8_t* extra, unsigned extra_len) const;
 
     //! Whether the nodes come from a host store (a DirectState over the DB, unit 17) rather than a witness. Only a
     //! host store is read by position (fetch_child_); a witness, on a host build as on the guest, takes the guest's

@@ -270,6 +270,15 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         return r;
     }
 
+    //! get_node_at with the reason of a miss. A row that is there and was not served (a stub whose leaf the flat row
+    //! contradicts) is corrupt, not absent.
+    std::expected<std::pair<evmc::bytes32, ByteView>, TrieFault>
+    node_at(const evmc::bytes32& owner, std::span<const uint8_t> path) const noexcept override {
+        if (auto row = get_node_at(owner, path)) return *row;
+        if (db_.get_node_row_raw(txn_, owner, path)) return std::unexpected(TrieFault::corrupt);
+        return std::unexpected(TrieFault::absent);
+    }
+
     //! Per-block cache of trie nodes the prefetch read, served before mdbx.
     //! `locked`: the cache is still being filled by other threads (its reads take the shard's lock).
     void set_node_cache(const prefetch::NodeCache* c, bool locked = false) noexcept {

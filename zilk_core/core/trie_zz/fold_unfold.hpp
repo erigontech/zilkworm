@@ -812,33 +812,37 @@ inline UnfoldResult GridMPT<DeletionEnabled, StateT>::unfold_slot(unsigned slot)
         std::memcpy(ck, hs, 32);
 #endif
 #ifdef HOST_EXEC
-        std::optional<ByteView> rlp_opt;
+        std::expected<ByteView, TrieFault> rlp_opt;
         if (host_store_()) {
             check_path_(depth_);
             const uint8_t slot_nib = static_cast<uint8_t>(slot);
             bytes32 child_hash;
             std::memcpy(child_hash.bytes, ck, 32);
             rlp_opt = fetch_child_(child_hash, depth_, &slot_nib, 1);
+        } else if (auto v = state_->find_node_rlp(ck, [this]() noexcept {
+                       return kprefix::SnapRequest{snap_ && search_nib_cursor_ < 63 ? search_nibbles_[search_nib_cursor_ + 1]
+                                                                                    : kprefix::kNoSlot,
+                                                   grid_.size() & (kprefix::kRows - 1)};
+                   })) {
+            // A witness: the guest's lookup, snapshot request and all.
+            rlp_opt = *v;
         } else {
-            // A witness: the guest's lookup below, snapshot request and all.
-            rlp_opt = state_->find_node_rlp(ck, [this]() noexcept {
-                return kprefix::SnapRequest{snap_ && search_nib_cursor_ < 63 ? search_nibbles_[search_nib_cursor_ + 1]
-                                                                             : kprefix::kNoSlot,
-                                            grid_.size() & (kprefix::kRows - 1)};
-            });
+            rlp_opt = std::unexpected(TrieFault::absent);
         }
 #else
-        auto rlp_opt = state_->find_node_rlp(ck, [this]() noexcept {
+        auto v_opt = state_->find_node_rlp(ck, [this]() noexcept {
             return kprefix::SnapRequest{snap_ && search_nib_cursor_ < 63 ? search_nibbles_[search_nib_cursor_ + 1]
                                                                          : kprefix::kNoSlot,
                                         grid_.size() & (kprefix::kRows - 1)};
         });
+        std::expected<ByteView, TrieFault> rlp_opt =
+            v_opt ? std::expected<ByteView, TrieFault>{*v_opt} : std::unexpected(TrieFault::absent);
 #endif
         if (!rlp_opt) [[unlikely]] {
             // No row answered for this hash: absence proper, not a row that is
             // there and decodes to nothing usable.
             ++missing_count_;
-            note_fault_(TrieFault::absent);
+            note_fault_(rlp_opt.error());
             failed_ = true;
 #ifdef HOST_EXEC
             // A missing node localises to a trie and a path; without those the
@@ -853,6 +857,7 @@ inline UnfoldResult GridMPT<DeletionEnabled, StateT>::unfold_slot(unsigned slot)
             return UnfoldResult::kMissing;
         }
         if (rlp_opt->size() < 32) [[unlikely]] {  // a node under 32 bytes is embedded, never hashed
+            note_fault_(TrieFault::corrupt);  // the row is there and is not a hashable node
             failed_ = true;
             sys_println("{\"err\":\"hash ref to a node short enough to embed\"}");
             return UnfoldResult::kUndefined;
@@ -864,6 +869,7 @@ inline UnfoldResult GridMPT<DeletionEnabled, StateT>::unfold_slot(unsigned slot)
         rlp = ByteView{embedded_rlp_copies_.back().bytes, child_len};
     }
     if (rlp.size() == 0) [[unlikely]] {
+        note_fault_(TrieFault::corrupt);  // the row is there and holds no node
         failed_ = true;
         sys_println("{\"err\":\"rlp_size_0\"}");
         return UnfoldResult::kMissing;
@@ -871,8 +877,10 @@ inline UnfoldResult GridMPT<DeletionEnabled, StateT>::unfold_slot(unsigned slot)
     bool success = unfold_node_from_rlp(rlp, slot, depth_);
     if (success)
         grid_line.child_depth[slot] = depth_;
-    else
+    else {
+        note_fault_(TrieFault::corrupt);
         failed_ = true;  // unfold_node_from_rlp already flags; explicit for the sentinel
+    }
     return success ? UnfoldResult::kSuccess : UnfoldResult::kMissing;
 }
 

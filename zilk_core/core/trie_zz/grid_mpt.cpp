@@ -334,21 +334,26 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
                             rlp = ByteView{embedded_rlp_copies_.back().bytes, grid_line.ext.child_len};
                         } else {
 #ifdef HOST_EXEC
-                            std::optional<ByteView> rlp_opt;
+                            std::expected<ByteView, TrieFault> rlp_opt;
                             if (host_store_()) {
                                 check_path_(depth_);
                                 rlp_opt = fetch_child_(grid_line.ext.child, depth_,
                                                        grid_line.ext.path.nib.data(),
                                                        grid_line.ext.path.len);
+                            } else if (auto v = state_->find_node_rlp(grid_line.ext.child)) {
+                                rlp_opt = *v;
                             } else {
-                                rlp_opt = state_->find_node_rlp(grid_line.ext.child);
+                                rlp_opt = std::unexpected(TrieFault::absent);
                             }
 #else
-                            auto rlp_opt = state_->find_node_rlp(grid_line.ext.child);
+                            auto v_opt = state_->find_node_rlp(grid_line.ext.child);
+                            std::expected<ByteView, TrieFault> rlp_opt =
+                                v_opt ? std::expected<ByteView, TrieFault>{*v_opt}
+                                     : std::unexpected(TrieFault::absent);
 #endif
                             if (!rlp_opt) [[unlikely]] {
                                 ++missing_count_;
-                                note_fault_(TrieFault::absent);
+                                note_fault_(rlp_opt.error());
                                 failed_ = true;
 #ifdef HOST_EXEC
                                 // The hash and the path to it, as a branch child's miss reports:
@@ -638,12 +643,17 @@ void GridMPT<DeletionEnabled, StateT>::init_from_root(bytes32 previous_root_hash
         // the unchanged-root shortcut in calc_root_impl may skip: a row that is absent or stale sends the
         // read to the hash-keyed table (find_node_at's fallback), and only a put repairs the position, so
         // root_row_bound_ stays false. A witness node is bound where the sink's rows go all the same.
+        TrieFault root_fault = TrieFault::none;
         std::optional<ByteView> rlp;
         if constexpr (std::is_same_v<StateT, DirectState>) {
             if (state_->host_backed()) {
                 const auto src0 = state_->node_source_stats();
-                rlp = fetch_child_(previous_root_hash, 0, nullptr, 0);
-                root_row_bound_ = rlp.has_value() && state_->node_source_stats().path_hits > src0.path_hits;
+                if (auto fr = fetch_child_(previous_root_hash, 0, nullptr, 0)) {
+                    rlp = *fr;
+                    root_row_bound_ = state_->node_source_stats().path_hits > src0.path_hits;
+                } else {
+                    root_fault = fr.error();
+                }
             } else {
                 rlp = state_->find_node_rlp(previous_root_hash, [first_slot]() noexcept {
                     return kprefix::SnapRequest{first_slot, 0};
@@ -659,14 +669,13 @@ void GridMPT<DeletionEnabled, StateT>::init_from_root(bytes32 previous_root_hash
         // Row 0: the grid is empty, and the root's line is grid_[0].
         auto rlp = state_->find_node_rlp(previous_root_hash,
                                          [first_slot]() noexcept { return kprefix::SnapRequest{first_slot, 0}; });
+        const TrieFault root_fault = TrieFault::none;
 #endif
         if (!rlp) [[unlikely]] {
-            // Counted like any other absent node ref: a root we cannot unfold is
-            // a missing-data fault, not an invalid block, and callers use
-            // missing_count() to tell those apart. This one is absence proper:
-            // no row answered for the root's own position.
+            // Counted like any other node ref: a root we cannot unfold is a store
+            // fault, not an invalid block, and callers use missing_count()/fault() to tell those apart.
             ++missing_count_;
-            note_fault_(TrieFault::absent);
+            note_fault_(root_fault == TrieFault::none ? TrieFault::absent : root_fault);
             failed_ = true;
 #ifdef HOST_EXEC
             // The root's own position is the empty path; name the root that is gone.
@@ -677,6 +686,7 @@ void GridMPT<DeletionEnabled, StateT>::init_from_root(bytes32 previous_root_hash
         }
         root_unfolded_ = unfold_node_from_rlp(*rlp, 0, 0);
         if (!root_unfolded_) [[unlikely]] {
+            note_fault_(TrieFault::corrupt);  // the row is there and is no node
             failed_ = true;
             sys_println("{\"err\":\"init_from_root: malformed root rlp\"}");
         }
@@ -751,23 +761,23 @@ std::optional<nibbles64> GridMPT<DeletionEnabled, StateT>::path_to(unsigned dept
 }
 
 template <bool DeletionEnabled, class StateT>
-std::optional<ByteView> GridMPT<DeletionEnabled, StateT>::fetch_child_(const bytes32& child_hash,
-                                                                       unsigned depth,
-                                                                       const uint8_t* extra,
-                                                                       unsigned extra_len) const {
+std::expected<ByteView, TrieFault> GridMPT<DeletionEnabled, StateT>::fetch_child_(
+    const bytes32& child_hash, unsigned depth, const uint8_t* extra, unsigned extra_len) const {
     if constexpr (!std::is_same_v<StateT, DirectState>) {
         // Only DirectState reads a host store by position; GridMPT<*, HashState> is instantiated on every
         // host build all the same, so it takes the hash lookup.
         (void)depth;
         (void)extra;
         (void)extra_len;
-        return state_->find_node_rlp(child_hash);
+        if (auto v = state_->find_node_rlp(child_hash)) return *v;
+        return std::unexpected(TrieFault::absent);
     } else {
         const auto base = path_to(depth);
         if (!base || base->len + extra_len > 64) {
             // No usable position. Fall back to the hash so a path defect degrades to
             // the old behaviour rather than failing a block outright.
-            return state_->find_node_rlp(child_hash);
+            if (auto v = state_->find_node_rlp(child_hash)) return *v;
+            return std::unexpected(TrieFault::absent);
         }
         uint8_t buf[64];
         std::memcpy(buf, base->nib.data(), base->len);

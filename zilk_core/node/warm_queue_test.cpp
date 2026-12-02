@@ -1027,7 +1027,7 @@ struct Rig {
     //! `width` (if not negative): Config::warm_width; otherwise the node's default.
     //! `rounds_asked` (when not 4): Config::pool_prewarm_threads, to ask the reader budget for more than it holds.
     Rig(const char* tag, unsigned workers, uint32_t max_readers = 0, unsigned reuse = 2, int width = -1,
-        bool skip_warmed = false, unsigned rounds_asked = 4, bool hash_nodes = true)
+        bool skip_warmed = false, unsigned rounds_asked = 4, bool hash_nodes = true, bool rwo = false)
         : tmp{tag} {
         tmp.hash_nodes = hash_nodes;
         db = tmp.open(max_readers);
@@ -1048,6 +1048,8 @@ struct Rig {
         pc.reuse_mode = reuse;
         pc.shared_node_cache_bytes = size_t{64} << 20;
         pc.prefetch_skip_warmed = skip_warmed;
+        pc.witness_defer = rwo;  // --root-writes-only needs the deferred witness
+        pc.root_writes_only = rwo;
         if (width >= 0) pc.warm_width = static_cast<unsigned>(width);
         width_asked = pc.warm_width;
         pc.test_hooks = &hooks;
@@ -2578,15 +2580,50 @@ TEST_CASE("BlockPipeline: blocks of any shape never wait for ever and always agr
 
 namespace {
 
+//! One fault injected into the row a fold walks.
+enum class Fault { absent, unusable, corrupt, wrong_hash, leaf_corrupt };  // leaf_corrupt: the account trie only
+
+//! The row a fault replaced, as it was.
+struct SpoiledRow {
+    evmc::bytes32 owner{}, fp{};
+    std::vector<uint8_t> path;
+    Bytes rlp;
+};
+
+//! Puts the row back. The shared node cache is NOT cleared: whatever a failed block left in it stays.
+void restore_row(Rig& rig, const SpoiledRow& r) {
+    auto w = rig.db->begin_write();
+    REQUIRE(w.has_value());
+    REQUIRE(rig.db->put_node_at(*w, r.owner, {r.path.data(), r.path.size()}, r.fp, ByteView{r.rlp}).has_value());
+    REQUIRE(w->commit().has_value());
+}
+
+//! Offset of the first byte of a hashed child in a branch, other than the child at `a`'s nibble (depth `depth`).
+size_t sibling_ref_byte(const Bytes& branch, size_t depth, const evmc::address& a) {
+    const auto h = silkworm::keccak256(ByteView{a.bytes, 20});
+    const uint8_t mine = (depth % 2 == 0) ? h.bytes[depth / 2] >> 4 : h.bytes[depth / 2] & 0x0F;
+    size_t pos = branch[0] >= 0xf8 ? 1 + (branch[0] - 0xf7) : 1;
+    for (uint8_t i = 0; i < 16 && pos < branch.size(); ++i) {
+        if (branch[pos] != 0xa0) {
+            ++pos;
+            continue;
+        }
+        if (i != mine) return pos + 1;
+        pos += 33;
+    }
+    return SIZE_MAX;
+}
+
 //! Two accounts whose hashed keys share a first nibble: the account trie is an extension over a branch.
 struct ExtRootStore {
     Rig rig;
     evmc::address a, b;
     std::vector<uint8_t> child_path;
     evmc::bytes32 child_hash{};
+    SpoiledRow orig;
 
     // Without the hash-keyed table a bad path row fails instead of falling back to it.
-    explicit ExtRootStore(const char* tag) : rig{tag, 2, 0, 2, -1, false, 4, /*hash_nodes=*/false} {
+    ExtRootStore(const char* tag, bool rwo) : rig{tag, 2, 0, 2, -1, false, 4, /*hash_nodes=*/false, rwo} {
         std::map<uint8_t, std::vector<evmc::address>> by_nibble;
         for (uint64_t i = 900; i < 1000 && b == evmc::address{}; ++i) {
             const evmc::address x = addr(i);
@@ -2624,17 +2661,81 @@ struct ExtRootStore {
         child_hash = row->first;
     }
 
-    //! Replaces the extension child's row with `rlp`, or removes it.
-    void spoil(const Bytes* rlp) {
+    //! Injects one fault into the row the fold walks. wrong_hash keeps the fingerprint and corrupts the payload
+    //! in place, which a reference compare cannot see; unusable leaves a row that names another node.
+    void spoil(Fault f) {
+        if (f == Fault::leaf_corrupt) return spoil_leaf();
+        evmc::bytes32 child_fp{};
+        Bytes child_rlp;
+        {
+            auto rt = rig.db->begin_read();
+            REQUIRE(rt.has_value());
+            const auto row = rig.db->get_node_at(*rt, evmc::bytes32{}, {child_path.data(), child_path.size()});
+            REQUIRE(row.has_value());
+            child_fp = row->first;
+            child_rlp = Bytes{row->second.begin(), row->second.end()};
+            orig = SpoiledRow{evmc::bytes32{}, child_fp, child_path, child_rlp};
+            rt->abort();
+        }
         auto w = rig.db->begin_write();
         REQUIRE(w.has_value());
-        if (rlp != nullptr) {
-            REQUIRE(rig.db->put_node_at(*w, evmc::bytes32{}, {child_path.data(), child_path.size()}, child_hash,
-                                        ByteView{*rlp})
-                        .has_value());
-        } else {
-            REQUIRE(rig.db->del_node_at(*w, evmc::bytes32{}, {child_path.data(), child_path.size()}).has_value());
+        switch (f) {
+            case Fault::absent:
+                REQUIRE(rig.db->del_node_at(*w, evmc::bytes32{}, {child_path.data(), child_path.size()}).has_value());
+                break;
+            case Fault::unusable: {
+                evmc::bytes32 other = child_fp;
+                other.bytes[0] ^= 0x01;
+                REQUIRE(rig.db->put_node_at(*w, evmc::bytes32{}, {child_path.data(), child_path.size()}, other,
+                                            ByteView{child_rlp})
+                            .has_value());
+                break;
+            }
+            case Fault::corrupt: {
+                const Bytes junk{0x80};
+                REQUIRE(rig.db->put_node_at(*w, evmc::bytes32{}, {child_path.data(), child_path.size()}, child_fp,
+                                            ByteView{junk})
+                            .has_value());
+                break;
+            }
+            case Fault::leaf_corrupt:
+                break;  // spoil_leaf
+            case Fault::wrong_hash: {
+                // Still decodes and walks, but not the node the stored fingerprint names: flip a byte of the
+                // sibling's hash in the branch the fold unfolds, so only a rehash can say why the root differs.
+                const size_t at = sibling_ref_byte(child_rlp, child_path.size(), a);
+                REQUIRE(at < child_rlp.size());
+                child_rlp[at] ^= 0x01;
+                REQUIRE(rig.db->put_node_at(*w, evmc::bytes32{}, {child_path.data(), child_path.size()}, child_fp,
+                                            ByteView{child_rlp})
+                            .has_value());
+                break;
+            }
         }
+        REQUIRE(w->commit().has_value());
+        rig.pipe->invalidate_shared_nodes();
+    }
+
+    //! A row too short to be a hashed node under the branch, at `a`'s leaf: the branch's child fails to unfold and no
+    //! missing node is counted.
+    void spoil_leaf() {
+        const auto h = silkworm::keccak256(ByteView{a.bytes, 20});
+        const size_t d = child_path.size();
+        auto leaf_path = child_path;
+        leaf_path.push_back((d % 2 == 0) ? h.bytes[d / 2] >> 4 : h.bytes[d / 2] & 0x0F);
+        {
+            auto rt = rig.db->begin_read();
+            REQUIRE(rt.has_value());
+            const auto row = rig.db->get_node_at(*rt, evmc::bytes32{}, {leaf_path.data(), leaf_path.size()});
+            REQUIRE(row.has_value());
+            orig = SpoiledRow{evmc::bytes32{}, row->first, leaf_path, Bytes{row->second.begin(), row->second.end()}};
+            rt->abort();
+        }
+        auto w = rig.db->begin_write();
+        REQUIRE(w.has_value());
+        const Bytes junk{0x80};
+        REQUIRE(rig.db->put_node_at(*w, evmc::bytes32{}, {leaf_path.data(), leaf_path.size()}, orig.fp, ByteView{junk})
+                    .has_value());
         REQUIRE(w->commit().has_value());
         rig.pipe->invalidate_shared_nodes();
     }
@@ -2648,25 +2749,35 @@ struct ExtRootStore {
 
 }  // namespace
 
-TEST_CASE("BlockPipeline: an extension's child row that is not a node is a corrupt database, not a missing node",
-          "[node][pipeline][kDbCorrupt]") {
-    ExtRootStore s{"extcorrupt"};
-    const Bytes junk{0x80};  // a row that is there and no node unfolds from
-    s.spoil(&junk);
-    const auto out = s.pay_a();
-    INFO("validation_error: " << out.validation_error);
-    CHECK(out.status == Status::kInternalError);
-    CHECK(out.internal == Error::kDbCorrupt);
-}
-
-TEST_CASE("BlockPipeline: an extension's child row that is gone is a missing node",
-          "[node][pipeline][kDbCorrupt]") {
-    ExtRootStore s{"extabsent"};
-    s.spoil(nullptr);
-    const auto out = s.pay_a();
-    INFO("validation_error: " << out.validation_error);
-    CHECK(out.status == Status::kInternalError);
-    CHECK(out.internal == Error::kTrieNodeMissing);
+TEST_CASE("BlockPipeline: an injected store fault at the account trie is a store fault, never INVALID",
+          "[node][pipeline][kDbCorrupt][triefault]") {
+    const std::array<std::pair<Fault, Error>, 5> faults{
+        std::pair{Fault::absent, Error::kTrieNodeMissing},
+        std::pair{Fault::unusable, Error::kDbCorrupt},
+        std::pair{Fault::corrupt, Error::kDbCorrupt},
+        std::pair{Fault::wrong_hash, Error::kDbCorrupt},
+        std::pair{Fault::leaf_corrupt, Error::kDbCorrupt},
+    };
+    const bool rwo = GENERATE(false, true);
+    // A cold ancestor cache skips the re-run that checks payloads, so the verdict's own rehash decides.
+    const bool cold = GENERATE(false, true);
+    CAPTURE(rwo, cold);
+    for (const auto& [fault, want] : faults) {
+        INFO("fault: " << static_cast<int>(fault));
+        ExtRootStore s{"extfault", rwo};
+        const uint64_t head_before = s.rig.pipe->head().number;
+        s.spoil(fault);
+        if (cold) s.rig.pipe->ancestor_cache_for_test().clear();
+        const auto out = s.pay_a();
+        INFO("validation_error: " << out.validation_error);
+        CHECK(out.status == Status::kInternalError);
+        CHECK(out.internal == want);
+        CHECK(s.rig.pipe->head().number == head_before);
+        auto rt = s.rig.db->begin_read();
+        REQUIRE(rt.has_value());
+        CHECK_FALSE(s.rig.db->get_header_rlp(*rt, head_before + 1).has_value());  // nothing committed
+        rt->abort();
+    }
 }
 
 namespace {
@@ -2675,10 +2786,12 @@ namespace {
 struct StorageExtStore {
     Rig rig;
     Signer signer{91};
-    evmc::address contract;
+    evmc::address contract, contract_b;  //!< contract_b: a clone with the same storage, only when `twin`
     uint8_t s1{0}, s2{0}, s3{0};
     std::vector<uint8_t> child_path;
-    evmc::bytes32 owner{}, child_hash{};
+    evmc::bytes32 owner{}, owner_b{}, child_hash{};
+    bool twin{false};
+    SpoiledRow orig;
 
     static std::array<uint8_t, 64> nibbles(uint8_t slot) {
         const auto h = silkworm::keccak256(ByteView{word(slot).bytes, 32});
@@ -2709,7 +2822,8 @@ struct StorageExtStore {
     uint64_t number{1};
 
     // Without the hash-keyed table a bad path row fails instead of falling back to it.
-    explicit StorageExtStore(const char* tag) : rig{tag, 2, 0, 2, -1, false, 4, /*hash_nodes=*/false} {
+    StorageExtStore(const char* tag, bool rwo, bool twin_ = false)
+        : rig{tag, 2, 0, 2, -1, false, 4, /*hash_nodes=*/false, rwo}, twin{twin_} {
         // s1, s2 share exactly one nibble; s3 shares it too, so its insert unfolds the extension's child.
         for (unsigned a = 1; a < 256 && s2 == 0; ++a) {
             for (unsigned b = a + 1; b < 256 && s2 == 0; ++b) {
@@ -2729,9 +2843,18 @@ struct StorageExtStore {
         contract = silkworm::create_address(signer.address, 0);
         owner = std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{contract.bytes, 20}));
         land({{0, 1000, signer.address, 1'000'000'000}}, {}, {});
-        land({}, {create_contract(signer, 0)}, {kCreateGas});
-        land({}, {call_contract(signer, 1, contract, s1), call_contract(signer, 2, contract, s2)},
-             {kCallGas, kCallGas});
+        if (twin) {
+            contract_b = silkworm::create_address(signer.address, 1);
+            owner_b = std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{contract_b.bytes, 20}));
+            land({}, {create_contract(signer, 0), create_contract(signer, 1)}, {kCreateGas, kCreateGas});
+            land({}, {call_contract(signer, 2, contract, s1), call_contract(signer, 3, contract, s2),
+                      call_contract(signer, 4, contract_b, s1), call_contract(signer, 5, contract_b, s2)},
+                 {kCallGas, kCallGas, kCallGas, kCallGas});
+        } else {
+            land({}, {create_contract(signer, 0)}, {kCreateGas});
+            land({}, {call_contract(signer, 1, contract, s1), call_contract(signer, 2, contract, s2)},
+                 {kCallGas, kCallGas});
+        }
         auto rt = rig.db->begin_read();
         REQUIRE(rt.has_value());
         const auto row = rig.db->get_node_at(*rt, owner, {child_path.data(), child_path.size()});
@@ -2739,14 +2862,57 @@ struct StorageExtStore {
         child_hash = row->first;
     }
 
-    void spoil(const Bytes* rlp) {
+    //! Injects one fault into the row the storage fold walks; wrong_hash keeps the fingerprint and corrupts the
+    //! payload in place.
+    void spoil(Fault f) {
+        evmc::bytes32 child_fp{};
+        Bytes child_rlp, root_rlp;
+        evmc::bytes32 root_fp{};
+        {
+            auto rt = rig.db->begin_read();
+            REQUIRE(rt.has_value());
+            const auto row = rig.db->get_node_at(*rt, owner, {child_path.data(), child_path.size()});
+            REQUIRE(row.has_value());
+            child_fp = row->first;
+            child_rlp = Bytes{row->second.begin(), row->second.end()};
+            orig = SpoiledRow{owner, child_fp, child_path, child_rlp};
+            if (f == Fault::wrong_hash) {
+                const auto root = rig.db->get_node_at(*rt, owner, {});
+                REQUIRE(root.has_value());
+                root_fp = root->first;
+                root_rlp = Bytes{root->second.begin(), root->second.end()};
+                orig = SpoiledRow{owner, root_fp, {}, root_rlp};
+            }
+            rt->abort();
+        }
         auto w = rig.db->begin_write();
         REQUIRE(w.has_value());
-        if (rlp != nullptr) {
-            REQUIRE(rig.db->put_node_at(*w, owner, {child_path.data(), child_path.size()}, child_hash, ByteView{*rlp})
-                        .has_value());
-        } else {
-            REQUIRE(rig.db->del_node_at(*w, owner, {child_path.data(), child_path.size()}).has_value());
+        switch (f) {
+            case Fault::absent:
+                REQUIRE(rig.db->del_node_at(*w, owner, {child_path.data(), child_path.size()}).has_value());
+                break;
+            case Fault::unusable: {
+                evmc::bytes32 other = child_fp;
+                other.bytes[0] ^= 0x01;
+                REQUIRE(rig.db->put_node_at(*w, owner, {child_path.data(), child_path.size()}, other,
+                                            ByteView{child_rlp})
+                            .has_value());
+                break;
+            }
+            case Fault::corrupt: {
+                const Bytes junk{0x80};
+                REQUIRE(rig.db->put_node_at(*w, owner, {child_path.data(), child_path.size()}, child_fp,
+                                            ByteView{junk})
+                            .has_value());
+                break;
+            }
+            case Fault::leaf_corrupt:
+                FAIL("the account trie only");
+                break;
+            case Fault::wrong_hash:
+                if ((root_rlp[0] >> 4) & 1) root_rlp[0] ^= 0x01; else root_rlp[1] ^= 0x01;
+                REQUIRE(rig.db->put_node_at(*w, owner, {}, root_fp, ByteView{root_rlp}).has_value());
+                break;
         }
         REQUIRE(w->commit().has_value());
         rig.pipe->invalidate_shared_nodes();
@@ -2754,29 +2920,92 @@ struct StorageExtStore {
 
     BlockPipeline::Outcome set_third() {
         const auto parent = rig.header(number);
+        if (twin)
+            return rig.run(make_tx_block(parent, {}, {call_contract(signer, 6, contract, s3), call_contract(signer, 7, contract_b, s3)},
+                                         evmc::bytes32{}, {kCallGas, kCallGas}));
         return rig.run(make_tx_block(parent, {}, {call_contract(signer, 3, contract, s3)}, evmc::bytes32{}, {kCallGas}));
     }
 };
 
 }  // namespace
 
-TEST_CASE("BlockPipeline: a storage trie's extension child row that is not a node is a corrupt database",
-          "[node][pipeline][kDbCorrupt]") {
-    StorageExtStore s{"stextcorrupt"};
-    const Bytes junk{0x80};
-    s.spoil(&junk);
+TEST_CASE("BlockPipeline: an injected store fault at a storage trie is a store fault, never INVALID",
+          "[node][pipeline][kDbCorrupt][triefault]") {
+    const std::array<std::pair<Fault, Error>, 4> faults{
+        std::pair{Fault::absent, Error::kTrieNodeMissing},
+        std::pair{Fault::unusable, Error::kDbCorrupt},
+        std::pair{Fault::corrupt, Error::kDbCorrupt},
+        std::pair{Fault::wrong_hash, Error::kDbCorrupt},
+    };
+    const bool rwo = GENERATE(false, true);
+    // A cold ancestor cache skips the re-run that checks payloads, so the verdict's own rehash decides.
+    const bool cold = GENERATE(false, true);
+    CAPTURE(rwo, cold);
+    for (const auto& [fault, want] : faults) {
+        INFO("fault: " << static_cast<int>(fault));
+        StorageExtStore s{"stextfault", rwo};
+        const uint64_t head_before = s.rig.pipe->head().number;
+        s.spoil(fault);
+        if (cold) s.rig.pipe->ancestor_cache_for_test().clear();
+        const auto out = s.set_third();
+        INFO("validation_error: " << out.validation_error);
+        CHECK(out.status == Status::kInternalError);
+        CHECK(out.internal == want);
+        CHECK(s.rig.pipe->head().number == head_before);
+        auto rt = s.rig.db->begin_read();
+        REQUIRE(rt.has_value());
+        CHECK_FALSE(s.rig.db->get_header_rlp(*rt, head_before + 1).has_value());  // nothing committed
+        rt->abort();
+    }
+}
+
+TEST_CASE("BlockPipeline: a corrupt copy of a node whose hash another trie already recorded is a store fault",
+          "[node][pipeline][kDbCorrupt][triefault]") {
+    // Two contracts with the same storage: their tries hold the same nodes under different owners. One owner's root
+    // row is corrupted in place; whichever trie the fold reads first, the other's good copy must not hide it.
+    const bool rwo = GENERATE(false, true);
+    const bool spoil_b = GENERATE(false, true);
+    CAPTURE(rwo, spoil_b);
+    StorageExtStore s{"stdup", rwo, /*twin=*/true};
+    const uint64_t head_before = s.rig.pipe->head().number;
+    if (spoil_b) s.owner = s.owner_b;
+    s.spoil(Fault::wrong_hash);
+    s.rig.pipe->ancestor_cache_for_test().clear();
     const auto out = s.set_third();
     INFO("validation_error: " << out.validation_error);
     CHECK(out.status == Status::kInternalError);
     CHECK(out.internal == Error::kDbCorrupt);
+    CHECK(s.rig.pipe->head().number == head_before);
 }
 
-TEST_CASE("BlockPipeline: a storage trie's extension child row that is gone is a missing node",
-          "[node][pipeline][kDbCorrupt]") {
-    StorageExtStore s{"stextabsent"};
-    s.spoil(nullptr);
-    const auto out = s.set_third();
-    INFO("validation_error: " << out.validation_error);
-    CHECK(out.status == Status::kInternalError);
-    CHECK(out.internal == Error::kTrieNodeMissing);
+TEST_CASE("BlockPipeline: a store fault leaves no suspect node in the shared cache, so the healed store answers again",
+          "[node][pipeline][kDbCorrupt][triefault]") {
+    // The prefetch fills the shared cache from the store unverified: after a fault verdict what it holds is suspect.
+    // The row is put back WITHOUT clearing the cache; the same block must then reach its own verdict.
+    const bool rwo = GENERATE(false, true);
+    const Fault fault = GENERATE(Fault::unusable, Fault::corrupt, Fault::wrong_hash, Fault::leaf_corrupt);
+    const bool storage = GENERATE(false, true);
+    CAPTURE(rwo, static_cast<int>(fault), storage);
+    if (storage && fault == Fault::leaf_corrupt) return;
+    if (storage) {
+        StorageExtStore s{"stpoison", rwo};
+        s.spoil(fault);
+        const auto bad = s.set_third();
+        CHECK(bad.status == Status::kInternalError);
+        restore_row(s.rig, s.orig);
+        const auto out = s.set_third();
+        INFO("validation_error: " << out.validation_error);
+        CHECK(out.status == Status::kInvalid);
+        CHECK(out.validation_error == "state root mismatch");
+    } else {
+        ExtRootStore s{"expoison", rwo};
+        s.spoil(fault);
+        const auto bad = s.pay_a();
+        CHECK(bad.status == Status::kInternalError);
+        restore_row(s.rig, s.orig);
+        const auto out = s.pay_a();
+        INFO("validation_error: " << out.validation_error);
+        CHECK(out.status == Status::kInvalid);
+        CHECK(out.validation_error == "state root mismatch");
+    }
 }

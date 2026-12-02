@@ -54,15 +54,14 @@ struct RootCheckResult {
     //! invalid -- the host path must not answer a consensus client INVALID on
     //! account of its own missing data.
     unsigned missing_nodes{0};
-    //! The worst fault of the folds counted in missing_nodes: absent (no row) beats corrupt (a row that is no node).
+    //! The worst fault of the check: absent (no row where a ref pointed), walk (the walk could not go on),
+    //! corrupt (a row that is no node). Non-none is the store disagreeing with itself, never the block.
     ::zilkworm::TrieFault fault{::zilkworm::TrieFault::none};
 
 #ifdef HOST_EXEC
-    //! A walk failed with every node it asked for found: a value the store's flat state gave (a pre-value, a claim
-    //! of absence) that its own trie does not bind, or an unmodified account's storage root that moved. On the host
-    //! that is the store disagreeing with itself, never the block (the header's root was not compared): like
-    //! missing_nodes, an internal fault, not INVALID.
-    bool walk_failed{false};
+    //! A walk the trie could not finish with every node it asked for found lands in `fault` as walk: a value
+    //! the store's flat state gave (a pre-value, a claim of absence) that its own trie does not bind, or an
+    //! unmodified account's storage root that moved. Like absent and corrupt, an internal fault, not INVALID.
     //! Summed GridMPT path-reconstruction cross-checks (unit 17 §17.5 stage 1).
     //! `mismatch`/`bad_walk` must be zero: they mean path_to() does not name the
     //! node being read, and every later stage keys the store off that path.
