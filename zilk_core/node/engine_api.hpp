@@ -11,11 +11,13 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json_fwd.hpp>
@@ -205,6 +207,9 @@ class EngineApi {
     //! Default off: a parse the CL never sees the cost of.
     void set_payload_sax(bool on) noexcept { payload_sax_ = on; }
 
+    //! Called with each newPayload block's Outcome, on the engine thread, right after execute (a test or a runner's meter).
+    void set_outcome_observer(std::function<void(const BlockPipeline::Outcome&)> f) { outcome_observer_ = std::move(f); }
+
     //! The blocks kept for a forkchoiceUpdated (side_chain.hpp), and their bounds. The bounds are for tests and for a
     //! node with little memory; the defaults hold some 128 blocks.
     size_t side_chain_blocks() const { return side_.size(); }
@@ -275,6 +280,7 @@ class EngineApi {
     std::atomic<uint64_t> accepted_{0};
     //! --payload-sax (set_payload_sax), and the requests its fast parse took.
     bool payload_sax_{false};
+    std::function<void(const BlockPipeline::Outcome&)> outcome_observer_;
     std::atomic<uint64_t> sax_fast_{0};
     //! Non-canonical blocks (side_chain.hpp). Own lock: taken after mu_, never before. Every keeping path goes through side_.put,
     //! bounded by 128 blocks / 256 MiB (set_side_chain_limits) with remembered invalids capped at kMaxBad.

@@ -47,6 +47,7 @@ extern char** environ;
 #include <zilk_core/node/el_fetch.hpp>
 #include <zilk_core/node/http_server.hpp>
 #include <zilk_core/node/jwt.hpp>
+#include <zilk_core/node/node_defaults.hpp>
 #include <zilk_core/node/pool_fold.hpp>
 #include <zilk_core/node/cli/uint_flag.hpp>
 
@@ -794,21 +795,21 @@ int main(int argc, char** argv) {
     bool catchup_commit_mem_auto = false;    // --catchup-commit-mem-gb auto: the bound follows the machine
     bool catchup_commit_batch_given = false;
     bool catchup_commit_mem_gb_given = false;
-    unsigned prefetch_threads = 32;
+    unsigned prefetch_threads = node_defaults::kPrefetchThreads;
     bool prefetch_skip_warmed = false;  // --prefetch-skip-warmed: the prefetch leaves out what the warming walked
-    unsigned prewarm_threads = 64;
-    unsigned warm_width = 32;  // BlockPipeline::Config::warm_width stays 24
+    unsigned prewarm_threads = node_defaults::kPrewarmThreads;
+    unsigned warm_width = node_defaults::kWarmWidth;  // BlockPipeline::Config::warm_width stays 24
     bool warm_width_given = false;
-    bool respec = true;  // --respec: the node's default on (Config's is off)
+    bool respec = node_defaults::kRespec;  // --respec: the node's default on (Config's is off)
     bool respec_given = false;  // the warnings below are for an explicit --respec only: it is on by default
-    unsigned respec_threads = 8;
+    unsigned respec_threads = node_defaults::kRespecThreads;
     bool respec_threads_given = false;
-    unsigned respec_wait_us = 1000;
+    unsigned respec_wait_us = node_defaults::kRespecWaitUs;
     uint32_t respec_claim_grace_us = 0;  // --respec-claim-grace-us: the grace a queued second capture gets (0: never)
     bool respec_claim_grace_us_given = false;
     bool respec_late_sweep = false;      // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
-    unsigned respec_rounds = 3;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
+    unsigned respec_rounds = node_defaults::kRespecRounds;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
     bool respec_rounds_given = false;
     size_t node_cache_mb = 16384;
     bool node_cache_mb_given = false;
@@ -817,14 +818,14 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     std::string db_trace_dir;              // --db-trace <dir>; empty = off
     std::string db_trace_level = "full";   // --db-trace-level <full|light>
     bool db_trace_faults = false;          // --db-trace-faults <on|off>
-    unsigned parallel_folds = 8;
+    unsigned parallel_folds = node_defaults::kParallelFolds;
     bool parallel_account_fold_given = false;
-    bool parallel_account_fold = true;  // --parallel-account-fold: the node's default on (Config's is off)
-    bool witness_defer = true;          // --witness-defer: the witness built after VALID, on the commit thread
+    bool parallel_account_fold = node_defaults::kParallelAccountFold;  // --parallel-account-fold: the node's default on (Config's is off)
+    bool witness_defer = node_defaults::kWitnessDefer;          // --witness-defer: the witness built after VALID, on the commit thread
     bool witness_defer_given = false;
-    bool root_writes_only = true;       // --root-writes-only: the pre-reply fold on the written keys' paths only
+    bool root_writes_only = node_defaults::kRootWritesOnly;       // --root-writes-only: the pre-reply fold on the written keys' paths only
     bool root_writes_only_given = false;
-    bool early_storage_fold = true;     // --early-storage-fold: storage folds start under the serial pass
+    bool early_storage_fold = node_defaults::kEarlyStorageFold;     // --early-storage-fold: storage folds start under the serial pass
     bool early_fold_given = false;
     size_t flat_cache_mb = 8192;
     bool flat_cache_mb_given = false;
@@ -835,19 +836,19 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     size_t state_cache_gb = 0;               // --state-cache-gb <n> (>= 1); unset = the per-cache flags stand
     bool state_cache_gb_given = false;
     uint32_t exec_start_cap_ms = 0;
-    uint8_t reuse_mode = 2;
+    uint8_t reuse_mode = node_defaults::kReuseMode;
     bool reuse_given = false;           // --reuse-speculation was given
-    bool spec_race = true;              // --spec-race: the serial pass released at the cap, running beside the workers
+    bool spec_race = node_defaults::kSpecRace;              // --spec-race: the serial pass released at the cap, running beside the workers
     bool spec_race_given = false;       // --spec-race was given
     unsigned spec_race_wait_us = 2000;  // --spec-race-wait-us: its wait for one capture that is being made
-    uint64_t spec_race_reexec_max_gas = 500000;  // --spec-race-reexec-max-gas: queued from this gas limit up are waited for
+    uint64_t spec_race_reexec_max_gas = node_defaults::kSpecRaceReexecMaxGas;  // --spec-race-reexec-max-gas: queued from this gas limit up are waited for
     bool spec_race_reexec_max_gas_given = false;
-    bool front_overlap = true;          // --front-overlap: the payload's decode, hash and senders beside the engine thread
+    bool front_overlap = node_defaults::kFrontOverlap;          // --front-overlap: the payload's decode, hash and senders beside the engine thread
     bool front_overlap_given = false;
     bool payload_sax = false;           // --payload-sax: the newPayload body parsed in one pass (default off)
-    bool reuse_per_field = true;        // --reuse-per-field: compare a field only where the transaction observed it
+    bool reuse_per_field = node_defaults::kReusePerField;        // --reuse-per-field: compare a field only where the transaction observed it
     int engine_cpu = -1;
-    unsigned pool_prewarm_threads = 16;
+    unsigned pool_prewarm_threads = node_defaults::kPoolPrewarmThreads;
     // mdbx defaults. --mdbx-lifo and a small --mdbx-augment-limit were the
     // workaround for a damaged GC record (2026-10-14/15); on a healthy file
     // they stop free pages from being reused and the file grew 16 GB/h.
@@ -1367,7 +1368,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
     }
     if (!respec &&
-        (respec_threads_given || respec_wait_us != 1000 || respec_rounds_given ||
+        (respec_threads_given || respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
          respec_claim_grace_us_given || respec_late_sweep_given)) {
         warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-claim-grace-us and "
              "--respec-late-sweep have no effect without --respec on");
