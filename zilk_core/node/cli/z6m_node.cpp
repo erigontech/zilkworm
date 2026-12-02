@@ -1372,7 +1372,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         if (spec_race && (respec_given || spec_race_given)) {
             warn("--spec-race releases the serial pass at the cap, so --respec plans on the captures that have "
                  "published (the runs it starts for the rest are wasted, never wrong)");
-        } else if (exec_start_cap_ms != 0 || exec_start_cap_us_given) {
+        } else if (exec_start_cap_ms != 0 || (exec_start_cap_us_given && !spec_race)) {
             warn("--respec runs only the blocks whose speculative workers have all run when the serial pass starts "
                  "(--exec-start-cap-ms releases it early)");
         }
