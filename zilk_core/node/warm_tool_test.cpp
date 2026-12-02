@@ -1,0 +1,179 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// z6m_warm's walk counts exactly the rows a table holds, across its renewals
+// (cli/warm_walk.hpp). Renewal is the part a quiet store can still check: the
+// resume must neither skip nor repeat a row, so batch_rows=7 against 100 rows
+// runs the resume path ~14 times and the count must still be 100.
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <bit>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <zilk_core/core/common/util.hpp>
+#include <zilk_core/node/cli/warm_walk.hpp>
+#include <zilk_core/node/host_db.hpp>
+
+using namespace zilkworm::host;
+using silkworm::ByteView;
+
+namespace {
+
+constexpr int kAccounts = 100, kCode = 12, kSlots = 30;
+
+struct TempDb {
+    std::filesystem::path dir;
+    explicit TempDb(const char* tag) {
+        static std::atomic<int> seq{0};
+        dir = std::filesystem::temp_directory_path() /
+              ("z6m_warm_" + std::string{tag} + "_" + std::to_string(seq++));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+    }
+    ~TempDb() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+evmc::address addr_at(int i) {
+    evmc::address a{};
+    a.bytes[18] = static_cast<uint8_t>(i >> 8);
+    a.bytes[19] = static_cast<uint8_t>(i);
+    return a;
+}
+
+//! Rows of `name` by a straight single-transaction cursor: the walk's oracle,
+//! without the renewals warm_table runs.
+uint64_t plain_count(HostDb& db, const char* name) {
+    auto t = db.begin_read();
+    REQUIRE(t.has_value());
+    MDBX_dbi dbi = 0;
+    REQUIRE(mdbx_dbi_open(t->raw(), name, MDBX_DB_ACCEDE, &dbi) == MDBX_SUCCESS);
+    MDBX_cursor* c = nullptr;
+    REQUIRE(mdbx_cursor_open(t->raw(), dbi, &c) == MDBX_SUCCESS);
+    MDBX_val k{}, v{};
+    uint64_t n = 0;
+    for (int rc = mdbx_cursor_get(c, &k, &v, MDBX_FIRST); rc == MDBX_SUCCESS;
+         rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT)) {
+        ++n;
+    }
+    mdbx_cursor_close(c);
+    return n;
+}
+
+uint64_t stat_entries(HostDb& db, const std::string& name) {
+    auto t = db.begin_read();
+    REQUIRE(t.has_value());
+    for (const auto& [n, st] : db.table_stats(*t)) {
+        if (n == name) return st.entries;
+    }
+    FAIL("table absent from table_stats: " + name);
+    return 0;
+}
+
+}  // namespace
+
+TEST_CASE("z6m_warm walks whole tables and counts every row") {
+    TempDb tmp{"walk"};
+    {
+        HostDb::Options o{};
+        o.map_size = 512ull << 20;
+        auto db = HostDb::open(tmp.dir / "state.mdbx", o);
+        REQUIRE(db.has_value());
+        auto txn = (**db).begin_write();
+        REQUIRE(txn.has_value());
+        for (int i = 0; i < kAccounts; ++i) {
+            AccountRow row{};
+            row.nonce = static_cast<uint64_t>(i) + 1;
+            REQUIRE((**db).put_account(*txn, addr_at(i), row));
+        }
+        for (int i = 0; i < kCode; ++i) {
+            const uint8_t payload = static_cast<uint8_t>(i + 1);
+            const auto h = std::bit_cast<evmc::bytes32>(
+                silkworm::keccak256(ByteView{&payload, 1}));
+            REQUIRE((**db).put_code(*txn, h, ByteView{&payload, 1}));
+        }
+        for (int i = 0; i < kSlots; ++i) {
+            evmc::bytes32 slot{}, value{};
+            slot.bytes[31] = static_cast<uint8_t>(i + 1);
+            value.bytes[31] = static_cast<uint8_t>(i + 1);
+            REQUIRE((**db).put_storage(*txn, addr_at(0), slot, value));
+        }
+        REQUIRE(txn->commit().has_value());
+    }
+
+    HostDb::Options ro{};
+    ro.read_only = true;
+    ro.map_size = 512ull << 20;
+    auto db = HostDb::open(tmp.dir / "state.mdbx", ro);
+    REQUIRE(db.has_value());
+
+    // renew at every batch edge (renew_ms 0): the resume path runs ~14 times
+    WarmOpts o;
+    o.batch_rows = 7;
+    o.renew_ms = 0;
+
+    SECTION("every row counted once, across renewals") {
+        for (const std::string table : {"accounts", "code", "storage"}) {
+            const auto r = warm_table(**db, table, o);
+            REQUIRE(r.has_value());
+            CHECK(r->rows == static_cast<uint64_t>(plain_count(**db, table.c_str())));
+            CHECK(r->bytes > 0);
+            CHECK_FALSE(r->capped);
+        }
+        // table_stats is an independent count for the non-DUPSORT tables
+        const auto a = warm_table(**db, "accounts", o);
+        REQUIRE(a.has_value());
+        CHECK(a->rows == stat_entries(**db, "accounts"));
+        const auto c = warm_table(**db, "code", o);
+        REQUIRE(c.has_value());
+        CHECK(c->rows == stat_entries(**db, "code"));
+    }
+
+    SECTION("progress fires at each batch edge and a false return stops") {
+        int calls = 0;
+        uint64_t rows_at_stop = 0;
+        o.batch_rows = 10;
+        WarmOpts stop = o;
+        const auto r = warm_table(**db, "accounts", stop, [&](const char*, uint64_t rows, uint64_t, double) {
+            ++calls;
+            rows_at_stop = rows;
+            return false;
+        });
+        REQUIRE(r.has_value());
+        CHECK(calls == 1);
+        CHECK(rows_at_stop == 10);
+        CHECK(r->rows == 10);
+        CHECK_FALSE(r->capped);
+    }
+
+    SECTION("byte budget stops the walk and says it capped") {
+        WarmOpts cap;
+        cap.batch_rows = 1;
+        cap.max_bytes = 1;
+        const auto r = warm_table(**db, "code", cap);
+        REQUIRE(r.has_value());
+        CHECK(r->capped);
+        CHECK(r->rows == 1);
+        CHECK(r->bytes > 1);
+    }
+
+    SECTION("an unknown table is kNotFound") {
+        const auto r = warm_table(**db, "no_such_table", o);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == Error::kNotFound);
+    }
+
+    SECTION("an empty table walks to zero rows") {
+        const auto r = warm_table(**db, "undo", o);
+        REQUIRE(r.has_value());
+        CHECK(r->rows == 0);
+    }
+}
