@@ -2976,6 +2976,12 @@ TEST_CASE("BlockPipeline: a corrupt copy of a node whose hash another trie alrea
     CHECK(out.status == Status::kInternalError);
     CHECK(out.internal == Error::kDbCorrupt);
     CHECK(s.rig.pipe->head().number == head_before);
+    // The conflict verdict drops the shared cache: healed without a clear, the same block reaches its own verdict.
+    restore_row(s.rig, s.orig);
+    const auto healed = s.set_third();
+    INFO("healed validation_error: " << healed.validation_error);
+    CHECK(healed.status == Status::kInvalid);
+    CHECK(healed.validation_error == "state root mismatch");
 }
 
 TEST_CASE("BlockPipeline: a store fault leaves no suspect node in the shared cache, so the healed store answers again",
