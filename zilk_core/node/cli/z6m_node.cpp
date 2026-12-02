@@ -795,21 +795,21 @@ int main(int argc, char** argv) {
     bool catchup_commit_mem_auto = false;    // --catchup-commit-mem-gb auto: the bound follows the machine
     bool catchup_commit_batch_given = false;
     bool catchup_commit_mem_gb_given = false;
-    unsigned prefetch_threads = 32;
+    unsigned prefetch_threads = node_defaults::kPrefetchThreads;
     bool prefetch_skip_warmed = false;  // --prefetch-skip-warmed: the prefetch leaves out what the warming walked
-    unsigned prewarm_threads = 64;
-    unsigned warm_width = 32;  // BlockPipeline::Config::warm_width stays 24
+    unsigned prewarm_threads = node_defaults::kPrewarmThreads;
+    unsigned warm_width = node_defaults::kWarmWidth;  // BlockPipeline::Config::warm_width stays 24
     bool warm_width_given = false;
-    bool respec = true;  // --respec: the node's default on (Config's is off)
+    bool respec = node_defaults::kRespec;  // --respec: the node's default on (Config's is off)
     bool respec_given = false;  // the warnings below are for an explicit --respec only: it is on by default
-    unsigned respec_threads = 8;
+    unsigned respec_threads = node_defaults::kRespecThreads;
     bool respec_threads_given = false;
-    unsigned respec_wait_us = 1000;
+    unsigned respec_wait_us = node_defaults::kRespecWaitUs;
     uint32_t respec_claim_grace_us = 0;  // --respec-claim-grace-us: the grace a queued second capture gets (0: never)
     bool respec_claim_grace_us_given = false;
     bool respec_late_sweep = false;      // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
-    unsigned respec_rounds = 3;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
+    unsigned respec_rounds = node_defaults::kRespecRounds;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
     bool respec_rounds_given = false;
     size_t node_cache_mb = 16384;
     bool node_cache_mb_given = false;
@@ -848,7 +848,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool payload_sax = false;           // --payload-sax: the newPayload body parsed in one pass (default off)
     bool reuse_per_field = node_defaults::kReusePerField;        // --reuse-per-field: compare a field only where the transaction observed it
     int engine_cpu = -1;
-    unsigned pool_prewarm_threads = 16;
+    unsigned pool_prewarm_threads = node_defaults::kPoolPrewarmThreads;
     // mdbx defaults. --mdbx-lifo and a small --mdbx-augment-limit were the
     // workaround for a damaged GC record (2026-10-14/15); on a healthy file
     // they stop free pages from being reused and the file grew 16 GB/h.
@@ -1368,7 +1368,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
     }
     if (!respec &&
-        (respec_threads_given || respec_wait_us != 1000 || respec_rounds_given ||
+        (respec_threads_given || respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
          respec_claim_grace_us_given || respec_late_sweep_given)) {
         warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-claim-grace-us and "
              "--respec-late-sweep have no effect without --respec on");
