@@ -277,6 +277,9 @@ class BlockPipeline {
         //! slowest worker; the rest keep running alongside it. With the race (--spec-race) the release is at this
         //! cap (4 ms when it is unset). 0 = no cap.
         uint32_t exec_start_cap_ms{0};
+        //! The same cap in microseconds (--exec-start-cap-us); wins over exec_start_cap_ms. 0 = release at once, the
+        //! workers run beside the serial pass. Unset: exec_start_cap_ms (the race's 4 ms when that is 0 too).
+        std::optional<uint32_t> exec_start_cap_us;
         //! Keep what the speculative pass produced per transaction and let the
         //! serial pass check it: 0 = off, 1 = shadow (validate, execute anyway
         //! and compare; changes nothing), 2 = apply (a capture whose every

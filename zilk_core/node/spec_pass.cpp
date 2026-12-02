@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <optional>
 #include <span>
 #include <thread>
 #include <unordered_map>
@@ -459,20 +460,20 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     // Released when every worker has run (the old barrier), or at the cap: the
     // slowest worker's chain no longer sets the start of the serial
     // pass, which goes on behind the stragglers. With the race the
-    // cap alone bounds the wait (--exec-start-cap-ms, 4 ms when it is
-    // unset -- the workers' first wave is worth a little of it, no
-    // more): past it the serial pass takes what has published as it
+    // cap alone bounds the wait: past it the serial pass takes what has published as it
     // goes and executes what no worker has begun.
-    auto ms_since = [](clock::time_point t) {
-        return static_cast<uint32_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t).count());
+    // Cap in us: --exec-start-cap-us, else --exec-start-cap-ms, else the race's 4 ms; none: no cap.
+    std::optional<uint64_t> cap_us;
+    if (cfg.exec_start_cap_us) cap_us = *cfg.exec_start_cap_us;
+    else if (cfg.exec_start_cap_ms != 0) cap_us = uint64_t{cfg.exec_start_cap_ms} * 1000;
+    else if (spec_race) cap_us = 4000;
+    auto capped = [&] {
+        return cap_us && static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                   clock::now() - t_pre).count()) >= *cap_us;
     };
-    const uint32_t race_cap_ms = spec_race && cfg.exec_start_cap_ms == 0 ? 4u : cfg.exec_start_cap_ms;
     spec_need = spec_total;
-    while (!(reuse_table && spec_race && ms_since(t_pre) >= race_cap_ms) &&
-           exec_done.load() < spawned &&
-           spec_tx_done.load(std::memory_order_relaxed) < spec_need &&
-           (cfg.exec_start_cap_ms == 0 || ms_since(t_pre) < cfg.exec_start_cap_ms)) {
+    while (!capped() && exec_done.load() < spawned &&
+           spec_tx_done.load(std::memory_order_relaxed) < spec_need) {
         std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
     {

@@ -29,6 +29,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <optional>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -830,6 +831,7 @@ struct RigOptions {
     uint32_t race_budget_us{0};       //!< Config::spec_race_budget_us (0: the default 6000)
     uint32_t race_run_cap_us{0};      //!< Config::spec_race_run_cap_us (0: the default 200'000)
     uint32_t exec_start_cap_ms{0};    //!< Config::exec_start_cap_ms (0: the race's default 4 ms release)
+    std::optional<uint32_t> exec_start_cap_us;  //!< Config::exec_start_cap_us (unset: the ms cap)
     bool respec{false};  //!< Config::respec; its threads default to Config's
     unsigned respec_threads{0};        //!< Config::respec_threads (0: the default 8)
     uint32_t respec_wait_budget_us{0};  //!< Config::respec_wait_budget_us (0: the default 6000)
@@ -872,6 +874,7 @@ struct Rig {
         if (o.race_budget_us != 0) pc.spec_race_budget_us = o.race_budget_us;
         if (o.race_run_cap_us != 0) pc.spec_race_run_cap_us = o.race_run_cap_us;
         pc.exec_start_cap_ms = o.exec_start_cap_ms;
+        pc.exec_start_cap_us = o.exec_start_cap_us;
         pc.respec = o.respec;
         if (o.respec_threads != 0) pc.respec_threads = o.respec_threads;
         if (o.respec_wait_budget_us != 0) pc.respec_wait_budget_us = o.respec_wait_budget_us;
@@ -1989,6 +1992,50 @@ TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: the pass waits for a monst
     CHECK(outs[3].us.spec_race_run_caps == 1);
     CHECK(outs[3].us.spec_race_fallback_n == 1);
     CHECK(outs[3].us.spec_exec_missing == 1);
+}
+
+TEST_CASE("BlockPipeline: --exec-start-cap-us 0 releases the serial pass at once; every block is the control's",
+          "[node][spec][pipeline][race][cap]") {
+    CHECK_FALSE(BlockPipeline::Config{}.exec_start_cap_us.has_value());
+    // One monster (its hook holds it 40 ms) and three light transactions. The default race cap holds the pass 4 ms
+    // for the workers; --exec-start-cap-us 0 does not hold it at all. Respec rigs run the plan on what has published.
+    Rigs rigs;
+    rigs.add("cap_ctl", {.workers = 4, .reuse = 2, .race = true});
+    rigs.add("cap_us0", {.workers = 4, .reuse = 2, .race = true, .exec_start_cap_us = 0});
+    rigs.add("cap_us500", {.workers = 4, .reuse = 2, .race = true, .exec_start_cap_us = 500});
+    rigs.add("cap_us4000", {.workers = 4, .reuse = 2, .race = true, .exec_start_cap_us = 4000});
+    rigs.add("cap_us0_respec", {.workers = 4, .reuse = 2, .race = true, .exec_start_cap_us = 0, .respec = true});
+    rigs.add("cap_us0_late", {.workers = 4, .reuse = 2, .race = true, .exec_start_cap_us = 0, .respec = true,
+                              .respec_late_sweep = true});
+    rigs.add("cap_off", {.workers = 4, .reuse = 2});
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(900 + i));
+    senders.push_back(acct(7));
+    rigs.universe = senders;
+    rigs.fund(senders);
+    for (auto& r : rigs.rigs) {
+        r->probe->slow_at.store(0);
+        r->probe->slow_us.store(40'000);
+    }
+    std::vector<silkworm::Transaction> txs;
+    txs.push_back(make_tx(senders[0], 0, acct(9500)));
+    for (size_t k = 1; k < 4; ++k) txs.push_back(make_tx(senders[k], 0, acct(9500 + k)));
+    const auto outs = rigs.run_valid({}, txs);
+    INFO("prewarm us: ctl " << outs[0].us.prewarm << ", cap0 " << outs[1].us.prewarm);
+    CHECK(outs[0].us.prewarm >= 4'000);
+    CHECK(outs[1].us.prewarm < 4'000);
+    CHECK(outs[4].us.prewarm < 4'000);
+    CHECK(outs[5].us.prewarm < 4'000);
+    CHECK(outs[3].us.prewarm >= 4'000);
+    // Released before the monster ran: the pass found it unfinished.
+    CHECK(outs[1].spec_left > 0);
+    // A second block with a nonce chain per sender, run on the same rigs.
+    std::vector<silkworm::Transaction> txs2;
+    for (size_t k = 0; k < 4; ++k) {
+        txs2.push_back(make_tx(senders[k], 1, acct(9600 + k)));
+        txs2.push_back(make_tx(senders[k], 2, acct(9700 + k)));
+    }
+    (void)rigs.run_valid({}, txs2);
 }
 
 TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: a worker that throws while the pass waits leaves it nothing "
