@@ -1027,7 +1027,7 @@ struct Rig {
     //! `width` (if not negative): Config::warm_width; otherwise the node's default.
     //! `rounds_asked` (when not 4): Config::pool_prewarm_threads, to ask the reader budget for more than it holds.
     Rig(const char* tag, unsigned workers, uint32_t max_readers = 0, unsigned reuse = 2, int width = -1,
-        bool skip_warmed = false, unsigned rounds_asked = 4, bool hash_nodes = true)
+        bool skip_warmed = false, unsigned rounds_asked = 4, bool hash_nodes = true, bool rwo = false)
         : tmp{tag} {
         tmp.hash_nodes = hash_nodes;
         db = tmp.open(max_readers);
@@ -1048,6 +1048,8 @@ struct Rig {
         pc.reuse_mode = reuse;
         pc.shared_node_cache_bytes = size_t{64} << 20;
         pc.prefetch_skip_warmed = skip_warmed;
+        pc.witness_defer = rwo;  // --root-writes-only needs the deferred witness
+        pc.root_writes_only = rwo;
         if (width >= 0) pc.warm_width = static_cast<unsigned>(width);
         width_asked = pc.warm_width;
         pc.test_hooks = &hooks;
@@ -2589,7 +2591,7 @@ struct ExtRootStore {
     evmc::bytes32 child_hash{};
 
     // Without the hash-keyed table a bad path row fails instead of falling back to it.
-    explicit ExtRootStore(const char* tag) : rig{tag, 2, 0, 2, -1, false, 4, /*hash_nodes=*/false} {
+    ExtRootStore(const char* tag, bool rwo) : rig{tag, 2, 0, 2, -1, false, 4, /*hash_nodes=*/false, rwo} {
         std::map<uint8_t, std::vector<evmc::address>> by_nibble;
         for (uint64_t i = 900; i < 1000 && b == evmc::address{}; ++i) {
             const evmc::address x = addr(i);
@@ -2696,9 +2698,11 @@ TEST_CASE("BlockPipeline: an injected store fault at the account trie is a store
         std::pair{Fault::corrupt, Error::kDbCorrupt},
         std::pair{Fault::wrong_hash, Error::kDbCorrupt},
     };
+    const bool rwo = GENERATE(false, true);
+    CAPTURE(rwo);
     for (const auto& [fault, want] : faults) {
         INFO("fault: " << static_cast<int>(fault));
-        ExtRootStore s{"extfault"};
+        ExtRootStore s{"extfault", rwo};
         const uint64_t head_before = s.rig.pipe->head().number;
         s.spoil(fault);
         const auto out = s.pay_a();
@@ -2753,7 +2757,7 @@ struct StorageExtStore {
     uint64_t number{1};
 
     // Without the hash-keyed table a bad path row fails instead of falling back to it.
-    explicit StorageExtStore(const char* tag) : rig{tag, 2, 0, 2, -1, false, 4, /*hash_nodes=*/false} {
+    StorageExtStore(const char* tag, bool rwo) : rig{tag, 2, 0, 2, -1, false, 4, /*hash_nodes=*/false, rwo} {
         // s1, s2 share exactly one nibble; s3 shares it too, so its insert unfolds the extension's child.
         for (unsigned a = 1; a < 256 && s2 == 0; ++a) {
             for (unsigned b = a + 1; b < 256 && s2 == 0; ++b) {
@@ -2850,9 +2854,11 @@ TEST_CASE("BlockPipeline: an injected store fault at a storage trie is a store f
         std::pair{Fault::corrupt, Error::kDbCorrupt},
         std::pair{Fault::wrong_hash, Error::kDbCorrupt},
     };
+    const bool rwo = GENERATE(false, true);
+    CAPTURE(rwo);
     for (const auto& [fault, want] : faults) {
         INFO("fault: " << static_cast<int>(fault));
-        StorageExtStore s{"stextfault"};
+        StorageExtStore s{"stextfault", rwo};
         const uint64_t head_before = s.rig.pipe->head().number;
         s.spoil(fault);
         const auto out = s.set_third();
