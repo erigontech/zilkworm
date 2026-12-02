@@ -22,6 +22,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -1746,6 +1747,165 @@ TEST_CASE("cl-catchup-commit batch: storage and contracts in batched blocks land
         }
         REQUIRE(store_digest(*r.db) == store_digest(*ref.db));
     }
+}
+
+namespace {
+
+//! Executes `chain` on `r` with the flush held a step behind: one chunk of `chunk` blocks lands whenever `window` blocks are
+//! unlanded, so the database always trails the catch-up. Returns the most blocks the overlay's maps held rows for, after any block.
+struct LagStats {
+    size_t peak_unlanded{0};
+    size_t peak_overlay{0};
+    size_t end_overlay{0};
+};
+LagStats run_lagging(Rig& r, const std::vector<Block>& chain, uint32_t chunk, size_t window,
+                     const evmc::address* reader_of = nullptr) {
+    r.pipe->batch_chunk_blocks_for_test(chunk);
+    r.pipe->batch_step_flush_for_test(0);  // held: nothing lands until a step
+    LagStats st;
+    // A reader beside the engine (the pool's shape): fresh overlay snapshots all along, so the rotations and drops run under reads.
+    std::atomic<bool> stop{false};
+    std::thread reader;
+    if (reader_of != nullptr) {
+        reader = std::thread{[&, a = *reader_of] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                auto rt = r.db->begin_read_overlay();
+                if (rt) (void)r.db->get_account(*rt, a);
+            }
+        }};
+    }
+    struct Join {
+        std::atomic<bool>& stop;
+        std::thread& t;
+        ~Join() {
+            stop.store(true);
+            if (t.joinable()) t.join();
+        }
+    } join{stop, reader};
+    for (const auto& b : chain) {
+        const auto o = r.engine->execute_locked(silkworm::Block{b}, true);
+        INFO("lagging " << b.header.number << " -> " << static_cast<int>(o.status));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+        st.peak_unlanded = std::max(st.peak_unlanded, r.pipe->batch_unlanded_blocks());
+        st.peak_overlay = std::max(st.peak_overlay, r.pipe->batch_overlay_blocks_for_test());
+        if (r.pipe->batch_unlanded_blocks() >= window) {
+            r.pipe->batch_step_flush_for_test(1);
+            for (int i = 0; i < 5000 && r.pipe->batch_unlanded_blocks() >= window; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            }
+            REQUIRE(r.pipe->batch_unlanded_blocks() < window);
+        }
+    }
+    st.end_overlay = r.pipe->batch_overlay_blocks_for_test();
+    return st;
+}
+
+}  // namespace
+
+TEST_CASE("cl-catchup-commit batch: the overlay's maps follow the unlanded blocks while the flush lags",
+          "[node][catchup][batch][reclaim]") {
+    // A catch-up whose flush never fully drains between blocks (pending is never empty at a block start) must not keep every
+    // landed block's rows: the maps hold what the database does not yet, plus the rows of the last landed stretch.
+    const auto chain = withdrawal_chain(100, 21);
+    Rig r{"reclaim-lag", 512, false, 0, false, /*catchup_commit_batch=*/4};
+    const Signer sender{21};
+    const LagStats st = run_lagging(r, chain, /*chunk=*/4, /*window=*/12, &sender.address);
+    INFO("blocks " << chain.size() << " peak unlanded " << st.peak_unlanded << " peak overlay " << st.peak_overlay);
+    CHECK(st.peak_unlanded >= 12);
+    CHECK(st.peak_overlay <= 3 * st.peak_unlanded);
+    CHECK(st.end_overlay <= 3 * st.peak_unlanded);
+    r.pipe->batch_step_flush_for_test(-1);
+    REQUIRE(r.pipe->flush_batch().has_value());
+    REQUIRE(r.db_head() == chain.back().header.number);
+    Rig ref{"reclaim-lag-ref", 512};
+    for (const auto& b : chain) {
+        REQUIRE(ref.engine->execute_locked(silkworm::Block{b}).status == BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(store_digest(*r.db, /*with_stats=*/false) == store_digest(*ref.db, /*with_stats=*/false));
+}
+
+TEST_CASE("cl-catchup-commit batch: storage and contracts read right while the flush lags and the maps are reclaimed",
+          "[node][catchup][batch][reclaim][contracts]") {
+    const auto chain = contract_chain(13);
+    Rig r{"reclaim-contract", 512, false, 0, false, /*catchup_commit_batch=*/2};
+    const LagStats st = run_lagging(r, chain, /*chunk=*/2, /*window=*/4);
+    INFO("blocks " << chain.size() << " peak unlanded " << st.peak_unlanded << " peak overlay " << st.peak_overlay);
+    CHECK(st.peak_overlay <= 3 * st.peak_unlanded);
+    r.pipe->batch_step_flush_for_test(-1);
+    REQUIRE(r.pipe->flush_batch().has_value());
+    Rig ref{"reclaim-contract-ref", 512};
+    for (const auto& b : chain) {
+        REQUIRE(ref.engine->execute_locked(silkworm::Block{b}).status == BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(store_digest(*r.db) == store_digest(*ref.db));
+}
+
+TEST_CASE("cl-catchup-commit batch: a read falls through the generations, and a delete's wipe reaches past them",
+          "[node][catchup][batch][reclaim][layers]") {
+    // The flush is held and there is no database: reclaim() with blocks pending only freezes the current generation as the old one.
+    CatchupBatch b;
+    b.pause_flush_for_test(true);
+    CatchupBatch::Limits lim{};
+    lim.max_blocks = 64;
+    b.start(CatchupBatch::Deps{}, lim);
+    const auto A = addr(1001), B = addr(1002);
+    const auto s1 = word(1), s2 = word(2), s3 = word(3);
+    auto row = [](uint64_t nonce) {
+        AccountRow r{};
+        r.nonce = nonce;
+        return r;
+    };
+    auto block = [&](uint64_t n, auto&& fill) {
+        BlockWriteSet ws{};
+        ws.number = n;
+        ws.header.number = n;
+        ws.block_hash = word(100 + n);
+        fill(ws);
+        b.append(std::move(ws), false);
+    };
+    block(2, [&](BlockWriteSet& ws) {
+        ws.accounts.push_back({A, row(1)});
+        ws.accounts.push_back({B, row(1)});
+        ws.storage.push_back({A, s1, word(5)});
+        ws.storage.push_back({B, s2, word(6)});
+    });
+    CHECK_FALSE(b.reclaim());  // pending: nothing is dropped, the rows freeze as the old generation
+    AccountRow out{};
+    evmc::bytes32 v{};
+    // The old generation answers what the current one does not cover.
+    CHECK(b.account(A, out) == HostDb::Overlay::Hit::kPresent);
+    CHECK(out.nonce == 1);
+    CHECK(b.storage(A, s1, v) == HostDb::Overlay::Hit::kPresent);
+    CHECK(v == word(5));
+    // A slot-only entry in the current generation does not hide the old generation's row or slots.
+    block(3, [&](BlockWriteSet& ws) { ws.storage.push_back({A, s3, word(7)}); });
+    CHECK(b.account(A, out) == HostDb::Overlay::Hit::kPresent);
+    CHECK(out.nonce == 1);
+    CHECK(b.storage(A, s1, v) == HostDb::Overlay::Hit::kPresent);
+    CHECK(v == word(5));
+    CHECK(b.storage(A, s3, v) == HostDb::Overlay::Hit::kPresent);
+    CHECK(v == word(7));
+    // The current generation wins over the old one.
+    block(4, [&](BlockWriteSet& ws) {
+        ws.accounts.push_back({A, row(2)});
+        ws.storage.push_back({A, s1, evmc::bytes32{}});
+    });
+    CHECK(b.account(A, out) == HostDb::Overlay::Hit::kPresent);
+    CHECK(out.nonce == 2);
+    CHECK(b.storage(A, s1, v) == HostDb::Overlay::Hit::kAbsent);
+    // A delete in the current generation hides the old generation's row and slots; a re-create keeps the wipe.
+    block(5, [&](BlockWriteSet& ws) { ws.accounts.push_back({B, std::nullopt}); });
+    CHECK(b.account(B, out) == HostDb::Overlay::Hit::kAbsent);
+    CHECK(b.storage(B, s2, v) == HostDb::Overlay::Hit::kAbsent);
+    block(6, [&](BlockWriteSet& ws) {
+        ws.accounts.push_back({B, row(9)});
+        ws.storage.push_back({B, s3, word(8)});
+    });
+    CHECK(b.account(B, out) == HostDb::Overlay::Hit::kPresent);
+    CHECK(out.nonce == 9);
+    CHECK(b.storage(B, s3, v) == HostDb::Overlay::Hit::kPresent);
+    CHECK(b.storage(B, s2, v) == HostDb::Overlay::Hit::kAbsent);  // the old slot the delete wiped
+    CHECK(b.storage(B, s1, v) == HostDb::Overlay::Hit::kAbsent);
 }
 
 // ---- --parallel-folds under a batched catch-up --------------------------------------

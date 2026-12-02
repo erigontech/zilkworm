@@ -520,6 +520,10 @@ class BlockPipeline {
     void pause_batch_flush_for_test(bool pause) { batch_.pause_flush_for_test(pause); }
     //! Test only: the flush fails with `e` at its next chunk and every one
     //! after, until disarmed -- the real failure path, deterministically.
+    void batch_chunk_blocks_for_test(uint32_t n) { batch_.set_chunk_blocks_for_test(n); }
+    void batch_step_flush_for_test(int chunks) { batch_.step_flush_for_test(chunks); }
+    size_t batch_overlay_blocks_for_test() const { return batch_.overlay_blocks_for_test(); }
+    size_t batch_unlanded_blocks() const { return batch_.unlanded_blocks(); }
     void batch_fail_flush_for_test(Error e) { batch_.fail_flush_for_test(e); }
     void batch_disarm_fail_for_test() { batch_.disarm_fail_for_test(); }
 
