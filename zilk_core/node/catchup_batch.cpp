@@ -339,6 +339,15 @@ void CatchupBatch::apply_(const BlockWriteSet& ws) {
     if (any) nonempty_.store(true, std::memory_order_relaxed);
 }
 
+size_t CatchupBatch::overlay_blocks_for_test() const {
+    size_t n = 0;
+    for (const Shard& sh : shards_) {
+        std::lock_guard lk{sh.mu};
+        n += sh.hash2num.size();
+    }
+    return n;
+}
+
 void CatchupBatch::clear_maps_() {
     //! What the shards held, until it is freed. The maps are swapped out one
     //! by one, not the shards (a shard's mutex cannot move); a reader that
@@ -619,7 +628,7 @@ void CatchupBatch::flush_run_() {
                 gas0 = gas_;
                 window0 = window_start_;
             }
-            if (have == 0 || paused_.load(std::memory_order_relaxed)) break;
+            if (have == 0 || paused_.load(std::memory_order_relaxed) || flush_budget_.load(std::memory_order_relaxed) == 0) break;
             if (!commit_pending_()) break;  // failed: err_ waits for execute() to take it
             if (d_.log) {
                 const auto window = clock::now() - window0;
@@ -684,10 +693,12 @@ bool CatchupBatch::commit_pending_() {
     } clear_flushing{flushing_};
     uint64_t landed_now = 0;
     while (!stop_.load(std::memory_order_relaxed) && !paused_.load(std::memory_order_relaxed)) {
+        if (const int b = flush_budget_.load(std::memory_order_relaxed); b == 0) break;
+        else if (b > 0) flush_budget_.store(b - 1, std::memory_order_relaxed);
         std::vector<BlockWriteSet> chunk;
         {
             std::lock_guard lk{mu_};
-            const size_t n = std::min<size_t>(kBatchChunkBlocks, pending_.size());
+            const size_t n = std::min<size_t>(chunk_blocks_.load(std::memory_order_relaxed), pending_.size());
             if (n == 0) break;
             chunk.reserve(n);
             size_t cost = 0;

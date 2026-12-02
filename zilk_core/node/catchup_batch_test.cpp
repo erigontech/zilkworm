@@ -1748,6 +1748,76 @@ TEST_CASE("cl-catchup-commit batch: storage and contracts in batched blocks land
     }
 }
 
+namespace {
+
+//! Executes `chain` on `r` with the flush held a step behind: one chunk of `chunk` blocks lands whenever `window` blocks are
+//! unlanded, so the database always trails the catch-up. Returns the most blocks the overlay's maps held rows for, after any block.
+struct LagStats {
+    size_t peak_unlanded{0};
+    size_t peak_overlay{0};
+    size_t end_overlay{0};
+};
+LagStats run_lagging(Rig& r, const std::vector<Block>& chain, uint32_t chunk, size_t window) {
+    r.pipe->batch_chunk_blocks_for_test(chunk);
+    r.pipe->batch_step_flush_for_test(0);  // held: nothing lands until a step
+    LagStats st;
+    for (const auto& b : chain) {
+        const auto o = r.engine->execute_locked(silkworm::Block{b}, true);
+        INFO("lagging " << b.header.number << " -> " << static_cast<int>(o.status));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+        st.peak_unlanded = std::max(st.peak_unlanded, r.pipe->batch_unlanded_blocks());
+        st.peak_overlay = std::max(st.peak_overlay, r.pipe->batch_overlay_blocks_for_test());
+        if (r.pipe->batch_unlanded_blocks() >= window) {
+            r.pipe->batch_step_flush_for_test(1);
+            for (int i = 0; i < 5000 && r.pipe->batch_unlanded_blocks() >= window; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            }
+            REQUIRE(r.pipe->batch_unlanded_blocks() < window);
+        }
+    }
+    st.end_overlay = r.pipe->batch_overlay_blocks_for_test();
+    return st;
+}
+
+}  // namespace
+
+TEST_CASE("cl-catchup-commit batch: the overlay's maps follow the unlanded blocks while the flush lags",
+          "[node][catchup][batch][reclaim]") {
+    // A catch-up whose flush never fully drains between blocks (pending is never empty at a block start) must not keep every
+    // landed block's rows: the maps hold what the database does not yet, plus the rows of the last landed stretch.
+    const auto chain = withdrawal_chain(100, 21);
+    Rig r{"reclaim-lag", 512, false, 0, false, /*catchup_commit_batch=*/4};
+    const LagStats st = run_lagging(r, chain, /*chunk=*/4, /*window=*/12);
+    INFO("blocks " << chain.size() << " peak unlanded " << st.peak_unlanded << " peak overlay " << st.peak_overlay);
+    CHECK(st.peak_unlanded >= 12);
+    CHECK(st.peak_overlay <= 3 * st.peak_unlanded);
+    CHECK(st.end_overlay <= 3 * st.peak_unlanded);
+    r.pipe->batch_step_flush_for_test(-1);
+    REQUIRE(r.pipe->flush_batch().has_value());
+    REQUIRE(r.db_head() == chain.back().header.number);
+    Rig ref{"reclaim-lag-ref", 512};
+    for (const auto& b : chain) {
+        REQUIRE(ref.engine->execute_locked(silkworm::Block{b}).status == BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(store_digest(*r.db, /*with_stats=*/false) == store_digest(*ref.db, /*with_stats=*/false));
+}
+
+TEST_CASE("cl-catchup-commit batch: storage and contracts read right while the flush lags and the maps are reclaimed",
+          "[node][catchup][batch][reclaim][contracts]") {
+    const auto chain = contract_chain(13);
+    Rig r{"reclaim-contract", 512, false, 0, false, /*catchup_commit_batch=*/2};
+    const LagStats st = run_lagging(r, chain, /*chunk=*/2, /*window=*/4);
+    INFO("blocks " << chain.size() << " peak unlanded " << st.peak_unlanded << " peak overlay " << st.peak_overlay);
+    CHECK(st.peak_overlay <= 3 * st.peak_unlanded);
+    r.pipe->batch_step_flush_for_test(-1);
+    REQUIRE(r.pipe->flush_batch().has_value());
+    Rig ref{"reclaim-contract-ref", 512};
+    for (const auto& b : chain) {
+        REQUIRE(ref.engine->execute_locked(silkworm::Block{b}).status == BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(store_digest(*r.db) == store_digest(*ref.db));
+}
+
 // ---- --parallel-folds under a batched catch-up --------------------------------------
 
 namespace {

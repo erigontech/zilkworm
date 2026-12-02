@@ -237,6 +237,20 @@ class CatchupBatch final : public HostDb::Overlay {
         fail_flush_with_.reset();
     }
 
+    //! Test only: blocks per chunk transaction (default kBatchChunkBlocks).
+    void set_chunk_blocks_for_test(uint32_t n) noexcept { chunk_blocks_.store(n, std::memory_order_relaxed); }
+    //! Test only: the flush lands at most n more chunks, then holds (-1: unlimited); n > 0 also arms a drain.
+    void step_flush_for_test(int n) {
+        {
+            std::lock_guard lk{mu_};
+            flush_budget_.store(n, std::memory_order_relaxed);
+            if (n != 0) flush_due_ = true;
+        }
+        cv_.notify_all();
+    }
+    //! Test only: blocks the overlay's maps hold rows for (the hash index has one row per block).
+    size_t overlay_blocks_for_test() const;
+
     //! Test only: holds the flush thread (a chunk in flight finishes); whatever is pending then is what a crash loses.
     void pause_flush_for_test(bool pause) {
         {
@@ -310,6 +324,8 @@ class CatchupBatch final : public HostDb::Overlay {
     std::atomic<bool> never_{false};
     std::atomic<bool> stop_{false};
     std::atomic<bool> paused_{false};  //!< test only: the flush thread holds
+    std::atomic<uint32_t> chunk_blocks_{static_cast<uint32_t>(kBatchChunkBlocks)};  //!< test only
+    std::atomic<int> flush_budget_{-1};  //!< test only: chunks the flush may still land (-1: unlimited)
     std::atomic<bool> halted_{false};  //!< between take_error() and abandon_uncommitted():
                                        //!< the flush thread sleeps, so it cannot commit
                                        //!< the chunks the abandon is dropping
