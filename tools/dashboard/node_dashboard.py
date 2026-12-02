@@ -108,7 +108,7 @@ def win(rs):
     tot = sum(pay)
     return dict(n=len(rs), first=rs[0]["block"], last=rs[-1]["block"],
                 mgas_s=round(gas / 1e6 / (tot / 1000), 1) if tot else None,  # sum(gas) / sum(payload time)
-                mean=round(tot / len(pay), 1), p50=round(q(pay, 50), 1), p90=round(q(pay, 90), 1),
+                mean=round(tot / len(pay), 1), p50=round(q(pay, 50), 1), p90=round(q(pay, 90), 1), p95=round(q(pay, 95), 1),
                 p99=round(q(pay, 99), 1), mgas_blk=round(gas / 1e6 / len(rs), 1))
 
 
@@ -263,7 +263,7 @@ def render(S, width):
     for name, w in (("last 50 ", S["w50"]), ("last 300", S["w300"])):
         if w:
             L.append(f"{name}  {C['c']}{C['b']}{w['mgas_s']:>7} Mgas/s{C['x']}   ms mean {w['mean']:>5}  p50 {w['p50']:>5}"
-                     f"  p90 {w['p90']:>5}  p99 {w['p99']:>6}   {w['mgas_blk']} Mgas/blk  ({w['first']}..{w['last']})")
+                     f"  p95 {w['p95']:>5}  p99 {w['p99']:>6}   {w['mgas_blk']} Mgas/blk  ({w['first']}..{w['last']})")
     if S["stalls"]:
         L.append(C["y"] + "stalls in view: " + ", ".join(f"{b} +{k} blocks ({dur(t)})" for b, k, t in S["stalls"][-4:]) + C["x"])
     if S["warm_left"]:
