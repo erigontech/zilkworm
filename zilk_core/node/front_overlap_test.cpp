@@ -1104,6 +1104,11 @@ TEST_CASE("front-overlap: the single-pass parse answers what the DOM parse answe
           "[node][engine][front]") {
     Node dom(false);
     Node sax(false, true);
+    // --payload-scan, without and with the streamed front pass.
+    Node scan(false);
+    Node scan_front(true);
+    scan.api->set_payload_scan(true);
+    scan_front.api->set_payload_scan(true);
 
     const silkworm::Block b = dom.make_block(2, &dom.head);  // the head stays: both nodes take the same sequence
     const json p = dom.payload_of(b);
@@ -1363,12 +1368,16 @@ TEST_CASE("front-overlap: the single-pass parse answers what the DOM parse answe
         const std::string r_sax = sax.api->handle(body);
         INFO(label << " dom said: " << r_dom << "\nsax said: " << r_sax);
         CHECK(r_dom == r_sax);
+        CHECK(r_dom == scan.api->handle(body));
+        CHECK(r_dom == scan_front.api->handle(body));
     }
 
     // The fast parse was taken -- the shapes a CL sends engage -- and never on
     // the DOM node.
     CHECK(dom.api->payloads_sax_fast() == 0);
     CHECK(sax.api->payloads_sax_fast() > 0);
+    CHECK(scan.api->payloads_scan_fast() > 0);
+    CHECK(scan_front.api->payloads_scan_fast() > 0);
 }
 
 //! EIP-7934 on the payload path, and the request list's commitment, on the

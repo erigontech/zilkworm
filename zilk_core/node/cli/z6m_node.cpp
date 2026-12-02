@@ -646,6 +646,11 @@ void usage() {
         "                         The answers are the same bytes either way: every\n"
         "                         side effect stays behind the blockHash check\n"
         "                         (default on)\n"
+        "  --payload-scan <on|off>\n"
+        "                         scan an engine_newPayloadV3-V5 body in one strict\n"
+        "                         pass, handing each transaction to the front pass\n"
+        "                         as it is reached (with --front-overlap); any other\n"
+        "                         shape takes the parse it would without it (default off)\n"
         "  --payload-sax <on|off>\n"
         "                         parse an engine_newPayload body in one pass,\n"
         "                         taking only what the branch reads, instead of\n"
@@ -843,6 +848,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool front_overlap = node_defaults::kFrontOverlap;          // --front-overlap: the payload's decode, hash and senders beside the engine thread
     bool front_overlap_given = false;
     bool payload_sax = false;           // --payload-sax: the newPayload body parsed in one pass (default off)
+    bool payload_scan = false;          // --payload-scan: strict newPayload scan streaming txs to the front pass (default off)
     bool reuse_per_field = node_defaults::kReusePerField;        // --reuse-per-field: compare a field only where the transaction observed it
     int engine_cpu = -1;
     unsigned pool_prewarm_threads = node_defaults::kPoolPrewarmThreads;
@@ -1111,6 +1117,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (v == "on") payload_sax = true;
             else if (v == "off") payload_sax = false;
             else { std::fprintf(stderr, "--payload-sax: on or off\n"); return 2; }
+        }
+        else if (a == "--payload-scan") {
+            const std::string v = next("--payload-scan");
+            if (v == "on") payload_scan = true;
+            else if (v == "off") payload_scan = false;
+            else { std::fprintf(stderr, "--payload-scan: on or off\n"); return 2; }
         }
         else if (a == "--spec-race-reexec-max-gas") {
             if (!num("--spec-race-reexec-max-gas", spec_race_reexec_max_gas, 0, kAnyValue)) return 2;
@@ -1800,6 +1812,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // Null when witnesses are off or kept in the database (--keep-witness 0).
     engine.set_witness_store(pipe.witness_store());
     engine.set_payload_sax(payload_sax);  // --payload-sax (default off)
+    engine.set_payload_scan(payload_scan);  // --payload-scan (default off)
 
     ServerConfig sc{};
     sc.host = addr;

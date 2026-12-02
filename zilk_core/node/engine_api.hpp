@@ -56,7 +56,8 @@ Result<Block> payload_to_block(const nlohmann::json& payload,
                                const std::optional<evmc::bytes32>& requests_hash,
                                evmc::bytes32& claimed_hash_out,
                                BlockPipeline* pipe, FrontPass* front, bool* hash_ok,
-                               size_t* block_rlp_size, int version, bool* bal_rlp_ok = nullptr);
+                               size_t* block_rlp_size, int version, bool* bal_rlp_ok = nullptr,
+                               std::vector<Bytes>* raw_in = nullptr);
 Result<Block> payload_to_block(const std::string& payload_json,
                                const std::optional<evmc::bytes32>& parent_beacon_block_root,
                                const std::optional<evmc::bytes32>& requests_hash,
@@ -206,6 +207,10 @@ class EngineApi {
     //! shape falls back to the DOM parse, which answers as it always did.
     //! Default off: a parse the CL never sees the cost of.
     void set_payload_sax(bool on) noexcept { payload_sax_ = on; }
+    //! --payload-scan: a strict one-pass scan of engine_newPayloadV3-V5 (np_scan.hpp) that streams the
+    //! transactions to the front pass; any other body takes the parse it would without it.
+    void set_payload_scan(bool on) noexcept { payload_scan_ = on; }
+    uint64_t payloads_scan_fast() const noexcept { return scan_fast_.load(std::memory_order_relaxed); }
 
     //! Called with each newPayload block's Outcome, on the engine thread, right after execute (a test or a runner's meter).
     void set_outcome_observer(std::function<void(const BlockPipeline::Outcome&)> f) { outcome_observer_ = std::move(f); }
@@ -282,6 +287,8 @@ class EngineApi {
     bool payload_sax_{false};
     std::function<void(const BlockPipeline::Outcome&)> outcome_observer_;
     std::atomic<uint64_t> sax_fast_{0};
+    bool payload_scan_{false};
+    std::atomic<uint64_t> scan_fast_{0};
     //! Non-canonical blocks (side_chain.hpp). Own lock: taken after mu_, never before. Every keeping path goes through side_.put,
     //! bounded by 128 blocks / 256 MiB (set_side_chain_limits) with remembered invalids capped at kMaxBad.
     SideChains side_;
