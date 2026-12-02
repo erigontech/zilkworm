@@ -687,6 +687,22 @@ TEST_CASE("cl-catchup-commit batch: the first catch-up block joins the per-block
     REQUIRE(store_digest(*r.db) == store_digest(*ref.db));
 }
 
+namespace {
+
+//! The file with its trailer's generated_at value (YYYY-MM-DDTHH:MM:SSZ) blanked.
+std::string mask_generated_at(std::string s) {
+    const std::string key = "\"generated_at\":\"";
+    const auto p = s.find(key);
+    REQUIRE(p != std::string::npos);
+    const size_t v = p + key.size();
+    REQUIRE(s.size() >= v + 20);
+    REQUIRE((s[v + 4] == '-' && s[v + 10] == 'T' && s[v + 13] == ':' && s[v + 19] == 'Z'));
+    s.replace(v, 20, std::string(20, '#'));
+    return s;
+}
+
+}  // namespace
+
 TEST_CASE("cl-catchup-commit batch: a diff written during a batch matches the per-block mode's",
           "[node][catchup][batch][diff]") {
     // The diff saver writes on the flush's after_commit and the diff API reads
@@ -728,15 +744,24 @@ TEST_CASE("cl-catchup-commit batch: a diff written during a batch matches the pe
         REQUIRE(rep.has_value());
     }
     REQUIRE(store_digest(*r.db, /*with_stats=*/false) == reference);
-    // The two files, byte for byte.
-    std::ifstream a{path_of("ref.z6sd"), std::ios::binary};
-    std::ifstream b{batched_dir.path / "batch.z6sd", std::ios::binary};
-    REQUIRE(a.good());
-    REQUIRE(b.good());
-    std::string sa{std::istreambuf_iterator<char>{a}, std::istreambuf_iterator<char>{}};
-    std::string sb{std::istreambuf_iterator<char>{b}, std::istreambuf_iterator<char>{}};
+    // The two files, byte for byte, but for the trailer's generated_at (the write time, whole seconds).
+    const auto slurp = [](const std::filesystem::path& p) {
+        std::ifstream f{p, std::ios::binary};
+        REQUIRE(f.good());
+        return std::string{std::istreambuf_iterator<char>{f}, std::istreambuf_iterator<char>{}};
+    };
+    const std::string sa = slurp(path_of("ref.z6sd")), sb = slurp(batched_dir.path / "batch.z6sd");
     REQUIRE(sa.size() == sb.size());
-    REQUIRE(sa == sb);
+    const bool same = mask_generated_at(sa) == mask_generated_at(sb);  // a bool: a failed REQUIRE would print both binary files
+    REQUIRE(same);
+    // A write a second later differs in that stamp alone: a second boundary between two writes (slow TSan runs) is not a diff.
+    std::this_thread::sleep_for(std::chrono::milliseconds{1100});
+    REQUIRE(bal::write_diff(*r.db, bal::WriteOptions{batched_dir.path / "later.z6sd", 3, 12}).has_value());
+    const std::string sc = slurp(batched_dir.path / "later.z6sd");
+    REQUIRE(sc.size() == sb.size());
+    CHECK(sc != sb);
+    const bool same_later = mask_generated_at(sc) == mask_generated_at(sb);
+    CHECK(same_later);
 }
 
 //! A whole file's bytes, hashed the same way the store digest is.
