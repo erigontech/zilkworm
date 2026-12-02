@@ -2242,6 +2242,7 @@ std::string EngineApi::handle(std::string_view body) {
                     std::chrono::duration_cast<std::chrono::microseconds>(t_pipe_in - t_note).count());
             }
             note_reads(out);
+            if (outcome_observer_) outcome_observer_(out);
             switch (out.status) {
                 case BlockPipeline::Outcome::Status::kValid: {
                     ++valid_;

@@ -27,6 +27,7 @@
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/core/types_zz/flat_bundle.hpp>
 #include <zilk_core/node/engine_api.hpp>
+#include <zilk_core/node/node_defaults.hpp>
 #include <zilk_core/node/witness_store.hpp>
 
 using namespace zilkworm::host;
@@ -1143,5 +1144,67 @@ TEST_CASE("The io_stall figures name the three kinds of slow block, and the old 
         const json j = flags();
         CHECK(j["io_stall"] == 0);
         CHECK(j["io_stall_commit"] == 0);
+    }
+}
+
+TEST_CASE("node_defaults::apply sets the node's speed features on a bare Config", "[node][defaults]") {
+    BlockPipeline::Config pc{};
+    CHECK_FALSE(pc.early_storage_fold);
+    node_defaults::apply(pc);
+    CHECK(pc.root_writes_only);
+    CHECK(pc.early_storage_fold);
+    CHECK(pc.witness_defer);
+    CHECK(pc.parallel_account_fold);
+    CHECK(pc.reuse_per_field);
+    CHECK(pc.front_overlap);
+    CHECK(pc.spec_race);
+    CHECK(pc.spec_race_reexec_max_gas == 500000);
+    CHECK(pc.reuse_mode == 2);
+    CHECK(pc.respec);
+    CHECK(pc.respec_threads == 8);
+    CHECK(pc.respec_rounds == 3);
+    CHECK(pc.respec_wait_budget_us == 6000);
+    CHECK(pc.prewarm_threads == 64);
+    CHECK(pc.prefetch_threads == 32);
+    CHECK(pc.pool_prewarm_threads == 16);
+    CHECK(pc.warm_width == 32);
+    CHECK(node_defaults::kParallelFolds == 8);
+}
+
+TEST_CASE("node_defaults::demote drops what the node's own checks would", "[node][defaults]") {
+    BlockPipeline::Config pc{};
+    node_defaults::apply(pc);
+    node_defaults::demote(pc, 8);
+    CHECK(pc.early_storage_fold);
+    CHECK(pc.spec_race);
+    CHECK(pc.spec_race_reexec_max_gas == 500000);
+    SECTION("no parallel folds") {
+        node_defaults::demote(pc, 0);
+        CHECK_FALSE(pc.early_storage_fold);
+        CHECK_FALSE(pc.parallel_account_fold);
+    }
+    SECTION("reuse off takes the race and the early fold with it") {
+        pc.reuse_mode = 0;
+        node_defaults::demote(pc, 8);
+        CHECK_FALSE(pc.spec_race);
+        CHECK(pc.spec_race_reexec_max_gas == 0);
+        CHECK_FALSE(pc.early_storage_fold);
+    }
+    SECTION("no witness: no early fold") {
+        pc.emit_witness = false;
+        node_defaults::demote(pc, 8);
+        CHECK_FALSE(pc.early_storage_fold);
+    }
+    SECTION("witness defer off takes root-writes-only") {
+        pc.witness_defer = false;
+        node_defaults::demote(pc, 8);
+        CHECK_FALSE(pc.root_writes_only);
+        CHECK_FALSE(pc.early_storage_fold);
+    }
+    SECTION("no speculative pass: no reuse") {
+        pc.prewarm_threads = 1;
+        node_defaults::demote(pc, 8);
+        CHECK(pc.reuse_mode == 0);
+        CHECK_FALSE(pc.spec_race);
     }
 }
