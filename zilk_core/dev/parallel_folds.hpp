@@ -172,6 +172,7 @@ struct RootUs {
     //! The storage span's own cuts, adding up to `storage`: created-account hashes, set-up and wiped walks, the walk
     //! of the accounts (deferred adds and inline folds), finish_folds, the recovered accounts to the span's end.
     uint32_t s_hash{0}, s_prep{0}, s_walk{0}, s_fin{0}, s_post{0};
+    uint32_t s_sort{0}, s_ncreated{0};  //!< s_hash's sort of the created-account hashes, and their count
     uint32_t tail{0};                    //!< end of the account fold to the return; the six below add up to it exactly
     uint32_t tail_pre{0}, tail_print{0}, tail_absent{0}, tail_rlp{0}, tail_journal{0}, tail_recovery{0};
 };

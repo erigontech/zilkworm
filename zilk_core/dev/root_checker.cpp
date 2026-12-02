@@ -192,6 +192,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         std::memcpy(e.addr, addr.bytes, 20);
     }
 #endif
+#ifdef HOST_EXEC
+    const auto t_kecc1 = std::chrono::steady_clock::now();
+#endif
     if (created_acc_hashes.size() > 1) [[likely]] {
         auto* const data = created_acc_hashes.data();
         const std::size_t n = created_acc_hashes.size();
@@ -215,6 +218,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
 #endif
     std::vector<mpt::TrieNodeFlat> acc_updates;
     acc_updates.reserve(direct_state.addr_hashes().size() + created_acc_hashes.size());
+#ifdef HOST_EXEC
+    storage_roots_.reserve(acc_updates.capacity());  // one row per modified account: no rehash in the merge
+#endif
 
     auto it_existing_hashes = direct_state.addr_hashes().begin();
     auto end_it_existing = direct_state.addr_hashes().end();
@@ -745,6 +751,8 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
             return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
         };
         out.us.s_hash = d(t_check0, t_hash1);
+        out.us.s_sort = d(t_kecc1, t_hash1);
+        out.us.s_ncreated = static_cast<uint32_t>(created_acc_hashes.size());
         out.us.s_prep = d(t_hash1, t_walk0);
         out.us.s_walk = d(t_walk0, t_fin0);
         out.us.s_fin = d(t_fin0, t_fin1);

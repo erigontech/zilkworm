@@ -2459,6 +2459,8 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"root_fold_wait_us\":" + std::to_string(out.us.root_us.fold_wait) +
                                 ",\"root_fold_join_us\":" + std::to_string(out.us.root_us.fold_join) +
                                 ",\"root_stor_hash_us\":" + std::to_string(out.us.root_us.s_hash) +
+                                ",\"root_stor_sort_us\":" + std::to_string(out.us.root_us.s_sort) +
+                                ",\"root_stor_ncreated\":" + std::to_string(out.us.root_us.s_ncreated) +
                                 ",\"root_stor_prep_us\":" + std::to_string(out.us.root_us.s_prep) +
                                 ",\"root_stor_walk_us\":" + std::to_string(out.us.root_us.s_walk) +
                                 ",\"root_stor_fin_us\":" + std::to_string(out.us.root_us.s_fin) +
