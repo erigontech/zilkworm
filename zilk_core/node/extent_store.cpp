@@ -281,7 +281,14 @@ Result<std::unique_ptr<ExtentRegion>> ExtentRegion::open(const std::filesystem::
 
 Result<void> ExtentRegion::open_files_(const std::filesystem::path& dir, const std::string& name) {
     std::error_code ec;
+    std::vector<std::filesystem::path> made;  // directories this call creates, so their entries can be synced
+    for (auto p = dir; !p.empty() && !std::filesystem::exists(p, ec); p = p.parent_path()) made.push_back(p);
     std::filesystem::create_directories(dir, ec);
+    if (!opts_.read_only) {
+        for (const auto& m : made) {
+            if (auto x = fsync_dir(m.parent_path()); !x) return x;
+        }
+    }
     ext_path_ = dir / (name + ".ext");
     dir_path_ = dir / (name + ".dir");
     wal_path_ = dir / (name + ".wal");

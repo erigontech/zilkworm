@@ -547,3 +547,11 @@ TEST_CASE("extent store: a failed directory fsync fails the checkpoint and leave
     REQUIRE((*r)->checkpoint().has_value());
     CHECK(std::filesystem::file_size(wal) == 0);
 }
+
+TEST_CASE("extent store: a fresh region directory's own entry is synced", "[node][extent]") {
+    TempDir tmp{"freshdir"};
+    const auto before = ExtentRegion::dir_syncs();
+    auto r = ExtentRegion::open(tmp.dir / "sub" / "region", "t", small_opts());
+    REQUIRE(r.has_value());
+    CHECK(ExtentRegion::dir_syncs() == before + 3);  // entries of sub and region, then the files' directory
+}
