@@ -280,6 +280,9 @@ class BlockPipeline {
         //! The same cap in microseconds (--exec-start-cap-us); wins over exec_start_cap_ms. 0 = release at once, the
         //! workers run beside the serial pass. Unset: exec_start_cap_ms (the race's 4 ms when that is 0 too).
         std::optional<uint32_t> exec_start_cap_us;
+        //! --exec-start-cap-us-choices: each block draws one of these as its cap (a hash of its number, uniform) and
+        //! the VALID line says which (cap_us). Wins over exec_start_cap_us. Empty = off.
+        std::vector<uint32_t> exec_start_cap_us_choices;
         //! Keep what the speculative pass produced per transaction and let the
         //! serial pass check it: 0 = off, 1 = shadow (validate, execute anyway
         //! and compare; changes nothing), 2 = apply (a capture whose every

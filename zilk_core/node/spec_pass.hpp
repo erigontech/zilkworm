@@ -107,6 +107,17 @@ inline bool respec_enabled(const BlockPipeline::Config& c) noexcept {
     return c.respec && c.respec_threads > 0 && c.reuse_mode != 0 && c.prewarm_threads > 1;
 }
 
+//! The block's release cap in microseconds when one is asked for: a draw from the choices (splitmix64 of the number), else
+//! the fixed one; unset: the ms cap / the race's default.
+inline std::optional<uint32_t> exec_cap_us_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
+    if (c.exec_start_cap_us_choices.empty()) return c.exec_start_cap_us;
+    uint64_t z = number + 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    z ^= z >> 31;
+    return c.exec_start_cap_us_choices[z % c.exec_start_cap_us_choices.size()];
+}
+
 //! One block's speculative pass, owned by the block (BlockHeld's last member, so its destructor joins the
 //! pass's threads before any other BlockHeld member goes). The members are the locals execute() used to
 //! hold for the pass (step 16b); execute() binds nothing to them, it calls the methods and reads the

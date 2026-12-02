@@ -49,6 +49,7 @@
 #include <zilk_core/core/types/receipt.hpp>
 #include <zilk_core/core/types/transaction.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
+#include <zilk_core/node/spec_pass.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/spec_chains.hpp>
 
@@ -832,6 +833,7 @@ struct RigOptions {
     uint32_t race_run_cap_us{0};      //!< Config::spec_race_run_cap_us (0: the default 200'000)
     uint32_t exec_start_cap_ms{0};    //!< Config::exec_start_cap_ms (0: the race's default 4 ms release)
     std::optional<uint32_t> exec_start_cap_us;  //!< Config::exec_start_cap_us (unset: the ms cap)
+    std::vector<uint32_t> exec_start_cap_us_choices;  //!< Config::exec_start_cap_us_choices (empty: off)
     bool respec{false};  //!< Config::respec; its threads default to Config's
     unsigned respec_threads{0};        //!< Config::respec_threads (0: the default 8)
     uint32_t respec_wait_budget_us{0};  //!< Config::respec_wait_budget_us (0: the default 6000)
@@ -875,6 +877,7 @@ struct Rig {
         if (o.race_run_cap_us != 0) pc.spec_race_run_cap_us = o.race_run_cap_us;
         pc.exec_start_cap_ms = o.exec_start_cap_ms;
         pc.exec_start_cap_us = o.exec_start_cap_us;
+        pc.exec_start_cap_us_choices = o.exec_start_cap_us_choices;
         pc.respec = o.respec;
         if (o.respec_threads != 0) pc.respec_threads = o.respec_threads;
         if (o.respec_wait_budget_us != 0) pc.respec_wait_budget_us = o.respec_wait_budget_us;
@@ -1994,6 +1997,26 @@ TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: the pass waits for a monst
     CHECK(outs[3].us.spec_exec_missing == 1);
 }
 
+TEST_CASE("exec_cap_us_for: unset is unset, a fixed cap is fixed, choices are drawn evenly and by the number alone",
+          "[node][spec][cap]") {
+    BlockPipeline::Config c{};
+    CHECK_FALSE(exec_cap_us_for(c, 7).has_value());
+    c.exec_start_cap_us = 250;
+    CHECK(exec_cap_us_for(c, 7) == 250u);
+    c.exec_start_cap_us_choices = {0, 1000, 2000, 4000};
+    size_t seen[4] = {0, 0, 0, 0};
+    for (uint64_t n = 24'000'000; n < 24'002'000; ++n) {
+        const auto v = exec_cap_us_for(c, n);
+        REQUIRE(v.has_value());
+        CHECK(v == exec_cap_us_for(c, n));
+        ++seen[*v == 0 ? 0 : *v == 1000 ? 1 : *v == 2000 ? 2 : 3];
+    }
+    for (const size_t k : seen) {
+        CHECK(k > 400);
+        CHECK(k < 600);
+    }
+}
+
 TEST_CASE("BlockPipeline: --exec-start-cap-us 0 releases the serial pass at once; every block is the control's",
           "[node][spec][pipeline][race][cap]") {
     CHECK_FALSE(BlockPipeline::Config{}.exec_start_cap_us.has_value());
@@ -2008,6 +2031,8 @@ TEST_CASE("BlockPipeline: --exec-start-cap-us 0 releases the serial pass at once
     rigs.add("cap_us0_late", {.workers = 4, .reuse = 2, .race = true, .exec_start_cap_us = 0, .respec = true,
                               .respec_late_sweep = true});
     rigs.add("cap_off", {.workers = 4, .reuse = 2});
+    rigs.add("cap_choices", {.workers = 4, .reuse = 2, .race = true,
+                             .exec_start_cap_us_choices = {0, 500, 4000}});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(900 + i));
     senders.push_back(acct(7));
@@ -2029,6 +2054,15 @@ TEST_CASE("BlockPipeline: --exec-start-cap-us 0 releases the serial pass at once
     CHECK(outs[3].us.prewarm >= 4'000);
     // Released before the monster ran: the pass found it unfinished.
     CHECK(outs[1].spec_left > 0);
+    // cap_us on the VALID line: only where a cap was asked for; a choice from the list, the one the block's number draws.
+    CHECK_FALSE(outs[0].exec_cap_us.has_value());
+    CHECK_FALSE(outs[6].exec_cap_us.has_value());
+    CHECK(outs[1].exec_cap_us == 0u);
+    CHECK(outs[2].exec_cap_us == 500u);
+    const auto drawn = exec_cap_us_for(rigs.rigs[7]->pipe->config(), 3);
+    REQUIRE(drawn.has_value());
+    CHECK((*drawn == 0 || *drawn == 500 || *drawn == 4000));
+    CHECK(outs[7].exec_cap_us == drawn);
     // A second block with a nonce chain per sender, run on the same rigs.
     std::vector<silkworm::Transaction> txs2;
     for (size_t k = 0; k < 4; ++k) {

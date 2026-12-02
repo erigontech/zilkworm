@@ -464,7 +464,9 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     // goes and executes what no worker has begun.
     // Cap in us: --exec-start-cap-us, else --exec-start-cap-ms, else the race's 4 ms; none: no cap.
     std::optional<uint64_t> cap_us;
-    if (cfg.exec_start_cap_us) cap_us = *cfg.exec_start_cap_us;
+    const auto asked_us = exec_cap_us_for(cfg, block.header.number);
+    out.exec_cap_us = asked_us;
+    if (asked_us) cap_us = *asked_us;
     else if (cfg.exec_start_cap_ms != 0) cap_us = uint64_t{cfg.exec_start_cap_ms} * 1000;
     else if (spec_race) cap_us = 4000;
     auto capped = [&] {

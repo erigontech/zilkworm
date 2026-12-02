@@ -611,6 +611,8 @@ void usage() {
         "  --exec-start-cap-us <n> the same cap in microseconds; 0 = release at once (the workers\n"
         "                         run beside the serial pass). Unset: the ms cap, else 4 ms with the\n"
         "                         race. Not together with --exec-start-cap-ms\n"
+        "  --exec-start-cap-us-choices <a,b,..> each block draws one of these caps (us; a hash of its\n"
+        "                         number) and its VALID line has cap_us. For A/B in one run\n"
         "  --spec-race <on|off>   with --reuse-speculation on: release the serial pass\n"
         "                         at the cap (--exec-start-cap-ms, 4 ms when unset)\n"
         "                         and let it run beside the workers still going: it\n"
@@ -838,6 +840,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint32_t exec_start_cap_ms = 0;
     uint32_t exec_start_cap_us = 0;      // --exec-start-cap-us (0 is a value: no wait)
     bool exec_start_cap_us_given = false;
+    std::vector<uint32_t> exec_start_cap_us_choices;  // --exec-start-cap-us-choices a,b,c
     uint8_t reuse_mode = node_defaults::kReuseMode;
     bool reuse_given = false;           // --reuse-speculation was given
     bool spec_race = node_defaults::kSpecRace;              // --spec-race: the serial pass released at the cap, running beside the workers
@@ -1096,6 +1099,19 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             respec_rounds_given = true;
         }
         else if (a == "--exec-start-cap-ms") { if (!num("--exec-start-cap-ms", exec_start_cap_ms, 0, kAnyValue)) return 2; }
+        else if (a == "--exec-start-cap-us-choices") {
+            const std::string v = next("--exec-start-cap-us-choices");
+            exec_start_cap_us_choices.clear();
+            size_t at = 0;
+            while (true) {
+                const size_t comma = v.find(',', at);
+                uint32_t one = 0;
+                if (!uint_flag("--exec-start-cap-us-choices", v.substr(at, comma - at), 0, kAnyValue, one)) return 2;
+                exec_start_cap_us_choices.push_back(one);
+                if (comma == std::string::npos) break;
+                at = comma + 1;
+            }
+        }
         else if (a == "--exec-start-cap-us") {
             if (!num("--exec-start-cap-us", exec_start_cap_us, 0, kAnyValue)) return 2;
             exec_start_cap_us_given = true;
@@ -1309,11 +1325,13 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (spec_race_reexec_max_gas_given && !spec_race) {
         warn("--spec-race-reexec-max-gas has no effect without --spec-race on, whose waits it shapes");
     }
-    if (exec_start_cap_ms != 0 && exec_start_cap_us_given) {
-        std::fprintf(stderr, "--exec-start-cap-ms and --exec-start-cap-us both set the cap: give one\n");
+    if ((exec_start_cap_ms != 0) + exec_start_cap_us_given + !exec_start_cap_us_choices.empty() > 1) {
+        std::fprintf(stderr, "--exec-start-cap-ms, --exec-start-cap-us and --exec-start-cap-us-choices all set the cap: "
+                             "give one\n");
         return 2;
     }
-    if ((exec_start_cap_ms != 0 || exec_start_cap_us_given) && prewarm_threads <= 1) {
+    if ((exec_start_cap_ms != 0 || exec_start_cap_us_given || !exec_start_cap_us_choices.empty()) &&
+        prewarm_threads <= 1) {
         warn("--exec-start-cap-ms/-us has no effect without a speculative pass (--prewarm-threads above 1)");
     }
     if (warm_width_given && prewarm_threads <= 1) {
@@ -1372,7 +1390,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         if (spec_race && (respec_given || spec_race_given)) {
             warn("--spec-race releases the serial pass at the cap, so --respec plans on the captures that have "
                  "published (the runs it starts for the rest are wasted, never wrong)");
-        } else if (exec_start_cap_ms != 0 || (exec_start_cap_us_given && !spec_race)) {
+        } else if (exec_start_cap_ms != 0 || ((exec_start_cap_us_given || !exec_start_cap_us_choices.empty()) && !spec_race)) {
             warn("--respec runs only the blocks whose speculative workers have all run when the serial pass starts "
                  "(--exec-start-cap-ms releases it early)");
         }
@@ -1630,6 +1648,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.cache_owner_cap_pct = cache_owner_cap_pct;
     pc.exec_start_cap_ms = exec_start_cap_ms;
     if (exec_start_cap_us_given) pc.exec_start_cap_us = exec_start_cap_us;
+    pc.exec_start_cap_us_choices = exec_start_cap_us_choices;
     pc.reuse_mode = reuse_mode;
     pc.spec_race = spec_race;
     pc.spec_race_wait_us = spec_race_wait_us;
