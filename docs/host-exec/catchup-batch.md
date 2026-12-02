@@ -15,6 +15,12 @@ writes; the overlay lands in batches of N blocks (or at a memory bound) on a flu
   write transactions, diff/unwind and RPC readers read the database only.
 - Sharded maps, per-shard mutex, `shared_ptr` values.
 - A landed chunk leaves `pending`; its rows stay until the engine thread's `reclaim()` between blocks (an older reader snapshot needs them).
+- Two generations per shard: appends go to `cur`, reads ask `cur`, then `old`, then the database.
+  `reclaim()`: nothing pending or in flight -> drop both; else drop `old` once `blocks_landed >= old_mark` (blocks appended when it
+  froze), then freeze `cur` as the new `old`. Memory <= ~2x the unlanded window, however far the flush lags.
+- Snapshot rule: a block's snapshot opens after `reclaim()` returns, so it sees every landed commit; the pool's older round may
+  read a stale database row, but its speculation is discarded and its flat fills are epoch-guarded (`bump_epoch` on a drop).
+- `AccountState::wiped` (a delete cleared the slots) stops a slot read falling through to an older generation or the database.
 
 ## Failure and crash
 

@@ -208,18 +208,32 @@ class CatchupBatch final : public HostDb::Overlay {
         return e;
     }
 
-    //! Between blocks, once everything appended has landed: drops the maps (they hold only rows the database now has).
-    //! The only place the maps shrink: no reader may hold a snapshot older than a commit whose rows are still in them.
-    //! Never in no-commit mode (the maps are the only state there). Returns whether it cleared.
+    //! Between blocks, on the engine thread: drops the rows the database holds. Nothing in flight and nothing pending: everything.
+    //! Otherwise generations: the maps rotate (current -> old) and the old generation goes once every block in it has landed, so the
+    //! maps hold at most about twice the unlanded window. A block's snapshot opens after this returns, so it holds every drop; only
+    //! an older reader (the pool's round) can miss one, and its speculation is discarded. Never in no-commit mode (the maps are the
+    //! only state there). Returns whether rows were dropped.
     bool reclaim() {
         if (!nonempty_.load(std::memory_order_relaxed)) return false;
         if (never_commit()) return false;
         std::lock_guard lk{mu_};
-        if (!pending_.empty() || flushing_.load(std::memory_order_relaxed)) return false;
-        gas_ = 0;
-        window_start_ = std::chrono::steady_clock::time_point{};
-        clear_maps_();  // holds mu_: an append must not join the maps mid-swap
-        return true;
+        if (pending_.empty() && !flushing_.load(std::memory_order_relaxed)) {
+            gas_ = 0;
+            window_start_ = std::chrono::steady_clock::time_point{};
+            old_mark_ = 0;
+            clear_maps_();  // holds mu_: an append must not join the maps mid-swap
+            return true;
+        }
+        bool dropped = false;
+        if (old_any_.load(std::memory_order_relaxed) && blocks_landed_ >= old_mark_) {
+            retire_old_();
+            dropped = true;
+        }
+        if (!old_any_.load(std::memory_order_relaxed) && cur_any_.load(std::memory_order_relaxed)) {
+            rotate_();
+            old_mark_ = blocks_appended_;
+        }
+        return dropped;
     }
 
     //! Drops everything uncommitted (pending, maps, staged witnesses) and runs on_reset. Engine thread only. The flush is
@@ -236,6 +250,20 @@ class CatchupBatch final : public HostDb::Overlay {
         std::lock_guard lk{mu_};
         fail_flush_with_.reset();
     }
+
+    //! Test only: blocks per chunk transaction (default kBatchChunkBlocks).
+    void set_chunk_blocks_for_test(uint32_t n) noexcept { chunk_blocks_.store(n, std::memory_order_relaxed); }
+    //! Test only: the flush lands at most n more chunks, then holds (-1: unlimited); n > 0 also arms a drain.
+    void step_flush_for_test(int n) {
+        {
+            std::lock_guard lk{mu_};
+            flush_budget_.store(n, std::memory_order_relaxed);
+            if (n != 0) flush_due_ = true;
+        }
+        cv_.notify_all();
+    }
+    //! Test only: blocks the overlay's maps hold rows for (the hash index has one row per block).
+    size_t overlay_blocks_for_test() const;
 
     //! Test only: holds the flush thread (a chunk in flight finishes); whatever is pending then is what a crash loses.
     void pause_flush_for_test(bool pause) {
@@ -260,6 +288,7 @@ class CatchupBatch final : public HostDb::Overlay {
     struct AccountState {
         std::optional<AccountRow> row;  //!< nullopt: covered, absent
         bool deleted{false};
+        bool wiped{false};  //!< a delete cleared its slots: older generations and the database hold none the slots below do not
         //! nullopt values are covered absences (put_storage of a zero).
         std::unordered_map<evmc::bytes32, std::optional<evmc::bytes32>, MemHash<evmc::bytes32>> slots;
     };
@@ -268,22 +297,43 @@ class CatchupBatch final : public HostDb::Overlay {
         std::shared_ptr<const Bytes> rlp;
     };
 
-    //! Sharded so readers and the engine thread's appends do not serialise; one shard holds every table keyed by the same bytes.
-    static constexpr size_t kShards = 64;
-    struct Shard {
-        mutable std::mutex mu;
+    //! One generation of one shard's rows.
+    struct Maps {
         std::unordered_map<evmc::address, AccountState, MemHash<evmc::address>> accounts;
         std::unordered_map<evmc::bytes32, std::shared_ptr<const Bytes>, MemHash<evmc::bytes32>> codes;
         std::unordered_map<std::string, PathNode, SvHash, SvEq> nodes_path;
         std::unordered_map<evmc::bytes32, std::shared_ptr<const Bytes>, MemHash<evmc::bytes32>> nodes_hash;
         std::unordered_map<evmc::bytes32, std::shared_ptr<const Bytes>, MemHash<evmc::bytes32>> bodies;
         std::unordered_map<evmc::bytes32, uint64_t, MemHash<evmc::bytes32>> hash2num;
+        size_t rows() const { return accounts.size() + codes.size() + nodes_path.size() + nodes_hash.size() + bodies.size() + hash2num.size(); }
+        void swap(Maps& o) noexcept {
+            accounts.swap(o.accounts);
+            codes.swap(o.codes);
+            nodes_path.swap(o.nodes_path);
+            nodes_hash.swap(o.nodes_hash);
+            bodies.swap(o.bodies);
+            hash2num.swap(o.hash2num);
+        }
+    };
+
+    //! Sharded so readers and the engine thread's appends do not serialise; one shard holds every table keyed by the same bytes.
+    //! cur takes appends; old is the frozen generation awaiting its landing; a read asks cur, then old, then the database.
+    static constexpr size_t kShards = 64;
+    struct Shard {
+        mutable std::mutex mu;
+        Maps cur, old;
     };
 
     //! One block's rows into the maps in write-set order (last write wins) and its bytes into bytes_.
     void apply_(const BlockWriteSet& ws);
-    //! Empties the maps; the entries are swapped out under the shard locks and freed on a thread of their own (~100 ms).
+    //! Empties both generations; the entries are swapped out under the shard locks and freed on a thread of their own (~100 ms).
     void clear_maps_();
+    //! Drops the old generation (same freeing).
+    void retire_old_();
+    //! Old (empty) takes the current generation. Engine thread, under mu_.
+    void rotate_();
+    //! Frees swapped-out generations on a thread of their own, then trims.
+    void release_(std::unique_ptr<std::array<Maps, 2 * kShards>> husks, size_t held);
     //! One trigger to one drained batch.
     void flush_run_();
     //! Commits all of pending in chunk transactions. False on the first failure (batch reset, err_ set).
@@ -310,6 +360,8 @@ class CatchupBatch final : public HostDb::Overlay {
     std::atomic<bool> never_{false};
     std::atomic<bool> stop_{false};
     std::atomic<bool> paused_{false};  //!< test only: the flush thread holds
+    std::atomic<uint32_t> chunk_blocks_{static_cast<uint32_t>(kBatchChunkBlocks)};  //!< test only
+    std::atomic<int> flush_budget_{-1};  //!< test only: chunks the flush may still land (-1: unlimited)
     std::atomic<bool> halted_{false};  //!< between take_error() and abandon_uncommitted():
                                        //!< the flush thread sleeps, so it cannot commit
                                        //!< the chunks the abandon is dropping
@@ -336,6 +388,10 @@ class CatchupBatch final : public HostDb::Overlay {
 
     //! False while the maps are empty: reads then pay one relaxed load and no lock.
     std::atomic<bool> nonempty_{false};
+    std::atomic<bool> cur_any_{false}, old_any_{false};  //!< the generations hold rows
+    //! Blocks appended / landed since start (landed in append order; abandon sets appended back to landed). old_mark_: blocks
+    //! appended when the old generation froze; it may go once that many have landed. Under mu_.
+    uint64_t blocks_appended_{0}, blocks_landed_{0}, old_mark_{0};
 
     std::array<Shard, kShards> shards_;
     std::thread flush_;
