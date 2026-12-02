@@ -1780,6 +1780,13 @@ HostDb::get_node_at(const Txn& t, const evmc::bytes32& owner,
     return std::make_pair(h, *rlp);
 }
 
+std::expected<std::pair<evmc::bytes32, ByteView>, TrieFault>
+HostDb::node_at(const Txn& t, const evmc::bytes32& owner, std::span<const uint8_t> path) const {
+    if (auto row = get_node_at(t, owner, path)) return *row;
+    if (get_node_row_raw(t, owner, path)) return std::unexpected(TrieFault::corrupt);
+    return std::unexpected(TrieFault::absent);
+}
+
 Result<void> HostDb::put_header(Txn& t, uint64_t n, ByteView rlp) {
     uint8_t kb[8];
     put_be64(n, kb);

@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstring>
+#include <expected>
 #include <filesystem>
 #include <memory>
 #include <functional>
@@ -374,6 +375,11 @@ class HostDb {
     //! check, and the caller compares it against the reference it followed.
     std::optional<std::pair<evmc::bytes32, ByteView>>
     get_node_at(const Txn&, const evmc::bytes32& owner, std::span<const uint8_t> path) const;
+
+    //! get_node_at with the reason of a miss: absent (no row answered) or corrupt (a row is there and was not served,
+    //! e.g. a stub its flat row contradicts). The one entry point for trie node reads that need the classification.
+    std::expected<std::pair<evmc::bytes32, ByteView>, TrieFault>
+    node_at(const Txn&, const evmc::bytes32& owner, std::span<const uint8_t> path) const;
 
     //! The row at a position as stored: hash(32) ‖ payload, the payload being
     //! the node's RLP or a stub (leaf_stub.hpp). For the undo journal, unwind
