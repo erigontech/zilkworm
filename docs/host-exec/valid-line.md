@@ -184,16 +184,13 @@ same way (LandedPhases::syncs/sync_us).
 | --- | --- |
 | `commit_syncs` | how many steady points that commit made (0 or 1) |
 | `commit_sync_us` | what the sync took (an fdatasync of the store's dirty pages, on the committing thread) |
-| `commit_sync_fails` | the store's consecutive failed steady syncs as that commit left them (0 = healthy). Printed only while the streak is live, so a run without sync failures logs exactly the lines it always did. It is read off the store, not off the commit, so a block that made no sync of its own still reports a streak another committing thread's failure opened |
+| `commit_sync_fails` | the store's failed steady syncs as that commit left them (0 = healthy). Printed only once one has failed, so a run without sync failures logs exactly the lines it always did. It is read off the store, not off the commit, so a block that made no sync of its own still reports a streak another committing thread's failure opened |
 
-A failing streak escalates on its own: every failed sync is logged to stderr
-(`mdbx_sync_failed`, with the streak and the region WAL's size -- the file
-that grows one batch per block while no checkpoint can run), and after
-`kSyncFailRefuseAfter` (3) in a row `Txn::commit` refuses write commits
-(kDbIo), the same loud halt any commit error takes: the store cannot make a
-steady point, so serving commits would answer VALID for unbounded loss and
-the WAL would grow until ENOSPC halted the node anyway. The refusal clears
-only at restart (a refused commit never syncs); reads stay answerable.
+A failed steady sync is final: it is logged to stderr (`mdbx_sync_failed`, with the region WAL's size),
+and from `kSyncFailRefuseAfter` (1) on `Txn::commit` refuses write commits (kDbIo) until restart (a retried
+fdatasync can report success after a writeback error). Close then syncs and checkpoints nothing, so the WAL
+is left for recovery; reads stay answerable. A writable open with an extent region syncs mdbx first, so a
+weak head kept after a same-boot crash is steady before recovery redoes past it.
 
 ### The speculative pass
 
