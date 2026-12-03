@@ -340,10 +340,8 @@ TEST_CASE("a failed close sync leaves the region WAL for recovery (F11 at close)
         struct stat ws{};
         REQUIRE(::stat((extent_dir / "account.wal").string().c_str(), &ws) == 0);
         REQUIRE(ws.st_size > 0);
-        // The close sync fails the way a device refusing flushes would (the
-        // test hook), for the close sync AND the close-out sync after it --
-        // the power loss between them is the scenario the gate covers.
-        (*db)->set_test_fail_syncs(2);
+        // The close sync fails the way a device refusing flushes would (the test hook).
+        (*db)->set_test_fail_syncs(1);
     }
     // The close checkpoint is gated on its sync: with the flush refused the
     // WAL survived the close, and recovery has the batch to undo. Before the
@@ -449,11 +447,8 @@ TEST_CASE("the checkpoint gate reads this commit's sync, not the Txn object's hi
         struct stat clean{};
         REQUIRE(::stat((extent_dir / "account.wal").string().c_str(), &clean) == 0);
         CHECK(clean.st_size == 0);  // block 1's checkpoint ran (its sync held)
-        // Block 2 takes the SAME variable by move assignment. Its sync fails
-        // (the hook: this commit's sync, then the close's two -- the power
-        // loss between them is what a failed steady point means here), while
-        // the batch itself lands weakly durable. The commit still succeeds:
-        // a failed sync keeps the caller's success.
+        // Block 2 takes the SAME variable by move assignment. Its sync fails (the hook), while the batch itself
+        // lands weakly durable. The commit still succeeds: a failed sync keeps the caller's success.
         const Bytes payload2 = root_payload(2);
         const auto root2 = kec(payload2);
         BlockWriteSet ws2{};
@@ -468,7 +463,7 @@ TEST_CASE("the checkpoint gate reads this commit's sync, not the Txn object's hi
         // transaction, and its report must not carry block 1's sync.
         CHECK(w.syncs() == 0);
         CHECK(w.sync_us() == 0);
-        (*db)->set_test_fail_syncs(3);
+        (*db)->set_test_fail_syncs(1);
         REQUIRE((*db)->put_node_at(w, evmc::bytes32{}, path_of(2, 5), root2, ByteView{payload2}).has_value());
         REQUIRE((*db)->commit_block(w, ws2).has_value());
         REQUIRE(w.commit().has_value());
@@ -482,11 +477,8 @@ TEST_CASE("the checkpoint gate reads this commit's sync, not the Txn object's hi
     struct stat ws{};
     REQUIRE(::stat((extent_dir / "account.wal").string().c_str(), &ws) == 0);
     CHECK(ws.st_size > 0);
-    // The close itself (mdbx_env_close's own sync, mdbx.c ~19542: it is not
-    // the hook's) then makes block 2's weak head durable, and the reopen
-    // redoes the WAL batch against that head: the store comes back whole at
-    // block 2. The crash the gate guards is the one BEFORE this close -- the
-    // WAL-size check above is what pins it.
+    // The close skipped every sync (one had failed); the reopen's own sync makes block 2's weak head steady,
+    // and recovery redoes the WAL batch against it: the store comes back whole at block 2.
     {
         auto db = HostDb::open(file, o);
         REQUIRE(db.has_value());
@@ -498,7 +490,7 @@ TEST_CASE("the checkpoint gate reads this commit's sync, not the Txn object's hi
     }
 }
 
-TEST_CASE("persistent sync failures refuse further write commits", "[node][steady][extent]") {
+TEST_CASE("a failed steady sync refuses further write commits and the close keeps the WAL", "[node][steady][extent]") {
     Temp tmp{"refuse"};
     const auto file = tmp.dir / "state.mdbx";
     const auto extent_dir = tmp.dir / "extent";
@@ -513,13 +505,11 @@ TEST_CASE("persistent sync failures refuse further write commits", "[node][stead
         auto db = HostDb::open(file, o);
         REQUIRE(db.has_value());
         REQUIRE((*db)->extent_region() != nullptr);
-        (*db)->set_test_fail_syncs(1000);  // every env sync fails: a dead device
+        (*db)->set_test_fail_syncs(1);  // the 64th batch's steady sync fails
         evmc::bytes32 parent{};
-        // From the 64th region batch on, every commit is checkpoint-due and
-        // so syncs -- and every sync fails: the streak climbs one commit at a
-        // time. The commits themselves keep landing (weakly durable), which
-        // is the contract: the caller keeps its success past a failed sync.
-        for (uint64_t n = 1; n <= 64 + HostDb::kSyncFailRefuseAfter - 1; ++n) {
+        for (uint64_t n = 1; n <= 64; ++n) {
+            auto w = (*db)->begin_write();
+            REQUIRE(w.has_value());
             const Bytes payload = root_payload(n);
             const auto root = kec(payload);
             BlockWriteSet ws{};
@@ -528,53 +518,110 @@ TEST_CASE("persistent sync failures refuse further write commits", "[node][stead
             ws.block_hash = ws.header.hash();
             ws.state_root = root;
             parent = ws.block_hash;
-            auto w = (*db)->begin_write();
-            REQUIRE(w.has_value());
             REQUIRE((*db)->put_node_at(*w, evmc::bytes32{}, path_of(n, 5), root, ByteView{payload}).has_value());
             REQUIRE((*db)->commit_block(*w, ws).has_value());
-            REQUIRE(w->commit().has_value());
-            if (n >= 64) {
-                CHECK(w->syncs() == 0);  // the sync ran and failed
-                CHECK(w->sync_fails() == static_cast<uint32_t>(n - 63));  // one per commit
-            }
+            REQUIRE(w->commit().has_value());  // the commit landed weakly; the caller keeps its success
+            CHECK(w->sync_fails() == (n == 64 ? 1u : 0u));
+            if (n == 64) CHECK(w->syncs() == 0);
         }
-        // kSyncFailRefuseAfter consecutive failed syncs: the next write
-        // commit is refused (kDbIo) -- the store cannot make a steady point,
-        // so serving commits past this answers VALID for unbounded loss
-        // while the region's WAL grows one batch per block.
-        {
+        const uint64_t wal_at_failure = wal_stat();
+        CHECK(wal_at_failure > 0);  // no checkpoint ran past the failed sync
+        // The very first failure refuses the next write commit (kDbIo), without a retried sync.
+        for (int i = 0; i < 2; ++i) {
             auto w = (*db)->begin_write();
             REQUIRE(w.has_value());
             auto r = w->commit();
             REQUIRE(!r.has_value());
             CHECK(r.error() == Error::kDbIo);
         }
-        // No refused commit touches the region either: the WAL stops growing.
-        const uint64_t wal_after_refusal = wal_stat();
-        {
-            auto w = (*db)->begin_write();
-            REQUIRE(w.has_value());
-            REQUIRE(!w->commit().has_value());  // refused again, without a sync
-        }
-        CHECK(wal_after_refusal > 0);
-        CHECK(wal_stat() == wal_after_refusal);
-        // Reads are not writes: they stay answerable through the streak.
+        CHECK(wal_stat() == wal_at_failure);
+        // Reads stay answerable.
         auto t = (*db)->begin_read();
         REQUIRE(t.has_value());
-        CHECK((*db)->get_meta(*t).head == 64 + HostDb::kSyncFailRefuseAfter - 1);
+        CHECK((*db)->get_meta(*t).head == 64);
         t->abort();
+        // The device "recovers": a retried sync would now succeed (fsyncgate), yet the close must neither sync
+        // nor checkpoint.
+        (*db)->set_test_fail_syncs(0);
     }
-    // The refused store closes and reopens consistently: the close sync fails
-    // too (the hook is still armed), so the close checkpoint is skipped, and
-    // the WAL is recovery's at the next open.
+    CHECK(wal_stat() > 0);
+    // The WAL is recoverable: the reopen redoes the 64 batches against the weak head it keeps, and verifies.
     {
         auto db = HostDb::open(file, o);
         REQUIRE(db.has_value());
         auto t = (*db)->begin_read();
         REQUIRE(t.has_value());
+        CHECK((*db)->get_meta(*t).head == 64);
         CHECK((*db)->verify_head_root(*t).has_value());
         t->abort();
     }
+}
+
+TEST_CASE("a writable open makes the weak head kept after a same-boot crash steady before the region recovers", "[node][steady][extent]") {
+    Temp tmp{"reopensync"};
+    const auto file = tmp.dir / "state.mdbx";
+    const auto extent_dir = tmp.dir / "extent";
+    HostDb::Options o{};
+    o.extent_dir = extent_dir;
+    {
+        auto db = HostDb::open(file, o);
+        REQUIRE(db.has_value());
+        REQUIRE((*db)->extent_region() != nullptr);
+        pregrow(**db);  // no growth-point steady commit below
+        evmc::bytes32 parent{};
+        // Steady point + checkpoint at batch 64; the commits after it stay weak (WAL non-empty).
+        for (uint64_t n = 1; n <= 74; ++n) {
+            auto r = commit_block_at(**db, n, parent, path_of(n, 5));
+            REQUIRE(r.has_value());
+            parent = *r;
+        }
+        (*db)->set_test_unclean_close(true);  // kill -9: no close sync, no checkpoint
+    }
+    {
+        const auto pages = read_meta_pages(file);
+        REQUIRE(newest_page(pages, false).txnid > newest_page(pages, true).txnid);  // weak head on disk
+        REQUIRE(meta_at(file, newest_page(pages, true).page, extent_dir).extent_seq < 74);  // the steady meta lags the WAL
+    }
+    auto db = HostDb::open(file, o);
+    REQUIRE(db.has_value());
+    auto t = (*db)->begin_read();
+    REQUIRE(t.has_value());
+    const Meta live = (*db)->get_meta(*t);
+    CHECK(live.extent_seq == 74);  // the region's committed tag: the weak head's
+    CHECK((*db)->verify_head_root(*t).has_value());
+    t->abort();
+    // Recovery has redone and checkpointed batches 65..74: the durable meta must name them.
+    struct stat ws{};
+    REQUIRE(::stat((extent_dir / "account.wal").string().c_str(), &ws) == 0);
+    CHECK(ws.st_size == 0);
+    const auto copy = snapshot(file, tmp, "after_open");
+    const auto steady = newest_page(read_meta_pages(copy), true);
+    CHECK(meta_at(copy, steady.page, extent_dir).extent_seq == live.extent_seq);
+}
+
+TEST_CASE("a Txn's sync report is per commit() call", "[node][steady][extent]") {
+    Temp tmp{"report"};
+    HostDb::Options o{};
+    o.extent_dir = tmp.dir / "extent";
+    o.extent_checkpoint_every = 1;  // every region batch syncs
+    auto db = HostDb::open(tmp.dir / "state.mdbx", o);
+    REQUIRE(db.has_value());
+    const Bytes payload = root_payload(1);
+    const auto root = kec(payload);
+    BlockWriteSet ws{};
+    ws.number = 1;
+    ws.header = header_of(1, root, {});
+    ws.block_hash = ws.header.hash();
+    ws.state_root = root;
+    auto w = (*db)->begin_write();
+    REQUIRE(w.has_value());
+    REQUIRE((*db)->put_node_at(*w, evmc::bytes32{}, path_of(1, 5), root, ByteView{payload}).has_value());
+    REQUIRE((*db)->commit_block(*w, ws).has_value());
+    REQUIRE(w->commit().has_value());
+    CHECK(w->syncs() == 1);
+    CHECK(!w->commit().has_value());  // no transaction left: the second call reports nothing
+    CHECK(w->syncs() == 0);
+    CHECK(w->sync_us() == 0);
 }
 
 //! The child of the kill -9 test: opens the store, pre-grows the file (an

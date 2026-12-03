@@ -312,19 +312,17 @@ class HostDb {
     void set_never_commit(bool on) noexcept { never_commit_.store(on, std::memory_order_release); }
     bool never_commit() const noexcept { return never_commit_.load(std::memory_order_acquire); }
 
-    //! Write commits are refused after this many consecutive failed steady
-    //! syncs (Txn::commit). The first failure may be a device blip -- the next
-    //! commit retries the sync and the store carries on; three in a row is a
-    //! store that cannot make a steady point, and serving commits past that
-    //! answers VALID for unbounded loss while the region's WAL grows one
-    //! batch per block.
-    static constexpr uint32_t kSyncFailRefuseAfter = 3;
+    //! Write commits are refused from this many failed steady syncs on, until restart: a retried fdatasync can
+    //! report success after a writeback error, so a failed sync is never retried.
+    static constexpr uint32_t kSyncFailRefuseAfter = 1;
 
     //! Test-only fault injection: make the next n env syncs fail as if the
     //! device refused the flush, without touching the disk. Drives the paths
     //! an EIO would take -- the mid-run sync, the close syncs and the refusal
     //! -- that no healthy filesystem reaches. Production never calls it.
     void set_test_fail_syncs(uint32_t n) noexcept { test_sync_fails_ = n; }
+    //! Test-only: the destructor syncs and checkpoints nothing, like a kill -9 on the same boot (weak head kept).
+    void set_test_unclean_close(bool on) noexcept { test_unclean_close_ = on; }
 
     //! A read-through overlay: the rows of the blocks a batched catch-up has executed but not committed
     //! (catchup_batch.hpp; docs/host-exec/catchup-batch.md).
@@ -752,16 +750,14 @@ class HostDb {
     //! serialized by mdbx's single-writer rule, so a relaxed atomic is all
     //! the hand-over needs.
     std::atomic<uint32_t> blocks_since_sync_{0};
-    //! Consecutive failed steady syncs: bumped on every failed env sync,
-    //! cleared by the first success. The VALID line carries it
-    //! (commit_sync_fails) while it is non-zero, and kSyncFailRefuseAfter
-    //! consecutive failures refuse write commits (Txn::commit) -- a store
-    //! that cannot make a steady point must not be served, and its region's
-    //! WAL must not grow one batch per block until ENOSPC halts it anyway.
+    //! Failed steady syncs: bumped on every failure, never cleared. The VALID line carries it (commit_sync_fails)
+    //! while non-zero; from kSyncFailRefuseAfter on write commits are refused (Txn::commit) and the close syncs and
+    //! checkpoints nothing, so the region's WAL is left for recovery.
     std::atomic<uint32_t> sync_fails_{0};
     //! The test hook's remaining charges (set_test_fail_syncs): each env sync
     //! consumes one and fails instead of touching the disk.
     uint32_t test_sync_fails_{0};
+    bool test_unclean_close_{false};
     //! One env sync, at the one place the steady points are made: the mid-run
     //! sync in Txn::commit and the two close syncs all go through here, so a
     //! failure report has one shape and the test hook sees every one of them.
