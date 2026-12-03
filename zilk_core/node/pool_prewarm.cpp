@@ -40,9 +40,6 @@ void BlockPipeline::pool_loop_() {
     bool budget_set = false;
     uint64_t budget_head = 0;
     size_t budget_left = 0;
-    size_t budget_now = cfg_.pool_prewarm_budget;  // this head's budget: grows past the base only with pool_prewarm_budget_max
-    size_t spent = 0;
-    bool exhausted = false;  // this head's budget ran out with entries still cold
     bool again = false;  // the last round filled its batch: run the next one without waiting
     while (!stop_.load()) {
         if (!again) {
@@ -63,13 +60,7 @@ void BlockPipeline::pool_loop_() {
         if (!budget_set || budget_head != head.number) {
             budget_set = true;
             budget_head = head.number;
-            const bool pressured = cfg_.mem_pressure_adapt && pressure_.active();
-            budget_now = pool_budget_next(budget_now, cfg_.pool_prewarm_budget, cfg_.pool_prewarm_budget_max, spent,
-                                          exhausted, pressured);
-            pool_stats_.budget.store(budget_now, std::memory_order_relaxed);
-            spent = 0;
-            exhausted = false;
-            budget_left = budget_now;  // entries per head: bounds the reads it adds
+            budget_left = cfg_.pool_prewarm_budget;  // entries per head: bounds the reads it adds
         }
         if (budget_left == 0) continue;
         // Small rounds: one must end before the next payload arrives, or its
@@ -237,12 +228,6 @@ void BlockPipeline::pool_loop_() {
             }
             pool_->mark_warmed(entries, head.number);
             budget_left -= std::min(budget_left, entries.size());
-            spent += entries.size();
-            if (budget_left == 0 && !exhausted &&
-                !pool_->to_warm(head.number, 1, intx::uint256{head_base_fee_lo_.load()}).empty()) {
-                exhausted = true;
-                pool_stats_.budget_hit.fetch_add(1, std::memory_order_relaxed);
-            }
             again = entries.size() == round_cap;
             pool_stats_.rounds.fetch_add(1, std::memory_order_relaxed);
             pool_stats_.txs.fetch_add(entries.size(), std::memory_order_relaxed);

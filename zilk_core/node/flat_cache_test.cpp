@@ -3082,46 +3082,6 @@ TEST_CASE("BlockPipeline with a pool: pre-warm rounds between blocks read and fi
     if (flat == kAmple) CHECK(pair.cached.pipe->pool_prewarm_stats().rounds >= 1);
 }
 
-TEST_CASE("BlockPipeline with a pool: a budget that runs out with entries cold doubles on the next head, nothing changes",
-          "[node][pool][pressure]") {
-    TxPair pair{kAmple, /*with_pool=*/true, 0, false, 2, 0, BlockPipeline::Config{}.parallel_account_fold, 2, 0, true,
-                [](BlockPipeline::Config& pc) {
-                    pc.pool_prewarm_budget = 2;
-                    pc.pool_prewarm_budget_max = 16;
-                    pc.mem_pressure_adapt = true;
-                }};
-    std::mt19937_64 rng{11};
-    std::vector<silkworm::Withdrawal> fund;
-    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
-    pair.run(fund, {});
-    uint64_t grown = 0;
-    for (uint64_t blk = 1; blk <= 5; ++blk) {
-        const auto txs = pair.random_txs(rng, 8 + rng() % 4);
-        for (TxRig* r : {&pair.plain, &pair.cached}) {
-            std::vector<TxPool::Submission> subs;
-            for (const auto& tx : txs) {
-                Bytes raw;
-                silkworm::rlp::encode(raw, tx, /*wrap_eip2718_into_string=*/false);
-                subs.push_back(TxPool::Submission{std::move(raw), std::nullopt, 0});
-            }
-            REQUIRE(r->pool->add(subs) == txs.size());
-        }
-        // the pool thread polls every 100 ms while the window is open: wait for this head's budget to run out
-        const uint64_t hit0 = pair.cached.pipe->pool_prewarm_stats().budget_hit;
-        for (int i = 0; i < 200 && pair.cached.pipe->pool_prewarm_stats().budget_hit == hit0; ++i)
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        grown = std::max(grown, pair.cached.pipe->pool_prewarm_stats().budget);
-        pair.run({}, txs);
-        silkworm::Block included = make_tx_block(pair.plain.header(pair.number - 1), {}, txs, evmc::bytes32{});
-        pair.plain.pool->on_block(included);
-        pair.cached.pool->on_block(included);
-    }
-    CHECK(pair.cached.pipe->pool_prewarm_stats().budget_hit >= 1);
-    CHECK(grown > 2);
-    CHECK(grown <= 16);
-    CHECK(pair.plain.pipe->pool_prewarm_stats().budget_hit == 0);  // 1024 is never exhausted by a dozen
-}
-
 // --root-writes-only: two pipelines over the same chain, identical but for the flag
 // (both --witness-defer with the node's own background commit, as the replay rig runs),
 // fed the same blocks. The root, the header, the witness the block commits, its access
@@ -3941,19 +3901,6 @@ TEST_CASE("pressure detector: memory.events and refault deltas over a window, on
     CHECK(mp.blocks() > 0);
     CHECK(mp.blocks_on() < mp.blocks());
     fs::remove_all(dir);
-}
-
-TEST_CASE("pool_budget_next: doubles while the budget runs out, halves when half unused, base under pressure",
-          "[node][pool][pressure]") {
-    using zilkworm::host::pool_budget_next;
-    CHECK(pool_budget_next(1024, 1024, 0, 1024, true, false) == 1024);    // no max: fixed
-    CHECK(pool_budget_next(1024, 1024, 4096, 1024, true, false) == 2048);
-    CHECK(pool_budget_next(2048, 1024, 4096, 2048, true, false) == 4096);
-    CHECK(pool_budget_next(4096, 1024, 4096, 4096, true, false) == 4096);  // capped at max
-    CHECK(pool_budget_next(4096, 1024, 4096, 4096, true, true) == 1024);   // pressure: back to base
-    CHECK(pool_budget_next(2048, 1024, 4096, 1500, false, false) == 2048); // used more than half: stays
-    CHECK(pool_budget_next(2048, 1024, 4096, 900, false, false) == 1024);  // used half or less: halves
-    CHECK(pool_budget_next(1024, 1024, 4096, 100, false, false) == 1024);  // never under the base
 }
 
 namespace {

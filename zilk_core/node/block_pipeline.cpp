@@ -558,12 +558,10 @@ std::string BlockPipeline::hotwarm_json() const {
 std::string BlockPipeline::pressure_json() const {
     if (!cfg_.mem_pressure_adapt) return {};
     const HotWarm::Stats hw = hotwarm_ ? hotwarm_->stats() : HotWarm::Stats{};
-    const PoolPrewarmStats pp = pool_prewarm_stats();
     return std::string{",\"pressure\":{\"on\":"} + (pressure_.active() ? "1" : "0") +
            ",\"blocks\":" + std::to_string(pressure_.blocks()) + ",\"blocks_on\":" + std::to_string(pressure_.blocks_on()) +
            ",\"entered\":" + std::to_string(pressure_.entered()) + ",\"hw_full_skip\":" + std::to_string(hw.full_skip) +
-           ",\"hw_churn\":" + std::to_string(hw.churn_held) + ",\"hw_scaled\":" + std::to_string(hw.scaled) +
-           ",\"pool_budget\":" + std::to_string(pp.budget) + ",\"pool_budget_hit\":" + std::to_string(pp.budget_hit) + "}";
+           ",\"hw_churn\":" + std::to_string(hw.churn_held) + ",\"hw_scaled\":" + std::to_string(hw.scaled) + "}";
 }
 
 std::optional<Bytes> BlockPipeline::witness(uint64_t block) const {

@@ -68,17 +68,6 @@ struct BlockPlan {
 
 //! How the speculative pass gives out a block's transactions (spec_chains.hpp): sender chains, claimed by its
 //! workers as they free up.
-//! The pool's per-head prewarm budget for the next head: doubles (up to `max`) after a head whose budget ran out
-//! with entries still cold, halves (down to `base`) after one that used half or less, and stays at `base`
-//! under memory pressure or when max <= base.
-inline size_t pool_budget_next(size_t cur, size_t base, size_t max, size_t spent, bool exhausted,
-                               bool pressured) noexcept {
-    if (max <= base || pressured) return base;
-    if (exhausted) return cur * 2 > max ? max : cur * 2;
-    if (spent * 2 <= cur && cur / 2 >= base) return cur / 2;
-    return cur < base ? base : cur;
-}
-
 class BlockPipeline {
   public:
     //! How one block went, as execute() reports it to the engine API and the VALID line prints it
@@ -366,9 +355,6 @@ class BlockPipeline {
         //! reads the pool adds between blocks. About what the 7 s / 2 s schedule
         //! already spends (4 rounds of 256).
         size_t pool_prewarm_budget{1024};
-        //! --pool-prewarm-budget-max: the budget doubles per head while the last one ran out with
-        //! entries still cold, up to this; halves back when it does not. 0 or <= the budget: fixed.
-        size_t pool_prewarm_budget_max{0};
         //! --mem-pressure-adapt on: read the cgroup after every reply (not only with --log-detail) and, while it
         //! is under pressure (mem_pressure.hpp), shrink the hot warmer and hold the pool budget at its base.
         bool mem_pressure_adapt{false};
@@ -743,17 +729,13 @@ class BlockPipeline {
 
     struct PoolPrewarmStats {
         uint64_t rounds{0}, txs{0}, positions{0}, ms{0}, interrupted{0};
-        uint64_t budget{0};      //!< the budget of the head being warmed
-        uint64_t budget_hit{0};  //!< heads whose budget ran out with entries still cold
     };
     PoolPrewarmStats pool_prewarm_stats() const noexcept {
         return PoolPrewarmStats{pool_stats_.rounds.load(std::memory_order_relaxed),
                                 pool_stats_.txs.load(std::memory_order_relaxed),
                                 pool_stats_.positions.load(std::memory_order_relaxed),
                                 pool_stats_.ms.load(std::memory_order_relaxed),
-                                pool_stats_.interrupted.load(std::memory_order_relaxed),
-                                pool_stats_.budget.load(std::memory_order_relaxed),
-                                pool_stats_.budget_hit.load(std::memory_order_relaxed)};
+                                pool_stats_.interrupted.load(std::memory_order_relaxed)};
     }
 
     //! Test only: the next execute() treats its witness as if the code-identity check had failed
@@ -930,7 +912,7 @@ class BlockPipeline {
     std::atomic<int> busy_depth_{0};
     //! Written by the pool thread, read by the status thread.
     struct {
-        std::atomic<uint64_t> rounds{0}, txs{0}, positions{0}, ms{0}, interrupted{0}, budget{0}, budget_hit{0};
+        std::atomic<uint64_t> rounds{0}, txs{0}, positions{0}, ms{0}, interrupted{0};
     } pool_stats_;
     //! --hot-warm: the scorer (the pool holds it too, so a pool that outlives
     //! this is fed by a live scorer) and its warmer, null with the flag off.
