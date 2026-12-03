@@ -30,7 +30,7 @@ class PageTrack {
         FILE* f = std::fopen("/proc/self/maps", "r");
         if (f == nullptr) return nullptr;
         char line[4096];
-        uintptr_t best_lo = 0, best_hi = 0;
+        uintptr_t best_lo = 0, best_hi = 0, run_lo = 0, run_hi = 0;
         const size_t sl = std::strlen(suffix);
         while (std::fgets(line, sizeof line, f) != nullptr) {
             size_t n = std::strlen(line);
@@ -38,7 +38,10 @@ class PageTrack {
             if (n < sl || std::strcmp(line + n - sl, suffix) != 0) continue;
             unsigned long lo = 0, hi = 0;
             if (std::sscanf(line, "%lx-%lx", &lo, &hi) != 2) continue;
-            if (hi - lo > best_hi - best_lo) best_lo = lo, best_hi = hi;
+            // the kernel splits one map at EOF into two lines: join contiguous lines of the file
+            if (lo == run_hi) run_hi = hi;
+            else run_lo = lo, run_hi = hi;
+            if (run_hi - run_lo > best_hi - best_lo) best_lo = run_lo, best_hi = run_hi;
         }
         std::fclose(f);
         if (best_hi == best_lo) return nullptr;
