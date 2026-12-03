@@ -1674,7 +1674,7 @@ TEST_CASE("to_warm policy: rank by the first cold tip, cap per sender, cap decla
     TxPool::WarmPolicy cap;
     cap.sender_cap = 1;
     auto got = pool.to_warm(100, 10, 0, cap);
-    CHECK(picked(got) == Picks{{x.addr, 0}, {y.addr, 0}, {z.addr, 0}});  // x's second is beyond the cap
+    CHECK(picked(got) == Picks{{y.addr, 0}, {z.addr, 0}, {x.addr, 0}});  // x ranks by what the cap leaves of it (tip 1); its second is out
     pool.mark_warmed(got, 100);
     CHECK(pool.to_warm(100, 10, 0, cap).empty());                          // and it does not come back as cold
     CHECK(picked(pool.to_warm(100, 10, 0)) == Picks{{x.addr, 0}, {x.addr, 1}});  // the default still wants it
