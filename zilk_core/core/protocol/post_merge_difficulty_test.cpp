@@ -31,7 +31,8 @@ class ParentOnly final : public BlockState {
 };
 
 ValidationResult validate_header(const ChainConfig& config, uint64_t timestamp, const intx::uint256& difficulty,
-                                 BlockNum number = 100, std::optional<intx::uint256> parent_difficulty = std::nullopt) {
+                                 BlockNum number = 100, std::optional<intx::uint256> parent_difficulty = std::nullopt,
+                                 BlockNum header_number_delta = 0) {
     BlockHeader parent;
     parent.ommers_hash = kEmptyListHash;
     parent.number = number - 1;
@@ -43,7 +44,7 @@ ValidationResult validate_header(const ChainConfig& config, uint64_t timestamp, 
     BlockHeader header;
     header.parent_hash = parent.hash();
     header.ommers_hash = kEmptyListHash;
-    header.number = number;
+    header.number = number + header_number_delta;
     header.timestamp = timestamp;
     header.gas_limit = parent.gas_limit;
     header.difficulty = difficulty;
@@ -63,6 +64,14 @@ TEST_CASE("a post-merge header with a non-zero difficulty is rejected", "[merge_
     CHECK(validate_header(kMainnetConfig, mainnet_shanghai, 0) == ValidationResult::kOk);
     CHECK(validate_header(kMainnetConfig, mainnet_shanghai, 1) == ValidationResult::kPoWBlockAfterMerge);
     CHECK(validate_header(test::kShanghaiConfig, 1000, 1) == ValidationResult::kPoWBlockAfterMerge);
+}
+
+TEST_CASE("a header whose number does not follow its parent is rejected", "[merge_rule_set]") {
+    const uint64_t ts{*kMainnetConfig.shanghai_time + 1000};
+    CHECK(validate_header(kMainnetConfig, ts, 0, 100, std::nullopt, 0) == ValidationResult::kOk);
+    CHECK(validate_header(kMainnetConfig, ts, 0, 100, std::nullopt, 1) == ValidationResult::kUnknownParent);
+    CHECK(validate_header(kMainnetConfig, ts, 0, 100, std::nullopt, static_cast<BlockNum>(-1)) ==
+          ValidationResult::kUnknownParent);
 }
 
 TEST_CASE("a config with no pre-merge rules is merged at genesis without a terminal total difficulty",

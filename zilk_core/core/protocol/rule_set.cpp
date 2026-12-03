@@ -134,6 +134,10 @@ ValidationResult RuleSet::validate_block_header(const BlockHeader& header, const
         return ValidationResult::kUnknownParent;
     }
 
+    if (header.number != parent->number + 1) {
+        return ValidationResult::kUnknownParent;
+    }
+
     if (header.timestamp <= parent->timestamp) {
         return ValidationResult::kInvalidTimestamp;
     }
