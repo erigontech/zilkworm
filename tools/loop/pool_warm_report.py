@@ -246,6 +246,10 @@ def fmt_pct(num, den):
     return f"{100.0 * num / den:5.1f}%" if den else "   - "
 
 
+def fmt_num(v, spec):
+    return format(v, spec) if v is not None else "-"
+
+
 def text_report(agg, meta):
     out = []
     add = out.append
@@ -297,8 +301,7 @@ def text_report(agg, meta):
         add(f"declared gas selected vs next block's gas used "
             f"({agg['gas_pairs']} pairs with a VALID line):")
         add(f"  sum selected {agg['sum_dump_gas']:>12}  sum block gas {agg['sum_block_gas']:>12}  ratio {ratio}")
-        add(f"  per-pair ratio mean {mean_ratio if mean_ratio is not None else '-':>5}  "
-            f"median {med_ratio if med_ratio is not None else '-':>5}")
+        add(f"  per-pair ratio mean {fmt_num(mean_ratio, '.2f')}  median {fmt_num(med_ratio, '.2f')}")
     else:
         add("declared gas vs block gas: no pair had the next block's VALID line in the window")
     add("")
