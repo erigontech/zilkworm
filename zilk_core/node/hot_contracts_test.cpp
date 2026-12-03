@@ -150,6 +150,17 @@ TEST_CASE("hotwarm scorer ranks rows x traffic, decays, and cuts by top-frac, bu
         REQUIRE(again.size() == 1);
         CHECK(again[0].addr == a);
     }
+
+    SECTION("busy: pick returns nothing, and counts no rows") {
+        HotContracts s{*db, cfg(1.0, 1ull << 40), clock};
+        s.note_tx(a);
+        std::atomic<bool> busy{false};
+        REQUIRE(s.pick(&busy).size() == 1);
+        busy = true;
+        CHECK(s.pick(&busy).empty());
+        CHECK(s.pick().size() == 1);  // no busy flag: the same map still picks
+        CHECK(s.traffic_of(a) > 0.0);  // nothing was pruned by the refused pick
+    }
 }
 
 TEST_CASE("hotwarm warmer walks the picked contract only, and stops at a batch edge on busy",
@@ -191,7 +202,7 @@ TEST_CASE("hotwarm warmer walks the picked contract only, and stops at a batch e
         w.on_progress_for_test = {};
         CHECK(w.warm_one() == kRows);  // only a's rows: 5000, not a's + b's 5700
         s = w.stats();
-        CHECK(s.rows == 4096 + kRows);
+        CHECK(s.rows == kRows);  // the resume walks only what is left: 4096 + 904
         CHECK(s.done == 1);
         CHECK(s.warming == "-");
     }
@@ -203,6 +214,67 @@ TEST_CASE("hotwarm warmer walks the picked contract only, and stops at a batch e
         CHECK(s.done == 1);
         CHECK(w.json().find("\"hotwarm\":{\"picked\":2,\"warming\":\"-\"") != std::string::npos);
     }
+}
+
+TEST_CASE("hotwarm resumes a stopped walk: 10000 rows over 3 segments, each row once",
+          "[node][hotwarm]") {
+    TempDb tmp{"resume"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0);
+    constexpr int kRows = 10000;
+    fill_rows(*db, a, kRows);
+
+    double t = 1000.0;
+    // rewarm_s 0: mark_warmed must not hide the contract from the next pick
+    auto scorer = std::make_shared<HotContracts>(
+        *db, cfg(1.0, 1ull << 40, 0), HotContracts::Clock{[&t] { return t; }});
+    scorer->note_tx(a);
+    std::atomic<bool> busy{false};
+    HotWarm w{*db, scorer, &busy, -1, /*start_thread=*/false};
+
+    // Two stops at batch edges: 4096, then 4096 more; the third walk finishes it.
+    int stops = 0;
+    w.on_progress_for_test = [&](uint64_t rows) {
+        if (rows >= 4096 && stops < 2) {
+            ++stops;
+            busy = true;
+        }
+    };
+    CHECK(w.warm_one() == 0);
+    CHECK(w.stats().rows == 4096);
+    CHECK(scorer->walk_of(a).have);
+    busy = false;
+    CHECK(w.warm_one() == 0);
+    CHECK(w.stats().rows == 8192);
+    busy = false;
+    w.on_progress_for_test = {};
+    CHECK(w.warm_one() == kRows);  // 4096 + 4096 + 1808, no row of them twice
+    auto s = w.stats();
+    CHECK(s.rows == kRows);
+    CHECK(s.done == 1);
+    CHECK(!scorer->walk_of(a).have);  // mark_warmed cleared the resume point
+
+    CHECK(scorer->pick().size() == 1);  // mark_warmed done: the next pick starts
+    CHECK(w.warm_one() == kRows);
+    s = w.stats();
+    CHECK(s.rows == 2 * kRows);  // a fresh walk from the first row, not a resume at the last
+    CHECK(s.done == 2);
+}
+
+TEST_CASE("hotwarm scorer never keeps more than kMaxEntries contracts", "[node][hotwarm]") {
+    TempDb tmp{"cap"};
+    auto db = tmp.open();
+    double t = 1000.0;
+    HotContracts s{*db, cfg(1.0, 1ull << 40), HotContracts::Clock{[&t] { return t; }}};
+    const auto addr_of = [](uint64_t i) {
+        evmc::address a{};
+        for (int b = 0; b < 8; ++b) a.bytes[12 + b] = static_cast<uint8_t>(i >> (8 * b));
+        return a;
+    };
+    for (uint64_t i = 0; i < HotContracts::kMaxEntries + 5; ++i) s.note_tx(addr_of(i));
+    // The insert that hit the cap dropped the coldest half; five more came after it.
+    CHECK(s.size_for_test() == HotContracts::kMaxEntries / 2 + 5);
+    CHECK(s.size_for_test() <= HotContracts::kMaxEntries);
 }
 
 TEST_CASE("hotwarm builds no scorer and no thread unless the flag is on", "[node][hotwarm]") {

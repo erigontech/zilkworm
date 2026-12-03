@@ -93,6 +93,12 @@ class HotContracts {
     //! Test only: decayed traffic of `addr` at the clock's now (0: never seen).
     double traffic_of(const evmc::address& addr);
 
+    //! Test only: how many contracts are remembered (kMaxEntries caps it).
+    size_t size_for_test() const {
+        std::lock_guard lk{mu_};
+        return by_.size();
+    }
+
     //! "0x" + 40 lowercase hex digits.
     static std::string hex(const evmc::address& addr);
 
@@ -119,7 +125,7 @@ class HotWarm {
     struct Stats {
         uint64_t picked{0};   //!< contracts the last pick returned
         uint64_t done{0};     //!< walks that finished (and were marked warmed)
-        uint64_t rows{0};     //!< rows read, a walk a payload stopped included
+        uint64_t rows{0};     //!< rows read over every segment of every walk, each row once
         std::string warming;  //!< the contract being walked, "-" between walks
     };
 
@@ -142,8 +148,10 @@ class HotWarm {
     std::string json() const;
 
     //! One pick and one walk on the caller's thread: the loop runs it, a test
-    //! drives it. Returns the rows of a walk that finished and was marked
-    //! warmed; 0 when nothing was picked, a payload held it off, or it failed.
+    //! drives it. Returns every row of a walk it finished and marked warmed --
+    //! all its segments, if the walk had been stopped and resumed; 0 when
+    //! nothing was picked, a payload held it off (the resume point stands), or
+    //! it failed.
     uint64_t warm_one();
 
     //! Test only: at each batch edge with the rows walked so far -- the edge is
