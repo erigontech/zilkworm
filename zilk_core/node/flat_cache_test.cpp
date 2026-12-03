@@ -1308,6 +1308,7 @@ TEST_CASE("FlatCache keeps no row from before a commit that a reader brought in 
                         bad += got.has_value() != want.has_value() || (want && !(*got == *want));
                         hits += tally.reads == reads;
                     } else {
+                        if (keep && t % 2 == 0 && !applied.load()) continue;  // the slots are left to the late readers
                         const auto& s = u.slots[trng() % u.slots.size()];
                         const size_t reads = tally.reads;
                         const auto got = read_slot(r, before, a, s, tally);
