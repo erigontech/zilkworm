@@ -44,16 +44,19 @@ inline uint64_t tip_of(const TxPool::Entry& e, const intx::uint256& base_fee) {
 inline std::string selected_json(uint64_t head, const Sel& sel, const intx::uint256& base_fee) {
     uint64_t gas = 0;
     std::vector<evmc::address> senders;
+    senders.reserve(sel.size());
     std::string e;
     for (size_t i = 0; i < sel.size(); ++i) {
         const auto& x = *sel[i];
         gas += x.tx.gas_limit;
-        if (std::find(senders.begin(), senders.end(), x.sender) == senders.end()) senders.push_back(x.sender);
+        senders.push_back(x.sender);
         if (i >= kMaxEntries) continue;
         if (i != 0) e += ',';
         e += "[\"" + hex6(x.sender) + "\"," + std::to_string(x.nonce) + "," + std::to_string(tip_of(x, base_fee)) + "," +
              std::to_string(x.tx.gas_limit) + "," + std::to_string(head >= x.added_at ? head - x.added_at : 0) + "]";
     }
+    std::sort(senders.begin(), senders.end());
+    senders.erase(std::unique(senders.begin(), senders.end()), senders.end());
     return "{\"pool_warm_dump\":{\"head\":" + std::to_string(head) + ",\"n\":" + std::to_string(sel.size()) +
            ",\"senders\":" + std::to_string(senders.size()) + ",\"gas\":" + std::to_string(gas) + ",\"e\":[" + e + "]}}";
 }

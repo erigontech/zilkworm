@@ -362,8 +362,8 @@ class BlockPipeline {
         //! --pool-warm-gas-mult x: stop a head's pre-execution once the transactions it selected declare x times the
         //! head's gas limit (0 = no cap; also off until the first block has given the gas limit).
         double pool_warm_gas_mult{0};
-        //! --mem-pressure-adapt on: read the cgroup after every reply (not only with --log-detail) and, while it
-        //! is under pressure (mem_pressure.hpp), shrink the hot warmer and hold the pool budget at its base.
+        //! --mem-pressure-adapt on: read the cgroup once per block (not only with --log-detail) and, while it
+        //! is under pressure (mem_pressure.hpp), shrink the hot warmer.
         bool mem_pressure_adapt{false};
         //! --pool-warm-dump n: at a head whose prewarm budget ran out, print what the rounds selected
         //! (pool_warm_dump.hpp), at most once per n heads, and at the next head which of it left the pool. 0 off.
@@ -496,6 +496,8 @@ class BlockPipeline {
     //! The VALID line's "hotwarm" object with its leading comma (hot_contracts.hpp);
     //! empty with --hot-warm off, which builds no scorer and no thread.
     std::string hotwarm_json() const;
+    //! The engine API calls this once the pool has dropped a VALID block's transactions (--pool-warm-dump reads it).
+    void note_pool_settled(uint64_t head) noexcept { pool_settled_.store(head, std::memory_order_release); }
     //! The VALID line's "pressure" object with its leading comma; empty with --mem-pressure-adapt off.
     std::string pressure_json() const;
     const MemPressure& mem_pressure() const noexcept { return pressure_; }
@@ -784,6 +786,7 @@ class BlockPipeline {
     //! pool's estimate of what the next block can include.
     std::atomic<uint64_t> head_base_fee_lo_{0};
     std::atomic<uint64_t> head_gas_limit_{0};
+    std::atomic<uint64_t> pool_settled_{0};  //!< the newest head whose included transactions the pool has dropped
     //! Written by the engine thread and by unwind / apply_diff (refresh_head),
     //! one at a time under the engine's mutex; read by those, by the pool
     //! thread and by the status thread. head_mu_ makes a copy whole.

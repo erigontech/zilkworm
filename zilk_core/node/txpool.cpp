@@ -599,9 +599,12 @@ std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head,
         }
         uint64_t chain_gas = 0;
         if (pol.gas_cap != 0) {
-            for (size_t i = 0; i <= last; ++i) chain_gas += chain[i]->tx.gas_limit;
+            for (size_t i = 0; i <= last; ++i) {
+                if (chain[i]->warmed_at != head) chain_gas += chain[i]->tx.gas_limit;  // warmed ones are not run again
+            }
             if (gas + chain_gas > pol.gas_cap) {  // the head's gas allowance: a smaller chain may still fit
                 ++warm_skip_fit_;
+                if (pol.gas_skipped != nullptr) *pol.gas_skipped = true;
                 continue;
             }
         }

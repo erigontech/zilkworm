@@ -1690,4 +1690,19 @@ TEST_CASE("to_warm policy: rank by the first cold tip, cap per sender, cap decla
     CHECK(picked(fresh.to_warm(100, 10, 0, gas)) == Picks{{x.addr, 0}, {x.addr, 1}});
     gas.gas_cap = 21000;  // x's chain does not fit; a smaller one may
     CHECK(picked(fresh.to_warm(100, 10, 0, gas)) == Picks{{y.addr, 0}});
+    // a chain left out for gas is reported, and a warmed prefix does not count against the cap
+    bool skipped = false;
+    gas.gas_skipped = &skipped;
+    gas.gas_cap = 21000 - 1;
+    CHECK(fresh.to_warm(100, 10, 0, gas).empty());
+    CHECK(skipped);
+    TxPool pre{*env.db, TxPool::Config{.chain_id = 1}};
+    REQUIRE(pre.add({sub(x, Spec{.nonce = 0, .max_fee = 100, .prio = 1}, 99), sub(x, Spec{.nonce = 1, .max_fee = 100, .prio = 50}, 99)}) == 2);
+    auto first_only = pre.to_warm(100, 1, 0);
+    REQUIRE(first_only.size() == 1);
+    pre.mark_warmed(first_only, 100);  // x's nonce 0 is warmed; nonce 1 is cold
+    skipped = false;
+    gas.gas_cap = 21000;               // only the cold second transaction counts
+    CHECK(picked(pre.to_warm(100, 10, 0, gas)) == Picks{{x.addr, 0}, {x.addr, 1}});
+    CHECK_FALSE(skipped);
 }
