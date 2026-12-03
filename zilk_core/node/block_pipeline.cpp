@@ -892,6 +892,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     }
 #endif
     const BusyGuard busy_guard{*this};  // nests inside the arrival's guard
+    executing_.store(true);
+    struct Executing {
+        std::atomic<bool>& f;
+        ~Executing() { f.store(false); }
+    } executing_guard{executing_};
     if (cfg_.chain == nullptr) {
         out.status = Outcome::Status::kInternalError;
         out.internal = Error::kBadPayload;

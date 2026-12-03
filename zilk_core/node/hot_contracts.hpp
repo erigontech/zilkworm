@@ -37,6 +37,7 @@ struct HotContract {
     double rows_s{-1e18};    //!< when rows was counted (row counts go stale)
     double warmed_s{-1e18};  //!< last walk that finished, -1e18 = never
     WarmPos pos{};           //!< an unfinished walk's resume point (have = false: none)
+    double pos_s{-1e18};     //!< when that walk began: a resume point older than rewarm_s restarts
 };
 
 //! One contract to walk: its storage rows and the traffic that picked it.

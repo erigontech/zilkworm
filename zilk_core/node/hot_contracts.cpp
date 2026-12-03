@@ -173,12 +173,17 @@ void HotContracts::mark_warmed(const evmc::address& addr, uint64_t rows) {
 WarmPos HotContracts::walk_of(const evmc::address& addr) {
     std::lock_guard lk{mu_};
     const auto it = by_.find(addr);
-    return it == by_.end() ? WarmPos{} : it->second.pos;
+    if (it == by_.end()) return WarmPos{};
+    if (it->second.pos.have && clock_() - it->second.pos_s > static_cast<double>(cfg_.rewarm_s))
+        it->second.pos = WarmPos{};  // its early rows may have left the cache: walk it again
+    return it->second.pos;
 }
 
 void HotContracts::walk_stop(const evmc::address& addr, const WarmPos& pos) {
     std::lock_guard lk{mu_};
-    by_[addr].pos = pos;
+    auto& c = by_[addr];
+    if (!c.pos.have) c.pos_s = clock_();  // the walk's first stop dates it
+    c.pos = pos;
 }
 
 double HotContracts::traffic_of(const evmc::address& addr) {

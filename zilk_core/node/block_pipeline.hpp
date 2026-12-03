@@ -478,12 +478,13 @@ class BlockPipeline {
     //! A payload in flight: entered at its arrival (engine_api, before the decode)
     //! and in execute(), left when it is answered. The warmer and pick() poll busy_.
     void busy_enter() noexcept {
-        if (busy_depth_.fetch_add(1, std::memory_order_relaxed) == 0)
-            busy_.store(true, std::memory_order_relaxed);
+        if (busy_depth_.fetch_add(1) == 0) busy_.store(true);
     }
     void busy_leave() noexcept {
-        if (busy_depth_.fetch_sub(1, std::memory_order_relaxed) == 1)
-            busy_.store(false, std::memory_order_relaxed);
+        if (busy_depth_.fetch_sub(1) == 1) {
+            busy_.store(false);
+            if (busy_depth_.load() > 0) busy_.store(true);  // an enter raced this leave
+        }
     }
     //! One payload in flight: from where it is declared to the reply or the return.
     struct BusyGuard {
@@ -886,6 +887,7 @@ class BlockPipeline {
     std::atomic<bool> stop_{false};
     //! A payload in flight, and the enters not yet left (guards nest).
     std::atomic<bool> busy_{false};
+    std::atomic<bool> executing_{false};  // inside execute() only: the pool prewarm's stop signal
     std::atomic<int> busy_depth_{0};
     //! Written by the pool thread, read by the status thread.
     struct {

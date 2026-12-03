@@ -261,6 +261,23 @@ TEST_CASE("hotwarm resumes a stopped walk: 10000 rows over 3 segments, each row 
     CHECK(s.done == 2);
 }
 
+TEST_CASE("hotwarm drops a resume point older than rewarm_s", "[node][hotwarm]") {
+    TempDb tmp{"stalepos"};
+    auto db = tmp.open();
+    double t = 1000.0;
+    HotContracts s{*db, cfg(1.0, 1ull << 40, 600), HotContracts::Clock{[&t] { return t; }}};
+    const evmc::address a = addr_at(0);
+    WarmPos pos;
+    pos.have = true;
+    pos.rows = 4096;
+    s.walk_stop(a, pos);
+    t += 599.0;
+    CHECK(s.walk_of(a).have);  // fresh: resumes
+    s.walk_stop(a, pos);       // a later stop keeps the first stop's date
+    t += 2.0;
+    CHECK_FALSE(s.walk_of(a).have);  // stale: the walk starts over
+}
+
 TEST_CASE("hotwarm scorer never keeps more than kMaxEntries contracts", "[node][hotwarm]") {
     TempDb tmp{"cap"};
     auto db = tmp.open();
