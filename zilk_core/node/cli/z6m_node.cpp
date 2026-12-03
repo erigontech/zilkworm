@@ -480,6 +480,13 @@ void usage() {
         "                         default). The account trie is exempt. Measured\n"
         "                         2026-11-27: +3.4 ms per payload median at 20 with\n"
         "                         s3fifo and write-through; 0 stays the default\n"
+        "  --pool-fill-keep <on|off>\n"
+        "                         a txpool pre-execution round's flat-cache fills\n"
+        "                         are kept when a commit moved the cache's epoch\n"
+        "                         mid-round, for the keys that commit did not write\n"
+        "                         (it was dropped whole); needs --flat-cache-mb.\n"
+        "                         off (the default); poolfill on the VALID line\n"
+        "                         (--log-detail) counts the fills either way\n"
         "  --cache-write-through <on|off>\n"
         "                         put the block's written rows and nodes into the\n"
         "                         caches at VALID, when the block is answered,\n"
@@ -882,6 +889,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool flat_cache_mb_given = false;
     bool cache_write_through = false;        // --cache-write-through: rows and nodes in at VALID, not at the commit
     bool cache_targeted_unwind = false;      // --cache-targeted-unwind: an unwind restores the keys it names
+    bool pool_fill_keep = false;             // --pool-fill-keep: a pool round's flat-cache fills survive commits that did not write them
     std::string cache_policy = "clock";      // --cache-policy clock|s3fifo
     size_t cache_owner_cap_pct = 0;          // --cache-owner-cap <pct>; 0 = no cap (today)
     size_t state_cache_gb = 0;               // --state-cache-gb <n> (>= 1); unset = the per-cache flags stand
@@ -1069,6 +1077,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (v == "on") cache_write_through = true;
             else if (v == "off") cache_write_through = false;
             else { std::fprintf(stderr, "--cache-write-through: on or off\n"); return 2; }
+        }
+        else if (a == "--pool-fill-keep") {
+            const std::string v = next("--pool-fill-keep");
+            if (v == "on") pool_fill_keep = true;
+            else if (v == "off") pool_fill_keep = false;
+            else { std::fprintf(stderr, "--pool-fill-keep: on or off\n"); return 2; }
         }
         else if (a == "--cache-targeted-unwind") {
             const std::string v = next("--cache-targeted-unwind");
@@ -1754,6 +1768,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.record_bal = record_bal;
     pc.flat_cache_bytes = flat_cache_mb << 20;
     pc.cache_write_through = cache_write_through;
+    pc.pool_fill_keep = pool_fill_keep;
     pc.cache_targeted_unwind = cache_targeted_unwind;
     pc.cache_policy = cache_policy == "s3fifo" ? zilkworm::host::CachePolicy::kS3Fifo
                                           : zilkworm::host::CachePolicy::kClock;

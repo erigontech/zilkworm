@@ -691,7 +691,23 @@ std::string poolsplit_json(const BlockPipeline::Outcome& out) {
     return ",\"poolsplit\":{\"pool_n\":" + std::to_string(p.pool_n) + ",\"pool_ran\":" + std::to_string(p.pool_ran) +
            ",\"pool_mf\":" + std::to_string(p.pool_mf) + ",\"pool_cold_us\":" + std::to_string(p.pool_cold_us) +
            ",\"np_n\":" + std::to_string(p.np_n) + ",\"np_ran\":" + std::to_string(p.np_ran) +
-           ",\"np_mf\":" + std::to_string(p.np_mf) + ",\"np_cold_us\":" + std::to_string(p.np_cold_us) + "}";
+           ",\"np_mf\":" + std::to_string(p.np_mf) + ",\"np_cold_us\":" + std::to_string(p.np_cold_us) +
+           ",\"pool_db_n\":" + std::to_string(p.pool_db_n) + ",\"np_db_n\":" + std::to_string(p.np_db_n) + "}";
+}
+
+std::string poolfill_json(const BlockPipeline::Outcome& out) {
+    // --log-detail: the pool rounds' flat-cache fills since the previous VALID line, per table; docs/host-exec/valid-line.md.
+    if (!out.poolfill.valid) return {};
+    std::string s = ",\"poolfill\":{";
+    const char* names[3] = {"acc", "slot", "code"};
+    for (size_t i = 0; i < 3; ++i) {
+        const auto& k = out.poolfill.k[i];
+        s += std::string{i ? "," : ""} + "\"" + names[i] + "\":{\"land\":" + std::to_string(k.land) +
+             ",\"drop\":" + std::to_string(k.drop) + ",\"kept\":" + std::to_string(k.kept) +
+             ",\"rej\":" + std::to_string(k.rej) + ",\"held\":" + std::to_string(k.held) +
+             ",\"hit\":" + std::to_string(k.hit) + "}";
+    }
+    return s + "}";
 }
 
 std::string refault_json(const BlockPipeline::Outcome& out) {
@@ -2473,6 +2489,7 @@ std::string EngineApi::handle(std::string_view body) {
                                 (detail ? race_tx_json(out) : std::string{}) +
                                 (detail ? coldmiss_json(out) : std::string{}) +
                                 (detail ? poolsplit_json(out) : std::string{}) +
+                                (detail ? poolfill_json(out) : std::string{}) +
                                 (detail && out.refault.valid ? refault_json(out) : std::string{}) +
                                 (detail && out.mem.valid ? mem_json(out) : std::string{}) +
                                 // the hotter-contract warmer's tally, "" with --hot-warm off

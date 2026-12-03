@@ -16,6 +16,7 @@
 #include <cstring>
 #include <deque>
 #include <memory>
+#include <new>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -88,6 +89,7 @@ struct AccountEntry {
     uint8_t freq{0};
     uint8_t q{0};
     bool dead{false};
+    bool pool{false};  //!< filled by a pool round (counted when a block reads it); cleared when a commit rewrites it
 };
 struct SlotEntry {
     evmc::bytes32 value{};
@@ -96,6 +98,7 @@ struct SlotEntry {
     uint8_t freq{0};
     uint8_t q{0};
     bool dead{false};
+    bool pool{false};  //!< filled by a pool round (counted when a block reads it); cleared when a commit rewrites it
 };
 struct CodeEntry {
     std::shared_ptr<const Bytes> bytes;  //!< shared with whoever was handed it: eviction cannot free it under them
@@ -103,6 +106,7 @@ struct CodeEntry {
     uint8_t freq{0};
     uint8_t q{0};
     bool dead{false};
+    bool pool{false};  //!< filled by a pool round (counted when a block reads it); cleared when a commit rewrites it
 };
 
 //! The owner a slot row belongs to: the first eight bytes of its address. The
@@ -146,6 +150,8 @@ class ClockMap {
         //! counters every thread bumps would be one contended line each.
         std::unordered_map<uint64_t, size_t> owner_bytes;
         uint64_t hits{0}, misses{0}, fills{0}, overwrites{0}, evictions{0}, owner_evictions{0};
+        uint64_t pool_hits{0};      //!< block-reader hits on an entry a pool round filled
+        uint64_t fill_out[2][5]{};  //!< [source][FillOut], under `mu`
     };
 
     explicit ClockMap(size_t budget, Observer obs = {}, CachePolicy policy = CachePolicy::kClock,
@@ -614,6 +620,11 @@ class FlatCache {
 
     enum class Kind : uint8_t { kAccount, kSlot, kCode };
     enum class Hit : uint8_t { kMiss, kAbsent, kPresent };
+    //! Who a Reader reads for: the block's execution, or the txpool's pre-execution rounds.
+    enum class Src : uint8_t { kBlock, kPool };
+    //! What became of a fill: in; dropped (epoch moved or none); in although the epoch moved (keep on, key not
+    //! written since); refused although the epoch moved (keep on, key written or no record); key already held.
+    enum class FillOut : uint8_t { kLanded, kDropped, kKept, kRejected, kHeld };
 
     struct Stats {
         struct PerKind {
@@ -626,6 +637,12 @@ class FlatCache {
         uint64_t clears{0};  //!< times everything was dropped
         uint64_t targeted{0};         //!< targeted unwinds applied (nothing dropped)
         uint64_t write_throughs{0};   //!< blocks written into the cache at VALID
+        //! Fills by [source][kind][FillOut]; block-reader hits on entries a pool round filled, by kind.
+        uint64_t fill_out[2][3][5]{};
+        uint64_t pool_hits[3]{};
+        uint64_t fill(Src s, Kind k, FillOut o) const noexcept {
+            return fill_out[static_cast<size_t>(s)][static_cast<size_t>(k)][static_cast<size_t>(o)];
+        }
         uint64_t hits() const noexcept { return accounts.hits + slots.hits + codes.hits; }
         uint64_t misses() const noexcept { return accounts.misses + slots.misses + codes.misses; }
     };
@@ -652,7 +669,10 @@ class FlatCache {
     //! A handle for reads that begin NOW. Take it before the read transaction
     //! that will serve the misses is opened (see above); inert when the cache is
     //! off, untagged or being changed.
-    Reader reader() noexcept;
+    Reader reader(Src src = Src::kBlock) noexcept;
+
+    //! --pool-fill-keep: a pool round's fill survives epoch moves of commits that did not write its key. Off: dropped.
+    void set_keep_pool_fills(bool on) noexcept { keep_pool_fills_.store(on); }
 
     //! Brings the cache to the head `ws` committed. Call only after the block's
     //! commit has returned success. If the cache was not tagged with the block's
@@ -665,6 +685,7 @@ class FlatCache {
         // already in, the tag is already at this head. Nothing to replay.
         if (tagged_ && tag_number_ == ws.number && tag_hash_ == ws.block_hash) return;
         const bool follows = tagged_ && tag_number_ + 1 == ws.number && tag_hash_ == ws.header.parent_hash;
+        auto rec = follows ? make_record(ws) : WriteRecord{};
         epoch_.store(0);
         try {
             if (follows) {
@@ -675,6 +696,7 @@ class FlatCache {
             tag_number_ = ws.number;
             tag_hash_ = ws.block_hash;
             tagged_ = true;
+            if (follows) push_record(seq_ + 1, std::move(rec));
             epoch_.store(++seq_);
         } catch (...) {
             // A failure part-way leaves entries of unknown age: drop them all.
@@ -694,6 +716,7 @@ class FlatCache {
         // all, which holds nothing) can take the block's writes.
         const bool follows = tagged_ && tag_number_ + 1 == ws.number && tag_hash_ == ws.header.parent_hash;
         if (tagged_ && !follows) return;  // tagged elsewhere: apply() at the commit will drop it
+        auto rec = make_record(ws);
         epoch_.store(0);
         try {
             if (!tagged_) drop_all_locked();  // an empty cache is what an untagged one is
@@ -701,6 +724,7 @@ class FlatCache {
             tag_number_ = ws.number;
             tag_hash_ = ws.block_hash;
             tagged_ = true;
+            push_record(seq_ + 1, std::move(rec));
             epoch_.store(++seq_);
             write_throughs_.fetch_add(1);
         } catch (...) {
@@ -792,9 +816,13 @@ class FlatCache {
         s.wipes = wipes_.load();
         s.targeted = targeted_.load();
         s.write_throughs = write_throughs_.load();
-        auto fold = [&](const auto& table, Stats::PerKind& k) {
+        auto fold = [&](const auto& table, Stats::PerKind& k, size_t kind) {
             for (auto& sh : table.shards()) {
                 std::lock_guard lk{sh.mu};
+                s.pool_hits[kind] += sh.pool_hits;
+                for (size_t src = 0; src < 2; ++src) {
+                    for (size_t o = 0; o < 5; ++o) s.fill_out[src][kind][o] += sh.fill_out[src][o];
+                }
                 k.hits += sh.hits;
                 k.misses += sh.misses;
                 s.fills += sh.fills;
@@ -803,9 +831,9 @@ class FlatCache {
                 s.owner_evictions += sh.owner_evictions;
             }
         };
-        fold(accounts_, s.accounts);
-        fold(slots_, s.slots);
-        fold(codes_, s.codes);
+        fold(accounts_, s.accounts, 0);
+        fold(slots_, s.slots, 1);
+        fold(codes_, s.codes, 2);
         return s;
     }
     //! The eviction policy, and whether a per-owner cap is on.
@@ -843,37 +871,37 @@ class FlatCache {
       public:
         Reader() = default;
         bool active() const noexcept { return epoch_ != 0; }
-
         //! `out` is set only for kPresent. kMiss: ask mdbx, then fill.
         Hit account(const evmc::address& a, AccountRow& out) const noexcept {
-            return active() ? cache_->lookup_account(epoch_, a, out) : Hit::kMiss;
+            return active() ? cache_->lookup_account(epoch_, src_, a, out) : Hit::kMiss;
         }
         void fill_account(const evmc::address& a, const std::optional<AccountRow>& row) const noexcept {
-            if (active()) cache_->fill_account(epoch_, a, row);
+            if (cache_ != nullptr) cache_->fill_account(epoch_, src_, a, row);
         }
         Hit storage(const evmc::address& a, const evmc::bytes32& slot, evmc::bytes32& out) const noexcept {
-            return active() ? cache_->lookup_slot(epoch_, a, slot, out) : Hit::kMiss;
+            return active() ? cache_->lookup_slot(epoch_, src_, a, slot, out) : Hit::kMiss;
         }
         void fill_storage(const evmc::address& a, const evmc::bytes32& slot,
                           const std::optional<evmc::bytes32>& value) const noexcept {
-            if (active()) cache_->fill_slot(epoch_, a, slot, value);
+            if (cache_ != nullptr) cache_->fill_slot(epoch_, src_, a, slot, value);
         }
         //! The body held for `code_hash`, shared: it stays valid for as long as the
         //! caller keeps it, whatever is evicted meanwhile. Null: ask mdbx, then fill.
         std::shared_ptr<const Bytes> code(const evmc::bytes32& code_hash) const noexcept {
-            return active() ? cache_->lookup_code(epoch_, code_hash) : nullptr;
+            return active() ? cache_->lookup_code(epoch_, src_, code_hash) : nullptr;
         }
         //! Copies `body` in. An empty body is not kept (DirectState reads it as a
         //! database that lost the code).
         void fill_code(const evmc::bytes32& code_hash, ByteView body) const noexcept {
-            if (active() && !body.empty()) cache_->fill_code(epoch_, code_hash, body);
+            if (cache_ != nullptr && !body.empty()) cache_->fill_code(epoch_, src_, code_hash, body);
         }
 
       private:
         friend class FlatCache;
-        Reader(FlatCache* c, uint64_t e) noexcept : cache_{c}, epoch_{e} {}
+        Reader(FlatCache* c, uint64_t e, Src s) noexcept : cache_{c}, epoch_{e}, src_{s} {}
         FlatCache* cache_{nullptr};
         uint64_t epoch_{0};
+        Src src_{Src::kBlock};
     };
 
     //! Walks every held entry with the visitor's three calls -- accounts
@@ -957,6 +985,7 @@ class FlatCache {
     using SlotEntry = flat_cache_detail::SlotEntry;
     using CodeEntry = flat_cache_detail::CodeEntry;
     using SlotKey = flat_cache_detail::SlotKey;
+    using KeyHash = flat_cache_detail::KeyHash;
 
     struct AccountCharge {
         static size_t of(const evmc::address&, const AccountEntry&) noexcept { return kAccountCharge; }
@@ -993,7 +1022,7 @@ class FlatCache {
 
     // ---- reads: the shard lock covers the epoch check and the access ------------
 
-    Hit lookup_account(uint64_t ep, const evmc::address& a, AccountRow& out) noexcept {
+    Hit lookup_account(uint64_t ep, Src src, const evmc::address& a, AccountRow& out) noexcept {
         auto& sh = accounts_.shard_of(a);
         std::lock_guard lk{sh.mu};
         if (epoch_.load() != ep) return Hit::kMiss;  // not asked of this cache: no miss counted
@@ -1005,12 +1034,13 @@ class FlatCache {
         it->second.used = true;
         it->second.freq = cache_freq_bump(it->second.freq);
         ++sh.hits;
+        note_pool_hit_locked(sh, src, it->second);
         if (!it->second.present) return Hit::kAbsent;
         out = it->second.row;
         return Hit::kPresent;
     }
 
-    Hit lookup_slot(uint64_t ep, const evmc::address& a, const evmc::bytes32& slot, evmc::bytes32& out) noexcept {
+    Hit lookup_slot(uint64_t ep, Src src, const evmc::address& a, const evmc::bytes32& slot, evmc::bytes32& out) noexcept {
         const SlotKey key{a, slot};
         auto& sh = slots_.shard_of(key);
         std::lock_guard lk{sh.mu};
@@ -1023,12 +1053,13 @@ class FlatCache {
         it->second.used = true;
         it->second.freq = cache_freq_bump(it->second.freq);
         ++sh.hits;
+        note_pool_hit_locked(sh, src, it->second);
         if (!it->second.present) return Hit::kAbsent;
         out = it->second.value;
         return Hit::kPresent;
     }
 
-    std::shared_ptr<const Bytes> lookup_code(uint64_t ep, const evmc::bytes32& h) noexcept {
+    std::shared_ptr<const Bytes> lookup_code(uint64_t ep, Src src, const evmc::bytes32& h) noexcept {
         auto& sh = codes_.shard_of(h);
         std::lock_guard lk{sh.mu};
         if (epoch_.load() != ep) return nullptr;
@@ -1040,43 +1071,172 @@ class FlatCache {
         it->second.used = true;
         it->second.freq = cache_freq_bump(it->second.freq);
         ++sh.hits;
+        note_pool_hit_locked(sh, src, it->second);
         return it->second.bytes;
     }
 
     // ---- fills: what mdbx answered, taken only if the key is not held ------------
     // None of them throws: a cache that cannot grow is a cache that does not.
 
-    void fill_account(uint64_t ep, const evmc::address& a, const std::optional<AccountRow>& row) noexcept {
+    //! Shard lock held. A block-reader hit clears the pool bit: one count per pool-filled entry that saved a read.
+    template <typename Shard, typename Entry>
+    static void note_pool_hit_locked(Shard& sh, Src src, Entry& e) noexcept {
+        if (src != Src::kBlock || !e.pool) return;
+        e.pool = false;
+        ++sh.pool_hits;
+    }
+
+    //! Shard lock held. Whether the fill may go in: its epoch is current, or (pool source, --pool-fill-keep) every commit since
+    //! the reader's epoch left the key alone. `key`/`addr`: the fill's hashes for the write log (null: a code body, which
+    //! is content-addressed and never stale). `stale` is set when the epoch had moved. Counts the refusals.
+    template <typename Shard>
+    bool admit_locked(Shard& sh, uint64_t ep, Src src, const uint64_t* key, const uint64_t* addr, bool& stale) noexcept {
+        stale = false;
+        const uint64_t cur = epoch_.load();
+        const auto out = [&](FillOut o) { ++sh.fill_out[static_cast<size_t>(src)][static_cast<size_t>(o)]; };
+        if (ep != 0 && cur == ep) return true;
+        if (ep != 0 && cur != 0 && src == Src::kPool && keep_pool_fills_.load(std::memory_order_relaxed)) {
+            if (key == nullptr || unwritten_since(ep, cur, *key, addr)) {
+                stale = true;
+                return true;
+            }
+            out(FillOut::kRejected);
+            return false;
+        }
+        out(FillOut::kDropped);
+        return false;
+    }
+
+    //! Shard lock held. Not inserted: held if a live entry sits there, else too big for the shard (not counted).
+    template <typename Shard, typename Key>
+    static void note_fill_locked(Shard& sh, Src src, const Key& k, bool inserted, bool stale) noexcept {
+        FillOut o = stale ? FillOut::kKept : FillOut::kLanded;
+        if (!inserted) {
+            const auto it = sh.map.find(k);
+            if (it == sh.map.end() || it->second.dead) return;
+            o = FillOut::kHeld;
+        }
+        ++sh.fill_out[static_cast<size_t>(src)][static_cast<size_t>(o)];
+    }
+
+    //! Under a shard lock (log_mu_ is taken last, and its holders take no shard lock). Every move after the reader's epoch
+    //! must have a record; the move into its epoch and the two before are checked too when held (the database may lag the tag),
+    //! and a record dropped from the ring within that window refuses.
+    bool unwritten_since(uint64_t ep, uint64_t cur, uint64_t key, const uint64_t* addr) const noexcept {
+        std::lock_guard lk{log_mu_};
+        if (log_lost_ != 0 && log_lost_ + kLogBack >= ep) return false;  // a record the lag window needs is gone
+        uint64_t need = ep + 1;
+        for (const auto& r : log_) {
+            if (r.seq + kLogBack < ep || r.seq > cur) continue;
+            if (r.seq > ep && r.seq != need++) return false;  // a gap: a move with no record
+            if (std::binary_search(r.keys.begin(), r.keys.end(), key)) return false;
+            if (addr != nullptr && std::binary_search(r.wiped.begin(), r.wiped.end(), *addr)) return false;
+        }
+        return need == cur + 1;
+    }
+
+    void fill_account(uint64_t ep, Src src, const evmc::address& a, const std::optional<AccountRow>& row) noexcept {
         try {
+            const bool hashed = src == Src::kPool && keep_pool_fills_.load(std::memory_order_relaxed);
+            const uint64_t h = hashed ? KeyHash{}(a) : 0;
             auto& sh = accounts_.shard_of(a);
             std::lock_guard lk{sh.mu};
-            if (epoch_.load() != ep) return;
-            accounts_.insert_locked(sh, a, AccountEntry{row ? *row : AccountRow{}, row.has_value(), true});
+            bool stale = false;
+            if (!admit_locked(sh, ep, src, &h, nullptr, stale)) return;
+            AccountEntry e{row ? *row : AccountRow{}, row.has_value(), true};
+            e.pool = src == Src::kPool;
+            note_fill_locked(sh, src, a, accounts_.insert_locked(sh, a, std::move(e)), stale);
         } catch (...) {
         }
     }
 
-    void fill_slot(uint64_t ep, const evmc::address& a, const evmc::bytes32& slot,
+    void fill_slot(uint64_t ep, Src src, const evmc::address& a, const evmc::bytes32& slot,
                    const std::optional<evmc::bytes32>& value) noexcept {
         try {
             const SlotKey key{a, slot};
+            const bool hashed = src == Src::kPool && keep_pool_fills_.load(std::memory_order_relaxed);
+            const uint64_t h = hashed ? KeyHash{}(key) : 0, ah = hashed ? KeyHash{}(a) : 0;
             auto& sh = slots_.shard_of(key);
             std::lock_guard lk{sh.mu};
-            if (epoch_.load() != ep) return;
-            slots_.insert_locked(sh, key, SlotEntry{value ? *value : evmc::bytes32{}, value.has_value(), true});
+            bool stale = false;
+            if (!admit_locked(sh, ep, src, &h, &ah, stale)) return;
+            SlotEntry e{value ? *value : evmc::bytes32{}, value.has_value(), true};
+            e.pool = src == Src::kPool;
+            note_fill_locked(sh, src, key, slots_.insert_locked(sh, key, std::move(e)), stale);
         } catch (...) {
         }
     }
 
-    void fill_code(uint64_t ep, const evmc::bytes32& h, ByteView body) noexcept {
+    void fill_code(uint64_t ep, Src src, const evmc::bytes32& h, ByteView body) noexcept {
         try {
+            auto& sh = codes_.shard_of(h);
+            if (ep == 0) {  // an inert reader: counted, and the body is not copied
+                std::lock_guard lk{sh.mu};
+                bool stale = false;
+                admit_locked(sh, ep, src, nullptr, nullptr, stale);
+                return;
+            }
             // Built before the lock: a copy of up to 24 KiB is not done under it.
             auto bytes = std::make_shared<const Bytes>(body.data(), body.size());
-            auto& sh = codes_.shard_of(h);
             std::lock_guard lk{sh.mu};
-            if (epoch_.load() != ep) return;
-            codes_.insert_locked(sh, h, CodeEntry{std::move(bytes), true});
+            bool stale = false;
+            if (!admit_locked(sh, ep, src, nullptr, nullptr, stale)) return;
+            CodeEntry e{std::move(bytes), true};
+            e.pool = src == Src::kPool;
+            note_fill_locked(sh, src, h, codes_.insert_locked(sh, h, std::move(e)), stale);
         } catch (...) {
+        }
+    }
+
+    // ---- the write log: what each epoch move wrote, for --pool-fill-keep ----------
+
+    //! Hashes of the keys one block wrote, sorted: accounts and slots together (a collision only refuses a fill), and the
+    //! accounts it deleted (their slots are gone).
+    struct WriteRecord {
+        uint64_t seq{0};
+        bool ok{true};  //!< false: not built (no memory); pushed as a lost record
+        std::vector<uint64_t> keys, wiped;
+    };
+    static constexpr size_t kLogDepth = 8;  //!< epoch moves remembered
+    static constexpr uint64_t kLogBack = 2;  //!< moves before a reader's epoch also checked: the database may lag the tag
+
+    //! Built before the epoch goes to 0, so the stall does not pay for it. Empty with the flag off.
+    WriteRecord make_record(const BlockWriteSet& ws) const noexcept {
+        WriteRecord r;
+        if (!keep_pool_fills_.load(std::memory_order_relaxed)) return r;
+        try {
+            r.keys.reserve(ws.accounts.size() + ws.storage.size());
+            for (const auto& [addr, row] : ws.accounts) {
+                r.keys.push_back(KeyHash{}(addr));
+                if (!row) r.wiped.push_back(KeyHash{}(addr));
+            }
+            for (const auto& [addr, slot, value] : ws.storage) {
+                (void)value;
+                r.keys.push_back(KeyHash{}(SlotKey{addr, slot}));
+            }
+            std::sort(r.keys.begin(), r.keys.end());
+            std::sort(r.wiped.begin(), r.wiped.end());
+        } catch (...) {
+            r = WriteRecord{};
+            r.ok = false;
+        }
+        return r;
+    }
+
+    //! tag_mu_ held, just before the epoch `seq` is published: the record is there as soon as a reader can see the epoch.
+    void push_record(uint64_t seq, WriteRecord&& r) noexcept {
+        if (!keep_pool_fills_.load(std::memory_order_relaxed)) return;
+        std::lock_guard lk{log_mu_};
+        try {
+            if (!r.ok) throw std::bad_alloc{};
+            r.seq = seq;
+            log_.push_back(std::move(r));
+            while (log_.size() > kLogDepth) {
+                log_lost_ = log_.front().seq;
+                log_.pop_front();
+            }
+        } catch (...) {
+            log_lost_ = seq;  // no record: later fills see a gap (or the lost mark) and are refused
         }
     }
 
@@ -1101,6 +1261,7 @@ class FlatCache {
                     it->second.row = row ? *row : AccountRow{};
                     it->second.present = row.has_value();
                     it->second.used = true;
+                    it->second.pool = false;
                     ++sh.overwrites;
                 } else {
                     accounts_.insert_locked(sh, addr, AccountEntry{row ? *row : AccountRow{}, row.has_value(), true});
@@ -1129,6 +1290,7 @@ class FlatCache {
                 it->second.present = now;
                 it->second.value = value;
                 it->second.used = true;
+                it->second.pool = false;
                 ++sh.overwrites;
             } else {
                 slots_.insert_locked(sh, key, SlotEntry{value, now, true});
@@ -1183,6 +1345,7 @@ class FlatCache {
                 it->second.row = pre ? *pre : AccountRow{};
                 it->second.present = pre.has_value();
                 it->second.used = true;
+                it->second.pool = false;
                 ++sh.overwrites;
             }
         }
@@ -1202,6 +1365,7 @@ class FlatCache {
             it->second.present = now;
             it->second.value = value;
             it->second.used = true;
+            it->second.pool = false;
             ++sh.overwrites;
         }
         // The sweep: named accounts with present rows held. Empty -- the
@@ -1245,6 +1409,7 @@ class FlatCache {
                     it->second.row = row ? *row : AccountRow{};
                     it->second.present = row.has_value();
                     it->second.used = true;
+                    it->second.pool = false;
                     ++sh.overwrites;
                 }
             }
@@ -1270,6 +1435,7 @@ class FlatCache {
                 it->second.present = now;
                 it->second.value = value;
                 it->second.used = true;
+                it->second.pool = false;
                 ++sh.overwrites;
             }
         }
@@ -1299,6 +1465,7 @@ class FlatCache {
                     slot_registry_.sub(owner);
                     entry.present = false;
                     entry.value = evmc::bytes32{};
+                    entry.pool = false;
                     ++sh.overwrites;
                 }
             }
@@ -1358,10 +1525,14 @@ class FlatCache {
     uint64_t tag_number_{0};
     evmc::bytes32 tag_hash_{};
     std::atomic<uint64_t> wipes_{0}, clears_{0}, targeted_{0}, write_throughs_{0};
+    std::atomic<bool> keep_pool_fills_{false};
+    mutable std::mutex log_mu_;  //!< taken under a shard lock, never the other way
+    std::deque<WriteRecord> log_;
+    uint64_t log_lost_{0};  //!< newest seq whose record is gone (ring overflow or not built), 0: none
 };
 
-inline FlatCache::Reader FlatCache::reader() noexcept {
-    return enabled() ? Reader{this, epoch_.load()} : Reader{};
+inline FlatCache::Reader FlatCache::reader(Src src) noexcept {
+    return enabled() ? Reader{this, epoch_.load(), src} : Reader{};
 }
 
 }  // namespace zilkworm::host

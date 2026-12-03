@@ -267,6 +267,8 @@ class BlockPipeline {
         //! as it always did on a failed commit. Off by default: apply() at the
         //! commit is today's behaviour.
         bool cache_write_through{false};
+        //! --pool-fill-keep: a pool round's flat-cache fills survive commits that did not write their key. Off: dropped.
+        bool pool_fill_keep{false};
         //! H1: an unwind or a reorg leaves the cross-block caches alone except
         //! for the keys the rolled-back blocks' undo records name, which are
         //! brought back to what the database is restored to. Off by default:
@@ -792,6 +794,7 @@ class BlockPipeline {
     //! commit lands, tagged by refresh_head, read and filled by every reader of
     //! flat state that execute() and the pool's rounds start.
     FlatCache flat_cache_;
+    FlatCache::Stats poolfill_prev_;  //!< the stats at the previous VALID line (poolfill's interval)
 
     //! Background commit state. commit_ holds the thread for the block whose
     //! write set is being committed; commit_err_ its failure, if any. The phases
