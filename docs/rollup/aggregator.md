@@ -89,7 +89,7 @@ The EIP-2935 history contract keeps the last 8191 block hashes in a ring buffer.
 | New leaf build | New leaf VK, new recurser VK, new `GnosisRangeVerifier` deployment |
 | Empty list | An empty or absent `programs` makes the recurser accept leaves from any program (`ziskbuild/src/aggregation.rs@v1.3.2-alpha:11-15`; scaffold gate `{% if n_programs > 0 %}` in `recurser/templates/aggregator.circom.tera@v1.3.2-alpha:8,21,85`) |
 | Required list | Exactly one entry, the leaf program whose VK is the contract's `leafProgramVK` |
-| Current state | The entry is `gnosis_chiado_leaf_PLACEHOLDER` until L2 delivers the guest package name; setup fails until it is replaced |
+| Current state | The entry is `gnosis_chiado_leaf_PLACEHOLDER` until the rollup leaf guest exists (the ZisK guest refuses `Z6M_ROLLUP` builds until its output layout is defined); setup fails until it is replaced |
 
 ## An empty allow-list lets any guest be folded
 

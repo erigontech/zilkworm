@@ -45,7 +45,7 @@ Circom 2.2.3, `--O2`, goldilocks.
 
 | Key | Value |
 |---|---|
-| `programs` | `["gnosis_chiado_leaf_PLACEHOLDER"]`. The real Cargo package name comes from L2 (M3); setup fails until it is replaced |
+| `programs` | `["gnosis_chiado_leaf_PLACEHOLDER"]`. The real Cargo package name comes with the rollup leaf guest (M3); setup fails until it is replaced |
 | `aggregate-publics` | `../aggregate_publics.circom`, relative to the TOML |
 | `n-publics-agg` | 64 |
 | `free-inputs` | 0 |
@@ -70,7 +70,7 @@ Run `rollup/circuits/aggregations/check_config.sh [toml [circuit]]` on the deplo
 | `aggregate-publics` | Resolves to a file identical to `rollup/circuits/aggregate_publics.circom` |
 | Keys and types | Only `programs`, `aggregate-publics`, `normalize-publics`, `free-inputs`, `n-publics-agg`; `programs` is a list of strings; integers are not booleans |
 
-The script fails on the committed placeholder by design, until L2 names the guest. The VK of the allow-listed program must equal the contract's `leafProgramVK`. The script is not part of `run_vectors.sh`.
+The script fails on the committed placeholder by design, until the rollup leaf guest is named. The VK of the allow-listed program must equal the contract's `leafProgramVK`. The script is not part of `run_vectors.sh`.
 
 ## GPU box setup
 

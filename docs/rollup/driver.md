@@ -152,7 +152,7 @@ A later node source changes three things. It fills `mfbd` only and leaves `witne
 | Chain id | Accepts `--chain-id N` (digits only, else exit 2) and writes it into the stream |
 | Tag | The driver records `"leaf":"fake"` in every artifact sidecar, `leaf.json`, `tree.json`, `calldata.json`, `anchor.json` and every event. A real leaf is recorded as `"external"`. A store holding fake artifacts never validates for a run with another tag, so the stages are redone |
 
-The real leaf (ZisK emulator on the Chiado guest, M5 part 2) plugs in as one more executable.
+The real leaf (ZisK emulator on the Chiado guest, M5 part 2) plugs in as one more executable. The Gnosis execution rules it runs are in `docs/rollup/gnosis_differences.md`; the ZisK guest has no rollup output layout yet, so a rollup build is refused.
 
 | Step | What the real leaf must do |
 |---|---|
