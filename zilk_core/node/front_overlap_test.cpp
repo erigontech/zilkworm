@@ -416,7 +416,7 @@ struct Node {
         pc.chain = chain;
         pc.emit_witness = false;
         pc.front_overlap = front;
-        pc.record_bal = record_bal;  // --no-bal: the node records no block access list
+        pc.record_bal = record_bal ? BlockPipeline::Config::Bal::kOn : BlockPipeline::Config::Bal::kOff;  // --no-bal: the node records no block access list
         pipe = std::make_unique<BlockPipeline>(*db, pc);
         pipe->refresh_head();
         api = std::make_unique<EngineApi>(*pipe, *db, *chain);
@@ -1912,8 +1912,8 @@ TEST_CASE("the node with --no-bal still checks EIP-7928's commitment", "[node][e
 
     Node recorder_on{false, false, kChainAmsterdam, kSystemContractStubs};
     Node no_bal{false, false, kChainAmsterdam, kSystemContractStubs, false};
-    REQUIRE(recorder_on.pipe->config().record_bal);
-    REQUIRE_FALSE(no_bal.pipe->config().record_bal);
+    REQUIRE(recorder_on.pipe->config().record_bal == BlockPipeline::Config::Bal::kOn);
+    REQUIRE(no_bal.pipe->config().record_bal == BlockPipeline::Config::Bal::kOff);
 
     const json p = amst_payload(recorder_on, 1, &recorder_on.head);
     // The header that payload lands, sealed as the engine received it: the parent

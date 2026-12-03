@@ -409,7 +409,7 @@ void set_deltas(Config&, bool, long = 0) {}
 struct EngineOptions {
     bool legacy{false};
     bool emit_witness{true};
-    bool record_bal{true};
+    BlockPipeline::Config::Bal record_bal{BlockPipeline::Config::Bal::kAuto};
     bool reuse_deltas{false};
     bool payload_sax{false};  // --payload-sax: the request body parsed in one pass
     bool payload_scan{false};  // --payload-scan: the strict newPayload scan
@@ -712,7 +712,8 @@ EngineOptions parse_flags(int argc, char** argv, int& first_file) {
         const std::string a = argv[first_file];
         if (a == "--legacy-config") continue;
         else if (a == "--no-witness") o.emit_witness = false;
-        else if (a == "--no-bal") o.record_bal = false;
+        else if (a == "--bal") o.record_bal = BlockPipeline::Config::Bal::kOn;
+        else if (a == "--no-bal") o.record_bal = BlockPipeline::Config::Bal::kOff;
         else if (a == "--reuse-deltas") o.reuse_deltas = true;
         else if (a == "--reuse") o.reuse_mode = on_off(a, val(a)) ? 2 : 0;
         else if (a == "--spec-race") o.spec_race = on_off(a, val(a));

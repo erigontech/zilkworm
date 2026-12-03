@@ -119,7 +119,11 @@ class BlockPipeline {
         //! Record each block's EIP-7928 access list as it runs (bal_recorder.hpp) and store it with the
         //! block (HostDb `bal`, the undo journal's retention). Cheap: appends on the serial pass, one sort at
         //! the end.
-        bool record_bal{true};
+        enum class Bal : uint8_t { kAuto, kOn, kOff };
+        Bal record_bal{Bal::kOn};  // test-friendly; the node's default is kAuto (cli/z6m_node.cpp)
+        bool bal_on(evmc_revision rev) const {
+            return record_bal == Bal::kOn || (record_bal == Bal::kAuto && rev >= EVMC_AMSTERDAM);
+        }
         uint32_t ancestors{256};         // headers to preload for BLOCKHASH
         //! Keep the decoded ancestors and their hashes from one block to the next (ancestor_cache.hpp):
         //! a block whose parent is the head the cache holds does not read, decode and hash 256 headers
