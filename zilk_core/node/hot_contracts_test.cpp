@@ -847,3 +847,86 @@ TEST_CASE("hotwarm slot table: lookups and touches race with inserts without a l
     for (uint64_t i = 0; i < kN; ++i) seen += SlotTrack::count(*st.find(addr_of(i)));
     CHECK(seen > 0);
 }
+
+TEST_CASE("hotwarm under pressure: halved pick budget, held contracts skipped until 4 x rewarm_s", "[node][hotwarm][pressure]") {
+    TempDb tmp{"pressure_pick"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0), b = addr_at(1);
+    constexpr int kRowsA = 5000, kRowsB = 1000;
+    fill_rows(*db, a, kRowsA);
+    fill_rows(*db, b, kRowsB);
+    double t = 1000.0;
+    const double budget = static_cast<double>(kRowsA + kRowsB) * HotContracts::kRowBytes;
+    HotContracts s{*db, cfg(1.0, static_cast<uint64_t>(budget), 100), HotContracts::Clock{[&t] { return t; }}};
+    s.note_tx(a);
+    s.note_tx(b);
+    CHECK(s.pick().size() == 2);                      // both fit the full budget
+    const auto cut = s.pick(nullptr, 0.5);            // 3000 rows' worth: only b fits
+    REQUIRE(cut.size() == 1);
+    CHECK(cut[0].addr == b);
+    s.hold(b);
+    CHECK(s.pick().size() == 1);                      // b is held
+    t += 399;
+    CHECK(s.pick().size() == 1);
+    t += 2;                                           // 4 x rewarm_s passed
+    CHECK(s.pick().size() == 2);
+}
+
+TEST_CASE("hotwarm under pressure: no full re-walk, and a contract whose pages do not stay is held", "[node][hotwarm][pressure]") {
+    TempDb tmp{"pressure_warm"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0);
+    constexpr int kRows = 9000;
+    fill_rows(*db, a, kRows);
+    auto track = PageTrack::for_map(tmp.path.filename().string().c_str());
+    REQUIRE(track != nullptr);
+    double t = 1000.0;
+    auto scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40, 100), HotContracts::Clock{[&t] { return t; }});
+    scorer->note_tx(a);
+    std::atomic<bool> busy{false}, pool_round{false}, pressure{false};
+    HotWarm w{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{}, &pool_round, nullptr, &pressure};
+    REQUIRE(w.warm_one() == static_cast<uint64_t>(kRows));  // the first walk
+    const uint64_t walked = w.stats().rows;
+    w.resident_for_test = [](const std::vector<uint32_t>&) { return 1.0; };  // pages stay
+    pressure = true;
+    for (int i = 1; i <= 8; ++i) {
+        t += 101;  // past rewarm_s: due again
+        CHECK(w.warm_one() == static_cast<uint64_t>(kRows));  // the 4th and 8th would have walked
+    }
+    CHECK(w.stats().rows == walked);
+    CHECK(w.stats().full_skip == 2);
+    CHECK(w.stats().scaled == 8);
+    CHECK(w.stats().churn_held == 0);
+    w.resident_for_test = [](const std::vector<uint32_t>&) { return 0.2; };  // its pages left the cache
+    t += 101;
+    CHECK(w.warm_one() == 0);
+    CHECK(w.stats().churn_held == 1);
+    t += 101;
+    CHECK(w.warm_one() == 0);  // held for 4 x rewarm_s: nothing is picked
+    CHECK(w.stats().picked == 0);
+    t += 400;
+    pressure = false;
+    CHECK(w.warm_one() > 0);  // released
+}
+
+TEST_CASE("hotwarm without pressure walks every 4th re-warm as before", "[node][hotwarm][pressure]") {
+    TempDb tmp{"pressure_off"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0);
+    fill_rows(*db, a, 9000);
+    auto track = PageTrack::for_map(tmp.path.filename().string().c_str());
+    REQUIRE(track != nullptr);
+    double t = 1000.0;
+    auto scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40, 0), HotContracts::Clock{[&t] { return t; }});
+    scorer->note_tx(a);
+    std::atomic<bool> busy{false}, pool_round{false}, pressure{false};
+    HotWarm w{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{}, &pool_round, nullptr, &pressure};
+    (void)w.warm_one();
+    const uint64_t walked = w.stats().rows;
+    for (int i = 1; i <= 3; ++i) (void)w.warm_one();
+    CHECK(w.stats().rows == walked);
+    (void)w.warm_one();
+    CHECK(w.stats().rows == 2 * walked);
+    CHECK(w.stats().full_skip == 0);
+    CHECK(w.stats().scaled == 0);
+}

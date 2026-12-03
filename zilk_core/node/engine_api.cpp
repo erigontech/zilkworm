@@ -2358,6 +2358,8 @@ std::string EngineApi::handle(std::string_view body) {
                     std::chrono::steady_clock::now() - t_probe).count());
                 out.us.note_pre_us = static_cast<uint32_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(t_pipe_in - t_note).count());
+            } else if (pipe_.config().mem_pressure_adapt) {
+                (void)pipe_.take_refault();  // feeds the pressure detector; nothing printed
             }
             note_reads(out);
             if (outcome_observer_) outcome_observer_(out);
@@ -2493,7 +2495,7 @@ std::string EngineApi::handle(std::string_view body) {
                                 (detail && out.refault.valid ? refault_json(out) : std::string{}) +
                                 (detail && out.mem.valid ? mem_json(out) : std::string{}) +
                                 // the hotter-contract warmer's tally, "" with --hot-warm off
-                                pipe_.hotwarm_json() +
+                                pipe_.hotwarm_json() + pipe_.pressure_json() +
                                 // "us" and "majflt" come last, so that nothing before them moves. "us":
                                 // the pipeline's stretches in microseconds (pipeline = their sum + untimed);
                                 // "parts" splits sync, setup, prewarm, exec, prefetch, witness and tail, and

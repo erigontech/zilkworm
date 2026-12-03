@@ -140,7 +140,13 @@ uint64_t HotContracts::rows_of_(const evmc::address& addr, double now) {
     return rows;
 }
 
-std::vector<HotPick> HotContracts::pick(const std::atomic<bool>* busy) {
+void HotContracts::hold(const evmc::address& addr) {
+    std::lock_guard lk{mu_};
+    const double now = clock_();
+    by_[addr].hold_s = now + 4.0 * static_cast<double>(cfg_.rewarm_s);
+}
+
+std::vector<HotPick> HotContracts::pick(const std::atomic<bool>* busy, double budget_scale) {
     const double now = clock_();
     struct Cand {  // one entry, copied under mu_: everything below runs outside it
         evmc::address addr;
@@ -149,6 +155,7 @@ std::vector<HotPick> HotContracts::pick(const std::atomic<bool>* busy) {
         uint64_t rows;
         double frac;
         bool have_pos;
+        double hold_s;
     };
     std::vector<Cand> all;
     {
@@ -163,7 +170,7 @@ std::vector<HotPick> HotContracts::pick(const std::atomic<bool>* busy) {
                 continue;
             }
             all.push_back(Cand{it->first, it->second.traffic, it->second.warmed_s, it->second.rows,
-                               it->second.frac, it->second.pos.have});
+                               it->second.frac, it->second.pos.have, it->second.hold_s});
             ++it;
         }
     }
@@ -185,7 +192,7 @@ std::vector<HotPick> HotContracts::pick(const std::atomic<bool>* busy) {
               [](const Cand& a, const Cand& b) { return a.rows * a.traffic > b.rows * b.traffic; });
     if (held()) return {};
 
-    double left = static_cast<double>(cfg_.budget_bytes);
+    double left = static_cast<double>(cfg_.budget_bytes) * std::clamp(budget_scale, 0.0, 1.0);
     for (const auto& c : all) {  // already resident: it spends the budget too
         if (now - c.warmed_s < static_cast<double>(cfg_.rewarm_s)) {
             left -= static_cast<double>(c.rows) * kRowBytes * c.frac;
@@ -195,6 +202,7 @@ std::vector<HotPick> HotContracts::pick(const std::atomic<bool>* busy) {
     for (size_t i = 0; i < k; ++i) {
         const Cand& c = all[i];
         if (c.rows == 0) continue;  // no storage: nothing to walk
+        if (now < c.hold_s) continue;
         if (now - c.warmed_s < static_cast<double>(cfg_.rewarm_s)) continue;
         const double est = static_cast<double>(c.rows) * kRowBytes * c.frac;
         if (est > left) continue;  // a smaller contract may still fit
@@ -203,7 +211,7 @@ std::vector<HotPick> HotContracts::pick(const std::atomic<bool>* busy) {
     }
     // An unfinished walk goes first: it costs only the rest of it, and one walked
     // halfway must not be left behind for a contract that merely ranks higher.
-    const auto unf = std::find_if(all.begin(), all.end(), [](const Cand& c) { return c.have_pos; });
+    const auto unf = std::find_if(all.begin(), all.end(), [now](const Cand& c) { return c.have_pos && now >= c.hold_s; });
     if (unf != all.end()) {
         const HotPick p{unf->addr, unf->rows, unf->traffic};
         const auto it =
@@ -269,8 +277,9 @@ std::string HotContracts::hex(const evmc::address& a) {
 
 HotWarm::HotWarm(HostDb& db, std::shared_ptr<HotContracts> scorer, std::atomic<bool>* busy,
                  int engine_cpu, bool start_thread, PageTrack* track, PageOpts popts,
-                 const std::atomic<bool>* yield, SlotTrack* slots)
-    : db_(db), scorer_(std::move(scorer)), busy_(busy), engine_cpu_(engine_cpu), yield_(yield), track_(track),
+                 const std::atomic<bool>* yield, SlotTrack* slots, const std::atomic<bool>* pressure)
+    : db_(db), scorer_(std::move(scorer)), busy_(busy), engine_cpu_(engine_cpu), yield_(yield), pressure_(pressure),
+      track_(track),
       slots_(slots), popts_(popts) {
     last_report_s_ = steady_now_s();
     stats_.warming = "-";
@@ -362,10 +371,12 @@ double HotWarm::steady_s_() { return steady_now_s(); }
 
 uint64_t HotWarm::warm_one() {
     if (busy()) return 0;
-    const std::vector<HotPick> picks = scorer_->pick(busy_);
+    const bool under = pressured_();
+    const std::vector<HotPick> picks = scorer_->pick(busy_, under ? kPressureScale : 1.0);
     {
         std::lock_guard lk{mu_};
         stats_.picked = picks.size();
+        if (under && !picks.empty()) ++stats_.scaled;
     }
     if (picks.empty()) return 0;
     const HotPick p = picks.front();
@@ -373,7 +384,29 @@ uint64_t HotWarm::warm_one() {
     if (slots_ != nullptr) (void)slots_->add(p.addr);  // execution's reads count from the first warm
     if (w.pruned) return rewarm_ranges(p, w);  // page numbers moved; the touched buckets did not
     const bool prune_now = prune_wanted_(w, now_());
-    if (track_ != nullptr && w.done_s >= 0 && !w.pages.empty() && !prune_now && ++w.rewarms % 4 != 0) {
+    const bool listed = track_ != nullptr && w.done_s >= 0 && !w.pages.empty() && !prune_now;
+    bool page_rewarm = false;
+    if (listed) {
+        ++w.rewarms;
+        page_rewarm = w.rewarms % 4 != 0;
+        if (!page_rewarm && under) {  // the full re-walk only churns a cache under pressure
+            page_rewarm = true;
+            std::lock_guard lk{mu_};
+            ++stats_.full_skip;
+        }
+    } else if (under && w.done_s >= 0) {  // no page list to re-warm from: the walk would be a full one
+        scorer_->hold(p.addr);
+        std::lock_guard lk{mu_};
+        ++stats_.full_skip;
+        return 0;
+    }
+    if (page_rewarm) {
+        if (under && resident_frac_(w.pages) < kChurnResident) {  // its pages do not stay: stop feeding them
+            scorer_->hold(p.addr);
+            std::lock_guard lk{mu_};
+            ++stats_.churn_held;
+            return 0;
+        }
         // A re-warm of a walked contract: ask for its listed pages (only the used ones once
         // pruned); resident pages cost no I/O, so only what was evicted is read again.
         std::vector<uint32_t> sorted = w.pages;
@@ -490,6 +523,19 @@ uint64_t HotWarm::rewarm_ranges(const HotPick& p, Walked& w) {
                 ",\"ms\":" + std::to_string(ms) + "}");
     w.rows_ranged = 0;
     return std::max<uint64_t>(w.rows, 1);
+}
+
+double HotWarm::resident_frac_(const std::vector<uint32_t>& pages) const {
+    if (resident_for_test) return resident_for_test(pages);
+    if (track_ == nullptr || pages.empty()) return 1.0;
+    const size_t stride = std::max<size_t>(1, pages.size() / 4096);
+    size_t seen = 0, in = 0;
+    for (size_t i = 0; i < pages.size(); i += stride, ++seen) {
+        if ((seen & 255) == 255 && busy()) return 1.0;  // a payload: no verdict
+        unsigned char v = 0;
+        if (::mincore(track_->addr_of(pages[i]), PageTrack::kPage, &v) == 0 && (v & 1)) ++in;
+    }
+    return seen == 0 ? 1.0 : static_cast<double>(in) / static_cast<double>(seen);
 }
 
 bool HotWarm::prune_wanted_(const Walked& w, double now) const {

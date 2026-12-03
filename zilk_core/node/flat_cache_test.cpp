@@ -3850,6 +3850,72 @@ TEST_CASE("cgroup reading parses a fixture directory: levels, events, unlimited 
     fs::remove_all(dir);
 }
 
+TEST_CASE("pressure detector: memory.events and refault deltas over a window, only under a numeric memory.max",
+          "[node][pipeline][meter][pressure]") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("z6m_cg_pressure_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const auto put = [&](const char* name, const std::string& body) { std::ofstream{dir / name} << body; };
+    const auto sample = [&](uint64_t max_ev, uint64_t high_ev, uint64_t refault, const char* max = "58720256\n") {
+        put("memory.stat", "anon 1\nfile 2\nworkingset_refault_file " + std::to_string(refault) + "\npgsteal 0\n");
+        put("memory.max", max);
+        put("memory.current", "52428800\n");
+        put("memory.events", "low 0\nhigh " + std::to_string(high_ev) + "\nmax " + std::to_string(max_ev) +
+                                 "\noom 0\noom_kill 0\n");
+        put("io.pressure", "some avg10=0 avg60=0 avg300=0 total=0\n");
+        const auto s = zilkworm::host::read_cgroup_counters_at(dir.string());
+        REQUIRE(s.ok);
+        return s;
+    };
+    zilkworm::host::MemPressure mp{zilkworm::host::MemPressure::Config{.window = 4, .refault_pages = 1000}};
+    auto prev = sample(0, 0, 0);
+    uint64_t max_ev = 0, high_ev = 0, refault = 0;
+    const auto step = [&](uint64_t dmax, uint64_t dhigh, uint64_t dref, const char* max = "58720256\n") {
+        max_ev += dmax;
+        high_ev += dhigh;
+        refault += dref;
+        const auto cur = sample(max_ev, high_ev, refault, max);
+        mp.note(prev, cur);
+        prev = cur;
+        return mp.active();
+    };
+
+    CHECK_FALSE(step(0, 0, 0));
+    CHECK_FALSE(step(0, 0, 100));          // refaults below the window threshold
+    CHECK(step(3, 0, 0));                  // memory.max hit
+    CHECK(mp.entered() == 1);
+    CHECK(step(0, 0, 0));                  // still inside the 4-block window
+    CHECK(step(0, 0, 0));
+    CHECK(step(0, 0, 0));
+    CHECK_FALSE(step(0, 0, 0));            // the event left the window
+    CHECK(step(0, 2, 0));                  // memory.high counts too
+    for (int i = 0; i < 4; ++i) step(0, 0, 0);
+    CHECK_FALSE(mp.active());
+    CHECK_FALSE(step(0, 0, 600));
+    CHECK(step(0, 0, 600));                // 1200 refaulted pages over the window
+    CHECK(mp.entered() == 3);
+    for (int i = 0; i < 4; ++i) step(0, 0, 0);
+    CHECK_FALSE(mp.active());
+    CHECK_FALSE(step(7, 7, 5000, "max\n"));  // no memory.max number: never pressure
+    CHECK(mp.blocks() > 0);
+    CHECK(mp.blocks_on() < mp.blocks());
+    fs::remove_all(dir);
+}
+
+TEST_CASE("pool_budget_next: doubles while the budget runs out, halves when half unused, base under pressure",
+          "[node][pool][pressure]") {
+    using zilkworm::host::pool_budget_next;
+    CHECK(pool_budget_next(1024, 1024, 0, 1024, true, false) == 1024);    // no max: fixed
+    CHECK(pool_budget_next(1024, 1024, 4096, 1024, true, false) == 2048);
+    CHECK(pool_budget_next(2048, 1024, 4096, 2048, true, false) == 4096);
+    CHECK(pool_budget_next(4096, 1024, 4096, 4096, true, false) == 4096);  // capped at max
+    CHECK(pool_budget_next(4096, 1024, 4096, 4096, true, true) == 1024);   // pressure: back to base
+    CHECK(pool_budget_next(2048, 1024, 4096, 1500, false, false) == 2048); // used more than half: stays
+    CHECK(pool_budget_next(2048, 1024, 4096, 900, false, false) == 1024);  // used half or less: halves
+    CHECK(pool_budget_next(1024, 1024, 4096, 100, false, false) == 1024);  // never under the base
+}
+
 namespace {
 
 //! The meter's own cost, stood up by a test: a spin in meter_slow_hook_for_test, which

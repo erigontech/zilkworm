@@ -495,7 +495,8 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                                              HotWarm::PageOpts{.report_s = cfg_.hot_warm_report_s,
                                                                .prune_s = cfg_.hot_warm_prune_s,
                                                                .prune_pageout = cfg_.hot_warm_prune_pageout},
-                                             &pool_round_, slot_track_.get());
+                                             &pool_round_, slot_track_.get(),
+                                             cfg_.mem_pressure_adapt ? pressure_.flag() : nullptr);
     }
 }
 
@@ -552,6 +553,17 @@ void BlockPipeline::set_txpool(TxPool* pool) {
 
 std::string BlockPipeline::hotwarm_json() const {
     return hotwarm_ ? hotwarm_->json() : std::string{};
+}
+
+std::string BlockPipeline::pressure_json() const {
+    if (!cfg_.mem_pressure_adapt) return {};
+    const HotWarm::Stats hw = hotwarm_ ? hotwarm_->stats() : HotWarm::Stats{};
+    const PoolPrewarmStats pp = pool_prewarm_stats();
+    return std::string{",\"pressure\":{\"on\":"} + (pressure_.active() ? "1" : "0") +
+           ",\"blocks\":" + std::to_string(pressure_.blocks()) + ",\"blocks_on\":" + std::to_string(pressure_.blocks_on()) +
+           ",\"entered\":" + std::to_string(pressure_.entered()) + ",\"hw_full_skip\":" + std::to_string(hw.full_skip) +
+           ",\"hw_churn\":" + std::to_string(hw.churn_held) + ",\"hw_scaled\":" + std::to_string(hw.scaled) +
+           ",\"pool_budget\":" + std::to_string(pp.budget) + ",\"pool_budget_hit\":" + std::to_string(pp.budget_hit) + "}";
 }
 
 std::optional<Bytes> BlockPipeline::witness(uint64_t block) const {

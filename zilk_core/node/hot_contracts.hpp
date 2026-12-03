@@ -41,6 +41,7 @@ struct HotContract {
     WarmPos pos{};           //!< an unfinished walk's resume point (have = false: none)
     double pos_s{-1e18};     //!< when that walk began: a resume point older than rewarm_s restarts
     double frac{1.0};        //!< share of its rows still held after a prune (the budget counts rows x frac)
+    double hold_s{-1e18};    //!< not picked before this: its pages kept leaving the cache under memory pressure
 };
 
 //! One contract to walk: its storage rows and the traffic that picked it.
@@ -82,7 +83,11 @@ class HotContracts {
     //! the budget is spent (contracts warmed within rewarm_s count against it,
     //! so the resident set stays inside it). An unfinished walk ranks first.
     //! `busy` set: the row counts stop (a payload arrived) and nothing is picked.
-    std::vector<HotPick> pick(const std::atomic<bool>* busy = nullptr);
+    //! `budget_scale` < 1 shrinks the budget for this pick (memory pressure); a held contract is not picked.
+    std::vector<HotPick> pick(const std::atomic<bool>* busy = nullptr, double budget_scale = 1.0);
+
+    //! `addr` is not picked for the next 4 x rewarm_s: its pages do not stay in the cache.
+    void hold(const evmc::address& addr);
 
     //! A walk of `addr` finished: rewarm_s counts from here; `rows` is every row
     //! of it, all its segments. Clears its resume point.
@@ -138,6 +143,9 @@ class HotWarm {
   public:
     struct Stats {
         uint64_t picked{0};   //!< contracts the last pick returned
+        uint64_t full_skip{0};  //!< re-walks not done under memory pressure (page re-warm instead, or held)
+        uint64_t churn_held{0}; //!< contracts held: under pressure under half their pages were resident
+        uint64_t scaled{0};     //!< picks made on a shrunk budget
         uint64_t done{0};     //!< walks that finished (and were marked warmed)
         uint64_t rows{0};     //!< rows read over every segment of every walk, each row once
         std::string warming;  //!< the contract being walked, "-" between walks
@@ -157,7 +165,8 @@ class HotWarm {
     //! and live() says so.
     HotWarm(HostDb& db, std::shared_ptr<HotContracts> scorer, std::atomic<bool>* busy,
             int engine_cpu, bool start_thread, PageTrack* track = nullptr, PageOpts popts = {},
-            const std::atomic<bool>* yield = nullptr, SlotTrack* slots = nullptr);
+            const std::atomic<bool>* yield = nullptr, SlotTrack* slots = nullptr,
+            const std::atomic<bool>* pressure = nullptr);
     ~HotWarm();
 
     HotWarm(const HotWarm&) = delete;
@@ -192,6 +201,12 @@ class HotWarm {
 
     //! Test only: each flush of dropped leaf pages, as page-start addresses, before madvise.
     std::function<void(const std::vector<uintptr_t>&)> on_drop_for_test;
+    //! Below this share of a contract's pages resident, under pressure, it is held (its pages do not stay).
+    static constexpr double kChurnResident = 0.5;
+    //! The pick's budget share under pressure.
+    static constexpr double kPressureScale = 0.5;
+    //! Test only: replaces the mincore sample of a page list (resident share).
+    std::function<double(const std::vector<uint32_t>&)> resident_for_test;
     //! Test only: the contract's bucket-range re-warm and its prune state.
     bool pruned_for_test(const evmc::address& a) const {
         const auto it = walked_.find(a);
@@ -232,6 +247,9 @@ class HotWarm {
     void prune_finish_(const evmc::address& addr, Walked& w);
     double now_() const { return now_for_test ? now_for_test() : steady_s_(); }
     static double steady_s_();
+    //! Share of the sampled pages of `pages` in the page cache (mincore, <= ~4096 samples); 1 with no tracker.
+    double resident_frac_(const std::vector<uint32_t>& pages) const;
+    bool pressured_() const noexcept { return pressure_ != nullptr && pressure_->load(std::memory_order_relaxed); }
     //! A payload in flight, or (yield) a pool pre-execution round running: the warmer steps aside.
     bool busy() const noexcept {
         return (busy_ != nullptr && busy_->load(std::memory_order_relaxed)) ||
@@ -243,6 +261,7 @@ class HotWarm {
     std::atomic<bool>* busy_;
     const int engine_cpu_;
     const std::atomic<bool>* const yield_;
+    const std::atomic<bool>* const pressure_;  //!< MemPressure::flag(), null: no adaptation
     PageTrack* const track_;
     SlotTrack* const slots_;
     const PageOpts popts_;
