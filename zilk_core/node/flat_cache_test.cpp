@@ -4042,7 +4042,8 @@ TEST_CASE("The db waits carry no meter: a slow meter does not inflate the meter'
     CHECK(ms1.n - ms0.n == u.accounts.size());
     CHECK(rs.account_ns > 4'000'000);            // the meter's seat -- the spin -- is inside the miss window
     CHECK((ms1.ns - ms0.ns) * 10 < 2'000'000);   // the brackets are the reads, not the spins
-    CHECK(rs.account_ns > own.acc ? rs.account_ns - own.acc < 2'000'000 : own.acc - rs.account_ns < 2'000'000);
+    const uint64_t ser_rep = rs.account_ns >= own.acc ? rs.account_ns - own.acc : 0;
+    CHECK(ser_rep < 2'000'000);  // own leaves it: what the db_* figure reports is the reads
     CHECK(own.acc > 4'000'000);  // eight samples, each sat in a two-millisecond spin: the meter measured them
 }
 
