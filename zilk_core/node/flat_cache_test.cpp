@@ -3122,11 +3122,6 @@ TEST_CASE("BlockPipeline with a pool: --pool-warm-dump prints the selection when
         silkworm::Block included = make_tx_block(pair.plain.header(pair.number - 1), {}, txs, evmc::bytes32{});
         pair.plain.pool->on_block(included);
         pair.cached.pool->on_block(included);
-        pair.cached.pool->forget_included([&] {
-            std::vector<evmc::bytes32> h;
-            for (const auto& e : pair.cached.pool->to_warm(pair.number, 100)) h.push_back(e->hash);
-            return h;
-        }());
         for (int i = 0; i < 200 && count("pool_warm_landed") < blk; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     std::lock_guard lk{*mu};
