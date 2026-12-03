@@ -480,8 +480,12 @@ class BlockPipeline {
     //! transactions move into the block there), and its header check runs on the
     //! front pool beside the senders. Null (or an empty pass): everything
     //! happens here, as it always did.
+    //! `pool_stamped` / `pool_warmed` (optional, --log-detail): the pool's marks by
+    //! transaction -- it holds the transaction / it pre-executed it on this head;
+    //! `pool_warmed` is what the Outcome's poolsplit splits the block's runs by.
     Outcome execute(Block&& block, FrontPass* front = nullptr, bool catchup = false,
-                     const std::vector<uint8_t>* pool_stamped = nullptr);
+                     const std::vector<uint8_t>* pool_stamped = nullptr,
+                     const std::vector<uint8_t>* pool_warmed = nullptr);
     //! Pure. The late path (deferred witness, root-writes-only) needs the write set complete before it lands: never a real batch.
     static BlockPlan plan_block(const Config& cfg, bool catchup, bool batch_active) noexcept;
 

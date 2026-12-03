@@ -165,9 +165,12 @@ class TxPool {
     //! transactions the pool holds (so the pipeline recovers only the others),
     //! collect into `warmed` those pre-executed on `head`, and into `hits` every
     //! one the pool holds. Nothing leaves the pool.
+    //! `stamped` / `warmed_marks` (optional, by transaction, --log-detail §1.7.2/§1.7.5):
+    //! 1 when the pool holds the transaction / 1 when it pre-executed it on `head`.
     size_t stamp_block(silkworm::Block& block, uint64_t head, std::vector<evmc::bytes32>* warmed,
                        std::vector<evmc::bytes32>* hits,
-                       std::vector<uint8_t>* stamped = nullptr);
+                       std::vector<uint8_t>* stamped = nullptr,
+                       std::vector<uint8_t>* warmed_marks = nullptr);
     //! stamp_block for --front-overlap: the pass has already hashed every
     //! transaction (keccak of its own bytes) and recovered every sender, so
     //! the stamp is a lookup by hash. It does not set senders: the one writer
@@ -176,9 +179,12 @@ class TxPool {
     //! `stamped` (optional, --log-detail §1.7.2): `stamped->at(i)` = 1 when the pool
     //! holds hash i (the hashes are in transaction order), so the awaited-capture
     //! figures can say whether the pool had stamped the transaction the pass waited for.
+    //! `warmed_marks` (optional, §1.7.5): `warmed_marks->at(i)` = 1 when hash i was
+    //! pre-executed on `head` -- the split the VALID line's poolsplit reports.
     size_t stamp_hashes(const std::vector<evmc::bytes32>& hashes, uint64_t head,
                         std::vector<evmc::bytes32>* warmed, std::vector<evmc::bytes32>* hits,
-                        std::vector<uint8_t>* stamped = nullptr);
+                        std::vector<uint8_t>* stamped = nullptr,
+                        std::vector<uint8_t>* warmed_marks = nullptr);
     //! Once the block is VALID: drop its transactions (stamp_block's `hits`).
     //! A hash replaced or evicted in between is simply not found.
     void forget_included(const std::vector<evmc::bytes32>& hits);

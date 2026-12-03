@@ -80,7 +80,7 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 | `shared_wt` | blocks written into the cross-block caches at VALID, over the process's life (`--cache-write-through`) |
 | `shared_targeted` | targeted unwinds the caches took, over the process's life (`--cache-targeted-unwind`) |
 | `shared_load` | the startup reload of the shared node cache (`--cache-persist`), the same figures every VALID line while the flag is on: after a restart the loop reads these to see that the run began warm (kept near the entries the last shutdown dumped) and how much of the cold-start tax the load paid for. `kept`/`seen`/`bytes` what it took, `ms` the load's own time, `dump_ms` the previous shutdown's dump replayed, `discarded` 1 when it was thrown away (a head mismatch) |
-| `pool_hits` / `pool_warmed` | transactions served from the node's txpool (stamp_block) and of them pre-warmed ones; the pool's included transactions leave it once the block is VALID |
+| `pool_hits` / `pool_warmed` | transactions served from the node's txpool (stamp_block) and of them pre-warmed ones; the pool's included transactions leave it once the block is VALID. What the pre-execution cost the block is `poolsplit`, below |
 | `db` | database reads execution issued: `accounts`/`slots`/`codes`, unique keys (DirectState dedups). With the flat cache on, the reads it answered are not database reads: only the misses count, and so does their time -- `us.parts.db_account`/`db_slot`/`db_code` are the waits of these reads and of nothing else, which is what lets `db_account`/`db.accounts` be read as the drive's latency. What the cache answered is `flat_cache.serial`'s counts, and the (short) time those took is in `exec` alone, beside the execution they blocked |
 | `coalesce` | the write-coalescing meter (write_coalescing.hpp): what share of this node's row writes a commit every K blocks would save. Its "block" is the last whose commit has landed, the previous one while the commit runs in the background; absent until one has |
 
@@ -513,6 +513,41 @@ them.
 | `h` | `[h0,h1,h2,h3]`: reads that took 0, 1, 2, 3-or-more major faults of the reading thread. A 0 is a read that waited without faulting (the page was mapped already, or another thread's read brought it in); 1 is one page; 2-3+ are the leaf plus interior pages, or the storage table's main-tree leaf |
 
 Zero with the flag off: nothing is sampled around any read.
+
+## poolsplit (detail)
+
+Behind `--log-detail` (§1.7.5). The block's transactions split by whether
+the txpool had pre-executed them on this head -- the question the txfeed
+arming asks: does the pool's warming take the cold reads off the
+transactions it saw. The pool stamps one mark per transaction at the
+stamp (`stamp_block`/`stamp_hashes`, warmed: `warmed_at == head`), the
+pipeline takes them into execute(), and after the launcher has joined the
+speculative workers it sums, per class, what their runs cost:
+
+| member | meaning |
+|---|---|
+| `pool_n` / `np_n` | transactions the pool had pre-executed on this head / the rest; the two sum to `txs` |
+| `pool_ran` / `np_ran` | of them, the ones a speculative worker ran (the run meter was written: `wall_ns != 0`). The rest of the class is in `n` and not here: the engine thread ran it (the `--spec-race-serial` race, whose faults are `majflt.serial`'s), `spec_lim` did not admit it, or it sat behind a dropped chain |
+| `pool_mf` / `np_mf` | sum over the class's `*_ran` runs of their own major faults (RUSAGE_THREAD of the worker that ran them) |
+| `pool_cold_us` / `np_cold_us` | sum over the same runs of what the reads they made that reached mdbx waited, in microseconds -- the same reads coldmiss counts, the per-class share of them |
+
+`*_mf` and `*_cold_us` are sums over `*_ran`: 0 beside `*_ran` 0 is a sum
+over no runs, never "not measured". A worker the serial race cancelled
+still counts -- it read the pages it read before it stopped, and those
+waits were real.
+
+Read `pool_cold_us`/`pool_ran` against `np_cold_us`/`np_ran` (a per-run
+mean): a much smaller one for `pool` is the warming paying off. Both
+classes' waits together are inside `coldmiss`'s (all threads' reads are
+counted there, the speculative workers' included).
+
+Absent without pool data (no txpool on the node, `--log-detail off`, or an
+outcome the marks never reached: a side apply, a verdict before the
+workers joined), and without a ReuseTable -- reuse off (`--reuse-mode 0`),
+Amsterdam, or no speculation -- where the per-transaction run figures
+would have nowhere to come from, so the object is not published with
+zeros in their place. A fallback re-run carries the first run's split,
+like the other first-run figures.
 
 ## refault (detail)
 

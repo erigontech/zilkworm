@@ -850,7 +850,8 @@ BlockPlan BlockPipeline::plan_block(const Config& cfg, bool catchup, bool batch_
 }
 
 BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, bool catchup,
-                                              const std::vector<uint8_t>* pool_stamped) {
+                                              const std::vector<uint8_t>* pool_stamped,
+                                              const std::vector<uint8_t>* pool_warmed) {
     Outcome out{};
     if (reaper_) out.us.reap = reaper_->last_us();
     const BlockPlan plan = plan_block(cfg_, catchup, batch_.active());
@@ -1582,6 +1583,36 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 }
             }
         }
+        // --log-detail (§1.7.5): the block's transactions and their speculative runs
+        // split by the pool's warmed marks (poolsplit). The workers' per-transaction
+        // slots are read only after the launcher has joined them: here, and in the
+        // re-run below (which joins before it carries the first run's figures). Reset
+        // on every call, so a second call recomputes instead of adding.
+        auto note_poolsplit = [&] {
+            // A mark vector that does not cover the block is no marks: the split exists
+            // on the pool's data, and misclassifying every transaction would say more
+            // than it knows. Without a ReuseTable there are no run figures at all, so the
+            // object is left unset rather than published with zeros nothing measured.
+            if (pool_warmed == nullptr || pool_warmed->size() != tx_count || !cfg_.log_detail || !reuse_table) return;
+            auto& ps = out.poolsplit;
+            ps = Outcome::PoolSplit{};
+            ps.valid = true;
+            const size_t slots = std::min<size_t>(tx_count, reuse_table->size());
+            for (size_t i = 0; i < tx_count; ++i) {
+                const bool warm = i < pool_warmed->size() && (*pool_warmed)[i] != 0;
+                uint32_t& n = warm ? ps.pool_n : ps.np_n;
+                uint32_t& ran = warm ? ps.pool_ran : ps.np_ran;
+                uint32_t& mf = warm ? ps.pool_mf : ps.np_mf;
+                uint32_t& cold = warm ? ps.pool_cold_us : ps.np_cold_us;
+                if (n < UINT32_MAX) ++n;
+                if (i >= slots) continue;
+                const auto& m = reuse_table->slot(i).meas;  // the run's thread's own faults and cold-read wait
+                if (m.wall_ns == 0) continue;  // no worker ran this slot: the pass, spec_lim, a dropped chain
+                if (ran < UINT32_MAX) ++ran;
+                mf = static_cast<uint32_t>(std::min<uint64_t>(uint64_t{mf} + m.majflt, UINT32_MAX));
+                cold = static_cast<uint32_t>(std::min<uint64_t>(uint64_t{cold} + m.db_us, UINT32_MAX));
+            }
+        };
         // The block access list's row (Config::record_bal): built from the bal recorder's events and the witness
         // recorder's accounts, encoded (SSZ, RLP) and hashed on a thread of its own, started here for the same reason
         // the fold's parts are -- once the serial pass is done both recorders' account sets are complete, and the fold
@@ -1608,6 +1639,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             sp.spec_cancel.store(true);  // this run's speculation is moot; the re-run speculates for itself
             if (sp.warm_queue) sp.warm_queue->wake();  // threads waiting for paths stop too
             sp.join_launcher();
+            note_poolsplit();  // the workers are joined: the first run's split (§1.7.5)
             w->abort();  // one read transaction per thread; the re-run opens its own
             if (!plan.on_overlay()) {
                 // In the batch the headers above the database's head exist
@@ -1656,6 +1688,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             // so its own us.front is 0: the first run's is the one the VALID
             // line's "front" should carry, like the figures above.
             again.us.front = out.us.front;
+            again.poolsplit = out.poolsplit;  // the first run's spec runs; the re-run has no marks for its own
             return again;
         };
         // A stale flat row has no symptom of its own: it surfaces as a wrong nonce, a fee
@@ -1794,6 +1827,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.attrib.warm_mf = static_cast<uint32_t>(std::min<uint64_t>(sp.k_warm.mf.load(std::memory_order_relaxed), UINT32_MAX));
             out.attrib.warm_off_us = us32(sp.k_warm.off_ns.load(std::memory_order_relaxed));
         }
+        note_poolsplit();  // the workers are joined: the split by the pool's warmed marks (§1.7.5)
         out.prewarm_keys = spec_jobs.size();  // after the join: workers append under jobs_mu
         {
             // The speculative warming's figures. Each thread wrote its own slot and has been joined.

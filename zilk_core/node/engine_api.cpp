@@ -681,6 +681,19 @@ std::string coldmiss_json(const BlockPipeline::Outcome& out) {
            ",\"code\":" + table(out.coldmiss.code) + ",\"node\":" + table(out.coldmiss.node) + "}";
 }
 
+std::string poolsplit_json(const BlockPipeline::Outcome& out) {
+    // --log-detail (§1.7.5): the block's transactions and their speculative runs split by
+    // whether the pool had pre-executed them on this head -- does the pool's warming take
+    // the cold reads off the transactions it saw. Absent without the pool's marks.
+    // Glossary: docs/host-exec/valid-line.md.
+    const auto& p = out.poolsplit;
+    if (!p.valid) return {};
+    return ",\"poolsplit\":{\"pool_n\":" + std::to_string(p.pool_n) + ",\"pool_ran\":" + std::to_string(p.pool_ran) +
+           ",\"pool_mf\":" + std::to_string(p.pool_mf) + ",\"pool_cold_us\":" + std::to_string(p.pool_cold_us) +
+           ",\"np_n\":" + std::to_string(p.np_n) + ",\"np_ran\":" + std::to_string(p.np_ran) +
+           ",\"np_mf\":" + std::to_string(p.np_mf) + ",\"np_cold_us\":" + std::to_string(p.np_cold_us) + "}";
+}
+
 std::string refault_json(const BlockPipeline::Outcome& out) {
     // --log-detail (redesign-r2-io.md §1.7.4): the container's own cgroup deltas over
     // this block: working-set refaults, pages reclaimed from the cgroup, the change in
@@ -2280,7 +2293,8 @@ std::string EngineApi::handle(std::string_view body) {
             // must not take valid pending transactions with it. The head is
             // re-read: a shallow reorg above may just have moved it.
             std::vector<evmc::bytes32> pool_included;
-            std::vector<uint8_t> pool_stamped;  // --log-detail (§1.7.2): the pool-stamped marks, by transaction
+            std::vector<uint8_t> pool_stamped;     // --log-detail (§1.7.2): the pool-stamped marks, by transaction
+            std::vector<uint8_t> pool_warm_marks;  // --log-detail (§1.7.5): of them, the ones the pool pre-executed
             if (pool_ != nullptr) {
                 std::vector<evmc::bytes32> warmed;
                 const bool detail = pipe_.config().log_detail;
@@ -2291,17 +2305,20 @@ std::string EngineApi::handle(std::string_view body) {
                     // recovery), and a transaction has exactly one writer.
                     front.wait_hashes();
                     pool_hits = pool_->stamp_hashes(front.hashes(), pipe_.head().number, &warmed, &pool_included,
-                                                    detail ? &pool_stamped : nullptr);
+                                                    detail ? &pool_stamped : nullptr,
+                                                    detail ? &pool_warm_marks : nullptr);
                 } else {
                     pool_hits = pool_->stamp_block(*blk, pipe_.head().number, &warmed, &pool_included,
-                                                   detail ? &pool_stamped : nullptr);
+                                                   detail ? &pool_stamped : nullptr,
+                                                   detail ? &pool_warm_marks : nullptr);
                 }
                 pool_warmed = warmed.size();
                 pipe_.skip_prewarm(std::move(warmed));
             }
             const auto t_pipe_in = pipe_.config().log_detail ? std::chrono::steady_clock::now() : t_note;
             auto out = pipe_.execute(std::move(*blk), front.active() ? &front : nullptr, false,
-                                     pipe_.config().log_detail ? &pool_stamped : nullptr);
+                                     pipe_.config().log_detail ? &pool_stamped : nullptr,
+                                     pool_ != nullptr && pipe_.config().log_detail ? &pool_warm_marks : nullptr);
             // --log-detail (§1.7.4): the container's own cgroup counters, read after the
             // block's work (the reply prints them): the deltas over this block. Nothing is
             // read with the flag off.
@@ -2436,11 +2453,13 @@ std::string EngineApi::handle(std::string_view body) {
                                 // stay the line's last two members: "tclass" the thread classes' own
                                 // faults and off-CPU time, "race_tx_*" what each awaited capture's
                                 // own run cost, "coldmiss" the cold reads that reached mdbx by
-                                // table, "refault" the container's own cgroup deltas over the
-                                // block (glossary: docs/host-exec/valid-line.md).
+                                // table, "poolsplit" the block's transactions and their runs split
+                                // by the pool's pre-execution, "refault" the container's own cgroup
+                                // deltas over the block (glossary: docs/host-exec/valid-line.md).
                                 (detail ? tclass_json(out) : std::string{}) +
                                 (detail ? race_tx_json(out) : std::string{}) +
                                 (detail ? coldmiss_json(out) : std::string{}) +
+                                (detail ? poolsplit_json(out) : std::string{}) +
                                 (detail && out.refault.valid ? refault_json(out) : std::string{}) +
                                 // "us" and "majflt" come last, so that nothing before them moves. "us":
                                 // the pipeline's stretches in microseconds (pipeline = their sum + untimed);

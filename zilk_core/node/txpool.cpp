@@ -364,18 +364,22 @@ size_t TxPool::note_block(silkworm::Block& block, uint64_t head, std::vector<evm
 }
 
 size_t TxPool::stamp_block(silkworm::Block& block, uint64_t head, std::vector<evmc::bytes32>* warmed,
-                           std::vector<evmc::bytes32>* hits, std::vector<uint8_t>* stamped) {
+                           std::vector<evmc::bytes32>* hits, std::vector<uint8_t>* stamped,
+                           std::vector<uint8_t>* warmed_marks) {
     std::lock_guard lk{mu_};
     size_t n = 0;
     if (stamped != nullptr) stamped->assign(block.transactions.size(), 0);
+    if (warmed_marks != nullptr) warmed_marks->assign(block.transactions.size(), 0);
     for (size_t i = 0; i < block.transactions.size(); ++i) {
         auto& tx = block.transactions[i];
         const auto h = tx.hash();
         if (auto it = by_hash_.find(h); it != by_hash_.end()) {
             tx.set_sender(it->second->sender);
-            if (warmed != nullptr && it->second->warmed_at == head) warmed->push_back(h);
+            const bool warm = it->second->warmed_at == head;
+            if (warmed != nullptr && warm) warmed->push_back(h);
             if (hits != nullptr) hits->push_back(h);
             if (stamped != nullptr) (*stamped)[i] = 1;
+            if (warmed_marks != nullptr && warm) (*warmed_marks)[i] = 1;
             ++n;
         }
     }
@@ -384,16 +388,19 @@ size_t TxPool::stamp_block(silkworm::Block& block, uint64_t head, std::vector<ev
 
 size_t TxPool::stamp_hashes(const std::vector<evmc::bytes32>& hashes, uint64_t head,
                             std::vector<evmc::bytes32>* warmed, std::vector<evmc::bytes32>* hits,
-                            std::vector<uint8_t>* stamped) {
+                            std::vector<uint8_t>* stamped, std::vector<uint8_t>* warmed_marks) {
     const dbtrace::RoleScope role{dbtrace::kRoleTxPool};
     std::lock_guard lk{mu_};
     size_t n = 0;
     if (stamped != nullptr) stamped->assign(hashes.size(), 0);
+    if (warmed_marks != nullptr) warmed_marks->assign(hashes.size(), 0);
     for (size_t i = 0; i < hashes.size(); ++i) {
         if (auto it = by_hash_.find(hashes[i]); it != by_hash_.end()) {
-            if (warmed != nullptr && it->second->warmed_at == head) warmed->push_back(hashes[i]);
+            const bool warm = it->second->warmed_at == head;
+            if (warmed != nullptr && warm) warmed->push_back(hashes[i]);
             if (hits != nullptr) hits->push_back(hashes[i]);
             if (stamped != nullptr) (*stamped)[i] = 1;
+            if (warmed_marks != nullptr && warm) (*warmed_marks)[i] = 1;
             ++n;
         }
     }
