@@ -187,8 +187,8 @@ class HotWarm {
     //! a total. Stops early (false) on busy.
     bool report(double now_s);
 
-    //! Prune every contract whose first warm is prune_s old (idle only); false: a payload stopped it.
-    bool prune_due(double now_s);
+    //! Test only: the clock first_s / prune_s count on (null: steady).
+    std::function<double()> now_for_test;
 
     //! Test only: each flush of dropped leaf pages, as page-start addresses, before madvise.
     std::function<void(const std::vector<uintptr_t>&)> on_drop_for_test;
@@ -209,19 +209,29 @@ class HotWarm {
         double done_s{-1};            //!< last finish (steady s), -1: never finished
         double first_s{-1};           //!< first finish: prune_s counts from here
         bool pruned{false};           //!< pages now holds only the kept ones; re-warms walk touched buckets
-        bool pruning{false};          //!< a prune walk is under way (ppos resumes it)
-        WarmPos ppos{};
-        uint64_t kept{0}, dropped{0};  //!< pages the prune kept / dropped
+        bool pruning{false};          //!< the full walk under way decides drops as it reads (the scorer's WarmPos resumes it)
+        bool lost{false};             //!< a stop left decided pages unadvised: the prune is tried again
+        uint64_t kept{0}, dropped{0};  //!< pages the prune kept / advised
+        uintptr_t cur{0};             //!< the leaf page being judged
+        bool cur_t{false};            //!< a row on it is in a touched bucket
+        std::vector<uintptr_t> drop;  //!< decided this txn, advised before it closes
+        std::vector<uint32_t> kept_pg;
         bool ranging{false};          //!< a bucket-range re-warm is under way (rpos, rruns resume it)
         RangePos rpos{};
         std::vector<BucketRun> rruns{};
         uint64_t rows_ranged{0};      //!< rows the bucket-range re-warm has taken so far
-        uintptr_t pend{0};            //!< a stopped prune's current page, kept
+        uintptr_t pend{0};            //!< the page a txn ended on: kept (its number may be reused after the txn)
         uint64_t rows{0};
         uint64_t rewarms{0};          //!< every 4th re-warm walks again: commits move pages (copy-on-write)
     };
     uint64_t rewarm_ranges(const HotPick& p, Walked& w);
-    bool prune_one(const evmc::address& addr, Walked& w);
+    bool prune_wanted_(const Walked& w, double now) const;
+    void prune_judge_(Walked& w, const SlotTrack::Entry& e, const MDBX_val& v);
+    void prune_edge_(Walked& w, bool at_end);
+    void prune_decide_(Walked& w);
+    void prune_finish_(const evmc::address& addr, Walked& w);
+    double now_() const { return now_for_test ? now_for_test() : steady_s_(); }
+    static double steady_s_();
     //! A payload in flight, or (yield) a pool pre-execution round running: the warmer steps aside.
     bool busy() const noexcept {
         return (busy_ != nullptr && busy_->load(std::memory_order_relaxed)) ||

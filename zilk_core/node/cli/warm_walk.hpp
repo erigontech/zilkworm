@@ -53,6 +53,9 @@ struct WarmOpts {
     std::vector<uint32_t>* pages{nullptr};   //!< and append it here (consecutive duplicates once)
     //! Called per row while its read txn is open (the key and value point into the map).
     std::function<void(const MDBX_val&, const MDBX_val&)> on_row;
+    //! Called once per read txn, still open, as the walk leaves it: `at_end` when no row is left
+    //! in the table/key. What the callback learned of these pages is valid only until the txn ends.
+    std::function<void(bool at_end)> on_edge;
 };
 
 //! At each batch edge as (table, rows, bytes, seconds since the walk started),
@@ -191,6 +194,7 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
                 }
                 rc = step();
             }
+            if (o.on_edge) o.on_edge(rc == MDBX_NOTFOUND || done);
             mdbx_cursor_close(c);
             if (rc != MDBX_SUCCESS && rc != MDBX_NOTFOUND) return std::unexpected(Error::kDbIo);
             if (rc == MDBX_NOTFOUND) done = true;  // the end of the table

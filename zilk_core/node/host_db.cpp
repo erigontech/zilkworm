@@ -885,10 +885,9 @@ std::optional<evmc::bytes32> HostDb::get_storage(const Txn& t, const evmc::addre
     const int rc = mdbx_cursor_get(c, &k, &d, MDBX_GET_BOTH_RANGE);
     const ByteView dv = rc == MDBX_SUCCESS ? view(d) : ByteView{};
     const bool hit = dv.size() >= 32 && std::memcmp(dv.data(), slot.bytes, 32) == 0;
-    if (hit) {  // --hot-warm: the warmed row and its leaf page execution used
-        page_touch(d.iov_base);
-        slot_touch(a, slot);
-    }
+    if (hit) page_touch(d.iov_base);  // --hot-warm: the warmed leaf page execution used
+    slot_touch(a, slot);  // a miss too: the seek landed on a leaf that must stay
+    if (!hit && dv.size() >= 32) slot_touch(a, dv.data());  // the row the seek landed on
     if (tr.armed()) tr.record(a.bytes, 20, slot.bytes, 32, (hit ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
               hit ? dv.size() : 0);
     if (hit) out = pad_left32(dv.substr(32));

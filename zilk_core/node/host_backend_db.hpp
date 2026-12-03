@@ -12,6 +12,7 @@
 #include <zilk_core/core/execution/tx_capture.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/prefetch.hpp>
+#include <zilk_core/node/slot_track.hpp>
 
 #include <bit>
 #include <memory>
@@ -188,13 +189,15 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             case FlatCache::Hit::kPresent:
                 v = held;
                 ++reads_.slot_hits;
+                slot_touch(addr, key);  // --hot-warm: the cache hides the hottest slots from HostDb
                 break;
             case FlatCache::Hit::kAbsent:
                 ++reads_.slot_hits;
+                slot_touch(addr, key);
                 break;
             case FlatCache::Hit::kMiss: {
                 MissMeter m{miss_meter_(miss_slot_), &mf_last_};
-                v = db_.get_storage(txn_, addr, key);
+                v = db_.get_storage(txn_, addr, key);  // touches the slot itself
                 m.end();
                 if (cold_log_ != nullptr) log_cold_(1, addr, key, t0);
                 flat_.fill_storage(addr, key, v);

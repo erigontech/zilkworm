@@ -57,21 +57,23 @@ bool advise_runs(const PageTrack& t, const std::vector<uint32_t>& pages, int adv
 #define MADV_PAGEOUT 21
 #endif
 
-//! madvise over the page-start addresses `pages` (sorted here) as runs of at most 4096 pages;
-//! false: `stop` said so between chunks.
+//! madvise over the page-start addresses `pages` (sorted and made unique here) as runs of at most
+//! 4096 pages; returns the pages advised: fewer than pages.size() when `stop` said so between chunks.
 template <class Stop>
-bool advise_addrs(std::vector<uintptr_t>& pages, int advice, Stop&& stop) {
+size_t advise_addrs(std::vector<uintptr_t>& pages, int advice, Stop&& stop) {
     constexpr size_t kPg = PageTrack::kPage;
     std::sort(pages.begin(), pages.end());
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+    size_t done = 0;
     for (size_t i = 0; i < pages.size();) {
         size_t j = i + 1;
         while (j < pages.size() && j - i < 4096 && pages[j] == pages[j - 1] + kPg) ++j;
-        if (stop()) return false;
+        if (stop()) break;
         (void)::madvise(reinterpret_cast<void*>(pages[i]), (j - i) * kPg, advice);
+        done += j - i;
         i = j;
     }
-    return true;
+    return done;
 }
 
 double steady_now_s() {
@@ -341,7 +343,6 @@ void HotWarm::run() noexcept {
             }
             if (warm_one() == 0) {
                 const double now = steady_now_s();
-                if (popts_.prune_s > 0 && slots_ != nullptr) prune_due(now);
                 if ((track_ != nullptr || slots_ != nullptr) && now - last_report_s_ >= double(popts_.report_s) &&
                     report(now))
                     last_report_s_ = now;
@@ -357,6 +358,8 @@ void HotWarm::run() noexcept {
     }
 }
 
+double HotWarm::steady_s_() { return steady_now_s(); }
+
 uint64_t HotWarm::warm_one() {
     if (busy()) return 0;
     const std::vector<HotPick> picks = scorer_->pick(busy_);
@@ -369,7 +372,8 @@ uint64_t HotWarm::warm_one() {
     Walked& w = walked_[p.addr];
     if (slots_ != nullptr) (void)slots_->add(p.addr);  // execution's reads count from the first warm
     if (w.pruned) return rewarm_ranges(p, w);  // page numbers moved; the touched buckets did not
-    if (track_ != nullptr && w.done_s >= 0 && !w.pages.empty() && ++w.rewarms % 4 != 0) {
+    const bool prune_now = prune_wanted_(w, now_());
+    if (track_ != nullptr && w.done_s >= 0 && !w.pages.empty() && !prune_now && ++w.rewarms % 4 != 0) {
         // A re-warm of a walked contract: ask for its listed pages (only the used ones once
         // pruned); resident pages cost no I/O, so only what was evicted is read again.
         std::vector<uint32_t> sorted = w.pages;
@@ -378,7 +382,7 @@ uint64_t HotWarm::warm_one() {
             --w.rewarms;  // a payload cut it short: the same re-warm next time
             return 0;
         }
-        w.done_s = steady_now_s();
+        w.done_s = now_();
         scorer_->mark_warmed(p.addr, w.rows);
         sys_println("{\"hotwarm\":\"rewarm_pages\",\"addr\":\"" + HotContracts::hex(p.addr) +
                     "\",\"pages\":" + std::to_string(w.pages.size()) + ",\"pruned\":" + (w.pruned ? "true" : "false") + "}");
@@ -391,9 +395,23 @@ uint64_t HotWarm::warm_one() {
     o.pace_ms = 1;  // one batch of 4096 rows, then a millisecond: this thread can wait
     WarmPos pos = scorer_->walk_of(p.addr);  // an unfinished walk continues where it stopped
     o.resume = &pos;
-    if (!pos.have) w.pages.clear();  // a fresh walk lists its pages anew
+    if (!pos.have) {  // a fresh walk lists its pages anew, and begins a prune when one is due
+        w.pages.clear();
+        w.pruning = prune_now;
+        w.lost = false;
+        w.kept = w.dropped = 0;
+        w.cur = w.pend = 0;
+        w.drop.clear();
+        w.kept_pg.clear();
+    }
     o.track = track_;
     o.pages = &w.pages;
+    const SlotTrack::Entry* const judged = w.pruning && slots_ != nullptr ? slots_->find(p.addr) : nullptr;
+    if (w.pruning && judged == nullptr) w.pruning = false;
+    if (w.pruning) {
+        o.on_row = [&](const MDBX_val&, const MDBX_val& v) { prune_judge_(w, *judged, v); };
+        o.on_edge = [&](bool at_end) { prune_edge_(w, at_end); };
+    }
     bool stopped = false;
     const auto t0 = std::chrono::steady_clock::now();
     const auto r = warm_table(db_, "storage", o, [&](const char*, uint64_t rows, uint64_t, double) {
@@ -417,9 +435,10 @@ uint64_t HotWarm::warm_one() {
         return 0;
     }
     scorer_->mark_warmed(p.addr, pos.rows);
-    w.done_s = steady_now_s();
+    w.done_s = now_();
     if (w.first_s < 0) w.first_s = w.done_s;
     w.rows = pos.rows;
+    if (w.pruning) prune_finish_(p.addr, w);
     {
         std::lock_guard lk{mu_};
         ++stats_.done;
@@ -465,7 +484,7 @@ uint64_t HotWarm::rewarm_ranges(const HotPick& p, Walked& w) {
     if (w.rpos.run < w.rruns.size()) return 0;  // a payload took it: the same runs continue next time
     w.ranging = false;
     scorer_->mark_warmed(p.addr, w.rows);
-    w.done_s = steady_now_s();
+    w.done_s = now_();
     sys_println("{\"hotwarm\":\"rewarm_ranges\",\"addr\":\"" + HotContracts::hex(p.addr) +
                 "\",\"runs\":" + std::to_string(w.rruns.size()) + ",\"rows\":" + std::to_string(w.rows_ranged) +
                 ",\"ms\":" + std::to_string(ms) + "}");
@@ -473,95 +492,81 @@ uint64_t HotWarm::rewarm_ranges(const HotPick& p, Walked& w) {
     return std::max<uint64_t>(w.rows, 1);
 }
 
-bool HotWarm::prune_due(double now) {
-    if (slots_ == nullptr || popts_.prune_s == 0) return true;
-    for (auto& [addr, w] : walked_) {
-        if (w.pruned || w.done_s < 0 || w.first_s < 0 || w.rows < kMinPruneRows ||
-            now - w.first_s < double(popts_.prune_s))
-            continue;
-        if (busy() || stop_.load(std::memory_order_relaxed) || !prune_one(addr, w)) return false;
-    }
-    return true;
+bool HotWarm::prune_wanted_(const Walked& w, double now) const {
+    if (slots_ == nullptr || popts_.prune_s == 0 || w.pruned) return false;
+    if (w.pruning) return true;  // a stopped deciding walk goes on
+    return w.done_s >= 0 && w.first_s >= 0 && w.rows >= kMinPruneRows && now - w.first_s >= double(popts_.prune_s);
 }
 
-bool HotWarm::prune_one(const evmc::address& addr, Walked& w) {
-    SlotTrack::Entry* e = slots_->find(addr);
-    if (e == nullptr) return true;
-    const int advice = popts_.prune_pageout ? MADV_PAGEOUT : MADV_COLD;
-    if (!w.pruning) {
-        w.ppos = WarmPos{};
-        w.pages.clear();  // refilled with the kept pages
-        w.kept = w.dropped = 0;
-        w.pend = 0;
-        w.pruning = true;
-    }
+// The full walk judges as it reads (a prune never adds a walk: evicted leaves it must read are read anyway).
+// A leaf page is kept when any row on it sits in a touched bucket.
+void HotWarm::prune_judge_(Walked& w, const SlotTrack::Entry& e, const MDBX_val& v) {
     constexpr uintptr_t kMask = ~(uintptr_t{PageTrack::kPage} - 1);
-    uintptr_t cur = w.pend;  // a page the stopped walk was on and kept: still kept
-    bool cur_t = cur != 0;
-    std::vector<uintptr_t> drop;
-    const auto decide = [&] {
-        if (cur == 0) return;
-        if (cur_t) {
-            ++w.kept;
-            if (track_ != nullptr && track_->covers(reinterpret_cast<void*>(cur))) w.pages.push_back(track_->page_of(reinterpret_cast<void*>(cur)));
-        } else {
-            ++w.dropped;
-            drop.push_back(cur);
-        }
-        cur = 0;
-    };
-    // A leaf page is kept when any row on it sits in a touched bucket.
-    WarmOpts o;
-    o.only_key.assign(addr.bytes, addr.bytes + 20);
-    o.pace_ms = 1;
-    o.resume = &w.ppos;
-    o.on_row = [&](const MDBX_val&, const MDBX_val& v) {
-        const uintptr_t pg = reinterpret_cast<uintptr_t>(v.iov_base) & kMask;
-        const bool t = v.iov_len < 32 || SlotTrack::test(*e, SlotTrack::bucket_of(static_cast<const uint8_t*>(v.iov_base)));
-        if (pg != cur) {
-            decide();
-            cur = pg;
-            cur_t = false;
-        }
-        cur_t = cur_t || t;
-    };
-    bool stopped = false;
-    // The read txn is closed when this runs: the pages decided in the batch are advised here.
-    const auto flush = [&] {
-        if (on_drop_for_test) on_drop_for_test(drop);
-        const bool ok = advise_addrs(drop, advice, [&] { return busy() || stop_.load(std::memory_order_relaxed); });
-        drop.clear();
-        return ok;
-    };
-    const auto r = warm_table(db_, "storage", o, [&](const char*, uint64_t, uint64_t, double) {
-        if (on_progress_for_test) on_progress_for_test(0);
-        stopped = !flush() || stop_.load(std::memory_order_relaxed) || busy();
-        return !stopped;
-    });
-    if (!r) {
-        w.pruning = false;
-        return true;
+    const uintptr_t pg = reinterpret_cast<uintptr_t>(v.iov_base) & kMask;
+    if (pg == w.pend) return;  // the page the last txn ended on is already kept
+    w.pend = 0;
+    if (pg != w.cur) {
+        prune_decide_(w);
+        w.cur = pg;
+        w.cur_t = false;
     }
-    if (stopped) {
-        w.pend = cur_t ? cur : 0;
-        return false;
+    w.cur_t = w.cur_t || v.iov_len < 32 ||
+              SlotTrack::test(e, SlotTrack::bucket_of(static_cast<const uint8_t*>(v.iov_base)));
+}
+
+void HotWarm::prune_decide_(Walked& w) {
+    if (w.cur == 0) return;
+    if (w.cur_t) {
+        ++w.kept;
+        if (track_ != nullptr && track_->covers(reinterpret_cast<void*>(w.cur)))
+            w.kept_pg.push_back(track_->page_of(reinterpret_cast<void*>(w.cur)));
+    } else {
+        w.drop.push_back(w.cur);
     }
-    decide();
-    flush();
-    w.pruned = true;
+    w.cur = 0;
+}
+
+// Runs with the read txn still open: its snapshot pins every page decided in it, so none is reused before the madvise.
+void HotWarm::prune_edge_(Walked& w, bool at_end) {
+    if (at_end) {
+        prune_decide_(w);
+    } else if (w.cur != 0) {  // the next txn sees this page under a number nothing pins: it stays
+        w.cur_t = true;
+        const uintptr_t last = w.cur;
+        prune_decide_(w);
+        w.pend = last;
+    }
+    if (on_drop_for_test) on_drop_for_test(w.drop);
+    const size_t n = advise_addrs(w.drop, popts_.prune_pageout ? MADV_PAGEOUT : MADV_COLD,
+                                  [&] { return busy() || stop_.load(std::memory_order_relaxed); });
+    w.dropped += n;
+    if (n < w.drop.size()) w.lost = true;  // advised: n; the rest stay resident, so this prune is not final
+    w.drop.clear();
+}
+
+void HotWarm::prune_finish_(const evmc::address& addr, Walked& w) {
     w.pruning = false;
     w.pend = 0;
-    w.ppos = WarmPos{};
+    if (w.lost) {  // the next full walk decides again
+        w.lost = false;
+        w.kept_pg.clear();
+        std::lock_guard lk{mu_};
+        stats_.pruned += w.dropped;
+        return;
+    }
+    w.pruned = true;
+    w.pages = std::move(w.kept_pg);
+    w.kept_pg.clear();
     const uint64_t all = w.kept + w.dropped;
     scorer_->set_resident_frac(addr, all == 0 ? 1.0 : double(w.kept) / double(all));
     {
         std::lock_guard lk{mu_};
         stats_.pruned += w.dropped;
     }
+    const SlotTrack::Entry* e = slots_->find(addr);
     sys_println("{\"hotwarm\":\"prune\",\"addr\":\"" + HotContracts::hex(addr) + "\",\"mode\":\"" +
-                (popts_.prune_pageout ? "pageout" : "cold") + "\",\"buckets\":" + std::to_string(SlotTrack::count(*e)) +
+                (popts_.prune_pageout ? "pageout" : "cold") + "\",\"buckets\":" + std::to_string(e ? SlotTrack::count(*e) : 0) +
                 ",\"kept\":" + std::to_string(w.kept) + ",\"dropped\":" + std::to_string(w.dropped) + "}");
-    return true;
 }
 
 bool HotWarm::report(double now) {

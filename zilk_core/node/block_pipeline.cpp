@@ -485,9 +485,11 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         if (page_track_ && !g_page_track.compare_exchange_strong(none, page_track_.get())) page_track_.reset();  // one tracker per process
         sys_println(std::string{"{\"hotwarm\":\"page_track\",\"on\":"} + (page_track_ ? "true" : "false") +
                     ",\"pages\":" + std::to_string(page_track_ ? page_track_->pages() : 0) + "}");
-        slot_track_ = std::make_unique<SlotTrack>();
-        SlotTrack* no_slots = nullptr;
-        if (!g_slot_track.compare_exchange_strong(no_slots, slot_track_.get())) slot_track_.reset();  // one per process
+        if (cfg_.hot_warm_prune_s > 0) {  // the hook costs a lookup per storage read: only a prune needs it
+            slot_track_ = std::make_unique<SlotTrack>();
+            SlotTrack* no_slots = nullptr;
+            if (!g_slot_track.compare_exchange_strong(no_slots, slot_track_.get())) slot_track_.reset();  // one per process
+        }
         hotwarm_ = std::make_unique<HotWarm>(db_, hot_contracts_, &busy_, cfg_.engine_cpu, true, page_track_.get(),
                                              HotWarm::PageOpts{.report_s = cfg_.hot_warm_report_s,
                                                                .prune_s = cfg_.hot_warm_prune_s,
