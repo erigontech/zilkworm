@@ -430,7 +430,48 @@ class ReuseTable {
         uint8_t q = kQueued;
         return ready_[i].compare_exchange_strong(q, kRunning, std::memory_order_acq_rel);
     }
-    void publish(size_t i) noexcept { ready_[i].store(kPublished, std::memory_order_release); }
+    //! False: the serial pass ran i first (serial_won) and the capture is dropped.
+    bool publish(size_t i) noexcept {
+        uint8_t s = ready_[i].load(std::memory_order_relaxed);
+        do {
+            if (s == kCancelled) return false;
+        } while (!ready_[i].compare_exchange_weak(s, kPublished, std::memory_order_release, std::memory_order_relaxed));
+        return true;
+    }
+
+    // ---- --spec-race-serial: the pass runs a transaction a worker is making instead of waiting for it ----------------
+    //! The mark a raced run watches: the pass's run aborts when it reads kPublished, the worker's when kCancelled.
+    const std::atomic<uint8_t>* mark(size_t i) const noexcept { return &ready_[i]; }
+    static constexpr uint8_t kMarkPublished = 2, kMarkCancelled = 4;
+    //! Serial side: the pass's own run of i finished first. True: the worker's run is cancelled (it publishes nothing);
+    //! false: it had published (or given up) after the pass's run ended (a tie: the pass's run is used).
+    bool serial_won(size_t i, uint64_t us) noexcept {
+        srace.ser_us += us;
+        uint8_t r = kRunning;
+        const bool cancelled = ready_[i].compare_exchange_strong(r, kCancelled, std::memory_order_acq_rel);
+        ++(cancelled ? srace.ser : srace.tie);
+        return cancelled;
+    }
+    //! Serial side: the worker published first; the pass's run was aborted after `us`.
+    TxCapture* worker_won(size_t i, uint64_t us) noexcept {
+        ++srace.wkr;
+        srace.wkr_us += us;
+        TxCapture* c = ready(i);
+        if (c != nullptr) note_race_tx(i, *c);
+        return c;
+    }
+    //! On for the block (the arm): a capture being made is raced, not waited for (capture_for_serial's `race`).
+    bool serial_race{false};
+    struct SerialRace {
+        uint32_t n{0};        //!< races begun by the pass
+        uint32_t ser{0};      //!< won by the pass's run, the worker cancelled
+        uint32_t tie{0};      //!< the pass's run ended first, the worker published (or gave up) before the cancel
+        uint32_t wkr{0};      //!< won by the worker's publish
+        uint64_t ser_us{0};   //!< pass run time in races it won
+        uint64_t wkr_us{0};   //!< pass run time in races it lost (aborted)
+        std::atomic<uint32_t> dropped{0};  //!< worker side: runs that saw the cancel
+    };
+    SerialRace srace;  //!< n, ser, wkr, *_us: serial pass only
 
     //! Serial side: the capture for transaction i if a worker has published it.
     TxCapture* ready(size_t i) noexcept {
@@ -468,11 +509,20 @@ class ReuseTable {
     //! taken, it is waited for as one being made. What the worker publishes behind the pass is never read, so a
     //! wait can only save work.
     //! nullptr: none, now or ever.
-    TxCapture* capture_for_serial(size_t i, std::chrono::microseconds limit, uint64_t gas_limit) noexcept {
+    //! `race_it` (--spec-race-serial): where a capture being made would be waited for with no limit, *race_it is set and
+    //! nullptr returned: the pass runs the transaction itself beside the worker.
+    TxCapture* capture_for_serial(size_t i, std::chrono::microseconds limit, uint64_t gas_limit,
+                                  bool* race_it = nullptr) noexcept {
         if (i >= caps_.size()) return nullptr;
         uint8_t s = ready_[i].load(std::memory_order_acquire);
         if (s == kPublished) return &caps_[i];
+        const auto raced = [&] {
+            ++srace.n;
+            *race_it = true;
+            return nullptr;
+        };
         if (race_reexec_max_gas != 0 && s == kRunning) {
+            if (race_it != nullptr) return raced();
             s = wait_running_counted(i);
             if (s == kPublished) {
                 note_race_tx(i, caps_[i]);
@@ -496,6 +546,7 @@ class ReuseTable {
             }
             race_waited_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count());
+            if (s == kRunning && race_it != nullptr) return raced();
             if (s == kRunning) s = wait_running_counted(i);  // a worker took it under the wait: it is being made now
             if (s == kPublished) {
                 note_race_tx(i, caps_[i]);
@@ -921,7 +972,8 @@ class ReuseTable {
     SerialStats ser;  //!< written by the serial pass only, when `serial_meter` is on
 
   private:
-    static constexpr uint8_t kNone = 0, kQueued = 1, kPublished = 2, kRunning = 3;
+    static constexpr uint8_t kNone = 0, kQueued = 1, kPublished = 2, kRunning = 3, kCancelled = 4;
+    static_assert(kMarkPublished == kPublished && kMarkCancelled == kCancelled);
     std::vector<TxCapture> caps_;
     std::vector<std::atomic<uint8_t>> ready_;
     std::vector<TxCapture> caps2_;           //!< round two; empty unless enable_round_two() was called

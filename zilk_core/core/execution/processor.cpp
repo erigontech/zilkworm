@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <variant>
 
+#include <evmone/abort_watch.hpp>
 #include <evmone/evmone.h>
 #include <evmone/vm.hpp>
 #include <evmone/test/state/state.hpp>
@@ -18,6 +19,7 @@
 #include <utility>
 #ifdef HOST_EXEC
 #include <atomic>
+#include <cassert>
 #include <set>
 #endif
 
@@ -109,6 +111,13 @@ evmc::bytes32 ExecutionProcessor::get_block_hash_for_evm(int64_t block_num) cons
 }
 
 void ExecutionProcessor::execute_transaction(const Transaction& txn, Receipt& receipt) noexcept {
+#ifdef HOST_EXEC
+    (void)execute_transaction_watched(txn, receipt, nullptr, 0);
+}
+
+bool ExecutionProcessor::execute_transaction_watched(const Transaction& txn, Receipt& receipt,
+                                                     const std::atomic<uint8_t>* mark, uint8_t on) noexcept {
+#endif
     ActiveStateView direct_view{direct_};
 #ifdef HOST_EXEC
     std::optional<CapturingStateView> capturing;
@@ -188,8 +197,19 @@ void ExecutionProcessor::execute_transaction(const Transaction& txn, Receipt& re
                     .min_gas_cost = floor_cost};
     }
 
+#ifdef HOST_EXEC
+    std::optional<evmone::AbortWatchScope> watch;
+    if (mark != nullptr) {
+        assert(txn.authorizations.empty());
+        watch.emplace(mark, on);
+    }
+#endif
     auto evm1_receipt = evmone::state::transition(
         evm1_state_view, evm1_block_, evm1_block_hashes, evm1_txn, rev, vm_, tx_props);
+#ifdef HOST_EXEC
+    if (watch && watch->fired()) return false;
+    watch.reset();
+#endif
 
     const auto gas_used = static_cast<uint64_t>(evm1_receipt.gas_used);
     cumulative_gas_used_ += gas_used;
@@ -224,6 +244,9 @@ void ExecutionProcessor::execute_transaction(const Transaction& txn, Receipt& re
     }
 #endif
     apply_state_diff(evm1_receipt.state_diff);
+#ifdef HOST_EXEC
+    return true;
+#endif
 }
 
 #ifdef HOST_EXEC
@@ -457,6 +480,27 @@ bool ExecutionProcessor::use_capture(TxCapture& cap, const Transaction& txn, Rec
 }
 #endif  // HOST_EXEC
 
+#ifdef HOST_EXEC
+bool ExecutionProcessor::race_serial(const Transaction& txn, Receipt& receipt, size_t tx_index,
+                                     std::optional<TxCapture>& real, TxCapture*& spec) noexcept {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto us = [&] {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+    };
+    if (reuse_->round_three()) capture_ = &real.emplace();
+    if (execute_transaction_watched(txn, receipt, reuse_->mark(tx_index), ReuseTable::kMarkPublished)) {
+        reuse_->serial_won(tx_index, us());
+        return true;
+    }
+    capture_ = nullptr;
+    real.reset();
+    spec = reuse_->worker_won(tx_index, us());
+    return false;
+}
+
+#endif  // HOST_EXEC
+
 ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipts) noexcept {
     const evmc_revision rev{revision()};
 #ifdef HOST_EXEC
@@ -532,12 +576,21 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         // --spec-race-reexec-max-gas the wait for one being made has no limit of its own (the table's
         // safety cap is all that bounds it), and one queued above the gas limit is waited for too: the
         // pass's own execution of either would redo what the worker is about to do.
+        // --spec-race-serial: a capture being made is raced instead (race_serial).
+        bool race_it = false;
+        const bool may_race = reuse_ != nullptr && reuse_->serial_race && txn.authorizations.empty();
         TxCapture* spec = reuse_ == nullptr ? nullptr
                           : reuse_->race
                               ? reuse_->capture_for_serial(tx_index, std::chrono::microseconds(reuse_->race_limit_us),
-                                                           txn.gas_limit)
+                                                           txn.gas_limit, may_race ? &race_it : nullptr)
                               : reuse_->ready(tx_index);
         lap.mark(SerialStats::kWait);
+        std::optional<TxCapture> raced_real;  // the pass's run won: what it did, for round three's map
+        bool raced = false;
+        if (race_it) {
+            raced = race_serial(txn, *receipt_it, tx_index, raced_real, spec);
+            lap.mark(raced ? SerialStats::kNocap : SerialStats::kWait);
+        }
         // Round two: the transaction's second capture, which the prediction made against the state its predecessors were
         // expected to leave (ReuseTable::enable_round_two). It is looked for when the transaction has a first one; a
         // transaction that was predicted to fail and has a second one waits for it, within bounds that never stall the block.
@@ -549,7 +602,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 lap.mark(SerialStats::kRespecWait);
             }
         }
-        bool done = false;
+        bool done = raced;
         if (spec != nullptr) {
             ++reuse_->stats.ready;
             if (spec2 != nullptr) {
@@ -630,6 +683,9 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 execute_transaction(txn, *receipt_it);
             }
             lap.mark(spec != nullptr ? SerialStats::kReexec : SerialStats::kNocap);
+        } else if (raced) {
+            ++reuse_->stats.missing;
+            if (raced_real) reuse_->fed(tx_index, &*raced_real);
         } else if (reuse_ != nullptr && reuse_->round_two()) {
             reuse_->fed(tx_index, nullptr);  // a capture did it: if the second one was taken from the queue, say it is done
         }

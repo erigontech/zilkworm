@@ -316,6 +316,10 @@ class BlockPipeline {
         //! mark it left, so the wait is finite without it -- the cap is for a bug, and how often it fires is
         //! counted on the VALID line (spec_race_run_caps).
         uint32_t spec_race_run_cap_us{200'000};
+        //! --spec-race-serial: where the pass would wait with no limit for a capture being made (reexec cap set), it runs
+        //! the transaction itself beside the worker; the first to finish wins, the loser's run is dropped.
+        bool spec_race_serial{false};
+        bool spec_race_serial_random{false};  //!< each block draws on/off (VALID `srace`); wins over spec_race_serial
         //! With reuse on: a field is compared only where the transaction
         //! observed it. EIP-7702 authorizations no longer make every field of every
         //! account exact (the authorities' nonces still are), and the sender's

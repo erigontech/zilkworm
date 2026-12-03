@@ -14,6 +14,7 @@
 #include <zilk_core/core/chain/config.hpp>
 #ifdef HOST_EXEC
 #include <atomic>
+#include <optional>
 #include <zilk_core/core/execution/defer.hpp>
 #include <zilk_core/core/execution/tx_capture.hpp>
 #endif
@@ -77,6 +78,13 @@ class ExecutionProcessor {
      * Precondition: transaction must be valid.
      */
     void execute_transaction(const Transaction& txn, Receipt& receipt) noexcept;
+
+#ifdef HOST_EXEC
+    //! execute_transaction that aborts when `*mark == on` (evmone::AbortWatch). False: aborted, and nothing of the
+    //! run is kept (state, receipt, gas sums, BAL, capture). Precondition: no EIP-7702 authorizations.
+    bool execute_transaction_watched(const Transaction& txn, Receipt& receipt, const std::atomic<uint8_t>* mark,
+                                     uint8_t on) noexcept;
+#endif
 
     //! \brief Execute the block.
     //! \remarks Warning: This method does not verify state root; pre-Byzantium receipt root isn't validated either.
@@ -152,6 +160,11 @@ class ExecutionProcessor {
     //! not null, names the capture in a shadow mismatch (the first capture is the one that is not named).
     bool use_capture(TxCapture& cap, const Transaction& txn, Receipt& receipt, size_t tx_index, SerialLap& lap,
                      std::string* why, SerialStats::Id charge_as, const char* what);
+    //! --spec-race-serial: the pass runs transaction i while a worker makes its capture. True: the pass's run finished
+    //! first and is applied (the worker is cancelled; `real` holds it under round three). False: the worker published
+    //! first, the run is dropped, and `spec` is the capture.
+    bool race_serial(const Transaction& txn, Receipt& receipt, size_t tx_index, std::optional<TxCapture>& real,
+                     TxCapture*& spec) noexcept;
     //! Empty if a real execution and a capture (its diff already rebased)
     //! produced the same result, else what differs.
     static std::string compare_results(const TxCapture& real, const TxCapture& spec,
