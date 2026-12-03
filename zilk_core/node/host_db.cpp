@@ -5,6 +5,7 @@
 
 #include <zilk_core/print.hpp>
 
+#include <cerrno>
 #include <cstdlib>
 #include <ctime>
 #include <fcntl.h>
@@ -451,6 +452,12 @@ const char* HostDb::unsupported_option(StoreLayout l, const Options& o) noexcept
 
 void HostDb::write_sync_marker_(int rc) noexcept {
     if (sync_marker_.empty()) return;
+    // The marker is the restart's refusal: a failed write here must be said, or the next open finds no marker.
+    const auto report = [](const std::filesystem::path& marker, const char* where) {
+        std::fprintf(stderr, "{\"sync_marker_write_failed\":{\"marker\":\"%s\",\"where\":\"%s\",\"errno\":%d}}\n",
+                     marker.c_str(), where, errno);
+        std::fflush(stderr);
+    };
     MDBX_envinfo info{};
     uint64_t txnid = 0;
     if (env_ != nullptr && mdbx_env_info_ex(env_, nullptr, &info, sizeof(info)) == MDBX_SUCCESS) txnid = info.mi_recent_txnid;
@@ -459,13 +466,16 @@ void HostDb::write_sync_marker_(int rc) noexcept {
                                 static_cast<long long>(std::time(nullptr)), rc, static_cast<unsigned long long>(txnid),
                                 static_cast<unsigned long long>(extent_seq_.load(std::memory_order_relaxed)));
     const int fd = ::open(sync_marker_.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return;
-    if (n > 0) (void)!::write(fd, buf, static_cast<size_t>(n));
-    (void)::fsync(fd);
+    if (fd < 0) {
+        report(sync_marker_, "open");
+        return;
+    }
+    if (n > 0 && ::write(fd, buf, static_cast<size_t>(n)) != static_cast<ssize_t>(n)) report(sync_marker_, "write");
+    if (::fsync(fd) != 0) report(sync_marker_, "fsync");
     ::close(fd);
     const int dfd = ::open(sync_marker_.parent_path().c_str(), O_RDONLY | O_DIRECTORY);
     if (dfd >= 0) {
-        (void)::fsync(dfd);
+        if (::fsync(dfd) != 0) report(sync_marker_, "dirfsync");
         ::close(dfd);
     }
 }
