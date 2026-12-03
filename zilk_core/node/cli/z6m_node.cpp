@@ -742,6 +742,9 @@ void usage() {
         "                         stop a head's pre-execution once the selected\n"
         "                         transactions declare x times the head's gas limit\n"
         "                         (default 0 = no cap)\n"
+        "  --pool-warm-max-age <n>\n"
+        "                         leave out of pre-execution a transaction older than n\n"
+        "                         heads since the pool added it (default 0 = no cap)\n"
         "  --pool-warm-dump <n>   at a head whose pre-execution budget ran out, log what the\n"
         "                         rounds selected (sender, nonce, tip, gas, age) and, at the\n"
         "                         next head, which of it left the pool; once per n heads\n"
@@ -936,7 +939,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool reuse_per_field = node_defaults::kReusePerField;        // --reuse-per-field: compare a field only where the transaction observed it
     int engine_cpu = -1;
     unsigned pool_prewarm_threads = node_defaults::kPoolPrewarmThreads;
-    uint32_t pool_prewarm_budget = 1024, pool_warm_dump = 0, pool_warm_sender_cap = 0;
+    uint32_t pool_prewarm_budget = 1024, pool_warm_dump = 0, pool_warm_sender_cap = 0, pool_warm_max_age = 0;
     bool pool_warm_rank_first = false;
     double pool_warm_gas_mult = 0;
     bool mem_pressure_adapt = false;
@@ -1322,6 +1325,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--pool-warm-gas-mult") {
             if (!dbl_flag("--pool-warm-gas-mult", next("--pool-warm-gas-mult"), 0.0, 100.0, pool_warm_gas_mult)) return 2;
         }
+        else if (a == "--pool-warm-max-age") { if (!num("--pool-warm-max-age", pool_warm_max_age, 0, kAnyValue)) return 2; }
         else if (a == "--pool-warm-dump") { if (!num("--pool-warm-dump", pool_warm_dump, 0, kAnyValue)) return 2; }
         else if (a == "--pool-prewarm-budget") { if (!num("--pool-prewarm-budget", pool_prewarm_budget, 1, kAnyValue)) return 2; }
         else if (a == "--mem-pressure-adapt") {
@@ -1835,6 +1839,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.pool_warm_rank_first = pool_warm_rank_first;
     pc.pool_warm_sender_cap = pool_warm_sender_cap;
     pc.pool_warm_gas_mult = pool_warm_gas_mult;
+    pc.pool_warm_max_age = pool_warm_max_age;
     pc.mem_pressure_adapt = mem_pressure_adapt;
     pc.async_commit = !sync_commit;
     pc.coalesce_meter = coalesce_meter;
@@ -2391,7 +2396,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 const auto pp = pipe.pool_prewarm_stats();
                 std::printf("txpool pending=%zu blobs=%zu accepted=%llu rejected=%llu included=%llu stale=%llu expired=%llu  "
                             "prewarm rounds=%llu txs=%llu positions=%llu ms=%llu interrupted=%llu  "
-                            "warm_skip fit=%llu fee=%llu\n",
+                            "warm_skip fit=%llu fee=%llu age=%llu\n",
                             ps.pending, ps.blobs, static_cast<unsigned long long>(ps.accepted),
                             static_cast<unsigned long long>(ps.rejected),
                             static_cast<unsigned long long>(ps.included),
@@ -2403,7 +2408,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                             static_cast<unsigned long long>(pp.ms),
                             static_cast<unsigned long long>(pp.interrupted),
                             static_cast<unsigned long long>(ps.warm_skip_fit),
-                            static_cast<unsigned long long>(ps.warm_skip_fee));
+                            static_cast<unsigned long long>(ps.warm_skip_fee),
+                            static_cast<unsigned long long>(ps.warm_skip_age));
             }
             std::printf("head %llu  valid=%llu invalid=%llu syncing=%llu accepted=%llu reorg=%llu "
                         "auth_fail=%llu  reads: %llu by position, %llu stale, %llu by hash\n",

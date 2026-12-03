@@ -102,7 +102,8 @@ void BlockPipeline::pool_loop_() {
         const TxPool::WarmPolicy pol{.rank_first_tip = cfg_.pool_warm_rank_first,
                                      .sender_cap = cfg_.pool_warm_sender_cap,
                                      .gas_cap = gas_capped ? gas_left : 0,
-                                     .gas_skipped = &gas_skipped};
+                                     .gas_skipped = &gas_skipped,
+                                     .max_age = cfg_.pool_warm_max_age};
         auto entries = pool_->to_warm(head.number, round_cap, intx::uint256{head_base_fee_lo_.load()}, pol);
         if (entries.empty()) {
             if (gas_skipped) budget_left = 0;  // what is cold does not fit the gas left: no rescans for the rest of the head
