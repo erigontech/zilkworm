@@ -317,14 +317,18 @@ uint64_t HotWarm::warm_one() {
     if (picks.empty()) return 0;
     const HotPick p = picks.front();
     Walked& w = walked_[p.addr];
-    if (w.pruned && track_ != nullptr) {  // re-warm a pruned contract: only the pages execution used
-        for_runs(w.pages, [&](uint32_t pg, size_t n) {
+    if (track_ != nullptr && w.done_s >= 0 && !w.pages.empty()) {
+        // A re-warm of a walked contract: ask for its listed pages (only the used ones once
+        // pruned); resident pages cost no I/O, so only what was evicted is read again.
+        std::vector<uint32_t> sorted = w.pages;
+        std::sort(sorted.begin(), sorted.end());
+        for_runs(sorted, [&](uint32_t pg, size_t n) {
             (void)::madvise(track_->addr_of(pg), n * PageTrack::kPage, MADV_WILLNEED);
         });
         w.done_s = steady_now_s();
         scorer_->mark_warmed(p.addr, w.rows);
-        sys_println("{\"hotwarm\":\"rewarm_hot\",\"addr\":\"" + HotContracts::hex(p.addr) +
-                    "\",\"pages\":" + std::to_string(w.pages.size()) + "}");
+        sys_println("{\"hotwarm\":\"rewarm_pages\",\"addr\":\"" + HotContracts::hex(p.addr) +
+                    "\",\"pages\":" + std::to_string(w.pages.size()) + ",\"pruned\":" + (w.pruned ? "true" : "false") + "}");
         return std::max<uint64_t>(w.rows, 1);
     }
     set_warming(HotContracts::hex(p.addr));
