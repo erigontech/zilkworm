@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cassert>
 #include <cstring>
 #include <iterator>
 #include <memory>
@@ -33,6 +34,7 @@ class CollectingNodeSink final : public ::zilkworm::NodeSink {
         const size_t klen = encode_mem_key(owner, path, kbuf);
         std::string key{reinterpret_cast<const char*>(kbuf), klen};
         ++put_calls_;
+        if (flat_) unflat();
 
         // A block CAN write the same position more than once -- a restructure can
         // land a different node where one already went -- and the last emission
@@ -65,9 +67,15 @@ class CollectingNodeSink final : public ::zilkworm::NodeSink {
     //! tries of distinct accounts (distinct, non-zero owners), so no other put to this sink can name the same position, and indexing them would
     //! cost a string and a map node each on the thread that waits. Were a position to repeat, both rows would reach the write set and the later
     //! would win in commit_block's stable sort, as put()'s overwrite gives.
+    //! The rows are not moved here: the part's vector is kept whole with its place in puts_ and spliced in by flatten(), when the rows are read
+    //! (the write set's take, after the reply): the join is on the root's path, the splice is not.
     void join(::zilkworm::NodeSink& part) override {
         auto& p = static_cast<CollectingNodeSink&>(part);  // fork() made it
-        puts_.insert(puts_.end(), std::make_move_iterator(p.puts_.begin()), std::make_move_iterator(p.puts_.end()));
+        p.flatten();  // a part that was itself joined into
+        if (!p.puts_.empty()) {
+            segs_.push_back({puts_.size(), std::move(p.puts_)});
+            seg_rows_ += segs_.back().rows.size();
+        }
         unlinks_.insert(unlinks_.end(), p.unlinks_.begin(), p.unlinks_.end());
         put_calls_ += p.put_calls_;
         p.puts_.clear();
@@ -75,26 +83,68 @@ class CollectingNodeSink final : public ::zilkworm::NodeSink {
         p.put_calls_ = 0;
     }
 
-    std::vector<BlockWriteSet::NodePut> take_puts() { return std::move(puts_); }
+    std::vector<BlockWriteSet::NodePut> take_puts() {
+        flatten();
+        pos_index_.clear();  // puts_ moves out: the index would name rows that are gone
+        return std::move(puts_);
+    }
     std::vector<evmc::bytes32> take_unlinks() { return std::move(unlinks_); }
 
-    const std::vector<BlockWriteSet::NodePut>& puts() const noexcept { return puts_; }
+    // Not const: flatten() has to run first.
+    const std::vector<BlockWriteSet::NodePut>& puts() {
+        flatten();
+        return puts_;
+    }
     const std::vector<evmc::bytes32>& unlinks() const noexcept { return unlinks_; }
 
     void reset() noexcept {
         puts_.clear();
+        segs_.clear();
+        seg_rows_ = 0;
+        flat_ = false;
         unlinks_.clear();
         pos_index_.clear();
         put_calls_ = 0;
     }
 
     //! Distinct positions this block writes: one row each, by construction.
-    size_t distinct_positions() const noexcept { return puts_.size(); }
+    size_t distinct_positions() const noexcept { return puts_.size() + seg_rows_; }
     //! Total emissions, before either dedup.
     size_t put_calls() const noexcept { return put_calls_; }
 
   private:
+    struct Seg {
+        size_t at;  //!< puts_.size() when the part was joined: its rows go before puts_[at]
+        std::vector<BlockWriteSet::NodePut> rows;
+    };
+
+    //! One pass: puts_ and the joined parts in the order the joins and puts came, as one vector.
+    void flatten() {
+        if (segs_.empty()) return;
+        std::vector<BlockWriteSet::NodePut> all;
+        all.reserve(puts_.size() + seg_rows_);
+        size_t i = 0;
+        for (auto& sg : segs_) {
+            assert(sg.at <= puts_.size());
+            for (; i < sg.at; ++i) all.push_back(std::move(puts_[i]));
+            all.insert(all.end(), std::make_move_iterator(sg.rows.begin()), std::make_move_iterator(sg.rows.end()));
+        }
+        for (; i < puts_.size(); ++i) all.push_back(std::move(puts_[i]));
+        puts_ = std::move(all);
+        segs_.clear();
+        seg_rows_ = 0;
+        flat_ = true;
+    }
+    //! A put after a flatten: the position index names rows by their old places, so it is dropped (a repeat then appends, and the later wins).
+    void unflat() {
+        pos_index_.clear();
+        flat_ = false;
+    }
+
     std::vector<BlockWriteSet::NodePut> puts_;
+    std::vector<Seg> segs_;
+    size_t seg_rows_{0};
+    bool flat_{false};
     std::vector<evmc::bytes32> unlinks_;
     //! Position key -> index into puts_, so a repeat overwrites its own row.
     silkworm::FlatHashMap<std::string, size_t> pos_index_;

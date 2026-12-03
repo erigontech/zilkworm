@@ -151,6 +151,8 @@ struct FoldStats {
     uint32_t merge_us{0};  //!< the merge, including any fold that ran here
     uint32_t early{0};     //!< ...folds taken from EarlyFoldSource (not in `parallel`)
     uint32_t early_wait_us{0};  //!< the wait for early folds still running
+    uint32_t claim_us{0};       //!< finish(): claiming the early folds, before the run
+    uint32_t join_us{0};        //!< the merge's sink joins (inside merge_us)
     //! The account trie's fold (run_account_fold). `acct_parts` is the number of subtries of the root folded by
     //! workers, 0 when the fold ran on the calling thread, and then `acct_why` says why (AccountFoldWhy). The
     //! workers' node reads are in `path_hits` above, as the storage folds' are.
@@ -167,6 +169,11 @@ struct RootUs {
     uint32_t pre{0}, check{0}, post{0};  //!< the pipeline's: before, in and after the check() call
     uint32_t storage{0}, acct{0};        //!< in check(): the storage walk, then the account fold
     uint32_t fold_run{0}, fold_merge{0}, acct_run{0}, acct_merge{0};  //!< FoldStats's, under the same names
+    uint32_t fold_claim{0}, fold_wait{0}, fold_join{0};  //!< FoldStats's claim_us, early_wait_us, join_us
+    //! The storage span's own cuts, adding up to `storage`: created-account hashes, set-up and wiped walks, the walk
+    //! of the accounts (deferred adds and inline folds), finish_folds, the recovered accounts to the span's end.
+    uint32_t s_hash{0}, s_prep{0}, s_walk{0}, s_fin{0}, s_post{0};
+    uint32_t s_sort{0}, s_ncreated{0};  //!< s_hash's sort of the created-account hashes, and their count
     uint32_t tail{0};                    //!< end of the account fold to the return; the six below add up to it exactly
     uint32_t tail_pre{0}, tail_print{0}, tail_absent{0}, tail_rlp{0}, tail_journal{0}, tail_recovery{0};
 };

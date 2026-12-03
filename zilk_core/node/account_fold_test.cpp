@@ -1132,3 +1132,64 @@ TEST_CASE("account fold on workers: what it saves on blocks of mainnet's shape",
         }
     }
 }
+
+// join keeps a part's rows whole and splices them where the join came: the rows read are the eager join's, in its order.
+TEST_CASE("CollectingNodeSink: a lazy join reads as the eager one, puts after it overwrite and a put after a read appends", "[node][sink]") {
+    using zilkworm::host::CollectingNodeSink;
+    const auto owner = [](uint8_t b) { evmc::bytes32 o{}; o.bytes[31] = b; return o; };
+    const auto put = [&](::zilkworm::NodeSink& s, uint8_t own, uint8_t path, uint8_t tag) {
+        const uint8_t pth[1] = {path};
+        evmc::bytes32 h{};
+        h.bytes[0] = tag;
+        const uint8_t rlp[2] = {tag, tag};
+        s.put(owner(own), {pth, 1}, h, silkworm::ByteView{rlp, 2});
+    };
+    const auto tags = [](CollectingNodeSink& s) {
+        std::vector<int> t;
+        for (const auto& np : s.puts()) t.push_back(np.hash.bytes[0]);
+        return t;
+    };
+    CollectingNodeSink main;
+    put(main, 1, 1, 1);
+    put(main, 1, 2, 2);
+    auto f1 = main.fork();
+    auto f2 = main.fork();
+    put(*f1, 2, 1, 10);
+    put(*f1, 2, 2, 11);
+    put(*f2, 3, 1, 20);
+    main.join(*f1);
+    put(main, 1, 3, 3);
+    put(main, 1, 1, 4);  // overwrites the first row in place
+    main.join(*f2);
+    put(main, 1, 4, 5);
+    CHECK(main.distinct_positions() == 7);  // the overwrite was not a new row
+    CHECK(tags(main) == std::vector<int>{4, 2, 10, 11, 3, 20, 5});
+    CHECK(main.distinct_positions() == 7);
+    put(main, 1, 2, 6);  // after a read: the index is dropped, the repeat appends
+    CHECK(tags(main) == std::vector<int>{4, 2, 10, 11, 3, 20, 5, 6});
+    auto taken = main.take_puts();
+    CHECK(taken.size() == 8);
+}
+
+// take_puts moves the rows out: a put after it must not find the index of rows that are gone.
+TEST_CASE("CollectingNodeSink: a sink that never joined, put and taken twice", "[node][sink]") {
+    using zilkworm::host::CollectingNodeSink;
+    const auto owner = [](uint8_t b) { evmc::bytes32 o{}; o.bytes[31] = b; return o; };
+    const auto put = [&](::zilkworm::NodeSink& s, uint8_t own, uint8_t path, uint8_t tag) {
+        const uint8_t pth[1] = {path};
+        evmc::bytes32 h{};
+        h.bytes[0] = tag;
+        const uint8_t rlp[2] = {tag, tag};
+        s.put(owner(own), {pth, 1}, h, silkworm::ByteView{rlp, 2});
+    };
+    CollectingNodeSink s;
+    put(s, 1, 1, 1);
+    put(s, 1, 2, 2);
+    const auto first = s.take_puts();
+    CHECK(first.size() == 2);
+    put(s, 1, 1, 7);  // the same position as a row that was taken
+    const auto second = s.take_puts();
+    REQUIRE(second.size() == 1);
+    CHECK(second[0].hash.bytes[0] == 7);
+    CHECK(s.put_calls() == 3);
+}

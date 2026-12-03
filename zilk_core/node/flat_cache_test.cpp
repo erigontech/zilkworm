@@ -4375,6 +4375,16 @@ TEST_CASE("The VALID line carries the account fold's and the deferred witness's 
         "root_storage_us",
         "root_fold_run_us",
         "root_fold_merge_us",
+        "root_fold_claim_us",
+        "root_fold_wait_us",
+        "root_fold_join_us",
+        "root_stor_hash_us",
+        "root_stor_sort_us",
+        "root_stor_ncreated",
+        "root_stor_prep_us",
+        "root_stor_walk_us",
+        "root_stor_fin_us",
+        "root_stor_post_us",
         "root_acct_us",
         "root_acct_run_us",
         "root_acct_merge_us",
@@ -4423,6 +4433,20 @@ TEST_CASE("The VALID line carries the account fold's and the deferred witness's 
         CHECK(p["root_storage_us"].get<int64_t>() + p["root_acct_us"].get<int64_t>() + p["root_tail_us"].get<int64_t>() <=
               p["root_check_us"].get<int64_t>());
         CHECK(p["root_fold_run_us"].get<int64_t>() <= p["root_storage_us"].get<int64_t>());
+        {
+            // The five cuts add up to the span within their truncations.
+            const auto cuts = p["root_stor_hash_us"].get<int64_t>() + p["root_stor_prep_us"].get<int64_t>() +
+                              p["root_stor_walk_us"].get<int64_t>() + p["root_stor_fin_us"].get<int64_t>() +
+                              p["root_stor_post_us"].get<int64_t>();
+            const auto stor = p["root_storage_us"].get<int64_t>();
+            CHECK(stor - cuts >= 0);
+            CHECK(stor - cuts <= 5);
+            CHECK(p["root_fold_claim_us"].get<int64_t>() + p["root_fold_run_us"].get<int64_t>() +
+                      p["root_fold_wait_us"].get<int64_t>() + p["root_fold_merge_us"].get<int64_t>() <=
+                  p["root_stor_fin_us"].get<int64_t>() + 4);
+            CHECK(p["root_stor_sort_us"].get<int64_t>() <= p["root_stor_hash_us"].get<int64_t>());
+            CHECK(p["root_fold_join_us"].get<int64_t>() <= p["root_fold_merge_us"].get<int64_t>() + 1);
+        }
         CHECK(p["root_acct_run_us"].get<int64_t>() <= p["root_acct_us"].get<int64_t>());
     }
     // The explicit slow-block classifier (the window scripts' prefetch > 100 or prewarm > 150,

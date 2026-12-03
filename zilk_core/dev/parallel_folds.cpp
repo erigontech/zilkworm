@@ -498,6 +498,7 @@ DeferredFolds::Totals DeferredFolds::finish(std::vector<mpt::TrieNodeFlat>& acc_
 
     // ---- folds made before the check ---------------------------------------------------
     const bool use_early = m.cfg.early != nullptr && m.writes_only && !m.cfg.notes;
+    const auto t_claim = clock::now();
     size_t left_tasks = m.tasks.size(), left_need = m.total_need;
     if (use_early) {
         for (Task& t : m.tasks) {
@@ -511,6 +512,7 @@ DeferredFolds::Totals DeferredFolds::finish(std::vector<mpt::TrieNodeFlat>& acc_
 
     // ---- the folds, on the pool ----------------------------------------------------
     const auto t_run = clock::now();
+    tot.stats.claim_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_run - t_claim).count());
     std::vector<std::unique_ptr<Worker>> workers;
     if (left_tasks >= 2 && left_need >= m.cfg.min_updates) {
         // Largest first: a block's cost is one or two contracts with hundreds of slots and a
@@ -555,8 +557,10 @@ DeferredFolds::Totals DeferredFolds::finish(std::vector<mpt::TrieNodeFlat>& acc_
         }
         if (t.early_res) {
             // Made before the check, from the account's final slots.
+            const auto t_join = clock::now();
             if (m.sink != nullptr && t.early_res->sink) m.sink->join(*t.early_res->sink);
             t.early_res->sink.reset();
+            tot.stats.join_us += us_since(t_join);
             tot.path_checks += t.early_res->path_checks;
             tot.path_walk_bad += t.early_res->path_walk_bad;
             tot.path_consumed_drift += t.early_res->path_consumed_drift;
@@ -565,8 +569,10 @@ DeferredFolds::Totals DeferredFolds::finish(std::vector<mpt::TrieNodeFlat>& acc_
             root = t.early_res->root;
         } else if (t.res == Task::Res::kClean) {
             // What the fold did to the sink and the recorder, as if it had done it here.
+            const auto t_join = clock::now();
             if (m.sink != nullptr && t.sink) m.sink->join(*t.sink);
             t.sink.reset();
+            tot.stats.join_us += us_since(t_join);
             Worker& wk = *workers[t.worker];
             if (m.cfg.notes) {
                 for (size_t i = t.note_begin; i < t.note_end; ++i) wk.notes.replay(i, *m.cfg.recorder);
