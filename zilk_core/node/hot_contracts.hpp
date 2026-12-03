@@ -25,6 +25,7 @@
 #include <evmc/evmc.hpp>
 
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/page_track.hpp>
 #include <zilk_core/node/cli/warm_walk.hpp>  // WarmPos: where an interrupted walk stopped
 
 namespace zilkworm::host {
@@ -116,6 +117,12 @@ class HotContracts {
     ByAddr by_;
 };
 
+//! HotWarm's page accounting and pruning (null track: no accounting).
+struct HotPageOpts {
+    uint64_t report_s{600};  //!< --hot-warm-report-s: report every this often, idle only
+    uint64_t prune_s{0};     //!< --hot-warm-prune-s: drop pages untouched this long after warming, 0 off
+};
+
 //! The warmer: one low-priority thread that walks a picked contract's storage
 //! subtree read-only (cli/warm_walk.hpp, only_key), never while a payload is in
 //! flight -- `busy` is set when a payload arrives (engine_api) and in execute(),
@@ -128,13 +135,19 @@ class HotWarm {
         uint64_t done{0};     //!< walks that finished (and were marked warmed)
         uint64_t rows{0};     //!< rows read over every segment of every walk, each row once
         std::string warming;  //!< the contract being walked, "-" between walks
+        // From the last report (every report_s): leaf pages of finished walks.
+        uint64_t pages{0};     //!< warmed pages held (pruned ones excluded)
+        uint64_t touched{0};   //!< of them, read by execution since warmed
+        uint64_t resident{0};  //!< of them, in the page cache (mincore, 1 in 8 sampled)
+        uint64_t pruned{0};    //!< pages dropped untouched (MADV_PAGEOUT), all reports
     };
+    using PageOpts = HotPageOpts;
 
     //! `busy` is the pipeline's executing(); `engine_cpu` the CPU to leave
     //! (pipeline_util.hpp); `start_thread` false: a test drives warm_one() itself
     //! and live() says so.
     HotWarm(HostDb& db, std::shared_ptr<HotContracts> scorer, std::atomic<bool>* busy,
-            int engine_cpu, bool start_thread);
+            int engine_cpu, bool start_thread, PageTrack* track = nullptr, PageOpts popts = {});
     ~HotWarm();
 
     HotWarm(const HotWarm&) = delete;
@@ -159,15 +172,33 @@ class HotWarm {
     //! where a walk notices the busy flag, so a test sets it there.
     std::function<void(uint64_t)> on_progress_for_test;
 
+    //! Per finished walk: pages warmed, touched, resident; prunes what prune_s
+    //! allows; logs the top contracts and a total. Stops early (false) on busy.
+    bool report(double now_s);
+
   private:
     void run() noexcept;
     void wait_for(std::chrono::milliseconds ms);
     void set_warming(std::string s);
 
+    //! One contract's walk, warmer thread only: its leaf pages, when it finished.
+    struct Walked {
+        std::vector<uint32_t> pages;  //!< in walk order, held (pruned pages removed)
+        double done_s{-1};            //!< last finish (steady s), -1: never finished
+        double first_s{-1};           //!< first finish: prune_s counts from here
+        bool pruned{false};           //!< pages now holds only the touched ones
+        uint64_t rows{0};
+    };
+    bool busy() const noexcept { return busy_ != nullptr && busy_->load(std::memory_order_relaxed); }
+
     HostDb& db_;
     std::shared_ptr<HotContracts> scorer_;
     std::atomic<bool>* busy_;
     const int engine_cpu_;
+    PageTrack* const track_;
+    const PageOpts popts_;
+    std::map<evmc::address, Walked> walked_;
+    double last_report_s_{0};
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::atomic<bool> stop_{false};

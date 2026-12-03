@@ -772,6 +772,11 @@ void usage() {
         "  --hot-warm-rewarm-s <s>\n"
         "                         re-walk a contract after this long, seconds\n"
         "                         (default 1800)\n"
+        "  --hot-warm-report-s <s>\n"
+        "                         log warmed / touched / resident pages this often\n"
+        "                         (default 600)\n"
+        "  --hot-warm-prune-s <s> drop warmed pages execution has not read this long\n"
+        "                         after the first warm (MADV_PAGEOUT; default 0 = off)\n"
         "  --sync-commit          commit each block before answering VALID, instead\n"
         "                         of on a background thread (the default); the txpool's\n"
         "                         sweep after each commit then runs before VALID too\n"
@@ -915,6 +920,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     double hot_warm_top_frac = 0.2;
     uint32_t hot_warm_halflife_s = 600;
     uint32_t hot_warm_rewarm_s = 1800;
+    uint32_t hot_warm_report_s = 600;
+    uint32_t hot_warm_prune_s = 0;
     bool txpool_on = true;
     bool record_bal = true;
     size_t txpool_max = 50000;
@@ -1111,6 +1118,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--hot-warm-rewarm-s") {
             if (!num("--hot-warm-rewarm-s", hot_warm_rewarm_s, 0, kAnyValue)) return 2;
+        }
+        else if (a == "--hot-warm-report-s") {
+            if (!num("--hot-warm-report-s", hot_warm_report_s, 1, kAnyValue)) return 2;
+        }
+        else if (a == "--hot-warm-prune-s") {
+            if (!num("--hot-warm-prune-s", hot_warm_prune_s, 0, kAnyValue)) return 2;
         }
         else if (a == "--ser-trace") {  // diagnostics only (ser_trace.hpp): file I/O on the serial thread, never in test1 configs; not in --help
             const std::string v = next("--ser-trace");
@@ -1753,6 +1766,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.hot_warm_top_frac = hot_warm_top_frac;
     pc.hot_warm_halflife_s = hot_warm_halflife_s;
     pc.hot_warm_rewarm_s = hot_warm_rewarm_s;
+    pc.hot_warm_report_s = hot_warm_report_s;
+    pc.hot_warm_prune_s = hot_warm_prune_s;
     pc.parallel_account_fold = parallel_account_fold;
     pc.witness_defer = witness_defer;
     pc.root_writes_only = root_writes_only;

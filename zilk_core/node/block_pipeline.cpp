@@ -479,12 +479,19 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                                       .rewarm_s = cfg_.hot_warm_rewarm_s});
         // The thread walks nothing until a payload has run (HotWarm::run), and
         // busy_ is what it watches to stop for the next one's arrival.
-        hotwarm_ = std::make_unique<HotWarm>(db_, hot_contracts_, &busy_, cfg_.engine_cpu, true);
+        page_track_ = PageTrack::for_map(".mdbx");  // the state map's leaf pages; null: no accounting
+        if (page_track_) g_page_track.store(page_track_.get());
+        sys_println(std::string{"{\"hotwarm\":\"page_track\",\"on\":"} + (page_track_ ? "true" : "false") +
+                    ",\"pages\":" + std::to_string(page_track_ ? page_track_->pages() : 0) + "}");
+        hotwarm_ = std::make_unique<HotWarm>(db_, hot_contracts_, &busy_, cfg_.engine_cpu, true, page_track_.get(),
+                                             HotWarm::PageOpts{.report_s = cfg_.hot_warm_report_s,
+                                                               .prune_s = cfg_.hot_warm_prune_s});
     }
 }
 
 BlockPipeline::~BlockPipeline() {
     hotwarm_.reset();  // joins the warmer before the store it walks goes away
+    if (page_track_) g_page_track.store(nullptr);  // readers stop counting before the bitmaps go
     {
         std::lock_guard lk{sdrv_mu_};
         sdrv_stop_ = true;

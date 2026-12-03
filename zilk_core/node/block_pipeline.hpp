@@ -49,6 +49,7 @@ namespace zilkworm::host {
 class EarlyFoldPool;
 class HotContracts;
 class HotWarm;
+class PageTrack;
 
 using ::silkworm::Block;
 using ::silkworm::ChainConfig;
@@ -359,6 +360,8 @@ class BlockPipeline {
         double hot_warm_top_frac{0.2};         //!< --hot-warm-top-frac, busiest share considered
         uint64_t hot_warm_halflife_s{600};     //!< --hot-warm-halflife-s, traffic decay
         uint64_t hot_warm_rewarm_s{1800};      //!< --hot-warm-rewarm-s, re-warm after this long
+        uint64_t hot_warm_report_s{600};       //!< --hot-warm-report-s, page report period
+        uint64_t hot_warm_prune_s{0};          //!< --hot-warm-prune-s, drop untouched pages after, 0 off
         //! Called on the committing thread once a block has landed, with its
         //! number. The pool's stale sweep hangs off it.
         std::function<void(uint64_t)> after_commit;
@@ -896,6 +899,7 @@ class BlockPipeline {
     //! --hot-warm: the scorer (the pool holds it too, so a pool that outlives
     //! this is fed by a live scorer) and its warmer, null with the flag off.
     std::shared_ptr<HotContracts> hot_contracts_;
+    std::unique_ptr<PageTrack> page_track_;  //!< --hot-warm: warmed vs used leaf pages (g_page_track)
     std::unique_ptr<HotWarm> hotwarm_;
     std::atomic<int64_t> last_commit_at_ms_{0};
     std::vector<evmc::bytes32> skip_prewarm_;

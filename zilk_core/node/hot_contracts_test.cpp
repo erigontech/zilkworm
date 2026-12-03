@@ -313,3 +313,40 @@ TEST_CASE("hotwarm builds no scorer and no thread unless the flag is on", "[node
     CHECK(w->live());
     CHECK(on.hotwarm_json().find("\"hotwarm\":") != std::string::npos);
 }
+TEST_CASE("hotwarm counts warmed and touched pages and prunes the untouched", "[node][hotwarm]") {
+    TempDb tmp{"pages"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0);
+    constexpr int kRows = 20000;
+    fill_rows(*db, a, kRows);
+    auto track = PageTrack::for_map(tmp.path.filename().string().c_str());
+    REQUIRE(track != nullptr);
+
+    double t = 1000.0;
+    auto scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40), HotContracts::Clock{[&t] { return t; }});
+    scorer->note_tx(a);
+    std::atomic<bool> busy{false};
+    HotWarm w{*db, scorer, &busy, -1, /*start_thread=*/false, track.get(), HotPageOpts{.report_s = 1, .prune_s = 1}};
+    REQUIRE(w.warm_one() == static_cast<uint64_t>(kRows));
+
+    // execution reads one slot through HostDb: its leaf page counts as touched
+    g_page_track.store(track.get());
+    {
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        evmc::bytes32 slot{};
+        slot.bytes[31] = 7;
+        CHECK(db->get_storage(*rt, a, slot).has_value());
+    }
+    g_page_track.store(nullptr);
+
+    const double later = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() + 10;
+    REQUIRE(w.report(later));
+    const auto s = w.stats();
+    CHECK(s.touched == 1);    // one read, one leaf page
+    CHECK(s.pages == 1);      // pruned down to the page execution used
+    CHECK(s.pruned > 10);     // 20000 rows span many leaf pages
+    CHECK(w.json().find("\"pruned_mib\":") != std::string::npos);
+    busy = true;              // a payload in flight: the report steps aside
+    CHECK(w.report(later) == true);  // one page left: nothing to poll
+}
