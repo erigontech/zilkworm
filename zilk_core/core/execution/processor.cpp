@@ -652,7 +652,6 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             }
         }
         if (trace) trace->row.first = spec;
-        }
         // Round two: the transaction's second capture, which the prediction made against the state its predecessors were
         // expected to leave (ReuseTable::enable_round_two). It is looked for when the transaction has a first one; a
         // transaction that was predicted to fail and has a second one waits for it, within bounds that never stall the block.
