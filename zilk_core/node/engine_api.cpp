@@ -708,6 +708,17 @@ std::string refault_json(const BlockPipeline::Outcome& out) {
            ",\"io_some_us\":" + std::to_string(r.io_some_us) + "}";
 }
 
+std::string mem_json(const BlockPipeline::Outcome& out) {
+    // --log-detail: the container's absolute memory levels (MiB) and memory.events deltas.
+    const auto& m = out.mem;
+    return ",\"mem\":{\"max_mib\":" + std::to_string(m.max_mib) + ",\"cur_mib\":" + std::to_string(m.cur_mib) +
+           ",\"anon_mib\":" + std::to_string(m.anon_mib) + ",\"file_mib\":" + std::to_string(m.file_mib) +
+           ",\"file_mapped_mib\":" + std::to_string(m.file_mapped_mib) +
+           ",\"pagetables_mib\":" + std::to_string(m.pagetables_mib) +
+           ",\"flat_mib\":" + std::to_string(m.flat_mib) + ",\"high_ev\":" + std::to_string(m.high_ev) +
+           ",\"max_ev\":" + std::to_string(m.max_ev) + ",\"oom_kill\":" + std::to_string(m.oom_kill) + "}";
+}
+
 namespace {
 
     //! The RLP length of the full block -- header, transactions, ommers,
@@ -2326,7 +2337,7 @@ std::string EngineApi::handle(std::string_view body) {
             // read with the flag off.
             if (pipe_.config().log_detail) {
                 const auto t_probe = std::chrono::steady_clock::now();
-                out.refault = pipe_.take_refault();
+                out.refault = pipe_.take_refault(&out.mem);
                 out.us.note_probe_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - t_probe).count());
                 out.us.note_pre_us = static_cast<uint32_t>(
@@ -2457,12 +2468,13 @@ std::string EngineApi::handle(std::string_view body) {
                                 // own run cost, "coldmiss" the cold reads that reached mdbx by
                                 // table, "poolsplit" the block's transactions and their runs split
                                 // by the pool's pre-execution, "refault" the container's own cgroup
-                                // deltas over the block (glossary: docs/host-exec/valid-line.md).
+                                // deltas over the block, "mem" its absolute levels (glossary: docs/host-exec/valid-line.md).
                                 (detail ? tclass_json(out) : std::string{}) +
                                 (detail ? race_tx_json(out) : std::string{}) +
                                 (detail ? coldmiss_json(out) : std::string{}) +
                                 (detail ? poolsplit_json(out) : std::string{}) +
                                 (detail && out.refault.valid ? refault_json(out) : std::string{}) +
+                                (detail && out.mem.valid ? mem_json(out) : std::string{}) +
                                 // the hotter-contract warmer's tally, "" with --hot-warm off
                                 pipe_.hotwarm_json() +
                                 // "us" and "majflt" come last, so that nothing before them moves. "us":

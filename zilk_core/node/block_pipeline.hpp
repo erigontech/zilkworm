@@ -535,7 +535,7 @@ class BlockPipeline {
     //! counters (the engine API calls it after the reply), as the deltas against the
     //! previous block's. valid is false when the files cannot be read and on the first
     //! block (no previous reading to delta against).
-    Outcome::Refault take_refault();
+    Outcome::Refault take_refault(Outcome::Mem* mem = nullptr);
 
     //! --front-overlap: hand one payload's decoded transaction bytes to the
     //! front pool. Returns a pass the engine thread waits on where it needs the

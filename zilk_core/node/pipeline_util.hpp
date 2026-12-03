@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <string>
 
 namespace zilkworm::host {
 
@@ -30,8 +31,13 @@ struct CgroupSample {
     bool ok{false};
     uint64_t workingset_refault_file{0}, pgsteal{0}, file{0}, pgmajfault{0};
     uint64_t io_some_us{0};  //!< io.pressure's "some total=", the stall's running sum
+    //! Levels in bytes (memory.max is UINT64_MAX when "max") and memory.events counters.
+    uint64_t max_b{0}, cur_b{0}, anon{0}, file_mapped{0}, pagetables{0};
+    uint64_t ev_high{0}, ev_max{0}, ev_oom_kill{0};
 };
 
 CgroupSample read_cgroup_counters() noexcept;
+//! The same reading from an explicit cgroup directory (the fixture tests' entry).
+CgroupSample read_cgroup_counters_at(const std::string& dir) noexcept;
 
 }  // namespace zilkworm::host

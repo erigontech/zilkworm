@@ -110,32 +110,66 @@ void stat_field(const std::string& line, const char* key, uint64_t& out) {
 #endif
 
 CgroupSample read_cgroup_counters() noexcept {
-    CgroupSample s;
 #ifdef __linux__
     static const std::string base = cgroup_base();  // the process never changes cgroup
-    if (base.empty()) return s;
-    {
-        std::ifstream f(base + "/memory.stat");
-        if (!f) return s;
+    if (base.empty()) return {};
+    return read_cgroup_counters_at(base);
+#else
+    return {};
+#endif
+}
+
+CgroupSample read_cgroup_counters_at(const std::string& base) noexcept {
+    CgroupSample s;
+#ifdef __linux__
+    try {
         std::string line;
-        while (std::getline(f, line)) {
-            stat_field(line, "workingset_refault_file", s.workingset_refault_file);
-            stat_field(line, "pgsteal", s.pgsteal);
-            stat_field(line, "file", s.file);
-            stat_field(line, "pgmajfault", s.pgmajfault);
+        {
+            std::ifstream f(base + "/memory.stat");
+            if (!f) return s;
+            while (std::getline(f, line)) {
+                stat_field(line, "workingset_refault_file", s.workingset_refault_file);
+                stat_field(line, "pgsteal", s.pgsteal);
+                stat_field(line, "file", s.file);
+                stat_field(line, "pgmajfault", s.pgmajfault);
+                stat_field(line, "anon", s.anon);
+                stat_field(line, "file_mapped", s.file_mapped);
+                stat_field(line, "pagetables", s.pagetables);
+            }
         }
-    }
-    {
-        // "some avg10=0.00 avg60=0.00 avg300=0.00 total=123456": the stall's running
-        // sum is in microseconds. A missing io.pressure (no io controller) leaves 0.
-        std::ifstream f(base + "/io.pressure");
-        std::string line;
-        if (f && std::getline(f, line) && line.compare(0, 5, "some ") == 0) {
-            const auto t = line.find("total=");
-            if (t != std::string::npos) s.io_some_us = std::strtoull(line.c_str() + t + 6, nullptr, 10);
+        {
+            // "some avg10=0.00 avg60=0.00 avg300=0.00 total=123456": the stall's running
+            // sum is in microseconds. A missing io.pressure (no io controller) leaves 0.
+            std::ifstream f(base + "/io.pressure");
+            if (f && std::getline(f, line) && line.compare(0, 5, "some ") == 0) {
+                const auto t = line.find("total=");
+                if (t != std::string::npos) s.io_some_us = std::strtoull(line.c_str() + t + 6, nullptr, 10);
+            }
         }
+        {
+            // A missing file leaves max_b/cur_b 0; "max" (no limit) is UINT64_MAX.
+            std::ifstream f(base + "/memory.max");
+            if (f && std::getline(f, line)) {
+                s.max_b = line.compare(0, 3, "max") == 0 ? UINT64_MAX : std::strtoull(line.c_str(), nullptr, 10);
+            }
+        }
+        {
+            std::ifstream f(base + "/memory.current");
+            if (f && std::getline(f, line)) s.cur_b = std::strtoull(line.c_str(), nullptr, 10);
+        }
+        {
+            std::ifstream f(base + "/memory.events");
+            while (f && std::getline(f, line)) {
+                stat_field(line, "high", s.ev_high);
+                stat_field(line, "max", s.ev_max);
+                stat_field(line, "oom_kill", s.ev_oom_kill);
+            }
+        }
+        s.ok = true;
+    } catch (...) {
     }
-    s.ok = true;
+#else
+    (void)base;
 #endif
     return s;
 }

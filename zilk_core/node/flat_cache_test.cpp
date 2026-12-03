@@ -40,6 +40,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -3523,6 +3524,15 @@ TEST_CASE("The --log-detail attribution: tclass, the awaited capture, the cold r
         CHECK(tc[k].get<uint64_t>() <= 8 * wall + 1'000);
     CHECK(tc["engine_off"].get<uint64_t>() <= wall + 1'000);
 
+    // Where the cgroup is readable the line carries the mem object with every member.
+    if (j.contains("mem")) {
+        for (const auto& k : {"max_mib", "cur_mib", "anon_mib", "file_mib", "file_mapped_mib", "pagetables_mib",
+                              "flat_mib", "high_ev", "max_ev", "oom_kill"}) {
+            CAPTURE(k);
+            CHECK(j["mem"][k].is_number_integer());
+        }
+    }
+
     // The awaited capture: the sums over the waits cannot outgrow the waits' own runs,
     // each of which is inside the block's wall; with no waits, nothing was read.
     const auto n_waits = j["race_tx_n"].get<uint64_t>();
@@ -3564,6 +3574,54 @@ TEST_CASE("The --log-detail attribution: tclass, the awaited capture, the cold r
         CHECK(r1.pgmajfault >= 0);
         CHECK(r1.io_some_us >= 0);
     }
+    // The mem levels are absolute, so the first reading carries them too.
+    if (r0.valid || r1.valid) {
+        BlockPipeline::Outcome::Mem m;
+        (void)p.take_refault(&m);
+        CHECK(m.valid);
+        CHECK(m.cur_mib >= 0);
+        CHECK(m.oom_kill >= 0);
+    }
+}
+
+TEST_CASE("cgroup reading parses a fixture directory: levels, events, unlimited max",
+          "[node][pipeline][meter]") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "z6m_cg_fixture";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const auto put = [&](const char* name, const std::string& body) { std::ofstream{dir / name} << body; };
+    put("memory.stat",
+        "anon 1048576\nfile 2097152\nfile_mapped 3145728\nfile_mapped_x 9\npagetables 4194304\n"
+        "workingset_refault_file 7\npgsteal 8\npgmajfault 9\n");
+    put("memory.max", "58720256\n");
+    put("memory.current", "52428800\n");
+    put("memory.events", "low 0\nhigh 3\nmax 5\noom 1\noom_kill 2\n");
+    put("io.pressure", "some avg10=0.00 avg60=0.00 avg300=0.00 total=123456\nfull avg10=0 avg60=0 avg300=0 total=1\n");
+
+    auto s = zilkworm::host::read_cgroup_counters_at(dir.string());
+    REQUIRE(s.ok);
+    CHECK(s.anon == 1048576);
+    CHECK(s.file == 2097152);
+    CHECK(s.file_mapped == 3145728);
+    CHECK(s.pagetables == 4194304);
+    CHECK(s.workingset_refault_file == 7);
+    CHECK(s.pgsteal == 8);
+    CHECK(s.pgmajfault == 9);
+    CHECK(s.io_some_us == 123456);
+    CHECK(s.max_b == 58720256);
+    CHECK(s.cur_b == 52428800);
+    CHECK(s.ev_high == 3);
+    CHECK(s.ev_max == 5);
+    CHECK(s.ev_oom_kill == 2);
+
+    put("memory.max", "max\n");
+    CHECK(zilkworm::host::read_cgroup_counters_at(dir.string()).max_b == UINT64_MAX);
+    fs::remove(dir / "memory.events");
+    CHECK(zilkworm::host::read_cgroup_counters_at(dir.string()).ev_max == 0);
+    fs::remove(dir / "memory.stat");
+    CHECK_FALSE(zilkworm::host::read_cgroup_counters_at(dir.string()).ok);
+    fs::remove_all(dir);
 }
 
 namespace {
@@ -3732,7 +3790,7 @@ TEST_CASE("The --log-detail off attribution: the short line carries none of it, 
     REQUIRE_FALSE(line.empty());
     const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
     // None of the four members, by name or as a group.
-    for (const auto& k : {"tclass", "coldmiss", "refault", "race_tx_n", "race_tx_wall_us", "race_tx_majflt",
+    for (const auto& k : {"tclass", "coldmiss", "refault", "mem", "race_tx_n", "race_tx_wall_us", "race_tx_majflt",
                           "poolsplit"}) {
         CAPTURE(k);
         CHECK_FALSE(j.contains(k));
@@ -3767,6 +3825,7 @@ TEST_CASE("The --log-detail off attribution: the short line carries none of it, 
     CHECK(out.coldmiss.node.n == 0);
     CHECK_FALSE(out.poolsplit.valid);  // no marks with the flag off (and no pool here)
     CHECK_FALSE(out.refault.valid);
+    CHECK_FALSE(out.mem.valid);
 }
 
 TEST_CASE("poolsplit: the block's transactions and their spec-run figures split by the pool's warmed marks",
