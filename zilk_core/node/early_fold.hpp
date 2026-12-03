@@ -94,12 +94,11 @@ class EarlyFoldSet {
 //! The fold threads, kept across blocks; one block's set runs on them at a time.
 class EarlyFoldPool {
   public:
-    explicit EarlyFoldPool(unsigned threads) : pool_{threads}, threads_{threads} {}
+    explicit EarlyFoldPool(unsigned threads) : pool_{threads} {}
     void launch(std::shared_ptr<EarlyFoldSet> set);
 
   private:
     ThreadPool pool_;
-    const unsigned threads_;
     std::deque<ThreadPool::ErrandHandle> launchers_;  //!< the blocks' launchers, oldest first, until they have returned
 };
 
@@ -161,6 +160,7 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
     Acct& acct(const evmc::address& a);
     void note_write(Acct& a, int32_t t);
     void taint(Acct& a);
+    void void_fold(Acct& a);
     void queue_due(Acct& a, int32_t t);
     void rescan(int32_t t);
     void scan_capture(uint32_t i, const ::silkworm::TxCapture& c);

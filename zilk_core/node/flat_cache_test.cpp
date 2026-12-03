@@ -2698,6 +2698,43 @@ silkworm::Block make_tx_block(const silkworm::BlockHeader& parent, std::vector<s
     return b;
 }
 
+//! The test contract's create code: its runtime writes storage[calldata] = 1 (spec_chains_test's rule).
+const Bytes kInit{0x60, 0x0a, 0x60, 0x0a, 0x5f, 0x39, 0x60, 0x0a, 0x5f, 0xf3,
+                  0x5f, 0x35, 0x80, 0x54, 0x50, 0x60, 0x01, 0x90, 0x55, 0x00};
+constexpr uint64_t kCreateGas = 55'332;  // a create of it, Shanghai rules
+constexpr uint64_t kSetGas = 43'256;     // a set of a fresh slot
+
+//! A dynamic-fee transaction on chain 1337 with the tests' fee caps.
+silkworm::Transaction tx_base(uint64_t nonce, uint64_t gas) {
+    silkworm::Transaction tx;
+    tx.type = silkworm::TransactionType::kDynamicFee;
+    tx.chain_id = intx::uint256{1337};
+    tx.nonce = nonce;
+    tx.max_priority_fee_per_gas = 1'000'000'000;
+    tx.max_fee_per_gas = 50'000'000'000ull;
+    tx.gas_limit = gas;
+    return tx;
+}
+
+//! `from`'s create of `code` (zilkworm #178: `data` is a view, so set_data copies).
+silkworm::Transaction create_tx(const Signer& from, uint64_t nonce, const Bytes& code) {
+    auto tx = tx_base(nonce, 100'000);
+    tx.set_data(code);
+    from.sign(tx);
+    return tx;
+}
+
+//! A call that sets `to`'s storage[slot] to 1.
+silkworm::Transaction call_tx(const Signer& from, uint64_t nonce, const evmc::address& to, uint8_t slot) {
+    auto tx = tx_base(nonce, 60'000);
+    tx.to = to;
+    Bytes d(32, 0);
+    d[31] = slot;
+    tx.set_data(std::move(d));
+    from.sign(tx);
+    return tx;
+}
+
 //! make_tx_block with each tx's own gas (`used`, per tx) instead of the flat 21,000: gas_used and the receipts root follow it.
 silkworm::Block make_gas_block(const silkworm::BlockHeader& parent, std::vector<silkworm::Withdrawal> w,
                                std::vector<silkworm::Transaction> txs, const std::vector<uint64_t>& used,
@@ -4574,12 +4611,6 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
     const uint8_t defer_mode = GENERATE(uint8_t{1}, uint8_t{2});
     CAPTURE(first_write, defer_mode);
     const FoldThreads fold_threads{4};
-    // The contract of spec_chains_test (storage[calldata] = 1) and what a create and a set of a fresh slot cost.
-    const Bytes kRuntime{0x5f, 0x35, 0x80, 0x54, 0x50, 0x60, 0x01, 0x90, 0x55, 0x00};
-    Bytes kInit{0x60, 0x0a, 0x60, 0x0a, 0x5f, 0x39, 0x60, 0x0a, 0x5f, 0xf3};
-    kInit += kRuntime;
-    constexpr uint64_t kCreateGas = 55'332;
-    constexpr uint64_t kSetGas = 43'256;
     constexpr uint64_t kTransferGas = 21'000;
     const Signer creators[]{Signer{21}, Signer{22}, Signer{23}};
     const Signer callers[]{Signer{31}, Signer{32}, Signer{33}, Signer{34}};
@@ -4598,32 +4629,10 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
         }
     } rig{defer_mode, first_write};
 
-    auto tx_base = [](uint64_t nonce, uint64_t gas) {
-        silkworm::Transaction tx;
-        tx.type = silkworm::TransactionType::kDynamicFee;
-        tx.chain_id = intx::uint256{1337};
-        tx.nonce = nonce;
-        tx.max_priority_fee_per_gas = 1'000'000'000;
-        tx.max_fee_per_gas = 50'000'000'000ull;
-        tx.gas_limit = gas;
-        return tx;
-    };
-    auto create_tx = [&](const Signer& from, uint64_t nonce) {
-        auto tx = tx_base(nonce, 100'000);
-        tx.set_data(kInit);
-        from.sign(tx);
-        return tx;
-    };
     uint64_t caller_nonce[4]{};
     // A fresh slot of contract `c`: every set costs the same.
-    auto call_tx = [&](size_t who, size_t c, uint8_t slot) {
-        auto tx = tx_base(caller_nonce[who]++, 60'000);
-        tx.to = contracts[c];
-        Bytes d(32, 0);
-        d[31] = slot;
-        tx.set_data(std::move(d));
-        callers[who].sign(tx);
-        return tx;
+    auto set_slot = [&](size_t who, size_t c, uint8_t slot) {
+        return call_tx(callers[who], caller_nonce[who]++, contracts[c], slot);
     };
 
     std::vector<evmc::address> universe{contracts[0], contracts[1], contracts[2], addr(7)};
@@ -4685,14 +4694,14 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
     for (const auto& s : creators) fund.push_back({wi++, 1, s.address, 100'000'000});
     for (const auto& s : callers) fund.push_back({wi++, 1, s.address, 100'000'000});
     run(fund, {}, {});
-    run({}, {create_tx(creators[0], 0), create_tx(creators[1], 0), create_tx(creators[2], 0)},
+    run({}, {create_tx(creators[0], 0, kInit), create_tx(creators[1], 0, kInit), create_tx(creators[2], 0, kInit)},
         {kCreateGas, kCreateGas, kCreateGas});
     CHECK(last_on.us.early_fold_started == 0);  // creations give code: no early fold
 
     // Contract 0 is written by txs 0, 2, 6; contract 1 by 1, 4, 7; contract 2 by 3, 5.
     run({},
-        {call_tx(0, 0, 1), call_tx(1, 1, 1), call_tx(2, 0, 2), call_tx(3, 2, 1), call_tx(0, 1, 2), call_tx(1, 2, 2),
-         call_tx(2, 0, 3), call_tx(3, 1, 3)},
+        {set_slot(0, 0, 1), set_slot(1, 1, 1), set_slot(2, 0, 2), set_slot(3, 2, 1), set_slot(0, 1, 2), set_slot(1, 2, 2),
+         set_slot(2, 0, 3), set_slot(3, 1, 3)},
         std::vector<uint64_t>(8, kSetGas));
     if (first_write) {
         // Each fold starts at the first write; the next voids it.
@@ -4713,7 +4722,7 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
 
     // Tries that hold storage now; a transfer among the calls; an account written once.
     run({},
-        {call_tx(0, 0, 4), call_tx(1, 1, 4), call_tx(2, 0, 5), call_tx(3, 2, 3), call_tx(0, 1, 5), call_tx(1, 2, 4)},
+        {set_slot(0, 0, 4), set_slot(1, 1, 4), set_slot(2, 0, 5), set_slot(3, 2, 3), set_slot(0, 1, 5), set_slot(1, 2, 4)},
         std::vector<uint64_t>(6, kSetGas));
     CHECK(last_on.us.early_fold_started == 3);
     CHECK(last_on.us.early_fold_used + last_on.us.early_fold_redone == 3);
@@ -4722,7 +4731,7 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
         tr.to = addr(900);
         tr.value = 7;
         callers[2].sign(tr);
-        run({}, {call_tx(3, 0, 6), std::move(tr), call_tx(0, 2, 5), call_tx(1, 1, 6)},
+        run({}, {set_slot(3, 0, 6), std::move(tr), set_slot(0, 2, 5), set_slot(1, 1, 6)},
             {kSetGas, kTransferGas, kSetGas, kSetGas});
         CHECK(last_on.us.early_fold_started == 3);
     }
@@ -5202,44 +5211,9 @@ TEST_CASE("BlockPipeline: a reorg over contracts, storage and created/destroyed 
     // unwind on, the caches on with it off (the wholesale drop), and no caches
     // at all -- and every root and witness they produce must be the same
     // bytes, whatever the caches kept or dropped.
-    const Bytes kRuntime{0x5f, 0x35, 0x80, 0x54, 0x50, 0x60, 0x01, 0x90, 0x55, 0x00};
-    Bytes kInit{0x60, 0x0a, 0x60, 0x0a, 0x5f, 0x39, 0x60, 0x0a, 0x5f, 0xf3};
-    kInit += kRuntime;
-    // What a create and a first call cost, Shanghai rules (the same
-    // contract and figures spec_chains_test runs).
-    constexpr uint64_t kCreateGas = 55'332;
-    constexpr uint64_t kSetGas = 43'256;
     const Signer creator{11}, caller{12};
     const evmc::address contract = silkworm::create_address(creator.address, 0);
     const evmc::address fresh_a = addr(600), fresh_b = addr(601);
-
-    auto create_tx = [&](const Signer& from, uint64_t nonce) {
-        silkworm::Transaction tx;
-        tx.type = silkworm::TransactionType::kDynamicFee;
-        tx.chain_id = intx::uint256{1337};
-        tx.nonce = nonce;
-        tx.max_priority_fee_per_gas = 1'000'000'000;
-        tx.max_fee_per_gas = 50'000'000'000ull;
-        tx.gas_limit = 100'000;
-        tx.set_data(kInit);  // zilkworm #178: `data` is a view (Transaction::set_data)
-        from.sign(tx);
-        return tx;
-    };
-    auto call_tx = [&](const Signer& from, uint64_t nonce, uint8_t slot) {
-        silkworm::Transaction tx;
-        tx.type = silkworm::TransactionType::kDynamicFee;
-        tx.chain_id = intx::uint256{1337};
-        tx.nonce = nonce;
-        tx.max_priority_fee_per_gas = 1'000'000'000;
-        tx.max_fee_per_gas = 50'000'000'000ull;
-        tx.gas_limit = 60'000;
-        tx.to = contract;
-        Bytes d(32, 0);
-        d[31] = slot;
-        tx.set_data(std::move(d));
-        from.sign(tx);
-        return tx;
-    };
 
     // The pipelines: plain (no caches), wholesale (caches, no targeted unwind)
     // and targeted (caches and the unwind).
@@ -5307,8 +5281,8 @@ TEST_CASE("BlockPipeline: a reorg over contracts, storage and created/destroyed 
                                                  {1, 2, caller.address, 10'000'000}};
     run_all(2, fund, {}, {});
     // Branch A: the contract, an account created inside it, and its storage.
-    run_all(3, {{2, 1, fresh_a, 1'000'000'000}}, {create_tx(creator, 0)}, {kCreateGas});
-    run_all(4, {}, {call_tx(caller, 0, 1), call_tx(caller, 1, 2)}, {kSetGas, kSetGas});
+    run_all(3, {{2, 1, fresh_a, 1'000'000'000}}, {create_tx(creator, 0, kInit)}, {kCreateGas});
+    run_all(4, {}, {call_tx(caller, 0, contract, 1), call_tx(caller, 1, contract, 2)}, {kSetGas, kSetGas});
     same_state(watched);
     CHECK(plain.header(4).state_root == wholesale.header(4).state_root);
     CHECK(plain.header(4).state_root == targeted.header(4).state_root);
@@ -5329,8 +5303,8 @@ TEST_CASE("BlockPipeline: a reorg over contracts, storage and created/destroyed 
     // different created account; slot 1 is written from its restored
     // pre-value (zero: a set, not the repeat it was on branch A), slot 3 is
     // new.
-    run_all(3, {{2, 1, fresh_b, 2'000'000'000}}, {create_tx(creator, 0)}, {kCreateGas});
-    run_all(4, {}, {call_tx(caller, 0, 3), call_tx(caller, 1, 1)}, {kSetGas, kSetGas});
+    run_all(3, {{2, 1, fresh_b, 2'000'000'000}}, {create_tx(creator, 0, kInit)}, {kCreateGas});
+    run_all(4, {}, {call_tx(caller, 0, contract, 3), call_tx(caller, 1, contract, 1)}, {kSetGas, kSetGas});
     same_state(watched);
     CHECK(plain.header(4).state_root == wholesale.header(4).state_root);
     CHECK(plain.header(4).state_root == targeted.header(4).state_root);
