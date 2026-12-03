@@ -65,7 +65,6 @@ inline constexpr uint64_t kElasticityMultiplier{2};
 // EIP-4844: Shard Blob Transactions
 inline constexpr uint8_t kBlobCommitmentVersionKzg{1};
 inline constexpr uint64_t kGasPerBlob{1u << 17};
-inline constexpr uint64_t kMinBlobGasPrice{1};
 
 using namespace evmc::literals;
 inline constexpr uint64_t kSystemCallGasLimit{30'000'000};

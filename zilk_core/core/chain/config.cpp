@@ -207,32 +207,25 @@ evmc_revision ChainConfig::revision(uint64_t block_num, uint64_t block_time) con
 }
 
 BlobParams ChainConfig::blob_params(uint64_t block_time) const noexcept {
-    // Duplicate of evmone::test::get_blob_params in test/utils/blob_schedule.cpp.
+    BlobScheduleEntry e{};
     if (amsterdam_time && block_time >= amsterdam_time) {
-        return {14, 21, 11684671};
+        e = blob_schedule.amsterdam;
+    } else if (bpo4_time && block_time >= bpo4_time) {
+        e = blob_schedule.bpo4;
+    } else if (bpo3_time && block_time >= bpo3_time) {
+        e = blob_schedule.bpo3;
+    } else if (bpo2_time && block_time >= bpo2_time) {
+        e = blob_schedule.bpo2;
+    } else if (bpo1_time && block_time >= bpo1_time) {
+        e = blob_schedule.bpo1;
+    } else if (osaka_time && block_time >= osaka_time) {
+        e = blob_schedule.osaka;
+    } else if (prague_time && block_time >= prague_time) {
+        e = blob_schedule.prague;
+    } else if (cancun_time && block_time >= cancun_time) {
+        e = blob_schedule.cancun;
     }
-    if (bpo4_time && block_time >= bpo4_time) {
-        return {14, 21, 13739630};
-    }
-    if (bpo3_time && block_time >= bpo3_time) {
-        return {21, 32, 20609697};
-    }
-    if (bpo2_time && block_time >= bpo2_time) {
-        return {14, 21, 11684671};
-    }
-    if (bpo1_time && block_time >= bpo1_time) {
-        return {10, 15, 8346193};
-    }
-    if (osaka_time && block_time >= osaka_time) {
-        return {6, 9, 5007716};
-    }
-    if (prague_time && block_time >= prague_time) {
-        return {6, 9, 5007716};
-    }
-    if (cancun_time && block_time >= cancun_time) {
-        return {3, 6, 3338477};
-    }
-    return {};
+    return {e.target, e.max, e.base_fee_update_fraction, min_blob_gas_price};
 }
 
 std::ostream& operator<<(std::ostream& out, const ChainConfig& obj) { return out << obj.to_json(); }
@@ -289,9 +282,6 @@ constinit const ChainConfig kHoleskyConfig{
 //! No merge_netsplit_block: hoodi has terminal_total_difficulty 0 and every
 //! pre-merge fork at block 0, so it is post-merge from genesis and there is no
 //! netsplit block to name.
-//!
-//! Its blob schedule (cancun 3/6, prague and osaka 6/9, bpo1 10/15, bpo2 14/21)
-//! matches ChainConfig::blob_params exactly, so no special-casing is needed.
 constinit const ChainConfig kHoodiConfig{
     .chain_id = 560048,
     .homestead_block = 0,
@@ -338,5 +328,37 @@ constinit const ChainConfig kSepoliaConfig{
     .rule_set_config = protocol::EthashConfig{},
 };
 
+
+constinit const ChainConfig kChiadoConfig{
+    .chain_id = 10200,
+    .genesis_hash = 0xada44fd8d2ecab8b08f256af07ad3e777f17fb434f8f8e678b312f576212ba9a_bytes32,
+    .homestead_block = 0,
+    .tangerine_whistle_block = 0,
+    .spurious_dragon_block = 0,
+    .byzantium_block = 0,
+    .constantinople_block = 0,
+    .petersburg_block = 0,
+    .istanbul_block = 0,
+    .berlin_block = 0,
+    .london_block = 0,
+    .burnt_contract = {{0, 0x1559000000000000000000000000000000000000_address}},
+    .shanghai_time = 1684934220,
+    .cancun_time = 1706724940,
+    .prague_time = 1741254220,
+    .osaka_time = 1773653580,
+    .blob_schedule =
+        {
+            .cancun = {1, 2, 1112826},
+            .prague = {1, 2, 1112826},
+            .osaka = {1, 2, 1112826},
+        },
+    .min_blob_gas_price = 1'000'000'000,
+    .rule_set_config = protocol::NoPreMergeConfig{},
+    .deposit_contract = 0xb97036A26259B7147018913bD58a774cf91acf25_address,
+    .gnosis = GnosisRules{
+        .block_reward_contract = 0x2000000000000000000000000000000000000001_address,
+        .withdrawal_contract = 0xb97036A26259B7147018913bD58a774cf91acf25_address,
+    },
+};
 
 }  // namespace silkworm

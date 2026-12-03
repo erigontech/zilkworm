@@ -123,6 +123,11 @@ enum class [[nodiscard]] ValidationResult : int {
     kInvalidMixDigest,       // Block's mix digest is non-zero
     kExtraValidators,        // Non-sprint-end block contains extra validator list
     kInvalidSpanValidators,  // Invalid validator list on sprint end block
+
+    // Gnosis post-transaction system calls
+    kBlockRewardCallFailed,  // the reward call failed or its answer does not decode
+    kWithdrawalsCallFailed,  // the withdrawals call failed
+    kUnsupportedGnosisRevision,  // Gnosis rules are not defined from Amsterdam
 };
 
 namespace protocol {

@@ -99,7 +99,7 @@ namespace {
         std::vector<Log> logs;
         for (const auto& receipt : receipts) std::ranges::copy(receipt.logs, std::back_inserter(logs));
         FlatRequests requests;
-        const bool ok = requests.extract_deposits_from_logs(logs);
+        const bool ok = requests.extract_deposits_from_logs(logs, protocol::kDepositContractAddress);
         return {ok, Bytes{requests.preview_data_by_type(FlatRequestType::kDepositRequest)}, requests.calculate_sha256()};
     }
 
@@ -108,7 +108,7 @@ namespace {
         FlatRequests requests;
         bool ok = true;
         for (const Receipt& receipt : receipts) {
-            if (!requests.extract_deposits_from_logs(receipt.logs)) {
+            if (!requests.extract_deposits_from_logs(receipt.logs, protocol::kDepositContractAddress)) {
                 ok = false;
                 break;
             }
@@ -193,6 +193,27 @@ TEST_CASE("EIP-6110 deposits per receipt equal deposits from all logs") {
     }
     CHECK(failures > 0);
     CHECK(with_deposits > 100);
+}
+
+TEST_CASE("EIP-6110 deposits come only from the configured deposit contract") {
+    std::mt19937 rng{6110};
+    const evmc::address other{0xb97036a26259b7147018913bd58a774cf91acf25_address};
+    Log log{other, {kDepositEvent}, deposit_data(rng)};
+    const std::vector<Log> logs{log};
+
+    FlatRequests default_contract;
+    REQUIRE(default_contract.extract_deposits_from_logs(logs, protocol::kDepositContractAddress));
+    CHECK(default_contract.preview_data_by_type(FlatRequestType::kDepositRequest).empty());
+
+    FlatRequests configured;
+    REQUIRE(configured.extract_deposits_from_logs(logs, other));
+    CHECK(configured.preview_data_by_type(FlatRequestType::kDepositRequest).size() == 192);
+
+    // The default contract's own log is skipped when the config names another.
+    const std::vector<Log> default_logs{Log{protocol::kDepositContractAddress, {kDepositEvent}, deposit_data(rng)}};
+    FlatRequests skipped;
+    REQUIRE(skipped.extract_deposits_from_logs(default_logs, other));
+    CHECK(skipped.preview_data_by_type(FlatRequestType::kDepositRequest).empty());
 }
 
 }  // namespace silkworm

@@ -86,6 +86,7 @@
 #include <zilk_core/core/execution/respec.hpp>
 #include <zilk_core/core/execution/soak_seed.hpp>
 #include <zilk_core/core/execution/tx_capture.hpp>
+#include <zilk_core/core/protocol/gnosis_rule_set.hpp>
 #include <zilk_core/core/protocol/rule_set.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
@@ -425,6 +426,8 @@ class Env {
 
 // ---- a block, and the workers that speculate it ----------------------------------------------
 
+const silkworm::ChainConfig* g_config = &silkworm::kMainnetConfig;
+
 struct Scenario {
     std::string name;
     World parent;
@@ -521,7 +524,7 @@ Run run_block(const zilkworm::HostBackend& backend, const Block& block, silkworm
         reuse->ser.probe = &CountingBackend::probe;
         reuse->ser.probe_ctx = run.backend.get();
     }
-    ExecutionProcessor proc{block, rules, run.env->state(), silkworm::kMainnetConfig};
+    ExecutionProcessor proc{block, rules, run.env->state(), *g_config};
     if (reuse != nullptr) proc.set_reuse(reuse);
     if (observer != nullptr) proc.set_access_observer(observer);
     run.err = proc.execute_block(run.receipts);
@@ -544,7 +547,7 @@ Captures speculate(const MemBackend& backend, const Scenario& sc, const Block& b
         Worker& w = workers[sc.worker[i]];
         if (!w.env) {
             w.env = std::make_unique<Env>(backend);
-            w.proc = std::make_unique<ExecutionProcessor>(block, rules, w.env->state(), silkworm::kMainnetConfig);
+            w.proc = std::make_unique<ExecutionProcessor>(block, rules, w.env->state(), *g_config);
         }
         // execute_transaction requires a valid transaction (evmone asserts it in debug builds). A
         // sender that an earlier transaction of another worker funds is not valid here, yet: it is
@@ -891,7 +894,7 @@ void check_meter(const Pass& pass, const Block& block, const Captures& caps, con
 
 std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& passes) {
     const MemBackend backend{sc.parent};
-    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    const auto rules = silkworm::protocol::rule_set_factory(*g_config);
     REQUIRE(rules != nullptr);
     std::vector<Verdict> verdicts(passes.size());
 
@@ -984,10 +987,10 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
             }
             for (unsigned t = 0; t < passes[p].respec_threads; ++t) {
                 threads.emplace_back([&] {
-                    RespecWorker worker{block, silkworm::kMainnetConfig, second_round_parent, respec->map(), {}};
+                    RespecWorker worker{block, *g_config, second_round_parent, respec->map(), {}};
                     respec->work(worker, cancel);
                     if (passes[p].round3) {
-                        RespecWorker worker3{block, silkworm::kMainnetConfig, third_round_parent, respec->map3(), {}};
+                        RespecWorker worker3{block, *g_config, third_round_parent, respec->map3(), {}};
                         respec->work3(worker3, cancel);
                     }
                 });
@@ -4769,4 +4772,584 @@ TEST_CASE("Rebase bench: rebased_diff's share of the ser_rebase lap", "[.][rebas
         per_cap ? 100.0 * (per_cap > full_ns / caps_n ? per_cap - full_ns / caps_n : 0) / per_cap : 0.0);
     CHECK(sink > 0);
     SUCCEED();
+}
+
+// Gnosis fee collectors
+
+namespace {
+
+constexpr address kCollector = 0x1559000000000000000000000000000000000000_address;
+constexpr uint64_t kChiadoCancun = 1706724940 + 100;
+constexpr uint64_t kChiadoPrague = 1741254220 + 100;
+constexpr uint64_t kFeeBaseFee = 7'000'000'000;
+constexpr uint64_t kFeeTip = 3'000'000'000;
+constexpr uint64_t kBlobFee = 1'000'000'000;  // Chiado min_blob_gas_price, excess 0
+
+struct ConfigScope {
+    explicit ConfigScope(const silkworm::ChainConfig* c) { g_config = c; }
+    ~ConfigScope() { g_config = &silkworm::kMainnetConfig; }
+    ConfigScope(const ConfigScope&) = delete;
+    ConfigScope& operator=(const ConfigScope&) = delete;
+};
+
+struct FeeOutcome {
+    bool collector_present{false};
+    uint256 collector{0};
+    uint256 zero_address{0};
+    uint256 coinbase{0};
+    uint256 sender_paid{0};
+    uint64_t gas_used{0};
+};
+
+struct FeeTx {
+    bool blob{false};
+    uint64_t base_fee{kFeeBaseFee};
+    std::optional<Acct> collector_start;
+    address collector{kCollector};
+    Bytes data;
+    uint64_t gas_limit{21000};
+    std::optional<Acct> to_acct;
+    uint64_t number{1000};
+    bool legacy{false};  // a pre-London block: no base fee
+};
+
+FeeOutcome run_fee_tx(const silkworm::ChainConfig& cfg, uint64_t timestamp, const FeeTx& f) {
+    World parent;
+    const address sender = addr_of(1), to = addr_of(3), coinbase = addr_of(2);
+    parent[sender] = eoa(rich());
+    parent[to] = f.to_acct ? *f.to_acct : eoa(1);
+    if (f.collector_start) parent[f.collector] = *f.collector_start;
+    const MemBackend backend{parent};
+    Env env{backend};
+
+    Block block{};
+    auto& h = block.header;
+    h.number = f.number;
+    h.timestamp = timestamp;
+    h.gas_limit = 60'000'000;
+    h.beneficiary = coinbase;
+    if (!f.legacy) h.base_fee_per_gas = uint256{f.base_fee};
+    h.blob_gas_used = f.blob ? 131072 : 0;
+    h.excess_blob_gas = 0;
+    h.parent_beacon_block_root = word(0xbeac0);
+
+    Transaction t{};
+    t.type = f.blob ? silkworm::TransactionType::kBlob
+                    : f.legacy ? silkworm::TransactionType::kLegacy : silkworm::TransactionType::kDynamicFee;
+    t.chain_id = uint256{cfg.chain_id};
+    t.nonce = 0;
+    t.max_priority_fee_per_gas = uint256{kFeeTip};
+    t.max_fee_per_gas = uint256{(f.legacy ? 0 : f.base_fee) + kFeeTip};
+    t.gas_limit = f.gas_limit;
+    t.to = to;
+    t.value = uint256{5};
+    t.set_data(f.data);
+    if (f.blob) {
+        t.max_fee_per_blob_gas = uint256{kBlobFee};
+        t.blob_versioned_hashes.push_back(word(1));
+        t.blob_versioned_hashes.back().bytes[0] = 0x01;
+    }
+    t.set_sender(sender);
+    block.transactions.push_back(t);
+
+    const auto rules = silkworm::protocol::rule_set_factory(cfg);
+    ExecutionProcessor proc{block, *rules, env.state(), cfg};
+    Receipt receipt;
+    proc.execute_transaction(block.transactions[0], receipt);
+
+    FeeOutcome out;
+    out.gas_used = receipt.cumulative_gas_used;
+    const auto bal = [&](const address& a) -> uint256 {
+        const auto* p = env.state().read_account(a);
+        if (p == nullptr || p->deleted) return 0;
+        uint256 b;
+        std::memcpy(&b, p->balance, sizeof b);
+        return b;
+    };
+    const auto* c = env.state().read_account(f.collector);
+    out.collector_present = c != nullptr && !c->deleted;
+    out.collector = bal(f.collector);
+    out.zero_address = bal(address{});
+    out.coinbase = bal(coinbase);
+    out.sender_paid = rich() - bal(sender) - 5;  // the value of 5 went to `to`
+    return out;
+}
+
+FeeOutcome run_fee_tx(const silkworm::ChainConfig& cfg, uint64_t timestamp, bool blob, uint64_t base_fee,
+                      std::optional<Acct> collector_start = std::nullopt) {
+    return run_fee_tx(cfg, timestamp, FeeTx{.blob = blob, .base_fee = base_fee, .collector_start = collector_start});
+}
+
+}  // namespace
+
+TEST_CASE("Gnosis fees: Chiado London-type tx credits gas_used * base_fee to the collector, the tip to the coinbase",
+          "[execution][gnosis][fee_collector]") {
+    const auto r = run_fee_tx(silkworm::kChiadoConfig, kChiadoCancun, false, kFeeBaseFee);
+    REQUIRE(r.gas_used == 21000);
+    CHECK(r.collector == uint256{21000} * kFeeBaseFee);
+    CHECK(r.coinbase == uint256{21000} * kFeeTip);
+    CHECK(r.sender_paid == uint256{21000} * (kFeeBaseFee + kFeeTip));
+}
+
+TEST_CASE("Gnosis fees: Chiado Prague blob tx also credits the blob fee to the collector",
+          "[execution][gnosis][fee_collector]") {
+    const auto r = run_fee_tx(silkworm::kChiadoConfig, kChiadoPrague, true, kFeeBaseFee);
+    REQUIRE(r.gas_used == 21000);
+    const uint256 blob_fee = uint256{131072} * kBlobFee;
+    CHECK(r.collector == uint256{21000} * kFeeBaseFee + blob_fee);
+    CHECK(r.coinbase == uint256{21000} * kFeeTip);
+    CHECK(r.sender_paid == uint256{21000} * (kFeeBaseFee + kFeeTip) + blob_fee);
+}
+
+TEST_CASE("Gnosis fees: Chiado Cancun blob tx burns the blob fee but collects the base fee",
+          "[execution][gnosis][fee_collector]") {
+    const auto r = run_fee_tx(silkworm::kChiadoConfig, kChiadoCancun, true, kFeeBaseFee);
+    const uint256 blob_fee = uint256{131072} * kBlobFee;
+    CHECK(r.collector == uint256{21000} * kFeeBaseFee);
+    CHECK(r.sender_paid == uint256{21000} * (kFeeBaseFee + kFeeTip) + blob_fee);
+}
+
+TEST_CASE("Gnosis fees: mainnet config burns the base fee and leaves the collector address alone",
+          "[execution][gnosis][fee_collector]") {
+    const auto r = run_fee_tx(silkworm::kMainnetConfig, kCancun, false, kFeeBaseFee);
+    CHECK_FALSE(r.collector_present);
+    CHECK(r.coinbase == uint256{21000} * kFeeTip);
+    CHECK(r.sender_paid == uint256{21000} * (kFeeBaseFee + kFeeTip));
+    const auto kept = run_fee_tx(silkworm::kMainnetConfig, kCancun, false, kFeeBaseFee, eoa(0));
+    CHECK(kept.collector_present);
+}
+
+TEST_CASE("Gnosis fees: a zero base fee still touches the collector, so an empty one is removed (Erigon AddBalance(0))",
+          "[execution][gnosis][fee_collector]") {
+    const auto touched = run_fee_tx(silkworm::kChiadoConfig, kChiadoCancun, false, 0, eoa(0));
+    CHECK_FALSE(touched.collector_present);
+    CHECK(touched.coinbase == uint256{21000} * kFeeTip);
+    const auto funded = run_fee_tx(silkworm::kChiadoConfig, kChiadoCancun, false, 0, eoa(9));
+    CHECK(funded.collector == uint256{9});
+}
+
+TEST_CASE("Gnosis fees: a Prague tx at the EIP-7623 floor credits the floor gas times the base fee",
+          "[execution][gnosis][fee_collector]") {
+    const auto r = run_fee_tx(silkworm::kChiadoConfig, kChiadoPrague,
+                              FeeTx{.data = Bytes(1000, uint8_t{0}), .gas_limit = 100'000});
+    REQUIRE(r.gas_used == 31000);  // 21000 + 10 * 1000 tokens; the standard cost is 25000
+    CHECK(r.collector == uint256{r.gas_used} * kFeeBaseFee);
+    CHECK(r.coinbase == uint256{r.gas_used} * kFeeTip);
+}
+
+TEST_CASE("Gnosis fees: an SSTORE-clear refund lowers the gas the collector is credited for",
+          "[execution][gnosis][fee_collector]") {
+    Acct clearer = contract(Asm{}.push(0).push(0).op(SSTORE).op(STOP).build());
+    clearer.storage[bytes32{}] = word(1);
+    const auto r = run_fee_tx(silkworm::kChiadoConfig, kChiadoCancun,
+                              FeeTx{.gas_limit = 100'000, .to_acct = clearer});
+    CHECK(r.gas_used > 21000);
+    CHECK(r.gas_used < 26006);  // 21000 + 5006 executed, less the 4800 refund
+    CHECK(r.collector == uint256{r.gas_used} * kFeeBaseFee);
+}
+
+TEST_CASE("Gnosis fees: burnt_contract entries apply from their block number",
+          "[execution][gnosis][fee_collector]") {
+    constexpr address kA = 0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_address;
+    constexpr address kB = 0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb_address;
+    auto cfg = silkworm::kChiadoConfig;
+    cfg.burnt_contract = {{0, kA}, {2000, kB}};
+    const uint256 fee = uint256{21000} * kFeeBaseFee;
+    const auto at1000 = run_fee_tx(cfg, kChiadoCancun, FeeTx{.collector = kA, .number = 1000});
+    CHECK(at1000.collector == fee);
+    CHECK(run_fee_tx(cfg, kChiadoCancun, FeeTx{.collector = kB, .number = 1000}).collector == 0);
+    const auto at2000 = run_fee_tx(cfg, kChiadoCancun, FeeTx{.collector = kB, .number = 2000});
+    CHECK(at2000.collector == fee);
+    CHECK(run_fee_tx(cfg, kChiadoCancun, FeeTx{.collector = kA, .number = 2000}).collector == 0);
+}
+
+// Erigon credits zero address below first key
+TEST_CASE("Gnosis fees: below the first burnt_contract key the zero address is credited",
+          "[execution][gnosis][fee_collector]") {
+    auto cfg = silkworm::kChiadoConfig;
+    cfg.burnt_contract = {{2000, kCollector}};
+    const auto r = run_fee_tx(cfg, kChiadoCancun, FeeTx{.number = 1000});
+    CHECK(r.collector == 0);
+    CHECK(r.zero_address == uint256{21000} * kFeeBaseFee);
+}
+
+TEST_CASE("Gnosis fees: a pre-London block credits nothing", "[execution][gnosis][fee_collector]") {
+    auto cfg = silkworm::kChiadoConfig;
+    cfg.london_block = 5000;
+    const auto r = run_fee_tx(cfg, 0, FeeTx{.collector_start = eoa(0), .legacy = true});
+    CHECK(r.collector_present);  // a touch would have swept the empty collector
+    CHECK(r.coinbase == uint256{21000} * kFeeTip);
+}
+
+TEST_CASE("Gnosis fees: burnt_contract without gnosis leaves the blob fee burnt at Prague",
+          "[execution][gnosis][fee_collector]") {
+    auto cfg = silkworm::kChiadoConfig;
+    cfg.gnosis.reset();
+    const auto r = run_fee_tx(cfg, kChiadoPrague, FeeTx{.blob = true});
+    CHECK(r.collector == uint256{21000} * kFeeBaseFee);
+}
+
+TEST_CASE("Gnosis fees: speculation on and off agree on a Chiado block that reads the collector's balance",
+          "[execution][gnosis][fee_collector]") {
+    const ConfigScope scope{&silkworm::kChiadoConfig};
+    Scenario sc;
+    sc.name = "Chiado collector";
+    sc.timestamp = kChiadoPrague;
+    const address s0 = addr_of(1), s1 = addr_of(30), s2 = addr_of(31), observer = addr_of(10);
+    for (const address& s : {s0, s1, s2}) sc.parent[s] = eoa(rich());
+    for (int i = 0; i < 3; ++i) sc.parent[eoa_addr(i)] = eoa(1);
+    sc.parent[kCollector] = eoa(1000);
+    sc.parent[observer] =
+        contract(Asm{}.push_addr(kCollector).op(BALANCE).push(1).op(SSTORE).op(STOP).build());
+    sc.add({.from = s0, .to = eoa_addr(0), .value = 1, .worker = 0});
+    sc.add({.from = s1, .to = eoa_addr(1), .value = 2, .worker = 1});
+    sc.add({.from = s2, .to = observer, .worker = 2});
+    sc.add({.from = s0, .to = eoa_addr(2), .value = 3, .worker = 0});
+    const auto v = check_all(sc, {Pass{}, Pass{.mode = Mode::kShadow}});
+    for (const auto& x : v) {
+        INFO(x.problems);
+        CHECK_FALSE(x.skipped);
+        CHECK(x.problems.empty());
+    }
+}
+
+// ---- Gnosis post-transaction system calls --------
+
+namespace {
+
+constexpr address kRewardContract = 0x2000000000000000000000000000000000000001_address;
+constexpr address kWithdrawalContract = 0xb97036A26259B7147018913bD58a774cf91acf25_address;
+constexpr address kSystem = 0xfffffffffffffffffffffffffffffffffffffffe_address;
+
+bytes32 address_word(const address& a) {
+    bytes32 w{};
+    std::memcpy(w.bytes + 12, a.bytes, 20);
+    return w;
+}
+
+//! Stores calldata words to slots 0.., and CALLDATASIZE, selector, COINBASE, CALLER, GAS, CALLVALUE, ORIGIN to 100..106
+Asm record_call(unsigned words) {
+    Asm a;
+    a.op(GAS).push(104).op(SSTORE);
+    for (unsigned k = 0; k < words; ++k) a.push(4 + 32 * k).op(CALLDATALOAD).push(k).op(SSTORE);
+    a.op(CALLDATASIZE).push(100).op(SSTORE);
+    a.push(0).op(CALLDATALOAD).push(101).op(SSTORE);
+    a.op(COINBASE).push(102).op(SSTORE);
+    a.op(0x33).push(103).op(SSTORE);  // CALLER
+    a.op(0x34).push(105).op(SSTORE);  // CALLVALUE
+    a.op(0x32).push(106).op(SSTORE);  // ORIGIN
+    return a;
+}
+
+Bytes reward_answer(const std::vector<address>& receivers, const std::vector<uint64_t>& amounts) {
+    Bytes out;
+    const auto put = [&](const bytes32& w) { out.append(w.bytes, 32); };
+    put(word(0x40));
+    put(word(0x60 + 32 * receivers.size()));
+    put(word(receivers.size()));
+    for (const address& r : receivers) put(address_word(r));
+    put(word(amounts.size()));
+    for (const uint64_t v : amounts) put(word(v));
+    return out;
+}
+
+Bytes returning(Asm recorder, const Bytes& answer) {
+    recorder.mstore_bytes(answer, 0).push(answer.size()).push(0).op(RETURN);
+    return recorder.build();
+}
+
+struct GnosisBlock {
+    World parent;
+    std::optional<std::vector<silkworm::Withdrawal>> withdrawals;
+    const silkworm::ChainConfig* config{&silkworm::kChiadoConfig};
+    uint64_t timestamp{kChiadoCancun};
+};
+
+struct MemHolder {
+    std::unique_ptr<MemBackend> mem;  // outlives the run's state
+};
+struct GnosisRun : MemHolder, Run {};
+
+GnosisRun run_gnosis_block(const GnosisBlock& g) {
+    const ConfigScope scope{g.config};
+    GnosisRun out;
+    out.mem = std::make_unique<MemBackend>(g.parent);
+    Scenario sc;
+    sc.timestamp = g.timestamp;
+    Block block = make_block(sc, seal_of({}));
+    block.withdrawals = g.withdrawals;
+    const auto rules = silkworm::protocol::rule_set_factory(*g.config);
+    static_cast<Run&>(out) = run_block(*out.mem, block, *rules, nullptr);
+    return out;
+}
+
+uint256 balance_in(const Run& r, const address& a) {
+    const auto* p = r.env->state().read_account(a);
+    if (p == nullptr || p->deleted) return 0;
+    uint256 b;
+    std::memcpy(&b, p->balance, sizeof b);
+    return b;
+}
+
+bytes32 slot_in(const Run& r, const address& a, uint64_t k) { return r.env->state().read_storage(a, word(k)); }
+
+bool exists_in(const Run& r, const address& a) {
+    const auto* p = r.env->state().read_account(a);
+    return p != nullptr && !p->deleted;
+}
+
+const address kR1 = addr_of(60), kR2 = addr_of(61), kW1 = addr_of(62), kW2 = addr_of(63);
+
+}  // namespace
+
+TEST_CASE("Gnosis calls: the reward call has the exact calldata and mints the answer in order",
+          "[execution][gnosis][gnosis_syscalls]") {
+    GnosisBlock g;
+    g.parent[kRewardContract] = contract(returning(record_call(6), reward_answer({kR1, kR2}, {11, 22})));
+    g.parent[kR1] = eoa(100);
+    const auto r = run_gnosis_block(g);
+    REQUIRE(r.err == ValidationResult::kOk);
+    bytes32 selector{};
+    selector.bytes[0] = 0xf9, selector.bytes[1] = 0x1c, selector.bytes[2] = 0x28, selector.bytes[3] = 0x98;
+    CHECK(slot_in(r, kRewardContract, 101) == selector);
+    CHECK(slot_in(r, kRewardContract, 100) == word(4 + 6 * 32));
+    CHECK(slot_in(r, kRewardContract, 0) == word(0x40));
+    CHECK(slot_in(r, kRewardContract, 1) == word(0x80));
+    CHECK(slot_in(r, kRewardContract, 2) == word(1));
+    CHECK(slot_in(r, kRewardContract, 3) == address_word(addr_of(2)));
+    CHECK(slot_in(r, kRewardContract, 4) == word(1));
+    CHECK(slot_in(r, kRewardContract, 5) == word(0));
+    CHECK(slot_in(r, kRewardContract, 102) == address_word(kSystem));  // the system address is the coinbase
+    CHECK(slot_in(r, kRewardContract, 103) == address_word(kSystem));  // and the caller
+    const uint64_t gas_seen = static_cast<uint64_t>(intx::be::load<uint256>(slot_in(r, kRewardContract, 104)));
+    CHECK(gas_seen > 29'000'000);
+    CHECK(gas_seen <= 30'000'000);
+    CHECK(slot_in(r, kRewardContract, 105) == bytes32{});
+    CHECK(balance_in(r, kR1) == 111);
+    CHECK(balance_in(r, kR2) == 22);
+    CHECK_FALSE(exists_in(r, kSystem));
+}
+
+TEST_CASE("Gnosis calls: the withdrawals call has the exact calldata", "[execution][gnosis][gnosis_syscalls]") {
+    GnosisBlock g;
+    g.parent[kWithdrawalContract] = contract(record_call(9).op(STOP).build());
+    g.withdrawals = std::vector<silkworm::Withdrawal>{{.index = 5, .validator_index = 6, .address = kW1, .amount = 7},
+                                                       {.index = 6, .validator_index = 9, .address = kW2, .amount = 9}};
+    const auto r = run_gnosis_block(g);
+    REQUIRE(r.err == ValidationResult::kOk);
+    bytes32 selector{};
+    selector.bytes[0] = 0x79, selector.bytes[1] = 0xd0, selector.bytes[2] = 0xc0, selector.bytes[3] = 0xbc;
+    CHECK(slot_in(r, kWithdrawalContract, 101) == selector);
+    CHECK(slot_in(r, kWithdrawalContract, 100) == word(4 + 9 * 32));
+    // 4, offset 0x60, offset 0xc0, then [7, 9] and [kW1, kW2] each behind its count of 2
+    const bytes32 expected[9] = {word(4), word(0x60), word(0xc0), word(2), word(7), word(9),
+                                 word(2), address_word(kW1), address_word(kW2)};
+    for (uint64_t k = 0; k < 9; ++k) CHECK(slot_in(r, kWithdrawalContract, k) == expected[k]);
+    CHECK(slot_in(r, kWithdrawalContract, 102) == address_word(kSystem));
+    CHECK(slot_in(r, kWithdrawalContract, 103) == address_word(kSystem));
+}
+
+TEST_CASE("Gnosis calls: the reward mint comes before the withdrawals call", "[execution][gnosis][gnosis_syscalls]") {
+    GnosisBlock g;
+    g.parent[kRewardContract] = contract(returning(Asm{}, reward_answer({kWithdrawalContract}, {33})));
+    g.parent[kWithdrawalContract] = contract(Asm{}.op(SELFBALANCE).push(50).op(SSTORE).op(STOP).build());
+    g.withdrawals = std::vector<silkworm::Withdrawal>{};
+    const auto r = run_gnosis_block(g);
+    REQUIRE(r.err == ValidationResult::kOk);
+    CHECK(slot_in(r, kWithdrawalContract, 50) == word(33));
+}
+
+TEST_CASE("Gnosis calls: an empty withdrawals list still calls, a missing list does not",
+          "[execution][gnosis][gnosis_syscalls]") {
+    GnosisBlock g;
+    g.parent[kWithdrawalContract] = contract(record_call(0).op(STOP).build());
+    g.withdrawals = std::vector<silkworm::Withdrawal>{};
+    const auto with_list = run_gnosis_block(g);
+    REQUIRE(with_list.err == ValidationResult::kOk);
+    CHECK(slot_in(with_list, kWithdrawalContract, 100) == word(4 + 5 * 32));  // 4, 0x60, 0x80, 0, 0
+    g.withdrawals.reset();
+    const auto without = run_gnosis_block(g);
+    REQUIRE(without.err == ValidationResult::kOk);
+    CHECK(slot_in(without, kWithdrawalContract, 100) == word(0));
+}
+
+TEST_CASE("Gnosis calls: missing contracts are skipped and the system account is not created",
+          "[execution][gnosis][gnosis_syscalls]") {
+    GnosisBlock g;
+    g.withdrawals = std::vector<silkworm::Withdrawal>{{.index = 1, .validator_index = 1, .address = kW1, .amount = 5}};
+    const auto r = run_gnosis_block(g);
+    REQUIRE(r.err == ValidationResult::kOk);
+    CHECK_FALSE(exists_in(r, kSystem));
+    CHECK_FALSE(exists_in(r, kRewardContract));
+    CHECK_FALSE(exists_in(r, kWithdrawalContract));
+    CHECK_FALSE(exists_in(r, kW1));  // and no native credit either
+}
+
+TEST_CASE("Gnosis calls: a withdrawal is not credited natively on Chiado but is on mainnet",
+          "[execution][gnosis][gnosis_syscalls]") {
+    GnosisBlock g;
+    g.parent[kWithdrawalContract] = contract(Asm{}.op(STOP).build());
+    g.withdrawals = std::vector<silkworm::Withdrawal>{{.index = 1, .validator_index = 1, .address = kW1, .amount = 5}};
+    const auto gnosis = run_gnosis_block(g);
+    REQUIRE(gnosis.err == ValidationResult::kOk);
+    CHECK(balance_in(gnosis, kW1) == 0);
+
+    g.config = &silkworm::kMainnetConfig;
+    g.timestamp = kCancun;
+    const auto mainnet = run_gnosis_block(g);
+    REQUIRE(mainnet.err == ValidationResult::kOk);
+    CHECK(balance_in(mainnet, kW1) == uint256{5} * 1'000'000'000);
+    CHECK(slot_in(mainnet, kWithdrawalContract, 0) == word(0));
+}
+
+TEST_CASE("Gnosis calls: the system calls' gas is not block gas", "[execution][gnosis][gnosis_syscalls]") {
+    GnosisBlock g;
+    g.parent[kRewardContract] = contract(returning(record_call(6), reward_answer({}, {})));
+    g.parent[kWithdrawalContract] = contract(record_call(3).op(STOP).build());
+    g.withdrawals = std::vector<silkworm::Withdrawal>{};
+    // the header says 0 gas used: execute_block compares it with the transactions' gas alone
+    CHECK(run_gnosis_block(g).err == ValidationResult::kOk);
+}
+
+TEST_CASE("Gnosis calls: a zero reward to an absent receiver creates no account",
+          "[execution][gnosis][gnosis_syscalls]") {
+    GnosisBlock g;
+    g.parent[kRewardContract] = contract(returning(Asm{}, reward_answer({kR1}, {0})));
+    const auto r = run_gnosis_block(g);
+    REQUIRE(r.err == ValidationResult::kOk);
+    CHECK_FALSE(exists_in(r, kR1));
+}
+
+TEST_CASE("Gnosis calls: a reverting contract fails the block", "[execution][gnosis][gnosis_syscalls]") {
+    const Bytes revert = Asm{}.push(0).push(0).op(REVERT).build();
+    GnosisBlock g;
+    g.parent[kWithdrawalContract] = contract(revert);
+    g.withdrawals = std::vector<silkworm::Withdrawal>{};
+    CHECK(run_gnosis_block(g).err == ValidationResult::kWithdrawalsCallFailed);
+    g.withdrawals.reset();
+    CHECK(run_gnosis_block(g).err == ValidationResult::kOk);  // not called without a list
+
+    GnosisBlock h;
+    h.parent[kRewardContract] = contract(revert);
+    CHECK(run_gnosis_block(h).err == ValidationResult::kBlockRewardCallFailed);
+}
+
+TEST_CASE("Gnosis calls: an undecodable reward answer fails the block", "[execution][gnosis][gnosis_syscalls]") {
+    GnosisBlock g;
+    g.parent[kRewardContract] = contract(returning(Asm{}, Bytes{0x01}));
+    CHECK(run_gnosis_block(g).err == ValidationResult::kBlockRewardCallFailed);
+    // more amounts than receivers
+    Bytes answer = reward_answer({kR1}, {1});
+    answer.resize(answer.size() + 32);
+    answer[32 * 5 - 1] = 0x02;  // the amounts count becomes 2
+    GnosisBlock h;
+    h.parent[kRewardContract] = contract(returning(Asm{}, answer));
+    CHECK(run_gnosis_block(h).err == ValidationResult::kBlockRewardCallFailed);
+}
+
+TEST_CASE("Gnosis calls: the reward answer is decoded as Erigon's ABI unpack does",
+          "[execution][gnosis][gnosis_syscalls]") {
+    using silkworm::protocol::decode_reward_answer;
+    using silkworm::protocol::RewardPair;
+    std::vector<RewardPair> out;
+    CHECK(decode_reward_answer({}, out));
+    CHECK(out.empty());
+    const Bytes good = reward_answer({kR1, kR2}, {11, 22});
+    REQUIRE(decode_reward_answer(good, out));
+    REQUIRE(out.size() == 2);
+    CHECK(out[1].receiver == kR2);
+    CHECK(out[1].amount == 22);
+    // extra receivers are ignored
+    REQUIRE(decode_reward_answer(reward_answer({kR1, kR2}, {11}), out));
+    CHECK(out.size() == 1);
+    // a length that is not a multiple of 32 fails, as do cut answers
+    Bytes odd = good;
+    odd.push_back(0);
+    CHECK_FALSE(decode_reward_answer(odd, out));
+    CHECK_FALSE(decode_reward_answer(ByteView{good.data(), 32}, out));
+    CHECK_FALSE(decode_reward_answer(ByteView{good.data(), good.size() - 32}, out));
+    // an offset out of the answer, and a count that does not fit
+    Bytes bad_offset = good;
+    bad_offset[31] = 0xe0;
+    bad_offset[30] = 0xff;
+    CHECK_FALSE(decode_reward_answer(bad_offset, out));
+    Bytes huge_count = good;
+    huge_count[0x40 + 24] = 0x01;
+    CHECK_FALSE(decode_reward_answer(huge_count, out));
+    // the bits above a receiver's 20 bytes are not checked, and a 256-bit amount is whole
+    Bytes dirty = good;
+    dirty[0x60] = 0xff;
+    std::fill(dirty.begin() + 0x60 + 32 * 2 + 32 + 32, dirty.begin() + 0x60 + 32 * 2 + 32 + 64, uint8_t{0xff});
+    REQUIRE(decode_reward_answer(dirty, out));
+    CHECK(out[0].receiver == kR1);
+    CHECK(out[1].amount == ~uint256{0});
+}
+
+TEST_CASE("Gnosis calls: the system call origin is the zero address here, SYSTEM_ADDRESS in Erigon",
+          "[execution][gnosis][gnosis_syscalls]") {
+    GnosisBlock g;
+    g.parent[kWithdrawalContract] = contract(record_call(0).op(STOP).build());
+    g.withdrawals = std::vector<silkworm::Withdrawal>{};
+    const auto r = run_gnosis_block(g);
+    REQUIRE(r.err == ValidationResult::kOk);
+    CHECK(slot_in(r, kWithdrawalContract, 106) == bytes32{});
+    CHECK(slot_in(r, kWithdrawalContract, 105) == bytes32{});
+    CHECK(intx::be::load<uint256>(slot_in(r, kWithdrawalContract, 104)) > 29'000'000);
+}
+
+TEST_CASE("Gnosis calls: a zero mint to an existing empty receiver touches it, so it is swept",
+          "[execution][gnosis][gnosis_syscalls]") {
+    GnosisBlock g;
+    g.parent[kRewardContract] = contract(returning(Asm{}, reward_answer({kR1, kR2}, {0, 0})));
+    g.parent[kR1] = eoa(0);
+    g.parent[kR2] = eoa(0, 1);
+    const auto r = run_gnosis_block(g);
+    REQUIRE(r.err == ValidationResult::kOk);
+    CHECK_FALSE(exists_in(r, kR1));
+    CHECK(exists_in(r, kR2));
+}
+
+TEST_CASE("Gnosis calls: an existing account without code at a system address is skipped untouched",
+          "[execution][gnosis][gnosis_syscalls]") {
+    GnosisBlock g;
+    g.parent[kRewardContract] = eoa(0);
+    g.parent[kWithdrawalContract] = eoa(0);
+    g.withdrawals = std::vector<silkworm::Withdrawal>{{.index = 1, .validator_index = 1, .address = kW1, .amount = 5}};
+    const auto r = run_gnosis_block(g);
+    REQUIRE(r.err == ValidationResult::kOk);
+    CHECK(exists_in(r, kRewardContract));
+    CHECK(exists_in(r, kWithdrawalContract));
+    CHECK_FALSE(exists_in(r, kW1));
+    CHECK_FALSE(exists_in(r, kSystem));
+}
+
+TEST_CASE("Gnosis calls: the reward answer decoder accepts overlapping heads and an array ending the answer",
+          "[execution][gnosis][gnosis_syscalls]") {
+    using silkworm::protocol::decode_reward_answer;
+    using silkworm::protocol::RewardPair;
+    std::vector<RewardPair> out;
+    // both offsets 0: each array's length word is word 0, which is 0
+    const Bytes zeros(64, uint8_t{0});
+    REQUIRE(decode_reward_answer(zeros, out));
+    CHECK(out.empty());
+    // a receivers offset of 0 gives no receivers, so any amount is too many
+    Bytes head_zero = reward_answer({kR1}, {7});
+    head_zero[31] = 0;
+    CHECK_FALSE(decode_reward_answer(head_zero, out));
+    // the empty amounts array's length word is the last word of the answer
+    Bytes tail;
+    for (const bytes32& w : {word(0x40), word(0x60), word(0), word(0)}) tail.append(w.bytes, 32);
+    REQUIRE(decode_reward_answer(tail, out));
+    CHECK(out.empty());
+}
+
+TEST_CASE("Gnosis at Amsterdam fails closed", "[execution][gnosis][gnosis_syscalls]") {
+    auto cfg = silkworm::kChiadoConfig;
+    cfg.osaka_time = kChiadoPrague + 500;
+    cfg.amsterdam_time = kChiadoPrague + 1000;
+    GnosisBlock g;
+    g.config = &cfg;
+    g.timestamp = kChiadoPrague + 2000;
+    g.withdrawals = std::vector<silkworm::Withdrawal>{};
+    CHECK(run_gnosis_block(g).err == ValidationResult::kUnsupportedGnosisRevision);
 }

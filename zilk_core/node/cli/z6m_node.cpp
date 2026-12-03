@@ -33,6 +33,7 @@
 extern char** environ;
 
 #include <zilk_core/core/chain/config.hpp>
+#include <zilk_core/node/network_name.hpp>
 #include <zilk_core/core/execution/processor.hpp>
 #include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
@@ -96,6 +97,7 @@ const char* erigon_chain_name(uint64_t chain_id) {
         case 560048: return "hoodi";
         case 11155111: return "sepolia";
         case 17000: return "holesky";
+        case 10200: return "chiado";
         default: return nullptr;
     }
 }
@@ -1957,6 +1959,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
 
     BlockPipeline::Config pc{};
     pc.chain = *cfg;
+    pc.network = network_name_for_chain(chain_id);
     pc.emit_witness = emit_witness;
     pc.keep_witness = keep_witness;
     pc.mismatch_dir = std::filesystem::path{db_path}.parent_path() / "root-mismatch";

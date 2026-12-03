@@ -59,7 +59,7 @@ static intx::uint256 fake_exponential(const intx::uint256& factor,
 intx::uint256 calc_blob_gas_price(uint64_t excess_blob_gas, BlobParams blob_params) {
     // EIP-7691: Blob throughput increase
     return fake_exponential(
-        protocol::kMinBlobGasPrice,
+        blob_params.min_blob_gas_price,
         excess_blob_gas,
         blob_params.base_fee_update_fraction);
 }

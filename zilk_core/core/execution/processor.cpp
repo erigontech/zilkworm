@@ -5,6 +5,7 @@
 #include "processor.hpp"
 
 #include <algorithm>
+#include <span>
 #include <variant>
 #include <chrono>
 
@@ -29,6 +30,7 @@
 #include <zilk_core/core/execution/capture_check.hpp>
 #include <zilk_core/core/execution/ser_trace.hpp>
 #endif
+#include <zilk_core/core/protocol/gnosis_rule_set.hpp>
 #include <zilk_core/core/protocol/intrinsic_gas.hpp>
 #include <zilk_core/core/protocol/param.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
@@ -63,6 +65,20 @@ namespace {
             return execution_processor_.get_block_hash_for_evm(block_number);
         }
     };
+
+    [[gnu::noinline]] void set_fee_collectors(evmone::state::BlockInfo& info, const ChainConfig& config,
+                                              const BlockHeader& header) noexcept {
+        const auto rev = config.revision(header.number, header.timestamp);
+        if (rev < EVMC_LONDON) return;
+        // Erigon: zero address below first key
+        evmc::address collector{};
+        for (const auto& [from, contract] : config.burnt_contract) {
+            if (from > header.number) break;
+            collector = contract;
+        }
+        info.fee_collectors = evmone::state::FeeCollectors{
+            collector, config.gnosis && rev >= EVMC_PRAGUE ? std::optional{collector} : std::nullopt};
+    }
 }  // namespace
 
 ExecutionProcessor::ExecutionProcessor(const Block& block, protocol::RuleSet& rule_set,
@@ -92,6 +108,7 @@ ExecutionProcessor::ExecutionProcessor(const Block& block, protocol::RuleSet& ru
         .blob_base_fee = block.header.blob_gas_price(config).value_or(0),
         .slot_number = block.header.slot_number.value_or(0),  // EIP-7843
     };
+    if (!config.burnt_contract.empty()) [[unlikely]] set_fee_collectors(evm1_block_, config, block.header);
     for (const auto& o : block.ommers)
         evm1_block_.ommers.emplace_back(evmone::state::Ommer{o.beneficiary, static_cast<uint32_t>(block.header.number - o.number)});
     if (block.withdrawals) {
@@ -857,6 +874,16 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
 
     // EIP-7928: the withdrawals and the block-end system calls share the last index.
     const auto post_block_index = static_cast<uint32_t>(block_.transactions.size() + 1);
+    if (config_.gnosis) [[unlikely]] {
+        if (rev >= EVMC_AMSTERDAM) return ValidationResult::kUnsupportedGnosisRevision;
+        ActiveStateView state_view{direct_};
+        BlockHashes block_hashes{*this};
+        evmone::state::StateDiff gnosis_diff;
+        const auto err = protocol::gnosis_post_tx_calls(state_view, config_, block_, evm1_block_, block_hashes, rev,
+                                                        vm_, gnosis_diff);
+        if (err != ValidationResult::kOk) return err;
+        apply_state_diff(gnosis_diff);
+    }
     if (rev >= EVMC_AMSTERDAM) {
         // Finalize via evmone so withdrawals and the EIP-161 sweep produce a
         // StateDiff the BAL can record; rule_set_.finalize mutates DirectState
@@ -867,7 +894,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         const auto fin_diff =
             evmone::state::finalize(state_view, rev, block_.header.beneficiary,
                                     /*block_reward=*/std::nullopt, evm1_block_.ommers,
-                                    evm1_block_.withdrawals);
+                                    std::span<const evmone::state::Withdrawal>{evm1_block_.withdrawals});
         bal_builder_.record_diff(post_block_index, fin_diff, state_view);
         apply_state_diff(fin_diff);
     }
@@ -878,7 +905,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         // receipt's logs in order (the receipts own the logs; no block-wide copy of them is made).
         FlatRequests flat_requests;
         for (const Receipt& receipt : receipts) {
-            if (!flat_requests.extract_deposits_from_logs(receipt.logs))
+            if (!flat_requests.extract_deposits_from_logs(receipt.logs, config_.deposit_contract))
                 return ValidationResult::kRequestsProcessingFailure;
         }
 

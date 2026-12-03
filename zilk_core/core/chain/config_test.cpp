@@ -9,7 +9,13 @@
 
 #include <nlohmann/json.hpp>
 
+#include <zilk_core/core/common/test_util.hpp>
+#include <zilk_core/core/protocol/validation.hpp>
+#include <zilk_core/core/types/block.hpp>
+
 namespace silkworm {
+
+using namespace evmc::literals;
 
 // A store initialised from a JSON chain spec (genesis.cpp) takes its fork
 // schedule from ChainConfig::from_json. The post-Prague members it used to
@@ -82,6 +88,142 @@ TEST_CASE("ChainConfig::from_json leaves unscheduled forks absent") {
     CHECK_FALSE(config->osaka_time.has_value());
     CHECK_FALSE(config->amsterdam_time.has_value());
     CHECK(config->revision(1, 9000) == EVMC_PRAGUE);
+}
+
+namespace {
+
+void check_blob_params(const BlobParams& got, uint16_t target, uint16_t max, uint32_t fraction) {
+    CHECK(got.target == target);
+    CHECK(got.max == max);
+    CHECK(got.base_fee_update_fraction == fraction);
+    CHECK(got.min_blob_gas_price == 1);
+}
+
+}  // namespace
+
+TEST_CASE("the default blob schedule is Ethereum's at every mainnet fork boundary", "[blob_schedule]") {
+    const ChainConfig& c{kMainnetConfig};
+    check_blob_params(c.blob_params(0), 0, 0, 0);
+    check_blob_params(c.blob_params(*c.cancun_time - 1), 0, 0, 0);
+    check_blob_params(c.blob_params(*c.cancun_time), 3, 6, 3338477);
+    check_blob_params(c.blob_params(*c.prague_time - 1), 3, 6, 3338477);
+    check_blob_params(c.blob_params(*c.prague_time), 6, 9, 5007716);
+    check_blob_params(c.blob_params(*c.osaka_time), 6, 9, 5007716);
+    check_blob_params(c.blob_params(*c.bpo1_time - 1), 6, 9, 5007716);
+    check_blob_params(c.blob_params(*c.bpo1_time), 10, 15, 8346193);
+    check_blob_params(c.blob_params(*c.bpo2_time), 14, 21, 11684671);
+}
+
+TEST_CASE("the default blob schedule is Ethereum's at every BPO and Amsterdam boundary", "[blob_schedule]") {
+    const auto& n{test::kNetworkConfig};
+    check_blob_params(n.at("OsakaToBPO1AtTime15k").blob_params(14'999), 6, 9, 5007716);
+    check_blob_params(n.at("OsakaToBPO1AtTime15k").blob_params(15'000), 10, 15, 8346193);
+    check_blob_params(n.at("BPO1ToBPO2AtTime15k").blob_params(14'999), 10, 15, 8346193);
+    check_blob_params(n.at("BPO1ToBPO2AtTime15k").blob_params(15'000), 14, 21, 11684671);
+    check_blob_params(n.at("BPO2ToBPO3AtTime15k").blob_params(15'000), 21, 32, 20609697);
+    check_blob_params(n.at("BPO3ToBPO4AtTime15k").blob_params(15'000), 14, 21, 13739630);
+    check_blob_params(n.at("BPO2ToAmsterdamAtTime15k").blob_params(15'000), 14, 21, 11684671);
+}
+
+TEST_CASE("the blob gas price with a minimum of 1 is the plain fake exponential", "[blob_schedule]") {
+    const BlobParams p{3, 6, 3338477};
+    CHECK(calc_blob_gas_price(0, p) == 1);
+    CHECK(calc_blob_gas_price(3338477, p) == 2);
+    CHECK(calc_blob_gas_price(2 * 3338477, p) == 7);
+    CHECK(calc_blob_gas_price(10 * 3338477, p) == 22026);
+
+    ChainConfig scaled{kMainnetConfig};
+    scaled.min_blob_gas_price = 1'000'000'000;
+    CHECK(scaled.blob_params(*scaled.cancun_time).min_blob_gas_price == 1'000'000'000);
+    CHECK(calc_blob_gas_price(0, scaled.blob_params(*scaled.cancun_time)) == 1'000'000'000);
+}
+
+TEST_CASE("Chiado is a known chain", "[chiado]") {
+    CHECK(*kKnownChainNameToId.find("chiado") == 10200);
+    REQUIRE(kKnownChainConfigs.find(10200) != nullptr);
+    CHECK(*kKnownChainConfigs.find(10200) == &kChiadoConfig);
+    CHECK(test::kNetworkConfig.at("chiado") == kChiadoConfig);
+    CHECK(kChiadoConfig.chain_id == 10200);
+    CHECK(kChiadoConfig.valid_pre_merge_config());
+    CHECK(kChiadoConfig.genesis_hash ==
+          0xada44fd8d2ecab8b08f256af07ad3e777f17fb434f8f8e678b312f576212ba9a_bytes32);
+}
+
+TEST_CASE("Chiado revisions at the fork boundaries", "[chiado]") {
+    const ChainConfig& c{kChiadoConfig};
+    CHECK(c.revision(0, 0) == EVMC_LONDON);
+    CHECK(c.revision(1, 1684934219) == EVMC_LONDON);
+    CHECK(c.revision(1, 1684934220) == EVMC_SHANGHAI);
+    CHECK(c.revision(1, 1706724939) == EVMC_SHANGHAI);
+    CHECK(c.revision(1, 1706724940) == EVMC_CANCUN);
+    CHECK(c.revision(1, 1741254219) == EVMC_CANCUN);
+    CHECK(c.revision(1, 1741254220) == EVMC_PRAGUE);
+    CHECK(c.revision(1, 1773653579) == EVMC_PRAGUE);
+    CHECK(c.revision(1, 1773653580) == EVMC_OSAKA);
+    CHECK(c.revision(1, 4'000'000'000) == EVMC_OSAKA);
+}
+
+TEST_CASE("Chiado blob parameters and price", "[chiado]") {
+    const ChainConfig& c{kChiadoConfig};
+    for (const uint64_t t : {1706724940ULL, 1741254220ULL, 1773653580ULL, 4'000'000'000ULL}) {
+        const BlobParams p{c.blob_params(t)};
+        CHECK(p.target == 1);
+        CHECK(p.max == 2);
+        CHECK(p.base_fee_update_fraction == 1112826);
+        CHECK(p.min_blob_gas_price == 1'000'000'000);
+    }
+    CHECK(calc_blob_gas_price(0, c.blob_params(1773653580)) == 1'000'000'000);
+    // 1 gwei * e at one update fraction of excess
+    const auto e_gwei{calc_blob_gas_price(1112826, c.blob_params(1773653580))};
+    CHECK(e_gwei > 2'718'000'000);
+    CHECK(e_gwei < 2'719'000'000);
+}
+
+TEST_CASE("Chiado Gnosis data", "[chiado]") {
+    const ChainConfig& c{kChiadoConfig};
+    CHECK(c.deposit_contract == 0xb97036A26259B7147018913bD58a774cf91acf25_address);
+    REQUIRE(c.gnosis.has_value());
+    CHECK(c.gnosis->block_reward_contract == 0x2000000000000000000000000000000000000001_address);
+    CHECK(c.gnosis->withdrawal_contract == 0xb97036A26259B7147018913bD58a774cf91acf25_address);
+    REQUIRE(c.burnt_contract.size() == 1);
+    CHECK(*c.burnt_contract.find(0) == 0x1559000000000000000000000000000000000000_address);
+    CHECK_FALSE(kMainnetConfig.gnosis.has_value());
+    CHECK(kMainnetConfig.deposit_contract == protocol::kDepositContractAddress);
+}
+
+// Erigon eip4844.go:66-76; the branch needs parent base fee above 16 gwei here
+TEST_CASE("Chiado excess blob gas follows the EIP-7918 branch from Osaka", "[chiado]") {
+    const ChainConfig& c{kChiadoConfig};
+    constexpr uint64_t kOsaka{1773653580};
+    constexpr uint64_t kPrague{1741254220};
+
+    BlockHeader parent;
+    parent.excess_blob_gas = 0;
+    parent.blob_gas_used = 131072;  // one blob: exactly the target
+    BlockHeader header;
+    header.number = 100;
+
+    header.timestamp = kOsaka;
+    parent.base_fee_per_gas = 17'000'000'000;
+    CHECK(protocol::calc_excess_blob_gas(header, parent, c) == 65536);
+    parent.base_fee_per_gas = 16'000'000'000;  // equal, not greater: the plain formula, used - target = 0
+    CHECK(protocol::calc_excess_blob_gas(header, parent, c) == 0);
+
+    header.timestamp = kPrague;
+    parent.base_fee_per_gas = 17'000'000'000;
+    CHECK(protocol::calc_excess_blob_gas(header, parent, c) == 0);
+}
+
+// price = 1e9 * e^(excess / 1112826); for excess 65536, e^0.0588925 = 1.060661, so about 1.060661 gwei.
+TEST_CASE("Chiado header blob gas price", "[chiado]") {
+    BlockHeader header;
+    header.timestamp = 1773653580;
+    header.excess_blob_gas = 0;
+    CHECK(header.blob_gas_price(kChiadoConfig) == 1'000'000'000);
+    header.excess_blob_gas = 65536;
+    const auto price{*header.blob_gas_price(kChiadoConfig)};
+    CHECK(price > 1'060'600'000);
+    CHECK(price < 1'060'700'000);
 }
 
 }  // namespace silkworm

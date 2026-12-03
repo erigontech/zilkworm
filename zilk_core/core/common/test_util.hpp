@@ -646,6 +646,7 @@ inline const std::map<std::string, ChainConfig> kNetworkConfig{
          .bpo2_time = 1761607008,
          .amsterdam_time = 1791294816,
      }},
+    {"chiado", kChiadoConfig},
 };
 
 }  // namespace silkworm::test

@@ -18,7 +18,7 @@ class MergeRuleSet : public RuleSet {
 
     ValidationResult pre_validate_block_body(const Block& block, const BlockState& state) override;
 
-    inline ValidationResult validate_block_header(const BlockHeader& header, const BlockState& state,
+    ValidationResult validate_block_header(const BlockHeader& header, const BlockState& state,
                                            bool with_future_timestamp_check) override;
 
     ValidationResult validate_ommers(const Block& block, const BlockState& state) override;

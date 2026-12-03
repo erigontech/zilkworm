@@ -44,6 +44,13 @@
 #include <vector>
 
 #include <zilk_core/core/chain/config.hpp>
+#include <zilk_core/node/network_name.hpp>
+#include <zilk_core/core/state_zz/account_read_test_util.hpp>
+#include <zilk_core/core/state_zz/direct_state.hpp>
+#include <zilk_core/core/types_zz/flat_bundle.hpp>
+#include <zilk_core/dev/root_checker.hpp>
+#include <zilk_core/dev/state_transition.hpp>
+#include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/core/execution/soak_seed.hpp>
 #include <zilk_core/core/execution/tx_capture.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
@@ -826,6 +833,89 @@ struct Probe {
     }
 };
 
+struct SeedAccount {
+    evmc::address addr;
+    uint64_t nonce{0};
+    intx::uint256 balance{0};
+    Bytes code;
+};
+
+//! A genesis with accounts and their trie, for the chains whose rules a block needs contracts to run.
+struct GenesisSeed {
+    uint64_t chain_id{0};
+    silkworm::BlockHeader header;
+    std::vector<SeedAccount> accounts;
+    std::shared_ptr<CollectingNodeSink> sink = std::make_shared<CollectingNodeSink>();
+};
+
+void make_seed(GenesisSeed& g) {
+    std::vector<DirectState::AccountInfo> initial;
+    for (const auto& a : g.accounts) {
+        DirectState::AccountInfo info{};
+        info.addr = a.addr;
+        info.account.nonce = a.nonce;
+        std::memcpy(info.account.balance, &a.balance, 32);
+        const auto ch = a.code.empty() ? silkworm::kEmptyHash : std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{a.code}));
+        std::memcpy(info.account.code_hash, ch.bytes, 32);
+        std::memcpy(info.account.storage_root, silkworm::kEmptyRoot.bytes, 32);
+        initial.push_back(info);
+    }
+    auto blob = DirectState::build_blob_from_accounts(initial, {}, {});
+    REQUIRE_FALSE(blob.empty());
+    DirectState genesis{std::span<uint8_t>{blob.data(), blob.size()}};
+    REQUIRE(genesis.sanitize());
+    for (const auto& e : genesis.addr_hashes()) {
+        zilkworm::Account* const acc = genesis.account_at_offset(e.entry_offset);
+        acc->modified = true;
+        acc->acc_rlp_len = 0;
+    }
+    genesis.set_multi_block(true);
+    silkworm::BlockHeader zero{};
+    zero.gas_limit = 30'000'000;
+    zero.state_root = silkworm::kEmptyRoot;
+    genesis.insert_header(zero);
+    silkworm::BlockHeader first{};
+    first.number = 1;
+    first.parent_hash = zero.hash();
+    first.gas_limit = 30'000'000;
+    silkworm::cmd::state_transition::RootChecker rc{genesis};
+    rc.set_node_sink(g.sink.get());
+    const auto res = rc.check(first, EVMC_LONDON);
+    REQUIRE(res.missing_nodes == 0);
+    g.header.state_root = res.computed_root;
+}
+
+void store_seed(HostDb& db, GenesisSeed& g) {
+    auto w = db.begin_write();
+    REQUIRE(w.has_value());
+    for (const auto& np : g.sink->puts()) {
+        const ByteView rlp{np.rlp.data(), np.rlp.size()};
+        REQUIRE(db.put_node(*w, np.hash, rlp).has_value());
+        REQUIRE(db.put_node_at(*w, np.owner, std::span<const uint8_t>{np.path.data(), np.path_len}, np.hash, rlp).has_value());
+    }
+    for (const auto& a : g.accounts) {
+        AccountRow row{};
+        row.nonce = a.nonce;
+        row.balance = a.balance;
+        row.code_hash = a.code.empty() ? silkworm::kEmptyHash : std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{a.code}));
+        row.storage_root = silkworm::kEmptyRoot;
+        REQUIRE(db.put_account(*w, a.addr, row).has_value());
+        if (!a.code.empty()) REQUIRE(db.put_code(*w, row.code_hash, ByteView{a.code}).has_value());
+    }
+    Bytes rlp;
+    silkworm::rlp::encode(rlp, g.header);
+    REQUIRE(db.put_header(*w, g.header.number, ByteView{rlp}).has_value());
+    REQUIRE(db.put_canonical(*w, g.header.number, g.header.hash()).has_value());
+    REQUIRE(db.put_hash2num(*w, g.header.hash(), g.header.number).has_value());
+    Meta m{};
+    m.head = g.header.number;
+    m.head_hash = g.header.hash();
+    m.state_root = g.header.state_root;
+    m.chain_id = g.chain_id;
+    REQUIRE(db.put_meta(*w, m).has_value());
+    REQUIRE(w->commit().has_value());
+}
+
 struct RigOptions {
     unsigned workers{4};
     unsigned reuse{2};  //!< 0 off, 1 shadow (validated and compared, never applied), 2 apply
@@ -849,6 +939,8 @@ struct RigOptions {
     uint32_t max_readers{0}; //!< the database's reader table (0: the default)
     bool race_serial{false};         //!< Config::spec_race_serial
     bool race_serial_random{false};  //!< Config::spec_race_serial_random
+    const silkworm::ChainConfig* chain{nullptr};  //!< default: test_chain()
+    GenesisSeed* genesis{nullptr};                //!< default: an empty state under base_header()
 };
 
 //! A pipeline as the node runs it (speculative workers with reuse and deltas), over a database that holds block 1.
@@ -861,15 +953,21 @@ struct Rig {
     std::unique_ptr<BlockPipeline> pipe;
 
     Rig(const char* tag, const RigOptions& o) : tmp{tag} {
+        if (o.chain != nullptr) chain = *o.chain;
         db = tmp.open(o.max_readers);
-        auto ws = make_ws(1, evmc::bytes32{}, evmc::bytes32{});
-        ws.header = base_header();
-        ws.block_hash = ws.header.hash();
-        ws.state_root = ws.header.state_root;
-        commit(*db, ws);
         BlockPipeline::Config pc{};
+        if (o.genesis != nullptr) {
+            store_seed(*db, *o.genesis);
+            pc.genesis.header = o.genesis->header;
+        } else {
+            auto ws = make_ws(1, evmc::bytes32{}, evmc::bytes32{});
+            ws.header = base_header();
+            ws.block_hash = ws.header.hash();
+            ws.state_root = ws.header.state_root;
+            commit(*db, ws);
+        }
         pc.chain = &chain;
-        pc.network = "Mainnet";
+        pc.network = network_name_for_chain(chain.chain_id);
         pc.emit_witness = o.witness;
         pc.keep_witness = 0;
         pc.async_commit = false;
@@ -2589,5 +2687,152 @@ TEST_CASE("BlockPipeline: --spec-race-serial: a worker that throws mid-chain whi
         CHECK(outs[1].reuse_ready + outs[1].us.spec_exec_missing == txs.size());
         CHECK(outs[1].reuse_applied + outs[1].us.spec_exec_missing == txs.size());
         for (auto& r : rigs.rigs) CHECK(r->probe->threw.load());
+    }
+}
+
+// ------------------------------------------------------------------------------------------------- Gnosis rules in the node
+
+namespace {
+
+evmc::bytes32 pad_word(uint64_t v) { return word(v); }
+
+evmc::bytes32 address_word(const evmc::address& a) {
+    evmc::bytes32 w{};
+    std::memcpy(w.bytes + 12, a.bytes, 20);
+    return w;
+}
+
+//! Returns the one reward pair (receiver, amount) from its own code, whatever the call.
+Bytes reward_contract(const evmc::address& receiver, uint64_t amount) {
+    Bytes code{0x60, 0xC0, 0x60, 0x0C, 0x60, 0x00, 0x39, 0x60, 0xC0, 0x60, 0x00, 0xF3};
+    for (const auto& w : {pad_word(0x40), pad_word(0x80), pad_word(1), address_word(receiver), pad_word(1), pad_word(amount)}) {
+        code.append(w.bytes, 32);
+    }
+    return code;
+}
+
+//! slot 0 += the first amount of the call: SLOAD, CALLDATALOAD(0x84), ADD, SSTORE.
+const Bytes kWithdrawalsCode{0x60, 0x00, 0x54, 0x60, 0x84, 0x35, 0x01, 0x60, 0x00, 0x55, 0x00};
+
+//! A dynamic-fee transaction on Chiado with a fixed valid signature: its sender is what that signature recovers to.
+silkworm::Transaction gnosis_tx(const evmc::address& to, uint64_t value) {
+    silkworm::Transaction tx;
+    tx.type = silkworm::TransactionType::kDynamicFee;
+    tx.chain_id = intx::uint256{10200};
+    tx.nonce = 0;
+    tx.max_priority_fee_per_gas = 1'000'000'000;
+    tx.max_fee_per_gas = 50'000'000'000ull;
+    tx.gas_limit = 21000;
+    tx.to = to;
+    tx.value = value;
+    tx.r = intx::from_string<intx::uint256>("0x28ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276");
+    tx.s = intx::from_string<intx::uint256>("0x67cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83");
+    tx.odd_y_parity = false;
+    return tx;
+}
+
+bool contains(const Bytes& hay, const evmc::address& a) {
+    return std::search(hay.begin(), hay.end(), a.bytes, a.bytes + 20) != hay.end();
+}
+
+}  // namespace
+
+TEST_CASE("BlockPipeline: Chiado rules, one root and one witness whatever the speculation, and the witness re-runs",
+          "[node][gnosis][pipeline]") {
+    const auto& chiado = silkworm::kChiadoConfig;
+    const auto& rules = *chiado.gnosis;
+    CHECK(std::string{network_name_for_chain(10200)} == "chiado");
+    CHECK(std::string{network_name_for_chain(1)} == "Mainnet");
+    CHECK(std::string{network_name_for_chain(11155111)} == "sepolia");
+    const evmc::address reward_to = acct(500);
+    constexpr uint64_t kReward = 3;
+    evmc::address system_address{};
+    std::memset(system_address.bytes, 0xff, 20);
+    system_address.bytes[19] = 0xfe;
+
+    // Two blocks of six transactions; the sender of each is whatever its signature recovers to, so each has its own.
+    std::vector<std::vector<silkworm::Transaction>> txs(2);
+    GenesisSeed seed;
+    seed.chain_id = chiado.chain_id;
+    for (size_t b = 0; b < 2; ++b) {
+        for (uint64_t i = 0; i < 6; ++i) {
+            auto tx = gnosis_tx(acct(700 + 10 * b + i), 100 * (b + 1) + i);
+            const auto from = zilkworm::test_util::recover_sender(tx);
+            REQUIRE(from != evmc::address{});
+            tx.set_sender(from);
+            seed.accounts.push_back({from, 0, intx::uint256{1'000'000'000'000'000'000ull}, {}});
+            txs[b].push_back(tx);
+        }
+    }
+    seed.accounts.push_back({rules.block_reward_contract, 1, 0, reward_contract(reward_to, kReward)});
+    seed.accounts.push_back({rules.withdrawal_contract, 1, 0, kWithdrawalsCode});
+    seed.header = base_header();
+    seed.header.timestamp = *chiado.shanghai_time + 1000;  // Shanghai, before Cancun
+    make_seed(seed);
+
+    Rigs rigs;
+    rigs.add("gnosis_apply", {.workers = 4, .reuse = 2, .chain = &chiado, .genesis = &seed});
+    rigs.add("gnosis_shadow", {.workers = 4, .reuse = 1, .chain = &chiado, .genesis = &seed});
+    rigs.add("gnosis_off", {.workers = 1, .reuse = 0, .chain = &chiado, .genesis = &seed});
+    const evmc::address collector = chiado.burnt_contract.find(0) != nullptr ? *chiado.burnt_contract.find(0) : evmc::address{};
+    REQUIRE(collector != evmc::address{});
+    for (const auto& a : seed.accounts) rigs.universe.push_back(a.addr);
+    for (const auto& a : {acct(7), reward_to, collector, system_address}) rigs.universe.push_back(a);
+    for (uint64_t i = 0; i < 12; ++i) rigs.universe.push_back(acct(700 + (i / 6) * 10 + i % 6));
+    rigs.number = 1;
+
+    const std::vector<std::vector<silkworm::Withdrawal>> withdrawals{
+        {{0, 1, acct(900), 7}, {1, 2, acct(901), 11}, {2, 3, acct(902), 13}},
+        {{3, 4, acct(900), 5}, {4, 5, acct(903), 9}},
+    };
+    uint64_t slot0 = 0;
+    intx::uint256 fee_total = 0;
+    for (size_t b = 0; b < 2; ++b) {
+        const auto outs = rigs.run_valid(withdrawals[b], txs[b]);
+        slot0 += withdrawals[b][0].amount;
+        const uint64_t number = rigs.number;
+        const auto header = rigs.rigs[0]->header(number);
+        INFO("block " << number);
+        fee_total += header.base_fee_per_gas.value_or(0) * header.gas_used;
+
+        // The state: the reward minted, the base fee in the collector, the contract's slot, nothing for the system caller.
+        for (auto& r : rigs.rigs) {
+            auto rt = r->db->begin_read();
+            REQUIRE(rt.has_value());
+            const auto rewarded = r->db->get_account(*rt, reward_to);
+            REQUIRE(rewarded.has_value());
+            CHECK(rewarded->balance == intx::uint256{kReward * (b + 1)});
+            const auto fees = r->db->get_account(*rt, collector);
+            REQUIRE(fees.has_value());
+            CHECK(fees->balance == fee_total);
+            const auto slot = r->db->get_storage(*rt, rules.withdrawal_contract, evmc::bytes32{});
+            REQUIRE(slot.has_value());
+            CHECK(*slot == word(slot0));
+            CHECK_FALSE(r->db->get_account(*rt, system_address).has_value());
+            CHECK_FALSE(r->db->get_account(*rt, acct(900)).has_value());  // a withdrawal pays the contract, not the address
+        }
+
+        // The witness: no system caller in it, and the stateless run of it ends on the node's root.
+        for (auto& r : rigs.rigs) {
+            Bytes env = r->witness(number);
+            REQUIRE_FALSE(env.empty());
+            CHECK_FALSE(contains(env, system_address));
+            CHECK(contains(env, rules.block_reward_contract));
+            CHECK(contains(env, rules.withdrawal_contract));
+            if (b > 0) CHECK(contains(env, collector));  // a credit creates it, no read needs it before
+            CHECK(contains(env, reward_to));
+            std::vector<uint8_t> blob(env.begin(), env.end());
+            std::span<uint8_t> bundle_bytes{blob.data() + zilkworm::kInputHeaderSizeMFBD, blob.size() - zilkworm::kInputHeaderSizeMFBD};
+            const auto loaded = zilkworm::load_flat_bundle(bundle_bytes);
+            REQUIRE(loaded.has_value());
+            CHECK(loaded->network == "chiado");
+            silkworm::cmd::state_transition::StateTransition st{std::span<uint8_t>{blob}};
+            const auto res = st.run();
+            CHECK_FALSE(st.failed());
+            CHECK(res.gas_used == header.gas_used);
+            CHECK(res.post_state_root == header.state_root);
+            CHECK(res.block_hash == header.hash());
+            CHECK(res.chain_id == chiado.chain_id);
+        }
     }
 }

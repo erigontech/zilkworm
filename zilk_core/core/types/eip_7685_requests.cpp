@@ -103,12 +103,12 @@ std::optional<Bytes> extract_deposit(const Bytes& data) {
     return requests;
 }
 
-bool FlatRequests::extract_deposits_from_logs(const std::vector<Log>& logs) {
+bool FlatRequests::extract_deposits_from_logs(const std::vector<Log>& logs, const evmc::address& deposit_contract) {
     // See EIP-6110: Supply validator deposits on chain
     static constexpr evmc::bytes32 kDepositEventSignatureHash = 0x649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5_bytes32;
     for (const auto& log : logs) {
         const auto is_deposit_event = std::size(log.topics) > 0 && log.topics[0] == kDepositEventSignatureHash;
-        if (log.address == protocol::kDepositContractAddress && is_deposit_event) {
+        if (log.address == deposit_contract && is_deposit_event) {
             auto bytes = extract_deposit(log.data);
             if (!bytes.has_value()) {
                 return false;  // Processing failed.

@@ -29,7 +29,7 @@ ValidationResult MergeRuleSet::pre_validate_block_body(const Block& block, const
     return RuleSet::pre_validate_block_body(block, state);
 }
 
-inline ValidationResult MergeRuleSet::validate_block_header(const BlockHeader& header, const BlockState& state,
+ValidationResult MergeRuleSet::validate_block_header(const BlockHeader& header, const BlockState& state,
                                                      bool with_future_timestamp_check) {
     return RuleSet::validate_block_header(header, state, with_future_timestamp_check);
 }

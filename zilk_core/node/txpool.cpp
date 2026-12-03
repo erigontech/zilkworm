@@ -38,6 +38,10 @@ TxPool::TxPool(const HostDb& db, Config cfg) : db_{db}, cfg_{cfg} {
     if (cfg_.chain == nullptr) {
         if (const auto* known = silkworm::kKnownChainConfigs.find(cfg_.chain_id)) cfg_.chain = *known;
     }
+    if (cfg_.chain != nullptr && cfg_.chain->gnosis) {
+        const auto& s = cfg_.chain->blob_schedule;
+        cfg_.max_blobs_per_tx = std::min<size_t>(cfg_.max_blobs_per_tx, std::max({s.cancun.max, s.prague.max, s.osaka.max}));
+    }
 }
 
 TxPool::Head TxPool::read_head_(const HostDb::Txn& txn, uint64_t number) const {

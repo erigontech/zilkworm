@@ -20,6 +20,7 @@
 #include <zilk_core/core/common/small_map.hpp>
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/core/protocol/ethash_config.hpp>
+#include <zilk_core/core/protocol/param.hpp>
 
 namespace silkworm {
 
@@ -41,6 +42,39 @@ struct BlobParams {
     uint16_t target{0};
     uint16_t max{0};
     uint32_t base_fee_update_fraction{0};
+    uint64_t min_blob_gas_price{1};
+
+    friend bool operator==(const BlobParams&, const BlobParams&) = default;
+};
+
+struct BlobScheduleEntry {
+    uint16_t target{0};
+    uint16_t max{0};
+    uint32_t base_fee_update_fraction{0};
+
+    friend bool operator==(const BlobScheduleEntry&, const BlobScheduleEntry&) = default;
+};
+
+//! \brief Blob parameters per fork; the defaults are Ethereum's
+struct BlobSchedule {
+    BlobScheduleEntry cancun{3, 6, 3338477};
+    BlobScheduleEntry prague{6, 9, 5007716};
+    BlobScheduleEntry osaka{6, 9, 5007716};
+    BlobScheduleEntry bpo1{10, 15, 8346193};
+    BlobScheduleEntry bpo2{14, 21, 11684671};
+    BlobScheduleEntry bpo3{21, 32, 20609697};
+    BlobScheduleEntry bpo4{14, 21, 13739630};
+    BlobScheduleEntry amsterdam{14, 21, 11684671};
+
+    friend bool operator==(const BlobSchedule&, const BlobSchedule&) = default;
+};
+
+//! \brief Contracts the Gnosis rules call
+struct GnosisRules {
+    evmc::address block_reward_contract;
+    evmc::address withdrawal_contract;
+
+    friend bool operator==(const GnosisRules&, const GnosisRules&) = default;
 };
 
 struct ChainConfig {
@@ -86,8 +120,17 @@ struct ChainConfig {
     std::optional<BlockTime> bpo4_time{std::nullopt};
     std::optional<BlockTime> amsterdam_time{std::nullopt};
 
+    BlobSchedule blob_schedule{};
+    //! \brief Minimum blob gas price, the fake_exponential factor
+    uint64_t min_blob_gas_price{1};
+
     //! \brief Returns the config of the (pre-Merge) protocol rule set
     protocol::PreMergeRuleSetConfig rule_set_config{protocol::NoPreMergeConfig{}};
+
+    //! \brief EIP-6110 deposit contract
+    evmc::address deposit_contract{protocol::kDepositContractAddress};
+
+    std::optional<GnosisRules> gnosis{std::nullopt};
 
     // The Shanghai hard fork has withdrawals, but Agra does not
     bool withdrawals_activated(BlockTime block_time) const noexcept;
@@ -125,8 +168,11 @@ constinit extern const ChainConfig kHoodiConfig;
 
 constinit extern const ChainConfig kSepoliaConfig;
 
+constinit extern const ChainConfig kChiadoConfig;
+
 //! \brief Known chain names mapped to their respective chain IDs
 inline constexpr SmallMap<std::string_view, ChainId> kKnownChainNameToId{
+    {"chiado", 10200},
     {"holesky", 17000},
     {"hoodi", 560048},
     {"mainnet", 1},
@@ -139,6 +185,7 @@ inline constexpr SmallMap<ChainId, const ChainConfig*> kKnownChainConfigs{
     {*kKnownChainNameToId.find("holesky"), &kHoleskyConfig},
     {*kKnownChainNameToId.find("sepolia"), &kSepoliaConfig},
     {*kKnownChainNameToId.find("hoodi"), &kHoodiConfig},
+    {*kKnownChainNameToId.find("chiado"), &kChiadoConfig},
 };
 
 }  // namespace silkworm

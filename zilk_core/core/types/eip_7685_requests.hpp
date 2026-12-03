@@ -28,7 +28,7 @@ enum class FlatRequestType : uint8_t {
 };
 
 struct FlatRequests {
-    bool extract_deposits_from_logs(const std::vector<Log>& logs);
+    bool extract_deposits_from_logs(const std::vector<Log>& logs, const evmc::address& deposit_contract);
     void add_request(FlatRequestType type, Bytes data);
     Hash calculate_sha256() const;
     ByteView preview_data_by_type(FlatRequestType type) const;

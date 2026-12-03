@@ -11,6 +11,7 @@
 #include <zilk_core/core/common/overloaded.hpp>
 
 #include "ethash_rule_set.hpp"
+#include "gnosis_rule_set.hpp"
 #include "merge_rule_set.hpp"
 #include "param.hpp"
 
@@ -264,6 +265,7 @@ BlockReward RuleSet::compute_reward(const Block&) {
 }
 
 RuleSetPtr rule_set_factory(const ChainConfig& chain_config) {
+    if (chain_config.gnosis) [[unlikely]] return std::make_unique<GnosisRuleSet>(chain_config);
 #ifdef Z6M_POST_MERGE_ONLY
     return std::make_unique<MergeRuleSet>(nullptr, chain_config);
 #else
