@@ -20,6 +20,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -27,6 +28,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <optional>
@@ -43,6 +45,7 @@
 
 #include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/execution/soak_seed.hpp>
+#include <zilk_core/core/execution/tx_capture.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
 #include <zilk_core/core/trie/vector_root.hpp>
 #include <zilk_core/core/types/address.hpp>
@@ -1193,6 +1196,108 @@ TEST_CASE("BlockPipeline: transactions that depend on each other conflict, are r
     INFO(conflicts << " conflicts, " << applied << " captures applied");
     CHECK(conflicts > 0);                  // the dependencies were real
     if (reuse == 2) CHECK(applied > 0);    // and not every capture failed
+}
+
+TEST_CASE("--ser-trace: a traced block is the untraced one, and its re-executed rows name their writers",
+          "[node][spec][pipeline][ser-trace]") {
+    const bool race = GENERATE(false, true);
+    CAPTURE(race);
+    Rigs rigs;
+    const RigOptions o{.workers = 3, .reuse = 2, .race = race, .respec = race, .respec_late_sweep = race};
+    rigs.add("sertrace_on", o);
+    rigs.add("sertrace_off", o);
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 8; ++i) senders.push_back(acct(300 + i));
+    const evmc::address contract = silkworm::create_address(senders[0], 0);
+    rigs.universe = senders;
+    rigs.universe.push_back(contract);
+    rigs.fund(senders);
+    std::vector<uint64_t> nonces(senders.size(), 0);
+    {
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto creation = [&](const evmc::bytes32& root) {
+            return make_block_using(parent, {create_tx(senders[0], nonces[0])}, {kCreateGas}, root);
+        };
+        const auto probe = rigs.rigs[1]->run(creation(evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        for (auto& r : rigs.rigs) REQUIRE(r->run(creation(probe.state_root)).status == Status::kValid);
+        ++nonces[0];
+        ++rigs.number;
+    }
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("z6m_ser_trace_" + std::to_string(::getpid()) + (race ? "_r" : "") + ".jsonl");
+    std::FILE* const f = std::fopen(path.c_str(), "w");
+    REQUIRE(f != nullptr);
+    std::mt19937_64 rng{race ? 11u : 7u};
+    std::set<uint8_t> set_slots;
+    size_t conflicts = 0;
+    for (int blk = 0; blk < 8; ++blk) {
+        std::vector<silkworm::Transaction> txs;
+        std::vector<uint64_t> used;
+        const size_t n = 12 + rng() % 20;
+        for (size_t i = 0; i < n; ++i) {
+            const size_t s = rng() % senders.size();
+            const auto slot = static_cast<uint8_t>(1 + rng() % 6);
+            txs.push_back(call_tx(senders[s], nonces[s]++, contract, slot));
+            used.push_back(set_slots.insert(slot).second ? kSetGas : kRepeatGas);
+        }
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto probe = rigs.rigs[1]->run(make_block_using(parent, txs, used, evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        const auto block = make_block_using(parent, txs, used, probe.state_root);
+        silkworm::ser_trace_file() = f;
+        const auto on = rigs.rigs[0]->run(block);
+        silkworm::ser_trace_file() = nullptr;
+        const auto off = rigs.rigs[1]->run(block);
+        ++rigs.number;
+        INFO("block " << rigs.number << ": " << n << " calls");
+        REQUIRE(on.status == Status::kValid);
+        REQUIRE(off.status == Status::kValid);
+        CHECK(on.state_root == off.state_root);
+        CHECK(on.witness_bytes == off.witness_bytes);
+        CHECK(rigs.rigs[0]->witness(rigs.number) == rigs.rigs[1]->witness(rigs.number));
+        CHECK(rigs.rigs[0]->header(rigs.number) == rigs.rigs[1]->header(rigs.number));  // receipts root, bloom, gas
+        CHECK(rigs.rigs[0]->state(rigs.universe) == rigs.rigs[1]->state(rigs.universe));
+        conflicts += on.reuse_conflict;
+    }
+    REQUIRE(std::fclose(f) == 0);
+    CHECK(conflicts > 0);
+    // every block header is followed by its ntx rows, i = 0..ntx-1; a re-executed row names a writer before it
+    std::ifstream in{path};
+    std::string line;
+    size_t headers = 0, rows = 0, re = 0, named = 0, expect = 0, next_i = 0;
+    while (std::getline(in, line)) {
+        const auto j = nlohmann::json::parse(line);
+        if (j.contains("blk")) {
+            CHECK(next_i == expect);
+            ++headers;
+            expect = j["ntx"].get<size_t>();
+            next_i = 0;
+            continue;
+        }
+        ++rows;
+        CHECK(j["i"].get<size_t>() == next_i);
+        ++next_i;
+        if (j["p"] != "re") continue;
+        ++re;
+        REQUIRE(j.contains("cl"));
+        const long wl = j["wl"].get<long>();
+        CHECK(wl < static_cast<long>(j["i"].get<size_t>()));
+        CHECK(j["wf"].get<long>() <= wl);
+        CHECK(j["nk"].get<unsigned>() >= 1);
+        const std::string cl = j["cl"].get<std::string>();
+        CHECK(std::string("RLEN").find(cl) != std::string::npos);
+        if (wl >= 0) {
+            ++named;
+            CHECK(j["tt"].get<long long>() >= j["wa"].get<long long>());
+        }
+    }
+    CHECK(next_i == expect);
+    std::filesystem::remove(path);
+    INFO(headers << " blocks, " << rows << " rows, " << re << " re-executed, " << named << " with a writer");
+    CHECK(headers > 0);
+    CHECK(re > 0);
+    CHECK(named == re);  // every conflict here is a slot another call of the block set
 }
 
 TEST_CASE("BlockPipeline: senders that pay each other, and accounts funded in the block that spend in it, make the same block "

@@ -4,6 +4,7 @@
 // --ser-trace <file>: one JSON line per transaction of the serial pass (path, failed keys, wait and re-execution cost,
 // cold reads of an awaited capture, and for a re-executed one the writer that invalidated its capture). Measuring tool:
 // no decision of the node reads it. Every method is noexcept; an allocation failure stops the block's trace.
+// Diagnostics only: file I/O on the serial thread -- never in test1 configs.
 
 #pragma once
 
