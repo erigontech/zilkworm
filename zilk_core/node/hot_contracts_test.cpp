@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <zilk_core/core/chain/config.hpp>
@@ -693,4 +694,31 @@ TEST_CASE("hotwarm slot hook is off without the flag and installed and removed w
         CHECK(g_slot_track.load() != nullptr);
     }
     CHECK(g_slot_track.load() == nullptr);
+}
+
+TEST_CASE("hotwarm slot table: lookups and touches race with inserts without a lock", "[node][hotwarm]") {
+    SlotTrack st;
+    const auto addr_of = [](uint64_t i) {
+        evmc::address a{};
+        const uint64_t x = mix(i + 77);
+        for (int b = 0; b < 8; ++b) a.bytes[12 + b] = static_cast<uint8_t>(x >> (8 * b));
+        return a;
+    };
+    constexpr uint64_t kN = 1500;
+    std::atomic<bool> go{true};
+    std::vector<std::thread> readers;
+    for (int r = 0; r < 3; ++r)
+        readers.emplace_back([&, r] {
+            uint64_t i = static_cast<uint64_t>(r);
+            while (go.load()) {
+                st.touch(addr_of(i % kN), hashed_slot(i));
+                ++i;
+            }
+        });
+    for (uint64_t i = 0; i < kN; ++i) REQUIRE(st.add(addr_of(i)) != nullptr);
+    go = false;
+    for (auto& t : readers) t.join();
+    uint64_t seen = 0;
+    for (uint64_t i = 0; i < kN; ++i) seen += SlotTrack::count(*st.find(addr_of(i)));
+    CHECK(seen > 0);
 }
