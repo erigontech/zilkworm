@@ -38,6 +38,7 @@
 #include <zilk_core/core/protocol/validation.hpp>  // pre_validate_transaction
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/core/types/transaction.hpp>
+#include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/block_pipeline.hpp>  // BlockPipeline (Config, TestHooks, Outcome), AncestorSet
 #include <zilk_core/node/host_backend_db.hpp>  // DbHostBackend
 #include <zilk_core/node/spec_chains.hpp>  // SpecChains
@@ -111,11 +112,12 @@ inline bool respec_enabled(const BlockPipeline::Config& c) noexcept {
 //! the fixed one; unset: the ms cap / the race's default.
 inline std::optional<uint32_t> exec_cap_us_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
     if (c.exec_start_cap_us_choices.empty()) return c.exec_start_cap_us;
-    uint64_t z = number + 0x9e3779b97f4a7c15ull;
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
-    z ^= z >> 31;
-    return c.exec_start_cap_us_choices[z % c.exec_start_cap_us_choices.size()];
+    return c.exec_start_cap_us_choices[splitmix64(number) % c.exec_start_cap_us_choices.size()];
+}
+
+//! The block's late-sweep arm: the flag, or under --respec-late-sweep random a draw by the number (independent of the cap's).
+inline bool late_sweep_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
+    return c.respec_late_sweep_random ? late_sweep_arm(number) : c.respec_late_sweep;
 }
 
 //! One block's speculative pass, owned by the block (BlockHeld's last member, so its destructor joins the

@@ -291,6 +291,8 @@ struct Outcome {
     size_t spec_left{0};
     //! The release cap asked for by --exec-start-cap-us(-choices) for this block; unset when neither is given.
     std::optional<uint32_t> exec_cap_us;
+    //! The block's late-sweep arm under --respec-late-sweep random; unset otherwise.
+    std::optional<bool> late_sweep_arm;
     //! Reuse of the speculative pass (ReuseTable::Stats); used = a table existed
     //! -- or, after a fallback, did: the re-run has none of its own, so it
     //! carries the first run's figures and both flags.

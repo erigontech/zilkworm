@@ -33,6 +33,7 @@ compared across runs.
 | `exec_ms` | from the payload's arrival to the VALID reply, cut to whole milliseconds -- the payload latency; `us.payload` is the same in microseconds |
 | `sax` | 1 when this payload's request was parsed by the single-pass SAX parse (`--payload-sax` on, and a body shape it read whole; `EngineApi::payloads_sax_fast()` counts them), 0 the DOM parse -- the flag off, or a shape the pass gave up on (a batch, another method, no method, a repeated key, a value where a string should be) |
 | `scan` | present (1) only when this payload's request was read by the newPayload scanner (`--payload-scan` on; `EngineApi::payloads_scan_fast()` counts them); then `sax` is 0. Absent: the scanner was off or gave up (any shape but the CL's, a transaction not `0x` + an even number of hex digits) and the SAX/DOM parse ran |
+| `scan` (0) | under `--payload-scan random` the line has `scan` 0 or 1 on every block: 1 = this request's draw was the scanner and it took the body, 0 = the draw was the parse, or the scanner gave up (a body outside its shape). Absent without `random` when not scanned |
 | `gas` | the block's gas used |
 | `txs` | the block's transaction count |
 | `witness_bytes` | the size of the block's witness (MFBD), before the log encodes it |
@@ -67,6 +68,7 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 | `prefetched` | trie positions the prefetch touched |
 | `prewarm_keys` | trie paths the speculative pass produced |
 | `cap_us` | the serial-pass release cap asked for this block (`--exec-start-cap-us`, or the one `--exec-start-cap-us-choices` drew), counted from the start of the speculation stage, so read `us.spec_setup` beside it. Absent when neither flag is given, and on a block that is not speculated |
+| `late_sweep` | 0 or 1: the block's `--respec-late-sweep random` draw (a hash of its number, independent of the cap's). Present only under `random`, on blocks that are speculated; the sweep runs only with the race and `--respec` |
 | `spec_left` | speculated transactions not yet run when the serial execution was released (0 = it waited for all of them) |
 | `witness_code_fallback` | the witness the run assembled had a code entry whose bytes did not hash to its key, and the block was re-run without reuse for it (one per block; set next to `reuse.fallback`, which the same fallback sets) |
 | `node_cache` | what the per-block node cache holds after the block |
