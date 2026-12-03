@@ -489,10 +489,9 @@ when the pristine pre-state holds a leaf for that slot:
 - If the slot never existed, the zero write is a no-op and must be omitted,
   matching how `DirectState` erases such zeros.
 
-Emitting `0x80` for a slot that never existed would insert it instead.
-`grid_mpt.cpp` treats `0x80` as a delete only when the target leaf already
-exists, so an `0x80` on the insert path seeds a spurious leaf and corrupts the
-recomputed storage root.
+`grid_mpt.cpp` skips an `0x80` for a key absent from the trie, as it skips a
+read. The omission here is defense in depth, and it keeps the update list
+honest.
 
 ### Created code lookup
 
@@ -936,9 +935,8 @@ the gather overload folds them:
   trie and the account was not wiped this block. It must then fold as a `0x80`
   delete of that leaf.
 - A zero write to a slot that never existed is a no-op and must be omitted.
-  Emitting a `0x80` leaf for it would insert a spurious leaf: `grid_mpt.cpp`
-  treats `0x80` as a delete only when the target leaf already exists, and
-  otherwise seeds a leaf on the insert path, which corrupts the storage root.
+  `grid_mpt.cpp` would skip such an `0x80` anyway; the filter is defense in
+  depth.
 
 ### Build guard
 
