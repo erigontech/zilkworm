@@ -150,7 +150,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     // (--parallel-folds), the slices are hashed on them; either way the
     // entries are the same, in the map's order, and sorted below as always.
     for (auto& [addr, acct] : direct_state.created_accounts()) {
-        // --root-writes-only leaves an untouched DB-resident account to the second check (the walk's own skip below): no hash, no sort.
+        // writes_only: an untouched DB-resident account is left to the walk's skip below.
         if (writes_only() && !acct.deleted && !acct.modified && direct_state.is_db_resident(addr)) continue;
         auto& e = created_acc_hashes.emplace_back();
         std::memcpy(e.addr, addr.bytes, 20);
@@ -221,7 +221,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     std::vector<mpt::TrieNodeFlat> acc_updates;
     acc_updates.reserve(direct_state.addr_hashes().size() + created_acc_hashes.size());
 #ifdef HOST_EXEC
-    storage_roots_.reserve(acc_updates.capacity());  // one row per modified account: no rehash in the merge
+    storage_roots_.reserve(acc_updates.capacity());  // one row per observed account: no rehash in the merge
 #endif
 
     auto it_existing_hashes = direct_state.addr_hashes().begin();
