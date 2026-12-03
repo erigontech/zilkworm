@@ -14,15 +14,19 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 #include <zilk_core/core/types/transaction.hpp>
+#include <zilk_core/node/index_trie.hpp>
 
 namespace zilkworm::host {
 
@@ -60,6 +64,42 @@ class FrontPass {
     //! versioned-hash check reads the blob hashes here; take_txs() moves them
     //! out, so this view is for before that.
     const std::vector<silkworm::Transaction>& txs() const noexcept { return st_->txs; }
+
+    //! --payload-scan: a pass fed while the scan runs (front_stream_begin). Its workers hex-decode
+    //! each transaction and hash its trie leaf too, so raw() is readable only after wait_hashes().
+    bool streamed() const noexcept { return st_ != nullptr && st_->streamed; }
+    //! Transaction i's hex (i == the count fed so far): read until wait_hashes() returns.
+    void feed(size_t i, std::string_view hex) noexcept {
+        if (st_ == nullptr) return;
+        st_->hex[i] = hex;
+        st_->fed.store(i + 1, std::memory_order_release);
+    }
+    //! The scan gave up: the workers stop waiting for more.
+    void abort_feed() noexcept {
+        if (st_ == nullptr) return;
+        st_->feed_abort.store(true, std::memory_order_release);
+        st_->cancel.store(true, std::memory_order_relaxed);
+    }
+    //! The engine thread, its feed done, takes phase A items too until none is left unclaimed
+    //! (after the driver has sized the pass).
+    void help() noexcept;
+    //! Phase A of a streamed pass, as one worker: claims items, waits for each to be fed. The last
+    //! item's finisher computes the root and flags hashes_ready.
+    struct State;
+    static void stream_work(State& st, bool engine = false) noexcept;
+    //! A transaction's hex was not "0x" + even hex digits: the full parser answers. After wait_hashes().
+    bool hex_bad() const noexcept { return st_ != nullptr && st_->hex_bad.load(std::memory_order_acquire); }
+    //! A streamed pass's timeline from dispatch, us: driver up, sized, first item, phase A + root done;
+    //! then the items the engine thread took. After wait_hashes().
+    int64_t born_ns() const noexcept { return st_->born_ns.load(std::memory_order_relaxed); }
+    std::array<int64_t, 5> stream_us() const noexcept {
+        const int64_t b = st_->born_ns.load(std::memory_order_relaxed);
+        auto us = [b](const std::atomic<int64_t>& t) { return (t.load(std::memory_order_relaxed) - b) / 1000; };
+        return {us(st_->drv_ns), us(st_->sized_ns), us(st_->first_ns), us(st_->a_end_ns),
+                st_->helped.load(std::memory_order_relaxed)};
+    }
+    //! The transactions root, after wait_hashes() of a streamed pass that is not hex_bad().
+    const evmc::bytes32& tx_root() const noexcept { return st_->tx_root; }
 
     //! Decodes and hashes done (senders may still be running).
     void wait_hashes() noexcept;
@@ -100,6 +140,20 @@ class FrontPass {
         //! engine thread reads the wall between them after wait() for the
         //! VALID line's "us"."front".
         std::atomic<int64_t> born_ns{0}, end_ns{0};
+        // --payload-scan streaming (front_stream_begin): hex[i] is set before fed > i.
+        bool streamed{false};
+        std::vector<std::string_view> hex;
+        std::atomic<size_t> fed{0};
+        std::atomic<bool> feed_abort{false};
+        std::atomic<bool> hex_bad{false};
+        std::unique_ptr<IndexTrie> trie;
+        std::vector<silkworm::Bytes> leaf_refs;
+        evmc::bytes32 tx_root{};
+        std::atomic<size_t> next_item{0}, items_done{0};  // phase A's items: claimed, finished
+        std::atomic<bool> sized{false};                     // the driver has sized raw/txs/hashes/leaf_refs/trie
+        //! steady_clock ns: the driver past its gate, the pass sized, the first item, phase A's end (root in).
+        std::atomic<int64_t> drv_ns{0}, sized_ns{0}, first_ns{0}, a_end_ns{0};
+        std::atomic<int64_t> helped{0};  // phase A items the engine thread took
         std::mutex cv_mu;  // guards cv only; the flags are the truth
         std::condition_variable cv;
 

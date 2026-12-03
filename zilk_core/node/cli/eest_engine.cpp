@@ -412,6 +412,7 @@ struct EngineOptions {
     bool record_bal{true};
     bool reuse_deltas{false};
     bool payload_sax{false};  // --payload-sax: the request body parsed in one pass
+    bool payload_scan{false};  // --payload-scan: the strict newPayload scan
     std::optional<uint8_t> reuse_mode;
     std::optional<bool> spec_race, front_overlap, root_writes_only, early_storage_fold, parallel_account_fold,
         witness_defer, reuse_per_field;
@@ -448,7 +449,7 @@ void configure(BlockPipeline::Config& pc, const EngineOptions& o) {
 //! configuration was live.
 struct Engagement {
     uint64_t blocks{0}, reuse_used{0}, early_mode1{0}, early_mode2{0}, early_used{0}, rwo{0}, folds_parallel{0},
-        acct_fold_mode1{0};
+        acct_fold_mode1{0}, scanned{0};
     void note(const BlockPipeline::Outcome& out) {
         ++blocks;
         reuse_used += out.reuse_used;
@@ -463,7 +464,8 @@ struct Engagement {
         return "engaged: blocks=" + std::to_string(blocks) + " reuse_used=" + std::to_string(reuse_used) +
                " early_fold_mode1=" + std::to_string(early_mode1) + " early_fold_mode2=" + std::to_string(early_mode2) +
                " early_fold_used=" + std::to_string(early_used) + " rwo=" + std::to_string(rwo) +
-               " folds_parallel=" + std::to_string(folds_parallel) + " acct_fold_mode1=" + std::to_string(acct_fold_mode1);
+               " folds_parallel=" + std::to_string(folds_parallel) + " acct_fold_mode1=" + std::to_string(acct_fold_mode1) +
+               " scanned=" + std::to_string(scanned);
     }
 };
 Engagement g_engaged;
@@ -547,7 +549,12 @@ SubResult run_subtest([[maybe_unused]] const std::string& name, const json& test
 
     EngineApi api{pipe, **db, net_it->second};
     api.set_payload_sax(opts.payload_sax);
+    api.set_payload_scan(opts.payload_scan);
     api.set_outcome_observer([](const BlockPipeline::Outcome& out) { g_engaged.note(out); });
+    struct ScanTally {  // the payloads --payload-scan read, at every return
+        EngineApi& api;
+        ~ScanTally() { g_engaged.scanned += api.payloads_scan_fast(); }
+    } scan_tally{api};
 
     // 1. forkchoiceUpdated to the genesis must answer VALID (the consumer's
     // first step; safe and finalized stay zero as its ForkchoiceState leaves them).
@@ -716,7 +723,7 @@ EngineOptions parse_flags(int argc, char** argv, int& first_file) {
         else if (a == "--witness-defer") o.witness_defer = on_off(a, val(a));
         else if (a == "--parallel-folds") o.parallel_folds = static_cast<unsigned>(std::stoul(val(a)));
         else if (a == "--stats-file") o.stats_file = val(a);
-        else if (a == "--reuse-per-field" || a == "--front-overlap" || a == "--payload-sax") {
+        else if (a == "--reuse-per-field" || a == "--front-overlap" || a == "--payload-sax" || a == "--payload-scan") {
             // bare = on; an on|off value rides when given
             bool v = true;
             if (first_file + 1 < argc && (std::string_view{argv[first_file + 1]} == "on" ||
@@ -724,7 +731,8 @@ EngineOptions parse_flags(int argc, char** argv, int& first_file) {
                 v = std::string_view{argv[++first_file]} == "on";
             if (a == "--reuse-per-field") o.reuse_per_field = v;
             else if (a == "--front-overlap") o.front_overlap = v;
-            else o.payload_sax = v;
+            else if (a == "--payload-sax") o.payload_sax = v;
+            else o.payload_scan = v;
         } else if (a.rfind("--", 0) == 0) {
             std::cerr << "unknown flag: " << a << "\n";
             exit(2);

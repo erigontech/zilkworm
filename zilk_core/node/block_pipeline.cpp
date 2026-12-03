@@ -41,6 +41,8 @@
 #include <zilk_core/dev/root_checker.hpp>
 #include <zilk_core/node/bundle_assembler.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
+#include <zilk_core/node/index_trie.hpp>
+#include <zilk_core/node/np_scan.hpp>
 #include <zilk_core/node/early_fold.hpp>
 #include <zilk_core/node/pipeline_util.hpp>  // leave_engine_cpu, the major-fault readers, lower_io_priority
 #include <zilk_core/node/db_trace.hpp>
@@ -471,6 +473,12 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
 }
 
 BlockPipeline::~BlockPipeline() {
+    {
+        std::lock_guard lk{sdrv_mu_};
+        sdrv_stop_ = true;
+    }
+    sdrv_cv_.notify_all();
+    if (sdrv_.joinable()) sdrv_.join();
     stop_.store(true);
     // The commit thread appends to the batch (no-commit): join it before the batch stops.
     if (commit_.joinable()) commit_.join();
@@ -547,11 +555,13 @@ Result<void> BlockPipeline::sync() {
 // runs one batch, as the other two do.
 FrontPass::~FrontPass() {
     if (driver_.joinable()) driver_.join();
+    if (st_ != nullptr && st_->streamed) st_->wait_flag(st_->done);  // run by the stream driver, not driver_
 }
 FrontPass::FrontPass(FrontPass&& o) noexcept : st_{std::move(o.st_)}, driver_{std::move(o.driver_)} {}
 FrontPass& FrontPass::operator=(FrontPass&& o) noexcept {
     if (this == &o) return *this;
     if (driver_.joinable()) driver_.join();
+    if (st_ != nullptr && st_->streamed) st_->wait_flag(st_->done);
     st_ = std::move(o.st_);
     driver_ = std::move(o.driver_);
     return *this;
@@ -601,6 +611,165 @@ FrontPass BlockPipeline::front_begin(std::vector<silkworm::Bytes>* raw_txs) {
         front_run_(*st);
     }
     return p;
+}
+
+namespace {
+
+    int64_t now_ns() noexcept {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    // Phase A of a streamed pass ends with its last item: the root, then the flag.
+    void stream_finish(FrontPass::State& st) {
+        const bool ok = !st.feed_abort.load(std::memory_order_acquire) && !st.hex_bad.load(std::memory_order_acquire);
+        if (ok) {
+            st.tx_root = st.trie->root(st.leaf_refs);
+        } else {
+            st.failed.store(true, std::memory_order_release);  // no phase B; the caller falls back
+        }
+        st.a_end_ns.store(now_ns(), std::memory_order_relaxed);
+        st.flag(st.hashes_ready);
+    }
+
+}  // namespace
+
+FrontPass BlockPipeline::front_stream_begin(size_t n) {
+    if (front_pool_ == nullptr || n > NpScan::kMaxTxs) return FrontPass{};  // the cap bounds every per-tx array
+    auto st = std::make_shared<FrontPass::State>();
+    st->n = n;
+    st->streamed = true;
+    st->hex.resize(n);  // the feed's; the rest is sized on the driver (the txs' first touch faults pages in)
+    st->born_ns.store(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count(),
+        std::memory_order_relaxed);
+    {
+        std::lock_guard lk{sdrv_mu_};
+        if (!sdrv_.joinable()) {
+            // No inline fallback: the feed comes after this returns, so the pass needs a thread.
+            try {
+                sdrv_ = std::thread([this] {
+                    cpus::restore_startup();  // made by the engine thread: not its pin
+                    sdrv_loop_();
+                });
+            } catch (...) {
+                return FrontPass{};
+            }
+        }
+        sdrv_q_.push_back(st);
+    }
+    sdrv_cv_.notify_one();
+    FrontPass p;
+    p.st_ = st;
+    return p;
+}
+
+void BlockPipeline::sdrv_loop_() {
+    for (;;) {
+        std::shared_ptr<FrontPass::State> st;
+        {
+            std::unique_lock lk{sdrv_mu_};
+            sdrv_cv_.wait(lk, [&] { return sdrv_stop_ || !sdrv_q_.empty(); });
+            if (sdrv_q_.empty()) return;  // stopping, and nothing left: a queued pass's owner waits for its done
+            st = std::move(sdrv_q_.front());
+            sdrv_q_.pop_front();
+        }
+        const size_t n = st->n;
+        front_stream_run_(*st);
+        st.reset();
+        // The next pass's transaction vector, its pages touched now, between passes (a fresh one faults in ~45 us).
+        sdrv_spare_ = {};
+        sdrv_spare_.resize(n + n / 4 + 64);
+        sdrv_spare_.clear();
+    }
+}
+
+void FrontPass::stream_work(State& st, bool engine) noexcept {
+    for (;;) {
+        const size_t i = st.next_item.fetch_add(1, std::memory_order_relaxed);
+        if (i >= st.n) return;
+        bool fed = true;
+        for (unsigned k = 0; st.fed.load(std::memory_order_acquire) <= i; ++k) {
+            if (st.feed_abort.load(std::memory_order_acquire)) {
+                fed = false;
+                break;
+            }
+            if (k < 256) {
+#if defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
+#endif
+            } else {
+                std::this_thread::yield();
+            }
+        }
+        if (fed) {
+            if (i == 0) st.first_ns.store(now_ns(), std::memory_order_relaxed);
+            if (!hex_strict(st.hex[i], st.raw[i])) {
+                st.hex_bad.store(true, std::memory_order_release);
+            } else {
+                try {
+                    st.trie->leaf_ref(i, silkworm::ByteView{st.raw[i]}, st.leaf_refs[i]);
+                    ByteView v{st.raw[i].data(), st.raw[i].size()};
+                    if (silkworm::rlp::decode_transaction(v, st.txs[i], silkworm::rlp::Eip2718Wrapping::kNone)) {
+                        st.hashes[i] = std::bit_cast<evmc::bytes32>(silkworm::keccak256(st.raw[i]));  // as front_run_
+                        st.txs[i].seed_hash(st.hashes[i]);
+                    } else {
+                        st.failed.store(true, std::memory_order_release);
+                    }
+                } catch (...) {
+                    st.failed.store(true, std::memory_order_release);
+                }
+            }
+        }
+        if (engine) st.helped.fetch_add(1, std::memory_order_relaxed);
+        if (st.items_done.fetch_add(1, std::memory_order_acq_rel) + 1 == st.n) stream_finish(st);
+    }
+}
+
+void FrontPass::help() noexcept {
+    if (st_ == nullptr || !st_->streamed) return;
+    st_->wait_flag(st_->sized);
+    stream_work(*st_, true);
+}
+
+void BlockPipeline::front_stream_run_(FrontPass::State& st) {
+    std::lock_guard gate{front_gate_mu_};
+    st.drv_ns.store(now_ns(), std::memory_order_relaxed);
+    const size_t n = st.n;
+    st.trie = std::make_unique<IndexTrie>(n);
+    st.raw.resize(n);
+    st.leaf_refs.resize(n);
+    st.txs = std::move(sdrv_spare_);  // sdrv_loop_'s, pages in
+    st.txs.resize(n);
+    st.hashes.resize(n);
+    st.sized_ns.store(now_ns(), std::memory_order_relaxed);
+    st.flag(st.sized);  // help() may start
+    const unsigned width = std::min<unsigned>(
+        front_pool_->size(), std::min<unsigned>(24u, static_cast<unsigned>(std::max<size_t>(n, 1))));
+    if (n == 0) {
+        stream_finish(st);
+    } else {
+        front_pool_->parallel_for(width, [&](unsigned) { FrontPass::stream_work(st); });
+    }
+    st.wait_flag(st.hashes_ready);  // the last item may be another thread's (the engine thread helps)
+    // Phase B, front_run_'s.
+    if (!st.failed.load(std::memory_order_acquire)) {
+        std::atomic<size_t> next{0};
+        front_pool_->parallel_for(width, [&](unsigned) {
+            for (;;) {
+                const size_t i = next.fetch_add(1);
+                if (i >= n) break;
+                if (st.cancel.load(std::memory_order_relaxed)) break;
+                try {
+                    (void)st.txs[i].sender();
+                } catch (...) {
+                }
+            }
+        });
+    }
+    st.end_ns.store(now_ns(), std::memory_order_release);
+    st.flag(st.done);
 }
 
 void BlockPipeline::front_run_(FrontPass::State& st) {

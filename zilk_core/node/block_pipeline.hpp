@@ -10,6 +10,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -491,6 +492,9 @@ class BlockPipeline {
     //! except when the driver thread cannot be created: then the pass runs
     //! inline and may wait on that gate behind a previous pass.
     FrontPass front_begin(std::vector<silkworm::Bytes>* raw_txs);
+    //! --payload-scan: a pass for `n` transactions whose hex arrives by FrontPass::feed while the
+    //! engine thread scans on. Empty when --front-overlap is off.
+    FrontPass front_stream_begin(size_t n);
 
     //! Whether a batched catch-up is engaged (0 = no-commit, >= 2 = batches).
     bool batch_active() const noexcept { return batch_.active(); }
@@ -854,7 +858,16 @@ class BlockPipeline {
     //! launcher holds a batch of that pool -- can run all the same.
     std::unique_ptr<ThreadPool> front_pool_;
     std::mutex front_gate_mu_;
+    // --payload-scan: the streamed passes' one driver, made at the first (front_stream_begin).
+    std::thread sdrv_;
+    std::mutex sdrv_mu_;
+    std::condition_variable sdrv_cv_;
+    std::deque<std::shared_ptr<FrontPass::State>> sdrv_q_;
+    bool sdrv_stop_{false};
+    std::vector<silkworm::Transaction> sdrv_spare_;  // the driver's: capacity for the next pass's txs
+    void sdrv_loop_();
     void front_run_(FrontPass::State& st);
+    void front_stream_run_(FrontPass::State& st);
     //! The threads of the re-speculation (Config::respec_threads; null when it is off), and the thread that drives them
     //! for a block, which the engine thread starts and joins, as it does the speculative workers' launcher: the
     //! pool runs one batch at a time and the engine thread must not be the one to wait for it.

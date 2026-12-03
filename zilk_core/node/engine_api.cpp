@@ -26,6 +26,7 @@
 #include <zilk_core/core/types/eip_7685_requests.hpp>
 #include <zilk_core/node/http_client.hpp>
 #include <zilk_core/node/jwt.hpp>
+#include <zilk_core/node/np_scan.hpp>
 #include <zilk_core/node/witness_store.hpp>
 #include <zilk_core/print.hpp>
 
@@ -727,7 +728,8 @@ Result<Block> payload_to_block(const json& p,
                                const std::optional<evmc::bytes32>& requests_hash,
                                evmc::bytes32& claimed_hash_out,
                                BlockPipeline* pipe, FrontPass* front, bool* hash_ok,
-                               size_t* block_rlp_size, const int version, bool* bal_rlp_ok) {
+                               size_t* block_rlp_size, const int version, bool* bal_rlp_ok,
+                               std::vector<Bytes>* raw_in) {
     if (hash_ok != nullptr) *hash_ok = false;
     if (block_rlp_size != nullptr) *block_rlp_size = 0;
     if (bal_rlp_ok != nullptr) *bal_rlp_ok = true;
@@ -791,8 +793,12 @@ Result<Block> payload_to_block(const json& p,
     // Transactions. The trie value for a typed transaction is its raw
     // type-prefixed bytes, not a re-encoding, so the payload's bytes go in
     // verbatim -- re-encoding here would silently change the root.
+    // --payload-scan: the transactions come decoded (raw_in) or in a streamed pass, not from p.
+    const bool streamed = front != nullptr && front->streamed();
     std::vector<Bytes> raw_txs;
-    if (p.contains("transactions") && p["transactions"].is_array()) {
+    if (raw_in != nullptr) {
+        raw_txs = std::move(*raw_in);
+    } else if (!streamed && p.contains("transactions") && p["transactions"].is_array()) {
         for (const auto& t : p["transactions"]) {
             auto b = hex_data(t);
             if (!b) return std::unexpected(Error::kBadSnapshot);
@@ -813,7 +819,10 @@ Result<Block> payload_to_block(const json& p,
     // them; with it, execute() takes them out of the pass at the senders.
     const std::vector<Bytes>* root_source = &raw_txs;
     bool passed_off = false;
-    if (front != nullptr && pipe != nullptr) {
+    if (streamed) {
+        root_source = &front->raw();
+        passed_off = true;
+    } else if (front != nullptr && pipe != nullptr) {
         // The bytes move into the pass only when the pipeline runs one; the
         // root below reads them from wherever they landed.
         FrontPass pass = pipe->front_begin(&raw_txs);
@@ -834,8 +843,13 @@ Result<Block> payload_to_block(const json& p,
             block.transactions.push_back(std::move(tx));
         }
     }
-    h.transactions_root = silkworm::trie::root_hash(
-        *root_source, [](Bytes& to, const Bytes& from) { to.assign(from.begin(), from.end()); });
+    if (streamed) {
+        front->wait_hashes();  // the root is the pass's, beside its decode
+        h.transactions_root = front->tx_root();
+    } else {
+        h.transactions_root = silkworm::trie::root_hash(
+            *root_source, [](Bytes& to, const Bytes& from) { to.assign(from.begin(), from.end()); });
+    }
 
     // Withdrawals (Shanghai). Absent means pre-Shanghai, which is not a shape
     // this node ever sees, but an absent field must stay absent rather than
@@ -1674,14 +1688,67 @@ std::string EngineApi::handle(std::string_view body) {
     // the parser's own either way. The sniff is on the raw text, and only ever
     // widens what takes the slow path: a body that hides the method in an
     // escape sequence simply re-parses.
+    // --payload-scan: one strict pass (np_scan.hpp) that feeds each transaction's hex to the front
+    // pass as the scan reaches it. Anything it does not take goes to the parse below, whole.
+    struct Feed final : NpScan::TxSink {
+        BlockPipeline* pipe{nullptr};
+        FrontPass pass;
+        void begin(size_t n) override { pass = pipe->front_stream_begin(n); }
+        void tx(size_t i, std::string_view hex) override { pass.feed(i, hex); }
+    };
+    NpScan scan;
+    Feed feed;
+    feed.pipe = &pipe_;
+    std::vector<Bytes> scan_raw;  // the transactions, decoded here when there is no streamed pass
+    bool scanned = false;
+    if (payload_scan_ && body.find("engine_newPayloadV") != std::string_view::npos) {
+        scanned = scan.run(body, &feed);
+        if (scanned && feed.pass.active()) {
+            feed.pass.help();
+            feed.pass.wait_hashes();
+            scanned = !feed.pass.hex_bad();
+        } else if (scanned) {
+            scan_raw.resize(scan.txs.size());
+            for (size_t i = 0; scanned && i < scan.txs.size(); ++i) scanned = hex_strict(scan.txs[i], scan_raw[i]);
+        }
+        if (!scanned) {
+            feed.pass.abort_feed();
+            feed.pass = FrontPass{};  // joined: nothing reads the body after this
+        }
+    }
+    if (scanned) ++scan_fast_;
+
     NewPayloadSax sax;
     bool fast = false;
-    if (payload_sax_ && body.find("engine_newPayloadV") != std::string_view::npos) {
+    if (!scanned && payload_sax_ && body.find("engine_newPayloadV") != std::string_view::npos) {
         // The method must be present: a body without one answers -32600 from
         // the DOM's own check, and the rebuilt request would say -32601.
         fast = json::sax_parse(body.begin(), body.end(), &sax) && sax.ok && !sax.method.empty();
     }
     if (fast) ++sax_fast_;
+
+    if (scanned) {
+        // The rebuild below takes the strings the scan found; the transactions ride feed.pass or scan_raw.
+        sax.id = std::move(scan.id);
+        sax.method = std::string{scan.method};
+        sax.n_params = scan.n_params;
+        for (size_t i = 0; i < scan.f.size(); ++i) {
+            if (scan.f[i]) sax.f[i] = std::string{*scan.f[i]};
+        }
+        sax.have_wds = scan.have_wds;
+        for (const auto& w : scan.wds) {
+            auto& o = sax.wds.emplace_back();
+            for (size_t i = 0; i < 4; ++i) {
+                if (w[i]) o[i] = std::string{*w[i]};
+            }
+        }
+        sax.have_vhs = scan.have_vhs;
+        for (const auto v : scan.vhs) sax.vhs.emplace_back(v);
+        if (scan.pbbr) sax.pbbr = std::string{*scan.pbbr};
+        sax.have_requests = scan.have_requests;
+        for (const auto r : scan.requests) sax.requests.emplace_back(r);
+        fast = true;
+    }
 
     json req;
     if (!fast) {
@@ -1985,11 +2052,13 @@ std::string EngineApi::handle(std::string_view body) {
 
             evmc::bytes32 claimed{};
             FrontPass front;  // --front-overlap: filled by the decode when the pipeline runs it
+            if (scanned) front = std::move(feed.pass);  // --payload-scan: streamed, or empty
             bool hash_ok = false;
             bool bal_rlp_ok = true;
             size_t block_rlp_size = 0;
             auto blk = payload_to_block(params[0], pbbr, req_hash, claimed, &pipe_, &front, &hash_ok,
-                                        &block_rlp_size, version, &bal_rlp_ok);
+                                        &block_rlp_size, version, &bal_rlp_ok,
+                                        scanned && !front.active() ? &scan_raw : nullptr);
             if (!blk) {
                 // The payload is answered INVALID without executing it: nothing
                 // downstream wants the senders, so the pass stops recovering
@@ -2284,7 +2353,8 @@ std::string EngineApi::handle(std::string_view body) {
                                 // Whether this payload's request was parsed by the
                                 // single-pass SAX parse (--payload-sax): 1 taken,
                                 // 0 the DOM parse (or the flag off).
-                                ",\"sax\":" + std::to_string(fast ? 1 : 0) +
+                                ",\"sax\":" + std::to_string(fast && !scanned ? 1 : 0) +
+                                (scanned ? std::string{",\"scan\":1"} : std::string{}) +
                                 // io_stall: the slow-block classifier (glossary: docs/host-exec/valid-line.md).
                                 (detail ? io_stall_json(out) : std::string{}) +
                                 (detail
@@ -2714,7 +2784,9 @@ std::string EngineApi::handle(std::string_view body) {
                      {"id", std::move(sax.id)},
                      {"method", std::move(sax.method)},
                      {"params", std::move(params)}};
-        return one(fastreq).dump();
+        std::string out = one(fastreq).dump();
+        feed.pass.cancel();  // still here: answered before the decode took it, so no senders are wanted
+        return out;
     }
 
     if (req.is_array()) {
