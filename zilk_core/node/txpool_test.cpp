@@ -24,6 +24,7 @@
 #include <zilk_core/node/diff_api.hpp>
 #include <zilk_core/node/engine_api.hpp>
 #include <zilk_core/node/http_server.hpp>
+#include <zilk_core/node/pool_warm_dump.hpp>
 
 using namespace zilkworm::host;
 using namespace intx::literals;
@@ -1620,4 +1621,39 @@ TEST_CASE("TxPool holds together under concurrent adds, blocks, sweeps and warm 
     CHECK(st.accepted > 0);
     // Eviction runs inside the same critical section as the insertion: no reader sees the pool over its cap.
     CHECK(most_pending.load() <= 40);
+}
+
+TEST_CASE("pool_warm_dump: the selection as one JSON line with tips against the base fee, and the landed line", "[node][txpool][warm][dump]") {
+    Env env;
+    const Key x{1}, y{2};
+    env.fund(x.addr);
+    env.fund(y.addr);
+    TxPool pool{*env.db, TxPool::Config{.chain_id = 1}};
+    REQUIRE(pool.add({sub(x, Spec{.nonce = 0, .max_fee = 100, .prio = 40}, 99), sub(x, Spec{.nonce = 1, .max_fee = 100, .prio = 5}, 99),
+                      sub(y, Spec{.max_fee = 100, .prio = 20}, 90)}) == 3);
+    const auto sel = pool.to_warm(100, 10, 70);  // tips: x0 min(40, 30), x1 5, y 20
+    REQUIRE(sel.size() == 3);
+    const auto line = pool_dump::selected_json(100, sel, 70);
+    const auto j = nlohmann::json::parse(line)["pool_warm_dump"];
+    CHECK(j["head"] == 100);
+    CHECK(j["n"] == 3);
+    CHECK(j["senders"] == 2);
+    REQUIRE(j["e"].size() == 3);
+    CHECK(j["e"][0][0] == pool_dump::hex6(sel[0]->sender));
+    CHECK(j["e"][0][1] == 0);
+    CHECK(j["e"][0][2] == 30);   // x's first: the fee cap binds
+    CHECK(j["e"][1][2] == 5);    // its second
+    CHECK(j["e"][2][2] == 20);
+    CHECK(j["e"][2][4] == 10);   // y was accepted 10 heads ago
+    CHECK(j["gas"].get<uint64_t>() == sel[0]->tx.gas_limit + sel[1]->tx.gas_limit + sel[2]->tx.gas_limit);
+
+    CHECK(pool.has(sel[0]->hash));
+    pool.forget_included({sel[0]->hash, sel[1]->hash});
+    CHECK_FALSE(pool.has(sel[0]->hash));
+    std::vector<uint8_t> gone;
+    for (const auto& e : sel) gone.push_back(!pool.has(e->hash));
+    const auto l = nlohmann::json::parse(pool_dump::landed_json(101, 100, gone))["pool_warm_landed"];
+    CHECK(l["n"] == 3);
+    CHECK(l["gone"] == 2);
+    CHECK(l["idx"] == nlohmann::json::array({0, 1}));
 }

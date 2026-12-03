@@ -606,6 +606,11 @@ void TxPool::mark_warmed(const std::vector<std::shared_ptr<const Entry>>& entrie
     }
 }
 
+bool TxPool::has(const evmc::bytes32& hash) const {
+    std::lock_guard lk{mu_};
+    return by_hash_.find(hash) != by_hash_.end();
+}
+
 std::optional<TxPool::BlobRef> TxPool::blob(const evmc::bytes32& versioned_hash) const {
     std::lock_guard lk{mu_};
     auto it = blobs_.find(versioned_hash);

@@ -3082,6 +3082,74 @@ TEST_CASE("BlockPipeline with a pool: pre-warm rounds between blocks read and fi
     if (flat == kAmple) CHECK(pair.cached.pipe->pool_prewarm_stats().rounds >= 1);
 }
 
+TEST_CASE("BlockPipeline with a pool: --pool-warm-dump prints the selection when the budget runs out, and what left by the next head",
+          "[node][pool][dump]") {
+    auto lines = std::make_shared<std::vector<std::string>>();
+    auto mu = std::make_shared<std::mutex>();
+    TxPair pair{kAmple, /*with_pool=*/true, 0, false, 2, 0, BlockPipeline::Config{}.parallel_account_fold, 2, 0, true,
+                [=](BlockPipeline::Config& pc) {
+                    pc.pool_prewarm_budget = 4;
+                    pc.pool_warm_dump = 1;
+                    pc.pool_warm_dump_sink = [=](const std::string& s) {
+                        std::lock_guard lk{*mu};
+                        lines->push_back(s);
+                    };
+                }};
+    std::mt19937_64 rng{11};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});
+    const auto count = [&](const char* key) {
+        std::lock_guard lk{*mu};
+        size_t n = 0;
+        for (const auto& l : *lines) n += l.find(key) != std::string::npos;
+        return n;
+    };
+    for (uint64_t blk = 1; blk <= 3; ++blk) {
+        const auto txs = pair.random_txs(rng, 10);
+        for (TxRig* r : {&pair.plain, &pair.cached}) {
+            std::vector<TxPool::Submission> subs;
+            for (const auto& tx : txs) {
+                Bytes raw;
+                silkworm::rlp::encode(raw, tx, /*wrap_eip2718_into_string=*/false);
+                subs.push_back(TxPool::Submission{std::move(raw), std::nullopt, 0});
+            }
+            REQUIRE(r->pool->add(subs) == txs.size());
+        }
+        // the pool thread polls every 100 ms while the window is open
+        for (int i = 0; i < 200 && count("pool_warm_dump") < blk; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        pair.run({}, txs);
+        silkworm::Block included = make_tx_block(pair.plain.header(pair.number - 1), {}, txs, evmc::bytes32{});
+        pair.plain.pool->on_block(included);
+        pair.cached.pool->on_block(included);
+        pair.cached.pool->forget_included([&] {
+            std::vector<evmc::bytes32> h;
+            for (const auto& e : pair.cached.pool->to_warm(pair.number, 100)) h.push_back(e->hash);
+            return h;
+        }());
+        for (int i = 0; i < 200 && count("pool_warm_landed") < blk; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    std::lock_guard lk{*mu};
+    size_t dumps = 0, landed = 0;
+    for (const auto& l : *lines) {
+        const auto j = nlohmann::json::parse(l);
+        if (j.contains("pool_warm_dump")) {
+            ++dumps;
+            const auto& d = j["pool_warm_dump"];
+            CHECK(d["n"].get<size_t>() >= 4);  // the budget of 4 ran out
+            CHECK(d["e"].size() == d["n"].get<size_t>());
+            CHECK(d["e"][0].size() == 5);
+        } else {
+            ++landed;
+            CHECK(j["pool_warm_landed"]["n"].get<size_t>() >= 4);
+            CHECK(j["pool_warm_landed"]["idx"].size() == j["pool_warm_landed"]["gone"].get<size_t>());
+        }
+    }
+    CHECK(dumps >= 1);
+    CHECK(landed >= 1);
+    CHECK(landed <= dumps);
+}
+
 // --root-writes-only: two pipelines over the same chain, identical but for the flag
 // (both --witness-defer with the node's own background commit, as the replay rig runs),
 // fed the same blocks. The root, the header, the witness the block commits, its access

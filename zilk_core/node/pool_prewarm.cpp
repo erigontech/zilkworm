@@ -23,6 +23,8 @@
 #include <zilk_core/core/protocol/rule_set.hpp>  // rule_set_factory
 #include <zilk_core/core/rlp/decode.hpp>
 #include <zilk_core/node/db_trace.hpp>            // --db-trace roles
+#include <zilk_core/node/pool_warm_dump.hpp>  // --pool-warm-dump
+#include <zilk_core/print.hpp>                  // sys_println
 #include <zilk_core/node/host_backend_db.hpp>  // DbHostBackend
 #include <zilk_core/node/spec_buckets.hpp>  // SpecBuckets, the round's split
 #include <zilk_core/node/spec_pass.hpp>  // SpecLimits, spec_limits (the speculative pass shares them)
@@ -41,6 +43,12 @@ void BlockPipeline::pool_loop_() {
     uint64_t budget_head = 0;
     size_t budget_left = 0;
     bool again = false;  // the last round filled its batch: run the next one without waiting
+    pool_dump::Sel head_sel, dumped;  // --pool-warm-dump: this head's selection so far, the last dumped one
+    uint64_t dump_head = 0, last_dump_head = 0;
+    bool landed_due = false;
+    const auto dump_out = [this](const std::string& s) {
+        if (cfg_.pool_warm_dump_sink) cfg_.pool_warm_dump_sink(s); else sys_println(s);
+    };
     while (!stop_.load()) {
         if (!again) {
             // Open window: poll every pool_prewarm_idle_ms, so a transaction accepted
@@ -57,7 +65,15 @@ void BlockPipeline::pool_loop_() {
         if (executing_.load() || pool_ == nullptr || cfg_.chain == nullptr) continue;
         if (!window_open()) continue;
         const HeadInfo head = this->head();
+        if (landed_due && head.number > dump_head) {
+            std::vector<uint8_t> gone(dumped.size());
+            for (size_t i = 0; i < dumped.size(); ++i) gone[i] = !pool_->has(dumped[i]->hash);
+            dump_out(pool_dump::landed_json(head.number, dump_head, gone));
+            landed_due = false;
+            dumped.clear();
+        }
         if (!budget_set || budget_head != head.number) {
+            head_sel.clear();
             budget_set = true;
             budget_head = head.number;
             budget_left = cfg_.pool_prewarm_budget;  // entries per head: bounds the reads it adds
@@ -228,6 +244,16 @@ void BlockPipeline::pool_loop_() {
             }
             pool_->mark_warmed(entries, head.number);
             budget_left -= std::min(budget_left, entries.size());
+            if (cfg_.pool_warm_dump > 0) {
+                head_sel.insert(head_sel.end(), entries.begin(), entries.end());
+                if (budget_left == 0 && !landed_due &&
+                    (last_dump_head == 0 || head.number >= last_dump_head + cfg_.pool_warm_dump)) {
+                    dump_out(pool_dump::selected_json(head.number, head_sel, intx::uint256{head_base_fee_lo_.load()}));
+                    dumped = head_sel;
+                    dump_head = last_dump_head = head.number;
+                    landed_due = true;
+                }
+            }
             again = entries.size() == round_cap;
             pool_stats_.rounds.fetch_add(1, std::memory_order_relaxed);
             pool_stats_.txs.fetch_add(entries.size(), std::memory_order_relaxed);

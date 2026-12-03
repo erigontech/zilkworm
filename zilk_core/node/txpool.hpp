@@ -211,6 +211,8 @@ class TxPool {
                                                        const intx::uint256& base_fee = 0) const;
     static constexpr uint64_t kFreshBlocks = 25;
     void mark_warmed(const std::vector<std::shared_ptr<const Entry>>& entries, uint64_t head);
+    //! Whether the pool still holds `hash` (--pool-warm-dump: a dumped entry that is gone was taken or expired).
+    bool has(const evmc::bytes32& hash) const;
 
     //! A blob for a versioned hash, if the pool holds the transaction that
     //! carries it, with its commitment and proofs. It shares the sidecar, which

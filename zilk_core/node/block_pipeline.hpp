@@ -358,6 +358,10 @@ class BlockPipeline {
         //! --mem-pressure-adapt on: read the cgroup after every reply (not only with --log-detail) and, while it
         //! is under pressure (mem_pressure.hpp), shrink the hot warmer and hold the pool budget at its base.
         bool mem_pressure_adapt{false};
+        //! --pool-warm-dump n: at a head whose prewarm budget ran out, print what the rounds selected
+        //! (pool_warm_dump.hpp), at most once per n heads, and at the next head which of it left the pool. 0 off.
+        uint32_t pool_warm_dump{0};
+        std::function<void(const std::string&)> pool_warm_dump_sink;  //!< test only: default is the log
         //! --hot-warm on: score the pool's accepted transactions against each
         //! contract's storage size (hot_contracts.hpp) and walk the picked
         //! contracts' storage into the page cache between payloads. Off (the

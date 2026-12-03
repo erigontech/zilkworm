@@ -732,6 +732,10 @@ void usage() {
         "                         (default 16)\n"
         "  --pool-prewarm-budget <n>\n"
         "                         entries the pool pre-executes per head (default 1024)\n"
+        "  --pool-warm-dump <n>   at a head whose pre-execution budget ran out, log what the\n"
+        "                         rounds selected (sender, nonce, tip, gas, age) and, at the\n"
+        "                         next head, which of it left the pool; once per n heads\n"
+        "                         (default 0 = off)\n"
         "  --mem-pressure-adapt <on|off>\n"
         "                         read the cgroup after every reply; while memory.events\n"
         "                         high/max fire or the file cache refaults (memory.max a\n"
@@ -921,7 +925,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool reuse_per_field = node_defaults::kReusePerField;        // --reuse-per-field: compare a field only where the transaction observed it
     int engine_cpu = -1;
     unsigned pool_prewarm_threads = node_defaults::kPoolPrewarmThreads;
-    uint32_t pool_prewarm_budget = 1024;
+    uint32_t pool_prewarm_budget = 1024, pool_warm_dump = 0;
     bool mem_pressure_adapt = false;
     // mdbx defaults. --mdbx-lifo and a small --mdbx-augment-limit were the
     // workaround for a damaged GC record (2026-10-14/15); on a healthy file
@@ -1295,6 +1299,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else if (v == "on") reuse_mode = 2;
             else { std::fprintf(stderr, "--reuse-speculation: off, shadow or on\n"); return 2; }
         }
+        else if (a == "--pool-warm-dump") { if (!num("--pool-warm-dump", pool_warm_dump, 0, kAnyValue)) return 2; }
         else if (a == "--pool-prewarm-budget") { if (!num("--pool-prewarm-budget", pool_prewarm_budget, 1, kAnyValue)) return 2; }
         else if (a == "--mem-pressure-adapt") {
             const std::string v = next("--mem-pressure-adapt");
@@ -1803,6 +1808,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.engine_cpu = engine_cpu;
     pc.pool_prewarm_threads = pool_prewarm_threads;
     pc.pool_prewarm_budget = pool_prewarm_budget;
+    pc.pool_warm_dump = pool_warm_dump;
     pc.mem_pressure_adapt = mem_pressure_adapt;
     pc.async_commit = !sync_commit;
     pc.coalesce_meter = coalesce_meter;
