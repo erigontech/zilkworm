@@ -179,7 +179,9 @@ TEST_CASE("IndexTrie's root is trie::root_hash's, for every count and leaf size"
     std::mt19937_64 rng{1};
     std::vector<size_t> counts;
     for (size_t n = 0; n <= 300; ++n) counts.push_back(n);
-    for (const size_t n : {size_t{383}, size_t{511}, size_t{1000}, size_t{1024}, size_t{1100}, size_t{4097}}) counts.push_back(n);
+    for (const size_t n : {size_t{383}, size_t{511}, size_t{1000}, size_t{1024}, size_t{1100}, size_t{4097}, size_t{65535},
+                           size_t{65536}, size_t{65537}})
+        counts.push_back(n);  // 65536: the scan's cap, past rlp(i)'s 3-byte keys
     for (const size_t n : counts) {
         // Short values embed their leaf in the parent (< 32 bytes); long ones are hashed.
         for (const size_t max_len : {size_t{3}, size_t{40}, size_t{400}}) {
@@ -204,7 +206,8 @@ TEST_CASE("NpScan takes a CL's shape and gives up on anything else", "[node][eng
     const std::string p4 = "[" + pay + R"(,[],")" + z32 + R"(",["0x0011"]])";
     {
         NpScan s;
-        REQUIRE(s.run(body("engine_newPayloadV4", p4)));
+        const std::string b = body("engine_newPayloadV4", p4);  // outlives s's views
+        REQUIRE(s.run(b));
         CHECK(s.version == 4);
         CHECK(s.n_params == 4);
         CHECK(s.id == 7);
@@ -218,8 +221,18 @@ TEST_CASE("NpScan takes a CL's shape and gives up on anything else", "[node][eng
     // Whitespace anywhere JSON allows it, and any key order.
     {
         NpScan s;
-        CHECK(s.run(" \n{ \"id\" : \"a\" ,\t\"params\" : [ " + pay + " ] , \"method\":\"engine_newPayloadV3\" ,\"jsonrpc\":\"2.0\" }\r\n"));
+        const std::string b = " \n{ \"id\" : \"a\" ,\t\"params\" : [ " + pay + " ] , \"method\":\"engine_newPayloadV3\" ,\"jsonrpc\":\"2.0\" }\r\n";
+        CHECK(s.run(b));
         CHECK(s.id == "a");
+    }
+    // At most kMaxTxs transactions: more is the full parser's (every per-tx array is sized from the count).
+    for (const size_t n : {NpScan::kMaxTxs, NpScan::kMaxTxs + 1}) {
+        std::string txl;
+        for (size_t i = 0; i < n; ++i) txl += i == 0 ? "\"\"" : ",\"\"";
+        const std::string b = body("engine_newPayloadV4", "[" + std::string{R"({"transactions":[)"} + txl + "]}]");
+        NpScan s;
+        INFO("n=" << n);
+        CHECK(s.run(b) == (n <= NpScan::kMaxTxs));
     }
     const std::vector<std::pair<const char*, std::string>> refused{
         {"V2", body("engine_newPayloadV2", p4)},

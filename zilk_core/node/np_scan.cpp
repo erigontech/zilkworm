@@ -215,6 +215,7 @@ bool NpScan::transactions() {
     size_t quotes = 0;
     if (np_count_to_close(p_, e_, quotes) == nullptr || (quotes & 1) != 0) return false;
     const size_t n = quotes / 2;
+    if (n > kMaxTxs) return false;
     txs.reserve(n);
     if (sink_ != nullptr) sink_->begin(n);
     if (*p_ == ']') {
@@ -369,6 +370,9 @@ bool NpScan::params() {
     }
 }
 
+// body = {jsonrpc: str, method: engine_newPayloadV3-5, id: str|num|null|bool, params: [payload, [str], str, [str]] (1-4)},
+// payload = 15 header strs (+ slotNumber/blockAccessList on V5), transactions [str] (<= kMaxTxs), withdrawals [{4 strs}];
+// every key once, strings unescaped ASCII >= 0x20.
 bool NpScan::run(Sv body, TxSink* sink) {
     p_ = body.data();
     e_ = body.data() + body.size();

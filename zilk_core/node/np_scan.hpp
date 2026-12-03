@@ -34,6 +34,7 @@ const char* np_count_to_close(const char* p, const char* e, size_t& quotes) noex
 class NpScan {
   public:
     using Sv = std::string_view;
+    static constexpr size_t kMaxTxs = size_t{1} << 16;  // more: the full parser's (per-tx arrays are sized from the count)
 
     //! Told the transaction count when the list opens, then each transaction's text in order.
     struct TxSink {
@@ -42,12 +43,7 @@ class NpScan {
         virtual void tx(size_t i, Sv hex) = 0;
     };
 
-    //! Accepted: ws {members} ws, members = "jsonrpc": string, "method": engine_newPayloadV3|V4|V5,
-    //! "id": string|number|null|bool, "params": [payload, [string...], string, [string...]] (1-4
-    //! elements), each key once. payload = the 15 header strings, slotNumber/blockAccessList (V5,
-    //! method already read), transactions [string...], withdrawals [{index, validatorIndex, address,
-    //! amount: string}...], each key once. Strings: no escapes, no byte < 0x20 or >= 0x80.
-    //! False on anything else; the sink may have been fed part of the list then.
+    //! The CL's newPayloadV3-V5 body only (grammar above NpScan::run in np_scan.cpp); false on anything else, the sink maybe part-fed.
     bool run(Sv body, TxSink* sink = nullptr);
 
     nlohmann::json id = nullptr;  // =, not {: braced would make it [null]

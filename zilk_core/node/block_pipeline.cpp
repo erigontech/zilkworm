@@ -635,9 +635,8 @@ namespace {
 }  // namespace
 
 FrontPass BlockPipeline::front_stream_begin(size_t n) {
-    if (front_pool_ == nullptr) return FrontPass{};
+    if (front_pool_ == nullptr || n > NpScan::kMaxTxs) return FrontPass{};  // the cap bounds every per-tx array
     auto st = std::make_shared<FrontPass::State>();
-    if (n >= IndexTrie::kMaxSize) return FrontPass{};
     st->n = n;
     st->streamed = true;
     st->hex.resize(n);  // the feed's; the rest is sized on the driver (the txs' first touch faults pages in)

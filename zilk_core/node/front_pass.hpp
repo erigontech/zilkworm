@@ -153,7 +153,7 @@ class FrontPass {
         std::atomic<bool> sized{false};                     // the driver has sized raw/txs/hashes/leaf_refs/trie
         //! steady_clock ns: the driver past its gate, the pass sized, the first item, phase A's end (root in).
         std::atomic<int64_t> drv_ns{0}, sized_ns{0}, first_ns{0}, a_end_ns{0};
-        std::atomic<int64_t> helped{0};  // phase A items the engine thread took  // bench: phase A items' summed and longest wall; the engine's count
+        std::atomic<int64_t> helped{0};  // phase A items the engine thread took
         std::mutex cv_mu;  // guards cv only; the flags are the truth
         std::condition_variable cv;
 
