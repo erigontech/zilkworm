@@ -44,7 +44,12 @@ using WarmProgress = std::function<bool(const char*, uint64_t, uint64_t, double)
 //! Walk `table` read-only, in key order, touching every row's pages.
 inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const WarmOpts& o,
                                    const WarmProgress& on_progress = {}) {
+    constexpr size_t kOffPage = 2048;  // mdbx: values at least this big live off the leaf page
+    constexpr size_t kWarmPage = 4096;
     WarmStat out{};
+    // Off-page values: mdbx hands back a pointer into its own page, so the data
+    // pages are read only if the walk touches them.
+    volatile uint64_t touched = 0;
     const auto t0 = std::chrono::steady_clock::now();
     const auto since0 = [&] {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -106,6 +111,10 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
             while (rc == MDBX_SUCCESS) {
                 ++out.rows;
                 out.bytes += k.iov_len + v.iov_len;
+                if (v.iov_len >= kOffPage) {  // one byte per page: the rest of the value is never read
+                    const auto* p = static_cast<const uint8_t*>(v.iov_base);
+                    for (size_t off = 0; off < v.iov_len; off += kWarmPage) touched += p[off];
+                }
                 if (o.max_bytes != 0 && out.bytes >= o.max_bytes) {
                     out.capped = true;
                     done = true;
@@ -138,6 +147,7 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
         }  // txn ends here: its reader slot is freed before any sleep or callback
         if (progress_due && !on_progress(name.c_str(), out.rows, out.bytes, since0())) done = true;
         if (done) {
+            (void)touched;
             out.seconds = since0();
             return out;
         }

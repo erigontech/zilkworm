@@ -24,6 +24,7 @@ using silkworm::ByteView;
 namespace {
 
 constexpr int kAccounts = 100, kCode = 12, kSlots = 30, kSlots2 = 10;
+constexpr size_t kBigCode = 20 * 1024;
 
 struct TempDb {
     std::filesystem::path dir;
@@ -67,6 +68,24 @@ uint64_t plain_count(HostDb& db, const char* name) {
     return n;
 }
 
+//! Key+value bytes of `name` by a straight single-transaction cursor.
+uint64_t plain_bytes(HostDb& db, const char* name) {
+    auto t = db.begin_read();
+    REQUIRE(t.has_value());
+    MDBX_dbi dbi = 0;
+    REQUIRE(mdbx_dbi_open(t->raw(), name, MDBX_DB_ACCEDE, &dbi) == MDBX_SUCCESS);
+    MDBX_cursor* c = nullptr;
+    REQUIRE(mdbx_cursor_open(t->raw(), dbi, &c) == MDBX_SUCCESS);
+    MDBX_val k{}, v{};
+    uint64_t n = 0;
+    for (int rc = mdbx_cursor_get(c, &k, &v, MDBX_FIRST); rc == MDBX_SUCCESS;
+         rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT)) {
+        n += k.iov_len + v.iov_len;
+    }
+    mdbx_cursor_close(c);
+    return n;
+}
+
 uint64_t stat_entries(HostDb& db, const std::string& name) {
     auto t = db.begin_read();
     REQUIRE(t.has_value());
@@ -98,6 +117,11 @@ TEST_CASE("z6m_warm walks whole tables and counts every row") {
             const auto h = std::bit_cast<evmc::bytes32>(
                 silkworm::keccak256(ByteView{&payload, 1}));
             REQUIRE((**db).put_code(*txn, h, ByteView{&payload, 1}));
+        }
+        {  // off the leaf page: its pages are warmed only if the walk touches them
+            std::vector<uint8_t> big(kBigCode, 0xa5);
+            const auto h = std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{big.data(), big.size()}));
+            REQUIRE((**db).put_code(*txn, h, ByteView{big.data(), big.size()}));
         }
         for (int i = 0; i < kSlots; ++i) {
             evmc::bytes32 slot{}, value{};
@@ -207,6 +231,16 @@ TEST_CASE("z6m_warm walks whole tables and counts every row") {
         REQUIRE(r.has_value());
         CHECK(calls == 1);            // one edge, and the walk went on rather than stopping
         CHECK(r->rows == kSlots + kSlots2);  // the deleted dup was counted before the delete
+    }
+
+    SECTION("a 20 KiB off-page value counts rows and bytes like the plain cursor") {
+        const auto r = warm_table(**db, "code", o);
+        REQUIRE(r.has_value());
+        CHECK(r->rows == static_cast<uint64_t>(kCode) + 1);
+        CHECK(r->rows == plain_count(**db, "code"));
+        CHECK(r->bytes == plain_bytes(**db, "code"));
+        CHECK(r->bytes >= kBigCode);
+        CHECK_FALSE(r->capped);
     }
 
     SECTION("byte budget stops the walk and says it capped") {
