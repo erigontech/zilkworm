@@ -10,6 +10,9 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <map>
+#include <set>
+#include <sys/mman.h>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -342,44 +345,6 @@ TEST_CASE("hotwarm builds no scorer and no thread unless the flag is on", "[node
     CHECK(w->live());
     CHECK(on.hotwarm_json().find("\"hotwarm\":") != std::string::npos);
 }
-TEST_CASE("hotwarm counts warmed and touched pages and prunes the untouched", "[node][hotwarm]") {
-    TempDb tmp{"pages"};
-    auto db = tmp.open();
-    const evmc::address a = addr_at(0);
-    constexpr int kRows = 20000;
-    fill_rows(*db, a, kRows);
-    auto track = PageTrack::for_map(tmp.path.filename().string().c_str());
-    REQUIRE(track != nullptr);
-
-    double t = 1000.0;
-    auto scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40), HotContracts::Clock{[&t] { return t; }});
-    scorer->note_tx(a);
-    std::atomic<bool> busy{false};
-    HotWarm w{*db, scorer, &busy, -1, /*start_thread=*/false, track.get(), HotPageOpts{.report_s = 1, .prune_s = 1}};
-    REQUIRE(w.warm_one() == static_cast<uint64_t>(kRows));
-
-    // execution reads one slot through HostDb: its leaf page counts as touched
-    g_page_track.store(track.get());
-    {
-        auto rt = db->begin_read();
-        REQUIRE(rt.has_value());
-        evmc::bytes32 slot{};
-        slot.bytes[31] = 7;
-        CHECK(db->get_storage(*rt, a, slot).has_value());
-    }
-    g_page_track.store(nullptr);
-
-    const double later = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() + 10;
-    REQUIRE(w.report(later));
-    const auto s = w.stats();
-    CHECK(s.touched == 1);    // one read, one leaf page
-    CHECK(s.pages == 1);      // pruned down to the page execution used
-    CHECK(s.pruned > 10);     // 20000 rows span many leaf pages
-    CHECK(w.json().find("\"pruned_mib\":") != std::string::npos);
-    busy = true;              // a payload in flight: the report steps aside
-    CHECK(w.report(later) == true);  // one page left: nothing to poll
-}
-
 TEST_CASE("hotwarm re-warms a walked contract from its page list, and walks again every 4th time", "[node][hotwarm]") {
     TempDb tmp{"rewarm"};
     auto db = tmp.open();
@@ -474,4 +439,258 @@ TEST_CASE("hotwarm slot table finds a thousand contracts and refuses past its ca
     for (uint64_t i = 1000; i < SlotTrack::kMaxContracts; ++i) REQUIRE(st.add(addr_of(i)) != nullptr);
     CHECK(st.add(addr_of(999999)) == nullptr);
     CHECK(st.find(addr_of(SlotTrack::kMaxContracts - 1)) != nullptr);
+}
+
+namespace {
+
+//! What a prune should decide, from an independent walk: leaf pages by whether any row on one is in a touched bucket.
+struct Expect {
+    std::set<uintptr_t> kept, dropped;
+    uint64_t touched_rows{0}, rows{0};
+};
+Expect expect_of(HostDb& db, const evmc::address& a, const SlotTrack::Entry& e) {
+    std::map<uintptr_t, bool> pg;
+    Expect x;
+    WarmOpts o;
+    o.only_key.assign(a.bytes, a.bytes + 20);
+    o.on_row = [&](const MDBX_val&, const MDBX_val& v) {
+        const bool t = SlotTrack::test(e, SlotTrack::bucket_of(static_cast<const uint8_t*>(v.iov_base)));
+        pg[reinterpret_cast<uintptr_t>(v.iov_base) & ~uintptr_t{4095}] |= t;
+        ++x.rows;
+        x.touched_rows += t;
+    };
+    REQUIRE(warm_table(db, "storage", o).has_value());
+    for (const auto& [p, t] : pg) (t ? x.kept : x.dropped).insert(p);
+    return x;
+}
+
+size_t resident_of(const std::set<uintptr_t>& pages) {
+    size_t n = 0;
+    for (const uintptr_t p : pages) {
+        unsigned char v = 0;
+        if (::mincore(reinterpret_cast<void*>(p), 4096, &v) == 0 && (v & 1)) ++n;
+    }
+    return n;
+}
+
+//! Reads `n` hashed slots through HostDb with the tracker installed: their buckets become touched.
+void touch_slots(HostDb& db, SlotTrack& st, const evmc::address& a, const std::vector<uint64_t>& ids) {
+    g_slot_track.store(&st);
+    auto rt = db.begin_read();
+    REQUIRE(rt.has_value());
+    bool all = true;
+    for (const uint64_t i : ids) all = all && db.get_storage(*rt, a, hashed_slot(i)).has_value();
+    g_slot_track.store(nullptr);  // before any failure can unwind past the tracker
+    REQUIRE(all);
+}
+
+}  // namespace
+
+TEST_CASE("hotwarm prune keeps pages with touched rows and drops the rest", "[node][hotwarm]") {
+    TempDb tmp{"prune"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0);
+    constexpr int kRows = 20000;
+    fill_hashed(*db, a, kRows);
+    auto track = PageTrack::for_map(tmp.path.filename().string().c_str());
+    REQUIRE(track != nullptr);
+    SlotTrack st;
+    double t = 1000.0;
+    auto scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40, 0), HotContracts::Clock{[&t] { return t; }});
+    scorer->note_tx(a);
+    std::atomic<bool> busy{false};
+    HotWarm w{*db, scorer, &busy, -1, false, track.get(),
+              HotPageOpts{.report_s = 1, .prune_s = 1, .prune_pageout = true}, nullptr, &st};
+    REQUIRE(w.warm_one() == static_cast<uint64_t>(kRows));
+    SlotTrack::Entry* e = st.find(a);
+    REQUIRE(e != nullptr);  // registered at the first warm
+
+    touch_slots(*db, st, a, {3, 17, 250, 999, 12345});
+    const Expect x = expect_of(*db, a, *e);
+    REQUIRE(x.dropped.size() > 100);  // 20000 rows span ~400 leaf pages, 5 touched buckets
+    REQUIRE(x.kept.size() >= 1);
+    REQUIRE(x.kept.size() <= 5 + 1);
+    ::sync();  // dirty pages cannot be paged out
+    const size_t resident_before = resident_of(x.dropped);
+
+    std::set<uintptr_t> advised;
+    w.on_drop_for_test = [&](const std::vector<uintptr_t>& v) { advised.insert(v.begin(), v.end()); };
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    CHECK(w.prune_due(now));  // first warm is not prune_s old yet
+    CHECK_FALSE(w.pruned_for_test(a));
+    REQUIRE(w.prune_due(now + 10));
+    CHECK(w.pruned_for_test(a));
+    CHECK(advised == x.dropped);  // exactly the pages with no touched row
+    for (const uintptr_t p : x.kept) CHECK(advised.count(p) == 0);
+
+    // after MADV_PAGEOUT the dropped pages leave the cache (where the filesystem lets it), the kept ones stay
+    const size_t resident_after = resident_of(x.dropped);
+    if (resident_before > 0 && resident_after < resident_before) CHECK(resident_of(x.kept) == x.kept.size());
+    else WARN("MADV_PAGEOUT did not evict here (tmpfs or no swap): decided page sets checked only");
+
+    REQUIRE(w.report(now + 10));
+    const auto s = w.stats();
+    CHECK(s.pruned == x.dropped.size());
+    CHECK(s.pages == x.kept.size());     // the page-number report holds the kept pages
+    CHECK(s.touched == x.kept.size());   // exact once pruned
+    CHECK(s.buckets == SlotTrack::count(*e));
+    CHECK(w.json().find("\"buckets\":") != std::string::npos);
+    CHECK_FALSE(HotPageOpts{}.prune_pageout);  // cold is the default
+}
+
+TEST_CASE("hotwarm prune is a no-op below kMinPruneRows and with no tracker", "[node][hotwarm]") {
+    TempDb tmp{"prune_small"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0);
+    fill_hashed(*db, a, static_cast<int>(HotWarm::kMinPruneRows) - 1);
+    SlotTrack st;
+    double t = 1000.0;
+    auto scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40, 0), HotContracts::Clock{[&t] { return t; }});
+    scorer->note_tx(a);
+    std::atomic<bool> busy{false};
+    HotWarm w{*db, scorer, &busy, -1, false, nullptr, HotPageOpts{.prune_s = 1}, nullptr, &st};
+    REQUIRE(w.warm_one() > 0);
+    CHECK(w.prune_due(1e12));
+    CHECK_FALSE(w.pruned_for_test(a));
+    HotWarm off{*db, scorer, &busy, -1, false, nullptr, HotPageOpts{.prune_s = 1}};  // no SlotTrack: nothing to prune by
+    CHECK(off.prune_due(1e12));
+}
+
+TEST_CASE("hotwarm prune stops on busy at a batch edge and resumes", "[node][hotwarm]") {
+    TempDb tmp{"prune_busy"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0);
+    fill_hashed(*db, a, 20000);
+    SlotTrack st;
+    double t = 1000.0;
+    auto scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40, 0), HotContracts::Clock{[&t] { return t; }});
+    scorer->note_tx(a);
+    std::atomic<bool> busy{false};
+    HotWarm w{*db, scorer, &busy, -1, false, nullptr, HotPageOpts{.prune_s = 1}, nullptr, &st};
+    REQUIRE(w.warm_one() == 20000u);
+    touch_slots(*db, st, a, {5, 6, 7});
+    const Expect x = expect_of(*db, a, *st.find(a));
+    std::set<uintptr_t> advised;
+    w.on_drop_for_test = [&](const std::vector<uintptr_t>& v) { advised.insert(v.begin(), v.end()); };
+    int edges = 0;
+    w.on_progress_for_test = [&](uint64_t) { if (++edges == 2) busy = true; };
+    CHECK_FALSE(w.prune_due(1e12));  // a payload stopped it
+    CHECK_FALSE(w.pruned_for_test(a));
+    busy = false;
+    w.on_progress_for_test = nullptr;
+    CHECK(w.prune_due(1e12));
+    CHECK(w.pruned_for_test(a));
+    for (const uintptr_t p : x.kept) CHECK(advised.count(p) == 0);  // a stop never drops a touched page
+    CHECK(advised == x.dropped);  // the stop lost no page: the resume decided the rest
+}
+
+TEST_CASE("hotwarm re-warm after a prune walks only the touched buckets", "[node][hotwarm]") {
+    TempDb tmp{"rewarm_ranges"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0);
+    constexpr int kRows = 20000;
+    fill_hashed(*db, a, kRows);
+    SlotTrack st;
+    double t = 1000.0;
+    auto scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40, 0), HotContracts::Clock{[&t] { return t; }});
+    scorer->note_tx(a);
+    std::atomic<bool> busy{false};
+    HotWarm w{*db, scorer, &busy, -1, false, nullptr, HotPageOpts{.prune_s = 1}, nullptr, &st};
+    REQUIRE(w.warm_one() == static_cast<uint64_t>(kRows));
+    touch_slots(*db, st, a, {3, 17, 250, 999, 12345});
+    const Expect x = expect_of(*db, a, *st.find(a));
+    REQUIRE(x.touched_rows >= 5);
+    REQUIRE(x.touched_rows < 100);
+    REQUIRE(w.prune_due(1e12));
+    REQUIRE(w.pruned_for_test(a));
+
+    const uint64_t before = w.stats().rows;
+    CHECK(w.warm_one() == static_cast<uint64_t>(kRows));  // reported as the whole contract, rewarm done
+    CHECK(w.stats().rows - before == x.touched_rows);     // but only the touched buckets were read
+    CHECK(w.stats().done == 1);                           // no full walk again
+    // a bucket touched later joins the next re-warm
+    touch_slots(*db, st, a, {15000});
+    const Expect y = expect_of(*db, a, *st.find(a));
+    const uint64_t b2 = w.stats().rows;
+    CHECK(w.warm_one() == static_cast<uint64_t>(kRows));
+    CHECK(w.stats().rows - b2 == y.touched_rows);
+
+    // many touched buckets: a payload at the first batch edge (4096 rows) stops it; the same runs continue
+    std::vector<uint64_t> many;
+    for (uint64_t i = 1000; i < 6000; ++i) many.push_back(i);
+    touch_slots(*db, st, a, many);
+    const Expect z = expect_of(*db, a, *st.find(a));
+    REQUIRE(z.touched_rows > 4096);
+    const uint64_t b3 = w.stats().rows;
+    w.on_progress_for_test = [&](uint64_t) { busy = true; };
+    CHECK(w.warm_one() == 0);
+    CHECK(w.stats().rows - b3 == 4096);
+    busy = false;
+    w.on_progress_for_test = nullptr;
+    CHECK(w.warm_one() == static_cast<uint64_t>(kRows));
+    CHECK(w.stats().rows - b3 == z.touched_rows);  // each row once across the two segments
+}
+
+TEST_CASE("warm_ranges walks the runs of buckets and resumes at a batch edge", "[node][hotwarm]") {
+    TempDb tmp{"ranges"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0);
+    const evmc::address other = addr_at(1);
+    fill_hashed(*db, a, 5000);
+    fill_hashed(*db, other, 5000);
+    const std::vector<uint8_t> key(a.bytes, a.bytes + 20);
+    std::vector<BucketRun> runs{{0, 1000}, {20000, 20000}, {30000, 65535}};
+    uint64_t expect = 0;
+    for (uint64_t i = 0; i < 5000; ++i) {
+        const uint32_t b = SlotTrack::bucket_of(hashed_slot(i).bytes);
+        for (const auto& r : runs) expect += (b >= r.lo && b <= r.hi);
+    }
+    REQUIRE(expect > 1000);
+
+    WarmOpts o;
+    RangePos pos;
+    auto r = warm_ranges(*db, "storage", key, runs, pos, o);
+    REQUIRE(r.has_value());
+    CHECK(r->rows == expect);
+    CHECK(pos.run == runs.size());
+
+    // batches of 100 rows, stopping at every edge: the pieces add up to the same rows, none twice
+    o.batch_rows = 100;
+    RangePos p2;
+    uint64_t total = 0;
+    int stops = 0;
+    while (p2.run < runs.size()) {
+        const auto part = warm_ranges(*db, "storage", key, runs, p2, o, [&](const char*, uint64_t, uint64_t, double) {
+            ++stops;
+            return false;
+        });
+        REQUIRE(part.has_value());
+        total += part->rows;
+    }
+    CHECK(total == expect);
+    CHECK(stops >= static_cast<int>(expect / 100));
+
+    pos = RangePos{};
+    CHECK(warm_ranges(*db, "storage", key, {}, pos, o)->rows == 0);  // no runs, no rows
+    const evmc::address none = addr_at(9);
+    RangePos p3;
+    CHECK(warm_ranges(*db, "storage", std::vector<uint8_t>(none.bytes, none.bytes + 20), runs, p3, WarmOpts{})->rows == 0);
+}
+
+TEST_CASE("hotwarm slot hook is off without the flag and installed and removed with it", "[node][hotwarm]") {
+    TempDb tmp{"hook"};
+    auto db = tmp.open();
+    BlockPipeline::Config pc{};
+    pc.chain = &silkworm::kMainnetConfig;
+    CHECK(g_slot_track.load() == nullptr);
+    {
+        BlockPipeline off{*db, pc};
+        CHECK(g_slot_track.load() == nullptr);  // flag off: the hook stays one null load
+    }
+    pc.hot_warm = true;
+    {
+        BlockPipeline on{*db, pc};
+        CHECK(g_slot_track.load() != nullptr);
+    }
+    CHECK(g_slot_track.load() == nullptr);
 }

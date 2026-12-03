@@ -26,6 +26,7 @@
 
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/page_track.hpp>
+#include <zilk_core/node/slot_track.hpp>
 #include <zilk_core/node/cli/warm_walk.hpp>  // WarmPos: where an interrupted walk stopped
 
 namespace zilkworm::host {
@@ -39,6 +40,7 @@ struct HotContract {
     double warmed_s{-1e18};  //!< last walk that finished, -1e18 = never
     WarmPos pos{};           //!< an unfinished walk's resume point (have = false: none)
     double pos_s{-1e18};     //!< when that walk began: a resume point older than rewarm_s restarts
+    double frac{1.0};        //!< share of its rows still held after a prune (the budget counts rows x frac)
 };
 
 //! One contract to walk: its storage rows and the traffic that picked it.
@@ -86,6 +88,9 @@ class HotContracts {
     //! of it, all its segments. Clears its resume point.
     void mark_warmed(const evmc::address& addr, uint64_t rows);
 
+    //! `addr` was pruned down to `frac` of its rows: the budget counts that much.
+    void set_resident_frac(const evmc::address& addr, double frac);
+
     //! Where an interrupted walk of `addr` stopped: the last dup it counted and
     //! the rows it took so far. have = false: there is none.
     WarmPos walk_of(const evmc::address& addr);
@@ -117,10 +122,11 @@ class HotContracts {
     ByAddr by_;
 };
 
-//! HotWarm's page accounting and pruning (null track: no accounting).
+//! HotWarm's reporting and key-stable pruning.
 struct HotPageOpts {
-    uint64_t report_s{600};  //!< --hot-warm-report-s: report every this often, idle only
-    uint64_t prune_s{0};     //!< --hot-warm-prune-s: drop pages untouched this long after warming, 0 off
+    uint64_t report_s{600};      //!< --hot-warm-report-s: report every this often, idle only
+    uint64_t prune_s{0};         //!< --hot-warm-prune-s: this long after a contract's first warm, drop its pages with no touched slot bucket; 0 off
+    bool prune_pageout{false};   //!< --hot-warm-prune-mode: MADV_PAGEOUT (true) or MADV_COLD (false)
 };
 
 //! The warmer: one low-priority thread that walks a picked contract's storage
@@ -136,19 +142,22 @@ class HotWarm {
         uint64_t rows{0};     //!< rows read over every segment of every walk, each row once
         std::string warming;  //!< the contract being walked, "-" between walks
         // From the last report (every report_s): leaf pages of finished walks.
-        uint64_t pages{0};     //!< warmed pages held (pruned ones excluded)
-        uint64_t touched{0};   //!< of them, read by execution since warmed
-        uint64_t resident{0};  //!< of them, in the page cache (mincore, 1 in 8 sampled)
-        uint64_t pruned{0};    //!< pages dropped untouched (MADV_PAGEOUT), all reports
+        uint64_t pages{0};     //!< page-number basis: leaf pages held (pruned ones excluded)
+        uint64_t touched{0};   //!< slot-bucket basis: pages held execution used (estimate before the prune, exact after)
+        uint64_t resident{0};  //!< page-number basis: of `pages`, in the page cache (mincore, 1 in 8 sampled)
+        uint64_t pruned{0};    //!< pages dropped (or made cold) for want of a touched bucket, all prunes
+        uint64_t buckets{0};   //!< touched slot buckets over the warmed contracts
     };
     using PageOpts = HotPageOpts;
+    //! Below this many rows a contract's dups sit in a shared leaf: never pruned.
+    static constexpr uint64_t kMinPruneRows = 1024;
 
     //! `busy` is the pipeline's executing(); `engine_cpu` the CPU to leave
     //! (pipeline_util.hpp); `start_thread` false: a test drives warm_one() itself
     //! and live() says so.
     HotWarm(HostDb& db, std::shared_ptr<HotContracts> scorer, std::atomic<bool>* busy,
             int engine_cpu, bool start_thread, PageTrack* track = nullptr, PageOpts popts = {},
-            const std::atomic<bool>* yield = nullptr);
+            const std::atomic<bool>* yield = nullptr, SlotTrack* slots = nullptr);
     ~HotWarm();
 
     HotWarm(const HotWarm&) = delete;
@@ -173,9 +182,21 @@ class HotWarm {
     //! where a walk notices the busy flag, so a test sets it there.
     std::function<void(uint64_t)> on_progress_for_test;
 
-    //! Per finished walk: pages warmed, touched, resident; prunes what prune_s
-    //! allows; logs the top contracts and a total. Stops early (false) on busy.
+    //! Per finished walk: pages warmed and resident (page numbers: a report only), touched
+    //! slot buckets and kept/dropped pages (the key-stable map); logs the top contracts and
+    //! a total. Stops early (false) on busy.
     bool report(double now_s);
+
+    //! Prune every contract whose first warm is prune_s old (idle only); false: a payload stopped it.
+    bool prune_due(double now_s);
+
+    //! Test only: each flush of dropped leaf pages, as page-start addresses, before madvise.
+    std::function<void(const std::vector<uintptr_t>&)> on_drop_for_test;
+    //! Test only: the contract's bucket-range re-warm and its prune state.
+    bool pruned_for_test(const evmc::address& a) const {
+        const auto it = walked_.find(a);
+        return it != walked_.end() && it->second.pruned;
+    }
 
   private:
     void run() noexcept;
@@ -187,10 +208,20 @@ class HotWarm {
         std::vector<uint32_t> pages;  //!< in walk order, held (pruned pages removed)
         double done_s{-1};            //!< last finish (steady s), -1: never finished
         double first_s{-1};           //!< first finish: prune_s counts from here
-        bool pruned{false};           //!< pages now holds only the touched ones
+        bool pruned{false};           //!< pages now holds only the kept ones; re-warms walk touched buckets
+        bool pruning{false};          //!< a prune walk is under way (ppos resumes it)
+        WarmPos ppos{};
+        uint64_t kept{0}, dropped{0};  //!< pages the prune kept / dropped
+        bool ranging{false};          //!< a bucket-range re-warm is under way (rpos, rruns resume it)
+        RangePos rpos{};
+        std::vector<BucketRun> rruns{};
+        uint64_t rows_ranged{0};      //!< rows the bucket-range re-warm has taken so far
+        uintptr_t pend{0};            //!< a stopped prune's current page, kept
         uint64_t rows{0};
         uint64_t rewarms{0};          //!< every 4th re-warm walks again: commits move pages (copy-on-write)
     };
+    uint64_t rewarm_ranges(const HotPick& p, Walked& w);
+    bool prune_one(const evmc::address& addr, Walked& w);
     //! A payload in flight, or (yield) a pool pre-execution round running: the warmer steps aside.
     bool busy() const noexcept {
         return (busy_ != nullptr && busy_->load(std::memory_order_relaxed)) ||
@@ -203,6 +234,7 @@ class HotWarm {
     const int engine_cpu_;
     const std::atomic<bool>* const yield_;
     PageTrack* const track_;
+    SlotTrack* const slots_;
     const PageOpts popts_;
     std::map<evmc::address, Walked> walked_;
     double last_report_s_{0};
