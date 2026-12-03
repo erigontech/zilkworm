@@ -2442,6 +2442,8 @@ std::string EngineApi::handle(std::string_view body) {
                                 (detail ? race_tx_json(out) : std::string{}) +
                                 (detail ? coldmiss_json(out) : std::string{}) +
                                 (detail && out.refault.valid ? refault_json(out) : std::string{}) +
+                                // the hotter-contract warmer's tally, "" with --hot-warm off
+                                pipe_.hotwarm_json() +
                                 // "us" and "majflt" come last, so that nothing before them moves. "us":
                                 // the pipeline's stretches in microseconds (pipeline = their sum + untimed);
                                 // "parts" splits sync, setup, prewarm, exec, prefetch, witness and tail, and
