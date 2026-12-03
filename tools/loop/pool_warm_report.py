@@ -212,11 +212,12 @@ def aggregate(pairs):
             row[0] += 1
             row[1] += cnt
             row[2] += sum(1 for i in idx if p["e"][i][0] == sender)
-        if p["block_gas"] and p["dump_gas"]:
+        if p["block_gas"] is not None and p["dump_gas"] is not None:
             gas_pairs += 1
             sum_dump_gas += p["dump_gas"]
             sum_block_gas += p["block_gas"]
-            gas_ratios.append(p["dump_gas"] / p["block_gas"])
+            if p["block_gas"]:
+                gas_ratios.append(p["dump_gas"] / p["block_gas"])  # empty block: no per-pair ratio
 
     tips_landed.sort()
     tips_not.sort()
@@ -290,13 +291,14 @@ def text_report(agg, meta):
         add(f"  p{int(q * 100):>2}  {lv:>12.0f}  {nv:>12.0f}")
     add("")
     if agg["gas_pairs"]:
-        mean_ratio = sum(agg["gas_ratios"]) / len(agg["gas_ratios"])
+        mean_ratio = sum(agg["gas_ratios"]) / len(agg["gas_ratios"]) if agg["gas_ratios"] else None
         med_ratio = quantile(agg["gas_ratios"], 0.5)
+        ratio = f"{agg['sum_dump_gas'] / agg['sum_block_gas']:.2f}" if agg["sum_block_gas"] else "-"
         add(f"declared gas selected vs next block's gas used "
             f"({agg['gas_pairs']} pairs with a VALID line):")
-        add(f"  sum selected {agg['sum_dump_gas']:>12}  sum block gas {agg['sum_block_gas']:>12}  "
-            f"ratio {agg['sum_dump_gas'] / agg['sum_block_gas']:.2f}")
-        add(f"  per-pair ratio mean {mean_ratio:.2f}  median {med_ratio:.2f}")
+        add(f"  sum selected {agg['sum_dump_gas']:>12}  sum block gas {agg['sum_block_gas']:>12}  ratio {ratio}")
+        add(f"  per-pair ratio mean {mean_ratio if mean_ratio is not None else '-':>5}  "
+            f"median {med_ratio if med_ratio is not None else '-':>5}")
     else:
         add("declared gas vs block gas: no pair had the next block's VALID line in the window")
     add("")
