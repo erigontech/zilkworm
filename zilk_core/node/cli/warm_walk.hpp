@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -50,6 +51,11 @@ struct WarmOpts {
     WarmPos* resume{nullptr};  //!< resume a stopped walk from here; null: start at the first row
     PageTrack* track{nullptr};               //!< --hot-warm: mark each leaf page read as warmed
     std::vector<uint32_t>* pages{nullptr};   //!< and append it here (consecutive duplicates once)
+    //! Called per row while its read txn is open (the key and value point into the map).
+    std::function<void(const MDBX_val&, const MDBX_val&)> on_row;
+    //! Called once per read txn, still open, as the walk leaves it: `at_end` when no row is left
+    //! in the table/key. What the callback learned of these pages is valid only until the txn ends.
+    std::function<void(bool at_end)> on_edge;
 };
 
 //! At each batch edge as (table, rows, bytes, seconds since the walk started),
@@ -150,6 +156,7 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
             while (rc == MDBX_SUCCESS) {
                 ++out.rows;
                 out.bytes += k.iov_len + v.iov_len;
+                if (o.on_row) o.on_row(k, v);
                 if (o.track != nullptr && o.pages != nullptr && o.track->covers(v.iov_base)) {
                     const uint32_t pg = o.track->page_of(v.iov_base);
                     if (o.pages->empty() || o.pages->back() != pg) {
@@ -187,6 +194,7 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
                 }
                 rc = step();
             }
+            if (o.on_edge) o.on_edge(rc == MDBX_NOTFOUND || done);
             mdbx_cursor_close(c);
             if (rc != MDBX_SUCCESS && rc != MDBX_NOTFOUND) return std::unexpected(Error::kDbIo);
             if (rc == MDBX_NOTFOUND) done = true;  // the end of the table
@@ -199,6 +207,96 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
         }
         if (pace_due) std::this_thread::sleep_for(std::chrono::milliseconds(o.pace_ms));
     }
+}
+
+//! Inclusive runs of consecutive slot buckets (a slot's first 2 bytes) and where a
+//! warm_ranges walk stopped: the run it is in and the last dup it counted there.
+struct BucketRun {
+    uint32_t lo{0}, hi{0};
+};
+struct RangePos {
+    size_t run{0};
+    std::vector<uint8_t> val{};  //!< empty: the run's first dup is next
+};
+
+//! Walk only the dups of DUPSORT key `key` whose first 2 bytes fall in `runs`: one
+//! GET_BOTH_RANGE seek per run, then NEXT_DUP to the run's end. Batch edges as warm_table
+//! (read txn closed at each, `on_progress` false stops with `pos` at the last counted
+//! dup). pos.run == runs.size() when every run is done.
+inline Result<WarmStat> warm_ranges(HostDb& db, std::string_view table, const std::vector<uint8_t>& key,
+                                    const std::vector<BucketRun>& runs, RangePos& pos, const WarmOpts& o,
+                                    const WarmProgress& on_progress = {}) {
+    WarmStat out{};
+    volatile uint64_t touched = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto since0 = [&] {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+    MDBX_dbi dbi = 0;
+    const std::string name{table};
+    auto* const kp = const_cast<uint8_t*>(key.data());
+    while (pos.run < runs.size()) {
+        bool stop = false;
+        {
+            auto tr = db.begin_read();
+            if (!tr) return std::unexpected(tr.error());
+            auto txn = std::move(*tr);
+            if (dbi == 0 && mdbx_dbi_open(txn.raw(), name.c_str(), MDBX_DB_ACCEDE, &dbi) != MDBX_SUCCESS) {
+                return std::unexpected(Error::kNotFound);
+            }
+            MDBX_cursor* c = nullptr;
+            if (mdbx_cursor_open(txn.raw(), dbi, &c) != MDBX_SUCCESS) return std::unexpected(Error::kDbIo);
+            uint64_t batch = 0;
+            while (pos.run < runs.size() && batch < o.batch_rows) {
+                const BucketRun r = runs[pos.run];
+                uint8_t probe[64]{};
+                size_t plen = 32;
+                const bool resumed = !pos.val.empty();
+                if (resumed) {
+                    plen = std::min<size_t>(pos.val.size(), sizeof probe);
+                    std::memcpy(probe, pos.val.data(), plen);
+                } else {
+                    probe[0] = static_cast<uint8_t>(r.lo >> 8);
+                    probe[1] = static_cast<uint8_t>(r.lo);
+                }
+                MDBX_val k{kp, key.size()}, v{probe, plen};
+                int rc = mdbx_cursor_get(c, &k, &v, MDBX_GET_BOTH_RANGE);
+                if (rc == MDBX_SUCCESS && resumed && v.iov_len == pos.val.size() &&
+                    std::memcmp(v.iov_base, pos.val.data(), v.iov_len) == 0) {
+                    rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT_DUP);  // the counted one: step past it
+                }
+                bool run_done = true;
+                while (rc == MDBX_SUCCESS) {
+                    const auto* p = static_cast<const uint8_t*>(v.iov_base);
+                    if (v.iov_len < 32 || (uint32_t{p[0]} << 8 | p[1]) > r.hi) break;
+                    ++out.rows;
+                    out.bytes += k.iov_len + v.iov_len;
+                    for (size_t i = 0; i < v.iov_len; i += 64) touched += p[i];
+                    if (o.on_row) o.on_row(k, v);
+                    if (++batch >= o.batch_rows) {
+                        pos.val.assign(p, p + v.iov_len);
+                        run_done = false;
+                        break;
+                    }
+                    rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT_DUP);
+                }
+                if (rc != MDBX_SUCCESS && rc != MDBX_NOTFOUND) {
+                    mdbx_cursor_close(c);
+                    return std::unexpected(Error::kDbIo);
+                }
+                if (!run_done) break;
+                ++pos.run;
+                pos.val.clear();
+            }
+            mdbx_cursor_close(c);
+        }  // txn closed: the callback may sleep, print or write
+        if (on_progress && !on_progress(name.c_str(), out.rows, out.bytes, since0())) stop = true;
+        if (stop) break;
+        if (o.pace_ms != 0 && pos.run < runs.size()) std::this_thread::sleep_for(std::chrono::milliseconds(o.pace_ms));
+    }
+    (void)touched;
+    out.seconds = since0();
+    return out;
 }
 
 //! Dup count of one DUPSORT key in `table` (0 if the key is absent); reads no

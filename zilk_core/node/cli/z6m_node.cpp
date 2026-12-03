@@ -775,7 +775,16 @@ void usage() {
         "  --hot-warm-report-s <s>\n"
         "                         log warmed / touched / resident pages this often\n"
         "                         (default 600)\n"
-        "  --hot-warm-prune-s <s> reserved: only 0 is accepted for now\n"
+        "  --hot-warm-prune-s <s> s seconds after a contract's first warm, drop the leaf\n"
+        "                         pages none of whose rows sit in a slot bucket (the\n"
+        "                         slot's first 2 bytes) execution read or wrote since;\n"
+        "                         re-warms then walk only the touched buckets; the\n"
+        "                         drops are decided in a full walk (no extra read)\n"
+        "                         (default 0 = never prune)\n"
+        "  --hot-warm-prune-mode <cold|pageout>\n"
+        "                         cold = MADV_COLD: the pages stay but go first under\n"
+        "                         memory pressure (default); pageout = MADV_PAGEOUT:\n"
+        "                         dropped from the page cache at once\n"
         "  --sync-commit          commit each block before answering VALID, instead\n"
         "                         of on a background thread (the default); the txpool's\n"
         "                         sweep after each commit then runs before VALID too\n"
@@ -921,6 +930,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint32_t hot_warm_rewarm_s = 1800;
     uint32_t hot_warm_report_s = 600;
     uint32_t hot_warm_prune_s = 0;
+    bool hot_warm_prune_pageout = false;
     bool txpool_on = true;
     bool record_bal = true;
     size_t txpool_max = 50000;
@@ -1123,10 +1133,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--hot-warm-prune-s") {
             if (!num("--hot-warm-prune-s", hot_warm_prune_s, 0, kAnyValue)) return 2;
-            if (hot_warm_prune_s != 0) {  // page numbers move under copy-on-write: a prune could drop reused hot pages
-                std::fprintf(stderr, "--hot-warm-prune-s: not yet (page-keyed pruning is unsafe under copy-on-write); use 0\n");
-                return 2;
-            }
+        }
+        else if (a == "--hot-warm-prune-mode") {
+            const std::string v = next("--hot-warm-prune-mode");
+            if (v == "cold") hot_warm_prune_pageout = false;
+            else if (v == "pageout") hot_warm_prune_pageout = true;
+            else { std::fprintf(stderr, "--hot-warm-prune-mode: cold or pageout\n"); return 2; }
         }
         else if (a == "--ser-trace") {  // diagnostics only (ser_trace.hpp): file I/O on the serial thread, never in test1 configs; not in --help
             const std::string v = next("--ser-trace");
@@ -1771,6 +1783,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.hot_warm_rewarm_s = hot_warm_rewarm_s;
     pc.hot_warm_report_s = hot_warm_report_s;
     pc.hot_warm_prune_s = hot_warm_prune_s;
+    pc.hot_warm_prune_pageout = hot_warm_prune_pageout;
     pc.parallel_account_fold = parallel_account_fold;
     pc.witness_defer = witness_defer;
     pc.root_writes_only = root_writes_only;

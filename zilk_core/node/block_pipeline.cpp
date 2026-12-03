@@ -42,6 +42,7 @@
 #include <zilk_core/node/bundle_assembler.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/hot_contracts.hpp>
+#include <zilk_core/node/slot_track.hpp>
 #include <zilk_core/node/index_trie.hpp>
 #include <zilk_core/node/np_scan.hpp>
 #include <zilk_core/node/early_fold.hpp>
@@ -484,15 +485,25 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         if (page_track_ && !g_page_track.compare_exchange_strong(none, page_track_.get())) page_track_.reset();  // one tracker per process
         sys_println(std::string{"{\"hotwarm\":\"page_track\",\"on\":"} + (page_track_ ? "true" : "false") +
                     ",\"pages\":" + std::to_string(page_track_ ? page_track_->pages() : 0) + "}");
+        if (cfg_.hot_warm_prune_s > 0) {  // the hook costs a lookup per storage read: only a prune needs it
+            slot_track_ = std::make_unique<SlotTrack>();
+            SlotTrack* no_slots = nullptr;
+            if (!g_slot_track.compare_exchange_strong(no_slots, slot_track_.get())) slot_track_.reset();  // one per process
+        }
         hotwarm_ = std::make_unique<HotWarm>(db_, hot_contracts_, &busy_, cfg_.engine_cpu, true, page_track_.get(),
                                              HotWarm::PageOpts{.report_s = cfg_.hot_warm_report_s,
-                                                               .prune_s = cfg_.hot_warm_prune_s},
-                                             &pool_round_);
+                                                               .prune_s = cfg_.hot_warm_prune_s,
+                                                               .prune_pageout = cfg_.hot_warm_prune_pageout},
+                                             &pool_round_, slot_track_.get());
     }
 }
 
 BlockPipeline::~BlockPipeline() {
     hotwarm_.reset();  // joins the warmer before the store it walks goes away
+    if (slot_track_) {
+        SlotTrack* mine = slot_track_.get();
+        g_slot_track.compare_exchange_strong(mine, nullptr);
+    }
     if (page_track_) {  // readers stop counting before the bitmaps go; another pipeline's tracker stays
         PageTrack* mine = page_track_.get();
         g_page_track.compare_exchange_strong(mine, nullptr);
