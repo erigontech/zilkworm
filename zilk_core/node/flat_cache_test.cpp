@@ -830,7 +830,7 @@ TEST_CASE("FlatCache --pool-fill-keep: off drops every pool fill past a commit; 
         CHECK(c.stats().fill(P, Kind::kAccount, FO::kDropped) == 1);
         CHECK(c.stats().fill(P, Kind::kAccount, FO::kKept) == 0);
     }
-    SECTION("bump_epoch, a bind elsewhere and an unwind leave no record") {
+    SECTION("bump_epoch and a bind elsewhere leave no record") {
         FlatCache c{kAmple};
         c.set_keep_pool_fills(true);
         c.bind(1, h32(1));
@@ -852,6 +852,22 @@ TEST_CASE("FlatCache --pool-fill-keep: off drops every pool fill past a commit; 
         d.fill_account(addr(5), row(5));
         CHECK(c.entries() == 0);
     }
+    SECTION("a targeted unwind leaves no record") {
+        FlatCache c{kAmple};
+        c.set_keep_pool_fills(true);
+        c.bind(1, h32(1));
+        c.apply(make_ws(2, h32(2), h32(1)));
+        const auto p = c.reader(P);
+        UndoRecord u{};
+        u.accounts.emplace_back(addr(1), row(1));
+        c.targeted_unwind({u}, 2, h32(2), 1, h32(1));
+        REQUIRE(c.stats().targeted == 1);
+        p.fill_account(addr(3), row(3));
+        AccountRow out;
+        CHECK(c.reader().account(addr(3), out) == Hit::kMiss);
+        CHECK(c.stats().fill(P, Kind::kAccount, FO::kRejected) == 1);
+        CHECK(c.stats().fill(P, Kind::kAccount, FO::kKept) == 0);
+    }
     SECTION("a reader inert at its start never fills") {
         FlatCache c{kAmple};
         c.set_keep_pool_fills(true);
@@ -860,6 +876,61 @@ TEST_CASE("FlatCache --pool-fill-keep: off drops every pool fill past a commit; 
         untagged.fill_account(addr(3), row(3));
         CHECK(c.entries() == 0);
         CHECK(c.stats().fill(P, Kind::kAccount, FO::kDropped) == 1);
+    }
+}
+
+TEST_CASE("FlatCache --pool-fill-keep: the ring holds 8 moves; past it, and in the lag window, fills are refused",
+          "[node][flatcache][pool]") {
+    using FO = FlatCache::FillOut;
+    const auto P = FlatCache::Src::kPool;
+    auto next = [](FlatCache& c, uint64_t n, std::optional<evmc::address> writes = std::nullopt) {
+        auto ws = make_ws(n, h32(n), h32(n - 1));
+        if (writes) ws.accounts.emplace_back(*writes, row(n));
+        c.apply(ws);
+    };
+    AccountRow out;
+    SECTION("8 moves after the reader keep, 9 refuse") {
+        for (uint64_t moves : {8, 9}) {
+            FlatCache c{kAmple};
+            c.set_keep_pool_fills(true);
+            c.bind(1, h32(1));
+            const auto p = c.reader(P);
+            for (uint64_t n = 2; n < 2 + moves; ++n) next(c, n);
+            p.fill_account(addr(3), row(3));
+            CAPTURE(moves);
+            CHECK(c.stats().fill(P, Kind::kAccount, FO::kKept) == (moves == 8 ? 1 : 0));
+            CHECK(c.stats().fill(P, Kind::kAccount, FO::kRejected) == (moves == 8 ? 0 : 1));
+        }
+    }
+    SECTION("the move into the reader's epoch, and the two before it, are checked") {
+        // block 2 writes addr(2) (apply inserts nothing: the key is not held); the reader's epoch is `back` moves after it
+        for (uint64_t back : {0, 1, 2, 3}) {
+            FlatCache c{kAmple};
+            c.set_keep_pool_fills(true);
+            c.bind(1, h32(1));
+            next(c, 2, addr(2));
+            for (uint64_t n = 3; n < 3 + back; ++n) next(c, n);
+            const auto p = c.reader(P);
+            next(c, 3 + back);  // one more move after the reader
+            p.fill_account(addr(2), row(2));
+            p.fill_account(addr(4), row(4));  // written by nobody
+            CAPTURE(back);
+            CHECK(c.reader().account(addr(4), out) == Hit::kPresent);
+            // back 0..2: the database may still be behind that block's tag: refused; 3: kept
+            CHECK((c.reader().account(addr(2), out) == Hit::kPresent) == (back == 3));
+        }
+    }
+    SECTION("a record that left the ring within the lag window refuses everything") {
+        FlatCache c{kAmple};
+        c.set_keep_pool_fills(true);
+        c.bind(1, h32(1));
+        next(c, 2, addr(2));
+        const auto p = c.reader(P);  // at the move that block 2's record describes
+        for (uint64_t n = 3; n <= 10; ++n) next(c, n);  // 8 more records: block 2's is dropped
+        p.fill_account(addr(2), row(2));
+        p.fill_account(addr(4), row(4));
+        CHECK(c.entries() == 0);
+        CHECK(c.stats().fill(P, Kind::kAccount, FO::kRejected) == 2);
     }
 }
 
@@ -1285,6 +1356,7 @@ TEST_CASE("FlatCache keeps no row from before a commit that a reader brought in 
             c.bind(number, head);
         }
         const Model before = db;  // the readers' snapshot
+        const auto probe = c.reader(FlatCache::Src::kPool);
         std::atomic<unsigned> ready{0};
         std::atomic<bool> applied{false};
         std::vector<std::thread> threads;
@@ -1333,6 +1405,7 @@ TEST_CASE("FlatCache keeps no row from before a commit that a reader brought in 
             head = block_hash;
         }
         applied.store(true);
+        if (keep) probe.fill_account(addr(9000 + round), std::nullopt);  // outside the universe, written by no block
         for (auto& th : threads) th.join();
         const Audit a = audit(c, db, u);
         REQUIRE(a.wrong == 0);
@@ -1344,7 +1417,7 @@ TEST_CASE("FlatCache keeps no row from before a commit that a reader brought in 
     const auto kept = st.fill(FlatCache::Src::kPool, Kind::kAccount, FO::kKept) +
                       st.fill(FlatCache::Src::kPool, Kind::kSlot, FO::kKept);
     if (keep) {
-        CHECK(kept > 0);
+        CHECK(st.fill(FlatCache::Src::kPool, Kind::kAccount, FO::kKept) >= 300);  // the probe's, one a round
     } else {
         CHECK(kept == 0);
     }

@@ -563,7 +563,7 @@ older one is not taken (unless `--pool-fill-keep on`: then it is, for a key the 
 | `drop` | fills dropped by the epoch check (epoch moved or 0; with the flag off, every fill past a move) |
 | `kept` | `--pool-fill-keep`: taken although the epoch moved (no commit since wrote the key; code bodies always) |
 | `rej` | `--pool-fill-keep`: refused although the flag is on (key written since, a move with no write record: unwind, bind, batch bump) |
-| `held` | not taken: the key was already held (or the entry exceeds a shard's budget) |
+| `held` | not taken: the key was already held |
 | `hit` | pool-filled entries a block's reader found held, once each (the mdbx reads the pool saved); a commit that rewrites the entry clears the mark |
 
 `land + kept` is what the pool put in; `hit / (land + kept)` how much of it a block used. `drop / (land + drop + kept + rej)` is the
