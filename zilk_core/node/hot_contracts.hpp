@@ -1,0 +1,153 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Dynamic hot-contract scoring from the txfeed and the page-cache warmer that
+// follows it: a contract the pool keeps seeing transactions for, whose storage
+// is large, is picked and its whole storage subtree read into the page cache
+// between payloads. Nothing is hardcoded -- traffic x size, a top-frac cut and
+// a RAM budget. --hot-warm off (the default) builds neither the scorer nor the
+// thread.
+
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <evmc/evmc.hpp>
+
+#include <zilk_core/node/host_db.hpp>
+
+namespace zilkworm::host {
+
+//! One scored contract; every time is seconds on the scorer's own clock.
+struct HotContract {
+    double traffic{0};       //!< decayed accepted-tx count, decayed to last_s
+    double last_s{0};        //!< the clock reading traffic is decayed to
+    uint64_t rows{0};        //!< storage rows (dup_count), 0 = not counted yet
+    double rows_s{-1e18};    //!< when rows was counted (row counts go stale)
+    double warmed_s{-1e18};  //!< last walk that finished, -1e18 = never
+};
+
+//! One contract to walk: its storage rows and the traffic that picked it.
+struct HotPick {
+    evmc::address addr{};
+    uint64_t rows{0};
+    double traffic{0};
+};
+
+//! The scorer: fed one accepted transaction at a time, pick() ranks.
+class HotContracts {
+  public:
+    struct Config {
+        double halflife_s{600};             //!< --hot-warm-halflife-s
+        double top_frac{0.2};               //!< --hot-warm-top-frac: busiest share considered
+        uint64_t budget_bytes{20ull << 30}; //!< --hot-warm-gib
+        uint64_t rewarm_s{1800};            //!< --hot-warm-rewarm-s
+    };
+    //! Seconds since an epoch; injectable so decay and rewarm are testable.
+    using Clock = std::function<double()>;
+
+    //! One storage row in RAM: 84 B x ~1.35 page overhead (the budget's estimate).
+    static constexpr double kRowBytes = 84.0 * 1.35;
+    //! A row count older than this is counted again (a contract's storage grows).
+    static constexpr double kSizeTtlS = 600.0;
+    //! Below this decayed traffic an entry is dropped (~7 half-lives old).
+    static constexpr double kPruneTraffic = 0.01;
+
+    HotContracts(HostDb& db, Config cfg, Clock clock = {});
+
+    //! One accepted transaction whose `to` is a contract -- the pool's only feed.
+    void note_tx(const evmc::address& to);
+
+    //! What to warm now: the top_frac of contracts by decayed traffic, of those
+    //! ranked by rows x traffic, skipping what was warmed within rewarm_s, until
+    //! the budget is spent (contracts warmed within rewarm_s count against it,
+    //! so the resident set stays inside it).
+    std::vector<HotPick> pick();
+
+    //! A walk of `addr` finished: rewarm_s counts from here; `rows` is what it had.
+    void mark_warmed(const evmc::address& addr, uint64_t rows);
+
+    //! Test only: decayed traffic of `addr` at the clock's now (0: never seen).
+    double traffic_of(const evmc::address& addr);
+
+    //! "0x" + 40 lowercase hex digits.
+    static std::string hex(const evmc::address& addr);
+
+  private:
+    void decay_(HotContract& c, double now) const noexcept;
+    uint64_t rows_of_(const evmc::address& addr, double now);
+
+    HostDb& db_;
+    const Config cfg_;
+    const Clock clock_;
+    mutable std::mutex mu_;
+    std::map<evmc::address, HotContract> by_;
+};
+
+//! The warmer: one low-priority thread that walks a picked contract's storage
+//! subtree read-only (cli/warm_walk.hpp, only_key), never while a payload
+//! executes -- it starts only after the first payload has run and stops at the
+//! next one's arrival, at a batch edge.
+class HotWarm {
+  public:
+    struct Stats {
+        uint64_t picked{0};   //!< contracts the last pick returned
+        uint64_t done{0};     //!< walks that finished (and were marked warmed)
+        uint64_t rows{0};     //!< rows read, a walk a payload stopped included
+        std::string warming;  //!< the contract being walked, "-" between walks
+    };
+
+    //! `busy` is the pipeline's executing(); `engine_cpu` the CPU to leave
+    //! (pipeline_util.hpp); `start_thread` false: a test drives warm_one() itself
+    //! and live() says so.
+    HotWarm(HostDb& db, std::shared_ptr<HotContracts> scorer, std::atomic<bool>* busy,
+            int engine_cpu, bool start_thread);
+    ~HotWarm();
+
+    HotWarm(const HotWarm&) = delete;
+    HotWarm& operator=(const HotWarm&) = delete;
+
+    HotContracts& scorer() noexcept { return *scorer_; }
+    //! Whether the background thread was started (the flag's "no thread" when off).
+    bool live() const noexcept { return thread_.joinable(); }
+
+    Stats stats() const;
+    //! The VALID line's "hotwarm" object with its leading comma.
+    std::string json() const;
+
+    //! One pick and one walk on the caller's thread: the loop runs it, a test
+    //! drives it. Returns the rows of a walk that finished and was marked
+    //! warmed; 0 when nothing was picked, a payload held it off, or it failed.
+    uint64_t warm_one();
+
+    //! Test only: at each batch edge with the rows walked so far -- the edge is
+    //! where a walk notices the busy flag, so a test sets it there.
+    std::function<void(uint64_t)> on_progress_for_test;
+
+  private:
+    void run() noexcept;
+    void wait_for(std::chrono::milliseconds ms);
+    void set_warming(std::string s);
+
+    HostDb& db_;
+    std::shared_ptr<HotContracts> scorer_;
+    std::atomic<bool>* busy_;
+    const int engine_cpu_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::atomic<bool> stop_{false};
+    Stats stats_;
+    std::thread thread_;  //!< last: it starts in the constructor
+};
+
+}  // namespace zilkworm::host

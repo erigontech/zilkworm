@@ -47,6 +47,8 @@
 namespace zilkworm::host {
 
 class EarlyFoldPool;
+class HotContracts;
+class HotWarm;
 
 using ::silkworm::Block;
 using ::silkworm::ChainConfig;
@@ -348,6 +350,15 @@ class BlockPipeline {
         //! reads the pool adds between blocks. About what the 7 s / 2 s schedule
         //! already spends (4 rounds of 256).
         size_t pool_prewarm_budget{1024};
+        //! --hot-warm on: score the pool's accepted transactions against each
+        //! contract's storage size (hot_contracts.hpp) and walk the picked
+        //! contracts' storage into the page cache between payloads. Off (the
+        //! default): no scorer, no thread, nothing on the VALID line.
+        bool hot_warm{false};
+        uint64_t hot_warm_bytes{20ull << 30};  //!< --hot-warm-gib, the walk's RAM budget
+        double hot_warm_top_frac{0.2};         //!< --hot-warm-top-frac, busiest share considered
+        uint64_t hot_warm_halflife_s{600};     //!< --hot-warm-halflife-s, traffic decay
+        uint64_t hot_warm_rewarm_s{1800};      //!< --hot-warm-rewarm-s, re-warm after this long
         //! Called on the committing thread once a block has landed, with its
         //! number. The pool's stale sweep hangs off it.
         std::function<void(uint64_t)> after_commit;
@@ -457,6 +468,12 @@ class BlockPipeline {
     AncestorCache& ancestor_cache_for_test() noexcept { return ancestor_cache_; }
     //! Test only: the reaper (null with Config::reap_teardown off), to pause it and to count what it did.
     Reaper* reaper_for_test() noexcept { return reaper_.get(); }
+    //! Test only: the hot warmer (null with Config::hot_warm off), to drive its walk and read its stats.
+    HotWarm* hotwarm_for_test() noexcept { return hotwarm_.get(); }
+
+    //! The VALID line's "hotwarm" object with its leading comma (hot_contracts.hpp);
+    //! empty with --hot-warm off, which builds no scorer and no thread.
+    std::string hotwarm_json() const;
 
     //! The config this pipeline was made with (read-only: EngineApi reads
     //! log_detail to shape the VALID line).
@@ -851,6 +868,10 @@ class BlockPipeline {
     struct {
         std::atomic<uint64_t> rounds{0}, txs{0}, positions{0}, ms{0}, interrupted{0};
     } pool_stats_;
+    //! --hot-warm: the scorer (the pool holds it too, so a pool that outlives
+    //! this is fed by a live scorer) and its warmer, null with the flag off.
+    std::shared_ptr<HotContracts> hot_contracts_;
+    std::unique_ptr<HotWarm> hotwarm_;
     std::atomic<int64_t> last_commit_at_ms_{0};
     std::vector<evmc::bytes32> skip_prewarm_;
     //! Workers for the per-block parallel passes (senders, speculation,

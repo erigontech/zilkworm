@@ -41,6 +41,7 @@
 #include <zilk_core/dev/root_checker.hpp>
 #include <zilk_core/node/bundle_assembler.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
+#include <zilk_core/node/hot_contracts.hpp>
 #include <zilk_core/node/index_trie.hpp>
 #include <zilk_core/node/np_scan.hpp>
 #include <zilk_core/node/early_fold.hpp>
@@ -470,9 +471,20 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
     }
     // Made here: threads made by the engine thread inherit its one-CPU pin.
     if (cfg_.early_storage_fold && cfg_.early_fold_threads > 0) early_pool_ = std::make_unique<EarlyFoldPool>(cfg_.early_fold_threads);
+    if (cfg_.hot_warm) {
+        hot_contracts_ = std::make_shared<HotContracts>(
+            db_, HotContracts::Config{.halflife_s = static_cast<double>(cfg_.hot_warm_halflife_s),
+                                      .top_frac = cfg_.hot_warm_top_frac,
+                                      .budget_bytes = cfg_.hot_warm_bytes,
+                                      .rewarm_s = cfg_.hot_warm_rewarm_s});
+        // The thread walks nothing until a payload has run (HotWarm::run), and
+        // executing_ is what it watches to stop for the next one.
+        hotwarm_ = std::make_unique<HotWarm>(db_, hot_contracts_, &executing_, cfg_.engine_cpu, true);
+    }
 }
 
 BlockPipeline::~BlockPipeline() {
+    hotwarm_.reset();  // joins the warmer before the store it walks goes away
     {
         std::lock_guard lk{sdrv_mu_};
         sdrv_stop_ = true;
@@ -510,6 +522,12 @@ void BlockPipeline::set_txpool(TxPool* pool) {
     if (pool_ != nullptr && !pool_thread_.joinable()) {
         pool_thread_ = std::thread([this] { pool_loop_(); });
     }
+    // --hot-warm's feed: the pool hands every accepted transaction's `to` to the scorer.
+    if (pool_ != nullptr && hot_contracts_) pool_->set_hot(hot_contracts_);
+}
+
+std::string BlockPipeline::hotwarm_json() const {
+    return hotwarm_ ? hotwarm_->json() : std::string{};
 }
 
 std::optional<Bytes> BlockPipeline::witness(uint64_t block) const {
