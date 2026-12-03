@@ -260,6 +260,7 @@ size_t TxPool::add(const std::vector<Submission>& items) {
 
     size_t accepted = 0;
     std::vector<evmc::address> hot_to;  // accepted transactions' to: the scorer's feed
+    std::shared_ptr<HotContracts> hot;  // the scorer, copied under mu_ (set_hot replaces it)
     {
         std::unique_lock lk{mu_};
         merge_rejections(stats_, refused);
@@ -308,10 +309,11 @@ size_t TxPool::add(const std::vector<Submission>& items) {
             ++stats_.accepted;
         }
         evict_locked_();
+        hot = hot_;
     }
     // The scorer's feed, outside mu_: its lock is never nested inside the pool's.
-    if (hot_ != nullptr) {
-        for (const auto& a : hot_to) hot_->note_tx(a);
+    if (hot != nullptr) {
+        for (const auto& a : hot_to) hot->note_tx(a);
     }
     return accepted;
 }
