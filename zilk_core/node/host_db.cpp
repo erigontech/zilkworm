@@ -10,6 +10,7 @@
 #include <zilk_core/node/db_trace.hpp>
 #include <zilk_core/node/node_key.hpp>
 #include <zilk_core/node/page_track.hpp>
+#include <zilk_core/node/slot_track.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -884,7 +885,10 @@ std::optional<evmc::bytes32> HostDb::get_storage(const Txn& t, const evmc::addre
     const int rc = mdbx_cursor_get(c, &k, &d, MDBX_GET_BOTH_RANGE);
     const ByteView dv = rc == MDBX_SUCCESS ? view(d) : ByteView{};
     const bool hit = dv.size() >= 32 && std::memcmp(dv.data(), slot.bytes, 32) == 0;
-    if (hit) page_touch(d.iov_base);  // --hot-warm: a warmed leaf page execution used
+    if (hit) {  // --hot-warm: the warmed row and its leaf page execution used
+        page_touch(d.iov_base);
+        slot_touch(a, slot);
+    }
     if (tr.armed()) tr.record(a.bytes, 20, slot.bytes, 32, (hit ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
               hit ? dv.size() : 0);
     if (hit) out = pad_left32(dv.substr(32));
@@ -1083,6 +1087,7 @@ Result<void> HostDb::del_account(Txn& t, const evmc::address& a) {
 
 Result<void> HostDb::put_storage(Txn& t, const evmc::address& a, const evmc::bytes32& slot,
                                  const evmc::bytes32& value) {
+    slot_touch(a, slot);  // --hot-warm: a written slot is a used one
     // Remove any existing datum for this slot first: DUPSORT items are keyed by
     // their bytes, so an update is a delete plus an insert.
     {

@@ -19,6 +19,7 @@
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/hot_contracts.hpp>
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/slot_track.hpp>
 
 using namespace zilkworm::host;
 
@@ -67,6 +68,34 @@ void fill_rows(HostDb& db, const evmc::address& a, int n) {
         value = slot;
         REQUIRE(db.put_storage(*txn, a, slot, value));
     }
+    REQUIRE(txn->commit().has_value());
+}
+
+//! splitmix64: the keccak-uniform slots of a mapping, deterministic.
+uint64_t mix(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+//! The i-th hashed slot (its first two bytes spread over the 65536 buckets).
+evmc::bytes32 hashed_slot(uint64_t i) {
+    evmc::bytes32 s{};
+    for (int w = 0; w < 4; ++w) {
+        const uint64_t x = mix(i * 4 + static_cast<uint64_t>(w));
+        for (int b = 0; b < 8; ++b) s.bytes[w * 8 + b] = static_cast<uint8_t>(x >> (56 - 8 * b));
+    }
+    return s;
+}
+
+//! `n` rows of one address at hashed slots 0..n-1, value 1.
+void fill_hashed(HostDb& db, const evmc::address& a, int n) {
+    auto txn = db.begin_write();
+    REQUIRE(txn.has_value());
+    evmc::bytes32 one{};
+    one.bytes[31] = 1;
+    for (int i = 0; i < n; ++i) REQUIRE(db.put_storage(*txn, a, hashed_slot(static_cast<uint64_t>(i)), one));
     REQUIRE(txn->commit().has_value());
 }
 
@@ -372,4 +401,77 @@ TEST_CASE("hotwarm re-warms a walked contract from its page list, and walks agai
     CHECK(w.stats().rows == 2 * walked);
     pool_round = true;  // a pool round runs: the warmer steps aside
     CHECK(w.warm_one() == 0);
+}
+
+TEST_CASE("hotwarm slot buckets are set by get_storage hits and writes of a tracked contract only", "[node][hotwarm]") {
+    TempDb tmp{"buckets"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(1), other = addr_at(2);
+    fill_hashed(*db, a, 500);
+    fill_hashed(*db, other, 500);
+
+    SlotTrack st;
+    SlotTrack::Entry* e = st.add(a);
+    REQUIRE(e != nullptr);
+    CHECK(st.add(a) == e);  // idempotent
+    CHECK(SlotTrack::count(*e) == 0);
+
+    CHECK(g_slot_track.load() == nullptr);  // no tracker installed: reads set nothing
+    {
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        REQUIRE(db->get_storage(*rt, a, hashed_slot(3)).has_value());
+    }
+    CHECK(SlotTrack::count(*e) == 0);
+
+    g_slot_track.store(&st);
+    {
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        REQUIRE(db->get_storage(*rt, a, hashed_slot(3)).has_value());
+        REQUIRE(db->get_storage(*rt, a, hashed_slot(9)).has_value());
+        REQUIRE(db->get_storage(*rt, other, hashed_slot(4)).has_value());  // not tracked
+        CHECK_FALSE(db->get_storage(*rt, a, hashed_slot(100000)).has_value());  // a miss sets nothing
+    }
+    const uint32_t b3 = SlotTrack::bucket_of(hashed_slot(3).bytes), b9 = SlotTrack::bucket_of(hashed_slot(9).bytes);
+    CHECK(SlotTrack::test(*e, b3));
+    CHECK(SlotTrack::test(*e, b9));
+    CHECK(SlotTrack::count(*e) == (b3 == b9 ? 1u : 2u));
+    CHECK(st.find(other) == nullptr);
+
+    {  // the writer's read-modify-write path
+        auto wt = db->begin_write();
+        REQUIRE(wt.has_value());
+        evmc::bytes32 v{};
+        v.bytes[31] = 2;
+        REQUIRE(db->put_storage(*wt, a, hashed_slot(77), v));
+        REQUIRE(wt->commit().has_value());
+    }
+    CHECK(SlotTrack::test(*e, SlotTrack::bucket_of(hashed_slot(77).bytes)));
+    g_slot_track.store(nullptr);
+
+    const auto runs = SlotTrack::runs(*e);
+    uint64_t n = 0;
+    for (const auto& r : runs) n += r.second - r.first + 1;
+    CHECK(n == SlotTrack::count(*e));
+}
+
+TEST_CASE("hotwarm slot table finds a thousand contracts and refuses past its cap", "[node][hotwarm]") {
+    SlotTrack st;
+    const auto addr_of = [](uint64_t i) {
+        evmc::address a{};
+        const uint64_t x = mix(i);
+        for (int b = 0; b < 8; ++b) a.bytes[12 + b] = static_cast<uint8_t>(x >> (8 * b));
+        return a;
+    };
+    for (uint64_t i = 0; i < 1000; ++i) REQUIRE(st.add(addr_of(i)) != nullptr);
+    for (uint64_t i = 0; i < 1000; ++i) {
+        auto* e = st.find(addr_of(i));
+        REQUIRE(e != nullptr);
+        CHECK(e->addr == addr_of(i));
+    }
+    CHECK(st.find(addr_of(5000)) == nullptr);
+    for (uint64_t i = 1000; i < SlotTrack::kMaxContracts; ++i) REQUIRE(st.add(addr_of(i)) != nullptr);
+    CHECK(st.add(addr_of(999999)) == nullptr);
+    CHECK(st.find(addr_of(SlotTrack::kMaxContracts - 1)) != nullptr);
 }
