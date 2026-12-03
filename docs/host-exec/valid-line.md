@@ -83,6 +83,7 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 | `pool_hits` / `pool_warmed` | transactions served from the node's txpool (stamp_block) and of them pre-warmed ones; the pool's included transactions leave it once the block is VALID. What the pre-execution cost the block is `poolsplit`, below |
 | `db` | database reads execution issued: `accounts`/`slots`/`codes`, unique keys (DirectState dedups). With the flat cache on, the reads it answered are not database reads: only the misses count, and so does their time -- `us.parts.db_account`/`db_slot`/`db_code` are the waits of these reads and of nothing else, which is what lets `db_account`/`db.accounts` be read as the drive's latency. What the cache answered is `flat_cache.serial`'s counts, and the (short) time those took is in `exec` alone, beside the execution they blocked |
 | `coalesce` | the write-coalescing meter (write_coalescing.hpp): what share of this node's row writes a commit every K blocks would save. Its "block" is the last whose commit has landed, the previous one while the commit runs in the background; absent until one has |
+| `hotwarm` | the hotter-contract page-cache warmer (`--hot-warm`, hot_contracts.hpp): `picked` contracts of the last pick, `warming` the one being walked ("-" between walks), `done` finished walks, `rows` rows read (a payload-stopped walk included), `gib` those rows as resident RAM. Absent with the flag off (the default); the one figure here printed in both `--log-detail` shapes |
 
 ## us (both shapes): the pipeline's stretches
 

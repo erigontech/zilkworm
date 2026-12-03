@@ -2065,6 +2065,8 @@ std::string EngineApi::handle(std::string_view body) {
             const auto t_arrive = std::chrono::steady_clock::now();
             const auto arrival_lag_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
+            // Busy from arrival to this branch's reply: the warmer stops here, not at execute().
+            const BlockPipeline::BusyGuard busy_guard{pipe_};
 
             evmc::bytes32 claimed{};
             FrontPass front;  // --front-overlap: filled by the decode when the pipeline runs it
@@ -2461,6 +2463,8 @@ std::string EngineApi::handle(std::string_view body) {
                                 (detail ? coldmiss_json(out) : std::string{}) +
                                 (detail ? poolsplit_json(out) : std::string{}) +
                                 (detail && out.refault.valid ? refault_json(out) : std::string{}) +
+                                // the hotter-contract warmer's tally, "" with --hot-warm off
+                                pipe_.hotwarm_json() +
                                 // "us" and "majflt" come last, so that nothing before them moves. "us":
                                 // the pipeline's stretches in microseconds (pipeline = their sum + untimed);
                                 // "parts" splits sync, setup, prewarm, exec, prefetch, witness and tail, and

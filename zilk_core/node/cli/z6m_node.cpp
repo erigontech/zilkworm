@@ -56,6 +56,7 @@ extern char** environ;
 
 using namespace zilkworm::host;
 using zilkworm::host::cli::bad_flag;
+using zilkworm::host::cli::dbl_flag;
 using zilkworm::host::cli::uint_flag;
 
 namespace {
@@ -757,6 +758,20 @@ void usage() {
         "                         by member); off, the short line -- verdict, block,\n"
         "                         arrival/exec, gas, witness bytes, txs, the cache\n"
         "                         hit/miss and reuse totals, the us stretches, majflt\n"
+        "  --hot-warm <on|off>\n"
+        "                         pick the contracts the txpool keeps hitting and walk\n"
+        "                         their storage into the page cache between payloads,\n"
+        "                         never during one (off = the default: no scorer and\n"
+        "                         no thread)\n"
+        "  --hot-warm-gib <n>     the walks' RAM budget in GiB (default 20)\n"
+        "  --hot-warm-top-frac <f>\n"
+        "                         the busiest share of scored contracts considered\n"
+        "                         (default 0.2)\n"
+        "  --hot-warm-halflife-s <s>\n"
+        "                         the traffic decay half-life in seconds (default 600)\n"
+        "  --hot-warm-rewarm-s <s>\n"
+        "                         re-walk a contract after this long, seconds\n"
+        "                         (default 1800)\n"
         "  --sync-commit          commit each block before answering VALID, instead\n"
         "                         of on a background thread (the default); the txpool's\n"
         "                         sweep after each commit then runs before VALID too\n"
@@ -895,6 +910,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool no_reaper = false;
     bool serial_meter = true;
     bool log_detail = true;
+    bool hot_warm = false;
+    double hot_warm_gib = 20.0;
+    double hot_warm_top_frac = 0.2;
+    uint32_t hot_warm_halflife_s = 600;
+    uint32_t hot_warm_rewarm_s = 1800;
     bool txpool_on = true;
     bool record_bal = true;
     size_t txpool_max = 50000;
@@ -1073,6 +1093,24 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (v == "on") log_detail = true;
             else if (v == "off") log_detail = false;
             else { std::fprintf(stderr, "--log-detail: on or off\n"); return 2; }
+        }
+        else if (a == "--hot-warm") {
+            const std::string v = next("--hot-warm");
+            if (v == "on") hot_warm = true;
+            else if (v == "off") hot_warm = false;
+            else { std::fprintf(stderr, "--hot-warm: on or off\n"); return 2; }
+        }
+        else if (a == "--hot-warm-gib") {
+            if (!dbl_flag("--hot-warm-gib", next("--hot-warm-gib"), 0.0, 1024.0, hot_warm_gib)) return 2;
+        }
+        else if (a == "--hot-warm-top-frac") {
+            if (!dbl_flag("--hot-warm-top-frac", next("--hot-warm-top-frac"), 0.0, 1.0, hot_warm_top_frac)) return 2;
+        }
+        else if (a == "--hot-warm-halflife-s") {
+            if (!num("--hot-warm-halflife-s", hot_warm_halflife_s, 1, kAnyValue)) return 2;
+        }
+        else if (a == "--hot-warm-rewarm-s") {
+            if (!num("--hot-warm-rewarm-s", hot_warm_rewarm_s, 0, kAnyValue)) return 2;
         }
         else if (a == "--ser-trace") {  // diagnostics only (ser_trace.hpp): file I/O on the serial thread, never in test1 configs; not in --help
             const std::string v = next("--ser-trace");
@@ -1710,6 +1748,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.reap_teardown = !no_reaper;
     pc.serial_meter = serial_meter;
     pc.log_detail = log_detail;
+    pc.hot_warm = hot_warm;
+    pc.hot_warm_bytes = static_cast<uint64_t>(hot_warm_gib * static_cast<double>(1ull << 30));
+    pc.hot_warm_top_frac = hot_warm_top_frac;
+    pc.hot_warm_halflife_s = hot_warm_halflife_s;
+    pc.hot_warm_rewarm_s = hot_warm_rewarm_s;
     pc.parallel_account_fold = parallel_account_fold;
     pc.witness_defer = witness_defer;
     pc.root_writes_only = root_writes_only;
