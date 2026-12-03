@@ -3904,6 +3904,15 @@ TEST_CASE("cgroup reading parses a fixture directory: levels, events, unlimited 
     CHECK(s.ev_max == 5);
     CHECK(s.ev_oom_kill == 2);
 
+    // A v1 memory.stat (cache/mapped_file/total_*) has no v2 key: !ok, not ok-with-zeros.
+    put("memory.stat", "cache 1048576\nrss 4096\nmapped_file 3145728\npgmajfault 9\ntotal_cache 1048576\n");
+    const auto v1 = zilkworm::host::read_cgroup_counters_at(dir.string());
+    CHECK_FALSE(v1.ok);
+    CHECK(v1.pgmajfault == 9);  // the one key v1 shares must not turn ok on
+    put("memory.stat",
+        "anon 1048576\nfile 2097152\nfile_mapped 3145728\nfile_mapped_x 9\npagetables 4194304\n"
+        "workingset_refault_file 7\npgsteal 8\npgmajfault 9\n");
+
     put("memory.max", "max\n");
     CHECK(zilkworm::host::read_cgroup_counters_at(dir.string()).max_b == UINT64_MAX);
     fs::remove(dir / "memory.events");

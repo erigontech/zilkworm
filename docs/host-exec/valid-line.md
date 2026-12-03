@@ -588,7 +588,7 @@ head-following run; do not sum these per block.
 |---|---|
 | `workingset_refault_file` | pages read back that this cgroup had had evicted (the share of the block's reads that were its own cache's doing) |
 | `pgsteal` | pages reclaimed from this cgroup (0 while its `memory.max` is not reached) |
-| `file` | the change in the cgroup's file cache, in pages (signed: a block that writes more than it reads shrinks it) |
+| `file` | the change in the cgroup's file cache, in bytes, as `memory.stat` reports it (signed: a block that writes more than it reads shrinks it; the neighbours here are pages) |
 | `pgmajfault` | the cgroup's major faults over the block (all threads', `majflt.total` included) |
 | `io_some_us` | the `some` stall microseconds of `io.pressure` over the block |
 
