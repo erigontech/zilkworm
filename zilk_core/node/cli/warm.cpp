@@ -9,6 +9,7 @@
 // object per line.
 
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -27,6 +28,9 @@ namespace {
 constexpr double kMaxGib = static_cast<double>(UINT64_MAX >> 30);
 constexpr double kUnbounded = std::numeric_limits<double>::max();
 
+volatile std::sig_atomic_t g_stop = 0;
+void on_signal(int) { g_stop = 1; }
+
 void usage() {
     std::puts(
         "z6m_warm --db <state.mdbx> [--tables accounts,code] [--storage] [--max-gib N]\n"
@@ -41,7 +45,8 @@ void usage() {
         "  --renew-ms <N>         read-transaction lifetime bound (default 2000)\n"
         "\n"
         "Each progress line: {\"table\":...,\"rows\":...,\"bytes\":...,\"seconds\":...}\n"
-        "A numeric flag that is negative, not a number or out of range exits 2.\n");
+        "A numeric flag that is negative, not a number or out of range exits 2.\n"
+        "SIGINT/SIGTERM stops at the next batch edge, prints the summary, exits 130.\n");
 }
 
 std::vector<std::string> split(const std::string& s, char sep) {
@@ -99,6 +104,8 @@ int main(int argc, char** argv) {
         usage();
         return 2;
     }
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
 
     std::vector<std::string> tables = split(tables_arg, ',');
     if (want_storage) {
@@ -129,6 +136,7 @@ int main(int argc, char** argv) {
         // 0 means uncapped: a used-up budget hands the next table 1 byte, not 0
         wo.max_bytes = budget == 0 ? 0 : (used >= budget ? 1 : budget - used);
         const auto progress = [&](const char* t, uint64_t rows, uint64_t bytes, double secs) {
+            if (g_stop != 0) return false;  // stops this table; main then prints the summary
             const auto now = std::chrono::steady_clock::now();
             if (std::chrono::duration<double>(now - last_progress).count() < progress_every_s) {
                 return true;
@@ -158,11 +166,12 @@ int main(int argc, char** argv) {
             capped = true;
             break;  // --max-gib: no budget left for another table
         }
+        if (g_stop != 0) break;  // signal: no next table
     }
 
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("{\"tables\":%zu,\"rows\":%llu,\"bytes\":%llu,\"seconds\":%.3f,\"capped\":%s}\n",
                 tables.size(), static_cast<unsigned long long>(total_rows),
                 static_cast<unsigned long long>(used), secs, capped ? "true" : "false");
-    return 0;
+    return g_stop != 0 ? 130 : 0;  // summary is out before the shell sees 130
 }
