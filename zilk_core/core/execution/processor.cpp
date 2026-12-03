@@ -408,7 +408,7 @@ void ExecutionProcessor::trace_wrote(const evmone::state::StateDiff& diff) noexc
     const size_t j = access_index_ - 1;
     for (const auto& m : diff.modified_accounts) {
         const ActiveState& st = direct_;  // resident records only: never loads or records
-        const Account* pa = st.find_pre_account_unchecked(m.addr);
+        const auto* pa = st.find_pre_account_unchecked(m.addr);
         if (pa == nullptr) pa = st.find_created_account(m.addr);
         bool changed = pa == nullptr || pa->deleted || m.code.has_value();
         if (!changed) {
