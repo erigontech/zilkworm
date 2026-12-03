@@ -2765,11 +2765,13 @@ void check_serial_meter(const BlockPipeline::Outcome& o, bool metered, size_t tx
     CHECK(s.code_first <= uint64_t{o.db_codes} + o.flat_main_code_hits);
     const uint64_t waited = uint64_t{s.validate_db} + s.acc_db + s.slot_db + s.code_db + s.reexec_db + s.nocap_db;
     // The laps' backend time is every read that reached the backend, hits included, so it
-    // fits the block's whole backend window: the database's waits (us.db_*) plus the
-    // cache's answers (flat_main_*_hit_us), which are no longer inside us.db_*.
+    // fits the block's whole backend window: the database's waits (us.db_*, the mdbx calls
+    // alone -- the read meter's own cost leaves them) plus the cache's answers
+    // (flat_main_*_hit_us). The meter's cost rides in the laps' deltas (each metered read
+    // samples RUSAGE_THREAD) and is not a read's wait: 10 us a read bounds it here.
     const uint64_t window = uint64_t{o.us.db_account} + o.us.db_slot + o.us.db_code + o.flat_main_acc_hit_us +
                             o.flat_main_slot_hit_us + o.flat_main_code_hit_us;
-    CHECK(waited <= window + 6);  // each figure on the right is cut to whole microseconds
+    CHECK(waited <= window + 6 + 10 * (db_reads + cache_reads));  // each figure on the right is cut to whole microseconds
 }
 
 //! A pipeline as the node runs it: speculative workers with reuse (and deltas), the witness,
@@ -4038,22 +4040,47 @@ TEST_CASE("The db waits carry no meter: a slow meter does not inflate the meter'
     }
     CAPTURE(rs.account_ns, ms1.ns - ms0.ns, own.acc, ms1.n - ms0.n);
     CHECK(ms1.n - ms0.n == u.accounts.size());
-    CHECK((ms1.ns - ms0.ns) * 10 < 2'000'000);  // the brackets are the reads, not the spins
-    CHECK(rs.account_ns < 2'000'000);           // the miss window is the mdbx call alone: no spin in it
+    CHECK(rs.account_ns > 4'000'000);            // the meter's seat -- the spin -- is inside the miss window
+    CHECK((ms1.ns - ms0.ns) * 10 < 2'000'000);   // the brackets are the reads, not the spins
+    CHECK(rs.account_ns > own.acc ? rs.account_ns - own.acc < 2'000'000 : own.acc - rs.account_ns < 2'000'000);
     CHECK(own.acc > 4'000'000);  // eight samples, each sat in a two-millisecond spin: the meter measured them
 }
 
-TEST_CASE("the database waits time the misses alone: hits' probes cost the hit half",
+TEST_CASE("the database waits time the misses alone: the probe is the hit half's, the meter's seat is own's",
           "[node][meter]") {
     // us.parts.db_* pairs with the db_* counts (the misses), so us/count is the drive's
-    // latency: the miss half is the mdbx call alone, the hit half the whole window. A slow
-    // meter in the miss's seat, and the probes of the hits, must not land in the miss half.
+    // latency: the miss half opens past the cache's probe and closes after the read meter,
+    // whose own cost (miss_own_ns) leaves it at the db_* subtraction. The same misses run
+    // twice -- once unmetered, once with a two-millisecond spin in the meter's seat -- and
+    // the two reported figures must be the same reads.
     TempDb tmp{"waits-mixed"};
     Universe u;
     auto db = backend_db(tmp, u);
     FlatCache c{kAmple};
     c.bind(1, h32(1));
-    DbHostBackend::ReadStats mixed{};
+    DbHostBackend::ReadStats off{}, on{};
+    DbHostBackend::MissOwn own{};
+    const auto miss_half = [&](DbHostBackend& be) {
+        for (size_t i = u.accounts.size() / 2; i < u.accounts.size(); ++i) {
+            ::zilkworm::Account acc{};
+            be.get_account(u.accounts[i], acc);
+            for (const auto& s : u.slots) {
+                evmc::bytes32 v;
+                be.get_storage(u.accounts[i], s, v);
+            }
+        }
+    };
+    {
+        const auto reader = c.reader();
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend be{*db, *rt};
+        be.set_flat_cache(reader);
+        miss_half(be);  // the misses, unmetered: the window is the reads (and fills the cache)
+        off = be.read_stats();
+    }
+    c.invalidate();
+    c.bind(1, h32(1));
     {
         const auto reader = c.reader();
         auto rt = db->begin_read();
@@ -4061,43 +4088,31 @@ TEST_CASE("the database waits time the misses alone: hits' probes cost the hit h
         DbHostBackend be{*db, *rt};
         be.set_flat_cache(reader);
         be.set_detail(true);
-        const size_t half = u.accounts.size() / 2;
-        for (size_t i = 0; i < half; ++i) {  // half the rows warm: their reads are hits below
-            ::zilkworm::Account acc{};
-            be.get_account(u.accounts[i], acc);
-            for (const auto& s : u.slots) {
-                evmc::bytes32 v;
-                be.get_storage(u.accounts[i], s, v);
-            }
-        }
         SlowMeterForTest slow{&slow_meter_spin_2ms};
-        for (size_t i = half; i < u.accounts.size(); ++i) {  // a miss each, the fake meter spinning in its seat
-            ::zilkworm::Account acc{};
-            be.get_account(u.accounts[i], acc);
-            for (const auto& s : u.slots) {
-                evmc::bytes32 v;
-                be.get_storage(u.accounts[i], s, v);
-            }
-        }
+        miss_half(be);  // the same misses, the fake meter spinning in each read's seat
         for (const auto& a : u.accounts) {  // the hits: the cache answers, the probe is the whole work
             ::zilkworm::Account acc{};
             be.get_account(a, acc);
         }
-        mixed = be.read_stats();
+        on = be.read_stats();
+        own = be.miss_own_ns();
     }
-    const size_t misses = u.accounts.size() / 2, hits = u.accounts.size() - misses;
-    CAPTURE(mixed.account_ns, mixed.account_hit_ns, mixed.slot_ns, mixed.slot_hit_ns);
-    CHECK(mixed.accounts == misses);
-    CHECK(mixed.account_hits == hits);
-    // The miss half is the mdbx calls alone: each sat beside a two-millisecond spin, and
-    // none of it is here (a read of this fixture is microseconds).
-    CHECK(mixed.account_ns > 0);
-    CHECK(mixed.account_ns < 2'000'000);
-    CHECK(mixed.slot_ns > 0);
-    CHECK(mixed.slot_ns < 2'000'000);
-    // The hit half carries the probes: no spin ran on a hit, so it stays read-sized too.
-    CHECK(mixed.account_hit_ns > 0);
-    CHECK(mixed.account_hit_ns < 2'000'000);
+    CAPTURE(off.account_ns, on.account_ns, own.acc, on.account_hit_ns);
+    CHECK(off.accounts == on.accounts);
+    CHECK(off.slots == on.slots);
+    // The spin ran inside the on-window, own measured it, and what remains is the reads --
+    // the same ones the unmetered run reported (a read of this fixture is microseconds).
+    CHECK(on.account_ns > 2'000'000);
+    CHECK(own.acc > 2'000'000);
+    const uint64_t on_rep = on.account_ns >= own.acc ? on.account_ns - own.acc : 0;
+    const uint64_t on_slot_rep = on.slot_ns >= own.slot ? on.slot_ns - own.slot : 0;
+    CHECK(on_rep <= off.account_ns + 5'000);
+    CHECK(on_rep >= off.account_ns / 2);
+    CHECK(on_slot_rep <= off.slot_ns + 5'000);
+    CHECK(on_slot_rep >= off.slot_ns / 2);
+    // The hit half carries the probes: no spin ran on a hit, so it stays read-sized.
+    CHECK(on.account_hit_ns > 0);
+    CHECK(on.account_hit_ns < 2'000'000);
 }
 
 TEST_CASE("The awaited capture's db wait stays read-sized under a slow meter",

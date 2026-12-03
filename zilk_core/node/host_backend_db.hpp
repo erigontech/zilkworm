@@ -142,10 +142,10 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
                 // --log-detail (§1.7.3): the cold read, timed and fault-counted; the cache's
                 // fill after it is not the drive's wait.
                 MissMeter m{miss_meter_(miss_acc_), &mf_last_};
-                const auto tm0 = std::chrono::steady_clock::now();  // the miss's ns is the mdbx call alone
+                const auto tm0 = std::chrono::steady_clock::now();  // the window opens past the cache's probe
                 row = db_.get_account(txn_, addr);
-                miss_ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - tm0).count());
                 m.end();
+                miss_ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - tm0).count());
                 if (cold_log_ != nullptr) log_cold_(0, addr, {}, t0);
                 flat_.fill_account(addr, row);
                 ++reads_.accounts;
@@ -155,8 +155,8 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         }
         if (verify_trie_) verify_against_trie_(addr, row);
         // The halves pair with the counts: account_hit_ns is the whole window (the cache's probe is the
-        // hits' work, the trie cross-check included), account_ns the mdbx call alone, so that it pairs
-        // with the accounts count and us/count is the drive's latency.
+        // hits' work, the trie cross-check included), account_ns the miss case's -- the mdbx call, the
+        // meter's own cost inside it (miss_own_ns() leaves it at the db_* subtraction).
         const auto ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
         if (from_db) reads_.account_ns += miss_ns; else reads_.account_hit_ns += ns;
         if (!row) return false;
@@ -201,10 +201,10 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
                 break;
             case FlatCache::Hit::kMiss: {
                 MissMeter m{miss_meter_(miss_slot_), &mf_last_};
-                const auto tm0 = std::chrono::steady_clock::now();  // the miss's ns is the mdbx call alone
+                const auto tm0 = std::chrono::steady_clock::now();  // the window opens past the cache's probe
                 v = db_.get_storage(txn_, addr, key);  // touches the slot itself
-                miss_ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - tm0).count());
                 m.end();
+                miss_ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - tm0).count());
                 if (cold_log_ != nullptr) log_cold_(1, addr, key, t0);
                 flat_.fill_storage(addr, key, v);
                 ++reads_.slots;
@@ -241,10 +241,10 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         }
         if (out.empty()) {
             MissMeter m{miss_meter_(miss_code_), &mf_last_};
-            const auto tm0 = std::chrono::steady_clock::now();  // the miss's ns is the mdbx call alone
+            const auto tm0 = std::chrono::steady_clock::now();  // the window opens past the cache's probe
             const auto c = db_.get_code(txn_, code_hash);
-            miss_ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - tm0).count());
             m.end();
+            miss_ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - tm0).count());
             if (cold_log_ != nullptr) log_cold_(2, {}, code_hash, t0);
             ++reads_.codes;
             from_db = true;
