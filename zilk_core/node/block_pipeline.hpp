@@ -355,6 +355,13 @@ class BlockPipeline {
         //! reads the pool adds between blocks. About what the 7 s / 2 s schedule
         //! already spends (4 rounds of 256).
         size_t pool_prewarm_budget{1024};
+        //! --pool-warm-rank first: rank a sender by its first cold transaction's effective tip, not the best in its chain.
+        bool pool_warm_rank_first{false};
+        //! --pool-warm-sender-cap n: pre-execute at most n transactions of one sender per head (0 = its whole chain).
+        uint32_t pool_warm_sender_cap{0};
+        //! --pool-warm-gas-mult x: stop a head's pre-execution once the transactions it selected declare x times the
+        //! head's gas limit (0 = no cap; also off until the first block has given the gas limit).
+        double pool_warm_gas_mult{0};
         //! --mem-pressure-adapt on: read the cgroup after every reply (not only with --log-detail) and, while it
         //! is under pressure (mem_pressure.hpp), shrink the hot warmer and hold the pool budget at its base.
         bool mem_pressure_adapt{false};
@@ -776,6 +783,7 @@ class BlockPipeline {
     //! The head block's base fee (low 64 bits, ample for mainnet), for the
     //! pool's estimate of what the next block can include.
     std::atomic<uint64_t> head_base_fee_lo_{0};
+    std::atomic<uint64_t> head_gas_limit_{0};
     //! Written by the engine thread and by unwind / apply_diff (refresh_head),
     //! one at a time under the engine's mutex; read by those, by the pool
     //! thread and by the status thread. head_mu_ makes a copy whole.

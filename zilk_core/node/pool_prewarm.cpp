@@ -42,6 +42,8 @@ void BlockPipeline::pool_loop_() {
     bool budget_set = false;
     uint64_t budget_head = 0;
     size_t budget_left = 0;
+    uint64_t gas_left = 0;  // --pool-warm-gas-mult: this head's declared-gas allowance left; 0 with the cap off
+    bool gas_capped = false;
     bool again = false;  // the last round filled its batch: run the next one without waiting
     pool_dump::Sel head_sel, dumped;  // --pool-warm-dump: this head's selection so far, the last dumped one
     uint64_t dump_head = 0, last_dump_head = 0;
@@ -77,6 +79,8 @@ void BlockPipeline::pool_loop_() {
             budget_set = true;
             budget_head = head.number;
             budget_left = cfg_.pool_prewarm_budget;  // entries per head: bounds the reads it adds
+            gas_capped = cfg_.pool_warm_gas_mult > 0 && head_gas_limit_.load() != 0;
+            gas_left = gas_capped ? static_cast<uint64_t>(cfg_.pool_warm_gas_mult * static_cast<double>(head_gas_limit_.load())) : 0;
         }
         if (budget_left == 0) continue;
         // Small rounds: one must end before the next payload arrives, or its
@@ -88,7 +92,10 @@ void BlockPipeline::pool_loop_() {
         // rows), mdbx's alone otherwise. Captured once here and handed to the
         // round's workers below, so one round reads one state.
         const bool round_overlay = batch_active();
-        auto entries = pool_->to_warm(head.number, round_cap, intx::uint256{head_base_fee_lo_.load()});
+        const TxPool::WarmPolicy pol{.rank_first_tip = cfg_.pool_warm_rank_first,
+                                     .sender_cap = cfg_.pool_warm_sender_cap,
+                                     .gas_cap = gas_capped ? gas_left : 0};
+        auto entries = pool_->to_warm(head.number, round_cap, intx::uint256{head_base_fee_lo_.load()}, pol);
         if (entries.empty()) continue;
         const auto t0 = clock::now();
         pool_round_.store(true, std::memory_order_relaxed);
@@ -244,6 +251,12 @@ void BlockPipeline::pool_loop_() {
             }
             pool_->mark_warmed(entries, head.number);
             budget_left -= std::min(budget_left, entries.size());
+            if (gas_capped) {
+                uint64_t g = 0;
+                for (const auto& e : entries) g += e->tx.gas_limit;
+                gas_left -= std::min(gas_left, g);
+                if (gas_left < 21000) budget_left = 0;  // not even a transfer fits: the head is done
+            }
             if (cfg_.pool_warm_dump > 0) {
                 head_sel.insert(head_sel.end(), entries.begin(), entries.end());
                 if (budget_left == 0 && !landed_due &&

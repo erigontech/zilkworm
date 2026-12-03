@@ -207,8 +207,14 @@ class TxPool {
     //! first transaction cannot pay it are skipped; the rest go by effective
     //! tip (what a builder orders by), fresh ones (accepted within the last
     //! kFreshBlocks) first.
-    std::vector<std::shared_ptr<const Entry>> to_warm(uint64_t head, size_t max,
-                                                       const intx::uint256& base_fee = 0) const;
+    //! The default policy is the behaviour above, with a sender ranked by the best tip in its cold chain.
+    struct WarmPolicy {
+        bool rank_first_tip{false};  //!< rank a sender by its first cold transaction's tip instead
+        size_t sender_cap{0};        //!< warm at most this many of a sender's transactions (from its first pending nonce); 0 = all
+        uint64_t gas_cap{0};         //!< leave out a chain once the result's declared gas would pass this; 0 = no cap
+    };
+    std::vector<std::shared_ptr<const Entry>> to_warm(uint64_t head, size_t max, const intx::uint256& base_fee = 0,
+                                                       const WarmPolicy& pol = {}) const;
     static constexpr uint64_t kFreshBlocks = 25;
     void mark_warmed(const std::vector<std::shared_ptr<const Entry>>& entries, uint64_t head);
     //! Whether the pool still holds `hash` (--pool-warm-dump: a dumped entry that is gone was taken or expired).

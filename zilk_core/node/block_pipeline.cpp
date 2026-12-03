@@ -2636,6 +2636,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                         ",\"clears\":" + std::to_string(out.flat_clears) + "}}");
         }
         head_base_fee_lo_.store(static_cast<uint64_t>(block.header.base_fee_per_gas.value_or(0)));
+        head_gas_limit_.store(block.header.gas_limit);
         set_head_(number, block.header.hash(), res.computed_root);
         // The write-through at VALID: the block's written rows and nodes go
         // into the caches now, while the answer is already decided and the

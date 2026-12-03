@@ -1657,3 +1657,37 @@ TEST_CASE("pool_warm_dump: the selection as one JSON line with tips against the 
     CHECK(l["gone"] == 2);
     CHECK(l["idx"] == nlohmann::json::array({0, 1}));
 }
+
+TEST_CASE("to_warm policy: rank by the first cold tip, cap per sender, cap declared gas; the default is unchanged", "[node][txpool][warm][policy]") {
+    Env env;
+    const Key x{1}, y{2}, z{3};
+    for (const auto* k : {&x, &y, &z}) env.fund(k->addr);
+    TxPool pool{*env.db, TxPool::Config{.chain_id = 1}};
+    // x: first tip 1, second 50 (the chain's best); y: one at 10; z: one at 5
+    REQUIRE(pool.add({sub(x, Spec{.nonce = 0, .max_fee = 100, .prio = 1}, 99), sub(x, Spec{.nonce = 1, .max_fee = 100, .prio = 50}, 99),
+                      sub(y, Spec{.max_fee = 100, .prio = 10}, 99), sub(z, Spec{.max_fee = 100, .prio = 5}, 99)}) == 4);
+    CHECK(picked(pool.to_warm(100, 10, 0)) == Picks{{x.addr, 0}, {x.addr, 1}, {y.addr, 0}, {z.addr, 0}});  // chain max: x first
+    TxPool::WarmPolicy first;
+    first.rank_first_tip = true;
+    CHECK(picked(pool.to_warm(100, 10, 0, first)) == Picks{{y.addr, 0}, {z.addr, 0}, {x.addr, 0}, {x.addr, 1}});
+
+    TxPool::WarmPolicy cap;
+    cap.sender_cap = 1;
+    auto got = pool.to_warm(100, 10, 0, cap);
+    CHECK(picked(got) == Picks{{x.addr, 0}, {y.addr, 0}, {z.addr, 0}});  // x's second is beyond the cap
+    pool.mark_warmed(got, 100);
+    CHECK(pool.to_warm(100, 10, 0, cap).empty());                          // and it does not come back as cold
+    CHECK(picked(pool.to_warm(100, 10, 0)) == Picks{{x.addr, 0}, {x.addr, 1}});  // the default still wants it
+
+    TxPool::WarmPolicy gas;
+    gas.gas_cap = 21000 * 3;  // room for three transactions
+    TxPool fresh{*env.db, TxPool::Config{.chain_id = 1}};
+    REQUIRE(fresh.add({sub(x, Spec{.nonce = 0, .max_fee = 100, .prio = 1}, 99), sub(x, Spec{.nonce = 1, .max_fee = 100, .prio = 50}, 99),
+                       sub(y, Spec{.max_fee = 100, .prio = 10}, 99), sub(z, Spec{.max_fee = 100, .prio = 5}, 99)}) == 4);
+    // x's chain (2 txs, 42000) then y (21000) fill it; z does not fit
+    CHECK(picked(fresh.to_warm(100, 10, 0, gas)) == Picks{{x.addr, 0}, {x.addr, 1}, {y.addr, 0}});
+    gas.gas_cap = 21000 * 2;  // x's chain fits, y no longer does
+    CHECK(picked(fresh.to_warm(100, 10, 0, gas)) == Picks{{x.addr, 0}, {x.addr, 1}});
+    gas.gas_cap = 21000;  // x's chain does not fit; a smaller one may
+    CHECK(picked(fresh.to_warm(100, 10, 0, gas)) == Picks{{y.addr, 0}});
+}

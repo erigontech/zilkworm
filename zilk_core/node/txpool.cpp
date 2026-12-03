@@ -514,7 +514,8 @@ void TxPool::sweep() {
 }
 
 std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head, size_t max,
-                                                                   const intx::uint256& base_fee) const {
+                                                                   const intx::uint256& base_fee,
+                                                                   const WarmPolicy& pol) const {
     const dbtrace::RoleScope role{dbtrace::kRoleTxPool};
     // Senders in the order a builder would take them: by the effective tip of
     // their first pending transaction, the fresh ones (accepted within the
@@ -545,19 +546,27 @@ std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head,
             // warmed as a whole (below). Freshness and tip are those of the cold
             // transactions, so a new transaction from a long-lived sender is not
             // ranked by that sender's oldest one.
-            bool cold = false, fresh = false;
+            bool cold = false, fresh = false, tip_set = false;
             intx::uint256 tip{0};
+            size_t seen = 0;
             for (const auto& [nonce, hash] : nonces) {
+                if (pol.sender_cap != 0 && seen++ >= pol.sender_cap) break;
                 const auto& e = by_hash_.at(hash);
                 if (e->warmed_at == head) continue;
                 cold = true;
                 if (e->added_at + kFreshBlocks >= head) fresh = true;
                 if (e->tx.max_fee_per_gas < base_fee) {
                     ++warm_skip_fee_;  // cannot pay: not ranked (warmed with its chain all the same)
+                    tip_set = true;    // rank_first_tip: the first cold one cannot pay, so the sender ranks at 0
                     continue;
                 }
                 const intx::uint256 t = std::min(e->tx.max_priority_fee_per_gas, e->tx.max_fee_per_gas - base_fee);
-                if (t > tip) tip = t;
+                if (pol.rank_first_tip) {
+                    if (!tip_set) tip = t;
+                    tip_set = true;
+                } else if (t > tip) {
+                    tip = t;
+                }
             }
             if (!cold) continue;
             order.push_back({fresh, tip, first->added_at, sender});
@@ -570,6 +579,7 @@ std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head,
         return a.added > b.added;
     });
     std::vector<std::shared_ptr<const Entry>> out;
+    uint64_t gas = 0;  // declared gas of the result so far (pol.gas_cap)
     std::lock_guard lk{mu_};
     for (const auto& k : order) {
         // Read as they are now: a sender a block has emptied since is gone.
@@ -579,10 +589,21 @@ std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head,
         // nonce order: a later nonce does not execute without the earlier ones.
         std::vector<std::shared_ptr<const Entry>> chain;
         chain.reserve(sit->second.size());
-        for (const auto& [nonce, hash] : sit->second) chain.push_back(by_hash_.at(hash));
+        for (const auto& [nonce, hash] : sit->second) {
+            if (pol.sender_cap != 0 && chain.size() >= pol.sender_cap) break;
+            chain.push_back(by_hash_.at(hash));
+        }
         size_t last = 0;
         for (size_t i = 0; i < chain.size(); ++i) {
             if (chain[i]->warmed_at != head) last = i;
+        }
+        uint64_t chain_gas = 0;
+        if (pol.gas_cap != 0) {
+            for (size_t i = 0; i <= last; ++i) chain_gas += chain[i]->tx.gas_limit;
+            if (gas + chain_gas > pol.gas_cap) {  // the head's gas allowance: a smaller chain may still fit
+                ++warm_skip_fit_;
+                continue;
+            }
         }
         if (last + 1 > max) {                        // would never fit in a round this size
             ++warm_skip_fit_;                        // (Stats::warm_skip_fit)
@@ -593,6 +614,7 @@ std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head,
             return out;
         }
         for (size_t i = 0; i <= last; ++i) out.push_back(chain[i]);
+        gas += chain_gas;
         if (out.size() >= max) return out;
     }
     return out;
