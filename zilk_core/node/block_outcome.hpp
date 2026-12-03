@@ -285,9 +285,19 @@ struct Outcome {
     //! Glossary: docs/host-exec/valid-line.md.
     struct PoolSplit {
         bool valid{false};
-        uint32_t pool_n{0}, pool_ran{0}, pool_mf{0}, pool_cold_us{0};
-        uint32_t np_n{0}, np_ran{0}, np_mf{0}, np_cold_us{0};
+        uint32_t pool_n{0}, pool_ran{0}, pool_mf{0}, pool_cold_us{0}, pool_db_n{0};
+        uint32_t np_n{0}, np_ran{0}, np_mf{0}, np_cold_us{0}, np_db_n{0};
     } poolsplit;
+    //! --log-detail: what the pool rounds' flat-cache fills came to since the previous VALID line, by table
+    //! (account, slot, code): landed, dropped by the epoch check, kept past an epoch move (--pool-fill-keep), refused
+    //! past one, already held; and `hit`, the pool-filled entries a block read for the first time (reads saved).
+    //! Docs: docs/host-exec/valid-line.md.
+    struct PoolFill {
+        bool valid{false};
+        struct Kind {
+            uint64_t land{0}, drop{0}, kept{0}, rej{0}, held{0}, hit{0};
+        } k[3];
+    } poolfill;
     //! --log-detail (redesign-r2-io.md §1.7.4): the container's own cgroup counters,
     //! read after the reply, as deltas against the previous block's reading: the
     //! working-set refaults, the pages reclaimed from this cgroup, the change in its

@@ -329,6 +329,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
       flat_cache_{cfg_.flat_cache_bytes, cfg_.cache_policy,
                   cfg_.cache_owner_cap_pct * (cfg_.flat_cache_bytes * FlatCache::kSlotPercent / 100) /
                       100} {
+    flat_cache_.set_keep_pool_fills(cfg_.pool_fill_keep);
     // Batch mode reads its ancestors out of the window (the headers of blocks
     // the database does not hold exist only there); with the cache off, the
     // first block of the batch would rebuild the set from the database and
@@ -1642,6 +1643,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 if (ran < UINT32_MAX) ++ran;
                 mf = static_cast<uint32_t>(std::min<uint64_t>(uint64_t{mf} + m.majflt, UINT32_MAX));
                 cold = static_cast<uint32_t>(std::min<uint64_t>(uint64_t{cold} + m.db_us, UINT32_MAX));
+                uint32_t& dbn = warm ? ps.pool_db_n : ps.np_db_n;
+                dbn = static_cast<uint32_t>(std::min<uint64_t>(uint64_t{dbn} + m.db_n, UINT32_MAX));
             }
         };
         // The block access list's row (Config::record_bal): built from the bal recorder's events and the witness
@@ -2573,6 +2576,25 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.flat_clears = fs.clears;
             out.flat_targeted = fs.targeted;
             out.flat_wt = fs.write_throughs;
+            if (cfg_.log_detail) {
+                // Pool rounds run between blocks: the interval since the previous line is theirs and the next block's.
+                using FC = FlatCache;
+                out.poolfill.valid = true;
+                for (size_t k = 0; k < 3; ++k) {
+                    auto d = [&](FC::FillOut o) {
+                        const auto kind = static_cast<FC::Kind>(k);
+                        return fs.fill(FC::Src::kPool, kind, o) - poolfill_prev_.fill(FC::Src::kPool, kind, o);
+                    };
+                    auto& p = out.poolfill.k[k];
+                    p.land = d(FC::FillOut::kLanded);
+                    p.drop = d(FC::FillOut::kDropped);
+                    p.kept = d(FC::FillOut::kKept);
+                    p.rej = d(FC::FillOut::kRejected);
+                    p.held = d(FC::FillOut::kHeld);
+                    p.hit = fs.pool_hits[k] - poolfill_prev_.pool_hits[k];
+                }
+                poolfill_prev_ = fs;
+            }
             sys_println(std::string{"{\"flat_cache\":{\"block\":"} + std::to_string(number) +
                         ",\"acc\":{\"hit\":" + std::to_string(out.flat_acc_hits) +
                         ",\"miss\":" + std::to_string(out.flat_acc_misses) +

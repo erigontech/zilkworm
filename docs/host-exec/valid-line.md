@@ -531,6 +531,7 @@ speculative workers it sums, per class, what their runs cost:
 | `pool_ran` / `np_ran` | of them, the ones a speculative worker ran (the run meter was written: `wall_ns != 0`). The rest of the class is in `n` and not here: the engine thread ran it (the `--spec-race-serial` race, whose faults are `majflt.serial`'s), `spec_lim` did not admit it, or it sat behind a dropped chain |
 | `pool_mf` / `np_mf` | sum over the class's `*_ran` runs of their own major faults (RUSAGE_THREAD of the worker that ran them) |
 | `pool_cold_us` / `np_cold_us` | sum over the same runs of what the reads they made that reached mdbx waited, in microseconds -- the same reads coldmiss counts, the per-class share of them |
+| `pool_db_n` / `np_db_n` | sum over the same runs of the reads that reached mdbx (flat-cache misses): what is left of the pool's pre-execution once its fills are in |
 
 `*_mf` and `*_cold_us` are sums over `*_ran`: 0 beside `*_ran` 0 is a sum
 over no runs, never "not measured". A worker the serial race cancelled
@@ -549,6 +550,24 @@ Amsterdam, or no speculation -- where the per-transaction run figures
 would have nowhere to come from, so the object is not published with
 zeros in their place. A fallback re-run carries the first run's split,
 like the other first-run figures.
+
+## poolfill (detail)
+
+Behind `--log-detail`. What the txpool pre-execution rounds did to the flat cache since the previous VALID line, per table
+(`acc`, `slot`, `code`). A round's reader notes the cache epoch before it reads; a commit moves the epoch, and a fill under an
+older one is not taken (unless `--pool-fill-keep on`: then it is, for a key the commits since did not write).
+
+| member | meaning |
+|---|---|
+| `land` | fills taken (epoch current) |
+| `drop` | fills dropped by the epoch check (epoch moved or 0; with the flag off, every fill past a move) |
+| `kept` | `--pool-fill-keep`: taken although the epoch moved (no commit since wrote the key; code bodies always) |
+| `rej` | `--pool-fill-keep`: refused although the flag is on (key written since, a move with no write record: unwind, bind, batch bump) |
+| `held` | not taken: the key was already held (or the entry exceeds a shard's budget) |
+| `hit` | pool-filled entries a block's reader found held, once each (the mdbx reads the pool saved); a commit that rewrites the entry clears the mark |
+
+`land + kept` is what the pool put in; `hit / (land + kept)` how much of it a block used. `drop / (land + drop + kept + rej)` is the
+share the epoch check lost. The reads the pool-pre-executed transactions still sent to mdbx are `poolsplit.pool_db_n`.
 
 ## refault (detail)
 

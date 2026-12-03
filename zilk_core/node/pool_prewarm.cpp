@@ -86,7 +86,7 @@ void BlockPipeline::pool_loop_() {
             // the next block would reject on them is one it would not include.
             // One reader for the round, noted before any transaction of it is begun: a round
             // that spans a commit is simply no longer served (FlatCache).
-            const FlatCache::Reader round_flat = flat_cache_.reader();
+            const FlatCache::Reader round_flat = flat_cache_.reader(FlatCache::Src::kPool);
             Block tmpl;
             // What BLOCKHASH answers in the workers' states, hashed once for all of them.
             std::vector<::zilkworm::BlockHashEntry> window;
