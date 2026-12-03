@@ -336,7 +336,12 @@ void SpecPass::worker(unsigned t) {
                     if (th && th->spec_run_probe_for_test) th->spec_run_probe_for_test(i);
                     silkworm::Receipt r;
                     if (reuse_table) proc.set_capture(&reuse_table->slot(i));
-                    proc.execute_transaction(block.transactions[i], r);
+                    const auto& txn = block.transactions[i];
+                    // --spec-race-serial: the run stops if the pass finishes i first (kMarkCancelled).
+                    const bool ran = reuse_table && reuse_table->serial_race && txn.authorizations.empty()
+                                         ? proc.execute_transaction_watched(txn, r, reuse_table->mark(i),
+                                                                            silkworm::ReuseTable::kMarkCancelled)
+                                         : (proc.execute_transaction(txn, r), true);
                     if (meas_tx) {
                         const TaskSample t1 = TaskSample::take();
                         const auto ms1 = be.miss_run();
@@ -359,7 +364,15 @@ void SpecPass::worker(unsigned t) {
                         m.db_n = static_cast<uint32_t>(std::min<uint64_t>(db_n, UINT32_MAX));
                         m.db_us = static_cast<uint32_t>(std::min<uint64_t>(db_ns / 1000, UINT32_MAX));
                     }
-                    if (reuse_table) reuse_table->publish(i);
+                    if (reuse_table && (!ran || !reuse_table->publish(i))) {
+                        // Cancelled: the rest of the chain hangs on i, and the pass is past it.
+                        reuse_table->srace.dropped.fetch_add(1, std::memory_order_relaxed);
+                        for (auto it = std::find(run.begin(), run.end(), i) + 1; it < run.end(); ++it) {
+                            reuse_table->unqueue(*it);
+                        }
+                        unpublished = shared_warm;
+                        break;
+                    }
                     {
                         const size_t d = spec_tx_done.fetch_add(1, std::memory_order_relaxed) + 1;
                         const size_t n50 = (spec_total + 1) / 2, n90 = (spec_total * 9 + 9) / 10;
@@ -430,6 +443,8 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         reuse_table->race_budget_us = cfg.spec_race_budget_us;
         reuse_table->race_reexec_max_gas = spec_race ? cfg.spec_race_reexec_max_gas : 0;
         reuse_table->race_run_cap_us = cfg.spec_race_run_cap_us;
+        reuse_table->serial_race = spec_race && cfg.spec_race_reexec_max_gas != 0 && serial_race_for(cfg, block.header.number);
+        if (cfg.spec_race_serial_random) out.srace_arm = reuse_table->serial_race;
         reuse_table->per_field = cfg.reuse_per_field;
     }
     // Shared warming has a worker wait for the others to finish publishing, so every worker must be able to

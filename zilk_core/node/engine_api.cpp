@@ -2367,6 +2367,14 @@ std::string EngineApi::handle(std::string_view body) {
                                            ",\"spec_left\":" + std::to_string(out.spec_left)
                                      : std::string{}) +
                                 (out.exec_cap_us ? ",\"cap_us\":" + std::to_string(*out.exec_cap_us) : std::string{}) +
+                                (out.srace_arm ? ",\"srace\":" + std::to_string(*out.srace_arm ? 1 : 0) : std::string{}) +
+                                (out.srace ? ",\"srace_n\":" + std::to_string(out.srace->n) +
+                                                 ",\"srace_ser\":" + std::to_string(out.srace->ser) +
+                                                 ",\"srace_wkr\":" + std::to_string(out.srace->wkr) +
+                                                 ",\"srace_drop\":" + std::to_string(out.srace->dropped) +
+                                                 ",\"srace_ser_us\":" + std::to_string(out.srace->ser_us) +
+                                                 ",\"srace_wkr_us\":" + std::to_string(out.srace->wkr_us)
+                                           : std::string{}) +
                                 (out.late_sweep_arm ? ",\"late_sweep\":" + std::to_string(*out.late_sweep_arm ? 1 : 0)
                                                     : std::string{}) +
                                 (out.code_hits + out.code_misses > 0

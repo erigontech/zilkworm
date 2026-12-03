@@ -69,6 +69,8 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 | `prewarm_keys` | trie paths the speculative pass produced |
 | `cap_us` | the serial-pass release cap asked for this block (`--exec-start-cap-us`, or the one `--exec-start-cap-us-choices` drew), counted from the start of the speculation stage, so read `us.spec_setup` beside it. Absent when neither flag is given, and on a block that is not speculated |
 | `late_sweep` | 0 or 1: the block's `--respec-late-sweep random` draw (a hash of its number, independent of the cap's). Present only under `random`, on blocks that are speculated; the sweep runs only with the race and `--respec` |
+| `srace` | 0 or 1: the block's `--spec-race-serial random` draw (hash of its number). Present only under `random`, on speculated blocks |
+| `srace_n`, `srace_ser`, `srace_wkr`, `srace_drop`, `srace_ser_us`, `srace_wkr_us` | `--spec-race-serial` on for the block: captures being made that the pass raced instead of waiting; won by the pass / by the worker's publish; worker runs that saw the cancel (by line time); pass run time in races it won / lost (us). A lost race's time is what the pass would have waited |
 | `spec_left` | speculated transactions not yet run when the serial execution was released (0 = it waited for all of them) |
 | `witness_code_fallback` | the witness the run assembled had a code entry whose bytes did not hash to its key, and the block was re-run without reuse for it (one per block; set next to `reuse.fallback`, which the same fallback sets) |
 | `node_cache` | what the per-block node cache holds after the block |

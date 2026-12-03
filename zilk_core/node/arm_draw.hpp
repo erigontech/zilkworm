@@ -21,9 +21,14 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
 
 inline constexpr uint64_t kLateSweepSalt = 0xa5a5c3c3f0f01234ull;
 inline constexpr uint64_t kPayloadScanSalt = 0x5bd1e9955bd1e995ull;
+inline constexpr uint64_t kSerialRaceSalt = 0x3c6ef372fe94f82bull;
 
 //! --respec-late-sweep random: the block's arm (1 = sweep kept going).
 inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
+//! --spec-race-serial random: the block's arm (1 = the pass races).
+inline bool serial_race_arm(uint64_t block_number) noexcept {
+    return (splitmix64(block_number ^ kSerialRaceSalt) & 1) != 0;
+}
 //! --payload-scan random: the arm (1 = scanned) of the request with this counter value.
 inline bool payload_scan_arm(uint64_t request_counter) noexcept {
     return (splitmix64(request_counter ^ kPayloadScanSalt) & 1) != 0;

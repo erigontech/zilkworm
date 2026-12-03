@@ -645,6 +645,12 @@ void usage() {
         "                         more than it saved. Lighter transactions nobody has\n"
         "                         begun are still executed at once (default 500000;\n"
         "                         0 = the bounded waits above)\n"
+        "  --spec-race-serial <on|off|random>\n"
+        "                         with --spec-race-reexec-max-gas > 0: where the pass\n"
+        "                         would wait for a capture a worker is making, it runs\n"
+        "                         the transaction itself at once; the first to finish\n"
+        "                         wins and the other's run is dropped (default off).\n"
+        "                         random: each block draws on/off; VALID has srace 0/1\n"
         "  --front-overlap <on|off>\n"
         "                         run a newPayload's per-transaction front work --\n"
         "                         the RLP decode, the transaction hash and the\n"
@@ -825,6 +831,7 @@ int main(int argc, char** argv) {
     bool respec_late_sweep = false;      // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
+    std::optional<Knob> spec_race_serial;  // --spec-race-serial
     unsigned respec_rounds = node_defaults::kRespecRounds;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
     bool respec_rounds_given = false;
     size_t node_cache_mb = 16384;
@@ -1111,6 +1118,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             respec_late_sweep_random = *k == Knob::Random;
             respec_late_sweep_given = true;
         }
+        else if (a == "--spec-race-serial") {
+            spec_race_serial = parse_knob(next("--spec-race-serial"), true);
+            if (!spec_race_serial) { std::fprintf(stderr, "--spec-race-serial: on, off or random\n"); return 2; }
+        }
         else if (a == "--respec-rounds") {
             if (!num("--respec-rounds", respec_rounds, 2, 3)) return 2;
             respec_rounds_given = true;
@@ -1348,6 +1359,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if (spec_race_reexec_max_gas_given && !spec_race) {
         warn("--spec-race-reexec-max-gas has no effect without --spec-race on, whose waits it shapes");
+    }
+    if (spec_race_serial && *spec_race_serial != Knob::Off && (!spec_race || spec_race_reexec_max_gas == 0)) {
+        warn("--spec-race-serial has no effect without --spec-race on and --spec-race-reexec-max-gas > 0");
     }
     if ((exec_start_cap_ms != 0) + exec_start_cap_us_given + !exec_start_cap_us_choices.empty() > 1) {
         std::fprintf(stderr, "--exec-start-cap-ms, --exec-start-cap-us and --exec-start-cap-us-choices all set the cap: "
@@ -1663,6 +1677,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_claim_grace_us = respec_claim_grace_us;
     pc.respec_late_sweep = respec_late_sweep;
     pc.respec_late_sweep_random = respec_late_sweep_random;
+    pc.spec_race_serial = spec_race_serial == Knob::On;
+    pc.spec_race_serial_random = spec_race_serial == Knob::Random;
     pc.shared_node_cache_bytes = node_cache_mb << 20;
     pc.record_bal = record_bal;
     pc.flat_cache_bytes = flat_cache_mb << 20;
