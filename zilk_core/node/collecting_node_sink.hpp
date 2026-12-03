@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cassert>
 #include <cstring>
 #include <iterator>
 #include <memory>
@@ -84,12 +85,14 @@ class CollectingNodeSink final : public ::zilkworm::NodeSink {
 
     std::vector<BlockWriteSet::NodePut> take_puts() {
         flatten();
+        pos_index_.clear();  // puts_ moves out: the index would name rows that are gone
         return std::move(puts_);
     }
     std::vector<evmc::bytes32> take_unlinks() { return std::move(unlinks_); }
 
-    const std::vector<BlockWriteSet::NodePut>& puts() const {
-        const_cast<CollectingNodeSink*>(this)->flatten();
+    // Not const: flatten() has to run first.
+    const std::vector<BlockWriteSet::NodePut>& puts() {
+        flatten();
         return puts_;
     }
     const std::vector<evmc::bytes32>& unlinks() const noexcept { return unlinks_; }
@@ -122,6 +125,7 @@ class CollectingNodeSink final : public ::zilkworm::NodeSink {
         all.reserve(puts_.size() + seg_rows_);
         size_t i = 0;
         for (auto& sg : segs_) {
+            assert(sg.at <= puts_.size());
             for (; i < sg.at; ++i) all.push_back(std::move(puts_[i]));
             all.insert(all.end(), std::make_move_iterator(sg.rows.begin()), std::make_move_iterator(sg.rows.end()));
         }

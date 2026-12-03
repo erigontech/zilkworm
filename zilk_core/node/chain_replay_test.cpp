@@ -3163,7 +3163,7 @@ TEST_CASE("CollectingNodeSink forks join into the sink the calls would have made
         }
         // What was collected is the same set of rows and of unlinks; owner 0 first-seen order interleaves
         // differently between the two, so compare per owner, in order.
-        const auto rows_of = [](const CollectingNodeSink& s, uint32_t o) {
+        const auto rows_of = [](CollectingNodeSink& s, uint32_t o) {
             std::vector<const BlockWriteSet::NodePut*> out;
             for (const auto& p : s.puts()) {
                 const bool account_trie = p.owner == evmc::bytes32{};
