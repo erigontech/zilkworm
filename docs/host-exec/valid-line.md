@@ -578,3 +578,22 @@ head-following run; do not sum these per block.
 Nothing when a file cannot be read (no cgroup, no `io.pressure` leaves
 `io_some_us` 0), and nothing on the first block: no previous reading to
 delta against.
+
+## mem (detail)
+
+Behind `--log-detail`, read in the same cgroup pass as `refault` (after the
+reply). Absolute levels in MiB of the container's cgroup, and the
+`memory.events` counters as deltas against the previous reading (0 on the
+first block). Present whenever the cgroup is readable, so also on the first
+block, where `refault` is absent.
+
+| member | meaning |
+|---|---|
+| `max_mib` | `memory.max` (-1 = no limit) |
+| `cur_mib` | `memory.current` |
+| `anon_mib` | `memory.stat` `anon` |
+| `file_mib` | `memory.stat` `file` (page cache) |
+| `file_mapped_mib` | `memory.stat` `file_mapped` (mmap'd file pages, the store) |
+| `pagetables_mib` | `memory.stat` `pagetables` |
+| `flat_mib` | the flat cache's accounted bytes (the shared node cache is `shared_bytes`) |
+| `high_ev` / `max_ev` / `oom_kill` | `memory.events` `high` / `max` / `oom_kill` over the block |

@@ -298,6 +298,14 @@ struct Outcome {
         bool valid{false};
         int64_t workingset_refault_file{0}, pgsteal{0}, file{0}, pgmajfault{0}, io_some_us{0};
     } refault;
+    //! --log-detail: the container's absolute memory levels (MiB; max_mib -1 = no limit)
+    //! and memory.events deltas since the previous reading (0 on the first), plus the flat
+    //! cache's own size. Nothing when the cgroup cannot be read.
+    struct Mem {
+        bool valid{false};
+        int64_t max_mib{0}, cur_mib{0}, anon_mib{0}, file_mib{0}, file_mapped_mib{0}, pagetables_mib{0};
+        int64_t high_ev{0}, max_ev{0}, oom_kill{0}, flat_mib{0};
+    } mem;
     size_t prewarm_keys{0};  //!< trie paths the speculative pass produced
     //! Speculated transactions not yet run when the serial execution was
     //! released (0 = it waited for all of them).

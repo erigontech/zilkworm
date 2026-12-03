@@ -137,10 +137,26 @@ void BlockPipeline::read_commit_phases(Outcome::Micros& us) const noexcept {
 // after the reply (the engine API calls this), as the deltas against the previous
 // block's reading. valid is false when the files cannot be read, and on the first
 // block: there is no previous reading to delta against.
-BlockPipeline::Outcome::Refault BlockPipeline::take_refault() {
+BlockPipeline::Outcome::Refault BlockPipeline::take_refault(Outcome::Mem* mem) {
     Outcome::Refault r;
     const CgroupSample s = read_cgroup_counters();
     if (!s.ok) return r;
+    if (mem != nullptr) {
+        constexpr uint64_t kMiB = uint64_t{1} << 20;
+        mem->valid = true;
+        mem->max_mib = s.max_b == UINT64_MAX ? -1 : static_cast<int64_t>(s.max_b / kMiB);
+        mem->cur_mib = static_cast<int64_t>(s.cur_b / kMiB);
+        mem->anon_mib = static_cast<int64_t>(s.anon / kMiB);
+        mem->file_mib = static_cast<int64_t>(s.file / kMiB);
+        mem->file_mapped_mib = static_cast<int64_t>(s.file_mapped / kMiB);
+        mem->pagetables_mib = static_cast<int64_t>(s.pagetables / kMiB);
+        mem->flat_mib = static_cast<int64_t>(flat_cache_.bytes() / kMiB);
+        if (cg_have_) {
+            mem->high_ev = static_cast<int64_t>(s.ev_high) - static_cast<int64_t>(cg_prev_.ev_high);
+            mem->max_ev = static_cast<int64_t>(s.ev_max) - static_cast<int64_t>(cg_prev_.ev_max);
+            mem->oom_kill = static_cast<int64_t>(s.ev_oom_kill) - static_cast<int64_t>(cg_prev_.ev_oom_kill);
+        }
+    }
     if (cg_have_) {
         r.valid = true;
         r.workingset_refault_file = static_cast<int64_t>(s.workingset_refault_file) -
