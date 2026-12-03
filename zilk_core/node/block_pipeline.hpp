@@ -381,6 +381,7 @@ class BlockPipeline {
         uint64_t hot_warm_report_s{600};       //!< --hot-warm-report-s, page report period
         uint64_t hot_warm_prune_s{0};          //!< --hot-warm-prune-s, prune pages with no touched slot bucket this long after the first warm, 0 off
         bool hot_warm_prune_pageout{false};    //!< --hot-warm-prune-mode: pageout (true) or cold (false)
+        std::string hot_warm_persist;          //!< --hot-warm-persist <path>, the walked state across a restart; empty = off
         //! Called on the committing thread once a block has landed, with its
         //! number. The pool's stale sweep hangs off it.
         std::function<void(uint64_t)> after_commit;

@@ -494,7 +494,8 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         hotwarm_ = std::make_unique<HotWarm>(db_, hot_contracts_, &busy_, cfg_.engine_cpu, true, page_track_.get(),
                                              HotWarm::PageOpts{.report_s = cfg_.hot_warm_report_s,
                                                                .prune_s = cfg_.hot_warm_prune_s,
-                                                               .prune_pageout = cfg_.hot_warm_prune_pageout},
+                                                               .prune_pageout = cfg_.hot_warm_prune_pageout,
+                                                               .persist = cfg_.hot_warm_persist},
                                              &pool_round_, slot_track_.get(),
                                              cfg_.mem_pressure_adapt ? pressure_.flag() : nullptr);
     }

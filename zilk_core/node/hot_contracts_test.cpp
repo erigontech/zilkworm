@@ -14,6 +14,7 @@
 #include <set>
 #include <sys/mman.h>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -369,6 +370,72 @@ TEST_CASE("hotwarm re-warms a walked contract from its page list, and walks agai
     CHECK(w.stats().rows == 2 * walked);
     pool_round = true;  // a pool round runs: the warmer steps aside
     CHECK(w.warm_one() == 0);
+}
+
+TEST_CASE("hotwarm persist: the first pass after a load re-advises the page list, no rows read", "[node][hotwarm]") {
+    TempDb tmp{"persist"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0), b = addr_at(1);
+    constexpr int kRows = 9000;
+    fill_rows(*db, a, kRows);
+    fill_rows(*db, b, 700);
+    auto track = PageTrack::for_map(tmp.path.filename().string().c_str());
+    REQUIRE(track != nullptr);
+    double t = 1000.0;
+    auto scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40, 0), HotContracts::Clock{[&t] { return t; }});
+    scorer->note_tx(a);
+    scorer->note_tx(b);
+    std::atomic<bool> busy{false}, pool_round{false};
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              ("z6m_hotwarm_persist_" + std::to_string(::getpid()) + ".bin"))
+                                 .string();
+    {
+        HotWarm w{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
+        REQUIRE(w.warm_one() == static_cast<uint64_t>(kRows));  // a: the full walk
+    }  // the destructor dumps: the file exists, b (never walked) is not in it
+    REQUIRE(std::filesystem::exists(path));
+
+    HotWarm w2{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
+    for (int i = 1; i <= 3; ++i) {  // page-list re-warms from the loaded state
+        CHECK(w2.warm_one() == static_cast<uint64_t>(kRows));
+        CHECK(w2.stats().rows == 0);  // no row read by them
+    }
+    CHECK(w2.warm_one() == static_cast<uint64_t>(kRows));  // the 4th re-warm walks again
+    CHECK(w2.stats().rows == kRows);
+    std::filesystem::remove(path);
+}
+
+TEST_CASE("hotwarm persist: a missing, truncated or corrupt file starts from scratch", "[node][hotwarm]") {
+    TempDb tmp{"persistbad"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0);
+    constexpr int kRows = 5000;
+    fill_rows(*db, a, kRows);
+    auto track = PageTrack::for_map(tmp.path.filename().string().c_str());
+    REQUIRE(track != nullptr);
+    double t = 1000.0;
+    auto scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40, 0), HotContracts::Clock{[&t] { return t; }});
+    scorer->note_tx(a);
+    std::atomic<bool> busy{false}, pool_round{false};
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              ("z6m_hotwarm_persistbad_" + std::to_string(::getpid()) + ".bin"))
+                                 .string();
+
+    SECTION("missing file") {
+        HotWarm w{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
+        CHECK(w.warm_one() == static_cast<uint64_t>(kRows));  // the full walk, as with no path
+        CHECK(w.stats().rows == kRows);
+    }
+    SECTION("corrupt file") {
+        {
+            std::ofstream f{path, std::ios::binary};
+            f << "not a hotwarm dump at all, just noise";
+        }
+        HotWarm w{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
+        CHECK(w.warm_one() == static_cast<uint64_t>(kRows));
+        CHECK(w.stats().rows == kRows);
+    }
+    std::filesystem::remove(path);
 }
 
 TEST_CASE("hotwarm slot buckets are set by get_storage hits and writes of a tracked contract only", "[node][hotwarm]") {
