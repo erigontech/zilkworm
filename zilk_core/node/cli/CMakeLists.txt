@@ -64,6 +64,9 @@ target_link_libraries(
   z6m_dbstat PRIVATE ${ZILK_REPLAY_LIBS} nlohmann_json::nlohmann_json
 )
 
+add_executable(z6m_warm "warm.cpp")
+target_link_libraries(z6m_warm PRIVATE ${ZILK_REPLAY_LIBS})
+
 add_executable(z6m_rootdiag "rootdiag.cpp")
 target_link_libraries(
   z6m_rootdiag PRIVATE ${ZILK_REPLAY_LIBS} nlohmann_json::nlohmann_json

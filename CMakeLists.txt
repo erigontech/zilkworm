@@ -257,6 +257,7 @@ if(BUILD_TESTING)
       zilk_core/node/host_db_test.cpp
       zilk_core/node/steady_sync_test.cpp
       zilk_core/node/warm_queue_test.cpp
+      zilk_core/node/warm_tool_test.cpp
       zilk_core/node/spec_chains_test.cpp
       zilk_core/node/host_differential_test.cpp
       zilk_core/node/chain_replay_test.cpp
@@ -303,6 +304,10 @@ if(BUILD_TESTING)
       # libsecp256k1 against evmmax: the host build's recovery backend exists only here.
       zilk_core/core/crypto/ecdsa_test.cpp
       zilk_core/core/execution/shared_code_cache_test.cpp)
+    # warm_tool_test runs the CLI itself; bake its path (cli/ exists only on some arches).
+    if(TARGET z6m_warm)
+      target_compile_definitions(zilkworm.tests PRIVATE Z6M_WARM_BIN="$<TARGET_FILE:z6m_warm>")
+    endif()
   endif()
   # addr_hash_orphan_test drives StateTransition::run (silkworm_dev). ld64 resolves the
   # silkworm_core<->types_zz archive cycle globally; --start-group is GNU-ld-only.

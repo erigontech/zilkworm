@@ -26,6 +26,7 @@
 #include <zilk_core/core/types/eip_7685_requests.hpp>
 #include <zilk_core/node/http_client.hpp>
 #include <zilk_core/node/jwt.hpp>
+#include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/np_scan.hpp>
 #include <zilk_core/node/witness_store.hpp>
 #include <zilk_core/print.hpp>
@@ -1701,7 +1702,9 @@ std::string EngineApi::handle(std::string_view body) {
     feed.pipe = &pipe_;
     std::vector<Bytes> scan_raw;  // the transactions, decoded here when there is no streamed pass
     bool scanned = false;
-    if (payload_scan_ && body.find("engine_newPayloadV") != std::string_view::npos) {
+    const bool is_new_payload = payload_scan_ && body.find("engine_newPayloadV") != std::string_view::npos;
+    if (is_new_payload &&
+        (!payload_scan_random_ || payload_scan_arm(scan_draws_.fetch_add(1, std::memory_order_relaxed)))) {
         scanned = scan.run(body, &feed);
         if (scanned && feed.pass.active()) {
             feed.pass.help();
@@ -2354,7 +2357,8 @@ std::string EngineApi::handle(std::string_view body) {
                                 // single-pass SAX parse (--payload-sax): 1 taken,
                                 // 0 the DOM parse (or the flag off).
                                 ",\"sax\":" + std::to_string(fast && !scanned ? 1 : 0) +
-                                (scanned ? std::string{",\"scan\":1"} : std::string{}) +
+                                (scanned ? std::string{",\"scan\":1"}
+                                         : payload_scan_random_ ? std::string{",\"scan\":0"} : std::string{}) +
                                 // io_stall: the slow-block classifier (glossary: docs/host-exec/valid-line.md).
                                 (detail ? io_stall_json(out) : std::string{}) +
                                 (detail
@@ -2363,6 +2367,8 @@ std::string EngineApi::handle(std::string_view body) {
                                            ",\"spec_left\":" + std::to_string(out.spec_left)
                                      : std::string{}) +
                                 (out.exec_cap_us ? ",\"cap_us\":" + std::to_string(*out.exec_cap_us) : std::string{}) +
+                                (out.late_sweep_arm ? ",\"late_sweep\":" + std::to_string(*out.late_sweep_arm ? 1 : 0)
+                                                    : std::string{}) +
                                 (out.code_hits + out.code_misses > 0
                                      ? ",\"code_cache\":{\"hits\":" + std::to_string(out.code_hits) +
                                            ",\"misses\":" + std::to_string(out.code_misses) + "}"

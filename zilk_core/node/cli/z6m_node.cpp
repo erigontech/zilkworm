@@ -34,6 +34,7 @@ extern char** environ;
 
 #include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/execution/processor.hpp>
+#include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/db_trace.hpp>  // --db-trace
 #include <zilk_core/node/diff_api.hpp>
@@ -587,14 +588,15 @@ void usage() {
         "                         expires costs its time and changes nothing. Unmeasured: a claim\n"
         "                         during the grace starts the transaction from scratch while the\n"
         "                         engine idles -- expect no gain; measure before enabling\n"
-        "  --respec-late-sweep <on|off>\n"
+        "  --respec-late-sweep <on|off|random>\n"
         "                         with the race, keep the plan's sweep going after the cap\n"
         "                         (default off): a first capture that publishes late is predicted\n"
         "                         and queued as it comes, on a thread of the re-speculation's pool\n"
         "                         beside its workers, instead of the serial pass executing the\n"
         "                         transaction for having no prediction. Every capture the sweep\n"
         "                         grows the plan by is checked like any other: a late or wrong\n"
-        "                         prediction wastes work, never the block\n"
+        "                         prediction wastes work, never the block. random: each block draws\n"
+        "                         on/off (a hash of its number); its VALID line has late_sweep 0/1\n"
         "  --respec-rounds <2|3>  how many rounds the re-speculation runs (default 3, which\n"
         "                         production runs; 2-vs-3 is a later measured step). 3: the\n"
         "                         second captures the serial pass\n"
@@ -655,11 +657,13 @@ void usage() {
         "                         The answers are the same bytes either way: every\n"
         "                         side effect stays behind the blockHash check\n"
         "                         (default on)\n"
-        "  --payload-scan <on|off>\n"
+        "  --payload-scan <on|off|random>\n"
         "                         scan an engine_newPayloadV3-V5 body in one strict\n"
         "                         pass, handing each transaction to the front pass\n"
         "                         as it is reached (with --front-overlap); any other\n"
-        "                         shape takes the parse it would without it (default off)\n"
+        "                         shape takes the parse it would without it (default off). random: each\n"
+        "                         newPayload request draws scan or parse (a hash of a counter); its\n"
+        "                         VALID line has scan 0/1\n"
         "  --payload-sax <on|off>\n"
         "                         parse an engine_newPayload body in one pass,\n"
         "                         taking only what the branch reads, instead of\n"
@@ -820,6 +824,7 @@ int main(int argc, char** argv) {
     bool respec_claim_grace_us_given = false;
     bool respec_late_sweep = false;      // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
+    bool respec_late_sweep_random = false;  // --respec-late-sweep random
     unsigned respec_rounds = node_defaults::kRespecRounds;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
     bool respec_rounds_given = false;
     size_t node_cache_mb = 16384;
@@ -860,6 +865,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool front_overlap = node_defaults::kFrontOverlap;          // --front-overlap: the payload's decode, hash and senders beside the engine thread
     bool front_overlap_given = false;
     bool payload_sax = false;           // --payload-sax: the newPayload body parsed in one pass (default off)
+    bool payload_scan_random = false;   // --payload-scan random: each newPayload request draws scan or parse
     bool payload_scan = false;          // --payload-scan: strict newPayload scan streaming txs to the front pass (default off)
     bool reuse_per_field = node_defaults::kReusePerField;        // --reuse-per-field: compare a field only where the transaction observed it
     int engine_cpu = -1;
@@ -1104,9 +1110,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--respec-late-sweep") {
             const std::string v = next("--respec-late-sweep");
-            if (v == "on") respec_late_sweep = true;
-            else if (v == "off") respec_late_sweep = false;
-            else { std::fprintf(stderr, "--respec-late-sweep: on or off\n"); return 2; }
+            const auto k = parse_knob(v, true);
+            if (!k) { std::fprintf(stderr, "--respec-late-sweep: on, off or random\n"); return 2; }
+            respec_late_sweep = *k == Knob::On;
+            respec_late_sweep_random = *k == Knob::Random;
             respec_late_sweep_given = true;
         }
         else if (a == "--respec-rounds") {
@@ -1154,9 +1161,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--payload-scan") {
             const std::string v = next("--payload-scan");
-            if (v == "on") payload_scan = true;
-            else if (v == "off") payload_scan = false;
-            else { std::fprintf(stderr, "--payload-scan: on or off\n"); return 2; }
+            const auto k = parse_knob(v, true);
+            if (!k) { std::fprintf(stderr, "--payload-scan: on, off or random\n"); return 2; }
+            payload_scan = *k != Knob::Off;
+            payload_scan_random = *k == Knob::Random;
         }
         else if (a == "--spec-race-reexec-max-gas") {
             if (!num("--spec-race-reexec-max-gas", spec_race_reexec_max_gas, 0, kAnyValue)) return 2;
@@ -1425,7 +1433,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         warn("--respec-rounds 3 has no effect without the re-speculation (--respec on, --reuse-speculation, "
              "--prewarm-threads above 1, --respec-threads above 0)");
     }
-    if (respec_active && respec_late_sweep && !spec_race) {
+    if (respec_active && (respec_late_sweep || respec_late_sweep_random) && !spec_race) {
         warn("--respec-late-sweep has no effect without --spec-race: the plan waits for every speculative "
              "worker, so every capture it can have is published, and a sweep kept going would find nothing "
              "to revisit");
@@ -1659,6 +1667,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_wait_budget_us = 6 * respec_wait_us;
     pc.respec_claim_grace_us = respec_claim_grace_us;
     pc.respec_late_sweep = respec_late_sweep;
+    pc.respec_late_sweep_random = respec_late_sweep_random;
     pc.shared_node_cache_bytes = node_cache_mb << 20;
     pc.record_bal = record_bal;
     pc.flat_cache_bytes = flat_cache_mb << 20;
@@ -1854,6 +1863,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // Null when witnesses are off or kept in the database (--keep-witness 0).
     engine.set_witness_store(pipe.witness_store());
     engine.set_payload_sax(payload_sax);  // --payload-sax (default off)
+    engine.set_payload_scan_random(payload_scan_random);
     engine.set_payload_scan(payload_scan);  // --payload-scan (default off)
 
     ServerConfig sc{};

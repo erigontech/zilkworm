@@ -228,6 +228,9 @@ class BlockPipeline {
         //! re-speculation pool's threads for as long as it runs, so it wants at least two (`--respec-threads`): a pool
         //! of one sweeps first and works only after.
         bool respec_late_sweep{false};
+        //! --respec-late-sweep random: each block draws on/off (a hash of its number) and its VALID line says which
+        //! (late_sweep). Wins over respec_late_sweep.
+        bool respec_late_sweep_random{false};
         //! How many rounds the re-speculation runs (respec.hpp). 2 (the default): the predicted conflicts are run once
         //! more, against the state the first captures are predicted to leave, and the serial pass tries those second
         //! captures first -- what it has always done. 3: the second captures that the serial pass will find stale are

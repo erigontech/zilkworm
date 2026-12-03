@@ -1,0 +1,42 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+//! Per-block / per-request random arms for live A/B (--exec-start-cap-us-choices, --respec-late-sweep random,
+//! --payload-scan random). Each knob hashes its own salt, so the draws are independent of one another.
+
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string_view>
+
+namespace zilkworm::host {
+
+inline uint64_t splitmix64(uint64_t x) noexcept {
+    uint64_t z = x + 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
+inline constexpr uint64_t kLateSweepSalt = 0xa5a5c3c3f0f01234ull;
+inline constexpr uint64_t kPayloadScanSalt = 0x5bd1e9955bd1e995ull;
+
+//! --respec-late-sweep random: the block's arm (1 = sweep kept going).
+inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
+//! --payload-scan random: the arm (1 = scanned) of the request with this counter value.
+inline bool payload_scan_arm(uint64_t request_counter) noexcept {
+    return (splitmix64(request_counter ^ kPayloadScanSalt) & 1) != 0;
+}
+
+enum class Knob : uint8_t { Off, On, Random };
+
+//! "on" / "off" / (when allowed) "random"; anything else: unset.
+inline std::optional<Knob> parse_knob(std::string_view v, bool allow_random) noexcept {
+    if (v == "on") return Knob::On;
+    if (v == "off") return Knob::Off;
+    if (allow_random && v == "random") return Knob::Random;
+    return std::nullopt;
+}
+
+}  // namespace zilkworm::host
