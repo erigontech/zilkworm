@@ -4397,9 +4397,9 @@ TEST_CASE("Reuse: --spec-race-serial: a real worker races the pass; whoever wins
         auto t = f.table(/*fill0=*/false);
         std::atomic<bool> go{false};
         bool ran = false, published = false;
+        Env env{f.backend};  // here: its REQUIRE is not for another thread
+        ExecutionProcessor proc{f.block, *f.rules, env.state(), silkworm::kMainnetConfig};
         std::thread worker([&] {
-            Env env{f.backend};
-            ExecutionProcessor proc{f.block, *f.rules, env.state(), silkworm::kMainnetConfig};
             while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
             // Odd rounds give the pass a head start.
             if (round % 2 == 1) std::this_thread::sleep_for(std::chrono::microseconds(500));
