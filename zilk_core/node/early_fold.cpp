@@ -186,8 +186,7 @@ void EarlyFoldSet::work() noexcept {
 // ---- EarlyFoldPool ---------------------------------------------------------------------------------------------------
 
 void EarlyFoldPool::launch(std::shared_ptr<EarlyFoldSet> set) {
-    // Launchers of earlier blocks that have returned are dropped; one still running (its set closed, a fold finishing)
-    // is waited for only if several are behind.
+    // A returned launcher is dropped; one still running is waited for only if several are behind.
     while (!launchers_.empty() && (launchers_.front()->done.load(std::memory_order_acquire) || launchers_.size() > 3)) {
         launchers_.pop_front();
     }

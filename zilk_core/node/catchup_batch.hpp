@@ -170,7 +170,7 @@ class CatchupBatch final : public HostDb::Overlay {
     //! Test only.
     size_t max_bytes() const noexcept { return lim_.max_bytes; }
 
-    //! Batch mode only (no-commit appends through append_overlay). One valid block's write set joins the batch; witness_staged: a witness was staged for it (persisted in block order).
+    //! Batch mode only (no-commit takes append_overlay): one valid block's write set joins the batch, its witness persisted in block order.
     void append(BlockWriteSet&& ws, bool witness_staged);
     //! No-commit only: the maps take the rows, the landing hooks fire; ws is left intact (nothing moves, nothing lands).
     void append_overlay(const BlockWriteSet& ws);

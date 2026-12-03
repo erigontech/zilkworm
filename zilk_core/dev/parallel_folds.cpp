@@ -144,9 +144,7 @@ namespace {
         uint64_t path_checks{0}, path_walk_bad{0}, path_consumed_drift{0};
     };
 
-    //! One account's storage fold, from the slots the block touched: the update set, then the trie. The body of
-    //! RootChecker::check()'s loop (host variant) for one account; `rows` are the slots of db_initial and of the
-    //! written values, `existing_slots` the witness's (null `journaled`: no filter on them).
+    //! One account's storage fold from `rows` (db_initial and written values) and `existing_slots` (the witness's): the update set, then the trie. Null `journaled`: no filter.
     bytes32 fold_rows(const evmc::address& addr, bytes32 storage_root, bool acc_modified,
                       std::span<const zilkworm::Slot> existing_slots,
                       const ::silkworm::FlatHashSet<evmc::bytes32>* journaled, std::span<const FoldSlots::Row> rows,
@@ -243,8 +241,7 @@ namespace {
         return walked;
     }
 
-    //! fold_rows for `t` over the real state's slots (which a worker only reads). chain_replay_test.cpp folds random
-    //! blocks through check() and through here and compares everything.
+    //! fold_rows for `t` over the real state's slots; chain_replay_test.cpp compares this with check() on random blocks.
     bytes32 fold_account(const DirectState& state, const Task& t, mpt::GridMPT<true>& storage_trie,
                          std::vector<mpt::TrieNodeFlat>& storage_spill, FoldOut& out) {
         const Account* pa = t.pa;
@@ -258,8 +255,7 @@ namespace {
         rows.reserve((created_slots != nullptr ? created_slots->size() : 0) + (db_init != nullptr ? db_init->size() : 0));
         if (db_init != nullptr) {
             for (const auto& [k, init] : *db_init) {
-                // --root-writes-only: a slot that is not in the journal was only read; the check that keeps it runs
-                // after the reply.
+                // --root-writes-only: a slot not in the journal was only read; its check runs after the reply.
                 if (t.journaled != nullptr && t.journaled->find(k) == t.journaled->end()) continue;
                 FoldSlots::Row r;
                 r.key = k;
