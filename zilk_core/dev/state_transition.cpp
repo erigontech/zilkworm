@@ -118,7 +118,11 @@ std::pair<uint64_t, bool> StateTransition::run_one_bundle(::zilkworm::FlatBundle
         bundle.direct.insert_header(h);
     }
 
+#ifdef Z6M_CHAIN
+    const auto cfg_it = test::kNetworkConfig.find(Z6M_CHAIN);
+#else
     const auto cfg_it = test::kNetworkConfig.find(std::string{bundle.network});
+#endif
     if (cfg_it == test::kNetworkConfig.end()) [[unlikely]] {
         sys_println("ERROR: unknown network in flat bundle");
         failed_ = true;
@@ -357,6 +361,13 @@ uint64_t StateTransition::run_mfbd() {
     }
     uint64_t n_bundles = 0;
     std::memcpy(&n_bundles, envelope_.data() + 8, sizeof(uint64_t));
+#ifdef Z6M_SINGLE_BUNDLE
+    if (n_bundles > 1) [[unlikely]] {
+        sys_println("ERROR: MFBD envelope holds more than one bundle");
+        failed_ = true;
+        return kRunFailure;
+    }
+#endif
 
     const std::size_t end = envelope_.size();
     std::size_t cursor = ::zilkworm::kInputHeaderSizeMFBD;

@@ -59,6 +59,11 @@ option(SILKWORM_FUZZER_SANITIZERS "CLang sanitizer options for fuzzers" OFF)
 option(SILKWORM_USE_MIMALLOC "Enable using mimalloc for dynamic memory management" ON)
 option(SILKWORM_ALLOW_UNUSED_VAR_WARNINGS "Turn unused variable errors into warnings" OFF)
 
+set(Z6M_CHAIN "" CACHE STRING "Chain config to compile in; the network named by an MFBD input is then ignored")
+if(Z6M_CHAIN)
+  add_compile_definitions(Z6M_CHAIN="${Z6M_CHAIN}")
+endif()
+
 # Compile-time selection of the trie fold's read-side state backend. OFF (default) =>
 # ActiveState is DirectState and the build is byte/behaviour-identical to today. ON =>
 # ActiveState is HashState (the SSZ/slib input path). Defines the Z6M_HASH_STATE macro
@@ -66,6 +71,11 @@ option(SILKWORM_ALLOW_UNUSED_VAR_WARNINGS "Turn unused variable errors into warn
 option(Z6M_HASH_STATE "Use the HashState (SSZ/slib) read-side state backend instead of DirectState" OFF)
 if(Z6M_HASH_STATE)
   add_compile_definitions(Z6M_HASH_STATE)
+endif()
+
+option(Z6M_SINGLE_BUNDLE "Reject an MFBD input that holds more than one bundle" OFF)
+if(Z6M_SINGLE_BUNDLE)
+  add_compile_definitions(Z6M_SINGLE_BUNDLE)
 endif()
 
 # Host-execution / witness-generator node. HOST_EXEC changes the layout of
@@ -94,6 +104,11 @@ endif()
 
 get_filename_component(SILKWORM_MAIN_DIR . ABSOLUTE)
 set(SILKWORM_MAIN_SRC_DIR "${SILKWORM_MAIN_DIR}/zilk_core")
+
+option(Z6M_POST_MERGE_ONLY "Leave out the pre-merge rules: reject every block with a non-zero difficulty" OFF)
+if(Z6M_POST_MERGE_ONLY)
+  add_compile_definitions(Z6M_POST_MERGE_ONLY)
+endif()
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/compiler_settings.cmake)
 
@@ -171,6 +186,7 @@ if(BUILD_TESTING)
     zilk_core/core/execution/secp256k1_ecrecover_test.cpp
     zilk_core/core/protocol/intrinsic_gas_test.cpp
     zilk_core/core/chain/config_test.cpp
+    zilk_core/core/protocol/post_merge_difficulty_test.cpp
     zilk_core/core/rlp/decode_bounds_test.cpp
     zilk_core/core/types/receipt_logs_test.cpp
     zilk_core/core/types/max_gas_cost_test.cpp

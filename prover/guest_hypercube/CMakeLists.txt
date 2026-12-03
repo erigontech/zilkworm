@@ -17,6 +17,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_compile_definitions(SP1)
 
+set(Z6M_CHAIN "" CACHE STRING "Chain config to compile in; the network named by an MFBD input is then ignored")
+if(Z6M_CHAIN)
+    add_compile_definitions(Z6M_CHAIN="${Z6M_CHAIN}")
+endif()
+
 # Read-side state backend for the guest; set here because the top-level option does not reach
 # this separate project. See docs/hashstate.md, "Build flag and test targets".
 option(Z6M_HASH_STATE "Build the guest with the HashState/slib (StatelessInputBytes) backend" OFF)
@@ -24,11 +29,21 @@ if(Z6M_HASH_STATE)
     add_compile_definitions(Z6M_HASH_STATE)
 endif()
 
+option(Z6M_SINGLE_BUNDLE "Reject an MFBD input that holds more than one bundle" OFF)
+if(Z6M_SINGLE_BUNDLE)
+    add_compile_definitions(Z6M_SINGLE_BUNDLE)
+endif()
+
 include(GNUInstallDirs)
 
 set(SILKWORM_MAIN_DIR "${Z6M_ROOT}")
 
 set(SW_BIN "${CMAKE_BINARY_DIR}/zilkworm")
+
+option(Z6M_POST_MERGE_ONLY "Leave out the pre-merge rules: reject every block with a non-zero difficulty" OFF)
+if(Z6M_POST_MERGE_ONLY)
+    add_compile_definitions(Z6M_POST_MERGE_ONLY)
+endif()
 
 add_subdirectory("${Z6M_ROOT}/third_party" "${SW_BIN}/third_party")
 
