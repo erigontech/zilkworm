@@ -171,7 +171,7 @@ and never calls a GridMPT method. It decodes no whole node:
   sweep's path buffer (the grammar of `hp_decode`). A branch is only pushed; its
   children are read one item at a time as the main loop reaches them, with the
   three-case child grammar of `fill_branch_child_rlp` (`0x80` empty, `0xa0` plus
-  32 bytes a hash ref, `0xc0..0xf7` an embedded node of at most 31 payload
+  32 bytes a hash ref, `0xc0..0xf7` an embedded node of at most 30 payload
   bytes) and a bounds check against the payload's end on every item. A hash ref
   is probed in place, and an embedded child is decoded in place from the
   parent's bytes.
@@ -375,7 +375,7 @@ much of it as the one path needs:
   child items from the first up to that slot, one at a time with the strict
   three-case child grammar (`next_branch_child`, shared with the sweep: `0x80`
   is an empty slot, `0xa0` plus 32 bytes a hash ref, `0xc0..0xf7` an embedded
-  node of at most 31 payload bytes; anything else, or an item past the
+  node of at most 30 payload bytes; anything else, or an item past the
   payload's end, is malformed), and stops there. The siblings past the slot and
   the value item are never read. A hash child is fetched from the store
   straight from its bytes in the node; an embedded child is followed in place,

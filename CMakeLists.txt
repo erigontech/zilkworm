@@ -207,6 +207,7 @@ if(BUILD_TESTING)
     zilk_core/core/trie_zz/keccak_cap_test.cpp
     zilk_core/core/trie_zz/grid_mpt_capacity_test.cpp
     zilk_core/core/trie_zz/full_branch_hash_test.cpp
+    zilk_core/core/trie_zz/branch_slot_class_test.cpp
     zilk_core/core/trie_zz/grid_mpt_word_loads_test.cpp
     zilk_core/core/trie_zz/account_leaf_rlp_test.cpp
     zilk_core/core/common_zz/bytes_cmp_test.cpp

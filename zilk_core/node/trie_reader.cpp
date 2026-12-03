@@ -62,7 +62,7 @@ TrieLookup lookup_trie(const HostDb& db, const HostDb::Txn& txn, const evmc::byt
                 return out;
             }
             const uint8_t clen = br.child_len[nib];
-            if (clen == 0 || (clen == 1 && br.child[nib].bytes[0] == 0x80)) {
+            if (clen == 0) {
                 out.status = Status::kAbsent;
                 return out;
             }

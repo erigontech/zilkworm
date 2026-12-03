@@ -223,12 +223,7 @@ template <unsigned Off>
     std::memcpy(dst, b.child_ptr[i] ? b.child_ptr[i] : b.child[i].bytes, 32);
 }
 
-// Whether b's witness node is a full branch: 16 hash references and an empty value, 3 + 16 * 33 + 1
-// bytes with slot i at 3 + 33 i. Each slot of the node has length class 32, a hash reference (0xa0 and
-// 32 bytes) or an embedded node of 32 bytes, and its list header is 3 bytes (0xf9 and two length
-// bytes): the slots then fill 16 * 33 bytes before the value byte, which only 16 hash references do.
-// fast_decode_header() also takes a 4-byte header with a leading zero, which would leave room for one
-// embedded node of 32 bytes and shift the slots after it.
+// Full branch of 16 hash references, slot i at 3 + 33 i.
 [[gnu::always_inline]] inline bool has_full_branch_orig(const BranchNode& b) noexcept {
     typedef uint32_t __attribute__((may_alias)) w32;
     const w32* const lens = reinterpret_cast<const w32*>(std::assume_aligned<8>(b.orig_child_len.data()));
@@ -470,20 +465,22 @@ inline ByteView encode_leaf(const LeafNode& l) {
 [[gnu::always_inline]] inline bool fill_branch_child(BranchNode& out, size_t i,
                                                      uint8_t start_byte,
                                                      const uint8_t* data, size_t len) {
-    if (len == 0) {
-        out.child_len[i] = 0;  // empty child (RLP empty string 0x80)
+    if (start_byte == rlp::kEmptyStringCode) {
+        out.child_len[i] = 0;
         out.child_ptr[i] = nullptr;
         return true;
     }
-    if (start_byte != 0xa0) {
-        if (len > 31) return false;  // embedded child must fit child[i].bytes (with header byte)
+    if (start_byte == 0xa0) {
+        if (len != 32) return false;
+        out.child_len[i] = 32;
+        out.child_ptr[i] = data;  // reference witness blob; no copy
+    } else if (start_byte >= 0xc0 && start_byte <= 0xde) {  // list, payload <= 30
         out.child_len[i] = static_cast<uint8_t>(len + 1);
-        out.child[i].bytes[0] = start_byte;  // keep header byte for embedded child
+        out.child[i].bytes[0] = start_byte;
         out.child_ptr[i] = nullptr;
         std::copy_n(data, len, &out.child[i].bytes[1]);
     } else {
-        out.child_len[i] = 32;  // 0xa0 hashref is always 32 bytes
-        out.child_ptr[i] = data;  // reference witness blob; no copy
+        return false;
     }
     out.mask |= (1 << i);
     return true;
@@ -491,7 +488,7 @@ inline ByteView encode_leaf(const LeafNode& l) {
 
 // Decode one branch child from `remaining` into slot i, advancing `remaining`.
 // A branch child is only: 0x80 (empty) | 0xa0+32 (hash ref) | short embedded
-// list (0xc0..0xf7, <32B). Skips the general decode_header (no single-byte /
+// list (payload <= 30 bytes). Skips the general decode_header (no single-byte /
 // long-string / long-list handling a branch child never hits).
 [[gnu::always_inline]] inline bool fill_branch_child_rlp(BranchNode& out, size_t i, ByteView& remaining) {
     if (remaining.empty()) return false;
@@ -512,7 +509,7 @@ inline ByteView encode_leaf(const LeafNode& l) {
     }
     if (b0 >= 0xc0 && b0 <= 0xf7) {  // embedded short list
         const size_t payload = static_cast<size_t>(b0 - 0xc0);
-        if (payload > 31) return false;  // must fit child[i].bytes (header + payload)
+        if (payload > 30) return false;  // child_len 32 is the hash-ref class
         if (remaining.size() < 1 + payload) return false;
         out.child[i].bytes[0] = b0;
         std::copy_n(remaining.data() + 1, payload, &out.child[i].bytes[1]);
@@ -535,17 +532,10 @@ inline bool decode_branch(ByteView payload, BranchNode& out) {
         if (!fill_branch_child_rlp(out, i, remaining)) return false;
     }
 
-    // Decode value - usually empty
-    if (remaining.size() == 1 && remaining[0] == rlp::kEmptyStringCode) {
-        out.value = {};
-        return true;  // value empty + list fully consumed
-    }
-    // Rare: non-empty value.
-    auto hdr_value = rlp::decode_header(remaining);
-    if (!hdr_value || hdr_value->list) return false;
-    out.value = remaining.substr(0, hdr_value->payload_length);
-    remaining.remove_prefix(hdr_value->payload_length);
-    return remaining.empty();
+    // Fixed-key tries end at leaves.
+    if (remaining.size() != 1 || remaining[0] != rlp::kEmptyStringCode) return false;
+    out.value = {};
+    return true;
 }
 
 inline bool decode_ext_or_leaf(ByteView payload, bool& is_leaf,
@@ -570,17 +560,8 @@ inline bool decode_ext_or_leaf(ByteView payload, bool& is_leaf,
     if (!h2 || h2->list) [[unlikely]] return false;
 
     if (!is_leaf) {
-        // Extension: for hash references, return just the 32-byte hash (not RLP-encoded)
-        // For embedded nodes, return the full RLP
-        if (h2->payload_length == 32) {
-            // Hash reference: return just the payload (32 bytes)
-            second = remaining.substr(0, 32);
-        } else {
-            // Embedded node: return full RLP-encoded form (header + payload)
-            size_t header_len = static_cast<size_t>(remaining.data() - second_start);
-            size_t total_len = header_len + h2->payload_length;
-            second = ByteView{second_start, total_len};
-        }
+        if (*second_start != 0xa0) [[unlikely]] return false;  // only a 32-byte hash
+        second = remaining.substr(0, 32);
     } else {
         // Leaf: return just the value payload
         second = remaining.substr(0, h2->payload_length);
@@ -636,7 +617,6 @@ inline Kind decode_node(ByteView payload, BranchNode& out_branch,
 
     // Element 1
     const uint8_t e1_start = remaining.empty() ? 0 : *remaining.data();
-    const uint8_t* e1_start_ptr = remaining.data();
     auto h1 = rlp::decode_header(remaining);
     if (!h1) return kInvalid;
     const ByteView e1_payload = remaining.substr(0, h1->payload_length);
@@ -649,12 +629,8 @@ inline Kind decode_node(ByteView payload, BranchNode& out_branch,
         if (e1_list) [[unlikely]] return kInvalid;
 
         if (!is_leaf) {
-            if (h1->payload_length == 32) {
-                second = e1_payload;  // exactly the 32-byte hash payload
-            } else {
-                size_t header_len = static_cast<size_t>(e1_payload.data() - e1_start_ptr);
-                second = ByteView{e1_start_ptr, header_len + h1->payload_length};
-            }
+            if (e1_start != 0xa0) [[unlikely]] return kInvalid;  // only a 32-byte hash
+            second = e1_payload;
         } else {
             // No trie has a leaf without a value: a key whose value goes loses its leaf. As a grid line it would
             // be empty, and its fold would delete the ancestors it leaves empty too, where the seek's folds must
@@ -692,7 +668,7 @@ inline Kind decode_node(ByteView payload, BranchNode& out_branch,
                 ++p;
             } else if (b0 >= 0xc0 && b0 <= 0xf7) {  // embedded short list
                 const size_t plen_ = static_cast<size_t>(b0 - 0xc0);
-                if (plen_ > 31) return kInvalid;  // must fit child[i].bytes (header + payload)
+                if (plen_ > 30) return kInvalid;  // child_len 32 is the hash-ref class
                 if (static_cast<size_t>(end - p) < 1 + plen_) return kInvalid;
                 out_branch.child[i].bytes[0] = b0;
                 std::copy_n(p + 1, plen_, &out_branch.child[i].bytes[1]);
