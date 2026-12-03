@@ -192,7 +192,7 @@ void EarlyFoldPool::launch(std::shared_ptr<EarlyFoldSet> set) {
         launchers_.pop_front();
     }
     launchers_.push_back(pool_.submit([this, set = std::move(set)] {
-        pool_.parallel_for(threads_, [&set](unsigned) { set->work(); });
+        pool_.parallel_for(pool_.size(), [&set](unsigned) { set->work(); });
     }));
 }
 
