@@ -2052,6 +2052,8 @@ std::string EngineApi::handle(std::string_view body) {
             const auto t_arrive = std::chrono::steady_clock::now();
             const auto arrival_lag_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
+            // Busy from arrival to this branch's reply: the warmer stops here, not at execute().
+            const BlockPipeline::BusyGuard busy_guard{pipe_};
 
             evmc::bytes32 claimed{};
             FrontPass front;  // --front-overlap: filled by the decode when the pipeline runs it

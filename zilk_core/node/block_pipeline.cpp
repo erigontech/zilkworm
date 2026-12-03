@@ -478,8 +478,8 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                                       .budget_bytes = cfg_.hot_warm_bytes,
                                       .rewarm_s = cfg_.hot_warm_rewarm_s});
         // The thread walks nothing until a payload has run (HotWarm::run), and
-        // executing_ is what it watches to stop for the next one.
-        hotwarm_ = std::make_unique<HotWarm>(db_, hot_contracts_, &executing_, cfg_.engine_cpu, true);
+        // busy_ is what it watches to stop for the next one's arrival.
+        hotwarm_ = std::make_unique<HotWarm>(db_, hot_contracts_, &busy_, cfg_.engine_cpu, true);
     }
 }
 
@@ -891,11 +891,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         engine_pin.active = sched_setaffinity(0, sizeof(set), &set) == 0;
     }
 #endif
-    executing_.store(true);
-    struct Executing {
-        std::atomic<bool>& f;
-        ~Executing() { f.store(false); }
-    } executing_guard{executing_};
+    const BusyGuard busy_guard{*this};  // nests inside the arrival's guard
     if (cfg_.chain == nullptr) {
         out.status = Outcome::Status::kInternalError;
         out.internal = Error::kBadPayload;

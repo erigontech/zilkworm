@@ -54,7 +54,7 @@ void BlockPipeline::pool_loop_() {
         }
         again = false;
         if (stop_.load()) break;
-        if (executing_.load() || pool_ == nullptr || cfg_.chain == nullptr) continue;
+        if (busy_.load() || pool_ == nullptr || cfg_.chain == nullptr) continue;
         if (!window_open()) continue;
         const HeadInfo head = this->head();
         if (!budget_set || budget_head != head.number) {
@@ -169,7 +169,7 @@ void BlockPipeline::pool_loop_() {
                         if (!rs) return;
                         silkworm::ExecutionProcessor proc{tmpl, *rs, st, *cfg_.chain};
                         for (const size_t i : assign[t]) {
-                            if (executing_.load() || stop_.load()) break;  // a payload arrived
+                            if (busy_.load() || stop_.load()) break;  // a payload arrived
                             silkworm::Receipt r;
                             proc.execute_transaction(tmpl.transactions[i], r);
                         }
@@ -178,7 +178,7 @@ void BlockPipeline::pool_loop_() {
                         // ran: test it before the next chunk of work, the
                         // batched hashing (the warm loop's per-account
                         // cancellation checks keep their place).
-                        if (executing_.load() || stop_.load()) return;
+                        if (busy_.load() || stop_.load()) return;
                         // The entry's keys hashed batched (4-way AVX2 where
                         // available), memoized.
                         std::vector<const uint8_t*> akeys, skeys;
@@ -200,7 +200,7 @@ void BlockPipeline::pool_loop_() {
                                                        skeys.size());
                         size_t ai = 0, si = 0;
                         for (const auto& [addr, ar] : rec.accounts()) {
-                            if (executing_.load() || stop_.load()) break;
+                            if (busy_.load() || stop_.load()) break;
                             const auto owner = std::bit_cast<evmc::bytes32>(ahash[ai].bytes);
                             ++ai;
                             n += prefetch::warm_path(db_, *rt, evmc::bytes32{}, owner);
@@ -217,7 +217,7 @@ void BlockPipeline::pool_loop_() {
             for (auto& w : workers) w.join();
             // Only a round that ran to the end has warmed what it was given;
             // an interrupted one leaves the entries for the next round.
-            if (executing_.load() || stop_.load()) {
+            if (busy_.load() || stop_.load()) {
                 pool_stats_.interrupted.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }

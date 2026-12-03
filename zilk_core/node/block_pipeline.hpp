@@ -475,6 +475,27 @@ class BlockPipeline {
     //! empty with --hot-warm off, which builds no scorer and no thread.
     std::string hotwarm_json() const;
 
+    //! A payload in flight: entered at its arrival (engine_api, before the decode)
+    //! and in execute(), left when it is answered. The warmer and pick() poll busy_.
+    void busy_enter() noexcept {
+        if (busy_depth_.fetch_add(1, std::memory_order_relaxed) == 0)
+            busy_.store(true, std::memory_order_relaxed);
+    }
+    void busy_leave() noexcept {
+        if (busy_depth_.fetch_sub(1, std::memory_order_relaxed) == 1)
+            busy_.store(false, std::memory_order_relaxed);
+    }
+    //! One payload in flight: from where it is declared to the reply or the return.
+    struct BusyGuard {
+        explicit BusyGuard(BlockPipeline& p) : p_{p} { p_.busy_enter(); }
+        ~BusyGuard() { p_.busy_leave(); }
+        BusyGuard(const BusyGuard&) = delete;
+        BusyGuard& operator=(const BusyGuard&) = delete;
+
+      private:
+        BlockPipeline& p_;
+    };
+
     //! The config this pipeline was made with (read-only: EngineApi reads
     //! log_detail to shape the VALID line).
     const Config& config() const noexcept { return cfg_; }
@@ -863,7 +884,9 @@ class BlockPipeline {
     bool cg_have_{false};
     bool pool_kick_{false};
     std::atomic<bool> stop_{false};
-    std::atomic<bool> executing_{false};
+    //! A payload in flight, and the enters not yet left (guards nest).
+    std::atomic<bool> busy_{false};
+    std::atomic<int> busy_depth_{0};
     //! Written by the pool thread, read by the status thread.
     struct {
         std::atomic<uint64_t> rounds{0}, txs{0}, positions{0}, ms{0}, interrupted{0};
