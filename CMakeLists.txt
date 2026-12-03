@@ -182,6 +182,7 @@ if(BUILD_TESTING)
     zilk_core/core/execution/div_mod_frontend_test.cpp
     zilk_core/core/execution/precompile_ecrec_test.cpp
     zilk_core/core/execution/precompile_lookup_test.cpp
+    zilk_core/core/execution/precompile_zisk_model_test.cpp
     zilk_core/core/execution/exp_pow2_base_test.cpp
     zilk_core/core/execution/kzg_pairing_test.cpp
     zilk_core/core/execution/mulmod_sparse_test.cpp
@@ -202,6 +203,7 @@ if(BUILD_TESTING)
     zilk_core/core/trie_zz/grid_mpt_unfold_test.cpp
     zilk_core/core/trie_zz/encode_branch_patch_test.cpp
     zilk_core/core/trie_zz/grid_mpt_kprefix_test.cpp
+    zilk_core/core/trie_zz/keccak_cap_test.cpp
     zilk_core/core/trie_zz/grid_mpt_capacity_test.cpp
     zilk_core/core/trie_zz/full_branch_hash_test.cpp
     zilk_core/core/trie_zz/grid_mpt_word_loads_test.cpp
@@ -356,6 +358,8 @@ if(BUILD_TESTING)
     # secp256k1: ecdsa_test signs with it to make its inputs.
     list(APPEND ZILK_TEST_LIBS zilk_node secp256k1)
   endif()
+  # precompile_zisk_model_test compiles the guest's CSR-header paths against a host model.
+  target_include_directories(zilkworm.tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/prover/guest_zisk/src/include)
   # kzg_pairing_test builds proofs and its reference pairing with blst.
   target_link_libraries(zilkworm.tests PRIVATE ${ZILK_TEST_LIBS} blst::blst Catch2::Catch2WithMain)
   # The Airbender guest's blst cyclotomic squaring only exists inside evmone's patch script. The
