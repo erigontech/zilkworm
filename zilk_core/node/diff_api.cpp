@@ -934,13 +934,11 @@ std::optional<GetReply> DiffApi::get_diff_block(std::string_view rest) {
     if (*n > meta.head) return error_reply(416, "block is above the head " + std::to_string(meta.head));
     const uint64_t floor = journal_floor(*txn, meta);
     if (*n <= floor) return error_reply(416, "block is below the retention window: earliest " + std::to_string(floor + 1));
-    auto list = bal::block_access_list(db_, *txn, *n);
-    if (!list) {
-        if (list.error() == Error::kNotFound) return error_reply(416, "block outside the retention window");
-        return error_reply(503, std::string{"block_access_list: "} + to_string(list.error()));
-    }
-    const Bytes ssz = bal::encode_ssz(*list);
-    return octets(std::string{reinterpret_cast<const char*>(ssz.data()), ssz.size()});
+    // The recorded row only: a block recorded no list (pre-Amsterdam, --no-bal) has none,
+    // and the journal-derived stand-in is not the block's list.
+    const auto ssz = bal::stored_bal_ssz(db_, *txn, *n);
+    if (!ssz) return error_reply(416, "no access list recorded for this block");
+    return octets(std::string{reinterpret_cast<const char*>(ssz->data()), ssz->size()});
 }
 
 }  // namespace zilkworm::host
