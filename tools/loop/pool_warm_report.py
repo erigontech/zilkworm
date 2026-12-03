@@ -8,6 +8,8 @@ overall landed fraction, landed by rank decile of the selection order, by
 sender, entries-per-sender histogram, tip quantiles landed vs not, declared
 gas selected vs the block's gas used. The log carries no per-transaction
 block contents, so the dump-vs-block-txs match is reported as unavailable.
+"landed" = the entry left the pool by the next head for any reason (block
+inclusion, expiry, higher-tip replacement), so landed tips read low.
 
 Stdlib only. Log is opened read-only.
 """
@@ -249,6 +251,7 @@ def text_report(agg, meta):
     add(f"pool warm dump report: {meta['pairs']} pairs, "
         f"{agg['total_entries']} entries, landed {agg['total_landed']} "
         f"({fmt_pct(agg['total_landed'], agg['total_entries'])})")
+    add("landed = left the pool by the next head for any reason (block, expiry, higher-tip replacement): landed tips read low")
     if meta.get("pending_dumps"):
         add(f"dumped without a landed line (log ends first): {meta['pending_dumps']}")
     if meta.get("landed_unpaired"):
