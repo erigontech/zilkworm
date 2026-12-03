@@ -350,3 +350,26 @@ TEST_CASE("hotwarm counts warmed and touched pages and prunes the untouched", "[
     busy = true;              // a payload in flight: the report steps aside
     CHECK(w.report(later) == true);  // one page left: nothing to poll
 }
+
+TEST_CASE("hotwarm re-warms a walked contract from its page list, and walks again every 4th time", "[node][hotwarm]") {
+    TempDb tmp{"rewarm"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0);
+    constexpr int kRows = 9000;
+    fill_rows(*db, a, kRows);
+    auto track = PageTrack::for_map(tmp.path.filename().string().c_str());
+    REQUIRE(track != nullptr);
+    double t = 1000.0;
+    auto scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40, 0), HotContracts::Clock{[&t] { return t; }});
+    scorer->note_tx(a);
+    std::atomic<bool> busy{false}, pool_round{false};
+    HotWarm w{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{}, &pool_round};
+    REQUIRE(w.warm_one() == static_cast<uint64_t>(kRows));  // the walk
+    const uint64_t walked = w.stats().rows;
+    for (int i = 1; i <= 3; ++i) CHECK(w.warm_one() == static_cast<uint64_t>(kRows));  // page-list re-warms
+    CHECK(w.stats().rows == walked);  // no rows walked by them
+    CHECK(w.warm_one() == static_cast<uint64_t>(kRows));  // the 4th re-warm walks again
+    CHECK(w.stats().rows == 2 * walked);
+    pool_round = true;  // a pool round runs: the warmer steps aside
+    CHECK(w.warm_one() == 0);
+}

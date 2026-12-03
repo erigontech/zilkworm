@@ -147,7 +147,8 @@ class HotWarm {
     //! (pipeline_util.hpp); `start_thread` false: a test drives warm_one() itself
     //! and live() says so.
     HotWarm(HostDb& db, std::shared_ptr<HotContracts> scorer, std::atomic<bool>* busy,
-            int engine_cpu, bool start_thread, PageTrack* track = nullptr, PageOpts popts = {});
+            int engine_cpu, bool start_thread, PageTrack* track = nullptr, PageOpts popts = {},
+            const std::atomic<bool>* yield = nullptr);
     ~HotWarm();
 
     HotWarm(const HotWarm&) = delete;
@@ -188,13 +189,19 @@ class HotWarm {
         double first_s{-1};           //!< first finish: prune_s counts from here
         bool pruned{false};           //!< pages now holds only the touched ones
         uint64_t rows{0};
+        uint64_t rewarms{0};          //!< every 4th re-warm walks again: commits move pages (copy-on-write)
     };
-    bool busy() const noexcept { return busy_ != nullptr && busy_->load(std::memory_order_relaxed); }
+    //! A payload in flight, or (yield) a pool pre-execution round running: the warmer steps aside.
+    bool busy() const noexcept {
+        return (busy_ != nullptr && busy_->load(std::memory_order_relaxed)) ||
+               (yield_ != nullptr && yield_->load(std::memory_order_relaxed));
+    }
 
     HostDb& db_;
     std::shared_ptr<HotContracts> scorer_;
     std::atomic<bool>* busy_;
     const int engine_cpu_;
+    const std::atomic<bool>* const yield_;
     PageTrack* const track_;
     const PageOpts popts_;
     std::map<evmc::address, Walked> walked_;

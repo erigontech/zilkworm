@@ -775,8 +775,7 @@ void usage() {
         "  --hot-warm-report-s <s>\n"
         "                         log warmed / touched / resident pages this often\n"
         "                         (default 600)\n"
-        "  --hot-warm-prune-s <s> drop warmed pages execution has not read this long\n"
-        "                         after the first warm (MADV_PAGEOUT; default 0 = off)\n"
+        "  --hot-warm-prune-s <s> reserved: only 0 is accepted for now\n"
         "  --sync-commit          commit each block before answering VALID, instead\n"
         "                         of on a background thread (the default); the txpool's\n"
         "                         sweep after each commit then runs before VALID too\n"
@@ -1124,6 +1123,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--hot-warm-prune-s") {
             if (!num("--hot-warm-prune-s", hot_warm_prune_s, 0, kAnyValue)) return 2;
+            if (hot_warm_prune_s != 0) {  // page numbers move under copy-on-write: a prune could drop reused hot pages
+                std::fprintf(stderr, "--hot-warm-prune-s: not yet (page-keyed pruning is unsafe under copy-on-write); use 0\n");
+                return 2;
+            }
         }
         else if (a == "--ser-trace") {  // diagnostics only (ser_trace.hpp): file I/O on the serial thread, never in test1 configs; not in --help
             const std::string v = next("--ser-trace");

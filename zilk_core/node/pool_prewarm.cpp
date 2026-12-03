@@ -75,6 +75,11 @@ void BlockPipeline::pool_loop_() {
         auto entries = pool_->to_warm(head.number, round_cap, intx::uint256{head_base_fee_lo_.load()});
         if (entries.empty()) continue;
         const auto t0 = clock::now();
+        pool_round_.store(true, std::memory_order_relaxed);
+        struct RoundFlag {
+            std::atomic<bool>& f;
+            ~RoundFlag() { f.store(false, std::memory_order_relaxed); }
+        } round_flag{pool_round_};
         try {
             // A template for the next block: the head's header carried
             // forward. Base fee and gas limit are the head's; a transaction

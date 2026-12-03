@@ -35,6 +35,21 @@ void for_runs(const std::vector<uint32_t>& pages, F&& f) {
     }
 }
 
+//! madvise over runs of sorted `pages` in chunks of at most 4096 pages (16 MiB);
+//! false: `stop` said so between chunks (a payload arrived).
+template <class Stop>
+bool advise_runs(const PageTrack& t, const std::vector<uint32_t>& pages, int advice, Stop&& stop) {
+    bool ok = true;
+    for_runs(pages, [&](uint32_t pg, size_t n) {
+        for (size_t off = 0; ok && off < n; off += 4096) {
+            if (stop()) { ok = false; return; }
+            if (off != 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));  // pace: 16 MiB per ms at most
+            (void)::madvise(t.addr_of(pg + static_cast<uint32_t>(off)), std::min<size_t>(4096, n - off) * PageTrack::kPage, advice);
+        }
+    });
+    return ok;
+}
+
 double steady_now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -221,8 +236,10 @@ std::string HotContracts::hex(const evmc::address& a) {
 // ---------------------------------------------------------------- HotWarm ---
 
 HotWarm::HotWarm(HostDb& db, std::shared_ptr<HotContracts> scorer, std::atomic<bool>* busy,
-                 int engine_cpu, bool start_thread, PageTrack* track, PageOpts popts)
-    : db_(db), scorer_(std::move(scorer)), busy_(busy), engine_cpu_(engine_cpu), track_(track), popts_(popts) {
+                 int engine_cpu, bool start_thread, PageTrack* track, PageOpts popts,
+                 const std::atomic<bool>* yield)
+    : db_(db), scorer_(std::move(scorer)), busy_(busy), engine_cpu_(engine_cpu), yield_(yield), track_(track),
+      popts_(popts) {
     last_report_s_ = steady_now_s();
     stats_.warming = "-";
     if (start_thread) {
@@ -287,7 +304,7 @@ void HotWarm::run() noexcept {
         try {
             const bool busy = busy_ != nullptr && busy_->load(std::memory_order_relaxed);
             if (busy) ran = true;
-            if (busy || !ran) {
+            if (busy || !ran || this->busy()) {  // this->busy(): a pool round runs too
                 wait_for(std::chrono::milliseconds(ran ? 50 : 10));
                 continue;
             }
@@ -308,7 +325,7 @@ void HotWarm::run() noexcept {
 }
 
 uint64_t HotWarm::warm_one() {
-    if (busy_ != nullptr && busy_->load(std::memory_order_relaxed)) return 0;
+    if (busy()) return 0;
     const std::vector<HotPick> picks = scorer_->pick(busy_);
     {
         std::lock_guard lk{mu_};
@@ -317,14 +334,15 @@ uint64_t HotWarm::warm_one() {
     if (picks.empty()) return 0;
     const HotPick p = picks.front();
     Walked& w = walked_[p.addr];
-    if (track_ != nullptr && w.done_s >= 0 && !w.pages.empty()) {
+    if (track_ != nullptr && w.done_s >= 0 && !w.pages.empty() && ++w.rewarms % 4 != 0) {
         // A re-warm of a walked contract: ask for its listed pages (only the used ones once
         // pruned); resident pages cost no I/O, so only what was evicted is read again.
         std::vector<uint32_t> sorted = w.pages;
         std::sort(sorted.begin(), sorted.end());
-        for_runs(sorted, [&](uint32_t pg, size_t n) {
-            (void)::madvise(track_->addr_of(pg), n * PageTrack::kPage, MADV_WILLNEED);
-        });
+        if (!advise_runs(*track_, sorted, MADV_WILLNEED, [&] { return busy() || stop_.load(); })) {
+            --w.rewarms;  // a payload cut it short: the same re-warm next time
+            return 0;
+        }
         w.done_s = steady_now_s();
         scorer_->mark_warmed(p.addr, w.rows);
         sys_println("{\"hotwarm\":\"rewarm_pages\",\"addr\":\"" + HotContracts::hex(p.addr) +
@@ -345,8 +363,7 @@ uint64_t HotWarm::warm_one() {
     const auto t0 = std::chrono::steady_clock::now();
     const auto r = warm_table(db_, "storage", o, [&](const char*, uint64_t rows, uint64_t, double) {
         if (on_progress_for_test) on_progress_for_test(rows);
-        stopped = stopped || stop_.load(std::memory_order_relaxed) ||
-                  (busy_ != nullptr && busy_->load(std::memory_order_relaxed));
+        stopped = stopped || stop_.load(std::memory_order_relaxed) || busy();
         return !stopped;
     });
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -405,9 +422,7 @@ bool HotWarm::report(double now) {
         r = std::min<uint64_t>(r, w.pages.size());
         if (popts_.prune_s > 0 && !w.pruned && w.first_s >= 0 && now - w.first_s >= double(popts_.prune_s)) {
             std::sort(cold.begin(), cold.end());
-            for_runs(cold, [&](uint32_t pg, size_t n) {
-                (void)::madvise(track_->addr_of(pg), n * PageTrack::kPage, MADV_PAGEOUT);
-            });
+            if (!advise_runs(*track_, cold, MADV_PAGEOUT, [&] { return busy() || stop_.load(); })) return false;
             pruned += cold.size();
             std::erase_if(w.pages, [&](uint32_t pg) { return !track_->was_touched(pg); });
             w.pruned = true;

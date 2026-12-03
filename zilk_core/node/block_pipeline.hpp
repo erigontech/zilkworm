@@ -890,7 +890,8 @@ class BlockPipeline {
     std::atomic<bool> stop_{false};
     //! A payload in flight, and the enters not yet left (guards nest).
     std::atomic<bool> busy_{false};
-    std::atomic<bool> executing_{false};  // inside execute() only: the pool prewarm's stop signal
+    std::atomic<bool> executing_{false};
+    std::atomic<bool> pool_round_{false};  // a pool pre-execution round runs: the hot warmer yields to it  // inside execute() only: the pool prewarm's stop signal
     std::atomic<int> busy_depth_{0};
     //! Written by the pool thread, read by the status thread.
     struct {

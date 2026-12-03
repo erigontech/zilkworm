@@ -150,7 +150,7 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
             while (rc == MDBX_SUCCESS) {
                 ++out.rows;
                 out.bytes += k.iov_len + v.iov_len;
-                if (o.track != nullptr && o.track->covers(v.iov_base)) {
+                if (o.track != nullptr && o.pages != nullptr && o.track->covers(v.iov_base)) {
                     const uint32_t pg = o.track->page_of(v.iov_base);
                     if (o.pages->empty() || o.pages->back() != pg) {
                         o.pages->push_back(pg);
