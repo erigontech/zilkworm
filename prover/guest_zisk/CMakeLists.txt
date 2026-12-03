@@ -20,6 +20,23 @@ option(Z6M_ZISK_HEAP_STATS "Print heap high-water at exit" OFF)
 
 add_compile_definitions(ZISK NO_THREAD_LOCAL)
 
+set(Z6M_CHAIN "" CACHE STRING "Chain config to compile in; the network named by an MFBD input is then ignored")
+if(Z6M_CHAIN)
+    add_compile_definitions(Z6M_CHAIN="${Z6M_CHAIN}")
+endif()
+
+include(${Z6M_ROOT}/cmake/z6m_rollup.cmake)
+
+option(Z6M_SINGLE_BUNDLE "Reject an MFBD input that holds more than one bundle" OFF)
+if(Z6M_SINGLE_BUNDLE)
+    add_compile_definitions(Z6M_SINGLE_BUNDLE)
+endif()
+
+option(Z6M_POST_MERGE_ONLY "Leave out the pre-merge rules: reject every block with a non-zero difficulty" OFF)
+if(Z6M_POST_MERGE_ONLY)
+    add_compile_definitions(Z6M_POST_MERGE_ONLY)
+endif()
+
 include(GNUInstallDirs)
 
 set(SILKWORM_MAIN_DIR "${Z6M_ROOT}")

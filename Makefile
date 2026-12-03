@@ -144,7 +144,11 @@ z6m_guest_zisk:
 		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/prover/guest_zisk/cmake/riscv64im-zisk.cmake \
 		-DCMAKE_BUILD_TYPE=Release \
 		-DZISK=ON \
-		-DUSE_HASH_KEY=$(ZISK_USE_HASH_KEY)
+		-DUSE_HASH_KEY=$(ZISK_USE_HASH_KEY) \
+		-DZ6M_POST_MERGE_ONLY=$(Z6M_POST_MERGE_ONLY) \
+		-DZ6M_ROLLUP=$(Z6M_ROLLUP) \
+		-DZ6M_CHAIN=$(Z6M_CHAIN) \
+		-DZ6M_SINGLE_BUNDLE=$(Z6M_SINGLE_BUNDLE)
 	$(ZISK_ENV) cmake --build $(ZISK_BUILD_DIR) -j$$(nproc)
 
 # ziskemu vs native public values on BENCH_CORPUS_DIR.
