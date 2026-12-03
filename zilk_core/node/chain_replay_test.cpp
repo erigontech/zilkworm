@@ -2435,6 +2435,41 @@ TEST_CASE("root writes-only changes nothing: random blocks", "[node][chain][root
     if (early) CHECK(early_taken > 0);
 }
 
+// --root-writes-only leaves a read-only DB-resident account to the second check: the pre-reply
+// check hashes no address of it (s_ncreated drops by one) and both checks get the same root.
+TEST_CASE("root writes-only skips an untouched DB-resident account", "[node][chain][root-writes-only]") {
+    TempDb tmp{"rwoskip"};
+    auto db = tmp.open();
+    BlockHeader parent = header_at(0, silkworm::kEmptyRoot);
+    const evmc::address a = pf_addr(4242);
+    const evmc::address b = pf_addr(4243);
+    {  // block 1 puts a in the database for block 2 to only read
+        const std::vector<PfOp> ops{{PfOp::kCreate, a, {}, {}, 1000}};
+        PfRun r;
+        pf_run_block(*db, parent, 1, ops, nullptr, nullptr, r);
+        REQUIRE(r.res.missing_nodes == 0);
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->commit_block(*w, r.ws).has_value());
+        REQUIRE(w->commit().has_value());
+        parent = header_at(1, r.res.computed_root);
+    }
+    // a is read and not written; b is created, so it hashes either way
+    const std::vector<PfOp> ops{{PfOp::kTouch, a, {}, {}, 0}, {PfOp::kCreate, b, {}, {}, 7}};
+    PfRun ser;
+    pf_run_block(*db, parent, 2, ops, nullptr, nullptr, ser);
+    REQUIRE(ser.res.missing_nodes == 0);
+    CHECK(ser.res.us.s_ncreated == 2);  // a and b
+    PfRun rwo;
+    pf_run_block(*db, parent, 2, ops, nullptr, nullptr, rwo, nullptr, /*writes_only=*/true);
+    REQUIRE(rwo.pre_res.missing_nodes == 0);
+    REQUIRE(rwo.res.missing_nodes == 0);
+    CHECK(rwo.pre_res.us.s_ncreated == 1);  // a: no hash, no sort
+    CHECK(rwo.res.us.s_ncreated == 2);      // the after-reply check has the flag off
+    CHECK(rwo.pre_res.computed_root == ser.res.computed_root);
+    CHECK(rwo.res.computed_root == ser.res.computed_root);
+}
+
 // The same comparison over many more chains: different seeds, worker counts, cache coverage, shapes
 // and database kinds. Hidden by default (it runs for tens of seconds); run it by name or with "[.parallel-folds-long]".
 TEST_CASE("parallel storage folds change nothing: many chains", "[.][parallel-folds-long]") {
