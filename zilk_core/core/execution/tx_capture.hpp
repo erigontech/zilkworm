@@ -443,12 +443,14 @@ class ReuseTable {
     //! The mark a raced run watches: the pass's run aborts when it reads kPublished, the worker's when kCancelled.
     const std::atomic<uint8_t>* mark(size_t i) const noexcept { return &ready_[i]; }
     static constexpr uint8_t kMarkPublished = 2, kMarkCancelled = 4;
-    //! Serial side: the pass's own run of i finished first. True: the worker's run is cancelled (it publishes nothing).
+    //! Serial side: the pass's own run of i finished first. True: the worker's run is cancelled (it publishes nothing);
+    //! false: it had published (or given up) after the pass's run ended (a tie: the pass's run is used).
     bool serial_won(size_t i, uint64_t us) noexcept {
-        ++srace.ser;
         srace.ser_us += us;
         uint8_t r = kRunning;
-        return ready_[i].compare_exchange_strong(r, kCancelled, std::memory_order_acq_rel);
+        const bool cancelled = ready_[i].compare_exchange_strong(r, kCancelled, std::memory_order_acq_rel);
+        ++(cancelled ? srace.ser : srace.tie);
+        return cancelled;
     }
     //! Serial side: the worker published first; the pass's run was aborted after `us`.
     TxCapture* worker_won(size_t i, uint64_t us) noexcept {
@@ -462,7 +464,8 @@ class ReuseTable {
     bool serial_race{false};
     struct SerialRace {
         uint32_t n{0};        //!< races begun by the pass
-        uint32_t ser{0};      //!< won by the pass's run
+        uint32_t ser{0};      //!< won by the pass's run, the worker cancelled
+        uint32_t tie{0};      //!< the pass's run ended first, the worker published (or gave up) before the cancel
         uint32_t wkr{0};      //!< won by the worker's publish
         uint64_t ser_us{0};   //!< pass run time in races it won
         uint64_t wkr_us{0};   //!< pass run time in races it lost (aborted)

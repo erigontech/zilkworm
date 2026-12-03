@@ -2379,10 +2379,10 @@ TEST_CASE("BlockPipeline: --spec-race-serial: the pass runs what a worker is mak
         CHECK_FALSE(outs[2].srace_arm.has_value());
         for (size_t k : {size_t{2}, size_t{3}}) {
             REQUIRE(outs[k].srace.has_value());
-            CHECK(outs[k].srace->ser + outs[k].srace->wkr == outs[k].srace->n);
+            CHECK(outs[k].srace->ser + outs[k].srace->wkr + outs[k].srace->tie == outs[k].srace->n);
             CHECK(outs[k].us.spec_race_run_n == 0);  // nothing is waited for with no limit
             raced += outs[k].srace->n;
-            ser += outs[k].srace->ser;
+            ser += outs[k].srace->ser + outs[k].srace->tie;
             wkr += outs[k].srace->wkr;
         }
         REQUIRE(outs[4].srace_arm.has_value());
@@ -2429,4 +2429,40 @@ TEST_CASE("BlockPipeline: --spec-race-serial: a monster a worker holds is run by
     CHECK(outs[2].us.spec_race_run_n == 0);
     CHECK(outs[2].us.spec_exec_missing == 1);
     CHECK(outs[2].reuse_applied == txs.size() - 1);
+}
+
+TEST_CASE("BlockPipeline: --spec-race-serial: a worker that throws mid-chain while the pass races it stalls nothing, "
+          "and the block is the control's",
+          "[node][spec][pipeline][race][srace][cancel]") {
+    Rigs rigs;
+    rigs.add("control", {.workers = 4, .reuse = 2});
+    rigs.add("srace_throw", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000,
+                             .exec_start_cap_ms = 1, .race_serial = true});
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(970 + i));
+    auto funded = senders;
+    funded.push_back(acct(7));
+    rigs.universe = funded;
+    rigs.fund(funded);
+    // chains {k, k+4, k+8}; index 4 (mid-chain) is held 30 ms, then its hook throws
+    for (auto& r : rigs.rigs) {
+        r->probe->slow_at.store(4);
+        r->probe->slow_us.store(30'000);
+        r->probe->throw_at.store(4);
+    }
+    for (int blk = 0; blk < 2; ++blk) {
+        std::vector<silkworm::Transaction> txs;
+        for (size_t k = 0; k < 12; ++k) {
+            txs.push_back(make_tx(senders[k % senders.size()], 3 * blk + k / senders.size(), acct(9900 + 12 * blk + k)));
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto outs = rigs.run_valid({}, txs);
+        CHECK(std::chrono::steady_clock::now() - t0 < milliseconds{2000});
+        REQUIRE(outs[1].srace.has_value());
+        CHECK(outs[1].srace->ser + outs[1].srace->wkr + outs[1].srace->tie == outs[1].srace->n);
+        CHECK(outs[1].us.spec_race_run_caps == 0);
+        CHECK(outs[1].reuse_ready + outs[1].us.spec_exec_missing == txs.size());
+        CHECK(outs[1].reuse_applied + outs[1].us.spec_exec_missing == txs.size());
+        for (auto& r : rigs.rigs) CHECK(r->probe->threw.load());
+    }
 }

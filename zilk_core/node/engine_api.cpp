@@ -2371,6 +2371,7 @@ std::string EngineApi::handle(std::string_view body) {
                                 (out.srace ? ",\"srace_n\":" + std::to_string(out.srace->n) +
                                                  ",\"srace_ser\":" + std::to_string(out.srace->ser) +
                                                  ",\"srace_wkr\":" + std::to_string(out.srace->wkr) +
+                                                 ",\"srace_tie\":" + std::to_string(out.srace->tie) +
                                                  ",\"srace_drop\":" + std::to_string(out.srace->dropped) +
                                                  ",\"srace_ser_us\":" + std::to_string(out.srace->ser_us) +
                                                  ",\"srace_wkr_us\":" + std::to_string(out.srace->wkr_us)

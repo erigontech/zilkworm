@@ -4263,7 +4263,24 @@ Scenario serial_race_case() {
     return sc;
 }
 
-//! Publishes `i` when the serial pass first reads the loop's slot: the worker wins mid-run, deterministically.
+//! tx0 calls a loop (serial_race_case's) and, only if the call failed, reads BLOCKHASH of an old block and
+//! SELFDESTRUCTs to an account nobody touches: paths the true run never takes. tx1 a transfer.
+Scenario serial_race_nested_case() {
+    Scenario sc = serial_race_case();
+    sc.name = "serial race, nested";
+    const address loop = addr_of(12), parent = addr_of(14), untouched = addr_of(41);
+    Asm a;
+    const auto ok = a.label();
+    a.call_to(loop, 0).jumpi(ok);
+    a.push(kBlockNumber - 200).op(0x40).op(POP);  // BLOCKHASH
+    a.push_addr(untouched).op(SELFDESTRUCT);
+    a.place(ok).op(STOP);
+    sc.parent[parent] = contract(a.build());
+    sc.txs.front().to = parent;
+    return sc;
+}
+
+//! Publishes `i` when the serial pass first reads a slot of the loop: the worker wins mid-run, deterministically.
 class PublishOnSlotRead final : public zilkworm::HostBackend {
   public:
     PublishOnSlotRead(const zilkworm::HostBackend& inner, ReuseTable& t, size_t i) : inner_{inner}, t_{t}, i_{i} {}
@@ -4282,7 +4299,7 @@ class PublishOnSlotRead final : public zilkworm::HostBackend {
 };
 
 struct RaceFixture {
-    Scenario sc = serial_race_case();
+    Scenario sc;
     MemBackend backend{sc.parent};
     std::unique_ptr<silkworm::protocol::RuleSet> rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
     TouchedObserver plain_touched;
@@ -4291,7 +4308,7 @@ struct RaceFixture {
     Block block;
     Captures caps;
 
-    RaceFixture() {
+    explicit RaceFixture(Scenario s = serial_race_case()) : sc{std::move(s)} {
         REQUIRE(rules != nullptr);
         plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr, &plain_touched);
         REQUIRE(ran_every_transaction(plain.err));
@@ -4327,6 +4344,7 @@ struct RaceFixture {
         CHECK(reads.slots == plain_reads.slots);
         CHECK(reads.codes == plain_reads.codes);
         CHECK(bal_account_set(reads, touched.touched) == bal_account_set(plain_reads, plain_touched.touched));
+        CHECK(r.env->state().ancestor_missing() == plain.env->state().ancestor_missing());
         for (const address& a : {addr_of(1), addr_of(30), addr_of(40), addr_of(12), sc.coinbase}) {
             CHECK(r.env->state().read_storage(a, word(1)) == plain.env->state().read_storage(a, word(1)));
         }
@@ -4347,6 +4365,23 @@ TEST_CASE("Reuse: --spec-race-serial: the worker publishes mid-run, the pass dro
     CHECK(t->srace.ser == 0);
     CHECK(t->stats.applied == 2);
     CHECK(t->stats.missing == 0);
+    f.same_as_plain(r, touched);
+}
+
+TEST_CASE("Reuse: --spec-race-serial: an abort in a nested call unwinds every frame: the parent's failure path "
+          "(BLOCKHASH, SELFDESTRUCT to an untouched account) never runs",
+          "[execution][reuse][race][srace]") {
+    RaceFixture f{serial_race_nested_case()};
+    REQUIRE(f.plain.receipts[0].success);
+    CHECK_FALSE(f.plain_reads.absent.contains(addr_of(41)));
+    CHECK_FALSE(f.plain.env->state().ancestor_missing());
+    const auto t = f.table(/*fill0=*/true);
+    const PublishOnSlotRead pub{f.backend, *t, 0};
+    TouchedObserver touched;
+    const Run r = run_block(pub, f.block, *f.rules, t.get(), &touched);
+    CHECK(t->srace.wkr == 1);
+    CHECK(t->stats.applied == 2);
+    CHECK_FALSE(r.env->reads().absent.contains(addr_of(41)));
     f.same_as_plain(r, touched);
 }
 
@@ -4415,10 +4450,10 @@ TEST_CASE("Reuse: --spec-race-serial: a real worker races the pass; whoever wins
         worker.join();
         INFO("round " << round);
         CHECK(t->srace.n == 1);
-        CHECK(t->srace.ser + t->srace.wkr == 1);
-        // ser with published: the worker published between the pass's end and its cancel; ignored, as any late one
-        if (t->srace.ser == 1 && !published) CHECK(t->ready(0) == nullptr);
-        ser += t->srace.ser;
+        CHECK(t->srace.ser + t->srace.wkr + t->srace.tie == 1);
+        if (t->srace.ser == 1) CHECK_FALSE(published);  // cancelled
+        if (t->srace.tie == 1) CHECK(t->ready(0) != nullptr);  // published after the pass's run ended: ignored
+        ser += t->srace.ser + t->srace.tie;
         wkr += t->srace.wkr;
         f.same_as_plain(r, touched);
     }
