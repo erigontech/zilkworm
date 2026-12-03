@@ -661,20 +661,12 @@ TEST_CASE("a failed env close sync leaves SYNC_FAILED too", "[node][steady][exte
     Temp tmp{"markerclose"};
     const auto file = tmp.dir / "state.mdbx";
     const auto marker = tmp.dir / "SYNC_FAILED";
-    HostDb::Options o{};
-    o.extent_dir = tmp.dir / "extent";
+    HostDb::Options o{};  // no extent region: the close's env sync is the one sync a close makes
     {
         auto db = HostDb::open(file, o);
         REQUIRE(db.has_value());
-        REQUIRE(commit_block_at(**db, 1, {}, {}).has_value());
-    }
-    REQUIRE(!std::filesystem::exists(marker));
-    {
-        HostDb::Options ro = o;
-        ro.read_only = true;
-        auto db = HostDb::open(file, ro);
-        REQUIRE(db.has_value());
-        (*db)->set_test_fail_syncs(1);  // the read-only close's env sync fails
+        REQUIRE(commit_block_at(**db, 1, {}, {}).has_value());  // weak head; the close's env sync is its steady point
+        (*db)->set_test_fail_syncs(1);
     }
     CHECK(std::filesystem::exists(marker));
     auto db = HostDb::open(file, o);

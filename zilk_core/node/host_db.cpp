@@ -626,8 +626,8 @@ HostDb::~HostDb() {
     }
     region_.reset();
     if (env_ != nullptr) {
-        // A never-commit close wrote nothing, so its env close sync marks nothing.
-        if (durable && !never_commit()) {
+        // A read-only or never-commit close wrote nothing (mdbx refuses a read-only env's sync), so its env close sync marks nothing.
+        if (durable && !opts_.read_only && !never_commit()) {
             const auto t_sync = std::chrono::steady_clock::now();
             const int src = env_sync_();
             if (src != MDBX_SUCCESS && src != MDBX_RESULT_TRUE) {
