@@ -479,12 +479,24 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                                       .rewarm_s = cfg_.hot_warm_rewarm_s});
         // The thread walks nothing until a payload has run (HotWarm::run), and
         // busy_ is what it watches to stop for the next one's arrival.
-        hotwarm_ = std::make_unique<HotWarm>(db_, hot_contracts_, &busy_, cfg_.engine_cpu, true);
+        page_track_ = PageTrack::for_map(".mdbx");  // the state map's leaf pages; null: no accounting
+        PageTrack* none = nullptr;
+        if (page_track_ && !g_page_track.compare_exchange_strong(none, page_track_.get())) page_track_.reset();  // one tracker per process
+        sys_println(std::string{"{\"hotwarm\":\"page_track\",\"on\":"} + (page_track_ ? "true" : "false") +
+                    ",\"pages\":" + std::to_string(page_track_ ? page_track_->pages() : 0) + "}");
+        hotwarm_ = std::make_unique<HotWarm>(db_, hot_contracts_, &busy_, cfg_.engine_cpu, true, page_track_.get(),
+                                             HotWarm::PageOpts{.report_s = cfg_.hot_warm_report_s,
+                                                               .prune_s = cfg_.hot_warm_prune_s},
+                                             &pool_round_);
     }
 }
 
 BlockPipeline::~BlockPipeline() {
     hotwarm_.reset();  // joins the warmer before the store it walks goes away
+    if (page_track_) {  // readers stop counting before the bitmaps go; another pipeline's tracker stays
+        PageTrack* mine = page_track_.get();
+        g_page_track.compare_exchange_strong(mine, nullptr);
+    }
     {
         std::lock_guard lk{sdrv_mu_};
         sdrv_stop_ = true;
