@@ -60,7 +60,7 @@ evmc::address addr_at(int i) {
 void fill_rows(HostDb& db, const evmc::address& a, int n) {
     auto txn = db.begin_write();
     REQUIRE(txn.has_value());
-    for (int i = 0; i < n; ++i) {
+    for (int i = 1; i <= n; ++i) {  // slot 0 with value 0 is a delete, not a row
         evmc::bytes32 slot{}, value{};
         slot.bytes[30] = static_cast<uint8_t>(i >> 8);
         slot.bytes[31] = static_cast<uint8_t>(i);
@@ -108,7 +108,7 @@ TEST_CASE("hotwarm scorer ranks rows x traffic, decays, and cuts by top-frac, bu
         // decay: one halflife later the traffic of a is halved
         t += 600.0;
         const double half = s.traffic_of(a);
-        CHECK(half > 0.499 && half < 0.501);
+        CHECK((half > 0.499 && half < 0.501));
 
         // prune: ~8 half-lives later both are below kPruneTraffic and forgotten
         t += 600.0 * 8.0;
@@ -211,9 +211,11 @@ TEST_CASE("hotwarm builds no scorer and no thread unless the flag is on", "[node
     BlockPipeline::Config pc{};
     pc.chain = &silkworm::kMainnetConfig;
 
-    BlockPipeline off{*db, pc};
-    CHECK(off.hotwarm_for_test() == nullptr);
-    CHECK(off.hotwarm_json().empty());
+    {
+        BlockPipeline off{*db, pc};
+        CHECK(off.hotwarm_for_test() == nullptr);
+        CHECK(off.hotwarm_json().empty());
+    }
 
     pc.hot_warm = true;
     BlockPipeline on{*db, pc};
