@@ -43,7 +43,6 @@ struct EarlyFoldMeters {
     uint32_t hook_us{0};  //!< the engine thread's time in the observer (copies included)
     uint32_t snap_us{0};  //!< ...of which copying the slots and queueing
     uint32_t work_us{0};  //!< the used folds' own wall time, which the check did not spend
-    uint32_t wait_us{0};  //!< the check's wait for folds still running
 };
 
 //! A fold thread's node source: the block's own view, over the block's node cache (read under its locks). Null: no snapshot.
@@ -116,6 +115,7 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
         bool first_write{false};  //!< tests: an account's last writer is taken to be its first
         uint32_t delay_us{0};     //!< tests: a fold thread waits this long before each fold
         int engine_cpu{-1};       //!< the fold threads stay off it
+        bool wrong_root{false};   //!< tests: every fold taken names a wrong root
     };
     explicit EarlyFolds(Env env);
     ~EarlyFolds() override { end(); }
