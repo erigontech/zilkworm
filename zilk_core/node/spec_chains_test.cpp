@@ -838,6 +838,7 @@ struct RigOptions {
     unsigned respec_threads{0};        //!< Config::respec_threads (0: the default 8)
     uint32_t respec_wait_budget_us{0};  //!< Config::respec_wait_budget_us (0: the default 6000)
     bool respec_late_sweep{false};     //!< Config::respec_late_sweep (the race's plan kept going beside the pass)
+    bool respec_late_sweep_random{false};  //!< Config::respec_late_sweep_random (each block draws on/off)
     uint32_t respec_claim_grace_us{0};  //!< Config::respec_claim_grace_us (0: the pass takes a queued job at once)
     bool witness{true};
     bool ancestor_cache{true};
@@ -882,6 +883,7 @@ struct Rig {
         if (o.respec_threads != 0) pc.respec_threads = o.respec_threads;
         if (o.respec_wait_budget_us != 0) pc.respec_wait_budget_us = o.respec_wait_budget_us;
         pc.respec_late_sweep = o.respec_late_sweep;
+        pc.respec_late_sweep_random = o.respec_late_sweep_random;
         pc.respec_claim_grace_us = o.respec_claim_grace_us;
         pc.ancestor_cache = o.ancestor_cache;
         pc.test_hooks = &hooks;
@@ -2015,6 +2017,122 @@ TEST_CASE("exec_cap_us_for: unset is unset, a fixed cap is fixed, choices are dr
         CHECK(k > 400);
         CHECK(k < 600);
     }
+}
+
+TEST_CASE("arm draws: the cap's and the late sweep's are independent, even, and by the number alone",
+          "[node][spec][cap][arms]") {
+    BlockPipeline::Config c{};
+    c.exec_start_cap_us_choices = {0, 1000, 2000, 4000};
+    c.respec_late_sweep_random = true;
+    constexpr size_t kBlocks = 10'000;
+    size_t cell[4][2] = {};
+    for (uint64_t n = 24'000'000; n < 24'000'000 + kBlocks; ++n) {
+        const auto cap = exec_cap_us_for(c, n);
+        REQUIRE(cap.has_value());
+        const bool late = late_sweep_for(c, n);
+        CHECK(late == late_sweep_for(c, n));
+        ++cell[*cap == 0 ? 0 : *cap == 1000 ? 1 : *cap == 2000 ? 2 : 3][late ? 1 : 0];
+    }
+    for (const auto& row : cell) {
+        for (const size_t k : row) {
+            CHECK(k > kBlocks / 8 * 95 / 100);
+            CHECK(k < kBlocks / 8 * 105 / 100);
+        }
+    }
+    // the flag alone, unless random
+    c.respec_late_sweep_random = false;
+    CHECK_FALSE(late_sweep_for(c, 5));
+    c.respec_late_sweep = true;
+    CHECK(late_sweep_for(c, 5));
+    CHECK(late_sweep_for(c, 6));
+    // the scan's draw, by a request counter: even
+    size_t scanned = 0;
+    for (uint64_t k = 0; k < kBlocks; ++k) scanned += payload_scan_arm(k) ? 1u : 0u;
+    CHECK(scanned > kBlocks / 2 * 95 / 100);
+    CHECK(scanned < kBlocks / 2 * 105 / 100);
+}
+
+TEST_CASE("parse_knob: on and off as before, random only where allowed", "[node][arms]") {
+    CHECK(parse_knob("on", false) == Knob::On);
+    CHECK(parse_knob("off", false) == Knob::Off);
+    CHECK(parse_knob("on", true) == Knob::On);
+    CHECK(parse_knob("off", true) == Knob::Off);
+    CHECK(parse_knob("random", true) == Knob::Random);
+    CHECK_FALSE(parse_knob("random", false).has_value());
+    CHECK_FALSE(parse_knob("", true).has_value());
+    CHECK_FALSE(parse_knob("ON", true).has_value());
+    CHECK_FALSE(parse_knob("1", true).has_value());
+}
+
+TEST_CASE("BlockPipeline: --respec-late-sweep random: each block's arm is drawn, shown on the line's outcome, and the "
+          "block is the control's either way",
+          "[node][spec][pipeline][race][respec][arms]") {
+    Rigs rigs;
+    rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
+    rigs.add("late_off", {.workers = 4, .reuse = 2, .race = true, .respec = true, .read_probe = true});
+    rigs.add("late_on", {.workers = 4, .reuse = 2, .race = true, .respec = true, .respec_late_sweep = true,
+                         .read_probe = true});
+    rigs.add("late_random", {.workers = 4, .reuse = 2, .race = true, .respec = true,
+                             .respec_late_sweep_random = true, .read_probe = true});
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(500 + i));
+    const evmc::address contract = silkworm::create_address(senders[0], 0);
+    rigs.universe = senders;
+    rigs.universe.push_back(acct(7));
+    rigs.universe.push_back(contract);
+    rigs.fund(senders);
+    for (auto& r : rigs.rigs) {
+        r->probe->read_delay_us.store(300);
+        r->probe->run_delay_us.store(1'200);
+    }
+    std::vector<uint64_t> nonces(senders.size(), 0);
+    {
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto creation = [&](const evmc::bytes32& root) {
+            return make_block_using(parent, {create_tx(senders[0], nonces[0])}, {kCreateGas}, root);
+        };
+        const auto probe = rigs.rigs[0]->run(creation(evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        for (auto& r : rigs.rigs) REQUIRE(r->run(creation(probe.state_root)).status == Status::kValid);
+        ++nonces[0];
+        ++rigs.number;
+    }
+    std::mt19937_64 rng{23};
+    std::set<uint8_t> set_slots;
+    size_t arms_seen[2] = {0, 0};
+    for (int blk = 0; blk < 12; ++blk) {
+        std::vector<silkworm::Transaction> txs;
+        std::vector<uint64_t> used;
+        for (size_t i = 0; i < 20; ++i) {
+            const size_t s = i % senders.size();
+            const auto slot = static_cast<uint8_t>(1 + rng() % 12);
+            txs.push_back(call_tx(senders[s], nonces[s]++, contract, slot));
+            used.push_back(set_slots.insert(slot).second ? kSetGas : kRepeatGas);
+        }
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto probe = rigs.rigs[0]->run(make_block_using(parent, txs, used, evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        const auto block = make_block_using(parent, txs, used, probe.state_root);
+        std::vector<BlockPipeline::Outcome> outs;
+        for (size_t k = 0; k < rigs.rigs.size(); ++k) {
+            outs.push_back(rigs.rigs[k]->run(block));
+            INFO("rig " << k << ", block " << rigs.number + 1);
+            REQUIRE(outs.back().status == Status::kValid);
+            CHECK(outs[k].state_root == outs[0].state_root);
+            CHECK(outs[k].witness_bytes == outs[0].witness_bytes);
+            CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[0]->state(rigs.universe));
+        }
+        // the field exists only under random, and is the block's hash draw
+        CHECK_FALSE(outs[0].late_sweep_arm.has_value());
+        CHECK_FALSE(outs[1].late_sweep_arm.has_value());
+        CHECK_FALSE(outs[2].late_sweep_arm.has_value());
+        REQUIRE(outs[3].late_sweep_arm.has_value());
+        CHECK(*outs[3].late_sweep_arm == late_sweep_arm(rigs.number + 1));
+        ++arms_seen[*outs[3].late_sweep_arm ? 1u : 0u];
+        ++rigs.number;
+    }
+    CHECK(arms_seen[0] > 0);
+    CHECK(arms_seen[1] > 0);
 }
 
 TEST_CASE("BlockPipeline: --exec-start-cap-us 0 releases the serial pass at once; every block is the control's",

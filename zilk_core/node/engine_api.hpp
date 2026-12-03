@@ -210,6 +210,9 @@ class EngineApi {
     //! --payload-scan: a strict one-pass scan of engine_newPayloadV3-V5 (np_scan.hpp) that streams the
     //! transactions to the front pass; any other body takes the parse it would without it.
     void set_payload_scan(bool on) noexcept { payload_scan_ = on; }
+    //! --payload-scan random: each newPayload request draws scan or the parse (a hash of a request counter); the VALID
+    //! line then carries scan 0/1. Needs set_payload_scan(true).
+    void set_payload_scan_random(bool on) noexcept { payload_scan_random_ = on; }
     uint64_t payloads_scan_fast() const noexcept { return scan_fast_.load(std::memory_order_relaxed); }
 
     //! Called with each newPayload block's Outcome, on the engine thread, right after execute (a test or a runner's meter).
@@ -288,6 +291,8 @@ class EngineApi {
     std::function<void(const BlockPipeline::Outcome&)> outcome_observer_;
     std::atomic<uint64_t> sax_fast_{0};
     bool payload_scan_{false};
+    bool payload_scan_random_{false};
+    std::atomic<uint64_t> scan_draws_{0};
     std::atomic<uint64_t> scan_fast_{0};
     //! Non-canonical blocks (side_chain.hpp). Own lock: taken after mu_, never before. Every keeping path goes through side_.put,
     //! bounded by 128 blocks / 256 MiB (set_side_chain_limits) with remembered invalids capped at kMaxBad.

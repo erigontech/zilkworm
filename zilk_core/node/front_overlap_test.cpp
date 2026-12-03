@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <iostream>
 #include <fstream>
 #include <optional>
 #include <sstream>
@@ -43,6 +44,7 @@
 #include <zilk_core/core/types/transaction.hpp>
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/dev/root_checker.hpp>
+#include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/node/engine_api.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
@@ -1109,6 +1111,10 @@ TEST_CASE("front-overlap: the single-pass parse answers what the DOM parse answe
     Node scan_front(true);
     scan.api->set_payload_scan(true);
     scan_front.api->set_payload_scan(true);
+    // --payload-scan random: each request draws the scan or the parse; the answers are the same either way.
+    Node scan_rand(true);
+    scan_rand.api->set_payload_scan(true);
+    scan_rand.api->set_payload_scan_random(true);
 
     const silkworm::Block b = dom.make_block(2, &dom.head);  // the head stays: both nodes take the same sequence
     const json p = dom.payload_of(b);
@@ -1370,6 +1376,7 @@ TEST_CASE("front-overlap: the single-pass parse answers what the DOM parse answe
         CHECK(r_dom == r_sax);
         CHECK(r_dom == scan.api->handle(body));
         CHECK(r_dom == scan_front.api->handle(body));
+        CHECK(r_dom == scan_rand.api->handle(body));
     }
 
     // The fast parse was taken -- the shapes a CL sends engage -- and never on
@@ -1378,6 +1385,63 @@ TEST_CASE("front-overlap: the single-pass parse answers what the DOM parse answe
     CHECK(sax.api->payloads_sax_fast() > 0);
     CHECK(scan.api->payloads_scan_fast() > 0);
     CHECK(scan_front.api->payloads_scan_fast() > 0);
+    CHECK(scan_rand.api->payloads_scan_fast() > 0);
+    CHECK(scan_rand.api->payloads_scan_fast() < scan_front.api->payloads_scan_fast());
+}
+
+TEST_CASE("--payload-scan random: both arms answer the same bytes, and the VALID line names the arm",
+          "[node][engine][front][scan]") {
+    Node plain(true), scan_on(true), scan_rand(true);
+    scan_on.api->set_payload_scan(true);
+    scan_rand.api->set_payload_scan(true);
+    scan_rand.api->set_payload_scan_random(true);
+    constexpr size_t kBlocks = 24;
+    size_t drawn_scan = 0, drawn_parse = 0;
+    for (size_t k = 0; k < kBlocks; ++k) {
+        const silkworm::Block b = plain.make_block(2);
+        const json p = plain.payload_of(b);
+        const std::string r_plain = plain.call(p);
+        std::string line_on, line_rand;
+        std::string r_on, r_rand;
+        auto valid_line = [](const std::string& text) {
+            std::istringstream in{text};
+            std::string l, found;
+            while (std::getline(in, l)) {
+                if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) found = l;
+            }
+            return found;
+        };
+        {
+            std::ostringstream buf;
+            auto* old = std::cout.rdbuf(buf.rdbuf());
+            r_on = scan_on.call(p);
+            std::cout.rdbuf(old);
+            line_on = valid_line(buf.str());
+        }
+        {
+            std::ostringstream buf;
+            auto* old = std::cout.rdbuf(buf.rdbuf());
+            r_rand = scan_rand.call(p);
+            std::cout.rdbuf(old);
+            line_rand = valid_line(buf.str());
+        }
+        INFO("block " << k);
+        REQUIRE(json::parse(r_plain)["result"]["status"] == "VALID");
+        CHECK(r_on == r_plain);
+        CHECK(r_rand == r_plain);
+        REQUIRE_FALSE(line_on.empty());
+        REQUIRE_FALSE(line_rand.empty());
+        CHECK(line_on.find("\"scan\":1") != std::string::npos);
+        const bool arm = payload_scan_arm(k);  // the k-th newPayload request of the node
+        CHECK(line_rand.find(arm ? "\"scan\":1" : "\"scan\":0") != std::string::npos);
+        CHECK(line_rand.find(arm ? "\"scan\":0" : "\"scan\":1") == std::string::npos);
+        (arm ? drawn_scan : drawn_parse)++;
+        CHECK(plain.head_state() == scan_rand.head_state());
+    }
+    CHECK(drawn_scan > 0);
+    CHECK(drawn_parse > 0);
+    CHECK(scan_rand.api->payloads_scan_fast() == drawn_scan);
+    CHECK(scan_on.api->payloads_scan_fast() == kBlocks);
 }
 
 //! EIP-7934 on the payload path, and the request list's commitment, on the

@@ -466,6 +466,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     std::optional<uint64_t> cap_us;
     const auto asked_us = exec_cap_us_for(cfg, block.header.number);
     out.exec_cap_us = asked_us;
+    if (cfg.respec_late_sweep_random) out.late_sweep_arm = late_sweep_for(cfg, block.header.number);
     if (asked_us) cap_us = *asked_us;
     else if (cfg.exec_start_cap_ms != 0) cap_us = uint64_t{cfg.exec_start_cap_ms} * 1000;
     else if (spec_race) cap_us = 4000;
@@ -522,7 +523,7 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             // so every capture the plan can have is published, and a sweep kept going would find nothing to
             // revisit -- the flag stands down for the block.
             auto& run = respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
-                                       cfg.respec_late_sweep && spec_race);
+                                       late_sweep_for(cfg, block.header.number) && spec_race);
             reuse_table->round_two_limit = cfg.respec_wait_limit_us;
             reuse_table->round_two_budget = cfg.respec_wait_budget_us;
             reuse_table->claim_grace_us = cfg.respec_claim_grace_us;
