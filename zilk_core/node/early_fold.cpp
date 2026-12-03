@@ -309,23 +309,23 @@ void EarlyFolds::queue_due(Acct& a, int32_t t) {
     due_.push(Due{at, a.gen, &a});
 }
 
+//! A started fold's copy is no longer the account's final slots: take the task back and count the fold late.
+void EarlyFolds::void_fold(Acct& a) {
+    if (a.task == nullptr || a.dirty) return;
+    a.dirty = true;
+    ++meters_.late;
+    (void)set_->steal(*a.task);  // not begun: no thread spends the time
+}
+
 void EarlyFolds::taint(Acct& a) {
     a.tainted = true;
-    if (a.task != nullptr && !a.dirty) {
-        a.dirty = true;
-        ++meters_.late;
-        (void)set_->steal(*a.task);
-    }
+    void_fold(a);
 }
 
 void EarlyFolds::note_write(Acct& a, int32_t t) {
     a.wlast = std::max(a.wlast, t);
     if (a.task != nullptr) {
-        if (!a.dirty) {
-            a.dirty = true;
-            ++meters_.late;
-            (void)set_->steal(*a.task);  // not begun: no thread spends the time
-        }
+        void_fold(a);
         return;
     }
     if (!a.queued) {

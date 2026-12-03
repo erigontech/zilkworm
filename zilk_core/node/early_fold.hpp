@@ -160,6 +160,7 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
     Acct& acct(const evmc::address& a);
     void note_write(Acct& a, int32_t t);
     void taint(Acct& a);
+    void void_fold(Acct& a);
     void queue_due(Acct& a, int32_t t);
     void rescan(int32_t t);
     void scan_capture(uint32_t i, const ::silkworm::TxCapture& c);
