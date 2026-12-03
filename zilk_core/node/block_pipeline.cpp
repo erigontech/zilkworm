@@ -2378,8 +2378,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 static_cast<uint32_t>(std::min<uint64_t>(k_fold.mf.load(std::memory_order_relaxed), UINT32_MAX));
             out.attrib.fold_off_us = static_cast<uint32_t>(
                 std::min<uint64_t>(k_fold.off_ns.load(std::memory_order_relaxed) / 1000, UINT32_MAX));
-            // The block's cold-read histogram is complete here: the last backends to join
-            // it were the fold workers', inside the check.
+            // The serial backend joins again here: the check's own cold reads (and the serial
+            // folds', when the folds ran inside the check) came after its first join at the
+            // exec stretch's end. The fold workers joined inside the check.
+            backend.join_miss_hist(sp.hist);
+            // The block's cold-read histogram is complete here: the last joins are this one
+            // and the fold workers', inside the check.
             auto u32 = [](uint64_t v) { return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX)); };
             auto fig = [&u32](const MissHistTotals::Table& t) {
                 BlockPipeline::Outcome::ColdMiss f;
