@@ -259,11 +259,12 @@ struct BlobTx {
     TxPool::Submission bare(uint64_t added_at = 0) const { return TxPool::Submission{rlp, std::nullopt, added_at}; }
 };
 
-BlobTx blob_tx(const Key& k, uint64_t nonce, size_t blobs, uint32_t per_blob, uint8_t tag, uint64_t max_fee = 100) {
+BlobTx blob_tx(const Key& k, uint64_t nonce, size_t blobs, uint32_t per_blob, uint8_t tag, uint64_t max_fee = 100,
+               uint64_t chain = 1) {
     BlobTx out;
     silkworm::Transaction tx;
     tx.type = silkworm::TransactionType::kBlob;
-    tx.chain_id = intx::uint256{1};
+    tx.chain_id = intx::uint256{chain};
     tx.nonce = nonce;
     tx.max_priority_fee_per_gas = intx::uint256{1};
     tx.max_fee_per_gas = intx::uint256{max_fee};
@@ -823,6 +824,16 @@ TEST_CASE("TxPool keeps a blob sidecar whole, with cell proofs or with blob proo
         CHECK(pool.add({blob_tx(k, 1, 10, 1, 6).submission()}) == 0);
         CHECK(pool.stats().r_invalid == 2);
     }
+}
+
+TEST_CASE("TxPool on Chiado caps a blob transaction at 2 blobs", "[node][txpool][blobs][gnosis]") {
+    Env env;
+    const Key k{1};
+    env.fund(k.addr);
+    TxPool pool{*env.db, TxPool::Config{.chain_id = 10200}};
+    CHECK(pool.add({blob_tx(k, 0, 3, TxPool::kCellsPerBlob, 1, 100, 10200).submission()}) == 0);
+    CHECK(pool.stats().r_invalid == 1);
+    CHECK(pool.add({blob_tx(k, 0, 2, TxPool::kCellsPerBlob, 2, 100, 10200).submission()}) == 1);
 }
 
 TEST_CASE("TxPool refuses a blob transaction whose sidecar does not match it", "[node][txpool][blobs]") {

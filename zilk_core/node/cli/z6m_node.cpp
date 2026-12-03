@@ -33,7 +33,6 @@
 extern char** environ;
 
 #include <zilk_core/core/chain/config.hpp>
-#include <zilk_core/node/network_name.hpp>
 #include <zilk_core/core/execution/processor.hpp>
 #include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
@@ -42,6 +41,7 @@ extern char** environ;
 #include <zilk_core/node/diff_saver.hpp>
 #include <zilk_core/node/engine_api.hpp>
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/network_name.hpp>
 #include <zilk_core/node/cl_catchup.hpp>
 #include <zilk_core/node/cl_fetch.hpp>
 #include <zilk_core/node/reorg.hpp>

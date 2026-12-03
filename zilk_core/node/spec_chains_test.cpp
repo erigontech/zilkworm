@@ -44,7 +44,6 @@
 #include <vector>
 
 #include <zilk_core/core/chain/config.hpp>
-#include <zilk_core/node/network_name.hpp>
 #include <zilk_core/core/state_zz/account_read_test_util.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/core/types_zz/flat_bundle.hpp>
@@ -61,6 +60,7 @@
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/spec_pass.hpp>
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/network_name.hpp>
 #include <zilk_core/node/spec_chains.hpp>
 
 using namespace zilkworm::host;
@@ -840,7 +840,7 @@ struct SeedAccount {
     Bytes code;
 };
 
-//! A genesis with accounts and their trie, for the chains whose rules a block needs contracts to run.
+//! A genesis state with accounts and their trie.
 struct GenesisSeed {
     uint64_t chain_id{0};
     silkworm::BlockHeader header;
@@ -2694,27 +2694,25 @@ TEST_CASE("BlockPipeline: --spec-race-serial: a worker that throws mid-chain whi
 
 namespace {
 
-evmc::bytes32 pad_word(uint64_t v) { return word(v); }
-
 evmc::bytes32 address_word(const evmc::address& a) {
     evmc::bytes32 w{};
     std::memcpy(w.bytes + 12, a.bytes, 20);
     return w;
 }
 
-//! Returns the one reward pair (receiver, amount) from its own code, whatever the call.
+//! Code that returns one (receiver, amount) reward pair.
 Bytes reward_contract(const evmc::address& receiver, uint64_t amount) {
     Bytes code{0x60, 0xC0, 0x60, 0x0C, 0x60, 0x00, 0x39, 0x60, 0xC0, 0x60, 0x00, 0xF3};
-    for (const auto& w : {pad_word(0x40), pad_word(0x80), pad_word(1), address_word(receiver), pad_word(1), pad_word(amount)}) {
+    for (const auto& w : {word(0x40), word(0x80), word(1), address_word(receiver), word(1), word(amount)}) {
         code.append(w.bytes, 32);
     }
     return code;
 }
 
-//! slot 0 += the first amount of the call: SLOAD, CALLDATALOAD(0x84), ADD, SSTORE.
+//! slot 0 += the first withdrawal amount.
 const Bytes kWithdrawalsCode{0x60, 0x00, 0x54, 0x60, 0x84, 0x35, 0x01, 0x60, 0x00, 0x55, 0x00};
 
-//! A dynamic-fee transaction on Chiado with a fixed valid signature: its sender is what that signature recovers to.
+//! A Chiado transfer whose sender is its fixed signature's signer.
 silkworm::Transaction gnosis_tx(const evmc::address& to, uint64_t value) {
     silkworm::Transaction tx;
     tx.type = silkworm::TransactionType::kDynamicFee;
@@ -2750,7 +2748,7 @@ TEST_CASE("BlockPipeline: Chiado rules, one root and one witness whatever the sp
     std::memset(system_address.bytes, 0xff, 20);
     system_address.bytes[19] = 0xfe;
 
-    // Two blocks of six transactions; the sender of each is whatever its signature recovers to, so each has its own.
+    // Two blocks of six transfers.
     std::vector<std::vector<silkworm::Transaction>> txs(2);
     GenesisSeed seed;
     seed.chain_id = chiado.chain_id;
@@ -2764,7 +2762,8 @@ TEST_CASE("BlockPipeline: Chiado rules, one root and one witness whatever the sp
             txs[b].push_back(tx);
         }
     }
-    seed.accounts.push_back({rules.block_reward_contract, 1, 0, reward_contract(reward_to, kReward)});
+    const Bytes reward_code = reward_contract(reward_to, kReward);
+    seed.accounts.push_back({rules.block_reward_contract, 1, 0, reward_code});
     seed.accounts.push_back({rules.withdrawal_contract, 1, 0, kWithdrawalsCode});
     seed.header = base_header();
     seed.header.timestamp = *chiado.shanghai_time + 1000;  // Shanghai, before Cancun
@@ -2789,13 +2788,15 @@ TEST_CASE("BlockPipeline: Chiado rules, one root and one witness whatever the sp
     intx::uint256 fee_total = 0;
     for (size_t b = 0; b < 2; ++b) {
         const auto outs = rigs.run_valid(withdrawals[b], txs[b]);
+        CHECK(outs[0].reuse_ready == txs[b].size());
+        CHECK(outs[0].reuse_applied > 0);
         slot0 += withdrawals[b][0].amount;
         const uint64_t number = rigs.number;
         const auto header = rigs.rigs[0]->header(number);
         INFO("block " << number);
         fee_total += header.base_fee_per_gas.value_or(0) * header.gas_used;
 
-        // The state: the reward minted, the base fee in the collector, the contract's slot, nothing for the system caller.
+        // State: reward, fee collector, withdrawal slot.
         for (auto& r : rigs.rigs) {
             auto rt = r->db->begin_read();
             REQUIRE(rt.has_value());
@@ -2812,15 +2813,26 @@ TEST_CASE("BlockPipeline: Chiado rules, one root and one witness whatever the sp
             CHECK_FALSE(r->db->get_account(*rt, acct(900)).has_value());  // a withdrawal pays the contract, not the address
         }
 
-        // The witness: no system caller in it, and the stateless run of it ends on the node's root.
+        if (b == 0) {
+            // Either contract's code altered in the witness: the stateless run cannot reach the node's root.
+            for (const Bytes* code : {&reward_code, &kWithdrawalsCode}) {
+                const Bytes good = rigs.rigs[0]->witness(number);
+                auto bad_blob = std::vector<uint8_t>(good.begin(), good.end());
+                const auto at = std::search(bad_blob.begin(), bad_blob.end(), code->begin(), code->end());
+                REQUIRE(at != bad_blob.end());
+                *(at + static_cast<std::ptrdiff_t>(code->size()) - 1) ^= 1;
+                silkworm::cmd::state_transition::StateTransition st{std::span<uint8_t>{bad_blob}};
+                const auto res = st.run();
+                INFO("failed " << st.failed());
+                CHECK((st.failed() || res.post_state_root != header.state_root));
+            }
+        }
+
+        // Witness: re-runs to the node's root.
         for (auto& r : rigs.rigs) {
             Bytes env = r->witness(number);
             REQUIRE_FALSE(env.empty());
             CHECK_FALSE(contains(env, system_address));
-            CHECK(contains(env, rules.block_reward_contract));
-            CHECK(contains(env, rules.withdrawal_contract));
-            if (b > 0) CHECK(contains(env, collector));  // a credit creates it, no read needs it before
-            CHECK(contains(env, reward_to));
             std::vector<uint8_t> blob(env.begin(), env.end());
             std::span<uint8_t> bundle_bytes{blob.data() + zilkworm::kInputHeaderSizeMFBD, blob.size() - zilkworm::kInputHeaderSizeMFBD};
             const auto loaded = zilkworm::load_flat_bundle(bundle_bytes);

@@ -7,8 +7,7 @@
 
 namespace zilkworm::host {
 
-//! Key in test::kNetworkConfig whose rules a bundle of this chain must run under.
-//! Holesky and hoodi have no entry there and keep the label they always had.
+//! The test::kNetworkConfig key a bundle of this chain runs under.
 constexpr const char* network_name_for_chain(uint64_t chain_id) noexcept {
     switch (chain_id) {
         case 10200: return "chiado";
