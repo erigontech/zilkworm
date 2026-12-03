@@ -924,8 +924,16 @@ TEST_CASE("hotwarm holds a contract whose walk under pressure major-faulted on i
     constexpr int kRows = 20000;
     PressureRig r{"pressure_churn", kRows, 10};
     r.pressure = true;
+    REQUIRE(r.w->warm_one() == static_cast<uint64_t>(kRows));  // the first walk faults by definition: no verdict
     r.fault_step = 100000;  // a walk reads the counter twice: far more faults than listed pages
-    REQUIRE(r.w->warm_one() == static_cast<uint64_t>(kRows));
+    CHECK(r.w->stats().churn_held == 0);
+    for (int i = 1; i <= 3; ++i) {  // page-list re-warms
+        r.t += 101;
+        CHECK(r.w->warm_one() == static_cast<uint64_t>(kRows));
+    }
+    CHECK(r.w->stats().churn_held == 0);
+    r.t += 101;  // the 4th is a full re-walk: it faulted on its pages
+    CHECK(r.w->warm_one() == static_cast<uint64_t>(kRows));
     CHECK(r.w->stats().churn_held == 1);
     r.t += 101;  // due again, but held for 4 x rewarm_s
     CHECK(r.w->warm_one() == 0);
@@ -937,7 +945,10 @@ TEST_CASE("hotwarm holds a contract whose walk under pressure major-faulted on i
     // without pressure nothing is held
     PressureRig q{"pressure_calm", kRows, 0};
     q.fault_step = 100000;
-    REQUIRE(q.w->warm_one() == static_cast<uint64_t>(kRows));
+    for (int i = 0; i < 5; ++i) {
+        q.t += 101;
+        (void)q.w->warm_one();
+    }
     CHECK(q.w->stats().churn_held == 0);
 }
 

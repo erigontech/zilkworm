@@ -442,6 +442,7 @@ uint64_t HotWarm::warm_one() {
         o.on_edge = [&](bool at_end) { prune_edge_(w, at_end); };
     }
     bool stopped = false;
+    const bool rewalk = w.done_s >= 0;  // a first walk reads cold pages by definition: no churn verdict from it
     const uint64_t mf0 = faults_now_();
     const auto t0 = std::chrono::steady_clock::now();
     const auto r = warm_table(db_, "storage", o, [&](const char*, uint64_t rows, uint64_t, double) {
@@ -476,7 +477,7 @@ uint64_t HotWarm::warm_one() {
     }
     // Its pages kept leaving the cache since the last walk: feeding them under pressure only pushes out others.
     // The pages are the walk's own (current numbers); a prune that is due is not put off.
-    if (under && w.pages.size() >= kMinChurnPages && !prune_wanted_(w, now_()) &&
+    if (under && rewalk && w.pages.size() >= kMinChurnPages && !prune_wanted_(w, now_()) &&
         static_cast<double>(w.walk_faults) >= kChurnFaultShare * static_cast<double>(w.pages.size())) {
         scorer_->hold(p.addr);
         w.held = true;
