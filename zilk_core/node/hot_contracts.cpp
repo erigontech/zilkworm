@@ -160,6 +160,7 @@ HotWarm::HotWarm(HostDb& db, std::shared_ptr<HotContracts> scorer, std::atomic<b
         try {
             thread_ = std::thread([this] { run(); });
         } catch (...) {
+            sys_println("{\"hotwarm\":\"thread_start_failed\"}");  // live() then says so
         }
     }
 }
@@ -201,20 +202,30 @@ void HotWarm::run() noexcept {
     leave_engine_cpu(engine_cpu_);
 #ifdef __linux__
     (void)setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 19);
+    lower_io_priority();  // as the commit and catch-up threads: this one only reads
     (void)pthread_setname_np(pthread_self(), "z6m-hotwarm");
 #endif
     // Held off until a payload has run once: the busy flag going true is what
     // proves the engine is up, and no walk may begin before that.
     bool ran = false;
+    uint64_t thrown = 0;  // run() is noexcept: every throw is caught here
     for (;;) {
         if (stop_.load(std::memory_order_relaxed)) break;
-        const bool busy = busy_ != nullptr && busy_->load(std::memory_order_relaxed);
-        if (busy) ran = true;
-        if (busy || !ran) {
-            wait_for(std::chrono::milliseconds(ran ? 50 : 10));
-            continue;
+        try {
+            const bool busy = busy_ != nullptr && busy_->load(std::memory_order_relaxed);
+            if (busy) ran = true;
+            if (busy || !ran) {
+                wait_for(std::chrono::milliseconds(ran ? 50 : 10));
+                continue;
+            }
+            if (warm_one() == 0) wait_for(std::chrono::milliseconds(200));
+        } catch (...) {
+            // First and then rarely: a loop that throws every round must not flood the log.
+            ++thrown;
+            if (thrown == 1 || thrown % 1000 == 0)
+                sys_println("{\"hotwarm\":\"exception\",\"n\":" + std::to_string(thrown) + "}");
+            wait_for(std::chrono::milliseconds(500));
         }
-        if (warm_one() == 0) wait_for(std::chrono::milliseconds(200));
     }
 }
 
