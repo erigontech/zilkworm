@@ -3437,7 +3437,8 @@ TEST_CASE("The VALID line's short shape (--log-detail off) keeps the headline fi
     // meters are all gone, and "us" ends at its stretches.
     for (const auto& k : {"io_stall", "io_stall_prefetch", "io_stall_prewarm", "io_stall_commit", "prefetched",
                           "prewarm_keys", "spec_left", "witness_code_fallback", "node_cache", "shared_entries",
-                          "shared_bytes", "shared_load", "pool_hits", "pool_warmed", "db", "coalesce"}) {
+                          "shared_bytes", "shared_load", "pool_hits", "pool_warmed", "db", "coalesce",
+                          "poolsplit"}) {
         CAPTURE(k);
         CHECK(std::count(top.begin(), top.end(), k) == 0);
     }
@@ -3503,6 +3504,7 @@ TEST_CASE("The --log-detail attribution: tclass, the awaited capture, the cold r
         CAPTURE(k);
         CHECK(j.contains(k));
     }
+    CHECK_FALSE(j.contains("poolsplit"));  // this block had no pool to take the marks from
     CHECK(top[top.size() - 2] == "us");
     CHECK(top.back() == "majflt");
 
@@ -3730,7 +3732,8 @@ TEST_CASE("The --log-detail off attribution: the short line carries none of it, 
     REQUIRE_FALSE(line.empty());
     const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
     // None of the four members, by name or as a group.
-    for (const auto& k : {"tclass", "coldmiss", "refault", "race_tx_n", "race_tx_wall_us", "race_tx_majflt"}) {
+    for (const auto& k : {"tclass", "coldmiss", "refault", "race_tx_n", "race_tx_wall_us", "race_tx_majflt",
+                          "poolsplit"}) {
         CAPTURE(k);
         CHECK_FALSE(j.contains(k));
     }
@@ -3762,7 +3765,89 @@ TEST_CASE("The --log-detail off attribution: the short line carries none of it, 
     CHECK(out.coldmiss.slot.n == 0);
     CHECK(out.coldmiss.code.n == 0);
     CHECK(out.coldmiss.node.n == 0);
+    CHECK_FALSE(out.poolsplit.valid);  // no marks with the flag off (and no pool here)
     CHECK_FALSE(out.refault.valid);
+}
+
+TEST_CASE("poolsplit: the block's transactions and their spec-run figures split by the pool's warmed marks",
+          "[node][pipeline][engine][pool][meter]") {
+    // --log-detail (§1.7.5): the pipeline takes the pool's per-transaction warmed marks
+    // and splits the block's transactions, and the runs' own faults and cold-read waits,
+    // into the class the pool had pre-executed and the one it had not. The engine's line
+    // prints the object only where the pool gave the marks.
+    TxPair pair{kAmple, /*with_pool=*/false, /*fallback_every=*/0};
+    std::mt19937_64 rng{53};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});
+    pair.run({}, pair.chained_txs(rng, 9));  // warms the pipelines
+
+    // Without marks there is no split to build: the pool's data is what the object exists on.
+    const auto txs_a = pair.chained_txs(rng, 10);
+    const auto parent = pair.plain.header(pair.number);
+    const auto probe_a = pair.plain.pipe->execute(make_tx_block(parent, {}, txs_a, evmc::bytes32{}));
+    REQUIRE(probe_a.status == BlockPipeline::Outcome::Status::kInvalid);
+    const silkworm::Block block_a = make_tx_block(parent, {}, txs_a, probe_a.state_root);
+    const auto no_marks = pair.plain.pipe->execute(make_tx_block(parent, {}, txs_a, probe_a.state_root));
+    INFO("no_marks: " << no_marks.validation_error);
+    REQUIRE(no_marks.status == BlockPipeline::Outcome::Status::kValid);
+    CHECK_FALSE(no_marks.poolsplit.valid);
+
+    // With them: the counts are the marks', a pattern no half-split passes by accident.
+    const auto txs_b = pair.chained_txs(rng, 10);
+    const auto parent_b = pair.plain.header(parent.number + 1);
+    const auto probe_b = pair.plain.pipe->execute(make_tx_block(parent_b, {}, txs_b, evmc::bytes32{}));
+    REQUIRE(probe_b.status == BlockPipeline::Outcome::Status::kInvalid);
+    std::vector<uint8_t> marks(txs_b.size(), 0);
+    size_t warm = 0;
+    for (size_t i = 0; i < txs_b.size(); ++i) {
+        if (i % 3 == 1) {
+            marks[i] = 1;
+            ++warm;
+        }
+    }
+    const auto out = pair.plain.pipe->execute(make_tx_block(parent_b, {}, txs_b, probe_b.state_root), nullptr, false,
+                                              nullptr, &marks);
+    INFO("out: " << out.validation_error);
+    REQUIRE(out.status == BlockPipeline::Outcome::Status::kValid);
+    REQUIRE(out.poolsplit.valid);
+    CHECK(out.poolsplit.pool_n == warm);
+    CHECK(out.poolsplit.np_n == txs_b.size() - warm);
+    CHECK(out.poolsplit.pool_n + out.poolsplit.np_n == txs_b.size());
+    // The faults and the waits are sums over the class's runs (0 in a test is legal);
+    // what those runs waited is inside the block's own cold reads, all threads' included.
+    const uint64_t cold =
+        out.coldmiss.acc.ns_us + out.coldmiss.slot.ns_us + out.coldmiss.code.ns_us + out.coldmiss.node.ns_us;
+    CHECK(out.poolsplit.pool_cold_us + out.poolsplit.np_cold_us <= cold);
+
+    // The line: pool data (an empty pool, so every mark is 0) puts the object there with
+    // six figures whose counts are the block's transactions. The engine stamps its own
+    // marks from the pool -- the vector above is only the pipeline's input.
+    EngineApi api{*pair.cached.pipe, *pair.cached.db, pair.cached.chain};
+    api.set_txpool(pair.cached.pool.get());
+    std::string reply, log;
+    {
+        CoutCapture capture;
+        reply = api.handle(new_payload_request(block_a).dump());
+        log = capture.text();
+    }
+    INFO("reply " << reply << "\nlog " << log);
+    REQUIRE(nlohmann::json::parse(reply)["result"]["status"] == "VALID");
+    std::string line;
+    std::istringstream lines{log};
+    for (std::string l; std::getline(lines, l);) {
+        if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) line = l;
+    }
+    REQUIRE_FALSE(line.empty());
+    const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
+    REQUIRE(j.contains("poolsplit"));
+    const auto& ps = j["poolsplit"];
+    for (const auto& k : {"pool_n", "pool_mf", "pool_cold_us", "np_n", "np_mf", "np_cold_us"}) {
+        CAPTURE(k);
+        REQUIRE(ps.contains(k));
+        CHECK(ps[k].is_number());
+    }
+    CHECK(ps["pool_n"].get<uint64_t>() + ps["np_n"].get<uint64_t>() == j["txs"].get<uint64_t>());
 }
 
 TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figures between the warming's and the serial pass's meter",
