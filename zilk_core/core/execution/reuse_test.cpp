@@ -4236,3 +4236,192 @@ TEST_CASE("Respec: what the second round does to the serial pass of a mainnet-sh
     }
     SUCCEED();
 }
+
+// ---- --spec-race-serial: the pass runs a transaction a worker is making ----------------------
+
+namespace {
+
+constexpr uint64_t kLoopGas = 4'000'000;
+
+//! tx0 loops on slot 1 (SLOAD, +1, SSTORE) until gas runs low: long, and an abort point every lap. tx1 a transfer.
+Scenario serial_race_case() {
+    Scenario sc;
+    sc.name = "serial race";
+    const address loop = addr_of(12);
+    sc.parent[addr_of(1)] = eoa(rich());
+    sc.parent[addr_of(30)] = eoa(rich());
+    sc.parent[sc.coinbase] = eoa(1'000'000);
+    Asm a;
+    const auto top = a.label();
+    const auto end = a.label();
+    a.place(top).push(30'000).op(GAS).op(LT).jumpi(end);
+    a.push(1).op(SLOAD).push(1).op(ADD).push(1).op(SSTORE).jump(top);
+    a.place(end).op(STOP);
+    sc.parent[loop] = contract(a.build());
+    sc.add({.from = addr_of(1), .to = loop, .gas_limit = kLoopGas, .worker = 0});
+    sc.add({.from = addr_of(30), .to = addr_of(40), .value = 1, .worker = 1});
+    return sc;
+}
+
+//! Publishes `i` when the serial pass first reads the loop's slot: the worker wins mid-run, deterministically.
+class PublishOnSlotRead final : public zilkworm::HostBackend {
+  public:
+    PublishOnSlotRead(const zilkworm::HostBackend& inner, ReuseTable& t, size_t i) : inner_{inner}, t_{t}, i_{i} {}
+    bool get_account(const address& a, zilkworm::Account& out) const noexcept override { return inner_.get_account(a, out); }
+    bool get_storage(const address& a, const bytes32& key, bytes32& out) const noexcept override {
+        if (a == addr_of(12)) (void)t_.publish(i_);
+        return inner_.get_storage(a, key, out);
+    }
+    ByteView get_code(const bytes32& hash) const noexcept override { return inner_.get_code(hash); }
+    std::optional<ByteView> get_node(const bytes32& hash) const noexcept override { return inner_.get_node(hash); }
+
+  private:
+    const zilkworm::HostBackend& inner_;
+    ReuseTable& t_;
+    size_t i_;
+};
+
+struct RaceFixture {
+    Scenario sc = serial_race_case();
+    MemBackend backend{sc.parent};
+    std::unique_ptr<silkworm::protocol::RuleSet> rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    TouchedObserver plain_touched;
+    Run plain;
+    ReadSet plain_reads;
+    Block block;
+    Captures caps;
+
+    RaceFixture() {
+        REQUIRE(rules != nullptr);
+        plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr, &plain_touched);
+        REQUIRE(ran_every_transaction(plain.err));
+        plain_reads = plain.env->reads();
+        block = make_block(sc, seal_of(plain.receipts));
+        caps = speculate(backend, sc, block, *rules);
+        REQUIRE(caps[0].has_value());
+        REQUIRE(caps[1].has_value());
+        REQUIRE(plain.receipts[0].cumulative_gas_used > kLoopGas / 2);  // the loop ran long
+    }
+    //! tx0's capture in its slot, being made (kRunning); tx1's published. The race on.
+    std::unique_ptr<ReuseTable> table(bool fill0) const {
+        auto t = std::make_unique<ReuseTable>(caps.size(), Mode::kApply);
+        t->race = true;
+        t->race_reexec_max_gas = 1;
+        t->serial_race = true;
+        t->queue(0);
+        REQUIRE(t->start(0));
+        if (fill0) t->slot(0) = *caps[0];
+        t->slot(1) = *caps[1];
+        REQUIRE(t->publish(1));
+        return t;
+    }
+    void same_as_plain(const Run& r, const TouchedObserver& touched) const {
+        REQUIRE(r.err == ValidationResult::kOk);  // sealed by the plain run
+        Problems p;
+        compare_receipts(plain.receipts, r.receipts, p);
+        INFO(p.str());
+        CHECK(p.empty());
+        const ReadSet& reads = r.env->reads();
+        CHECK(reads.accounts == plain_reads.accounts);
+        CHECK(reads.absent == plain_reads.absent);
+        CHECK(reads.slots == plain_reads.slots);
+        CHECK(reads.codes == plain_reads.codes);
+        CHECK(bal_account_set(reads, touched.touched) == bal_account_set(plain_reads, plain_touched.touched));
+        for (const address& a : {addr_of(1), addr_of(30), addr_of(40), addr_of(12), sc.coinbase}) {
+            CHECK(r.env->state().read_storage(a, word(1)) == plain.env->state().read_storage(a, word(1)));
+        }
+    }
+};
+
+}  // namespace
+
+TEST_CASE("Reuse: --spec-race-serial: the worker publishes mid-run, the pass drops its run and applies the capture",
+          "[execution][reuse][race][srace]") {
+    RaceFixture f;
+    const auto t = f.table(/*fill0=*/true);
+    const PublishOnSlotRead pub{f.backend, *t, 0};
+    TouchedObserver touched;
+    const Run r = run_block(pub, f.block, *f.rules, t.get(), &touched);
+    CHECK(t->srace.n == 1);
+    CHECK(t->srace.wkr == 1);
+    CHECK(t->srace.ser == 0);
+    CHECK(t->stats.applied == 2);
+    CHECK(t->stats.missing == 0);
+    f.same_as_plain(r, touched);
+}
+
+TEST_CASE("Reuse: --spec-race-serial: the pass finishes first, cancels the worker, and its run is the block's",
+          "[execution][reuse][race][srace]") {
+    RaceFixture f;
+    const auto t = f.table(/*fill0=*/false);
+    TouchedObserver touched;
+    const Run r = run_block(f.backend, f.block, *f.rules, t.get(), &touched);
+    CHECK(t->srace.n == 1);
+    CHECK(t->srace.ser == 1);
+    CHECK(t->srace.wkr == 0);
+    CHECK(t->stats.applied == 1);
+    CHECK(t->stats.missing == 1);
+    CHECK_FALSE(t->publish(0));  // cancelled: what the worker makes now is dropped
+    CHECK(t->ready(0) == nullptr);
+    f.same_as_plain(r, touched);
+}
+
+TEST_CASE("Reuse: --spec-race-serial: an aborted run keeps nothing", "[execution][reuse][race][srace]") {
+    RaceFixture f;
+    Env env{f.backend};
+    ExecutionProcessor proc{f.block, *f.rules, env.state(), silkworm::kMainnetConfig};
+    std::atomic<uint8_t> mark{ReuseTable::kMarkCancelled};  // already set: the first abort point fires
+    Receipt rc;
+    rc.cumulative_gas_used = 77;
+    REQUIRE(silkworm::protocol::validate_transaction(f.sc.txs[0], env.state(), f.block.header.gas_limit) ==
+            ValidationResult::kOk);
+    const auto* before = env.state().read_account(addr_of(1));
+    REQUIRE(before != nullptr);
+    const uint64_t nonce0 = before->nonce;
+    CHECK_FALSE(proc.execute_transaction_watched(f.sc.txs[0], rc, &mark, ReuseTable::kMarkCancelled));
+    CHECK(rc.cumulative_gas_used == 77);
+    CHECK(env.state().read_account(addr_of(1))->nonce == nonce0);
+    CHECK(env.state().read_storage(addr_of(12), word(1)) == bytes32{});
+    // Not watched for: it runs to the end.
+    mark.store(0);
+    CHECK(proc.execute_transaction_watched(f.sc.txs[0], rc, &mark, ReuseTable::kMarkCancelled));
+    CHECK(rc.cumulative_gas_used == f.plain.receipts[0].cumulative_gas_used);
+    CHECK(env.state().read_account(addr_of(1))->nonce == nonce0 + 1);
+}
+
+TEST_CASE("Reuse: --spec-race-serial: a real worker races the pass; whoever wins, the block is the control's",
+          "[execution][reuse][race][srace]") {
+    RaceFixture f;
+    unsigned ser = 0, wkr = 0;
+    for (int round = 0; round < 12; ++round) {
+        auto t = f.table(/*fill0=*/false);
+        std::atomic<bool> go{false};
+        bool ran = false, published = false;
+        std::thread worker([&] {
+            Env env{f.backend};
+            ExecutionProcessor proc{f.block, *f.rules, env.state(), silkworm::kMainnetConfig};
+            while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+            // Odd rounds give the pass a head start.
+            if (round % 2 == 1) std::this_thread::sleep_for(std::chrono::microseconds(500));
+            Receipt rc;
+            proc.set_capture(&t->slot(0));
+            ran = proc.execute_transaction_watched(f.sc.txs[0], rc, t->mark(0), ReuseTable::kMarkCancelled);
+            published = ran && t->publish(0);
+            if (!published) t->unqueue(0);
+        });
+        TouchedObserver touched;
+        go.store(true, std::memory_order_release);
+        const Run r = run_block(f.backend, f.block, *f.rules, t.get(), &touched);
+        worker.join();
+        INFO("round " << round);
+        CHECK(t->srace.n == 1);
+        CHECK(t->srace.ser + t->srace.wkr == 1);
+        // ser with published: the worker published between the pass's end and its cancel; ignored, as any late one
+        if (t->srace.ser == 1 && !published) CHECK(t->ready(0) == nullptr);
+        ser += t->srace.ser;
+        wkr += t->srace.wkr;
+        f.same_as_plain(r, touched);
+    }
+    INFO("won by the pass " << ser << ", by the worker " << wkr);
+    CHECK(ser + wkr == 12);
+}

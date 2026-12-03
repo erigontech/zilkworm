@@ -844,6 +844,8 @@ struct RigOptions {
     bool ancestor_cache{true};
     bool read_probe{false};  //!< TestHooks::spec_read_probe_for_test is set (to Probe::read)
     uint32_t max_readers{0}; //!< the database's reader table (0: the default)
+    bool race_serial{false};         //!< Config::spec_race_serial
+    bool race_serial_random{false};  //!< Config::spec_race_serial_random
 };
 
 //! A pipeline as the node runs it (speculative workers with reuse and deltas), over a database that holds block 1.
@@ -885,6 +887,8 @@ struct Rig {
         pc.respec_late_sweep = o.respec_late_sweep;
         pc.respec_late_sweep_random = o.respec_late_sweep_random;
         pc.respec_claim_grace_us = o.respec_claim_grace_us;
+        pc.spec_race_serial = o.race_serial;
+        pc.spec_race_serial_random = o.race_serial_random;
         pc.ancestor_cache = o.ancestor_cache;
         pc.test_hooks = &hooks;
         hooks.spec_run_probe_for_test = [p = probe](size_t i) { p->ran(i); };
@@ -2303,4 +2307,126 @@ TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: a heavy transaction nobody
     CHECK(outs[2].us.spec_exec_missing == 0);
     CHECK(outs[2].reuse_ready == txs.size());
     CHECK(outs[2].reuse_applied == txs.size());
+}
+
+TEST_CASE("BlockPipeline: --spec-race-serial: the pass runs what a worker is making; whoever wins, the block is the "
+          "control's, and the random arm is the block's draw",
+          "[node][spec][pipeline][race][respec][srace][arms]") {
+    Rigs rigs;
+    rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
+    rigs.add("wait", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_ms = 1,
+                      .read_probe = true});
+    rigs.add("srace", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_ms = 1,
+                       .read_probe = true, .race_serial = true});
+    rigs.add("srace_respec", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_ms = 1,
+                              .respec = true, .respec_late_sweep = true, .read_probe = true, .race_serial = true});
+    rigs.add("srace_random", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_ms = 1,
+                              .respec = true, .read_probe = true, .race_serial_random = true});
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(600 + i));
+    const evmc::address contract = silkworm::create_address(senders[0], 0);
+    rigs.universe = senders;
+    rigs.universe.push_back(acct(7));
+    rigs.universe.push_back(contract);
+    rigs.fund(senders);
+    for (auto& r : rigs.rigs) {
+        r->probe->read_delay_us.store(300);
+        r->probe->run_delay_us.store(1'200);
+    }
+    std::vector<uint64_t> nonces(senders.size(), 0);
+    {
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto creation = [&](const evmc::bytes32& root) {
+            return make_block_using(parent, {create_tx(senders[0], nonces[0])}, {kCreateGas}, root);
+        };
+        const auto probe = rigs.rigs[0]->run(creation(evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        for (auto& r : rigs.rigs) REQUIRE(r->run(creation(probe.state_root)).status == Status::kValid);
+        ++nonces[0];
+        ++rigs.number;
+    }
+    std::mt19937_64 rng{29};
+    std::set<uint8_t> set_slots;
+    size_t arms_seen[2] = {0, 0};
+    uint32_t raced = 0, ser = 0, wkr = 0;
+    for (int blk = 0; blk < 12; ++blk) {
+        std::vector<silkworm::Transaction> txs;
+        std::vector<uint64_t> used;
+        for (size_t i = 0; i < 20; ++i) {
+            const size_t s = i % senders.size();
+            const auto slot = static_cast<uint8_t>(1 + rng() % 12);
+            txs.push_back(call_tx(senders[s], nonces[s]++, contract, slot));
+            used.push_back(set_slots.insert(slot).second ? kSetGas : kRepeatGas);
+        }
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto probe = rigs.rigs[0]->run(make_block_using(parent, txs, used, evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        const auto block = make_block_using(parent, txs, used, probe.state_root);
+        std::vector<BlockPipeline::Outcome> outs;
+        for (size_t k = 0; k < rigs.rigs.size(); ++k) {
+            outs.push_back(rigs.rigs[k]->run(block));
+            INFO("rig " << k << ", block " << rigs.number + 1);
+            REQUIRE(outs.back().status == Status::kValid);
+            CHECK(outs[k].state_root == outs[0].state_root);
+            CHECK(outs[k].witness_bytes == outs[0].witness_bytes);
+            CHECK(rigs.rigs[k]->witness(rigs.number + 1) == rigs.rigs[0]->witness(rigs.number + 1));
+            CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[0]->state(rigs.universe));
+            CHECK_FALSE(outs[k].reuse_fallback);
+        }
+        // off: no figures; on: a race is won by one side
+        CHECK_FALSE(outs[1].srace.has_value());
+        CHECK_FALSE(outs[1].srace_arm.has_value());
+        CHECK_FALSE(outs[2].srace_arm.has_value());
+        for (size_t k : {size_t{2}, size_t{3}}) {
+            REQUIRE(outs[k].srace.has_value());
+            CHECK(outs[k].srace->ser + outs[k].srace->wkr == outs[k].srace->n);
+            CHECK(outs[k].us.spec_race_run_n == 0);  // nothing is waited for with no limit
+            raced += outs[k].srace->n;
+            ser += outs[k].srace->ser;
+            wkr += outs[k].srace->wkr;
+        }
+        REQUIRE(outs[4].srace_arm.has_value());
+        CHECK(*outs[4].srace_arm == serial_race_arm(rigs.number + 1));
+        CHECK(outs[4].srace.has_value() == *outs[4].srace_arm);
+        ++arms_seen[*outs[4].srace_arm ? 1u : 0u];
+        ++rigs.number;
+    }
+    INFO("raced " << raced << ", won by the pass " << ser << ", by the worker " << wkr);
+    CHECK(raced > 0);
+    CHECK(ser > 0);
+    CHECK(arms_seen[0] > 0);
+    CHECK(arms_seen[1] > 0);
+}
+
+TEST_CASE("BlockPipeline: --spec-race-serial: a monster a worker holds is run by the pass at once, the worker's run "
+          "dropped, and the block is the control's",
+          "[node][spec][pipeline][race][srace]") {
+    Rigs rigs;
+    rigs.add("reexec_off", {.workers = 4, .reuse = 2});
+    rigs.add("reexec_max", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000,
+                            .exec_start_cap_ms = 1});
+    rigs.add("srace", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1,
+                       .race_serial = true});
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(950 + i));
+    senders.push_back(acct(7));
+    rigs.universe = senders;
+    rigs.fund(senders);
+    for (auto& r : rigs.rigs) {
+        r->probe->slow_at.store(0);
+        r->probe->slow_us.store(40'000);
+    }
+    std::vector<silkworm::Transaction> txs;
+    txs.push_back(make_tx(senders[0], 0, acct(9600)));
+    for (size_t k = 1; k < 4; ++k) txs.push_back(make_tx(senders[k], 0, acct(9600 + k)));
+    const auto outs = rigs.run_valid({}, txs);
+    CHECK(outs[1].us.spec_race_run_n == 1);
+    CHECK(outs[1].us.spec_race_run_us >= 30'000);
+    REQUIRE(outs[2].srace.has_value());
+    CHECK(outs[2].srace->n == 1);
+    CHECK(outs[2].srace->ser == 1);
+    CHECK(outs[2].srace->wkr == 0);
+    CHECK(outs[2].us.spec_race_run_n == 0);
+    CHECK(outs[2].us.spec_exec_missing == 1);
+    CHECK(outs[2].reuse_applied == txs.size() - 1);
 }
