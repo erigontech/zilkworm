@@ -1,0 +1,224 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// hot_contracts.hpp: the scorer's cuts (rank rows x traffic, decay, top-frac,
+// GiB budget, rewarm) on an injected clock, and the warmer walking exactly the
+// picked contract's rows until a payload sets busy at a batch edge.
+
+#include <unistd.h>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <zilk_core/core/chain/config.hpp>
+#include <zilk_core/node/block_pipeline.hpp>
+#include <zilk_core/node/hot_contracts.hpp>
+#include <zilk_core/node/host_db.hpp>
+
+using namespace zilkworm::host;
+
+namespace {
+
+struct TempDb {
+    std::filesystem::path path;
+    explicit TempDb(const char* tag) {
+        static std::atomic<int> seq{0};
+        // the pid too: ctest runs each case as its own process, in parallel
+        path = std::filesystem::temp_directory_path() /
+               ("z6m_hotwarm_" + std::string{tag} + "_" + std::to_string(::getpid()) + "_" +
+                std::to_string(seq++) + ".mdbx");
+        cleanup();
+    }
+    ~TempDb() { cleanup(); }
+    void cleanup() const {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        std::filesystem::remove(path.string() + "-lck", ec);
+    }
+    std::unique_ptr<HostDb> open() const {
+        HostDb::Options o{};
+        o.map_size = 256ull << 20;
+        o.retention = 8;
+        auto db = HostDb::open(path, o);
+        REQUIRE(db.has_value());
+        return std::move(*db);
+    }
+};
+
+evmc::address addr_at(int i) {
+    evmc::address a{};
+    a.bytes[19] = static_cast<uint8_t>(i);
+    return a;
+}
+
+//! `n` storage rows of one address: one write txn, n distinct slots.
+void fill_rows(HostDb& db, const evmc::address& a, int n) {
+    auto txn = db.begin_write();
+    REQUIRE(txn.has_value());
+    for (int i = 0; i < n; ++i) {
+        evmc::bytes32 slot{}, value{};
+        slot.bytes[30] = static_cast<uint8_t>(i >> 8);
+        slot.bytes[31] = static_cast<uint8_t>(i);
+        value = slot;
+        REQUIRE(db.put_storage(*txn, a, slot, value));
+    }
+    REQUIRE(txn->commit().has_value());
+}
+
+//! Scorer over an injectable clock: the test moves `t` itself.
+HotContracts::Config cfg(double top_frac, uint64_t budget, uint64_t rewarm_s = 1800) {
+    return HotContracts::Config{.halflife_s = 600, .top_frac = top_frac, .budget_bytes = budget,
+                                .rewarm_s = rewarm_s};
+}
+
+}  // namespace
+
+TEST_CASE("hotwarm scorer ranks rows x traffic, decays, and cuts by top-frac, budget and rewarm",
+          "[node][hotwarm]") {
+    TempDb tmp{"scorer"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0), b = addr_at(1), c = addr_at(2), d = addr_at(3),
+                        e = addr_at(4);
+    constexpr int kRowsA = 5000, kRowsB = 1000, kRowsSmall = 100;
+    fill_rows(*db, a, kRowsA);
+    fill_rows(*db, b, kRowsB);
+    for (const evmc::address x : {c, d, e}) fill_rows(*db, x, kRowsSmall);
+
+    double t = 1000.0;
+    const HotContracts::Clock clock = [&t] { return t; };
+    const double kBudget = static_cast<double>(kRowsA) * HotContracts::kRowBytes;
+
+    SECTION("rank: rows x traffic puts 5000x1 before 1000x2") {
+        HotContracts s{*db, cfg(1.0, 1ull << 40), clock};
+        s.note_tx(a);
+        s.note_tx(b);
+        s.note_tx(b);
+        const auto picks = s.pick();
+        REQUIRE(picks.size() == 2);
+        CHECK(picks[0].addr == a);
+        CHECK(picks[0].rows == kRowsA);
+        CHECK(picks[1].addr == b);
+        CHECK(picks[1].rows == kRowsB);
+
+        // decay: one halflife later the traffic of a is halved
+        t += 600.0;
+        const double half = s.traffic_of(a);
+        CHECK(half > 0.499 && half < 0.501);
+
+        // prune: ~8 half-lives later both are below kPruneTraffic and forgotten
+        t += 600.0 * 8.0;
+        CHECK(s.traffic_of(a) < HotContracts::kPruneTraffic);
+        CHECK(s.pick().empty());
+    }
+
+    SECTION("top-frac: only the busiest share is considered, however small its rows") {
+        HotContracts s{*db, cfg(0.2, 1ull << 40), clock};
+        s.note_tx(a);
+        s.note_tx(b);
+        s.note_tx(c);
+        s.note_tx(d);
+        for (int i = 0; i < 5; ++i) s.note_tx(e);  // busiest, but the smallest rows
+        const auto picks = s.pick();
+        REQUIRE(picks.size() == 1);
+        CHECK(picks[0].addr == e);
+        CHECK(picks[0].rows == kRowsSmall);
+    }
+
+    SECTION("budget: 1.01 x the winner's estimate fits it and refuses the second") {
+        HotContracts s{*db, cfg(1.0, static_cast<uint64_t>(kBudget * 1.01)), clock};
+        s.note_tx(a);
+        s.note_tx(a);
+        s.note_tx(b);
+        const auto picks = s.pick();
+        REQUIRE(picks.size() == 1);
+        CHECK(picks[0].addr == a);
+    }
+
+    SECTION("rewarm: a walk just finished is skipped until rewarm_s passes") {
+        HotContracts s{*db, cfg(1.0, 1ull << 40), clock};
+        s.note_tx(a);
+        REQUIRE(s.pick().size() == 1);
+        s.mark_warmed(a, kRowsA);
+        CHECK(s.pick().empty());
+        t += 1800.0;
+        const auto again = s.pick();
+        REQUIRE(again.size() == 1);
+        CHECK(again[0].addr == a);
+    }
+}
+
+TEST_CASE("hotwarm warmer walks the picked contract only, and stops at a batch edge on busy",
+          "[node][hotwarm]") {
+    TempDb tmp{"warm"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0), b = addr_at(1);
+    constexpr int kRows = 5000;
+    fill_rows(*db, a, kRows);
+    fill_rows(*db, b, 700);
+
+    double t = 1000.0;
+    auto scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40), HotContracts::Clock{[&t] { return t; }});
+    for (int i = 0; i < 10; ++i) scorer->note_tx(a);  // a outranks b, so a is walked first
+    scorer->note_tx(b);
+
+    std::atomic<bool> busy{false};
+    HotWarm w{*db, scorer, &busy, -1, /*start_thread=*/false};
+
+    SECTION("busy at the entry: nothing is picked or walked") {
+        busy = true;
+        CHECK(w.warm_one() == 0);
+        CHECK(w.stats().rows == 0);
+        CHECK(w.stats().picked == 0);
+    }
+
+    SECTION("busy at a batch edge aborts the walk; clearing it finishes the same contract") {
+        // batch_rows = 4096, so the first edge is at 4096 of the 5000 rows
+        w.on_progress_for_test = [&busy](uint64_t rows) {
+            if (rows >= 4096) busy = true;
+        };
+        CHECK(w.warm_one() == 0);
+        auto s = w.stats();
+        CHECK(s.rows == 4096);
+        CHECK(s.done == 0);
+        CHECK(s.picked == 2);  // both were candidates; only the front one is walked
+
+        busy = false;
+        w.on_progress_for_test = {};
+        CHECK(w.warm_one() == kRows);  // only a's rows: 5000, not a's + b's 5700
+        s = w.stats();
+        CHECK(s.rows == 4096 + kRows);
+        CHECK(s.done == 1);
+        CHECK(s.warming == "-");
+    }
+
+    SECTION("one finished walk counts exactly the picked contract's rows") {
+        CHECK(w.warm_one() == kRows);
+        const auto s = w.stats();
+        CHECK(s.rows == kRows);
+        CHECK(s.done == 1);
+        CHECK(w.json().find("\"hotwarm\":{\"picked\":2,\"warming\":\"-\"") != std::string::npos);
+    }
+}
+
+TEST_CASE("hotwarm builds no scorer and no thread unless the flag is on", "[node][hotwarm]") {
+    TempDb tmp{"flag"};
+    auto db = tmp.open();
+    BlockPipeline::Config pc{};
+    pc.chain = &silkworm::kMainnetConfig;
+
+    BlockPipeline off{*db, pc};
+    CHECK(off.hotwarm_for_test() == nullptr);
+    CHECK(off.hotwarm_json().empty());
+
+    pc.hot_warm = true;
+    BlockPipeline on{*db, pc};
+    auto* w = on.hotwarm_for_test();
+    REQUIRE(w != nullptr);
+    CHECK(w->live());
+    CHECK(on.hotwarm_json().find("\"hotwarm\":") != std::string::npos);
+}
