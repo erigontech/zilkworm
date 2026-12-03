@@ -182,6 +182,17 @@ class CatchupBatch final : public HostDb::Overlay {
     //! Waits until everything pending has landed. No-commit mode: nothing, success.
     Result<void> flush_pending();
 
+    //! flush_pending with a deadline: past it the leftover (pending + a chunk in flight) stays unlanded
+    //! and *dropped carries its size; the caller abandons (the next start replays it). A flush failure
+    //! is the error. No-commit mode: nothing, success.
+    Result<void> flush_pending_until(std::chrono::steady_clock::time_point deadline, size_t& dropped);
+
+    //! Blocks the flush has landed over the batch's life (the reclaim generations' counter).
+    uint64_t landed_blocks() const {
+        std::lock_guard lk{mu_};
+        return blocks_landed_;
+    }
+
     //! Arms the flush and waits only until the overlay is under the byte bound (not for the whole backlog: that held
     //! EngineApi::mu_). A flush failure while waiting is the error. No-commit: nothing. Engine thread, between blocks.
     Result<void> flush_to_bound();

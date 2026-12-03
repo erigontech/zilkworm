@@ -642,6 +642,25 @@ Result<void> BlockPipeline::flush_batch() {
     return {};
 }
 
+BlockPipeline::StopDrain BlockPipeline::flush_batch_until(std::chrono::steady_clock::time_point deadline) {
+    StopDrain out;
+    if (!batch_.active()) return out;
+    const size_t unlanded0 = batch_.unlanded_blocks();
+    const uint64_t landed0 = batch_.landed_blocks();
+    size_t left = 0;
+    auto r = batch_.flush_pending_until(deadline, left);
+    if (!r) {
+        out.err = r.error();
+        fail_block(true);
+    } else if (left != 0) {
+        // The deadline with a healthy flush: halt it, let the chunk in flight commit, drop the rest.
+        batch_.abandon_uncommitted();
+    }
+    out.landed = static_cast<size_t>(batch_.landed_blocks() - landed0);
+    out.dropped = unlanded0 > out.landed ? unlanded0 - out.landed : 0;
+    return out;
+}
+
 FrontPass BlockPipeline::front_begin(std::vector<silkworm::Bytes>* raw_txs) {
     if (front_pool_ == nullptr) return FrontPass{};  // --front-overlap off: the caller's bytes stay its own
     auto st = std::make_shared<FrontPass::State>();

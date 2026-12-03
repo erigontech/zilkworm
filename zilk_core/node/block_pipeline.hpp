@@ -593,6 +593,16 @@ class BlockPipeline {
     //! already abandoned and the head is the database's again.
     Result<void> flush_batch();
 
+    //! The clean stop's landing: everything pending, bounded by the deadline. Past it the leftover is
+    //! abandoned (the next start replays it from the database head); a flush failure takes the
+    //! fail_block path. No-commit mode and per-block: nothing, landed 0 dropped 0.
+    struct StopDrain {
+        size_t landed{0};   //!< blocks that reached the database
+        size_t dropped{0};  //!< blocks left unlanded (the deadline, or a flush failure)
+        std::optional<Error> err{};  //!< the flush failure, not the deadline
+    };
+    StopDrain flush_batch_until(std::chrono::steady_clock::time_point deadline);
+
     //! Start a batched catch-up's drain and go: no waiting, no joining (the
     //! drain is the flush thread's work). What a parked catch-up loop calls so
     //! that a batch under the cap does not sit unlanded for the whole park --

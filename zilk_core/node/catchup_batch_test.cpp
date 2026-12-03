@@ -1380,6 +1380,82 @@ TEST_CASE("cl-catchup-commit batch: a flush that fails drops the batch and the c
     REQUIRE(store_digest(*r.db, /*with_stats=*/false) == store_digest(*ref.db, /*with_stats=*/false));
 }
 
+TEST_CASE("cl-catchup-commit batch: the clean-stop drain gives up at its deadline and abandons the rest",
+          "[node][catchup][batch][stopdrain]") {
+    // The slow landing: the flush is held, so the drain cannot finish. The
+    // stop path returns at the deadline with the dropped count and the store
+    // untouched -- what the next start replays from the database head.
+    const auto chain = withdrawal_chain(9, 13);
+    Rig r{"stopdrain", 512, false, 0, false, /*catchup_commit_batch=*/4};
+    r.pipe->pause_batch_flush_for_test(true);
+    for (const auto& b : chain) {
+        const auto o = r.engine->execute_locked(silkworm::Block{b}, true);
+        INFO("batched " << b.header.number << " -> " << static_cast<int>(o.status));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.pipe->batch_unlanded_blocks() == chain.size());
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto d = r.pipe->flush_batch_until(t0 + std::chrono::milliseconds{100});
+    const auto ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(ms < 5000);  // the deadline, not the drain
+    CHECK_FALSE(d.err.has_value());
+    CHECK(d.dropped == chain.size());
+    CHECK(d.landed == 0);
+    REQUIRE(r.db_head() == 1);  // nothing landed
+    r.pipe->pause_batch_flush_for_test(false);
+}
+
+TEST_CASE("cl-catchup-commit batch: the clean-stop drain lands a full backlog, the reopened store has the head",
+          "[node][catchup][batch][stopdrain]") {
+    // The fast landing: the whole chain staged unlanded (a stop with a deep
+    // batch finds it), the drain lands all of it, and a restart opens the
+    // store at the last appended block.
+    const auto chain = withdrawal_chain(9, 13);
+    Rig r{"stopdrain-full", 512, false, 0, false, /*catchup_commit_batch=*/4};
+    r.pipe->pause_batch_flush_for_test(true);
+    for (const auto& b : chain) {
+        const auto o = r.engine->execute_locked(silkworm::Block{b}, true);
+        INFO("batched " << b.header.number << " -> " << static_cast<int>(o.status));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.pipe->batch_unlanded_blocks() == chain.size());
+    REQUIRE(r.db_head() == 1);
+    r.pipe->pause_batch_flush_for_test(false);
+    const auto d = r.pipe->flush_batch_until(std::chrono::steady_clock::now() + std::chrono::seconds{30});
+    CHECK_FALSE(d.err.has_value());
+    CHECK(d.dropped == 0);
+    CHECK(d.landed == chain.size());
+    REQUIRE(r.db_head() == chain.back().header.number);
+    // What a restart opens: the head is the last appended block.
+    r.engine.reset();
+    r.pipe.reset();
+    r.db.reset();
+    Reopened again{r.tmp.path, 512, 4};
+    REQUIRE(again.db_head() == chain.back().header.number);
+}
+
+TEST_CASE("cl-catchup-commit batch: a refused flush on the stop drain lands nothing and reports it",
+          "[node][catchup][batch][stopdrain]") {
+    // The failure branch (what a store refusal rides: the sync-fail refusal
+    // makes every write commit fail): the stop drain reports the error, lands
+    // nothing, drops everything, and the head stays the database's.
+    const auto chain = withdrawal_chain(6, 21);
+    Rig r{"stopdrain-refuse", 512, false, 0, false, /*catchup_commit_batch=*/4};
+    r.pipe->batch_fail_flush_for_test(Error::kDbIo);
+    for (size_t i = 0; i < 4; ++i) {  // the 4th arms the flush, which fails
+        const auto o = r.engine->execute_locked(silkworm::Block{chain[i]}, true);
+        INFO("batched " << chain[i].header.number << " -> " << static_cast<int>(o.status));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+    }
+    const auto d = r.pipe->flush_batch_until(std::chrono::steady_clock::now() + std::chrono::seconds{10});
+    REQUIRE(d.err.has_value());
+    CHECK(d.landed == 0);
+    CHECK(d.dropped == 4);
+    REQUIRE(r.db_head() == 1);  // nothing landed
+    r.pipe->batch_disarm_fail_for_test();
+}
+
 TEST_CASE("a failed commit or append puts the head back on the database's", "[node][catchup][nocommit][failblock]") {
     const auto chain = withdrawal_chain(5, 7);
     const uint64_t first = chain.front().header.number;

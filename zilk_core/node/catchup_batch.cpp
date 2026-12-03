@@ -557,6 +557,24 @@ Result<void> CatchupBatch::flush_pending() {
     return {};
 }
 
+Result<void> CatchupBatch::flush_pending_until(std::chrono::steady_clock::time_point deadline, size_t& dropped) {
+    dropped = 0;
+    if (!active() || never_commit()) return {};
+    {
+        std::lock_guard lk{mu_};
+        flush_due_ = true;
+    }
+    cv_.notify_all();
+    std::unique_lock lk{mu_};
+    const bool drained = cv_.wait_until(lk, deadline, [&] {
+        return stop_.load(std::memory_order_relaxed) || halted_.load(std::memory_order_relaxed) ||
+               err_.has_value() || (pending_.empty() && !flushing_.load(std::memory_order_relaxed));
+    });
+    if (err_) return std::unexpected(*err_);
+    if (!drained) dropped = pending_.size() + inflight_.size();
+    return {};
+}
+
 Result<void> CatchupBatch::flush_to_bound() {
     if (!active() || never_commit()) return {};
     {

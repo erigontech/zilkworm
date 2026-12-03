@@ -64,6 +64,9 @@ namespace {
 volatile std::sig_atomic_t g_stop = 0;
 void on_signal(int) { g_stop = 1; }
 
+// The clean-stop batch drain's bound: well under test1's 180 s swap wait and the 200 s container stop.
+constexpr std::chrono::seconds kStopDrainBound{60};
+
 // Leaf-stub counters (unit 18): how many leaf writes became stubs, how many
 // reads synthesized a leaf, and the two faults -- a stub whose flat row is
 // gone and, with --verify-stub-reads, a synthesized leaf whose keccak is not
@@ -2446,14 +2449,17 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         // the SIGTERM an operator (or docker stop) sent. The cache dumps'
         // sync() used to be the only flush on this path, and only when
         // --cache-persist was set -- a bare clean stop left every landed-but-
-        // unlanded block on the table. The drain runs at the flush thread's
-        // chunk pace; docker stop's grace (900 s on the rigs) covers a full
-        // cap of pending (4 GB drained in ~3 min on the slow bench drive).
-        if (auto r = pipe.flush_batch(); !r) {
-            std::printf("cl-catchup-commit: the pending batch did not land on stop (%s); the head is the "
-                        "database's and the catch-up re-executes the rest\n",
-                        to_string(r.error()));
-        }
+        // unlanded block on the table. The drain is bounded: what the deadline
+        // leaves is abandoned and the next start replays it from the head.
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto d = pipe.flush_batch_until(t0 + kStopDrainBound);
+        const auto ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        std::string why = d.dropped ? "; the next start replays them" : "";
+        if (d.err) why = std::string{" ("} + to_string(*d.err) + "; the next start replays them)";
+        std::printf("cl-catchup-commit: stop drain landed %zu blocks in %lld ms, dropped %zu%s\n", d.landed,
+                    static_cast<long long>(ms), d.dropped, why.c_str());
+        std::fflush(stdout);
     }
     if (diff_saver) {
         diff_saver->stop();
