@@ -36,6 +36,18 @@ endif()
 # QEMU_DEBUG flag — propagates to zilk_core via add_subdirectory
 option(QEMU_DEBUG "Enable QEMU debug mode" OFF)
 
+set(Z6M_CHAIN "" CACHE STRING "Chain config to compile in; the network named by an MFBD input is then ignored")
+if(Z6M_CHAIN)
+  add_compile_definitions(Z6M_CHAIN="${Z6M_CHAIN}")
+endif()
+
+include(${Z6M_ROOT}/cmake/z6m_rollup.cmake)
+
+option(Z6M_SINGLE_BUNDLE "Reject an MFBD input that holds more than one bundle" OFF)
+if(Z6M_SINGLE_BUNDLE)
+  add_compile_definitions(Z6M_SINGLE_BUNDLE)
+endif()
+
 option(Z6M_POST_MERGE_ONLY "Leave out the pre-merge rules: reject every block with a non-zero difficulty" OFF)
 if(Z6M_POST_MERGE_ONLY)
   add_compile_definitions(Z6M_POST_MERGE_ONLY)

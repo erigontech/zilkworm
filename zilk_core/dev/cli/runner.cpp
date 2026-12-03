@@ -8,15 +8,33 @@
 #include <fstream>
 #include <iostream>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "../state_transition.hpp"
 #include <zilk_core/core/common/bytes.hpp>
+#include <zilk_core/core/types/evmc_bytes32.hpp>
 #include <zilk_core/core/types_zz/flat_bundle.hpp>
 
 using namespace silkworm::cmd::state_transition;
 
 namespace {
+
+bool g_result_json = false;
+
+void print_result_json(const StateTransition::Result& r) {
+    using silkworm::to_hex;
+    std::cout << "{\"success\":" << (r.success ? "true" : "false")
+              << ",\"gas_used\":" << r.gas_used
+              << ",\"chain_id\":" << r.chain_id
+              << ",\"parent_hash\":\"" << to_hex(r.parent_hash, true)
+              << "\",\"parent_number\":" << r.parent_number
+              << ",\"parent_state_root\":\"" << to_hex(r.pre_state_root, true)
+              << "\",\"block_number\":" << r.block_number
+              << ",\"block_hash\":\"" << to_hex(r.block_hash, true)
+              << "\",\"post_state_root\":\"" << to_hex(r.post_state_root, true) << "\"}\n";
+}
 
 int run_json_test_file(const std::string& file_path) {
     std::ifstream file(file_path);
@@ -56,6 +74,7 @@ int run_flat_bundle_file(const std::string& file_path) {
     auto state_transition = StateTransition(std::span<uint8_t>{blob});
     const auto result = state_transition.run();
     const uint64_t gas_used = result.gas_used;
+    if (g_result_json) print_result_json(result);
     if (gas_used == StateTransition::kRunFailure) {
         std::cout << "FAIL: " << file_path << "\n";
         return 1;
@@ -72,11 +91,17 @@ int run_flat_bundle_file(const std::string& file_path) {
 
 int main(int argc, const char* argv[]) {
     try {
-        if (argc < 2) {
-            std::cerr << "Usage: " << argv[0] << " <flatWitnessBundle.mfbd>|<test.json>|<test_dir>\n";
+        std::vector<std::string> args;
+        for (int i = 1; i < argc; ++i) {
+            if (std::string_view{argv[i]} == "--result-json") g_result_json = true;
+            else args.emplace_back(argv[i]);
+        }
+        if (args.empty()) {
+            std::cerr << "Usage: " << argv[0]
+                      << " [--result-json] <flatWitnessBundle.mfbd>|<test.json>|<test_dir>\n";
             return 1;
         }
-        const std::string file_path = argv[1];
+        const std::string file_path = args[0];
 
         if (std::filesystem::is_directory(file_path)) {
             bool any_failed = false;

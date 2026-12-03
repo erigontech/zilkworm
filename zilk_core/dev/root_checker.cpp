@@ -762,7 +762,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     }
 #endif
     // acc_updates already sorted: merge of two sorted hash sequences.
-    auto prev_root = direct_state.read_header(header.number - 1, header.parent_hash)->state_root;
+    const auto prev_header = direct_state.read_header(header.number - 1, header.parent_hash);
+    const auto prev_root = prev_header->state_root;
+    out.prev_number = prev_header->number;
     // The first check in a run anchors the whole transition. Which check that is
     // is the caller's business, so report the root and let it decide.
     out.prev_root = prev_root;

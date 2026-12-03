@@ -48,6 +48,8 @@ struct RootCheckResult {
     //! exactly when the caller must not anchor the proof on prev_root.
     bool prev_root_valid{false};
 
+    uint64_t prev_number{0};
+
     //! Summed GridMPT::missing_count(): trie nodes referenced by hash that the
     //! node source could not supply. Non-zero means the *witness or database*
     //! is incomplete, which is a different failure from a block that is simply

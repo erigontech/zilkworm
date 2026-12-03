@@ -163,6 +163,7 @@ Outcome run(std::vector<uint8_t> env) {
 
 }  // namespace
 
+#ifndef Z6M_ROLLUP
 TEST_CASE("a single-block run returns its block hash and both state roots",
           "[state_transition][public_output]") {
     const Chain c = make_chain_ab();
@@ -299,3 +300,171 @@ TEST_CASE("a rejected block ends its bundle", "[state_transition][public_output]
     CHECK(o.r.gas_used == StateTransition::kRunFailure);
     CHECK(o.log.find("not the last of its bundle") != std::string::npos);
 }
+#endif  // !Z6M_ROLLUP
+
+namespace {
+
+bool all_zero(const StateTransition::Result& r) {
+    return !r.success && r.pre_state_root == evmc::bytes32{} && r.post_state_root == evmc::bytes32{} &&
+           r.block_hash == evmc::bytes32{} && r.parent_hash == evmc::bytes32{} && r.chain_id == 0 &&
+           r.parent_number == 0 && r.block_number == 0;
+}
+
+}  // namespace
+
+#ifndef Z6M_ROLLUP
+TEST_CASE("a successful run fills the parent and block fields of the result",
+          "[state_transition][public_output][result_fields]") {
+    const Chain c = make_chain_ab();
+    const Outcome one = run(envelope({bundle(c.genesis_rlp, {ByteView{c.a_rlp}}, c.pre_a)}));
+    REQUIRE_FALSE(one.failed);
+    CHECK(one.r.success);
+    CHECK(one.r.parent_hash == c.genesis.header.hash());
+    CHECK(one.r.parent_number == c.genesis.header.number);
+    CHECK(one.r.pre_state_root == c.genesis.header.state_root);
+    CHECK(one.r.block_number == c.a.header.number);
+    CHECK(one.r.block_hash == c.a.header.hash());
+    CHECK(one.r.post_state_root == c.a.header.state_root);
+    CHECK(one.r.chain_id == 1);
+
+    // A longer bundle anchors at its first block's parent and ends at its last block.
+    const Outcome two = run(envelope({bundle(c.genesis_rlp, {ByteView{c.a_rlp}, ByteView{c.b_rlp}}, c.pre_a)}));
+    REQUIRE_FALSE(two.failed);
+    CHECK(two.r.success);
+    CHECK(two.r.parent_hash == c.genesis.header.hash());
+    CHECK(two.r.parent_number == c.genesis.header.number);
+    CHECK(two.r.block_number == c.b.header.number);
+    CHECK(two.r.block_hash == c.b.header.hash());
+}
+#endif
+
+TEST_CASE("a run that fails commits an all-zero result",
+          "[state_transition][public_output][result_fields][soundness]") {
+    const Chain c = make_chain_ab();
+    SECTION("block number two above its parent") {
+        silkworm::Block gap = c.a;
+        gap.header.number = c.genesis.header.number + 2;
+        const Bytes gap_rlp = encode(gap);
+        const Outcome o = run(envelope({bundle(c.genesis_rlp, {ByteView{gap_rlp}}, c.pre_a)}));
+        CHECK(o.failed);
+        CHECK(all_zero(o.r));
+        CHECK(o.r.gas_used == StateTransition::kRunFailure);
+    }
+    SECTION("corrupted state root") {
+        silkworm::Block bad = c.a;
+        bad.header.state_root.bytes[0] ^= 1;
+        const Bytes bad_rlp = encode(bad);
+        const Outcome o = run(envelope({bundle(c.genesis_rlp, {ByteView{bad_rlp}}, c.pre_a)}));
+        CHECK(o.failed);
+        CHECK(all_zero(o.r));
+#ifdef Z6M_ROLLUP
+        CHECK(o.log.find("validation error at block 0") != std::string::npos);  // chain lacks chiado fork fields
+#else
+        CHECK(o.log.find("State Root Mismatch") != std::string::npos);
+#endif
+    }
+    SECTION("bundle genesis is not the block's parent") {
+        silkworm::Block other = c.genesis;
+        other.header.extra_data = Bytes{0x01};
+        const Outcome o = run(envelope({bundle(encode(other), {ByteView{c.a_rlp}}, c.pre_a)}));
+        CHECK(o.failed);
+        CHECK(all_zero(o.r));
+#ifdef Z6M_ROLLUP
+        CHECK(o.log.find("parent header does not match") != std::string::npos);
+#endif
+    }
+    SECTION("expect-invalid flag on a valid block") {
+        const std::array<uint8_t, 1> flags{kBlockFlagExpectInvalid};
+        const Outcome o = run(envelope({bundle(c.genesis_rlp, {ByteView{c.a_rlp}}, c.pre_a, flags)}));
+        CHECK(o.failed);
+        CHECK(all_zero(o.r));
+#ifdef Z6M_ROLLUP
+        CHECK(o.log.find("flags must be zero") != std::string::npos);
+#endif
+    }
+    SECTION("two blocks in one bundle") {
+        const Outcome o = run(envelope({bundle(c.genesis_rlp, {ByteView{c.a_rlp}, ByteView{c.b_rlp}}, c.pre_a)}));
+#ifdef Z6M_ROLLUP
+        CHECK(o.failed);
+        CHECK(all_zero(o.r));
+        CHECK(o.log.find("exactly one block") != std::string::npos);
+#else
+        CHECK(o.r.success);
+#endif
+    }
+}
+
+#ifdef Z6M_ROLLUP
+namespace {
+
+std::vector<uint8_t> raw_envelope(uint32_t magic, std::string_view body) {
+    std::vector<uint8_t> env(8 + body.size(), 0);
+    std::memcpy(env.data(), &magic, 4);
+    std::memcpy(env.data() + 8, body.data(), body.size());
+    return env;
+}
+
+}  // namespace
+
+TEST_CASE("the rollup build rejects what it does not prove",
+          "[state_transition][public_output][result_fields][soundness]") {
+    const Chain c = make_chain_ab();
+    const auto a_only = [&] { return bundle(c.genesis_rlp, {ByteView{c.a_rlp}}, c.pre_a); };
+
+    SECTION("zero bundles fail instead of skipping") {
+        const Outcome o = run(envelope({}));
+        CHECK(o.failed);
+        CHECK(all_zero(o.r));
+        CHECK(o.r.gas_used == StateTransition::kRunFailure);
+        CHECK(o.log.find("exactly one bundle") != std::string::npos);
+    }
+    SECTION("two bundles") {
+        const Outcome o = run(envelope({a_only(), a_only()}));
+        CHECK(o.failed);
+        CHECK(all_zero(o.r));
+        CHECK(o.log.find("exactly one bundle") != std::string::npos);
+    }
+    SECTION("an EJSN input") {
+        const Outcome o = run(raw_envelope(kInputMagicEJSN, "{}"));
+        CHECK(o.failed);
+        CHECK(all_zero(o.r));
+        CHECK(o.r.gas_used == StateTransition::kRunFailure);
+        CHECK(o.log.find("unsupported input magic") != std::string::npos);
+    }
+    SECTION("a SIB input") {
+        std::vector<uint8_t> env(64, 0xab);
+        env[0] = kInputMagicSIB >> 8;
+        env[1] = kInputMagicSIB & 0xff;
+        const Outcome o = run(env);
+        CHECK(o.failed);
+        CHECK(all_zero(o.r));
+        CHECK(o.r.sib == false);
+        CHECK(o.log.find("unsupported input magic") != std::string::npos);
+    }
+    SECTION("a random input") {
+        std::vector<uint8_t> env(256);
+        uint32_t x = 12345;
+        for (auto& b : env) {
+            x = x * 1664525u + 1013904223u;
+            b = static_cast<uint8_t>(x >> 24);
+        }
+        const Outcome o = run(env);
+        CHECK(o.failed);
+        CHECK(all_zero(o.r));
+    }
+    SECTION("an empty input") {
+        const Outcome o = run(std::vector<uint8_t>{});
+        CHECK(o.failed);
+        CHECK(all_zero(o.r));
+    }
+    SECTION("a block whose number is not its parent's plus one") {
+        silkworm::Block gap = c.a;
+        gap.header.number = c.genesis.header.number + 2;
+        const Bytes gap_rlp = encode(gap);
+        const Outcome o = run(envelope({bundle(c.genesis_rlp, {ByteView{gap_rlp}}, c.pre_a)}));
+        CHECK(o.failed);
+        CHECK(all_zero(o.r));
+        CHECK(o.log.find("parent header does not match") != std::string::npos);
+    }
+}
+#endif

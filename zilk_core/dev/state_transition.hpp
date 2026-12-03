@@ -30,6 +30,9 @@ class StateTransition {
     std::span<uint8_t> envelope_;
     bool failed_{false};
     evmc::bytes32 pre_state_root_{};
+    evmc::bytes32 parent_hash_{};
+    uint64_t parent_number_{0};
+    uint64_t block_number_{0};
     evmc::bytes32 post_state_root_{};
     evmc::bytes32 block_hash_{};
     uint64_t chain_id_{0};
@@ -50,10 +53,14 @@ class StateTransition {
     // Transition summary committed to the guest public values.
     struct Result {
         uint64_t gas_used{0};
+        bool success{false};              // all checks passed; zero fields on failure (rollup)
         evmc::bytes32 pre_state_root{};   // parent root the proof starts from (MPT validation anchor)
         evmc::bytes32 post_state_root{};  // state root of the last proven block
         evmc::bytes32 block_hash{};       // hash of the last proven block
-        uint64_t chain_id{0};
+        uint64_t chain_id{0};             // baked config under Z6M_CHAIN
+        evmc::bytes32 parent_hash{};      // parent hash of the first block
+        uint64_t parent_number{0};        // number of the hash-bound parent header
+        uint64_t block_number{0};         // number of the last proven block
         // Set for a statelessInputBytes input, whose public values are the 43-byte SSZ
         // StatelessValidationResult {new_payload_request_root, successful_validation, chain_id,
         // schema_id}; all zero when the input could not be decoded.

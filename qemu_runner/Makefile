@@ -25,6 +25,10 @@ EEST_SHA := $(shell python3 -c "import json;print(json.load(open('$(CURDIR)/../t
 EEST_MFBD_DIR ?= $(CURDIR)/../test-fixtures-cache/mfbd-$(EEST_SHA)
 # USE_HASH_KEY=ON enables node-store account recovery.
 USE_HASH_KEY ?= OFF
+Z6M_POST_MERGE_ONLY ?= OFF
+Z6M_ROLLUP ?= OFF
+Z6M_CHAIN ?=
+Z6M_SINGLE_BUNDLE ?= OFF
 
 CMAKE_FLAGS := \
 	-DCMAKE_TOOLCHAIN_FILE=$(CMAKE_TOOLCHAIN) \
@@ -33,6 +37,10 @@ CMAKE_FLAGS := \
 	-DQEMU_SYSTEM=$(QEMU_SYSTEM) \
 	-DQEMU_DEBUG=ON \
 	-DUSE_HASH_KEY=$(USE_HASH_KEY) \
+	-DZ6M_POST_MERGE_ONLY=$(Z6M_POST_MERGE_ONLY) \
+	-DZ6M_ROLLUP=$(Z6M_ROLLUP) \
+	-DZ6M_CHAIN=$(Z6M_CHAIN) \
+	-DZ6M_SINGLE_BUNDLE=$(Z6M_SINGLE_BUNDLE) \
 	-G "Unix Makefiles" \
 	-Wno-dev
 

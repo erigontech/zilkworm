@@ -46,6 +46,10 @@
 #include <zilk_core/dev/check_root_hashstate.hpp>      // check_root_hashstate gather overload
 #endif
 
+#if defined(Z6M_ROLLUP) && !defined(Z6M_CHAIN)
+#error "Z6M_ROLLUP requires Z6M_CHAIN"
+#endif
+
 namespace silkworm::cmd::state_transition {
 
 using silkworm::protocol::Blockchain;
@@ -129,6 +133,20 @@ std::pair<uint64_t, bool> StateTransition::run_one_bundle(::zilkworm::FlatBundle
         return {0, false};
     }
     chain_id_ = cfg_it->second.chain_id;
+#ifdef Z6M_ROLLUP
+    if (bundle.block_rlps.size() != 1) [[unlikely]] {
+        sys_println("ERROR: rollup bundle must hold exactly one block");
+        failed_ = true;
+        return {0, false};
+    }
+    for (const uint8_t flag : bundle.block_flags) {
+        if (flag != 0) [[unlikely]] {
+            sys_println("ERROR: rollup block flags must be zero");
+            failed_ = true;
+            return {0, false};
+        }
+    }
+#endif
     bundle.direct.set_multi_block(bundle.block_rlps.size() > 1);
     bundle.direct.require_block_hash_headers(!bundle.engine_records.empty());
     Blockchain blockchain{bundle.direct, cfg_it->second, bundle.genesis};
@@ -189,6 +207,17 @@ std::pair<uint64_t, bool> StateTransition::run_one_bundle(::zilkworm::FlatBundle
             }
         }
 
+#ifdef Z6M_ROLLUP
+        {
+            const auto parent = bundle.direct.read_header(block.header.number - 1, block.header.parent_hash);
+            if (!parent || parent->hash() != block.header.parent_hash || block.header.number == 0 ||
+                parent->number != block.header.number - 1) [[unlikely]] {
+                sys_println("ERROR: parent header does not match the block's parent hash and number");
+                failed_ = true;
+                return {0, false};
+            }
+        }
+#endif
         bundle.direct.reset_witness_incomplete();
         const ValidationResult err{blockchain.insert_block(block, false)};
         // Execution that read data the witness omits (code, or the hash of an ancestor its headers do not
@@ -237,6 +266,8 @@ std::pair<uint64_t, bool> StateTransition::run_one_bundle(::zilkworm::FlatBundle
                 if (!was_anchored) {
                     pre_root_set_ = false;
                     pre_state_root_ = {};
+                    parent_hash_ = {};
+                    parent_number_ = 0;
                 }
                 first_root_check = false;
                 sys_println(("block " + std::to_string(i) + " rejected as expected: state root").c_str());
@@ -268,6 +299,7 @@ std::pair<uint64_t, bool> StateTransition::run_one_bundle(::zilkworm::FlatBundle
         // Last validated block in the run is the committed post-state root / block hash.
         post_state_root_ = block.header.state_root;
         block_hash_ = block.header.hash();
+        block_number_ = block.header.number;
         bundle.direct.insert_header(block.header);
         cumulative_gas += block.header.gas_used;
     }
@@ -283,6 +315,8 @@ bool StateTransition::check_root(DirectState& direct_state, BlockHeader& header,
     // root as the pre-state root in the guest public values.
     if (r.prev_root_valid && !pre_root_set_) {
         pre_state_root_ = r.prev_root;
+        parent_hash_ = header.parent_hash;
+        parent_number_ = r.prev_number;
         pre_root_set_ = true;
     }
     return r.ok;
@@ -299,22 +333,26 @@ StateTransition::Result StateTransition::run() {
     if (envelope_.size() >= sizeof(uint32_t)) {
         std::memcpy(&magic, envelope_.data(), sizeof(uint32_t));
     }
+#ifndef Z6M_ROLLUP
     if (envelope_.size() >= 2 && envelope_[0] == (::zilkworm::kInputMagicSIB >> 8) &&
         envelope_[1] == (::zilkworm::kInputMagicSIB & 0xff)) {
         magic = ::zilkworm::kInputMagicSIB;
     }
+#endif
     switch (magic) {
+#ifndef Z6M_ROLLUP
         case ::zilkworm::kInputMagicSIB:
             gas = run_sib();
             break;
         case ::zilkworm::kInputMagicEJSN:
             gas = run_ejsn();
             break;
+#endif
         case ::zilkworm::kInputMagicMFBD:
             gas = run_mfbd();
             break;
         default:
-#ifdef Z6M_HASH_STATE
+#if defined(Z6M_HASH_STATE) && !defined(Z6M_ROLLUP)
             // The HashState guest answers any other input, too short or of another schema, as an
             // undecodable stateless input: the all-zero StatelessValidationResult, not a failed run.
             gas = run_sib();
@@ -324,12 +362,29 @@ StateTransition::Result StateTransition::run() {
 #endif
             break;
     }
+    bool success = !failed_ && gas != kRunFailure && gas != kRunSkipped;
+#ifdef Z6M_ROLLUP
+    if (block_hash_ == evmc::bytes32{} || !pre_root_set_ || post_state_root_ == evmc::bytes32{}) [[unlikely]] {
+        success = false;
+        if (!failed_) sys_println("ERROR: rollup run produced no block hash or state roots");
+        failed_ = true;
+        gas = kRunFailure;
+    }
+#endif
+    if (sib_) success = success && successful_validation_;
+    else if (!success) {
+        return Result{.gas_used = gas};
+    }
     return Result{
         .gas_used = gas,
+        .success = success,
         .pre_state_root = pre_state_root_,
         .post_state_root = post_state_root_,
         .block_hash = block_hash_,
         .chain_id = chain_id_,
+        .parent_hash = parent_hash_,
+        .parent_number = parent_number_,
+        .block_number = block_number_,
         .sib = sib_,
         .new_payload_request_root = new_payload_request_root_,
         .successful_validation = successful_validation_,
@@ -361,6 +416,13 @@ uint64_t StateTransition::run_mfbd() {
     }
     uint64_t n_bundles = 0;
     std::memcpy(&n_bundles, envelope_.data() + 8, sizeof(uint64_t));
+#ifdef Z6M_ROLLUP
+    if (n_bundles != 1) [[unlikely]] {
+        sys_println("ERROR: rollup input must hold exactly one bundle");
+        failed_ = true;
+        return kRunFailure;
+    }
+#endif
 #ifdef Z6M_SINGLE_BUNDLE
     if (n_bundles > 1) [[unlikely]] {
         sys_println("ERROR: MFBD envelope holds more than one bundle");

@@ -100,13 +100,19 @@ clean:
 # Airbender guest's own Makefile defaults it ON (don't export this one, which would turn it off).
 USE_HASH_KEY ?= OFF
 Z6M_POST_MERGE_ONLY ?= OFF
+Z6M_ROLLUP ?= OFF
+Z6M_CHAIN ?=
+Z6M_SINGLE_BUNDLE ?= OFF
 z6m_guest:
 	cmake -S prover/guest_hypercube -B prover/guest_hypercube/build \
 		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/prover/guest_hypercube/cmake/riscv64im-sp1.cmake \
 		-DCMAKE_BUILD_TYPE=Release \
 		-DSP1=ON \
 		-DUSE_HASH_KEY=$(USE_HASH_KEY) \
-		-DZ6M_POST_MERGE_ONLY=$(Z6M_POST_MERGE_ONLY)
+		-DZ6M_POST_MERGE_ONLY=$(Z6M_POST_MERGE_ONLY) \
+		-DZ6M_ROLLUP=$(Z6M_ROLLUP) \
+		-DZ6M_CHAIN=$(Z6M_CHAIN) \
+		-DZ6M_SINGLE_BUNDLE=$(Z6M_SINGLE_BUNDLE)
 	cmake --build prover/guest_hypercube/build -j$$(nproc)
 
 z6m_prover: z6m_guest
@@ -388,7 +394,10 @@ z6m_guest_slib:
 		-DCMAKE_BUILD_TYPE=Release \
 		-DSP1=ON \
 		-DZ6M_HASH_STATE=ON \
-		-DZ6M_POST_MERGE_ONLY=$(Z6M_POST_MERGE_ONLY)
+		-DZ6M_POST_MERGE_ONLY=$(Z6M_POST_MERGE_ONLY) \
+		-DZ6M_ROLLUP=$(Z6M_ROLLUP) \
+		-DZ6M_CHAIN=$(Z6M_CHAIN) \
+		-DZ6M_SINGLE_BUNDLE=$(Z6M_SINGLE_BUNDLE)
 	cmake --build $(GUEST_SLIB_BUILD) -j$$(nproc)
 
 # Z6M_GUEST_ELF: staging a copy blocks z6m_guest relinks.
