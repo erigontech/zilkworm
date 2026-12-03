@@ -2450,7 +2450,7 @@ TEST_CASE("BlockPipeline: --spec-race-serial: a worker that throws mid-chain whi
         r->probe->slow_us.store(30'000);
         r->probe->throw_at.store(4);
     }
-    for (int blk = 0; blk < 2; ++blk) {
+    for (size_t blk = 0; blk < 2; ++blk) {
         std::vector<silkworm::Transaction> txs;
         for (size_t k = 0; k < 12; ++k) {
             txs.push_back(make_tx(senders[k % senders.size()], 3 * blk + k / senders.size(), acct(9900 + 12 * blk + k)));
