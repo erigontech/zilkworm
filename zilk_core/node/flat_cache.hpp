@@ -991,6 +991,7 @@ class FlatCache {
     using SlotEntry = flat_cache_detail::SlotEntry;
     using CodeEntry = flat_cache_detail::CodeEntry;
     using SlotKey = flat_cache_detail::SlotKey;
+    using KeyHash = flat_cache_detail::KeyHash;
 
     struct AccountCharge {
         static size_t of(const evmc::address&, const AccountEntry&) noexcept { return kAccountCharge; }
