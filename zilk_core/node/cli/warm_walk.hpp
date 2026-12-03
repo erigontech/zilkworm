@@ -65,6 +65,8 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
     const auto same = [](const MDBX_val& v, const std::vector<uint8_t>& b) {
         return v.iov_len == b.size() && (b.empty() || std::memcmp(v.iov_base, b.data(), b.size()) == 0);
     };
+    // iov_base is void*: const vector data would not convert (o is const)
+    auto* const ok = const_cast<uint8_t*>(o.only_key.data());
 
     for (;;) {
         bool done = false, pace_due = false, progress_due = false;
@@ -88,13 +90,13 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
                 if (o.only_key.empty()) {
                     rc = mdbx_cursor_get(c, &k, &v, MDBX_FIRST);
                 } else {
-                    k = {o.only_key.data(), o.only_key.size()};
+                    k = {ok, o.only_key.size()};
                     rc = mdbx_cursor_get(c, &k, &v, MDBX_SET_KEY);  // NOTFOUND: key absent
                 }
             } else if (!o.only_key.empty()) {
                 // Resume inside one key: GET_BOTH_RANGE under an exact key; a landing on
                 // any other key means every dup of only_key was already counted.
-                k = {o.only_key.data(), o.only_key.size()};
+                k = {ok, o.only_key.size()};
                 v = {last_val.data(), last_val.size()};
                 rc = mdbx_cursor_get(c, &k, &v, MDBX_GET_BOTH_RANGE);
                 if (rc == MDBX_SUCCESS && same(k, o.only_key)) {
