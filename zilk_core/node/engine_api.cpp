@@ -688,8 +688,9 @@ std::string poolsplit_json(const BlockPipeline::Outcome& out) {
     // Glossary: docs/host-exec/valid-line.md.
     const auto& p = out.poolsplit;
     if (!p.valid) return {};
-    return ",\"poolsplit\":{\"pool_n\":" + std::to_string(p.pool_n) + ",\"pool_mf\":" + std::to_string(p.pool_mf) +
-           ",\"pool_cold_us\":" + std::to_string(p.pool_cold_us) + ",\"np_n\":" + std::to_string(p.np_n) +
+    return ",\"poolsplit\":{\"pool_n\":" + std::to_string(p.pool_n) + ",\"pool_ran\":" + std::to_string(p.pool_ran) +
+           ",\"pool_mf\":" + std::to_string(p.pool_mf) + ",\"pool_cold_us\":" + std::to_string(p.pool_cold_us) +
+           ",\"np_n\":" + std::to_string(p.np_n) + ",\"np_ran\":" + std::to_string(p.np_ran) +
            ",\"np_mf\":" + std::to_string(p.np_mf) + ",\"np_cold_us\":" + std::to_string(p.np_cold_us) + "}";
 }
 

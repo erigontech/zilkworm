@@ -1591,20 +1591,24 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         auto note_poolsplit = [&] {
             // A mark vector that does not cover the block is no marks: the split exists
             // on the pool's data, and misclassifying every transaction would say more
-            // than it knows.
-            if (pool_warmed == nullptr || pool_warmed->size() != tx_count || !cfg_.log_detail) return;
+            // than it knows. Without a ReuseTable there are no run figures at all, so the
+            // object is left unset rather than published with zeros nothing measured.
+            if (pool_warmed == nullptr || pool_warmed->size() != tx_count || !cfg_.log_detail || !reuse_table) return;
             auto& ps = out.poolsplit;
             ps = Outcome::PoolSplit{};
             ps.valid = true;
-            const size_t slots = reuse_table ? std::min<size_t>(tx_count, reuse_table->size()) : 0;
+            const size_t slots = std::min<size_t>(tx_count, reuse_table->size());
             for (size_t i = 0; i < tx_count; ++i) {
                 const bool warm = i < pool_warmed->size() && (*pool_warmed)[i] != 0;
                 uint32_t& n = warm ? ps.pool_n : ps.np_n;
+                uint32_t& ran = warm ? ps.pool_ran : ps.np_ran;
                 uint32_t& mf = warm ? ps.pool_mf : ps.np_mf;
                 uint32_t& cold = warm ? ps.pool_cold_us : ps.np_cold_us;
                 if (n < UINT32_MAX) ++n;
                 if (i >= slots) continue;
                 const auto& m = reuse_table->slot(i).meas;  // the run's thread's own faults and cold-read wait
+                if (m.wall_ns == 0) continue;  // no worker ran this slot: the pass, spec_lim, a dropped chain
+                if (ran < UINT32_MAX) ++ran;
                 mf = static_cast<uint32_t>(std::min<uint64_t>(uint64_t{mf} + m.majflt, UINT32_MAX));
                 cold = static_cast<uint32_t>(std::min<uint64_t>(uint64_t{cold} + m.db_us, UINT32_MAX));
             }

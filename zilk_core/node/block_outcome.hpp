@@ -277,15 +277,16 @@ struct Outcome {
     } coldmiss;
     //! --log-detail (§1.7.5): the block's transactions split by whether the pool had
     //! pre-executed them on this head (the warmed marks EngineApi stamps), and what
-    //! their speculative runs cost: the transactions in each class, the runs' own
-    //! major faults, and what the reads that reached mdbx for them waited (the same
-    //! reads coldmiss counts). Set only when the pool gave the marks; the faults and
-    //! the waits are 0 without a ReuseTable (no per-transaction run figures).
+    //! their speculative runs cost: the transactions in each class (`*_n`), of them
+    //! the ones a speculative worker ran (`*_ran`), those runs' own major faults and
+    //! what the reads that reached mdbx for them waited (the same reads coldmiss
+    //! counts). mf and cold_us are sums over `*_ran`, so 0 there is a sum and never
+    //! "not measured": without a ReuseTable the object is not set at all.
     //! Glossary: docs/host-exec/valid-line.md.
     struct PoolSplit {
         bool valid{false};
-        uint32_t pool_n{0}, pool_mf{0}, pool_cold_us{0};
-        uint32_t np_n{0}, np_mf{0}, np_cold_us{0};
+        uint32_t pool_n{0}, pool_ran{0}, pool_mf{0}, pool_cold_us{0};
+        uint32_t np_n{0}, np_ran{0}, np_mf{0}, np_cold_us{0};
     } poolsplit;
     //! --log-detail (redesign-r2-io.md §1.7.4): the container's own cgroup counters,
     //! read after the reply, as deltas against the previous block's reading: the

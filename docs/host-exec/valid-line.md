@@ -527,18 +527,27 @@ speculative workers it sums, per class, what their runs cost:
 | member | meaning |
 |---|---|
 | `pool_n` / `np_n` | transactions the pool had pre-executed on this head / the rest; the two sum to `txs` |
-| `pool_mf` / `np_mf` | sum of those runs' own major faults (RUSAGE_THREAD of the worker that ran them; 0 without a ReuseTable, which is where the per-transaction run figures live) |
-| `pool_cold_us` / `np_cold_us` | what the reads those runs made that reached mdbx waited, in microseconds -- the same reads coldmiss counts, the per-class share of them |
+| `pool_ran` / `np_ran` | of them, the ones a speculative worker ran (the run meter was written: `wall_ns != 0`). The rest of the class is in `n` and not here: the engine thread ran it (the `--spec-race-serial` race, whose faults are `majflt.serial`'s), `spec_lim` did not admit it, or it sat behind a dropped chain |
+| `pool_mf` / `np_mf` | sum over the class's `*_ran` runs of their own major faults (RUSAGE_THREAD of the worker that ran them) |
+| `pool_cold_us` / `np_cold_us` | sum over the same runs of what the reads they made that reached mdbx waited, in microseconds -- the same reads coldmiss counts, the per-class share of them |
 
-Read `pool_cold_us`/`pool_n` against `np_cold_us`/`np_n` (a per-transaction
+`*_mf` and `*_cold_us` are sums over `*_ran`: 0 beside `*_ran` 0 is a sum
+over no runs, never "not measured". A worker the serial race cancelled
+still counts -- it read the pages it read before it stopped, and those
+waits were real.
+
+Read `pool_cold_us`/`pool_ran` against `np_cold_us`/`np_ran` (a per-run
 mean): a much smaller one for `pool` is the warming paying off. Both
 classes' waits together are inside `coldmiss`'s (all threads' reads are
 counted there, the speculative workers' included).
 
 Absent without pool data (no txpool on the node, `--log-detail off`, or an
 outcome the marks never reached: a side apply, a verdict before the
-workers joined). A fallback re-run carries the first run's split, like the
-other first-run figures.
+workers joined), and without a ReuseTable -- reuse off (`--reuse-mode 0`),
+Amsterdam, or no speculation -- where the per-transaction run figures
+would have nowhere to come from, so the object is not published with
+zeros in their place. A fallback re-run carries the first run's split,
+like the other first-run figures.
 
 ## refault (detail)
 

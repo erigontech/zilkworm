@@ -3793,19 +3793,41 @@ TEST_CASE("poolsplit: the block's transactions and their spec-run figures split 
     REQUIRE(no_marks.status == BlockPipeline::Outcome::Status::kValid);
     CHECK_FALSE(no_marks.poolsplit.valid);
 
-    // With them: the counts are the marks', a pattern no half-split passes by accident.
+    // With them: the marks are the pool's own stamp -- an entry pre-executed on this head
+    // (warmed_at == head) is what it marks -- and the counts they give are a pattern no
+    // half-split passes by accident.
     const auto txs_b = pair.chained_txs(rng, 10);
     const auto parent_b = pair.plain.header(parent.number + 1);
     const auto probe_b = pair.plain.pipe->execute(make_tx_block(parent_b, {}, txs_b, evmc::bytes32{}));
     REQUIRE(probe_b.status == BlockPipeline::Outcome::Status::kInvalid);
-    std::vector<uint8_t> marks(txs_b.size(), 0);
-    size_t warm = 0;
-    for (size_t i = 0; i < txs_b.size(); ++i) {
-        if (i % 3 == 1) {
-            marks[i] = 1;
-            ++warm;
-        }
+    TxPool& pool = *pair.plain.pool;  // the rig the block runs on: its state is what the pool validates against
+    std::vector<TxPool::Submission> subs;
+    for (const auto& tx : txs_b) {
+        Bytes raw;
+        silkworm::rlp::encode(raw, tx, /*wrap_eip2718_into_string=*/false);
+        subs.push_back(TxPool::Submission{std::move(raw), std::nullopt, 0});
     }
+    REQUIRE(pool.add(subs) == txs_b.size());
+    const uint64_t head = pair.plain.pipe->head().number;
+    auto entry = pool.to_warm(head, txs_b.size());  // every sender chain fits in a round this size
+    REQUIRE(entry.size() == txs_b.size());
+    entry.resize(4);  // four warmed, six not: a split no half-count passes by accident
+    pool.mark_warmed(entry, head);
+    std::vector<evmc::bytes32> hashes;
+    for (const auto& tx : txs_b) hashes.push_back(tx.hash());
+    std::vector<evmc::bytes32> warmed, hits;
+    std::vector<uint8_t> stamped, marks;
+    REQUIRE(pool.stamp_hashes(hashes, head, &warmed, &hits, &stamped, &marks) == txs_b.size());
+    REQUIRE(marks.size() == txs_b.size());
+    size_t warm = 0;
+    for (const uint8_t m : marks) warm += m != 0;
+    CHECK(warm == 4);
+    silkworm::Block stamp_blk;
+    stamp_blk.transactions = txs_b;
+    std::vector<evmc::bytes32> warmed_b, hits_b;
+    std::vector<uint8_t> stamped_b, marks_b;
+    REQUIRE(pool.stamp_block(stamp_blk, head, &warmed_b, &hits_b, &stamped_b, &marks_b) == txs_b.size());
+    CHECK(marks_b == marks);  // the same pool, the same head: both stamps mark the same transactions
     const auto out = pair.plain.pipe->execute(make_tx_block(parent_b, {}, txs_b, probe_b.state_root), nullptr, false,
                                               nullptr, &marks);
     INFO("out: " << out.validation_error);
@@ -3814,6 +3836,12 @@ TEST_CASE("poolsplit: the block's transactions and their spec-run figures split 
     CHECK(out.poolsplit.pool_n == warm);
     CHECK(out.poolsplit.np_n == txs_b.size() - warm);
     CHECK(out.poolsplit.pool_n + out.poolsplit.np_n == txs_b.size());
+    // *_ran: the slots of the class a worker actually ran (meas.wall_ns != 0), so never
+    // more than the class holds, and at least one where the serial pass found a capture.
+    CHECK(out.poolsplit.pool_ran <= out.poolsplit.pool_n);
+    CHECK(out.poolsplit.np_ran <= out.poolsplit.np_n);
+    CHECK(out.poolsplit.pool_ran + out.poolsplit.np_ran <= txs_b.size());
+    if (out.reuse_ready > 0) CHECK(out.poolsplit.pool_ran + out.poolsplit.np_ran >= 1);
     // The faults and the waits are sums over the class's runs (0 in a test is legal);
     // what those runs waited is inside the block's own cold reads, all threads' included.
     const uint64_t cold =
@@ -3821,8 +3849,8 @@ TEST_CASE("poolsplit: the block's transactions and their spec-run figures split 
     CHECK(out.poolsplit.pool_cold_us + out.poolsplit.np_cold_us <= cold);
 
     // The line: pool data (an empty pool, so every mark is 0) puts the object there with
-    // six figures whose counts are the block's transactions. The engine stamps its own
-    // marks from the pool -- the vector above is only the pipeline's input.
+    // eight figures whose counts are the block's transactions. The engine stamps its own
+    // marks from the pool -- the vectors above are only the pipeline's input.
     EngineApi api{*pair.cached.pipe, *pair.cached.db, pair.cached.chain};
     api.set_txpool(pair.cached.pool.get());
     std::string reply, log;
@@ -3842,12 +3870,34 @@ TEST_CASE("poolsplit: the block's transactions and their spec-run figures split 
     const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
     REQUIRE(j.contains("poolsplit"));
     const auto& ps = j["poolsplit"];
-    for (const auto& k : {"pool_n", "pool_mf", "pool_cold_us", "np_n", "np_mf", "np_cold_us"}) {
+    for (const auto& k : {"pool_n", "pool_ran", "pool_mf", "pool_cold_us", "np_n", "np_ran", "np_mf", "np_cold_us"}) {
         CAPTURE(k);
         REQUIRE(ps.contains(k));
         CHECK(ps[k].is_number());
     }
     CHECK(ps["pool_n"].get<uint64_t>() + ps["np_n"].get<uint64_t>() == j["txs"].get<uint64_t>());
+    CHECK(ps["pool_ran"].get<uint64_t>() <= ps["pool_n"].get<uint64_t>());
+    CHECK(ps["np_ran"].get<uint64_t>() <= ps["np_n"].get<uint64_t>());
+
+    // Without a ReuseTable the run figures have nowhere to come from: the object is not
+    // published with zeros in their place (reuse off here, Amsterdam and no speculation
+    // the same way), marks of the right size and all.
+    TxPair noreuse{0, /*with_pool=*/false, /*cached_fallback_every=*/0, /*respec=*/false, /*reuse_mode=*/0};
+    std::vector<silkworm::Withdrawal> fund_n;
+    for (size_t i = 0; i < noreuse.signers.size(); ++i)
+        fund_n.push_back({i, 1000 + i, noreuse.signers[i].address, 1'000'000'000});
+    noreuse.run(fund_n, {});
+    const auto txs_n = noreuse.chained_txs(rng, 6);
+    const auto parent_n = noreuse.plain.header(noreuse.number);
+    const auto probe_n = noreuse.cached.pipe->execute(make_tx_block(parent_n, {}, txs_n, evmc::bytes32{}));
+    REQUIRE(probe_n.status == BlockPipeline::Outcome::Status::kInvalid);
+    const std::vector<uint8_t> marks_n(txs_n.size(), 1);
+    const auto no_table =
+        noreuse.cached.pipe->execute(make_tx_block(parent_n, {}, txs_n, probe_n.state_root), nullptr, false, nullptr,
+                                     &marks_n);
+    INFO("no_table: " << no_table.validation_error);
+    REQUIRE(no_table.status == BlockPipeline::Outcome::Status::kValid);
+    CHECK_FALSE(no_table.poolsplit.valid);
 }
 
 TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figures between the warming's and the serial pass's meter",
