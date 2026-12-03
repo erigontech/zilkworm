@@ -88,6 +88,8 @@ class HotContracts {
 
     //! `addr` is not picked for the next 4 x rewarm_s: its pages do not stay in the cache.
     void hold(const evmc::address& addr);
+    //! Ends a hold (a prune that came due must not wait for it).
+    void release(const evmc::address& addr);
 
     //! A walk of `addr` finished: rewarm_s counts from here; `rows` is every row
     //! of it, all its segments. Clears its resume point.
@@ -143,8 +145,7 @@ class HotWarm {
   public:
     struct Stats {
         uint64_t picked{0};   //!< contracts the last pick returned
-        uint64_t full_skip{0};  //!< re-walks not done under memory pressure (page re-warm instead, or held)
-        uint64_t churn_held{0}; //!< contracts held: under pressure under half their pages were resident
+        uint64_t churn_held{0}; //!< contracts held: a walk under pressure major-faulted on a large share of its pages
         uint64_t scaled{0};     //!< picks made on a shrunk budget
         uint64_t done{0};     //!< walks that finished (and were marked warmed)
         uint64_t rows{0};     //!< rows read over every segment of every walk, each row once
@@ -201,12 +202,13 @@ class HotWarm {
 
     //! Test only: each flush of dropped leaf pages, as page-start addresses, before madvise.
     std::function<void(const std::vector<uintptr_t>&)> on_drop_for_test;
-    //! Below this share of a contract's pages resident, under pressure, it is held (its pages do not stay).
-    static constexpr double kChurnResident = 0.5;
+    //! A walk under pressure that major-faulted on at least this share of the pages it listed holds the contract.
+    static constexpr double kChurnFaultShare = 0.25;
+    static constexpr size_t kMinChurnPages = 64;
     //! The pick's budget share under pressure.
     static constexpr double kPressureScale = 0.5;
-    //! Test only: replaces the mincore sample of a page list (resident share).
-    std::function<double(const std::vector<uint32_t>&)> resident_for_test;
+    //! Test only: replaces the thread's major-fault count.
+    std::function<uint64_t()> majflt_for_test;
     //! Test only: the contract's bucket-range re-warm and its prune state.
     bool pruned_for_test(const evmc::address& a) const {
         const auto it = walked_.find(a);
@@ -238,6 +240,8 @@ class HotWarm {
         uintptr_t pend{0};            //!< the page a txn ended on: kept (its number may be reused after the txn)
         uint64_t rows{0};
         uint64_t rewarms{0};          //!< every 4th re-warm walks again: commits move pages (copy-on-write)
+        uint64_t walk_faults{0};      //!< the warmer thread's major faults over the walk under way (all its segments)
+        bool held{false};             //!< held in the scorer for churn
     };
     uint64_t rewarm_ranges(const HotPick& p, Walked& w);
     bool prune_wanted_(const Walked& w, double now) const;
@@ -247,8 +251,8 @@ class HotWarm {
     void prune_finish_(const evmc::address& addr, Walked& w);
     double now_() const { return now_for_test ? now_for_test() : steady_s_(); }
     static double steady_s_();
-    //! Share of the sampled pages of `pages` in the page cache (mincore, <= ~4096 samples); 1 with no tracker.
-    double resident_frac_(const std::vector<uint32_t>& pages) const;
+    //! The warmer thread's major faults so far (a walk's own reads: the pages it walked just now).
+    uint64_t faults_now_() const;
     bool pressured_() const noexcept { return pressure_ != nullptr && pressure_->load(std::memory_order_relaxed); }
     //! A payload in flight, or (yield) a pool pre-execution round running: the warmer steps aside.
     bool busy() const noexcept {

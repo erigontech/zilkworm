@@ -140,6 +140,12 @@ uint64_t HotContracts::rows_of_(const evmc::address& addr, double now) {
     return rows;
 }
 
+void HotContracts::release(const evmc::address& addr) {
+    std::lock_guard lk{mu_};
+    const auto it = by_.find(addr);
+    if (it != by_.end()) it->second.hold_s = -1e18;
+}
+
 void HotContracts::hold(const evmc::address& addr) {
     std::lock_guard lk{mu_};
     const double now = clock_();
@@ -372,6 +378,15 @@ double HotWarm::steady_s_() { return steady_now_s(); }
 uint64_t HotWarm::warm_one() {
     if (busy()) return 0;
     const bool under = pressured_();
+    {  // a prune that has come due does not wait for a churn hold
+        const double now = now_();
+        for (auto& [addr, w] : walked_) {
+            if (w.held && prune_wanted_(w, now)) {
+                scorer_->release(addr);
+                w.held = false;
+            }
+        }
+    }
     const std::vector<HotPick> picks = scorer_->pick(busy_, under ? kPressureScale : 1.0);
     {
         std::lock_guard lk{mu_};
@@ -385,28 +400,8 @@ uint64_t HotWarm::warm_one() {
     if (w.pruned) return rewarm_ranges(p, w);  // page numbers moved; the touched buckets did not
     const bool prune_now = prune_wanted_(w, now_());
     const bool listed = track_ != nullptr && w.done_s >= 0 && !w.pages.empty() && !prune_now;
-    bool page_rewarm = false;
-    if (listed) {
-        ++w.rewarms;
-        page_rewarm = w.rewarms % 4 != 0;
-        if (!page_rewarm && under) {  // the full re-walk only churns a cache under pressure
-            page_rewarm = true;
-            std::lock_guard lk{mu_};
-            ++stats_.full_skip;
-        }
-    } else if (under && w.done_s >= 0) {  // no page list to re-warm from: the walk would be a full one
-        scorer_->hold(p.addr);
-        std::lock_guard lk{mu_};
-        ++stats_.full_skip;
-        return 0;
-    }
+    const bool page_rewarm = listed && ++w.rewarms % 4 != 0;
     if (page_rewarm) {
-        if (under && resident_frac_(w.pages) < kChurnResident) {  // its pages do not stay: stop feeding them
-            scorer_->hold(p.addr);
-            std::lock_guard lk{mu_};
-            ++stats_.churn_held;
-            return 0;
-        }
         // A re-warm of a walked contract: ask for its listed pages (only the used ones once
         // pruned); resident pages cost no I/O, so only what was evicted is read again.
         std::vector<uint32_t> sorted = w.pages;
@@ -436,6 +431,7 @@ uint64_t HotWarm::warm_one() {
         w.cur = w.pend = 0;
         w.drop.clear();
         w.kept_pg.clear();
+        w.walk_faults = 0;
     }
     o.track = track_;
     o.pages = &w.pages;
@@ -446,6 +442,7 @@ uint64_t HotWarm::warm_one() {
         o.on_edge = [&](bool at_end) { prune_edge_(w, at_end); };
     }
     bool stopped = false;
+    const uint64_t mf0 = faults_now_();
     const auto t0 = std::chrono::steady_clock::now();
     const auto r = warm_table(db_, "storage", o, [&](const char*, uint64_t rows, uint64_t, double) {
         if (on_progress_for_test) on_progress_for_test(rows);
@@ -455,6 +452,7 @@ uint64_t HotWarm::warm_one() {
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - t0)
                         .count();
+    w.walk_faults += faults_now_() - mf0;
     const uint64_t segment = r ? r->rows : 0;
     {
         std::lock_guard lk{mu_};
@@ -475,6 +473,15 @@ uint64_t HotWarm::warm_one() {
     {
         std::lock_guard lk{mu_};
         ++stats_.done;
+    }
+    // Its pages kept leaving the cache since the last walk: feeding them under pressure only pushes out others.
+    // The pages are the walk's own (current numbers); a prune that is due is not put off.
+    if (under && w.pages.size() >= kMinChurnPages && !prune_wanted_(w, now_()) &&
+        static_cast<double>(w.walk_faults) >= kChurnFaultShare * static_cast<double>(w.pages.size())) {
+        scorer_->hold(p.addr);
+        w.held = true;
+        std::lock_guard lk{mu_};
+        ++stats_.churn_held;
     }
     sys_println("{\"hotwarm\":\"done\",\"addr\":\"" + HotContracts::hex(p.addr) +
                 "\",\"rows\":" + std::to_string(pos.rows) + ",\"pages\":" + std::to_string(w.pages.size()) +
@@ -525,17 +532,8 @@ uint64_t HotWarm::rewarm_ranges(const HotPick& p, Walked& w) {
     return std::max<uint64_t>(w.rows, 1);
 }
 
-double HotWarm::resident_frac_(const std::vector<uint32_t>& pages) const {
-    if (resident_for_test) return resident_for_test(pages);
-    if (track_ == nullptr || pages.empty()) return 1.0;
-    const size_t stride = std::max<size_t>(1, pages.size() / 4096);
-    size_t seen = 0, in = 0;
-    for (size_t i = 0; i < pages.size(); i += stride, ++seen) {
-        if ((seen & 255) == 255 && busy()) return 1.0;  // a payload: no verdict
-        unsigned char v = 0;
-        if (::mincore(track_->addr_of(pages[i]), PageTrack::kPage, &v) == 0 && (v & 1)) ++in;
-    }
-    return seen == 0 ? 1.0 : static_cast<double>(in) / static_cast<double>(seen);
+uint64_t HotWarm::faults_now_() const {
+    return majflt_for_test ? majflt_for_test() : major_faults(false);
 }
 
 bool HotWarm::prune_wanted_(const Walked& w, double now) const {

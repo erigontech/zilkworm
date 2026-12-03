@@ -560,7 +560,8 @@ std::string BlockPipeline::pressure_json() const {
     const HotWarm::Stats hw = hotwarm_ ? hotwarm_->stats() : HotWarm::Stats{};
     return std::string{",\"pressure\":{\"on\":"} + (pressure_.active() ? "1" : "0") +
            ",\"blocks\":" + std::to_string(pressure_.blocks()) + ",\"blocks_on\":" + std::to_string(pressure_.blocks_on()) +
-           ",\"entered\":" + std::to_string(pressure_.entered()) + ",\"hw_full_skip\":" + std::to_string(hw.full_skip) +
+           ",\"entered\":" + std::to_string(pressure_.entered()) +
+           ",\"rf_base\":" + std::to_string(static_cast<int64_t>(pressure_.baseline())) +
            ",\"hw_churn\":" + std::to_string(hw.churn_held) + ",\"hw_scaled\":" + std::to_string(hw.scaled) + "}";
 }
 

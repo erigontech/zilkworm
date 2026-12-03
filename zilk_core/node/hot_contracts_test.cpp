@@ -872,61 +872,86 @@ TEST_CASE("hotwarm under pressure: halved pick budget, held contracts skipped un
     CHECK(s.pick().size() == 2);
 }
 
-TEST_CASE("hotwarm under pressure: no full re-walk, and a contract whose pages do not stay is held", "[node][hotwarm][pressure]") {
-    TempDb tmp{"pressure_warm"};
-    auto db = tmp.open();
-    const evmc::address a = addr_at(0);
-    constexpr int kRows = 9000;
-    fill_rows(*db, a, kRows);
-    auto track = PageTrack::for_map(tmp.path.filename().string().c_str());
-    REQUIRE(track != nullptr);
-    double t = 1000.0;
-    auto scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40, 100), HotContracts::Clock{[&t] { return t; }});
-    scorer->note_tx(a);
+namespace {
+//! A warmer over a page-tracked contract with pruning due 10 s after its first walk, under a pressure flag.
+struct PressureRig {
+    TempDb tmp;
+    std::unique_ptr<HostDb> db;
+    evmc::address a = addr_at(0);
+    SlotTrack st;
+    double t = 1000.0, tn = 100.0;
+    std::shared_ptr<HotContracts> scorer;
     std::atomic<bool> busy{false}, pool_round{false}, pressure{false};
-    HotWarm w{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{}, &pool_round, nullptr, &pressure};
-    REQUIRE(w.warm_one() == static_cast<uint64_t>(kRows));  // the first walk
-    const uint64_t walked = w.stats().rows;
-    w.resident_for_test = [](const std::vector<uint32_t>&) { return 1.0; };  // pages stay
-    pressure = true;
-    for (int i = 1; i <= 8; ++i) {
-        t += 101;  // past rewarm_s: due again
-        CHECK(w.warm_one() == static_cast<uint64_t>(kRows));  // the 4th and 8th would have walked
+    std::unique_ptr<PageTrack> track;
+    std::unique_ptr<HotWarm> w;
+    uint64_t faults = 0, fault_step = 0;
+    explicit PressureRig(const char* tag, int rows, uint64_t prune_s) : tmp{tag} {
+        db = tmp.open();
+        fill_hashed(*db, a, rows);
+        track = PageTrack::for_map(tmp.path.filename().string().c_str());
+        REQUIRE(track != nullptr);
+        scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40, 100), HotContracts::Clock{[this] { return t; }});
+        scorer->note_tx(a);
+        w = std::make_unique<HotWarm>(*db, scorer, &busy, -1, false, track.get(),
+                                      HotPageOpts{.report_s = 1, .prune_s = prune_s}, &pool_round, &st, &pressure);
+        w->now_for_test = [this] { return tn; };
+        w->majflt_for_test = [this] { return faults += fault_step; };  // each read of the counter: fault_step more
     }
-    CHECK(w.stats().rows == walked);
-    CHECK(w.stats().full_skip == 2);
-    CHECK(w.stats().scaled == 8);
-    CHECK(w.stats().churn_held == 0);
-    w.resident_for_test = [](const std::vector<uint32_t>&) { return 0.2; };  // its pages left the cache
-    t += 101;
-    CHECK(w.warm_one() == 0);
-    CHECK(w.stats().churn_held == 1);
-    t += 101;
-    CHECK(w.warm_one() == 0);  // held for 4 x rewarm_s: nothing is picked
-    CHECK(w.stats().picked == 0);
-    t += 400;
-    pressure = false;
-    CHECK(w.warm_one() > 0);  // released
+};
+}  // namespace
+
+TEST_CASE("hotwarm under pressure keeps the full re-walk (it refreshes the page list) and only halves the pick budget",
+          "[node][hotwarm][pressure]") {
+    PressureRig r{"pressure_walk", 9000, 0};
+    constexpr uint64_t kRows = 9000;
+    r.pressure = true;
+    REQUIRE(r.w->warm_one() == kRows);  // the first walk
+    const uint64_t walked = r.w->stats().rows;
+    for (int i = 1; i <= 3; ++i) {
+        r.t += 101;  // past rewarm_s: due again
+        CHECK(r.w->warm_one() == kRows);  // page-list re-warms
+    }
+    CHECK(r.w->stats().rows == walked);
+    r.t += 101;
+    CHECK(r.w->warm_one() == kRows);  // the 4th walks again, under pressure too
+    CHECK(r.w->stats().rows == 2 * walked);
+    CHECK(r.w->stats().scaled == 5);
+    CHECK(r.w->stats().churn_held == 0);  // no major faults counted
+}
+
+TEST_CASE("hotwarm holds a contract whose walk under pressure major-faulted on its pages, and a due prune releases it",
+          "[node][hotwarm][pressure]") {
+    constexpr int kRows = 20000;
+    PressureRig r{"pressure_churn", kRows, 10};
+    r.pressure = true;
+    r.fault_step = 100000;  // a walk reads the counter twice: far more faults than listed pages
+    REQUIRE(r.w->warm_one() == static_cast<uint64_t>(kRows));
+    CHECK(r.w->stats().churn_held == 1);
+    r.t += 101;  // due again, but held for 4 x rewarm_s
+    CHECK(r.w->warm_one() == 0);
+    CHECK(r.w->stats().picked == 0);
+    // the prune comes due (prune_s past the first walk): the hold does not stand in its way
+    r.tn += 20;
+    CHECK(r.w->warm_one() == static_cast<uint64_t>(kRows));
+    CHECK(r.w->pruned_for_test(r.a));
+    // without pressure nothing is held
+    PressureRig q{"pressure_calm", kRows, 0};
+    q.fault_step = 100000;
+    REQUIRE(q.w->warm_one() == static_cast<uint64_t>(kRows));
+    CHECK(q.w->stats().churn_held == 0);
 }
 
 TEST_CASE("hotwarm without pressure walks every 4th re-warm as before", "[node][hotwarm][pressure]") {
-    TempDb tmp{"pressure_off"};
-    auto db = tmp.open();
-    const evmc::address a = addr_at(0);
-    fill_rows(*db, a, 9000);
-    auto track = PageTrack::for_map(tmp.path.filename().string().c_str());
-    REQUIRE(track != nullptr);
-    double t = 1000.0;
-    auto scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40, 0), HotContracts::Clock{[&t] { return t; }});
-    scorer->note_tx(a);
-    std::atomic<bool> busy{false}, pool_round{false}, pressure{false};
-    HotWarm w{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{}, &pool_round, nullptr, &pressure};
-    (void)w.warm_one();
-    const uint64_t walked = w.stats().rows;
-    for (int i = 1; i <= 3; ++i) (void)w.warm_one();
-    CHECK(w.stats().rows == walked);
-    (void)w.warm_one();
-    CHECK(w.stats().rows == 2 * walked);
-    CHECK(w.stats().full_skip == 0);
-    CHECK(w.stats().scaled == 0);
+    PressureRig r{"pressure_off", 9000, 0};
+    (void)r.w->warm_one();
+    const uint64_t walked = r.w->stats().rows;
+    for (int i = 1; i <= 3; ++i) {
+        r.t += 101;
+        (void)r.w->warm_one();
+    }
+    CHECK(r.w->stats().rows == walked);
+    r.t += 101;
+    (void)r.w->warm_one();
+    CHECK(r.w->stats().rows == 2 * walked);
+    CHECK(r.w->stats().scaled == 0);
 }

@@ -3913,14 +3913,14 @@ TEST_CASE("cgroup reading parses a fixture directory: levels, events, unlimited 
     fs::remove_all(dir);
 }
 
-TEST_CASE("pressure detector: memory.events and refault deltas over a window, only under a numeric memory.max",
+TEST_CASE("pressure detector: event rate, refaults against the container's own baseline, only under a numeric memory.max",
           "[node][pipeline][meter][pressure]") {
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / ("z6m_cg_pressure_" + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
     const auto put = [&](const char* name, const std::string& body) { std::ofstream{dir / name} << body; };
-    const auto sample = [&](uint64_t max_ev, uint64_t high_ev, uint64_t refault, const char* max = "58720256\n") {
+    const auto sample = [&](uint64_t max_ev, uint64_t high_ev, uint64_t refault, const char* max) {
         put("memory.stat", "anon 1\nfile 2\nworkingset_refault_file " + std::to_string(refault) + "\npgsteal 0\n");
         put("memory.max", max);
         put("memory.current", "52428800\n");
@@ -3931,8 +3931,9 @@ TEST_CASE("pressure detector: memory.events and refault deltas over a window, on
         REQUIRE(s.ok);
         return s;
     };
-    zilkworm::host::MemPressure mp{zilkworm::host::MemPressure::Config{.window = 4, .refault_pages = 1000}};
-    auto prev = sample(0, 0, 0);
+    zilkworm::host::MemPressure mp{zilkworm::host::MemPressure::Config{
+        .window = 4, .ev_per_block = 1.0, .refault_ratio = 3.0, .refault_floor = 100.0, .baseline_blocks = 10.0}};
+    auto prev = sample(0, 0, 0, "58720256\n");
     uint64_t max_ev = 0, high_ev = 0, refault = 0;
     const auto step = [&](uint64_t dmax, uint64_t dhigh, uint64_t dref, const char* max = "58720256\n") {
         max_ev += dmax;
@@ -3945,23 +3946,27 @@ TEST_CASE("pressure detector: memory.events and refault deltas over a window, on
     };
 
     CHECK_FALSE(step(0, 0, 0));
-    CHECK_FALSE(step(0, 0, 100));          // refaults below the window threshold
-    CHECK(step(3, 0, 0));                  // memory.max hit
+    CHECK_FALSE(step(0, 0, 100));          // 25 refaults a block over the window: under the floor
+    CHECK(step(8, 0, 0));                  // memory.max hit at 2 events a block
     CHECK(mp.entered() == 1);
-    CHECK(step(0, 0, 0));                  // still inside the 4-block window
     CHECK(step(0, 0, 0));
     CHECK(step(0, 0, 0));
-    CHECK_FALSE(step(0, 0, 0));            // the event left the window
-    CHECK(step(0, 2, 0));                  // memory.high counts too
-    for (int i = 0; i < 4; ++i) step(0, 0, 0);
+    CHECK(step(0, 0, 0));
+    CHECK_FALSE(step(0, 0, 0));            // the burst left the window
+    CHECK_FALSE(step(0, 3, 0));            // memory.high, below the rate
+    CHECK(step(0, 2, 0));                  // at it
+    for (int i = 0; i < 12; ++i) step(0, 0, 0);
     CHECK_FALSE(mp.active());
-    CHECK_FALSE(step(0, 0, 600));
-    CHECK(step(0, 0, 600));                // 1200 refaulted pages over the window
-    CHECK(mp.entered() == 3);
-    for (int i = 0; i < 4; ++i) step(0, 0, 0);
+    CHECK(step(0, 0, 600));                // 150 a block over the window, the baseline near 0
+    // a container that lives at 600 a block stops being "under pressure" once that is its own level
+    for (int i = 0; i < 80; ++i) step(0, 0, 600);
     CHECK_FALSE(mp.active());
-    CHECK_FALSE(step(7, 7, 5000, "max\n"));  // no memory.max number: never pressure
-    CHECK(mp.blocks() > 0);
+    CHECK(mp.baseline() > 300.0);
+    for (int i = 0; i < 4; ++i) step(0, 0, 5000);  // a spike far above it
+    CHECK(mp.active());
+    for (int i = 0; i < 4; ++i) step(0, 0, 0);
+    CHECK_FALSE(step(7, 7, 5000, "max\n"));  // no limit: never pressure
+    CHECK_FALSE(step(7, 7, 5000, "0\n"));    // cgroup v1 / no memory.max leaves 0: not a cap either
     CHECK(mp.blocks_on() < mp.blocks());
     fs::remove_all(dir);
 }
