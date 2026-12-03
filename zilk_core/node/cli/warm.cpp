@@ -9,16 +9,23 @@
 // object per line.
 
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
 
+#include <zilk_core/node/cli/uint_flag.hpp>
 #include <zilk_core/node/cli/warm_walk.hpp>
 #include <zilk_core/node/host_db.hpp>
 
 using namespace zilkworm::host;
 
 namespace {
+
+// budget = max-gib << 30 must stay inside uint64
+constexpr double kMaxGib = static_cast<double>(UINT64_MAX >> 30);
+constexpr double kUnbounded = std::numeric_limits<double>::max();
 
 void usage() {
     std::puts(
@@ -28,12 +35,13 @@ void usage() {
         "  --db <path>            state database (opened read-only)\n"
         "  --tables <a,b>         tables to walk (default accounts,code)\n"
         "  --storage              walk the storage table too\n"
-        "  --max-gib <N>          stop after N GiB of key+value bytes read\n"
+        "  --max-gib <N>          stop after N GiB of key+value bytes read (N > 0)\n"
         "  --progress-every-s <N> seconds between JSON progress lines (default 10)\n"
         "  --pace-ms <N>          sleep N ms between batches\n"
         "  --renew-ms <N>         read-transaction lifetime bound (default 2000)\n"
         "\n"
-        "Each progress line: {\"table\":...,\"rows\":...,\"bytes\":...,\"seconds\":...}\n");
+        "Each progress line: {\"table\":...,\"rows\":...,\"bytes\":...,\"seconds\":...}\n"
+        "A numeric flag that is negative, not a number or out of range exits 2.\n");
 }
 
 std::vector<std::string> split(const std::string& s, char sep) {
@@ -64,11 +72,21 @@ int main(int argc, char** argv) {
         if (a == "--db" && i + 1 < argc) db_path = argv[++i];
         else if (a == "--tables" && i + 1 < argc) tables_arg = argv[++i];
         else if (a == "--storage") want_storage = true;
-        else if (a == "--max-gib" && i + 1 < argc) max_gib = std::stod(argv[++i]);
-        else if (a == "--progress-every-s" && i + 1 < argc) progress_every_s = std::stod(argv[++i]);
-        else if (a == "--pace-ms" && i + 1 < argc) pace_ms = std::stoull(argv[++i]);
-        else if (a == "--renew-ms" && i + 1 < argc) renew_ms = std::stoull(argv[++i]);
-        else if (a == "-h" || a == "--help") {
+        else if (a == "--max-gib" && i + 1 < argc) {
+            const std::string v = argv[++i];
+            if (!cli::dbl_flag("--max-gib", v, -kUnbounded, kMaxGib, max_gib)) return 2;
+            if (max_gib <= 0) {
+                cli::bad_flag("--max-gib", v, "must be > 0");
+                return 2;
+            }
+        } else if (a == "--progress-every-s" && i + 1 < argc) {
+            if (!cli::dbl_flag("--progress-every-s", argv[++i], 0.0, kUnbounded, progress_every_s))
+                return 2;
+        } else if (a == "--pace-ms" && i + 1 < argc) {
+            if (!cli::uint_flag("--pace-ms", argv[++i], 0, UINT64_MAX, pace_ms)) return 2;
+        } else if (a == "--renew-ms" && i + 1 < argc) {
+            if (!cli::uint_flag("--renew-ms", argv[++i], 0, UINT64_MAX, renew_ms)) return 2;
+        } else if (a == "-h" || a == "--help") {
             usage();
             return 0;
         } else {
@@ -108,7 +126,8 @@ int main(int argc, char** argv) {
     bool capped = false;
 
     for (const auto& table : tables) {
-        wo.max_bytes = budget != 0 ? budget - used : 0;
+        // 0 means uncapped: a used-up budget hands the next table 1 byte, not 0
+        wo.max_bytes = budget == 0 ? 0 : (used >= budget ? 1 : budget - used);
         const auto progress = [&](const char* t, uint64_t rows, uint64_t bytes, double secs) {
             const auto now = std::chrono::steady_clock::now();
             if (std::chrono::duration<double>(now - last_progress).count() < progress_every_s) {
