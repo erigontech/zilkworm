@@ -1,0 +1,124 @@
+# Rollup public values v1
+
+Design record for the 64-slot public values shared by the Gnosis leaf guest, the fold circuit, the proof backend and the settlement contract. Upstream citations use `path@v1.3.2-alpha:lines` (ZisK tag `v1.3.2-alpha`, commit `1e22630bb7e143c30705a1603ed87cfd3da8c6ec`; `proofman` = pil2-proofman at the same tag).
+
+## Statement
+
+A v1 public-values blob asserts the following.
+
+| Claim | Detail |
+|---|---|
+| Chain | The execution ran under chain id 10200 (Chiado) |
+| Anchor | State root `anchorStateRoot` belongs to the block `(anchorNumber, anchorHash)`, the pre-state of the range |
+| Terminal | Executing blocks `anchorNumber+1 .. terminalNumber` on the anchor state yields block `(terminalNumber, terminalHash)` with post-state root `terminalStateRoot` |
+| Leaf | The leaf guest executes exactly one block: `terminalNumber = anchorNumber + 1` |
+| Aggregate | The fold of two contiguous ranges is the contiguous range: anchor from the first, terminal from the second |
+
+## Slot table
+
+| Slot | Field | Type | Encoding | Source |
+|---|---|---|---|---|
+| 0 | `schema` | u32 | constant `0x474E5631` | Constant |
+| 1..2 | `chainId` | u64 | little-endian, low slot first | Constant 10200 |
+| 3..4 | `anchorNumber` | u64 | little-endian, low slot first | Parent header number |
+| 5..12 | `anchorHash` | bytes32 | natural byte order, 4 bytes per slot little-endian | Parent block hash |
+| 13..20 | `anchorStateRoot` | bytes32 | same | Pre-state root |
+| 21..22 | `terminalNumber` | u64 | little-endian, low slot first | Executed header number |
+| 23..30 | `terminalHash` | bytes32 | same | Executed block hash |
+| 31..38 | `terminalStateRoot` | bytes32 | same | Post-state root |
+| 39..63 | padding | u32 | zero | Constant |
+
+Stream offsets (256 bytes): schema 0..3, chainId 4..11, anchorNumber 12..19, anchorHash 20..51, anchorStateRoot 52..83, terminalNumber 84..91, terminalHash 92..123, terminalStateRoot 124..155, zero 156..255. The stream bytes of a 32-byte field are the field itself, so `anchorHash == bytes32(stream[20:52])`.
+
+## Byte order at every boundary
+
+| # | Boundary | Rule | Upstream citation |
+|---|---|---|---|
+| 1 | Guest bytes to u32 slots | Byte `i` goes to slot `i/4`, little-endian inside the slot. 64 slots at `OUTPUT_ADDR`, no count word. Our guest does a 4-byte `memcpy` per slot (drops `len % 4` tail bytes; the template wrapper static-asserts `N % 4 == 0`) | `ziskos/entrypoint/src/lib.rs@v1.3.2-alpha:329-349`, `ziskos/entrypoint/src/zisklib/lib/zkvm_io.rs@v1.3.2-alpha:107-113`, `core/src/mem.rs@v1.3.2-alpha:118-125`, `prover/guest_zisk/src/zisk_runtime.cpp@som/zisk-impl e5eeec967:98-105` (repo `z6m-zisk-hashkey`) |
+| 2 | Slots to Goldilocks elements in the proof publics | Slot `k` becomes `F::from_u32(slot_k)`: a u64 with the high 32 bits zero | `executor/src/adapters.rs@v1.3.2-alpha:161-166`, `executor/src/bus/pub_outs_collector.rs@v1.3.2-alpha:37-41`, `common/src/proof.rs@v1.3.2-alpha:561-575` |
+| 3 | Slots as the Circom `AggregatePublics` sees them | `a_publics[64]`, `b_publics[64]`: the 64 user slots only, no flag, no VK. The Recurser copies them without a range check, so our template range-checks every slot to 32 bits and pins `schema` and `chainId` | `recurser/templates/aggregator.circom.tera@v1.3.2-alpha:196-217` (call), `:123-128` (plain copy of the user slots, verified in the saved file), `:130-163` (normalize/raw mux), `examples/recurser/l2/guest/aggregations/circuits/aggregate.circom@v1.3.2-alpha:1-38` |
+| 4 | Proof publics (leaf) | `[flag=1 \| programVK(4) \| 64 slots]`, 69 elements | `recurser/src/prove/validate.rs@v1.3.2-alpha:7-12`, `proofman@setup/stark-recurser/stark2circom/circuit_templates/stark_inputs.rs@v1.3.2-alpha:88-90` |
+| 5 | Proof publics (fold) | `[flag=0 \| recurser VK(4) \| 64 slots]`; flag hard-wired 0, slots `[0, n_publics_agg)` from `AggregatePublics`, rest zero. VK rule: both inputs leaves gives the `rootCRecurserAgg` free input; A a fold gives `programVK_A`; A a leaf and B a fold gives `programVK_B`; two folds must share one VK | `recurser/templates/aggregator.circom.tera@v1.3.2-alpha:42-83`, `:196-239` (VK rule `:219-235`, shared-VK check `:214-217`) |
+| 6 | `publicValues` the verifier hashes | 512 bytes: slot `k` is `publicValues[8k..8k+4)` (the 4 stream bytes) followed by 4 zero bytes, i.e. u64 little-endian per slot | `common/src/proof.rs@v1.3.2-alpha:606-624` (`snark_inputs_bytes`), `cli/src/commands/dev/export_solidity_calldata.rs@v1.3.2-alpha:79-93`, `proofman@setup/stark-recurser/stark2circom/circuit_templates/tera/get_sha256_inputs.circom.tera@v1.3.2-alpha:26-34`, `state-machines/publics.json@v1.3.2-alpha:1-8` |
+| 7 | `PublicValues::hash_solidity` | Hashes the 256-byte u32 view with big-endian keys. Dead code upstream and a different digest. Must not be used anywhere in this project | `common/src/proof.rs@v1.3.2-alpha:577-604` |
+| 8 | `programVK`, `rootC` | 4 Goldilocks limbs, each u64 big-endian, limb 0 first: a plain `bytes32` | `cli/src/commands/dev/export_solidity_calldata.rs@v1.3.2-alpha:118-124`, `common/src/proof.rs@v1.3.2-alpha:650-652`, `zisk-contracts/ZiskVerifier.sol@v1.3.2-alpha:22-29` |
+| 9 | Digest | `sha256(programVK(32) \|\| publicValues(512) \|\| rootC(32)) mod r`, hash read as a big-endian integer, `r` the BN254 scalar field order, passed as the single PLONK public input | `zisk-contracts/ZiskVerifier.sol@v1.3.2-alpha:31-43` (`_RFIELD`, `hashPublicValues`), `common/src/proof.rs@v1.3.2-alpha:641-665` |
+| 10 | Contract ABI | `submitRange` takes the 256-byte stream; the contract builds the 512-byte form itself. `ZiskVerifier` imposes no length check, so the length is enforced by the circuit and by our contract | `zisk-contracts/ZiskVerifier.sol@v1.3.2-alpha:46-62` |
+| 11 | Mock proof (tests only) | See "Mock proof format" below | none (project-defined) |
+
+Key pairs passed to `verifySnarkProof`:
+
+| Proof | programVK | rootCVadcopFinal |
+|---|---|---|
+| Leaf | Leaf guest ROM root (contract constant) | `getRootCVadcopFinal()` |
+| Aggregate | Recurser VK (contract constant) | Recurser VK (same constant) |
+
+Both keys are always contract constants, never read from the proof (`zisk-contracts/IZiskVerifier.sol@v1.3.2-alpha:13-18`).
+
+## Mock proof format
+
+The mock backend and the mock verifier used in tests share one proof encoding: a `uint256[24]` (768 bytes, the same ABI shape as a real PLONK proof).
+
+| Word | Content |
+|---|---|
+| 0 | `bytes32("GNL3-MOCK-PROOF-V1")`: the ASCII bytes left-aligned, zero-padded on the right (constant `mock_proof_word0`) |
+| 1 | The mock digest `sha256(programVK \|\| publicValues512 \|\| rootC) mod r` for the key pair in use |
+| 2..23 | Zero |
+
+The vector file lists `mock_proof_words` (24 `0x` words) for every leaf (both key pairs) and every fold (aggregate pair), so C++ and Solidity tests compare byte for byte.
+
+## Schema magic
+
+| Item | Detail |
+|---|---|
+| Value | `0x474E5631` ("GNV1" read big-endian); stream bytes 0..3 are `31 56 4E 47` |
+| Why non-zero | On ZisK 1.3.x a failed guest run still produces a proof, and that proof has all-zero slots. Two all-zero leaves satisfy every equality link of the fold, so without a pinned constant they would stitch into a valid-looking aggregate |
+| Enforcement | The guest commits publics only on the success path. The fold circuit pins `schema` and `chainId` as constants on both inputs. `submitRange` checks both on the final blob. All-zero inputs fail the schema, chain and order rules (vector `a_schema_zero_all_zero_inputs`) |
+| Source | Plan section "Soundness rules for the rollup guest build" |
+
+## Fold rule
+
+| Step | Rule |
+|---|---|
+| Input validity (each side) | `schema` and `chainId` equal the constants, slots 39..63 zero, every slot below `2^32`, `anchorNumber < terminalNumber` as u64 |
+| Link | `a.terminalNumber == b.anchorNumber`, `a.terminalHash == b.anchorHash`, `a.terminalStateRoot == b.anchorStateRoot` (slot-wise) |
+| Output | `schema`, `chainId` copied; anchor triple from `a`; terminal triple from `b`; slots 39..63 zero |
+
+The fold is associative on the output (vectors `(L1+L2)+L3` and `L1+(L2+L3)`).
+
+## Absent fields
+
+| Field | Reason |
+|---|---|
+| `gas_used` | Stays in the off-chain job record; see `docs/rollup/aggregator.md` |
+| `blockHashesRoot` | Inner block hashes are provable from `terminalStateRoot` through EIP-2935; see `docs/rollup/aggregator.md` |
+
+## Worked example: leaf L1
+
+Chain 10200, anchor 17000000 to terminal 17000001, hashes `sha256("gnosis-l3-test-block-hash-<n>")`, state roots `sha256("gnosis-l3-test-state-root-<n>")`.
+
+| Item | Value |
+|---|---|
+| Stream (bytes 0..19) | `31564e47 d827000000000000 4066030100000000 ...` (schema, chainId 10200 = `0x27D8` little-endian, anchorNumber `0x01036640` = 17000000 little-endian) |
+| Stream `anchorHash` (20..51) | `a96aabf340e28535fea60eb32d4da89da734dcb95db656cd1bc9c6377910afe5` |
+| Verifier form (first 16 bytes) | `31564e4700000000 d827000000000000` (slot 0, slot 1, each followed by 4 zero bytes) |
+| Verifier form (slot 5 and 6) | `a96aabf300000000 40e2853500000000` (slots 5 and 6 of `anchorHash`, each with 4 zero bytes) |
+| Keys (leaf pair) | programVK `0xe750ad0a...73dfe4` (fake, `sha256("gnosis-l3-test-leaf-vk")`), rootC `0x6b2490fb...09b265` (real) |
+| Digest (leaf pair) | `0x116051523fc182a06a430fd410f744d191118669b63c4fd5012bbef24fc7284c` |
+
+Full bytes are in `rollup/vectors/public_values_v1.json`, leaf `L1`. The digest was reproduced with `xxd -r -p | sha256sum` plus a big-integer reduction. The 512-byte u64-LE layout is confirmed on-chain: `contracts/test/UpstreamPlonkProof.t.sol` verifies the upstream `plonk_proof.bin` through the pinned `ZiskVerifier` with that `publicValues` (`forge test` in `contracts/` passes).
+
+## Vector file
+
+| Item | Detail |
+|---|---|
+| Path | `rollup/vectors/public_values_v1.json` |
+| Sections | `constants`, `slot_map`, `leaves`, `folds`, `fold_rejects`, `decode_rejects` |
+| Consumers | Circom witness tests, `forge test`, C++ backend tests |
+| Regenerate | `python3 rollup/vectors/gen_public_values_v1.py` |
+| Check | `python3 rollup/vectors/gen_public_values_v1.py --check` |
+| Oracle | Python 3 stdlib only, so it shares no code with the implementations it checks |
+
+## Scope of the claim
+
+The system proves execution, not consensus. The contract learns that a valid execution chain extends from the anchor. It does not learn that Gnosis validators finalized it. In v1 a permissioned poster supplies canonicality; a light client is a later option (PRD section 7.4).

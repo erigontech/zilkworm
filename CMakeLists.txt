@@ -140,6 +140,14 @@ endif()
 
 add_subdirectory(zilk_core)
 
+option(ZILK_ROLLUP_BACKEND "Build the Gnosis rollup proof backend (host only)" OFF)
+if(ZILK_ROLLUP_BACKEND)
+  if(CMAKE_CROSSCOMPILING)
+    message(FATAL_ERROR "ZILK_ROLLUP_BACKEND is host-only")
+  endif()
+  add_subdirectory(rollup/backend)
+endif()
+
 # Aggregate Catch2 unit-test target. New *_test.cpp files join its source
 # list; each TEST_CASE is registered with ctest individually. Defined here
 # (not in zilk_core/) so projects embedding zilk_core with BUILD_TESTING=ON

@@ -1,0 +1,6 @@
+# path (relative to lib/)	url	sha256	licence
+forge-std.tar.gz	https://codeload.github.com/foundry-rs/forge-std/tar.gz/f3dae6e6ee381f25eb6a246f7da9b85c91a68219	e1eab5f0891018e368a0417bfe266d93f8b9af9484e5a15b15f87f1f4b7c50aa	MIT OR Apache-2.0
+zisk-contracts/ZiskVerifier.sol	https://raw.githubusercontent.com/0xPolygonHermez/zisk/1e22630bb7e143c30705a1603ed87cfd3da8c6ec/zisk-contracts/ZiskVerifier.sol	4d4b8b001bf2acef936a3c352b3c3d24098c5118d4459e5dc044b3ba9c09100b	AGPL-3.0
+zisk-contracts/IZiskVerifier.sol	https://raw.githubusercontent.com/0xPolygonHermez/zisk/1e22630bb7e143c30705a1603ed87cfd3da8c6ec/zisk-contracts/IZiskVerifier.sol	e9f450847fd3d62534b8f0e3ba195e44d96e2876891b6a9229e57398380e8b44	AGPL-3.0
+zisk-contracts/PlonkVerifier.sol	https://raw.githubusercontent.com/0xPolygonHermez/zisk/1e22630bb7e143c30705a1603ed87cfd3da8c6ec/zisk-contracts/PlonkVerifier.sol	07001fef0200f422a0287fcef40b8fb040157e92b6cee9891b26f8a80c9c47b9	GPL-3.0
+zisk-contracts/test/plonk_proof.bin	https://raw.githubusercontent.com/0xPolygonHermez/zisk/1e22630bb7e143c30705a1603ed87cfd3da8c6ec/zisk-contracts/test/plonk_proof.bin	adfee0ba2767f0b4726c820d9389f9ba6b874e9383eb07fc75f7aba5b4dd667c	AGPL-3.0 (data)
