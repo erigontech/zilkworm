@@ -1266,6 +1266,7 @@ TEST_CASE("--ser-trace: a traced block is the untraced one, and its re-executed 
     std::ifstream in{path};
     std::string line;
     size_t headers = 0, rows = 0, re = 0, named = 0, expect = 0, next_i = 0;
+    std::string unnamed;
     while (std::getline(in, line)) {
         const auto j = nlohmann::json::parse(line);
         if (j.contains("blk")) {
@@ -1290,11 +1291,13 @@ TEST_CASE("--ser-trace: a traced block is the untraced one, and its re-executed 
         if (wl >= 0) {
             ++named;
             CHECK(j["tt"].get<long long>() >= j["wa"].get<long long>());
+        } else {
+            unnamed += line + "\n";
         }
     }
     CHECK(next_i == expect);
     std::filesystem::remove(path);
-    INFO(headers << " blocks, " << rows << " rows, " << re << " re-executed, " << named << " with a writer");
+    INFO(headers << " blocks, " << rows << " rows, " << re << " re-executed, " << named << " with a writer\n" << unnamed);
     CHECK(headers > 0);
     CHECK(re > 0);
     CHECK(named == re);  // every conflict here is a slot another call of the block set
