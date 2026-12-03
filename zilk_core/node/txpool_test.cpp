@@ -1698,9 +1698,9 @@ TEST_CASE("to_warm policy: rank by the first cold tip, cap per sender, cap decla
     CHECK(skipped);
     TxPool pre{*env.db, TxPool::Config{.chain_id = 1}};
     REQUIRE(pre.add({sub(x, Spec{.nonce = 0, .max_fee = 100, .prio = 1}, 99), sub(x, Spec{.nonce = 1, .max_fee = 100, .prio = 50}, 99)}) == 2);
-    auto first_only = pre.to_warm(100, 1, 0);
-    REQUIRE(first_only.size() == 1);
-    pre.mark_warmed(first_only, 100);  // x's nonce 0 is warmed; nonce 1 is cold
+    auto both = pre.to_warm(100, 10, 0);
+    REQUIRE(both.size() == 2);
+    pre.mark_warmed({both[0]}, 100);  // x's nonce 0 is warmed; nonce 1 is cold
     skipped = false;
     gas.gas_cap = 21000;               // only the cold second transaction counts
     CHECK(picked(pre.to_warm(100, 10, 0, gas)) == Picks{{x.addr, 0}, {x.addr, 1}});
