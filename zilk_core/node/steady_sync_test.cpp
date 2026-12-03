@@ -548,6 +548,7 @@ TEST_CASE("a failed steady sync refuses further write commits and the close keep
     }
     CHECK(wal_stat() > 0);
     // The WAL is recoverable: the reopen redoes the 64 batches against the weak head it keeps, and verifies.
+    CHECK(std::filesystem::exists(tmp.dir / "SYNC_FAILED"));  // the failed commit sync wrote it
     std::filesystem::remove(tmp.dir / "SYNC_FAILED");  // the operator verified the store
     {
         auto db = HostDb::open(file, o);
@@ -612,15 +613,18 @@ TEST_CASE("a failed steady sync leaves SYNC_FAILED, which refuses writable opens
         auto db = HostDb::open(file, o);
         REQUIRE(db.has_value());
         CHECK(!std::filesystem::exists(marker));
-        (*db)->set_test_fail_syncs(1);
         evmc::bytes32 parent{};
         for (uint64_t n = 1; n <= 64; ++n) {
             auto r = commit_block_at(**db, n, parent, path_of(n, 5));
             REQUIRE(r.has_value());
             parent = *r;
         }
-        CHECK(std::filesystem::exists(marker));  // written by the 64th batch's failed sync
+        CHECK(!std::filesystem::exists(marker));  // block 64's sync held: the head is steady
+        // The close sync fails (the one failed sync that leaves a steady head on
+        // disk, so the read-only open below can run): the marker is written.
+        (*db)->set_test_fail_syncs(1);
     }
+    REQUIRE(std::filesystem::exists(marker));
     CHECK(std::filesystem::file_size(marker) > 0);
     {
         auto db = HostDb::open(file, o);
@@ -631,7 +635,12 @@ TEST_CASE("a failed steady sync leaves SYNC_FAILED, which refuses writable opens
     {
         HostDb::Options ro = o;
         ro.read_only = true;
-        CHECK(HostDb::open(file, ro).has_value());
+        auto db = HostDb::open(file, ro);
+        REQUIRE(db.has_value());
+        auto t = (*db)->begin_read();
+        REQUIRE(t.has_value());
+        CHECK((*db)->get_meta(*t).head == 64);
+        t->abort();
     }
     {
         HostDb::Options nc = o;
@@ -643,6 +652,7 @@ TEST_CASE("a failed steady sync leaves SYNC_FAILED, which refuses writable opens
     REQUIRE(db.has_value());
     auto t = (*db)->begin_read();
     REQUIRE(t.has_value());
+    CHECK((*db)->get_meta(*t).head == 64);
     CHECK((*db)->verify_head_root(*t).has_value());
     t->abort();
 }
