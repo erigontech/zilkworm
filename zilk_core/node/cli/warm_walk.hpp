@@ -3,8 +3,9 @@
 //
 // The walk z6m_warm runs: whole tables through a read cursor, one read
 // transaction at a time renewed every ~renew_ms so a live writer's freed pages
-// are not pinned for the whole run (mdbx reader lag). Header-only so the test
-// drives the same code the CLI does.
+// are not pinned for the whole run (mdbx reader lag). WarmOpts::only_key
+// narrows the walk to one DUPSORT key's dups (per-address warming).
+// Header-only so the test drives the same code the CLI does.
 
 #pragma once
 
@@ -35,6 +36,7 @@ struct WarmOpts {
     uint64_t pace_ms{0};      //!< sleep between batches
     size_t batch_rows{4096};  //!< rows per batch; progress, pace and renew check at a batch edge
     uint64_t max_bytes{0};    //!< budget for this table, 0 = no cap
+    std::vector<uint8_t> only_key;  //!< DUPSORT table: walk just this key's dups, nothing else
 };
 
 //! At each batch edge as (table, rows, bytes, seconds since the walk started),
@@ -83,7 +85,24 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
             MDBX_val k{}, v{};
             int rc;
             if (!have_pos) {
-                rc = mdbx_cursor_get(c, &k, &v, MDBX_FIRST);
+                if (o.only_key.empty()) {
+                    rc = mdbx_cursor_get(c, &k, &v, MDBX_FIRST);
+                } else {
+                    k = {o.only_key.data(), o.only_key.size()};
+                    rc = mdbx_cursor_get(c, &k, &v, MDBX_SET_KEY);  // NOTFOUND: key absent
+                }
+            } else if (!o.only_key.empty()) {
+                // Resume inside one key: GET_BOTH_RANGE under an exact key; a landing on
+                // any other key means every dup of only_key was already counted.
+                k = {o.only_key.data(), o.only_key.size()};
+                v = {last_val.data(), last_val.size()};
+                rc = mdbx_cursor_get(c, &k, &v, MDBX_GET_BOTH_RANGE);
+                if (rc == MDBX_SUCCESS && same(k, o.only_key)) {
+                    if (same(v, last_val)) rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT_DUP);
+                    // else: an uncounted dup >= last_val — count it
+                } else if (rc == MDBX_SUCCESS) {
+                    rc = MDBX_NOTFOUND;  // landed past the key: every dup counted
+                }
             } else if ((dbi_flags & MDBX_DUPSORT) != 0) {
                 k = {last_key.data(), last_key.size()};
                 v = {last_val.data(), last_val.size()};
@@ -107,6 +126,10 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
                 if (rc == MDBX_SUCCESS && same(k, last_key)) rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT);
             }
             const auto opened = std::chrono::steady_clock::now();
+            // only_key mode never leaves the key: NEXT_DUP ends it (NOTFOUND) instead of walking on
+            const auto step = [&] {
+                return mdbx_cursor_get(c, &k, &v, o.only_key.empty() ? MDBX_NEXT : MDBX_NEXT_DUP);
+            };
             uint64_t batch = 0;
             while (rc == MDBX_SUCCESS) {
                 ++out.rows;
@@ -121,7 +144,7 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
                     break;
                 }
                 if (++batch < o.batch_rows) {
-                    rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT);
+                    rc = step();
                     continue;
                 }
                 batch = 0;
@@ -139,7 +162,7 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
                     pace_due = o.pace_ms != 0;
                     break;  // fresh read txn next round; sleep first if pacing
                 }
-                rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT);
+                rc = step();
             }
             mdbx_cursor_close(c);
             if (rc != MDBX_SUCCESS && rc != MDBX_NOTFOUND) return std::unexpected(Error::kDbIo);
@@ -153,6 +176,36 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
         }
         if (pace_due) std::this_thread::sleep_for(std::chrono::milliseconds(o.pace_ms));
     }
+}
+
+//! Dup count of one DUPSORT key in `table` (0 if the key is absent); reads no
+//! value pages -- the estimate --dry-run prints is count * 64.
+inline Result<uint64_t> dup_count(HostDb& db, std::string_view table,
+                                  const std::vector<uint8_t>& key) {
+    auto tr = db.begin_read();
+    if (!tr) return std::unexpected(tr.error());
+    auto txn = std::move(*tr);
+    const std::string name{table};
+    MDBX_dbi dbi = 0;
+    if (mdbx_dbi_open(txn.raw(), name.c_str(), MDBX_DB_ACCEDE, &dbi) != MDBX_SUCCESS) {
+        return std::unexpected(Error::kNotFound);
+    }
+    MDBX_cursor* c = nullptr;
+    if (mdbx_cursor_open(txn.raw(), dbi, &c) != MDBX_SUCCESS) {
+        return std::unexpected(Error::kDbIo);
+    }
+    MDBX_val k{const_cast<uint8_t*>(key.data()), key.size()}, v{};
+    uint64_t n = 0;
+    const int rc = mdbx_cursor_get(c, &k, &v, MDBX_SET_KEY);
+    if (rc == MDBX_SUCCESS) {
+        size_t cnt = 0;
+        if (mdbx_cursor_count(c, &cnt) == MDBX_SUCCESS) n = cnt;
+    } else if (rc != MDBX_NOTFOUND) {
+        mdbx_cursor_close(c);
+        return std::unexpected(Error::kDbIo);
+    }
+    mdbx_cursor_close(c);
+    return n;
 }
 
 }  // namespace zilkworm::host
