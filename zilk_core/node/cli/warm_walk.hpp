@@ -51,11 +51,12 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
     };
     // Resume point across a renew, copied while its pages are live.
     std::vector<uint8_t> last_key, last_val;
+    bool have_pos = false;  // last_key holds a counted row (a key may be zero-length)
     MDBX_dbi dbi = 0;
     unsigned dbi_flags = 0;
     const std::string name{table};
     const auto same = [](const MDBX_val& v, const std::vector<uint8_t>& b) {
-        return v.iov_len == b.size() && std::memcmp(v.iov_base, b.data(), b.size()) == 0;
+        return v.iov_len == b.size() && (b.empty() || std::memcmp(v.iov_base, b.data(), b.size()) == 0);
     };
 
     for (;;) {
@@ -76,7 +77,7 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
             }
             MDBX_val k{}, v{};
             int rc;
-            if (last_key.empty()) {
+            if (!have_pos) {
                 rc = mdbx_cursor_get(c, &k, &v, MDBX_FIRST);
             } else if ((dbi_flags & MDBX_DUPSORT) != 0) {
                 k = {last_key.data(), last_key.size()};
@@ -111,6 +112,7 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
                                 static_cast<const uint8_t*>(k.iov_base) + k.iov_len);
                 last_val.assign(static_cast<const uint8_t*>(v.iov_base),
                                 static_cast<const uint8_t*>(v.iov_base) + v.iov_len);
+                have_pos = true;
                 if (on_progress && !on_progress(name.c_str(), out.rows, out.bytes, since0())) {
                     done = true;
                     break;
