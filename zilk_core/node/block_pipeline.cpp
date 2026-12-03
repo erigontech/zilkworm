@@ -1503,6 +1503,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_fallbacks, UINT32_MAX));
             out.us.spec_race_run_caps =
                 static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_run_caps, UINT32_MAX));
+            if (reuse_table->serial_race) {
+                const auto& sr = reuse_table->srace;
+                out.srace = Outcome::SerialRace{sr.n, sr.ser, sr.wkr, sr.tie, sr.dropped.load(std::memory_order_relaxed),
+                                                     sr.ser_us, sr.wkr_us};
+            }
             // --log-detail (§1.7.2): what each waited-for capture's own run cost, over the
             // block's race waits. Nothing read at the waits with the flag off.
             if (cfg_.log_detail) {

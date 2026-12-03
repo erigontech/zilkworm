@@ -293,6 +293,15 @@ struct Outcome {
     std::optional<uint32_t> exec_cap_us;
     //! The block's late-sweep arm under --respec-late-sweep random; unset otherwise.
     std::optional<bool> late_sweep_arm;
+    //! The block's --spec-race-serial random arm; unset otherwise.
+    std::optional<bool> srace_arm;
+    //! --spec-race-serial on this block: races begun, won by the pass / the worker, ties (pass's run used, worker done
+    //! before the cancel), worker runs dropped, the pass's run time in races it won or tied / lost (us).
+    struct SerialRace {
+        uint32_t n{0}, ser{0}, wkr{0}, tie{0}, dropped{0};
+        uint64_t ser_us{0}, wkr_us{0};
+    };
+    std::optional<SerialRace> srace;
     //! Reuse of the speculative pass (ReuseTable::Stats); used = a table existed
     //! -- or, after a fallback, did: the re-run has none of its own, so it
     //! carries the first run's figures and both flags.

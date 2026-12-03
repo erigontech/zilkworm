@@ -29,9 +29,11 @@ class SerTrace {
   public:
     struct Row {
         size_t i{0};
-        const char* path{"c1"};  //!< c1 c2 c3: a capture held; re: executed after a failed capture; no: no capture
+        const char* path{"c1"};  //!< c1 c2 c3: a capture held; re: executed after a failed capture; no: no capture; rs: the pass won a race
         int64_t turn_ns{0};      //!< the pass reached the tx (steady clock)
         uint64_t wait_ns{0}, reexec_ns{0};
+        uint8_t race{0};      //!< --spec-race-serial: 0 none, 1 the pass's run won, 2 the worker's capture won
+        uint64_t race_ns{0};  //!< the pass's race run, won or dropped
         bool predicted{false};
         uint8_t s2_before{0}, s2_after{0};  //!< ReuseTable::state2 at the pass's arrival, after await2
         bool has2{false}, has3{false};
@@ -75,7 +77,8 @@ class SerTrace {
         row.path = "c1";
         row.turn_ns = now();
         if (t0_ == 0) t0_ = row.turn_ns;
-        row.wait_ns = row.reexec_ns = row.gas_used = 0;
+        row.wait_ns = row.reexec_ns = row.gas_used = row.race_ns = 0;
+        row.race = 0;
         row.predicted = row.has2 = row.has3 = false;
         row.s2_before = row.s2_after = 0;
         for (auto& w : row.why) w.clear();
@@ -163,6 +166,7 @@ class SerTrace {
         std::fprintf(f_, "{\"i\":%zu,\"p\":\"%s\",\"w\":%llu,\"x\":%llu,\"gl\":%llu,\"gu\":%llu", r.i, r.path,
                      static_cast<unsigned long long>(r.wait_ns), static_cast<unsigned long long>(r.reexec_ns),
                      static_cast<unsigned long long>(txn.gas_limit), static_cast<unsigned long long>(r.gas_used));
+        if (r.race != 0) std::fprintf(f_, ",\"rc\":%u,\"rx\":%llu", r.race, static_cast<unsigned long long>(r.race_ns));
         if (!plain) {
             std::fprintf(f_, ",\"pr\":%d,\"a\":%u,\"e\":%u,\"h2\":%d,\"h3\":%d", r.predicted ? 1 : 0, r.s2_before,
                          r.s2_after, r.has2 ? 1 : 0, r.has3 ? 1 : 0);
