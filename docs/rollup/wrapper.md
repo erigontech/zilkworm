@@ -62,10 +62,10 @@ The contract picks the pair from the `isAggregate` argument. A proof under one p
 | Forge gas report, `verifySnarkProof` | median 269,098, max 270,762 | `forge test -vv --gas-report` in `contracts/`; min 8,904 is a reverting negative test, so the median covers reverting calls |
 | Forge gas report, adapter `verify` | max 275,044 | Same; adapter adds about 4.3k (275,044 - 270,762) |
 | `gasleft()` window in `test_upstreamDirect` and `test_upstreamViaAdapter` | 371,562 and 373,349 | Same test run. These read about 100k above the transaction measurement; the window is a test-harness artefact and is not used |
-| `submitRange`, mock path, anvil transaction | 68,853 | `contracts/script/anvil_demo.sh`; the broadcast receipts show `gasUsed=0x10cf5` |
+| `submitRange`, mock path, anvil transaction | 68,853 in one sample; about 68.8k (varies with calldata bytes) | `contracts/script/anvil_demo.sh`; the broadcast receipts show `gasUsed=0x10cf5` |
 | `submitRange`, mock path, forge test | 76,578 | `test_gasLeafSubmit` |
 
-Estimate, not a measurement: real `submitRange` = mock-path transaction + real verify execution + adapter overhead = 68,853 + 267,723 + 4,282 = 340,858, about 341k gas. The mock transaction already holds the 21,000 base, the calldata and the mock's own verify work, so the sum is a slight upper bound. The first real figure comes from a real wrapped proof on the GPU box.
+Estimate, not a measurement: real `submitRange` = mock-path transaction + real verify execution + adapter overhead = about 68.8k (one sample, 68,853) + 267,723 + 4,282, about 341k gas. The mock transaction already holds the 21,000 base, the calldata and the mock's own verify work, so the sum is a slight upper bound. The first real figure comes from a real wrapped proof on the GPU box.
 
 ## Licences constrain how the verifier ships
 

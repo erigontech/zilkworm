@@ -124,4 +124,4 @@ event RangeVerified(uint64 indexed anchorNumber, uint64 indexed terminalNumber,
 | Errors | `ZeroVerifier`, `ZeroPoster`, `DuplicateKeys`, `ZeroChainId`, `ZeroKey`, `LeafKeysEqual`, `NotPoster`, `ChainIdMismatch`, `AnchorMismatch`, `NotAscending`, plus `BadLength`, `BadSchema`, `NonZeroPadding` from `PublicValuesV1` |
 | Views | `chainId`, `leafProgramVK`, `leafRootC`, `recurserVK`, `verifier`, `poster`, `proofSystem`, `terminalNumber`, `terminalHash`, `terminalStateRoot` |
 | State written | Terminal number, hash and state root, after the verify call |
-| Gas | `docs/rollup/wrapper.md` (Gas numbers): 68,853 on the mock path |
+| Gas | `docs/rollup/wrapper.md` (Gas numbers): about 68.8k on the mock path (varies with calldata bytes) |

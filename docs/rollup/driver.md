@@ -1,0 +1,384 @@
+# The slice driver turns a block range into submit calldata
+
+`z6m_rollup` runs one contiguous block range through witness, leaf, fold tree, wrap and calldata, and writes the result into a restartable store. Public values: `docs/rollup/public_inputs.md`. Fold tree: `docs/rollup/aggregator.md`. Wrapper and gas: `docs/rollup/wrapper.md`. Contract: `docs/rollup/settlement.md`. Quick start: `rollup/README.md`. Code: `rollup/driver/`, `rollup/leaf/`, `rollup/backend/`.
+
+## The driver is host-only C++ behind ZILK_ROLLUP_BACKEND
+
+| Item | Detail |
+|---|---|
+| Build option | `-DZILK_ROLLUP_BACKEND=ON` (host only; `FATAL_ERROR` when cross-compiling) |
+| Targets | `z6m_rollup` (driver CLI), `z6m_fake_leaf` (test-only leaf), `z6m_rollup_backend` (backend CLI), `rollup_driver.tests`, `rollup_leaf.tests`, `rollup_backend.tests` |
+| Libraries | `zilk_rollup_driver` (witness sources), `zilk_rollup_leaf` (leaf executor), `zilk_rollup_slice` (the driver loop), `zilk_rollup_backend` (backend, store, fold rule) |
+| Out of scope | The real leaf executor (ZisK emulator on the Chiado guest, M5 part 2), proving, guest and evmone edits |
+| Dependencies | C++ only. The optional circuit cross-check calls the circom-generated C++ witness generator as a subprocess |
+
+## The pipeline has five stages
+
+| Stage | Input | Output | Run by |
+|---|---|---|---|
+| Witness | Block number | Witness JSON, MFBD blob, verified block facts | `WitnessSource` (concurrent, up to 4 for RPC) |
+| Leaf | MFBD blob, witness JSON | 256-byte v1 stream, leaf proof artifact | Leaf executor, then `ProofBackend::prove_leaf` (sequential, block order) |
+| Fold | Two adjacent proof artifacts | One proof artifact over the joined range | `ProofBackend::fold` (sequential, bottom-up) |
+| Wrap | The root artifact | One wrapped artifact | `ProofBackend::wrap` (`mock` for the mock backend, `plonk` otherwise) |
+| Calldata | The wrapped artifact | `calldata.json`, `anchor.json` | `export_calldata` |
+
+In every table below `<store>` is `--store`, `<chain>` is `10200` (Chiado), `<n>` a block number, `<a>-<b>` an anchor and terminal block number, `<backend>` is `mock` or `zisk`, `<from>-<to>` the CLI range.
+
+### The witness stage writes facts.json last
+
+| Item | Detail |
+|---|---|
+| Inputs | Block number `<n>` |
+| Outputs | `<store>/<chain>/jobs/block/<n>/witness.json`, `block.mfbd`, `facts.json` (written last) |
+| `facts.json` written | `number`, `hash`, `parentHash`, `stateRoot`, `gasUsed`, `timestamp`, `txCount`, `witnessSha256`, `mfbdSha256`, `witnessBytes`, `mfbdBytes`, `rawBlockBytes`, `source` |
+| `facts.json` loaded | All of the above except `source`, which is informational and never read back. A missing or mistyped field refetches the block |
+| Validation on load | `number == <n>`, both files exist with the recorded sizes and SHA-256 (`witness.json` is not required when `witnessBytes` is 0), MFBD non-empty. Any failure refetches the block |
+
+### The leaf stage binds each stream to its witness and anchor
+
+| Item | Detail |
+|---|---|
+| Inputs | `block.mfbd`, `witness.json` |
+| Outputs | `jobs/block/<n>/leaf.stream` (256 bytes), `leaf.json`; proof store `<store>/<chain>/<backend>/leaf/<n-1>-<n>.{json,bin,driver.json}`; scratch `<chain>/work/leaf-<n>.slots` |
+| `leaf.json` | `block`, `leaf`, `backend`, `streamSha256`, `witnessSha256`, `mfbdSha256`, `publics`, `anchor`, `terminal` |
+| Validation on load | `leaf.json` matches the stream hash, the witness and MFBD hashes, the backend and the leaf tag; the stream decodes with anchor `<n-1>`, terminal `<n>`, and the block hash, state root and parent hash of `facts.json`, and for the first block of the range the whole anchor (number, hash, state root) equals the parent header of the block; the proof store artifact has the same publics, carries the same leaf tag and passes `backend.verify`. Any failure reruns the leaf (stale `leaf.json` and `leaf.stream` are removed first) |
+| Binding to the input | A changed witness or MFBD changes `witnessSha256` or `mfbdSha256`, so the leaf is redone |
+| Backend check | `ProofBackend::prove_leaf` must return publics equal to the stream; any difference fails the leaf (`failed` event) before anything is saved or folded |
+
+### The fold stage re-derives every fold in C++
+
+| Item | Detail |
+|---|---|
+| Inputs | Left and right artifacts, adjacent ranges |
+| Outputs | `<chain>/<backend>/fold/<a>-<b>.{json,bin,driver.json}`; `<chain>/ranges/<from>-<to>/tree.json` |
+| Validation on load | Leaf tag matches, the fold rule recomputed in C++ from the two inputs equals the stored publics, `backend.verify` passes |
+| Cross-check | With `--witness-generator`, the mock backend also folds with the circom witness generator and fails on any disagreement with the C++ rule |
+
+### The wrap stage seals the root artifact
+
+| Item | Detail |
+|---|---|
+| Inputs | The root artifact of the tree |
+| Outputs | `<chain>/<backend>/wrap/<a>-<b>.{json,bin,driver.json}` with `<a>-<b>` the root range |
+| Validation on load | Leaf tag matches, publics equal the root's, `isAggregate` equals "more than one leaf", wrapper id equals `mock` or `plonk`, `backend.verify` passes |
+
+### The calldata stage writes the submittable files
+
+| Item | Detail |
+|---|---|
+| Inputs | The wrapped artifact |
+| Outputs | `<chain>/ranges/<from>-<to>/calldata.json`, `anchor.json`; proof store `<chain>/<backend>/calldata/<a>-<b>.{json,driver.json}` |
+| `calldata.json` | `backend`, `wrapperId`, `publicValues` (0x-hex of 256 bytes), `proof` (24 words), `isAggregate`, `leaf` |
+| `anchor.json` | `number`, `hash`, `stateRoot` of the block before the range, plus `chainId` and `leaf`. It is the constructor anchor for a deployment that starts at this range |
+| Validation on load | `calldata.json` and `anchor.json` equal the freshly exported values, the proof store entry exists, the leaf tag matches |
+
+## Witness sources share one interface
+
+| Source | Flag | Behaviour |
+|---|---|---|
+| RPC | `--rpc URL` | Erigon JSON-RPC. Shaping equals the probe script of the witness tooling: `eth_getBlockByNumber`, then the raw block (`debug_getRawBlock`, falling back to `eth_getRawBlockByNumber`), then `debug_executionWitness`. Facts are read from the block RLP and cross-checked against the JSON header. Process-wide cap of 4 requests in flight (`kMaxRpcInFlight`, shared by all instances); `--rpc-concurrency` is 1 to 4, default 4 |
+| File | `--witness-dir DIR` | A samples directory, one block at a time (`--rpc-concurrency` is ignored). Offline and deterministic. Accepted layouts are in the next table. It cannot detect reorgs |
+| Node (later) | none yet | `GET /witness/<n>`, MFBD only |
+
+| File source layout in `<dir>/<n>/` | Facts check |
+|---|---|
+| `block.json`, `raw_block.json`, `witness_raw.json` | Header facts of `block.json` cross-checked against the block RLP |
+| `raw_block.json`, `witness_raw.json` (no `block.json`) | No cross-check; facts come from the block RLP only |
+| `witness.json` alone (shaped JSON) | No cross-check; facts come from the block RLP only |
+| `witness.json` and `block.json` | Header facts of `block.json` cross-checked against the block RLP |
+
+| `WitnessSource` method | Use |
+|---|---|
+| `fetch(n)` | Witness JSON (may be empty), MFBD, facts |
+| `header(n)` | Number, hash and state root of block `n`. RPC: one `eth_getBlockByNumber` call. File: `<n>/block.json`, unverified, fails closed when absent. Used for the first leaf's anchor when a source serves no witness JSON, and for the reorg check |
+| `tracks_canonical_chain()` | True for RPC only: `header()` then reflects the node's current chain |
+
+| RPC policy | Value |
+|---|---|
+| Retried | Transport errors only (`unreachable`), at most 3 attempts |
+| Backoff | 250 ms, doubled per attempt |
+| Call deadline | 120 s per RPC method call (a block needs three or four calls), not per block. It only stops a further retry from starting: a retry starts only when attempt start plus backoff stays below 120 s |
+| Single attempt | Bounded only by the transport: 60 s per receive (half the deadline), and the HTTP client resends a request once on a failed write or header read, so one attempt can wait about 120 s. Waiting for one of the 4 in-flight slots is not counted |
+| Server load | After a client timeout the node may still be working on the abandoned request while the resend or a retry runs, so the node can see more than 4 requests from one driver |
+| Not retried | Malformed JSON, JSON-RPC error objects, null results (unknown block or outside the node's witness window), missing raw block, conversion failure |
+| HTTP status | Every non-200 maps to `unreachable`. Erigon answers JSON-RPC errors with HTTP 200 |
+
+| Error kind | Meaning |
+|---|---|
+| `unreachable` | Transport failure; the only retried kind |
+| `bad_json` | Non-JSON or malformed response |
+| `rpc_error` | JSON-RPC error object |
+| `null_result` | Unknown block or outside the witness window |
+| `no_raw_block` | Neither raw-block method answered |
+| `convert_failed` | Witness JSON to MFBD conversion failed |
+| `not_synced` | `eth_blockNumber` is 0 |
+| `bad_input` | Local file missing or malformed |
+
+A later node source changes three things. It fills `mfbd` only and leaves `witness_json` empty. Its facts come from a header call instead of the block RLP. The driver then passes a `witness.json` path that does not exist, so the leaf executor must not read it. The fake leaf needs the witness JSON and the driver refuses to run it on a source without one.
+
+## HTTP client and MFBD conversion are compiled in
+
+| Decision | Choice | Reason |
+|---|---|---|
+| HTTP client | `zilk_core/node/http_client.cpp` compiled into `zilk_rollup_driver` | Its only project include is `host_types.hpp`, so no `zilk_node` link, which would pull in the whole node (mdbx, engine API). No new dependency |
+| MFBD conversion | Link `z6m_json_witness_to_mfbd` (target `silkworm_dev`, in a link group with `silkworm_core` and `silkworm_types_zz`) | Builds in the `ZILK_ROLLUP_BACKEND` configuration without `ZILK_HOST_EXEC`, and avoids a subprocess per block |
+| JSON | `nlohmann_json` | Already a dependency of the tree |
+
+## The leaf executor is an external command
+
+| Item | Decision |
+|---|---|
+| Program lookup | A bare `--leaf-cmd` name is resolved through `PATH` in the driver before the fork; the child calls `execv` on the result |
+| Invocation | `<cmd> [--leaf-arg ...] --mfbd <path> --witness-json <path> --out <path> --chain-id 10200`, no shell. `--leaf-cmd` is one executable path; wrap a longer command line in a script |
+| Success | Exit 0 and `<out>` holds exactly 256 bytes that decode as a v1 stream and are not all zero |
+| Failure | Any non-zero exit, a signal, a missing or wrong-size output, an all-zero stream, a stream that does not decode, or fake-leaf output under a non-fake tag (the captured output contains `FAKE LEAF: proves nothing` and the tag is not `fake`; kind `fake_untagged`). The block is "not provable" and the range stops there |
+| Waiting | The executor waits on the child through a pidfd and the output pipe. After the leaf closes its output the pipe is no longer polled, so a quiet leaf costs no CPU (without `pidfd_open` it sleeps in 50 ms steps) |
+| Stale input | When a source supplies no witness JSON for a block, the driver removes that block's `witness.json` before the leaf runs, so the leaf is never handed an old file |
+| Timeout | `--leaf-timeout`, default 600 s, 1 to 31,536,000 s; expiry is a failure and the process group is killed |
+| Process group | The leaf runs in its own process group, killed when the leaf ends, so stray descendants do not outlive the job |
+| Driver stops | SIGINT, SIGTERM and SIGHUP (unless ignored at start) kill the running leaf's process group, then the driver leaves through the failure path: no later job starts, the leaf event is `interrupted`, outputs are dropped, the `run` event is `stopped` with error `interrupted`, exit 1. SIGKILL of the driver cannot run handlers: the direct leaf child dies through `PR_SET_PDEATHSIG`, but descendants of the leaf script may survive |
+| Output path | `<out>` is a temporary name next to `leaf.stream` (`leaf.stream.leaf.tmp.<pid>.<seq>`, unique per run); the driver validates it, fsyncs it and renames it |
+| Cross-check | The driver checks the stream against the block's own facts: anchor `<n-1>`, terminal `<n>`, block hash, state root and parent hash. A leaf that proves another block is rejected. For the first block of the range the anchor state root is checked too, see the trust table below |
+| Capture | Stdout and stderr, bounded to 16 KiB, are kept in the failure event |
+| Descriptors | The leaf is started with `fork` and `exec`; every descriptor above 2 is marked close-on-exec first (including RPC sockets and the proof store's files), so the child inherits only stdin from `/dev/null` and stdout and stderr on the capture pipe |
+
+| Fake leaf `z6m_fake_leaf` | Detail |
+|---|---|
+| Purpose | Test-only. Proves nothing |
+| Derivation | Reads the block and parent headers in the witness JSON: anchor = parent number, parent hash (keccak of the parent header RLP) and parent state root; terminal = block number, hash and state root |
+| Guard 1 | Refuses to run (exit 64) without `--fake-leaf-i-understand-this-proves-nothing` |
+| Guard 2 | The driver passes that flag only when it was given `--allow-fake-leaf`. A `--leaf-arg` that starts with `--fake-leaf` is a usage error (exit 2) without it. With it, a duplicate is dropped and the driver adds the flag once |
+| Banner heuristic | Prints `FAKE LEAF: proves nothing` and `FAKE stream: ...` on stderr for every stream. The driver refuses that banner under a tag other than `fake`. This is a heuristic, not a guard: a wrapper that hides the fake leaf's output defeats it. The guard is guard 2 (the driver passes the fake flag only with `--allow-fake-leaf`) |
+| Chain id | Accepts `--chain-id N` (digits only, else exit 2) and writes it into the stream |
+| Tag | The driver records `"leaf":"fake"` in every artifact sidecar, `leaf.json`, `tree.json`, `calldata.json`, `anchor.json` and every event. A real leaf is recorded as `"external"`. A store holding fake artifacts never validates for a run with another tag, so the stages are redone |
+
+The real leaf (ZisK emulator on the Chiado guest, M5 part 2) plugs in as one more executable.
+
+| Step | What the real leaf must do |
+|---|---|
+| Interface | Accept `--mfbd`, `--witness-json`, `--out`, `--chain-id`; ignore `--witness-json` |
+| Work | Run the guest on the MFBD blob and write the 256-byte public-value stream the guest committed |
+| Wiring | Put the call in a wrapper script, pass it as `--leaf-cmd`, omit `--allow-fake-leaf` |
+| Backend | `--backend zisk` replaces the mock; today it is a stub that constructs and then fails every operation, so the driver exits 1 at the first leaf with a `failed` event |
+| Keys | `--leaf-vk`, `--root-c`, `--recurser-vk` replace `--test-keys` |
+
+| Part 2 must add | Today |
+|---|---|
+| `LeafInput.input` and `LeafInput.elf` set by the driver (guest input and ELF for the emulator or prover) | The driver sets only `block_number` and `slots_file`; the zisk backend ignores both |
+| A zisk backend that proves leaves, folds and wraps | Stub |
+| Real keys instead of `--test-keys` | Test keys |
+
+The leaf executor contract already fits the real leaf: the external command produces the stream. Proving does not plug in through the contract; it needs the backend work above.
+
+### The driver trusts only what it can re-derive from the block
+
+| Item | Check | Trusted from the leaf |
+|---|---|---|
+| Terminal number, hash, state root | Equal the RLP-verified facts of the block | Nothing |
+| Anchor of the first block | Whole anchor (number, hash, state root) equals the parent header: the last `headers` entry of the block's witness JSON when the source supplies one (its keccak must equal the block's `parentHash`), else `header(n-1)` from the source. A mismatch makes block A not provable | Nothing |
+| Anchor of later blocks | Number is `<n-1>`, hash is the block's `parentHash`; the fold rule then requires its state root to equal the previous terminal state root | Nothing beyond the fold rule |
+| Backend publics | `prove_leaf` must return publics equal to the stream | Nothing |
+| That the state transition is valid | Not checked by the driver | Everything: this is what a leaf proof will establish. The fake leaf proves nothing |
+
+## The fold tree is balanced and built bottom-up
+
+| Rule | Detail |
+|---|---|
+| Leaves | One per block, `(n-1, n)`, in block order |
+| Pairing | Level by level, pairs `(0,1)`, `(2,3)`, ... |
+| Odd node | The last node of an odd level is carried up unchanged to the next level |
+| Root | The range aggregate, folds of folds are normal folds |
+| Single block | Leaf path: the leaf is wrapped directly with `isAggregate=false` |
+| Shape independence | Any tree over a contiguous list yields the same publics (anchor of the first leaf, terminal of the last), see the associativity vectors in `docs/rollup/aggregator.md`. The tree is recorded in `tree.json` for the record, not for validation |
+
+| Leaves | Levels (range names) |
+|---|---|
+| 3 | `[a-b, b-c, c-d]`, `[a-c, c-d]`, `[a-d]` |
+
+## The store is a directory of atomic, validated files
+
+| Path | Content |
+|---|---|
+| `<store>/driver.lock` | Exclusive non-blocking `flock`; a second driver on the same store exits 3 |
+| `<store>/events.jsonl` | Append-only event log, one JSON object per line, shared by every run on the store |
+| `<store>/<chain>/jobs/block/<n>/` | `witness.json`, `block.mfbd`, `facts.json`, `leaf.stream`, `leaf.json` |
+| `<store>/<chain>/<backend>/{leaf,fold,wrap,calldata}/` | Proof store entries `<a>-<b>.json` (manifest), `<a>-<b>.bin` (blob), `<a>-<b>.driver.json` (leaf tag sidecar). A sidecar is removed before its artifact is rewritten and written after it |
+| `<store>/<chain>/ranges/<from>-<to>/` | `tree.json`, `calldata.json`, `anchor.json` |
+| `<store>/<chain>/work/` | Scratch: slot files and backend working files |
+
+## Every job emits one JSON event
+
+An event is one line of `events.jsonl`. Every line has the base fields, plus the fields of its kind. If the file ends in a torn line (no trailing newline), the driver writes one newline before its first event, so every later line parses on its own.
+
+| Base field | Content |
+|---|---|
+| `event` | `job` (or `warning`) |
+| `kind` | `witness`, `leaf`, `fold`, `wrap`, `calldata`, `run` |
+| `result` | `done`, `skipped`, `failed`, `not_provable` (leaf only), `interrupted` (witness, leaf, fold: a stop signal, not a verdict on the block), `stopped` (run only), `warning` |
+| `chainId`, `from`, `to` | Chain and CLI range |
+| `backend`, `leaf` | Backend tag (`mock`, `zisk`) and leaf tag (`fake`, `external`) |
+| `startedAt`, `endedAt` | UTC ISO-8601 with milliseconds |
+| `durationMs` | Monotonic duration |
+
+A cell is `y` when the field is present, `-` when absent.
+
+| Field | witness done | witness skipped | witness failed | leaf done | leaf skipped | leaf failed or not_provable |
+|---|---|---|---|---|---|---|
+| `block` | y | y | y | y | y | y |
+| `blockHash` | y | y | - | y | y | y |
+| `gasUsed` | y | y | - | y | y | y |
+| `inputBytes` | y (raw block bytes) | y (witness bytes) | - | y (MFBD bytes) | - | y (MFBD bytes) |
+| `outputBytes` | y (MFBD bytes) | y (MFBD bytes) | - | y (256) | - | - |
+| `witnessBytes` | y | - | - | - | - | - |
+| `source` | y (`rpc` or `file`) | - | - | - | - | - |
+| `error` | - | - | y | - | - | y |
+
+An `interrupted` event has the same fields as the `failed` event of its kind, with `error` `interrupted`; a leaf `interrupted` event never means the block is not provable.
+
+| Field | fold done | fold skipped | fold failed | wrap done | wrap skipped | wrap failed | calldata done | calldata skipped | calldata failed |
+|---|---|---|---|---|---|---|---|---|---|
+| `anchorNumber`, `terminalNumber` | y | y | y | y | y | y | y | y | y |
+| `left`, `right` (range names) | y | y | y | - | - | - | - | - | - |
+| `isAggregate` | - | - | - | y | y | y | y | y | y |
+| `terminalHash` (from the publics) | y | y | y | y | y | y | y | y | y |
+| `inputBytes` | y (both blobs) | - | - | y (blob) | - | - | - | - | - |
+| `outputBytes` | y (blob) | - | - | y (blob) | - | - | y (`calldata.json`) | - | - |
+| `error` | - | - | y | - | - | y | - | - | y |
+
+| Field | run done | run stopped | warning |
+|---|---|---|---|
+| `error` | - | y (the reason) | - |
+| `removedOutputs` | - | y (array, may be empty) | - |
+| `code`, `message` | - | - | y |
+
+| Warning `code` | When |
+|---|---|
+| `no_witness_generator` | `--witness-generator` is absent: the circuit cross-check of folds is skipped. Written before any job; the same text goes to stderr |
+| `reorg_detected` | Cached witnesses were dropped because they do not chain to the canonical chain (RPC source only); `message` names the blocks and the reason |
+
+No `run` event is written when `events.jsonl` cannot be opened, nor after a failed events write on a run that otherwise succeeded.
+
+| PRD FR-TEL-2 field | Driver field |
+|---|---|
+| Block number | `block` (witness, leaf); `anchorNumber`, `terminalNumber` (fold, wrap, calldata) |
+| Hash | `blockHash` |
+| Gas used | `gasUsed` (witness, leaf) |
+| Timings | `startedAt`, `endedAt`, `durationMs` |
+| Sizes | `inputBytes`, `outputBytes`, `witnessBytes` |
+| Result | `result`, `error` |
+| Hardware id | Not emitted. The slice runs on one machine; the scheduler adds it |
+
+## Restart safety follows from atomic writes and validation on load
+
+| Mechanism | Detail |
+|---|---|
+| Atomic write | Every artifact is written to a temporary name in its directory, fsynced, renamed, then the directory is fsynced |
+| Temporary names | Driver files: `<name>.tmp.<pid>.<seq>`. Proof store files: `<name>.tmp.<pid>`. Leaf stream: `<out>.leaf.tmp.<pid>.<seq>`. `<pid>` is the writing driver, `<seq>` a per-process counter |
+| Final artifact last | `facts.json` is removed before a witness is refetched and written last. `calldata.json` is removed before it is regenerated. A job is done only when its final artifact exists and validates |
+| Sidecar order | The leaf-tag sidecar `<a>-<b>.driver.json` is removed before its artifact is rewritten and written after it, so a crash never pairs a new artifact with an old tag |
+| Validation on load | Each stage table above lists what is checked. A mismatch redoes that stage, and everything built on it re-validates |
+| Resume | A rerun on the same store and range skips every job that validates (`result: skipped`) and redoes the rest. The e2e script reruns a finished range and finds all 10 jobs skipped and identical calldata bytes |
+| Store lock | One driver per store, an exclusive `flock` on `<store>/driver.lock`. A second one exits 3. Before exiting it has created `<store>` and an empty `driver.lock` and touched nothing else |
+| Stale temp sweep | At start, every file under `<store>/<chain>` whose name contains `.tmp.<pid>` is removed unless `<pid>` is another live process. The driver's own pid counts as stale (nothing of this run exists yet). A name without a parseable pid is removed |
+| Failed run | Every non-zero exit after the lock is taken drops the range's outputs (table below), so a failed range never leaves submittable output |
+| Event write errors | A short or failed write to `events.jsonl` prints an error and the run exits 1 with its outputs dropped |
+| Reorgs | Under `--rpc`, cached witnesses are checked against the node's canonical chain before reuse (next section). The file source cannot detect reorgs |
+
+| Exit after the lock | Outputs dropped | `run` event |
+|---|---|---|
+| Witness, leaf, fold, wrap or calldata failure; stop signal; canonical chain not confirmable | Yes | `stopped`, `error`, `removedOutputs` |
+| Uncaught exception during the run | Yes | `stopped`, `error` `exception: ...`, `removedOutputs` |
+| Backend cannot be constructed (library use; the CLI validates the name first) | Yes | `stopped`, exit 2 |
+| `events.jsonl` cannot be opened | Yes | None: nothing can be written |
+| Events write error on an otherwise successful run | Yes | None after the failed write |
+| Store locked (exit 3) | No: nothing is touched | None |
+
+| Dropped output | Path |
+|---|---|
+| `calldata.json` | `<store>/<chain>/ranges/<from>-<to>/calldata.json` |
+| `anchor.json` | `<store>/<chain>/ranges/<from>-<to>/anchor.json` |
+| Proof store calldata copy | `<store>/<chain>/<backend>/calldata/<from-1>-<to>.json`, with its sidecar. `removedOutputs` lists it as `<backend>/calldata/<from-1>-<to>.json` |
+
+### Cached witnesses are checked for reorgs under --rpc
+
+Before any witness is reused, the driver splits the cached blocks of the range into segments of consecutive blocks (an uncached block is a hole). It fetches the canonical header of the top block of each segment, one call per segment, serially (the number of segments is bounded by the 10000-block range cap), and of block `<from>-1` only when a segment reaches `<from>`. In a segment, the top block is kept if it has the canonical hash, and each block below it is kept while it chains (its hash is the `parentHash` its successor names). The segment that starts at `<from>` must also name the canonical `<from>-1`. Cached blocks that do not chain are dropped with a `reorg_detected` warning naming them; a hole alone drops nothing and warns about nothing. Leaves, folds, wrap and calldata are not removed: they validate by content hash on load, so they are redone exactly when a refetched witness differs.
+
+If any header cannot be fetched, the driver deletes nothing and fails the run: error `cannot confirm the canonical chain: ...`, exit 1, `run` event `stopped`. The cache is neither confirmed nor disproved, so a later run with a reachable node can still use it.
+
+### A stop signal ends the run through the failure path
+
+SIGINT, SIGTERM and SIGHUP set a stop flag and kill the leaf's process group. A signal that was ignored when the driver started (`nohup`, background jobs) stays ignored and gets no handler. No further witness, leaf or fold starts, the interrupted job is recorded with result `interrupted`, and the run ends as a failure with error `interrupted`. The leaf child also carries a parent-death signal, so killing the driver with SIGKILL kills the direct leaf child (not necessarily its descendants), and the store lock is released with the process.
+
+## A block that cannot be proven stops the range
+
+| Case | Result |
+|---|---|
+| Witness fetch fails for block `k` | Blocks before `k` still get their leaves; no fold, wrap or calldata; exit 1 |
+| Leaf executor fails, times out, writes a bad stream, proves another block, or the first block's anchor differs from its parent header | `leaf` event `not_provable`, no later block is folded past it; exit 1 |
+| Backend error in leaf, fold, wrap or calldata, or backend publics differing from the stream | Event `failed`, exit 1 |
+
+The `error` of a `not_provable` event holds the reason only: `<kind>: <message>` plus ` | <captured leaf output>` when there is any, or the mismatch text. The line `block <k> stops the range (<result>): <reason>` is printed on stderr only; a witness failure prints `block <k> stops the range (witness): <reason>`.
+
+### Flag defaults are fixed by the CLI
+
+| Flag | Default | Range |
+|---|---|---|
+| `--backend` | `mock` | `mock`, `zisk` |
+| `--rpc-concurrency` | 4 (RPC source) | 1 to 4; the file source always uses 1 |
+| `--leaf-timeout` | 600 s | 1 to 31,536,000 s (one year) |
+| Range length | none | `<from>` at least 1, `<to>` at least `<from>`, at most 10000 blocks |
+
+### Exit codes cover every usage cause
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Range done, `calldata.json` and `anchor.json` written |
+| 1 | Range not completed: a witness, leaf, fold, wrap or calldata failure, a stop signal, an uncaught exception, an `events.jsonl` open or write error, an RPC source that cannot start (bad URL), canonical headers that cannot be fetched for the reorg check. The `zisk` backend exits 1 at the first leaf (`failed`, "not available") |
+| 2 | Usage error before any work: unknown, incomplete or repeated flag (except `--leaf-arg`); missing `--chain`, `--from`, `--to`, `--store` or `--leaf-cmd`; `--chain` other than `chiado`; unparsable `--from` or `--to`; `from` of 0 or above `to`; more than 10000 blocks; `--backend` other than `mock` or `zisk`; both or neither of `--rpc` and `--witness-dir`; missing or malformed keys without `--test-keys`; `--witness-generator` not a file; `--leaf-cmd` not an executable regular file and not a command on `PATH` (checked before the lock and any fetch); `--leaf-timeout` unparsable, 0 or above one year; `--rpc-concurrency` outside 1 to 4; a fake-leaf flag in `--leaf-arg` without `--allow-fake-leaf`. The library entry point also returns 2 when the backend cannot be constructed |
+| 3 | Store locked by another `z6m_rollup` |
+
+## The tip-following scheduler reuses the driver parts
+
+| Part | Scheduler use |
+|---|---|
+| `WitnessSource` interface and sources | Reused; a node source implements it |
+| `LeafExecutor` contract and the external command | Reused; the real leaf is one more executable |
+| `ProofBackend`, mock, ZisK backend | Reused |
+| Proof store layout and atomic writes | Reused |
+| Event schema | Reused, extended with hardware id |
+| Fold rule and tree builder | Reused; the scheduler picks the tree shape (`docs/rollup/aggregator.md`) |
+| Range CLI loop (`--from`, `--to`) | Replaced by a continuous scheduler that follows the head |
+| Aggregation size `n` and reorg depth policy | New: decided after M1 timing data (PRD question 5) |
+| Single store, one lock | Replaced by multi-machine stores and a job queue |
+| JSON event file | Supplemented by Prometheus metrics (FR-TEL-1) |
+
+## Measured numbers come from the Chiado node and the e2e run
+
+All runs: fake leaf, mock backend, circuit cross-check on, release build, one machine, Erigon on loopback. The timing ranges start about 200 blocks below the head, so witnesses are inside the node's window. The e2e script scans the 1500 blocks ending at `LATEST-100` (that is `LATEST-100-1500+1` to `LATEST-100`) and picks the window with the most transactions.
+
+| Measurement | Value |
+|---|---|
+| RPC fetch per block, 1 connection | 15 ms median, 24 ms for the first (cold) block; 8 blocks of about 271 KB witness JSON and 151 KB MFBD (the last block 380 KB and 212 KB) |
+| RPC fetch per block, 4 in flight | 20 to 25 ms each |
+| 8-block range, RPC, 1 connection | 0.34 s wall (`run` event 346 ms) |
+| 8-block range, RPC, 4 in flight | 0.26 s wall (`run` event 260 ms) |
+| 8-block range, file source | 0.32 s wall (`run` event 319 ms) |
+| Rerun of the finished 8-block range | 6 ms; all 25 jobs skipped |
+| Mean job time, 8-block range | Leaf 15 ms (includes spawning the fake leaf), fold 9 ms (7 folds), wrap 6 ms, calldata 8 ms |
+| `submitRange` gas, mock verifier, anvil | About 68.8k (varies with calldata bytes) for a 3-block and a 4-block aggregate alike, in live-RPC and offline e2e runs and in `contracts/script/anvil_demo.sh` |
+| `submitRange` gas, real PLONK verify | About 341k. This is an estimate, not a measurement: about 68.8k + 267.7k + 4.3k (`docs/rollup/wrapper.md`, section on one real verify) |
+| e2e script wall time | 7.1 s live, 6.3 s offline, including a 1500-block scan, anvil start, two deployments and the negative cases |
+
+Gas is independent of the number of blocks because one range is one wrap and one verify. The first real-proof figures come with the ZisK leaf and wrapper on the GPU machine.
+
+## The slice has seven known limits
+
+| Limit | Detail |
+|---|---|
+| Fake leaf proves nothing | A fake-tagged run is a pipeline test only |
+| One range, one process | No scheduler and no multi-machine work. Reorgs are detected only for cached witnesses under `--rpc` (anchored at the highest cached block), not during a run |
+| Mock backend only end to end | The `zisk` backend is a stub, and `e2e_anvil.sh` accepts only `BACKEND=mock` |
+| Chain | Chiado only (`--chain chiado`) |
+| Range size | At most 10000 blocks per run |
+| Leaf and fold are sequential | Only witness fetching is concurrent |
+| Descendants of a leaf after SIGKILL | Only the direct leaf child dies with the driver |

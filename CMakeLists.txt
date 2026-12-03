@@ -146,6 +146,8 @@ if(ZILK_ROLLUP_BACKEND)
     message(FATAL_ERROR "ZILK_ROLLUP_BACKEND is host-only")
   endif()
   add_subdirectory(rollup/backend)
+  add_subdirectory(rollup/driver)
+  add_subdirectory(rollup/leaf)
 endif()
 
 # Aggregate Catch2 unit-test target. New *_test.cpp files join its source

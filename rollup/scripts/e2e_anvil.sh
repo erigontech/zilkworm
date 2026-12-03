@@ -1,0 +1,334 @@
+#!/usr/bin/env bash
+# End-to-end: z6m_rollup on Chiado witnesses -> anvil -> GnosisRangeVerifier (mock proofs), with negative cases.
+# Env (all optional):
+#   RPC=http://127.0.0.1:18545 | WITNESS_DIR=<samples dir>   witness source (WITNESS_DIR wins, offline)
+#   FROM MID TO            block ranges FROM..MID and MID+1..TO (default: densest-in-transactions window)
+#   R1_LEN=3 R2_LEN=4 SCAN=1500   default range sizes and how many blocks to scan
+#   LEAF_CMD=$FAKE_LEAF   a single executable path (wrap a command line in a script)
+#   LEAF_FLAGS="--allow-fake-leaf"   extra z6m_rollup flags, word-split (a real leaf: LEAF_FLAGS="")
+#   BACKEND=mock  Z6M_ROLLUP  FAKE_LEAF  WITNESS_GENERATOR  BACKEND_CLI
+#   OUT STORE LOGS ANVIL_PORT
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$HERE/../.." && pwd)"
+BUILD="${BUILD:-$REPO/build_rollup}"
+RUNID="${RUNID:-$(date +%Y%m%d-%H%M%S)-$$}"
+OUT="${OUT:-$BUILD/e2e_anvil}"
+STORE="${STORE:-$OUT/store-$RUNID}"
+LOGS="${LOGS:-$OUT/logs-$RUNID}"
+RPC="${RPC:-http://127.0.0.1:18545}"
+WITNESS_DIR="${WITNESS_DIR:-}"
+BACKEND="${BACKEND:-mock}"
+Z6M_ROLLUP="${Z6M_ROLLUP:-$BUILD/rollup/driver/z6m_rollup}"
+FAKE_LEAF="${FAKE_LEAF:-$BUILD/rollup/leaf/z6m_fake_leaf}"
+WITNESS_GENERATOR="${WITNESS_GENERATOR:-$REPO/rollup/circuits/build/fold_test_main_cpp/fold_test_main}"
+BACKEND_CLI="${BACKEND_CLI:-$BUILD/rollup/backend/z6m_rollup_backend}"
+LEAF_CMD="${LEAF_CMD:-$FAKE_LEAF}"
+LEAF_FLAGS="${LEAF_FLAGS---allow-fake-leaf}"
+R1_LEN="${R1_LEN:-3}"
+R2_LEN="${R2_LEN:-4}"
+SCAN="${SCAN:-1500}"
+VEC="$REPO/rollup/vectors/public_values_v1.json"
+
+[ "$BACKEND" = mock ] || { echo "e2e_anvil: only BACKEND=mock is supported (anvil + MockZiskVerifier)"; exit 2; }
+if [ -n "${FROM:-}" ] && [ -n "${MID:-}" ] && [ -n "${TO:-}" ]; then
+  [ $((TO - FROM + 1)) -ge 3 ] || { echo "e2e_anvil: FROM..TO must span at least 3 blocks (the non-adjacent fold row needs block FROM+2)"; exit 2; }
+else
+  [ $((R1_LEN + R2_LEN)) -ge 3 ] || { echo "e2e_anvil: R1_LEN+R2_LEN must be at least 3 (the non-adjacent fold row needs block FROM+2)"; exit 2; }
+fi
+for t in jq curl cast anvil forge sha256sum; do
+  command -v "$t" >/dev/null || { echo "e2e_anvil: $t not in PATH (source the tools env)"; exit 2; }
+done
+for f in "$Z6M_ROLLUP" "$LEAF_CMD" "$WITNESS_GENERATOR" "$BACKEND_CLI"; do
+  [ -x "$f" ] || { echo "e2e_anvil: not executable: $f"; exit 2; }
+done
+mkdir -p "$STORE" "$LOGS"
+export TMPDIR="${TMPDIR:-$LOGS}"
+
+ROWS=()
+FAILED=0
+ANVIL_PID=""
+row() { ROWS+=("$1|$2|${3:--}|${4:--}"); [ "$2" = PASS ] || FAILED=1; }
+MAIN_PID=$BASHPID
+# A die inside $(...) cannot add a row to the parent; it leaves the reason in a file.
+die() {
+  echo "e2e_anvil: $*" >&2
+  if [ "$BASHPID" = "$MAIN_PID" ]; then row "fatal" FAIL "$*"; else echo "$*" >"$LOGS/fatal.txt"; fi
+  exit 1
+}
+
+print_table() {
+  echo
+  echo "== e2e_anvil result (logs: $LOGS, store: $STORE) =="
+  printf '%-46s %-5s %-8s %s\n' step result gas detail
+  local r
+  for r in "${ROWS[@]}"; do
+    IFS='|' read -r n res gas d <<<"$r"
+    printf '%-46s %-5s %-8s %s\n' "$n" "$res" "${gas%%@*}" "${d}"
+  done
+  [ "$FAILED" = 0 ] && echo "E2E PASS" || echo "E2E FAIL"
+}
+cleanup() {
+  local rc=$?
+  [ "$BASHPID" = "$MAIN_PID" ] || exit "$rc"
+  [ ! -s "$LOGS/fatal.txt" ] || row "fatal" FAIL "$(cat "$LOGS/fatal.txt")"
+  [ -z "$ANVIL_PID" ] || kill "$ANVIL_PID" 2>/dev/null || true
+  [ "$rc" = 0 ] || FAILED=1
+  print_table | tee "$LOGS/summary.txt"
+  [ "$FAILED" = 0 ] || exit 1
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# ---- block info: "hash stateRoot gasUsed txCount" ----
+rpc_block() {
+  curl -sf -m 30 -X POST -H 'content-type: application/json' \
+    --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBlockByNumber\",\"params\":[\"$(printf '0x%x' "$1")\",false]}" "$RPC"
+}
+binfo() {
+  local n=$1
+  if [ -n "$WITNESS_DIR" ]; then
+    jq -r '.result | "\(.hash) \(.stateRoot) \(.gasUsed) ?"' "$WITNESS_DIR/$n/block.json"
+  else
+    rpc_block "$n" | jq -r '.result | "\(.hash) \(.stateRoot) \(.gasUsed) \(.transactions|length)"'
+  fi
+}
+has_tx() {
+  local g
+  g=$(binfo "$1") || die "block info failed for $1"
+  g=$(awk '{print $3}' <<<"$g")
+  [ -n "$g" ] && [ "$g" != null ] || die "no gasUsed for block $1"
+  [ "$g" != "0x0" ] && echo 1 || echo 0
+}
+export -f rpc_block binfo
+export RPC WITNESS_DIR
+
+# ---- range selection ----
+if [ -z "${FROM:-}" ] || [ -z "${MID:-}" ] || [ -z "${TO:-}" ]; then
+  SPAN=$((R1_LEN + R2_LEN))
+  if [ -n "$WITNESS_DIR" ]; then
+    ls "$WITNESS_DIR" | grep -E '^[0-9]+$' | sort -n | tail -n "$SCAN" >"$LOGS/scan_numbers.txt"
+  else
+    LATEST=$(curl -sf -m 30 -X POST -H 'content-type: application/json' \
+      --data '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' "$RPC" | jq -r '.result')
+    TOP=$((LATEST - 100))
+    seq $((TOP - SCAN + 1)) "$TOP" >"$LOGS/scan_numbers.txt"
+  fi
+  xargs -P4 -I{} bash -c 'echo "{} $(binfo {} | awk "{print \$3}")"' <"$LOGS/scan_numbers.txt" | sort -n >"$LOGS/scan_gas.txt"
+  [ "$(wc -l <"$LOGS/scan_gas.txt")" = "$(wc -l <"$LOGS/scan_numbers.txt")" ] && ! awk 'NF < 2 || $2 == "null"' "$LOGS/scan_gas.txt" | grep -q . \
+    || die "block info failed during the range scan (see $LOGS/scan_gas.txt)"
+  PICK=$(awk -v r1="$R1_LEN" -v span="$SPAN" '
+    { t[$1] = ($2 != "0x0" && $2 != ""); have[$1] = 1; if (min == "" || $1 < min) min = $1; if ($1 > max) max = $1 }
+    END {
+      best = -1
+      for (s = min + 1; s + span + 2 <= max; s++) {
+        ok = 1; for (k = s - 1; k <= s + span + 2; k++) if (!(k in have)) { ok = 0; break }
+        if (!ok) continue
+        sc = 0; for (k = s; k < s + span; k++) sc += t[k]; sc += t[s + span + 1] + t[s + span + 2]
+        if (sc >= best) { best = sc; bs = s }
+      }
+      if (best >= 0) print bs, bs + r1 - 1, bs + span - 1
+    }' "$LOGS/scan_gas.txt")
+  [ -n "$PICK" ] || die "no contiguous window of $((SPAN + 4)) blocks found in the scanned set"
+  read -r FROM MID TO <<<"$PICK"
+fi
+[ "$FROM" -le "$MID" ] && [ "$MID" -lt "$TO" ] || die "need FROM <= MID < TO"
+W3A=$((TO + 2)); W3B=$((TO + 3))
+echo "ranges: $FROM..$MID, $((MID + 1))..$TO, wrong-anchor $W3A..$W3B"
+
+range_txs() {  # a b -> "blocks with transactions / blocks"
+  local n c=0 t=0 v
+  for ((n = $1; n <= $2; n++)); do
+    v=$(has_tx "$n") || exit 1  # die inside has_tx ended its subshell; end this one too
+    t=$((t + 1)); c=$((c + v))
+  done
+  echo "$c/$t"
+}
+TX1=$(range_txs "$FROM" "$MID"); TX2=$(range_txs $((MID + 1)) "$TO"); TX3=$(range_txs "$W3A" "$W3B")
+{
+  echo "range1 $FROM..$MID blocks_with_tx=$TX1"
+  echo "range2 $((MID + 1))..$TO blocks_with_tx=$TX2"
+  echo "range3(wrong anchor) $W3A..$W3B blocks_with_tx=$TX3"
+  for ((n = FROM; n <= W3B; n++)); do echo "block $n $(binfo "$n")"; done
+} | tee "$LOGS/ranges.txt"
+
+# ---- keys: example keys of the shared vectors, same as the driver's --test-keys ----
+LEAF_VK="$(jq -r .constants.example_keys.leaf_program_vk "$VEC")"
+LEAF_ROOTC="$(jq -r .constants.example_keys.root_c_vadcop_final "$VEC")"
+RECURSER_VK="$(jq -r .constants.example_keys.recurser_vk "$VEC")"
+CHAIN_ID="$(jq -r .constants.chiado_chain_id "$VEC")"
+
+if [ -n "$WITNESS_DIR" ]; then SRC=(--witness-dir "$WITNESS_DIR"); else SRC=(--rpc "$RPC"); fi
+# shellcheck disable=SC2206
+LEAF_EXTRA=($LEAF_FLAGS)
+driver() {  # name from to [store] [leaf-cmd] [source args...]
+  local name=$1 a=$2 b=$3 st=${4:-$STORE} leaf=${5:-$LEAF_CMD}
+  local src=("${SRC[@]}")
+  if [ $# -gt 5 ]; then shift 5; src=("$@"); fi
+  "$Z6M_ROLLUP" --chain chiado --from "$a" --to "$b" --backend "$BACKEND" --store "$st" "${src[@]}" \
+    --leaf-cmd "$leaf" "${LEAF_EXTRA[@]}" --leaf-vk "$LEAF_VK" --root-c "$LEAF_ROOTC" --recurser-vk "$RECURSER_VK" \
+    --witness-generator "$WITNESS_GENERATOR" >"$LOGS/driver_$name.log" 2>&1
+}
+rdir() { echo "$STORE/$CHAIN_ID/ranges/$1-$2"; }
+
+# ---- driver runs 1 and 2 ----
+driver run1 "$FROM" "$MID" || { tail -5 "$LOGS/driver_run1.log"; die "driver run 1 failed"; }
+CD1="$(rdir "$FROM" "$MID")/calldata.json"; AN1="$(rdir "$FROM" "$MID")/anchor.json"
+[ -s "$CD1" ] && [ -s "$AN1" ] || die "run 1 wrote no calldata/anchor"
+row "driver run 1 ($FROM..$MID)" PASS - "blocks_with_tx=$TX1"
+driver run2 $((MID + 1)) "$TO" || { tail -5 "$LOGS/driver_run2.log"; die "driver run 2 failed"; }
+CD2="$(rdir $((MID + 1)) "$TO")/calldata.json"
+[ -s "$CD2" ] || die "run 2 wrote no calldata"
+row "driver run 2 ($((MID + 1))..$TO)" PASS - "blocks_with_tx=$TX2"
+
+# anchor.json must be block FROM-1 as the source reports it
+read -r PH PR _ <<<"$(binfo $((FROM - 1)) 2>/dev/null || true)"
+if [ -n "${PH:-}" ] && [ "$(jq -r .number "$AN1")" = $((FROM - 1)) ] && [ "$(jq -r .hash "$AN1")" = "$PH" ] \
+   && [ "$(jq -r .stateRoot "$AN1")" = "$PR" ]; then
+  row "anchor.json == block $((FROM - 1))" PASS - "$PH"
+else row "anchor.json == block $((FROM - 1))" FAIL - "$(jq -c . "$AN1")"; fi
+
+# ---- anvil ----
+if [ -z "${ANVIL_PORT:-}" ]; then
+  for p in $(seq 18700 18800); do
+    [ "$p" != 18545 ] && ! (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null && { ANVIL_PORT=$p; break; }
+  done
+fi
+[ -n "${ANVIL_PORT:-}" ] && [ "$ANVIL_PORT" != 18545 ] || die "no free anvil port"
+if (exec 3<>"/dev/tcp/127.0.0.1/$ANVIL_PORT") 2>/dev/null; then die "port $ANVIL_PORT is already in use"; fi
+ARPC="http://127.0.0.1:$ANVIL_PORT"
+anvil --port "$ANVIL_PORT" >"$LOGS/anvil.log" 2>&1 &
+ANVIL_PID=$!
+for _ in $(seq 100); do cast chain-id --rpc-url "$ARPC" >/dev/null 2>&1 && break; sleep 0.2; done
+kill -0 "$ANVIL_PID" 2>/dev/null && cast chain-id --rpc-url "$ARPC" >/dev/null 2>&1 || die "anvil did not start (see $LOGS/anvil.log)"
+POSTER="$(cast rpc --rpc-url "$ARPC" eth_accounts | jq -r '.[0]')"
+
+export POSTER LEAF_VK LEAF_ROOTC RECURSER_VK CHAIN_ID
+export ANCHOR_NUMBER="$(jq -r .number "$AN1")" ANCHOR_HASH="$(jq -r .hash "$AN1")" ANCHOR_STATE_ROOT="$(jq -r .stateRoot "$AN1")"
+export FOUNDRY_BROADCAST="$LOGS/broadcast"
+DEPLOY_OUT="$(cd "$REPO/contracts" && forge script script/DeployAndSubmit.s.sol:DeployAndSubmit \
+  --rpc-url "$ARPC" --broadcast --unlocked --sender "$POSTER" 2>&1 | tee "$LOGS/deploy.log")" || die "forge deploy failed (see $LOGS/deploy.log)"
+RV="$(sed -n 's/.*RANGE_VERIFIER=\(0x[0-9a-fA-F]*\).*/\1/p' <<<"$DEPLOY_OUT" | tail -1)"
+[ -n "$RV" ] || die "no RANGE_VERIFIER in deploy output"
+[ "$(cast call "$RV" 'terminalNumber()(uint64)' --rpc-url "$ARPC" | awk '{print $1}')" = $((FROM - 1)) ] \
+  || die "deployed anchor is not $((FROM - 1))"
+row "deploy mock + verifier @ $((FROM - 1))" PASS - "$RV"
+
+# ---- submit helpers ----
+SIG='submitRange(bytes,uint256[24],bool)'
+cd_args() { jq -r '.publicValues, ("[" + (.proof | join(",")) + "]"), (.isAggregate | tostring)' "$1"; }
+submit() {  # name calldata.json -> prints gasUsed (decimal); fails on revert
+  local name=$1 f=$2 pv pr ag
+  { read -r pv; read -r pr; read -r ag; } < <(cd_args "$f")
+  cast send "$RV" "$SIG" "$pv" "$pr" "$ag" --from "$POSTER" --unlocked --rpc-url "$ARPC" --json >"$LOGS/send_$name.json" 2>"$LOGS/send_$name.err" || return 1
+  [ "$(jq -r .status "$LOGS/send_$name.json")" = 0x1 ] || return 1
+  printf '%d' "$(jq -r .gasUsed "$LOGS/send_$name.json")"
+}
+expect_revert() {  # name pv proof agg error-name
+  local name=$1 pv=$2 pr=$3 ag=$4 err=$5 out sel
+  sel="$(cast sig "$err()" | tr 'A-F' 'a-f')"
+  if out="$(cast call "$RV" "$SIG" "$pv" "$pr" "$ag" --from "$POSTER" --rpc-url "$ARPC" 2>&1)"; then
+    echo "$out" >"$LOGS/revert_$name.log"; return 1
+  fi
+  echo "$out" >"$LOGS/revert_$name.log"
+  tr A-Z a-z <<<"$out" | grep -qE "${sel#0x}|$(tr A-Z a-z <<<"$err")"
+}
+state_is() {  # number hash root
+  [ "$(cast call "$RV" 'terminalNumber()(uint64)' --rpc-url "$ARPC" | awk '{print $1}')" = "$1" ] &&
+  [ "$(cast call "$RV" 'terminalHash()(bytes32)' --rpc-url "$ARPC")" = "$2" ] &&
+  [ "$(cast call "$RV" 'terminalStateRoot()(bytes32)' --rpc-url "$ARPC")" = "$3" ]
+}
+
+G1="$(submit s1 "$CD1")" || die "submit 1 reverted (see $LOGS/send_s1.err)"
+read -r H_MID R_MID _ <<<"$(binfo "$MID")"
+state_is "$MID" "$H_MID" "$R_MID" && row "submit 1 ($FROM..$MID)" PASS "$G1" "terminal=$MID" || row "submit 1 ($FROM..$MID)" FAIL "$G1" "terminal != block $MID"
+G2="$(submit s2 "$CD2")" || die "submit 2 reverted (see $LOGS/send_s2.err)"
+read -r H_TO R_TO _ <<<"$(binfo "$TO")"
+state_is "$TO" "$H_TO" "$R_TO" && row "submit 2 ($((MID + 1))..$TO)" PASS "$G2" "terminal=$TO $H_TO" || row "submit 2 ($((MID + 1))..$TO)" FAIL "$G2" "terminal != block $TO"
+
+# ---- negatives (eth_call; state must stay at TO) ----
+{ read -r PV1; read -r PR1; read -r AG1; } < <(cd_args "$CD1")
+expect_revert replay "$PV1" "$PR1" "$AG1" AnchorMismatch && row "replay range 1 -> AnchorMismatch" PASS || row "replay range 1 -> AnchorMismatch" FAIL
+
+driver run3 "$W3A" "$W3B" || { tail -5 "$LOGS/driver_run3.log"; die "driver run 3 (wrong anchor range) failed"; }
+CD3="$(rdir "$W3A" "$W3B")/calldata.json"
+{ read -r PV3; read -r PR3; read -r AG3; } < <(cd_args "$CD3")
+expect_revert wrong_anchor "$PV3" "$PR3" "$AG3" AnchorMismatch && row "skip block $((TO + 1)) -> AnchorMismatch" PASS - "$W3A..$W3B" || row "skip block $((TO + 1)) -> AnchorMismatch" FAIL
+
+state_is "$TO" "$H_TO" "$R_TO" || die "state moved by negative cases"
+row "state unchanged by negatives" PASS - "terminal=$TO"
+# tamper range 1 (terminal hash is stream bytes 92..123) against a freshly deployed twin anchored at FROM-1
+TW_OUT="$(cd "$REPO/contracts" && forge script script/DeployAndSubmit.s.sol:DeployAndSubmit \
+  --rpc-url "$ARPC" --broadcast --unlocked --sender "$POSTER" 2>&1 | tee "$LOGS/deploy_twin.log")" || die "twin deploy failed"
+RV_MAIN="$RV"
+RV="$(sed -n 's/.*RANGE_VERIFIER=\(0x[0-9a-fA-F]*\).*/\1/p' <<<"$TW_OUT" | tail -1)"
+[ -n "$RV" ] || die "no twin RANGE_VERIFIER"
+POS=$((2 + 2 * 100)); C="${PV1:$POS:1}"; NEWC="$(printf '%x' $(((16#$C + 1) % 16)))"
+PVT="${PV1:0:$POS}${NEWC}${PV1:$((POS + 1))}"
+expect_revert tampered "$PVT" "$PR1" "$AG1" BadMockProof \
+  && row "tampered terminal byte -> BadMockProof" PASS - "byte 100 of the stream" || row "tampered terminal byte -> BadMockProof" FAIL
+if cast call "$RV" "$SIG" "$PV1" "$PR1" "$AG1" --from "$POSTER" --rpc-url "$ARPC" >"$LOGS/revert_untampered_control.log" 2>&1; then
+  row "tamper control (untampered call succeeds)" PASS
+else row "tamper control (untampered call succeeds)" FAIL - "$(head -1 "$LOGS/revert_untampered_control.log")"; fi
+RV="$RV_MAIN"
+
+# ---- non-contiguous input ----
+GAPB=$((FROM + 1))
+GAPDIR="$LOGS/gap_witness"
+mkdir -p "$GAPDIR"
+for ((n = FROM; n <= TO; n++)); do
+  mkdir -p "$GAPDIR/$n"
+  cp "$STORE/$CHAIN_ID/jobs/block/$n/witness.json" "$GAPDIR/$n/witness.json"
+done
+driver gap_control "$FROM" "$TO" "$LOGS/store_gap_control" "$LEAF_CMD" --witness-dir "$GAPDIR" \
+  && row "gap control: full dir folds" PASS || row "gap control: full dir folds" FAIL - "see driver_gap_control.log"
+GAPSTORE="$LOGS/store_gap"
+mv "$GAPDIR/$GAPB" "$LOGS/gap_removed_$GAPB"
+if driver gap "$FROM" "$TO" "$GAPSTORE" "$LEAF_CMD" --witness-dir "$GAPDIR"; then
+  row "dir missing block $GAPB: driver fails" FAIL - "driver exited 0"
+elif grep -qE "block $GAPB stops the range \(witness\)" "$LOGS/driver_gap.log" && [ -z "$(find "$GAPSTORE" -name calldata.json 2>/dev/null)" ]; then
+  row "dir missing block $GAPB: driver fails" PASS - "$(head -1 "$LOGS/driver_gap.log" | cut -c1-90); no calldata"
+else row "dir missing block $GAPB: driver fails" FAIL - "$(head -1 "$LOGS/driver_gap.log")"; fi
+
+# fold of non-adjacent leaves (blocks FROM and FROM+2): C++ rule and circuit generator must both reject
+FOLDROW="fold non-adjacent leaves: C++ rule + circuit reject"
+LA="$((FROM - 1))-$FROM"; LB="$((FROM + 1))-$((FROM + 2))"
+LEAFDIR="$STORE/$CHAIN_ID/$BACKEND/leaf"
+if [ ! -x "$WITNESS_GENERATOR" ]; then row "$FOLDROW" FAIL - "witness generator not executable"
+elif [ ! -s "$LEAFDIR/$LA.bin" ] || [ ! -s "$LEAFDIR/$LB.bin" ]; then row "$FOLDROW" FAIL - "leaf artifact missing: $LA or $LB"
+else
+  FOLD_BEFORE="$(ls "$STORE/$CHAIN_ID/$BACKEND/fold" | sha256sum)"
+  if "$BACKEND_CLI" fold --store "$STORE" --backend "$BACKEND" --chain-id "$CHAIN_ID" --leaf-vk "$LEAF_VK" --root-c "$LEAF_ROOTC" \
+       --recurser-vk "$RECURSER_VK" --witness-generator "$WITNESS_GENERATOR" --a "$LA" --b "$LB" >"$LOGS/fold_gap.log" 2>&1; then
+    row "$FOLDROW" FAIL - "backend fold exited 0"
+  elif grep -q "disagreement" "$LOGS/fold_gap.log" || ! grep -qx "error: fold rejected: number_link" "$LOGS/fold_gap.log"; then
+    row "$FOLDROW" FAIL - "$(head -1 "$LOGS/fold_gap.log")"
+  elif [ "$FOLD_BEFORE" != "$(ls "$STORE/$CHAIN_ID/$BACKEND/fold" | sha256sum)" ]; then
+    row "$FOLDROW" FAIL - "fold artifact written"
+  else row "$FOLDROW" PASS - "$(head -1 "$LOGS/fold_gap.log")"; fi
+fi
+
+# ---- restart ----
+H_BEFORE="$(sha256sum <"$CD1")"
+EV_BEFORE="$(wc -l <"$STORE/events.jsonl")"
+driver run1_again "$FROM" "$MID" || die "driver rerun failed"
+REDONE="$(tail -n +$((EV_BEFORE + 1)) "$STORE/events.jsonl" | jq -r 'select(.kind != "run" and .result != "skipped") | .kind' | wc -l)"
+SKIPPED="$(tail -n +$((EV_BEFORE + 1)) "$STORE/events.jsonl" | jq -r 'select(.result == "skipped") | .kind' | wc -l)"
+if [ "$REDONE" = 0 ] && [ "$SKIPPED" -gt 0 ] && [ "$H_BEFORE" = "$(sha256sum <"$CD1")" ]; then
+  row "restart: nothing redone, same bytes" PASS - "skipped=$SKIPPED"
+else row "restart: nothing redone, same bytes" FAIL - "redone=$REDONE skipped=$SKIPPED"; fi
+
+# ---- single-block range: leaf path, isAggregate=false ----
+SB=$((TO + 1))
+if driver single "$SB" "$SB"; then
+  CDS="$(rdir "$SB" "$SB")/calldata.json"
+  read -r H_SB R_SB _ <<<"$(binfo "$SB")"
+  GS="$(submit s3 "$CDS")" || GS=""
+  if [ -n "$GS" ] && [ "$(jq -r .isAggregate "$CDS")" = false ] && state_is "$SB" "$H_SB" "$R_SB"; then
+    row "single-block range ($SB) isAggregate=false accepted" PASS "$GS" "terminal=$SB"
+  else row "single-block range ($SB) isAggregate=false accepted" FAIL "${GS:--}" "see send_s3.err"; fi
+else row "single-block range ($SB) isAggregate=false accepted" FAIL - "driver failed: $(tail -1 "$LOGS/driver_single.log")"; fi
+
+row "ranges (blocks with tx)" PASS - "r1=$TX1 r2=$TX2 r3=$TX3"
+exit 0

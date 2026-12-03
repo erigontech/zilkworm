@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: Apache-2.0
+// Slice driver: witnesses, leaves, fold tree, wrap, calldata for one block range, restart safe.
+#pragma once
+
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string_view>
+#include <iosfwd>
+#include <string>
+#include <vector>
+
+#include "leaf_executor.hpp"
+#include "proof_backend.hpp"
+#include "witness_source.hpp"
+
+namespace zilk::rollup {
+
+inline constexpr const char* kFakeLeafFlag = "--fake-leaf-i-understand-this-proves-nothing";
+
+inline constexpr uint64_t kMaxRangeBlocks = 10000;
+
+struct DriverOptions {
+    uint64_t chain_id = kChiadoChainId;
+    uint64_t from = 0;
+    uint64_t to = 0;
+    std::string backend = "mock";
+    std::filesystem::path store;
+    BackendConfig keys;  // chain_id, keys and witness_generator; work_dir is set by the driver
+    unsigned witness_concurrency = 1;
+    // Test seams: wrap the backend after construction; run at named points, may throw.
+    std::function<std::unique_ptr<ProofBackend>(std::unique_ptr<ProofBackend>)> backend_hook;
+    std::function<void(std::string_view)> point_hook;
+};
+
+// Exit codes: 0 done, 1 range not completed (error printed), 2 usage or unknown backend, 3 store locked.
+int run_slice(const DriverOptions& options, WitnessSource& source, LeafExecutor& leaf, std::ostream& out,
+              std::ostream& err);
+
+// The whole CLI (argv without the program name); main() only forwards.
+int run_cli(const std::vector<std::string>& args, std::ostream& out, std::ostream& err);
+
+}  // namespace zilk::rollup

@@ -106,6 +106,7 @@ Result<std::optional<Slots>> run_fold_witness(const fs::path& generator, const f
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_addopen(&fa, 1, log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     posix_spawn_file_actions_adddup2(&fa, 1, 2);
+    posix_spawn_file_actions_addclosefrom_np(&fa, 3);
     const std::string gen = generator.string(), in = input.string(), out = output.string();
     char* argv[] = {const_cast<char*>(gen.c_str()), const_cast<char*>(in.c_str()), const_cast<char*>(out.c_str()), nullptr};
     pid_t pid = 0;

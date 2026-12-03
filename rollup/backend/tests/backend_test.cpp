@@ -3,6 +3,9 @@
 
 #include <cstdlib>
 #include <fstream>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <map>
 
 #include <nlohmann/json.hpp>
@@ -563,4 +566,22 @@ TEST_CASE("parse_u64 accepts u64 and rejects the rest", "[cli]") {
         CHECK_FALSE(parse_u64(bad, v));
         CHECK(v == 7);
     }
+}
+
+TEST_CASE("the circom generator child inherits no fd above 2", "[circom]") {
+    const fs::path dir = fresh_dir("generator_fds");
+    const fs::path seen = dir / "fds.txt", gen = dir / "gen.sh";
+    std::ofstream(gen) << "#!/bin/sh\nfor f in /proc/$$/fd/*; do readlink \"$f\"; done > " << seen.string() << "\nexit 1\n";
+    chmod(gen.c_str(), 0755);
+    int sv[2];
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);  // not close-on-exec
+    const std::vector<uint64_t> zeros(kSlotCount, 0);
+    auto r = run_fold_witness(gen, dir / "scratch", zeros, zeros);
+    close(sv[0]);
+    close(sv[1]);
+    CHECK_FALSE(r.has_value());
+    std::ifstream in(seen);
+    std::string all((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK_FALSE(all.empty());
+    CHECK(all.find("socket:") == std::string::npos);
 }

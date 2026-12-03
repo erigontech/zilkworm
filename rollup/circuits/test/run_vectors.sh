@@ -5,6 +5,8 @@ root="$(cd "$here/../../.." && pwd)"
 build="$here/../build"
 vec="${VECTORS:-$root/rollup/vectors/public_values_v1.json}"
 mkdir -p "$build"
+cores="$(nproc)"
+jobs="${JOBS:-$((cores < 12 ? cores : 12))}"
 [ -z "${ALLOW_INSPECT_WARNINGS:-}" ] || echo "NOTICE: ALLOW_INSPECT_WARNINGS set, inspect warnings ignored"
 # fail on any warning but P1004
 build_main() {
@@ -16,7 +18,7 @@ build_main() {
     echo "unexpected circom warning in $stem"; exit 1
   fi
   rm -f "$log"
-  make -C "$build/${stem}_cpp" -j"$(nproc)" >/dev/null
+  make -C "$build/${stem}_cpp" -j"$jobs" >/dev/null
 }
 build_main "$here/fold_test_main.circom" fold_test_main --O2
 build_main "$here/fold_test_main_chain100.circom" fold_test_main_chain100 --O2
