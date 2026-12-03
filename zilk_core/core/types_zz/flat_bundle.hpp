@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -43,6 +44,9 @@ struct FlatBundle {
     silkworm::Block genesis;
     std::vector<silkworm::ByteView> block_rlps;  // views into blob
     std::vector<silkworm::BlockHeader> ancestors;
+#ifdef ZISK
+    std::unique_ptr<uint8_t[]> prestate_heap_;  // writable prestate copy
+#endif
     DirectState direct;
     std::string_view network;
     std::span<const uint8_t> block_flags;  // empty when absent

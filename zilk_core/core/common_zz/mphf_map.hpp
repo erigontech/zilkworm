@@ -20,6 +20,43 @@
 
 namespace zilkworm {
 
+namespace detail {
+
+/// Words; one overlapping load covers the tail.
+template <size_t N>
+[[gnu::always_inline]] inline bool bytes_equal_lanes(const uint8_t* a, const uint8_t* b) noexcept {
+    if constexpr (N < 8) {
+        return std::memcmp(a, b, N) == 0;
+    } else {
+        typedef uint64_t __attribute__((may_alias)) w64;
+#if defined(__riscv)
+        // misaligned loads OK on target
+        for (size_t i = 0; i + 8 <= N; i += 8)
+            if (*reinterpret_cast<const w64*>(a + i) != *reinterpret_cast<const w64*>(b + i))
+                return false;
+        if constexpr (N % 8 != 0)
+            if (*reinterpret_cast<const w64*>(a + N - 8) != *reinterpret_cast<const w64*>(b + N - 8))
+                return false;
+#else
+        for (size_t i = 0; i + 8 <= N; i += 8) {
+            w64 x, y;
+            std::memcpy(&x, a + i, 8);
+            std::memcpy(&y, b + i, 8);
+            if (x != y) return false;
+        }
+        if constexpr (N % 8 != 0) {
+            w64 x, y;
+            std::memcpy(&x, a + N - 8, 8);
+            std::memcpy(&y, b + N - 8, 8);
+            if (x != y) return false;
+        }
+#endif
+        return true;
+    }
+}
+
+}  // namespace detail
+
 /// a[0..N) == b[0..N), for the hash and key checks of the witness lookups. With strict alignment
 /// (rv32 Airbender) memcmp is a call; two word-aligned operands, the usual case, compare a word at
 /// a time inline instead.
@@ -37,7 +74,11 @@ template <size_t N>
         }
     }
 #endif
+#if (defined(ZISK) && defined(__riscv) && __riscv_xlen == 64) || defined(EVMONE_RV64_LANE_TEST)
+    return detail::bytes_equal_lanes<N>(a, b);
+#else
     return std::memcmp(a, b, N) == 0;
+#endif
 }
 
 #if (defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32) || defined(EVMONE_RV32_DISPATCH_TEST)

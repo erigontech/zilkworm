@@ -9,11 +9,29 @@
 
 namespace zilkworm {
 
+namespace detail {
+
+[[gnu::always_inline]] inline bool lt_bytes32_lanes(const uint8_t* a, const uint8_t* b) noexcept {
+    typedef uint64_t __attribute__((may_alias)) w64;
+    const w64* const wa = reinterpret_cast<const w64*>(a);
+    const w64* const wb = reinterpret_cast<const w64*>(b);
+    for (int i = 0; i < 4; ++i) {
+        const uint64_t x = __builtin_bswap64(wa[i]);
+        const uint64_t y = __builtin_bswap64(wb[i]);
+        if (x != y) return x < y;
+    }
+    return false;
+}
+
+}  // namespace detail
+
 /// a[0..32) < b[0..32) in memcmp order, both 4-aligned. With strict alignment (rv32 Airbender)
 /// an ordering memcmp is a call; here the words are compared inline and the first differing byte
 /// decides. The native test build (EVMONE_RV32_DISPATCH_TEST) compiles it for the tests.
 [[gnu::always_inline]] inline bool lt_bytes32(const uint8_t* a, const uint8_t* b) noexcept {
-#if (defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32) || defined(EVMONE_RV32_DISPATCH_TEST)
+#if (defined(ZISK) && defined(__riscv) && __riscv_xlen == 64) || defined(EVMONE_RV64_LANE_TEST)
+    return detail::lt_bytes32_lanes(a, b);
+#elif (defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32) || defined(EVMONE_RV32_DISPATCH_TEST)
     typedef uint32_t __attribute__((may_alias)) w32;
     const w32* const wa = reinterpret_cast<const w32*>(std::assume_aligned<4>(a));
     const w32* const wb = reinterpret_cast<const w32*>(std::assume_aligned<4>(b));

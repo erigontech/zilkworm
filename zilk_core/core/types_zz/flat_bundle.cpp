@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 
 #include <zilk_core/core/common/bytes.hpp>
 #include <zilk_core/core/rlp/decode.hpp>
@@ -18,6 +19,16 @@ namespace zilkworm {
 namespace {
 
 inline size_t align8(size_t v) noexcept { return (v + 7u) & ~size_t{7u}; }
+
+#ifdef ZISK
+// +64 zeroed slack
+std::unique_ptr<uint8_t[]> make_prestate_heap(std::span<const uint8_t> src) {
+    auto* out = new uint8_t[src.size() + 64];
+    std::memcpy(out, src.data(), src.size());
+    std::memset(out + src.size(), 0, 64);
+    return std::unique_ptr<uint8_t[]>{out};
+}
+#endif
 
 }  // namespace
 
@@ -33,11 +44,21 @@ FlatBundle::FlatBundle(std::span<uint8_t> blob_in,
       genesis{std::move(genesis_in)},
       block_rlps{std::move(block_rlps_in)},
       ancestors{std::move(ancestors_in)},
+#ifdef ZISK
+      // only prestate is copied
+      prestate_heap_{make_prestate_heap(blob_in.subspan(prestate_off, prestate_size))},
+      direct{
+          std::span<uint8_t>{prestate_heap_.get(), prestate_size},
+          nodestore_size > 0
+              ? std::span<uint8_t>{blob_in.data() + nodestore_off, nodestore_size}
+              : std::span<uint8_t>{}},
+#else
       direct{
           std::span<uint8_t>{blob.data() + prestate_off, prestate_size},
           nodestore_size > 0
               ? std::span<uint8_t>{blob.data() + nodestore_off, nodestore_size}
               : std::span<uint8_t>{}},
+#endif
       network{network_size > 0
                   ? std::string_view{
                         reinterpret_cast<const char*>(blob.data() + network_off),

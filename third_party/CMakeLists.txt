@@ -25,6 +25,11 @@ if(SP1)
     include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../prover/guest_hypercube/src/include)
 endif()
 
+if(ZISK)
+    add_compile_definitions(-DZISK)
+    include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../prover/guest_zisk/src/include)
+endif()
+
 # Its headers are a system directory: evmc::Host::to_context() casts the host to the opaque
 # evmc_host_context, which -Wstrict-aliasing=1 (below) would flag in every file that includes it.
 add_subdirectory(evmone/evmc SYSTEM)
@@ -120,7 +125,7 @@ endif()
 # need care. The SP1 paths pass words to their syscalls through size_t pointers.
 # -Werror=strict-aliasing also turns the warning on, at the default level 3, which misses these
 # casts: the level has to come after it.
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT SP1 AND NOT SP1TURBO)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT SP1 AND NOT SP1TURBO AND NOT ZISK)
   target_compile_options(evmone PRIVATE -Werror=strict-aliasing -Wstrict-aliasing=1)
 endif()
 
