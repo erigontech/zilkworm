@@ -101,10 +101,9 @@ struct Rng {
 
 long g_checks = 0;
 
-// m != 0. Runs the front end on x * y and m and compares with the generic mulmod and with the
-// base's 3-argument urem on the same product (the code mulmod_reduce replaced).
+// Runs the front end on x * y and m and compares with the generic mulmod and with the base's
+// 3-argument urem on the same product (the code mulmod_reduce replaced).
 void check(const uint256& x, const uint256& y, const uint256& m) {
-    REQUIRE(m != 0);
     alignas(32) uint512 p = intx::umul(x, y);
     const uint512 p0 = p;
     alignas(32) std::array<uint256, 3> slots{kGuard, m, kGuard};
@@ -358,6 +357,34 @@ TEST_CASE("pow2_mask keeps the low k bits") {
             uint256 got;
             for (unsigned j = 0; j < 8; ++j) got = with_word(got, j, out[j]);
             REQUIRE(uint512{got} == v % uint512{pow2(k)});
+        }
+    }
+}
+
+TEST_CASE("a division by 0 and a modulus of 0 give 0") {
+    const uint256 xs[] = {0, 1, 2, kOnes, kP256, pow2(255), pow2(64) + 3};
+    for (const auto& x : xs) {
+        // The generic intx division and the rv32 one (div32), as the EVM instructions use them.
+        const auto g = intx::udivrem(x, uint256{0});
+        CHECK(g.quot == 0);
+        CHECK(g.rem == 0);
+        const auto d = d32::udivrem(x, uint256{0});
+        CHECK(d.quot == 0);
+        CHECK(d.rem == 0);
+        CHECK(intx::sdivrem(x, uint256{0}).quot == 0);
+        CHECK(intx::sdivrem(x, uint256{0}).rem == 0);
+
+        alignas(32) uint256 r = 0;
+        d32::urem(x, r, r);
+        CHECK(r == 0);
+        alignas(32) uint256 q = 0;
+        d32::udiv(x, q, q, 0);
+        CHECK(q == 0);
+
+        for (const auto& y : xs) {
+            CHECK(intx::addmod(x, y, 0) == 0);
+            CHECK(intx::mulmod(x, y, 0) == 0);
+            check(x, y, 0);  // mulmod_reduce and the base urem against intx::mulmod
         }
     }
 }
