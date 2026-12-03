@@ -619,7 +619,20 @@ HostDb::~HostDb() {
     }
     region_.reset();
     if (env_ != nullptr) {
-        if (durable) (void)env_sync_();
+        // A never-commit close wrote nothing, so its env close sync marks nothing.
+        if (durable && !never_commit()) {
+            const auto t_sync = std::chrono::steady_clock::now();
+            const int src = env_sync_();
+            if (src != MDBX_SUCCESS && src != MDBX_RESULT_TRUE) {
+                durable = false;  // the close must not sync again: the WAL/steady state stays as it is
+                const auto us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                          std::chrono::steady_clock::now() - t_sync)
+                                                          .count());
+                const uint32_t fails = sync_fails_.fetch_add(1, std::memory_order_relaxed) + 1;
+                write_sync_marker_(src);
+                sync_failed_report(src, us, fails, 0, "close");
+            }
+        }
         mdbx_env_close_ex(env_, /*dont_sync=*/!durable);
         env_ = nullptr;
     }

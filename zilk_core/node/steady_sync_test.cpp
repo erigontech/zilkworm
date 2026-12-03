@@ -657,6 +657,31 @@ TEST_CASE("a failed steady sync leaves SYNC_FAILED, which refuses writable opens
     t->abort();
 }
 
+TEST_CASE("a failed env close sync leaves SYNC_FAILED too", "[node][steady][extent]") {
+    Temp tmp{"markerclose"};
+    const auto file = tmp.dir / "state.mdbx";
+    const auto marker = tmp.dir / "SYNC_FAILED";
+    HostDb::Options o{};
+    o.extent_dir = tmp.dir / "extent";
+    {
+        auto db = HostDb::open(file, o);
+        REQUIRE(db.has_value());
+        REQUIRE(commit_block_at(**db, 1, {}, {}).has_value());
+    }
+    REQUIRE(!std::filesystem::exists(marker));
+    {
+        HostDb::Options ro = o;
+        ro.read_only = true;
+        auto db = HostDb::open(file, ro);
+        REQUIRE(db.has_value());
+        (*db)->set_test_fail_syncs(1);  // the read-only close's env sync fails
+    }
+    CHECK(std::filesystem::exists(marker));
+    auto db = HostDb::open(file, o);
+    REQUIRE(!db.has_value());
+    CHECK(db.error() == Error::kDbCorrupt);
+}
+
 TEST_CASE("a Txn's sync report is per commit() call", "[node][steady][extent]") {
     Temp tmp{"report"};
     HostDb::Options o{};
