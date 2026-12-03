@@ -1293,6 +1293,9 @@ TEST_CASE("FlatCache keeps no row from before a commit that a reader brought in 
                 std::mt19937_64 trng{static_cast<uint64_t>(round) * 100 + t};
                 const auto r = c.reader(keep ? FlatCache::Src::kPool : FlatCache::Src::kBlock);  // noted BEFORE the snapshot
                 ready.fetch_add(1);
+                if (keep && t % 2 == 1) {  // fills only after the commit: where --pool-fill-keep matters
+                    while (!applied.load()) std::this_thread::yield();
+                }
                 uint64_t bad = 0, hits = 0;
                 Tally tally;
                 for (uint64_t i = 0;; ++i) {
