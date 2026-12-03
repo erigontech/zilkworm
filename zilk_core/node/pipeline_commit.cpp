@@ -161,6 +161,7 @@ BlockPipeline::Outcome::Refault BlockPipeline::take_refault(Outcome::Mem* mem) {
         r.valid = true;
         r.workingset_refault_file = static_cast<int64_t>(s.workingset_refault_file) -
                                     static_cast<int64_t>(cg_prev_.workingset_refault_file);
+        pressure_.note(cg_prev_, s);
         r.pgsteal =
             static_cast<int64_t>(s.pgsteal) - static_cast<int64_t>(cg_prev_.pgsteal);
         r.file = static_cast<int64_t>(s.file) - static_cast<int64_t>(cg_prev_.file);

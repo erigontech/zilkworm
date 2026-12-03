@@ -730,6 +730,29 @@ void usage() {
         "  --pool-prewarm-threads <n>\n"
         "                         threads for the pool's pre-execution between blocks\n"
         "                         (default 16)\n"
+        "  --pool-prewarm-budget <n>\n"
+        "                         entries the pool pre-executes per head (default 1024)\n"
+        "  --pool-warm-rank <max|first>\n"
+        "                         rank a sender for pre-execution by the best tip in its\n"
+        "                         pending chain (max, default) or its first one (first)\n"
+        "  --pool-warm-sender-cap <n>\n"
+        "                         pre-execute at most n transactions of one sender per\n"
+        "                         head (default 0 = its whole chain)\n"
+        "  --pool-warm-gas-mult <x>\n"
+        "                         stop a head's pre-execution once the selected\n"
+        "                         transactions declare x times the head's gas limit\n"
+        "                         (default 0 = no cap)\n"
+        "  --pool-warm-dump <n>   at a head whose pre-execution budget ran out, log what the\n"
+        "                         rounds selected (sender, nonce, tip, gas, age) and, at the\n"
+        "                         next head, which of it left the pool; once per n heads\n"
+        "                         (default 0 = off)\n"
+        "  --mem-pressure-adapt <on|off>\n"
+        "                         with a numeric memory.max, watch the cgroup once per block\n"
+        "                         (memory.events high/max rate, file-cache refaults against\n"
+        "                         the container's own baseline); under pressure the hot\n"
+        "                         warmer halves its budget and holds contracts whose\n"
+        "                         re-walk faulted on their pages; \"pressure\" on the VALID\n"
+        "                         line (default off)\n"
         "  --sender-batch-hash <on|off>\n"
         "                         the pool's sender pass hashes each transaction's\n"
         "                         signing RLP in a 4-way batch of equal-length lanes\n"
@@ -913,6 +936,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool reuse_per_field = node_defaults::kReusePerField;        // --reuse-per-field: compare a field only where the transaction observed it
     int engine_cpu = -1;
     unsigned pool_prewarm_threads = node_defaults::kPoolPrewarmThreads;
+    uint32_t pool_prewarm_budget = 1024, pool_warm_dump = 0, pool_warm_sender_cap = 0;
+    bool pool_warm_rank_first = false;
+    double pool_warm_gas_mult = 0;
+    bool mem_pressure_adapt = false;
     // mdbx defaults. --mdbx-lifo and a small --mdbx-augment-limit were the
     // workaround for a damaged GC record (2026-10-14/15); on a healthy file
     // they stop free pages from being reused and the file grew 16 GB/h.
@@ -1284,6 +1311,24 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else if (v == "shadow") reuse_mode = 1;
             else if (v == "on") reuse_mode = 2;
             else { std::fprintf(stderr, "--reuse-speculation: off, shadow or on\n"); return 2; }
+        }
+        else if (a == "--pool-warm-rank") {
+            const std::string v = next("--pool-warm-rank");
+            if (v == "max") pool_warm_rank_first = false;
+            else if (v == "first") pool_warm_rank_first = true;
+            else { std::fprintf(stderr, "--pool-warm-rank: max or first\n"); return 2; }
+        }
+        else if (a == "--pool-warm-sender-cap") { if (!num("--pool-warm-sender-cap", pool_warm_sender_cap, 0, kAnyValue)) return 2; }
+        else if (a == "--pool-warm-gas-mult") {
+            if (!dbl_flag("--pool-warm-gas-mult", next("--pool-warm-gas-mult"), 0.0, 100.0, pool_warm_gas_mult)) return 2;
+        }
+        else if (a == "--pool-warm-dump") { if (!num("--pool-warm-dump", pool_warm_dump, 0, kAnyValue)) return 2; }
+        else if (a == "--pool-prewarm-budget") { if (!num("--pool-prewarm-budget", pool_prewarm_budget, 1, kAnyValue)) return 2; }
+        else if (a == "--mem-pressure-adapt") {
+            const std::string v = next("--mem-pressure-adapt");
+            if (v == "on") mem_pressure_adapt = true;
+            else if (v == "off") mem_pressure_adapt = false;
+            else { std::fprintf(stderr, "--mem-pressure-adapt: on or off\n"); return 2; }
         }
         else if (a == "--pool-prewarm-threads") { if (!num("--pool-prewarm-threads", pool_prewarm_threads, 0, kMaxThreads)) return 2; }
         else if (a == "--catchup-log-every") { if (!num("--catchup-log-every", catchup_log_every, 0, kAnyValue)) return 2; }
@@ -1785,6 +1830,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.reuse_per_field = reuse_per_field;
     pc.engine_cpu = engine_cpu;
     pc.pool_prewarm_threads = pool_prewarm_threads;
+    pc.pool_prewarm_budget = pool_prewarm_budget;
+    pc.pool_warm_dump = pool_warm_dump;
+    pc.pool_warm_rank_first = pool_warm_rank_first;
+    pc.pool_warm_sender_cap = pool_warm_sender_cap;
+    pc.pool_warm_gas_mult = pool_warm_gas_mult;
+    pc.mem_pressure_adapt = mem_pressure_adapt;
     pc.async_commit = !sync_commit;
     pc.coalesce_meter = coalesce_meter;
     pc.sender_batch_hash = sender_batch_hash;

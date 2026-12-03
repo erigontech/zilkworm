@@ -847,3 +847,122 @@ TEST_CASE("hotwarm slot table: lookups and touches race with inserts without a l
     for (uint64_t i = 0; i < kN; ++i) seen += SlotTrack::count(*st.find(addr_of(i)));
     CHECK(seen > 0);
 }
+
+TEST_CASE("hotwarm under pressure: halved pick budget, held contracts skipped until 4 x rewarm_s", "[node][hotwarm][pressure]") {
+    TempDb tmp{"pressure_pick"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0), b = addr_at(1);
+    constexpr int kRowsA = 5000, kRowsB = 1000;
+    fill_rows(*db, a, kRowsA);
+    fill_rows(*db, b, kRowsB);
+    double t = 1000.0;
+    const double budget = static_cast<double>(kRowsA + kRowsB) * HotContracts::kRowBytes;
+    HotContracts s{*db, cfg(1.0, static_cast<uint64_t>(budget), 100), HotContracts::Clock{[&t] { return t; }}};
+    s.note_tx(a);
+    s.note_tx(b);
+    CHECK(s.pick().size() == 2);                      // both fit the full budget
+    const auto cut = s.pick(nullptr, 0.5);            // 3000 rows' worth: only b fits
+    REQUIRE(cut.size() == 1);
+    CHECK(cut[0].addr == b);
+    s.hold(b);
+    CHECK(s.pick().size() == 1);                      // b is held
+    t += 399;
+    CHECK(s.pick().size() == 1);
+    t += 2;                                           // 4 x rewarm_s passed
+    CHECK(s.pick().size() == 2);
+}
+
+namespace {
+//! A warmer over a page-tracked contract with pruning due 10 s after its first walk, under a pressure flag.
+struct PressureRig {
+    TempDb tmp;
+    std::unique_ptr<HostDb> db;
+    evmc::address a = addr_at(0);
+    SlotTrack st;
+    double t = 1000.0, tn = 100.0;
+    std::shared_ptr<HotContracts> scorer;
+    std::atomic<bool> busy{false}, pool_round{false}, pressure{false};
+    std::unique_ptr<PageTrack> track;
+    std::unique_ptr<HotWarm> w;
+    uint64_t faults = 0, fault_step = 0;
+    explicit PressureRig(const char* tag, int rows, uint64_t prune_s) : tmp{tag} {
+        db = tmp.open();
+        fill_hashed(*db, a, rows);
+        track = PageTrack::for_map(tmp.path.filename().string().c_str());
+        REQUIRE(track != nullptr);
+        scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40, 100), HotContracts::Clock{[this] { return t; }});
+        scorer->note_tx(a);
+        w = std::make_unique<HotWarm>(*db, scorer, &busy, -1, false, track.get(),
+                                      HotPageOpts{.report_s = 1, .prune_s = prune_s}, &pool_round, &st, &pressure);
+        w->now_for_test = [this] { return tn; };
+        w->majflt_for_test = [this] { return faults += fault_step; };  // each read of the counter: fault_step more
+    }
+};
+}  // namespace
+
+TEST_CASE("hotwarm under pressure keeps the full re-walk (it refreshes the page list) and only halves the pick budget",
+          "[node][hotwarm][pressure]") {
+    PressureRig r{"pressure_walk", 9000, 0};
+    constexpr uint64_t kRows = 9000;
+    r.pressure = true;
+    REQUIRE(r.w->warm_one() == kRows);  // the first walk
+    const uint64_t walked = r.w->stats().rows;
+    for (int i = 1; i <= 3; ++i) {
+        r.t += 101;  // past rewarm_s: due again
+        CHECK(r.w->warm_one() == kRows);  // page-list re-warms
+    }
+    CHECK(r.w->stats().rows == walked);
+    r.t += 101;
+    CHECK(r.w->warm_one() == kRows);  // the 4th walks again, under pressure too
+    CHECK(r.w->stats().rows == 2 * walked);
+    CHECK(r.w->stats().scaled == 5);
+    CHECK(r.w->stats().churn_held == 0);  // no major faults counted
+}
+
+TEST_CASE("hotwarm holds a contract whose walk under pressure major-faulted on its pages, and a due prune releases it",
+          "[node][hotwarm][pressure]") {
+    constexpr int kRows = 20000;
+    PressureRig r{"pressure_churn", kRows, 10};
+    r.pressure = true;
+    REQUIRE(r.w->warm_one() == static_cast<uint64_t>(kRows));  // the first walk faults by definition: no verdict
+    r.fault_step = 100000;  // a walk reads the counter twice: far more faults than listed pages
+    CHECK(r.w->stats().churn_held == 0);
+    for (int i = 1; i <= 3; ++i) {  // page-list re-warms
+        r.t += 101;
+        CHECK(r.w->warm_one() == static_cast<uint64_t>(kRows));
+    }
+    CHECK(r.w->stats().churn_held == 0);
+    r.t += 101;  // the 4th is a full re-walk: it faulted on its pages
+    CHECK(r.w->warm_one() == static_cast<uint64_t>(kRows));
+    CHECK(r.w->stats().churn_held == 1);
+    r.t += 101;  // due again, but held for 4 x rewarm_s
+    CHECK(r.w->warm_one() == 0);
+    CHECK(r.w->stats().picked == 0);
+    // the prune comes due (prune_s past the first walk): the hold does not stand in its way
+    r.tn += 20;
+    CHECK(r.w->warm_one() == static_cast<uint64_t>(kRows));
+    CHECK(r.w->pruned_for_test(r.a));
+    // without pressure nothing is held
+    PressureRig q{"pressure_calm", kRows, 0};
+    q.fault_step = 100000;
+    for (int i = 0; i < 5; ++i) {
+        q.t += 101;
+        (void)q.w->warm_one();
+    }
+    CHECK(q.w->stats().churn_held == 0);
+}
+
+TEST_CASE("hotwarm without pressure walks every 4th re-warm as before", "[node][hotwarm][pressure]") {
+    PressureRig r{"pressure_off", 9000, 0};
+    (void)r.w->warm_one();
+    const uint64_t walked = r.w->stats().rows;
+    for (int i = 1; i <= 3; ++i) {
+        r.t += 101;
+        (void)r.w->warm_one();
+    }
+    CHECK(r.w->stats().rows == walked);
+    r.t += 101;
+    (void)r.w->warm_one();
+    CHECK(r.w->stats().rows == 2 * walked);
+    CHECK(r.w->stats().scaled == 0);
+}

@@ -140,7 +140,19 @@ uint64_t HotContracts::rows_of_(const evmc::address& addr, double now) {
     return rows;
 }
 
-std::vector<HotPick> HotContracts::pick(const std::atomic<bool>* busy) {
+void HotContracts::release(const evmc::address& addr) {
+    std::lock_guard lk{mu_};
+    const auto it = by_.find(addr);
+    if (it != by_.end()) it->second.hold_s = -1e18;
+}
+
+void HotContracts::hold(const evmc::address& addr) {
+    std::lock_guard lk{mu_};
+    const double now = clock_();
+    by_[addr].hold_s = now + 4.0 * static_cast<double>(cfg_.rewarm_s);
+}
+
+std::vector<HotPick> HotContracts::pick(const std::atomic<bool>* busy, double budget_scale) {
     const double now = clock_();
     struct Cand {  // one entry, copied under mu_: everything below runs outside it
         evmc::address addr;
@@ -149,6 +161,7 @@ std::vector<HotPick> HotContracts::pick(const std::atomic<bool>* busy) {
         uint64_t rows;
         double frac;
         bool have_pos;
+        double hold_s;
     };
     std::vector<Cand> all;
     {
@@ -163,7 +176,7 @@ std::vector<HotPick> HotContracts::pick(const std::atomic<bool>* busy) {
                 continue;
             }
             all.push_back(Cand{it->first, it->second.traffic, it->second.warmed_s, it->second.rows,
-                               it->second.frac, it->second.pos.have});
+                               it->second.frac, it->second.pos.have, it->second.hold_s});
             ++it;
         }
     }
@@ -185,7 +198,7 @@ std::vector<HotPick> HotContracts::pick(const std::atomic<bool>* busy) {
               [](const Cand& a, const Cand& b) { return a.rows * a.traffic > b.rows * b.traffic; });
     if (held()) return {};
 
-    double left = static_cast<double>(cfg_.budget_bytes);
+    double left = static_cast<double>(cfg_.budget_bytes) * std::clamp(budget_scale, 0.0, 1.0);
     for (const auto& c : all) {  // already resident: it spends the budget too
         if (now - c.warmed_s < static_cast<double>(cfg_.rewarm_s)) {
             left -= static_cast<double>(c.rows) * kRowBytes * c.frac;
@@ -195,6 +208,7 @@ std::vector<HotPick> HotContracts::pick(const std::atomic<bool>* busy) {
     for (size_t i = 0; i < k; ++i) {
         const Cand& c = all[i];
         if (c.rows == 0) continue;  // no storage: nothing to walk
+        if (now < c.hold_s) continue;
         if (now - c.warmed_s < static_cast<double>(cfg_.rewarm_s)) continue;
         const double est = static_cast<double>(c.rows) * kRowBytes * c.frac;
         if (est > left) continue;  // a smaller contract may still fit
@@ -203,7 +217,7 @@ std::vector<HotPick> HotContracts::pick(const std::atomic<bool>* busy) {
     }
     // An unfinished walk goes first: it costs only the rest of it, and one walked
     // halfway must not be left behind for a contract that merely ranks higher.
-    const auto unf = std::find_if(all.begin(), all.end(), [](const Cand& c) { return c.have_pos; });
+    const auto unf = std::find_if(all.begin(), all.end(), [now](const Cand& c) { return c.have_pos && now >= c.hold_s; });
     if (unf != all.end()) {
         const HotPick p{unf->addr, unf->rows, unf->traffic};
         const auto it =
@@ -269,8 +283,9 @@ std::string HotContracts::hex(const evmc::address& a) {
 
 HotWarm::HotWarm(HostDb& db, std::shared_ptr<HotContracts> scorer, std::atomic<bool>* busy,
                  int engine_cpu, bool start_thread, PageTrack* track, PageOpts popts,
-                 const std::atomic<bool>* yield, SlotTrack* slots)
-    : db_(db), scorer_(std::move(scorer)), busy_(busy), engine_cpu_(engine_cpu), yield_(yield), track_(track),
+                 const std::atomic<bool>* yield, SlotTrack* slots, const std::atomic<bool>* pressure)
+    : db_(db), scorer_(std::move(scorer)), busy_(busy), engine_cpu_(engine_cpu), yield_(yield), pressure_(pressure),
+      track_(track),
       slots_(slots), popts_(popts) {
     last_report_s_ = steady_now_s();
     stats_.warming = "-";
@@ -362,10 +377,21 @@ double HotWarm::steady_s_() { return steady_now_s(); }
 
 uint64_t HotWarm::warm_one() {
     if (busy()) return 0;
-    const std::vector<HotPick> picks = scorer_->pick(busy_);
+    const bool under = pressured_();
+    {  // a prune that has come due does not wait for a churn hold
+        const double now = now_();
+        for (auto& [addr, w] : walked_) {
+            if (w.held && prune_wanted_(w, now)) {
+                scorer_->release(addr);
+                w.held = false;
+            }
+        }
+    }
+    const std::vector<HotPick> picks = scorer_->pick(busy_, under ? kPressureScale : 1.0);
     {
         std::lock_guard lk{mu_};
         stats_.picked = picks.size();
+        if (under && !picks.empty()) ++stats_.scaled;
     }
     if (picks.empty()) return 0;
     const HotPick p = picks.front();
@@ -373,7 +399,9 @@ uint64_t HotWarm::warm_one() {
     if (slots_ != nullptr) (void)slots_->add(p.addr);  // execution's reads count from the first warm
     if (w.pruned) return rewarm_ranges(p, w);  // page numbers moved; the touched buckets did not
     const bool prune_now = prune_wanted_(w, now_());
-    if (track_ != nullptr && w.done_s >= 0 && !w.pages.empty() && !prune_now && ++w.rewarms % 4 != 0) {
+    const bool listed = track_ != nullptr && w.done_s >= 0 && !w.pages.empty() && !prune_now;
+    const bool page_rewarm = listed && ++w.rewarms % 4 != 0;
+    if (page_rewarm) {
         // A re-warm of a walked contract: ask for its listed pages (only the used ones once
         // pruned); resident pages cost no I/O, so only what was evicted is read again.
         std::vector<uint32_t> sorted = w.pages;
@@ -403,6 +431,7 @@ uint64_t HotWarm::warm_one() {
         w.cur = w.pend = 0;
         w.drop.clear();
         w.kept_pg.clear();
+        w.walk_faults = 0;
     }
     o.track = track_;
     o.pages = &w.pages;
@@ -413,6 +442,8 @@ uint64_t HotWarm::warm_one() {
         o.on_edge = [&](bool at_end) { prune_edge_(w, at_end); };
     }
     bool stopped = false;
+    const bool rewalk = w.done_s >= 0;  // a first walk reads cold pages by definition: no churn verdict from it
+    const uint64_t mf0 = faults_now_();
     const auto t0 = std::chrono::steady_clock::now();
     const auto r = warm_table(db_, "storage", o, [&](const char*, uint64_t rows, uint64_t, double) {
         if (on_progress_for_test) on_progress_for_test(rows);
@@ -422,6 +453,7 @@ uint64_t HotWarm::warm_one() {
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - t0)
                         .count();
+    w.walk_faults += faults_now_() - mf0;
     const uint64_t segment = r ? r->rows : 0;
     {
         std::lock_guard lk{mu_};
@@ -442,6 +474,15 @@ uint64_t HotWarm::warm_one() {
     {
         std::lock_guard lk{mu_};
         ++stats_.done;
+    }
+    // Its pages kept leaving the cache since the last walk: feeding them under pressure only pushes out others.
+    // The pages are the walk's own (current numbers); a prune that is due is not put off.
+    if (under && rewalk && w.pages.size() >= kMinChurnPages && !prune_wanted_(w, now_()) &&
+        static_cast<double>(w.walk_faults) >= kChurnFaultShare * static_cast<double>(w.pages.size())) {
+        scorer_->hold(p.addr);
+        w.held = true;
+        std::lock_guard lk{mu_};
+        ++stats_.churn_held;
     }
     sys_println("{\"hotwarm\":\"done\",\"addr\":\"" + HotContracts::hex(p.addr) +
                 "\",\"rows\":" + std::to_string(pos.rows) + ",\"pages\":" + std::to_string(w.pages.size()) +
@@ -490,6 +531,10 @@ uint64_t HotWarm::rewarm_ranges(const HotPick& p, Walked& w) {
                 ",\"ms\":" + std::to_string(ms) + "}");
     w.rows_ranged = 0;
     return std::max<uint64_t>(w.rows, 1);
+}
+
+uint64_t HotWarm::faults_now_() const {
+    return majflt_for_test ? majflt_for_test() : major_faults(false);
 }
 
 bool HotWarm::prune_wanted_(const Walked& w, double now) const {

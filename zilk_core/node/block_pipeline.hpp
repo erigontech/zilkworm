@@ -33,6 +33,7 @@
 #include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/front_pass.hpp>
+#include <zilk_core/node/mem_pressure.hpp>
 #include <zilk_core/node/memory_budget.hpp>
 #include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/txpool.hpp>
@@ -354,6 +355,20 @@ class BlockPipeline {
         //! reads the pool adds between blocks. About what the 7 s / 2 s schedule
         //! already spends (4 rounds of 256).
         size_t pool_prewarm_budget{1024};
+        //! --pool-warm-rank first: rank a sender by its first cold transaction's effective tip, not the best in its chain.
+        bool pool_warm_rank_first{false};
+        //! --pool-warm-sender-cap n: pre-execute at most n transactions of one sender per head (0 = its whole chain).
+        uint32_t pool_warm_sender_cap{0};
+        //! --pool-warm-gas-mult x: stop a head's pre-execution once the transactions it selected declare x times the
+        //! head's gas limit (0 = no cap; also off until the first block has given the gas limit).
+        double pool_warm_gas_mult{0};
+        //! --mem-pressure-adapt on: read the cgroup once per block (not only with --log-detail) and, while it
+        //! is under pressure (mem_pressure.hpp), shrink the hot warmer.
+        bool mem_pressure_adapt{false};
+        //! --pool-warm-dump n: at a head whose prewarm budget ran out, print what the rounds selected
+        //! (pool_warm_dump.hpp), at most once per n heads, and at the next head which of it left the pool. 0 off.
+        uint32_t pool_warm_dump{0};
+        std::function<void(const std::string&)> pool_warm_dump_sink;  //!< test only: default is the log
         //! --hot-warm on: score the pool's accepted transactions against each
         //! contract's storage size (hot_contracts.hpp) and walk the picked
         //! contracts' storage into the page cache between payloads. Off (the
@@ -481,6 +496,11 @@ class BlockPipeline {
     //! The VALID line's "hotwarm" object with its leading comma (hot_contracts.hpp);
     //! empty with --hot-warm off, which builds no scorer and no thread.
     std::string hotwarm_json() const;
+    //! The engine API calls this once the pool has dropped a VALID block's transactions (--pool-warm-dump reads it).
+    void note_pool_settled(uint64_t head) noexcept { pool_settled_.store(head, std::memory_order_release); }
+    //! The VALID line's "pressure" object with its leading comma; empty with --mem-pressure-adapt off.
+    std::string pressure_json() const;
+    const MemPressure& mem_pressure() const noexcept { return pressure_; }
 
     //! A payload in flight: entered at its arrival (engine_api, before the decode)
     //! and in execute(), left when it is answered. The warmer and pick() poll busy_.
@@ -765,6 +785,8 @@ class BlockPipeline {
     //! The head block's base fee (low 64 bits, ample for mainnet), for the
     //! pool's estimate of what the next block can include.
     std::atomic<uint64_t> head_base_fee_lo_{0};
+    std::atomic<uint64_t> head_gas_limit_{0};
+    std::atomic<uint64_t> pool_settled_{0};  //!< the newest head whose included transactions the pool has dropped
     //! Written by the engine thread and by unwind / apply_diff (refresh_head),
     //! one at a time under the engine's mutex; read by those, by the pool
     //! thread and by the status thread. head_mu_ makes a copy whole.
@@ -895,6 +917,7 @@ class BlockPipeline {
     //! counters, against which take_refault() makes the deltas.
     CgroupSample cg_prev_{};
     bool cg_have_{false};
+    MemPressure pressure_;  //!< fed by take_refault()
     bool pool_kick_{false};
     std::atomic<bool> stop_{false};
     //! A payload in flight, and the enters not yet left (guards nest).

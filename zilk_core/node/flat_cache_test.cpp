@@ -3082,6 +3082,69 @@ TEST_CASE("BlockPipeline with a pool: pre-warm rounds between blocks read and fi
     if (flat == kAmple) CHECK(pair.cached.pipe->pool_prewarm_stats().rounds >= 1);
 }
 
+TEST_CASE("BlockPipeline with a pool: --pool-warm-dump prints the selection when the budget runs out, and what left by the next head",
+          "[node][pool][dump]") {
+    auto lines = std::make_shared<std::vector<std::string>>();
+    auto mu = std::make_shared<std::mutex>();
+    TxPair pair{kAmple, /*with_pool=*/true, 0, false, 2, 0, BlockPipeline::Config{}.parallel_account_fold, 2, 0, true,
+                [=](BlockPipeline::Config& pc) {
+                    pc.pool_prewarm_budget = 4;
+                    pc.pool_warm_dump = 1;
+                    pc.pool_warm_dump_sink = [=](const std::string& s) {
+                        std::lock_guard lk{*mu};
+                        lines->push_back(s);
+                    };
+                }};
+    std::mt19937_64 rng{11};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});
+    const auto count = [&](const char* key) {
+        std::lock_guard lk{*mu};
+        size_t n = 0;
+        for (const auto& l : *lines) n += l.find(key) != std::string::npos;
+        return n;
+    };
+    for (uint64_t blk = 1; blk <= 3; ++blk) {
+        const auto txs = pair.random_txs(rng, 10);
+        for (TxRig* r : {&pair.plain, &pair.cached}) {
+            std::vector<TxPool::Submission> subs;
+            for (const auto& tx : txs) {
+                Bytes raw;
+                silkworm::rlp::encode(raw, tx, /*wrap_eip2718_into_string=*/false);
+                subs.push_back(TxPool::Submission{std::move(raw), std::nullopt, 0});
+            }
+            REQUIRE(r->pool->add(subs) == txs.size());
+        }
+        // the pool thread polls every 100 ms while the window is open
+        for (int i = 0; i < 200 && count("pool_warm_dump") < blk; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        pair.run({}, txs);
+        silkworm::Block included = make_tx_block(pair.plain.header(pair.number - 1), {}, txs, evmc::bytes32{});
+        pair.plain.pool->on_block(included);
+        pair.cached.pool->on_block(included);
+        for (int i = 0; i < 200 && count("pool_warm_landed") < blk; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    std::lock_guard lk{*mu};
+    size_t dumps = 0, landed = 0;
+    for (const auto& l : *lines) {
+        const auto j = nlohmann::json::parse(l);
+        if (j.contains("pool_warm_dump")) {
+            ++dumps;
+            const auto& d = j["pool_warm_dump"];
+            CHECK(d["n"].get<size_t>() >= 4);  // the budget of 4 ran out
+            CHECK(d["e"].size() == d["n"].get<size_t>());
+            CHECK(d["e"][0].size() == 5);
+        } else {
+            ++landed;
+            CHECK(j["pool_warm_landed"]["n"].get<size_t>() >= 4);
+            CHECK(j["pool_warm_landed"]["idx"].size() == j["pool_warm_landed"]["gone"].get<size_t>());
+        }
+    }
+    CHECK(dumps >= 1);
+    CHECK(landed >= 1);
+    CHECK(landed <= dumps);
+}
+
 // --root-writes-only: two pipelines over the same chain, identical but for the flag
 // (both --witness-defer with the node's own background commit, as the replay rig runs),
 // fed the same blocks. The root, the header, the witness the block commits, its access
@@ -3847,6 +3910,64 @@ TEST_CASE("cgroup reading parses a fixture directory: levels, events, unlimited 
     CHECK(zilkworm::host::read_cgroup_counters_at(dir.string()).ev_max == 0);
     fs::remove(dir / "memory.stat");
     CHECK_FALSE(zilkworm::host::read_cgroup_counters_at(dir.string()).ok);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("pressure detector: event rate, refaults against the container's own baseline, only under a numeric memory.max",
+          "[node][pipeline][meter][pressure]") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("z6m_cg_pressure_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const auto put = [&](const char* name, const std::string& body) { std::ofstream{dir / name} << body; };
+    const auto sample = [&](uint64_t max_ev, uint64_t high_ev, uint64_t refault, const char* max) {
+        put("memory.stat", "anon 1\nfile 2\nworkingset_refault_file " + std::to_string(refault) + "\npgsteal 0\n");
+        put("memory.max", max);
+        put("memory.current", "52428800\n");
+        put("memory.events", "low 0\nhigh " + std::to_string(high_ev) + "\nmax " + std::to_string(max_ev) +
+                                 "\noom 0\noom_kill 0\n");
+        put("io.pressure", "some avg10=0 avg60=0 avg300=0 total=0\n");
+        const auto s = zilkworm::host::read_cgroup_counters_at(dir.string());
+        REQUIRE(s.ok);
+        return s;
+    };
+    zilkworm::host::MemPressure mp{zilkworm::host::MemPressure::Config{
+        .window = 4, .ev_per_block = 1.0, .refault_ratio = 3.0, .refault_floor = 100.0, .baseline_blocks = 10.0}};
+    auto prev = sample(0, 0, 0, "58720256\n");
+    uint64_t max_ev = 0, high_ev = 0, refault = 0;
+    const auto step = [&](uint64_t dmax, uint64_t dhigh, uint64_t dref, const char* max = "58720256\n") {
+        max_ev += dmax;
+        high_ev += dhigh;
+        refault += dref;
+        const auto cur = sample(max_ev, high_ev, refault, max);
+        mp.note(prev, cur);
+        prev = cur;
+        return mp.active();
+    };
+
+    CHECK_FALSE(step(0, 0, 0));
+    CHECK_FALSE(step(0, 0, 100));          // 25 refaults a block over the window: under the floor
+    CHECK(step(8, 0, 0));                  // memory.max hit at 2 events a block
+    CHECK(mp.entered() == 1);
+    CHECK(step(0, 0, 0));
+    CHECK(step(0, 0, 0));
+    CHECK(step(0, 0, 0));
+    CHECK_FALSE(step(0, 0, 0));            // the burst left the window
+    CHECK_FALSE(step(0, 3, 0));            // memory.high, below the rate
+    CHECK(step(0, 2, 0));                  // at it
+    for (int i = 0; i < 12; ++i) step(0, 0, 0);
+    CHECK_FALSE(mp.active());
+    CHECK(step(0, 0, 600));                // 150 a block over the window, the baseline near 0
+    // a container that lives at 600 a block stops being "under pressure" once that is its own level
+    for (int i = 0; i < 80; ++i) step(0, 0, 600);
+    CHECK_FALSE(mp.active());
+    CHECK(mp.baseline() > 300.0);
+    for (int i = 0; i < 4; ++i) step(0, 0, 5000);  // a spike far above it
+    CHECK(mp.active());
+    for (int i = 0; i < 4; ++i) step(0, 0, 0);
+    CHECK_FALSE(step(7, 7, 5000, "max\n"));  // no limit: never pressure
+    CHECK_FALSE(step(7, 7, 5000, "0\n"));    // cgroup v1 / no memory.max leaves 0: not a cap either
+    CHECK(mp.blocks_on() < mp.blocks());
     fs::remove_all(dir);
 }
 

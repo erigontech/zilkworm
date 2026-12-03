@@ -1417,6 +1417,7 @@ BlockPipeline::Outcome EngineApi::execute_side_nolock(Block&& blk) {
     auto out = pipe_.execute(std::move(blk), nullptr, false, pipe_.config().log_detail ? &stamped : nullptr);
     note_reads(out);
     if (out.status == BlockPipeline::Outcome::Status::kValid && pool_ != nullptr) pool_->forget_included(included);
+    pipe_.note_pool_settled(pipe_.head().number);
     return out;
 }
 
@@ -2358,7 +2359,7 @@ std::string EngineApi::handle(std::string_view body) {
                     std::chrono::steady_clock::now() - t_probe).count());
                 out.us.note_pre_us = static_cast<uint32_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(t_pipe_in - t_note).count());
-            }
+            }  // without --log-detail the pool thread feeds the pressure detector (pool_loop_)
             note_reads(out);
             if (outcome_observer_) outcome_observer_(out);
             switch (out.status) {
@@ -2386,6 +2387,7 @@ std::string EngineApi::handle(std::string_view body) {
                     const long long note_us = static_cast<long long>(payload_us) - static_cast<long long>(decode_us) -
                                               static_cast<long long>(out.us.pipeline);
                     if (pool_ != nullptr) pool_->forget_included(pool_included);
+                    pipe_.note_pool_settled(pipe_.head().number);
                     const long long lag = arrival_lag_ms - static_cast<long long>(block_ts) * 1000;
                     // --log-detail (BlockPipeline::Config::log_detail, default on): on, the
                     // full line the analysis reads; off, the short line -- the verdict's
@@ -2493,7 +2495,7 @@ std::string EngineApi::handle(std::string_view body) {
                                 (detail && out.refault.valid ? refault_json(out) : std::string{}) +
                                 (detail && out.mem.valid ? mem_json(out) : std::string{}) +
                                 // the hotter-contract warmer's tally, "" with --hot-warm off
-                                pipe_.hotwarm_json() +
+                                pipe_.hotwarm_json() + pipe_.pressure_json() +
                                 // "us" and "majflt" come last, so that nothing before them moves. "us":
                                 // the pipeline's stretches in microseconds (pipeline = their sum + untimed);
                                 // "parts" splits sync, setup, prewarm, exec, prefetch, witness and tail, and

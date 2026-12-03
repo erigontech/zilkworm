@@ -495,7 +495,8 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                                              HotWarm::PageOpts{.report_s = cfg_.hot_warm_report_s,
                                                                .prune_s = cfg_.hot_warm_prune_s,
                                                                .prune_pageout = cfg_.hot_warm_prune_pageout},
-                                             &pool_round_, slot_track_.get());
+                                             &pool_round_, slot_track_.get(),
+                                             cfg_.mem_pressure_adapt ? pressure_.flag() : nullptr);
     }
 }
 
@@ -552,6 +553,16 @@ void BlockPipeline::set_txpool(TxPool* pool) {
 
 std::string BlockPipeline::hotwarm_json() const {
     return hotwarm_ ? hotwarm_->json() : std::string{};
+}
+
+std::string BlockPipeline::pressure_json() const {
+    if (!cfg_.mem_pressure_adapt) return {};
+    const HotWarm::Stats hw = hotwarm_ ? hotwarm_->stats() : HotWarm::Stats{};
+    return std::string{",\"pressure\":{\"on\":"} + (pressure_.active() ? "1" : "0") +
+           ",\"blocks\":" + std::to_string(pressure_.blocks()) + ",\"blocks_on\":" + std::to_string(pressure_.blocks_on()) +
+           ",\"entered\":" + std::to_string(pressure_.entered()) +
+           ",\"rf_base\":" + std::to_string(static_cast<int64_t>(pressure_.baseline())) +
+           ",\"hw_churn\":" + std::to_string(hw.churn_held) + ",\"hw_scaled\":" + std::to_string(hw.scaled) + "}";
 }
 
 std::optional<Bytes> BlockPipeline::witness(uint64_t block) const {
@@ -2626,6 +2637,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                         ",\"clears\":" + std::to_string(out.flat_clears) + "}}");
         }
         head_base_fee_lo_.store(static_cast<uint64_t>(block.header.base_fee_per_gas.value_or(0)));
+        head_gas_limit_.store(block.header.gas_limit);
         set_head_(number, block.header.hash(), res.computed_root);
         // The write-through at VALID: the block's written rows and nodes go
         // into the caches now, while the answer is already decided and the
