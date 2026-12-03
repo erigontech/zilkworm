@@ -762,6 +762,13 @@ class HostDb {
     //! sync in Txn::commit and the two close syncs all go through here, so a
     //! failure report has one shape and the test hook sees every one of them.
     int env_sync_();
+    //! SYNC_FAILED beside the store file: written at the first failed steady sync, refuses every writable open
+    //! until the operator has verified the store and deleted it (a fresh fd never sees the lost writeback error).
+    static std::filesystem::path sync_marker_of(const std::filesystem::path& db_file) {
+        return db_file.parent_path() / "SYNC_FAILED";
+    }
+    void write_sync_marker_(int rc) noexcept;
+    std::filesystem::path sync_marker_;
     Result<void> extent_put_(Txn&, std::span<const uint8_t> path, ByteView row);
     //! `from_pending` is set when the answer came from the transaction's pending set.
     std::optional<ByteView> extent_get_(const Txn&, std::span<const uint8_t> path, bool* from_pending = nullptr) const;

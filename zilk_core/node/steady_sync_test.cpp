@@ -354,6 +354,7 @@ TEST_CASE("a failed close sync leaves the region WAL for recovery (F11 at close)
     // And the left-behind WAL is recoverable: the next open undoes every
     // record above the tag the reopened (steady) meta names, and the store
     // verifies at that head.
+    std::filesystem::remove(tmp.dir / "SYNC_FAILED");  // the operator verified the store
     {
         auto db = HostDb::open(file, o);
         REQUIRE(db.has_value());
@@ -479,6 +480,7 @@ TEST_CASE("the checkpoint gate reads this commit's sync, not the Txn object's hi
     CHECK(ws.st_size > 0);
     // The close skipped every sync (one had failed); the reopen's own sync makes block 2's weak head steady,
     // and recovery redoes the WAL batch against it: the store comes back whole at block 2.
+    std::filesystem::remove(tmp.dir / "SYNC_FAILED");  // the operator verified the store
     {
         auto db = HostDb::open(file, o);
         REQUIRE(db.has_value());
@@ -546,6 +548,7 @@ TEST_CASE("a failed steady sync refuses further write commits and the close keep
     }
     CHECK(wal_stat() > 0);
     // The WAL is recoverable: the reopen redoes the 64 batches against the weak head it keeps, and verifies.
+    std::filesystem::remove(tmp.dir / "SYNC_FAILED");  // the operator verified the store
     {
         auto db = HostDb::open(file, o);
         REQUIRE(db.has_value());
@@ -597,6 +600,51 @@ TEST_CASE("a writable open makes the weak head kept after a same-boot crash stea
     const auto copy = snapshot(file, tmp, "after_open");
     const auto steady = newest_page(read_meta_pages(copy), true);
     CHECK(meta_at(copy, steady.page, extent_dir).extent_seq == live.extent_seq);
+}
+
+TEST_CASE("a failed steady sync leaves SYNC_FAILED, which refuses writable opens until it is deleted", "[node][steady][extent]") {
+    Temp tmp{"marker"};
+    const auto file = tmp.dir / "state.mdbx";
+    const auto marker = tmp.dir / "SYNC_FAILED";
+    HostDb::Options o{};
+    o.extent_dir = tmp.dir / "extent";
+    {
+        auto db = HostDb::open(file, o);
+        REQUIRE(db.has_value());
+        CHECK(!std::filesystem::exists(marker));
+        (*db)->set_test_fail_syncs(1);
+        evmc::bytes32 parent{};
+        for (uint64_t n = 1; n <= 64; ++n) {
+            auto r = commit_block_at(**db, n, parent, path_of(n, 5));
+            REQUIRE(r.has_value());
+            parent = *r;
+        }
+        CHECK(std::filesystem::exists(marker));  // written by the 64th batch's failed sync
+    }
+    CHECK(std::filesystem::file_size(marker) > 0);
+    {
+        auto db = HostDb::open(file, o);
+        REQUIRE(!db.has_value());
+        CHECK(db.error() == Error::kDbCorrupt);
+    }
+    // Read-only and no-commit opens ignore it.
+    {
+        HostDb::Options ro = o;
+        ro.read_only = true;
+        CHECK(HostDb::open(file, ro).has_value());
+    }
+    {
+        HostDb::Options nc = o;
+        nc.never_commit = true;
+        CHECK(HostDb::open(file, nc).has_value());
+    }
+    std::filesystem::remove(marker);
+    auto db = HostDb::open(file, o);
+    REQUIRE(db.has_value());
+    auto t = (*db)->begin_read();
+    REQUIRE(t.has_value());
+    CHECK((*db)->verify_head_root(*t).has_value());
+    t->abort();
 }
 
 TEST_CASE("a Txn's sync report is per commit() call", "[node][steady][extent]") {
