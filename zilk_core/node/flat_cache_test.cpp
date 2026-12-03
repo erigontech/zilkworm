@@ -890,7 +890,7 @@ TEST_CASE("FlatCache --pool-fill-keep: the ring holds 8 moves; past it, and in t
     };
     AccountRow out;
     SECTION("8 moves after the reader keep, 9 refuse") {
-        for (uint64_t moves : {8, 9}) {
+        for (const uint64_t moves : std::initializer_list<uint64_t>{8, 9}) {
             FlatCache c{kAmple};
             c.set_keep_pool_fills(true);
             c.bind(1, h32(1));
@@ -904,7 +904,7 @@ TEST_CASE("FlatCache --pool-fill-keep: the ring holds 8 moves; past it, and in t
     }
     SECTION("the move into the reader's epoch, and the two before it, are checked") {
         // block 2 writes addr(2) (apply inserts nothing: the key is not held); the reader's epoch is `back` moves after it
-        for (uint64_t back : {0, 1, 2, 3}) {
+        for (const uint64_t back : std::initializer_list<uint64_t>{0, 1, 2, 3}) {
             FlatCache c{kAmple};
             c.set_keep_pool_fills(true);
             c.bind(1, h32(1));
@@ -1405,7 +1405,7 @@ TEST_CASE("FlatCache keeps no row from before a commit that a reader brought in 
             head = block_hash;
         }
         applied.store(true);
-        if (keep) probe.fill_account(addr(9000 + round), std::nullopt);  // outside the universe, written by no block
+        if (keep) probe.fill_account(addr(9000 + static_cast<uint64_t>(round)), std::nullopt);  // outside the universe, written by no block
         for (auto& th : threads) th.join();
         const Audit a = audit(c, db, u);
         REQUIRE(a.wrong == 0);
