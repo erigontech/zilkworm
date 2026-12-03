@@ -8,6 +8,7 @@
 namespace zilkworm::host {
 
 //! The test::kNetworkConfig key a bundle of this chain runs under.
+// Holesky, Hoodi: no config, label Mainnet.
 constexpr const char* network_name_for_chain(uint64_t chain_id) noexcept {
     switch (chain_id) {
         case 10200: return "chiado";

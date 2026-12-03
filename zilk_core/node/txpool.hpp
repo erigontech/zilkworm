@@ -58,8 +58,7 @@ class TxPool {
         //! bounds nothing; beyond this the oldest blob transactions go first.
         size_t max_sidecar_bytes{512ull << 20};
         size_t max_blob_txs_per_sender{16};  //!< 0 = no limit
-        //! Blobs one transaction may carry: above any limit a chain z6m follows
-        //! has had (9 before Osaka, 6 per transaction since).
+        //! Blobs one transaction may carry, clamped to the chain's blob schedule.
         size_t max_blobs_per_tx{9};
         //! Largest transaction accepted, as Geth's pool does (128 KiB).
         size_t max_tx_bytes{128 * 1024};

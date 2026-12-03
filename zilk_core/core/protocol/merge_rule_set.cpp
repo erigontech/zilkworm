@@ -8,8 +8,6 @@
 #include <utility>
 #include <variant>
 
-#include <zilk_core/core/common/assert.hpp>
-
 #include "param.hpp"
 
 namespace silkworm::protocol {

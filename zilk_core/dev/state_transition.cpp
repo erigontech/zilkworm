@@ -372,9 +372,11 @@ StateTransition::Result StateTransition::run() {
     }
 #endif
     if (sib_) success = success && successful_validation_;
-    else if (!success) {
+#ifdef Z6M_ROLLUP
+    if (!sib_ && !success) {
         return Result{.gas_used = gas};
     }
+#endif
     return Result{
         .gas_used = gas,
         .success = success,

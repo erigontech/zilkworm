@@ -125,8 +125,8 @@ enum class [[nodiscard]] ValidationResult : int {
     kInvalidSpanValidators,  // Invalid validator list on sprint end block
 
     // Gnosis post-transaction system calls
-    kBlockRewardCallFailed,  // the reward call failed or its answer does not decode
-    kWithdrawalsCallFailed,  // the withdrawals call failed
+    kBlockRewardCallFailed,  // also an undecodable answer
+    kWithdrawalsCallFailed,
     kUnsupportedGnosisRevision,  // Gnosis rules are not defined from Amsterdam
 };
 

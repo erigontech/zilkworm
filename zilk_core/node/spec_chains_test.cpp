@@ -840,7 +840,7 @@ struct SeedAccount {
     Bytes code;
 };
 
-//! A genesis state with accounts and their trie.
+//! A genesis with accounts and their trie, for the chains whose rules a block needs contracts to run.
 struct GenesisSeed {
     uint64_t chain_id{0};
     silkworm::BlockHeader header;
@@ -2700,7 +2700,7 @@ evmc::bytes32 address_word(const evmc::address& a) {
     return w;
 }
 
-//! Code that returns one (receiver, amount) reward pair.
+//! Returns one reward pair.
 Bytes reward_contract(const evmc::address& receiver, uint64_t amount) {
     Bytes code{0x60, 0xC0, 0x60, 0x0C, 0x60, 0x00, 0x39, 0x60, 0xC0, 0x60, 0x00, 0xF3};
     for (const auto& w : {word(0x40), word(0x80), word(1), address_word(receiver), word(1), word(amount)}) {
@@ -2709,10 +2709,10 @@ Bytes reward_contract(const evmc::address& receiver, uint64_t amount) {
     return code;
 }
 
-//! slot 0 += the first withdrawal amount.
+//! slot 0 += first amount; 0x84: selector + 4 args.
 const Bytes kWithdrawalsCode{0x60, 0x00, 0x54, 0x60, 0x84, 0x35, 0x01, 0x60, 0x00, 0x55, 0x00};
 
-//! A Chiado transfer whose sender is its fixed signature's signer.
+//! A Chiado transfer; the sender is its signature's signer.
 silkworm::Transaction gnosis_tx(const evmc::address& to, uint64_t value) {
     silkworm::Transaction tx;
     tx.type = silkworm::TransactionType::kDynamicFee;
@@ -2748,7 +2748,6 @@ TEST_CASE("BlockPipeline: Chiado rules, one root and one witness whatever the sp
     std::memset(system_address.bytes, 0xff, 20);
     system_address.bytes[19] = 0xfe;
 
-    // Two blocks of six transfers.
     std::vector<std::vector<silkworm::Transaction>> txs(2);
     GenesisSeed seed;
     seed.chain_id = chiado.chain_id;
@@ -2788,15 +2787,19 @@ TEST_CASE("BlockPipeline: Chiado rules, one root and one witness whatever the sp
     intx::uint256 fee_total = 0;
     for (size_t b = 0; b < 2; ++b) {
         const auto outs = rigs.run_valid(withdrawals[b], txs[b]);
+        CHECK(outs[0].reuse_used);
         CHECK(outs[0].reuse_ready == txs[b].size());
+        CHECK(outs[0].reuse_valid + outs[0].reuse_conflict == txs[b].size());
+        CHECK(outs[0].reuse_applied == outs[0].reuse_valid);
         CHECK(outs[0].reuse_applied > 0);
+        CHECK(outs[1].reuse_ready == txs[b].size());
+        CHECK(outs[1].reuse_mismatch == 0);
         slot0 += withdrawals[b][0].amount;
         const uint64_t number = rigs.number;
         const auto header = rigs.rigs[0]->header(number);
         INFO("block " << number);
         fee_total += header.base_fee_per_gas.value_or(0) * header.gas_used;
 
-        // State: reward, fee collector, withdrawal slot.
         for (auto& r : rigs.rigs) {
             auto rt = r->db->begin_read();
             REQUIRE(rt.has_value());
@@ -2814,21 +2817,25 @@ TEST_CASE("BlockPipeline: Chiado rules, one root and one witness whatever the sp
         }
 
         if (b == 0) {
-            // Either contract's code altered in the witness: the stateless run cannot reach the node's root.
+            // Tampered contract code must fail statelessly.
+            const Bytes good = rigs.rigs[0]->witness(number);
+            {
+                auto control = std::vector<uint8_t>(good.begin(), good.end());
+                silkworm::cmd::state_transition::StateTransition ok{std::span<uint8_t>{control}};
+                ok.run();
+                CHECK_FALSE(ok.failed());
+            }
             for (const Bytes* code : {&reward_code, &kWithdrawalsCode}) {
-                const Bytes good = rigs.rigs[0]->witness(number);
                 auto bad_blob = std::vector<uint8_t>(good.begin(), good.end());
                 const auto at = std::search(bad_blob.begin(), bad_blob.end(), code->begin(), code->end());
                 REQUIRE(at != bad_blob.end());
                 *(at + static_cast<std::ptrdiff_t>(code->size()) - 1) ^= 1;
                 silkworm::cmd::state_transition::StateTransition st{std::span<uint8_t>{bad_blob}};
-                const auto res = st.run();
-                INFO("failed " << st.failed());
-                CHECK((st.failed() || res.post_state_root != header.state_root));
+                st.run();
+                CHECK(st.failed());
             }
         }
 
-        // Witness: re-runs to the node's root.
         for (auto& r : rigs.rigs) {
             Bytes env = r->witness(number);
             REQUIRE_FALSE(env.empty());

@@ -246,6 +246,7 @@ if(BUILD_TESTING)
       zilk_core/dev/cli/code_store_verified_test.cpp
       zilk_core/dev/cli/direct_state_handle_test.cpp
       zilk_core/dev/cli/omitted_code_from_create_test.cpp
+      zilk_core/dev/cli/gnosis_omitted_system_code_test.cpp
       zilk_core/dev/cli/state_transition_chain_test.cpp
       zilk_core/dev/cli/witness_binding_test.cpp
       zilk_core/dev/cli/witness_layout_test.cpp

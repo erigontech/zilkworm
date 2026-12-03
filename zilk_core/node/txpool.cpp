@@ -39,7 +39,7 @@ TxPool::TxPool(const HostDb& db, Config cfg) : db_{db}, cfg_{cfg} {
         if (const auto* known = silkworm::kKnownChainConfigs.find(cfg_.chain_id)) cfg_.chain = *known;
     }
     if (cfg_.chain != nullptr) {
-        // Later forks are bounded by the Osaka per-tx limit.
+        // BPO forks keep Osaka's per-tx limit.
         const auto& s = cfg_.chain->blob_schedule;
         cfg_.max_blobs_per_tx = std::min<size_t>(cfg_.max_blobs_per_tx, std::max({s.cancun.max, s.prague.max, s.osaka.max}));
     }

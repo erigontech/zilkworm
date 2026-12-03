@@ -53,7 +53,7 @@ class StateTransition {
     // Transition summary committed to the guest public values.
     struct Result {
         uint64_t gas_used{0};
-        bool success{false};              // all checks passed; zero fields on failure (rollup)
+        bool success{false};              // rollup zeroes the rest on failure
         evmc::bytes32 pre_state_root{};   // parent root the proof starts from (MPT validation anchor)
         evmc::bytes32 post_state_root{};  // state root of the last proven block
         evmc::bytes32 block_hash{};       // hash of the last proven block

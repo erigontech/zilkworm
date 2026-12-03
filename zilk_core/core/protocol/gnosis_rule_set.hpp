@@ -21,7 +21,7 @@ class GnosisRuleSet final : public MergeRuleSet {
 ValidationResult gnosis_post_tx_calls(const evmone::state::StateView& state_view, const ChainConfig& config,
                                       const Block& block, const evmone::state::BlockInfo& info,
                                       const evmone::state::BlockHashes& block_hashes, evmc_revision rev,
-                                      evmc::VM& vm, evmone::state::StateDiff& diff) noexcept;
+                                      evmc::VM& vm, evmone::state::StateDiff& diff);
 
 Bytes encode_reward_call(const evmc::address& benefactor);
 
@@ -33,6 +33,6 @@ struct RewardPair {
 };
 
 //! Decodes (address[],uint256[]); false on malformed
-bool decode_reward_answer(ByteView out, std::vector<RewardPair>& rewards) noexcept;
+bool decode_reward_answer(ByteView out, std::vector<RewardPair>& rewards);
 
 }  // namespace silkworm::protocol

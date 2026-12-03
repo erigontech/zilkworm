@@ -173,7 +173,7 @@ TEST_CASE("Chiado blob parameters and price", "[chiado]") {
         CHECK(p.min_blob_gas_price == 1'000'000'000);
     }
     CHECK(calc_blob_gas_price(0, c.blob_params(1773653580)) == 1'000'000'000);
-    // 1 gwei * e at one update fraction of excess
+    // excess equals fraction: price is e gwei
     const auto e_gwei{calc_blob_gas_price(1112826, c.blob_params(1773653580))};
     CHECK(e_gwei > 2'718'000'000);
     CHECK(e_gwei < 2'719'000'000);
@@ -191,7 +191,7 @@ TEST_CASE("Chiado Gnosis data", "[chiado]") {
     CHECK(kMainnetConfig.deposit_contract == protocol::kDepositContractAddress);
 }
 
-// Erigon eip4844.go:66-76; the branch needs parent base fee above 16 gwei here
+// Erigon eip4844.go:66-76: base fee above 16 gwei
 TEST_CASE("Chiado excess blob gas follows the EIP-7918 branch from Osaka", "[chiado]") {
     const ChainConfig& c{kChiadoConfig};
     constexpr uint64_t kOsaka{1773653580};
@@ -206,7 +206,7 @@ TEST_CASE("Chiado excess blob gas follows the EIP-7918 branch from Osaka", "[chi
     header.timestamp = kOsaka;
     parent.base_fee_per_gas = 17'000'000'000;
     CHECK(protocol::calc_excess_blob_gas(header, parent, c) == 65536);
-    parent.base_fee_per_gas = 16'000'000'000;  // equal, not greater: the plain formula, used - target = 0
+    parent.base_fee_per_gas = 16'000'000'000;  // equal, not greater: plain formula
     CHECK(protocol::calc_excess_blob_gas(header, parent, c) == 0);
 
     header.timestamp = kPrague;
@@ -214,7 +214,7 @@ TEST_CASE("Chiado excess blob gas follows the EIP-7918 branch from Osaka", "[chi
     CHECK(protocol::calc_excess_blob_gas(header, parent, c) == 0);
 }
 
-// price = 1e9 * e^(excess / 1112826); for excess 65536, e^0.0588925 = 1.060661, so about 1.060661 gwei.
+// 1e9 * e^(65536/1112826), about 1.060661 gwei
 TEST_CASE("Chiado header blob gas price", "[chiado]") {
     BlockHeader header;
     header.timestamp = 1773653580;

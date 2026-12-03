@@ -40,7 +40,7 @@ bool word_as_size(const uint8_t* w, size_t& out) noexcept {
 bool locate_array(ByteView out, size_t head, size_t& first, size_t& count) noexcept {
     size_t offset;
     if (head + 32 > out.size() || !word_as_size(out.data() + head, offset)) return false;
-    if (offset > out.size() - 32) return false;  // offset + 32 within the answer
+    if (offset > out.size() - 32) return false;
     size_t length;
     if (!word_as_size(out.data() + offset, length)) return false;
     first = offset + 32;
@@ -77,7 +77,7 @@ Bytes encode_withdrawals_call(const std::vector<Withdrawal>& withdrawals) {
     return data;
 }
 
-bool decode_reward_answer(ByteView out, std::vector<RewardPair>& rewards) noexcept {
+bool decode_reward_answer(ByteView out, std::vector<RewardPair>& rewards) {
     rewards.clear();
     if (out.empty()) return true;
     if (out.size() % 32 != 0 || out.size() < 64) return false;
@@ -99,7 +99,7 @@ bool decode_reward_answer(ByteView out, std::vector<RewardPair>& rewards) noexce
 ValidationResult gnosis_post_tx_calls(const evmone::state::StateView& state_view, const ChainConfig& config,
                                       const Block& block, const evmone::state::BlockInfo& info,
                                       const evmone::state::BlockHashes& block_hashes, evmc_revision rev,
-                                      evmc::VM& vm, evmone::state::StateDiff& diff) noexcept {
+                                      evmc::VM& vm, evmone::state::StateDiff& diff) {
     const auto& rules{*config.gnosis};
     evmone::state::BlockInfo system_info{info};
     system_info.coinbase = evmone::state::SYSTEM_ADDRESS;

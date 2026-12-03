@@ -4810,7 +4810,7 @@ struct FeeTx {
     uint64_t gas_limit{21000};
     std::optional<Acct> to_acct;
     uint64_t number{1000};
-    bool legacy{false};  // a pre-London block: no base fee
+    bool legacy{false};
 };
 
 FeeOutcome run_fee_tx(const silkworm::ChainConfig& cfg, uint64_t timestamp, const FeeTx& f) {
@@ -4919,6 +4919,27 @@ TEST_CASE("Gnosis fees: mainnet config burns the base fee and leaves the collect
     CHECK(kept.collector_present);
 }
 
+TEST_CASE("Gnosis fees: a zero-fee transaction is rejected under a non-zero base fee",
+          "[execution][gnosis][fee_collector]") {
+    const auto validate = [](uint64_t max_fee, uint64_t tip,
+                             silkworm::TransactionType type = silkworm::TransactionType::kDynamicFee) {
+        Transaction t{};
+        t.type = type;
+        t.chain_id = uint256{silkworm::kChiadoConfig.chain_id};
+        t.max_fee_per_gas = uint256{max_fee};
+        t.max_priority_fee_per_gas = uint256{tip};
+        t.gas_limit = 21000;
+        t.to = addr_of(3);
+        t.r = 1;
+        t.s = 1;
+        return silkworm::protocol::pre_validate_transaction(t, EVMC_CANCUN, silkworm::kChiadoConfig.chain_id,
+                                                            uint256{kFeeBaseFee}, std::nullopt);
+    };
+    CHECK(validate(kFeeBaseFee, 0) == ValidationResult::kOk);
+    CHECK(validate(0, 0) == ValidationResult::kMaxFeeLessThanBase);
+    CHECK(validate(0, 0, silkworm::TransactionType::kLegacy) == ValidationResult::kMaxFeeLessThanBase);
+}
+
 TEST_CASE("Gnosis fees: a zero base fee still touches the collector, so an empty one is removed (Erigon AddBalance(0))",
           "[execution][gnosis][fee_collector]") {
     const auto touched = run_fee_tx(silkworm::kChiadoConfig, kChiadoCancun, false, 0, eoa(0));
@@ -4932,7 +4953,7 @@ TEST_CASE("Gnosis fees: a Prague tx at the EIP-7623 floor credits the floor gas 
           "[execution][gnosis][fee_collector]") {
     const auto r = run_fee_tx(silkworm::kChiadoConfig, kChiadoPrague,
                               FeeTx{.data = Bytes(1000, uint8_t{0}), .gas_limit = 100'000});
-    REQUIRE(r.gas_used == 31000);  // 21000 + 10 * 1000 tokens; the standard cost is 25000
+    REQUIRE(r.gas_used == 31000);  // standard cost is 25000
     CHECK(r.collector == uint256{r.gas_used} * kFeeBaseFee);
     CHECK(r.coinbase == uint256{r.gas_used} * kFeeTip);
 }
@@ -4944,7 +4965,7 @@ TEST_CASE("Gnosis fees: an SSTORE-clear refund lowers the gas the collector is c
     const auto r = run_fee_tx(silkworm::kChiadoConfig, kChiadoCancun,
                               FeeTx{.gas_limit = 100'000, .to_acct = clearer});
     CHECK(r.gas_used > 21000);
-    CHECK(r.gas_used < 26006);  // 21000 + 5006 executed, less the 4800 refund
+    CHECK(r.gas_used < 26006);  // 21000 + 5006 - 4800 refund
     CHECK(r.collector == uint256{r.gas_used} * kFeeBaseFee);
 }
 
@@ -4977,7 +4998,7 @@ TEST_CASE("Gnosis fees: a pre-London block credits nothing", "[execution][gnosis
     auto cfg = silkworm::kChiadoConfig;
     cfg.london_block = 5000;
     const auto r = run_fee_tx(cfg, 0, FeeTx{.collector_start = eoa(0), .legacy = true});
-    CHECK(r.collector_present);  // a touch would have swept the empty collector
+    CHECK(r.collector_present);  // a touch would sweep it
     CHECK(r.coinbase == uint256{21000} * kFeeTip);
 }
 
@@ -5027,7 +5048,7 @@ bytes32 address_word(const address& a) {
     return w;
 }
 
-//! Stores calldata words to slots 0.., and CALLDATASIZE, selector, COINBASE, CALLER, GAS, CALLVALUE, ORIGIN to 100..106
+//! Words to slots 0..; context to 100..106
 Asm record_call(unsigned words) {
     Asm a;
     a.op(GAS).push(104).op(SSTORE);
@@ -5141,7 +5162,7 @@ TEST_CASE("Gnosis calls: the withdrawals call has the exact calldata", "[executi
     selector.bytes[0] = 0x79, selector.bytes[1] = 0xd0, selector.bytes[2] = 0xc0, selector.bytes[3] = 0xbc;
     CHECK(slot_in(r, kWithdrawalContract, 101) == selector);
     CHECK(slot_in(r, kWithdrawalContract, 100) == word(4 + 9 * 32));
-    // 4, offset 0x60, offset 0xc0, then [7, 9] and [kW1, kW2] each behind its count of 2
+    // 4, offsets, then counted arrays
     const bytes32 expected[9] = {word(4), word(0x60), word(0xc0), word(2), word(7), word(9),
                                  word(2), address_word(kW1), address_word(kW2)};
     for (uint64_t k = 0; k < 9; ++k) CHECK(slot_in(r, kWithdrawalContract, k) == expected[k]);
@@ -5199,7 +5220,27 @@ TEST_CASE("Gnosis calls: a withdrawal is not credited natively on Chiado but is 
     const auto mainnet = run_gnosis_block(g);
     REQUIRE(mainnet.err == ValidationResult::kOk);
     CHECK(balance_in(mainnet, kW1) == uint256{5} * 1'000'000'000);
-    CHECK(slot_in(mainnet, kWithdrawalContract, 0) == word(0));
+}
+
+TEST_CASE("Gnosis calls: mainnet runs neither system call, Chiado runs both",
+          "[execution][gnosis][gnosis_syscalls]") {
+    GnosisBlock g;
+    g.parent[kRewardContract] = contract(returning(record_call(6), reward_answer({}, {})));
+    g.parent[kWithdrawalContract] = contract(record_call(0).op(STOP).build());
+    g.withdrawals = std::vector<silkworm::Withdrawal>{};
+    const auto chiado = run_gnosis_block(g);
+    REQUIRE(chiado.err == ValidationResult::kOk);
+    CHECK(slot_in(chiado, kRewardContract, 100) == word(4 + 6 * 32));
+    CHECK(slot_in(chiado, kWithdrawalContract, 100) == word(4 + 5 * 32));
+
+    g.config = &silkworm::kMainnetConfig;
+    g.timestamp = kCancun;
+    const auto mainnet = run_gnosis_block(g);
+    REQUIRE(mainnet.err == ValidationResult::kOk);
+    CHECK(exists_in(mainnet, kRewardContract));
+    CHECK(exists_in(mainnet, kWithdrawalContract));
+    CHECK(slot_in(mainnet, kRewardContract, 100) == bytes32{});
+    CHECK(slot_in(mainnet, kWithdrawalContract, 100) == bytes32{});
 }
 
 TEST_CASE("Gnosis calls: the system calls' gas is not block gas", "[execution][gnosis][gnosis_syscalls]") {
@@ -5207,7 +5248,7 @@ TEST_CASE("Gnosis calls: the system calls' gas is not block gas", "[execution][g
     g.parent[kRewardContract] = contract(returning(record_call(6), reward_answer({}, {})));
     g.parent[kWithdrawalContract] = contract(record_call(3).op(STOP).build());
     g.withdrawals = std::vector<silkworm::Withdrawal>{};
-    // the header says 0 gas used: execute_block compares it with the transactions' gas alone
+    // header gas 0: only tx gas compared
     CHECK(run_gnosis_block(g).err == ValidationResult::kOk);
 }
 
@@ -5262,13 +5303,13 @@ TEST_CASE("Gnosis calls: the reward answer is decoded as Erigon's ABI unpack doe
     // extra receivers are ignored
     REQUIRE(decode_reward_answer(reward_answer({kR1, kR2}, {11}), out));
     CHECK(out.size() == 1);
-    // a length that is not a multiple of 32 fails, as do cut answers
+    // misaligned or cut answers fail
     Bytes odd = good;
     odd.push_back(0);
     CHECK_FALSE(decode_reward_answer(odd, out));
     CHECK_FALSE(decode_reward_answer(ByteView{good.data(), 32}, out));
     CHECK_FALSE(decode_reward_answer(ByteView{good.data(), good.size() - 32}, out));
-    // an offset out of the answer, and a count that does not fit
+    // offset out of range; oversized count
     Bytes bad_offset = good;
     bad_offset[31] = 0xe0;
     bad_offset[30] = 0xff;
@@ -5276,7 +5317,7 @@ TEST_CASE("Gnosis calls: the reward answer is decoded as Erigon's ABI unpack doe
     Bytes huge_count = good;
     huge_count[0x40 + 24] = 0x01;
     CHECK_FALSE(decode_reward_answer(huge_count, out));
-    // the bits above a receiver's 20 bytes are not checked, and a 256-bit amount is whole
+    // receiver high bits ignored; full 256-bit amount
     Bytes dirty = good;
     dirty[0x60] = 0xff;
     std::fill(dirty.begin() + 0x60 + 32 * 2 + 32 + 32, dirty.begin() + 0x60 + 32 * 2 + 32 + 64, uint8_t{0xff});
@@ -5328,15 +5369,15 @@ TEST_CASE("Gnosis calls: the reward answer decoder accepts overlapping heads and
     using silkworm::protocol::decode_reward_answer;
     using silkworm::protocol::RewardPair;
     std::vector<RewardPair> out;
-    // both offsets 0: each array's length word is word 0, which is 0
+    // both offsets 0: length word is 0
     const Bytes zeros(64, uint8_t{0});
     REQUIRE(decode_reward_answer(zeros, out));
     CHECK(out.empty());
-    // a receivers offset of 0 gives no receivers, so any amount is too many
+    // zero receivers offset: any amount is too many
     Bytes head_zero = reward_answer({kR1}, {7});
     head_zero[31] = 0;
     CHECK_FALSE(decode_reward_answer(head_zero, out));
-    // the empty amounts array's length word is the last word of the answer
+    // empty amounts: length is the last word
     Bytes tail;
     for (const bytes32& w : {word(0x40), word(0x60), word(0), word(0)}) tail.append(w.bytes, 32);
     REQUIRE(decode_reward_answer(tail, out));

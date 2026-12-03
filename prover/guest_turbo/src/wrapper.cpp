@@ -1,6 +1,10 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 
+#ifdef Z6M_ROLLUP
+#error "rollup guest has no public output layout yet"
+#endif
+
 #include <zilk_core/dev/state_transition.hpp>
 #include <zilk_core/core/common/bytes.hpp>
 #include "rust/cxx.h"

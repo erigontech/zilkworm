@@ -304,10 +304,15 @@ TEST_CASE("a rejected block ends its bundle", "[state_transition][public_output]
 
 namespace {
 
-bool all_zero(const StateTransition::Result& r) {
+// Rollup zeroes the result; others keep it.
+bool failure_output(const StateTransition::Result& r) {
+#ifdef Z6M_ROLLUP
     return !r.success && r.pre_state_root == evmc::bytes32{} && r.post_state_root == evmc::bytes32{} &&
            r.block_hash == evmc::bytes32{} && r.parent_hash == evmc::bytes32{} && r.chain_id == 0 &&
            r.parent_number == 0 && r.block_number == 0;
+#else
+    return !r.success;
+#endif
 }
 
 }  // namespace
@@ -338,7 +343,7 @@ TEST_CASE("a successful run fills the parent and block fields of the result",
 }
 #endif
 
-TEST_CASE("a run that fails commits an all-zero result",
+TEST_CASE("a failed run reports no success, and all zero in rollup",
           "[state_transition][public_output][result_fields][soundness]") {
     const Chain c = make_chain_ab();
     SECTION("block number two above its parent") {
@@ -347,7 +352,7 @@ TEST_CASE("a run that fails commits an all-zero result",
         const Bytes gap_rlp = encode(gap);
         const Outcome o = run(envelope({bundle(c.genesis_rlp, {ByteView{gap_rlp}}, c.pre_a)}));
         CHECK(o.failed);
-        CHECK(all_zero(o.r));
+        CHECK(failure_output(o.r));
         CHECK(o.r.gas_used == StateTransition::kRunFailure);
     }
     SECTION("corrupted state root") {
@@ -356,19 +361,32 @@ TEST_CASE("a run that fails commits an all-zero result",
         const Bytes bad_rlp = encode(bad);
         const Outcome o = run(envelope({bundle(c.genesis_rlp, {ByteView{bad_rlp}}, c.pre_a)}));
         CHECK(o.failed);
-        CHECK(all_zero(o.r));
+        CHECK(failure_output(o.r));
 #ifdef Z6M_ROLLUP
         CHECK(o.log.find("validation error at block 0") != std::string::npos);  // chain lacks chiado fork fields
 #else
         CHECK(o.log.find("State Root Mismatch") != std::string::npos);
+        CHECK(o.r.chain_id == 1);
 #endif
     }
+#ifndef Z6M_ROLLUP
+    SECTION("a block after a good one is corrupted") {
+        silkworm::Block bad = c.b;
+        bad.header.state_root.bytes[0] ^= 1;
+        const Bytes bad_rlp = encode(bad);
+        const Outcome o = run(envelope({bundle(c.genesis_rlp, {ByteView{c.a_rlp}, ByteView{bad_rlp}}, c.pre_a)}));
+        CHECK(o.failed);
+        CHECK(o.r.block_hash == c.a.header.hash());
+        CHECK(o.r.post_state_root == c.a.header.state_root);
+        CHECK(o.r.chain_id == 1);
+    }
+#endif
     SECTION("bundle genesis is not the block's parent") {
         silkworm::Block other = c.genesis;
         other.header.extra_data = Bytes{0x01};
         const Outcome o = run(envelope({bundle(encode(other), {ByteView{c.a_rlp}}, c.pre_a)}));
         CHECK(o.failed);
-        CHECK(all_zero(o.r));
+        CHECK(failure_output(o.r));
 #ifdef Z6M_ROLLUP
         CHECK(o.log.find("parent header does not match") != std::string::npos);
 #endif
@@ -377,7 +395,7 @@ TEST_CASE("a run that fails commits an all-zero result",
         const std::array<uint8_t, 1> flags{kBlockFlagExpectInvalid};
         const Outcome o = run(envelope({bundle(c.genesis_rlp, {ByteView{c.a_rlp}}, c.pre_a, flags)}));
         CHECK(o.failed);
-        CHECK(all_zero(o.r));
+        CHECK(failure_output(o.r));
 #ifdef Z6M_ROLLUP
         CHECK(o.log.find("flags must be zero") != std::string::npos);
 #endif
@@ -386,7 +404,7 @@ TEST_CASE("a run that fails commits an all-zero result",
         const Outcome o = run(envelope({bundle(c.genesis_rlp, {ByteView{c.a_rlp}, ByteView{c.b_rlp}}, c.pre_a)}));
 #ifdef Z6M_ROLLUP
         CHECK(o.failed);
-        CHECK(all_zero(o.r));
+        CHECK(failure_output(o.r));
         CHECK(o.log.find("exactly one block") != std::string::npos);
 #else
         CHECK(o.r.success);
@@ -414,20 +432,20 @@ TEST_CASE("the rollup build rejects what it does not prove",
     SECTION("zero bundles fail instead of skipping") {
         const Outcome o = run(envelope({}));
         CHECK(o.failed);
-        CHECK(all_zero(o.r));
+        CHECK(failure_output(o.r));
         CHECK(o.r.gas_used == StateTransition::kRunFailure);
         CHECK(o.log.find("exactly one bundle") != std::string::npos);
     }
     SECTION("two bundles") {
         const Outcome o = run(envelope({a_only(), a_only()}));
         CHECK(o.failed);
-        CHECK(all_zero(o.r));
+        CHECK(failure_output(o.r));
         CHECK(o.log.find("exactly one bundle") != std::string::npos);
     }
     SECTION("an EJSN input") {
         const Outcome o = run(raw_envelope(kInputMagicEJSN, "{}"));
         CHECK(o.failed);
-        CHECK(all_zero(o.r));
+        CHECK(failure_output(o.r));
         CHECK(o.r.gas_used == StateTransition::kRunFailure);
         CHECK(o.log.find("unsupported input magic") != std::string::npos);
     }
@@ -437,7 +455,7 @@ TEST_CASE("the rollup build rejects what it does not prove",
         env[1] = kInputMagicSIB & 0xff;
         const Outcome o = run(env);
         CHECK(o.failed);
-        CHECK(all_zero(o.r));
+        CHECK(failure_output(o.r));
         CHECK(o.r.sib == false);
         CHECK(o.log.find("unsupported input magic") != std::string::npos);
     }
@@ -450,12 +468,12 @@ TEST_CASE("the rollup build rejects what it does not prove",
         }
         const Outcome o = run(env);
         CHECK(o.failed);
-        CHECK(all_zero(o.r));
+        CHECK(failure_output(o.r));
     }
     SECTION("an empty input") {
         const Outcome o = run(std::vector<uint8_t>{});
         CHECK(o.failed);
-        CHECK(all_zero(o.r));
+        CHECK(failure_output(o.r));
     }
     SECTION("a block whose number is not its parent's plus one") {
         silkworm::Block gap = c.a;
@@ -463,7 +481,7 @@ TEST_CASE("the rollup build rejects what it does not prove",
         const Bytes gap_rlp = encode(gap);
         const Outcome o = run(envelope({bundle(c.genesis_rlp, {ByteView{gap_rlp}}, c.pre_a)}));
         CHECK(o.failed);
-        CHECK(all_zero(o.r));
+        CHECK(failure_output(o.r));
         CHECK(o.log.find("parent header does not match") != std::string::npos);
     }
 }
