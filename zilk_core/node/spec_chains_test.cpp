@@ -1204,10 +1204,12 @@ TEST_CASE("BlockPipeline: transactions that depend on each other conflict, are r
 
 TEST_CASE("--ser-trace: a traced block is the untraced one, and its re-executed rows name their writers",
           "[node][spec][pipeline][ser-trace]") {
-    const bool race = GENERATE(false, true);
-    CAPTURE(race);
+    const int mode = GENERATE(0, 1, 2);  // 1: race + respec + late sweep; 2: also --spec-race-serial
+    const bool race = mode > 0;
+    CAPTURE(mode);
     Rigs rigs;
-    const RigOptions o{.workers = 3, .reuse = 2, .race = race, .respec = race, .respec_late_sweep = race};
+    const RigOptions o{.workers = 3, .reuse = 2, .race = race, .respec = race, .respec_late_sweep = race,
+                       .race_serial = mode == 2};
     rigs.add("sertrace_on", o);
     rigs.add("sertrace_off", o);
     std::vector<evmc::address> senders;
@@ -1229,10 +1231,10 @@ TEST_CASE("--ser-trace: a traced block is the untraced one, and its re-executed 
         ++rigs.number;
     }
     const auto path = std::filesystem::temp_directory_path() /
-                      ("z6m_ser_trace_" + std::to_string(::getpid()) + (race ? "_r" : "") + ".jsonl");
+                      ("z6m_ser_trace_" + std::to_string(::getpid()) + "_" + std::to_string(mode) + ".jsonl");
     std::FILE* const f = std::fopen(path.c_str(), "w");
     REQUIRE(f != nullptr);
-    std::mt19937_64 rng{race ? 11u : 7u};
+    std::mt19937_64 rng{7u + 4u * static_cast<unsigned>(mode)};
     std::set<uint8_t> set_slots;
     size_t conflicts = 0;
     for (int blk = 0; blk < 8; ++blk) {
@@ -1271,6 +1273,8 @@ TEST_CASE("--ser-trace: a traced block is the untraced one, and its re-executed 
     std::string line;
     size_t headers = 0, rows = 0, re = 0, named = 0, expect = 0, next_i = 0;
     std::string unnamed;
+    std::vector<std::string> paths;  // the block's rows so far
+    size_t raced = 0;
     while (std::getline(in, line)) {
         const auto j = nlohmann::json::parse(line);
         if (j.contains("blk")) {
@@ -1278,12 +1282,20 @@ TEST_CASE("--ser-trace: a traced block is the untraced one, and its re-executed 
             ++headers;
             expect = j["ntx"].get<size_t>();
             next_i = 0;
+            paths.clear();
             continue;
         }
         ++rows;
         CHECK(j["i"].get<size_t>() == next_i);
         ++next_i;
-        if (j["p"] != "re") continue;
+        const std::string p = j["p"].get<std::string>();
+        paths.push_back(p);
+        if (j.contains("rc")) {
+            CHECK((j["rc"] == 1) == (p == "rs"));
+            CHECK(mode == 2);
+        }
+        if (p == "rs") ++raced;
+        if (p != "re") continue;
         ++re;
         REQUIRE(j.contains("cl"));
         const long wl = j["wl"].get<long>();
@@ -1295,6 +1307,8 @@ TEST_CASE("--ser-trace: a traced block is the untraced one, and its re-executed 
         if (wl >= 0) {
             ++named;
             CHECK(j["tt"].get<long long>() >= j["wa"].get<long long>());
+            const std::string& wp = paths[static_cast<size_t>(wl)];
+            CHECK((cl == "R") == (wp == "re" || wp == "no" || wp == "rs"));  // a raced writer is a re-executed one
         } else {
             CHECK(j["nw"].get<unsigned>() == j["nk"].get<unsigned>());  // no key with an in-block writer
             CHECK(cl == "N");
@@ -1303,7 +1317,8 @@ TEST_CASE("--ser-trace: a traced block is the untraced one, and its re-executed 
     }
     CHECK(next_i == expect);
     std::filesystem::remove(path);
-    INFO(headers << " blocks, " << rows << " rows, " << re << " re-executed, " << named << " with a writer\n" << unnamed);
+    INFO(headers << " blocks, " << rows << " rows, " << re << " re-executed, " << named << " with a writer, " << raced
+                 << " raced\n" << unnamed);
     CHECK(headers > 0);
     CHECK(re > 0);
     CHECK(named * 2 > re);  // most conflicts are slots another call of this block set; the rest a prior block's (stale worker state)
