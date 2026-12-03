@@ -2047,7 +2047,7 @@ TEST_CASE("arm draws: the cap's and the late sweep's are independent, even, and 
     CHECK(late_sweep_for(c, 6));
     // the scan's draw, by a request counter: even
     size_t scanned = 0;
-    for (uint64_t k = 0; k < kBlocks; ++k) scanned += payload_scan_arm(k) ? 1 : 0;
+    for (uint64_t k = 0; k < kBlocks; ++k) scanned += payload_scan_arm(k) ? 1u : 0u;
     CHECK(scanned > kBlocks / 2 * 95 / 100);
     CHECK(scanned < kBlocks / 2 * 105 / 100);
 }
@@ -2128,7 +2128,7 @@ TEST_CASE("BlockPipeline: --respec-late-sweep random: each block's arm is drawn,
         CHECK_FALSE(outs[2].late_sweep_arm.has_value());
         REQUIRE(outs[3].late_sweep_arm.has_value());
         CHECK(*outs[3].late_sweep_arm == late_sweep_arm(rigs.number + 1));
-        ++arms_seen[*outs[3].late_sweep_arm ? 1 : 0];
+        ++arms_seen[*outs[3].late_sweep_arm ? 1u : 0u];
         ++rigs.number;
     }
     CHECK(arms_seen[0] > 0);
