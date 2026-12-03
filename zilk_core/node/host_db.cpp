@@ -495,6 +495,13 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
                         "\",\"note\":\"a steady sync failed earlier: verify the store (state-root check), then delete the marker\"}");
             return std::unexpected(Error::kDbCorrupt);
         }
+        // A marker we cannot stat may be one we cannot see: refuse rather than open over an unknown sync loss.
+        if (mec && mec != std::errc::no_such_file_or_directory) {
+            sys_println("{\"db\":\"sync_marker_stat_failed\",\"marker\":\"" + marker.string() +
+                        "\",\"errno\":" + std::to_string(mec.value()) +
+                        ",\"note\":\"cannot stat the marker: refusing the writable open\"}");
+            return std::unexpected(Error::kDbCorrupt);
+        }
     }
     auto db = std::unique_ptr<HostDb>(new HostDb());
     db->opts_ = opts;
