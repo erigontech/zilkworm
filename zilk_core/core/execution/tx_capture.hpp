@@ -29,6 +29,10 @@ inline std::FILE*& ser_trace_file() noexcept {
     static std::FILE* f = nullptr;
     return f;
 }
+//! --ser-trace on: steady-clock ns; off: 0.
+inline int64_t ser_trace_now() noexcept {
+    return ser_trace_file() == nullptr ? 0 : std::chrono::steady_clock::now().time_since_epoch().count();
+}
 
 //! --ser-trace: a read that reached the database during a speculative run (kind 0 account, 1 slot, 2 code: key = hash).
 struct ColdRead {
@@ -123,6 +127,13 @@ struct TxCapture {
     };
     Meas meas{};
     std::vector<ColdRead> cold;  //!< --ser-trace only
+    int64_t t0_ns{0}, t1_ns{0};  //!< --ser-trace: run start, publish (steady clock ns)
+    //! --ser-trace: the run began at t0 (non-zero) and is about to be published.
+    void stamp(int64_t t0) noexcept {
+        if (t0 == 0) return;
+        t0_ns = t0;
+        t1_ns = ser_trace_now();
+    }
 
     void clear() {
         accounts.clear();

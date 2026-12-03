@@ -336,7 +336,8 @@ void SpecPass::worker(unsigned t) {
                     if (th && th->spec_run_probe_for_test) th->spec_run_probe_for_test(i);
                     silkworm::Receipt r;
                     if (reuse_table) proc.set_capture(&reuse_table->slot(i));
-                    if (reuse_table && ::silkworm::ser_trace_file() != nullptr) be.set_cold_log(&reuse_table->slot(i).cold);
+                    const int64_t trace_t0 = ::silkworm::ser_trace_now();
+                    if (reuse_table && trace_t0 != 0) be.set_cold_log(&reuse_table->slot(i).cold);
                     proc.execute_transaction(block.transactions[i], r);
                     be.set_cold_log(nullptr);
                     if (meas_tx) {
@@ -361,7 +362,10 @@ void SpecPass::worker(unsigned t) {
                         m.db_n = static_cast<uint32_t>(std::min<uint64_t>(db_n, UINT32_MAX));
                         m.db_us = static_cast<uint32_t>(std::min<uint64_t>(db_ns / 1000, UINT32_MAX));
                     }
-                    if (reuse_table) reuse_table->publish(i);
+                    if (reuse_table) {
+                        reuse_table->slot(i).stamp(trace_t0);
+                        reuse_table->publish(i);
+                    }
                     {
                         const size_t d = spec_tx_done.fetch_add(1, std::memory_order_relaxed) + 1;
                         const size_t n50 = (spec_total + 1) / 2, n90 = (spec_total * 9 + 9) / 10;

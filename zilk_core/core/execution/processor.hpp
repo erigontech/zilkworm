@@ -34,6 +34,10 @@ using ::zilkworm::ActiveStateView;
 namespace silkworm {
 
 #ifdef HOST_EXEC
+class SerTrace;
+#endif
+
+#ifdef HOST_EXEC
 //! Process-wide: every ExecutionProcessor's VM uses one shared, thread-safe
 //! code-analysis cache instead of a fresh per-block one (off by default).
 void set_shared_code_cache(bool on) noexcept;
@@ -152,6 +156,10 @@ class ExecutionProcessor {
     //! not null, names the capture in a shadow mismatch (the first capture is the one that is not named).
     bool use_capture(TxCapture& cap, const Transaction& txn, Receipt& receipt, size_t tx_index, SerialLap& lap,
                      std::string* why, SerialStats::Id charge_as, const char* what);
+    //! --ser-trace: which accounts and slots `diff` changes, for the writer probe.
+    void trace_wrote(const evmone::state::StateDiff& diff) noexcept;
+    //! --ser-trace: every key of `cap` whose current value differs from what it saw, to trace_.
+    void trace_mismatches(const TxCapture& cap, const Transaction& txn) noexcept;
     //! Empty if a real execution and a capture (its diff already rebased)
     //! produced the same result, else what differs.
     static std::string compare_results(const TxCapture& real, const TxCapture& spec,
@@ -183,6 +191,7 @@ class ExecutionProcessor {
     AccessObserver* observer_{nullptr};
     AppliedObserver* applied_{nullptr};
     uint32_t access_index_{0};  //!< the EIP-7928 index of the work in progress, for observer_
+    SerTrace* trace_{nullptr};  //!< --ser-trace: the block's, during the tx loop
     DeferredJobs* deferred_{nullptr};
     std::atomic<ValidationResult>* deferred_receipts_{nullptr};
     //! Set when the last execute_block posted its receipts-root and bloom
