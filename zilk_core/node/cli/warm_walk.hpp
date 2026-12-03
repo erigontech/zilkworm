@@ -37,8 +37,8 @@ struct WarmOpts {
     uint64_t max_bytes{0};    //!< budget for this table, 0 = no cap
 };
 
-//! At each batch edge as (table, rows, bytes, seconds since the walk started);
-//! false stops this table.
+//! At each batch edge as (table, rows, bytes, seconds since the walk started),
+//! always with the read txn closed; false stops this table.
 using WarmProgress = std::function<bool(const char*, uint64_t, uint64_t, double)>;
 
 //! Walk `table` read-only, in key order, touching every row's pages.
@@ -60,7 +60,7 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
     };
 
     for (;;) {
-        bool done = false, pace_due = false;
+        bool done = false, pace_due = false, progress_due = false;
         {
             auto tr = db.begin_read();
             if (!tr) return std::unexpected(tr.error());
@@ -83,9 +83,17 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
                 k = {last_key.data(), last_key.size()};
                 v = {last_val.data(), last_val.size()};
                 rc = mdbx_cursor_get(c, &k, &v, MDBX_GET_BOTH_RANGE);
-                // At the counted pair itself: step past it. A pair a writer removed
-                // meanwhile leaves the cursor on the next one, which is uncounted.
-                if (rc == MDBX_SUCCESS && same(k, last_key) && same(v, last_val)) {
+                if (rc == MDBX_NOTFOUND) {
+                    // A writer removed every dup of last_key at or above last_val:
+                    // the key's remaining dups were all counted, so step over the key.
+                    k = {last_key.data(), last_key.size()};
+                    rc = mdbx_cursor_get(c, &k, &v, MDBX_SET_RANGE);
+                    if (rc == MDBX_SUCCESS && same(k, last_key)) {
+                        rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT_NODUP);
+                    }  // else: already on the next key's first (uncounted) dup
+                } else if (rc == MDBX_SUCCESS && same(k, last_key) && same(v, last_val)) {
+                    // At the counted pair itself: step past it. A pair a writer removed
+                    // meanwhile leaves the cursor on the next one, which is uncounted.
                     rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT);
                 }
             } else {
@@ -113,12 +121,11 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
                 last_val.assign(static_cast<const uint8_t*>(v.iov_base),
                                 static_cast<const uint8_t*>(v.iov_base) + v.iov_len);
                 have_pos = true;
-                if (on_progress && !on_progress(name.c_str(), out.rows, out.bytes, since0())) {
-                    done = true;
-                    break;
-                }
-                if (std::chrono::steady_clock::now() - opened >=
-                        std::chrono::milliseconds(o.renew_ms) ||
+                // The callback must run with no read txn open (it may print, pace,
+                // or write on the same env), so a pending callback ends this txn.
+                progress_due = on_progress != nullptr;
+                if (progress_due || std::chrono::steady_clock::now() - opened >=
+                                        std::chrono::milliseconds(o.renew_ms) ||
                     o.pace_ms != 0) {
                     pace_due = o.pace_ms != 0;
                     break;  // fresh read txn next round; sleep first if pacing
@@ -128,7 +135,8 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
             mdbx_cursor_close(c);
             if (rc != MDBX_SUCCESS && rc != MDBX_NOTFOUND) return std::unexpected(Error::kDbIo);
             if (rc == MDBX_NOTFOUND) done = true;  // the end of the table
-        }  // txn ends here: its reader slot is freed before any sleep
+        }  // txn ends here: its reader slot is freed before any sleep or callback
+        if (progress_due && !on_progress(name.c_str(), out.rows, out.bytes, since0())) done = true;
         if (done) {
             out.seconds = since0();
             return out;

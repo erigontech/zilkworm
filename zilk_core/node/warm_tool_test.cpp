@@ -23,7 +23,7 @@ using silkworm::ByteView;
 
 namespace {
 
-constexpr int kAccounts = 100, kCode = 12, kSlots = 30;
+constexpr int kAccounts = 100, kCode = 12, kSlots = 30, kSlots2 = 10;
 
 struct TempDb {
     std::filesystem::path dir;
@@ -105,6 +105,12 @@ TEST_CASE("z6m_warm walks whole tables and counts every row") {
             value.bytes[31] = static_cast<uint8_t>(i + 1);
             REQUIRE((**db).put_storage(*txn, addr_at(0), slot, value));
         }
+        for (int i = 0; i < kSlots2; ++i) {  // a second key the DUPSORT resume must reach
+            evmc::bytes32 slot{}, value{};
+            slot.bytes[31] = static_cast<uint8_t>(i + 1);
+            value.bytes[31] = static_cast<uint8_t>(i + 1);
+            REQUIRE((**db).put_storage(*txn, addr_at(1), slot, value));
+        }
         REQUIRE(txn->commit().has_value());
     }
 
@@ -151,6 +157,56 @@ TEST_CASE("z6m_warm walks whole tables and counts every row") {
         CHECK(rows_at_stop == 10);
         CHECK(r->rows == 10);
         CHECK_FALSE(r->capped);
+    }
+
+    SECTION("the last dup of a key deleted at the batch edge does not end the table") {
+        // Own store, one handle: the callback writes on the same env the walk reads.
+        TempDb t2{"dupdel"};
+        HostDb::Options w{};
+        w.map_size = 512ull << 20;
+        auto wdb = HostDb::open(t2.dir / "state.mdbx", w);
+        REQUIRE(wdb.has_value());
+        {
+            auto txn = (**wdb).begin_write();
+            REQUIRE(txn.has_value());
+            for (int a = 0; a < 2; ++a) {
+                const int n = a == 0 ? kSlots : kSlots2;
+                for (int i = 0; i < n; ++i) {
+                    evmc::bytes32 slot{}, value{};
+                    slot.bytes[31] = static_cast<uint8_t>(i + 1);
+                    value.bytes[31] = static_cast<uint8_t>(i + 1);
+                    REQUIRE((**wdb).put_storage(*txn, addr_at(a), slot, value));
+                }
+            }
+            REQUIRE(txn->commit().has_value());
+        }
+        WarmOpts s;
+        s.batch_rows = kSlots;  // the batch edge lands on addr0's last dup
+        int calls = 0;
+        const auto r = warm_table(**wdb, "storage", s,
+                                  [&](const char*, uint64_t rows, uint64_t, double) {
+                                      if (++calls == 1) {
+                                          REQUIRE(rows == kSlots);
+                                          const evmc::address a0 = addr_at(0);
+                                          auto wt = (**wdb).begin_write();  // read txn already closed
+                                          REQUIRE(wt.has_value());
+                                          MDBX_dbi dbi = 0;
+                                          REQUIRE(mdbx_dbi_open(wt->raw(), "storage", MDBX_DB_ACCEDE, &dbi) ==
+                                                  MDBX_SUCCESS);
+                                          MDBX_cursor* c = nullptr;
+                                          REQUIRE(mdbx_cursor_open(wt->raw(), dbi, &c) == MDBX_SUCCESS);
+                                          MDBX_val k{const_cast<uint8_t*>(a0.bytes), 20}, v{};
+                                          REQUIRE(mdbx_cursor_get(c, &k, &v, MDBX_SET) == MDBX_SUCCESS);
+                                          REQUIRE(mdbx_cursor_get(c, &k, &v, MDBX_LAST_DUP) == MDBX_SUCCESS);
+                                          REQUIRE(mdbx_cursor_del(c, MDBX_CURRENT) == MDBX_SUCCESS);
+                                          mdbx_cursor_close(c);
+                                          REQUIRE(wt->commit().has_value());
+                                      }
+                                      return true;
+                                  });
+        REQUIRE(r.has_value());
+        CHECK(calls == 1);            // one edge, and the walk went on rather than stopping
+        CHECK(r->rows == kSlots + kSlots2);  // the deleted dup was counted before the delete
     }
 
     SECTION("byte budget stops the walk and says it capped") {
