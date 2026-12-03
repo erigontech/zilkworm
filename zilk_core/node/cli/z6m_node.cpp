@@ -1074,6 +1074,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else if (v == "off") log_detail = false;
             else { std::fprintf(stderr, "--log-detail: on or off\n"); return 2; }
         }
+        else if (a == "--ser-trace") {  // diagnostics only (ser_trace.hpp): file I/O on the serial thread, never in test1 configs; not in --help
+            const std::string v = next("--ser-trace");
+            ::silkworm::ser_trace_file() = std::fopen(v.c_str(), "w");
+            if (::silkworm::ser_trace_file() == nullptr) { std::fprintf(stderr, "--ser-trace: cannot open %s\n", v.c_str()); return 2; }
+        }
         else if (a == "--sync-commit") sync_commit = true;
         else if (a == "--no-reaper") no_reaper = true;
         else if (a == "--no-txpool") txpool_on = false;

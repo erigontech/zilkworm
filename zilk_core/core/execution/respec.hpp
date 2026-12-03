@@ -1181,7 +1181,9 @@ class RespecRun {
             bool made = false;
             try {
                 if (probe != nullptr && *probe) (*probe)(tx);
+                const int64_t trace_t0 = ser_trace_now();
                 made = worker.run(tx, block_.transactions[tx], table_.slot2(tx));
+                if (made) table_.slot2(tx).stamp(trace_t0);
                 // What this run leaves is what the transactions that read from it must be run on: before it is published.
                 // While the late sweep is still going, which fills the maps beside these very threads, this supersede is
                 // what can make the predictions made after it differ from a plan that had the map to itself: they read
@@ -1249,7 +1251,9 @@ class RespecRun {
             bool made = false;
             try {
                 if (probe != nullptr && *probe) (*probe)(tx);
+                const int64_t trace_t0 = ser_trace_now();
                 made = worker.run(tx, block_.transactions[tx], table_.slot3(tx));
+                if (made) table_.slot3(tx).stamp(trace_t0);
             } catch (...) {
                 made = false;
             }

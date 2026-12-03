@@ -337,11 +337,14 @@ void SpecPass::worker(unsigned t) {
                     silkworm::Receipt r;
                     if (reuse_table) proc.set_capture(&reuse_table->slot(i));
                     const auto& txn = block.transactions[i];
+                    const int64_t trace_t0 = ::silkworm::ser_trace_now();
+                    if (reuse_table && trace_t0 != 0) be.set_cold_log(&reuse_table->slot(i).cold);
                     // --spec-race-serial: the run stops if the pass finishes i first (kMarkCancelled).
                     const bool ran = reuse_table && reuse_table->serial_race && txn.authorizations.empty()
                                          ? proc.execute_transaction_watched(txn, r, reuse_table->mark(i),
                                                                             silkworm::ReuseTable::kMarkCancelled)
                                          : (proc.execute_transaction(txn, r), true);
+                    be.set_cold_log(nullptr);
                     if (meas_tx) {
                         const TaskSample t1 = TaskSample::take();
                         const auto ms1 = be.miss_run();
@@ -364,6 +367,7 @@ void SpecPass::worker(unsigned t) {
                         m.db_n = static_cast<uint32_t>(std::min<uint64_t>(db_n, UINT32_MAX));
                         m.db_us = static_cast<uint32_t>(std::min<uint64_t>(db_ns / 1000, UINT32_MAX));
                     }
+                    if (reuse_table && ran) reuse_table->slot(i).stamp(trace_t0);
                     if (reuse_table && (!ran || !reuse_table->publish(i))) {
                         // Cancelled: the rest of the chain hangs on i, and the pass is past it.
                         reuse_table->srace.dropped.fetch_add(1, std::memory_order_relaxed);

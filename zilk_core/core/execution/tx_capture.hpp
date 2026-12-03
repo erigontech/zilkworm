@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -22,6 +23,24 @@
 #include <zilk_core/core/types/receipt.hpp>
 
 namespace silkworm {
+
+//! --ser-trace: where the serial pass writes one JSON line per transaction (null: off). Set once, before any block.
+inline std::FILE*& ser_trace_file() noexcept {
+    static std::FILE* f = nullptr;
+    return f;
+}
+//! --ser-trace on: steady-clock ns; off: 0.
+inline int64_t ser_trace_now() noexcept {
+    return ser_trace_file() == nullptr ? 0 : std::chrono::steady_clock::now().time_since_epoch().count();
+}
+
+//! --ser-trace: a read that reached the database during a speculative run (kind 0 account, 1 slot, 2 code: key = hash).
+struct ColdRead {
+    uint8_t kind;
+    evmc::address addr;
+    evmc::bytes32 key;
+    uint32_t ns;
+};
 
 //! A set of addresses, kept as a sorted vector: membership in O(log n), and no
 //! hashing of keys that a transaction chooses (std::hash<evmc::address> is a
@@ -107,6 +126,14 @@ struct TxCapture {
         uint32_t db_us{0};   //!< what those reads waited, in microseconds
     };
     Meas meas{};
+    std::vector<ColdRead> cold;  //!< --ser-trace only
+    int64_t t0_ns{0}, t1_ns{0};  //!< --ser-trace: run start, publish (steady clock ns)
+    //! --ser-trace: the run began at t0 (non-zero) and is about to be published.
+    void stamp(int64_t t0) noexcept {
+        if (t0 == 0) return;
+        t0_ns = t0;
+        t1_ns = ser_trace_now();
+    }
 
     void clear() {
         accounts.clear();
@@ -119,6 +146,7 @@ struct TxCapture {
         nonce_reads.clear();
         balance_thresholds.clear();
         meas = {};
+        cold.clear();
     }
 };
 
