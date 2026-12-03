@@ -33,10 +33,11 @@ void on_signal(int) { g_stop = 1; }
 
 void usage() {
     std::puts(
-        "z6m_warm --db <state.mdbx> [--tables accounts,code] [--storage] [--max-gib N]\n"
-        "          [--progress-every-s 10] [--pace-ms N] [--renew-ms 2000]\n"
+        "z6m_warm --db <state.mdbx> [--extent-dir <dir>] [--tables accounts,code] [--storage]\n"
+        "          [--max-gib N] [--progress-every-s 10] [--pace-ms N] [--renew-ms 2000]\n"
         "\n"
         "  --db <path>            state database (opened read-only)\n"
+        "  --extent-dir <dir>     extent region of a split store (opened read-only, never walked)\n"
         "  --tables <a,b>         tables to walk (default accounts,code)\n"
         "  --storage              walk the storage table too\n"
         "  --max-gib <N>          stop after N GiB of key+value bytes read (N > 0)\n"
@@ -66,7 +67,7 @@ std::vector<std::string> split(const std::string& s, char sep) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string db_path;
+    std::string db_path, extent_dir;
     std::string tables_arg = "accounts,code";
     bool want_storage = false;
     double max_gib = 0, progress_every_s = 10;
@@ -75,6 +76,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--db" && i + 1 < argc) db_path = argv[++i];
+        else if (a == "--extent-dir" && i + 1 < argc) extent_dir = argv[++i];
         else if (a == "--tables" && i + 1 < argc) tables_arg = argv[++i];
         else if (a == "--storage") want_storage = true;
         else if (a == "--max-gib" && i + 1 < argc) {
@@ -116,6 +118,7 @@ int main(int argc, char** argv) {
 
     HostDb::Options o{};
     o.read_only = true;  // beside a running node: a look, never a write
+    o.extent_dir = extent_dir;  // split store: without the region open_dbis refuses the store
     auto db = HostDb::open(db_path, o);
     if (!db) {
         std::fprintf(stderr, "cannot open %s: %s\n", db_path.c_str(), to_string(db.error()));

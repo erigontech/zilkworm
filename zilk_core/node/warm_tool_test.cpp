@@ -6,11 +6,17 @@
 // resume must neither skip nor repeat a row, so batch_rows=7 against 100 rows
 // runs the resume path ~14 times and the count must still be 100.
 
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
 #include <bit>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -94,6 +100,52 @@ uint64_t stat_entries(HostDb& db, const std::string& name) {
     }
     FAIL("table absent from table_stats: " + name);
     return 0;
+}
+
+#ifndef Z6M_WARM_BIN
+#define Z6M_WARM_BIN ""  // CMake bakes the tool's path; no path, nothing to run
+#endif
+
+std::string slurp(const std::filesystem::path& p) {
+    std::ifstream f{p, std::ios::binary};
+    return {std::istreambuf_iterator<char>{f}, std::istreambuf_iterator<char>{}};
+}
+
+struct ToolRun {
+    int status{-1};  // wait() exit status, -1 if the child died of a signal
+    std::string out, err;
+};
+
+//! Run z6m_warm with args; stdout/stderr go to files, so a chatty child cannot
+//! fill a pipe while the parent waits.
+ToolRun run_warm(const std::filesystem::path& dir, const std::vector<std::string>& args) {
+    ToolRun r;
+    const auto outf = dir / "warm.out";
+    const auto errf = dir / "warm.err";
+    const int fo = ::open(outf.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    const int fe = ::open(errf.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    REQUIRE(fo >= 0);
+    REQUIRE(fe >= 0);
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        if (::dup2(fo, STDOUT_FILENO) < 0 || ::dup2(fe, STDERR_FILENO) < 0) ::_exit(126);
+        ::close(fo);
+        ::close(fe);
+        std::vector<char*> argv{const_cast<char*>(Z6M_WARM_BIN)};
+        for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        ::execv(Z6M_WARM_BIN, argv.data());
+        ::_exit(127);  // exec never happened
+    }
+    ::close(fo);
+    ::close(fe);
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    r.status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    r.out = slurp(outf);
+    r.err = slurp(errf);
+    return r;
 }
 
 }  // namespace
@@ -264,5 +316,58 @@ TEST_CASE("z6m_warm walks whole tables and counts every row") {
         const auto r = warm_table(**db, "undo", o);
         REQUIRE(r.has_value());
         CHECK(r->rows == 0);
+    }
+}
+
+// The CLI's open path on a split store: refused without --extent-dir (exit 1,
+// the message names the mismatch), open and walked with it.
+TEST_CASE("z6m_warm --extent-dir opens a split store, and exits 1 without it") {
+    if (!std::filesystem::exists(Z6M_WARM_BIN)) {
+        WARN("z6m_warm not built at \"" Z6M_WARM_BIN "\": CLI open path not exercised");
+        return;
+    }
+    TempDb tmp{"extent"};
+    const auto file = tmp.dir / "state.mdbx";
+    const auto extent = tmp.dir / "extent";
+    {
+        HostDb::Options o{};
+        o.map_size = 512ull << 20;
+        o.extent_dir = extent;  // fresh store: the meta records extent_k 5
+        auto db = HostDb::open(file, o);
+        REQUIRE(db.has_value());
+        REQUIRE((*db)->extent_k() == 5);
+        REQUIRE((*db)->extent_region() != nullptr);
+        auto txn = (**db).begin_write();
+        REQUIRE(txn.has_value());
+        for (int i = 0; i < kAccounts; ++i) {
+            AccountRow row{};
+            row.nonce = static_cast<uint64_t>(i) + 1;
+            REQUIRE((**db).put_account(*txn, addr_at(i), row));
+        }
+        REQUIRE(txn->commit().has_value());
+    }
+
+    SECTION("without --extent-dir: exit 1, stderr names the store, stdout the mismatch") {
+        const auto r = run_warm(tmp.dir, {"--db", file.string(), "--tables", "accounts"});
+        INFO("stdout: " << r.out << "stderr: " << r.err);
+        CHECK(r.status == 1);
+        CHECK(r.err.find("cannot open") != std::string::npos);
+        CHECK(r.err.find(file.string()) != std::string::npos);
+        CHECK(r.out.find("extent_mismatch") != std::string::npos);
+    }
+
+    SECTION("with --extent-dir: the walk counts the table and exits 0") {
+        const auto r = run_warm(tmp.dir, {"--db", file.string(), "--extent-dir", extent.string(),
+                                          "--tables", "accounts"});
+        INFO("stdout: " << r.out << "stderr: " << r.err);
+        CHECK(r.status == 0);
+        CHECK(r.out.find("\"rows\":100") != std::string::npos);
+    }
+
+    SECTION("--help lists the flag") {
+        const auto r = run_warm(tmp.dir, {"--help"});
+        INFO("stdout: " << r.out << "stderr: " << r.err);
+        CHECK(r.status == 0);
+        CHECK(r.out.find("--extent-dir") != std::string::npos);
     }
 }
