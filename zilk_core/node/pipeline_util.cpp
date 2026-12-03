@@ -113,9 +113,14 @@ bool stat_field(const std::string& line, const char* key, uint64_t& out) {
 
 CgroupSample read_cgroup_counters() noexcept {
 #ifdef __linux__
-    static const std::string base = cgroup_base();  // the process never changes cgroup
-    if (base.empty()) return {};
-    return read_cgroup_counters_at(base);
+    try {
+        // The static init allocates (cgroup_base reads /proc/self/cgroup); bad_alloc must not leave noexcept.
+        static const std::string base = cgroup_base();  // the process never changes cgroup
+        if (base.empty()) return {};
+        return read_cgroup_counters_at(base);
+    } catch (...) {
+        return {};
+    }
 #else
     return {};
 #endif
