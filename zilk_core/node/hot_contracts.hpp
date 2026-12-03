@@ -25,6 +25,7 @@
 #include <evmc/evmc.hpp>
 
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/cli/warm_walk.hpp>  // WarmPos: where an interrupted walk stopped
 
 namespace zilkworm::host {
 
@@ -35,6 +36,7 @@ struct HotContract {
     uint64_t rows{0};        //!< storage rows (dup_count), 0 = not counted yet
     double rows_s{-1e18};    //!< when rows was counted (row counts go stale)
     double warmed_s{-1e18};  //!< last walk that finished, -1e18 = never
+    WarmPos pos{};           //!< an unfinished walk's resume point (have = false: none)
 };
 
 //! One contract to walk: its storage rows and the traffic that picked it.
@@ -62,6 +64,9 @@ class HotContracts {
     static constexpr double kSizeTtlS = 600.0;
     //! Below this decayed traffic an entry is dropped (~7 half-lives old).
     static constexpr double kPruneTraffic = 0.01;
+    //! note_tx drops the coldest half here: the map never grows past it (amortised
+    //! over half of it in inserts).
+    static constexpr size_t kMaxEntries = 200000;
 
     HotContracts(HostDb& db, Config cfg, Clock clock = {});
 
@@ -71,11 +76,19 @@ class HotContracts {
     //! What to warm now: the top_frac of contracts by decayed traffic, of those
     //! ranked by rows x traffic, skipping what was warmed within rewarm_s, until
     //! the budget is spent (contracts warmed within rewarm_s count against it,
-    //! so the resident set stays inside it).
-    std::vector<HotPick> pick();
+    //! so the resident set stays inside it). An unfinished walk ranks first.
+    //! `busy` set: the row counts stop (a payload arrived) and nothing is picked.
+    std::vector<HotPick> pick(const std::atomic<bool>* busy = nullptr);
 
-    //! A walk of `addr` finished: rewarm_s counts from here; `rows` is what it had.
+    //! A walk of `addr` finished: rewarm_s counts from here; `rows` is every row
+    //! of it, all its segments. Clears its resume point.
     void mark_warmed(const evmc::address& addr, uint64_t rows);
+
+    //! Where an interrupted walk of `addr` stopped: the last dup it counted and
+    //! the rows it took so far. have = false: there is none.
+    WarmPos walk_of(const evmc::address& addr);
+    //! That walk stopped here (a payload or the stop flag): resume from here.
+    void walk_stop(const evmc::address& addr, const WarmPos& pos);
 
     //! Test only: decayed traffic of `addr` at the clock's now (0: never seen).
     double traffic_of(const evmc::address& addr);
@@ -84,20 +97,23 @@ class HotContracts {
     static std::string hex(const evmc::address& addr);
 
   private:
+    using ByAddr = std::map<evmc::address, HotContract>;
     void decay_(HotContract& c, double now) const noexcept;
+    void drop_cold_(double now);  // under mu_: the coldest half of a map at its cap
     uint64_t rows_of_(const evmc::address& addr, double now);
 
     HostDb& db_;
     const Config cfg_;
     const Clock clock_;
     mutable std::mutex mu_;
-    std::map<evmc::address, HotContract> by_;
+    ByAddr by_;
 };
 
 //! The warmer: one low-priority thread that walks a picked contract's storage
-//! subtree read-only (cli/warm_walk.hpp, only_key), never while a payload
-//! executes -- it starts only after the first payload has run and stops at the
-//! next one's arrival, at a batch edge.
+//! subtree read-only (cli/warm_walk.hpp, only_key), never while a payload is in
+//! flight -- `busy` is set when a payload arrives (engine_api) and in execute(),
+//! cleared when it is answered -- and it starts only after the first payload has
+//! run. A stopped walk keeps its resume point and finishes later.
 class HotWarm {
   public:
     struct Stats {

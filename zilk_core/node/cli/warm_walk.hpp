@@ -31,12 +31,22 @@ struct WarmStat {
     bool capped{false};  //!< stopped at WarmOpts::max_bytes
 };
 
+//! Where a walk stopped: the last row it counted, so the next call resumes just
+//! past it instead of counting the rows again. `rows` is the walk's own total,
+//! kept by whoever asked for it -- warm_table only moves the other three.
+struct WarmPos {
+    bool have{false};      //!< key/val hold a counted row (a key may be zero-length)
+    std::vector<uint8_t> key{}, val{};
+    uint64_t rows{0};      //!< rows the walk has taken in all its segments
+};
+
 struct WarmOpts {
     uint64_t renew_ms{2000};  //!< a read txn lives at most this long (plus one batch)
     uint64_t pace_ms{0};      //!< sleep between batches
     size_t batch_rows{4096};  //!< rows per batch; progress, pace and renew check at a batch edge
     uint64_t max_bytes{0};    //!< budget for this table, 0 = no cap
     std::vector<uint8_t> only_key;  //!< DUPSORT table: walk just this key's dups, nothing else
+    WarmPos* resume{nullptr};  //!< resume a stopped walk from here; null: start at the first row
 };
 
 //! At each batch edge as (table, rows, bytes, seconds since the walk started),
@@ -56,9 +66,10 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
     const auto since0 = [&] {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     };
-    // Resume point across a renew, copied while its pages are live.
-    std::vector<uint8_t> last_key, last_val;
-    bool have_pos = false;  // last_key holds a counted row (a key may be zero-length)
+    // Resume point: the caller's when it has one (a walk across calls), else this
+    // call's across a renew; set at a batch edge, while its pages are live.
+    WarmPos own;
+    WarmPos& pos = o.resume != nullptr ? *o.resume : own;
     MDBX_dbi dbi = 0;
     unsigned dbi_flags = 0;
     const std::string name{table};
@@ -86,7 +97,7 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
             }
             MDBX_val k{}, v{};
             int rc;
-            if (!have_pos) {
+            if (!pos.have) {
                 if (o.only_key.empty()) {
                     rc = mdbx_cursor_get(c, &k, &v, MDBX_FIRST);
                 } else {
@@ -97,35 +108,35 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
                 // Resume inside one key: GET_BOTH_RANGE under an exact key; a landing on
                 // any other key means every dup of only_key was already counted.
                 k = {ok, o.only_key.size()};
-                v = {last_val.data(), last_val.size()};
+                v = {pos.val.data(), pos.val.size()};
                 rc = mdbx_cursor_get(c, &k, &v, MDBX_GET_BOTH_RANGE);
                 if (rc == MDBX_SUCCESS && same(k, o.only_key)) {
-                    if (same(v, last_val)) rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT_DUP);
-                    // else: an uncounted dup >= last_val — count it
+                    if (same(v, pos.val)) rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT_DUP);
+                    // else: an uncounted dup >= pos.val — count it
                 } else if (rc == MDBX_SUCCESS) {
                     rc = MDBX_NOTFOUND;  // landed past the key: every dup counted
                 }
             } else if ((dbi_flags & MDBX_DUPSORT) != 0) {
-                k = {last_key.data(), last_key.size()};
-                v = {last_val.data(), last_val.size()};
+                k = {pos.key.data(), pos.key.size()};
+                v = {pos.val.data(), pos.val.size()};
                 rc = mdbx_cursor_get(c, &k, &v, MDBX_GET_BOTH_RANGE);
                 if (rc == MDBX_NOTFOUND) {
-                    // A writer removed every dup of last_key at or above last_val:
+                    // A writer removed every dup of pos.key at or above pos.val:
                     // the key's remaining dups were all counted, so step over the key.
-                    k = {last_key.data(), last_key.size()};
+                    k = {pos.key.data(), pos.key.size()};
                     rc = mdbx_cursor_get(c, &k, &v, MDBX_SET_RANGE);
-                    if (rc == MDBX_SUCCESS && same(k, last_key)) {
+                    if (rc == MDBX_SUCCESS && same(k, pos.key)) {
                         rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT_NODUP);
                     }  // else: already on the next key's first (uncounted) dup
-                } else if (rc == MDBX_SUCCESS && same(k, last_key) && same(v, last_val)) {
+                } else if (rc == MDBX_SUCCESS && same(k, pos.key) && same(v, pos.val)) {
                     // At the counted pair itself: step past it. A pair a writer removed
                     // meanwhile leaves the cursor on the next one, which is uncounted.
                     rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT);
                 }
             } else {
-                k = {last_key.data(), last_key.size()};
+                k = {pos.key.data(), pos.key.size()};
                 rc = mdbx_cursor_get(c, &k, &v, MDBX_SET_RANGE);
-                if (rc == MDBX_SUCCESS && same(k, last_key)) rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT);
+                if (rc == MDBX_SUCCESS && same(k, pos.key)) rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT);
             }
             const auto opened = std::chrono::steady_clock::now();
             // only_key mode never leaves the key: NEXT_DUP ends it (NOTFOUND) instead of walking on
@@ -150,11 +161,11 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
                     continue;
                 }
                 batch = 0;
-                last_key.assign(static_cast<const uint8_t*>(k.iov_base),
+                pos.key.assign(static_cast<const uint8_t*>(k.iov_base),
                                 static_cast<const uint8_t*>(k.iov_base) + k.iov_len);
-                last_val.assign(static_cast<const uint8_t*>(v.iov_base),
+                pos.val.assign(static_cast<const uint8_t*>(v.iov_base),
                                 static_cast<const uint8_t*>(v.iov_base) + v.iov_len);
-                have_pos = true;
+                pos.have = true;
                 // The callback must run with no read txn open (it may print, pace,
                 // or write on the same env), so a pending callback ends this txn.
                 progress_due = on_progress != nullptr;
