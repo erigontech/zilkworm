@@ -4089,14 +4089,30 @@ TEST_CASE("the database waits time the misses alone: the probe is the hit half's
         DbHostBackend be{*db, *rt};
         be.set_flat_cache(reader);
         be.set_detail(true);
+        for (size_t i = 0; i < u.accounts.size() / 2; ++i) {  // the other half warm: their reads are hits below
+            ::zilkworm::Account acc{};
+            be.get_account(u.accounts[i], acc);
+            for (const auto& s : u.slots) {
+                evmc::bytes32 v;
+                be.get_storage(u.accounts[i], s, v);
+            }
+        }
+        const DbHostBackend::ReadStats warm = be.read_stats();     // the warm misses', no spin yet
+        const DbHostBackend::MissOwn own0 = be.miss_own_ns();      // the warm samples' own cost
         SlowMeterForTest slow{&slow_meter_spin_2ms};
-        miss_half(be);  // the same misses, the fake meter spinning in each read's seat
+        miss_half(be);  // the same misses the off run made, the fake meter spinning in each read's seat
         for (const auto& a : u.accounts) {  // the hits: the cache answers, the probe is the whole work
             ::zilkworm::Account acc{};
             be.get_account(a, acc);
         }
         on = be.read_stats();
-        own = be.miss_own_ns();
+        const DbHostBackend::MissOwn own1 = be.miss_own_ns();
+        on.accounts -= warm.accounts;
+        on.slots -= warm.slots;
+        on.account_ns -= warm.account_ns;
+        on.slot_ns -= warm.slot_ns;
+        own.acc = own1.acc >= own0.acc ? own1.acc - own0.acc : 0;    // the spins' seat, the warm's cost out
+        own.slot = own1.slot >= own0.slot ? own1.slot - own0.slot : 0;
     }
     CAPTURE(off.account_ns, on.account_ns, own.acc, on.account_hit_ns);
     CHECK(off.accounts == on.accounts);
