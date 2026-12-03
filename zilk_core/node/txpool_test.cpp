@@ -524,10 +524,10 @@ TEST_CASE("to_warm: --pool-warm-max-age leaves out what is older than the cap", 
     const auto sel = pool.to_warm(100, 3, 0, age);
     CHECK(picked(sel) == Picks{{chain_s.addr, 1}, {fresh_a.addr, 0}, {fresh_b.addr, 0}});
     for (const auto& e : sel) CHECK(e->added_at + 4 >= 100);  // every age <= 4
-    CHECK(pool.stats().warm_skip_age == 1);                   // chain_s nonce 0; the walk never reached the old singles
+    CHECK(pool.stats().warm_skip_age == 1);                   // chain_s nonce 0; the walk filled the budget before the old singles
     // A round big enough for the whole pool: the old ones are left out and counted.
     CHECK(picked(pool.to_warm(100, 10, 0, age)) == Picks{{chain_s.addr, 1}, {fresh_a.addr, 0}, {fresh_b.addr, 0}});
-    CHECK(pool.stats().warm_skip_age == 3);
+    CHECK(pool.stats().warm_skip_age == 4);                   // + chain_s nonce 0 again (per call), old_lo, old_hi
 }
 
 TEST_CASE("to_warm: a chain is warmed whole, up to its last cold transaction", "[node][txpool][warm]") {
