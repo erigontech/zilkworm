@@ -4595,9 +4595,27 @@ TEST_CASE("Rebase bench: rebased_diff's share of the ser_rebase lap", "[.][rebas
         sc.add({.from = sender_of(i), .to = kToken, .data = transfer_data(recipients[i], 10 + i),
                 .gas_limit = 200'000, .worker = i});
     }
+    // TEMP O3b ranking: the check pass's commit_probe_journal per part (reverted with the ranking).
+    ProbeProfile::on.store(true, std::memory_order_relaxed);
+    uint64_t pp0_ns[ProbeProfile::kParts], pp0_n[ProbeProfile::kParts];
+    ProbeProfile::read(pp0_ns, pp0_n);
     const Verdict v = check(sc, Pass{.keep_captures = true});
+    ProbeProfile::on.store(false, std::memory_order_relaxed);
+    uint64_t pp1_ns[ProbeProfile::kParts], pp1_n[ProbeProfile::kParts];
+    ProbeProfile::read(pp1_ns, pp1_n);
     if (!v.problems.empty()) std::printf("rebase-bench: problems %s\n", v.problems.c_str());
     REQUIRE(v.problems.empty());
+    {
+        const auto part = [&](ProbeProfile::Part p) {
+            return static_cast<unsigned long long>(pp1_ns[p] - pp0_ns[p]);
+        };
+        const unsigned long long commits = pp1_n[ProbeProfile::kTotal] - pp0_n[ProbeProfile::kTotal];
+        std::printf(
+            "rebase-bench: commit_probe_journal ns/cap: total %llu = acc_ins %llu + acc_rec %llu + slot_maps %llu + slot_rec %llu + code_rec %llu + code_cache %llu (commits %llu)\n",
+            part(ProbeProfile::kTotal), part(ProbeProfile::kAccIns), part(ProbeProfile::kAccRec),
+            part(ProbeProfile::kSlotMaps), part(ProbeProfile::kSlotRec), part(ProbeProfile::kCodeRec),
+            part(ProbeProfile::kCodeCache), commits);
+    }
     const SerialStats& s = v.ser;
     const SerialStats::Phase& rb = s[SerialStats::kRebase];
     REQUIRE(rb.n > 0);

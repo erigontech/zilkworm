@@ -468,6 +468,8 @@ class BlockPipeline {
         //! cannot send the block to the re-run that the pre-reply path takes (the reply has gone): the block has no witness
         //! and the line says so (wit_defer_mode 3).
         bool witness_defer{false};
+        //! --probe-profile: one sys_println per block with ProbeProfile's per-part ns (O3b, temporary).
+        bool probe_profile{false};
         //! --root-writes-only: with the witness deferred, the reply needs only the root. The prefetch and the fold before
         //! the reply then walk the written keys' paths only, and the fold notes no nodes; after the reply, on the commit
         //! thread before the deferred witness, a second check runs today's full fold (read-only proof walks included, notes
