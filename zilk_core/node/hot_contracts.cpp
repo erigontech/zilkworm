@@ -6,13 +6,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #ifdef __linux__
 #include <pthread.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
-#include <unistd.h>
 #endif
 
 #include <zilk_core/print.hpp>
@@ -20,9 +22,6 @@
 #include <zilk_core/node/cache_persist.hpp>  // crc32, le put/get, Fd (the dump's file plumbing)
 #include <zilk_core/node/cli/warm_walk.hpp>  // dup_count, warm_table (only_key)
 #include <zilk_core/node/pipeline_util.hpp>  // leave_engine_cpu
-
-#include <fcntl.h>
-#include <sys/stat.h>
 
 #include <cstring>
 
@@ -288,6 +287,12 @@ double HotContracts::frac_of(const evmc::address& addr) {
     return it == by_.end() ? 1.0 : it->second.frac;
 }
 
+double HotContracts::warmed_of(const evmc::address& addr) {
+    std::lock_guard lk{mu_};
+    const auto it = by_.find(addr);
+    return it == by_.end() ? -1e18 : it->second.warmed_s;
+}
+
 void HotContracts::seed(const evmc::address& addr, uint64_t rows, double frac, double warmed_s) {
     std::lock_guard lk{mu_};
     HotContract& c = by_[addr];
@@ -393,11 +398,13 @@ void HotWarm::persist_dump() noexcept {
                 };
                 u64(wlk.rows);
                 f64(scorer_->frac_of(addr));
+                f64(scorer_->warmed_of(addr));
                 f64(wlk.pruned ? -1.0 : wlk.first_s);  // first_s < 0 on load means "unset": a pruned contract re-prunes from its next live finish
                 f64(wlk.done_s);
                 e.push_back(wlk.pruned ? 1 : 0);
-                const auto npages = static_cast<uint32_t>(wlk.pages.size());
-                cache_persist::detail::put_le32(e.data() + kHwFixed - 4, npages);
+                e.insert(e.end(), 4, 0);
+                cache_persist::detail::put_le32(e.data() + e.size() - 4,
+                                                static_cast<uint32_t>(wlk.pages.size()));
                 for (const uint32_t pg : wlk.pages) {
                     uint8_t b[4];
                     cache_persist::detail::put_le32(b, pg);
@@ -405,7 +412,7 @@ void HotWarm::persist_dump() noexcept {
                 }
                 w.put(e.data(), e.size());
                 ++count;
-                pages_total += npages;
+                pages_total += wlk.pages.size();
             }
             w.flush();
             if (w.err == 0 && ::fsync(fd.fd) != 0) w.err = errno;
