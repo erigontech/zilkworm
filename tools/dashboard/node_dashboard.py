@@ -714,6 +714,7 @@ def load_config(a):
         units=names((c.get("units") or []) + a.unit),
         allowed_hosts=[],
         disks={**(c.get("disks") or {"System": "/"}), **pairs(a.disk, "--disk")},
+        build_tag_file=c.get("build_tag_file"),
     )
     cfg["allowed_hosts"] = {host_of(h) for h in ["127.0.0.1", "localhost", "[::1]", cfg["bind"]] + list(c.get("allowed_hosts") or []) + a.allowed_host}
     nc = a.node_container or c.get("node_container")
