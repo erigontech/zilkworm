@@ -15,6 +15,9 @@ class GnosisRuleSet final : public MergeRuleSet {
     explicit GnosisRuleSet(const ChainConfig& chain_config) : MergeRuleSet{nullptr, chain_config} {}
 
     ValidationResult finalize(ActiveState&, const Block&) override { return ValidationResult::kOk; }
+
+  protected:
+    ValidationResult validate_difficulty_and_seal(const BlockHeader& header, const BlockHeader& parent) override;
 };
 
 //! Reward call and mint, then the withdrawals call

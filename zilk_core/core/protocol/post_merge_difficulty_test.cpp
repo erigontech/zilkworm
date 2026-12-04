@@ -57,6 +57,36 @@ ValidationResult validate_header(const ChainConfig& config, uint64_t timestamp, 
     return rule_set_factory(config)->validate_block_header(header, state, /*with_future_timestamp_check=*/false);
 }
 
+ValidationResult validate_boundary_header(const ChainConfig& config, uint64_t parent_time, uint64_t time,
+                                          const intx::uint256& difficulty = 0) {
+    BlockHeader parent;
+    parent.ommers_hash = kEmptyListHash;
+    parent.number = 30'000'000;
+    parent.timestamp = parent_time;
+    parent.gas_limit = 30'000'000;
+    parent.base_fee_per_gas = 1'000'000'000;
+    parent.withdrawals_root = kEmptyRoot;
+    parent.blob_gas_used = 0;
+    parent.excess_blob_gas = 0;
+
+    BlockHeader header;
+    header.parent_hash = parent.hash();
+    header.ommers_hash = kEmptyListHash;
+    header.number = parent.number + 1;
+    header.timestamp = time;
+    header.gas_limit = parent.gas_limit;
+    header.difficulty = difficulty;
+    header.base_fee_per_gas = expected_base_fee_per_gas(parent);
+    header.withdrawals_root = kEmptyRoot;
+    header.blob_gas_used = 0;
+    header.excess_blob_gas = calc_excess_blob_gas(header, parent, config);
+    header.parent_beacon_block_root = evmc::bytes32{};
+    header.requests_hash = evmc::bytes32{};
+
+    const ParentOnly state{parent};
+    return rule_set_factory(config)->validate_block_header(header, state, /*with_future_timestamp_check=*/false);
+}
+
 }  // namespace
 
 TEST_CASE("a post-merge header with a non-zero difficulty is rejected", "[merge_rule_set]") {
@@ -64,6 +94,38 @@ TEST_CASE("a post-merge header with a non-zero difficulty is rejected", "[merge_
     CHECK(validate_header(kMainnetConfig, mainnet_shanghai, 0) == ValidationResult::kOk);
     CHECK(validate_header(kMainnetConfig, mainnet_shanghai, 1) == ValidationResult::kPoWBlockAfterMerge);
     CHECK(validate_header(test::kShanghaiConfig, 1000, 1) == ValidationResult::kPoWBlockAfterMerge);
+}
+
+TEST_CASE("a Gnosis AuRa header with a non-zero difficulty is rejected", "[merge_rule_set][gnosis]") {
+    const uint64_t shanghai{*kGnosisConfig.shanghai_time};
+    constexpr BlockNum kFirstPoS{25'349'538};
+    CHECK(validate_header(kGnosisConfig, shanghai + 1000, 0, kFirstPoS) == ValidationResult::kOk);
+    CHECK(validate_header(kGnosisConfig, shanghai + 1000, 1, kFirstPoS) == ValidationResult::kPoWBlockAfterMerge);
+    // AuRa difficulty is a huge number, never zero
+    const intx::uint256 aura_difficulty{intx::from_string<intx::uint256>("340282366920938463463374607431768211454")};
+    CHECK(validate_header(kGnosisConfig, shanghai - 1, aura_difficulty, 25'000'000) ==
+          ValidationResult::kPoWBlockAfterMerge);
+}
+
+TEST_CASE("a Gnosis block crossing the Balancer time fails closed", "[merge_rule_set][gnosis]") {
+    constexpr uint64_t kBalancer{1766419900};
+    REQUIRE(kGnosisConfig.gnosis->balancer_time == kBalancer);
+    const auto check = [](uint64_t parent_time, uint64_t time) {
+        return validate_boundary_header(kGnosisConfig, parent_time, time);
+    };
+    CHECK(check(kBalancer - 10, kBalancer - 5) == ValidationResult::kOk);
+    CHECK(check(kBalancer - 10, kBalancer - 1) == ValidationResult::kOk);
+    CHECK(check(kBalancer - 5, kBalancer) == ValidationResult::kGnosisBalancerRewrite);
+    CHECK(check(kBalancer - 1, kBalancer) == ValidationResult::kGnosisBalancerRewrite);
+    CHECK(check(kBalancer - 5, kBalancer + 5) == ValidationResult::kGnosisBalancerRewrite);
+    CHECK(check(kBalancer, kBalancer + 5) == ValidationResult::kOk);
+    CHECK(check(kBalancer + 5, kBalancer + 10) == ValidationResult::kOk);
+    CHECK(validate_boundary_header(kGnosisConfig, kBalancer - 5, kBalancer, 1) == ValidationResult::kPoWBlockAfterMerge);
+}
+
+TEST_CASE("a Chiado block at the Gnosis Balancer time is unaffected", "[merge_rule_set][gnosis][chiado]") {
+    REQUIRE_FALSE(kChiadoConfig.gnosis->balancer_time.has_value());
+    CHECK(validate_boundary_header(kChiadoConfig, 1766419895, 1766419900) == ValidationResult::kOk);
 }
 
 TEST_CASE("a header whose number does not follow its parent is rejected", "[merge_rule_set]") {

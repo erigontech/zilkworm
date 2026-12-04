@@ -361,4 +361,37 @@ constinit const ChainConfig kChiadoConfig{
     },
 };
 
+constinit const ChainConfig kGnosisConfig{
+    .chain_id = 100,
+    .genesis_hash = 0x4f1dd23188aab3a76b463e4af801b52b1248ef073c648cbdc4c9333d3da79756_bytes32,
+    .homestead_block = 0,
+    .tangerine_whistle_block = 0,
+    .spurious_dragon_block = 0,
+    .byzantium_block = 0,
+    .constantinople_block = 1'604'400,
+    .petersburg_block = 2'508'800,
+    .istanbul_block = 7'298'030,
+    .berlin_block = 16'101'500,
+    .london_block = 19'040'000,
+    .burnt_contract = {{19'040'000, 0x6BBe78ee9e474842Dbd4AB4987b3CeFE88426A92_address}},
+    .shanghai_time = 1690889660,
+    .cancun_time = 1710181820,
+    .prague_time = 1746021820,
+    .osaka_time = 1776168380,
+    .blob_schedule =
+        {
+            .cancun = {1, 2, 1112826},
+            .prague = {1, 2, 1112826},
+            .osaka = {1, 2, 1112826},
+        },
+    .min_blob_gas_price = 1'000'000'000,
+    .rule_set_config = protocol::NoPreMergeConfig{},
+    .deposit_contract = 0x0B98057eA310F4d31F2a452B414647007d1645d9_address,
+    .gnosis = GnosisRules{
+        .block_reward_contract = 0x481c034c6d9441db23ea48de68bcae812c5d39ba_address,
+        .withdrawal_contract = 0x0B98057eA310F4d31F2a452B414647007d1645d9_address,
+        .balancer_time = 1766419900,
+    },
+};
+
 }  // namespace silkworm

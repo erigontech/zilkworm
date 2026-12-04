@@ -51,6 +51,16 @@ bool locate_array(ByteView out, size_t head, size_t& first, size_t& count) noexc
 
 }  // namespace
 
+ValidationResult GnosisRuleSet::validate_difficulty_and_seal(const BlockHeader& header, const BlockHeader& parent) {
+    const ValidationResult res{MergeRuleSet::validate_difficulty_and_seal(header, parent)};
+    if (res != ValidationResult::kOk) return res;
+    const auto balancer{chain_config_.gnosis->balancer_time};
+    if (balancer && parent.timestamp < *balancer && *balancer <= header.timestamp) [[unlikely]] {
+        return ValidationResult::kGnosisBalancerRewrite;
+    }
+    return ValidationResult::kOk;
+}
+
 Bytes encode_reward_call(const evmc::address& benefactor) {
     Bytes data;
     data.append(kRewardSelector, 4);

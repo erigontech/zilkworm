@@ -73,6 +73,8 @@ struct BlobSchedule {
 struct GnosisRules {
     evmc::address block_reward_contract;
     evmc::address withdrawal_contract;
+    //! Erigon Balancer rewrite time; none on Chiado
+    std::optional<BlockTime> balancer_time{std::nullopt};
 
     friend bool operator==(const GnosisRules&, const GnosisRules&) = default;
 };
@@ -170,9 +172,12 @@ constinit extern const ChainConfig kSepoliaConfig;
 
 constinit extern const ChainConfig kChiadoConfig;
 
+constinit extern const ChainConfig kGnosisConfig;
+
 //! \brief Known chain names mapped to their respective chain IDs
 inline constexpr SmallMap<std::string_view, ChainId> kKnownChainNameToId{
     {"chiado", 10200},
+    {"gnosis", 100},
     {"holesky", 17000},
     {"hoodi", 560048},
     {"mainnet", 1},
@@ -186,6 +191,7 @@ inline constexpr SmallMap<ChainId, const ChainConfig*> kKnownChainConfigs{
     {*kKnownChainNameToId.find("sepolia"), &kSepoliaConfig},
     {*kKnownChainNameToId.find("hoodi"), &kHoodiConfig},
     {*kKnownChainNameToId.find("chiado"), &kChiadoConfig},
+    {*kKnownChainNameToId.find("gnosis"), &kGnosisConfig},
 };
 
 }  // namespace silkworm

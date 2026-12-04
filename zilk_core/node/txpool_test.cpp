@@ -836,6 +836,16 @@ TEST_CASE("TxPool on Chiado caps a blob transaction at 2 blobs", "[node][txpool]
     CHECK(pool.add({blob_tx(k, 0, 2, TxPool::kCellsPerBlob, 2, 100, 10200).submission()}) == 1);
 }
 
+TEST_CASE("TxPool on Gnosis caps a blob transaction at 2 blobs", "[node][txpool][blobs][gnosis]") {
+    Env env;
+    const Key k{1};
+    env.fund(k.addr);
+    TxPool pool{*env.db, TxPool::Config{.chain_id = 100}};
+    CHECK(pool.add({blob_tx(k, 0, 3, TxPool::kCellsPerBlob, 1, 100, 100).submission()}) == 0);
+    CHECK(pool.stats().r_invalid == 1);
+    CHECK(pool.add({blob_tx(k, 0, 2, TxPool::kCellsPerBlob, 2, 100, 100).submission()}) == 1);
+}
+
 TEST_CASE("TxPool refuses a blob transaction whose sidecar does not match it", "[node][txpool][blobs]") {
     Env env;
     const Key k{1};

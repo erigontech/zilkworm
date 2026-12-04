@@ -64,6 +64,20 @@ Result<uint64_t> ElFetch::block_number() {
     }
 }
 
+Result<uint64_t> ElFetch::chain_id() {
+    auto raw = call("eth_chainId", "[]");
+    if (!raw) return std::unexpected(raw.error());
+    try {
+        auto doc = nlohmann::json::parse(*raw);
+        if (!doc.contains("result") || !doc["result"].is_string()) {
+            return std::unexpected(Error::kUpstream);
+        }
+        return std::stoull(doc["result"].get<std::string>(), nullptr, 16);
+    } catch (...) {
+        return std::unexpected(Error::kUpstream);
+    }
+}
+
 Result<Bytes> ElFetch::raw_block(uint64_t n) {
     // debug_getRawBlock hands back the canonical RLP, so there is no
     // JSON -> types -> RLP round trip to drop a field in.
@@ -136,7 +150,7 @@ Result<ExecutionWitness> ElFetch::execution_witness(uint64_t n) {
 }
 
 Result<ImportStats> import_witness(HostDb& db, const ExecutionWitness& w,
-                                   const BlockHeader& parent) {
+                                   const BlockHeader& parent, uint64_t chain_id) {
     ImportStats st{};
 
     zilkworm::witness::NodeMap nodes;
@@ -277,7 +291,7 @@ Result<ImportStats> import_witness(HostDb& db, const ExecutionWitness& w,
     m.head = parent.number;
     m.head_hash = parent.hash();
     m.state_root = parent.state_root;
-    if (m.chain_id == 0) m.chain_id = 1;
+    if (m.chain_id == 0) m.chain_id = chain_id;
     if (auto r = db.put_meta(*txn, m); !r) return std::unexpected(r.error());
     if (auto r = txn->commit(); !r) return std::unexpected(r.error());
     return st;

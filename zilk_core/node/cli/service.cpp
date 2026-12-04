@@ -35,6 +35,7 @@
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/el_fetch.hpp>
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/network_name.hpp>
 
 using namespace zilkworm::host;
 using silkworm::ByteView;
@@ -128,9 +129,19 @@ int main(int argc, char** argv) {
     http.port = args.el_port;
     ElFetch el{http};
 
-    const auto cit = silkworm::test::kNetworkConfig.find("Mainnet");
-    if (cit == silkworm::test::kNetworkConfig.end()) {
-        std::fprintf(stderr, "no Mainnet chain config\n");
+    const auto chain_id = el.chain_id();
+    if (!chain_id) {
+        std::fprintf(stderr, "cannot reach the EL at %s:%u\n", args.el_host.c_str(), args.el_port);
+        return 2;
+    }
+    const auto* const chain_cfg = silkworm::kKnownChainConfigs.find(*chain_id);
+    if (chain_cfg == nullptr) {
+        std::fprintf(stderr, "unknown chain id %llu\n", static_cast<unsigned long long>(*chain_id));
+        return 2;
+    }
+    const char* const network = network_name_for_chain(*chain_id);
+    if (network == nullptr) {
+        std::fprintf(stderr, "chain id %llu has no bundle network\n", static_cast<unsigned long long>(*chain_id));
         return 2;
     }
 
@@ -219,7 +230,7 @@ int main(int argc, char** argv) {
         }
         auto& db = **db_res;
 
-        auto st = import_witness(db, *wit, parent);
+        auto st = import_witness(db, *wit, parent, *chain_id);
         if (!st) {
             ++t.internal;
             std::printf("block %-9llu IMPORT_ERR %s\n", static_cast<unsigned long long>(next),
@@ -230,8 +241,8 @@ int main(int argc, char** argv) {
         }
 
         BlockPipeline::Config cfg{};
-        cfg.chain = &cit->second;
-        cfg.network = "Mainnet";
+        cfg.chain = *chain_cfg;
+        cfg.network = network;
         cfg.emit_witness = true;
         cfg.ancestors = 256;
         BlockPipeline pipeline{db, cfg};

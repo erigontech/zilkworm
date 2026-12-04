@@ -52,14 +52,9 @@ std::string hexq(uint64_t v) {
 std::string hexd(silkworm::ByteView v) { return "0x" + silkworm::to_hex(v); }
 std::string hexh(const evmc::bytes32& h) { return hexd(silkworm::ByteView{h.bytes, 32}); }
 
-//! The newPayload version whose payload structure the block's fork names: the
-//! handler's own answer for it, from the real mainnet config this tool checks
-//! against (a default ChainConfig has no fork times at all, so its revision()
-//! was pre-London for every block -- a Prague or Amsterdam block would have
-//! been rebuilt through V1's read, which drops its withdrawals, and reported
-//! as a bogus rejection).
-int payload_version_of(const silkworm::BlockHeader& h) {
-    return payload_version_for(silkworm::kMainnetConfig.revision(h.number, h.timestamp));
+//! Needs the EL's real config.
+int payload_version_of(const silkworm::ChainConfig& chain, const silkworm::BlockHeader& h) {
+    return payload_version_for(chain.revision(h.number, h.timestamp));
 }
 
 //! The payload a CL would send for this block. Everything here is a field the
@@ -153,6 +148,17 @@ int main(int argc, char** argv) {
     ho.port = port;
     ElFetch el{ho};
 
+    const auto chain_id = el.chain_id();
+    if (!chain_id) {
+        std::fprintf(stderr, "cannot reach the EL at %s:%u\n", host.c_str(), port);
+        return 2;
+    }
+    const auto* const chain_cfg = silkworm::kKnownChainConfigs.find(*chain_id);
+    if (chain_cfg == nullptr) {
+        std::fprintf(stderr, "unknown chain id %llu\n", static_cast<unsigned long long>(*chain_id));
+        return 2;
+    }
+
     size_t ok = 0, bad = 0;
     for (uint64_t n = from; n <= to; ++n) {
         auto raw = el.raw_block(n);
@@ -176,7 +182,7 @@ int main(int argc, char** argv) {
                                         b.header.parent_beacon_block_root,
                                         b.header.requests_hash, claimed,
                                         nullptr, nullptr, &hash_ok,
-                                        nullptr, payload_version_of(b.header));
+                                        nullptr, payload_version_of(**chain_cfg, b.header));
         // A blockHash that does not commit to the rebuilt contents was, and
         // stays, a rejection.
         if (!rebuilt || !hash_ok) {

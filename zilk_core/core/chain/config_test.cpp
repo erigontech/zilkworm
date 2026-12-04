@@ -226,4 +226,67 @@ TEST_CASE("Chiado header blob gas price", "[chiado]") {
     CHECK(price < 1'060'700'000);
 }
 
+TEST_CASE("Gnosis is a known chain", "[gnosis]") {
+    CHECK(*kKnownChainNameToId.find("gnosis") == 100);
+    REQUIRE(kKnownChainConfigs.find(100) != nullptr);
+    CHECK(*kKnownChainConfigs.find(100) == &kGnosisConfig);
+    CHECK(test::kNetworkConfig.at("gnosis") == kGnosisConfig);
+    CHECK(kGnosisConfig.chain_id == 100);
+    CHECK(kGnosisConfig.valid_pre_merge_config());
+    CHECK(kGnosisConfig.genesis_hash ==
+          0x4f1dd23188aab3a76b463e4af801b52b1248ef073c648cbdc4c9333d3da79756_bytes32);
+    CHECK(kGnosisConfig != kChiadoConfig);
+}
+
+TEST_CASE("Gnosis revisions at the fork boundaries", "[gnosis]") {
+    const ChainConfig& c{kGnosisConfig};
+    CHECK(c.revision(1'604'399, 0) == EVMC_BYZANTIUM);
+    CHECK(c.revision(1'604'400, 0) == EVMC_PETERSBURG);
+    CHECK(c.revision(2'508'800, 0) == EVMC_PETERSBURG);
+    CHECK(c.revision(7'298'029, 0) == EVMC_PETERSBURG);
+    CHECK(c.revision(7'298'030, 0) == EVMC_ISTANBUL);
+    CHECK(c.revision(16'101'499, 0) == EVMC_ISTANBUL);
+    CHECK(c.revision(16'101'500, 0) == EVMC_BERLIN);
+    CHECK(c.revision(19'039'999, 0) == EVMC_BERLIN);
+    CHECK(c.revision(19'040'000, 0) == EVMC_LONDON);
+    CHECK(c.revision(25'349'537, 1690889659) == EVMC_LONDON);
+    CHECK(c.revision(25'349'537, 1690889660) == EVMC_SHANGHAI);
+    CHECK(c.revision(25'349'537, 1710181819) == EVMC_SHANGHAI);
+    CHECK(c.revision(25'349'537, 1710181820) == EVMC_CANCUN);
+    CHECK(c.revision(25'349'537, 1746021819) == EVMC_CANCUN);
+    CHECK(c.revision(25'349'537, 1746021820) == EVMC_PRAGUE);
+    CHECK(c.revision(25'349'537, 1776168379) == EVMC_PRAGUE);
+    CHECK(c.revision(25'349'537, 1776168380) == EVMC_OSAKA);
+    CHECK(c.revision(25'349'537, 4'000'000'000) == EVMC_OSAKA);
+}
+
+TEST_CASE("Gnosis blob parameters and price", "[gnosis]") {
+    const ChainConfig& c{kGnosisConfig};
+    for (const uint64_t t : {1710181820ULL, 1746021820ULL, 1776168380ULL, 4'000'000'000ULL}) {
+        const BlobParams p{c.blob_params(t)};
+        CHECK(p.target == 1);
+        CHECK(p.max == 2);
+        CHECK(p.base_fee_update_fraction == 1112826);
+        CHECK(p.min_blob_gas_price == 1'000'000'000);
+    }
+    CHECK(c.blob_params(1710181819).max == 0);
+    CHECK(calc_blob_gas_price(0, c.blob_params(1776168380)) == 1'000'000'000);
+    const auto e_gwei{calc_blob_gas_price(1112826, c.blob_params(1776168380))};
+    CHECK(e_gwei > 2'718'000'000);
+    CHECK(e_gwei < 2'719'000'000);
+}
+
+TEST_CASE("Gnosis mainnet contracts", "[gnosis]") {
+    const ChainConfig& c{kGnosisConfig};
+    CHECK(c.deposit_contract == 0x0B98057eA310F4d31F2a452B414647007d1645d9_address);
+    REQUIRE(c.gnosis.has_value());
+    CHECK(c.gnosis->block_reward_contract == 0x481c034c6d9441db23ea48de68bcae812c5d39ba_address);
+    CHECK(c.gnosis->withdrawal_contract == 0x0B98057eA310F4d31F2a452B414647007d1645d9_address);
+    REQUIRE(c.burnt_contract.size() == 1);
+    CHECK(c.burnt_contract.find(0) == nullptr);
+    CHECK(c.burnt_contract.find(19'039'999) == nullptr);
+    REQUIRE(c.burnt_contract.find(19'040'000) != nullptr);
+    CHECK(*c.burnt_contract.find(19'040'000) == 0x6BBe78ee9e474842Dbd4AB4987b3CeFE88426A92_address);
+}
+
 }  // namespace silkworm

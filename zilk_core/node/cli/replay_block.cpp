@@ -21,6 +21,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -35,6 +36,7 @@
 #include <zilk_core/core/types_zz/witness_trie.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/network_name.hpp>
 
 using namespace zilkworm::host;
 using silkworm::ByteView;
@@ -61,8 +63,20 @@ evmc::bytes32 keccak_of(ByteView v) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 4) {
-        std::cerr << "usage: z6m_replay_block <witness.json> <rawblock.json> <db-path>\n";
+    if (argc != 6 || std::string_view{argv[4]} != "--chain") {
+        std::cerr << "usage: z6m_replay_block <witness.json> <rawblock.json> <db-path> --chain ID\n";
+        return 2;
+    }
+    char* end = nullptr;
+    const uint64_t chain_id = std::strtoull(argv[5], &end, 10);
+    if (end == argv[5] || *end != '\0') {
+        std::cerr << "--chain: '" << argv[5] << "' is not a number\n";
+        return 2;
+    }
+    const auto* const chain_cfg = silkworm::kKnownChainConfigs.find(chain_id);
+    const char* const network = network_name_for_chain(chain_id);
+    if (chain_cfg == nullptr || network == nullptr) {
+        std::cerr << "unknown chain id " << chain_id << "\n";
         return 2;
     }
 
@@ -231,7 +245,7 @@ int main(int argc, char** argv) {
         m.head = parent.number;
         m.head_hash = parent.hash();
         m.state_root = parent.state_root;
-        m.chain_id = 1;
+        m.chain_id = chain_id;
         if (!db.put_meta(*w_txn, m)) return 2;
         if (!w_txn->commit()) return 2;
     }
@@ -254,13 +268,8 @@ int main(int argc, char** argv) {
 
     // ---- run the block through the pipeline --------------------------------
     BlockPipeline::Config cfg{};
-    const auto cit = silkworm::test::kNetworkConfig.find("Mainnet");
-    if (cit == silkworm::test::kNetworkConfig.end()) {
-        std::cerr << "no Mainnet chain config\n";
-        return 2;
-    }
-    cfg.chain = &cit->second;
-    cfg.network = "Mainnet";
+    cfg.chain = *chain_cfg;
+    cfg.network = network;
     cfg.emit_witness = true;
     cfg.ancestors = 256;
     // Preload is OFF by default: it was a crutch for a bug (absent-and-unchanged

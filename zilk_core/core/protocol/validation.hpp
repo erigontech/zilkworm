@@ -128,6 +128,7 @@ enum class [[nodiscard]] ValidationResult : int {
     kBlockRewardCallFailed,  // also an undecodable answer
     kWithdrawalsCallFailed,
     kUnsupportedGnosisRevision,  // Gnosis rules are not defined from Amsterdam
+    kGnosisBalancerRewrite,      // Balancer rewrite not supported
 };
 
 namespace protocol {

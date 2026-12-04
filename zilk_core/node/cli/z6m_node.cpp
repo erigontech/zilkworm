@@ -90,18 +90,6 @@ void print_stub_stats(const zilkworm::host::HostDb& db) {
                 static_cast<unsigned long long>(ss.faults_by_site[3]));
 }
 
-//! Erigon's name for a chain, as its integration tool's --chain wants it.
-const char* erigon_chain_name(uint64_t chain_id) {
-    switch (chain_id) {
-        case 1: return "mainnet";
-        case 560048: return "hoodi";
-        case 11155111: return "sepolia";
-        case 17000: return "holesky";
-        case 10200: return "chiado";
-        default: return nullptr;
-    }
-}
-
 //! The Erigon integration tool, kept resident in `dump_state_diff --serve`
 //! mode so its datadir is opened once: mapping ~26 M blocks' snapshot indices
 //! cost 25-90 s per cold start against a 9-23 s dump. One line per range on
@@ -1959,7 +1947,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
 
     BlockPipeline::Config pc{};
     pc.chain = *cfg;
-    pc.network = network_name_for_chain(chain_id);
+    const char* const network = network_name_for_chain(chain_id);
+    if (network == nullptr) {
+        std::fprintf(stderr, "chain id %llu has no bundle network\n", static_cast<unsigned long long>(chain_id));
+        return 1;
+    }
+    pc.network = network;
     pc.emit_witness = emit_witness;
     pc.keep_witness = keep_witness;
     pc.mismatch_dir = std::filesystem::path{db_path}.parent_path() / "root-mismatch";

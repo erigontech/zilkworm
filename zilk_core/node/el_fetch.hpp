@@ -29,6 +29,7 @@ class ElFetch {
     explicit ElFetch(HttpClient::Options o) : http_{std::move(o)} {}
 
     Result<uint64_t> block_number();
+    Result<uint64_t> chain_id();
     Result<Bytes> raw_block(uint64_t n);
 
     //! By hash, which is how a branch the node is not on has to be walked: its
@@ -61,6 +62,6 @@ struct ImportStats {
 //! through the `keys` preimages -- which Erigon supplies because its state
 //! domains are plain-keyed, and geth does not.
 Result<ImportStats> import_witness(HostDb& db, const ExecutionWitness&,
-                                   const BlockHeader& parent);
+                                   const BlockHeader& parent, uint64_t chain_id);
 
 }  // namespace zilkworm::host

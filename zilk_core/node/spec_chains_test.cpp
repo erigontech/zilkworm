@@ -44,6 +44,7 @@
 #include <vector>
 
 #include <zilk_core/core/chain/config.hpp>
+#include <zilk_core/core/common/test_util.hpp>
 #include <zilk_core/core/state_zz/account_read_test_util.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/core/types_zz/flat_bundle.hpp>
@@ -967,7 +968,7 @@ struct Rig {
             commit(*db, ws);
         }
         pc.chain = &chain;
-        pc.network = network_name_for_chain(chain.chain_id);
+        if (const char* n = network_name_for_chain(chain.chain_id)) pc.network = n;
         pc.emit_witness = o.witness;
         pc.keep_witness = 0;
         pc.async_commit = false;
@@ -2735,6 +2736,22 @@ bool contains(const Bytes& hay, const evmc::address& a) {
 
 }  // namespace
 
+TEST_CASE("the node accepts Gnosis mainnet as chain 100", "[node][gnosis]") {
+    CHECK(std::string{network_name_for_chain(100)} == "gnosis");
+    const auto* cfg = silkworm::kKnownChainConfigs.find(100);
+    REQUIRE(cfg != nullptr);
+    CHECK((*cfg)->chain_id == 100);
+    CHECK(silkworm::test::kNetworkConfig.at(network_name_for_chain(100)).chain_id == 100);
+    REQUIRE((*cfg)->gnosis.has_value());
+}
+
+TEST_CASE("erigon_chain_name maps the known chain ids", "[node][gnosis]") {
+    CHECK(std::string{erigon_chain_name(1)} == "mainnet");
+    CHECK(std::string{erigon_chain_name(10200)} == "chiado");
+    CHECK(std::string{erigon_chain_name(100)} == "gnosis");
+    CHECK(erigon_chain_name(424242) == nullptr);
+}
+
 TEST_CASE("BlockPipeline: Chiado rules, one root and one witness whatever the speculation, and the witness re-runs",
           "[node][gnosis][pipeline]") {
     const auto& chiado = silkworm::kChiadoConfig;
@@ -2742,6 +2759,9 @@ TEST_CASE("BlockPipeline: Chiado rules, one root and one witness whatever the sp
     CHECK(std::string{network_name_for_chain(10200)} == "chiado");
     CHECK(std::string{network_name_for_chain(1)} == "Mainnet");
     CHECK(std::string{network_name_for_chain(11155111)} == "sepolia");
+    CHECK(std::string{network_name_for_chain(17000)} == "Mainnet");
+    CHECK(std::string{network_name_for_chain(560048)} == "Mainnet");
+    CHECK(network_name_for_chain(424242) == nullptr);
     const evmc::address reward_to = acct(500);
     constexpr uint64_t kReward = 3;
     evmc::address system_address{};
