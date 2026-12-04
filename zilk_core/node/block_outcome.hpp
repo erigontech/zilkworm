@@ -273,6 +273,8 @@ struct Outcome {
         //! The last awaited transaction's worker began this long after execute() began
         //! (microseconds): how late the awaited tx starts. 0 when nothing was awaited.
         uint32_t start_us{0};
+        //! The last awaited tx's gas limit, and what its capture's run used. 0 when nothing was awaited.
+        uint64_t gas{0}, gas_used{0};
     } race_tx;
     //! --log-detail (redesign-r2-io.md §1.7.3): the block's cold reads that reached
     //! mdbx, by table (accounts, storage, code, nodes): how many, what they waited,

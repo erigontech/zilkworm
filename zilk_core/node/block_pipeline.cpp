@@ -1618,6 +1618,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                     t0_ns >= eng_wall0 && eng_wall0 != 0
                         ? static_cast<uint32_t>(std::min<uint64_t>((t0_ns - eng_wall0) / 1000, UINT32_MAX))
                         : 0;
+                out.race_tx.gas = reuse_table->race_tx.last_gas;
+                out.race_tx.gas_used = reuse_table->race_tx.last_gas_used;
             }
             out.reuse_first_mismatch = rs.first_mismatch;
             out.us.ser = serial_figures(reuse_table->ser);
