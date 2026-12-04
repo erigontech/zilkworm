@@ -26,6 +26,7 @@ if(BUILD_TESTING)
   target_compile_definitions(
     rollup_backend.tests
     PRIVATE ROLLUP_VECTORS_PATH="${CMAKE_SOURCE_DIR}/rollup/vectors/public_values_v1.json"
+            ROLLUP_VECTORS_PATH_GNOSIS="${CMAKE_SOURCE_DIR}/rollup/vectors/public_values_v1_gnosis.json"
             ROLLUP_WITNESS_GENERATOR="${ZILK_ROLLUP_WITNESS_GENERATOR}"
             ROLLUP_TEST_TMP="${CMAKE_CURRENT_BINARY_DIR}/test_store"
   )

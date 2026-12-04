@@ -46,12 +46,10 @@ template GnosisU64Less() {
     lt_hi + tie_lt === 1;
 }
 
-template GnosisCheckPublics(chainId) {
+template GnosisCheckPublics() {
     signal input p[64];
 
     p[0] === 0x474E5631;
-    p[1] === chainId % 4294967296;
-    p[2] === chainId \ 4294967296;
     for (var i = 39; i < 64; i++) {
         p[i] === 0;
     }
@@ -61,13 +59,17 @@ template GnosisCheckPublics(chainId) {
     GnosisU64Less()(p[3], p[4], p[21], p[22]);
 }
 
-template GnosisFoldPublics(chainId) {
+// Both inputs share one chain id.
+template GnosisFoldPublics() {
     signal input a_publics[64];
     signal input b_publics[64];
     signal output aggregated_publics[64];
 
-    GnosisCheckPublics(chainId)(a_publics);
-    GnosisCheckPublics(chainId)(b_publics);
+    GnosisCheckPublics()(a_publics);
+    GnosisCheckPublics()(b_publics);
+
+    a_publics[1] === b_publics[1];
+    a_publics[2] === b_publics[2];
 
     for (var i = 0; i < 8; i++) {
         a_publics[23 + i] === b_publics[5 + i];
@@ -93,5 +95,5 @@ template AggregatePublics(nPublicsAgg) {
     signal input b_publics[ZISK_PUBLICS()];
     signal output aggregated_publics[nPublicsAgg];
 
-    aggregated_publics <== GnosisFoldPublics(10200)(a_publics, b_publics);
+    aggregated_publics <== GnosisFoldPublics()(a_publics, b_publics);
 }

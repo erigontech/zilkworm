@@ -41,14 +41,12 @@ void fill_hash(evmc::bytes32& dst, const std::string& hex) {
     check(hex_to_bytes(hex, dst.bytes, 32), "32-byte field parses");
 }
 
-}  // namespace
-
-int main() {
-    std::ifstream f(Z6M_PUBLIC_VALUES_VECTOR);
+void check_vectors(const char* path, [[maybe_unused]] const char* network, uint64_t chain_id) {
+    std::ifstream f(path);
     check(f.good(), "vector file opens");
     const auto doc = nlohmann::json::parse(f, nullptr, false);
     check(!doc.is_discarded(), "vector file parses");
-    if (g_failures) return g_failures;
+    if (g_failures) return;
 
     uint8_t got[public_values_v1::kSize];
     for (const auto& leaf : doc["leaves"]) {
@@ -71,12 +69,23 @@ int main() {
         std::memset(got, 0xAA, sizeof(got));
         public_values_v1::pack(r, got);
         check(std::memcmp(got, want, sizeof(got)) == 0, "leaf stream equals the vector");
+        bool le = r.chain_id == chain_id;
+        for (size_t i = 0; i < 8; ++i) le = le && got[4 + i] == ((chain_id >> (8 * i)) & 0xFF);
+        check(le, "chainId of the vector set in the stream");
 #ifdef Z6M_ROLLUP
-        const uint64_t baked = silkworm::test::kNetworkConfig.at(Z6M_CHAIN).chain_id;
-        check(baked == 10200 && r.chain_id == baked && got[4] == 0xD8 && got[5] == 0x27, "baked chainId 10200 in the stream");
+        check(rollup_chain_config(network) != nullptr && rollup_chain_config(network)->chain_id == chain_id,
+              "vector chain is the rollup config of its network");
 #endif
     }
+}
 
+}  // namespace
+
+int main() {
+    check_vectors(Z6M_PUBLIC_VALUES_VECTOR, "chiado", 10200);
+    check_vectors(Z6M_PUBLIC_VALUES_VECTOR_GNOSIS, "gnosis", 100);
+
+    uint8_t got[public_values_v1::kSize];
     StateTransition::Result r;
     std::memset(got, 0xAA, sizeof(got));
     public_values_v1::pack(r, got);

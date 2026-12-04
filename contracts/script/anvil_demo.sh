@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
 # Local demo: anvil + mock verifier + L1, L2 from the shared vectors, replay rejected.
+# ROLLUP_CHAIN=chiado (default) or gnosis selects the vector file and the deployment chain id.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOGS="${LOGS:-$ROOT/out/anvil_demo}"
 mkdir -p "$LOGS" "$ROOT/calldata"
-VEC="$ROOT/../rollup/vectors/public_values_v1.json"
+CHAIN="${ROLLUP_CHAIN:-chiado}"
+case "$CHAIN" in
+  chiado) VEC="$ROOT/../rollup/vectors/public_values_v1.json" ;;
+  gnosis) VEC="$ROOT/../rollup/vectors/public_values_v1_gnosis.json" ;;
+  *) echo "anvil_demo: CHAIN must be chiado or gnosis, got '$CHAIN'"; exit 2 ;;
+esac
+export VECTOR_FILE="$VEC"
 cd "$ROOT" || exit 1
 
 PORT=""
@@ -28,7 +35,7 @@ export POSTER="$SENDER"
 export LEAF_VK="$(jq -r .constants.example_keys.leaf_program_vk "$VEC")"
 export LEAF_ROOTC="$(jq -r .constants.example_keys.root_c_vadcop_final "$VEC")"
 export RECURSER_VK="$(jq -r .constants.example_keys.recurser_vk "$VEC")"
-export CHAIN_ID="$(jq -r .constants.chiado_chain_id "$VEC")"
+export CHAIN_ID="$(jq -r .constants.chain_id "$VEC")"
 export ANCHOR_NUMBER="$(jq -r '.leaves[0].fields.anchor_number' "$VEC")"
 export ANCHOR_HASH="$(jq -r '.leaves[0].fields.anchor_hash' "$VEC")"
 export ANCHOR_STATE_ROOT="$(jq -r '.leaves[0].fields.anchor_state_root' "$VEC")"

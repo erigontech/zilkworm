@@ -23,6 +23,11 @@ abstract contract VectorBase is Test {
     uint256 constant R = 21888242871839275222246405745257275088548364400416034343698204186575808495617;
     bytes32 constant WORD0 = "GNL3-MOCK-PROOF-V1";
 
+    string internal constant CHIADO_VECTORS = "../rollup/vectors/public_values_v1.json";
+    string internal constant GNOSIS_VECTORS = "../rollup/vectors/public_values_v1_gnosis.json";
+
+    string internal vectorFile = CHIADO_VECTORS;
+    uint64 internal ruleChainId = 10200;
     string internal json;
     bytes32 internal leafVK;
     bytes32 internal rootC;
@@ -30,7 +35,8 @@ abstract contract VectorBase is Test {
     address internal constant POSTER = address(0xB0B);
 
     function _loadVectors() internal {
-        json = vm.readFile("../rollup/vectors/public_values_v1.json");
+        json = vm.readFile(vectorFile);
+        assertEq(uint64(vm.parseJsonUint(json, ".constants.chain_id")), ruleChainId);
         leafVK = vm.parseJsonBytes32(json, ".constants.example_keys.leaf_program_vk");
         rootC = vm.parseJsonBytes32(json, ".constants.example_keys.root_c_vadcop_final");
         recurserVK = vm.parseJsonBytes32(json, ".constants.example_keys.recurser_vk");
@@ -72,7 +78,7 @@ abstract contract VectorBase is Test {
 
     function _deploy(IZkProgramVerifier v) internal returns (GnosisRangeVerifier) {
         return new GnosisRangeVerifier(
-            10200,
+            ruleChainId,
             leafVK,
             rootC,
             recurserVK,
@@ -433,23 +439,23 @@ contract GnosisRangeVerifierTest is VectorBase {
 
     function test_constructorRejectsZero() public {
         vm.expectRevert(GnosisRangeVerifier.ZeroVerifier.selector);
-        new GnosisRangeVerifier(10200, leafVK, rootC, recurserVK, IZkProgramVerifier(address(0)), POSTER, 1, 0, 0);
+        new GnosisRangeVerifier(ruleChainId, leafVK, rootC, recurserVK, IZkProgramVerifier(address(0)), POSTER, 1, 0, 0);
         vm.expectRevert(GnosisRangeVerifier.ZeroPoster.selector);
-        new GnosisRangeVerifier(10200, leafVK, rootC, recurserVK, mock, address(0), 1, 0, 0);
+        new GnosisRangeVerifier(ruleChainId, leafVK, rootC, recurserVK, mock, address(0), 1, 0, 0);
         vm.expectRevert(GnosisRangeVerifier.DuplicateKeys.selector);
-        new GnosisRangeVerifier(10200, recurserVK, rootC, recurserVK, mock, POSTER, 1, 0, 0);
+        new GnosisRangeVerifier(ruleChainId, recurserVK, rootC, recurserVK, mock, POSTER, 1, 0, 0);
         vm.expectRevert(GnosisRangeVerifier.DuplicateKeys.selector);
-        new GnosisRangeVerifier(10200, leafVK, recurserVK, recurserVK, mock, POSTER, 1, 0, 0);
+        new GnosisRangeVerifier(ruleChainId, leafVK, recurserVK, recurserVK, mock, POSTER, 1, 0, 0);
         vm.expectRevert(GnosisRangeVerifier.ZeroChainId.selector);
         new GnosisRangeVerifier(0, leafVK, rootC, recurserVK, mock, POSTER, 1, 0, 0);
         vm.expectRevert(GnosisRangeVerifier.ZeroKey.selector);
-        new GnosisRangeVerifier(10200, 0, rootC, recurserVK, mock, POSTER, 1, 0, 0);
+        new GnosisRangeVerifier(ruleChainId, 0, rootC, recurserVK, mock, POSTER, 1, 0, 0);
         vm.expectRevert(GnosisRangeVerifier.ZeroKey.selector);
-        new GnosisRangeVerifier(10200, leafVK, 0, recurserVK, mock, POSTER, 1, 0, 0);
+        new GnosisRangeVerifier(ruleChainId, leafVK, 0, recurserVK, mock, POSTER, 1, 0, 0);
         vm.expectRevert(GnosisRangeVerifier.ZeroKey.selector);
-        new GnosisRangeVerifier(10200, leafVK, rootC, 0, mock, POSTER, 1, 0, 0);
+        new GnosisRangeVerifier(ruleChainId, leafVK, rootC, 0, mock, POSTER, 1, 0, 0);
         vm.expectRevert(GnosisRangeVerifier.LeafKeysEqual.selector);
-        new GnosisRangeVerifier(10200, leafVK, leafVK, recurserVK, mock, POSTER, 1, 0, 0);
+        new GnosisRangeVerifier(ruleChainId, leafVK, leafVK, recurserVK, mock, POSTER, 1, 0, 0);
     }
 
     function _validProofFor(bytes memory s, bool agg) internal returns (uint256[24] memory) {
@@ -534,5 +540,90 @@ contract RealVerifierWiringTest is VectorBase {
         vm.expectRevert(ZiskVerifier.InvalidProof.selector);
         g.submitRange(s, p, false);
         assertEq(g.terminalNumber(), 17000000);
+    }
+}
+
+contract PublicValuesV1TestGnosis is PublicValuesV1Test {
+    constructor() {
+        vectorFile = GNOSIS_VECTORS;
+        ruleChainId = 100;
+    }
+}
+
+contract GnosisRangeVerifierTestGnosis is GnosisRangeVerifierTest {
+    constructor() {
+        vectorFile = GNOSIS_VECTORS;
+        ruleChainId = 100;
+    }
+}
+
+contract RealVerifierWiringTestGnosis is RealVerifierWiringTest {
+    constructor() {
+        vectorFile = GNOSIS_VECTORS;
+        ruleChainId = 100;
+    }
+}
+
+/// Streams of the other chain are refused.
+contract CrossChainTest is Test {
+    string internal chiado;
+    string internal gnosis;
+    MockZiskVerifier internal mock;
+    address internal constant POSTER = address(0xB0B);
+
+    function setUp() public {
+        chiado = vm.readFile("../rollup/vectors/public_values_v1.json");
+        gnosis = vm.readFile("../rollup/vectors/public_values_v1_gnosis.json");
+        mock = new MockZiskVerifier();
+    }
+
+    function _deploy(uint64 chain, string memory anchorJson) internal returns (GnosisRangeVerifier) {
+        return new GnosisRangeVerifier(
+            chain,
+            vm.parseJsonBytes32(chiado, ".constants.example_keys.leaf_program_vk"),
+            vm.parseJsonBytes32(chiado, ".constants.example_keys.root_c_vadcop_final"),
+            vm.parseJsonBytes32(chiado, ".constants.example_keys.recurser_vk"),
+            IZkProgramVerifier(address(mock)),
+            POSTER,
+            uint64(vm.parseJsonUint(anchorJson, ".leaves[0].fields.anchor_number")),
+            vm.parseJsonBytes32(anchorJson, ".leaves[0].fields.anchor_hash"),
+            vm.parseJsonBytes32(anchorJson, ".leaves[0].fields.anchor_state_root")
+        );
+    }
+
+    function _proof(string memory j) internal pure returns (uint256[24] memory p) {
+        p[0] = uint256(bytes32("GNL3-MOCK-PROOF-V1"));
+        p[1] = uint256(vm.parseJsonBytes32(j, ".leaves[0].mock_digest.leaf_pair"));
+    }
+
+    function test_eachChainAcceptsItsOwnStream() public {
+        GnosisRangeVerifier gc = _deploy(10200, chiado);
+        GnosisRangeVerifier gg = _deploy(100, gnosis);
+        vm.startPrank(POSTER);
+        gc.submitRange(vm.parseJsonBytes(chiado, ".leaves[0].stream_hex"), _proof(chiado), false);
+        gg.submitRange(vm.parseJsonBytes(gnosis, ".leaves[0].stream_hex"), _proof(gnosis), false);
+        vm.stopPrank();
+        assertEq(gc.terminalNumber(), 17000001);
+        assertEq(gg.terminalNumber(), 17000001);
+        assertEq(gc.chainId(), 10200);
+        assertEq(gg.chainId(), 100);
+    }
+
+    function test_chain100DeploymentRejectsChiadoStream() public {
+        GnosisRangeVerifier gg = _deploy(100, chiado);
+        bytes memory s = vm.parseJsonBytes(chiado, ".leaves[0].stream_hex");
+        vm.prank(POSTER);
+        vm.expectRevert(GnosisRangeVerifier.ChainIdMismatch.selector);
+        gg.submitRange(s, _proof(chiado), false);
+        assertEq(gg.terminalNumber(), 17000000);
+    }
+
+    function test_chiadoDeploymentRejectsChain100Stream() public {
+        GnosisRangeVerifier gc = _deploy(10200, gnosis);
+        bytes memory s = vm.parseJsonBytes(gnosis, ".leaves[0].stream_hex");
+        vm.prank(POSTER);
+        vm.expectRevert(GnosisRangeVerifier.ChainIdMismatch.selector);
+        gc.submitRange(s, _proof(gnosis), false);
+        assertEq(gc.terminalNumber(), 17000000);
     }
 }

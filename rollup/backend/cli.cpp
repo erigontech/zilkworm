@@ -20,7 +20,7 @@ constexpr const char* kTestRecurserVk = "0x83ed6067e3c172f3ab69524144b7f0f5f4319
 
 constexpr const char* kUsage =
     "usage: z6m_rollup_backend <prove-leaf|fold|wrap|verify|calldata> --store DIR [options]\n"
-    "  common:     --backend mock|zisk (mock)  --chain-id N (10200)  --work-dir DIR (<store>/work)\n"
+    "  common:     --backend mock|zisk (mock)  --chain-id N (10200 Chiado, 100 Gnosis)  --work-dir DIR (<store>/work)\n"
     "              --leaf-vk 0x..  --root-c 0x..  --recurser-vk 0x..  or  --test-keys\n"
     "              --witness-generator PATH   circom AggregatePublics generator; omit for the C++ rule only\n"
     "              --generator-timeout SECONDS (120)\n"

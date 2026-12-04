@@ -4,12 +4,12 @@
 
 ## What the circuit enforces
 
-Core template `GnosisFoldPublics(chainId)`; `AggregatePublics(nPublicsAgg)` asserts `nPublicsAgg == 64` and instantiates it with 10200 (Chiado). Another chain is a one-line change.
+Core template `GnosisFoldPublics()`; `AggregatePublics(nPublicsAgg)` asserts `nPublicsAgg == 64` and instantiates it. The chain id is not a parameter: one circuit serves Chiado (10200) and Gnosis (100) and any other id a leaf carries. The leaf guest accepts only its two chains and the leaf program allow-list keeps other programs out; the contract pins one chain per deployment.
 
 | Rule | Applies to | Constraint |
 |---|---|---|
 | Schema | `a`, `b` | slot 0 `=== 0x474E5631` |
-| Chain | `a`, `b` | slots 1..2 `===` low and high 32 bits of `chainId` |
+| Chain | `a` to `b` | `a[1] === b[1]` and `a[2] === b[2]`; the output takes slots 1..2 from `a` |
 | Padding | `a`, `b` | slots 39..63 `=== 0` |
 | Range | `a`, `b` | slots 0..38 each decomposed to 32 bits (the Recurser does not range-check user slots) |
 | Order | `a`, `b` | `anchorNumber < terminalNumber` as u64: `hi_a < hi_t OR (hi_a == hi_t AND lo_a < lo_t)` |
@@ -26,7 +26,7 @@ Circom 2.2.3, `--O2`, goldilocks.
 |---|---|
 | Range checks, 39 slots x 32 bits x 2 inputs | 2496 |
 | Order check, 69 per input x 2 | 138 |
-| Total | 2634 (plus 28 linear) |
+| Total | 2634 (plus 26 linear) |
 
 ## Design decisions
 
@@ -41,16 +41,16 @@ Circom 2.2.3, `--O2`, goldilocks.
 
 ## Recurser config
 
-`aggregations/gnosis_chiado.toml` (kebab-case keys, `deny_unknown_fields`):
+`aggregations/gnosis.toml` (kebab-case keys, `deny_unknown_fields`):
 
 | Key | Value |
 |---|---|
-| `programs` | `["z6m_gnosis_chiado_leaf"]`, the bin target of `rollup/circuits/Cargo.toml` (stub `leaf_stub/main.rs`). The rollup ELF is placed under that name by `stage_leaf_elf.sh <ELF>`; stage again after any cargo build in this directory |
+| `programs` | `["z6m_gnosis_leaf"]`, the bin target of `rollup/circuits/Cargo.toml` (stub `leaf_stub/main.rs`). The rollup ELF is placed under that name by `stage_leaf_elf.sh <ELF>`; stage again after any cargo build in this directory |
 | `aggregate-publics` | `../aggregate_publics.circom`, relative to the TOML |
 | `n-publics-agg` | 64 |
 | `free-inputs` | 0 |
 
-Upstream requires the TOML at `<guest workspace>/aggregations/<name>.toml`, and the file stem (`gnosis_chiado`) is the aggregation name. The guest workspace is `rollup/circuits/` itself, so no copy step is needed.
+Upstream requires the TOML at `<guest workspace>/aggregations/<name>.toml`, and the file stem (`gnosis`) is the aggregation name. The guest workspace is `rollup/circuits/` itself, so no copy step is needed.
 
 ## Config check (mandatory before setup)
 
@@ -74,10 +74,10 @@ The full runbook is `docs/rollup/live_proving.md`. Commands from `v1.3.2-alpha` 
 ```
 $CARGO_ZISK setup -e "$ELF"
 rollup/circuits/stage_leaf_elf.sh "$ELF"
-$CARGO_ZISK setup --aggregation rollup/circuits/aggregations/gnosis_chiado.toml
+$CARGO_ZISK setup --aggregation rollup/circuits/aggregations/gnosis.toml
 $CARGO_ZISK prove -g -e "$ELF" -i file://a.bin -o a.proof
 $CARGO_ZISK prove -g -e "$ELF" -i file://b.bin -o b.proof
-$CARGO_ZISK aggregate -g --aggregation rollup/circuits/aggregations/gnosis_chiado.toml \
+$CARGO_ZISK aggregate -g --aggregation rollup/circuits/aggregations/gnosis.toml \
   --proof-a a.proof --proof-b b.proof --output ab.proof
 $CARGO_ZISK wrap -g --proof ab.proof --plonk -o ab.plonk.proof
 cargo-zisk-dev export-solidity-calldata -p ab.plonk.proof -o ab.calldata.json
@@ -95,10 +95,10 @@ rollup/circuits/test/run_vectors.sh
 
 | Item | Detail |
 |---|---|
-| Inputs | `rollup/vectors/public_values_v1.json`, read at run time: every `folds` vector must produce `expected.slots`; every `fold_rejects` vector with layer `circuit` must fail witness generation |
+| Inputs | `rollup/vectors/public_values_v1.json` and `public_values_v1_gnosis.json`, read at run time: every `folds` vector must produce `expected.slots`; every `fold_rejects` vector with layer `circuit` must fail witness generation |
 | Generators | C++ and wasm, required to produce byte-identical witnesses |
 | R1CS check | `run_vectors.py` evaluates every R1CS constraint on the witness. `snarkjs wtns check` cannot be used: `Curve not supported: 18446744069414584321` |
-| Chain parameter | `fold_test_main_chain100.circom` instantiates `GnosisFoldPublics(100)`: a chain-100 re-encoding of the first fold passes there and fails in the Chiado main, and the reverse |
+| Chains | One circuit, both vector files (`public_values_v1.json`, `public_values_v1_gnosis.json`) run through the vectors, range sweep and tamper test. Two mixed-chain pairs (one input per chain, links intact) must fail with a genuine assert. A consistent pair of the other chain folds (the expected chain is the C++ and contract rule) |
 | Range sweep | Generated in `run_vectors.py`: for each slot 0..38 on each side of two base folds (the first and the limb-crossing one), set the slot to `2^32` and to `p-1`, mirror linked slots, require a genuine assert |
 | Reject check | A reject passes only if both generators fail with a genuine assert (`Failed assert` in C++, `Assert Failed` in wasm); any other failure exits 2 |
 | Tamper test | A third build at `--O0` makes every wire explicit. For each of the 64 output wires of three accept vectors, the wire and every wire tied to it by pure copy constraints (union-find over R1CS rows with A = B = 0) is set to a wrong value (padding to 1); the R1CS check must fail |

@@ -120,8 +120,9 @@ def judge_reject(res):
             sys.exit(2)
     return True, ""
 
-def re_chain(s, chain):
-    s = list(s); s[1] = str(chain % 2**32); s[2] = str(chain >> 32); return s
+def fold_expected(r):
+    a, b = r["a_slots"], r["b_slots"]
+    return a[:21] + b[21:39] + ["0"] * 25
 
 def sweep_cases(a, b):
     """Each range slot set to 2^32 and p-1."""
@@ -140,14 +141,13 @@ def sweep_cases(a, b):
     return out
 
 def main():
-    vec_path, build = sys.argv[1:3]
-    d = json.load(open(vec_path))
+    chiado_path, gnosis_path, build = sys.argv[1:4]
+    docs = {"chiado": json.load(open(chiado_path)), "gnosis": json.load(open(gnosis_path))}
+    for name, want in (("chiado", 10200), ("gnosis", 100)):
+        c = docs[name]["constants"]
+        assert c["chain_name"] == name and c["chain_id"] == want, f"{name}: wrong vector file"
     m = Gens(build, "fold_test_main", "c")
-    m100 = Gens(build, "fold_test_main_chain100", "h")
     m0 = Gens(build, "fold_test_main_O0", "o")
-    folds = d["folds"]
-    rejects = [r for r in d["fold_rejects"] if "circuit" in r["layers"]]
-    assert folds and rejects, "vector file has no fold accepts or circuit rejects"
     fails = []
     def report(good, kind, which, name, why=""):
         print(("PASS " if good else "FAIL ") + f"{kind} [{which}] {name}" + ("" if good else f": {why}"))
@@ -155,30 +155,40 @@ def main():
             fails.append(name)
         return good
 
-    n_main = len(folds) + len(rejects)
-    npass = 0
-    for i, f in enumerate(folds):
-        res = m.run(f["a"]["slots"], f["b"]["slots"], f"f{i}")
-        good, why = judge_accept(m, res, [int(x) for x in f["expected"]["slots"]])
-        npass += report(good, "accept", "chiado", f["name"], why)
-    for i, r in enumerate(rejects):
-        good, why = judge_reject(m.run(r["a_slots"], r["b_slots"], f"r{i}"))
-        npass += report(good, "reject", "chiado", r["name"], why)
-    assert npass <= n_main
+    n_main = npass = 0
+    for name, d in docs.items():
+        folds = d["folds"]
+        rejects = [r for r in d["fold_rejects"] if "circuit" in r["layers"]]
+        assert folds and rejects, f"{name}: vector file has no fold accepts or circuit rejects"
+        n_main += len(folds) + len(rejects)
+        for i, f in enumerate(folds):
+            res = m.run(f["a"]["slots"], f["b"]["slots"], f"{name[0]}f{i}")
+            good, why = judge_accept(m, res, [int(x) for x in f["expected"]["slots"]])
+            npass += report(good, "accept", name, f["name"], why)
+        for i, r in enumerate(rejects):
+            good, why = judge_reject(m.run(r["a_slots"], r["b_slots"], f"{name[0]}r{i}"))
+            npass += report(good, "reject", name, r["name"], why)
+        # the circuit accepts what only the C++ rule rejects
+        for i, r in enumerate(x for x in d["fold_rejects"] if "circuit" not in x["layers"] and "cpp" in x["layers"]
+                              and not {"slot_range_a", "slot_range_b"} & set(x["failed_rules"])):
+            res = m.run(r["a_slots"], r["b_slots"], f"{name[0]}c{i}")
+            good, why = judge_accept(m, res, [int(x) for x in fold_expected(r)])
+            npass += report(good, "accept", name, "cpp-only reject " + r["name"], why)
+            n_main += 1
 
-    f0 = folds[0]
-    a100, b100 = re_chain(f0["a"]["slots"], 100), re_chain(f0["b"]["slots"], 100)
-    exp100 = [int(x) for x in re_chain(f0["expected"]["slots"], 100)]
+    # a pair with one input per chain: links hold, only the chain slots differ
+    ca, ga = docs["chiado"]["folds"][0], docs["gnosis"]["folds"][0]
+    mixed = [("chiado_a+gnosis_b", ca["a"]["slots"], ga["b"]["slots"]),
+             ("gnosis_a+chiado_b", ga["a"]["slots"], ca["b"]["slots"])]
     extra = 0
-    good, why = judge_accept(m100, m100.run(a100, b100, "acc"), exp100)
-    extra += report(good, "accept", "chain100", "chain100_vector", why)
-    good, why = judge_reject(m.run(a100, b100, "rej"))
-    extra += report(good, "reject", "chiado", "chain100_vector", why)
-    good, why = judge_reject(m100.run(f0["a"]["slots"], f0["b"]["slots"], "rej"))
-    extra += report(good, "reject", "chain100", "chiado_vector", why)
+    for n, a_, b_ in mixed:
+        assert a_[21:39] == b_[3:21], "mixed pair is not linked"
+        good, why = judge_reject(m.run(a_, b_, "x" + n[0]))
+        extra += report(good, "reject", "mixed", n, why)
 
-    bases = [f0] + [f for f in folds if "limb_cross" in f["name"]]
-    sw = [(f["name"] + ":" + n, x, y) for f in bases for n, x, y in sweep_cases(f["a"]["slots"], f["b"]["slots"])]
+    f0 = docs["chiado"]["folds"][0]
+    bases = [(n, f) for n, d in docs.items() for f in [d["folds"][0]] + [x for x in d["folds"] if "limb_cross" in x["name"]]]
+    sw = [(n + ":" + f["name"] + ":" + k, x, y) for n, f in bases for k, x, y in sweep_cases(f["a"]["slots"], f["b"]["slots"])]
     def one(t):
         idx, (n, x, y) = t
         return n, judge_reject(m.run(x, y, f"s{idx}"))
@@ -190,7 +200,7 @@ def main():
             report(False, "reject", "sweep", n, why)
     print(f"range sweep: {nsw}/{len(sw)} pass over {len(bases)} base folds")
 
-    tam_bases = [folds[0], folds[-1]] + [f for f in folds if "limb_cross" in f["name"]]
+    tam_bases = [f for d in docs.values() for f in [d["folds"][0], d["folds"][-1]] + [x for x in d["folds"] if "limb_cross" in x["name"]]]
     ntam = ntam_pass = 0
     for ti, f in enumerate(tam_bases):
         res = m0.run(f["a"]["slots"], f["b"]["slots"], f"t{ti}")
@@ -212,8 +222,8 @@ def main():
 
     assert n_main > 0 and len(sw) > 0 and ntam > 0
     print(f"main vectors: {npass}/{n_main} pass (cpp and wasm identical, r1cs checked in Python)")
-    print(f"chain-parameter checks: {extra}/3 pass")
-    sys.exit(1 if fails or npass != n_main or extra != 3 or nsw != len(sw) or ntam_pass != ntam else 0)
+    print(f"chain-parameter checks: {extra}/{len(mixed)} mixed-chain pairs rejected")
+    sys.exit(1 if fails or npass != n_main or extra != len(mixed) or nsw != len(sw) or ntam_pass != ntam else 0)
 
 if __name__ == "__main__":
     main()

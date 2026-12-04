@@ -1,5 +1,5 @@
 # Bin target of rollup/circuits/Cargo.toml
-programs = ["z6m_gnosis_chiado_leaf"]
+programs = ["z6m_gnosis_leaf"]
 aggregate-publics = "../aggregate_publics.circom"
 n-publics-agg = 64
 free-inputs = 0

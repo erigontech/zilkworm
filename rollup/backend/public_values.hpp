@@ -14,6 +14,19 @@ namespace zilk::rollup {
 
 inline constexpr uint32_t kSchemaV1 = 0x474E5631;
 inline constexpr uint64_t kChiadoChainId = 10200;
+inline constexpr uint64_t kGnosisChainId = 100;
+
+constexpr uint64_t chain_id_from_name(std::string_view name) {
+    if (name == "chiado") return kChiadoChainId;
+    if (name == "gnosis") return kGnosisChainId;
+    return 0;
+}
+
+constexpr const char* chain_name_from_id(uint64_t id) {
+    if (id == kChiadoChainId) return "chiado";
+    if (id == kGnosisChainId) return "gnosis";
+    return nullptr;
+}
 inline constexpr size_t kStreamBytes = 256;
 inline constexpr size_t kSlotCount = 64;
 inline constexpr size_t kVerifierBytes = 512;

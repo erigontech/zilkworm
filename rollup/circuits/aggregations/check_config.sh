@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# usage: check_config.sh [toml [circuit]]; defaults: gnosis_chiado.toml beside this script, repo circuit
+# usage: check_config.sh [toml [circuit]]; defaults: gnosis.toml beside this script, repo circuit
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-toml="${1:-$here/gnosis_chiado.toml}"
+toml="${1:-$here/gnosis.toml}"
 circuit="${2:-$here/../aggregate_publics.circom}"
 strict=""; [ -n "${1:-}" ] || strict=strict
 exec python3 -I - "$toml" "$circuit" "$strict" <<'PY'

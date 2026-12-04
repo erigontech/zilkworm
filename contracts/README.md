@@ -60,9 +60,9 @@ The adapter declares its own interface for the external ABI. Only the test impor
 | `src/PublicValuesV1.sol` | Decodes the 256-byte stream (length, schema, padding checks) and builds the 512-byte verifier form |
 | `src/GnosisRangeVerifier.sol` | `submitRange(publicValues, proof, isAggregate)`: poster-only, checks chain id, anchor link and ordering, calls the verifier, advances the terminal |
 | `src/MockZiskVerifier.sol` | Mock for anvil only; constructor reverts unless chain id is 31337 |
-| `test/GnosisRangeVerifier.t.sol` | Vector, state-machine, fuzz and real-verifier wiring tests; reads `../rollup/vectors/public_values_v1.json` |
-| `script/DeployAndSubmit.s.sol` | `run()` deploys; `submitJson()` and `submitVectorLeaf()` submit |
-| `script/anvil_demo.sh` | Starts anvil, deploys, submits L1 and L2, shows a replay revert; logs under `LOGS` (default `out/anvil_demo/`, git-ignored); calldata file in git-ignored `calldata/` |
+| `test/GnosisRangeVerifier.t.sol` | Vector, state-machine, fuzz and real-verifier wiring tests; each suite runs for Chiado (`public_values_v1.json`, chain 10200) and Gnosis (`public_values_v1_gnosis.json`, chain 100); `CrossChainTest` checks that a deployment rejects the other chain's stream |
+| `script/DeployAndSubmit.s.sol` | `CHAIN_ID` (default 10200) sets the deployment chain; `VECTOR_FILE` picks the vector file; `run()` deploys; `submitJson()` and `submitVectorLeaf()` submit |
+| `script/anvil_demo.sh` | `ROLLUP_CHAIN=chiado\|gnosis`; starts anvil, deploys, submits L1 and L2, shows a replay revert; logs under `LOGS` (default `out/anvil_demo/`, git-ignored); calldata file in git-ignored `calldata/` |
 
 ## Scope of the claim
 

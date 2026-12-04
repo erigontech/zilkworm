@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <cstdlib>
 #include <fstream>
@@ -22,14 +23,39 @@ namespace fs = std::filesystem;
 
 namespace {
 
-const json& vectors() {
-    static const json j = [] {
-        std::ifstream in(ROLLUP_VECTORS_PATH);
-        REQUIRE(in.good());
-        return json::parse(in);
-    }();
-    return j;
+struct VectorSet {
+    json doc;
+    uint64_t chain;
+};
+
+const VectorSet& vector_set(int i) {
+    static const VectorSet sets[2] = {
+        {[] {
+             std::ifstream in(ROLLUP_VECTORS_PATH);
+             REQUIRE(in.good());
+             return json::parse(in);
+         }(),
+         kChiadoChainId},
+        {[] {
+             std::ifstream in(ROLLUP_VECTORS_PATH_GNOSIS);
+             REQUIRE(in.good());
+             return json::parse(in);
+         }(),
+         kGnosisChainId}};
+    return sets[i];
 }
+
+int g_set_index = 0;
+
+// Selects the vector set of a chain for the test case; the default is Chiado.
+struct UseVectors {
+    explicit UseVectors(int i) { g_set_index = i; }
+    ~UseVectors() { g_set_index = 0; }
+};
+
+const json& vectors() { return vector_set(g_set_index).doc; }
+uint64_t vec_chain() { return vector_set(g_set_index).chain; }
+uint64_t other_chain() { return vec_chain() == kChiadoChainId ? kGnosisChainId : kChiadoChainId; }
 
 Bytes32 b32(const json& s) { return bytes32_from_hex(s.get<std::string>()).value(); }
 
@@ -110,13 +136,19 @@ std::map<std::string, fs::path> write_leaf_files(const fs::path& dir) {
 }  // namespace
 
 TEST_CASE("constants match the vector file", "[codec]") {
+    const UseVectors use(GENERATE(0, 1));
+    INFO((vec_chain() == kChiadoChainId ? "chiado vectors" : "gnosis vectors"));
     const auto& c = vectors()["constants"];
-    CHECK(c["chiado_chain_id"].get<uint64_t>() == kChiadoChainId);
+    CHECK(c["chain_id"].get<uint64_t>() == vec_chain());
+    CHECK(c["chain_name"].get<std::string>() == (vec_chain() == kChiadoChainId ? "chiado" : "gnosis"));
+    CHECK(chain_id_from_name(c["chain_name"].get<std::string>()) == vec_chain());
     CHECK(to_hex(kMockProofWord0) == c["mock_proof_word0"].get<std::string>());
     CHECK(std::stoull(c["schema_u32"]["decimal"].get<std::string>()) == kSchemaV1);
 }
 
 TEST_CASE("leaves: encode, decode, slots, verifier form, digest, mock words", "[codec]") {
+    const UseVectors use(GENERATE(0, 1));
+    INFO((vec_chain() == kChiadoChainId ? "chiado vectors" : "gnosis vectors"));
     const Bytes32 leaf_vk = example_key("leaf_program_vk"), root_c = example_key("root_c_vadcop_final");
     const Bytes32 rec = example_key("recurser_vk");
     for (const auto& leaf : vectors()["leaves"]) {
@@ -146,6 +178,8 @@ TEST_CASE("leaves: encode, decode, slots, verifier form, digest, mock words", "[
 }
 
 TEST_CASE("folds: C++ rule equals the expected slots", "[codec]") {
+    const UseVectors use(GENERATE(0, 1));
+    INFO((vec_chain() == kChiadoChainId ? "chiado vectors" : "gnosis vectors"));
     const Bytes32 rec = example_key("recurser_vk");
     std::map<std::string, Slots> known;
     for (const auto& leaf : vectors()["leaves"]) known[leaf["name"]] = slots_of(leaf["slots"]);
@@ -158,7 +192,7 @@ TEST_CASE("folds: C++ rule equals the expected slots", "[codec]") {
         CHECK(known[fo["a"]["ref"]] == a);
         CHECK(known[fo["b"]["ref"]] == b);
         const Slots expected = slots_of(fo["expected"]["slots"]);
-        auto r = fold(a, b, kChiadoChainId);
+        auto r = fold(a, b, vec_chain());
         REQUIRE(r.has_value());
         CHECK(*r == expected);
         CHECK(to_hex(to_stream(*r)) == fo["expected"]["stream_hex"].get<std::string>());
@@ -174,6 +208,8 @@ TEST_CASE("folds: C++ rule equals the expected slots", "[codec]") {
 }
 
 TEST_CASE("fold_rejects: exact C++ error code", "[codec]") {
+    const UseVectors use(GENERATE(0, 1));
+    INFO((vec_chain() == kChiadoChainId ? "chiado vectors" : "gnosis vectors"));
     size_t n = 0;
     for (const auto& r : vectors()["fold_rejects"]) {
         const auto& layers = r["layers"];
@@ -182,7 +218,7 @@ TEST_CASE("fold_rejects: exact C++ error code", "[codec]") {
         auto a = from_slots(raw_slots(r["a_slots"])), b = from_slots(raw_slots(r["b_slots"]));
         REQUIRE(a.has_value());
         REQUIRE(b.has_value());
-        auto out = fold(*a, *b, kChiadoChainId);
+        auto out = fold(*a, *b, vec_chain());
         REQUIRE_FALSE(out.has_value());
         CHECK(std::string(to_string(out.error())) == r["reason"].get<std::string>());
         ++n;
@@ -191,6 +227,8 @@ TEST_CASE("fold_rejects: exact C++ error code", "[codec]") {
 }
 
 TEST_CASE("circuit-only rejects: out-of-range slots fail from_slots", "[codec]") {
+    const UseVectors use(GENERATE(0, 1));
+    INFO((vec_chain() == kChiadoChainId ? "chiado vectors" : "gnosis vectors"));
     size_t n = 0;
     for (const auto& r : vectors()["fold_rejects"]) {
         const auto& layers = r["layers"];
@@ -204,13 +242,15 @@ TEST_CASE("circuit-only rejects: out-of-range slots fail from_slots", "[codec]")
 }
 
 TEST_CASE("decode_rejects: exact C++ error code", "[codec]") {
+    const UseVectors use(GENERATE(0, 1));
+    INFO((vec_chain() == kChiadoChainId ? "chiado vectors" : "gnosis vectors"));
     size_t n = 0;
     for (const auto& r : vectors()["decode_rejects"]) {
         const auto& layers = r["layers"];
         if (std::find(layers.begin(), layers.end(), "cpp") == layers.end()) continue;
         INFO(r["name"]);
         const auto bytes = from_hex(r["stream_hex"].get<std::string>()).value();
-        auto d = decode(bytes, kChiadoChainId);
+        auto d = decode(bytes, vec_chain());
         REQUIRE_FALSE(d.has_value());
         CHECK(std::string(to_string(d.error())) == r["reason"].get<std::string>());
         ++n;
@@ -219,10 +259,13 @@ TEST_CASE("decode_rejects: exact C++ error code", "[codec]") {
 }
 
 TEST_CASE("wrong chain id is rejected on decode and fold", "[codec]") {
+    const UseVectors use(GENERATE(0, 1));
+    INFO((vec_chain() == kChiadoChainId ? "chiado vectors" : "gnosis vectors"));
     const auto& l1 = vectors()["leaves"][0];
-    CHECK(decode(stream_of_hex(l1["stream_hex"]), 100).error() == DecodeError::chain);
+    CHECK(decode(stream_of_hex(l1["stream_hex"]), other_chain()).error() == DecodeError::chain);
     const Slots s = slots_of(l1["slots"]);
-    CHECK(fold(s, s, 100).error() == FoldError::chain_a);
+    CHECK(fold(s, s, other_chain()).error() == FoldError::chain_a);
+    CHECK(decode(stream_of_hex(l1["stream_hex"]), vec_chain()).has_value());
 }
 
 TEST_CASE("zisk publics conversion", "[zisk]") {
@@ -406,6 +449,8 @@ TEST_CASE("mock backend end to end with the circom witness generator", "[mock][c
 }
 
 TEST_CASE("circom generator: every fold vector accepts with the expected slots", "[circom]") {
+    const UseVectors use(GENERATE(0, 1));
+    INFO((vec_chain() == kChiadoChainId ? "chiado vectors" : "gnosis vectors"));
     const fs::path gen = require_generator();
     const fs::path dir = fresh_dir("circom_accept");
     for (const auto& fo : vectors()["folds"]) {
@@ -419,6 +464,8 @@ TEST_CASE("circom generator: every fold vector accepts with the expected slots",
 }
 
 TEST_CASE("circom generator: every circuit-layer reject fails", "[circom]") {
+    const UseVectors use(GENERATE(0, 1));
+    INFO((vec_chain() == kChiadoChainId ? "chiado vectors" : "gnosis vectors"));
     const fs::path gen = require_generator();
     const fs::path dir = fresh_dir("circom_reject");
     size_t n = 0;
@@ -435,6 +482,8 @@ TEST_CASE("circom generator: every circuit-layer reject fails", "[circom]") {
 }
 
 TEST_CASE("circom generator: C++ rule and circuit agree on every reject with both layers", "[circom]") {
+    const UseVectors use(GENERATE(0, 1));
+    INFO((vec_chain() == kChiadoChainId ? "chiado vectors" : "gnosis vectors"));
     const fs::path gen = require_generator();
     const fs::path dir = fresh_dir("circom_agree");
     size_t n = 0;
@@ -445,7 +494,7 @@ TEST_CASE("circom generator: C++ rule and circuit agree on every reject with bot
             continue;
         INFO(rj["name"]);
         const auto ra = raw_slots(rj["a_slots"]), rb = raw_slots(rj["b_slots"]);
-        auto cpp = fold(slots_of(rj["a_slots"]), slots_of(rj["b_slots"]), kChiadoChainId);
+        auto cpp = fold(slots_of(rj["a_slots"]), slots_of(rj["b_slots"]), vec_chain());
         auto circ = run_fold_witness(gen, dir, ra, rb);
         REQUIRE(circ.has_value());
         CHECK_FALSE(cpp.has_value());
@@ -453,6 +502,46 @@ TEST_CASE("circom generator: C++ rule and circuit agree on every reject with bot
         ++n;
     }
     CHECK(n > 0);
+}
+
+TEST_CASE("circom generator: one chain-neutral circuit, chains pass through and never mix", "[circom]") {
+    const fs::path gen = require_generator();
+    const fs::path dir = fresh_dir("circom_chains");
+    const auto fold_of = [&](int set) {
+        const UseVectors use(set);
+        const auto& fo = vectors()["folds"][0];
+        return std::pair{raw_slots(fo["a"]["slots"]), raw_slots(fo["b"]["slots"])};
+    };
+    const auto [ca, cb] = fold_of(0);
+    const auto [ga, gb] = fold_of(1);
+    for (const auto& [a, b, chain] : {std::tuple{ca, cb, kChiadoChainId}, std::tuple{ga, gb, kGnosisChainId}}) {
+        auto r = run_fold_witness(gen, dir, a, b);
+        REQUIRE(r.has_value());
+        REQUIRE(r->has_value());
+        CHECK((**r)[1] == chain);
+        CHECK((**r)[2] == 0);
+    }
+    for (const auto& [a, b] : {std::pair{ca, gb}, std::pair{ga, cb}}) {
+        auto r = run_fold_witness(gen, dir, a, b);
+        REQUIRE(r.has_value());
+        CHECK_FALSE(r->has_value());
+    }
+    for (int set : {0, 1}) {
+        const UseVectors use(set);
+        size_t n = 0;
+        for (const auto& rj : vectors()["fold_rejects"]) {
+            const auto& layers = rj["layers"];
+            if (std::find(layers.begin(), layers.end(), "circuit") != layers.end()) continue;
+            if (std::find(layers.begin(), layers.end(), "cpp") == layers.end()) continue;
+            INFO(rj["name"]);
+            auto circ = run_fold_witness(gen, dir, raw_slots(rj["a_slots"]), raw_slots(rj["b_slots"]));
+            REQUIRE(circ.has_value());
+            REQUIRE(circ->has_value());
+            CHECK_FALSE(fold(slots_of(rj["a_slots"]), slots_of(rj["b_slots"]), vec_chain()).has_value());
+            ++n;
+        }
+        CHECK(n == 2);
+    }
 }
 
 TEST_CASE("mock fold with a linked-wrong pair reports the C++ code", "[circom]") {

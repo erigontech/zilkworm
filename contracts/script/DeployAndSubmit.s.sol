@@ -7,7 +7,7 @@ import {MockZiskVerifier} from "../src/MockZiskVerifier.sol";
 import {IZkProgramVerifier} from "../src/IZkProgramVerifier.sol";
 
 /// @notice Local deployment and submission. Env: VERIFIER (optional), POSTER, LEAF_VK, LEAF_ROOTC,
-/// RECURSER_VK, CHAIN_ID, and either ANCHOR_JSON (file with number, hash, stateRoot) or
+/// RECURSER_VK, CHAIN_ID (default 10200 Chiado; 100 Gnosis), VECTOR_FILE (submitVectorLeaf only), and either ANCHOR_JSON (file with number, hash, stateRoot) or
 /// ANCHOR_NUMBER, ANCHOR_HASH, ANCHOR_STATE_ROOT.
 contract DeployAndSubmit is Script {
     string constant VECTORS = "../rollup/vectors/public_values_v1.json";
@@ -60,7 +60,7 @@ contract DeployAndSubmit is Script {
 
     /// @notice Submits leaf VECTOR_LEAF (index) of the shared vector file with its mock proof.
     function submitVectorLeaf() external {
-        string memory j = vm.readFile(VECTORS);
+        string memory j = vm.readFile(vm.envOr("VECTOR_FILE", VECTORS));
         string memory b = string.concat(".leaves[", vm.toString(vm.envUint("VECTOR_LEAF")), "].");
         _submit(
             vm.parseJsonBytes(j, string.concat(b, "stream_hex")),

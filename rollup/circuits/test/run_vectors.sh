@@ -4,6 +4,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../../.." && pwd)"
 build="$here/../build"
 vec="${VECTORS:-$root/rollup/vectors/public_values_v1.json}"
+vec_gnosis="${VECTORS_GNOSIS:-$root/rollup/vectors/public_values_v1_gnosis.json}"
 mkdir -p "$build"
 cores="$(nproc)"
 jobs="${JOBS:-$((cores < 12 ? cores : 12))}"
@@ -21,9 +22,8 @@ build_main() {
   make -C "$build/${stem}_cpp" -j"$jobs" >/dev/null
 }
 build_main "$here/fold_test_main.circom" fold_test_main --O2
-build_main "$here/fold_test_main_chain100.circom" fold_test_main_chain100 --O2
 mkdir -p "$build/o0src"
 cp "$here/fold_test_main.circom" "$build/o0src/fold_test_main_O0.circom"
 sed -i 's#"../aggregate_publics.circom"#"'"$here"'/../aggregate_publics.circom"#' "$build/o0src/fold_test_main_O0.circom"
 build_main "$build/o0src/fold_test_main_O0.circom" fold_test_main_O0 --O0
-python3 "$here/run_vectors.py" "$vec" "$build"
+python3 "$here/run_vectors.py" "$vec" "$vec_gnosis" "$build"
