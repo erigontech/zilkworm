@@ -243,6 +243,10 @@ WarmRecorder::Dump WarmRecorder::dump() noexcept {
             d.why = "sync/rename failed";
             return d;
         }
+        {  // the rename is only as durable as the directory entry that names the file
+            const cpd::Fd dird{::open(cfg_.dir.c_str(), O_RDONLY | O_CLOEXEC)};
+            if (dird.fd >= 0) (void)!::fsync(dird.fd);
+        }
         d.ok = true;
         d.keys = rows.size();
         d.bytes = buf.size();
@@ -374,6 +378,7 @@ int64_t WarmRecorder::rank_of_(uint64_t f) const noexcept {
 
 void WarmRecorder::miss(const WarmKey& k) noexcept {
     m_rd_.fetch_add(1, std::memory_order_relaxed);
+    if (hit_.empty()) return;  // no plan: the fp is used by nothing
     const int64_t r = rank_of_(k.fp());
     if (r < 0) return;
     m_rec_.fetch_add(1, std::memory_order_relaxed);
@@ -386,7 +391,7 @@ bool WarmRecorder::warm_one_(const HostDb::Txn& t, const WarmKey& k) const noexc
             case WarmKey::kAccount:
                 return db_.get_account(t, k.addr()).has_value();
             case WarmKey::kSlot:
-                return db_.get_storage(t, k.addr(), k.word()).has_value();
+                return db_.get_storage(t, k.addr(), k.word(), /*touch=*/false).has_value();
             case WarmKey::kCode: {
                 const auto c = db_.get_code(t, k.word());
                 if (!c || c->empty()) return false;
