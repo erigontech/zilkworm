@@ -98,6 +98,19 @@ class HotContracts {
     //! `addr` was pruned down to `frac` of its rows: the budget counts that much.
     void set_resident_frac(const evmc::address& addr, double frac);
 
+    //! The budget share rows still count at (1.0 until a prune; 1.0 when unknown).
+    double frac_of(const evmc::address& addr);
+    //! When `addr` was last warmed (the scorer's clock; -1e18 when never).
+    double warmed_of(const evmc::address& addr);
+    //! The scorer's clock now (the persist dump's scorer_s anchor).
+    double now_s() const;
+
+    //! A loaded dump's entry: rows and the budget share as they were, warmed_s as
+    //! it was (steady s: the resident set counts against the budget at once and
+    //! its rewarm clock continues across the restart). Traffic stays 0: the pool
+    //! feed refills it.
+    void seed(const evmc::address& addr, uint64_t rows, double frac, double warmed_s);
+
     //! Where an interrupted walk of `addr` stopped: the last dup it counted and
     //! the rows it took so far. have = false: there is none.
     WarmPos walk_of(const evmc::address& addr);
@@ -129,11 +142,13 @@ class HotContracts {
     ByAddr by_;
 };
 
-//! HotWarm's reporting and key-stable pruning.
+//! HotWarm's reporting, key-stable pruning and the walked state across a restart.
 struct HotPageOpts {
     uint64_t report_s{600};      //!< --hot-warm-report-s: report every this often, idle only
     uint64_t prune_s{0};         //!< --hot-warm-prune-s: this long after a contract's first warm, drop its pages with no touched slot bucket; 0 off
     bool prune_pageout{false};   //!< --hot-warm-prune-mode: MADV_PAGEOUT (true) or MADV_COLD (false)
+    std::string persist;         //!< --hot-warm-persist <path>: dump walked_ at a clean stop and every report_s; load it at start (empty = off)
+    std::function<uint64_t()> head;  //!< the store's head block, into the dump and against it at load (null: unchecked)
 };
 
 //! The warmer: one low-priority thread that walks a picked contract's storage
@@ -188,6 +203,10 @@ class HotWarm {
     //! it failed.
     uint64_t warm_one();
 
+    //! Writes walked_ to PageOpts::persist (tmp + rename); the destructor and the
+    //! idle loop call it, a test drives it. Never throws.
+    void persist_dump() noexcept;
+
     //! Test only: at each batch edge with the rows walked so far -- the edge is
     //! where a walk notices the busy flag, so a test sets it there.
     std::function<void(uint64_t)> on_progress_for_test;
@@ -219,6 +238,8 @@ class HotWarm {
     void run() noexcept;
     void wait_for(std::chrono::milliseconds ms);
     void set_warming(std::string s);
+    //! Reads PageOpts::persist into walked_ + the scorer (constructor, before the thread starts).
+    void persist_load() noexcept;
 
     //! One contract's walk, warmer thread only: its leaf pages, when it finished.
     struct Walked {

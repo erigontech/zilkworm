@@ -822,6 +822,13 @@ void usage() {
         "                         cold = MADV_COLD: the pages stay but go first under\n"
         "                         memory pressure (default); pageout = MADV_PAGEOUT:\n"
         "                         dropped from the page cache at once\n"
+        "  --hot-warm-persist <path>\n"
+        "                         write the warmer's walked state (contracts, page\n"
+        "                         lists) here at a clean stop and every report, and\n"
+        "                         read it back at start, so the first pass after a\n"
+        "                         restart re-advises the page lists instead of walking\n"
+        "                         every row again; a missing or corrupt file starts\n"
+        "                         cold, as before (default off)\n"
         "  --sync-commit          commit each block before answering VALID, instead\n"
         "                         of on a background thread (the default); the txpool's\n"
         "                         sweep after each commit then runs before VALID too\n"
@@ -973,6 +980,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint32_t hot_warm_report_s = 600;
     uint32_t hot_warm_prune_s = 0;
     bool hot_warm_prune_pageout = false;
+    std::string hot_warm_persist;  // --hot-warm-persist <path>; empty = off
     bool txpool_on = true;
     BlockPipeline::Config::Bal record_bal = BlockPipeline::Config::Bal::kAuto;
     size_t txpool_max = 50000;
@@ -1181,6 +1189,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--hot-warm-prune-s") {
             if (!num("--hot-warm-prune-s", hot_warm_prune_s, 0, kAnyValue)) return 2;
+        }
+        else if (a == "--hot-warm-persist") {
+            hot_warm_persist = next("--hot-warm-persist");
         }
         else if (a == "--hot-warm-prune-mode") {
             const std::string v = next("--hot-warm-prune-mode");
@@ -1860,6 +1871,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.hot_warm_report_s = hot_warm_report_s;
     pc.hot_warm_prune_s = hot_warm_prune_s;
     pc.hot_warm_prune_pageout = hot_warm_prune_pageout;
+    pc.hot_warm_persist = hot_warm_persist;
     pc.parallel_account_fold = parallel_account_fold;
     pc.witness_defer = witness_defer;
     pc.root_writes_only = root_writes_only;

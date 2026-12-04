@@ -6,19 +6,24 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #ifdef __linux__
 #include <pthread.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
-#include <unistd.h>
 #endif
 
 #include <zilk_core/print.hpp>
 
+#include <zilk_core/node/cache_persist.hpp>  // crc32, le put/get, Fd (the dump's file plumbing)
 #include <zilk_core/node/cli/warm_walk.hpp>  // dup_count, warm_table (only_key)
 #include <zilk_core/node/pipeline_util.hpp>  // leave_engine_cpu
+
+#include <cstring>
 
 namespace zilkworm::host {
 
@@ -84,6 +89,53 @@ double steady_now_s() {
 std::vector<uint8_t> storage_key(const evmc::address& a) {
     return {a.bytes, a.bytes + 20};
 }
+
+// --hot-warm-persist: walked_ at a clean stop (and every report_s when idle), so
+// the first pass after a restart re-advises the page lists instead of re-reading
+// every row. One file, magic + version + whole-payload crc, tmp + rename.
+
+constexpr char kHwMagic[8] = {'Z', '6', 'M', 'H', 'W', 'S', '1', 0};
+constexpr uint32_t kHwVersion = 1;
+// the header: magic 0, version 8, count 12, pages 16, payload_bytes 24, payload_crc 32,
+// header_crc 36 (bytes 0..35), dump_s 40 (the warmer's steady clock), scorer_s 48 (the
+// scorer's clock, which a test injects), head 56 (the store's head block at the dump),
+// wall_s 64 (system clock, the age check)
+constexpr size_t kHwDumpSAt = 40;
+constexpr size_t kHwScorerSAt = 48;
+constexpr size_t kHwHeadAt = 56;
+constexpr size_t kHwWallSAt = 64;
+constexpr size_t kHwHeaderSize = 96;
+// addr, rows, frac, warmed_s, first_s, done_s, pruned, npages
+constexpr size_t kHwFixed = 20 + 8 + 8 + 8 + 8 + 8 + 1 + 4;
+constexpr size_t kHwIoBuffer = 1u << 20;
+constexpr double kHwMaxAgeS = 3600.0;  // older: seed the scorer, drop the page lists
+constexpr size_t kHwMaxFile = 256ull << 20;  // a bigger file is not ours: cold, and no unbounded alloc
+
+double wall_now_s() {
+    return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+struct HwWriter {
+    int fd;
+    std::vector<uint8_t> buf;
+    uint32_t crc{0xFFFFFFFFu};
+    uint64_t bytes{0};
+    int err{0};
+    explicit HwWriter(int f) : fd{f} { buf.reserve(kHwIoBuffer); }
+    void put(const uint8_t* p, size_t n) {
+        if (err != 0) return;
+        if (buf.size() + n > kHwIoBuffer) flush();
+        if (err == 0) buf.insert(buf.end(), p, p + n);
+    }
+    void flush() {
+        if (buf.empty() || err != 0) return;
+        err = cache_persist::detail::write_exact(fd, buf.data(), buf.size());
+        if (err != 0) return;
+        crc = cache_persist::detail::crc32_update(crc, buf.data(), buf.size());
+        bytes += buf.size();
+        buf.clear();
+    }
+};
 
 }  // namespace
 
@@ -243,6 +295,33 @@ void HotContracts::set_resident_frac(const evmc::address& addr, double frac) {
     by_[addr].frac = std::clamp(frac, 0.0, 1.0);
 }
 
+double HotContracts::frac_of(const evmc::address& addr) {
+    std::lock_guard lk{mu_};
+    const auto it = by_.find(addr);
+    return it == by_.end() ? 1.0 : it->second.frac;
+}
+
+double HotContracts::warmed_of(const evmc::address& addr) {
+    std::lock_guard lk{mu_};
+    const auto it = by_.find(addr);
+    return it == by_.end() ? -1e18 : it->second.warmed_s;
+}
+
+double HotContracts::now_s() const {
+    std::lock_guard lk{mu_};
+    return clock_();
+}
+
+void HotContracts::seed(const evmc::address& addr, uint64_t rows, double frac, double warmed_s) {
+    std::lock_guard lk{mu_};
+    HotContract& c = by_[addr];
+    c.rows = rows;
+    c.rows_s = clock_();
+    c.frac = std::clamp(frac, 0.0, 1.0);
+    c.warmed_s = warmed_s;  // shifted to this boot at load; a pre-reboot dump never gets here
+    c.pos = WarmPos{};
+}
+
 WarmPos HotContracts::walk_of(const evmc::address& addr) {
     std::lock_guard lk{mu_};
     const auto it = by_.find(addr);
@@ -289,6 +368,7 @@ HotWarm::HotWarm(HostDb& db, std::shared_ptr<HotContracts> scorer, std::atomic<b
       slots_(slots), popts_(popts) {
     last_report_s_ = steady_now_s();
     stats_.warming = "-";
+    if (!popts_.persist.empty()) persist_load();  // before the thread starts: walked_ is its own after that
     if (start_thread) {
         try {
             thread_ = std::thread([this] { run(); });
@@ -302,6 +382,216 @@ HotWarm::~HotWarm() {
     stop_.store(true, std::memory_order_relaxed);
     cv_.notify_all();
     if (thread_.joinable()) thread_.join();
+    if (!popts_.persist.empty()) persist_dump();  // the clean stop's dump: after the join, walked_ is ours
+}
+
+// walked_ is the warmer thread's; the dump runs on it, in the destructor after
+// its join, or on a test's thread. Never throws: a failed dump keeps the old file.
+void HotWarm::persist_dump() noexcept {
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string tmp = popts_.persist + "." + std::to_string(::getpid()) + ".tmp";
+    uint32_t count = 0;
+    uint64_t pages_total = 0;
+    bool ok = false;
+    {
+        cache_persist::detail::Fd fd{::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)};
+        if (fd.fd >= 0) {
+            uint8_t zero[kHwHeaderSize] = {};  // the header's place, written once the counts are known
+            ok = cache_persist::detail::write_exact(fd.fd, zero, kHwHeaderSize) == 0;
+            HwWriter w{fd.fd};
+            std::vector<uint8_t> e;
+            for (const auto& [addr, wlk] : walked_) {
+                if (!ok) break;
+                if (wlk.done_s < 0 || wlk.pages.empty()) continue;  // a walk in progress has no settled list
+                e.clear();
+                e.insert(e.end(), addr.bytes, addr.bytes + 20);
+                const auto u64 = [&e](uint64_t v) {
+                    uint8_t b[8];
+                    cache_persist::detail::put_le64(b, v);
+                    e.insert(e.end(), b, b + 8);
+                };
+                const auto f64 = [&e](double v) {
+                    uint8_t b[8];
+                    std::memcpy(b, &v, 8);
+                    e.insert(e.end(), b, b + 8);
+                };
+                u64(wlk.rows);
+                f64(scorer_->frac_of(addr));
+                f64(scorer_->warmed_of(addr));
+                f64(wlk.pruned ? -1.0 : wlk.first_s);  // first_s < 0 on load means "unset": a pruned contract re-prunes from its next live finish
+                f64(wlk.done_s);
+                e.push_back(wlk.pruned ? 1 : 0);
+                e.insert(e.end(), 4, 0);
+                cache_persist::detail::put_le32(e.data() + e.size() - 4,
+                                                static_cast<uint32_t>(wlk.pages.size()));
+                for (const uint32_t pg : wlk.pages) {
+                    uint8_t b[4];
+                    cache_persist::detail::put_le32(b, pg);
+                    e.insert(e.end(), b, b + 4);
+                }
+                w.put(e.data(), e.size());
+                ++count;
+                pages_total += wlk.pages.size();
+            }
+            w.flush();
+            if (w.err == 0 && ::fsync(fd.fd) != 0) w.err = errno;
+            if (w.err == 0) {
+                uint8_t h[kHwHeaderSize] = {};
+                std::memcpy(h, kHwMagic, 8);
+                cache_persist::detail::put_le32(h + 8, kHwVersion);
+                cache_persist::detail::put_le32(h + 12, count);
+                cache_persist::detail::put_le64(h + 16, pages_total);
+                cache_persist::detail::put_le64(h + 24, w.bytes);
+                cache_persist::detail::put_le32(h + 32, w.crc ^ 0xFFFFFFFFu);
+                cache_persist::detail::put_le32(h + 36, cache_persist::detail::crc32(h, 36));
+                const double dump_s = steady_now_s();  // the load shifts done_s/first_s by now - dump_s
+                const double scorer_s = scorer_->now_s();  // warmed_s shifts by the scorer's own clock
+                std::memcpy(h + kHwDumpSAt, &dump_s, 8);
+                std::memcpy(h + kHwScorerSAt, &scorer_s, 8);
+                cache_persist::detail::put_le64(h + kHwHeadAt, popts_.head ? popts_.head() : 0);
+                const double wall_s = wall_now_s();
+                std::memcpy(h + kHwWallSAt, &wall_s, 8);
+                ok = ::lseek(fd.fd, 0, SEEK_SET) == 0 &&
+                     cache_persist::detail::write_exact(fd.fd, h, kHwHeaderSize) == 0;
+            }
+        }
+    }
+    std::error_code ec;
+    if (ok) {
+        std::filesystem::rename(tmp, popts_.persist, ec);
+        ok = !ec;
+    }
+    if (!ok) (void)!::unlink(tmp.c_str());
+    const uint32_t ms = static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    sys_println(std::string{"{\"hotwarm\":\"persist_dump\",\"contracts\":"} + std::to_string(ok ? count : 0) +
+                ",\"pages\":" + std::to_string(ok ? pages_total : 0) + ",\"ms\":" + std::to_string(ms) +
+                (ok ? "" : ",\"why\":\"dump failed, the previous file stands\"") + "}");
+}
+
+// The constructor, before the thread starts. A missing, truncated or corrupt
+// file seeds nothing: the first pass walks from scratch, as with no path.
+void HotWarm::persist_load() noexcept {
+    const auto t0 = std::chrono::steady_clock::now();
+    cache_persist::detail::Fd fd{::open(popts_.persist.c_str(), O_RDONLY | O_CLOEXEC)};
+    std::vector<uint8_t> all;
+    const char* why = "no file";
+    if (fd.fd >= 0) {
+        struct stat st{};
+        if (::fstat(fd.fd, &st) != 0 || st.st_size < static_cast<off_t>(kHwHeaderSize)) {
+            why = "too small";
+        } else if (st.st_size > static_cast<off_t>(kHwMaxFile)) {
+            why = "too big";
+        } else {
+            all.resize(static_cast<size_t>(st.st_size));
+            if (cache_persist::detail::read_exact(fd.fd, all.data(), all.size()) != 0) {
+                why = "read failed";
+                all.clear();
+            }
+        }
+    }
+    uint32_t count = 0, seeded = 0;
+    uint64_t pages = 0;
+    if (!all.empty()) {
+        const uint8_t* h = all.data();
+        do {
+            if (std::memcmp(h, kHwMagic, 8) != 0 || cache_persist::detail::get_le32(h + 8) != kHwVersion) {
+                why = "not a hotwarm dump";
+                break;
+            }
+            if (cache_persist::detail::get_le32(h + 36) != cache_persist::detail::crc32(h, 36)) {
+                why = "header crc";
+                break;
+            }
+            const uint64_t payload_bytes = cache_persist::detail::get_le64(h + 24);
+            if (payload_bytes != all.size() - kHwHeaderSize ||
+                cache_persist::detail::crc32(h + kHwHeaderSize, all.size() - kHwHeaderSize) !=
+                    cache_persist::detail::get_le32(h + 32)) {
+                why = "payload crc";
+                break;
+            }
+            double dump_s, scorer_s;
+            std::memcpy(&dump_s, h + kHwDumpSAt, 8);
+            std::memcpy(&scorer_s, h + kHwScorerSAt, 8);
+            const double shift = steady_now_s() - dump_s;  // < 0: the dump predates this boot
+            const double sshift = scorer_->now_s() - scorer_s;  // the scorer's clock moves on its own
+            if (!std::isfinite(dump_s) || !std::isfinite(scorer_s) || !(shift >= 0) || !(sshift >= 0)) {
+                why = "pre-reboot dump";
+                break;
+            }
+            if (popts_.head) {
+                const uint64_t cur = popts_.head();
+                if (cache_persist::detail::get_le64(h + kHwHeadAt) > cur) {  // a dump from a store ahead of this one
+                    why = "head ahead";
+                    break;
+                }
+            }
+            double wall_s;
+            std::memcpy(&wall_s, h + kHwWallSAt, 8);
+            const double age = std::isfinite(wall_s) ? std::max(0.0, wall_now_s() - wall_s) : kHwMaxAgeS + 1;
+            const bool stale_pages = age > kHwMaxAgeS;  // the page numbers moved too much to advise
+            count = cache_persist::detail::get_le32(h + 12);
+            size_t off = kHwHeaderSize;
+            while (seeded < count) {
+                if (off + kHwFixed > all.size()) {
+                    why = "truncated";
+                    break;
+                }
+                const uint8_t* e = all.data() + off;
+                const uint32_t npages = cache_persist::detail::get_le32(e + kHwFixed - 4);
+                if (off + kHwFixed + static_cast<size_t>(npages) * 4 > all.size()) {
+                    why = "truncated";
+                    break;
+                }
+                evmc::address a{};
+                std::memcpy(a.bytes, e, 20);
+                double frac, warmed_s, first_s, done_s;
+                std::memcpy(&frac, e + 28, 8);
+                std::memcpy(&warmed_s, e + 36, 8);
+                std::memcpy(&first_s, e + 44, 8);
+                std::memcpy(&done_s, e + 52, 8);
+                off += kHwFixed;
+                if (!std::isfinite(frac) || !std::isfinite(warmed_s) || !std::isfinite(done_s) ||
+                    !std::isfinite(first_s)) {
+                    why = "bad double";
+                    break;
+                }
+                warmed_s += sshift;
+                done_s += shift;
+                if (first_s >= 0) first_s += shift;  // -1 (pruned, unset) stays
+                if (warmed_s < 0 || done_s < 0 || first_s < -1.0) {
+                    why = "pre-reboot dump";
+                    break;
+                }
+                Walked w;
+                if (!stale_pages) {
+                    w.pages.resize(npages);
+                    for (uint32_t p = 0; p < npages; ++p)
+                        w.pages[p] = cache_persist::detail::get_le32(all.data() + off + static_cast<size_t>(p) * 4);
+                    pages += npages;
+                }  // stale: no page list, the first pass walks the contract and lists its pages anew
+                off += static_cast<size_t>(npages) * 4;
+                w.rows = cache_persist::detail::get_le64(e + 20);
+                if (stale_pages) {
+                    w.done_s = -1;
+                    w.first_s = -1;
+                } else {
+                    w.done_s = done_s;
+                    w.first_s = first_s;
+                    w.pruned = e[60] != 0;
+                }
+                walked_.emplace(a, std::move(w));
+                scorer_->seed(a, w.rows, frac, warmed_s);
+                ++seeded;
+            }
+            if (seeded == count) why = nullptr;  // the whole payload parsed
+        } while (false);
+    }
+    const uint32_t ms = static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    sys_println(std::string{"{\"hotwarm\":\"persist_load\",\"contracts\":"} + std::to_string(seeded) +
+                ",\"pages\":" + std::to_string(pages) + ",\"ms\":" + std::to_string(ms) +
+                (why ? std::string{",\"why\":\""} + why + "\"" : "") + "}");
 }
 
 void HotWarm::wait_for(std::chrono::milliseconds ms) {
@@ -359,8 +649,10 @@ void HotWarm::run() noexcept {
             if (warm_one() == 0) {
                 const double now = steady_now_s();
                 if ((track_ != nullptr || slots_ != nullptr) && now - last_report_s_ >= double(popts_.report_s) &&
-                    report(now))
+                    report(now)) {
                     last_report_s_ = now;
+                    if (!popts_.persist.empty()) persist_dump();  // idle: the report's cadence carries the dump
+                }
                 wait_for(std::chrono::milliseconds(200));
             }
         } catch (...) {
@@ -397,7 +689,7 @@ uint64_t HotWarm::warm_one() {
     const HotPick p = picks.front();
     Walked& w = walked_[p.addr];
     if (slots_ != nullptr) (void)slots_->add(p.addr);  // execution's reads count from the first warm
-    if (w.pruned) return rewarm_ranges(p, w);  // page numbers moved; the touched buckets did not
+    if (w.pruned && slots_ != nullptr) return rewarm_ranges(p, w);  // page numbers moved; the touched buckets did not (a loaded pruned entry with the prune off re-advises its page list below)
     const bool prune_now = prune_wanted_(w, now_());
     const bool listed = track_ != nullptr && w.done_s >= 0 && !w.pages.empty() && !prune_now;
     const bool page_rewarm = listed && ++w.rewarms % 4 != 0;

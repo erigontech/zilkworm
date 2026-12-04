@@ -10,10 +10,12 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <set>
 #include <sys/mman.h>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -369,6 +371,169 @@ TEST_CASE("hotwarm re-warms a walked contract from its page list, and walks agai
     CHECK(w.stats().rows == 2 * walked);
     pool_round = true;  // a pool round runs: the warmer steps aside
     CHECK(w.warm_one() == 0);
+}
+
+TEST_CASE("hotwarm persist: the first pass after a load re-advises the page list, no rows read", "[node][hotwarm]") {
+    TempDb tmp{"persist"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0), b = addr_at(1);
+    constexpr int kRows = 9000;
+    fill_rows(*db, a, kRows);
+    fill_rows(*db, b, 700);
+    auto track = PageTrack::for_map(tmp.path.filename().string().c_str());
+    REQUIRE(track != nullptr);
+    double t = 1000.0;
+    auto scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40, 0), HotContracts::Clock{[&t] { return t; }});
+    scorer->note_tx(a);
+    scorer->note_tx(b);
+    std::atomic<bool> busy{false}, pool_round{false};
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              ("z6m_hotwarm_persist_" + std::to_string(::getpid()) + ".bin"))
+                                 .string();
+    {
+        HotWarm w{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
+        REQUIRE(w.warm_one() == static_cast<uint64_t>(kRows));  // a: the full walk
+    }  // the destructor dumps: the file exists, b (never walked) is not in it
+    REQUIRE(std::filesystem::exists(path));
+
+    {
+        HotWarm w2{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
+        for (int i = 1; i <= 3; ++i) {  // page-list re-warms from the loaded state
+            CHECK(w2.warm_one() == static_cast<uint64_t>(kRows));
+            CHECK(w2.stats().rows == 0);  // no row read by them
+        }
+        CHECK(w2.warm_one() == static_cast<uint64_t>(kRows));  // the 4th re-warm walks again
+        CHECK(w2.stats().rows == kRows);
+    }  // w2's destructor dumps the walked state again
+    std::filesystem::remove(path);
+}
+
+TEST_CASE("hotwarm persist: a dump_s far in the future (a pre-reboot dump) starts cold", "[node][hotwarm]") {
+    TempDb tmp{"persistepoch"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0);
+    constexpr int kRows = 5000;
+    fill_rows(*db, a, kRows);
+    auto track = PageTrack::for_map(tmp.path.filename().string().c_str());
+    REQUIRE(track != nullptr);
+    double t = 1000.0;
+    auto scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40, 0), HotContracts::Clock{[&t] { return t; }});
+    scorer->note_tx(a);
+    std::atomic<bool> busy{false}, pool_round{false};
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              ("z6m_hotwarm_persistepoch_" + std::to_string(::getpid()) + ".bin"))
+                                 .string();
+    {
+        HotWarm w{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
+        REQUIRE(w.warm_one() == static_cast<uint64_t>(kRows));
+    }
+    // The steady clock restarts at a reboot: push the dump's dump_s far past now.
+    {
+        std::fstream f{path, std::ios::binary | std::ios::in | std::ios::out};
+        f.seekg(40);  // the header's dump_s
+        const double future = 1e12;  // ~31,700 years of uptime
+        uint8_t b[8];
+        std::memcpy(b, &future, 8);
+        f.write(reinterpret_cast<const char*>(b), 8);
+    }
+    HotWarm w2{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
+    CHECK(w2.warm_one() == static_cast<uint64_t>(kRows));  // the full walk: nothing was seeded
+    CHECK(w2.stats().rows == kRows);
+    std::filesystem::remove(path);
+}
+
+TEST_CASE("hotwarm persist: a head ahead starts cold; an old dump seeds the scorer without the page lists",
+          "[node][hotwarm]") {
+    TempDb tmp{"persistvalid"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0);
+    constexpr int kRows = 5000;
+    fill_rows(*db, a, kRows);
+    auto track = PageTrack::for_map(tmp.path.filename().string().c_str());
+    REQUIRE(track != nullptr);
+    double t = 1000.0;  // the walk runs at 1000; the load phase advances it below
+    // rewarm_s 1800: the seeded warmed_s (shifted by the scorer's own clock) blocks the pick
+    auto scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40, 1800), HotContracts::Clock{[&t] { return t; }});
+    scorer->note_tx(a);
+    std::atomic<bool> busy{false}, pool_round{false};
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              ("z6m_hotwarm_persistvalid_" + std::to_string(::getpid()) + ".bin"))
+                                 .string();
+    {
+        HotWarm w{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path, .head = [] { return 100; }},
+                  &pool_round};
+        REQUIRE(w.warm_one() == static_cast<uint64_t>(kRows));  // the walk runs at t = 1000
+    }
+    t = 2801.0;  // past rewarm_s: only a SEEDED warmed_s (shifted to 2801) can block the pick now
+
+    SECTION("a head ahead of the store's: cold, nothing seeded") {
+        HotWarm w2{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path, .head = [] { return 50; }},
+                   &pool_round};
+        CHECK(scorer->warmed_of(a) == 1000.0);  // the load left the scorer alone
+        CHECK(w2.warm_one() == static_cast<uint64_t>(kRows));  // the full walk, on the walk's old warmed_s
+        CHECK(w2.stats().rows == kRows);
+    }
+
+    SECTION("a dump older than an hour: the scorer is seeded, the page lists are dropped") {
+        {
+            std::fstream f{path, std::ios::binary | std::ios::in | std::ios::out};
+            f.seekg(64);  // the header's wall_s
+            const double old = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count() -
+                               7200.0;
+            uint8_t b[8];
+            std::memcpy(b, &old, 8);
+            f.write(reinterpret_cast<const char*>(b), 8);
+        }
+        HotWarm w2{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
+        CHECK(scorer->warmed_of(a) == 2801.0);  // seeded, shifted by the scorer's clock
+        CHECK(w2.warm_one() == 0);  // the seeded warmed_s blocks the pick: no walk, no advice
+        CHECK(w2.stats().rows == 0);
+    }
+    std::filesystem::remove(path);
+}
+
+TEST_CASE("hotwarm persist: a missing, truncated or corrupt file starts from scratch", "[node][hotwarm]") {
+    TempDb tmp{"persistbad"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0);
+    constexpr int kRows = 5000;
+    fill_rows(*db, a, kRows);
+    auto track = PageTrack::for_map(tmp.path.filename().string().c_str());
+    REQUIRE(track != nullptr);
+    double t = 1000.0;
+    auto scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40, 0), HotContracts::Clock{[&t] { return t; }});
+    scorer->note_tx(a);
+    std::atomic<bool> busy{false}, pool_round{false};
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              ("z6m_hotwarm_persistbad_" + std::to_string(::getpid()) + ".bin"))
+                                 .string();
+
+    SECTION("missing file") {
+        HotWarm w{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
+        CHECK(w.warm_one() == static_cast<uint64_t>(kRows));  // the full walk, as with no path
+        CHECK(w.stats().rows == kRows);
+    }
+    SECTION("corrupt file") {
+        {
+            std::ofstream f{path, std::ios::binary};
+            f << "not a hotwarm dump at all, just noise";
+        }
+        HotWarm w{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
+        CHECK(w.warm_one() == static_cast<uint64_t>(kRows));
+        CHECK(w.stats().rows == kRows);
+    }
+    SECTION("truncated file") {
+        {
+            HotWarm w{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
+            REQUIRE(w.warm_one() == static_cast<uint64_t>(kRows));
+        }
+        const auto size = std::filesystem::file_size(path);
+        std::filesystem::resize_file(path, size / 2);  // the payload cut in half: the crc cannot match
+        HotWarm w2{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
+        CHECK(w2.warm_one() == static_cast<uint64_t>(kRows));
+        CHECK(w2.stats().rows == kRows);
+    }
+    std::filesystem::remove(path);
 }
 
 TEST_CASE("hotwarm slot buckets are set by get_storage hits and writes of a tracked contract only", "[node][hotwarm]") {
