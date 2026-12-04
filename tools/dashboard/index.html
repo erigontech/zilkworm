@@ -42,6 +42,7 @@ body{background:var(--plane);color:var(--ink);font:14px/1.45 system-ui,-apple-sy
 .val small{font-weight:500;color:var(--ink2);letter-spacing:0;margin-left:4px}
 .v-xl{font-size:52px;letter-spacing:-.025em;line-height:1.05}.v-xl small{font-size:17px}
 .v-lg{font-size:32px;letter-spacing:-.02em}.v-lg small{font-size:15px}
+.blk{font-weight:400;letter-spacing:0;font-variant-numeric:tabular-nums}
 .v-md{font-size:22px}.v-md small{font-size:13px}
 .v-sm{font-size:16px}.v-sm small{font-size:12px}
 .foot{font-size:12px;color:var(--ink2);margin-top:3px}
@@ -124,12 +125,9 @@ input[type=search]{width:220px;max-width:100%}
 .lastv{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 20px}
 .lastv .dl{font-size:14px;font-weight:500;color:var(--ink2);letter-spacing:0}
 .sub2{font-size:13px;color:var(--ink2)}
-.sparkbox{padding-top:14px}
-svg.spark{display:block;width:100%;height:40px;overflow:visible}
-.sparkcap{display:flex;justify-content:space-between;gap:8px;font-size:11.5px;color:var(--ink2);margin-top:4px}
 .hfoot{margin-top:18px;padding-top:16px;border-top:1px solid var(--grid)}
 .half>.hfoot:last-child{margin-top:auto}
-.half .sparkbox+.hfoot{margin-top:18px}
+.half>:nth-last-child(2){margin-bottom:18px}
 .trio{display:grid;grid-template-columns:repeat(3,minmax(0,max-content)) minmax(0,max-content);gap:4px 44px;margin-top:6px;align-items:end}
 .trio .val{margin-top:2px}
 .trio .sec{color:var(--ink2)}
@@ -265,7 +263,6 @@ th:first-child,td:first-child,.l{text-align:left}
               <div class="lbl">Throughput</div>
               <div class="val v-xl" id="heroV">–</div>
               <div class="sub2" id="heroS"></div>
-              <div class="sparkbox"><svg class="spark" id="sparkRoll" aria-label="Throughput trend"></svg><div class="sparkcap"><span id="sparkRollS"></span><span id="sparkRollR"></span></div></div>
               <div class="hfoot">
                 <div class="lbl">Block time, ms</div>
                 <div class="trio">
@@ -278,7 +275,7 @@ th:first-child,td:first-child,.l{text-align:left}
             </div>
             <div class="half">
               <div class="lrow"><span class="lbl">Last block processed</span><span class="badge" id="syncBadge"></span></div>
-              <div class="val v-xl" id="headV">–</div>
+              <div class="val v-lg blk" id="headV">–</div>
               <div class="lastline"><span class="val v-sm" id="lastV">–</span><span class="sub2" id="lastS"></span></div>
               <div class="hfoot duo">
                 <div><div class="lbl">Gas per block, mean</div><div class="val v-md" id="miniGas">–</div><div class="foot">steady blocks</div></div>
@@ -442,19 +439,6 @@ function rows(){
   });
 }
 
-// sparkline: min..max scaled (trend, not magnitude); returns [lo, hi] for the caption
-function spark(svg, vals){
-  clear(svg);
-  const w = svg.clientWidth || 160, hgt = svg.clientHeight || 40; svg.setAttribute("viewBox", `0 0 ${w} ${hgt}`);
-  vals = vals.filter(v => v != null); if (vals.length < 2) return null;
-  const lo = Math.min(...vals), hi = Math.max(lo + 1e-9, Math.min(Math.max(...vals), q(vals, 98) * 1.15));
-  const x = i => 4 + (w-8) * i/(vals.length-1), y = v => hgt - 5 - (hgt-10) * (Math.min(v, hi) - lo)/(hi - lo);
-  s("path", {d: vals.map((v,i) => (i ? "L" : "M") + x(i).toFixed(1) + " " + y(v).toFixed(1)).join(""), fill:"none", stroke:css("--spark"), "stroke-width":1.5, "stroke-linejoin":"round", "stroke-linecap":"round"}, svg);
-  const i = vals.length-1;
-  s("circle", {cx:x(i), cy:y(vals[i]), r:4, fill:css("--s1"), stroke:css("--surface"), "stroke-width":2}, svg);
-  return [lo, Math.max(...vals)];
-}
-
 const PANELS = [];
 function panel(svg, data, opt){
   clear(svg);
@@ -553,10 +537,10 @@ function setStatus(kind, text){
 }
 
 // node CPU % over the last few minutes; hover shows a sample in the value slot
-function cpuChart(svg, vals, step, nowEl, capEl, nowVal){
+function cpuChart(svg, vals, step, nowEl, capEl, nowVal, avgLbl){
   clear(svg);
   const paintNow = (v, cap) => { clear(nowEl).append(h("div", {class:"val v-md"}, v, h("small", null, "%")), h("div", {class:"foot"}, cap)); };
-  paintNow(nowVal, "10 s avg");
+  paintNow(nowVal, avgLbl);
   const n = vals.length, w = svg.clientWidth || 300, H = 64, L = 34, R = 6, T = 4, B = 4, pw = w - L - R, ph = H - T - B;
   svg.setAttribute("viewBox", `0 0 ${w} ${H}`);
   const ago = sec => sec >= 60 ? `${Math.round(sec/60)} min ago` : `${Math.round(sec)} s ago`;
@@ -578,7 +562,7 @@ function cpuChart(svg, vals, step, nowEl, capEl, nowVal){
   hit.addEventListener("pointermove", e => { const r = svg.getBoundingClientRect(), i = Math.max(0, Math.min(n-1, Math.round((e.clientX - r.left - L)/pw * (n-1))));
     ln.setAttribute("x1", x(i)); ln.setAttribute("x2", x(i)); dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(vals[i])); g.setAttribute("visibility", "visible");
     paintNow(fmt(vals[i], 0), i === n-1 ? "latest 2 s" : ago((n-1-i)*step)); });
-  hit.addEventListener("pointerleave", () => { g.setAttribute("visibility", "hidden"); paintNow(nowVal, "10 s avg"); });
+  hit.addEventListener("pointerleave", () => { g.setAttribute("visibility", "hidden"); paintNow(nowVal, avgLbl); });
 }
 
 function renderChrome(){
@@ -626,9 +610,6 @@ function render(){
     $("lastS").textContent = `${fmt(L.lag/1000)} s delay · ${fmt(L.gas/1e6)} Mgas · ${L.txs} txs`;
   }
   for (const [id, k] of [["btMean","mean"], ["btP50","p50"], ["btP95","p95"], ["btP99","p99"]]) $(id).textContent = wn ? fmt(wn[k]) : "–";
-  const rr = spark($("sparkRoll"), data.map(r => r.roll));
-  $("sparkRollS").textContent = `50-block rolling · last ${data.length} blocks`;
-  $("sparkRollR").textContent = rr ? `${fmt(rr[0], 0)}–${fmt(rr[1], 0)} Mgas/s` : "";
 
   PANELS.length = 0;
   $("perSub").textContent = `${data.length} blocks`;
@@ -655,29 +636,37 @@ function render(){
 
   // system: node CPU chart, node memory, storage
   const out = [], disks = Object.entries(st.disk || {}), us = st.usage;
-  $("sysSub").textContent = us ? `${us.window_s} s average of 2 s samples` : "";
+  $("sysSub").textContent = us ? `${us.window_s} s average of ${us.sample_s || 2} s samples` : "";
   if (us && us.node){
     const nd = us.node, svg = s("svg", {class:"cpu", "aria-label":"Node CPU, last minutes"}), now = h("div", {class:"now"});
     const cap = h("div", {class:"capline"}, h("span"), h("span"));
     out.push(h("div", {class:"sect first"}, "CPU"), h("div", {class:"cpurow"}, svg, now), cap,
       h("div", {class:"foot", style:"margin-top:8px"}, [`${us.cores} cores`, us.cpu_model, "100% = one core busy"].filter(Boolean).join(" · ")));
-    requestAnimationFrame(() => cpuChart(svg, nd.cpu_series || [], us.sample_s || 2, now, cap, fmt(nd.cpu_pct, 0)));
+    requestAnimationFrame(() => cpuChart(svg, nd.cpu_series || [], us.sample_s || 2, now, cap, fmt(nd.cpu_pct, 0), `${us.window_s} s avg`));
     const cp = nd.max_gib || us.host.mem_total_gib, pa = nd.anon_gib / cp * 100, pf = Math.min(100 - pa, nd.file_gib / cp * 100);
     const sev = sevOf(pa, 75, 90);  // page cache filling the cap is normal; colour by process memory
     out.push(h("div", {class:"sect"}, "Memory"), tile("Node memory, process", fmt(nd.anon_gib, 1), `GiB of ${fmt(cp, 0)} GiB ${nd.max_gib ? "cap" : "host"}`, {title:"cgroup memory.current; the page cache is reclaimable",
       meter:[{pct:pa, color:sev}, {pct:pf, color:"--s1soft"}],
       key: mkey([[sev, "process", `${fmt(nd.anon_gib, 1)} GiB`], ["--s1soft", "page cache", `${fmt(nd.file_gib, 1)} GiB`], ["--grid", "free", `${fmt(Math.max(0, cp - nd.mem_gib), 1)} GiB`]])}));
   }
-  if (disks.length){
+  // storage: one stacked bar per filesystem; paths on it are segments, the rest of its used space is "other"
+  const fs = new Map();
+  for (const [k, v] of disks){ const key = v.dev ?? k; if (!fs.has(key)) fs.set(key, []); fs.get(key).push([k, v]); }
+  if (fs.size){
     out.push(h("div", {class:out.length ? "sect" : "sect first"}, "Storage"));
-    out.push(h("div", {class:"rows"}, ...disks.map(([k, v]) => {
-      const total = v.pct < 100 ? v.free_g * 100 / (100 - v.pct) : 0, own = v.size_gib != null && total ? Math.min(v.pct, v.size_gib / total * 100) : v.pct;
-      const used = v.size_gib == null ? `${v.pct}% used` : `${int(Math.round(v.size_gib))} GiB used ${v.mount ? "on the disk" : "by the " + k.toLowerCase()}`;
-      return h("div", {title: v.mount ? "filesystem used space" : "allocated size of everything under the path, refreshed every 2 min"},
-        h("div", {class:"r"}, h("span", {class:"nm"}, k), h("span", {class:"m"}, `${used} · ${int(v.free_g)} GiB free`)),
-        h("div", {class:"meter"}, h("div", {style:`width:${own}%;background:var(${sevOf(v.pct, 80, 90)})`}), own < v.pct - 0.5 ? h("div", {style:`width:${v.pct - own}%;background:var(--axis)`}) : null),
-        own < v.pct - 0.5 ? mkey([[sevOf(v.pct, 80, 90), k.toLowerCase()], ["--axis", "other files"], ["--grid", "free"]]) : null);
-    })));
+    for (const grp of fs.values()){
+      const v0 = grp[0][1], total = v0.total_gib ?? v0.free_g * 100 / Math.max(1, 100 - v0.pct), used = v0.used_gib ?? total - v0.free_g;
+      const mount = grp.find(([, v]) => v.mount), parts = grp.filter(([, v]) => !v.mount && v.size_gib != null);
+      const segs = parts.map(([k, v], i) => [i ? "--s1soft" : "--s1", k.toLowerCase(), v.size_gib]);
+      const other = Math.max(0, used - parts.reduce((a, [, v]) => a + v.size_gib, 0));
+      segs.push(["--axis", parts.length ? "other used" : "used", other], ["--grid", "free", Math.max(0, total - used)]);
+      const pc = g => g / total * 100, gib = g => `${int(Math.round(g))} GiB`;
+      out.push(h("div", {title:"path sizes are allocated bytes under each path, refreshed every 2 min"},
+        h("div", {class:"rows"}, h("div", {class:"r"}, h("span", {class:"nm"}, (mount ? mount[0] : grp[0][0]) + " disk"), h("span", {class:"m"}, `${gib(total)} total · ${v0.pct}% used`))),
+        h("div", {class:"meter", style:"height:10px;margin-top:8px"}, ...segs.slice(0, -1).filter(x => x[2] > 0).map(([c, , g]) => h("div", {style:`width:${pc(g)}%;background:var(${c})`}))),
+        mkey(segs.map(([c, t, g]) => [c, t, gib(g)])),
+        v0.pct >= 80 ? h("div", {class:"note"}, icon(v0.pct >= 90 ? "critical" : "warning"), `disk ${v0.pct}% full`) : null));
+    }
   }
   if (!out.length) out.push(h("div", {class:"small"}, "no system data"));
   clear($("svc")).append(...out);

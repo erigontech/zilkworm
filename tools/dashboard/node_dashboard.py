@@ -167,7 +167,7 @@ def _kv(text):
 class Usage:
     """Node container (cgroup v2) and host CPU/memory: sampled every SAMPLE_S, averaged over AVG_S."""
 
-    SAMPLE_S, AVG_S, SERIES_S = 2.0, 10.0, 300.0
+    SAMPLE_S, AVG_S, SERIES_S = 2.0, 12.0, 300.0  # 12 s = one slot
 
     def __init__(self, container):
         self.container, self.cg, self.cg_t = container, None, 0
@@ -347,7 +347,8 @@ class Status:
         for name, path in self.cfg["disks"].items():
             try:
                 du = shutil.disk_usage(path)
-                disk[name] = dict(pct=round(100 * du.used / (du.used + du.free)), free_g=du.free >> 30)
+                disk[name] = dict(pct=round(100 * du.used / (du.used + du.free)), free_g=du.free >> 30,
+                                  dev=os.stat(path).st_dev, used_gib=round(du.used / (1 << 30), 1), total_gib=round((du.used + du.free) / (1 << 30), 1))
                 sz = self.sizes.get(name)
                 if sz:
                     disk[name].update(size_gib=round(sz[0] / (1 << 30), 1), mount=sz[1])  # size of the path's contents
