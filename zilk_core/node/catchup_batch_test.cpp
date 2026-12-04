@@ -1456,6 +1456,58 @@ TEST_CASE("cl-catchup-commit batch: a refused flush on the stop drain lands noth
     r.pipe->batch_disarm_fail_for_test();
 }
 
+TEST_CASE("cl-catchup-commit batch: the stop drain's deadline stops the flush after the in-flight chunk",
+          "[node][catchup][batch][stopdrain]") {
+    // The deadline expires beside a chunk in flight: the drain must honor the
+    // halt -- that chunk commits, the rest drops, and the reopened store's
+    // head is the in-flight chunk's last block. Fails on a drain that keeps
+    // popping past the deadline (it lands the budget's remaining chunks).
+    const auto chain = withdrawal_chain(11, 31);  // 12 blocks: 3 chunks of 4
+    Rig r{"stopdrain-inflight", 512, false, 0, false, /*catchup_commit_batch=*/4};
+    r.pipe->batch_chunk_blocks_for_test(4);
+    r.pipe->pause_batch_flush_for_test(true);
+    for (const auto& b : chain) {
+        const auto o = r.engine->execute_locked(silkworm::Block{b}, true);
+        INFO("batched " << b.header.number << " -> " << static_cast<int>(o.status));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+    }
+    REQUIRE(r.pipe->batch_unlanded_blocks() == chain.size());
+    r.pipe->batch_step_flush_for_test(3);        // the budget would land the chunks AFTER the in-flight one
+    r.pipe->batch_hold_inflight_for_test(true);  // before the unpause: chunk 1 freezes in flight
+    r.pipe->pause_batch_flush_for_test(false);
+    for (int i = 0; i < 5000 && r.pipe->batch_pending_blocks() != 8; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{2});  // chunk 1 popped, frozen before its commit
+    }
+    REQUIRE(r.pipe->batch_pending_blocks() == 8);
+    REQUIRE(r.pipe->batch_unlanded_blocks() == chain.size());  // the 4 in flight + the 8 pending
+    // The drain runs on its own thread; the release (300 ms in, past the
+    // 100 ms deadline) reaches the abandon while it waits out the in-flight
+    // chunk. The 30 s timeout makes a hang fail, not stall.
+    std::promise<BlockPipeline::StopDrain> prom;
+    auto fut = prom.get_future();
+    std::thread drain{[&] {
+        prom.set_value(r.pipe->flush_batch_until(std::chrono::steady_clock::now() + std::chrono::milliseconds{100}));
+    }};
+    std::this_thread::sleep_for(std::chrono::milliseconds{300});
+    r.pipe->batch_hold_inflight_for_test(false);
+    if (fut.wait_for(std::chrono::seconds{30}) != std::future_status::ready) {
+        FAIL("the stop drain did not return within 30 s");
+        drain.detach();  // the never-expected hang: report it, do not stall the run
+        return;
+    }
+    drain.join();
+    const auto d = fut.get();
+    CHECK_FALSE(d.err.has_value());
+    CHECK(d.landed == 4);   // the in-flight chunk committed
+    CHECK(d.dropped == 8);  // the rest is dropped, not it
+    REQUIRE(r.db_head() == chain[3].header.number);  // the in-flight chunk's last block
+    r.engine.reset();
+    r.pipe.reset();
+    r.db.reset();
+    Reopened again{r.tmp.path, 512, 4};
+    REQUIRE(again.db_head() == chain[3].header.number);
+}
+
 TEST_CASE("a failed commit or append puts the head back on the database's", "[node][catchup][nocommit][failblock]") {
     const auto chain = withdrawal_chain(5, 7);
     const uint64_t first = chain.front().header.number;

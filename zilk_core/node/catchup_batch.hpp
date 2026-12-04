@@ -284,6 +284,16 @@ class CatchupBatch final : public HostDb::Overlay {
         cv_.notify_all();
     }
 
+    //! Test only: freezes a popped chunk in flight (before its commit) until released -- the state the
+    //! stop deadline runs against. Set it before the flush may pop, release from another thread.
+    void hold_inflight_for_test(bool hold) {
+        {
+            std::lock_guard lk{mu_};
+            inflight_hold_ = hold;
+        }
+        cv_.notify_all();
+    }
+
     // ---- HostDb::Overlay (the read side): each lookup locks its shard, copies or shares, and releases.
     Hit account(const evmc::address&, AccountRow& out) const noexcept override;
     Hit storage(const evmc::address&, const evmc::bytes32&, evmc::bytes32& out) const noexcept override;
@@ -370,6 +380,7 @@ class CatchupBatch final : public HostDb::Overlay {
     std::atomic<bool> never_{false};
     std::atomic<bool> stop_{false};
     std::atomic<bool> paused_{false};  //!< test only: the flush thread holds
+    bool inflight_hold_{false};  //!< test only, under mu_: a popped chunk freezes before its commit
     std::atomic<uint32_t> chunk_blocks_{static_cast<uint32_t>(kBatchChunkBlocks)};  //!< test only
     std::atomic<int> flush_budget_{-1};  //!< test only: chunks the flush may still land (-1: unlimited)
     std::atomic<bool> halted_{false};  //!< between take_error() and abandon_uncommitted():

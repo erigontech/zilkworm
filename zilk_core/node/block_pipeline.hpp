@@ -622,6 +622,7 @@ class BlockPipeline {
     //! a kill does -- whatever is pending when the rig dies is what a crash
     //! would have lost.
     void pause_batch_flush_for_test(bool pause) { batch_.pause_flush_for_test(pause); }
+    void batch_hold_inflight_for_test(bool hold) { batch_.hold_inflight_for_test(hold); }
     //! Test only: the flush fails with `e` at its next chunk and every one
     //! after, until disarmed -- the real failure path, deterministically.
     void batch_chunk_blocks_for_test(uint32_t n) { batch_.set_chunk_blocks_for_test(n); }

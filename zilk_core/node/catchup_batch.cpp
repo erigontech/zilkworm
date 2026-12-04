@@ -777,6 +777,11 @@ bool CatchupBatch::commit_pending_() {
             // the moment the bound is back under what is pending.
             cv_.notify_all();
         }
+        // Test only: the chunk sits in flight here, so a test can run the stop deadline against it.
+        {
+            std::unique_lock lk{mu_};
+            cv_.wait(lk, [&] { return !inflight_hold_ || stop_.load(std::memory_order_relaxed); });
+        }
         const auto t0 = std::chrono::steady_clock::now();
         auto w = d_.db->begin_write();
         if (!w) return fail_(chunk, w.error());
