@@ -50,10 +50,10 @@ bool AbsenceFilter::begin_build(const HostDb& db) noexcept {
 
 namespace {
 inline MDBX_val key_val_(const evmc::address& a) noexcept {
-    return MDBX_val{const_cast<void*>(a.bytes), 20};
+    return MDBX_val{const_cast<uint8_t*>(a.bytes), 20};
 }
 inline MDBX_val key_val_(const evmc::bytes32& h) noexcept {
-    return MDBX_val{const_cast<void*>(h.bytes), 32};
+    return MDBX_val{const_cast<uint8_t*>(h.bytes), 32};
 }
 }  // namespace
 

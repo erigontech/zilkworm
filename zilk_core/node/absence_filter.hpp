@@ -151,7 +151,7 @@ class AbsenceFilter {
     bool probe_(uint64_t h) const noexcept {
         const uint64_t block = ((h >> 32) * n_blocks_) >> 32;
         const uint64_t lo = h * kBlockMix;
-        const std::atomic<uint64_t>* w = words_.get() + block * kWordsPerBlock;
+        const std::atomic<uint64_t>* w = words_.get() + static_cast<ptrdiff_t>(block * kWordsPerBlock);
         for (unsigned i = 0; i < kProbes; ++i) {
             const uint64_t p = std::rotl(lo, i * 9) & 0x1FF;
             if ((w[static_cast<size_t>(p >> 6)].load(std::memory_order_relaxed) &
@@ -163,7 +163,7 @@ class AbsenceFilter {
         if (words_ == nullptr) return;  // kOff: no bits, nothing armed
         const uint64_t block = ((h >> 32) * n_blocks_) >> 32;
         const uint64_t lo = h * kBlockMix;
-        std::atomic<uint64_t>* w = words_.get() + block * kWordsPerBlock;
+        std::atomic<uint64_t>* w = words_.get() + static_cast<ptrdiff_t>(block * kWordsPerBlock);
         for (unsigned i = 0; i < kProbes; ++i) {
             const uint64_t p = std::rotl(lo, i * 9) & 0x1FF;
             // Relaxed: the insert precedes the row's commit, and the reader's
