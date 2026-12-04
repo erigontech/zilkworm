@@ -22,7 +22,7 @@
 | Wrap | The root artifact | One wrapped artifact | `ProofBackend::wrap` (`mock` for the mock backend, `plonk` otherwise) |
 | Calldata | The wrapped artifact | `calldata.json`, `anchor.json` | `export_calldata` |
 
-In every table below `<store>` is `--store`, `<chain>` is `10200` (Chiado), `<n>` a block number, `<a>-<b>` an anchor and terminal block number, `<backend>` is `mock` or `zisk`, `<from>-<to>` the CLI range.
+In every table below `<store>` is `--store`, `<chain>` is the chain id of `--chain` (`10200` Chiado, `100` Gnosis; see "The chain is chosen by `--chain`"), `<n>` a block number, `<a>-<b>` an anchor and terminal block number, `<backend>` is `mock` or `zisk`, `<from>-<to>` the CLI range.
 
 ### The witness stage writes facts.json last
 
@@ -106,7 +106,7 @@ In every table below `<store>` is `--store`, `<chain>` is `10200` (Chiado), `<n>
 
 | Node vs RPC witnesses, 80 Chiado blocks 24305120..24305199 (8 with transactions, 1,250,531 gas) | Node | RPC |
 |---|---|---|
-| Public values (256-byte v1 stream, ziskemu, rollup ELF `bc19bd8b`) | equal byte for byte on 80 of 80, and equal to the driver's `leaf.stream` | same |
+| Public values (256-byte v1 stream, ziskemu, Chiado-only rollup ELF `bc19bd8b`, before the chain came from the input) | equal byte for byte on 80 of 80, and equal to the driver's `leaf.stream` | same |
 | MFBD size, empty block | about 324 KB | about 151 KB |
 | Leaf steps, average | 1,790,553 | 511,738 |
 | Leaf steps, median | 1,740,554 | 461,825 |
@@ -148,7 +148,7 @@ The node source fills `mfbd` only and leaves `witness_json` empty. Its facts are
 | Item | Decision |
 |---|---|
 | Program lookup | A bare `--leaf-cmd` name is resolved through `PATH` in the driver before the fork; the child calls `execv` on the result |
-| Invocation | `<cmd> [--leaf-arg ...] --mfbd <path> --witness-json <path> --out <path> --chain-id 10200`, no shell. `--leaf-cmd` is one executable path; wrap a longer command line in a script |
+| Invocation | `<cmd> [--leaf-arg ...] --mfbd <path> --witness-json <path> --out <path> --chain-id <chain>`, no shell. `--leaf-cmd` is one executable path; wrap a longer command line in a script |
 | Success | Exit 0 and `<out>` holds exactly 256 bytes that decode as a v1 stream and are not all zero |
 | Failure | Any non-zero exit, a signal, a missing or wrong-size output, an all-zero stream, a stream that does not decode, or fake-leaf output under a non-fake tag (the captured output contains `FAKE LEAF: proves nothing` and the tag is not `fake`; kind `fake_untagged`). The block is "not provable" and the range stops there |
 | Waiting | The executor waits on the child through a pidfd and the output pipe. After the leaf closes its output the pipe is no longer polled, so a quiet leaf costs no CPU (without `pidfd_open` it sleeps in 50 ms steps) |
@@ -172,20 +172,20 @@ The node source fills `mfbd` only and leaves `witness_json` empty. Its facts are
 | Chain id | Accepts `--chain-id N` (digits only, else exit 2) and writes it into the stream |
 | Tag | The driver records `"leaf":"fake"` in every artifact sidecar, `leaf.json`, `tree.json`, `calldata.json`, `anchor.json` and every event. A real leaf is recorded as `"external"`. A store holding fake artifacts never validates for a run with another tag, so the stages are redone |
 
-The real leaf (ZisK emulator on the Chiado guest, M5 part 2) plugs in as one more executable. The Gnosis execution rules it runs are in `docs/rollup/gnosis_differences.md`; the ZisK guest built with `Z6M_ROLLUP=ON` commits the 256-byte v1 stream once, on success only, and nothing otherwise (`docs/architecture.md`, "Rollup public output").
+The real leaf (ZisK emulator on the rollup guest, M5 part 2) plugs in as one more executable. The Gnosis execution rules it runs are in `docs/rollup/gnosis_differences.md`; the ZisK guest built with `Z6M_ROLLUP=ON` commits the 256-byte v1 stream once, on success only, and nothing otherwise (`docs/architecture.md`, "Rollup public output").
 
 | Step | Real leaf: `rollup/leaf/z6m_zisk_leaf.sh` |
 |---|---|
 | Interface | `[--elf PATH] --mfbd P --witness-json P --out P --chain-id N`; never reads the witness JSON. Env: `Z6M_ZISK_ELF` (default ELF), `Z6M_ZISK_ELF_SHA256` (optional pin), `ZISKEMU` (default `ziskemu` on `PATH`) |
 | Work | Frames the MFBD as `[u64 LE len][raw][pad8]`, runs ziskemu (`-m`) on the rollup ELF, writes the first 256 output bytes to `--out`, then prints `z6m_zisk_leaf: steps <n>` on stdout with `n` from the `process_rom() steps=<n>` line of the ziskemu log (no line when the log has none) |
-| Refusals | Exit non-zero for a chain id other than 10200, a missing ELF or ziskemu, an emulator failure or a guest halt with error, and an all-zero stream, a stream whose first 12 bytes are not the v1 Chiado header (a non-rollup ELF), and a `Z6M_ZISK_ELF_SHA256` pin mismatch (no output file is written) |
+| Refusals | Exit non-zero for a chain id other than 10200 or 100, a stream whose chain id differs from the one passed, a missing ELF or ziskemu, an emulator failure or a guest halt with error, and an all-zero stream, a stream whose first 12 bytes are not the v1 header of the expected chain (a non-rollup ELF), and a `Z6M_ZISK_ELF_SHA256` pin mismatch (no output file is written) |
 | Build the ELF | `make z6m_guest_zisk_rollup` gives `prover/guest_zisk/build-rollup/z6m_guest.elf` |
 | Wiring | `Z6M_ZISK_ELF=<ELF> z6m_rollup --leaf-cmd rollup/leaf/z6m_zisk_leaf.sh`, omit `--allow-fake-leaf`. `e2e_anvil.sh` uses this real leaf by default (ELF `prover/guest_zisk/build-rollup/z6m_guest.elf`, `ROLLUP_ELF` overrides, `ZISKEMU` or `ziskemu` on `PATH`); it exits 2 when either is missing and prints the ELF sha256. The fake leaf runs only with `LEAF=fake` or `--allow-fake-leaf` |
 | Test | `rollup_zisk_leaf.test` (ctest, skips without the ELF unless `-DZILK_ZISK_LEAF_REQUIRED=ON`): `-DZILK_ZISK_LEAF_ELF=<ELF> -DZILK_ZISK_LEAF_NATIVE_DIR=<Z6M_ROLLUP build dir> -DZILK_ZISK_LEAF_ZISKEMU=<ziskemu>`; `make rollup-leaf-test` builds both guest ELFs and runs it required, including the refusal of the non-rollup ELF |
-| Rust host | `z6m_prover_zisk --rollup-v1` (or `Z6M_ZISK_V1` set to `1`, `true`, `yes` or `on`; `0`, `false` or `off` disable; `make` sets `Z6M_ZISK_V1=1` when `Z6M_ROLLUP=ON`) reads the 256-byte stream; an all-zero or non-v1 stream is a failed run: `verify` exits non-zero without "Verified" and `prove` saves no proof for it |
+| Rust host | `z6m_prover_zisk --rollup-v1` (or `Z6M_ZISK_V1` set to `1`, `true`, `yes` or `on`; `0`, `false` or `off` disable; `make` sets `Z6M_ZISK_V1=1` and `Z6M_ZISK_V1_CHAIN_ID` when `Z6M_ROLLUP=ON`; v1 mode needs `--rollup-chain-id 10200` or `100` and refuses a stream of another chain) reads the 256-byte stream; an all-zero or non-v1 stream is a failed run: `verify` exits non-zero without "Verified" and `prove` saves no proof for it |
 | Backend | `--backend zisk` replaces the mock; today it is a stub that constructs and then fails every operation, so the driver exits 1 at the first leaf with a `failed` event |
 | Keys | `--leaf-vk`, `--root-c`, `--recurser-vk` replace `--test-keys` |
-| Guest build | The leaf needs the `make z6m_guest_zisk_rollup` ELF. A non-rollup ELF (for example the default `prover/guest_zisk/build/z6m_guest.elf`) is refused by the leaf's header check; the driver's MFBD carries network `Mainnet`, which the Chiado-baked rollup build ignores |
+| Guest build | The leaf needs the `make z6m_guest_zisk_rollup` ELF. A non-rollup ELF (for example the default `prover/guest_zisk/build/z6m_guest.elf`) is refused by the leaf's header check; the driver's MFBD carries network `Mainnet`, which the rollup build ignores (the guest takes the chain from its input network, which must match `--chain`) |
 
 | Part 2 must add | Today |
 |---|---|
@@ -362,7 +362,7 @@ The `error` of a `not_provable` event holds the reason only: `<kind>: <message>`
 |---|---|
 | 0 | Range done, `calldata.json` and `anchor.json` written |
 | 1 | Range not completed: a witness, leaf, fold, wrap or calldata failure, a stop signal, an uncaught exception, an `events.jsonl` open or write error, an RPC source that cannot start (bad URL), canonical headers that cannot be fetched for the reorg check. The `zisk` backend exits 1 at the first leaf (`failed`, "not available") |
-| 2 | Usage error before any work: unknown, incomplete or repeated flag (except `--leaf-arg`); missing `--chain`, `--from`, `--to`, `--store` or `--leaf-cmd`; `--chain` other than `chiado`; unparsable `--from` or `--to`; `from` of 0 or above `to`; more than 10000 blocks; `--backend` other than `mock` or `zisk`; both or neither of `--rpc` and `--witness-dir`; missing or malformed keys without `--test-keys`; `--witness-generator` not a file; `--leaf-cmd` not an executable regular file and not a command on `PATH` (checked before the lock and any fetch); `--leaf-timeout` unparsable, 0 or above one year; `--rpc-concurrency` outside 1 to 4; a fake-leaf flag in `--leaf-arg` without `--allow-fake-leaf`. The library entry point also returns 2 when the backend cannot be constructed |
+| 2 | Usage error before any work: unknown, incomplete or repeated flag (except `--leaf-arg`); missing `--chain`, `--from`, `--to`, `--store` or `--leaf-cmd`; `--chain` other than `chiado` or `gnosis`; unparsable `--from` or `--to`; `from` of 0 or above `to`; more than 10000 blocks; `--backend` other than `mock` or `zisk`; both or neither of `--rpc` and `--witness-dir`; missing or malformed keys without `--test-keys`; `--witness-generator` not a file; `--leaf-cmd` not an executable regular file and not a command on `PATH` (checked before the lock and any fetch); `--leaf-timeout` unparsable, 0 or above one year; `--rpc-concurrency` outside 1 to 4; a fake-leaf flag in `--leaf-arg` without `--allow-fake-leaf`. The library entry point also returns 2 when the backend cannot be constructed |
 | 3 | Store locked by another `z6m_rollup` |
 
 ## The tip-following scheduler reuses the driver parts
@@ -379,6 +379,17 @@ The `error` of a `not_provable` event holds the reason only: `<kind>: <message>`
 | Aggregation size `n` and reorg depth policy | New: decided after M1 timing data (PRD question 5) |
 | Single store, one lock | Replaced by multi-machine stores and a job queue |
 | JSON event file | Supplemented by Prometheus metrics (FR-TEL-1) |
+
+## The chain is chosen by `--chain`
+
+| Item | Chiado | Gnosis |
+|---|---|---|
+| `--chain` | `chiado` | `gnosis` |
+| Chain id (stream slots 1..2, store directory, leaf `--chain-id`) | 10200 | 100 |
+| Default z6m_node (`--node`) | `http://127.0.0.1:18572` | `http://127.0.0.1:28572` |
+| Default Erigon (`--rpc`) | `http://127.0.0.1:18545` | `http://127.0.0.1:28545` |
+
+The driver requires `--chain`; `e2e_anvil.sh` defaults to Chiado. One fold circuit and one leaf guest serve both chains. The defaults live in `rollup/driver/chain_defaults.hpp`.
 
 ## Measured numbers come from the Chiado node and the e2e run
 
@@ -406,7 +417,7 @@ Gas is independent of the number of blocks because one range is one wrap and one
 | Fake leaf proves nothing | A fake-tagged run is a pipeline test only |
 | One range, one process | No scheduler and no multi-machine work. Reorgs are detected only for cached witnesses under `--rpc` (anchored at the highest cached block), not during a run |
 | Mock backend only end to end | The `zisk` backend is a stub, and `e2e_anvil.sh` accepts only `BACKEND=mock` |
-| Chain | Chiado only (`--chain chiado`) |
+| Chain | `--chain chiado` or `gnosis`; no `eth_chainId` check of an explicit `--rpc` or `--node` endpoint |
 | Range size | At most 10000 blocks per run |
 | Leaf and fold are sequential | Only witness fetching is concurrent |
 | Descendants of a leaf after SIGKILL | Only the direct leaf child dies with the driver |

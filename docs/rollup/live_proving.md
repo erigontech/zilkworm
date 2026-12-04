@@ -12,7 +12,7 @@ How to replace every mock in the Gnosis rollup slice with real ZisK proofs and t
 | Verifier | `MockZiskVerifier`, anvil (chain 31337) only | Upstream `ZiskVerifier` behind `ZiskVerifierAdapter` |
 | Keys | `--test-keys` (fake leaf VK and recurser VK, real rootC) | Real leaf VK, real recurser VK, `getRootCVadcopFinal()` |
 | Driver backend | `--backend mock`. `--backend zisk` is a stub that fails at the first leaf | Manual sequence below until the backend lands |
-| Allow-list | `z6m_gnosis_chiado_leaf` named in the TOML, VK never derived | VK derived, baked into the recurser, equal to `leafProgramVK` |
+| Allow-list | `z6m_gnosis_leaf` named in the TOML, VK never derived | VK derived, baked into the recurser, equal to `leafProgramVK` |
 
 | Stage | Guest | Purpose |
 |---|---|---|
@@ -118,9 +118,9 @@ Pins: the rollup guest build needs xPack `riscv-none-elf-gcc` 15.2.0-1.1 as the 
 
 | Fact | Detail |
 |---|---|
-| Target | `z6m_guest_zisk_rollup` runs `make z6m_guest_zisk ZISK_BUILD_DIR=prover/guest_zisk/build-rollup Z6M_ROLLUP=ON Z6M_CHAIN=chiado` (`Makefile:178-179`) |
+| Target | `z6m_guest_zisk_rollup` runs `make z6m_guest_zisk ZISK_BUILD_DIR=prover/guest_zisk/build-rollup Z6M_ROLLUP=ON` (`Makefile:187-188`); no `Z6M_CHAIN`, one ELF serves Chiado and Gnosis |
 | Pinned options | `USE_HASH_KEY` and `Z6M_KEYED_HASH` are ON in rollup builds (`Makefile:142` `ZISK_USE_HASH_KEY ?= ON`, `cmake/z6m_rollup.cmake:24` `set(Z6M_KEYED_HASH ON ...)`, `docs/rollup/keyed_hash.md`) |
-| Expected sha256 | `bc19bd8b74720cb076454a12ef0992735ab9c117c8830c5f15fa4f7f4bd31a53` at `a0207ef96` with evmone `80f227e02` (`docs/rollup/aggregator.md`, `M3/logs/B/35_stage.log`). It holds on the build machine; a different checkout, evmone or compiler gives another ELF (unverified on the GPU box, U14) |
+| Expected sha256 | `2f20d4a807a0a99ff203d61f05cd283e84a1dd82a9221377ddc7f82f155a0a5b` with evmone `80f227e02` (`docs/rollup/aggregator.md`). It holds on the build machine; a different checkout, evmone or compiler gives another ELF (unverified on the GPU box, U14) |
 | On a mismatch | The ELF is another program with another VK. Stop. Find the cause (compiler version, submodule, commit) before deriving any key. A deliberate change is allowed, but the new hash and the commit go into the run log, and every key below is derived from that ELF |
 | Default ELF | `prover/guest_zisk/build/z6m_guest.elf` is the non-rollup guest. The leaf script and the settlement path refuse its output |
 
@@ -131,7 +131,7 @@ Pins: the rollup guest build needs xPack `riscv-none-elf-gcc` 15.2.0-1.1 as the 
 | Build, CPU | `make z6m_prover_zisk` builds `z6m_guest_zisk` first, then `cargo build --release` in `prover/prover_zisk` with the `cpu-only` default feature (`Makefile:223-224`) |
 | Build, GPU | `(cd $REPO/prover/prover_zisk && CUDA_ARCHS=120 cargo build --release --no-default-features --features gpu)` after `make z6m_guest_zisk ZISK_GCC_BIN=<same as the leaf build>` (`build.rs` embeds the default `prover/guest_zisk/build/z6m_guest.elf`, not the rollup one); `CUDA_ARCHS` optional (89 Ada, 90 Hopper, 120 RTX 50xx). Running `make z6m_prover_zisk` afterwards replaces the GPU binary with the CPU one (`docs/zisk-docs.md` section 3.7) |
 | Embedded ELF | `build.rs` embeds `prover/guest_zisk/build/z6m_guest.elf`, the default non-rollup ELF (`prover/prover_zisk/build.rs`) |
-| Rollup use | Pass `--elf $ELF --rollup-v1` before the subcommand (or `Z6M_ZISK_V1=1`). Without `--elf` the host runs the embedded default ELF, and without `--rollup-v1` it parses the 112-byte layout (`prover/prover_zisk/src/main.rs:130-137`) |
+| Rollup use | Pass `--elf $ELF --rollup-v1 --rollup-chain-id <10200 or 100>` before the subcommand (or `Z6M_ZISK_V1=1` and `Z6M_ZISK_V1_CHAIN_ID`; the chain id is required in v1 mode). Without `--elf` the host runs the embedded default ELF, and without `--rollup-v1` it parses the 112-byte layout (`prover/prover_zisk/src/main.rs:130-137`) |
 
 ## The leaf VK is the Merkle root of the ELF's ROM trace
 
@@ -168,7 +168,7 @@ Inputs are the per-block `block.mfbd` files the driver writes (`<store>/10200/jo
 | Pick a block | `export MFBD=<path>/block.mfbd` (or `flatWitnessBundle<n>.mfbd`), `export N=<block number>` |
 | Framed input | `$P --rollup-v1 --elf $ELF --executor ziskemu execute --file-name $MFBD --save-input $OUT/leaf.in` (writes `[u64 len][raw][pad8]`, the input of `ziskemu -i` and `cargo-zisk prove -i`; `docs/zisk-docs.md` section 5, `prover/prover_zisk/src/service.rs:663`) |
 | Native reference | `$REPO/build-zisk-ref-rollup/zilk_core/dev/cli/state_transition $MFBD`, after `make zisk-rollup-ref` (prints `Public Values: 0x<512 hex>`; `tools/scripts/zisk_execute.py:65`) |
-| Emulator stream | `$REPO/rollup/leaf/z6m_zisk_leaf.sh --elf $ELF --mfbd $MFBD --witness-json /dev/null --out $OUT/leaf.stream --chain-id 10200` with `ZISKEMU` set |
+| Emulator stream | `$REPO/rollup/leaf/z6m_zisk_leaf.sh --elf $ELF --mfbd $MFBD --witness-json /dev/null --out $OUT/leaf.stream --chain-id <10200 or 100>` with `ZISKEMU` set (the chain id the stream must carry) |
 | Prove, host | `RUST_LOG=info $P --rollup-v1 --elf $ELF prove --file-name $MFBD --proof-path $OUT/leaf.proof` (default `--proof-type compressed` is VadcopFinal, `service.rs:268-271`; never run on the rollup ELF, U15) |
 | Prove, stock CLI | `cargo-zisk prove -g -e $ELF -i file://$OUT/leaf.in -o $OUT/leaf.cli.proof -y` (no `--minimal`, no `--plonk`: neither flag means VadcopFinal; `embedded/prove.rs@v1.3.2-alpha:18-97`, `proof.rs:15-24`). `-g` exists only in GPU builds |
 | Verify | `$P --rollup-v1 --elf $ELF verify --proof-path $OUT/leaf.proof` (needs the setup step above) or `cargo-zisk verify -p $OUT/leaf.cli.proof` (`verify.rs@v1.3.2-alpha:12-26`) |
@@ -206,11 +206,11 @@ To prove many blocks in one process, use `--test-service --prove-every 1` on a `
 
 | Fact | Detail |
 |---|---|
-| Config | `rollup/circuits/aggregations/gnosis_chiado.toml`: `programs = ["z6m_gnosis_chiado_leaf"]`, `n-publics-agg = 64`, `free-inputs = 0` |
+| Config | `rollup/circuits/aggregations/gnosis.toml`: `programs = ["z6m_gnosis_leaf"]`, `n-publics-agg = 64`, `free-inputs = 0` |
 | Resolution | The TOML's grandparent directory is the guest workspace (`rollup/circuits/`). The name is a bin target there; the ELF is read from `<cargo target dir>/elf/riscv64ima-zisk-zkvm-elf/release/<name>` (release profile only: the CLI maps the name for release and falls back to debug only if `cargo metadata` fails, so staging into debug has no effect; `recurser_common.rs@v1.3.2-alpha:29-46`, `ziskbuild/src/build.rs:220-277`) and its VK is derived from the cache (`cli/src/commands/user/recurser_common.rs@v1.3.2-alpha:17-66`, `ziskbuild/src/aggregation.rs@v1.3.2-alpha:159-230`) |
 | Staging | `rollup/circuits/stage_leaf_elf.sh <ELF>` copies our ELF to that path and runs `check_config.sh` |
 | Every command re-resolves | `setup --aggregation` and every `aggregate` call re-read the staged ELF through `resolve_recurser` (`embedded/aggregate.rs@v1.3.2-alpha:76`). The staged ELF must therefore be the one whose proofs you fold, for the whole stage |
-| Staging trap | Stage after any `cargo build` or `cargo-zisk build` in `rollup/circuits/`: the stub bin writes to the same `release/z6m_gnosis_chiado_leaf` path and silently replaces the staged ELF. Re-run `stage_leaf_elf.sh` and compare the printed sha256 before every `setup --aggregation` and every `aggregate` batch |
+| Staging trap | Stage after any `cargo build` or `cargo-zisk build` in `rollup/circuits/`: the stub bin writes to the same `release/z6m_gnosis_leaf` path and silently replaces the staged ELF. Re-run `stage_leaf_elf.sh` and compare the printed sha256 before every `setup --aggregation` and every `aggregate` batch |
 
 | Allow-list rule | Detail |
 |---|---|
@@ -249,9 +249,9 @@ The tag exists at commit `eda04742b64abe0e5322a8231f0155438ffb62fe` (`L3/researc
 | Echo inputs | The three vector leaves L1, L2, L3 are valid, contiguous streams (`rollup/vectors/public_values_v1.json`). The script below writes `$OUT/echo/L{1,2,3}.in` |
 | Stage under the leaf name | `export ECHO_ELF=$OUT/zisk-src/examples/recurser/l2/guest/target/elf/riscv64ima-zisk-zkvm-elf/release/recurser_l2_guest && $REPO/rollup/circuits/stage_leaf_elf.sh $ECHO_ELF` |
 | Echo leaf VK | `cargo-zisk setup -e $ECHO_ELF`, then `$P --elf $ECHO_ELF setup` and the VK printing above. `export ECHO_VK=0x...` |
-| Recurser | `cargo-zisk setup --aggregation $REPO/rollup/circuits/aggregations/gnosis_chiado.toml` (`embedded/setup.rs@v1.3.2-alpha:23-31,63-85`) |
+| Recurser | `cargo-zisk setup --aggregation $REPO/rollup/circuits/aggregations/gnosis.toml` (`embedded/setup.rs@v1.3.2-alpha:23-31,63-85`) |
 | Prove three leaves | `for i in 1 2 3; do cargo-zisk prove -g -e $ECHO_ELF -i file://$OUT/echo/L$i.in -o $OUT/echo/L$i.proof; done` |
-| Fold | `cargo-zisk aggregate -g -a $REPO/rollup/circuits/aggregations/gnosis_chiado.toml --proof-a $OUT/echo/L1.proof --proof-b $OUT/echo/L2.proof -o $OUT/echo/L12.proof`, then the same with `--proof-a $OUT/echo/L12.proof --proof-b $OUT/echo/L3.proof -o $OUT/echo/L123.proof` (`embedded/aggregate.rs@v1.3.2-alpha:15-62`; a fold of folds is the upstream pattern, `examples/recurser/l2/README.md@v1.3.2-alpha`). Omit `--root-c-recurser-agg` and `--free-inputs-*`: the recurser reads its own verkey and `n_free = 0` |
+| Fold | `cargo-zisk aggregate -g -a $REPO/rollup/circuits/aggregations/gnosis.toml --proof-a $OUT/echo/L1.proof --proof-b $OUT/echo/L2.proof -o $OUT/echo/L12.proof`, then the same with `--proof-a $OUT/echo/L12.proof --proof-b $OUT/echo/L3.proof -o $OUT/echo/L123.proof` (`embedded/aggregate.rs@v1.3.2-alpha:15-62`; a fold of folds is the upstream pattern, `examples/recurser/l2/README.md@v1.3.2-alpha`). Omit `--root-c-recurser-agg` and `--free-inputs-*`: the recurser reads its own verkey and `n_free = 0` |
 | Verify the fold | `cargo-zisk verify -p $OUT/echo/L123.proof --setup-vk <recurser verkey.json>`. The pin makes the allow-list reach every leaf of the tree (`examples/recurser/l2/README.md@v1.3.2-alpha`, note on the allow-list) |
 
 ```
@@ -275,7 +275,7 @@ The inputs script was run on the shared vectors: each file is 264 bytes (`[u64 2
 |---|---|
 | Stage the rollup ELF | `$REPO/rollup/circuits/stage_leaf_elf.sh $ELF` (prints the staged path and sha256; the hash must equal the one from the leaf build) |
 | Config check | `$REPO/rollup/circuits/aggregations/check_config.sh` (prints `config OK`) |
-| Recurser | `cargo-zisk setup --aggregation $REPO/rollup/circuits/aggregations/gnosis_chiado.toml`. The leaf must be set up first (`cargo-zisk setup -e $ELF`), because the resolver reads the cached VK. The new `recurser_id` differs from the echo one, since the program VK is part of the id (`recurser/src/manifest.rs@v1.3.2-alpha:33-80`) |
+| Recurser | `cargo-zisk setup --aggregation $REPO/rollup/circuits/aggregations/gnosis.toml`. The leaf must be set up first (`cargo-zisk setup -e $ELF`), because the resolver reads the cached VK. The new `recurser_id` differs from the echo one, since the program VK is part of the id (`recurser/src/manifest.rs@v1.3.2-alpha:33-80`) |
 | Prove leaves | One `cargo-zisk prove -g -e $ELF -i file://<n>.in -o <n>.proof` per block |
 | Fold tree | `cargo-zisk aggregate -g -a <toml> --proof-a <a> --proof-b <b> -o <ab>`. Use the balanced tree of the driver (`docs/rollup/driver.md`): pairs `(0,1)`, `(2,3)`, odd node carried up. Any tree gives the same publics (`docs/rollup/aggregator.md`) |
 
@@ -398,7 +398,7 @@ For stage 1 replace the anchor variables with the values of `A=<store>/10200/ran
 | `wrapperId` | `mock` | `plonk` | Backend wrap result |
 | Leaf tag in artifacts | `fake` or `external` | `external` | Driver |
 | Chain guard | `MockZiskVerifier` and the script refuse chains other than 31337 | Not applicable: the real verifier deploys anywhere | `MockZiskVerifier.sol` constructor, `DeployAndSubmit.s.sol:32` |
-| Allow-list | Name only, VK never derived | One entry whose derived VK equals `LEAF_VK` | `gnosis_chiado.toml` plus `stage_leaf_elf.sh`; checked with the manifest script |
+| Allow-list | Name only, VK never derived | One entry whose derived VK equals `LEAF_VK` | `gnosis.toml` plus `stage_leaf_elf.sh`; checked with the manifest script |
 | Recurser | Not set up | `recurser_id` of the staged leaf, recurser VK | `cargo-zisk setup --aggregation`; baked into `RECURSER_VK` |
 | Anchor | Vector leaf or block `FROM-1` | Block `FROM-1` of the real range, preferably finalized | Constructor `anchorNumber/Hash/StateRoot`; env `ANCHOR_NUMBER`, `ANCHOR_HASH`, `ANCHOR_STATE_ROOT` |
 | Leaf ELF pin | None; `ROLLUP_ELF_SHA256` in `e2e_anvil.sh` | The leaf-build sha256 | Env `Z6M_ZISK_ELF_SHA256` of `rollup/leaf/z6m_zisk_leaf.sh`; `ROLLUP_ELF_SHA256` of `e2e_anvil.sh` |
@@ -456,7 +456,7 @@ The M6 exit rule: a real proof accepted on anvil (G3), foreign-VK and non-contig
 
 | Item | State | Owner |
 |---|---|---|
-| Failed v1 proofs from the stock CLI | With C5b (`91d749c1b`) the host refuses: `prove_block` errors before `save_proof` unless the outcome is `Passed`, and `verify_proof_v1` calls `require_leaf`, which rejects an all-zero or non-v1 stream (wrong schema or chain id) instead of printing "Verified". `zisk_execute.py --v1` without `--native` reports ERROR "not a v1 Chiado stream" for such a stream. `cargo-zisk prove`, `wrap` and `verify` have no such check, so check publics by hand on that path; on a commit without C5b the host also saves failed proofs | M6 |
+| Failed v1 proofs from the stock CLI | With C5b (`91d749c1b`) the host refuses: `prove_block` errors before `save_proof` unless the outcome is `Passed`, and `verify_proof_v1` calls `require_leaf`, which rejects an all-zero or non-v1 stream (wrong schema or chain id) instead of printing "Verified". `zisk_execute.py --v1` without `--native` reports ERROR "not a v1 stream for chain N" for such a stream. `cargo-zisk prove`, `wrap` and `verify` have no such check, so check publics by hand on that path; on a commit without C5b the host also saves failed proofs | M6 |
 | Keyed-hash residual risk | Worst Chiado block +2.82% steps (average +1.49%). Pairwise universality bounds the expectation only; a block producer can grind `extraData` against the seed (`docs/rollup/keyed_hash.md`) | owner |
 | Recovery header choice | `direct_state.cpp` recovery takes the highest-numbered ancestor header, ties by unordered order. Not a soundness issue: the recovered pre-state is checked against the hash-bound parent root, so a wrong choice only fails the run. Deferred because it changes shared code and default ELFs | owner |
 | Licences | `ZiskVerifier.sol` and `IZiskVerifier.sol` are AGPL-3.0, `PlonkVerifier.sol` is GPL-3.0. A deployment carries those terms. Legal reading needed before publication (`docs/rollup/wrapper.md`) | owner |
@@ -498,5 +498,5 @@ A poisoned block is one the leaf cannot prove: a guest halt with error, an OOM, 
 | U11 | Exact error text of a rejected foreign-leaf fold and a rejected non-contiguous fold | Never run |
 | U12 | Echo guest build with `cargo-zisk build --release` inside the ZisK checkout | Toolchain not installed here |
 | U13 | `cargo-zisk-dev verify-constraints` on the rollup ELF | Never run |
-| U14 | ELF sha256 `bc19bd8b...` on the GPU box's compiler and checkout | Built once, on the development machine |
+| U14 | ELF sha256 `2f20d4a8...` on the GPU box's compiler and checkout | Built once, on the development machine |
 | U15 | `z6m_prover_zisk prove` on the rollup ELF end to end | The rollup ELF has never been proven |

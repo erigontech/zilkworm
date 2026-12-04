@@ -2,6 +2,13 @@
 
 `rollup/live/z6m_live.py` leaf-proves each block of a chain as soon as `z6m_node` has it, and settles short ranges of proven blocks on `GnosisRangeVerifier` on a local anvil (chain 31337). Only settlement waits. Settlement never goes anywhere but that anvil. The driver is described in `driver.md`; the contract in `settlement.md`.
 
+| Source chain | `chain` | `chain_id` | Erigon RPC | `z6m_node` | Role |
+|---|---|---|---|---|---|
+| Gnosis mainnet | `gnosis` | 100 | `127.0.0.1:28545` | `127.0.0.1:28572` | Primary configuration (`config.example.json`) |
+| Chiado | `chiado` | 10200 | `127.0.0.1:18545` | `127.0.0.1:18572` | Still accepted |
+
+Both chains run on the one rollup leaf ELF; the guest takes the chain from its input, and the leaf checks the chain id in the stream it commits.
+
 ## One block job per block, one range job per settlement
 
 | Step | What happens | Who does it |
@@ -24,27 +31,29 @@ One driver runs at a time because the store has one lock; a block proves in abou
 
 ## Where each fact comes from
 
-| Fact | Source (`--witness-source node`) | Source (`rpc` fallback) |
-|---|---|---|
-| Chain tip, head hash, head state root | `z6m_node` `GET /checkpoint` (`head`, `block_hash`, `state_root`) | Erigon `eth_getBlockByNumber latest` |
-| Witness | `z6m_getWitness` through the driver | Erigon `debug_executionWitness` |
-| Block hash, parentHash, timestamp, gas, txs | `facts.json` in the store | same |
-| Deployment anchor | `/checkpoint` head seen `settle-depth` blocks earlier | Erigon head, same rule |
-| Chain block time | Timestamps of the last 64 proven blocks | same |
+| Fact | Source (`--witness-source node`) | Source (`rpc` fallback) | Source (`dir` dry run) |
+|---|---|---|---|
+| Chain tip, head hash, head state root | `z6m_node` `GET /checkpoint` (`head`, `block_hash`, `state_root`) | Erigon `eth_getBlockByNumber latest` | `<dir>/<n>/block.json`, one block per `chain-block-time-s` (default 5 s) |
+| Witness | `z6m_getWitness` through the driver | Erigon `debug_executionWitness` | Files in `<dir>/<n>/` through the driver `--witness-dir` |
+| Block hash, parentHash, timestamp, gas, txs | `facts.json` in the store | same | same |
+| Deployment anchor | `/checkpoint` head seen `settle-depth` blocks earlier | Erigon head, same rule | `--dir-from` |
+| Chain block time | Timestamps of the last 64 proven blocks | same | `--chain-block-time-s` |
 
 `status.json` `sources` names the origin of each item (`node`, `erigon`, `store`, `anvil`). Under `node`, Erigon is not read at all. The anchor is the head seen `settle-depth` blocks before deployment; if it is replaced the settlement halt below triggers and `reset_anchor.sh` recovers.
 
 ## Every chain-specific value is a flag or a config key
 
-`--config FILE` is a JSON object whose keys are flag names with underscores (`config.example.json`). Flags override it. Nothing is chain-specific in the code: `--chain` and `--chain-id` have no defaults.
+`--config FILE` is a JSON object whose keys are flag names with underscores (`config.example.json`). Flags override it. `--chain` and `--chain-id` have no defaults. The loop refuses to start (exit 2) when `chain` is not `chiado` or `gnosis`, when `chain_id` is not the id of that chain, or when `elf_sha256` is missing (allowed only with the `dir` source) or the ELF differs.
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--run-dir` | required | The run root (`live/`, `anvil/`, `stores/`, `logs/`, `tmp/`) |
-| `--chain`, `--chain-id` | required | Driver chain name and the chain id used in store paths and the deployment |
-| `--witness-source` | `node` | `node` or `rpc` |
-| `--node-url` | `http://127.0.0.1:18572` | `z6m_node`: `/checkpoint` and the driver's node source |
-| `--erigon-rpc` | `http://127.0.0.1:18545` | Used only with `--witness-source rpc` |
+| `--chain`, `--chain-id` | required | `gnosis` 100 or `chiado` 10200; passed to the driver (`--chain`), which passes the id to the leaf (`--chain-id`); store paths and the deployment use the id |
+| `--witness-source` | `node` | `node`, `rpc` or `dir` |
+| `--node-url` | per chain (table above) | `z6m_node`: `/checkpoint` and the driver's node source |
+| `--erigon-rpc` | per chain (table above) | Used only with `--witness-source rpc` |
+| `--witness-dir`, `--dir-from`, `--dir-to` | none | `dir` source: sample directory, anchor block, last block replayed |
+| `--elf-sha256` | required unless `dir` | Pin: the loop refuses to start unless the ELF has this sha256, and passes it to the leaf as `Z6M_ZISK_ELF_SHA256` |
 | `--anvil-rpc` | `http://127.0.0.1:18595` | Settlement chain; must be loopback and chain id 31337 |
 | `--settle-depth` | 2 | A block settles only when it is at least this far below the tip |
 | `--range-size` | 4 | Maximum blocks per settlement range |
@@ -157,7 +166,62 @@ The scripts that start anvil and the loop live outside git in the run tree (`sta
 |---|---|
 | Restart | `stop.sh live`, then `start_live.sh`; the loop resumes from the contract terminal, proving from `terminal + 1` |
 | Reset anchor (settlement halted, fell out of the witness window, or switching chains) | `reset_anchor.sh`: moves `deployment.json`, `anvil/state.json`, `stores`, `events.jsonl` and `status.json` to `old-<ts>/`, restarts anvil; then `start_live.sh` redeploys at the current head |
-| Switch chain | Point `start_live.sh` at a config for the new chain (`LIVE_CONFIG`), then `reset_anchor.sh` |
+| Switch chain | Point `start_live.sh` at a config for the new chain (`LIVE_CONFIG`), then `reset_anchor.sh` (next section) |
+
+## Switching the loop to Gnosis mainnet
+
+### Config diff from Chiado
+
+| Key | Chiado | Gnosis mainnet |
+|---|---|---|
+| `chain` | `chiado` | `gnosis` |
+| `chain_id` | 10200 | 100 |
+| `node_url` | `http://127.0.0.1:18572` | `http://127.0.0.1:28572` |
+| `erigon_rpc` | `http://127.0.0.1:18545` | `http://127.0.0.1:28545` |
+| `elf` | rollup ELF (`make z6m_guest_zisk_rollup`) | same file |
+| `elf_sha256` | sha256 of that ELF | same: `2f20d4a807a0a99ff203d61f05cd283e84a1dd82a9221377ddc7f82f155a0a5b` at G1 tip `d19d5658e` |
+| `anvil_rpc` | `http://127.0.0.1:18595` | unchanged; settlement stays on anvil chain 31337 |
+| `run_dir` | the run root | a fresh run root, or the same one after `reset_anchor.sh` |
+
+`witness_source` stays `node`. Gnosis mainnet Erigon runs with `--prune.mode=minimal` and serves headers, not `debug_executionWitness`, so `rpc` is not an option there.
+
+### Steps
+
+| # | Step | Result |
+|---|---|---|
+| 1 | Check `z6m_node` for chain 100 answers `GET http://127.0.0.1:28572/checkpoint` | `head` near the Gnosis tip |
+| 2 | `reset_anchor.sh`, or the equivalent below if the run tree has no such script | Old deployment, anvil state, stores, events and status moved to `old-<utc>/`; a fresh anvil (chain 31337) is up |
+| 3 | Point `start_live.sh` (`LIVE_CONFIG`) at the Gnosis config | |
+| 4 | `start_live.sh` | `loop started` with `chain gnosis (100)`; `loop deployed` anchors at the Gnosis head minus `settle_depth`; block jobs start at anchor + 1 |
+| 5 | Check `status.json` and the proving dashboard | `chain` `gnosis`, `chainId` 100, `elfSha256` `2f20d4a807a0a99f` |
+
+### The reset without `reset_anchor.sh`
+
+| # | Step |
+|---|---|
+| 1 | Stop the loop (SIGTERM to `z6m_live.py`, and its supervisor) and anvil |
+| 2 | Move `<run>/live/deployment.json`, `<run>/anvil/state.json`, `<run>/stores`, `<run>/live/events.jsonl`, `<run>/live/status.json` to `<run>/old-<utc>/` |
+| 3 | Start a fresh anvil on the settlement port (`anvil --chain-id 31337`, state file under `<run>/anvil/`) |
+| 4 | Start the loop with the Gnosis config: with no `deployment.json` it deploys a new range verifier anchored at the current Gnosis head minus `settle_depth` |
+
+A kept `deployment.json` for Chiado stops the loop in state `error` ("deployment.json is for chain chiado (10200) but the config says gnosis (100); run reset_anchor.sh") until it is moved aside.
+
+### Never do these
+
+| Do not | Why |
+|---|---|
+| Point `anvil_rpc` at Gnosis mainnet, Chiado or any public RPC | The loop refuses any settlement RPC that is not loopback with chain id 31337; `MockZiskVerifier` refuses off 31337. Nothing goes to a public chain |
+| Reuse a Chiado `deployment.json` or store with the Gnosis config | Anchor and terminal hashes belong to the other chain |
+| Pin a different `elf_sha256` without rebuilding | The loop refuses to start, and the leaf refuses each block (`Z6M_ZISK_ELF_SHA256`) |
+
+## A dry run replays a witness directory
+
+`--witness-source dir` proves blocks from a sample directory with no node. Each `<dir>/<n>/` needs `block.json` (the head is read from it) plus the witness: `raw_block.json` and `witness_raw.json`, or `witness.json`, or `block.mfbd`. A height without a readable `block.json` ends the replay there. The head starts at `dir-from + settle-depth` and advances one block per `chain-block-time-s` up to `dir-to`; the anchor is `dir-from`. Settlement still runs on anvil chain 31337.
+
+```
+python3 rollup/live/z6m_live.py --config gnosis.json --witness-source dir \
+  --witness-dir <G1>/data/samples --dir-from 49612200 --dir-to 49612212 --chain-block-time-s 5
+```
 
 ## The loop is not reboot-safe
 

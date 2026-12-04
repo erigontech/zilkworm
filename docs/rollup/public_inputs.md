@@ -8,18 +8,27 @@ A v1 public-values blob asserts the following.
 
 | Claim | Detail |
 |---|---|
-| Chain | The execution ran under chain id 10200 (Chiado) |
+| Chain | The execution ran under chain id `chainId`, 10200 (Chiado) or 100 (Gnosis); the guest takes the config from the network in its input and commits that id, and the settlement contract checks it against its immutable |
 | Anchor | State root `anchorStateRoot` belongs to the block `(anchorNumber, anchorHash)`, the pre-state of the range |
 | Terminal | Executing blocks `anchorNumber+1 .. terminalNumber` on the anchor state yields block `(terminalNumber, terminalHash)` with post-state root `terminalStateRoot` |
 | Leaf | The leaf guest executes exactly one block: `terminalNumber = anchorNumber + 1` |
 | Aggregate | The fold of two contiguous ranges is the contiguous range: anchor from the first, terminal from the second |
+
+## Supported chains
+
+One leaf guest, one fold circuit and one settlement contract serve every chain. The chain is a run-time parameter: the guest reads it from its input and accepts only the ids below, the fold circuit requires both inputs to carry the same id and passes it through, and each contract deployment fixes one id and rejects any other. Schema, slot layout and fold rule are the same for every chain; only slots 1..2 differ. Tooling (leaf command, driver `--chain`, host) is told the chain it expects and refuses a stream of another chain.
+
+| Chain | Name | Chain id (slots 1..2) | Vector file |
+|---|---|---|---|
+| Chiado | `chiado` | 10200 (`0x27D8`) | `rollup/vectors/public_values_v1.json` |
+| Gnosis | `gnosis` | 100 (`0x64`) | `rollup/vectors/public_values_v1_gnosis.json` |
 
 ## Slot table
 
 | Slot | Field | Type | Encoding | Source |
 |---|---|---|---|---|
 | 0 | `schema` | u32 | constant `0x474E5631` | Constant |
-| 1..2 | `chainId` | u64 | little-endian, low slot first | Constant 10200 |
+| 1..2 | `chainId` | u64 | little-endian, low slot first | Leaf: the id of the config the guest ran. Fold: equal in both inputs, copied to the output. Contract: must equal the deployment's chain id |
 | 3..4 | `anchorNumber` | u64 | little-endian, low slot first | Parent header number |
 | 5..12 | `anchorHash` | bytes32 | natural byte order, 4 bytes per slot little-endian | Parent block hash |
 | 13..20 | `anchorStateRoot` | bytes32 | same | Pre-state root |
@@ -29,6 +38,17 @@ A v1 public-values blob asserts the following.
 | 39..63 | padding | u32 | zero | Constant |
 
 Stream offsets (256 bytes): schema 0..3, chainId 4..11, anchorNumber 12..19, anchorHash 20..51, anchorStateRoot 52..83, terminalNumber 84..91, terminalHash 92..123, terminalStateRoot 124..155, zero 156..255. The stream bytes of a 32-byte field are the field itself, so `anchorHash == bytes32(stream[20:52])`.
+
+## Allowed chains
+
+One leaf guest serves both chains. It picks the chain config from the network name in its MFBD input and rejects any other name with all-zero public values. The allow-list is compiled in (`rollup_chain_config`, `zilk_core/dev/state_transition.cpp`); `Z6M_CHAIN` is not used in rollup builds.
+
+| Network name in the input | Config | `chainId` committed |
+|---|---|---|
+| `chiado` | `kChiadoConfig` | 10200 |
+| `gnosis` | `kGnosisConfig` | 100 |
+| anything else (`Mainnet`, `sepolia`, unknown, empty) | none | run fails, all 64 slots zero |
+| a block of one chain labelled as the other | the other chain's config | the other chain's id, so no deployment of the block's own chain accepts it. The guest's allow-list fixes the id to the config that ran; the contract's immutable chain id and per-deployment anchor bind it. A block with transactions or withdrawals fails outright; an empty block may pass in the guest alone, but only extends the other chain's hash chain, which never reaches it |
 
 ## Byte order at every boundary
 
@@ -95,7 +115,7 @@ The fold is associative on the output (vectors `(L1+L2)+L3` and `L1+(L2+L3)`).
 
 ## Worked example: leaf L1
 
-Chain 10200, anchor 17000000 to terminal 17000001, hashes `sha256("gnosis-l3-test-block-hash-<n>")`, state roots `sha256("gnosis-l3-test-state-root-<n>")`.
+Chiado vector set (chain 10200; the Gnosis set has chain 100 and the same numbers), anchor 17000000 to terminal 17000001, hashes `sha256("gnosis-l3-test-block-hash-<n>")`, state roots `sha256("gnosis-l3-test-state-root-<n>")`.
 
 | Item | Value |
 |---|---|

@@ -17,7 +17,7 @@ Folding runs inside the ZisK Recurser, outside the zkVM. The circuit is `Aggrega
 
 | Step | Rule |
 |---|---|
-| Input validity | `schema` and `chainId` constants, padding zero, slots below `2^32`, `anchorNumber < terminalNumber` |
+| Input validity | `schema` constant, padding zero, slots below `2^32`, `anchorNumber < terminalNumber`; both inputs carry the same `chainId`, which passes to the output (one circuit for every chain) |
 | Link | `a.terminal == b.anchor` for number, hash and state root |
 | Output | Anchor triple from `a`, terminal triple from `b` |
 
@@ -84,29 +84,29 @@ The EIP-2935 history contract keeps the last 8191 block hashes in a ring buffer.
 
 | Item | Detail |
 |---|---|
-| Allow-list | `programs` in `rollup/circuits/aggregations/gnosis_chiado.toml` |
+| Allow-list | `programs` in `rollup/circuits/aggregations/gnosis.toml` |
 | Commitment | The leaf VKs are circuit constants, part of `recurser_id`, hence of the recurser VK |
 | New leaf build | New leaf VK, new recurser VK, new `GnosisRangeVerifier` deployment |
 | Empty list | An empty or absent `programs` makes the recurser accept leaves from any program (`ziskbuild/src/aggregation.rs@v1.3.2-alpha:11-15`; scaffold gate `{% if n_programs > 0 %}` in `recurser/templates/aggregator.circom.tera@v1.3.2-alpha:8,21,85`) |
 | Required list | Exactly one entry, the leaf program whose VK is the contract's `leafProgramVK` |
-| Current state | The entry is `z6m_gnosis_chiado_leaf`, the bin target of `rollup/circuits/Cargo.toml`; `check_config.sh` passes. The VK behind it is not derived yet, see the next section |
+| Current state | The entry is `z6m_gnosis_leaf`, the bin target of `rollup/circuits/Cargo.toml`; `check_config.sh` passes. The VK behind it is not derived yet, see the next section |
 
 ## The recurser finds the leaf ELF by bin target name
 
 | Fact | Detail |
 |---|---|
 | Entry meaning | A bin target name in the guest workspace, not a package name and not a VK (`ziskbuild/src/aggregation.rs@v1.3.2-alpha:177-230`, `build.rs` `generate_elf_paths`) |
-| Workspace | The directory two levels above the TOML (`cli/src/commands/user/recurser_common.rs@v1.3.2-alpha:29-46`). Here that is `rollup/circuits/`, which holds `Cargo.toml` (one stub bin, `leaf_stub/main.rs`), `aggregations/gnosis_chiado.toml` and `aggregate_publics.circom`, so no copy step is needed |
-| ELF path | `<cargo target dir>/elf/riscv64ima-zisk-zkvm-elf/<release or debug>/z6m_gnosis_chiado_leaf`; release is tried first. The target dir comes from `cargo metadata` (honours `CARGO_TARGET_DIR`) |
+| Workspace | The directory two levels above the TOML (`cli/src/commands/user/recurser_common.rs@v1.3.2-alpha:29-46`). Here that is `rollup/circuits/`, which holds `Cargo.toml` (one stub bin, `leaf_stub/main.rs`), `aggregations/gnosis.toml` and `aggregate_publics.circom`, so no copy step is needed |
+| ELF path | `<cargo target dir>/elf/riscv64ima-zisk-zkvm-elf/<release or debug>/z6m_gnosis_leaf`; release is tried first. The target dir comes from `cargo metadata` (honours `CARGO_TARGET_DIR`) |
 | Our ELF | The C++ rollup ELF is not built by cargo. `rollup/circuits/stage_leaf_elf.sh <rollup ELF>` copies it to that path (release) and runs `check_config.sh`. The stub binary is not used |
 | Failure modes | Unknown name: `references unknown guest program`; ELF absent: `Failed to read ELF` |
 | Profile | The CLI builds the name map for release and falls back to debug only when `cargo metadata` fails; it never checks that the release file exists, so a missing release ELF is an error, not a debug pick (`recurser_common.rs@v1.3.2-alpha:29-46`). Per-entry release-then-debug fallback exists only in the `build.rs` path |
 | Rust stub | Unavoidable: the resolver needs a cargo package with a bin target. Stage the ELF after any cargo build in `rollup/circuits/`, which would write the stub to the same path |
-| Not checked here | The resolver itself needs `cargo-zisk` (not installable here); the layout is read from the 1.3.2 source and `cargo metadata` on the stub manifest lists exactly one bin, `z6m_gnosis_chiado_leaf` |
+| Not checked here | The resolver itself needs `cargo-zisk` (not installable here); the layout is read from the 1.3.2 source and `cargo metadata` on the stub manifest lists exactly one bin, `z6m_gnosis_leaf` |
 
 ## The leaf program VK is derived on the GPU box
 
-The leaf program is the rollup ELF built by `make z6m_guest_zisk_rollup` (`Z6M_ROLLUP=ON`, `Z6M_CHAIN=chiado`). Its sha256 is `bc19bd8b74720cb076454a12ef0992735ab9c117c8830c5f15fa4f7f4bd31a53` at the commit that introduced this section. Any other ELF is another program with another VK.
+The leaf program is the rollup ELF built by `make z6m_guest_zisk_rollup` (`Z6M_ROLLUP=ON`, no `Z6M_CHAIN`): one ELF for Chiado and Gnosis, the chain comes from its input. Its sha256 is `2f20d4a807a0a99ff203d61f05cd283e84a1dd82a9221377ddc7f82f155a0a5b` with evmone `80f227e02`. Any other ELF is another program with another VK.
 
 | Item | Detail |
 |---|---|
@@ -122,7 +122,7 @@ The leaf program is the rollup ELF built by `make z6m_guest_zisk_rollup` (`Z6M_R
 |---|---|
 | Stage the ELF | `rollup/circuits/stage_leaf_elf.sh prover/guest_zisk/build-rollup/z6m_guest.elf` |
 | Leaf VK | `cargo-zisk setup -e prover/guest_zisk/build-rollup/z6m_guest.elf` |
-| Recurser | `cargo-zisk setup --aggregation rollup/circuits/aggregations/gnosis_chiado.toml` |
+| Recurser | `cargo-zisk setup --aggregation rollup/circuits/aggregations/gnosis.toml` |
 
 | Consumer of the VK | Value |
 |---|---|

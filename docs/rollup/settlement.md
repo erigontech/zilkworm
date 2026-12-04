@@ -105,7 +105,7 @@ The script check is skipped when a verifier address is passed in. The constructo
 | b | Anchor is `(parent.number, keccak(parent header), parent.stateRoot)`, with the pre-state verified against that root |
 | c | Terminal is `(header.number, keccak(header), computed post-state root)`, and the computed root must equal `header.stateRoot` |
 | d | Check `header.parentHash == anchorHash` and `header.number == parent.number + 1`. The circuit enforces only strictly increasing numbers, so contiguity comes from hash links plus this rule |
-| e | Chain id comes from the baked config, never from the witness |
+| e | Chain id comes from the compiled allow-list config the input's network name selects (`chiado` 10200, `gnosis` 100), never from a number in the witness |
 | f | Slots 39..63 are zero |
 | g | The ELF behind the allow-list and behind `leafProgramVK` is the same audited build |
 

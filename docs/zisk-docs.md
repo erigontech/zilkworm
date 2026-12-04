@@ -298,7 +298,7 @@ make zisk-emu-check ZISKEMU=<checkout>/target/release/ziskemu
 `make zisk-emu-check` reads the corpus from `BENCH_CORPUS_DIR`, the variable `make sp1-benchmark-corpus`
 and `make zisk-benchmark` use, so one corpus serves every leg.
 
-Rollup leaf (`Z6M_ROLLUP=ON`, Chiado, 256-byte v1 stream):
+Rollup leaf (`Z6M_ROLLUP=ON`, 256-byte v1 stream; one guest for Chiado and Gnosis, `ROLLUP_CHAIN=chiado|gnosis` names the chain the checks expect, with `GNOSIS_SAMPLES` and `GNOSIS_SAMPLE_BLOCK` (default 49612300; on some blocks a missing node rejects the forged read-only slot before the binding check) for Gnosis; `zisk-corpus-gnosis` uses `GNOSIS_SAMPLES`, `GNOSIS_FROM`, `GNOSIS_TO`, `GNOSIS_CORPUS_DIR`):
 
 | Target | Builds and does |
 |---|---|

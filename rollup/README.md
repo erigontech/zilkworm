@@ -1,6 +1,25 @@
 # The Gnosis rollup slice: driver, backend, circuits
 
-The slice runs a range of Chiado blocks through witness, leaf, fold tree, wrap and calldata, then submits it to a local anvil chain. The leaf is a test-only fake and the proofs are mock proofs, so the slice proves nothing yet. Design record: `docs/rollup/driver.md`.
+The slice runs a range of blocks of one chain (Chiado or Gnosis, see the chain table) through witness, leaf, fold tree, wrap and calldata, then submits it to a local anvil chain. The leaf is a test-only fake and the proofs are mock proofs, so the slice proves nothing yet. Design record: `docs/rollup/driver.md`.
+
+## The chain is a parameter
+
+One leaf guest, one fold circuit and one contract serve both chains; the chain is chosen at run time. The driver requires `--chain`; the e2e script defaults to Chiado. The table lists what each chain selects.
+
+| Item | Chiado | Gnosis |
+|---|---|---|
+| Name (`--chain`, `ROLLUP_CHAIN`, network in the input) | `chiado` | `gnosis` |
+| Chain id | 10200 | 100 |
+| Rollup leaf guest | `make z6m_guest_zisk_rollup`, `prover/guest_zisk/build-rollup` (one ELF, chain from its input) | the same ELF |
+| Leaf command | `rollup/leaf/z6m_zisk_leaf.sh --chain-id 10200` | `rollup/leaf/z6m_zisk_leaf.sh --chain-id 100` |
+| Vectors | `rollup/vectors/public_values_v1.json` | `rollup/vectors/public_values_v1_gnosis.json` |
+| Fold circuit | `rollup/circuits/aggregate_publics.circom` (equal chain ids required, passed through) | the same circuit |
+| Recurser config, leaf program | `aggregations/gnosis.toml`, `z6m_gnosis_leaf` | the same |
+| Default Erigon RPC, z6m_node | `127.0.0.1:18545`, `127.0.0.1:18572` | `127.0.0.1:28545`, `127.0.0.1:28572` |
+| Driver, e2e script | `--chain chiado` (default) | `--chain gnosis` |
+| Make targets | `zisk-corpus-chiado`, `zisk-emu-check-rollup`, `rollup-leaf-test`, `rollup-negatives-test` | `zisk-corpus-gnosis`; the others with `ROLLUP_CHAIN=gnosis`, `GNOSIS_SAMPLES`, `GNOSIS_SAMPLE_BLOCK` |
+
+Settlement stays on a local anvil chain (31337); the mock verifier is refused on any other chain id.
 
 ## The directory map lists every part
 
@@ -76,7 +95,7 @@ build_rollup/rollup/driver/z6m_rollup --chain chiado --from <first> --to <last> 
   --witness-generator rollup/circuits/build/fold_test_main_cpp/fold_test_main
 ```
 
-Every block from `<first>` to `<last>` must be in `<samples-dir>`. Block `<first>-1` is not needed: the fake leaf and the driver read the parent header from block `<first>`'s own witness JSON. A source without witness JSON (MFBD only) gets the parent header from `header(<first>-1)`; the file source reads `<first>-1/block.json` for that and fails closed when it is missing. The output is `<store-dir>/10200/ranges/<first>-<last>/{calldata,anchor,tree}.json` and the event log `<store-dir>/events.jsonl`. A rerun skips finished jobs. The file source cannot detect reorgs.
+Every block from `<first>` to `<last>` must be in `<samples-dir>`. Block `<first>-1` is not needed: the fake leaf and the driver read the parent header from block `<first>`'s own witness JSON. A source without witness JSON (MFBD only) gets the parent header from `header(<first>-1)`; the file source reads `<first>-1/block.json` for that and fails closed when it is missing. The output is `<store-dir>/<chain-id>/ranges/<first>-<last>/{calldata,anchor,tree}.json` and the event log `<store-dir>/events.jsonl`. A rerun skips finished jobs. The file source cannot detect reorgs.
 
 ### The driver runs live against an RPC node
 
@@ -92,10 +111,10 @@ BUILD=build_rollup WITNESS_DIR=<samples-dir> rollup/scripts/e2e_anvil.sh   # off
 
 | Item | Detail |
 |---|---|
-| Variables | `WITNESS_SOURCE` (`node` default, `rpc`), `NODE` (default `http://127.0.0.1:18572`), `RPC` (default `http://127.0.0.1:18545`; the block-info oracle in every mode), `WITNESS_DIR` (offline), `LEAF` (`real` default, `fake`), `ROLLUP_ELF`, `ZISKEMU`, `BACKEND` (only `mock`), `FROM MID TO`, `R1_LEN`, `R2_LEN`, `SCAN`, `TOP_LAG`, `OUT`, `STORE`, `LOGS`, `ANVIL_PORT`; full list in the script header |
+| Variables | `WITNESS_SOURCE` (`node` default, `rpc`), `NODE` (default `http://127.0.0.1:18572`, Gnosis 28572), `RPC` (default `http://127.0.0.1:18545`, Gnosis 28545; the block-info oracle in every mode), `ROLLUP_CHAIN` or `--chain` (`chiado` default, `gnosis`), `WITNESS_DIR` (offline), `LEAF` (`real` default, `fake`), `ROLLUP_ELF`, `ZISKEMU`, `BACKEND` (only `mock`), `FROM MID TO`, `R1_LEN`, `R2_LEN`, `SCAN`, `TOP_LAG`, `OUT`, `STORE`, `LOGS`, `ANVIL_PORT`; full list in the script header |
 | Range | Live: the `SCAN` blocks ending at `LATEST-TOP_LAG` (node source: 150 and 30, so the range sits inside the node's witness window; RPC source: 1500 and 100), the densest window of `R1_LEN + R2_LEN + 4` = 11 blocks. Offline: the last `SCAN` sample numbers; the samples must hold 11 contiguous blocks, including `FROM-1` (the checks compare `anchor.json` with block `FROM-1`) |
 | Anvil port | First free port from 18700; set `ANVIL_PORT` to choose one. Anvil is killed on exit |
-| Steps | Two driver runs, deploy `GnosisRangeVerifier` with the mock verifier, two `submitRange` calls, replay, wrong-anchor, tampered-publics, missing-block, non-adjacent-fold and restart cases, a single-block range submitted with `isAggregate=false`, then the mock-verifier chain guard on a second anvil (chain 10200). `R1_LEN+R2_LEN` and `FROM..TO` must cover at least 3 blocks (exit 2 otherwise) |
+| Steps | Two driver runs, deploy `GnosisRangeVerifier` with the mock verifier, two `submitRange` calls, replay, wrong-anchor, tampered-publics, missing-block, non-adjacent-fold and restart cases, a single-block range submitted with `isAggregate=false`, then the mock-verifier chain guard on a second anvil (anvil on the chain id of `--chain`). `R1_LEN+R2_LEN` and `FROM..TO` must cover at least 3 blocks (exit 2 otherwise) |
 | Result | A table and `E2E PASS` or `E2E FAIL`, under `$OUT/logs-<run id>/summary.txt`. Exit 0 pass, 1 failure, 2 missing tool, missing executable or a `BACKEND` other than `mock` |
 | First run | `forge` downloads the Solidity compiler on first use (needs network access) |
 
@@ -110,6 +129,6 @@ BUILD=build_rollup WITNESS_DIR=<samples-dir> rollup/scripts/e2e_anvil.sh   # off
 | Record | The ELF sha256 is printed, written to `$LOGS/leaf.txt` and shown in the `leaf` row of the table |
 | Fake leaf | `LEAF=fake` or `--allow-fake-leaf` (with `LEAF_FLAGS` defaulting to `--allow-fake-leaf`) |
 | Custom leaf | `LEAF_CMD=<executable>` replaces the command; it must follow the leaf contract in `docs/rollup/driver.md` |
-| Chain guard | A second anvil on chain id 10200 must refuse the mock verifier, both through the constructor (`NotLocalChain`, selector `0x36afe550`) and through `DeployAndSubmit.s.sol` |
+| Chain guard | A second anvil on the chain id of `--chain` (10200 or 100) must refuse the mock verifier, both through the constructor (`NotLocalChain`, selector `0x36afe550`) and through `DeployAndSubmit.s.sol` |
 
 The script runs only with the mock backend and the mock verifier, which checks only the digest, so the proofs mean nothing there; the leaf's 256-byte stream is the real one. Part 2 must also add a `zisk` backend that proves (today it constructs and fails at the first leaf, exit 1) and make the driver set `LeafInput.input` and `LeafInput.elf`; the leaf contract itself already fits.
