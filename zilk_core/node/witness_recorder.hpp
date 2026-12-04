@@ -21,6 +21,7 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
     struct AccRec {
         ::zilkworm::Account pre{};                             // as loaded, acc_rlp stamped
         std::vector<std::pair<evmc::bytes32, evmc::bytes32>> slots;  // key -> PRE value
+        FlatHashSet<evmc::bytes32> slot_keys;                  // slots' keys: O(1) first-write-wins dedup
         bool present{false};                                   // false => omit from the bundle
     };
 
@@ -48,17 +49,16 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
     void note_storage(const evmc::address& a, const evmc::bytes32& key,
                       const evmc::bytes32& pre_value) noexcept override {
         auto& rec = accounts_[a];
-        for (const auto& [k, _] : rec.slots) {
-            if (k == key) return;
-        }
+        if (!rec.slot_keys.insert(key).second) return;
         ++read_set_generation_;
         rec.slots.emplace_back(key, pre_value);
     }
 
     void note_code(const evmc::bytes32& code_hash, ByteView code) noexcept override {
-        if (codes_.contains(code_hash)) return;
+        auto [it, inserted] = codes_.try_emplace(code_hash);
+        if (!inserted) return;
         ++read_set_generation_;
-        codes_.emplace(code_hash, Bytes{code.data(), code.size()});
+        it->second.assign(code.data(), code.size());
         code_bytes_ += code.size();
     }
 

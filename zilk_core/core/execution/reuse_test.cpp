@@ -67,6 +67,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -358,10 +359,18 @@ class HidingBackend final : public zilkworm::HostBackend {
 };
 
 //! What an execution asked its backend for: the witness it leaves.
+struct AddrSlotHash {
+    size_t operator()(const std::pair<address, bytes32>& k) const noexcept {
+        const size_t h1 = std::hash<address>{}(k.first);
+        const size_t h2 = std::hash<bytes32>{}(k.second);
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ull + (h1 << 6) + (h1 >> 2));
+    }
+};
+
 struct ReadSet final : zilkworm::WitnessSink {
     std::set<address> accounts;  // present
     std::set<address> absent;    // asked for, not there
-    std::set<std::pair<address, bytes32>> slots;
+    std::unordered_set<std::pair<address, bytes32>, AddrSlotHash> slots;  // O(1) note_storage (first-write-wins)
     std::set<bytes32> codes;  // by code hash
 
     void note_account(const address& a, const zilkworm::Account&) noexcept override { accounts.insert(a); }

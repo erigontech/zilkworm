@@ -738,7 +738,7 @@ void DirectState::commit_probe_journal() noexcept {
     const auto p_t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto p_ns = [](std::chrono::steady_clock::duration d) { return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count()); };
     uint64_t p_acc_ins = 0, p_acc_rec = 0, p_slot_maps = 0, p_slot_rec = 0, p_code_rec = 0, p_code_cache = 0;
-    for (const auto& acc : j.accs) {
+    for (auto& acc : j.accs) {
         if (acc.known) continue;
         // Materialized since the probe (nothing does, between the check and
         // this commit -- but a twin record is as good as the probe's own):
@@ -758,7 +758,7 @@ void DirectState::commit_probe_journal() noexcept {
         if (prof) p_acc_rec += p_ns(p_r1 - p_r0);
         if (acc.exists) {
             db_resident_.insert(acc.addr);
-            created_accounts_.emplace(acc.addr, acc.rec);
+            created_accounts_.emplace(acc.addr, std::move(acc.rec));
         } else {
             Account fresh{};
             std::memcpy(fresh.addr, acc.addr.bytes, 20);
@@ -769,11 +769,25 @@ void DirectState::commit_probe_journal() noexcept {
         }
         if (prof) p_acc_ins += p_ns(p_r0 - p_a0) + p_ns(std::chrono::steady_clock::now() - p_r1);
     }
+    // The three per-address containers, resolved once per journaled account (unordered_map's mapped
+    // values are pointer-stable, so the pointers survive the outer inserts of later slots).
+    struct SlotOuter {
+        FlatHashSet<evmc::bytes32>* probed{nullptr};
+        FlatHashMap<evmc::bytes32, evmc::bytes32>* initial{nullptr};
+        FlatHashMap<evmc::bytes32, evmc::bytes32>* overflow{nullptr};
+    };
+    std::vector<SlotOuter> outer(j.accs.size());
     for (const auto& s : j.slots) {
         if (!s.from_db) continue;
+        SlotOuter& o = outer[s.acc];
         const evmc::address& addr = j.accs[s.acc].addr;
         const auto p_s0 = prof ? std::chrono::steady_clock::now() : p_t0;
-        if (!db_probed_slots_[addr].insert(s.key).second) {  // recorded on its first touch
+        if (o.probed == nullptr) {
+            o.probed = &db_probed_slots_[addr];
+            o.initial = &db_initial_slots_[addr];
+            o.overflow = &overflow_slots_[addr];
+        }
+        if (!o.probed->insert(s.key).second) {  // recorded on its first touch
             if (prof) p_slot_maps += p_ns(std::chrono::steady_clock::now() - p_s0);
             continue;
         }
@@ -783,8 +797,8 @@ void DirectState::commit_probe_journal() noexcept {
         if (prof) p_slot_rec += p_ns(p_r1 - p_r0);
         // Recorded even when zero: the read still has to be provable, and the
         // zero-write rule below keys off the pre-block value.
-        db_initial_slots_[addr][s.key] = s.value;
-        if (!evmc::is_zero(s.value)) overflow_slots_[addr][s.key] = s.value;
+        (*o.initial)[s.key] = s.value;
+        if (!evmc::is_zero(s.value)) (*o.overflow)[s.key] = s.value;
         if (prof) p_slot_maps += p_ns(p_r0 - p_s0) + p_ns(std::chrono::steady_clock::now() - p_r1);
     }
     for (const auto& acc : j.accs) {
@@ -795,7 +809,8 @@ void DirectState::commit_probe_journal() noexcept {
         const auto p_k0 = prof ? std::chrono::steady_clock::now() : p_t0;
         // Interned: the mdbx view dies with its transaction, and evmone
         // expects the bytes to outlive the call.
-        host_code_cache_.emplace(acc.code_hash, Bytes{acc.code_bytes.data(), acc.code_bytes.size()});
+        auto [it, ins] = host_code_cache_.try_emplace(acc.code_hash);
+        if (ins) it->second.assign(acc.code_bytes.data(), acc.code_bytes.size());
         if (prof) p_code_cache += p_ns(std::chrono::steady_clock::now() - p_k0);
     }
     j.clear();
