@@ -4572,6 +4572,7 @@ TEST_CASE("Rebase bench: rebased_diff's share of the ser_rebase lap", "[.][rebas
     for (size_t i = 0; i < 40; ++i) recipients.push_back(addr_of(static_cast<uint8_t>(10 + i)));
     const Scenario sc = token_block(240, recipients);
     const Verdict v = check(sc, Pass{.keep_captures = true});
+    if (!v.problems.empty()) std::printf("rebase-bench: problems %s\n", v.problems.c_str());
     REQUIRE(v.problems.empty());
     const SerialStats& s = v.ser;
     const SerialStats::Phase& rb = s[SerialStats::kRebase];
