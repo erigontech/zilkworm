@@ -736,6 +736,7 @@ void DirectState::commit_probe_journal() noexcept {
     using PProfile = ProbeProfile;
     const bool prof = PProfile::on.load(std::memory_order_relaxed);
     const auto p_t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto p_ns = [](std::chrono::steady_clock::duration d) { return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count()); };
     uint64_t p_acc_ins = 0, p_acc_rec = 0, p_slot_maps = 0, p_slot_rec = 0, p_code_rec = 0, p_code_cache = 0;
     for (const auto& acc : j.accs) {
         if (acc.known) continue;
@@ -744,7 +745,7 @@ void DirectState::commit_probe_journal() noexcept {
         // its first touch recorded it.
         const auto p_a0 = prof ? std::chrono::steady_clock::now() : p_t0;
         if (!db_probed_.insert(acc.addr).second) {
-            if (prof) p_acc_ins += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - p_a0).count();
+            if (prof) p_acc_ins += p_ns(std::chrono::steady_clock::now() - p_a0);
             continue;
         }
         const auto p_r0 = prof ? std::chrono::steady_clock::now() : p_t0;
@@ -754,7 +755,7 @@ void DirectState::commit_probe_journal() noexcept {
             if (recorder_ != nullptr) recorder_->note_absent_account(acc.addr);
         }
         const auto p_r1 = prof ? std::chrono::steady_clock::now() : p_t0;
-        if (prof) p_acc_rec += std::chrono::duration_cast<std::chrono::nanoseconds>(p_r1 - p_r0).count();
+        if (prof) p_acc_rec += p_ns(p_r1 - p_r0);
         if (acc.exists) {
             db_resident_.insert(acc.addr);
             created_accounts_.emplace(acc.addr, acc.rec);
@@ -766,42 +767,40 @@ void DirectState::commit_probe_journal() noexcept {
             fresh.deleted = true;
             created_accounts_.emplace(acc.addr, fresh);
         }
-        if (prof) p_acc_ins += std::chrono::duration_cast<std::chrono::nanoseconds>(p_r0 - p_a0).count() +
-                                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - p_r1).count();
+        if (prof) p_acc_ins += p_ns(p_r0 - p_a0) + p_ns(std::chrono::steady_clock::now() - p_r1);
     }
     for (const auto& s : j.slots) {
         if (!s.from_db) continue;
         const evmc::address& addr = j.accs[s.acc].addr;
         const auto p_s0 = prof ? std::chrono::steady_clock::now() : p_t0;
         if (!db_probed_slots_[addr].insert(s.key).second) {  // recorded on its first touch
-            if (prof) p_slot_maps += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - p_s0).count();
+            if (prof) p_slot_maps += p_ns(std::chrono::steady_clock::now() - p_s0);
             continue;
         }
         const auto p_r0 = prof ? std::chrono::steady_clock::now() : p_t0;
         if (recorder_ != nullptr) recorder_->note_storage(addr, s.key, s.value);
         const auto p_r1 = prof ? std::chrono::steady_clock::now() : p_t0;
-        if (prof) p_slot_rec += std::chrono::duration_cast<std::chrono::nanoseconds>(p_r1 - p_r0).count();
+        if (prof) p_slot_rec += p_ns(p_r1 - p_r0);
         // Recorded even when zero: the read still has to be provable, and the
         // zero-write rule below keys off the pre-block value.
         db_initial_slots_[addr][s.key] = s.value;
         if (!evmc::is_zero(s.value)) overflow_slots_[addr][s.key] = s.value;
-        if (prof) p_slot_maps += std::chrono::duration_cast<std::chrono::nanoseconds>(p_r0 - p_s0).count() +
-                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - p_r1).count();
+        if (prof) p_slot_maps += p_ns(p_r0 - p_s0) + p_ns(std::chrono::steady_clock::now() - p_r1);
     }
     for (const auto& acc : j.accs) {
         if (!acc.code_from_db) continue;
         const auto p_c0 = prof ? std::chrono::steady_clock::now() : p_t0;
         if (recorder_ != nullptr) recorder_->note_code(acc.code_hash, acc.code_bytes);
-        if (prof) p_code_rec += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - p_c0).count();
+        if (prof) p_code_rec += p_ns(std::chrono::steady_clock::now() - p_c0);
         const auto p_k0 = prof ? std::chrono::steady_clock::now() : p_t0;
         // Interned: the mdbx view dies with its transaction, and evmone
         // expects the bytes to outlive the call.
         host_code_cache_.emplace(acc.code_hash, Bytes{acc.code_bytes.data(), acc.code_bytes.size()});
-        if (prof) p_code_cache += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - p_k0).count();
+        if (prof) p_code_cache += p_ns(std::chrono::steady_clock::now() - p_k0);
     }
     j.clear();
     if (prof) {
-        const uint64_t total = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - p_t0).count();
+        const uint64_t total = p_ns(std::chrono::steady_clock::now() - p_t0);
         PProfile::ns[PProfile::kAccIns].fetch_add(p_acc_ins, std::memory_order_relaxed);
         PProfile::ns[PProfile::kAccRec].fetch_add(p_acc_rec, std::memory_order_relaxed);
         PProfile::ns[PProfile::kSlotMaps].fetch_add(p_slot_maps, std::memory_order_relaxed);
