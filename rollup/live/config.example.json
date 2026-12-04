@@ -1,0 +1,21 @@
+{
+  "run_dir": "/path/to/run",
+  "chain": "chiado",
+  "chain_id": 10200,
+  "erigon_rpc": "http://127.0.0.1:18545",
+  "node_url": "http://127.0.0.1:18572",
+  "witness_source": "node",
+  "anvil_rpc": "http://127.0.0.1:18595",
+  "driver": "/path/to/build_rollup/rollup/driver/z6m_rollup",
+  "leaf_cmd": "/path/to/rollup/leaf/z6m_zisk_leaf.sh",
+  "elf": "/path/to/prover/guest_zisk/build-rollup/z6m_guest.elf",
+  "ziskemu": "/path/to/ziskemu",
+  "contracts_dir": "/path/to/contracts",
+  "vectors": "/path/to/rollup/vectors/public_values_v1.json",
+  "witness_generator": "",
+  "settle_depth": 2,
+  "range_size": 4,
+  "settle_max_wait_s": 60,
+  "parallel": 1,
+  "backend": "mock"
+}

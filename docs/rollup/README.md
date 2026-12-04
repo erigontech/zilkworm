@@ -10,5 +10,6 @@
 | `keyed_hash.md` | The `Z6M_KEYED_HASH` option: universal keyed hash for the ZisK guest's address and bytes32 containers, its bound, seed, order audit, cost and reversal |
 | `driver.md` | The `z6m_rollup` slice driver: pipeline stages and artifacts, witness sources, leaf-executor contract, fold tree, store, events, restart safety, exit codes, measured numbers |
 | `live_proving.md` | The M6 runbook for a GPU box: ZisK 1.3.2-alpha install, leaf VK, leaf proof, recurser folds, PLONK wrap, calldata conversion, real verifier swap, gates, rollback, and every unverified step |
+| `live_loop.md` | The live loop `rollup/live/z6m_live.py`: per-block tip proving on one store, depth-delayed range settlement on a local anvil, node-only reorg checks, settlement halt, config flags, events and status files |
 
 Code: `rollup/circuits/` (fold circuit), `rollup/backend/` (C++ backend), `rollup/driver/` and `rollup/leaf/` (slice driver, quick start in `rollup/README.md`), `contracts/` (settlement contracts), `rollup/vectors/` (shared vectors).
