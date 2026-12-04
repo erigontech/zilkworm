@@ -143,6 +143,18 @@ impl PublicValuesV1 {
     pub fn is_valid_leaf(&self) -> bool {
         self.schema == V1_SCHEMA && self.chain_id == V1_CHAIN_ID
     }
+
+    /// Err for an all-zero or non-v1 stream, which a failed run commits.
+    pub fn require_leaf(self) -> Result<Self> {
+        if !self.is_valid_leaf() {
+            bail!(
+                "not a v1 Chiado stream: schema=0x{:08x} chain_id={} (an all-zero stream is a failed run)",
+                self.schema,
+                self.chain_id
+            );
+        }
+        Ok(self)
+    }
 }
 
 /// Classified by the gas sentinel, never gas==0.
@@ -743,6 +755,9 @@ pub async fn prove_block(prover: &ZiskProver, opts: &ProveOptions) -> Result<Pro
             v.terminal_hash,
             v.terminal_state_root
         );
+        if outcome != Outcome::Passed {
+            bail!("block {block_number} did not pass ({outcome:?}); no proof saved");
+        }
         result
             .save_proof(&proof_path)
             .map_err(|e| eyre!("failed to save proof {}: {e:#}", proof_path.display()))?;
@@ -819,7 +834,7 @@ pub fn verify_proof_v1(program: &GuestProgram, proof_path: &Path) -> Result<Publ
         .map_err(|e| eyre!("proof verification failed: {e}"))?;
     let mut pv = [0u8; PV_LEN_V1];
     proof.publics().read_slice(&mut pv);
-    PublicValuesV1::parse(&pv)
+    PublicValuesV1::parse(&pv)?.require_leaf()
 }
 
 pub async fn run_service(engine: &mut Engine, service: ServiceConfig) -> Result<()> {
@@ -1318,5 +1333,31 @@ fn matches_interval(interval: Option<u64>, block_number: u64) -> bool {
     match interval {
         Some(0) | None => false,
         Some(n) => block_number % n == 0,
+    }
+}
+
+#[cfg(test)]
+mod v1_tests {
+    use super::*;
+
+    fn stream(schema: u32, chain_id: u64) -> Vec<u8> {
+        let mut pv = vec![0u8; PV_LEN_V1];
+        pv[0..4].copy_from_slice(&schema.to_le_bytes());
+        pv[4..12].copy_from_slice(&chain_id.to_le_bytes());
+        pv
+    }
+
+    #[test]
+    fn failed_v1_streams_are_refused() {
+        assert!(PublicValuesV1::parse(&stream(0, 0)).unwrap().require_leaf().is_err());
+        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA, 1)).unwrap().require_leaf().is_err());
+        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA + 1, V1_CHAIN_ID)).unwrap().require_leaf().is_err());
+        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA, V1_CHAIN_ID)).unwrap().require_leaf().is_ok());
+
+        set_v1_mode(true);
+        let report = |pv| RunReport { steps: 0, cost: 0, pv, halted_with_error: false };
+        assert_eq!(report(stream(0, 0)).outcome(), Outcome::Failed);
+        assert_eq!(report(stream(V1_SCHEMA, V1_CHAIN_ID)).outcome(), Outcome::Passed);
+        set_v1_mode(false);
     }
 }

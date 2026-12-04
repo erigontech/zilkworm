@@ -51,7 +51,10 @@ if sh "$leaf" --elf "$work/bad.mfbd" --mfbd "$work/b.mfbd" --witness-json "$work
 fi
 [ ! -e "$work/out4" ] || fail "output written for a garbage ELF"
 
-if [ -n "${DEFAULT_ELF:-}" ] && [ -f "$DEFAULT_ELF" ]; then
+if [ -z "${DEFAULT_ELF:-}" ] || [ ! -f "$DEFAULT_ELF" ]; then
+    [ "$required" != 1 ] || fail "required but missing: non-rollup guest ELF"
+    echo "NOTE: non-rollup ELF case not run, no DEFAULT_ELF"
+else
     rm -f "$work/out5"
     if sh "$leaf" --elf "$DEFAULT_ELF" --mfbd "$work/b.mfbd" --witness-json "$work/none.json" --out "$work/out5" --chain-id 10200 2> "$work/err5"; then
         fail "non-rollup ELF accepted"

@@ -10,6 +10,9 @@
 #include <nlohmann/json.hpp>
 
 #include "../public_values_v1.hpp"
+#ifdef Z6M_ROLLUP
+#include <zilk_core/core/common/test_util.hpp>
+#endif
 
 using namespace silkworm::cmd::state_transition;
 
@@ -69,7 +72,8 @@ int main() {
         public_values_v1::pack(r, got);
         check(std::memcmp(got, want, sizeof(got)) == 0, "leaf stream equals the vector");
 #ifdef Z6M_ROLLUP
-        check(r.chain_id == 10200 && got[4] == 0xD8 && got[5] == 0x27, "chainId 10200 in the stream");
+        const uint64_t baked = silkworm::test::kNetworkConfig.at(Z6M_CHAIN).chain_id;
+        check(baked == 10200 && r.chain_id == baked && got[4] == 0xD8 && got[5] == 0x27, "baked chainId 10200 in the stream");
 #endif
     }
 

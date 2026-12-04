@@ -48,6 +48,8 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file_
 
 PV_LEN = 112
 PV_LEN_V1 = 256
+V1_SCHEMA = 0x474E5631
+V1_CHAIN_ID = 10200
 OUT_LEN = 256
 RUN_FAILURE = (1 << 64) - 1
 RUN_SKIPPED = (1 << 64) - 2
@@ -203,6 +205,11 @@ def run_zisk(args, inp: Input, res: Result, env: Dict[str, str]) -> str:
         halt = HALT_ERROR_RE.search(text)
         if halt:
             return f"halted with error at step={halt.group(1)} pc={halt.group(2)}"
+        if any(res.pv):
+            schema = int.from_bytes(res.pv[0:4], "little")
+            chain_id = int.from_bytes(res.pv[4:12], "little")
+            if schema != V1_SCHEMA or chain_id != V1_CHAIN_ID:
+                return f"not a v1 Chiado stream: schema=0x{schema:08x} chain_id={chain_id}"
         return ""
     res.pv = data[:PV_LEN]
     res.gas = int.from_bytes(res.pv[:8], "little")

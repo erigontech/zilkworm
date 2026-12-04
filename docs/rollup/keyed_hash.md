@@ -2,17 +2,17 @@
 
 The ZisK guest hashed `evmc::address` by its last 4 bytes and `evmc::bytes32` by its last 8 bytes. libstdc++ buckets by `hash mod prime`, so keys that agree on those bytes share a bucket at every table size. One Chiado transaction filling transient storage with such keys costs about 7.5 N^2 steps and exceeds ZisK's 2^36 step cap, so the block cannot be proven and the rollup halts. `Z6M_KEYED_HASH` replaces both hashes with a keyed universal family seeded from the block header.
 
-## The option
+## Z6M_KEYED_HASH is a ZisK-only CMake option
 
 | Item | Value |
 |---|---|
 | CMake option | `Z6M_KEYED_HASH`, default OFF, in `prover/guest_zisk/CMakeLists.txt`; adds the compile definition `Z6M_KEYED_HASH` |
-| Rollup pin | `cmake/z6m_rollup.cmake` sets it ON inside `if(Z6M_ROLLUP)` |
+| Rollup pin | `cmake/z6m_rollup.cmake` forces it ON in the cache inside `if(Z6M_ROLLUP)`; an explicit `-DZ6M_KEYED_HASH=OFF` fails configure, as for `USE_HASH_KEY` |
 | Make variable | `make z6m_guest_zisk Z6M_KEYED_HASH=ON` (use `ZISK_BUILD_DIR=<dir>` to keep the default ELF) |
 | Code | `third_party/evmone/evmc/include/evmc/keyed_hash.hpp` (pure functions), the `ZISK` branches of `std::hash` in `evmc.hpp`, `zilk_core/core/common_zz/keyed_hash_seed.hpp` (seed hook) |
 | Scope | Only `#if defined(ZISK) && defined(Z6M_KEYED_HASH)`. Host, SP1 and Airbender are unchanged. With the option OFF the ZisK ELF is byte-identical |
 
-## The family
+## The hash is Lemire-Kaser MULTILINEAR over 32-bit chunks
 
 | Item | Value |
 |---|---|
@@ -23,14 +23,14 @@ The ZisK guest hashed `evmc::address` by its last 4 bytes and `evmc::bytes32` by
 | Expected cost | For any key set fixed before the key is drawn and load factor <= 1, expected colliding pairs over n inserts <= n + n^2 * 2^-33 (the p/2^66 term is below 2^-32 for p < 2^34) (about 1.2e5 for n = 120k against 7.2e9 pairs before) |
 | Tail | Pairwise independence gives Markov only. See the grinding row below |
 
-## Why a plain 64-bit multilinear is unsound
+## A plain 64-bit multilinear collapses to 32 buckets
 
 | Construction | Failure |
 |---|---|
 | `sum a_i * x_i mod 2^64` over 64-bit limbs, then `mod p` | Bit k of `a * x mod 2^64` depends only on bits 0..k of x. Keys that differ only in the top 5 bits of each limb give sums that differ by `2^59 * (sum a_i d_i mod 32)`: at most 32 distinct values for every key `a`. 2^20 attacker keys land in at most 32 buckets. `keyed_hash_test.cpp` asserts this |
 | Chunks narrower than keys (this design) | A 32-bit chunk times a 64-bit key reaches bits 0..63, and the output is the high half, so every chunk bit influences it |
 
-## The seed
+## The seed is derived from the proven header
 
 | Item | Value |
 |---|---|
@@ -41,7 +41,7 @@ The ZisK guest hashed `evmc::address` by its last 4 bytes and `evmc::bytes32` by
 | Failure | The hook always runs before any container is filled, so the key is never unset. The fallback seeds (whole block RLP, or empty) exist only for inputs that are rejected anyway: a block 0 whose header is not a clean list fails `rlp::decode(Block)` (`state_transition.cpp:178`), so a rollup run cannot succeed on a fallback seed |
 | Prover-supplied | None. Not a compile-time constant. Not readable by the EVM |
 
-## Containers alive before the seed
+## No address or bytes32 container is filled before the seed
 
 | Point | Containers keyed by address or bytes32 |
 |---|---|
@@ -51,7 +51,7 @@ The ZisK guest hashed `evmc::address` by its last 4 bytes and `evmc::bytes32` by
 
 A run of the guest built with a trap on any hash call while the key is zero completed 200/200 mainnet and 200/200 Chiado blocks.
 
-## Output independence
+## The committed output does not depend on container order
 
 | Site | Why order does not matter |
 |---|---|
@@ -66,7 +66,7 @@ A run of the guest built with a trap on any hash call while the key is zero comp
 | `processor.cpp:449` | Host tracing only |
 | `third_party/evmone/test/state/bal.cpp:121,127` over `m_accounts` and `storage_writes` | Accounts, slot changes and reads are sorted at `:129`, `:136`, `:144` before use; Amsterdam only |
 
-## Cost
+## The option costs about 1.5% steps
 
 ziskemu 1.3.2, option ON against OFF, public values equal on every block.
 
@@ -89,7 +89,7 @@ ziskemu 1.3.2, option ON against OFF, public values equal on every block.
 | Node cache | `operator()` is declared `noexcept(false)` under the option so libstdc++ stores the code in each node: rehash and chain walks stop recomputing it. Chiado total +1.49% with it, +2.41% without. Cost: 8 bytes per node |
 | Dense honest hashing | A block that is mostly map inserts pays up to 8% steps (the control row) |
 
-## Attack
+## The option cuts the collision attack by a factor of 239
 
 L2's inputs (`L2/scratch/attack/<name>/in.bin`, default guest, steps until the guest halts):
 
@@ -104,7 +104,7 @@ L2's inputs (`L2/scratch/attack/<name>/in.bin`, default guest, steps until the g
 
 ts16000 drops by a factor of 239; ts8000 ON (3.95M) is close to the control (3.53M). The top-bits row is the pattern that defeats a plain mod 2^64 multilinear; under the old hash it collapses to 32 buckets. It has no matched control: its loop builds keys in the EVM, which explains most of the 8.77M ON steps. All six runs halt with the same post-execution account-walk error, OFF and ON alike, so execution is complete and the steps compare.
 
-## Residual risk: seed grinding by a block producer or builder
+## A block producer or builder can grind the seed
 
 A transaction sender cannot grind the seed. A block producer or builder that controls `extraData`, the fee recipient and transaction order can try many seeds (a header hash costs about 1 microsecond) against a key set it chose. Pairwise independence bounds the expected cost, not the tail.
 
@@ -118,6 +118,14 @@ A transaction sender cannot grind the seed. A block producer or builder that con
 | Mitigation 1 | Stretch the seed with R keccak iterations: grinding cost times R, honest cost R keccak-f |
 | Mitigation 2 | Move the attackable maps to a worst-case O(log n) structure |
 
-## Reversal
+## Reversing the option changes the ELF and the VK
 
-Build with `Z6M_KEYED_HASH=OFF` outside the rollup, or delete the `set(Z6M_KEYED_HASH ON)` line in `cmake/z6m_rollup.cmake`. The ELF and its VK change with the option; the ZisK program VK pinned on L1 must be updated whenever the option flips.
+Build with `Z6M_KEYED_HASH=OFF` outside the rollup, or delete the `set(Z6M_KEYED_HASH ON ...)` line and the explicit-OFF check in `cmake/z6m_rollup.cmake`. The ELF and its VK change with the option; the ZisK program VK pinned on L1 must be updated whenever the option flips.
+
+## Other guest hashers stay unkeyed and are not attackable
+
+| Hasher | Container | Why it is not attackable |
+|---|---|---|
+| `std::hash<uint64_t>` (identity) | `DirectState::created_code_` (`direct_state.hpp:241`), keyed by the first 8 bytes of the keccak of created code | The attacker does not choose the key, only grinds it at about one keccak per bucket hit. Creates per block are bounded by gas: about 530 at Chiado's 17M gas limit and 32,000 gas per CREATE, so chains stay under about 530 and the cost under about 2.8e5 comparisons |
+| `NodeHash` (first 8 bytes of a node hash) | `witness::NodeMap` | Compiled only into host tools (converter, node, EEST converter), never into the guest |
+| `std::hash<std::string>` | `test::kNetworkConfig` and the trace maps | Keys are compile-time chain names, or host tracing only |

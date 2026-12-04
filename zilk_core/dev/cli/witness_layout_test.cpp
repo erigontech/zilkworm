@@ -30,7 +30,7 @@
 #include <zilk_core/core/state_zz/account_read_test_util.hpp>
 
 #ifdef Z6M_ROLLUP
-#define MAINNET_FIXTURE_ONLY() SKIP("mainnet fixture; rollup build bakes Chiado")
+#define MAINNET_FIXTURE_ONLY() SKIP("fixture fork schedule is not Chiado's; rollup build bakes Chiado")
 #else
 #define MAINNET_FIXTURE_ONLY() ((void)0)
 #endif

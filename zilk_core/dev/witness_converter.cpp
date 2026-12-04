@@ -299,6 +299,10 @@ int convert_json_witness(ByteView input, std::vector<uint8_t>& out, std::string&
             accounts.push_back(std::move(info));
         });
 
+#ifdef Z6M_CONVERTER_FORGE_ACCOUNTS
+    Z6M_CONVERTER_FORGE_ACCOUNTS(accounts);
+#endif
+
     std::vector<zilkworm::BlockHashEntry> block_hashes;
     block_hashes.reserve(ancestors.size());
     for (const auto& header : ancestors) {

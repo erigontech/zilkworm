@@ -60,6 +60,25 @@ if(BUILD_TESTING)
     add_test(NAME public_values_v1_test COMMAND public_values_v1_test)
 endif()
 
+# Witness-binding negatives on real Chiado data, run through the native rollup runner.
+if(Z6M_ROLLUP AND BUILD_TESTING)
+    add_executable(witness_forge "witness_forge.cpp")
+    target_link_libraries(witness_forge PRIVATE ${ZILK_CLI_TRIE_LIBS})
+    set(ZILK_ROLLUP_SAMPLES_DIR "" CACHE PATH
+        "Directory of L4-style witness samples <n>/{block,raw_block,witness_raw,witness}.json for the rollup tests")
+    option(ZILK_ROLLUP_NEGATIVES_REQUIRED "Fail rollup_witness_negatives instead of skipping when inputs are missing" OFF)
+    set(_neg_required 0)
+    if(ZILK_ROLLUP_NEGATIVES_REQUIRED)
+        set(_neg_required 1)
+    endif()
+    add_test(NAME rollup_witness_negatives
+             COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/rollup_witness_negatives_test.sh
+                     $<TARGET_FILE:state_transition> $<TARGET_FILE:json_witness_to_flat_bundle>
+                     $<TARGET_FILE:witness_forge> "${ZILK_ROLLUP_SAMPLES_DIR}" 24294613
+                     ${CMAKE_CURRENT_BINARY_DIR}/rollup_negatives ${_neg_required})
+    set_tests_properties(rollup_witness_negatives PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 # file(GLOB STATE_TRANSITION_TESTS CONFIGURE_DEPENDS "state_transition_sample*.json")
 # add_custom_command(
 #   TARGET state_transition
