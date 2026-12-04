@@ -8,6 +8,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "airbender_backend.hpp"
 #include "mock_backend.hpp"
 #include "remote_http.hpp"
 #include "remote_zisk_backend.hpp"
@@ -34,7 +35,7 @@ std::optional<ArtifactKind> artifact_kind_from_string(std::string_view s) {
 Result<std::unique_ptr<ProofBackend>> make_backend(std::string_view id, const BackendConfig& config) {
     if (id == "mock") return make_mock_backend(config);
     if (id == "zisk") return config.prover_url.empty() ? make_zisk_backend(config) : make_remote_zisk_backend(config);
-    if (id == "airbender") return fail("backend 'airbender' is not built in this tree (line AB adds it)");
+    if (id == "airbender") return make_airbender_backend(config);
     return fail("unknown backend '" + std::string(id) + "'");
 }
 
@@ -181,7 +182,7 @@ Result<void> apply_backend_flags(const std::map<std::string, std::string>& opt, 
 }
 
 bool is_real_tool(std::string_view tool) {
-    return tool.starts_with("cargo-zisk ") && tool.find("fake") == std::string_view::npos;
+    return (tool.starts_with("cargo-zisk ") || tool.starts_with("z6m_prover_airbender ")) && tool.find("fake") == std::string_view::npos;
 }
 
 Result<void> check_proof_words(std::string_view wrapper_id, size_t words) {
@@ -234,7 +235,7 @@ std::string calldata_to_json(const SubmitCalldata& c) {
     }
     j["proofBytes"] = to_hex(raw);
     j["isAggregate"] = c.is_aggregate;
-    return j.dump(2) + "\n";
+    return j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
 }
 
 Result<SubmitCalldata> calldata_from_json(std::string_view text) {

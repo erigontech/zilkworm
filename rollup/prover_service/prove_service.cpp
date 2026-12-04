@@ -35,6 +35,8 @@
 #include "proof_store.hpp"
 #include "range_plan.hpp"
 #include "subprocess.hpp"
+#include "airbender_backend.hpp"
+#include "airbender_resident.hpp"
 #include "zisk_backend.hpp"
 #include "zisk_resident.hpp"
 #include "zstd_codec.hpp"
@@ -332,7 +334,7 @@ private:
     };
     // Caller holds mu_; flush() writes after unlock.
     void save(const Job& j) {
-        pending_[j.id] = {++save_seq_, meta_json(j).dump(2) + "\n"};
+        pending_[j.id] = {++save_seq_, meta_json(j).dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n"};
         changed_.notify_all();
     }
     void flush() {
@@ -378,6 +380,7 @@ private:
         json keys;  // null until the prover publishes its own
         std::vector<std::shared_ptr<ZiskResidentClient>> residents;
         std::map<int, std::shared_ptr<ZiskResidentClient>> resident_on;  // by card
+        std::map<int, std::shared_ptr<AirbenderResident>> airbender_on;  // by card
         std::shared_ptr<GpuPool> pool;
     };
     BackendConfig backend_config(const Job& j, std::optional<int> gpu, const std::shared_ptr<ZiskResidentClient>& resident);
@@ -459,7 +462,7 @@ private:
     void advance_ranges_of(const std::string& job);
     void fail_range(Range& r, const std::string& why);
     void cancel_jobs(const Range& r, const std::vector<std::string>& ids, const std::string& why);
-    void invalidate_block(Range& r, size_t i, const std::string& old_job);
+    void invalidate_block(Range& r, size_t i, const std::string& old_job, const std::string& new_job);
     void reopen_locked(Range& r);
     // 1 ok, 0 pending, -1 failed (range failed)
     int cpu_verified(Range& r, const std::string& job, const std::string& what);
@@ -526,13 +529,15 @@ Result<void> Service::init_prover(Prover& p, const std::string& leaf_fp) {
     BackendConfig c = o_.base;
     c.work_dir = o_.jobs_dir / ".server" / p.spec.name;
     c.gpu = o_.base.gpu || !p.spec.gpus.empty();
-    if (p.spec.name != "zisk") {
-        auto be = make_backend(p.spec.name, c);
-        if (!be) return fail("prover " + p.spec.name + ": " + be.error().message);
-        p.tool = std::string((*be)->tool());
-        p.fingerprint = sha256_hex("prover:" + p.spec.name + "\ntool:" + p.tool + "\n" + leaf_fp);
+    if (p.spec.name == "airbender") {
+        auto id = airbender_identity(c);
+        if (!id) return fail("prover airbender: " + id.error().message);
+        p.tool = id->tool;
+        p.fingerprint = sha256_hex("prover:airbender\ntool:" + p.tool + "\nguest:" + id->guest_sha256 + "\nvk:" + id->vk_sha256 + "\n" + leaf_fp);
         p.cfg = c;
-        return fail("prover " + p.spec.name + ": its backend publishes no keys (line AB adds them)");
+        p.keys = {{"airbenderVkSha256", id->vk_sha256}};
+        p.elf_sha = id->guest_sha256;
+        return {};
     }
     auto be = make_zisk_backend(c);
     if (!be) return std::unexpected(be.error());
@@ -579,9 +584,12 @@ Result<void> Service::init() {
     std::error_code ec;
     fs::create_directories(o_.jobs_dir / ".server", ec);
     if (ec) return fail("cannot create " + o_.jobs_dir.string() + ": " + ec.message());
-    auto elf = read_file(o_.base.leaf_elf);
-    if (!elf) return fail("cannot read --leaf-elf " + o_.base.leaf_elf.string());
-    elf_sha_ = sha256_hex(*elf);
+    const bool zisk_served = std::any_of(o_.provers.begin(), o_.provers.end(), [](const ProverSpec& s) { return s.name == "zisk"; });
+    if (zisk_served) {
+        auto elf = read_file(o_.base.leaf_elf);
+        if (!elf) return fail("cannot read --leaf-elf " + o_.base.leaf_elf.string());
+        elf_sha_ = sha256_hex(*elf);
+    }
     std::string leaf_fp = "leafTag:" + o_.leaf.leaf_tag;
     for (const auto& a : o_.leaf.argv) leaf_fp += "\nleafArg:" + a;
     for (const auto& spec : o_.provers) {
@@ -680,9 +688,20 @@ void Service::start_workers() {
                 auto res = std::make_shared<ZiskResidentClient>(resident_argv(rc), rc.env, rc.zisk_resident_idle,
                                                                 o_.jobs_dir / ".server" / name / ("resident-" + tag + ".log"),
                                                                 expected_zisk_version(rc));
-                if (g && p.pool) res->set_lifecycle([pool = p.pool, c = *g] { pool->hold(c); }, [pool = p.pool, c = *g] { pool->unhold(c); });
+                if (g && p.pool) res->set_lifecycle([pool = p.pool, c = *g, n = name] { pool->hold(c, n); }, [pool = p.pool, c = *g] { pool->unhold(c); });
                 p.residents.push_back(res);
                 p.resident_on[g.value_or(-1)] = res;
+            }
+            if (name == "airbender") {
+                BackendConfig rc = p.cfg;
+                rc.env = rc.airbender_env;
+                if (g) rc.env.insert(rc.env.begin(), {"CUDA_VISIBLE_DEVICES=" + std::to_string(*g), "CUDA_DEVICE_ORDER=PCI_BUS_ID"});
+                const std::string tag = g ? "gpu" + std::to_string(*g) : "cpu";
+                const fs::path root = o_.jobs_dir / ".server" / name / tag;
+                auto res = std::make_shared<AirbenderResident>(airbender_argv(rc, root / "in", root / "out", g ? std::to_string(*g) : ""), rc.env,
+                                                               rc.airbender_idle, root / "in", root / "out", root / "resident.log");
+                if (g && p.pool) res->set_lifecycle([pool = p.pool, c = *g, n = name] { pool->hold(c, n); }, [pool = p.pool, c = *g] { pool->unhold(c); });
+                p.airbender_on[g.value_or(-1)] = res;
             }
             workers_.emplace_back([this, n = name] { worker(n); });
         }
@@ -706,11 +725,15 @@ void Service::stop() {
         if (v.joinable()) v.join();
     for (auto& [name, p] : provers_)
         for (auto& r : p.residents) r->stop();
+    for (auto& [name, p] : provers_)
+        for (auto& [card, r] : p.airbender_on) r->stop();
 }
 
 BackendConfig Service::backend_config(const Job& j, std::optional<int> gpu, const std::shared_ptr<ZiskResidentClient>& resident) {
     BackendConfig c = provers_.at(j.prover).cfg;
     c.resident_client = resident;
+    if (const auto& on = provers_.at(j.prover).airbender_on; !on.empty())
+        if (const auto it = on.find(gpu.value_or(-1)); it != on.end()) c.airbender_resident = it->second;
     c.chain_id = j.chain_id;
     c.work_dir = dir(j.id) / "work";
     c.stop = [this] { return stopping(); };
@@ -797,7 +820,7 @@ void Service::worker(const std::string& prover) {
         // Lease the card only with work in hand.
         std::optional<GpuPool::Lease> lease;
         if (pool) {
-            auto l = pool->take([this] { return stopping(); });
+            auto l = pool->take([this] { return stopping(); }, prover);
             if (!l) return;
             lease = *l;
         }
@@ -839,51 +862,55 @@ void Service::worker(const std::string& prover) {
         } catch (const std::exception& e) {
             r = fail(std::string("exception: ") + e.what());
         }
-        if (r && job.kind != "verify") {
-            const fs::path pf = served_proof(r->art, job.kind);
-            auto bytes = pf.empty() ? std::nullopt : read_file(pf);
-            if (bytes) r->proof_sha256 = sha256_hex(*bytes);
-            else r = fail("cannot read the proof file of job " + job.id);
-        }
-        set_stage(job.id, "");
-        {
-            FlushOnExit f{this};
-            std::lock_guard lock(mu_);
-            Job& j = jobs_.at(job.id);
-            j.ended_at = iso_now();
-            j.ended_ms = now_ms();
-            if (r) {
-                j.state = "done";
-                j.error.clear();
-                j.keys = provers_.at(j.prover).fingerprint;
-                if (j.kind == "verify") {
-                    j.ok = r->ok;
-                    j.verify_error = r->verify_error;
-                } else {
-                    j.prove_ms = r->art.prove_ms;
-                    j.proof_bytes = r->art.proof_bytes;
-                    j.proof_sha256 = r->proof_sha256;
-                    if (r->steps) j.steps = r->steps;
-                    if (!r->art.tool.empty()) j.tool = r->art.tool;
-                    j.resident = r->art.resident;
-                    // Resident start is inside the prove stage; report it apart.
-                    if (const auto st = r->art.timing.find("startMs"); st != r->art.timing.end()) {
-                        j.stage_ms["start"] = st->second;
-                        for (const char* k : {"prove", "aggregate", "wrap"})
-                            if (j.stage_ms.contains(k) && j.stage_ms[k].is_number_unsigned()) {
-                                const uint64_t v = j.stage_ms[k].get<uint64_t>();
-                                j.stage_ms[k] = v > st->second ? v - st->second : 0;
-                                break;
-                            }
-                    }
-                }
-            } else {
-                j.state = "failed";
-                j.error = stopping() ? "server stopped" : r.error().message;
+        try {
+            if (r && job.kind != "verify") {
+                const fs::path pf = served_proof(r->art, job.kind);
+                auto bytes = pf.empty() ? std::nullopt : read_file(pf);
+                if (bytes) r->proof_sha256 = sha256_hex(*bytes);
+                else r = fail("cannot read the proof file of job " + job.id);
             }
-            stage_t0_.erase(job.id);
-            save(j);
-            advance_ranges_of(job.id);
+            set_stage(job.id, "");
+            {
+                FlushOnExit f{this};
+                std::lock_guard lock(mu_);
+                Job& j = jobs_.at(job.id);
+                j.ended_at = iso_now();
+                j.ended_ms = now_ms();
+                if (r) {
+                    j.state = "done";
+                    j.error.clear();
+                    j.keys = provers_.at(j.prover).fingerprint;
+                    if (j.kind == "verify") {
+                        j.ok = r->ok;
+                        j.verify_error = r->verify_error;
+                    } else {
+                        j.prove_ms = r->art.prove_ms;
+                        j.proof_bytes = r->art.proof_bytes;
+                        j.proof_sha256 = r->proof_sha256;
+                        if (r->steps) j.steps = r->steps;
+                        if (!r->art.tool.empty()) j.tool = r->art.tool;
+                        j.resident = r->art.resident;
+                        // Resident start is inside the prove stage; report it apart.
+                        if (const auto st = r->art.timing.find("startMs"); st != r->art.timing.end()) {
+                            j.stage_ms["start"] = st->second;
+                            for (const char* k : {"prove", "aggregate", "wrap"})
+                                if (j.stage_ms.contains(k) && j.stage_ms[k].is_number_unsigned()) {
+                                    const uint64_t v = j.stage_ms[k].get<uint64_t>();
+                                    j.stage_ms[k] = v > st->second ? v - st->second : 0;
+                                    break;
+                                }
+                        }
+                    }
+                } else {
+                    j.state = "failed";
+                    j.error = stopping() ? "server stopped" : r.error().message;
+                }
+                stage_t0_.erase(job.id);
+                save(j);
+                advance_ranges_of(job.id);
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "z6m_prove_server: finishing job " << job.id << ": " << e.what() << std::endl;
         }
         if (lease) pool->give_back(lease->gpu);
         cv_.notify_all();
@@ -1002,9 +1029,12 @@ Result<Outcome> Service::run_job(const Job& j, std::optional<int> gpu, const std
         li.block_number = j.to;
         li.slots_file = slots;
         li.input = d / "zisk.input";
+        li.mfbd = d / "input.mfbd";
         auto proved = (*be)->prove_leaf(li);
         if (!proved) return std::unexpected(proved.error());
         if (proved->publics != ex->stream) return fail("backend returned publics that differ from the leaf stream");
+        if (j.prover == "airbender" && o_.leaf.leaf_tag == "fake" && proved->tool.find("fake") == std::string::npos)
+            proved->tool += " fake";
         auto saved = store.save(*proved);
         if (!saved) return std::unexpected(saved.error());
         out.art = *saved;
@@ -1108,6 +1138,8 @@ HttpResponse Service::health() {
             disabled = disabled || r->disabled();
             if (auto e = r->start_error(); !e.empty()) start_error = e;
         }
+        for (const auto& [card, r] : p.airbender_on)
+            if (auto pid = r->pid()) pids.push_back(*pid);
         any_resident = any_resident || !pids.empty();
         workers += p.spec.gpus.empty() ? 1 : p.spec.gpus.size();
         provers.push_back({{"name", n},
@@ -1118,7 +1150,7 @@ HttpResponse Service::health() {
                            {"keys", p.keys},
                            {"leafElfSha256", p.elf_sha.empty() ? json(nullptr) : json(p.elf_sha)},
                            {"queue", {{"queued", per[n].first}, {"running", per[n].second}}},
-                           {"residentConfigured", !p.residents.empty()},
+                           {"residentConfigured", !p.residents.empty() || !p.airbender_on.empty()},
                            {"residentDisabled", disabled},
                            {"residentStartError", start_error.empty() ? json(nullptr) : json(start_error)},
                            {"gpuResident", !pids.empty()},
@@ -1272,9 +1304,11 @@ HttpResponse Service::post_leaf(const HttpRequest& r) {
     if (!parse_u64(q("block"), block) || block == 0) return error(400, "block must be a positive integer");
     std::string sha = lower(q("elfSha256"));
     if (!sha.starts_with("0x")) sha = "0x" + sha;
-    if (sha != elf_sha_) return error(400, "elfSha256 " + sha + " differs from the server's leaf ELF " + elf_sha_);
     const std::string prover = r.query.contains("prover") ? r.query.at("prover") : "zisk";
-    if (!provers_.contains(prover)) return error(400, "prover '" + prover + "' is not served here (see /v1/health provers)");
+    const auto pit = provers_.find(prover);
+    if (pit == provers_.end()) return error(400, "prover '" + prover + "' is not served here (see /v1/health provers)");
+    const std::string& want_elf = prover == "zisk" ? elf_sha_ : pit->second.elf_sha;
+    if (sha != want_elf) return error(400, "elfSha256 " + sha + " differs from the server's " + (prover == "zisk" ? "leaf ELF " : prover + " guest ") + want_elf);
     std::string enc = r.headers.contains("content-encoding") ? lower(r.headers.at("content-encoding")) : "";
     if (enc == "identity") enc.clear();
     std::string decoded;
@@ -1501,7 +1535,7 @@ std::optional<Service::Range> Service::range_from_meta(const json& m) {
 }
 
 void Service::save_range(const Range& r) {
-    range_pending_[r.id] = {++save_seq_, range_meta(r).dump(2) + "\n"};
+    range_pending_[r.id] = {++save_seq_, range_meta(r).dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n"};
     changed_.notify_all();
 }
 
@@ -1528,9 +1562,9 @@ void Service::fail_range(Range& r, const std::string& why) {
     save_range(r);
 }
 
-void Service::invalidate_block(Range& r, size_t i, const std::string& old_job) {
+void Service::invalidate_block(Range& r, size_t i, const std::string& old_job, const std::string& new_job) {
     std::vector<std::string> drop;
-    if (!old_job.empty()) drop.push_back(old_job);
+    if (!old_job.empty() && old_job != new_job) drop.push_back(old_job);
     for (size_t k = r.size; k < r.plan.nodes.size(); ++k) {
         const auto& n = r.plan.nodes[k];
         std::string& f = r.folds[k - r.size];
@@ -1598,7 +1632,7 @@ void Service::advance_range(Range& r) {
 
 bool Service::advance_range_once(Range& r) {
     if (r.state == "failed" || r.state == "dropped") return false;
-    const std::string before = range_meta(r).dump();
+    const std::string before = range_meta(r).dump(-1, ' ', false, json::error_handler_t::replace);
     // 1 done, 0 not yet, -1 the range failed
     auto check = [&](const std::string& id, const std::string& what) {
         const auto it = jobs_.find(id);
@@ -1702,7 +1736,7 @@ bool Service::advance_range_once(Range& r) {
             r.state = "wrapping";
         }
     }
-    const bool changed = range_meta(r).dump() != before;
+    const bool changed = range_meta(r).dump(-1, ' ', false, json::error_handler_t::replace) != before;
     if (changed) save_range(r);
     return changed;
 }
@@ -1866,10 +1900,11 @@ HttpResponse Service::post_range(const HttpRequest& r) {
     if (!chain || (*chain != kChiadoChainId && *chain != kGnosisChainId)) return error(400, "chainId must be 100 or 10200");
     if (!first || *first == 0) return error(400, "first must be a positive block number");
     if (!size || *size == 0 || *size > kMaxRangeSize) return error(400, "size must be 1.." + std::to_string(kMaxRangeSize));
+    const std::string prover = str("prover").empty() ? "zisk" : str("prover");
+    if (prover == "airbender") return error(400, "airbender produces block proofs only: no range jobs");
     std::string sha = lower(str("elfSha256"));
     if (!sha.starts_with("0x")) sha = "0x" + sha;
     if (sha != elf_sha_) return error(400, "elfSha256 " + sha + " differs from the server's leaf ELF " + elf_sha_);
-    const std::string prover = str("prover").empty() ? "zisk" : str("prover");
     const auto p = provers_.find(prover);
     if (p == provers_.end()) return error(400, "prover '" + prover + "' is not served here (see /v1/health provers)");
     const std::string keys = str("keysFingerprint");
@@ -1981,7 +2016,7 @@ HttpResponse Service::put_range_block(const HttpRequest& r, const std::string& i
     }
     const bool replaced = !b.job.empty() && (b.hash != hash || b.job != sub.id);
     const std::string old = b.job;
-    if (replaced) invalidate_block(rg, n - rg.first, old);
+    if (replaced) invalidate_block(rg, n - rg.first, old, sub.id);
     b.hash = hash;
     b.job = sub.id;
     b.publics.clear();
@@ -2008,7 +2043,7 @@ HttpResponse Service::get_range(const std::string& id, uint64_t wait_s, const st
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(std::min(wait_s, kMaxWaitS));
         while (!stopping() && std::chrono::steady_clock::now() < until) {
             const auto it = ranges_.find(id);
-            if (it == ranges_.end() || sha256_hex(range_status(it->second, false).dump()).substr(2, 16) != version) break;
+            if (it == ranges_.end() || sha256_hex(range_status(it->second, false).dump(-1, ' ', false, json::error_handler_t::replace)).substr(2, 16) != version) break;
             changed_.wait_for(lock, std::chrono::milliseconds(200));
         }
     }
@@ -2207,6 +2242,9 @@ constexpr const char* kUsage =
     "                        --prover NAME:GPUS is the deprecated per-prover card list (not with --gpu-pool)\n"
     "                        [--zisk-version V (else keys.json zisk, else env ZISK_VERSION, else the build default)]\n"
     "                        [--zisk-resident Z6M_PROVER_ZISK [--zisk-resident-idle-s N (30)]]\n"
+    "                        --prover airbender: --airbender-bin PATH --airbender-guest PREFIX --airbender-vk FILE\n"
+    "                         [--airbender-env NAME=VALUE]... [--airbender-idle-s N (60)] [--airbender-timeout-s N (900)]:\n"
+    "                         block proofs only; a resident prove-dir per card; zisk flags below then apply to --prover zisk only\n"
     "                        --leaf-cmd PATH [--leaf-arg ARG]... [--allow-fake-leaf] [--leaf-timeout SECONDS]\n"
     "                        --zisk-cli PATH --zisk-dev-cli PATH --zisk-host PATH --leaf-elf PATH [--aggregation-toml PATH]\n"
     "                        (--keys-json FILE | --leaf-vk HEX --root-c HEX --recurser-vk HEX)\n"
@@ -2224,12 +2262,13 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
         std::set<std::string> f = {"--listen", "--jobs-dir", "--gpus", "--max-body-mib", "--zisk-version",
                                    "--leaf-cmd", "--leaf-arg", "--leaf-timeout", "--range-retain", "--range-retain-gb",
                                    "--range-client-ttl-s", "--range-verify-threads", "--gpu-pool", "--gpu-free-mib",
-                                   "--gpu-mem-cmd", "--gpu-pool-poll-ms", "--stage-leaf-elf"};
+                                   "--gpu-mem-cmd", "--gpu-pool-poll-ms", "--stage-leaf-elf", "--airbender-bin",
+                                   "--airbender-guest", "--airbender-vk", "--airbender-idle-s", "--airbender-timeout-s"};
         f.insert(std::begin(kBackendValueFlags), std::end(kBackendValueFlags));
         return f;
     }();
     std::map<std::string, std::string> opt;
-    std::vector<std::string> leaf_args, prover_args;
+    std::vector<std::string> leaf_args, prover_args, airbender_env;
     bool fake = false;
     auto usage = [&](const std::string& m) {
         err << "error: " << m << "\n" << kUsage;
@@ -2239,6 +2278,7 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
         const std::string& k = args[i];
         if (k == "--allow-fake-leaf") fake = true;
         else if (k == "--prover" && i + 1 < args.size()) prover_args.push_back(args[++i]);
+        else if (k == "--airbender-env" && i + 1 < args.size()) airbender_env.push_back(args[++i]);
         else if (k == "--gpu") opt[k] = "1";
         else if (kValueFlags.contains(k) && i + 1 < args.size()) {
             if (k == "--leaf-arg") leaf_args.push_back(args[++i]);
@@ -2248,7 +2288,7 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
             return usage("unknown or incomplete argument '" + k + "'");
         }
     }
-    for (const char* req : {"--jobs-dir", "--leaf-cmd", "--leaf-elf"})
+    for (const char* req : {"--jobs-dir", "--leaf-cmd"})
         if (!opt.contains(req)) return usage(std::string("missing ") + req);
     Options o;
     if (opt.contains("--listen")) {
@@ -2359,7 +2399,29 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
             return usage("--stage-leaf-elf must be auto, on or off");
         opt.erase("--stage-leaf-elf");
     }
-    if (auto r = apply_backend_flags(opt, kBackend, o.base); !r) return usage(r.error().message);
+    const bool zisk_served = std::any_of(o.provers.begin(), o.provers.end(), [](const ProverSpec& s) { return s.name == "zisk"; });
+    const bool airbender_served = std::any_of(o.provers.begin(), o.provers.end(), [](const ProverSpec& s) { return s.name == "airbender"; });
+    if (zisk_served) {
+        if (!opt.contains("--leaf-elf")) return usage("missing --leaf-elf");
+        if (auto r = apply_backend_flags(opt, kBackend, o.base); !r) return usage(r.error().message);
+    }
+    if (airbender_served) {
+        for (const char* req : {"--airbender-bin", "--airbender-guest", "--airbender-vk"})
+            if (!opt.contains(req)) return usage(std::string("--prover airbender needs ") + req);
+        o.base.airbender_bin = opt["--airbender-bin"];
+        o.base.airbender_guest = opt["--airbender-guest"];
+        o.base.airbender_vk = opt["--airbender-vk"];
+        for (const auto& e : airbender_env)
+            if (e.find('=') == std::string::npos || e.starts_with('=')) return usage("--airbender-env wants NAME=VALUE, got '" + e + "'");
+        o.base.airbender_env = airbender_env;
+        for (const char* f : {"--airbender-idle-s", "--airbender-timeout-s"}) {
+            if (!opt.contains(f)) continue;
+            uint64_t v = 0;
+            if (!parse_u64(opt[f], v) || v > 86400 || (std::string(f) == "--airbender-timeout-s" && v == 0)) return usage(std::string("bad ") + f);
+            if (std::string(f) == "--airbender-idle-s") o.base.airbender_idle = std::chrono::seconds(static_cast<int64_t>(v));
+            else o.base.airbender_timeout = std::chrono::seconds(static_cast<int64_t>(v));
+        }
+    }
     if (opt.contains("--keys-json")) o.keys_json = opt["--keys-json"];
     if (const char* v = std::getenv("ZISK_VERSION"); v != nullptr && *v != '\0' && !opt.contains("--zisk-version") && o.base.zisk_version != v)
         err << "warning: env ZISK_VERSION=" << v << " ignored; keys.json says " << o.base.zisk_version << "\n";

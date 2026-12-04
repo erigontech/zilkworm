@@ -15,6 +15,7 @@
 #include "mock_backend.hpp"
 #include "parse_u64.hpp"
 #include "proof_store.hpp"
+#include "utf8.hpp"
 #include "zisk_backend.hpp"
 
 using namespace zilk::rollup;
@@ -663,4 +664,17 @@ TEST_CASE("the circom generator child inherits no fd above 2", "[circom]") {
         if (std::stoi(line) > 2) CHECK(line.find("socket:") == std::string::npos);  // stdio is the caller's
     }
     CHECK(lines > 0);
+}
+
+TEST_CASE("utf8_clean: invalid bytes in an error never reach a strict json dump", "[utf8]") {
+    using zilk::rollup::utf8_clean;
+    const std::string cut = std::string("ok \xe2\x82\xac end \xe2\x82");  // euro sign, then a cut one
+    CHECK(utf8_clean("plain") == "plain");
+    CHECK(utf8_clean(cut) == std::string("ok \xe2\x82\xac end ??"));
+    CHECK(utf8_clean("\x80\xc0\xaf\xed\xa0\x80\xf5") == "???????");
+    for (const std::string& bad : {cut, std::string("\xff\xfe tail")}) {
+        CHECK_NOTHROW(nlohmann::json{{"error", utf8_clean(bad)}}.dump());
+        CHECK_THROWS(nlohmann::json{{"error", bad}}.dump());
+        CHECK_NOTHROW(nlohmann::json{{"error", bad}}.dump(2, ' ', false, nlohmann::json::error_handler_t::replace));
+    }
 }

@@ -28,6 +28,7 @@
 #include <nlohmann/json.hpp>
 
 #include "driver.hpp"
+#include "gpu_pool.hpp"
 #include "hex.hpp"
 #include "http.hpp"
 #include "range_plan.hpp"
@@ -738,7 +739,7 @@ TEST_CASE("prove server: --prover NAME:GPUS and the prover parameter", "[prove_s
     CHECK(run_server_exit(with({"--prover", "zisk:0", "--prover", "zisk:1"})) == 2);
     const auto [ab_rc, ab_out] = run_server_out(with({"--prover", "airbender:1"}), fx.dir / "airbender.out");
     CHECK(ab_rc == 2);
-    CHECK(ab_out.find("backend 'airbender' is not built in this tree") != std::string::npos);
+    CHECK(ab_out.find("--prover airbender needs --airbender-bin") != std::string::npos);
     {
         Server s(with({"--prover", "zisk"}), fx.dir / "srv1");
         const json h = http(s.port, "GET", "/v1/health").j();
@@ -799,6 +800,73 @@ TEST_CASE("prove server: --prover NAME:GPUS and the prover parameter", "[prove_s
     const Reply wrap_ab = http(s3.port, "POST", "/v1/wrap", json{{"job", ab_id}}.dump());
     CHECK(wrap_ab.status == 400);
     CHECK(wrap_ab.j()["error"] == "prover 'airbender' of job " + ab_id + " is not served here");
+}
+
+TEST_CASE("prove server: airbender serves block proofs only", "[prove_server][airbender]") {
+    Fixture fx("airbender");
+    std::ofstream(fx.dir / "guest.bin") << "guest";
+    std::ofstream(fx.dir / "vk.bin") << "vk";
+    const std::string guest_sha = sha_hex("guest");
+    const fs::path ablog = fx.dir / "ab.log";
+    fs::create_directories(fx.dir / "hashes");
+    for (const uint64_t n : {kA, kA + 1})
+        std::ofstream(fx.dir / "hashes" / std::to_string(n))
+            << json::parse(slurp(samples() / std::to_string(n) / "block.json"))["result"]["hash"].get<std::string>();
+    std::vector<std::string> args = {"--listen", "127.0.0.1:0", "--jobs-dir", (fx.dir / "jobs").string(), "--leaf-cmd", ROLLUP_FAKE_LEAF,
+                                     "--allow-fake-leaf", "--prover", "airbender:0", "--airbender-bin", ROLLUP_FAKE_AIRBENDER,
+                                     "--airbender-guest", (fx.dir / "guest").string(), "--airbender-vk", (fx.dir / "vk.bin").string(),
+                                     "--airbender-env", "FAKE_AB_LOG=" + ablog.string(), "--airbender-env", "FAKE_AB_HASH_DIR=" + (fx.dir / "hashes").string(),
+                                     "--airbender-idle-s", "1"};
+    CHECK(run_server_exit({"--listen", "127.0.0.1:0", "--jobs-dir", (fx.dir / "j2").string(), "--leaf-cmd", ROLLUP_FAKE_LEAF,
+                           "--allow-fake-leaf", "--prover", "airbender:0", "--airbender-bin", ROLLUP_FAKE_AIRBENDER}) == 2);
+    Server s(args, fx.dir / "srv");
+    const json h = http(s.port, "GET", "/v1/health").j();
+    REQUIRE(h["provers"].size() == 1);
+    CHECK(h["provers"][0]["name"] == "airbender");
+    CHECK(h["provers"][0]["real"] == true);
+    CHECK(h["provers"][0]["gpus"] == json::array({0}));
+    CHECK(h["provers"][0]["leafElfSha256"] == guest_sha);
+    CHECK(h["provers"][0]["gpuResident"] == false);
+    const std::string q = "/v1/leaf?chainId=10200&block=" + std::to_string(kA) + "&elfSha256=";
+    const std::string mfbd = slurp(samples() / std::to_string(kA) / "witness.mfbd");
+    CHECK(http(s.port, "POST", q + fx.elf_sha + "&prover=airbender", mfbd, "application/octet-stream").status == 400);
+    const Reply r = http(s.port, "POST", q + guest_sha + "&prover=airbender", mfbd, "application/octet-stream");
+    REQUIRE(r.status == 202);
+    const std::string id = r.j()["jobId"];
+    const json j = s.wait(id);
+    CHECK(j["prover"] == "airbender");
+    CHECK(j["resident"] == true);
+    CHECK(j["proveMs"] == 11);
+    CHECK(j["proofBytes"] == 2048);
+    CHECK(j["gpu"] == 0);
+    CHECK(j["real"] == false);  // the leaf executor is the fake one
+    const json res = http(s.port, "GET", "/v1/jobs/" + id + "/result").j();
+    CHECK(res["prover"] == "airbender");
+    CHECK(res["verified"] == true);
+    CHECK(res["blockHash"].get<std::string>().size() == 66);
+    CHECK(http(s.port, "GET", "/v1/jobs/" + id + "/proof").body.size() == 2048);
+    CHECK(http(s.port, "GET", "/v1/health").j()["provers"][0]["gpuResident"] == true);
+    const std::string next = std::to_string(kA + 1);
+    const Reply r2 = http(s.port, "POST", "/v1/leaf?chainId=10200&block=" + next + "&elfSha256=" + guest_sha + "&prover=airbender",
+                          slurp(samples() / next / "witness.mfbd"), "application/octet-stream");
+    REQUIRE(r2.status == 202);
+    const std::string id2 = r2.j()["jobId"];
+    s.wait(id2);
+    const std::string fold = s.post("/v1/fold", {{"a", id}, {"b", id2}});
+    CHECK(s.wait(fold, "failed")["error"] == "airbender produces block proofs only");
+    const std::string wrap = s.post("/v1/wrap", {{"job", id}});
+    CHECK(s.wait(wrap, "failed")["error"] == "airbender produces block proofs only");
+    const Reply range = http(s.port, "POST", "/v1/range",
+                             json{{"chainId", 10200}, {"first", kA}, {"size", 2}, {"elfSha256", guest_sha}, {"prover", "airbender"}, {"keysFingerprint", "x"}}.dump());
+    CHECK(range.status == 400);
+    CHECK(range.j()["error"].get<std::string>().find("block proofs only") != std::string::npos);
+    for (int i = 0; i < 100 && http(s.port, "GET", "/v1/health").j()["provers"][0]["gpuResident"] == true; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(http(s.port, "GET", "/v1/health").j()["provers"][0]["gpuResident"] == false);
+    const std::string log = slurp(ablog);
+    CHECK(count_of(log, "start pid=") == 1);
+    CHECK(log.find("cuda=0 order=PCI_BUS_ID") != std::string::npos);
+    CHECK(s.stop() == 128 + SIGTERM);
 }
 
 TEST_CASE("prove server: --gpu alone pins zisk to GPU 0", "[prove_server]") {
@@ -1381,6 +1449,24 @@ TEST_CASE("range job: API, idempotence and refusals", "[prove_server][range]") {
     CHECK(single["calldata"] == ranged["calldata"]);
 }
 
+TEST_CASE("range job: a PUT that changes only the hash keeps its queued job", "[prove_server][range]") {
+    Fixture fx("range_hash_only");
+    Server s(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string()), fx.dir / "srv");
+    RangeClient rc{s, ""};
+    rc.open(kA, 4, fx.elf_sha);
+    std::ofstream(fx.dir / "slow") << "1";
+    REQUIRE(rc.put(kA).status == 202);
+    s.wait_stage(rc.status()["blocks"][0]["jobId"], "prove");
+    const Reply first = rc.put(kA + 1);
+    REQUIRE(first.status == 202);
+    const std::string job = first.j()["jobId"];
+    const Reply again = rc.put(kA + 1, kA + 1, block_hash(kA + 9));
+    REQUIRE(again.status == 202);
+    CHECK(again.j()["jobId"] == job);
+    CHECK(s.job(job)["state"] != "failed");
+    fs::remove(fx.dir / "slow");
+}
+
 TEST_CASE("range job: a reorg PUT replaces the block proof and its folds", "[prove_server][range]") {
     Fixture fx("range_reorg");
     Server s(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string()), fx.dir / "srv");
@@ -1818,4 +1904,24 @@ TEST_CASE("range job: a missing witness stops the driver run", "[prove_server][r
     CHECK(err.find("block " + std::to_string(kA + 2) + " stops the range (witness)") != std::string::npos);
     const auto ev = events_of(fx.dir / "store");
     CHECK(std::any_of(ev.begin(), ev.end(), [](const json& e) { return e.value("kind", "") == "range" && e.value("result", "") == "failed"; }));
+}
+
+TEST_CASE("gpu pool: a warm card is taken only by the prover that holds it", "[prove_server][pool]") {
+    GpuPool pool(GpuPoolOptions{.gpus = {0}});
+    pool.hold(0, "zisk");
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto give_up = [&] { return std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(700); };
+    const auto other = pool.take(give_up, "airbender");
+    REQUIRE(!other);
+    CHECK(other.error().message == "interrupted");
+    const auto same = pool.take([] { return false; }, "zisk");
+    REQUIRE(same);
+    CHECK(same->gpu == 0);
+    CHECK(pool.stats()["cards"][0]["heldBy"] == "zisk");
+    pool.give_back(0);
+    pool.unhold(0);
+    CHECK(pool.stats()["cards"][0]["heldBy"].is_null());
+    const auto after = pool.take([] { return false; }, "airbender");
+    REQUIRE(after);
+    CHECK(pool.stats()["cards"][0]["heldBy"] == "airbender");
 }

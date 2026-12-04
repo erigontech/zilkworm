@@ -39,11 +39,11 @@ public:
         int gpu = -1;
         uint64_t wait_ms = 0;
     };
-    // Blocks until a card is free, held first.
-    Result<Lease> take(const std::function<bool()>& stop);
+    // Blocks until a card is free; a warm card is taken only by the prover that holds it.
+    Result<Lease> take(const std::function<bool()>& stop, const std::string& prover = "");
     void give_back(int gpu);
     // A resident prover holds the card from spawn to exit.
-    void hold(int gpu);
+    void hold(int gpu, const std::string& prover = "");
     void unhold(int gpu);
     const std::vector<int>& gpus() const { return o_.gpus; }
     bool shared() const { return !o_.lock_dir.empty(); }
@@ -54,6 +54,7 @@ private:
         int fd = -1;
         unsigned holds = 0;
         bool busy = false;
+        std::string owner;
         uint64_t leases = 0, waits = 0, wait_ms = 0, last_wait_ms = 0, last_mib = 0;
         std::string last_refusal;
     };

@@ -94,9 +94,10 @@ void GpuPool::drop_locked(Card& c) {
     }
     c.fd = -1;
     c.holds = 0;
+    c.owner.clear();
 }
 
-Result<GpuPool::Lease> GpuPool::take(const std::function<bool()>& stop) {
+Result<GpuPool::Lease> GpuPool::take(const std::function<bool()>& stop, const std::string& prover) {
     const auto t0 = std::chrono::steady_clock::now();
     std::unique_lock lock(mu_);
     ++waiting_;
@@ -110,7 +111,7 @@ Result<GpuPool::Lease> GpuPool::take(const std::function<bool()>& stop) {
         // Warm first: cards this process already locks.
         for (int g : o_.gpus) {
             Card& c = cards_.at(g);
-            if (!c.busy && c.holds > 0) {
+            if (!c.busy && c.holds > 0 && c.owner == prover) {
                 c.busy = true;
                 ++c.holds;
                 ++c.leases;
@@ -129,6 +130,7 @@ Result<GpuPool::Lease> GpuPool::take(const std::function<bool()>& stop) {
             if (!try_lock_locked(g, c)) continue;
             c.busy = true;
             c.holds = 1;
+            c.owner = prover;
             ++c.leases;
             const uint64_t w = ms_since(t0);
             c.last_wait_ms = w;
@@ -154,9 +156,10 @@ void GpuPool::give_back(int gpu) {
     cv_.notify_all();
 }
 
-void GpuPool::hold(int gpu) {
+void GpuPool::hold(int gpu, const std::string& prover) {
     std::lock_guard lock(mu_);
-    ++cards_.at(gpu).holds;
+    Card& c = cards_.at(gpu);
+    if (c.holds++ == 0) c.owner = prover;
 }
 
 void GpuPool::unhold(int gpu) {
@@ -177,6 +180,7 @@ nlohmann::json GpuPool::stats() const {
                          {"locked", o_.lock_dir.empty() ? c.busy || c.holds > 0 : c.fd >= 0},
                          {"busy", c.busy},
                          {"holds", c.holds},
+                         {"heldBy", c.owner.empty() ? nlohmann::json(nullptr) : nlohmann::json(c.owner)},
                          {"leases", c.leases},
                          {"lockWaits", c.waits},
                          {"lockWaitMs", c.wait_ms},

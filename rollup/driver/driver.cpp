@@ -469,7 +469,7 @@ Result<JobFacts> Driver::do_witness(uint64_t n, bool* skipped, const Span&, json
     j["mfbdBytes"] = f.mfbd_bytes;
     j["rawBlockBytes"] = f.raw_block_bytes;
     j["source"] = w->source.empty() ? std::string(source_.id()) : w->source;
-    if (auto r = write_atomic(d / "facts.json", j.dump(2) + "\n"); !r) return std::unexpected(r.error());
+    if (auto r = write_atomic(d / "facts.json", j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n"); !r) return std::unexpected(r.error());
     ev["inputBytes"] = f.raw_block_bytes;
     ev["outputBytes"] = f.mfbd_bytes;
     ev["witnessBytes"] = f.witness_bytes;
@@ -824,7 +824,7 @@ bool Driver::leaf_phase(const std::vector<JobFacts>& facts, std::vector<ProofArt
         lj_json["anchor"] = ref_json(p.range.anchor);
         lj_json["terminal"] = ref_json(p.range.terminal);
         if (p.steps) lj_json["steps"] = *p.steps;
-        if (auto r = write_atomic(d / "leaf.json", lj_json.dump(2) + "\n"); !r) return stop("failed", r.error().message);
+        if (auto r = write_atomic(d / "leaf.json", lj_json.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n"); !r) return stop("failed", r.error().message);
         json e = base_event("leaf", "done", sp);
         e["block"] = n;
         e["blockHash"] = to_hex(jf.facts.hash);
@@ -936,7 +936,7 @@ int Driver::run_locked() {
         hw["proverUrl"] = o_.keys.prover_url;
         hw["local"] = std::move(local);
     }
-    if (auto r = write_atomic(o_.store / "hardware.json", hw.dump(2) + "\n"); !r)
+    if (auto r = write_atomic(o_.store / "hardware.json", hw.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n"); !r)
         err_ << "warning: " << r.error().message << "\n";
     sweep_stray_temps();
 
@@ -1022,7 +1022,7 @@ int Driver::run_locked() {
     tree["root"] = shape(root);
     auto existing = read_json(range_dir() / "tree.json");
     if (!existing || *existing != tree)
-        if (auto r = write_atomic(range_dir() / "tree.json", tree.dump(2) + "\n"); !r) {
+        if (auto r = write_atomic(range_dir() / "tree.json", tree.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n"); !r) {
             err_ << "error: " << r.error().message << "\n";
             return finish(1, r.error().message);
         }
@@ -1238,12 +1238,12 @@ int Driver::calldata_stage(const ProofArtifact& wrapped, const BlockRef& anchor_
             fs::remove(range_dir() / "calldata.json", rm);
             clear_tag(Stage::calldata, ra, rb);
             if (!anchor_ok)
-                if (auto r = write_atomic(range_dir() / "anchor.json", anchor.dump(2) + "\n"); !r) return stop(r.error().message);
+                if (auto r = write_atomic(range_dir() / "anchor.json", anchor.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n"); !r) return stop(r.error().message);
             auto c = export_calldata(wrapped);
             if (!c) return stop(c.error().message);
             if (auto r = pstore_.save_calldata(*c, ra, rb); !r) return stop(r.error().message);
             if (auto t = write_tag(Stage::calldata, ra, rb); !t) return stop(t.error().message);
-            if (auto r = write_atomic(range_dir() / "calldata.json", calldata.dump(2) + "\n"); !r) return stop(r.error().message);
+            if (auto r = write_atomic(range_dir() / "calldata.json", calldata.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n"); !r) return stop(r.error().message);
             json e = ev("done");
             e["outputBytes"] = fs::file_size(range_dir() / "calldata.json", rm);
             e["calldataMs"] = e["durationMs"];
@@ -1330,7 +1330,7 @@ int Driver::range_job_run() {
         return finish(1, opened.error().message);
     }
     range_id_ = *opened;
-    if (auto r = write_atomic(range_dir() / "range_job.json", json{{"rangeId", range_id_}, {"from", o_.from}, {"to", o_.to}}.dump(2) + "\n"); !r)
+    if (auto r = write_atomic(range_dir() / "range_job.json", json{{"rangeId", range_id_}, {"from", o_.from}, {"to", o_.to}}.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n"); !r)
         err_ << "warning: " << r.error().message << "\n";
     events_.emit(range_event("open", open_span));
 
@@ -1489,7 +1489,7 @@ int Driver::range_job_run() {
                 }
                 if (l.steps) lj["steps"] = *l.steps;
                 lj["rangeId"] = range_id_;
-                tagged = write_atomic(job_dir(n) / "leaf.json", lj.dump(2) + "\n");
+                tagged = write_atomic(job_dir(n) / "leaf.json", lj.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n");
             }
             json e = base_event("proof_fetch", tagged ? "done" : "failed", sp);
             e["event"] = "proof_fetch";
@@ -1728,7 +1728,7 @@ int Driver::range_job_run() {
                                  {"left", range_name(o_.from + plan.nodes[n.left].lo - 1, o_.from + plan.nodes[n.left].hi)},
                                  {"right", range_name(o_.from + plan.nodes[n.right].lo - 1, o_.from + plan.nodes[n.right].hi)}});
     }
-    if (auto r = write_atomic(range_dir() / "tree.json", tree.dump(2) + "\n"); !r) return finish(1, r.error().message);
+    if (auto r = write_atomic(range_dir() / "tree.json", tree.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n"); !r) return finish(1, r.error().message);
     auto anchor_range = decode(streams.front(), o_.chain_id);
     if (!anchor_range) return finish(1, "first block stream does not decode");
     if (const int rc = calldata_stage(wrapped, anchor_range->anchor, aggregate, ra, rb); rc != 0) return rc;

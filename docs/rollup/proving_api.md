@@ -1,11 +1,11 @@
 # The GPU box is a proving API: witness in, proof out
 
-`z6m_prove_server` runs on the GPU box and serves block proof, fold, wrap and verify jobs over HTTP for one or more provers (`zisk` now, `airbender` as a placeholder). It runs the same `ZiskBackend` and block executor code (`--leaf-cmd`) as the driver's local mode. The driver and the live loop reach it with `--backend zisk --prover-url http://127.0.0.1:8080 [--prover zisk]` through an SSH tunnel. Runbook: `live_proving.md`.
+`z6m_prove_server` runs on the GPU box and serves block proof, fold, wrap and verify jobs over HTTP for one or more provers (`zisk` and `airbender`). It runs the same `ZiskBackend` and block executor code (`--leaf-cmd`) as the driver's local mode. The driver and the live loop reach it with `--backend zisk --prover-url http://127.0.0.1:8080 [--prover zisk]` through an SSH tunnel. Runbook: `live_proving.md`.
 
 | Prover | Backend | GPUs | State |
 |---|---|---|---|
 | `zisk` | `ZiskBackend`, ZisK 1.4.0-alpha blake3, pilfflonk wrap | Any free card of the pool (`--gpu-pool`), one card per process, no spanning | Built |
-| `airbender` | Placeholder: the Airbender backend is added separately | Any free card of the same pool | Not built in this tree: `make_backend("airbender")` returns a "not built" error and the server refuses `--prover airbender` |
+| `airbender` | `AirbenderBackend`, resident `z6m_prover_airbender prove-dir` per card | Any free card of the same pool | Built; block proofs only, fold, wrap and verify return an error |
 
 ## The transport is plain HTTP on loopback
 
@@ -344,6 +344,28 @@ Local mode runs inspect and verify on the same host as the prover. Remote mode w
 | `gpu` | GPU index that ran the job |
 | `hardwareId` | `host:<hostname>/gpu:<model>x<count>/cuda:<ver>` of the proving host |
 
+## Airbender block proofs come from one resident prover per card
+
+`--prover airbender` serves `POST /v1/leaf` with the raw MFBD witness and nothing else. Each held card runs one `z6m_prover_airbender prove-dir` (setup about 50 s once, then about 4 s per block). The server stages the witness as `flatWitnessBundle<N>.mfbd`, waits for the block's line in `events.jsonl`, and stores `proof.bin` as the job's proof.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--prover airbender` | off | Needs `--gpu-pool` (or `airbender:GPUS`). May run beside `zisk` on the same pool; `--leaf-elf`, keys and the ZisK flags are then needed for `zisk` only |
+| `--airbender-bin PATH` | required | `z6m_prover_airbender` |
+| `--airbender-guest PREFIX` | required | Guest path without `.bin`/`.text`; `elfSha256` of an airbender leaf is the sha256 of `PREFIX.bin` |
+| `--airbender-vk FILE` | required | Verification key the prover checks every proof against |
+| `--airbender-env NAME=VALUE` | none | Repeatable; added to the resident's environment (`FSV_DIR`, `LD_LIBRARY_PATH`, `RISCV_MERGE_WINDOW`, `RUST_MIN_STACK`). The server sets `CUDA_VISIBLE_DEVICES` and `CUDA_DEVICE_ORDER=PCI_BUS_ID` to the pool's card |
+| `--airbender-idle-s`, `--airbender-timeout-s` | 60, 900 | Idle seconds before SIGTERM and the card lock release; wall limit per block |
+
+| Behavior | Detail |
+|---|---|
+| Leaf job | Still runs `--leaf-cmd` for the 256-byte publics; Airbender proves the block, not those publics |
+| Result | Manifest adds `blockHash` and `verified` (checked by the prover against the vk); `tool` is `z6m_prover_airbender <binary sha256 prefix>`; the prover's event line is the `airbender.json` sidecar |
+| Fold, wrap, verify | Job fails with `airbender produces block proofs only` |
+| Range job | `POST /v1/range` with `prover: airbender` returns 400 with the same text |
+| Failed block | Job fails with the event's `error` (preflight, prove or verify stage) |
+| Health | Lists the prover with `leafElfSha256` (guest sha), `keys.airbenderVkSha256`, `gpuResident` |
+
 ## The server takes the backend's flags
 
 ```
@@ -361,7 +383,7 @@ z6m_prove_server --jobs-dir DIR [--listen 127.0.0.1:8080] [--prover NAME]... [--
 |---|---|---|
 | `--jobs-dir` | required | Job store, survives restarts |
 | `--listen` | `127.0.0.1:8080` | Loopback only |
-| `--prover NAME` | `zisk` | Repeatable; selects a backend, each with its own backend config and keys fingerprint. `airbender` is refused until its backend is added (placeholder row above). `NAME:GPUS` is deprecated: per-prover cards without a pool, refused with `--gpu-pool` |
+| `--prover NAME` | `zisk` | Repeatable; selects a backend, each with its own backend config and keys fingerprint. `airbender` serves block proofs only, see Airbender block proofs. `NAME:GPUS` is deprecated: per-prover cards without a pool, refused with `--gpu-pool` |
 | `--gpu-pool DIR` | off | Absolute lock directory, created if missing; turns on `--gpu`. See GPU scheduling |
 | `--gpus LIST` | env `GPU_ORDER`, else `0,1` with a pool | Pool cards in preference order; without a pool, needs `--gpu` |
 | `--gpu-free-mib`, `--gpu-mem-cmd`, `--gpu-pool-poll-ms` | 2000, `nvidia-smi ... -i {gpu}`, 3000 | Pool only: free below this many MiB in use, the command that prints them (`{gpu}` replaced, first number read; a failed check counts as busy), retry interval |

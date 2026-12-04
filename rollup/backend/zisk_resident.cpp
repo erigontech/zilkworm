@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "zisk_resident.hpp"
+#include "utf8.hpp"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -65,7 +66,7 @@ std::string log_note(const std::filesystem::path& log, std::uintmax_t from) {
     std::string note = err.empty() ? last : err;
     if (note.empty()) return "; the log is empty";
     if (note.size() > 300) note = note.substr(0, 300) + "...";
-    return ": " + note;
+    return ": " + utf8_clean(note);
 }
 
 }  // namespace
@@ -334,7 +335,7 @@ std::expected<ResidentReply, ResidentError> ZiskResidentClient::run(const nlohma
             auto j = nlohmann::json::parse(*line, nullptr, false);
             if (j.is_discarded() || !j.is_object() || !j.contains("ok") || !j["ok"].is_boolean()) {
                 stop_locked(false);
-                return std::unexpected(ResidentError{ResidentFailure::job, "resident prover sent a bad reply: " + *line});
+                return std::unexpected(ResidentError{ResidentFailure::job, "resident prover sent a bad reply: " + utf8_clean(*line)});
             }
             if (!buf_.empty()) {
                 stop_locked(false);

@@ -143,7 +143,9 @@ Result<ProofArtifact> ProofStore::save(const ProofArtifact& a) {
     j["real"] = is_real_tool(a.tool);
     if (a.resident) j["resident"] = *a.resident;
     if (!a.timing.empty()) j["timing"] = a.timing;
-    if (auto r = atomic_write(d / (name + ".json"), j.dump(2) + "\n"); !r) return std::unexpected(r.error());
+    if (!a.block_hash.empty()) j["blockHash"] = a.block_hash;
+    if (a.verified) j["verified"] = *a.verified;
+    if (auto r = atomic_write(d / (name + ".json"), j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n"); !r) return std::unexpected(r.error());
 
     ProofArtifact out = a;
     out.blob = d / (name + ".bin");
@@ -202,6 +204,8 @@ Result<ProofArtifact> ProofStore::load(std::string_view backend, Stage s, uint64
         if (j.contains("gpu") && !j.at("gpu").is_null()) a.gpu = j.at("gpu").get<int64_t>();
         if (j.contains("hardwareId")) a.hardware_id = j.at("hardwareId").get<std::string>();
         if (j.contains("remoteStageMs")) a.remote_stage_ms = j.at("remoteStageMs").get<std::map<std::string, uint64_t>>();
+        if (j.contains("blockHash")) a.block_hash = j.at("blockHash").get<std::string>();
+        if (j.contains("verified")) a.verified = j.at("verified").get<bool>();
         if (j.contains("timing")) a.timing = j.at("timing").get<std::map<std::string, uint64_t>>();
         if (a.backend != backend || stage_of(a.kind) != s) return fail("manifest backend or kind does not match its location");
         if (range->anchor.number != anchor || range->terminal.number != terminal)

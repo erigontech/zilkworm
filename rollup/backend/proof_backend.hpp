@@ -20,6 +20,7 @@
 namespace zilk::rollup {
 
 class ZiskResidentClient;
+class AirbenderResident;
 
 // --version lines by tool path, shared across a server's jobs.
 struct VersionCache {
@@ -53,6 +54,8 @@ struct ProofArtifact {
     std::string prover;  // empty: the backend id
     std::optional<bool> resident;
     std::map<std::string, uint64_t> timing;  // stage timers, ms or bytes
+    std::string block_hash;                  // airbender: the proven block's hash
+    std::optional<bool> verified;            // airbender: checked against the vk by the prover
 };
 
 // True only for a known real proving tool, never mock or fake.
@@ -63,6 +66,7 @@ struct LeafInput {
     std::filesystem::path slots_file;  // M4: JSON array of 64 u32, or the 256-byte stream as hex
     std::filesystem::path elf;         // zisk: empty means BackendConfig::leaf_elf
     std::filesystem::path input;       // zisk: framed guest input
+    std::filesystem::path mfbd;        // airbender: raw MFBD witness
 };
 
 struct BackendConfig {
@@ -91,6 +95,14 @@ struct BackendConfig {
     std::chrono::seconds zisk_resident_idle{30};
     std::shared_ptr<ZiskResidentClient> resident_client;  // shared across jobs; empty: the backend makes one
     std::shared_ptr<VersionCache> version_cache;
+    // airbender only
+    std::filesystem::path airbender_bin;    // z6m_prover_airbender
+    std::filesystem::path airbender_guest;  // guest path without .bin/.text
+    std::filesystem::path airbender_vk;
+    std::vector<std::string> airbender_env;  // NAME=VALUE for the resident prover
+    std::chrono::seconds airbender_idle{60};
+    std::chrono::seconds airbender_timeout{900};
+    std::shared_ptr<AirbenderResident> airbender_resident;  // the card's resident, set per job
     std::string prover = "zisk";            // remote: the server's prover
     std::function<bool()> stop;  // true ends the running command
     std::vector<std::string> env;  // NAME=VALUE added to every tool command

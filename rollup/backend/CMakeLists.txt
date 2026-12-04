@@ -6,6 +6,8 @@ set(ZILK_ROLLUP_WITNESS_GENERATOR "" CACHE FILEPATH
 
 add_library(
   zilk_rollup_backend STATIC
+  airbender_backend.cpp
+  airbender_resident.cpp
   circom_witness.cpp
   hex.cpp
   mock_backend.cpp
@@ -50,7 +52,7 @@ if(BUILD_TESTING)
   target_link_libraries(z6m_fake_zisk PRIVATE zilk_rollup_backend)
   target_compile_definitions(z6m_fake_zisk PRIVATE Z6M_FAKE_ZISK_ZISKEMU="${ZILK_FAKE_ZISK_ZISKEMU}")
 
-  add_executable(rollup_backend.tests tests/backend_test.cpp tests/fake_zisk_test.cpp tests/zisk_backend_test.cpp
+  add_executable(rollup_backend.tests tests/airbender_backend_test.cpp tests/backend_test.cpp tests/fake_zisk_test.cpp tests/zisk_backend_test.cpp
                                       tests/remote_zisk_backend_test.cpp)
   target_link_libraries(rollup_backend.tests PRIVATE zilk_rollup_backend Catch2::Catch2WithMain)
   target_compile_definitions(
@@ -60,6 +62,7 @@ if(BUILD_TESTING)
             ROLLUP_WITNESS_GENERATOR="${ZILK_ROLLUP_WITNESS_GENERATOR}"
             ROLLUP_TEST_TMP="${CMAKE_CURRENT_BINARY_DIR}/test_store"
             ROLLUP_FAKE_ZISK="$<TARGET_FILE:z6m_fake_zisk>"
+            ROLLUP_FAKE_AIRBENDER="${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_airbender.sh"
   )
   add_dependencies(rollup_backend.tests z6m_fake_zisk)
 endif()

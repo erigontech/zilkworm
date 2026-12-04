@@ -458,7 +458,7 @@ TEST_CASE("zisk backend: construction checks tools, files and versions", "[zisk]
     auto mixed = make_backend("zisk", c);
     REQUIRE(mixed.has_value());
     CHECK((*mixed)->tool() == "fake");
-    CHECK(make_backend("airbender", f.cfg).error().message == "backend 'airbender' is not built in this tree (line AB adds it)");
+    CHECK(make_backend("airbender", f.cfg).error().message == "airbender needs --airbender-bin");
 }
 
 TEST_CASE("zisk backend: pilfflonk key dir defaults to $ZISK_HOME, then ~/.zisk", "[zisk][fakezisk]") {

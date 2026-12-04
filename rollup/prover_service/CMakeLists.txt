@@ -21,6 +21,7 @@ if(BUILD_TESTING)
             ROLLUP_PROVE_SERVER="$<TARGET_FILE:z6m_prove_server>"
             ROLLUP_FAKE_LEAF="$<TARGET_FILE:z6m_fake_leaf>"
             ROLLUP_FAKE_ZISK="$<TARGET_FILE:z6m_fake_zisk>"
+            ROLLUP_FAKE_AIRBENDER="${CMAKE_SOURCE_DIR}/rollup/backend/tests/fake_airbender.sh"
             ROLLUP_SERVICE_TMP="${CMAKE_CURRENT_BINARY_DIR}/test_tmp"
   )
 endif()
