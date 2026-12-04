@@ -4184,39 +4184,6 @@ TEST_CASE("the db_* miss figure leaves the flat probe out", "[node][meter]") {
     CHECK(rs.account_ns - own.acc < 2'000'000);  // the misses' figure is the reads, not the probes
 }
 
-TEST_CASE("the coldmiss histogram counts the serial side once", "[node][pipeline][meter]") {
-    // The serial backend's histogram is cumulative and joins once, after the check: the
-    // acc/slot/code figures are the exec stretch's misses plus the check's own. A
-    // one-transfer block gives the check nothing to read -- the transfer folds no storage
-    // and the fold's accounts are the ones the exec stretch already pulled -- and one
-    // transaction is under the speculative pass's floor, so the serial backend is the
-    // block's only account reader. A second join at the exec stretch's end would double it.
-    const FoldThreads fold_threads{0};
-    TxRig rig{"coldmiss-once", kAmple, /*with_pool=*/false, /*node_cache=*/false, /*serial_meter=*/false,
-              0, /*respec=*/false, /*reuse_mode=*/0, 0, /*acct_fold=*/false, 2, 0,
-              /*root_writes_only=*/false, /*log_detail=*/true,
-              [](BlockPipeline::Config& pc) { pc.prewarm_threads = 1; }};
-    std::vector<Signer> signers;
-    for (uint64_t i = 1; i <= 2; ++i) signers.emplace_back(i);
-    std::vector<silkworm::Withdrawal> fund;
-    for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
-    const auto run_valid = [&](std::vector<silkworm::Withdrawal> w, std::vector<silkworm::Transaction> txs) {
-        const auto parent = rig.header(rig.pipe->head().number);
-        const auto probe = rig.pipe->execute(make_tx_block(parent, w, txs, evmc::bytes32{}));
-        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
-        rig.pipe->invalidate_flat_cache();  // the measured run must miss: the probe's reads warmed the cache
-        rig.pipe->ancestor_cache_for_test().clear();
-        const auto o = rig.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
-        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
-        return o;
-    };
-    run_valid(fund, {});
-    const auto o = run_valid({}, {transfer(signers[0], 0, addr(900), 1)});
-    REQUIRE(o.db_accounts >= 2);  // the sender and the absent recipient: the pin is not vacuous
-    CHECK(o.coldmiss.acc.n == o.db_accounts);
-    CHECK(o.coldmiss.slot.n == o.db_slots);
-    CHECK(o.coldmiss.code.n == o.db_codes);
-}
 
 TEST_CASE("The awaited capture's db wait stays read-sized under a slow meter",
           "[node][pipeline][engine][meter]") {
@@ -4585,6 +4552,7 @@ struct FoldThreads {
     unsigned old;
 };
 
+
 std::vector<silkworm::Withdrawal> fund_all(const TxPair& pair) {
     std::vector<silkworm::Withdrawal> fund;
     for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
@@ -4592,6 +4560,40 @@ std::vector<silkworm::Withdrawal> fund_all(const TxPair& pair) {
 }
 
 }  // namespace
+
+TEST_CASE("the coldmiss histogram counts the serial side once", "[node][pipeline][meter]") {
+    // The serial backend's histogram is cumulative and joins once, after the check: the
+    // acc/slot/code figures are the exec stretch's misses plus the check's own. A
+    // one-transfer block gives the check nothing to read -- the transfer folds no storage
+    // and the fold's accounts are the ones the exec stretch already pulled -- and one
+    // transaction is under the speculative pass's floor, so the serial backend is the
+    // block's only account reader. A second join at the exec stretch's end would double it.
+    const FoldThreads fold_threads{0};
+    TxRig rig{"coldmiss-once", kAmple, /*with_pool=*/false, /*node_cache=*/false, /*serial_meter=*/false,
+              0, /*respec=*/false, /*reuse_mode=*/0, 0, /*acct_fold=*/false, 2, 0,
+              /*root_writes_only=*/false, /*log_detail=*/true,
+              [](BlockPipeline::Config& pc) { pc.prewarm_threads = 1; }};
+    std::vector<Signer> signers;
+    for (uint64_t i = 1; i <= 2; ++i) signers.emplace_back(i);
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
+    const auto run_valid = [&](std::vector<silkworm::Withdrawal> w, std::vector<silkworm::Transaction> txs) {
+        const auto parent = rig.header(rig.pipe->head().number);
+        const auto probe = rig.pipe->execute(make_tx_block(parent, w, txs, evmc::bytes32{}));
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        rig.pipe->invalidate_flat_cache();  // the measured run must miss: the probe's reads warmed the cache
+        rig.pipe->ancestor_cache_for_test().clear();
+        const auto o = rig.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+        return o;
+    };
+    run_valid(fund, {});
+    const auto o = run_valid({}, {transfer(signers[0], 0, addr(900), 1)});
+    REQUIRE(o.db_accounts >= 2);  // the sender and the absent recipient: the pin is not vacuous
+    CHECK(o.coldmiss.acc.n == o.db_accounts);
+    CHECK(o.coldmiss.slot.n == o.db_slots);
+    CHECK(o.coldmiss.code.n == o.db_codes);
+}
 
 TEST_CASE("BlockPipeline with the account fold on workers: the same blocks, the same bytes",
           "[node][flatcache][pipeline][account-fold]") {
