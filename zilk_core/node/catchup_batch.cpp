@@ -557,6 +557,24 @@ Result<void> CatchupBatch::flush_pending() {
     return {};
 }
 
+Result<void> CatchupBatch::flush_pending_until(std::chrono::steady_clock::time_point deadline, size_t& dropped) {
+    dropped = 0;
+    if (!active() || never_commit()) return {};
+    {
+        std::lock_guard lk{mu_};
+        flush_due_ = true;
+    }
+    cv_.notify_all();
+    std::unique_lock lk{mu_};
+    const bool drained = cv_.wait_until(lk, deadline, [&] {
+        return stop_.load(std::memory_order_relaxed) || halted_.load(std::memory_order_relaxed) ||
+               err_.has_value() || (pending_.empty() && !flushing_.load(std::memory_order_relaxed));
+    });
+    if (err_) return std::unexpected(*err_);
+    if (!drained) dropped = pending_.size();  // a chunk in flight is not dropped: the caller's abandon lets it commit
+    return {};
+}
+
 Result<void> CatchupBatch::flush_to_bound() {
     if (!active() || never_commit()) return {};
     {
@@ -661,7 +679,9 @@ void CatchupBatch::flush_run_() {
                 gas0 = gas_;
                 window0 = window_start_;
             }
-            if (have == 0 || paused_.load(std::memory_order_relaxed) || flush_budget_.load(std::memory_order_relaxed) == 0) break;
+            if (have == 0 || paused_.load(std::memory_order_relaxed) || halted_.load(std::memory_order_relaxed) ||
+                flush_budget_.load(std::memory_order_relaxed) == 0)
+                break;
             if (!commit_pending_()) break;  // failed: err_ waits for execute() to take it
             if (d_.log) {
                 const auto window = clock::now() - window0;
@@ -725,7 +745,8 @@ bool CatchupBatch::commit_pending_() {
         ~Clear() { f.store(false, std::memory_order_relaxed); }
     } clear_flushing{flushing_};
     uint64_t landed_now = 0;
-    while (!stop_.load(std::memory_order_relaxed) && !paused_.load(std::memory_order_relaxed)) {
+    while (!stop_.load(std::memory_order_relaxed) && !paused_.load(std::memory_order_relaxed) &&
+           !halted_.load(std::memory_order_relaxed)) {
         if (const int b = flush_budget_.load(std::memory_order_relaxed); b == 0) break;
         else if (b > 0) flush_budget_.store(b - 1, std::memory_order_relaxed);
         std::vector<BlockWriteSet> chunk;
@@ -755,6 +776,11 @@ bool CatchupBatch::commit_pending_() {
             // A bound waiter (flush_to_bound) reads bytes_ here: the pop is
             // the moment the bound is back under what is pending.
             cv_.notify_all();
+        }
+        // Test only: the chunk sits in flight here, so a test can run the stop deadline against it.
+        {
+            std::unique_lock lk{mu_};
+            cv_.wait(lk, [&] { return !inflight_hold_ || stop_.load(std::memory_order_relaxed); });
         }
         const auto t0 = std::chrono::steady_clock::now();
         auto w = d_.db->begin_write();

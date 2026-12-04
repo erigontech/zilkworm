@@ -182,6 +182,17 @@ class CatchupBatch final : public HostDb::Overlay {
     //! Waits until everything pending has landed. No-commit mode: nothing, success.
     Result<void> flush_pending();
 
+    //! flush_pending with a deadline: past it the pending blocks stay unlanded and *dropped carries their
+    //! size (a chunk in flight is not dropped -- the caller's abandon lets it commit); the caller abandons
+    //! the leftover (the next start replays it). A flush failure is the error. No-commit mode: nothing, success.
+    Result<void> flush_pending_until(std::chrono::steady_clock::time_point deadline, size_t& dropped);
+
+    //! Blocks the flush has landed over the batch's life (the reclaim generations' counter).
+    uint64_t landed_blocks() const {
+        std::lock_guard lk{mu_};
+        return blocks_landed_;
+    }
+
     //! Arms the flush and waits only until the overlay is under the byte bound (not for the whole backlog: that held
     //! EngineApi::mu_). A flush failure while waiting is the error. No-commit: nothing. Engine thread, between blocks.
     Result<void> flush_to_bound();
@@ -235,7 +246,8 @@ class CatchupBatch final : public HostDb::Overlay {
     }
 
     //! Drops everything uncommitted (pending, maps, staged witnesses) and runs on_reset. Engine thread only. The flush is
-    //! halted first and a chunk in flight is waited out, so nothing lands behind the drop.
+    //! halted first (the drain honors it: it stops after the chunk in flight), and that chunk is waited out -- it
+    //! commits -- so nothing lands behind the drop.
     void abandon_uncommitted();
 
     //! Test only: every chunk fails with this error until disarmed (nothing lands, the real failure path runs).
@@ -268,6 +280,16 @@ class CatchupBatch final : public HostDb::Overlay {
         {
             std::lock_guard lk{mu_};
             paused_.store(pause, std::memory_order_relaxed);
+        }
+        cv_.notify_all();
+    }
+
+    //! Test only: freezes a popped chunk in flight (before its commit) until released -- the state the
+    //! stop deadline runs against. Set it before the flush may pop, release from another thread.
+    void hold_inflight_for_test(bool hold) {
+        {
+            std::lock_guard lk{mu_};
+            inflight_hold_ = hold;
         }
         cv_.notify_all();
     }
@@ -358,6 +380,7 @@ class CatchupBatch final : public HostDb::Overlay {
     std::atomic<bool> never_{false};
     std::atomic<bool> stop_{false};
     std::atomic<bool> paused_{false};  //!< test only: the flush thread holds
+    bool inflight_hold_{false};  //!< test only, under mu_: a popped chunk freezes before its commit
     std::atomic<uint32_t> chunk_blocks_{static_cast<uint32_t>(kBatchChunkBlocks)};  //!< test only
     std::atomic<int> flush_budget_{-1};  //!< test only: chunks the flush may still land (-1: unlimited)
     std::atomic<bool> halted_{false};  //!< between take_error() and abandon_uncommitted():
