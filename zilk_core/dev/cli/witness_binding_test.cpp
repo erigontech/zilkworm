@@ -26,6 +26,14 @@
 
 #include <zilk_core/core/state_zz/account_read_test_util.hpp>
 
+#ifdef Z6M_ROLLUP
+#define MAINNET_FIXTURE_ONLY() SKIP("mainnet fixture; rollup build bakes Chiado")
+#define MULTI_BLOCK_ONLY() SKIP("multi-block bundle; rollup bundle holds exactly one block")
+#else
+#define MAINNET_FIXTURE_ONLY() ((void)0)
+#define MULTI_BLOCK_ONLY() ((void)0)
+#endif
+
 using namespace zilkworm;
 using namespace zilkworm::test_util;
 using silkworm::ByteView;
@@ -306,6 +314,7 @@ AcctSpec& spec_of(std::vector<AcctSpec>& specs, const evmc::address& a) {
 
 TEST_CASE("the guest accepts an honest bundle whose reads are all bound",
           "[witness][binding][honest]") {
+    MAINNET_FIXTURE_ONLY();
     const Tx t = tx_to(kCaller);
     const std::vector<AcctSpec> state = read_through_call(t, word(1), {{word(1), word(5)}, {word(2), word(6)}});
     const Prestate ps = build_prestate(state);
@@ -321,6 +330,7 @@ TEST_CASE("the guest accepts an honest bundle whose reads are all bound",
 // zero root, so nothing rejected the forged value.
 TEST_CASE("check_root rejects a forged value of a slot an unmodified account holds",
           "[witness][binding][trie_failed]") {
+    MAINNET_FIXTURE_ONLY();
     const Tx t = tx_to(kCaller);
     const std::vector<AcctSpec> state = read_through_call(t, word(1), {{word(1), word(5)}});
     const Prestate ps = build_prestate(state);
@@ -339,6 +349,7 @@ TEST_CASE("check_root rejects a forged value of a slot an unmodified account hol
 // A failed account-trie walk used to return a zero root, which a header with a zero state root matched.
 TEST_CASE("check_root rejects a failed account-trie walk whatever the header's state root",
           "[witness][binding][trie_failed]") {
+    MAINNET_FIXTURE_ONLY();
     const Tx t = tx_to(kCaller);
     const std::vector<AcctSpec> state = read_through_call(t, word(1), {{word(1), word(5)}});
     const Prestate ps = build_prestate(state);
@@ -367,6 +378,7 @@ TEST_CASE("check_root rejects a failed account-trie walk whatever the header's s
 // alone, and the root a producer computed the same way was accepted.
 TEST_CASE("check_root rejects a witness that omits a pre-state root node",
           "[witness][binding][trie_failed]") {
+    MAINNET_FIXTURE_ONLY();
     const Tx t = tx_to(kCaller);
     std::vector<AcctSpec> state = read_through_call(t, word(1), {{word(1), word(5)}});
     // kCaller writes storage[0] and storage[1] next to a slot it already holds.
@@ -495,6 +507,7 @@ constexpr uint64_t kCopyTarget = 0x99;  // a slot of kHolder that no shape has p
 
 TEST_CASE("check_root rejects a claimed value for a slot absent from the storage trie",
           "[witness][binding][absent]") {
+    MAINNET_FIXTURE_ONLY();
     for (const AbsentKey& k : absent_keys()) {
         DYNAMIC_SECTION("read through a call, absent key at " << k.shape) {
             const Tx t = tx_to(kCaller);
@@ -532,6 +545,7 @@ TEST_CASE("check_root rejects a claimed value for a slot absent from the storage
 // back to the committed root exactly.
 TEST_CASE("check_root accepts zero and fresh-write claims for absent slots",
           "[witness][binding][absent][honest]") {
+    MAINNET_FIXTURE_ONLY();
     for (const AbsentKey& k : absent_keys()) {
         DYNAMIC_SECTION("zero read through a call, absent key at " << k.shape) {
             const Tx t = tx_to(kCaller);
@@ -570,6 +584,7 @@ TEST_CASE("check_root accepts zero and fresh-write claims for absent slots",
 
 // An account record whose key is absent from the account trie claims a pre-value for that key.
 TEST_CASE("check_root rejects an account the witness invents", "[witness][binding][absent]") {
+    MAINNET_FIXTURE_ONLY();
     SECTION("an account the block only reads") {
         const evmc::address invented = make_addr(0x44, 0x04);
         const Tx t = tx_to(kCaller);
@@ -693,6 +708,7 @@ ForgedCurrent forge_current_copied_by_holder(const Tx& t) {
 
 TEST_CASE("check_root rejects a block executed with a slot value the witness sets apart",
           "[witness][binding][slot_current]") {
+    MAINNET_FIXTURE_ONLY();
     SECTION("an unmodified account's slot, read through a call") {
         const Tx t = tx_to(kCaller);
         const ForgedCurrent f = forge_current_read_through_call(t);
@@ -707,6 +723,7 @@ TEST_CASE("check_root rejects a block executed with a slot value the witness set
 
 TEST_CASE("the guest executes a slot with the value its storage root binds",
           "[witness][binding][slot_current]") {
+    MAINNET_FIXTURE_ONLY();
     SECTION("an unmodified account's slot, read through a call") {
         const Tx t = tx_to(kCaller);
         const ForgedCurrent f = forge_current_read_through_call(t);
@@ -768,6 +785,7 @@ std::span<Slot> holder_slots(std::vector<uint8_t>& blob) {
 }  // namespace
 
 TEST_CASE("the guest rejects a witness whose slots are out of order", "[witness][binding][slot_order]") {
+    MAINNET_FIXTURE_ONLY();
     const HolderOfTwo h = holder_of_two();
 
     // storage[2] before storage[1]: the search for storage[1] (5) missed it, and the block read 0.
@@ -940,6 +958,7 @@ Recreated recreated_by_create2() {
 
 TEST_CASE("check_root rejects a forged slot of an account the block destructs",
           "[witness][binding][wiped]") {
+    MAINNET_FIXTURE_ONLY();
     SECTION("read before SELFDESTRUCT") {
         const Tx t = tx_to(kCaller);
         const std::vector<AcctSpec> state = read_then_selfdestruct(t, kHolder, {{word(1), word(5)}});
@@ -972,6 +991,7 @@ TEST_CASE("check_root rejects a forged slot of an account the block destructs",
 
 TEST_CASE("check_root rejects a forged slot of an account the block destructs and creates again",
           "[witness][binding][wiped]") {
+    MAINNET_FIXTURE_ONLY();
     for (const bool by_create2 : {false, true}) {
         DYNAMIC_SECTION((by_create2 ? "by CREATE2" : "by a value transfer")) {
             const Recreated r = by_create2 ? recreated_by_create2() : recreated_by_transfer();
@@ -989,6 +1009,7 @@ TEST_CASE("check_root rejects a forged slot of an account the block destructs an
 
 TEST_CASE("the guest accepts the slots of an account the block wipes, as its storage root binds them",
           "[witness][binding][wiped][honest]") {
+    MAINNET_FIXTURE_ONLY();
     SECTION("read before SELFDESTRUCT") {
         const Tx t = tx_to(kCaller);
         const Slots storage = {{word(1), word(5)}, {word(2), word(6)}};
@@ -1035,6 +1056,7 @@ TEST_CASE("the guest accepts the slots of an account the block wipes, as its sto
 // pre-state storage. Any other account keeps its storage, and its walk binds the slots as it always did.
 TEST_CASE("from Cancun on, an account SELFDESTRUCT leaves in place binds its slots as before",
           "[witness][binding][wiped]") {
+    MAINNET_FIXTURE_ONLY();
     const Tx t = tx_to(kCaller);
     const std::vector<AcctSpec> state = read_then_selfdestruct(t, kHolder, {{word(1), word(5)}});
     const Prestate ps = build_prestate(state);
@@ -1129,6 +1151,7 @@ std::vector<uint8_t> target_slots(const Create2Over& c, Slots slots) {
 
 TEST_CASE("the guest rejects a CREATE2 that collides with a zero slot the witness carries",
           "[witness][binding][collision]") {
+    MAINNET_FIXTURE_ONLY();
     for (const char* network : {"Shanghai", "Cancun"}) {
         DYNAMIC_SECTION(network) {
             const Create2Over c = create2_over_funded();
@@ -1142,6 +1165,7 @@ TEST_CASE("the guest rejects a CREATE2 that collides with a zero slot the witnes
 
 TEST_CASE("the guest rejects a CREATE2 over storage whose slots the witness omits",
           "[witness][binding][collision]") {
+    MAINNET_FIXTURE_ONLY();
     for (const char* network : {"Shanghai", "Cancun"}) {
         DYNAMIC_SECTION(network) {
             const Create2Over c = create2_over_storage();
@@ -1156,6 +1180,7 @@ TEST_CASE("the guest rejects a CREATE2 over storage whose slots the witness omit
 // Both witnesses are honest: a zero slot is what an absent key holds, and a creation reads no slot.
 TEST_CASE("the guest decides a CREATE2 collision by its target's storage root",
           "[witness][binding][collision][honest]") {
+    MAINNET_FIXTURE_ONLY();
     for (const char* network : {"Shanghai", "Cancun"}) {
         DYNAMIC_SECTION("over a funded account, " << network) {
             const Create2Over c = create2_over_funded();
@@ -1320,6 +1345,7 @@ TwoBlocks balance_read_in_block_2() {
 
 TEST_CASE("the guest rejects a later block run without an account the witness omits",
           "[witness][binding][later_block]") {
+    MULTI_BLOCK_ONLY();
     SECTION("read through a call") {
         const TwoBlocks b = two_blocks(tx_to(kCaller));
         const Prestate ps = build_prestate(b.state);
@@ -1348,6 +1374,7 @@ TEST_CASE("the guest rejects a later block run without an account the witness om
 
 TEST_CASE("the guest rejects a later block that read a slot the witness omits",
           "[witness][binding][later_block]") {
+    MULTI_BLOCK_ONLY();
     const TwoBlocks b = two_blocks(tx_to(kCaller));
     const Prestate ps = build_prestate(b.state);
     std::vector<AcctSpec> witness = b.state;
@@ -1375,6 +1402,7 @@ TEST_CASE("the guest rejects a later block that read a slot the witness omits",
 // creates for the address; the rebuild of a later block's root also left out every record a lookup missed.
 TEST_CASE("the guest rejects a later block that missed an account record the witness hides",
           "[witness][binding][later_block]") {
+    MULTI_BLOCK_ONLY();
     const TwoBlocks b = balance_read_in_block_2();
     const Prestate ps = build_prestate(b.state);
     std::vector<uint8_t> blob = ps.blob;
@@ -1393,6 +1421,7 @@ TEST_CASE("the guest rejects a later block that missed an account record the wit
 // kept it rejected.
 TEST_CASE("a later block's state root keeps an empty account no block touches",
           "[witness][binding][later_block]") {
+    MULTI_BLOCK_ONLY();
     const Tx t1 = tx_to(kPayee, /*value=*/1);
     const Tx t2 = tx_to(kPayee, /*value=*/2);
     REQUIRE(t1.sender != t2.sender);
@@ -1429,6 +1458,7 @@ TEST_CASE("a later block's state root keeps an empty account no block touches",
 // Without USE_HASH_KEY the guest rejects the first block, which reads the account as absent.
 TEST_CASE("a later block's state root keeps the accounts the first block recovered",
           "[witness][binding][later_block]") {
+    MULTI_BLOCK_ONLY();
     SECTION("one the first block deletes and the second pays") {
         const Tx t1 = tx_to(kEmpty);
         const Tx t2 = tx_to(kEmpty, /*value=*/1);
@@ -1485,6 +1515,7 @@ TEST_CASE("a later block's state root keeps the accounts the first block recover
 // first block's walk checks every record and slot the witness carries, whichever block reads it.
 TEST_CASE("the guest rejects a value the witness forges for a later block",
           "[witness][binding][later_block]") {
+    MULTI_BLOCK_ONLY();
     SECTION("a slot") {
         const TwoBlocks b = two_blocks(tx_to(kCaller));
         const Prestate ps = build_prestate(b.state);
@@ -1513,6 +1544,7 @@ TEST_CASE("the guest rejects a value the witness forges for a later block",
 
 TEST_CASE("the guest accepts later blocks that read and pay accounts the first leaves alone",
           "[witness][binding][later_block][honest]") {
+    MULTI_BLOCK_ONLY();
     SECTION("read through a call") {
         const TwoBlocks b = two_blocks(tx_to(kCaller));
         const Prestate ps = build_prestate(b.state);
@@ -1545,6 +1577,7 @@ TEST_CASE("the guest accepts later blocks that read and pay accounts the first l
 // no witness holds, and halt the guest.
 TEST_CASE("the guest accepts a later block that pays an account the state does not have",
           "[witness][binding][later_block][honest]") {
+    MULTI_BLOCK_ONLY();
     const evmc::address fresh = make_addr(0xaa, 0x0a);
     const TwoBlocks b = two_blocks(tx_to(fresh, /*value=*/1));
     const Prestate ps = build_prestate(b.state);
@@ -1651,6 +1684,7 @@ Outcome run_guest(const Sealed& s, const Prestate& ps, std::span<const silkworm:
 }  // namespace
 
 TEST_CASE("the guest takes no block hash from the witness's block-hash section", "[witness][binding][block_hash]") {
+    MAINNET_FIXTURE_ONLY();
     const Tx t = tx_to(kCaller);
     const std::vector<AcctSpec> state = block_hash_reader(t);
     const Prestate ps = build_prestate(state);
@@ -1672,6 +1706,7 @@ TEST_CASE("the guest takes no block hash from the witness's block-hash section",
 
 TEST_CASE("the guest takes an ancestor's hash from its child, not from a header of its number",
           "[witness][binding][block_hash]") {
+    MAINNET_FIXTURE_ONLY();
     const Tx t = tx_to(kCaller);
     const Prestate ps = build_prestate(block_hash_reader(t));
     const Ancestry a = ancestry(2, ps.prev_root, t);  // block 2 reads the hash of block 0
@@ -1690,6 +1725,7 @@ TEST_CASE("the guest takes an ancestor's hash from its child, not from a header 
 
 TEST_CASE("the guest rejects a block that read the hash of an ancestor the witness does not lead to",
           "[witness][binding][block_hash]") {
+    MAINNET_FIXTURE_ONLY();
     const Tx t = tx_to(kCaller);
     const Prestate ps = build_prestate(block_hash_reader(t));
     const Ancestry a = ancestry(3, ps.prev_root, t);  // block 3 reads the hash of block 0, which block 1 names
@@ -1738,6 +1774,7 @@ void after_read_through_call(std::vector<AcctSpec>& state, const Tx& t, const ev
 
 TEST_CASE("check_root rejects a block that reads an account the witness leaves out",
           "[witness][binding][omitted]") {
+    MAINNET_FIXTURE_ONLY();
     SECTION("its balance, which the block stores") {
         const Tx t = tx_to(kCaller);
         const std::vector<AcctSpec> state = {
@@ -1846,6 +1883,7 @@ TEST_CASE("check_root rejects a block that reads an account the witness leaves o
 
 TEST_CASE("check_root rejects a block that reads a slot the witness leaves out",
           "[witness][binding][omitted]") {
+    MAINNET_FIXTURE_ONLY();
     for (const bool carries_other : {true, false}) {
         DYNAMIC_SECTION("of an account the block only reads, "
                         << (carries_other ? "its other slot carried" : "none of its slots carried")) {
@@ -1996,6 +2034,7 @@ TEST_CASE("check_root rejects a block that reads a slot the witness leaves out",
 // holds the trie nodes along its path, down to where it leaves the trie.
 TEST_CASE("check_root accepts a block that reads an account or slot the trie does not have",
           "[witness][binding][omitted][honest]") {
+    MAINNET_FIXTURE_ONLY();
     SECTION("the balance of an absent account") {
         const Tx t = tx_to(kCaller);
         const Prestate ps = build_prestate({
@@ -2055,6 +2094,7 @@ TEST_CASE("check_root accepts a block that reads an account or slot the trie doe
 // would be for a key it carries.
 TEST_CASE("check_root rejects the read of an absent slot whose trie nodes the witness leaves out",
           "[witness][binding][omitted]") {
+    MAINNET_FIXTURE_ONLY();
     const Tx t = tx_to(kCaller);
     // Slot c leaves the trie inside the leaf of slot a, which only the walk of c unfolds.
     const evmc::bytes32 a = word(1);

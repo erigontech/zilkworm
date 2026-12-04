@@ -29,6 +29,12 @@
 
 #include <zilk_core/core/state_zz/account_read_test_util.hpp>
 
+#ifdef Z6M_ROLLUP
+#define MAINNET_FIXTURE_ONLY() SKIP("mainnet fixture; rollup build bakes Chiado")
+#else
+#define MAINNET_FIXTURE_ONLY() ((void)0)
+#endif
+
 using namespace zilkworm;
 using namespace zilkworm::test_util;
 using silkworm::ByteView;
@@ -189,6 +195,7 @@ std::vector<uint8_t> forged_code_overlap(const StopPair& p, const DirectState::A
 // and one sealed block serves both; a producer could instead pick keccak(B0) to be any program.
 TEST_CASE("the guest rejects a witness whose code store overlaps a record slot",
           "[witness][layout][sections]") {
+    MAINNET_FIXTURE_ONLY();
     const StopPair p = find_stop_pair();
     const auto tx = make_legacy_txn(kC, 1'000'000, 0);
     const evmc::address sender = recover_sender(tx);
@@ -229,6 +236,7 @@ TEST_CASE("the guest rejects a witness whose code store overlaps a record slot",
 // since the host's slots then carry the guest's record bytes as keys; the layout check fires first.)
 TEST_CASE("the guest rejects a witness whose address-map records overlap",
           "[witness][layout][records]") {
+    MAINNET_FIXTURE_ONLY();
     const evmc::address kA = make_addr(0x66, 0x06);
     const auto tx = make_legacy_txn(kC, 1'000'000, 0);
     const evmc::address sender = recover_sender(tx);

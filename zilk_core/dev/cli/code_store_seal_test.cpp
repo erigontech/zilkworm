@@ -48,6 +48,12 @@
 #include <zilk_core/core/state_zz/code_store_seal.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
 
+#ifdef Z6M_ROLLUP
+#define MAINNET_FIXTURE_ONLY() SKIP("mainnet fixture; rollup build bakes Chiado")
+#else
+#define MAINNET_FIXTURE_ONLY() ((void)0)
+#endif
+
 using namespace zilkworm;
 using namespace zilkworm::test_util;
 using silkworm::ByteView;
@@ -695,6 +701,7 @@ void probe(Bytes& k, const evmc::address& a, uint8_t base) {
 
 TEST_CASE("code store seal: CREATE2 of a witness code, then run and read it in two transactions",
           "[state_zz][code_store_seal][exec]") {
+    MAINNET_FIXTURE_ONLY();
     const evmc::address W = make_addr(0x44, 0x04);  // a witness contract
     const evmc::address D = make_addr(0x22, 0x02);  // CREATE2s W's code, then probes the copy
     const evmc::address E = make_addr(0x23, 0x03);  // probes the copy in the next transaction
