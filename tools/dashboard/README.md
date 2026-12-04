@@ -6,8 +6,9 @@ Shows:
 - throughput (Mgas/s), block time percentiles, block delay, gas and txs per block, per-stage timings, from the `"newPayload":"VALID"` JSON log lines
 - error detection (`INVALID`, root mismatch, crash lines seen live in the last 30 minutes)
 - a Logs tab (node log plus extra sources) with level filter, search and pause
-- configured docker containers and systemd user units, and disk usage of configured paths
-- node container CPU (cores) and memory (cgroup `memory.current` vs its limit; process vs page cache) and host CPU and memory: sampled every 2 s, shown as a 10 s average
+- systemd user units and disk usage of configured paths (containers feed the node status, not a list)
+- node CPU (100% = one core busy) and memory (cgroup `memory.current` vs its limit; process vs page cache), host CPU and memory: sampled every 2 s, shown as a 10 s average
+- Txfeed: share of block txs the pool held and had pre-executed (`pool_hits`, `pool_warmed` on VALID lines), the current set from the node's `txpool pending=...` status line, and gossip rates from the txfeed log (`logs.txfeed`)
 
 Missing optional sources (logs, containers, units, paths) are hidden.
 
