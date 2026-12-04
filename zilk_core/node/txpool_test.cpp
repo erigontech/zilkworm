@@ -519,15 +519,16 @@ TEST_CASE("to_warm: --pool-warm-max-age leaves out what is older than the cap", 
     CHECK(picked(pool.to_warm(100, 3, 0)) == Picks{{chain_s.addr, 0}, {chain_s.addr, 1}, {fresh_a.addr, 0}});
     CHECK(pool.stats().warm_skip_age == 0);
     // max-age 4: the rank order is as before, the old ones left out of the result, and
-    // the freed budget takes what ranked behind them.
+    // the freed budget takes what ranked behind them. A chain's first cold entry past the
+    // cap leaves out its later cold ones too: a lone later nonce cannot run.
     const TxPool::WarmPolicy age{.max_age = 4};
     const auto sel = pool.to_warm(100, 3, 0, age);
-    CHECK(picked(sel) == Picks{{chain_s.addr, 1}, {fresh_a.addr, 0}, {fresh_b.addr, 0}});
+    CHECK(picked(sel) == Picks{{fresh_a.addr, 0}, {fresh_b.addr, 0}});
     for (const auto& e : sel) CHECK(e->added_at + 4 >= 100);  // every age <= 4
-    CHECK(pool.stats().warm_skip_age == 1);                   // chain_s nonce 0; the walk filled the budget before the old singles
+    CHECK(pool.stats().warm_skip_age == 4);                   // chain_s 0+1, then old_lo, old_hi
     // A round big enough for the whole pool: the old ones are left out and counted.
-    CHECK(picked(pool.to_warm(100, 10, 0, age)) == Picks{{chain_s.addr, 1}, {fresh_a.addr, 0}, {fresh_b.addr, 0}});
-    CHECK(pool.stats().warm_skip_age == 4);                   // + chain_s nonce 0 again (per call), old_lo, old_hi
+    CHECK(picked(pool.to_warm(100, 10, 0, age)) == Picks{{fresh_a.addr, 0}, {fresh_b.addr, 0}});
+    CHECK(pool.stats().warm_skip_age == 8);                   // per call: chain_s 0+1, old_lo, old_hi
 }
 
 TEST_CASE("to_warm: a chain is warmed whole, up to its last cold transaction", "[node][txpool][warm]") {

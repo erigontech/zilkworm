@@ -597,15 +597,20 @@ std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head,
         for (size_t i = 0; i < chain.size(); ++i) {
             if (chain[i]->warmed_at != head) last = i;
         }
-        // --pool-warm-max-age: a cold transaction past it is left out (the pool keeps it); the
-        // chain's warmed prefix stays. Age as the dump's: head - added_at, 0 when added ahead of the head.
+        // --pool-warm-max-age: a cold transaction past it is left out (the pool keeps it), and with
+        // it the rest of the chain's cold ones (a later nonce cannot run without the earlier ones);
+        // warmed entries stay. Age as the dump's: head - added_at, 0 when added ahead of the head.
         const bool age_cap = pol.max_age != 0;
         const auto too_old = [head, &pol](const Entry& e) { return e.added_at + pol.max_age < head; };
+        size_t gap = chain.size();  // first cold transaction past the cap; none with the cap off
+        for (size_t i = 0; i <= last; ++i) {
+            if (age_cap && chain[i]->warmed_at != head && too_old(*chain[i])) { gap = i; break; }
+        }
         size_t take = 0;  // what this chain adds to the result (last + 1 with the cap off)
         uint64_t chain_gas = 0;
         for (size_t i = 0; i <= last; ++i) {
             if (chain[i]->warmed_at == head) { ++take; continue; }  // warmed ones are not run again
-            if (age_cap && too_old(*chain[i])) {
+            if (i >= gap) {
                 ++warm_skip_age_;  // (Stats::warm_skip_age; the cap is on, so this counts)
                 continue;
             }
@@ -628,7 +633,7 @@ std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head,
             return out;
         }
         for (size_t i = 0; i <= last; ++i) {
-            if (chain[i]->warmed_at != head && age_cap && too_old(*chain[i])) continue;
+            if (chain[i]->warmed_at != head && i >= gap) continue;
             out.push_back(chain[i]);
         }
         gas += chain_gas;

@@ -124,7 +124,7 @@ class TxPool {
         //! sender) and the cold transactions of ranked senders that cannot either
         //! (one per transaction; they ride the chain warmed all the same, they
         //! only do not rank it).
-        //! warm_skip_age: cold transactions past --pool-warm-max-age (one per transaction).
+        //! warm_skip_age: cold transactions the cap leaves out (one per transaction).
         uint64_t warm_skip_fit{0}, warm_skip_fee{0}, warm_skip_age{0};
     };
 
