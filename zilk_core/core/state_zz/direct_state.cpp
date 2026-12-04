@@ -728,7 +728,7 @@ ByteView DirectState::peek_code(const evmc::address& addr) noexcept {
 
 void DirectState::commit_probe_journal() noexcept {
     ProbeJournal& j = probe_journal_;
-    for (const auto& acc : j.accs) {
+    for (auto& acc : j.accs) {
         if (acc.known) continue;
         // Materialized since the probe (nothing does, between the check and
         // this commit -- but a twin record is as good as the probe's own):
@@ -736,10 +736,13 @@ void DirectState::commit_probe_journal() noexcept {
         if (!db_probed_.insert(acc.addr).second) continue;
         if (acc.exists) {
             if (recorder_ != nullptr) recorder_->note_account(acc.addr, acc.rec);
-            db_resident_.insert(acc.addr);
-            created_accounts_.emplace(acc.addr, acc.rec);
         } else {
             if (recorder_ != nullptr) recorder_->note_absent_account(acc.addr);
+        }
+        if (acc.exists) {
+            db_resident_.insert(acc.addr);
+            created_accounts_.emplace(acc.addr, std::move(acc.rec));
+        } else {
             Account fresh{};
             std::memcpy(fresh.addr, acc.addr.bytes, 20);
             copy32(fresh.code_hash, kEmptyHash);
@@ -748,22 +751,37 @@ void DirectState::commit_probe_journal() noexcept {
             created_accounts_.emplace(acc.addr, fresh);
         }
     }
+    // The three per-address containers, resolved once per journaled account (unordered_map's mapped
+    // values are pointer-stable, so the pointers survive the outer inserts of later slots).
+    struct SlotOuter {
+        FlatHashSet<evmc::bytes32>* probed{nullptr};
+        FlatHashMap<evmc::bytes32, evmc::bytes32>* initial{nullptr};
+        FlatHashMap<evmc::bytes32, evmc::bytes32>* overflow{nullptr};
+    };
+    std::vector<SlotOuter> outer(j.accs.size());
     for (const auto& s : j.slots) {
         if (!s.from_db) continue;
+        SlotOuter& o = outer[s.acc];
         const evmc::address& addr = j.accs[s.acc].addr;
-        if (!db_probed_slots_[addr].insert(s.key).second) continue;  // recorded on its first touch
+        if (o.probed == nullptr) {
+            o.probed = &db_probed_slots_[addr];
+            o.initial = &db_initial_slots_[addr];
+            o.overflow = &overflow_slots_[addr];
+        }
+        if (!o.probed->insert(s.key).second) continue;  // recorded on its first touch
         if (recorder_ != nullptr) recorder_->note_storage(addr, s.key, s.value);
         // Recorded even when zero: the read still has to be provable, and the
         // zero-write rule below keys off the pre-block value.
-        db_initial_slots_[addr][s.key] = s.value;
-        if (!evmc::is_zero(s.value)) overflow_slots_[addr][s.key] = s.value;
+        (*o.initial)[s.key] = s.value;
+        if (!evmc::is_zero(s.value)) (*o.overflow)[s.key] = s.value;
     }
     for (const auto& acc : j.accs) {
         if (!acc.code_from_db) continue;
         if (recorder_ != nullptr) recorder_->note_code(acc.code_hash, acc.code_bytes);
         // Interned: the mdbx view dies with its transaction, and evmone
         // expects the bytes to outlive the call.
-        host_code_cache_.emplace(acc.code_hash, Bytes{acc.code_bytes.data(), acc.code_bytes.size()});
+        auto [it, ins] = host_code_cache_.try_emplace(acc.code_hash);
+        if (ins) it->second.assign(acc.code_bytes.data(), acc.code_bytes.size());
     }
     j.clear();
 }

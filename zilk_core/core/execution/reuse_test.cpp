@@ -67,6 +67,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -358,10 +359,18 @@ class HidingBackend final : public zilkworm::HostBackend {
 };
 
 //! What an execution asked its backend for: the witness it leaves.
+struct AddrSlotHash {
+    size_t operator()(const std::pair<address, bytes32>& k) const noexcept {
+        const size_t h1 = std::hash<address>{}(k.first);
+        const size_t h2 = std::hash<bytes32>{}(k.second);
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ull + (h1 << 6) + (h1 >> 2));
+    }
+};
+
 struct ReadSet final : zilkworm::WitnessSink {
     std::set<address> accounts;  // present
     std::set<address> absent;    // asked for, not there
-    std::set<std::pair<address, bytes32>> slots;
+    std::unordered_set<std::pair<address, bytes32>, AddrSlotHash> slots;  // O(1) note_storage (first-write-wins)
     std::set<bytes32> codes;  // by code hash
 
     void note_account(const address& a, const zilkworm::Account&) noexcept override { accounts.insert(a); }
@@ -4558,4 +4567,121 @@ TEST_CASE("Reuse: --spec-race-serial: a real worker races the pass; whoever wins
     }
     INFO("won by the pass " << ser << ", by the worker " << wkr);
     CHECK(ser + wkr == 12);
+}
+
+// ---- [.][rebase-bench]: where the ser_rebase lap goes -----------------------------------------
+//
+// The lap (use_capture, processor.cpp) covers the check's tail, commit_probe_journal() and
+// rebased_diff(). This case times rebased_diff() alone on the token rig's real captures -- the
+// copy, the index+scan and the read_account loop inside it split out -- beside the meter's lap
+// for the same pass. Hidden: numbers only, the assertions pin the setup.
+
+TEST_CASE("Rebase bench: rebased_diff's share of the ser_rebase lap", "[.][rebase-bench]") {
+    // addr_of is one byte: the 240 senders get their own two-byte space, the 240 recipients are
+    // distinct, so every capture holds and is applied (a per-capture lap each).
+    const auto sender_of = [](size_t i) {
+        address a{};
+        a.bytes[0] = 0x10;
+        a.bytes[17] = static_cast<uint8_t>(i >> 8);
+        a.bytes[18] = static_cast<uint8_t>(i & 0xff);
+        a.bytes[19] = 0xAB;
+        return a;
+    };
+    std::vector<address> recipients;
+    for (size_t i = 0; i < 240; ++i) recipients.push_back(addr_of(static_cast<uint8_t>(i)));
+    Scenario sc;
+    sc.name = "rebase bench: 240 token transfers, 240 recipients";
+    sc.coinbase = addr_of(2);
+    sc.parent[sc.coinbase] = eoa(1'000'000);
+    Acct token = contract(token_code());
+    for (const address& r : recipients) token.storage[slot_of_balance(r)] = word(5);
+    for (size_t i = 0; i < recipients.size(); ++i) {
+        token.storage[slot_of_balance(sender_of(i))] = word(kStartBalance);
+        sc.parent[sender_of(i)] = eoa(rich());
+    }
+    sc.parent[kToken] = std::move(token);
+    for (size_t i = 0; i < recipients.size(); ++i) {
+        sc.add({.from = sender_of(i), .to = kToken, .data = transfer_data(recipients[i], 10 + i),
+                .gas_limit = 200'000, .worker = i});
+    }
+    const Verdict v = check(sc, Pass{.keep_captures = true});
+    if (!v.problems.empty()) std::printf("rebase-bench: problems %s\n", v.problems.c_str());
+    REQUIRE(v.problems.empty());
+    const SerialStats& s = v.ser;
+    const SerialStats::Phase& rb = s[SerialStats::kRebase];
+    REQUIRE(rb.n > 0);
+    REQUIRE(v.caps.size() == sc.txs.size());
+
+    size_t caps_n = 0, acc_n = 0, mod_n = 0, slot_n = 0;
+    for (const auto& c : v.caps) {
+        if (!c) continue;
+        ++caps_n;
+        acc_n += c->accounts.size();
+        mod_n += c->diff.modified_accounts.size();
+        for (const auto& m : c->diff.modified_accounts) slot_n += m.modified_storage.size();
+    }
+    std::printf(
+        "rebase-bench: caps %zu, kRebase n %u ns %llu = %llu ns/cap; accounts/cap %zu, modified/cap %zu, slots/cap %zu\n",
+        caps_n, rb.n, static_cast<unsigned long long>(rb.ns),
+        static_cast<unsigned long long>(rb.ns / rb.n), acc_n / caps_n, mod_n / caps_n, slot_n / caps_n);
+
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    REQUIRE(rules != nullptr);
+    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr);
+    REQUIRE(ran_every_transaction(plain.err));
+    const Block block = make_block(sc, seal_of(plain.receipts));
+    Env env{backend};
+    ExecutionProcessor proc{block, *rules, env.state(), silkworm::kMainnetConfig};
+
+    using clock = std::chrono::steady_clock;
+    constexpr int kReps = 20, kCompReps = 50;
+    uint64_t sink = 0, full_ns = 0, copy_ns = 0, index_ns = 0, reads_ns = 0;
+    for (const auto& c : v.caps) {
+        if (!c) continue;
+        const TxCapture& cap = *c;
+        auto t0 = clock::now();
+        for (int rep = 0; rep < kReps; ++rep) {
+            auto d = proc.rebased_diff(cap);
+            sink += d.modified_accounts.size();
+        }
+        full_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t0).count()) / kReps;
+        t0 = clock::now();
+        for (int rep = 0; rep < kCompReps; ++rep) {
+            evmone::state::StateDiff d = cap.diff;
+            sink += d.modified_accounts.size();
+        }
+        copy_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t0).count()) / kCompReps;
+        t0 = clock::now();
+        for (int rep = 0; rep < kCompReps; ++rep) {
+            const silkworm::DiffIndex modified{cap.diff.modified_accounts};
+            std::vector<const TxCapture::AccountRead*> first(cap.diff.modified_accounts.size(), nullptr);
+            for (const auto& rd : cap.accounts) {
+                const auto* m = modified.find(rd.addr);
+                if (m == nullptr) continue;
+                if (first[modified.position(m)] == nullptr) first[modified.position(m)] = &rd;
+            }
+            sink += first.size();
+        }
+        index_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t0).count()) / kCompReps;
+        t0 = clock::now();
+        for (int rep = 0; rep < kCompReps; ++rep) {
+            for (const auto& m : cap.diff.modified_accounts) {
+                const auto* pa = env.state().read_account(m.addr);
+                sink += pa != nullptr ? 1 : 0;
+            }
+        }
+        reads_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t0).count()) / kCompReps;
+        env.state().apply_state_diff(proc.rebased_diff(cap));
+    }
+    const uint64_t per_cap = rb.ns / rb.n;
+    std::printf(
+        "rebase-bench: rebased_diff %llu ns/cap = copy %llu + index/scan %llu + read_account %llu; lap %llu ns/cap, rest of the lap %llu ns/cap (%.0f%%)\n",
+        static_cast<unsigned long long>(full_ns / caps_n), static_cast<unsigned long long>(copy_ns / caps_n),
+        static_cast<unsigned long long>(index_ns / caps_n), static_cast<unsigned long long>(reads_ns / caps_n),
+        static_cast<unsigned long long>(per_cap),
+        static_cast<unsigned long long>(per_cap > full_ns / caps_n ? per_cap - full_ns / caps_n : 0),
+        per_cap ? 100.0 * (per_cap > full_ns / caps_n ? per_cap - full_ns / caps_n : 0) / per_cap : 0.0);
+    CHECK(sink > 0);
+    SUCCEED();
 }
