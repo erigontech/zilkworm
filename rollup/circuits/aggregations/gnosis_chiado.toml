@@ -1,4 +1,4 @@
-# PLACEHOLDER: replace with the Chiado leaf guest package name (from L2, M3)
+# PLACEHOLDER: replace with the Chiado rollup leaf guest package name
 programs = ["gnosis_chiado_leaf_PLACEHOLDER"]
 aggregate-publics = "../aggregate_publics.circom"
 n-publics-agg = 64

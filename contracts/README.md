@@ -1,11 +1,11 @@
 # contracts
 
-Foundry project for the Gnosis zkRollup settlement contracts. This change (C3a) holds the proof-verifier interface, the ZisK adapter, and a test that verifies the upstream ZisK PLONK sample proof through the real pinned verifier.
+Foundry project for the Gnosis zkRollup settlement contracts.
 
 ## Run
 
 ```
-source tools/env.sh        # puts forge 1.10.1 on PATH
+# forge 1.10.1 must be on PATH (versions in the tool table of rollup/README.md)
 cd contracts
 ./script/fetch_deps.sh     # downloads deps.lock entries into lib/, checks SHA-256
 forge build
@@ -40,7 +40,7 @@ forge test -vv --gas-report
 | foundryup | 2.0.0 | `HOME=$T/home FOUNDRY_DIR=$T/foundry sh foundryup-install.sh -y` (installer from https://foundry.paradigm.xyz) |
 | forge, cast, anvil | 1.10.1 (7c15a1dd0c) | `HOME=$T/home FOUNDRY_DIR=$T/foundry $T/foundry/bin/foundryup --install stable` |
 
-`T` is the tools directory; the installed `bin/` goes on `PATH`. See `tools/VERSIONS.md` for circom and snarkjs.
+`T` is the tools directory; the installed `bin/` goes on `PATH`. The circom and snarkjs versions are in the tool table of `rollup/README.md`.
 
 ## Licences
 

@@ -78,7 +78,7 @@ A fold produced by a different recurser would bypass the leaf allow-list. Only t
 | `gas_used` | No consumer on chain | Off-chain job record |
 | `blockHashesRoot` | Each inner hash is provable from `terminalStateRoot` | EIP-2935 history storage |
 
-The EIP-2935 history contract keeps the last 8191 block hashes in a ring buffer. The address is `0x0000F90827F1C53a10cb7A02335B175320002935`. The slot of block `k` is `k % 8191`, and the value is the hash of block `k`. A reader proves the storage slot against `terminalStateRoot` with a Merkle proof. Constants and slot formula are from EIP-2935 (Specification table: `HISTORY_SERVE_WINDOW` 8191, `HISTORY_STORAGE_ADDRESS`; Block hash history contract, `set`: slot `(block.number-1) % HISTORY_SERVE_WINDOW`). Chiado deploys the predeploy with Prague; this is to be confirmed by L1 before the claim is used.
+The EIP-2935 history contract keeps the last 8191 block hashes in a ring buffer. The address is `0x0000F90827F1C53a10cb7A02335B175320002935`. The slot of block `k` is `k % 8191`, and the value is the hash of block `k`. A reader proves the storage slot against `terminalStateRoot` with a Merkle proof. Constants and slot formula are from EIP-2935 (Specification table: `HISTORY_SERVE_WINDOW` 8191, `HISTORY_STORAGE_ADDRESS`; Block hash history contract, `set`: slot `(block.number-1) % HISTORY_SERVE_WINDOW`). Chiado deploys the predeploy with Prague; EIP-2935 history storage must be confirmed against a Chiado state proof of the 2935 address before the claim is used.
 
 ## The leaf allow-list is baked into the recurser VK
 

@@ -90,10 +90,9 @@ Notes: `setup --aggregation` needs the guests named in `programs` already built 
 
 ## Local tests
 
-The test mains need no upstream files. Tools: circom 2.2.3 (`tools/env.sh`), a C++ compiler with libgmp, Node.js, Python 3 stdlib. Circuit flags follow the Recurser (`--O2 --r1cs --prime goldilocks --c`); the tests add `--wasm --inspect`.
+The test mains need no upstream files. Tools: circom 2.2.3 and snarkjs 0.7.6 on `PATH` (versions in the tool table of `rollup/README.md`), a C++ compiler with libgmp, Node.js, Python 3 stdlib. Circuit flags follow the Recurser (`--O2 --r1cs --prime goldilocks --c`); the tests add `--wasm --inspect`.
 
 ```
-source temp/runtime/gnosis/tools/env.sh
 rollup/circuits/test/run_vectors.sh
 ```
 

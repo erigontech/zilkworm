@@ -161,6 +161,7 @@ The real leaf (ZisK emulator on the Chiado guest, M5 part 2) plugs in as one mor
 | Wiring | Put the call in a wrapper script, pass it as `--leaf-cmd`, omit `--allow-fake-leaf` |
 | Backend | `--backend zisk` replaces the mock; today it is a stub that constructs and then fails every operation, so the driver exits 1 at the first leaf with a `failed` event |
 | Keys | `--leaf-vk`, `--root-c`, `--recurser-vk` replace `--test-keys` |
+| Guest build | The real leaf is the ZisK guest built with `Z6M_ROLLUP=ON Z6M_CHAIN=chiado`, refused until M3. The driver's MFBD carries network `Mainnet`, which only a baked build ignores, so a non-baked build must never serve as the leaf |
 
 | Part 2 must add | Today |
 |---|---|
