@@ -298,6 +298,7 @@ void usage() {
     std::puts(
         "z6m_node --db <path> --jwt-secret <file> [options]\n"
         "\n"
+        "  --version              print the version string and exit\n"
         "  --db <path>            state database (must already be imported)\n"
         "  --jwt-secret <file>    32-byte hex secret shared with the consensus client\n"
         "  --authrpc-port <n>     Engine API port (default 8551)\n"
@@ -1404,6 +1405,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         usage();
         return 2;
     }
+    std::printf("{\"zilkworm\":\"%s\"}\n", Z6M_VERSION_STRING);  // the dashboard reads this for the version under the logo; before any store open
     // The auto shape: a large block cap, with the memory bound doing the real
     // work. The cap only binds when memory never does -- it bounds how far the
     // batch may run ahead of the database (a crash replays at most this many
@@ -1985,7 +1987,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             }
         }
     }
-    std::printf("{\"zilkworm\":\"%s\"}\n", Z6M_VERSION_STRING);  // the dashboard reads this for the version under the logo
     std::printf("chain %llu  head %llu  state_root %s\n",
                 static_cast<unsigned long long>(chain_id),
                 static_cast<unsigned long long>(head.number),

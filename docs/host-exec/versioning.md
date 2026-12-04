@@ -9,7 +9,7 @@ A running node reports a real release version, not a container/image name.
 | build | string |
 |---|---|
 | release tag commit | `0.1.0-alpha.9` |
-| port1 commit | `0.1.0-alpha.8+port1.1250.cc232859` |
+| port1 commit | `0.1.0-alpha.8+port1.1249.cc232859` |
 | uncommitted tree | `0.1.0-alpha.8+zport-version.1249.cc232859.dirty` |
 | no git, no stamp | `0.1.0-alpha.8+unknown` |
 
@@ -29,10 +29,10 @@ A running node reports a real release version, not a container/image name.
 
 - `cmake/version_gen.cmake` runs as the `z6m_version` custom target on every make (write-if-changed, so no rebuild cascade) and generates `<build>/generated/version_gen.h`: `Z6M_PROJECT_VERSION`, `Z6M_VERSION_STRING`, `Z6M_VERSION_GIT_SHA`.
 - Tag read: `git describe --exact-match --tags HEAD`, kept only if `^v[0-9]` — the bare tag (leading `v` stripped) becomes the whole version.
-- The wsbuild mirror rsyncs `--exclude /.git`, so the remote build has no git: it reads `.version`, written by `tools/version.sh --write`; absent that, `+unknown`.
+- The wsbuild mirror rsyncs `--exclude /.git`, so the remote build has no git: `wsbuild.sh` runs `tools/version.sh --write` before its rsync and the build reads `.version`; absent that, `+unknown`.
 - Exposed by the node:
   - `z6m_node --version` → the string, exit 0.
-  - startup log line `{"zilkworm":"<version>"}` — the first startup line, before `chain ... head ...`.
+  - startup log line `{"zilkworm":"<version>"}` — printed right after argument parsing, before any store open, so a node that fails to open still logs its version.
   - the dashboard feed parses that line into `snapshot.version`; `index.html` shows it in `#version` under the Zilkworm logo (falls back to the build tag).
 
 ## Release cut
