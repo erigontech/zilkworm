@@ -79,7 +79,7 @@ In every table below `<store>` is `--store`, `<chain>` is `10200` (Chiado), `<n>
 | Node (default) | `--witness-source node`, `--node URL` (default `http://127.0.0.1:18572`) | `z6m_node` `z6m_getWitness` JSON-RPC (see the node source table). MFBD only, no witness JSON; facts, the block hash and the parent header come from the MFBD itself. No Erigon call is made. The node keeps about the latest 256 blocks (`--keep-witness 256`, retention seen up to about 300); a block outside that window is a `null_result` error, never a fallback to Erigon. `--rpc-concurrency` caps requests in flight |
 | RPC | `--witness-source rpc`, `--rpc URL` (default `http://127.0.0.1:18545`) | Erigon JSON-RPC, an explicit choice. Facts and window of Erigon, no node needed. Shaping equals the probe script of the witness tooling: `eth_getBlockByNumber`, then the raw block (`debug_getRawBlock`, falling back to `eth_getRawBlockByNumber`), then `debug_executionWitness`. Facts are read from the block RLP and cross-checked against the JSON header. Process-wide cap of 4 requests in flight (`kMaxRpcInFlight`, shared by all instances); `--rpc-concurrency` is 1 to 4, default 4 |
 | File | `--witness-dir DIR` | A samples directory, one block at a time (`--rpc-concurrency` is ignored). Offline and deterministic. Accepted layouts are in the next table. It cannot detect reorgs |
-| Source flags | `--witness-source node|rpc|dir` | Optional; `--node`, `--rpc` and `--witness-dir` imply their source, at most one of them, a contradiction exits 2. With none of the four the source is the node at its default URL |
+| Source flags | `--witness-source node\|rpc\|dir` | Optional; `--node`, `--rpc` and `--witness-dir` imply their source, at most one of them, a contradiction exits 2. With none of the four the source is the node at its default URL |
 
 | File source layout in `<dir>/<n>/` | Facts check |
 |---|---|
@@ -101,7 +101,7 @@ In every table below `<store>` is `--store`, `<chain>` is `10200` (Chiado), `<n>
 | Checks | `result.block == n`; `bytes` equals the decoded length; MFBD envelope version 1 with one bundle and one block; the block RLP number is `n`; the last ancestor header is block `n-1` and hashes to `parentHash`; `result.hash`, when present, equals the block hash |
 | Errors | `null` result: `null_result`, "not retained by the node ... no fallback to Erigon". JSON-RPC error: `rpc_error`. Any malformed field or MFBD: `bad_json`. Connection failure or non-200: `unreachable`, retried as for RPC |
 | Still from Erigon | Nothing in the driver. `e2e_anvil.sh` uses Erigon as its block-info oracle (hash, state root, gas, tx count of the ranges it checks), not as a witness source |
-| Window | The node MFBD carries a 256-header ancestor window: about twice the RPC MFBD size, never byte-identical, about 3.5 times the leaf steps on empty blocks (next table) |
+| Window | The node MFBD carries a 256-header ancestor window: about twice the RPC MFBD size, never byte-identical, about 3.77 times the leaf steps on empty blocks (1,741,427 vs 462,398) and about 3.5 times on the 80-block average (next table) |
 | Rerun | Every run re-derives the first anchor with `header(<from>-1)`, so a rerun of a range needs the node to still retain block `<from>-1` or `<from>`, even when everything is cached. Later blocks need no node call |
 
 | Node vs RPC witnesses, 80 Chiado blocks 24305120..24305199 (8 with transactions, 1,250,531 gas) | Node | RPC |

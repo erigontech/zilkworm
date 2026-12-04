@@ -5,7 +5,8 @@
 #   NODE=http://127.0.0.1:18572  RPC=http://127.0.0.1:18545 (RPC is also the block-info oracle in every mode)
 #   WITNESS_DIR=<samples dir>   offline source, wins over WITNESS_SOURCE
 #   FROM MID TO            block ranges FROM..MID and MID+1..TO (default: densest-in-transactions window)
-#   R1_LEN=3 R2_LEN=4 SCAN=1500   default range sizes and how many blocks to scan
+#   R1_LEN=3 R2_LEN=4   default range sizes
+#   SCAN TOP_LAG   blocks scanned, ending at latest minus TOP_LAG; node source 150 and 30, rpc source 1500 and 100
 #   LEAF=real|fake   real (default): rollup/leaf/z6m_zisk_leaf.sh on the rollup ELF under ziskemu; fake only on request
 #   --allow-fake-leaf   same as LEAF=fake (z6m_fake_leaf, proves nothing)
 #   ROLLUP_ELF=<prover/guest_zisk/build-rollup/z6m_guest.elf>  ROLLUP_ELF_SHA256=<pin>  ZISKEMU=<ziskemu>   real leaf inputs

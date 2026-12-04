@@ -28,7 +28,7 @@ std::optional<std::string> slurp(const fs::path& p) {
 WitnessResult<BlockRef> FileWitnessSource::header(uint64_t number) {
     const fs::path f = dir_ / std::to_string(number) / "block.json";
     auto text = slurp(f);
-    if (!text) {  // MFBD-only layout: the block's own file, else the parent entry of the next one
+    if (!text) {
         if (auto m = slurp(dir_ / std::to_string(number) / "block.mfbd")) {
             auto mf = mfbd_facts(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(m->data()), m->size()));
             if (!mf) return std::unexpected(mf.error());

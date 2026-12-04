@@ -22,7 +22,6 @@ struct MfbdFacts {
     BlockRef parent;  // last ancestor header, checked against block.parent_hash
 };
 
-// Facts of the one block in an MFBD envelope, from its own block RLP and ancestor headers.
 WitnessResult<MfbdFacts> mfbd_facts(std::span<const uint8_t> mfbd);
 
 struct NodeSourceOptions {
@@ -41,7 +40,6 @@ public:
 
     std::string_view id() const override { return "node"; }
     WitnessResult<BlockWitness> fetch(uint64_t number) override;
-    // From a witness already fetched (the block or its child), else fetched from the node.
     WitnessResult<BlockRef> header(uint64_t number) override;
 
 private:

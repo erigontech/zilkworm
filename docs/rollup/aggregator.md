@@ -111,7 +111,7 @@ The leaf program is the rollup ELF built by `make z6m_guest_zisk_rollup` (`Z6M_R
 | Item | Detail |
 |---|---|
 | Definition | The Merkle root of the ROM trace of the ELF (4 Goldilocks limbs); the hash family and blowup come from the proving key (`rom-setup/src/rom_merkle.rs@v1.3.2-alpha`) |
-| Command | `cargo-zisk setup -e <rollup ELF> [-k <proving key dir>]`; it caches ROM and verkey and prints the program name and the ELF blake3, not the VK. `z6m_prover_zisk setup --elf <rollup ELF>` prints `program VK` (4 decimal u64 limbs) and works without a rebuild |
+| Command | `cargo-zisk setup -e <rollup ELF> [-k <proving key dir>]`; it caches ROM and verkey and prints the program name and the ELF blake3, not the VK. `z6m_prover_zisk --elf <rollup ELF> setup` (`--elf` is a top-level flag, `setup --elf` is rejected) prints `program VK` (4 decimal u64 limbs) and works without a rebuild |
 | Inputs | A ZisK 1.3.2-alpha proving key directory (default `~/.zisk/provingKey`, from `ziskup --provingkey`), metadata files at least; no GPU needed for this step |
 | Cache | `$ZISK_CACHE_DIR`, else `$ZISK_HOME/cache`, else `~/.zisk/cache`, file `<blake3(elf)>_..._.verkey.bin`; the recurser setup reads it |
 | Cross-check | `cargo-zisk-dev export-solidity-calldata -p <plonk.proof>` prints `programVK` from any PLONK proof of the leaf |
