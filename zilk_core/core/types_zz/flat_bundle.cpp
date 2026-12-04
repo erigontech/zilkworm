@@ -9,6 +9,7 @@
 #include <memory>
 
 #include <zilk_core/core/common/bytes.hpp>
+#include <zilk_core/core/common_zz/keyed_hash_seed.hpp>
 #include <zilk_core/core/rlp/decode.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/core/state_zz/pre_state.hpp>
@@ -27,6 +28,19 @@ std::unique_ptr<uint8_t[]> make_prestate_heap(std::span<const uint8_t> src) {
     std::memcpy(out, src.data(), src.size());
     std::memset(out + src.size(), 0, 64);
     return std::unique_ptr<uint8_t[]>{out};
+}
+#endif
+
+#if defined(ZISK) && defined(Z6M_KEYED_HASH)
+// Fallback: whole block.
+silkworm::ByteView seed_material(const std::vector<silkworm::ByteView>& block_rlps) {
+    if (block_rlps.empty()) return {};
+    silkworm::ByteView v = block_rlps[0];
+    if (!silkworm::rlp::decode_header(v).has_value()) return block_rlps[0];
+    const uint8_t* const start = v.data();
+    auto inner = silkworm::rlp::decode_header(v);
+    if (!inner.has_value() || !inner->list || inner->payload_length > v.size()) return block_rlps[0];
+    return silkworm::ByteView{start, static_cast<size_t>(v.data() - start) + inner->payload_length};
 }
 #endif
 
@@ -360,6 +374,9 @@ std::optional<FlatBundle> load_flat_bundle(std::span<uint8_t> blob) {
     bump(hdr->node_store_off,    hdr->node_store_size);
     bump(hdr->network_off,       hdr->network_size);
 
+#if defined(ZISK) && defined(Z6M_KEYED_HASH)
+    seed_keyed_hash(seed_material(block_rlps));
+#endif
     FlatBundle fb{
         std::span<uint8_t>{blob.data(), bundle_size},
         std::move(genesis),

@@ -17,5 +17,6 @@ if(Z6M_ROLLUP)
   set(USE_HASH_KEY ON CACHE BOOL "Node-store account recovery for witness preimage gaps" FORCE)
   set(Z6M_SINGLE_BUNDLE ON)
   set(Z6M_POST_MERGE_ONLY ON)
+  set(Z6M_KEYED_HASH ON)  # read by prover/guest_zisk only
   add_compile_definitions(Z6M_ROLLUP)
 endif()

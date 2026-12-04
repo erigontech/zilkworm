@@ -24,6 +24,7 @@
 #include <zilk_core/core/chain/genesis.hpp>
 #include <zilk_core/core/common/test_util.hpp>
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/common_zz/keyed_hash_seed.hpp>
 #include <zilk_core/core/common_zz/inline_vec.hpp>
 #include <zilk_core/core/protocol/blockchain.hpp>
 #include <zilk_core/core/protocol/param.hpp>
@@ -338,6 +339,10 @@ StateTransition::Result StateTransition::run() {
         envelope_[1] == (::zilkworm::kInputMagicSIB & 0xff)) {
         magic = ::zilkworm::kInputMagicSIB;
     }
+#endif
+#if defined(ZISK) && defined(Z6M_KEYED_HASH) && !defined(Z6M_ROLLUP)
+    if (magic != ::zilkworm::kInputMagicMFBD)
+        ::zilkworm::seed_keyed_hash(silkworm::ByteView{envelope_.data(), envelope_.size()});
 #endif
     switch (magic) {
 #ifndef Z6M_ROLLUP

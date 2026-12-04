@@ -25,7 +25,13 @@ if(Z6M_CHAIN)
     add_compile_definitions(Z6M_CHAIN="${Z6M_CHAIN}")
 endif()
 
+option(Z6M_KEYED_HASH "Keyed hash for address and bytes32 unordered containers, seeded from the block header" OFF)
+
 include(${Z6M_ROOT}/cmake/z6m_rollup.cmake)
+
+if(Z6M_KEYED_HASH)
+    add_compile_definitions(Z6M_KEYED_HASH)
+endif()
 
 option(Z6M_SINGLE_BUNDLE "Reject an MFBD input that holds more than one bundle" OFF)
 if(Z6M_SINGLE_BUNDLE)
