@@ -470,20 +470,21 @@ struct Engagement {
 };
 Engagement g_engaged;
 
+// Private temp dir per store, so a sync-failure marker beside the store file is removed with the dir.
 struct TempDbPath {
-    fs::path path;
+    fs::path path;  //!< the store file
+    fs::path dir;   //!< the store's private temp dir
     explicit TempDbPath(const std::string& tag) {
         static std::atomic<int> seq{0};
-        path = fs::temp_directory_path() /
-               ("z6m_eest_engine_" + tag + "_" + std::to_string(::getpid()) + "_" +
-                std::to_string(seq++) + ".mdbx");
+        const auto name = "z6m_eest_engine_" + tag + "_" + std::to_string(::getpid()) + "_" + std::to_string(seq++);
+        dir = fs::temp_directory_path() / name;
+        path = dir / (name + ".mdbx");
         cleanup();
     }
     ~TempDbPath() { cleanup(); }
     void cleanup() const {
         std::error_code ec;
-        fs::remove(path, ec);
-        fs::remove(path.string() + "-lck", ec);
+        fs::remove_all(dir, ec);
     }
 };
 

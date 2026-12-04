@@ -766,10 +766,13 @@ class HostDb {
     //! sync in Txn::commit and the two close syncs all go through here, so a
     //! failure report has one shape and the test hook sees every one of them.
     int env_sync_();
-    //! SYNC_FAILED beside the store file: written at the first failed steady sync, refuses every writable open
-    //! until the operator has verified the store and deleted it (a fresh fd never sees the lost writeback error).
+    //! <db_file>.SYNC_FAILED beside the store file: written at the first failed steady sync, refuses that store's
+    //! writable opens until the operator has verified the store and deleted it (a fresh fd never sees the lost
+    //! writeback error). Per file, so one store's marker never blocks another store in the same directory.
     static std::filesystem::path sync_marker_of(const std::filesystem::path& db_file) {
-        return db_file.parent_path() / "SYNC_FAILED";
+        std::filesystem::path marker = db_file;
+        marker += ".SYNC_FAILED";
+        return marker;
     }
     void write_sync_marker_(int rc) noexcept;
     std::filesystem::path sync_marker_;

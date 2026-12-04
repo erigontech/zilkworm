@@ -305,20 +305,22 @@ class CoutCapture {
     std::streambuf* old_;
 };
 
+//! Private temp dir per store, so a sync-failure marker beside the store file is removed with the dir.
 struct TempDb {
-    std::filesystem::path path;
+    std::filesystem::path path;  //!< the store file
+    std::filesystem::path dir;   //!< the store's private temp dir
     explicit TempDb(const char* tag) {
         static std::atomic<int> seq{0};
         // The process id too: ctest runs each test case as a process of its own, and in parallel.
-        path = std::filesystem::temp_directory_path() /
-               ("z6m_fork_" + std::string{tag} + "_" + std::to_string(::getpid()) + "_" + std::to_string(seq++) + ".mdbx");
+        const auto name = "z6m_fork_" + std::string{tag} + "_" + std::to_string(::getpid()) + "_" + std::to_string(seq++);
+        dir = std::filesystem::temp_directory_path() / name;
+        path = dir / (name + ".mdbx");
         cleanup();
     }
     ~TempDb() { cleanup(); }
     void cleanup() const {
         std::error_code ec;
-        std::filesystem::remove(path, ec);
-        std::filesystem::remove(path.string() + "-lck", ec);
+        std::filesystem::remove_all(dir, ec);
     }
 };
 
