@@ -657,10 +657,24 @@ TEST_CASE("the first leaf's anchor is checked against the parent header", "[driv
     }
 }
 
+TEST_CASE("run_slice refuses an unsupported chain id", "[driver][chain]") {
+    for (const uint64_t id : {uint64_t{0}, uint64_t{1}, uint64_t{11155111}}) {
+        const fs::path store = fresh("bad_chain_" + std::to_string(id));
+        DoubleSource src(samples());
+        auto leaf = fake_leaf();
+        DriverOptions o = slice_opts(store, kA, kA + 1);
+        o.chain_id = id;
+        const Run r = run_slice_in(o, src, leaf);
+        CHECK(r.code == 2);
+        CHECK(r.err.find("unsupported chain id " + std::to_string(id)) != std::string::npos);
+        CHECK_FALSE(fs::exists(range_dir(store, kA, kA + 1) / "calldata.json"));
+    }
+}
+
 TEST_CASE("a source without witness JSON supplies the parent header", "[driver][anchor]") {
     const std::string leaf_body =
         "n=$(basename \"$(dirname \"$2\")\")\nexec " + std::string(ROLLUP_FAKE_LEAF) + " --mfbd \"$2\" --witness-json " + samples().string() +
-        "/$n/witness.json --out \"$6\" " + kFakeLeafFlag + " 2>/dev/null";
+        "/$n/witness.json --out \"$6\" --chain-id \"$8\" " + kFakeLeafFlag + " 2>/dev/null";
     auto leaf_for = [&](const fs::path& store) {
         ExternalCommandOptions lo;
         lo.argv = {script(store, "leaf.sh", leaf_body).string()};
@@ -1039,7 +1053,7 @@ TEST_CASE("a source without witness JSON leaves no stale witness.json for the le
     const fs::path seen = store / "seen.txt";
     const std::string body = "if [ -e \"$4\" ]; then echo present >> " + seen.string() + "; else echo absent >> " + seen.string() +
                              "; fi\nn=$(basename \"$(dirname \"$2\")\")\nexec " + std::string(ROLLUP_FAKE_LEAF) +
-                             " --mfbd \"$2\" --witness-json " + samples().string() + "/$n/witness.json --out \"$6\" " + kFakeLeafFlag + " 2>/dev/null";
+                             " --mfbd \"$2\" --witness-json " + samples().string() + "/$n/witness.json --out \"$6\" --chain-id \"$8\" " + kFakeLeafFlag + " 2>/dev/null";
     ExternalCommandOptions lo;
     lo.argv = {script(store, "leaf.sh", body).string()};
     lo.timeout = std::chrono::seconds(60);
@@ -1210,4 +1224,55 @@ TEST_CASE("a leaf.json without steps still skips on rerun", "[driver][cli]") {
             ++skipped;
         }
     CHECK(skipped == 1);
+}
+
+namespace {
+
+std::vector<std::string> gnosis_args(const fs::path& store, uint64_t from, uint64_t to, const std::string& leaf) {
+    auto a = base_args(store, from, to, leaf);
+    a[1] = "gnosis";
+    return a;
+}
+
+}  // namespace
+
+TEST_CASE("--chain gnosis runs the slice under chain id 100 with the one fold circuit", "[driver][cli][chain]") {
+    const fs::path store = fresh("gnosis");
+    const fs::path seen = store / "argv.txt";
+    const fs::path leaf = script(store, "leaf.sh", "echo \"$@\" > " + seen.string() + "\nexec " + std::string(ROLLUP_FAKE_LEAF) + " \"$@\"");
+    const Run r = run(gnosis_args(store, kA, kA + 2, leaf.string()));
+    INFO(r.err);
+    REQUIRE(r.code == 0);
+    std::ifstream in(seen);
+    std::string line;
+    std::getline(in, line);
+    CHECK(line.find("--chain-id 100") != std::string::npos);
+    CHECK_FALSE(fs::exists(store / "10200"));
+    const fs::path dir = store / "100" / "ranges" / (std::to_string(kA) + "-" + std::to_string(kA + 2));
+    auto parsed = calldata_from_json(read_json(dir / "calldata.json").dump());
+    REQUIRE(parsed.has_value());
+    auto ok = decode(parsed->public_values, kGnosisChainId);
+    REQUIRE(ok.has_value());
+    CHECK(ok->chain_id == kGnosisChainId);
+    CHECK(ok->terminal.number == kA + 2);
+    CHECK_FALSE(decode(parsed->public_values, kChiadoChainId).has_value());
+    CHECK(read_json(dir / "tree.json")["chainId"] == kGnosisChainId);
+}
+
+TEST_CASE("a leaf of the other chain stops a range", "[driver][cli][chain]") {
+    const fs::path store = fresh("gnosis_wrong_leaf");
+    // Leaf pinned to chain 10200.
+    const fs::path pin = script(store, "pin.sh", std::string("exec ") + ROLLUP_FAKE_LEAF + " \"$@\" --chain-id 10200");
+    const Run r = run(gnosis_args(store, kA, kA + 2, pin.string()));
+    CHECK(r.code == 1);
+    CHECK_FALSE(fs::exists(store / "100" / "ranges" / (std::to_string(kA) + "-" + std::to_string(kA + 2)) / "calldata.json"));
+}
+
+TEST_CASE("--chain accepts only chiado and gnosis", "[driver][cli][chain]") {
+    const fs::path store = fresh("chainname");
+    for (const char* bad : {"Gnosis", "gnosis-mainnet", "100", ""}) {
+        auto a = base_args(store, kA, kA);
+        a[1] = bad;
+        CHECK(run(a).code == 2);
+    }
 }

@@ -272,6 +272,33 @@ TEST_CASE("FileWitnessSource serves samples through the shaping path", "[file]")
     CHECK(missing.error().kind == WitnessErrorKind::bad_input);
 }
 
+TEST_CASE("label_network names the chain in the witness and its MFBD", "[shape][chain]") {
+    FileWitnessSource src(samples_dir());
+    auto bw = src.fetch(sample_numbers()[0]);
+    REQUIRE(bw.has_value());
+    REQUIRE_FALSE(json::parse(bw->witness_json).contains("fork"));
+    const auto unlabeled = bw->mfbd;
+    REQUIRE(label_network(*bw, "chiado").has_value());
+    json want = json::parse(bw->witness_json);
+    CHECK(want["fork"] == "chiado");
+    CHECK(bw->mfbd != unlabeled);
+    CHECK(convert_to_mfbd(want.dump()).value() == bw->mfbd);
+
+    const auto labeled = *bw;
+    REQUIRE(label_network(*bw, "chiado").has_value());
+    CHECK(bw->mfbd == labeled.mfbd);
+    CHECK(bw->witness_json == labeled.witness_json);
+
+    auto other = label_network(*bw, "gnosis");
+    REQUIRE_FALSE(other.has_value());
+    CHECK(other.error().kind == WitnessErrorKind::bad_input);
+
+    BlockWitness node_like;
+    node_like.mfbd = labeled.mfbd;
+    REQUIRE(label_network(node_like, "gnosis").has_value());
+    CHECK(node_like.mfbd == labeled.mfbd);
+}
+
 TEST_CASE("RPC responses map to the probe's error classes", "[errors]") {
     CHECK(parse_rpc_response("m", "not json").error().kind == WitnessErrorKind::bad_json);
     CHECK(parse_rpc_response("m", "[1]").error().kind == WitnessErrorKind::bad_json);

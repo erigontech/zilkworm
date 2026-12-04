@@ -24,11 +24,13 @@
 #include <evmone_precompiles/sha256.hpp>
 #include <nlohmann/json.hpp>
 
+#include "chain_defaults.hpp"
 #include "file_source.hpp"
 #include "node_source.hpp"
 #include "parse_u64.hpp"
 #include "proof_store.hpp"
 #include "rpc_source.hpp"
+#include "shaping.hpp"
 
 namespace zilk::rollup {
 namespace {
@@ -326,6 +328,10 @@ Result<JobFacts> Driver::do_witness(uint64_t n, bool* skipped, const Span&, json
     auto w = source_.fetch(n);
     if (!w) return fail(std::string(to_string(w.error().kind)) + ": " + w.error().message);
     if (w->facts.number != n) return fail("source returned block " + std::to_string(w->facts.number));
+    const char* const network = chain_name_from_id(o_.chain_id);
+    if (network == nullptr) return fail("unsupported chain id " + std::to_string(o_.chain_id));
+    if (auto l = label_network(*w, network); !l)
+        return fail(std::string(to_string(l.error().kind)) + ": " + l.error().message);
     if (w->witness_json.empty() && tag_ == "fake")
         return fail("the fake leaf needs witness JSON and this source supplies none");
     const fs::path d = job_dir(n);
@@ -963,7 +969,7 @@ int Driver::run_locked() {
 }
 
 constexpr const char* kUsage =
-    "usage: z6m_rollup --chain chiado --from A --to B --backend mock|zisk --store DIR\n"
+    "usage: z6m_rollup --chain chiado|gnosis --from A --to B --backend mock|zisk --store DIR\n"
     "                  [--witness-source node|rpc|dir] [--node URL | --rpc URL | --witness-dir DIR]\n"
     "                  --leaf-cmd PATH [--leaf-arg ARG]... [--allow-fake-leaf]\n"
     "                  [--leaf-timeout SECONDS] [--rpc-concurrency N<=4] [--witness-generator PATH]\n"
@@ -985,6 +991,10 @@ int run_slice(const DriverOptions& options, WitnessSource& source, LeafExecutor&
     }
     if (options.to - options.from >= kMaxRangeBlocks) {
         err << "error: range longer than " << kMaxRangeBlocks << " blocks\n";
+        return 2;
+    }
+    if (chain_name_from_id(options.chain_id) == nullptr) {
+        err << "error: unsupported chain id " << options.chain_id << "\n";
         return 2;
     }
     ensure_sigchld_default();
@@ -1037,9 +1047,9 @@ int run_cli_impl(const std::vector<std::string>& args, std::ostream& out, std::o
     };
     for (const char* req : {"--chain", "--from", "--to", "--store", "--leaf-cmd"})
         if (!opt.contains(req)) return usage(std::string("missing ") + req);
-    if (opt["--chain"] != "chiado") return usage("--chain must be chiado, got '" + opt["--chain"] + "'");
     DriverOptions o;
-    o.chain_id = kChiadoChainId;
+    o.chain_id = chain_id_from_name(opt["--chain"]);
+    if (o.chain_id == 0) return usage("--chain must be chiado or gnosis, got '" + opt["--chain"] + "'");
     if (!parse_u64(opt["--from"], o.from) || !parse_u64(opt["--to"], o.to)) return usage("bad --from or --to");
     if (o.from == 0 || o.to < o.from) return usage("need 1 <= --from <= --to");
     if (o.to - o.from >= kMaxRangeBlocks) return usage("range longer than " + std::to_string(kMaxRangeBlocks) + " blocks");
@@ -1094,7 +1104,7 @@ int run_cli_impl(const std::vector<std::string>& args, std::ostream& out, std::o
     std::unique_ptr<WitnessSource> source;
     if (wsrc == "node") {
         NodeSourceOptions no;
-        if (opt.contains("--node")) no.url = opt["--node"];
+        no.url = opt.contains("--node") ? opt["--node"] : default_node_url(o.chain_id);
         auto r = NodeWitnessSource::open(no);
         if (!r) {
             err << "error: " << r.error().message << "\n";
@@ -1104,7 +1114,7 @@ int run_cli_impl(const std::vector<std::string>& args, std::ostream& out, std::o
         o.witness_concurrency = static_cast<unsigned>(conc);
     } else if (wsrc == "rpc") {
         RpcSourceOptions ro;
-        if (opt.contains("--rpc")) ro.url = opt["--rpc"];
+        ro.url = opt.contains("--rpc") ? opt["--rpc"] : default_rpc_url(o.chain_id);
         auto r = RpcWitnessSource::open(ro);
         if (!r) {
             err << "error: " << r.error().message << "\n";

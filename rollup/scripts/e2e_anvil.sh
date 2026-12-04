@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# End-to-end: z6m_rollup on Chiado witnesses -> anvil -> GnosisRangeVerifier (mock proofs), with negative cases.
+# End-to-end: z6m_rollup on witnesses of one chain (Chiado or Gnosis) -> anvil -> GnosisRangeVerifier (mock proofs), with negative cases.
+# Chain: --chain chiado|gnosis (or env ROLLUP_CHAIN, default chiado) picks the chain id, vectors and endpoints; one rollup ELF and one fold circuit serve both chains.
 # Env (all optional):
 #   WITNESS_SOURCE=node|rpc   witness source, default node: z6m_node at NODE (MFBD from z6m_getWitness); rpc: Erigon at RPC
-#   NODE=http://127.0.0.1:18572  RPC=http://127.0.0.1:18545 (RPC is also the block-info oracle in every mode)
+#   NODE (chiado 18572, gnosis 28572)  RPC (chiado 18545, gnosis 28545) on 127.0.0.1 (RPC is also the block-info oracle in every mode)
 #   WITNESS_DIR=<samples dir>   offline source, wins over WITNESS_SOURCE
 #   FROM MID TO            block ranges FROM..MID and MID+1..TO (default: densest-in-transactions window)
 #   R1_LEN=3 R2_LEN=4   default range sizes
@@ -17,13 +18,20 @@
 set -euo pipefail
 
 LEAF="${LEAF:-real}"
+CHAIN="${ROLLUP_CHAIN:-chiado}"
 LEAF_CMD_GIVEN="${LEAF_CMD:+1}"
-for a in "$@"; do
-  case "$a" in
-    --allow-fake-leaf) LEAF=fake ;;
-    *) echo "e2e_anvil: unknown argument: $a"; exit 2 ;;
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --allow-fake-leaf) LEAF=fake; shift ;;
+    --chain) [ $# -ge 2 ] || { echo "e2e_anvil: --chain needs a value"; exit 2; }; CHAIN="$2"; shift 2 ;;
+    *) echo "e2e_anvil: unknown argument: $1"; exit 2 ;;
   esac
 done
+case "$CHAIN" in
+  chiado) VEC_NAME=public_values_v1.json; RPC_PORT=18545; NODE_PORT=18572 ;;
+  gnosis) VEC_NAME=public_values_v1_gnosis.json; RPC_PORT=28545; NODE_PORT=28572 ;;
+  *) echo "e2e_anvil: chain must be chiado or gnosis, got '$CHAIN'"; exit 2 ;;
+esac
 [ "$LEAF" = real ] || [ "$LEAF" = fake ] || { echo "e2e_anvil: LEAF must be real or fake, got '$LEAF'"; exit 2; }
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -33,8 +41,8 @@ RUNID="${RUNID:-$(date +%Y%m%d-%H%M%S)-$$}"
 OUT="${OUT:-$BUILD/e2e_anvil}"
 STORE="${STORE:-$OUT/store-$RUNID}"
 LOGS="${LOGS:-$OUT/logs-$RUNID}"
-RPC="${RPC:-http://127.0.0.1:18545}"
-NODE="${NODE:-http://127.0.0.1:18572}"
+RPC="${RPC:-http://127.0.0.1:$RPC_PORT}"
+NODE="${NODE:-http://127.0.0.1:$NODE_PORT}"
 WITNESS_SOURCE="${WITNESS_SOURCE:-node}"
 [ "$WITNESS_SOURCE" = node ] || [ "$WITNESS_SOURCE" = rpc ] || { echo "e2e_anvil: WITNESS_SOURCE must be node or rpc, got '$WITNESS_SOURCE'"; exit 2; }
 WITNESS_DIR="${WITNESS_DIR:-}"
@@ -55,7 +63,7 @@ fi
 R1_LEN="${R1_LEN:-3}"
 R2_LEN="${R2_LEN:-4}"
 if [ "$WITNESS_SOURCE" = node ]; then SCAN="${SCAN:-150}"; TOP_LAG="${TOP_LAG:-30}"; else SCAN="${SCAN:-1500}"; TOP_LAG="${TOP_LAG:-100}"; fi
-VEC="$REPO/rollup/vectors/public_values_v1.json"
+VEC="$REPO/rollup/vectors/$VEC_NAME"
 
 [ "$BACKEND" = mock ] || { echo "e2e_anvil: only BACKEND=mock is supported (anvil + MockZiskVerifier)"; exit 2; }
 if [ -n "${FROM:-}" ] && [ -n "${MID:-}" ] && [ -n "${TO:-}" ]; then
@@ -120,6 +128,7 @@ trap 'exit 130' INT TERM
 
 if [ "$LEAF" = real ]; then LEAF_DESC="leaf=real cmd=$LEAF_CMD elf=$ROLLUP_ELF elf_sha256=$LEAF_ELF_SHA256 ziskemu=$ZISKEMU"
 else LEAF_DESC="leaf=fake cmd=$LEAF_CMD"; fi
+LEAF_DESC="chain=$CHAIN $LEAF_DESC"
 echo "$LEAF_DESC" | tee "$LOGS/leaf.txt"
 row "leaf" INFO - "${LEAF_CMD_GIVEN:+custom }$LEAF elf_sha256=$LEAF_ELF_SHA256"
 
@@ -199,7 +208,7 @@ TX1=$(range_txs "$FROM" "$MID"); TX2=$(range_txs $((MID + 1)) "$TO"); TX3=$(rang
 LEAF_VK="$(jq -r .constants.example_keys.leaf_program_vk "$VEC")"
 LEAF_ROOTC="$(jq -r .constants.example_keys.root_c_vadcop_final "$VEC")"
 RECURSER_VK="$(jq -r .constants.example_keys.recurser_vk "$VEC")"
-CHAIN_ID="$(jq -r .constants.chiado_chain_id "$VEC")"
+CHAIN_ID="$(jq -r .constants.chain_id "$VEC")"
 
 if [ -n "$WITNESS_DIR" ]; then SRC=(--witness-dir "$WITNESS_DIR")
 elif [ "$WITNESS_SOURCE" = node ]; then SRC=(--witness-source node --node "$NODE")
@@ -211,7 +220,7 @@ driver() {  # name from to [store] [leaf-cmd] [source args...]
   local name=$1 a=$2 b=$3 st=${4:-$STORE} leaf=${5:-$LEAF_CMD}
   local src=("${SRC[@]}")
   if [ $# -gt 5 ]; then shift 5; src=("$@"); fi
-  "$ROLLUP_CLI" --chain chiado --from "$a" --to "$b" --backend "$BACKEND" --store "$st" "${src[@]}" \
+  "$ROLLUP_CLI" --chain "$CHAIN" --from "$a" --to "$b" --backend "$BACKEND" --store "$st" "${src[@]}" \
     --leaf-cmd "$leaf" "${LEAF_EXTRA[@]}" --leaf-vk "$LEAF_VK" --root-c "$LEAF_ROOTC" --recurser-vk "$RECURSER_VK" \
     --witness-generator "$WITNESS_GENERATOR" >"$LOGS/driver_$name.log" 2>&1
 }
@@ -379,23 +388,23 @@ else row "single-block range ($SB) isAggregate=false accepted" FAIL - "driver fa
 # ---- mock verifier refused off anvil's default chain ----
 GP="$((ANVIL_PORT + 1))"
 if (exec 3<>"/dev/tcp/127.0.0.1/$GP") 2>/dev/null; then GP=""; for p in $(seq 18801 18900); do ! (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null && { GP=$p; break; }; done; fi
-anvil --port "$GP" --chain-id 10200 >"$LOGS/anvil_guard.log" 2>&1 &
+anvil --port "$GP" --chain-id "$CHAIN_ID" >"$LOGS/anvil_guard.log" 2>&1 &
 GUARD_PID=$!
 GRPC="http://127.0.0.1:$GP"
 for _ in $(seq 100); do cast chain-id --rpc-url "$GRPC" >/dev/null 2>&1 && break; sleep 0.2; done
-if [ "$(cast chain-id --rpc-url "$GRPC" 2>/dev/null)" = 10200 ]; then
+if [ "$(cast chain-id --rpc-url "$GRPC" 2>/dev/null)" = "$CHAIN_ID" ]; then
   GPOSTER="$(cast rpc --rpc-url "$GRPC" eth_accounts | jq -r '.[0]')"
   MOCKCODE="$(cd "$REPO/contracts" && forge inspect src/MockZiskVerifier.sol:MockZiskVerifier bytecode 2>"$LOGS/guard_inspect.err")"
   if cast send --from "$GPOSTER" --unlocked --rpc-url "$GRPC" --create "$MOCKCODE" >"$LOGS/guard_mock_deploy.log" 2>&1; then
-    row "mock verifier deploy on chain 10200 refused" FAIL - "deployment succeeded"
+    row "mock verifier deploy on chain $CHAIN_ID refused" FAIL - "deployment succeeded"
   elif tr A-Z a-z <"$LOGS/guard_mock_deploy.log" | grep -qE "notlocalchain|$(cast sig 'NotLocalChain()' | tr 'A-F' 'a-f' | sed 's/^0x//')"; then
-    row "mock verifier deploy on chain 10200 refused" PASS - "NotLocalChain: $(grep -m1 -iE 'revert|NotLocalChain|error' "$LOGS/guard_mock_deploy.log" | cut -c1-80)"
-  else row "mock verifier deploy on chain 10200 refused" FAIL - "$(head -1 "$LOGS/guard_mock_deploy.log")"; fi
+    row "mock verifier deploy on chain $CHAIN_ID refused" PASS - "NotLocalChain: $(grep -m1 -iE 'revert|NotLocalChain|error' "$LOGS/guard_mock_deploy.log" | cut -c1-80)"
+  else row "mock verifier deploy on chain $CHAIN_ID refused" FAIL - "$(head -1 "$LOGS/guard_mock_deploy.log")"; fi
   if (cd "$REPO/contracts" && forge script script/DeployAndSubmit.s.sol:DeployAndSubmit --rpc-url "$GRPC" --broadcast --unlocked --sender "$GPOSTER" >"$LOGS/guard_script.log" 2>&1); then
-    row "deploy script on chain 10200 refused" FAIL - "script succeeded"
+    row "deploy script on chain $CHAIN_ID refused" FAIL - "script succeeded"
   elif grep -q "mock verifier only on chain 31337" "$LOGS/guard_script.log"; then
-    row "deploy script on chain 10200 refused" PASS - "mock verifier only on chain 31337"
-  else row "deploy script on chain 10200 refused" FAIL - "$(tail -1 "$LOGS/guard_script.log")"; fi
+    row "deploy script on chain $CHAIN_ID refused" PASS - "mock verifier only on chain 31337"
+  else row "deploy script on chain $CHAIN_ID refused" FAIL - "$(tail -1 "$LOGS/guard_script.log")"; fi
 else row "mock verifier chain guard" FAIL - "guard anvil did not start (see $LOGS/anvil_guard.log)"; fi
 kill "$GUARD_PID" 2>/dev/null || true
 

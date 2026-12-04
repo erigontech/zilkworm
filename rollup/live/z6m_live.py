@@ -31,6 +31,9 @@ EVENTS_KEEP_BYTES = 20 << 20
 EVENTS_ROTATE_BYTES = 50 << 20
 LOG_KEEP_FILES = 500
 LOCAL_CHAIN_ID = 31337
+# Mirrors rollup/driver/chain_defaults.hpp.
+CHAINS = {"chiado": (10200, "http://127.0.0.1:18545", "http://127.0.0.1:18572"),
+          "gnosis": (100, "http://127.0.0.1:28545", "http://127.0.0.1:28572")}
 
 
 def iso(t=None):
@@ -151,6 +154,7 @@ class Loop:
         self.pending = None
         self.pending_seen = None
         self.pending_at = 0.0
+        self.dir_start = None
 
     # ---- events and status ----
     def emit(self, stage, status, rg=None, **kw):
@@ -172,11 +176,14 @@ class Loop:
         return sum(d) / len(d) if d else None
 
     def sources(self):
-        if self.a.witness_source == "node":
-            return {"tip": "node", "hashes": "node", "timestamps": "store", "witness": "node", "settlement": "anvil"}
+        if self.a.witness_source in ("node", "dir"):
+            src = self.a.witness_source
+            return {"tip": src, "hashes": src, "timestamps": "store", "witness": src, "settlement": "anvil"}
         return {"tip": "erigon", "hashes": "erigon", "timestamps": "store", "witness": "erigon", "settlement": "anvil"}
 
     def witness_url(self):
+        if self.a.witness_source == "dir":
+            return self.a.witness_dir
         return host_port(self.a.node_url if self.a.witness_source == "node" else self.a.erigon_rpc)
 
     def lags(self):
@@ -211,7 +218,8 @@ class Loop:
             return self.state
         if self.halted:
             return "settle_halted"
-        if not (self.node_ok if self.a.witness_source == "node" else self.erigon_ok) or not self.anvil_ok:
+        src_ok = {"node": self.node_ok, "rpc": self.erigon_ok, "dir": True}[self.a.witness_source]
+        if not src_ok or not self.anvil_ok:
             return "retrying"
         if any(self.attempts.get(k, 0) and v > time.time() for k, v in list(self.retry_at.items())):
             return "retrying"
@@ -265,6 +273,8 @@ class Loop:
 
     def poll_head(self):
         a = self.a
+        if a.witness_source == "dir":
+            return self.poll_dir_head()
         ok = False
         try:
             try:
@@ -299,6 +309,35 @@ class Loop:
                 self.mark_outage("erigon", False, str(ex))
                 self.last_error = "erigon: %s" % ex
         return ok
+
+    def dir_block(self, n):
+        try:
+            with open(os.path.join(self.a.witness_dir, str(n), "block.json")) as f:
+                b = json.load(f)
+        except (OSError, ValueError):
+            return None
+        return b.get("result", b)
+
+    def poll_dir_head(self):
+        a = self.a
+        if self.dir_start is None:
+            self.dir_start = time.time()
+        first = a.dir_from + a.settle_depth
+        n = first + int((time.time() - self.dir_start) / (a.chain_block_time_s or 5.0))
+        if a.dir_to:
+            n = min(n, a.dir_to)
+        lo = a.dir_from if self.tip is None else self.tip + 1
+        for m in range(lo, n + 1):
+            b = self.dir_block(m)
+            try:
+                if b is None or int(b["number"], 16) != m:
+                    break
+                h, root, ts = b["hash"], b["stateRoot"], int(b["timestamp"], 16)
+            except (KeyError, ValueError, TypeError, AttributeError):
+                break
+            self.set_head(m, h, root)
+            self.tip_ts = ts
+        return self.tip is not None
 
     def set_head(self, n, h, root):
         h = h.lower()
@@ -428,7 +467,8 @@ class Loop:
         self.anvil_guard()
         self.poster = json.loads(self.cast("rpc", "--rpc-url", a.anvil_rpc, "eth_accounts"))[0]
         if dep.exists():
-            d = json.load(open(dep))
+            with open(dep) as f:
+                d = json.load(f)
             if d.get("chainId") != LOCAL_CHAIN_ID:
                 raise Fatal("deployment.json chainId is not %d" % LOCAL_CHAIN_ID)
             if d.get("chain") != a.chain or d.get("sourceChainId") != a.chain_id:
@@ -523,6 +563,8 @@ class Loop:
                "--witness-source", a.witness_source, "--leaf-timeout", str(a.leaf_timeout_s)]
         if a.witness_source == "node":
             cmd += ["--node", a.node_url]
+        elif a.witness_source == "dir":
+            cmd += ["--witness-dir", a.witness_dir]
         else:
             cmd += ["--rpc", a.erigon_rpc, "--rpc-concurrency", str(a.rpc_concurrency)]
         if a.witness_generator:
@@ -530,7 +572,7 @@ class Loop:
         env = dict(os.environ, TMPDIR=str(self.tmp))
         if a.elf:
             env["Z6M_ZISK_ELF"] = a.elf
-            env["Z6M_ZISK_ELF_SHA256"] = self.elf_full_sha()
+            env["Z6M_ZISK_ELF_SHA256"] = a.elf_sha256.lower() if a.elf_sha256 else self.elf_full_sha()
         if a.ziskemu:
             env["ZISKEMU"] = a.ziskemu
         job.hashes = {n: (self.blocks.get(n) or {}).get("hash") for n in range(f, t + 1)} if kind == "range" else {}
@@ -922,7 +964,7 @@ class Loop:
         self.load_keys()
         self.loop_event("started", message="chain %s (%d), settle depth %d, range %d, max wait %d s, witness source %s, backend %s" % (
             self.a.chain, self.a.chain_id, self.a.settle_depth, self.a.range_size, self.a.settle_max_wait_s,
-            self.a.witness_source, self.a.backend))
+            self.a.witness_source, self.a.backend), elfSha256=self.elf_sha)
         threading.Thread(target=self.head_poller, daemon=True).start()
         threading.Thread(target=self.heartbeat, daemon=True).start()
         deployed = False
@@ -1056,15 +1098,19 @@ def parse_args(argv):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config", help="JSON file; keys are flag names with underscores; flags override it")
     p.add_argument("--run-dir")
-    p.add_argument("--chain", help="driver --chain name")
-    p.add_argument("--chain-id", type=int, help="source chain id (store path, deployment)")
+    p.add_argument("--chain", help="source chain: %s" % " or ".join(CHAINS))
+    p.add_argument("--chain-id", type=int, help="source chain id; must match --chain")
     p.add_argument("--driver", default=str(repo / "build_rollup/rollup/driver/z6m_rollup"))
     p.add_argument("--leaf-cmd", default=str(repo / "rollup/leaf/z6m_zisk_leaf.sh"))
     p.add_argument("--elf", default=str(repo / "prover/guest_zisk/build-rollup/z6m_guest.elf"))
+    p.add_argument("--elf-sha256", default="", help="refuse to start unless the ELF has this sha256")
     p.add_argument("--ziskemu", default="ziskemu")
-    p.add_argument("--erigon-rpc", default="http://127.0.0.1:18545")
-    p.add_argument("--node-url", default="http://127.0.0.1:18572")
-    p.add_argument("--witness-source", choices=("rpc", "node"), default="node")
+    p.add_argument("--erigon-rpc", help="default per chain (CHAINS)")
+    p.add_argument("--node-url", help="default per chain (CHAINS)")
+    p.add_argument("--witness-source", choices=("rpc", "node", "dir"), default="node")
+    p.add_argument("--witness-dir", default="", help="dir source: <dir>/<n>/block.json and witness files")
+    p.add_argument("--dir-from", type=int, default=0, help="dir source: anchor block, replay starts after it")
+    p.add_argument("--dir-to", type=int, default=0, help="dir source: last block to replay")
     p.add_argument("--anvil-rpc", default="http://127.0.0.1:18595")
     p.add_argument("--range-size", type=int, default=4)
     p.add_argument("--settle-depth", type=int, default=2)
@@ -1083,7 +1129,8 @@ def parse_args(argv):
     p.add_argument("--chain-block-time-s", type=float, default=0.0, help="override the measured chain block time")
     pre, _ = p.parse_known_args(argv)
     if pre.config:
-        cfg = json.load(open(pre.config))
+        with open(pre.config) as f:
+            cfg = json.load(f)
         known = {a.dest for a in p._actions}
         bad = [k for k in cfg if k.replace("-", "_") not in known]
         if bad:
@@ -1095,6 +1142,23 @@ def parse_args(argv):
             p.error("--%s is required (flag or --config)" % req.replace("_", "-"))
     if a.parallel != 1:
         p.error("--parallel: the tip loop runs one driver on one store")
+    if a.chain not in CHAINS:
+        p.error("--chain must be %s, got %r" % (" or ".join(CHAINS), a.chain))
+    cid, rpc_url, node_url = CHAINS[a.chain]
+    if a.chain_id != cid:
+        p.error("--chain-id %d does not match --chain %s (%d)" % (a.chain_id, a.chain, cid))
+    a.erigon_rpc = a.erigon_rpc or rpc_url
+    a.node_url = a.node_url or node_url
+    if a.witness_source == "dir" and not (a.witness_dir and a.dir_from > 0):
+        p.error("--witness-source dir needs --witness-dir and --dir-from")
+    if not a.elf_sha256 and a.witness_source != "dir":
+        p.error("--elf-sha256 is required (pin the rollup ELF); only the dir source may omit it")
+    if a.elf_sha256:
+        if not os.path.isfile(a.elf):
+            p.error("--elf %s not found (sha256 pinned)" % a.elf)
+        got = sha256_file(a.elf)
+        if got != a.elf_sha256.lower():
+            p.error("--elf sha256 %s differs from the pinned --elf-sha256 %s" % (got, a.elf_sha256))
     return a
 
 

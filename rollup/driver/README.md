@@ -2,6 +2,16 @@
 
 `zilk_rollup_driver` (static) holds the witness sources; `zilk_rollup_slice` holds the driver loop and the `z6m_rollup` CLI. Design record: `docs/rollup/driver.md`.
 
+## The chain is chosen by `--chain`
+
+| Item | Behaviour |
+|---|---|
+| Names | `--chain` is required: `--chain chiado` (10200, default endpoints `127.0.0.1:18545` and `127.0.0.1:18572`) or `--chain gnosis` (100, `127.0.0.1:28545` and `127.0.0.1:28572`); anything else exits 2 |
+| Effect | Chain id in every stream, store directory `<store>/<chain id>/`, `--chain-id` passed to the leaf, fold checks and calldata |
+| Fold circuit | The one circuit serves both chains; `--witness-generator` cross-checks every fold whichever chain |
+| Defaults | `--node` and `--rpc` default per chain (`rollup/driver/chain_defaults.hpp`) |
+| Witness network | A JSON witness (RPC or witness directory) gets `fork` set to the chain name before conversion, so the MFBD names the network the rollup guest selects its config by; a witness naming another network fails the block. Node MFBDs are labelled by `z6m_node` and pass unchanged |
+
 ## The library has one file per concern
 
 | File | Content |

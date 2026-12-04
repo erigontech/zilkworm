@@ -310,7 +310,7 @@ TEST_CASE("driver runs a range from a node and never asks Erigon", "[node][drive
     FakeNode node([&](uint64_t n) { return n == kN ? node_reply(n, w1) : n == kN + 1 ? node_reply(n, w2) : std::string(kNull); });
     const fs::path store = fresh("node_cli");
     const std::string body = "n=$(basename \"$(dirname \"$2\")\")\nexec " + std::string(ROLLUP_FAKE_LEAF) + " --mfbd \"$2\" --witness-json " + samples().string() +
-                             "/$n/witness.json --out \"$6\" " + kFakeLeafFlag + " 2>/dev/null";
+                             "/$n/witness.json --out \"$6\" --chain-id \"$8\" " + kFakeLeafFlag + " 2>/dev/null";
     const fs::path leaf = script(store, body);
     const Run r = cli(args(store, leaf, kN, kN + 1, {"--node", node.url()}));
     INFO(r.err);

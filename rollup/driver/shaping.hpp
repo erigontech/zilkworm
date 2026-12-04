@@ -41,4 +41,7 @@ WitnessResult<BlockWitness> build_block_witness(const RpcResponses&);
 // Same from shaped JSON; empty block_response skips the cross-check.
 WitnessResult<BlockWitness> build_block_witness_from_shaped(std::string witness_json, std::string_view block_response);
 
+// Another network already named fails.
+WitnessResult<void> label_network(BlockWitness& bw, std::string_view network);
+
 }  // namespace zilk::rollup

@@ -199,6 +199,24 @@ WitnessResult<BlockWitness> build_block_witness_from_shaped(std::string witness_
     return bw;
 }
 
+WitnessResult<void> label_network(BlockWitness& bw, std::string_view network) {
+    if (bw.witness_json.empty()) return {};
+    ordered_json j = ordered_json::parse(bw.witness_json, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) return witness_fail(WitnessErrorKind::bad_json, "witness.json is not an object");
+    if (const auto it = j.find("fork"); it != j.end()) {
+        if (it->is_string() && it->get_ref<const std::string&>() == network) return {};
+        return witness_fail(WitnessErrorKind::bad_input,
+                            "witness names network " + it->dump() + ", the range is " + std::string(network));
+    }
+    j["fork"] = std::string(network);
+    std::string labeled = j.dump();
+    auto mfbd = convert_to_mfbd(labeled);
+    if (!mfbd) return std::unexpected(mfbd.error());
+    bw.mfbd = std::move(*mfbd);
+    bw.witness_json = std::move(labeled);
+    return {};
+}
+
 WitnessResult<BlockWitness> build_block_witness(const RpcResponses& r) {
     auto facts = parse_block_facts(r.block);
     if (!facts) return std::unexpected(facts.error());
