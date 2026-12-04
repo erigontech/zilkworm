@@ -10,6 +10,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <set>
 #include <sys/mman.h>
@@ -438,6 +439,56 @@ TEST_CASE("hotwarm persist: a dump_s far in the future (a pre-reboot dump) start
     HotWarm w2{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
     CHECK(w2.warm_one() == static_cast<uint64_t>(kRows));  // the full walk: nothing was seeded
     CHECK(w2.stats().rows == kRows);
+    std::filesystem::remove(path);
+}
+
+TEST_CASE("hotwarm persist: a head ahead starts cold; an old dump seeds the scorer without the page lists",
+          "[node][hotwarm]") {
+    TempDb tmp{"persistvalid"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0);
+    constexpr int kRows = 5000;
+    fill_rows(*db, a, kRows);
+    auto track = PageTrack::for_map(tmp.path.filename().string().c_str());
+    REQUIRE(track != nullptr);
+    double t = 1000.0;  // the walk runs at 1000; the load phase advances it below
+    // rewarm_s 1800: the seeded warmed_s (shifted by the scorer's own clock) blocks the pick
+    auto scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40, 1800), HotContracts::Clock{[&t] { return t; }});
+    scorer->note_tx(a);
+    std::atomic<bool> busy{false}, pool_round{false};
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              ("z6m_hotwarm_persistvalid_" + std::to_string(::getpid()) + ".bin"))
+                                 .string();
+    {
+        HotWarm w{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path, .head = [] { return 100; }},
+                  &pool_round};
+        REQUIRE(w.warm_one() == static_cast<uint64_t>(kRows));  // the walk runs at t = 1000
+    }
+    t = 2801.0;  // past rewarm_s: only a SEEDED warmed_s (shifted to 2801) can block the pick now
+
+    SECTION("a head ahead of the store's: cold, nothing seeded") {
+        HotWarm w2{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path, .head = [] { return 50; }},
+                   &pool_round};
+        CHECK(scorer->warmed_of(a) == 1000.0);  // the load left the scorer alone
+        CHECK(w2.warm_one() == static_cast<uint64_t>(kRows));  // the full walk, on the walk's old warmed_s
+        CHECK(w2.stats().rows == kRows);
+    }
+
+    SECTION("a dump older than an hour: the scorer is seeded, the page lists are dropped") {
+        {
+            std::fstream f{path, std::ios::binary | std::ios::in | std::ios::out};
+            f.seekg(64);  // the header's wall_s
+            const double old = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count() -
+                               7200.0;
+            uint8_t b[8];
+            std::memcpy(b, &old, 8);
+            f.write(reinterpret_cast<const char*>(b), 8);
+        }
+        HotWarm w2{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
+        CHECK(scorer->warmed_of(a) == 2801.0);  // seeded, shifted by the scorer's clock
+        CHECK(w2.warm_one() == 0);  // the seeded warmed_s blocks the pick: no walk, no advice
+        CHECK(w2.stats().rows == 0);
+    }
     std::filesystem::remove(path);
 }
 

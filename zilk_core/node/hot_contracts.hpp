@@ -148,6 +148,7 @@ struct HotPageOpts {
     uint64_t prune_s{0};         //!< --hot-warm-prune-s: this long after a contract's first warm, drop its pages with no touched slot bucket; 0 off
     bool prune_pageout{false};   //!< --hot-warm-prune-mode: MADV_PAGEOUT (true) or MADV_COLD (false)
     std::string persist;         //!< --hot-warm-persist <path>: dump walked_ at a clean stop and every report_s; load it at start (empty = off)
+    std::function<uint64_t()> head;  //!< the store's head block, into the dump and against it at load (null: unchecked)
 };
 
 //! The warmer: one low-priority thread that walks a picked contract's storage

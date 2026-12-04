@@ -96,15 +96,23 @@ std::vector<uint8_t> storage_key(const evmc::address& a) {
 
 constexpr char kHwMagic[8] = {'Z', '6', 'M', 'H', 'W', 'S', '1', 0};
 constexpr uint32_t kHwVersion = 1;
-constexpr size_t kHwHeaderSize = 64;
 // the header: magic 0, version 8, count 12, pages 16, payload_bytes 24, payload_crc 32,
 // header_crc 36 (bytes 0..35), dump_s 40 (the warmer's steady clock), scorer_s 48 (the
-// scorer's clock, which a test injects)
+// scorer's clock, which a test injects), head 56 (the store's head block at the dump),
+// wall_s 64 (system clock, the age check)
 constexpr size_t kHwDumpSAt = 40;
 constexpr size_t kHwScorerSAt = 48;
+constexpr size_t kHwHeadAt = 56;
+constexpr size_t kHwWallSAt = 64;
+constexpr size_t kHwHeaderSize = 96;
 // addr, rows, frac, warmed_s, first_s, done_s, pruned, npages
 constexpr size_t kHwFixed = 20 + 8 + 8 + 8 + 8 + 8 + 1 + 4;
 constexpr size_t kHwIoBuffer = 1u << 20;
+constexpr double kHwMaxAgeS = 3600.0;  // older: seed the scorer, drop the page lists
+
+double wall_now_s() {
+    return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
 
 struct HwWriter {
     int fd;
@@ -439,6 +447,9 @@ void HotWarm::persist_dump() noexcept {
                 const double scorer_s = scorer_->now_s();  // warmed_s shifts by the scorer's own clock
                 std::memcpy(h + kHwDumpSAt, &dump_s, 8);
                 std::memcpy(h + kHwScorerSAt, &scorer_s, 8);
+                cache_persist::detail::put_le64(h + kHwHeadAt, popts_.head ? popts_.head() : 0);
+                const double wall_s = wall_now_s();
+                std::memcpy(h + kHwWallSAt, &wall_s, 8);
                 ok = ::lseek(fd.fd, 0, SEEK_SET) == 0 &&
                      cache_persist::detail::write_exact(fd.fd, h, kHwHeaderSize) == 0;
             }
@@ -505,6 +516,17 @@ void HotWarm::persist_load() noexcept {
                 why = "pre-reboot dump";
                 break;
             }
+            if (popts_.head) {
+                const uint64_t cur = popts_.head();
+                if (cache_persist::detail::get_le64(h + kHwHeadAt) > cur) {  // a dump from a store ahead of this one
+                    why = "head ahead";
+                    break;
+                }
+            }
+            double wall_s;
+            std::memcpy(&wall_s, h + kHwWallSAt, 8);
+            const double age = std::isfinite(wall_s) ? std::max(0.0, wall_now_s() - wall_s) : kHwMaxAgeS + 1;
+            const bool stale_pages = age > kHwMaxAgeS;  // the page numbers moved too much to advise
             count = cache_persist::detail::get_le32(h + 12);
             size_t off = kHwHeaderSize;
             while (seeded < count) {
@@ -538,18 +560,25 @@ void HotWarm::persist_load() noexcept {
                     break;
                 }
                 Walked w;
-                w.pages.resize(npages);
-                for (uint32_t p = 0; p < npages; ++p)
-                    w.pages[p] = cache_persist::detail::get_le32(all.data() + off + static_cast<size_t>(p) * 4);
+                if (!stale_pages) {
+                    w.pages.resize(npages);
+                    for (uint32_t p = 0; p < npages; ++p)
+                        w.pages[p] = cache_persist::detail::get_le32(all.data() + off + static_cast<size_t>(p) * 4);
+                    pages += npages;
+                }  // stale: no page list, the first pass walks the contract and lists its pages anew
                 off += static_cast<size_t>(npages) * 4;
                 w.rows = cache_persist::detail::get_le64(e + 20);
-                w.done_s = done_s;
-                w.first_s = first_s;
-                w.pruned = e[60] != 0;
+                if (stale_pages) {
+                    w.done_s = -1;
+                    w.first_s = -1;
+                } else {
+                    w.done_s = done_s;
+                    w.first_s = first_s;
+                    w.pruned = e[60] != 0;
+                }
                 walked_.emplace(a, std::move(w));
                 scorer_->seed(a, w.rows, frac, warmed_s);
                 ++seeded;
-                pages += npages;
             }
             if (seeded == count) why = nullptr;  // the whole payload parsed
         } while (false);
