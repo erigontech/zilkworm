@@ -5,7 +5,11 @@
 
 #include <zilk_core/print.hpp>
 
+#include <cerrno>
 #include <cstdlib>
+#include <ctime>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <zilk_core/node/db_trace.hpp>
 #include <zilk_core/node/node_key.hpp>
@@ -417,12 +421,14 @@ Result<void> HostDb::Txn::commit() {
             const uint32_t fails = db_->sync_fails_.fetch_add(1, std::memory_order_relaxed) + 1;
             const uint64_t wal = db_->region_ == nullptr ? 0 : db_->region_->stats().wal_bytes;
             sync_failed_report(src, sync_us_, fails, wal, "commit");
+            if (fails == 1) db_->write_sync_marker_(src);
             if (fails == HostDb::kSyncFailRefuseAfter) {
                 // Say so once, so the refused commits' kDbIo is told apart from a plain store error.
                 std::fprintf(stderr,
-                             "{\"sync_refusal\":{\"fails\":%u,\"wal_bytes\":%llu,\"note\":\"refusing "
-                             "write commits until restart: a steady sync must succeed\"}}\n",
-                             static_cast<unsigned>(fails), static_cast<unsigned long long>(wal));
+                             "{\"sync_refusal\":{\"fails\":%u,\"wal_bytes\":%llu,\"marker\":\"%s\",\"note\":\"refusing "
+                             "write commits; restart, verify the store (state-root check), delete the marker\"}}\n",
+                             static_cast<unsigned>(fails), static_cast<unsigned long long>(wal),
+                             db_->sync_marker_.c_str());
                 std::fflush(stderr);
             }
         }
@@ -444,6 +450,36 @@ const char* HostDb::unsupported_option(StoreLayout l, const Options& o) noexcept
     return nullptr;  // --no-hash-nodes on a layout without the table is a no-op, not a refusal
 }
 
+void HostDb::write_sync_marker_(int rc) noexcept {
+    if (sync_marker_.empty()) return;
+    // The marker is the restart's refusal: a failed write here must be said, or the next open finds no marker.
+    const auto report = [](const std::filesystem::path& marker, const char* where) {
+        std::fprintf(stderr, "{\"sync_marker_write_failed\":{\"marker\":\"%s\",\"where\":\"%s\",\"errno\":%d}}\n",
+                     marker.c_str(), where, errno);
+        std::fflush(stderr);
+    };
+    MDBX_envinfo info{};
+    uint64_t txnid = 0;
+    if (env_ != nullptr && mdbx_env_info_ex(env_, nullptr, &info, sizeof(info)) == MDBX_SUCCESS) txnid = info.mi_recent_txnid;
+    char buf[256];
+    const int n = std::snprintf(buf, sizeof buf, "{\"time\":%lld,\"rc\":%d,\"txnid\":%llu,\"extent_seq\":%llu}\n",
+                                static_cast<long long>(std::time(nullptr)), rc, static_cast<unsigned long long>(txnid),
+                                static_cast<unsigned long long>(extent_seq_.load(std::memory_order_relaxed)));
+    const int fd = ::open(sync_marker_.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        report(sync_marker_, "open");
+        return;
+    }
+    if (n > 0 && ::write(fd, buf, static_cast<size_t>(n)) != static_cast<ssize_t>(n)) report(sync_marker_, "write");
+    if (::fsync(fd) != 0) report(sync_marker_, "fsync");
+    ::close(fd);
+    const int dfd = ::open(sync_marker_.parent_path().c_str(), O_RDONLY | O_DIRECTORY);
+    if (dfd >= 0) {
+        if (::fsync(dfd) != 0) report(sync_marker_, "dirfsync");
+        ::close(dfd);
+    }
+}
+
 Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
                                              const Options& opts) {
     if (const char* bad = unsupported_option(opts.schema, opts)) {
@@ -451,8 +487,25 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
                     std::to_string(static_cast<unsigned>(opts.schema)) + ",\"option\":\"" + bad + "\"}");
         return std::unexpected(Error::kDbCorrupt);
     }
+    const auto marker = sync_marker_of(path);
+    if (!opts.read_only && !opts.never_commit) {
+        std::error_code mec;
+        if (std::filesystem::exists(marker, mec)) {
+            sys_println("{\"db\":\"sync_failed_marker\",\"marker\":\"" + marker.string() +
+                        "\",\"note\":\"a steady sync failed earlier: verify the store (state-root check), then delete the marker\"}");
+            return std::unexpected(Error::kDbCorrupt);
+        }
+        // A marker we cannot stat may be one we cannot see: refuse rather than open over an unknown sync loss.
+        if (mec && mec != std::errc::no_such_file_or_directory) {
+            sys_println("{\"db\":\"sync_marker_stat_failed\",\"marker\":\"" + marker.string() +
+                        "\",\"errno\":" + std::to_string(mec.value()) +
+                        ",\"note\":\"cannot stat the marker: refusing the writable open\"}");
+            return std::unexpected(Error::kDbCorrupt);
+        }
+    }
     auto db = std::unique_ptr<HostDb>(new HostDb());
     db->opts_ = opts;
+    db->sync_marker_ = marker;
     db->never_commit_.store(opts.never_commit, std::memory_order_release);
 
     int rc = mdbx_env_create(&db->env_);
@@ -532,6 +585,7 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
             const int src = db->env_sync_();
             if (src != MDBX_SUCCESS && src != MDBX_RESULT_TRUE) {
                 db->sync_fails_.store(1, std::memory_order_relaxed);  // the destructor must not retry it
+                db->write_sync_marker_(src);
                 sys_println("{\"db\":\"open_sync_failed\",\"rc\":" + std::to_string(src) + "}");
                 return std::unexpected(map_err(src));
             }
@@ -558,6 +612,7 @@ HostDb::~HostDb() {
                 (void)region_->checkpoint();
             } else {
                 durable = false;
+                write_sync_marker_(src);
                 const auto us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                                           std::chrono::steady_clock::now() - t_sync)
                                                           .count());
@@ -571,7 +626,20 @@ HostDb::~HostDb() {
     }
     region_.reset();
     if (env_ != nullptr) {
-        if (durable) (void)env_sync_();
+        // A read-only or never-commit close wrote nothing (mdbx refuses a read-only env's sync), so its env close sync marks nothing.
+        if (durable && !opts_.read_only && !never_commit()) {
+            const auto t_sync = std::chrono::steady_clock::now();
+            const int src = env_sync_();
+            if (src != MDBX_SUCCESS && src != MDBX_RESULT_TRUE) {
+                durable = false;  // the close must not sync again: the WAL/steady state stays as it is
+                const auto us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                          std::chrono::steady_clock::now() - t_sync)
+                                                          .count());
+                const uint32_t fails = sync_fails_.fetch_add(1, std::memory_order_relaxed) + 1;
+                write_sync_marker_(src);
+                sync_failed_report(src, us, fails, 0, "close");
+            }
+        }
         mdbx_env_close_ex(env_, /*dont_sync=*/!durable);
         env_ = nullptr;
     }
