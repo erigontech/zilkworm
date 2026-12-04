@@ -4568,9 +4568,30 @@ TEST_CASE("Reuse: --spec-race-serial: a real worker races the pass; whoever wins
 // for the same pass. Hidden: numbers only, the assertions pin the setup.
 
 TEST_CASE("Rebase bench: rebased_diff's share of the ser_rebase lap", "[.][rebase-bench]") {
+    // addr_of is one byte: the 240 senders get their own two-byte space, the 240 recipients are
+    // distinct, so every capture holds and is applied (a per-capture lap each).
+    const auto sender_of = [](size_t i) {
+        address a{};
+        a.bytes[0] = 0x10;
+        a.bytes[17] = static_cast<uint8_t>(i >> 8);
+        a.bytes[18] = static_cast<uint8_t>(i & 0xff);
+        a.bytes[19] = 0xAB;
+        return a;
+    };
     std::vector<address> recipients;
-    for (size_t i = 0; i < 40; ++i) recipients.push_back(addr_of(static_cast<uint8_t>(10 + i)));
-    const Scenario sc = token_block(240, recipients);
+    for (size_t i = 0; i < 240; ++i) recipients.push_back(addr_of(static_cast<uint8_t>(i)));
+    Scenario sc;
+    sc.name = "rebase bench: 240 token transfers, 240 recipients";
+    sc.coinbase = addr_of(2);
+    sc.parent[sc.coinbase] = eoa(1'000'000);
+    Acct token = contract(token_code());
+    for (const address& r : recipients) token.storage[slot_of_balance(r)] = word(5);
+    for (size_t i = 0; i < recipients.size(); ++i) token.storage[slot_of_balance(sender_of(i))] = word(kStartBalance);
+    sc.parent[kToken] = std::move(token);
+    for (size_t i = 0; i < recipients.size(); ++i) {
+        sc.add({.from = sender_of(i), .to = kToken, .data = transfer_data(recipients[i], 10 + i),
+                .gas_limit = 200'000, .worker = i});
+    }
     const Verdict v = check(sc, Pass{.keep_captures = true});
     if (!v.problems.empty()) std::printf("rebase-bench: problems %s\n", v.problems.c_str());
     REQUIRE(v.problems.empty());
