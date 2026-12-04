@@ -970,6 +970,7 @@ class BlockPipeline {
     //! through it) and its build/persist thread; null with the flag off.
     std::shared_ptr<AbsenceFilter> absent_;
     std::thread absent_thread_;
+    std::atomic<bool> absent_stop_{false};  //!< the filter's thread's own stop (the dtor's stop_ means more)
     //! The filter's thread: the paced scan to ready, then a persist every
     //! AbsenceFilter::kPersistEveryBlocks heads (under the undo retention the
     //! replay needs), stopping for payloads like the hot warmer does.

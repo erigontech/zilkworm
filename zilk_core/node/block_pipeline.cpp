@@ -527,7 +527,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
 BlockPipeline::~BlockPipeline() {
     hotwarm_.reset();  // joins the warmer before the store it walks goes away
     if (absent_thread_.joinable()) {
-        stop_.store(true);
+        absent_stop_.store(true);
         absent_thread_.join();
     }
     // A ready filter's bits go to the file beside the store, so the next start
@@ -596,7 +596,7 @@ std::string BlockPipeline::hotwarm_json() const {
 
 void BlockPipeline::absent_loop_(const std::filesystem::path& file) noexcept {
     for (;;) {
-        if (stop_.load(std::memory_order_relaxed)) return;
+        if (absent_stop_.load(std::memory_order_relaxed)) return;
         if (absent_->state() == AbsenceFilter::State::kBuilding) {
             if (busy_.load(std::memory_order_relaxed)) {  // a payload in flight: yield to it
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -620,7 +620,7 @@ void BlockPipeline::absent_loop_(const std::filesystem::path& file) noexcept {
         // Ready: a fresh file every kPersistEveryBlocks heads, so a start can
         // replay the gap from the undo journal (retention is larger).
         std::this_thread::sleep_for(std::chrono::seconds(30));
-        if (stop_.load(std::memory_order_relaxed)) return;
+        if (absent_stop_.load(std::memory_order_relaxed)) return;
         auto t = db_.begin_read();
         if (!t) continue;
         const Meta m = db_.get_meta(*t);
