@@ -108,6 +108,19 @@ bool stat_field(const std::string& line, const char* key, uint64_t& out) {
     return false;
 }
 
+//! One pressure file's "some" and "full" lines' total= (the stalls' running sums, in
+//! microseconds); 0 for a line the file lacks.
+void pressure_totals(const std::string& path, uint64_t& some, uint64_t& full) {
+    std::ifstream f(path);
+    std::string line;
+    while (f && std::getline(f, line)) {
+        const auto t = line.find("total=");
+        if (t == std::string::npos) continue;
+        if (line.compare(0, 5, "some ") == 0) some = std::strtoull(line.c_str() + t + 6, nullptr, 10);
+        if (line.compare(0, 5, "full ") == 0) full = std::strtoull(line.c_str() + t + 6, nullptr, 10);
+    }
+}
+
 }  // namespace
 #endif
 
@@ -146,13 +159,11 @@ CgroupSample read_cgroup_counters_at(const std::string& base) noexcept {
             }
         }
         {
-            // "some avg10=0.00 avg60=0.00 avg300=0.00 total=123456": the stall's running
-            // sum is in microseconds. A missing io.pressure (no io controller) leaves 0.
-            std::ifstream f(base + "/io.pressure");
-            if (f && std::getline(f, line) && line.compare(0, 5, "some ") == 0) {
-                const auto t = line.find("total=");
-                if (t != std::string::npos) s.io_some_us = std::strtoull(line.c_str() + t + 6, nullptr, 10);
-            }
+            // "some avg10=... total=123456" / "full avg10=... total=N": the stalls' running
+            // sums are in microseconds. A missing io.pressure (no io controller) leaves 0.
+            pressure_totals(base + "/io.pressure", s.io_some_us, s.io_full_us);
+            // memory.pressure (v2): the cgroup's own reclaim stalls.
+            pressure_totals(base + "/memory.pressure", s.mem_some_us, s.mem_full_us);
         }
         {
             // A missing file leaves max_b/cur_b 0; "max" (no limit) is UINT64_MAX.

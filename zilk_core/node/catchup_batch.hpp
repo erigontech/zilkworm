@@ -102,6 +102,10 @@ class CatchupBatch final : public HostDb::Overlay {
         //! consecutive failed syncs (0 = healthy). sync_us is 64-bit: a hung fsync is minutes.
         uint32_t syncs{0}, sync_fails{0};
         uint64_t sync_us{0};
+        //! The flush thread's own major faults over the chunk's commit, and the chunk's dirty
+        //! bytes: the per-block commit_now's commit_majflt/commit_bytes, the flush thread's own.
+        uint32_t majflt{0};
+        uint64_t bytes{0};
     };
     struct Deps {
         HostDb* db{nullptr};

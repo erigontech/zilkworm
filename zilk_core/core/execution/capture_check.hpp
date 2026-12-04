@@ -14,12 +14,14 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 #include <evmc/evmc.hpp>
 #include <evmone/test/state/account.hpp>
 #include <evmone/test/state/state_view.hpp>
 #include <intx/intx.hpp>
+#include <zilk_core/core/common/util.hpp>  // to_hex
 #include <zilk_core/core/execution/tx_capture.hpp>
 #include <zilk_core/core/types/transaction.hpp>
 
@@ -202,6 +204,18 @@ class AccountCheck {
     std::optional<evmone::state::BalanceThreshold> sender_threshold_;  //!< per_field: the validation's own
     mutable std::optional<DiffIndex> modified_;                       // made when first needed: most captures never need it
 };
+
+//! The check's failed observation (capture_holds' why, "A:<addr-hex>:<field>") names the
+//! transaction's own sender and its nonce: the capture's nonce is behind because the same
+//! sender's previous transaction wrote it -- a chain gap (the re-exec class gap1).
+inline bool capture_nonce_gap(std::string_view why, const Transaction& txn) noexcept {
+    if (why.size() < 2 + 40 + 1 + 5 || why[0] != 'A' || why[1] != ':') return false;
+    const auto snd = txn.sender();  // recovered by validate_transaction before the check
+    if (!snd) return false;
+    if (why.compare(2, 40, silkworm::to_hex(ByteView{snd->bytes, sizeof snd->bytes})) != 0) return false;
+    const std::string_view field{why.data() + 43, why.size() - 43};
+    return field == "nonce" || field == "nonce0";
+}
 
 }  // namespace silkworm
 

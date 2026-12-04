@@ -783,6 +783,7 @@ bool CatchupBatch::commit_pending_() {
             cv_.wait(lk, [&] { return !inflight_hold_ || stop_.load(std::memory_order_relaxed); });
         }
         const auto t0 = std::chrono::steady_clock::now();
+        const uint64_t mf0 = major_faults(false);  // this thread's, over the chunk's commit (commit_majflt)
         auto w = d_.db->begin_write();
         if (!w) return fail_(chunk, w.error());
         const auto t_begin_write = std::chrono::steady_clock::now();
@@ -790,6 +791,12 @@ bool CatchupBatch::commit_pending_() {
             if (auto r = d_.db->commit_block(*w, ws); !r) return fail_(chunk, r.error());
         }
         const auto t_block = std::chrono::steady_clock::now();
+        // The chunk's dirty bytes, the two txn_info loads the per-block commit_now takes (commit_bytes).
+        uint64_t dirty_bytes = 0;
+        {
+            MDBX_txn_info info{};
+            if (mdbx_txn_info(w->raw(), &info, /*scan_rlt=*/false) == MDBX_SUCCESS) dirty_bytes = info.txn_space_dirty;
+        }
         if (auto r = w->commit(); !r) return fail_(chunk, r.error());
         // The chunk's blocks are in the database: the witness thread's stop
         // path may persist them from here on, and nothing else waits for
@@ -837,6 +844,8 @@ bool CatchupBatch::commit_pending_() {
         phases.syncs = w->syncs();
         phases.sync_us = w->sync_us();
         phases.sync_fails = w->sync_fails();
+        phases.majflt = faults_between(mf0, major_faults(false));
+        phases.bytes = dirty_bytes;
         if (batch_trace() && d_.log) {
             // bytes_ moves under mu_ (appends add, the drain subtracts); the
             // trace reads it under the lock like every other reader.

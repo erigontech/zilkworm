@@ -518,6 +518,11 @@ std::string serial_parts_json(const BlockPipeline::Outcome& out) {
     put("nocap_mdbx", s.nocap_mdbx);
     put("marks", s.marks);
     put("mark_ns", s.mark_ns);
+    // The re-exec classes (M2): the counts of the lap's why. "none" is ser_nocap's count
+    // (spec_exec_missing), printed with the pass's figures.
+    put("reexec_l", s.reexec_l);
+    put("reexec_gap1", s.reexec_gap1);
+    put("reexec_r", s.reexec_r);
     return j;
 }
 
@@ -593,6 +598,11 @@ std::string commit_parts_json(const BlockPipeline::Outcome& out) {
     put("after", u.commit_after);
     put("persist", u.commit_persist);
     put("flush", u.commit_flush);
+    // The commit thread's own faults over its commit, and the block's dirty bytes (M2),
+    // appended here so that the eight phases above keep their documented order.
+    put("majflt", u.commit_majflt);
+    j += ",\"commit_bytes\":";
+    j += std::to_string(u.commit_bytes);
     return j;
 }
 
@@ -663,7 +673,11 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
                     ",\"race_tx_majflt\":" + std::to_string(r.majflt) +
                     ",\"race_tx_db_n\":" + std::to_string(r.db_n) +
                     ",\"race_tx_db_us\":" + std::to_string(r.db_us) +
-                    ",\"race_tx_db_us_max\":" + std::to_string(r.db_us_max);
+                    ",\"race_tx_db_us_max\":" + std::to_string(r.db_us_max) +
+                    // M2: how late the awaited tx started, and its gas (0: nothing was awaited).
+                    ",\"race_tx_start_us\":" + std::to_string(r.start_us) +
+                    ",\"race_tx_gas\":" + std::to_string(r.gas) +
+                    ",\"race_tx_gas_used\":" + std::to_string(r.gas_used);
     return j;
 }
 
@@ -679,6 +693,18 @@ std::string coldmiss_json(const BlockPipeline::Outcome& out) {
     };
     return ",\"coldmiss\":{\"acc\":" + table(out.coldmiss.acc) + ",\"slot\":" + table(out.coldmiss.slot) +
            ",\"code\":" + table(out.coldmiss.code) + ",\"node\":" + table(out.coldmiss.node) + "}";
+}
+
+std::string flat_miss_absent_json(const BlockPipeline::Outcome& out) {
+    // --log-detail (M2): the flat-cache misses whose lookup found no row, by table and by
+    // who read -- engine / awaited / other, and their total. The reads an absence filter
+    // (plan item 5) would skip. Glossary: docs/host-exec/valid-line.md.
+    auto kind = [](const BlockPipeline::Outcome::FlatMissAbsent::Kind& k) {
+        return "{\"engine\":" + std::to_string(k.engine) + ",\"awaited\":" + std::to_string(k.awaited) +
+               ",\"other\":" + std::to_string(k.other) + ",\"total\":" + std::to_string(k.total) + "}";
+    };
+    return ",\"flat_miss_absent\":{\"acc\":" + kind(out.flat_miss_absent.acc) +
+           ",\"slot\":" + kind(out.flat_miss_absent.slot) + "}";
 }
 
 std::string poolsplit_json(const BlockPipeline::Outcome& out) {
@@ -721,7 +747,11 @@ std::string refault_json(const BlockPipeline::Outcome& out) {
            ",\"pgsteal\":" + std::to_string(r.pgsteal) +
            ",\"file\":" + std::to_string(r.file) +
            ",\"pgmajfault\":" + std::to_string(r.pgmajfault) +
-           ",\"io_some_us\":" + std::to_string(r.io_some_us) + "}";
+           ",\"io_some_us\":" + std::to_string(r.io_some_us) +
+           // The pressure files' remaining stall sums (M2), the same deltas.
+           ",\"io_full_us\":" + std::to_string(r.io_full_us) +
+           ",\"mem_some_us\":" + std::to_string(r.mem_some_us) +
+           ",\"mem_full_us\":" + std::to_string(r.mem_full_us) + "}";
 }
 
 std::string mem_json(const BlockPipeline::Outcome& out) {
@@ -2484,12 +2514,20 @@ std::string EngineApi::handle(std::string_view body) {
                                 // stay the line's last two members: "tclass" the thread classes' own
                                 // faults and off-CPU time, "race_tx_*" what each awaited capture's
                                 // own run cost, "coldmiss" the cold reads that reached mdbx by
-                                // table, "poolsplit" the block's transactions and their runs split
+                                // table, "flat_miss_absent" the misses that found no row,
+                                // "cp_cold_us" the cold-read wall on the engine's critical path
+                                // (the engine's db waits in exec + the awaited runs' db share),
+                                // "poolsplit" the block's transactions and their runs split
                                 // by the pool's pre-execution, "refault" the container's own cgroup
                                 // deltas over the block, "mem" its absolute levels (glossary: docs/host-exec/valid-line.md).
+                                (detail ? ",\"cp_cold_us\":" +
+                                              std::to_string(static_cast<uint64_t>(out.us.db_account) + out.us.db_slot +
+                                                             out.us.db_code + out.race_tx.db_us)
+                                        : std::string{}) +
                                 (detail ? tclass_json(out) : std::string{}) +
                                 (detail ? race_tx_json(out) : std::string{}) +
                                 (detail ? coldmiss_json(out) : std::string{}) +
+                                (detail ? flat_miss_absent_json(out) : std::string{}) +
                                 (detail ? poolsplit_json(out) : std::string{}) +
                                 (detail ? poolfill_json(out) : std::string{}) +
                                 (detail && out.refault.valid ? refault_json(out) : std::string{}) +

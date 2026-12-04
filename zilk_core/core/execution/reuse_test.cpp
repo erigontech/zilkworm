@@ -80,6 +80,7 @@
 #include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/common/empty_hashes.hpp>
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/execution/capture_check.hpp>
 #include <zilk_core/core/execution/processor.hpp>
 #include <zilk_core/core/execution/respec.hpp>
 #include <zilk_core/core/execution/soak_seed.hpp>
@@ -687,6 +688,7 @@ struct Pass {
     bool per_field{false};      // --reuse-per-field
     std::function<void(Captures&)> tamper;  // the self-tests break a capture here
     bool meter{true};           // ReuseTable::serial_meter
+    bool meas{true};            // ReuseTable::meas (--log-detail): the meter figures' own gate
     bool keep_captures{false};  // the verdict holds the captures (after `tamper`), to compute what a case expects
     Round2 respec{Round2::kNone};  // the re-speculation: the version map predicts, threads make second captures
     unsigned respec_threads{3};
@@ -920,6 +922,7 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
             }
         }
         table->per_field = passes[p].per_field;
+        table->meas = passes[p].meas;
         // The re-speculation: the plan before the serial pass, the second captures made by threads of their own, before it
         // (every one of them is there when the serial pass looks) or beside it (it takes what is). With the third round,
         // the same threads go on to it once the second has drained them: the candidates -- the transactions whose second
@@ -2596,6 +2599,102 @@ TEST_CASE("Respec: the token contract the chain cases use moves balances", "[exe
     }
     CHECK(plain.env->state().read_storage(kToken, slot_of_balance(recipient)) == word(5 + 10 + 11 + 12));
     CHECK(plain.env->state().read_storage(kToken, slot_of_balance(addr_of(100))) == word(kStartBalance - 10));
+}
+
+TEST_CASE("The re-exec classes: a slot conflict is R", "[execution][reuse][directed][meter]") {
+    // The classes of M2 (counters only): R a failed check that is not the sender's nonce,
+    // gap1 the failed observation IS the sender's nonce (the capture's nonce is behind
+    // because the same sender's previous transaction wrote it -- the chain gap), "none"
+    // `missing`, L the awaited mark (unit-tested below). The gap1 end-to-end is not
+    // reproducible in this rig: its speculate() validates every transaction against the
+    // parent's account nonce, so the second tx of a chain gets no capture at all (it lands
+    // in `missing`), while the node's pre_validate_transaction admits it and the serial
+    // pass finds the nonce behind -- the classifier test below pins that path.
+    const address hot = addr_of(200);
+    const Scenario sc = token_block(2, {hot});  // the second capture reads the recipient's pre-payment balance
+    const auto& st = check(sc, Pass{.per_field = true}).stats;
+    INFO(conflicts_of(st));
+    CHECK(st.conflict == 1);
+    CHECK(st.reexec_r == 1);
+    CHECK(st.reexec_gap1 == 0);
+    CHECK(st.reexec_l == 0);
+    CHECK(st.missing == 0);
+    // The classes are meter figures: nothing is counted with the flag's gate off.
+    const auto& st_off = check(sc, Pass{.per_field = true, .meas = false}).stats;
+    INFO(conflicts_of(st_off));
+    CHECK(st_off.conflict == 1);
+    CHECK(st_off.reexec_r == 0);
+    CHECK(st_off.reexec_gap1 == 0);
+    CHECK(st_off.reexec_l == 0);
+}
+
+TEST_CASE("The awaited mark and the race sums: note_race_tx", "[execution][reuse][meter]") {
+    // The awaited set (the re-exec class L's, and race_tx_start_us's): the serial side marks
+    // the transactions whose capture a race wait produced, and the last one's run start and
+    // gas travel with the sums. The run's absent reads ride the same Meas.
+    ReuseTable table{4, Mode::kApply};
+    table.meas = true;
+    auto& cap = table.slot(2);
+    cap.meas.wall_ns = 2'000'000;
+    cap.meas.cpu_ns = 1'000'000;
+    cap.meas.t0_ns = 1'234'567;
+    cap.meas.majflt = 3;
+    cap.meas.db_n = 5;
+    cap.meas.db_us = 400;
+    cap.meas.absent_acc = 2;
+    cap.meas.absent_slot = 1;
+    cap.gas_used = 21'000;
+    table.note_race_tx(2, cap, 63'000);
+    CHECK(table.awaited(2));
+    CHECK_FALSE(table.awaited(1));
+    CHECK(table.race_tx.n == 1);
+    CHECK(table.race_tx.wall_us == 2'000);
+    CHECK(table.race_tx.cpu_us == 1'000);
+    CHECK(table.race_tx.majflt == 3);
+    CHECK(table.race_tx.db_n == 5);
+    CHECK(table.race_tx.db_us == 400);
+    CHECK(table.race_tx.absent_acc == 2);
+    CHECK(table.race_tx.absent_slot == 1);
+    CHECK(table.race_tx.last_t0_ns == 1'234'567);
+    CHECK(table.race_tx.last_gas == 63'000);
+    CHECK(table.race_tx.last_gas_used == 21'000);
+    // A second wait, on a later transaction: the awaited marks accumulate, the last start and gas move.
+    auto& cap1 = table.slot(1);
+    cap1.meas.t0_ns = 9'999'999;
+    cap1.meas.absent_acc = 1;
+    cap1.gas_used = 40'000;
+    table.note_race_tx(1, cap1, 80'000);
+    CHECK(table.awaited(1));
+    CHECK(table.race_tx.n == 2);
+    CHECK(table.race_tx.absent_acc == 3);
+    CHECK(table.race_tx.last_t0_ns == 9'999'999);
+    CHECK(table.race_tx.last_gas == 80'000);
+    CHECK(table.race_tx.last_gas_used == 40'000);
+    // Nothing is marked with the meter off -- the flag's own gate.
+    ReuseTable off{4, Mode::kApply};
+    off.note_race_tx(2, off.slot(2), 21'000);
+    CHECK_FALSE(off.awaited(2));
+    CHECK(off.race_tx.n == 0);
+    CHECK(off.race_tx.last_gas == 0);
+}
+
+TEST_CASE("The nonce-gap classifier reads the check's why", "[execution][reuse][directed]") {
+    // capture_nonce_gap: the why the check builds ("A:<addr-hex>:<field>") names the
+    // transaction's sender and its nonce, "nonce" or "nonce0"; anything else is not a gap.
+    Transaction txn;
+    txn.set_sender(addr_of(7));
+    const std::string sender_hex = silkworm::to_hex(ByteView{txn.sender()->bytes, 20});
+    CHECK(capture_nonce_gap("A:" + sender_hex + ":nonce", txn));
+    CHECK(capture_nonce_gap("A:" + sender_hex + ":nonce0", txn));
+    CHECK_FALSE(capture_nonce_gap("A:" + sender_hex + ":balance", txn));
+    CHECK_FALSE(capture_nonce_gap("A:" + sender_hex + ":exists", txn));
+    CHECK_FALSE(capture_nonce_gap("S:" + sender_hex + ":slot", txn));
+    Transaction other;
+    other.set_sender(addr_of(8));
+    CHECK_FALSE(capture_nonce_gap("A:" + silkworm::to_hex(ByteView{other.sender()->bytes, 20}) + ":nonce", txn));
+    CHECK_FALSE(capture_nonce_gap("", txn));
+    CHECK_FALSE(capture_nonce_gap("A:", txn));
+    CHECK_FALSE(capture_nonce_gap("A:" + sender_hex.substr(0, 39) + ":nonce", txn));  // a short address
 }
 
 TEST_CASE("Respec: a chain of transfers to one hot balance, and the links the second round resolves", "[execution][respec][directed]") {
