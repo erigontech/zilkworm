@@ -9,8 +9,8 @@
 
 namespace zisk {
 
-// ZisK v1.3.2 memory map (core/src/mem.rs).
-inline constexpr uintptr_t kInputAddr = 0x4000'0000;
+// ZisK memory map (core/src/mem.rs).
+inline constexpr uintptr_t kInputAddr = 0x1000'0000;
 inline constexpr uintptr_t kUartAddr = 0xA040'0200;
 inline constexpr uintptr_t kOutputAddr = 0xA041'0000;
 inline constexpr size_t kPublicSlots = 64;

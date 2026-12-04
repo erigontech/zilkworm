@@ -1,4 +1,4 @@
-# Vendored from 0xPolygonHermez/zisk v1.3.2-alpha (1e22630),
+# Vendored from 0xPolygonHermez/zisk v1.4.0-alpha (64a1f16),
 # ziskos/entrypoint/src/dma/memset.s. Changed: .attribute 5 (guest -march), EOF newline, comments.
 # Copyright (c) 2025 SilentSig Switzerland GmbH
 # SPDX-License-Identifier: MIT OR Apache-2.0

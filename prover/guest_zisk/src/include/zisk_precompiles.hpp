@@ -43,28 +43,14 @@ struct Add256Params
     uint64_t* c;
 };
 
-struct InOutParams
-{
-    uint64_t* p1;
-    const uint64_t* p2;
-};
-
-struct Blake2bRoundParams
-{
-    uint64_t index;
-    uint64_t* state;
-    const uint64_t* input;
-};
-
 static_assert(sizeof(Arith256Params) == 40 && alignof(Arith256Params) == 8);
 static_assert(sizeof(ArithModParams) == 40 && alignof(ArithModParams) == 8);
 static_assert(sizeof(Add256Params) == 32 && offsetof(Add256Params, cin) == 16);
-static_assert(sizeof(InOutParams) == 16 && alignof(InOutParams) == 8);
-static_assert(sizeof(Blake2bRoundParams) == 24 && offsetof(Blake2bRoundParams, state) == 8);
 static_assert(alignof(uint256) == 8 && alignof(uint384) == 8);
 
 #if !defined(__riscv)
 void zisk_csr_model(uint16_t csr, const void* p) noexcept;  // Host differential tests link a model.
+void zisk_csr_ab_model(uint16_t csr, void* p1, const void* p2, uint64_t imm) noexcept;
 // Params flattened in port order.
 void zisk_fcall_model(unsigned id, const uint64_t* params, size_t n_params, uint64_t* results,
     size_t n_results) noexcept;
@@ -77,6 +63,17 @@ template <uint16_t Csr>
     asm volatile("csrs %0, %1" : : "i"(Csr), "r"(p) : "memory");
 #else
     zisk_csr_model(Csr, p);
+#endif
+}
+
+// Two-operand ports: result overwrites p1.
+template <uint16_t Csr>
+[[gnu::always_inline]] inline void csrs_ab(void* p1, const void* p2) noexcept
+{
+#if defined(__riscv)
+    asm volatile("csrs %0, %1\n\tadd x0, %2, x0" : : "i"(Csr), "r"(p1), "r"(p2) : "memory");
+#else
+    zisk_csr_ab_model(Csr, p1, p2, 0);
 #endif
 }
 
@@ -103,14 +100,7 @@ template <uint16_t Csr>
 
 [[gnu::always_inline]] inline void secp256k1_add(uint64_t p1[8], const uint64_t p2[8]) noexcept
 {
-    InOutParams p{p1, p2};
-    csrs<0x803>(&p);
-}
-
-/// Hot callers rewrite only p2.
-[[gnu::always_inline]] inline void secp256k1_add(InOutParams& p) noexcept
-{
-    csrs<0x803>(&p);
+    csrs_ab<0x803>(p1, p2);
 }
 
 [[gnu::always_inline]] inline void secp256k1_dbl(uint64_t p[8]) noexcept
@@ -120,14 +110,12 @@ template <uint16_t Csr>
 
 [[gnu::always_inline]] inline void sha256f(uint64_t state[4], const uint64_t input[8]) noexcept
 {
-    InOutParams p{state, input};
-    csrs<0x805>(&p);
+    csrs_ab<0x805>(state, input);
 }
 
 [[gnu::always_inline]] inline void bn254_curve_add(uint64_t p1[8], const uint64_t p2[8]) noexcept
 {
-    InOutParams p{p1, p2};
-    csrs<0x806>(&p);
+    csrs_ab<0x806>(p1, p2);
 }
 
 [[gnu::always_inline]] inline void bn254_curve_dbl(uint64_t p[8]) noexcept
@@ -137,20 +125,17 @@ template <uint16_t Csr>
 
 [[gnu::always_inline]] inline void bn254_complex_add(uint64_t f1[8], const uint64_t f2[8]) noexcept
 {
-    InOutParams p{f1, f2};
-    csrs<0x808>(&p);
+    csrs_ab<0x808>(f1, f2);
 }
 
 [[gnu::always_inline]] inline void bn254_complex_sub(uint64_t f1[8], const uint64_t f2[8]) noexcept
 {
-    InOutParams p{f1, f2};
-    csrs<0x809>(&p);
+    csrs_ab<0x809>(f1, f2);
 }
 
 [[gnu::always_inline]] inline void bn254_complex_mul(uint64_t f1[8], const uint64_t f2[8]) noexcept
 {
-    InOutParams p{f1, f2};
-    csrs<0x80A>(&p);
+    csrs_ab<0x80A>(f1, f2);
 }
 
 [[gnu::always_inline]] inline void arith384_mod(const uint64_t a[6], const uint64_t b[6],
@@ -162,8 +147,7 @@ template <uint16_t Csr>
 
 [[gnu::always_inline]] inline void bls12_381_curve_add(uint64_t p1[12], const uint64_t p2[12]) noexcept
 {
-    InOutParams p{p1, p2};
-    csrs<0x80C>(&p);
+    csrs_ab<0x80C>(p1, p2);
 }
 
 [[gnu::always_inline]] inline void bls12_381_curve_dbl(uint64_t p[12]) noexcept
@@ -173,20 +157,17 @@ template <uint16_t Csr>
 
 [[gnu::always_inline]] inline void bls12_381_complex_add(uint64_t f1[12], const uint64_t f2[12]) noexcept
 {
-    InOutParams p{f1, f2};
-    csrs<0x80E>(&p);
+    csrs_ab<0x80E>(f1, f2);
 }
 
 [[gnu::always_inline]] inline void bls12_381_complex_sub(uint64_t f1[12], const uint64_t f2[12]) noexcept
 {
-    InOutParams p{f1, f2};
-    csrs<0x80F>(&p);
+    csrs_ab<0x80F>(f1, f2);
 }
 
 [[gnu::always_inline]] inline void bls12_381_complex_mul(uint64_t f1[12], const uint64_t f2[12]) noexcept
 {
-    InOutParams p{f1, f2};
-    csrs<0x810>(&p);
+    csrs_ab<0x810>(f1, f2);
 }
 
 // Early-clobber: transpiler needs rd != rs1.
@@ -201,8 +182,7 @@ template <uint16_t Csr>
 
 [[gnu::always_inline]] inline void secp256r1_add(uint64_t p1[8], const uint64_t p2[8]) noexcept
 {
-    InOutParams p{p1, p2};
-    csrs<0x817>(&p);
+    csrs_ab<0x817>(p1, p2);
 }
 
 [[gnu::always_inline]] inline void secp256r1_dbl(uint64_t p[8]) noexcept
@@ -210,23 +190,71 @@ template <uint16_t Csr>
     csrs<0x818>(p);
 }
 
-[[gnu::always_inline]] inline void blake2b_round(
-    uint64_t index, uint64_t state[16], const uint64_t input[16]) noexcept
-{
-    Blake2bRoundParams p{index, state, input};
-    csrs<0x819>(&p);
-}
+// Immediate: round index plus chain flags.
+#if defined(__riscv)
+#define ZISK_B2(imm) "csrs 0x819, %0\n\taddi x0, %1, " #imm "\n\t"
+#define ZISK_B2_RUN(body) asm volatile(body : : "r"(state), "r"(input) : "memory")
+#else
+#define ZISK_B2(imm) zisk_csr_ab_model(0x819, state, input, imm);
+#define ZISK_B2_RUN(body) \
+    do                    \
+    {                     \
+        body              \
+    } while (0)
+#endif
+#define ZISK_B2_FIRST ZISK_B2(32)
+#define ZISK_B2_MID(i) ZISK_B2(i + 112)
+#define ZISK_B2_LAST(i) ZISK_B2(i + 80)
 
-// Round index cycles sigma's 10 rows.
+// Chained rounds, as upstream.
 inline void blake2b_rounds(uint32_t rounds, uint64_t state[16], const uint64_t input[16]) noexcept
 {
-    Blake2bRoundParams p{0, state, input};
-    for (uint32_t i = 0; i < rounds; ++i)
+    for (; rounds >= 10; rounds -= 10)
+        ZISK_B2_RUN(ZISK_B2_FIRST ZISK_B2_MID(1) ZISK_B2_MID(2) ZISK_B2_MID(3) ZISK_B2_MID(4)
+                ZISK_B2_MID(5) ZISK_B2_MID(6) ZISK_B2_MID(7) ZISK_B2_MID(8) ZISK_B2_LAST(9));
+    switch (rounds)
     {
-        csrs<0x819>(&p);
-        p.index = p.index == 9 ? 0 : p.index + 1;
+    case 1:
+        ZISK_B2_RUN(ZISK_B2(0));
+        break;
+    case 2:
+        ZISK_B2_RUN(ZISK_B2_FIRST ZISK_B2_LAST(1));
+        break;
+    case 3:
+        ZISK_B2_RUN(ZISK_B2_FIRST ZISK_B2_MID(1) ZISK_B2_LAST(2));
+        break;
+    case 4:
+        ZISK_B2_RUN(ZISK_B2_FIRST ZISK_B2_MID(1) ZISK_B2_MID(2) ZISK_B2_LAST(3));
+        break;
+    case 5:
+        ZISK_B2_RUN(ZISK_B2_FIRST ZISK_B2_MID(1) ZISK_B2_MID(2) ZISK_B2_MID(3) ZISK_B2_LAST(4));
+        break;
+    case 6:
+        ZISK_B2_RUN(ZISK_B2_FIRST ZISK_B2_MID(1) ZISK_B2_MID(2) ZISK_B2_MID(3) ZISK_B2_MID(4)
+                ZISK_B2_LAST(5));
+        break;
+    case 7:
+        ZISK_B2_RUN(ZISK_B2_FIRST ZISK_B2_MID(1) ZISK_B2_MID(2) ZISK_B2_MID(3) ZISK_B2_MID(4)
+                ZISK_B2_MID(5) ZISK_B2_LAST(6));
+        break;
+    case 8:
+        ZISK_B2_RUN(ZISK_B2_FIRST ZISK_B2_MID(1) ZISK_B2_MID(2) ZISK_B2_MID(3) ZISK_B2_MID(4)
+                ZISK_B2_MID(5) ZISK_B2_MID(6) ZISK_B2_LAST(7));
+        break;
+    case 9:
+        ZISK_B2_RUN(ZISK_B2_FIRST ZISK_B2_MID(1) ZISK_B2_MID(2) ZISK_B2_MID(3) ZISK_B2_MID(4)
+                ZISK_B2_MID(5) ZISK_B2_MID(6) ZISK_B2_MID(7) ZISK_B2_LAST(8));
+        break;
+    default:
+        break;
     }
 }
+
+#undef ZISK_B2_RUN
+#undef ZISK_B2_LAST
+#undef ZISK_B2_MID
+#undef ZISK_B2_FIRST
+#undef ZISK_B2
 
 // Size rides the trailing add to x0.
 [[gnu::always_inline]] inline void jump_dest(
@@ -413,7 +441,7 @@ template <unsigned Id>
     return r;
 }
 
-// v1.3.2 ABI: params x, parity; 5 results.
+// Params x, parity; 5 results.
 [[gnu::always_inline]] inline uint64_t fcall_secp256k1_fp_sqrt(
     const uint256& x, uint64_t parity, uint256& y) noexcept
 {

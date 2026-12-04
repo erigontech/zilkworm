@@ -4,7 +4,7 @@
 // Differential tests for the ZISK precompile paths that live in zisk_precompiles.hpp
 // (bn254 add/mul loops, the raw-domain point check, the fcall hint verifiers), the 4-bit window in
 // modexp.cpp and the ZISK ecrecover and P256VERIFY of secp256k1.cpp and secp256r1.cpp.
-// The paths compile here against software models of ZisK v1.3.2's CSR precompiles and fcalls;
+// The paths compile here against software models of ZisK's CSR precompiles and fcalls;
 // evmone's host implementation is the oracle. The candidate wiring mirrors the ZISK branches of
 // ecadd_execute/ecmul_execute in test/state/precompiles.cpp.
 
@@ -23,6 +23,7 @@
 #include <vector>
 
 #include <evmc/evmc.hpp>
+#include <evmone_precompiles/blake2b.hpp>
 #include <evmone_precompiles/bn254.hpp>
 #include <evmone_precompiles/ecc.hpp>
 #include <evmone_precompiles/hash_types.h>
@@ -363,6 +364,81 @@ void apply_tamper(unsigned id, const uint64_t* params, uint64_t* r, size_t n) no
     }
     }
 }
+constexpr uint64_t kBlake2bIv[8]{0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b,
+    0xa54ff53a5f1d36f1, 0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b,
+    0x5be0cd19137e2179};
+
+// RFC 7693 round r of the compression.
+void blake2b_round_model(uint64_t v[16], const uint64_t m[16], unsigned r) noexcept
+{
+    static constexpr uint8_t kSigma[10][16]{{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+        {14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3},
+        {11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4},
+        {7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8},
+        {9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13},
+        {2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9},
+        {12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11},
+        {13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10},
+        {6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5},
+        {10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0}};
+    const auto g = [v](size_t a, size_t b, size_t c, size_t d, uint64_t x, uint64_t y) {
+        v[a] = v[a] + v[b] + x;
+        v[d] = std::rotr(v[d] ^ v[a], 32);
+        v[c] = v[c] + v[d];
+        v[b] = std::rotr(v[b] ^ v[c], 24);
+        v[a] = v[a] + v[b] + y;
+        v[d] = std::rotr(v[d] ^ v[a], 16);
+        v[c] = v[c] + v[d];
+        v[b] = std::rotr(v[b] ^ v[c], 63);
+    };
+    const auto& s = kSigma[r];
+    g(0, 4, 8, 12, m[s[0]], m[s[1]]);
+    g(1, 5, 9, 13, m[s[2]], m[s[3]]);
+    g(2, 6, 10, 14, m[s[4]], m[s[5]]);
+    g(3, 7, 11, 15, m[s[6]], m[s[7]]);
+    g(0, 5, 10, 15, m[s[8]], m[s[9]]);
+    g(1, 6, 11, 12, m[s[10]], m[s[11]]);
+    g(2, 7, 8, 13, m[s[12]], m[s[13]]);
+    g(3, 4, 9, 14, m[s[14]], m[s[15]]);
+}
+
+// Open blake2b chain (definitions/src/syscall.rs flags).
+struct Blake2bChain
+{
+    const void* state = nullptr;
+    const void* input = nullptr;
+    uint64_t next = 0;
+    bool open = false;
+};
+
+Blake2bChain g_b2;
+
+void blake2b_chain_model(void* p1, const void* p2, uint64_t imm) noexcept
+{
+    constexpr uint64_t kPlain = 0, kFirst = 32, kMid = 112, kLast = 80;
+    const uint64_t idx = imm & 15;
+    const uint64_t flags = imm & ~uint64_t{15};
+    if (idx >= 10)
+        model_panic(0x819, "round index >= 10");
+    if (flags == kPlain || flags == kFirst)
+    {
+        if (g_b2.open)
+            model_panic(0x819, "chain not closed");
+        if (flags == kFirst)
+            g_b2 = {p1, p2, idx + 1, true};
+    }
+    else if (flags == kMid || flags == kLast)
+    {
+        if (!g_b2.open || g_b2.state != p1 || g_b2.input != p2 || g_b2.next != idx)
+            model_panic(0x819, "broken chain");
+        g_b2.next = idx + 1;
+        g_b2.open = flags == kMid;
+    }
+    else
+        model_panic(0x819, "bad chain flags");
+    blake2b_round_model(static_cast<uint64_t*>(p1), static_cast<const uint64_t*>(p2),
+        static_cast<unsigned>(idx));
+}
 }  // namespace
 
 namespace zisk
@@ -406,20 +482,6 @@ void zisk_csr_model(uint16_t csr, const void* p) noexcept
         store_words(q->d, intx::udivrem(t, m).rem);
         return;
     }
-    case 0x803:
-    case 0x806:
-    case 0x817:
-    {
-        // Executor reads both operands before writing.
-        const auto* io = static_cast<const InOutParams*>(p);
-        const auto c = curve_of(csr);
-        const auto a = load_point(io->p1, c.p, csr);
-        const auto b = load_point(io->p2, c.p, csr);
-        if (a.x == b.x)
-            model_panic(csr, "add with x1 == x2");
-        store_point(io->p1, raw_add(a, b, c.p));
-        return;
-    }
     case 0x804:
     case 0x807:
     case 0x818:
@@ -432,14 +494,47 @@ void zisk_csr_model(uint16_t csr, const void* p) noexcept
         store_point(w, raw_dbl(a, c.p, c.a));
         return;
     }
+    default:
+        model_panic(csr, "CSR not modeled");
+    }
+}
+
+// Executor reads both operands before writing p1.
+void zisk_csr_ab_model(uint16_t csr, void* p1, const void* p2, uint64_t imm) noexcept
+{
+    if (csr < 0x800 || csr >= 0x820)
+        model_panic(csr, "not a precompile CSR");
+    ++g_csr_calls[csr - 0x800];
+    if (csr == 0x819)
+    {
+        blake2b_chain_model(p1, p2, imm);
+        return;
+    }
+    if (imm != 0)
+        model_panic(csr, "static argument not modeled");
+    auto* w1 = static_cast<uint64_t*>(p1);
+    const auto* w2 = static_cast<const uint64_t*>(p2);
+    switch (csr)
+    {
+    case 0x803:
+    case 0x806:
+    case 0x817:
+    {
+        const auto c = curve_of(csr);
+        const auto a = load_point(w1, c.p, csr);
+        const auto b = load_point(w2, c.p, csr);
+        if (a.x == b.x)
+            model_panic(csr, "add with x1 == x2");
+        store_point(w1, raw_add(a, b, c.p));
+        return;
+    }
     case 0x808:
     case 0x809:
     case 0x80A:
     {
         // Fp2 (re, im) in the point layout.
-        const auto* io = static_cast<const InOutParams*>(p);
-        const auto a = load_point(io->p1, kBn254P, csr);
-        const auto b = load_point(io->p2, kBn254P, csr);
+        const auto a = load_point(w1, kBn254P, csr);
+        const auto b = load_point(w2, kBn254P, csr);
         RawPoint r;
         if (csr == 0x808)
             r = {mod_add(a.x, b.x, kBn254P), mod_add(a.y, b.y, kBn254P)};
@@ -448,7 +543,7 @@ void zisk_csr_model(uint16_t csr, const void* p) noexcept
         else
             r = {mod_sub(mod_mul(a.x, b.x, kBn254P), mod_mul(a.y, b.y, kBn254P), kBn254P),
                 mod_add(mod_mul(a.y, b.x, kBn254P), mod_mul(a.x, b.y, kBn254P), kBn254P)};
-        store_point(io->p1, r);
+        store_point(w1, r);
         return;
     }
     default:
@@ -1483,4 +1578,45 @@ TEST_CASE("zisk model: bn254 Fp2 CSRs match intx arithmetic")
     run(kBn254P - 1, 0, 0, 1);
     run(0, kBn254P - 1, kBn254P - 1, kBn254P - 1);
     run(1, 0, kBn254P - 1, kBn254P - 1);
+}
+
+// Every tail of the 10-round runs, the bare run and long counts.
+TEST_CASE("zisk model: chained blake2b rounds match evmone")
+{
+    std::vector<uint32_t> counts;
+    for (uint32_t r = 0; r <= 25; ++r)
+        counts.push_back(r);
+    for (const uint32_t r : {29u, 30u, 31u, 99u, 100u, 101u, 1009u, 100003u})
+        counts.push_back(r);
+    std::mt19937_64 rng{0xb1a2bu};
+    for (const auto rounds : counts)
+    {
+        uint64_t h[8];
+        uint64_t m[16];
+        const uint64_t t[2]{rng(), rng()};
+        const bool last = (rounds & 1) != 0;
+        for (auto& w : h)
+            w = rng();
+        for (auto& w : m)
+            w = rng();
+        uint64_t ref[8];
+        std::copy_n(h, 8, ref);
+        evmone::crypto::blake2b_compress(rounds, ref, m, t, last);
+
+        uint64_t v[16];
+        std::copy_n(h, 8, v);
+        std::copy_n(kBlake2bIv, 8, v + 8);
+        v[12] ^= t[0];
+        v[13] ^= t[1];
+        v[14] ^= 0 - uint64_t{last};
+        const auto calls = g_csr_calls[0x19];
+        zisk::blake2b_rounds(rounds, v, m);
+        for (size_t i = 0; i < 8; ++i)
+            h[i] ^= v[i] ^ v[i + 8];
+
+        INFO("rounds " << rounds);
+        REQUIRE(std::equal(h, h + 8, ref));
+        REQUIRE(g_csr_calls[0x19] - calls == rounds);
+        REQUIRE(!g_b2.open);
+    }
 }

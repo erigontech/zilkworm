@@ -13,7 +13,7 @@ set(CMAKE_RANLIB       riscv-none-elf-ranlib)
 
 set(BUILD_SHARED_LIBS OFF)
 
-# ZisK v1.3: Zba/Zbb/Zbs/Zbkb native; no A/C.
+# ZisK: Zba/Zbb/Zbs/Zbkb native; no A/C.
 set(ZISK_MARCH "rv64im_zicsr_zba_zbb_zbs_zbkb" CACHE STRING "Guest -march")
 # ROM/RAM lie beyond medlow's range.
 set(arch_flags   "-march=${ZISK_MARCH} -mabi=lp64 -mcmodel=medany")

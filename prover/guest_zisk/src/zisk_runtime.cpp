@@ -27,7 +27,7 @@ static char *align_up(char *p, uintptr_t align) noexcept {
     return reinterpret_cast<char *>((reinterpret_cast<uintptr_t>(p) + align - 1) & ~(align - 1));
 }
 
-/* Bounded: float-lib RAM sits right above. */
+/* Bounded: library RAM above. */
 extern "C" void *_sbrk(ptrdiff_t incr) noexcept {
     char *prev = heap_ptr;
     if (incr > heap_end - heap_ptr) [[unlikely]] {

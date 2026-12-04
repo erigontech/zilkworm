@@ -17,14 +17,14 @@ import sys
 EBREAK = 0x00100073
 HALT = 0xFFFFFFFF  # CHalt: halt with error
 
-ROM = (0x8000_0000, 0x87F0_0000)  # excludes the float-lib ROM
+ROM = (0x9000_0000, 0x97E0_0000)  # excludes the ZisK and float library ROM
 RAM = (0xA000_0000, 0xC000_0000)
 
 EXPECTED_SYMBOLS = {
     "_init_stack_top": 0xA040_0000,
     "_general_registers_data_start": 0xA040_0000,
     "_output_data_start": 0xA041_0000,
-    "_heap_top": 0xBFFF_0000,
+    "_heap_top": 0xBFFC_0000,
 }
 
 FORBIDDEN_OPCODES = {
