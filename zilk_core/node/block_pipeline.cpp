@@ -500,10 +500,47 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                                              &pool_round_, slot_track_.get(),
                                              cfg_.mem_pressure_adapt ? pressure_.flag() : nullptr);
     }
+    if (cfg_.absent_filter != AbsenceFilter::Mode::kOff) {
+        absent_ = std::make_shared<AbsenceFilter>(cfg_.absent_filter);
+        db_.set_absent_filter(absent_);  // reads probe, commit_block/unwind_to insert
+        const auto file = db_.absent_filter_path();
+        if (!absent_->load_and_replay(db_, file)) {
+            // No usable file: build. Inserts are armed from the build's start
+            // (begin_build), so a commit during the scan is in the filter; the
+            // filter answers "absent" only from the scan's end.
+            if (!absent_->begin_build(db_)) {
+                sys_println("{\"absent_filter\":\"build_failed\"}");
+                absent_.reset();
+                db_.set_absent_filter(nullptr);
+            } else {
+                absent_thread_ = std::thread([this, file] { absent_loop_(file); });
+            }
+        } else {
+            sys_println(std::string{"{\"absent_filter\":\"loaded\",\"height\":"} +
+                        std::to_string(absent_->saved_height()) + ",\"gib\":" +
+                        std::to_string(absent_->gib()) + "}");
+            absent_thread_ = std::thread([this, file] { absent_loop_(file); });
+        }
+    }
 }
 
 BlockPipeline::~BlockPipeline() {
     hotwarm_.reset();  // joins the warmer before the store it walks goes away
+    if (absent_thread_.joinable()) {
+        stop_.store(true);
+        absent_thread_.join();
+    }
+    // A ready filter's bits go to the file beside the store, so the next start
+    // loads them instead of rescanning; the thread's periodic save covers a kill.
+    if (absent_ && absent_->state() == AbsenceFilter::State::kReady) {
+        auto t = db_.begin_read();
+        if (t) {
+            const Meta m = db_.get_meta(*t);
+            absent_->save(db_.absent_filter_path(), m.head, m.head_hash);
+        }
+    }
+    if (absent_) db_.set_absent_filter(nullptr);
+    absent_.reset();
     if (slot_track_) {
         SlotTrack* mine = slot_track_.get();
         g_slot_track.compare_exchange_strong(mine, nullptr);
@@ -555,6 +592,57 @@ void BlockPipeline::set_txpool(TxPool* pool) {
 
 std::string BlockPipeline::hotwarm_json() const {
     return hotwarm_ ? hotwarm_->json() : std::string{};
+}
+
+void BlockPipeline::absent_loop_(const std::filesystem::path& file) noexcept {
+    for (;;) {
+        if (stop_.load(std::memory_order_relaxed)) return;
+        if (absent_->state() == AbsenceFilter::State::kBuilding) {
+            if (busy_.load(std::memory_order_relaxed)) {  // a payload in flight: yield to it
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
+            if (absent_->build_step(db_) == 0 && absent_->scan_done()) {
+                absent_->finish_build();
+                auto t = db_.begin_read();
+                if (t) {
+                    const Meta m = db_.get_meta(*t);
+                    absent_->save(file, m.head, m.head_hash);
+                    sys_println(std::string{"{\"absent_filter\":\"ready\",\"height\":"} +
+                                std::to_string(m.head) + ",\"gib\":" + std::to_string(absent_->gib()) +
+                                ",\"keys\":" + std::to_string(absent_->keys()) + "}");
+                }
+                continue;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(500));
+            continue;
+        }
+        // Ready: a fresh file every kPersistEveryBlocks heads, so a start can
+        // replay the gap from the undo journal (retention is larger).
+        std::this_thread::sleep_for(std::chrono::seconds(30));
+        if (stop_.load(std::memory_order_relaxed)) return;
+        auto t = db_.begin_read();
+        if (!t) continue;
+        const Meta m = db_.get_meta(*t);
+        if (m.head >= absent_->saved_height() + AbsenceFilter::kPersistEveryBlocks)
+            absent_->save(file, m.head, m.head_hash);
+    }
+}
+
+std::string BlockPipeline::absent_json() const {
+    if (!absent_) return {};
+    const AbsenceFilter::Counters c = absent_->counters();
+    const AbsenceFilter::State st = absent_->state();
+    std::string s = std::string{",\"absent\":{\"probes\":"} + std::to_string(c.probes) +
+                    ",\"hit\":" + std::to_string(c.absent) + ",\"bad\":" + std::to_string(c.bad) +
+                    ",\"gib\":" + std::to_string(absent_->gib()) + ",\"state\":\"";
+    switch (st) {
+        case AbsenceFilter::State::kOff: s += "off"; break;
+        case AbsenceFilter::State::kBuilding: s += "scan" + std::to_string(absent_->scan_pct()); break;
+        case AbsenceFilter::State::kReady: s += "ready"; break;
+    }
+    s += "\"}";
+    return s;
 }
 
 std::string BlockPipeline::pressure_json() const {

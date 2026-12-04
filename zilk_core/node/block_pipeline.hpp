@@ -27,6 +27,7 @@
 #include <zilk_core/dev/parallel_folds.hpp>
 #include <zilk_core/node/block_outcome.hpp>
 #include <zilk_core/node/ancestor_cache.hpp>
+#include <zilk_core/node/absence_filter.hpp>
 #include <zilk_core/node/bal_recorder.hpp>
 #include <zilk_core/node/cache_persist.hpp>
 #include <zilk_core/node/catchup_batch.hpp>
@@ -389,6 +390,11 @@ class BlockPipeline {
         uint64_t hot_warm_prune_s{0};          //!< --hot-warm-prune-s, prune pages with no touched slot bucket this long after the first warm, 0 off
         bool hot_warm_prune_pageout{false};    //!< --hot-warm-prune-mode: pageout (true) or cold (false)
         std::string hot_warm_persist;          //!< --hot-warm-persist <path>, the walked state across a restart; empty = off
+        //! --absent-filter off|on|verify: the absence filter over the store's flat
+        //! keys (absence_filter.hpp). on: a flat-cache miss it answers "absent"
+        //! skips mdbx; verify: that answer is cross-checked in mdbx (0 false
+        //! negatives is the gate). Off: no filter, no build, no line member.
+        AbsenceFilter::Mode absent_filter{AbsenceFilter::Mode::kOff};
         //! Called on the committing thread once a block has landed, with its
         //! number. The pool's stale sweep hangs off it.
         std::function<void(uint64_t)> after_commit;
@@ -504,6 +510,12 @@ class BlockPipeline {
     //! The VALID line's "hotwarm" object with its leading comma (hot_contracts.hpp);
     //! empty with --hot-warm off, which builds no scorer and no thread.
     std::string hotwarm_json() const;
+    //! The VALID line's "absent" object with its leading comma (absence_filter.hpp):
+    //! the block's filter probes, "absent" answers, verify false negatives, the
+    //! build state and the filter's size. Empty with --absent-filter off.
+    std::string absent_json() const;
+    //! Test only: the absence filter (null with Config::absent_filter off).
+    AbsenceFilter* absent_for_test() noexcept { return absent_.get(); }
     //! The engine API calls this once the pool has dropped a VALID block's transactions (--pool-warm-dump reads it).
     void note_pool_settled(uint64_t head) noexcept { pool_settled_.store(head, std::memory_order_release); }
     //! The VALID line's "pressure" object with its leading comma; empty with --mem-pressure-adapt off.
@@ -954,6 +966,14 @@ class BlockPipeline {
     std::unique_ptr<PageTrack> page_track_;  //!< --hot-warm: warmed vs used leaf pages (g_page_track)
     std::unique_ptr<SlotTrack> slot_track_;  //!< --hot-warm: touched slot buckets (g_slot_track)
     std::unique_ptr<HotWarm> hotwarm_;
+    //! --absent-filter: the filter (shared with HostDb, which probes and inserts
+    //! through it) and its build/persist thread; null with the flag off.
+    std::shared_ptr<AbsenceFilter> absent_;
+    std::thread absent_thread_;
+    //! The filter's thread: the paced scan to ready, then a persist every
+    //! AbsenceFilter::kPersistEveryBlocks heads (under the undo retention the
+    //! replay needs), stopping for payloads like the hot warmer does.
+    void absent_loop_(const std::filesystem::path& file) noexcept;
     std::atomic<int64_t> last_commit_at_ms_{0};
     std::vector<evmc::bytes32> skip_prewarm_;
     //! Workers for the per-block parallel passes (senders, speculation,

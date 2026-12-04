@@ -829,6 +829,14 @@ void usage() {
         "                         restart re-advises the page lists instead of walking\n"
         "                         every row again; a missing or corrupt file starts\n"
         "                         cold, as before (default off)\n"
+        "  --absent-filter <off|on|verify>\n"
+        "                         a bloom filter over the store's flat keys: a\n"
+        "                         flat-cache miss it answers absent skips the mdbx\n"
+        "                         read (0 SSD reads for a key that is not there).\n"
+        "                         Built by a background scan on first use, persisted\n"
+        "                         beside the store. verify cross-checks every absent\n"
+        "                         in mdbx (the gate; 0 false negatives expected)\n"
+        "                         (default off)\n"
         "  --sync-commit          commit each block before answering VALID, instead\n"
         "                         of on a background thread (the default); the txpool's\n"
         "                         sweep after each commit then runs before VALID too\n"
@@ -981,6 +989,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint32_t hot_warm_prune_s = 0;
     bool hot_warm_prune_pageout = false;
     std::string hot_warm_persist;  // --hot-warm-persist <path>; empty = off
+    std::string absent_filter = "off";  // --absent-filter off|on|verify
     bool txpool_on = true;
     BlockPipeline::Config::Bal record_bal = BlockPipeline::Config::Bal::kAuto;
     size_t txpool_max = 50000;
@@ -1192,6 +1201,13 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--hot-warm-persist") {
             hot_warm_persist = next("--hot-warm-persist");
+        }
+        else if (a == "--absent-filter") {
+            absent_filter = next("--absent-filter");
+            if (absent_filter != "off" && absent_filter != "on" && absent_filter != "verify") {
+                std::fprintf(stderr, "--absent-filter: off, on or verify\n");
+                return 2;
+            }
         }
         else if (a == "--hot-warm-prune-mode") {
             const std::string v = next("--hot-warm-prune-mode");
@@ -1872,6 +1888,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.hot_warm_prune_s = hot_warm_prune_s;
     pc.hot_warm_prune_pageout = hot_warm_prune_pageout;
     pc.hot_warm_persist = hot_warm_persist;
+    pc.absent_filter = absent_filter == "on"       ? AbsenceFilter::Mode::kOn
+                       : absent_filter == "verify" ? AbsenceFilter::Mode::kVerify
+                                                   : AbsenceFilter::Mode::kOff;
     pc.parallel_account_fold = parallel_account_fold;
     pc.witness_defer = witness_defer;
     pc.root_writes_only = root_writes_only;
