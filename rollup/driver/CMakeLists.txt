@@ -9,6 +9,7 @@ set(ZILK_ROLLUP_RPC_URL "http://127.0.0.1:18545" CACHE STRING "Erigon RPC for th
 add_library(
   zilk_rollup_driver STATIC
   file_source.cpp
+  node_source.cpp
   http_transport.cpp
   rpc_source.cpp
   shaping.cpp
@@ -32,7 +33,7 @@ add_executable(z6m_rollup z6m_rollup.cpp)
 target_link_libraries(z6m_rollup PRIVATE zilk_rollup_slice)
 
 if(BUILD_TESTING)
-  add_executable(rollup_driver.tests tests/driver_test.cpp tests/cli_test.cpp)
+  add_executable(rollup_driver.tests tests/driver_test.cpp tests/cli_test.cpp tests/node_source_test.cpp)
   target_link_libraries(rollup_driver.tests PRIVATE zilk_rollup_slice Catch2::Catch2WithMain)
   add_dependencies(rollup_driver.tests z6m_fake_leaf)
   target_compile_definitions(

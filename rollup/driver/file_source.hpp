@@ -7,7 +7,7 @@
 
 namespace zilk::rollup {
 
-// Directory laid out as L4/samples: <dir>/<n>/{block,raw_block,witness_raw}.json, else <dir>/<n>/witness.json.
+// Directory laid out as L4/samples: <dir>/<n>/{block,raw_block,witness_raw}.json, else witness.json, else block.mfbd (a node store entry).
 class FileWitnessSource final : public WitnessSource {
 public:
     explicit FileWitnessSource(std::filesystem::path dir) : dir_(std::move(dir)) {}

@@ -76,12 +76,14 @@ In every table below `<store>` is `--store`, `<chain>` is `10200` (Chiado), `<n>
 
 | Source | Flag | Behaviour |
 |---|---|---|
-| RPC | `--rpc URL` | Erigon JSON-RPC. Shaping equals the probe script of the witness tooling: `eth_getBlockByNumber`, then the raw block (`debug_getRawBlock`, falling back to `eth_getRawBlockByNumber`), then `debug_executionWitness`. Facts are read from the block RLP and cross-checked against the JSON header. Process-wide cap of 4 requests in flight (`kMaxRpcInFlight`, shared by all instances); `--rpc-concurrency` is 1 to 4, default 4 |
+| Node (default) | `--witness-source node`, `--node URL` (default `http://127.0.0.1:18572`) | `z6m_node` `z6m_getWitness` JSON-RPC (see the node source table). MFBD only, no witness JSON; facts, the block hash and the parent header come from the MFBD itself. No Erigon call is made. The node keeps about the latest 256 blocks (`--keep-witness 256`, retention seen up to about 300); a block outside that window is a `null_result` error, never a fallback to Erigon. `--rpc-concurrency` caps requests in flight |
+| RPC | `--witness-source rpc`, `--rpc URL` (default `http://127.0.0.1:18545`) | Erigon JSON-RPC, an explicit choice. Facts and window of Erigon, no node needed. Shaping equals the probe script of the witness tooling: `eth_getBlockByNumber`, then the raw block (`debug_getRawBlock`, falling back to `eth_getRawBlockByNumber`), then `debug_executionWitness`. Facts are read from the block RLP and cross-checked against the JSON header. Process-wide cap of 4 requests in flight (`kMaxRpcInFlight`, shared by all instances); `--rpc-concurrency` is 1 to 4, default 4 |
 | File | `--witness-dir DIR` | A samples directory, one block at a time (`--rpc-concurrency` is ignored). Offline and deterministic. Accepted layouts are in the next table. It cannot detect reorgs |
-| Node (later) | none yet | `GET /witness/<n>`, MFBD only |
+| Source flags | `--witness-source node|rpc|dir` | Optional; `--node`, `--rpc` and `--witness-dir` imply their source, at most one of them, a contradiction exits 2. With none of the four the source is the node at its default URL |
 
 | File source layout in `<dir>/<n>/` | Facts check |
 |---|---|
+| `block.mfbd` alone (a node store entry) | Facts from the MFBD's block RLP; `header(n)` reads the MFBD of `n`, else the parent entry of the MFBD of `n+1`; no witness JSON |
 | `block.json`, `raw_block.json`, `witness_raw.json` | Header facts of `block.json` cross-checked against the block RLP |
 | `raw_block.json`, `witness_raw.json` (no `block.json`) | No cross-check; facts come from the block RLP only |
 | `witness.json` alone (shaped JSON) | No cross-check; facts come from the block RLP only |
@@ -90,8 +92,25 @@ In every table below `<store>` is `--store`, `<chain>` is `10200` (Chiado), `<n>
 | `WitnessSource` method | Use |
 |---|---|
 | `fetch(n)` | Witness JSON (may be empty), MFBD, facts |
-| `header(n)` | Number, hash and state root of block `n`. RPC: one `eth_getBlockByNumber` call. File: `<n>/block.json`, unverified, fails closed when absent. Used for the first leaf's anchor when a source serves no witness JSON, and for the reorg check |
-| `tracks_canonical_chain()` | True for RPC only: `header()` then reflects the node's current chain |
+| `header(n)` | Number, hash and state root of block `n`. Node: from the ancestors of an MFBD already fetched (the block itself or its child), else one `z6m_getWitness` for `n`, then `n+1`; a miss is the node error. RPC: one `eth_getBlockByNumber` call. File: `<n>/block.json`, unverified, fails closed when absent. Used for the first leaf's anchor when a source serves no witness JSON, and for the reorg check |
+| `tracks_canonical_chain()` | True for RPC only: `header()` then reflects the node's current chain. The node source answers false, so cached node witnesses are not re-checked for reorgs |
+
+| Node source (`z6m_getWitness`) | Detail |
+|---|---|
+| Interface | JSON-RPC `z6m_getWitness [n]` on the node's diff port, chosen over `GET /witness/<n>` because it answers with the block hash (checked against the MFBD's block hash), the byte count (checked against the decoded length) and an explicit `null` for a block outside the window. `GET` returns raw bytes with no hash and a bare 404 for every miss. The cost is hex and JSON, about twice the bytes (about 320 KB on Chiado) |
+| Checks | `result.block == n`; `bytes` equals the decoded length; MFBD envelope version 1 with one bundle and one block; the block RLP number is `n`; the last ancestor header is block `n-1` and hashes to `parentHash`; `result.hash`, when present, equals the block hash |
+| Errors | `null` result: `null_result`, "not retained by the node ... no fallback to Erigon". JSON-RPC error: `rpc_error`. Any malformed field or MFBD: `bad_json`. Connection failure or non-200: `unreachable`, retried as for RPC |
+| Still from Erigon | Nothing in the driver. `e2e_anvil.sh` uses Erigon as its block-info oracle (hash, state root, gas, tx count of the ranges it checks), not as a witness source |
+| Window | The node MFBD carries a 256-header ancestor window: about twice the RPC MFBD size, never byte-identical, about 3.5 times the leaf steps on empty blocks (next table) |
+| Rerun | Every run re-derives the first anchor with `header(<from>-1)`, so a rerun of a range needs the node to still retain block `<from>-1` or `<from>`, even when everything is cached. Later blocks need no node call |
+
+| Node vs RPC witnesses, 80 Chiado blocks 24305120..24305199 (8 with transactions, 1,250,531 gas) | Node | RPC |
+|---|---|---|
+| Public values (256-byte v1 stream, ziskemu, rollup ELF `bc19bd8b`) | equal byte for byte on 80 of 80, and equal to the driver's `leaf.stream` | same |
+| MFBD size, empty block | about 324 KB | about 151 KB |
+| Leaf steps, average | 1,790,553 | 511,738 |
+| Leaf steps, median | 1,740,554 | 461,825 |
+| Leaf steps, worst (24305180) | 2,685,524 | 1,406,183 |
 
 | RPC policy | Value |
 |---|---|
@@ -114,7 +133,7 @@ In every table below `<store>` is `--store`, `<chain>` is `10200` (Chiado), `<n>
 | `not_synced` | `eth_blockNumber` is 0 |
 | `bad_input` | Local file missing or malformed |
 
-A later node source changes three things. It fills `mfbd` only and leaves `witness_json` empty. Its facts come from a header call instead of the block RLP. The driver then passes a `witness.json` path that does not exist, so the leaf executor must not read it. The fake leaf needs the witness JSON and the driver refuses to run it on a source without one.
+The node source fills `mfbd` only and leaves `witness_json` empty. Its facts are decoded from the MFBD's own block RLP, not from a header call. The driver then passes a `witness.json` path that does not exist and the real leaf never reads it. The fake leaf needs the witness JSON and the driver refuses to run it on a source without one.
 
 ## HTTP client and MFBD conversion are compiled in
 
@@ -329,7 +348,8 @@ The `error` of a `not_provable` event holds the reason only: `<kind>: <message>`
 | Flag | Default | Range |
 |---|---|---|
 | `--backend` | `mock` | `mock`, `zisk` |
-| `--rpc-concurrency` | 4 (RPC source) | 1 to 4; the file source always uses 1 |
+| `--rpc-concurrency` | 4 (node and RPC sources) | 1 to 4; the file source always uses 1 |
+| `--node` | `http://127.0.0.1:18572` | `http://host:port`, no TLS |
 | `--leaf-timeout` | 600 s | 1 to 31,536,000 s (one year) |
 | Range length | none | `<from>` at least 1, `<to>` at least `<from>`, at most 10000 blocks |
 

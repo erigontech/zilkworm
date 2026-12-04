@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # End-to-end: z6m_rollup on Chiado witnesses -> anvil -> GnosisRangeVerifier (mock proofs), with negative cases.
 # Env (all optional):
-#   RPC=http://127.0.0.1:18545 | WITNESS_DIR=<samples dir>   witness source (WITNESS_DIR wins, offline)
+#   WITNESS_SOURCE=node|rpc   witness source, default node: z6m_node at NODE (MFBD from z6m_getWitness); rpc: Erigon at RPC
+#   NODE=http://127.0.0.1:18572  RPC=http://127.0.0.1:18545 (RPC is also the block-info oracle in every mode)
+#   WITNESS_DIR=<samples dir>   offline source, wins over WITNESS_SOURCE
 #   FROM MID TO            block ranges FROM..MID and MID+1..TO (default: densest-in-transactions window)
 #   R1_LEN=3 R2_LEN=4 SCAN=1500   default range sizes and how many blocks to scan
 #   LEAF=real|fake   real (default): rollup/leaf/z6m_zisk_leaf.sh on the rollup ELF under ziskemu; fake only on request
@@ -14,6 +16,7 @@
 set -euo pipefail
 
 LEAF="${LEAF:-real}"
+LEAF_CMD_GIVEN="${LEAF_CMD:+1}"
 for a in "$@"; do
   case "$a" in
     --allow-fake-leaf) LEAF=fake ;;
@@ -30,6 +33,9 @@ OUT="${OUT:-$BUILD/e2e_anvil}"
 STORE="${STORE:-$OUT/store-$RUNID}"
 LOGS="${LOGS:-$OUT/logs-$RUNID}"
 RPC="${RPC:-http://127.0.0.1:18545}"
+NODE="${NODE:-http://127.0.0.1:18572}"
+WITNESS_SOURCE="${WITNESS_SOURCE:-node}"
+[ "$WITNESS_SOURCE" = node ] || [ "$WITNESS_SOURCE" = rpc ] || { echo "e2e_anvil: WITNESS_SOURCE must be node or rpc, got '$WITNESS_SOURCE'"; exit 2; }
 WITNESS_DIR="${WITNESS_DIR:-}"
 BACKEND="${BACKEND:-mock}"
 ROLLUP_CLI="${ROLLUP_CLI:-$BUILD/rollup/driver/z6m_rollup}"
@@ -47,7 +53,7 @@ else
 fi
 R1_LEN="${R1_LEN:-3}"
 R2_LEN="${R2_LEN:-4}"
-SCAN="${SCAN:-1500}"
+if [ "$WITNESS_SOURCE" = node ]; then SCAN="${SCAN:-150}"; TOP_LAG="${TOP_LAG:-30}"; else SCAN="${SCAN:-1500}"; TOP_LAG="${TOP_LAG:-100}"; fi
 VEC="$REPO/rollup/vectors/public_values_v1.json"
 
 [ "$BACKEND" = mock ] || { echo "e2e_anvil: only BACKEND=mock is supported (anvil + MockZiskVerifier)"; exit 2; }
@@ -114,7 +120,7 @@ trap 'exit 130' INT TERM
 if [ "$LEAF" = real ]; then LEAF_DESC="leaf=real cmd=$LEAF_CMD elf=$ROLLUP_ELF elf_sha256=$LEAF_ELF_SHA256 ziskemu=$ZISKEMU"
 else LEAF_DESC="leaf=fake cmd=$LEAF_CMD"; fi
 echo "$LEAF_DESC" | tee "$LOGS/leaf.txt"
-row "leaf" INFO - "$LEAF elf_sha256=$LEAF_ELF_SHA256"
+row "leaf" INFO - "${LEAF_CMD_GIVEN:+custom }$LEAF elf_sha256=$LEAF_ELF_SHA256"
 
 # ---- block info: "hash stateRoot gasUsed txCount" ----
 rpc_block() {
@@ -147,7 +153,7 @@ if [ -z "${FROM:-}" ] || [ -z "${MID:-}" ] || [ -z "${TO:-}" ]; then
   else
     LATEST=$(curl -sf -m 30 -X POST -H 'content-type: application/json' \
       --data '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' "$RPC" | jq -r '.result')
-    TOP=$((LATEST - 100))
+    TOP=$((LATEST - TOP_LAG))
     seq $((TOP - SCAN + 1)) "$TOP" >"$LOGS/scan_numbers.txt"
   fi
   xargs -P4 -I{} bash -c 'echo "{} $(binfo {} | awk "{print \$3}")"' <"$LOGS/scan_numbers.txt" | sort -n >"$LOGS/scan_gas.txt"
@@ -194,7 +200,10 @@ LEAF_ROOTC="$(jq -r .constants.example_keys.root_c_vadcop_final "$VEC")"
 RECURSER_VK="$(jq -r .constants.example_keys.recurser_vk "$VEC")"
 CHAIN_ID="$(jq -r .constants.chiado_chain_id "$VEC")"
 
-if [ -n "$WITNESS_DIR" ]; then SRC=(--witness-dir "$WITNESS_DIR"); else SRC=(--rpc "$RPC"); fi
+if [ -n "$WITNESS_DIR" ]; then SRC=(--witness-dir "$WITNESS_DIR")
+elif [ "$WITNESS_SOURCE" = node ]; then SRC=(--witness-source node --node "$NODE")
+else SRC=(--witness-source rpc --rpc "$RPC"); fi
+echo "witness source: ${SRC[*]}" | tee -a "$LOGS/leaf.txt"
 # shellcheck disable=SC2206
 LEAF_EXTRA=($LEAF_FLAGS)
 driver() {  # name from to [store] [leaf-cmd] [source args...]
@@ -314,7 +323,8 @@ GAPDIR="$LOGS/gap_witness"
 mkdir -p "$GAPDIR"
 for ((n = FROM; n <= TO; n++)); do
   mkdir -p "$GAPDIR/$n"
-  cp "$STORE/$CHAIN_ID/jobs/block/$n/witness.json" "$GAPDIR/$n/witness.json"
+  # a node source stores block.mfbd only
+  cp "$STORE/$CHAIN_ID/jobs/block/$n/witness.json" "$GAPDIR/$n/witness.json" 2>/dev/null || cp "$STORE/$CHAIN_ID/jobs/block/$n/block.mfbd" "$GAPDIR/$n/block.mfbd"
 done
 driver gap_control "$FROM" "$TO" "$LOGS/store_gap_control" "$LEAF_CMD" --witness-dir "$GAPDIR" \
   && row "gap control: full dir folds" PASS || row "gap control: full dir folds" FAIL - "see driver_gap_control.log"

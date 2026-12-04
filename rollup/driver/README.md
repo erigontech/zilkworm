@@ -8,6 +8,7 @@
 |---|---|
 | `witness_source.hpp` | `WitnessSource` (`fetch(number)`, `header(number)`, `tracks_canonical_chain()`), `BlockWitness`, `BlockFacts`, `WitnessError` (kind plus message) |
 | `shaping.{hpp,cpp}` | Probe-equivalent shaping, header facts, MFBD conversion; shared by every JSON source |
+| `node_source.{hpp,cpp}` | `NodeWitnessSource` (default): `z6m_getWitness` on `z6m_node`, MFBD only, facts from the MFBD; `mfbd_facts()` |
 | `rpc_source.{hpp,cpp}` | `RpcWitnessSource`: Erigon JSON-RPC, retries, 4-in-flight cap, `fetch_range` |
 | `rpc_transport.hpp`, `http_transport.cpp` | `RpcTransport` seam and the HTTP implementation |
 | `file_source.{hpp,cpp}` | `FileWitnessSource` over an L4-style samples directory (layouts in `docs/rollup/driver.md`) |
@@ -19,7 +20,7 @@
 |---|---|---|
 | HTTP client | Option (a): compile `zilk_core/node/http_client.cpp` into the library | Its only project include is `host_types.hpp` (header-only use here), so no `zilk_node` link; no new dependency |
 | MFBD conversion | Link `z6m_json_witness_to_mfbd` (target `silkworm_dev`, in a link group with `silkworm_core`, `silkworm_types_zz`) | Builds in the `ZILK_ROLLUP_BACKEND` configuration without `ZILK_HOST_EXEC`; no subprocess |
-| Node source later | A `WitnessSource` that fills `mfbd`, leaves `witness_json` empty, takes facts from `parse_block_facts` on a header call and implements `header(n)` | The driver reads facts and `mfbd`, `witness_json` only for the leaf's `--witness-json`, and `header(<from>-1)` for the first anchor |
+| Node source | A `WitnessSource` that fills `mfbd`, leaves `witness_json` empty, takes facts from the MFBD's own block RLP and implements `header(n)` from the MFBD's ancestors | The driver reads facts and `mfbd`, `witness_json` only for the leaf's `--witness-json`, and `header(<from>-1)` for the first anchor |
 | Errors | `WitnessErrorKind` mirrors the probe exit codes; `WitnessError` derives from `rollup::Error` | Only `unreachable` is retried |
 | HTTP status | `HttpClient` maps every non-200 to `unreachable` (the probe used curl without `-f`) | Erigon answers JSON-RPC errors with HTTP 200 |
 

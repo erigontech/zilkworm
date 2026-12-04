@@ -87,7 +87,7 @@ Commands follow `docs/zisk-docs.md` sections 3.2 to 3.7. Those were run on 1.3.1
 | Bundle | `cat $ZISK_HOME/.zisk-bundle` | `version=1.3.2-alpha`, `variant=gpu` |
 | Key setup version | `jq -r .setupVersion $ZISK_HOME/provingKey/pilout.globalInfo.json` | `1.3.2-alpha` (`setup/src/lib.rs@v1.3.2-alpha:16-31`) |
 | Key integrity | `ziskup` runs `md5sum -c` on the tarball and its `.md5`. No SHA-256 or signed key hash is published upstream. Record `sha256sum` of each tarball and of `pilout.globalInfo.json` in the run log | `ziskup/ziskup@v1.3.2-alpha:948-956` |
-| Host sees the key | `ls $ZISK_HOME/provingKey/pilout.globalInfo.json` | The file `z6m_prover_zisk` checks (`prover/prover_zisk/src/service.rs:233-254`) |
+| Host sees the key | `ls $ZISK_HOME/provingKey/pilout.globalInfo.json` | The file `z6m_prover_zisk` checks (`prover/prover_zisk/src/service.rs:245-265`) |
 
 Notes on the PLONK key: it is built from a universal SRS (`powersOfTau28_hez_final_24.ptau`), but the provenance of the keys that `ziskup setup_snark` ships is unconfirmed (`docs/rollup/wrapper.md`). Resolve it before any public claim.
 
@@ -119,7 +119,7 @@ Pins: the rollup guest build needs xPack `riscv-none-elf-gcc` 15.2.0-1.1 as the 
 | Fact | Detail |
 |---|---|
 | Target | `z6m_guest_zisk_rollup` runs `make z6m_guest_zisk ZISK_BUILD_DIR=prover/guest_zisk/build-rollup Z6M_ROLLUP=ON Z6M_CHAIN=chiado` (`Makefile:178-179`) |
-| Pinned options | `USE_HASH_KEY` and `Z6M_KEYED_HASH` are ON in rollup builds (`Makefile:142` `ZISK_USE_HASH_KEY ?= ON`, `cmake/z6m_rollup.cmake:20` `set(Z6M_KEYED_HASH ON)`, `docs/rollup/keyed_hash.md`) |
+| Pinned options | `USE_HASH_KEY` and `Z6M_KEYED_HASH` are ON in rollup builds (`Makefile:142` `ZISK_USE_HASH_KEY ?= ON`, `cmake/z6m_rollup.cmake:24` `set(Z6M_KEYED_HASH ON ...)`, `docs/rollup/keyed_hash.md`) |
 | Expected sha256 | `bc19bd8b74720cb076454a12ef0992735ab9c117c8830c5f15fa4f7f4bd31a53` at `a0207ef96` with evmone `80f227e02` (`docs/rollup/aggregator.md`, `M3/logs/B/35_stage.log`). It holds on the build machine; a different checkout, evmone or compiler gives another ELF (unverified on the GPU box, U14) |
 | On a mismatch | The ELF is another program with another VK. Stop. Find the cause (compiler version, submodule, commit) before deriving any key. A deliberate change is allowed, but the new hash and the commit go into the run log, and every key below is derived from that ELF |
 | Default ELF | `prover/guest_zisk/build/z6m_guest.elf` is the non-rollup guest. The leaf script and the settlement path refuse its output |
@@ -128,7 +128,7 @@ Pins: the rollup guest build needs xPack `riscv-none-elf-gcc` 15.2.0-1.1 as the 
 
 | Fact | Detail |
 |---|---|
-| Build, CPU | `make z6m_prover_zisk` builds `z6m_guest_zisk` first, then `cargo build --release` in `prover/prover_zisk` with the `cpu-only` default feature (`Makefile:214-215`) |
+| Build, CPU | `make z6m_prover_zisk` builds `z6m_guest_zisk` first, then `cargo build --release` in `prover/prover_zisk` with the `cpu-only` default feature (`Makefile:223-224`) |
 | Build, GPU | `(cd $REPO/prover/prover_zisk && CUDA_ARCHS=120 cargo build --release --no-default-features --features gpu)` after `make z6m_guest_zisk ZISK_GCC_BIN=<same as the leaf build>` (`build.rs` embeds the default `prover/guest_zisk/build/z6m_guest.elf`, not the rollup one); `CUDA_ARCHS` optional (89 Ada, 90 Hopper, 120 RTX 50xx). Running `make z6m_prover_zisk` afterwards replaces the GPU binary with the CPU one (`docs/zisk-docs.md` section 3.7) |
 | Embedded ELF | `build.rs` embeds `prover/guest_zisk/build/z6m_guest.elf`, the default non-rollup ELF (`prover/prover_zisk/build.rs`) |
 | Rollup use | Pass `--elf $ELF --rollup-v1` before the subcommand (or `Z6M_ZISK_V1=1`). Without `--elf` the host runs the embedded default ELF, and without `--rollup-v1` it parses the 112-byte layout (`prover/prover_zisk/src/main.rs:130-137`) |
@@ -166,10 +166,10 @@ Inputs are the per-block `block.mfbd` files the driver writes (`<store>/10200/jo
 | Step | Command |
 |---|---|
 | Pick a block | `export MFBD=<path>/block.mfbd` (or `flatWitnessBundle<n>.mfbd`), `export N=<block number>` |
-| Framed input | `$P --rollup-v1 --elf $ELF --executor ziskemu execute --file-name $MFBD --save-input $OUT/leaf.in` (writes `[u64 len][raw][pad8]`, the input of `ziskemu -i` and `cargo-zisk prove -i`; `docs/zisk-docs.md` section 5, `prover/prover_zisk/src/service.rs:651-653`) |
+| Framed input | `$P --rollup-v1 --elf $ELF --executor ziskemu execute --file-name $MFBD --save-input $OUT/leaf.in` (writes `[u64 len][raw][pad8]`, the input of `ziskemu -i` and `cargo-zisk prove -i`; `docs/zisk-docs.md` section 5, `prover/prover_zisk/src/service.rs:663`) |
 | Native reference | `$REPO/build-zisk-ref-rollup/zilk_core/dev/cli/state_transition $MFBD`, after `make zisk-rollup-ref` (prints `Public Values: 0x<512 hex>`; `tools/scripts/zisk_execute.py:65`) |
 | Emulator stream | `$REPO/rollup/leaf/z6m_zisk_leaf.sh --elf $ELF --mfbd $MFBD --witness-json /dev/null --out $OUT/leaf.stream --chain-id 10200` with `ZISKEMU` set |
-| Prove, host | `RUST_LOG=info $P --rollup-v1 --elf $ELF prove --file-name $MFBD --proof-path $OUT/leaf.proof` (default `--proof-type compressed` is VadcopFinal, `service.rs:257-262`; never run on the rollup ELF, U15) |
+| Prove, host | `RUST_LOG=info $P --rollup-v1 --elf $ELF prove --file-name $MFBD --proof-path $OUT/leaf.proof` (default `--proof-type compressed` is VadcopFinal, `service.rs:268-271`; never run on the rollup ELF, U15) |
 | Prove, stock CLI | `cargo-zisk prove -g -e $ELF -i file://$OUT/leaf.in -o $OUT/leaf.cli.proof -y` (no `--minimal`, no `--plonk`: neither flag means VadcopFinal; `embedded/prove.rs@v1.3.2-alpha:18-97`, `proof.rs:15-24`). `-g` exists only in GPU builds |
 | Verify | `$P --rollup-v1 --elf $ELF verify --proof-path $OUT/leaf.proof` (needs the setup step above) or `cargo-zisk verify -p $OUT/leaf.cli.proof` (`verify.rs@v1.3.2-alpha:12-26`) |
 
@@ -179,7 +179,7 @@ Checks, all required before the proof goes into a fold:
 |---|---|---|
 | Publics equal the emulator stream | The host prints `public values v1: chain_id=... anchor=<n-1>:0x... terminal=<n>:0x...`. Print the same fields of `$OUT/leaf.stream` with the script below | Fields identical |
 | Emulator stream equals native | Compare `xxd -p -c 256 $OUT/leaf.stream` with the 512 hex characters after `Public Values: 0x` in the native line | Equal. The 200-block gate for this is `make zisk-emu-check-rollup` |
-| Outcome is `Passed` | The host line `Proved block ... (Passed)` | `Passed`. `Failed` is an all-zero stream. With C5b (`4285b022d`) `prove_block` stops with an error before saving unless the outcome is `Passed`, so a failed run leaves no proof file. The stock `cargo-zisk prove` has no such check: verify its publics by hand (all-zero or wrong schema or chain id means failed) |
+| Outcome is `Passed` | The host line `Proved block ... (Passed)` | `Passed`. `Failed` is an all-zero stream. With C5b (`91d749c1b`) `prove_block` stops with an error before saving unless the outcome is `Passed`, so a failed run leaves no proof file. The stock `cargo-zisk prove` has no such check: verify its publics by hand (all-zero or wrong schema or chain id means failed) |
 | Steps equal `ziskemu` | `cycles=` in the host line against `ziskemu -m` output | Equal (held on all 200 mainnet blocks on 1.3.1-alpha, `docs/zisk-docs.md` section 5.1) |
 
 ```
@@ -427,7 +427,7 @@ Manual sequence that works today:
 
 | Step | Command or action |
 |---|---|
-| 1. Real-leaf driver run with the mock backend | `Z6M_ZISK_ELF=$ELF ZISKEMU=$ZISKEMU $REPO/build_rollup/rollup/driver/z6m_rollup --chain chiado --from <a> --to <b> --backend mock --store $OUT/store --witness-dir <samples> --leaf-cmd $REPO/rollup/leaf/z6m_zisk_leaf.sh --test-keys` (build as in `rollup/README.md`; `--witness-generator` is optional). It leaves `block.mfbd` and the native-checked `leaf.stream` per block and `anchor.json` for the range |
+| 1. Real-leaf driver run with the mock backend | `Z6M_ZISK_ELF=$ELF ZISKEMU=$ZISKEMU $REPO/build_rollup/rollup/driver/z6m_rollup --chain chiado --from <a> --to <b> --backend mock --store $OUT/store --witness-source node --node http://127.0.0.1:18572 --leaf-cmd $REPO/rollup/leaf/z6m_zisk_leaf.sh --test-keys` (build as in `rollup/README.md`; `--witness-generator` is optional). The witnesses come from the live `z6m_node` (`--node` is the default source; the range must lie inside its retained window, about the latest 256 blocks); `--witness-source rpc --rpc <erigon>` or `--witness-dir <samples>` select the others. It leaves `block.mfbd` and the native-checked `leaf.stream` per block and `anchor.json` for the range. A node MFBD makes the leaf run about 3.5 times the steps of an RPC one on empty blocks (`driver.md`) |
 | 2. Ignore the mock calldata | `<store>/10200/ranges/<a>-<b>/calldata.json` holds mock proofs under test keys. Do not submit it to a real deployment |
 | 3. Prove every `block.mfbd` | Leaf section above. Compare each proof's publics with `leaf.stream` |
 | 4. Fold along `tree.json` | Fold section above |
@@ -456,7 +456,7 @@ The M6 exit rule: a real proof accepted on anvil (G3), foreign-VK and non-contig
 
 | Item | State | Owner |
 |---|---|---|
-| Failed v1 proofs from the stock CLI | With C5b (`4285b022d`) the host refuses: `prove_block` errors before `save_proof` unless the outcome is `Passed`, and `verify_proof_v1` calls `require_leaf`, which rejects an all-zero or non-v1 stream (wrong schema or chain id) instead of printing "Verified". `zisk_execute.py --v1` without `--native` reports ERROR "not a v1 Chiado stream" for such a stream. `cargo-zisk prove`, `wrap` and `verify` have no such check, so check publics by hand on that path; on a commit without C5b the host also saves failed proofs | M6 |
+| Failed v1 proofs from the stock CLI | With C5b (`91d749c1b`) the host refuses: `prove_block` errors before `save_proof` unless the outcome is `Passed`, and `verify_proof_v1` calls `require_leaf`, which rejects an all-zero or non-v1 stream (wrong schema or chain id) instead of printing "Verified". `zisk_execute.py --v1` without `--native` reports ERROR "not a v1 Chiado stream" for such a stream. `cargo-zisk prove`, `wrap` and `verify` have no such check, so check publics by hand on that path; on a commit without C5b the host also saves failed proofs | M6 |
 | Keyed-hash residual risk | Worst Chiado block +2.82% steps (average +1.49%). Pairwise universality bounds the expectation only; a block producer can grind `extraData` against the seed (`docs/rollup/keyed_hash.md`) | owner |
 | Recovery header choice | `direct_state.cpp` recovery takes the highest-numbered ancestor header, ties by unordered order. Not a soundness issue: the recovered pre-state is checked against the hash-bound parent root, so a wrong choice only fails the run. Deferred because it changes shared code and default ELFs | owner |
 | Licences | `ZiskVerifier.sol` and `IZiskVerifier.sol` are AGPL-3.0, `PlonkVerifier.sol` is GPL-3.0. A deployment carries those terms. Legal reading needed before publication (`docs/rollup/wrapper.md`) | owner |

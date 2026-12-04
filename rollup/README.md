@@ -80,19 +80,20 @@ Every block from `<first>` to `<last>` must be in `<samples-dir>`. Block `<first
 
 ### The driver runs live against an RPC node
 
-Replace `--witness-dir <samples-dir>` with `--rpc <rpc-url>`. At most 4 requests are in flight (`--rpc-concurrency 1..4`, default 4). Before reusing cached witnesses the driver fetches, serially, the canonical header of the top block of each run of cached blocks (and of `<first>-1` when a run reaches it), and drops the cached blocks that do not chain to them; if the node cannot answer, the run fails and nothing is deleted.
+Replace `--witness-dir <samples-dir>` with `--node <node-url>` (the default source: witnesses from `z6m_node`'s `z6m_getWitness`, default `http://127.0.0.1:18572`, no Erigon call) or with `--witness-source rpc --rpc <rpc-url>` (Erigon). A node miss is a clear error, never a fallback to RPC. The rest of this paragraph is about `--rpc`. At most 4 requests are in flight (`--rpc-concurrency 1..4`, default 4). Before reusing cached witnesses the driver fetches, serially, the canonical header of the top block of each run of cached blocks (and of `<first>-1` when a run reaches it), and drops the cached blocks that do not chain to them; if the node cannot answer, the run fails and nothing is deleted.
 
 ### The end-to-end script deploys to anvil
 
 ```
-BUILD=build_rollup rollup/scripts/e2e_anvil.sh                          # live RPC
+BUILD=build_rollup rollup/scripts/e2e_anvil.sh                          # live, witnesses from z6m_node (NODE=http://127.0.0.1:18572)
+BUILD=build_rollup WITNESS_SOURCE=rpc rollup/scripts/e2e_anvil.sh        # live, witnesses from Erigon (RPC=http://127.0.0.1:18545)
 BUILD=build_rollup WITNESS_DIR=<samples-dir> rollup/scripts/e2e_anvil.sh   # offline
 ```
 
 | Item | Detail |
 |---|---|
-| Variables | `RPC` (default `http://127.0.0.1:18545`), `WITNESS_DIR` (offline), `LEAF` (`real` default, `fake`), `ROLLUP_ELF`, `ZISKEMU`, `BACKEND` (only `mock`), `FROM MID TO`, `R1_LEN`, `R2_LEN`, `SCAN`, `OUT`, `STORE`, `LOGS`, `ANVIL_PORT`; full list in the script header |
-| Range | Live: the `SCAN` (1500) blocks ending at `LATEST-100`, the densest window of `R1_LEN + R2_LEN + 4` = 11 blocks. Offline: the last `SCAN` sample numbers; the samples must hold 11 contiguous blocks, including `FROM-1` (the checks compare `anchor.json` with block `FROM-1`) |
+| Variables | `WITNESS_SOURCE` (`node` default, `rpc`), `NODE` (default `http://127.0.0.1:18572`), `RPC` (default `http://127.0.0.1:18545`; the block-info oracle in every mode), `WITNESS_DIR` (offline), `LEAF` (`real` default, `fake`), `ROLLUP_ELF`, `ZISKEMU`, `BACKEND` (only `mock`), `FROM MID TO`, `R1_LEN`, `R2_LEN`, `SCAN`, `OUT`, `STORE`, `LOGS`, `ANVIL_PORT`; full list in the script header |
+| Range | Live: the `SCAN` blocks ending at `LATEST-TOP_LAG` (node source: 150 and 30, so the range sits inside the node's witness window; RPC source: 1500 and 100), the densest window of `R1_LEN + R2_LEN + 4` = 11 blocks. Offline: the last `SCAN` sample numbers; the samples must hold 11 contiguous blocks, including `FROM-1` (the checks compare `anchor.json` with block `FROM-1`) |
 | Anvil port | First free port from 18700; set `ANVIL_PORT` to choose one. Anvil is killed on exit |
 | Steps | Two driver runs, deploy `GnosisRangeVerifier` with the mock verifier, two `submitRange` calls, replay, wrong-anchor, tampered-publics, missing-block, non-adjacent-fold and restart cases, a single-block range submitted with `isAggregate=false`, then the mock-verifier chain guard on a second anvil (chain 10200). `R1_LEN+R2_LEN` and `FROM..TO` must cover at least 3 blocks (exit 2 otherwise) |
 | Result | A table and `E2E PASS` or `E2E FAIL`, under `$OUT/logs-<run id>/summary.txt`. Exit 0 pass, 1 failure, 2 missing tool, missing executable or a `BACKEND` other than `mock` |

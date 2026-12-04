@@ -25,6 +25,7 @@
 #include <nlohmann/json.hpp>
 
 #include "file_source.hpp"
+#include "node_source.hpp"
 #include "parse_u64.hpp"
 #include "proof_store.hpp"
 #include "rpc_source.hpp"
@@ -950,7 +951,8 @@ int Driver::run_locked() {
 
 constexpr const char* kUsage =
     "usage: z6m_rollup --chain chiado --from A --to B --backend mock|zisk --store DIR\n"
-    "                  (--rpc URL | --witness-dir DIR) --leaf-cmd PATH [--leaf-arg ARG]... [--allow-fake-leaf]\n"
+    "                  [--witness-source node|rpc|dir] [--node URL | --rpc URL | --witness-dir DIR]\n"
+    "                  --leaf-cmd PATH [--leaf-arg ARG]... [--allow-fake-leaf]\n"
     "                  [--leaf-timeout SECONDS] [--rpc-concurrency N<=4] [--witness-generator PATH]\n"
     "                  (--leaf-vk HEX --root-c HEX --recurser-vk HEX | --test-keys)\n"
     "exit codes: 0 done, 1 range not completed, 2 usage, 3 store locked\n";
@@ -987,6 +989,7 @@ namespace {
 int run_cli_impl(const std::vector<std::string>& args, std::ostream& out, std::ostream& err) {
     static const std::set<std::string> kValueFlags = {"--chain",      "--from",           "--to",          "--backend",
                                                       "--store",      "--rpc",            "--witness-dir", "--leaf-cmd",
+                                                      "--node",       "--witness-source",
                                                       "--leaf-arg",   "--leaf-timeout",   "--rpc-concurrency",
                                                       "--witness-generator", "--leaf-vk", "--root-c",      "--recurser-vk"};
     std::map<std::string, std::string> opt;
@@ -1030,7 +1033,14 @@ int run_cli_impl(const std::vector<std::string>& args, std::ostream& out, std::o
     o.backend = opt.contains("--backend") ? opt["--backend"] : "mock";
     if (o.backend != "mock" && o.backend != "zisk") return usage("--backend must be mock or zisk");
     o.store = opt["--store"];
-    if (opt.contains("--rpc") == opt.contains("--witness-dir")) return usage("give exactly one of --rpc and --witness-dir");
+    const int urls = static_cast<int>(opt.contains("--node")) + static_cast<int>(opt.contains("--rpc")) + static_cast<int>(opt.contains("--witness-dir"));
+    if (urls > 1) return usage("give at most one of --node, --rpc and --witness-dir");
+    std::string wsrc = opt.contains("--witness-source") ? opt["--witness-source"] : "";
+    if (!wsrc.empty() && wsrc != "node" && wsrc != "rpc" && wsrc != "dir") return usage("--witness-source must be node, rpc or dir");
+    const std::string implied = opt.contains("--rpc") ? "rpc" : opt.contains("--witness-dir") ? "dir" : opt.contains("--node") ? "node" : "";
+    if (!wsrc.empty() && !implied.empty() && wsrc != implied) return usage("--witness-source " + wsrc + " contradicts --" + (implied == "dir" ? "witness-dir" : implied));
+    if (wsrc.empty()) wsrc = implied.empty() ? "node" : implied;  // the live z6m_node is the default
+    if (wsrc == "dir" && !opt.contains("--witness-dir")) return usage("--witness-source dir needs --witness-dir");
 
     BackendConfig& k = o.keys;
     auto key = [&](const char* flag, const char* test_value, Bytes32& dst) {
@@ -1069,9 +1079,19 @@ int run_cli_impl(const std::vector<std::string>& args, std::ostream& out, std::o
     ExternalCommandLeafExecutor leaf(lo);
 
     std::unique_ptr<WitnessSource> source;
-    if (opt.contains("--rpc")) {
+    if (wsrc == "node") {
+        NodeSourceOptions no;
+        if (opt.contains("--node")) no.url = opt["--node"];
+        auto r = NodeWitnessSource::open(no);
+        if (!r) {
+            err << "error: " << r.error().message << "\n";
+            return 1;
+        }
+        source = std::move(*r);
+        o.witness_concurrency = static_cast<unsigned>(conc);
+    } else if (wsrc == "rpc") {
         RpcSourceOptions ro;
-        ro.url = opt["--rpc"];
+        if (opt.contains("--rpc")) ro.url = opt["--rpc"];
         auto r = RpcWitnessSource::open(ro);
         if (!r) {
             err << "error: " << r.error().message << "\n";
