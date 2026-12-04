@@ -4,11 +4,23 @@
 #   RPC=http://127.0.0.1:18545 | WITNESS_DIR=<samples dir>   witness source (WITNESS_DIR wins, offline)
 #   FROM MID TO            block ranges FROM..MID and MID+1..TO (default: densest-in-transactions window)
 #   R1_LEN=3 R2_LEN=4 SCAN=1500   default range sizes and how many blocks to scan
-#   LEAF_CMD=$FAKE_LEAF   a single executable path (wrap a command line in a script)
-#   LEAF_FLAGS="--allow-fake-leaf"   extra z6m_rollup flags, word-split (a real leaf: LEAF_FLAGS="")
+#   LEAF=real|fake   real (default): rollup/leaf/z6m_zisk_leaf.sh on the rollup ELF under ziskemu; fake only on request
+#   --allow-fake-leaf   same as LEAF=fake (z6m_fake_leaf, proves nothing)
+#   ROLLUP_ELF=<prover/guest_zisk/build-rollup/z6m_guest.elf>  ROLLUP_ELF_SHA256=<pin>  ZISKEMU=<ziskemu>   real leaf inputs
+#   LEAF_CMD=<one executable path>   overrides the leaf command in either mode (wrap a command line in a script)
+#   LEAF_FLAGS="..."   extra z6m_rollup flags, word-split (default: none for real, --allow-fake-leaf for fake)
 #   BACKEND=mock  ROLLUP_CLI  FAKE_LEAF  WITNESS_GENERATOR  BACKEND_CLI
 #   OUT STORE LOGS ANVIL_PORT
 set -euo pipefail
+
+LEAF="${LEAF:-real}"
+for a in "$@"; do
+  case "$a" in
+    --allow-fake-leaf) LEAF=fake ;;
+    *) echo "e2e_anvil: unknown argument: $a"; exit 2 ;;
+  esac
+done
+[ "$LEAF" = real ] || [ "$LEAF" = fake ] || { echo "e2e_anvil: LEAF must be real or fake, got '$LEAF'"; exit 2; }
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
@@ -24,8 +36,15 @@ ROLLUP_CLI="${ROLLUP_CLI:-$BUILD/rollup/driver/z6m_rollup}"
 FAKE_LEAF="${FAKE_LEAF:-$BUILD/rollup/leaf/z6m_fake_leaf}"
 WITNESS_GENERATOR="${WITNESS_GENERATOR:-$REPO/rollup/circuits/build/fold_test_main_cpp/fold_test_main}"
 BACKEND_CLI="${BACKEND_CLI:-$BUILD/rollup/backend/z6m_rollup_backend}"
-LEAF_CMD="${LEAF_CMD:-$FAKE_LEAF}"
-LEAF_FLAGS="${LEAF_FLAGS---allow-fake-leaf}"
+ROLLUP_ELF="${ROLLUP_ELF:-$REPO/prover/guest_zisk/build-rollup/z6m_guest.elf}"
+if [ "$LEAF" = fake ]; then
+  LEAF_CMD="${LEAF_CMD:-$FAKE_LEAF}"
+  LEAF_FLAGS="${LEAF_FLAGS---allow-fake-leaf}"
+else
+  LEAF_CMD="${LEAF_CMD:-$REPO/rollup/leaf/z6m_zisk_leaf.sh}"
+  LEAF_FLAGS="${LEAF_FLAGS-}"
+  ZISKEMU="${ZISKEMU:-ziskemu}"
+fi
 R1_LEN="${R1_LEN:-3}"
 R2_LEN="${R2_LEN:-4}"
 SCAN="${SCAN:-1500}"
@@ -43,12 +62,22 @@ done
 for f in "$ROLLUP_CLI" "$LEAF_CMD" "$WITNESS_GENERATOR" "$BACKEND_CLI"; do
   [ -x "$f" ] || { echo "e2e_anvil: not executable: $f"; exit 2; }
 done
+if [ "$LEAF" = real ]; then
+  [ -f "$ROLLUP_ELF" ] || { echo "e2e_anvil: rollup ELF missing: $ROLLUP_ELF (make z6m_guest_zisk_rollup, or set ROLLUP_ELF; LEAF=fake for the fake leaf)"; exit 2; }
+  command -v "$ZISKEMU" >/dev/null 2>&1 || { echo "e2e_anvil: ziskemu not found: $ZISKEMU (set ZISKEMU; LEAF=fake for the fake leaf)"; exit 2; }
+  LEAF_ELF_SHA256="$(sha256sum "$ROLLUP_ELF" | cut -d' ' -f1)"
+  if [ -n "${ROLLUP_ELF_SHA256:-}" ] && [ "$ROLLUP_ELF_SHA256" != "$LEAF_ELF_SHA256" ]; then
+    echo "e2e_anvil: rollup ELF sha256 $LEAF_ELF_SHA256 differs from ROLLUP_ELF_SHA256"; exit 2
+  fi
+  export Z6M_ZISK_ELF="$ROLLUP_ELF" Z6M_ZISK_ELF_SHA256="$LEAF_ELF_SHA256" ZISKEMU
+else LEAF_ELF_SHA256=-; fi
 mkdir -p "$STORE" "$LOGS"
 export TMPDIR="${TMPDIR:-$LOGS}"
 
 ROWS=()
 FAILED=0
 ANVIL_PID=""
+GUARD_PID=""
 row() { ROWS+=("$1|$2|${3:--}|${4:--}"); [ "$2" = PASS ] || [ "$2" = INFO ] || FAILED=1; }
 MAIN_PID=$BASHPID
 # A die inside $(...) cannot add a row to the parent; it leaves the reason in a file.
@@ -74,12 +103,18 @@ cleanup() {
   [ "$BASHPID" = "$MAIN_PID" ] || exit "$rc"
   [ ! -s "$LOGS/fatal.txt" ] || row "fatal" FAIL "$(cat "$LOGS/fatal.txt")"
   [ -z "$ANVIL_PID" ] || kill "$ANVIL_PID" 2>/dev/null || true
+  [ -z "$GUARD_PID" ] || kill "$GUARD_PID" 2>/dev/null || true
   [ "$rc" = 0 ] || FAILED=1
   print_table | tee "$LOGS/summary.txt"
   [ "$FAILED" = 0 ] || exit 1
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+
+if [ "$LEAF" = real ]; then LEAF_DESC="leaf=real cmd=$LEAF_CMD elf=$ROLLUP_ELF elf_sha256=$LEAF_ELF_SHA256 ziskemu=$ZISKEMU"
+else LEAF_DESC="leaf=fake cmd=$LEAF_CMD"; fi
+echo "$LEAF_DESC" | tee "$LOGS/leaf.txt"
+row "leaf" INFO - "$LEAF elf_sha256=$LEAF_ELF_SHA256"
 
 # ---- block info: "hash stateRoot gasUsed txCount" ----
 rpc_block() {
@@ -329,6 +364,29 @@ if driver single "$SB" "$SB"; then
     row "single-block range ($SB) isAggregate=false accepted" PASS "$GS" "terminal=$SB"
   else row "single-block range ($SB) isAggregate=false accepted" FAIL "${GS:--}" "see send_s3.err"; fi
 else row "single-block range ($SB) isAggregate=false accepted" FAIL - "driver failed: $(tail -1 "$LOGS/driver_single.log")"; fi
+
+# ---- mock verifier refused off anvil's default chain ----
+GP="$((ANVIL_PORT + 1))"
+if (exec 3<>"/dev/tcp/127.0.0.1/$GP") 2>/dev/null; then GP=""; for p in $(seq 18801 18900); do ! (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null && { GP=$p; break; }; done; fi
+anvil --port "$GP" --chain-id 10200 >"$LOGS/anvil_guard.log" 2>&1 &
+GUARD_PID=$!
+GRPC="http://127.0.0.1:$GP"
+for _ in $(seq 100); do cast chain-id --rpc-url "$GRPC" >/dev/null 2>&1 && break; sleep 0.2; done
+if [ "$(cast chain-id --rpc-url "$GRPC" 2>/dev/null)" = 10200 ]; then
+  GPOSTER="$(cast rpc --rpc-url "$GRPC" eth_accounts | jq -r '.[0]')"
+  MOCKCODE="$(cd "$REPO/contracts" && forge inspect src/MockZiskVerifier.sol:MockZiskVerifier bytecode 2>"$LOGS/guard_inspect.err")"
+  if cast send --from "$GPOSTER" --unlocked --rpc-url "$GRPC" --create "$MOCKCODE" >"$LOGS/guard_mock_deploy.log" 2>&1; then
+    row "mock verifier deploy on chain 10200 refused" FAIL - "deployment succeeded"
+  elif tr A-Z a-z <"$LOGS/guard_mock_deploy.log" | grep -qE "notlocalchain|$(cast sig 'NotLocalChain()' | tr 'A-F' 'a-f' | sed 's/^0x//')"; then
+    row "mock verifier deploy on chain 10200 refused" PASS - "NotLocalChain: $(grep -m1 -iE 'revert|NotLocalChain|error' "$LOGS/guard_mock_deploy.log" | cut -c1-80)"
+  else row "mock verifier deploy on chain 10200 refused" FAIL - "$(head -1 "$LOGS/guard_mock_deploy.log")"; fi
+  if (cd "$REPO/contracts" && forge script script/DeployAndSubmit.s.sol:DeployAndSubmit --rpc-url "$GRPC" --broadcast --unlocked --sender "$GPOSTER" >"$LOGS/guard_script.log" 2>&1); then
+    row "deploy script on chain 10200 refused" FAIL - "script succeeded"
+  elif grep -q "mock verifier only on chain 31337" "$LOGS/guard_script.log"; then
+    row "deploy script on chain 10200 refused" PASS - "mock verifier only on chain 31337"
+  else row "deploy script on chain 10200 refused" FAIL - "$(tail -1 "$LOGS/guard_script.log")"; fi
+else row "mock verifier chain guard" FAIL - "guard anvil did not start (see $LOGS/anvil_guard.log)"; fi
+kill "$GUARD_PID" 2>/dev/null || true
 
 row "ranges (blocks with tx)" INFO - "r1=$TX1 r2=$TX2 r3=$TX3"
 exit 0

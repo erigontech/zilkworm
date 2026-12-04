@@ -1,0 +1,12 @@
+# Guest workspace for the ZisK resolver
+[workspace]
+
+[package]
+name = "z6m_gnosis_chiado_leaf_workspace"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "z6m_gnosis_chiado_leaf"
+path = "leaf_stub/main.rs"

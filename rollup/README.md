@@ -91,19 +91,24 @@ BUILD=build_rollup WITNESS_DIR=<samples-dir> rollup/scripts/e2e_anvil.sh   # off
 
 | Item | Detail |
 |---|---|
-| Variables | `RPC` (default `http://127.0.0.1:18545`), `WITNESS_DIR` (offline), `BACKEND` (only `mock`), `FROM MID TO`, `R1_LEN`, `R2_LEN`, `SCAN`, `OUT`, `STORE`, `LOGS`, `ANVIL_PORT`; full list in the script header |
+| Variables | `RPC` (default `http://127.0.0.1:18545`), `WITNESS_DIR` (offline), `LEAF` (`real` default, `fake`), `ROLLUP_ELF`, `ZISKEMU`, `BACKEND` (only `mock`), `FROM MID TO`, `R1_LEN`, `R2_LEN`, `SCAN`, `OUT`, `STORE`, `LOGS`, `ANVIL_PORT`; full list in the script header |
 | Range | Live: the `SCAN` (1500) blocks ending at `LATEST-100`, the densest window of `R1_LEN + R2_LEN + 4` = 11 blocks. Offline: the last `SCAN` sample numbers; the samples must hold 11 contiguous blocks, including `FROM-1` (the checks compare `anchor.json` with block `FROM-1`) |
 | Anvil port | First free port from 18700; set `ANVIL_PORT` to choose one. Anvil is killed on exit |
-| Steps | Two driver runs, deploy `GnosisRangeVerifier` with the mock verifier, two `submitRange` calls, replay, wrong-anchor, tampered-publics, missing-block, non-adjacent-fold and restart cases, then a single-block range submitted with `isAggregate=false`. `R1_LEN+R2_LEN` and `FROM..TO` must cover at least 3 blocks (exit 2 otherwise) |
+| Steps | Two driver runs, deploy `GnosisRangeVerifier` with the mock verifier, two `submitRange` calls, replay, wrong-anchor, tampered-publics, missing-block, non-adjacent-fold and restart cases, a single-block range submitted with `isAggregate=false`, then the mock-verifier chain guard on a second anvil (chain 10200). `R1_LEN+R2_LEN` and `FROM..TO` must cover at least 3 blocks (exit 2 otherwise) |
 | Result | A table and `E2E PASS` or `E2E FAIL`, under `$OUT/logs-<run id>/summary.txt`. Exit 0 pass, 1 failure, 2 missing tool, missing executable or a `BACKEND` other than `mock` |
 | First run | `forge` downloads the Solidity compiler on first use (needs network access) |
 
-### The real leaf plugs in as one more executable (M5 part 2)
+### The e2e default is the real leaf (M5 part 2)
 
-`LEAF_CMD` is the leaf executable and `LEAF_FLAGS` the extra driver flags (default `--allow-fake-leaf`).
+`e2e_anvil.sh` runs `rollup/leaf/z6m_zisk_leaf.sh` on the rollup ELF under ziskemu. The fake leaf runs only when asked.
 
-```
-LEAF_CMD=<path-to-real-leaf-wrapper> LEAF_FLAGS="" rollup/scripts/e2e_anvil.sh
-```
+| Item | Detail |
+|---|---|
+| Inputs | `ROLLUP_ELF` (default `prover/guest_zisk/build-rollup/z6m_guest.elf`, from `make z6m_guest_zisk_rollup`), `ZISKEMU` (default `ziskemu` on `PATH`), optional `ROLLUP_ELF_SHA256` pin |
+| Missing input | Exit 2 with a message; there is no fallback to the fake leaf |
+| Record | The ELF sha256 is printed, written to `$LOGS/leaf.txt` and shown in the `leaf` row of the table |
+| Fake leaf | `LEAF=fake` or `--allow-fake-leaf` (with `LEAF_FLAGS` defaulting to `--allow-fake-leaf`) |
+| Custom leaf | `LEAF_CMD=<executable>` replaces the command; it must follow the leaf contract in `docs/rollup/driver.md` |
+| Chain guard | A second anvil on chain id 10200 must refuse the mock verifier, both through the constructor (`NotLocalChain`, selector `0x36afe550`) and through `DeployAndSubmit.s.sol` |
 
-The wrapper must follow the leaf contract in `docs/rollup/driver.md`: `--mfbd <path> --witness-json <path> --out <path> --chain-id <id>`, a 256-byte v1 stream. `e2e_anvil.sh` runs only with the mock backend and the mock verifier, which checks only the digest, so a real leaf's proofs mean nothing there. Part 2 must also add a `zisk` backend that proves (today it constructs and fails at the first leaf, exit 1) and make the driver set `LeafInput.input` and `LeafInput.elf`; the leaf contract itself already fits.
+The script runs only with the mock backend and the mock verifier, which checks only the digest, so the proofs mean nothing there; the leaf's 256-byte stream is the real one. Part 2 must also add a `zisk` backend that proves (today it constructs and fails at the first leaf, exit 1) and make the driver set `LeafInput.input` and `LeafInput.elf`; the leaf contract itself already fits.

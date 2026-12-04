@@ -4,9 +4,11 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 toml="${1:-$here/gnosis_chiado.toml}"
 circuit="${2:-$here/../aggregate_publics.circom}"
-exec python3 -I - "$toml" "$circuit" <<'PY'
+strict=""; [ -n "${1:-}" ] || strict=strict
+exec python3 -I - "$toml" "$circuit" "$strict" <<'PY'
 import sys, os, tomllib
 toml, circuit = sys.argv[1:3]
+strict = len(sys.argv) > 3 and sys.argv[3] == "strict"
 cfg = tomllib.load(open(toml, "rb"))
 errs = []
 allowed = {"programs", "aggregate-publics", "normalize-publics", "free-inputs", "n-publics-agg"}
@@ -22,6 +24,14 @@ elif len(progs) != 1:
     errs.append(f"programs must have exactly one entry (empty allows any leaf), got {len(progs)}")
 elif "PLACEHOLDER" in progs[0]:
     errs.append(f"programs entry is still the placeholder: {progs[0]}")
+else:
+    ws = os.path.join(os.path.dirname(os.path.abspath(toml)), "..", "Cargo.toml")
+    if os.path.exists(ws):
+        bins = [b.get("name") for b in tomllib.load(open(ws, "rb")).get("bin", [])]
+        if progs[0] not in bins:
+            errs.append(f"programs entry {progs[0]} is not a bin target of {os.path.normpath(ws)}: {bins}")
+    elif strict:
+        errs.append(f"workspace manifest missing: {os.path.normpath(ws)}")
 if not is_int(cfg.get("n-publics-agg")) or cfg.get("n-publics-agg") != 64:
     errs.append("n-publics-agg must be 64")
 fi = cfg.get("free-inputs", 0)

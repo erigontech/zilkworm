@@ -89,7 +89,47 @@ The EIP-2935 history contract keeps the last 8191 block hashes in a ring buffer.
 | New leaf build | New leaf VK, new recurser VK, new `GnosisRangeVerifier` deployment |
 | Empty list | An empty or absent `programs` makes the recurser accept leaves from any program (`ziskbuild/src/aggregation.rs@v1.3.2-alpha:11-15`; scaffold gate `{% if n_programs > 0 %}` in `recurser/templates/aggregator.circom.tera@v1.3.2-alpha:8,21,85`) |
 | Required list | Exactly one entry, the leaf program whose VK is the contract's `leafProgramVK` |
-| Current state | The entry is `gnosis_chiado_leaf_PLACEHOLDER` until the leaf program VK of the rollup ZisK guest is derived; setup fails until it is replaced |
+| Current state | The entry is `z6m_gnosis_chiado_leaf`, the bin target of `rollup/circuits/Cargo.toml`; `check_config.sh` passes. The VK behind it is not derived yet, see the next section |
+
+## The recurser finds the leaf ELF by bin target name
+
+| Fact | Detail |
+|---|---|
+| Entry meaning | A bin target name in the guest workspace, not a package name and not a VK (`ziskbuild/src/aggregation.rs@v1.3.2-alpha:177-230`, `build.rs` `generate_elf_paths`) |
+| Workspace | The directory two levels above the TOML (`cli/src/commands/user/recurser_common.rs@v1.3.2-alpha:29-46`). Here that is `rollup/circuits/`, which holds `Cargo.toml` (one stub bin, `leaf_stub/main.rs`), `aggregations/gnosis_chiado.toml` and `aggregate_publics.circom`, so no copy step is needed |
+| ELF path | `<cargo target dir>/elf/riscv64ima-zisk-zkvm-elf/<release or debug>/z6m_gnosis_chiado_leaf`; release is tried first. The target dir comes from `cargo metadata` (honours `CARGO_TARGET_DIR`) |
+| Our ELF | The C++ rollup ELF is not built by cargo. `rollup/circuits/stage_leaf_elf.sh <rollup ELF>` copies it to that path (release) and runs `check_config.sh`. The stub binary is not used |
+| Failure modes | Unknown name: `references unknown guest program`; ELF absent: `Failed to read ELF` |
+| Profile | The CLI builds the name map for release and falls back to debug only when `cargo metadata` fails; it never checks that the release file exists, so a missing release ELF is an error, not a debug pick (`recurser_common.rs@v1.3.2-alpha:29-46`). Per-entry release-then-debug fallback exists only in the `build.rs` path |
+| Rust stub | Unavoidable: the resolver needs a cargo package with a bin target. Stage the ELF after any cargo build in `rollup/circuits/`, which would write the stub to the same path |
+| Not checked here | The resolver itself needs `cargo-zisk` (not installable here); the layout is read from the 1.3.2 source and `cargo metadata` on the stub manifest lists exactly one bin, `z6m_gnosis_chiado_leaf` |
+
+## The leaf program VK is derived on the GPU box
+
+The leaf program is the rollup ELF built by `make z6m_guest_zisk_rollup` (`Z6M_ROLLUP=ON`, `Z6M_CHAIN=chiado`). Its sha256 is `bc19bd8b74720cb076454a12ef0992735ab9c117c8830c5f15fa4f7f4bd31a53` at the commit that introduced this section. Any other ELF is another program with another VK.
+
+| Item | Detail |
+|---|---|
+| Definition | The Merkle root of the ROM trace of the ELF (4 Goldilocks limbs); the hash family and blowup come from the proving key (`rom-setup/src/rom_merkle.rs@v1.3.2-alpha`) |
+| Command | `cargo-zisk setup -e <rollup ELF> [-k <proving key dir>]`; it caches ROM and verkey and prints the program name and the ELF blake3, not the VK. `z6m_prover_zisk setup` prints `program VK` (4 decimal u64 limbs) but embeds the ELF it was built with, so build it on the rollup ELF |
+| Inputs | A ZisK 1.3.2-alpha proving key directory (default `~/.zisk/provingKey`, from `ziskup --provingkey`), metadata files at least; no GPU needed for this step |
+| Cache | `$ZISK_CACHE_DIR`, else `$ZISK_HOME/cache`, else `~/.zisk/cache`, file `<blake3(elf)>_..._.verkey.bin`; the recurser setup reads it |
+| Cross-check | `cargo-zisk-dev export-solidity-calldata -p <plonk.proof>` prints `programVK` from any PLONK proof of the leaf |
+| Encoding | `bytes32`: 4 u64 big-endian, limb 0 first |
+| Cannot run here | No `cargo-zisk`, `cargo-zisk-dev` or `ziskup` on `PATH`, no `~/.zisk`, no proving key. `z6m_prover_zisk setup` with `ZISK_HOME` pointing at an empty directory fails with `Error: ZisK proving key not found at <ZISK_HOME>/provingKey` (`src/service.rs:244`). Log: `temp/runtime/gnosis/M3/logs/B/20_vk_evidence.log` and `21_vk_setup_attempt.log` |
+
+| Step on the GPU box | Command |
+|---|---|
+| Stage the ELF | `rollup/circuits/stage_leaf_elf.sh prover/guest_zisk/build-rollup/z6m_guest.elf` |
+| Leaf VK | `cargo-zisk setup -e prover/guest_zisk/build-rollup/z6m_guest.elf` |
+| Recurser | `cargo-zisk setup --aggregation rollup/circuits/aggregations/gnosis_chiado.toml` |
+
+| Consumer of the VK | Value |
+|---|---|
+| `GnosisRangeVerifier` constructor `leafProgramVK_` (`LEAF_VK` in `DeployAndSubmit.s.sol`) | The leaf VK as `bytes32` |
+| Driver `--leaf-vk` (and backend CLI) | Same 32 bytes as hex; `--test-keys` stays test-only |
+| Recurser allow-list | Not typed in: the VK is derived from the staged ELF through the bin target name, then baked into the recurser circuit; settlement check 8 compares it with `leafProgramVK` |
+| `e2e_anvil.sh` | Uses the shared example keys; the mock verifier checks the digest only, so the leaf VK is not exercised there |
 
 ## An empty allow-list lets any guest be folded
 
