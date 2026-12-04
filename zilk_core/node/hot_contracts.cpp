@@ -551,7 +551,8 @@ void HotWarm::persist_load() noexcept {
                 std::memcpy(&first_s, e + 44, 8);
                 std::memcpy(&done_s, e + 52, 8);
                 off += kHwFixed;
-                if (!std::isfinite(frac) || !std::isfinite(warmed_s) || !std::isfinite(done_s)) {
+                if (!std::isfinite(frac) || !std::isfinite(warmed_s) || !std::isfinite(done_s) ||
+                    !std::isfinite(first_s)) {
                     why = "bad double";
                     break;
                 }

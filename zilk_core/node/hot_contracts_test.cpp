@@ -522,6 +522,17 @@ TEST_CASE("hotwarm persist: a missing, truncated or corrupt file starts from scr
         CHECK(w.warm_one() == static_cast<uint64_t>(kRows));
         CHECK(w.stats().rows == kRows);
     }
+    SECTION("truncated file") {
+        {
+            HotWarm w{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
+            REQUIRE(w.warm_one() == static_cast<uint64_t>(kRows));
+        }
+        const auto size = std::filesystem::file_size(path);
+        std::filesystem::resize_file(path, size / 2);  // the payload cut in half: the crc cannot match
+        HotWarm w2{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
+        CHECK(w2.warm_one() == static_cast<uint64_t>(kRows));
+        CHECK(w2.stats().rows == kRows);
+    }
     std::filesystem::remove(path);
 }
 
