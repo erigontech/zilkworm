@@ -2213,6 +2213,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.early_fold_snap_us = em.snap_us;
             u.early_fold_work_us = em.work_us;
             u.early_fold_wait_us = res.folds.early_wait_us;
+            u.early_fold_awaited = em.awaited;
+            u.early_fold_await_slots = em.await_slots;
+            u.early_fold_await_work_us = em.await_work_us;
+            u.early_fold_await_busy = em.await_busy;
         }
         if (root_writes_only) {
             // What the pre-reply fold read: position-served node reads, the

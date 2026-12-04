@@ -43,6 +43,10 @@ struct EarlyFoldMeters {
     uint32_t hook_us{0};  //!< the engine thread's time in the observer (copies included)
     uint32_t snap_us{0};  //!< ...of which copying the slots and queueing
     uint32_t work_us{0};  //!< the used folds' own wall time, which the check did not spend
+    //! The takes that waited for a fold still running (the early_fold_wait_us inside): awaited how many,
+    //! await_slots the largest awaited fold's slots, await_work_us that fold's own wall, await_busy the
+    //! fold threads busy at the first wait.
+    uint32_t awaited{0}, await_slots{0}, await_work_us{0}, await_busy{0};
 };
 
 //! A fold thread's node source: the block's own view, over the block's node cache (read under its locks). Null: no snapshot.
@@ -70,6 +74,8 @@ class EarlyFoldSet {
     bool steal(Task& t) noexcept;
     //! Engine thread: waits until a running task is done.
     void wait_done(Task& t) noexcept;
+    //! Fold threads with a task popped and not done, now (the take's wait meter).
+    unsigned busy() noexcept;
     //! The threads leave once the queue is empty, or at once if abandoned.
     void close(bool abandon) noexcept;
     //! After close(true): waits until no thread is in a fold or holds a read snapshot.
