@@ -196,12 +196,17 @@ TEST_CASE("absent filter: a saved file loads and replays the commits past its he
     const auto file = dir.path / "store.absent";
     REQUIRE(fx.f->save(file, h1, word(999)));
     // Two commits past the file: the replay must learn them from the journal.
+    // The undo records are the pipeline's project_undo shape: every key the
+    // block wrote, with the pre-block value (absent here: the block created it).
     fx.block(3, [&](BlockWriteSet& ws) {
         ws.accounts.push_back({B, acc_row(2)});
         ws.storage.push_back({B, s2, word(6)});
+        ws.undo.accounts.push_back({B, std::nullopt});
+        ws.undo.storage.push_back({B, s2, evmc::bytes32{}});
     });
     fx.block(4, [&](BlockWriteSet& ws) {
         ws.accounts.push_back({C, acc_row(3)});
+        ws.undo.accounts.push_back({C, std::nullopt});
     });
     AbsenceFilter f2{AbsenceFilter::Mode::kOn};
     REQUIRE(f2.load_and_replay(*fx.db, file));

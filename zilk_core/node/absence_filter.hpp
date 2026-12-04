@@ -62,17 +62,23 @@ class AbsenceFilter {
     bool probe_account(const evmc::address& a) const noexcept {
         if (state_.load(std::memory_order_acquire) != State::kReady) return true;
         probes_.fetch_add(1, std::memory_order_relaxed);
-        return probe_(key_account(a));
+        if (probe_(key_account(a))) return true;
+        absent_.fetch_add(1, std::memory_order_relaxed);
+        return false;
     }
     bool probe_slot(const evmc::address& a, const evmc::bytes32& slot) const noexcept {
         if (state_.load(std::memory_order_acquire) != State::kReady) return true;
         probes_.fetch_add(1, std::memory_order_relaxed);
-        return probe_(key_slot(a, slot));
+        if (probe_(key_slot(a, slot))) return true;
+        absent_.fetch_add(1, std::memory_order_relaxed);
+        return false;
     }
     bool probe_code(const evmc::bytes32& h) const noexcept {
         if (state_.load(std::memory_order_acquire) != State::kReady) return true;
         probes_.fetch_add(1, std::memory_order_relaxed);
-        return probe_(key_code(h));
+        if (probe_(key_code(h))) return true;
+        absent_.fetch_add(1, std::memory_order_relaxed);
+        return false;
     }
     //! --absent-filter verify: the mdbx read that followed an "absent" found a
     //! row. One loud line, counted; the read's result stands (never a wrong answer).
