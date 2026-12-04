@@ -2533,7 +2533,7 @@ std::string EngineApi::handle(std::string_view body) {
                                 (detail && out.refault.valid ? refault_json(out) : std::string{}) +
                                 (detail && out.mem.valid ? mem_json(out) : std::string{}) +
                                 // the hotter-contract warmer's tally, "" with --hot-warm off
-                                pipe_.hotwarm_json() + pipe_.pressure_json() +
+                                pipe_.hotwarm_json() + pipe_.warmrec_json() + pipe_.pressure_json() +
                                 // "us" and "majflt" come last, so that nothing before them moves. "us":
                                 // the pipeline's stretches in microseconds (pipeline = their sum + untimed);
                                 // "parts" splits sync, setup, prewarm, exec, prefetch, witness and tail, and

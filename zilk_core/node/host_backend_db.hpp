@@ -13,6 +13,7 @@
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/slot_track.hpp>
+#include <zilk_core/node/warm_recorder.hpp>
 
 #include <bit>
 #include <memory>
@@ -142,6 +143,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         bool from_db = false;
         uint64_t miss_ns = 0;
         if (probe_slow_hook_for_test != nullptr) probe_slow_hook_for_test();  // the probe's seat
+        warm_note_account(addr);
         switch (flat_.account(addr, held)) {
             case FlatCache::Hit::kPresent:
                 row = held;
@@ -158,6 +160,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
                 const auto tm0 = std::chrono::steady_clock::now();  // the window opens past the cache's probe
                 row = db_.get_account(txn_, addr);
                 m.end();
+                if (warm_on()) warm_miss(WarmKey::account(addr));
                 miss_ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - tm0).count());
                 if (mh != nullptr && !row) ++mh->absent;  // flat_miss_absent's total (the meter's gate)
                 if (cold_log_ != nullptr) log_cold_(0, addr, {}, t0);
@@ -205,6 +208,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         bool from_db = false;
         uint64_t miss_ns = 0;
         if (probe_slow_hook_for_test != nullptr) probe_slow_hook_for_test();  // the probe's seat
+        warm_note_slot(addr, key);
         switch (flat_.storage(addr, key, held)) {
             case FlatCache::Hit::kPresent:
                 v = held;
@@ -221,6 +225,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
                 const auto tm0 = std::chrono::steady_clock::now();  // the window opens past the cache's probe
                 v = db_.get_storage(txn_, addr, key);  // touches the slot itself
                 m.end();
+                if (warm_on()) warm_miss(WarmKey::slot(addr, key));
                 miss_ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - tm0).count());
                 if (mh != nullptr && !v) ++mh->absent;  // flat_miss_absent's total (the meter's gate)
                 if (cold_log_ != nullptr) log_cold_(1, addr, key, t0);
@@ -264,6 +269,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             const auto tm0 = std::chrono::steady_clock::now();  // the window opens past the cache's probe
             const auto c = db_.get_code(txn_, code_hash);
             m.end();
+            if (warm_on()) warm_miss(WarmKey::code(code_hash));
             miss_ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - tm0).count());
             if (cold_log_ != nullptr) log_cold_(2, {}, code_hash, t0);
             ++reads_.codes;
@@ -275,6 +281,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         }
         const auto ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
         if (from_db) reads_.code_ns += miss_ns; else reads_.code_hit_ns += ns;
+        warm_note_code(code_hash, out.size());
         return out;
     }
 
