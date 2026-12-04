@@ -105,7 +105,8 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
 
     //! The same counters as the serial pass's meter takes them (silkworm::SerialStats::probe), per kind: the reads that
     //! reached this backend (the flat cache's hits and misses; all of them without a cache), the ones the database answered
-    //! (its misses), and the time spent in all of them (both halves of the ns split, so that it matches those counts).
+    //! (its misses), and their time: the hit half is the whole window, the miss half the mdbx call alone (the probe, the
+    //! fill and the trie cross-check are the lap's, not the db half's).
     ::silkworm::BackendReads backend_reads() const noexcept {
         using Reads = ::silkworm::BackendReads;
         Reads r;
