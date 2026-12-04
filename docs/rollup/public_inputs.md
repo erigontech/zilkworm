@@ -11,7 +11,7 @@ A v1 public-values blob asserts the following.
 | Chain | The execution ran under chain id `chainId`, 10200 (Chiado) or 100 (Gnosis); the guest takes the config from the network in its input and commits that id, and the settlement contract checks it against its immutable |
 | Anchor | State root `anchorStateRoot` belongs to the block `(anchorNumber, anchorHash)`, the pre-state of the range |
 | Terminal | Executing blocks `anchorNumber+1 .. terminalNumber` on the anchor state yields block `(terminalNumber, terminalHash)` with post-state root `terminalStateRoot` |
-| Leaf | The leaf guest executes exactly one block: `terminalNumber = anchorNumber + 1` |
+| Leaf | The leaf guest executes K chained blocks, 1 <= K <= `kRollupMaxBlocks`: `terminalNumber = anchorNumber + K` (K = 1 is one block, see "Multi-block input") |
 | Aggregate | The fold of two contiguous ranges is the contiguous range: anchor from the first, terminal from the second |
 
 ## Supported chains
@@ -38,6 +38,35 @@ One leaf guest, one fold circuit and one settlement contract serve every chain. 
 | 39..63 | padding | u32 | zero | Constant |
 
 Stream offsets (256 bytes): schema 0..3, chainId 4..11, anchorNumber 12..19, anchorHash 20..51, anchorStateRoot 52..83, terminalNumber 84..91, terminalHash 92..123, terminalStateRoot 124..155, zero 156..255. The stream bytes of a 32-byte field are the field itself, so `anchorHash == bytes32(stream[20:52])`.
+
+## Multi-block input
+
+The leaf guest takes one MFBD envelope holding K blocks. Each block keeps its own single-block bundle, so a K-block input is K one-block MFBD files framed together (`mfbd_chain OUT IN...`, `zilk_core/dev/cli/mfbd_chain.cpp`).
+
+| Field | Layout |
+|---|---|
+| Header, bytes 0..3 | magic `MFBD` |
+| Header, bytes 4..7 | version, u32 little-endian, 1 |
+| Header, bytes 8..15 | `n_bundles` = K, u64 little-endian |
+| Bundles | K bundles back to back from byte 16, each the bundle of one single-block MFBD file (that file minus its 16-byte header), each followed by zero padding to the next 8-byte boundary |
+| Max K | `kRollupMaxBlocks`, compile-time, default 64 (`-DZ6M_ROLLUP_MAX_BLOCKS=N` at configure time) |
+| K = 0 or K > max | the run fails, all 64 slots zero |
+| K = 1 | byte-identical to the single-block input of the previous guest |
+
+Each bundle gets the full single-block validation on its own witness and parent header. Bundle k > 0 must also link to bundle k-1, checked in the guest; any failure leaves the output empty.
+
+| Link rule for bundle k > 0 | Checked against |
+|---|---|
+| Parent hash | `block.parent_hash` equals the block hash the guest computed for block k-1 |
+| Number | `block.number` equals the number of block k-1 plus 1 |
+| Chain | the network of bundle k resolves to the chain id of bundle k-1 |
+| Parent state root | the state root of the parent header that authenticates bundle k's witness equals the post-state root of block k-1 |
+
+| Public value | Source |
+|---|---|
+| `anchorNumber`, `anchorHash`, `anchorStateRoot` | bundle 0 |
+| `terminalNumber`, `terminalHash`, `terminalStateRoot` | bundle K-1 |
+| `chainId` | the chain every bundle shares |
 
 ## Allowed chains
 
