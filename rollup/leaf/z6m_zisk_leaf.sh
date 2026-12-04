@@ -72,3 +72,5 @@ if [ "$magic" != 31564e47d827000000000000 ]; then
     die "not a v1 Chiado stream (schema magic and chain id 10200 expected): wrong guest ELF?"
 fi
 mv "$out.tmp.$$" "$out"
+steps=$(sed -n 's/^process_rom() steps=\([0-9][0-9]*\).*/\1/p' "$emu_log" | tail -n 1)
+[ -z "$steps" ] || echo "z6m_zisk_leaf: steps $steps"

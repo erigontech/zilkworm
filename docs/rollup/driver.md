@@ -40,7 +40,7 @@ In every table below `<store>` is `--store`, `<chain>` is `10200` (Chiado), `<n>
 |---|---|
 | Inputs | `block.mfbd`, `witness.json` |
 | Outputs | `jobs/block/<n>/leaf.stream` (256 bytes), `leaf.json`; proof store `<store>/<chain>/<backend>/leaf/<n-1>-<n>.{json,bin,driver.json}`; scratch `<chain>/work/leaf-<n>.slots` |
-| `leaf.json` | `block`, `leaf`, `backend`, `streamSha256`, `witnessSha256`, `mfbdSha256`, `publics`, `anchor`, `terminal` |
+| `leaf.json` | `block`, `leaf`, `backend`, `streamSha256`, `witnessSha256`, `mfbdSha256`, `publics`, `anchor`, `terminal`, `steps` (optional) |
 | Validation on load | `leaf.json` matches the stream hash, the witness and MFBD hashes, the backend and the leaf tag; the stream decodes with anchor `<n-1>`, terminal `<n>`, and the block hash, state root and parent hash of `facts.json`, and for the first block of the range the whole anchor (number, hash, state root) equals the parent header of the block; the proof store artifact has the same publics, carries the same leaf tag and passes `backend.verify`. Any failure reruns the leaf (stale `leaf.json` and `leaf.stream` are removed first) |
 | Binding to the input | A changed witness or MFBD changes `witnessSha256` or `mfbdSha256`, so the leaf is redone |
 | Backend check | `ProofBackend::prove_leaf` must return publics equal to the stream; any difference fails the leaf (`failed` event) before anything is saved or folded |
@@ -159,6 +159,7 @@ The node source fills `mfbd` only and leaves `witness_json` empty. Its facts are
 | Output path | `<out>` is a temporary name next to `leaf.stream` (`leaf.stream.leaf.tmp.<pid>.<seq>`, unique per run); the driver validates it, fsyncs it and renames it |
 | Cross-check | The driver checks the stream against the block's own facts: anchor `<n-1>`, terminal `<n>`, block hash, state root and parent hash. A leaf that proves another block is rejected. For the first block of the range the anchor state root is checked too, see the trust table below |
 | Capture | Stdout and stderr, bounded to 16 KiB, are kept in the failure event |
+| Steps line | A leaf may print one line `z6m_zisk_leaf: steps <n>` (decimal, whole line) on success. The driver takes the last such line of the captured output as `steps`, writes it to `leaf.json` and adds it to the leaf `done` event; a `skipped` leaf event reads it back from `leaf.json`. No line, no `steps` field (the fake leaf prints none) |
 | Descriptors | The leaf is started with `fork` and `exec`; every descriptor above 2 is marked close-on-exec first (including RPC sockets and the proof store's files), so the child inherits only stdin from `/dev/null` and stdout and stderr on the capture pipe |
 
 | Fake leaf `z6m_fake_leaf` | Detail |
@@ -176,7 +177,7 @@ The real leaf (ZisK emulator on the Chiado guest, M5 part 2) plugs in as one mor
 | Step | Real leaf: `rollup/leaf/z6m_zisk_leaf.sh` |
 |---|---|
 | Interface | `[--elf PATH] --mfbd P --witness-json P --out P --chain-id N`; never reads the witness JSON. Env: `Z6M_ZISK_ELF` (default ELF), `Z6M_ZISK_ELF_SHA256` (optional pin), `ZISKEMU` (default `ziskemu` on `PATH`) |
-| Work | Frames the MFBD as `[u64 LE len][raw][pad8]`, runs ziskemu on the rollup ELF, writes the first 256 output bytes to `--out` |
+| Work | Frames the MFBD as `[u64 LE len][raw][pad8]`, runs ziskemu (`-m`) on the rollup ELF, writes the first 256 output bytes to `--out`, then prints `z6m_zisk_leaf: steps <n>` on stdout with `n` from the `process_rom() steps=<n>` line of the ziskemu log (no line when the log has none) |
 | Refusals | Exit non-zero for a chain id other than 10200, a missing ELF or ziskemu, an emulator failure or a guest halt with error, and an all-zero stream, a stream whose first 12 bytes are not the v1 Chiado header (a non-rollup ELF), and a `Z6M_ZISK_ELF_SHA256` pin mismatch (no output file is written) |
 | Build the ELF | `make z6m_guest_zisk_rollup` gives `prover/guest_zisk/build-rollup/z6m_guest.elf` |
 | Wiring | `Z6M_ZISK_ELF=<ELF> z6m_rollup --leaf-cmd rollup/leaf/z6m_zisk_leaf.sh`, omit `--allow-fake-leaf`. `e2e_anvil.sh` uses this real leaf by default (ELF `prover/guest_zisk/build-rollup/z6m_guest.elf`, `ROLLUP_ELF` overrides, `ZISKEMU` or `ziskemu` on `PATH`); it exits 2 when either is missing and prints the ELF sha256. The fake leaf runs only with `LEAF=fake` or `--allow-fake-leaf` |
@@ -251,6 +252,8 @@ A cell is `y` when the field is present, `-` when absent.
 | `block` | y | y | y | y | y | y |
 | `blockHash` | y | y | - | y | y | y |
 | `gasUsed` | y | y | - | y | y | y |
+| `txCount` (transactions in the block, from `facts.json`) | y | y | - | y | y | y |
+| `steps` (emulator steps, only when the leaf reports them) | - | - | - | y | y | - |
 | `inputBytes` | y (raw block bytes) | y (witness bytes) | - | y (MFBD bytes) | - | y (MFBD bytes) |
 | `outputBytes` | y (MFBD bytes) | y (MFBD bytes) | - | y (256) | - | - |
 | `witnessBytes` | y | - | - | - | - | - |

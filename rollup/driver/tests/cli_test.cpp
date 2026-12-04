@@ -1142,3 +1142,72 @@ TEST_CASE("fold, wrap and calldata events carry the terminal hash", "[driver][cl
     }
     CHECK(seen >= 3);
 }
+
+TEST_CASE("witness and leaf events carry txCount, and leaf events the steps line", "[driver][cli]") {
+    const fs::path store = fresh("txsteps");
+    const std::string fake = ROLLUP_FAKE_LEAF;
+    const fs::path leaf = script(store, "leaf.sh", "echo 'z6m_zisk_leaf: steps 123456'\nexec " + fake + " \"$@\"");
+    const uint64_t b = kA + 1;
+    auto check = [&](const std::vector<json>& ev, const std::string& witness, const std::string& leaf_result, bool steps) {
+        size_t seen = 0;
+        for (const auto& e : ev) {
+            if (e["kind"] != "witness" && e["kind"] != "leaf") continue;
+            if (e["result"] != (e["kind"] == "witness" ? witness : leaf_result)) continue;
+            REQUIRE(e.contains("txCount"));
+            CHECK(e["txCount"].get<uint64_t>() == facts_of(e["block"].get<uint64_t>()).tx_count);
+            if (e["kind"] == "leaf") {
+                CHECK(e.contains("steps") == steps);
+                if (steps) CHECK(e["steps"].get<uint64_t>() == 123456);
+            } else {
+                CHECK_FALSE(e.contains("steps"));
+            }
+            ++seen;
+        }
+        CHECK(seen == 4);
+    };
+    REQUIRE(run(base_args(store, kA, b, leaf.string())).code == 0);
+    check(events(store), "done", "done", true);
+    CHECK(read_json(job_dir(store, kA) / "leaf.json")["steps"] == 123456);
+    const size_t before = events(store).size();
+    REQUIRE(run(base_args(store, kA, b, leaf.string())).code == 0);
+    auto ev = events(store);
+    check(std::vector<json>(ev.begin() + static_cast<std::ptrdiff_t>(before), ev.end()), "skipped", "skipped", true);
+
+    const fs::path plain = fresh("txsteps_plain");
+    REQUIRE(run(base_args(plain, kA, kA)).code == 0);
+    for (const auto& e : events(plain)) {
+        if (e["kind"] == "leaf") CHECK_FALSE(e.contains("steps"));
+        CHECK_FALSE(read_json(job_dir(plain, kA) / "leaf.json").contains("steps"));
+    }
+
+    const fs::path bad = fresh("txsteps_bad");
+    const fs::path fail = script(bad, "leaf.sh", "exit 3");
+    REQUIRE(run(base_args(bad, kA, kA, fail.string())).code == 1);
+    size_t failed = 0;
+    for (const auto& e : events(bad))
+        if (e["kind"] == "leaf" && e["result"] == "not_provable") {
+            CHECK(e["txCount"].get<uint64_t>() == facts_of(kA).tx_count);
+            ++failed;
+        }
+    CHECK(failed == 1);
+}
+
+TEST_CASE("a leaf.json without steps still skips on rerun", "[driver][cli]") {
+    const fs::path store = fresh("nosteps_skip");
+    REQUIRE(run(base_args(store, kA, kA)).code == 0);
+    json lj = read_json(job_dir(store, kA) / "leaf.json");
+    lj.erase("steps");
+    std::ofstream(job_dir(store, kA) / "leaf.json", std::ios::trunc) << lj.dump(2) << "\n";
+    const size_t before = events(store).size();
+    REQUIRE(run(base_args(store, kA, kA)).code == 0);
+    const auto ev = events(store);
+    size_t skipped = 0;
+    for (size_t i = before; i < ev.size(); ++i)
+        if (ev[i]["kind"] == "leaf") {
+            CHECK(ev[i]["result"] == "skipped");
+            CHECK_FALSE(ev[i].contains("steps"));
+            CHECK(ev[i].contains("txCount"));
+            ++skipped;
+        }
+    CHECK(skipped == 1);
+}

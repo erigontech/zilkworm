@@ -446,3 +446,28 @@ TEST_CASE("resolve_command accepts only executable files", "[leaf][external]") {
     CHECK(resolve_command((tmp_dir() / "nonesuch").string()).empty());
     CHECK(resolve_command("sh").size() > 2);
 }
+
+TEST_CASE("the executor parses the steps line from the leaf output", "[leaf][external]") {
+    const auto nums = consecutive_samples(5);
+    LeafJob j = job("steps");
+    j.witness_json = samples_dir() / std::to_string(nums[0]) / "witness.json";
+    std::optional<uint64_t> steps = 7;
+    j.steps = &steps;
+    auto run_with = [&](const std::string& extra) {
+        const fs::path s = script("steps.sh", extra + "\nexec " + ROLLUP_FAKE_LEAF + " \"$@\" " + kFlag);
+        ExternalCommandLeafExecutor ex(opts({s.string()}, 20, "fake"));
+        return ex.run(j).has_value();
+    };
+    SECTION("last well-formed line wins") {
+        REQUIRE(run_with("echo 'z6m_zisk_leaf: steps 5'; echo 'z6m_zisk_leaf: steps 462768'"));
+        CHECK(steps == 462768);
+    }
+    SECTION("no line clears the value") {
+        REQUIRE(run_with("true"));
+        CHECK_FALSE(steps.has_value());
+    }
+    SECTION("malformed lines are ignored") {
+        REQUIRE(run_with("echo 'z6m_zisk_leaf: steps 12x'; echo ' z6m_zisk_leaf: steps 9'; echo 'z6m_zisk_leaf: steps '"));
+        CHECK_FALSE(steps.has_value());
+    }
+}

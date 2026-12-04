@@ -228,7 +228,8 @@ private:
     std::optional<JobFacts> load_witness_job(uint64_t n, std::string* why) const;
     Result<JobFacts> do_witness(uint64_t n, bool* skipped, const Span& sp, json& ev);
     void witness_phase(std::vector<std::optional<JobFacts>>& facts, std::vector<std::string>& errors);
-    bool leaf_valid(uint64_t n, const JobFacts& jf, const BlockRef* anchor, ProofArtifact* art, std::string* why) const;
+    bool leaf_valid(uint64_t n, const JobFacts& jf, const BlockRef* anchor, ProofArtifact* art, std::string* why,
+                    std::optional<uint64_t>* steps) const;
     bool leaf_phase(const std::vector<JobFacts>& facts, std::vector<ProofArtifact>& arts);
     bool tag_ok(Stage s, uint64_t a, uint64_t b) const;
     Result<void> write_tag(Stage s, uint64_t a, uint64_t b);
@@ -481,6 +482,7 @@ void Driver::witness_phase(std::vector<std::optional<JobFacts>>& facts, std::vec
             if (r) {
                 e["blockHash"] = to_hex(r->facts.hash);
                 e["gasUsed"] = r->facts.gas_used;
+                e["txCount"] = r->facts.tx_count;
                 facts[i] = *r;
             } else {
                 e["error"] = r.error().message;
@@ -504,7 +506,8 @@ Result<void> Driver::write_tag(Stage s, uint64_t a, uint64_t b) {
     return write_atomic(sidecar(s, a, b), json{{"leaf", tag_}}.dump() + "\n");
 }
 
-bool Driver::leaf_valid(uint64_t n, const JobFacts& jf, const BlockRef* anchor, ProofArtifact* art, std::string* why) const {
+bool Driver::leaf_valid(uint64_t n, const JobFacts& jf, const BlockRef* anchor, ProofArtifact* art, std::string* why,
+                        std::optional<uint64_t>* steps) const {
     const fs::path d = job_dir(n);
     auto j = read_json(d / "leaf.json");
     auto stream = read_file(d / "leaf.stream");
@@ -546,6 +549,7 @@ bool Driver::leaf_valid(uint64_t n, const JobFacts& jf, const BlockRef* anchor, 
         return false;
     }
     *art = *a;
+    if (j->contains("steps") && (*j)["steps"].is_number_unsigned()) *steps = (*j)["steps"].get<uint64_t>();
     return true;
 }
 
@@ -563,6 +567,7 @@ bool Driver::leaf_phase(const std::vector<JobFacts>& facts, std::vector<ProofArt
             e["block"] = n;
             e["blockHash"] = to_hex(jf.facts.hash);
             e["gasUsed"] = jf.facts.gas_used;
+            e["txCount"] = jf.facts.tx_count;
             e["inputBytes"] = jf.mfbd_bytes;
             e["error"] = reason;
             events_.emit(std::move(e));
@@ -575,11 +580,14 @@ bool Driver::leaf_phase(const std::vector<JobFacts>& facts, std::vector<ProofArt
             anchor = first_anchor(jf, &why);
             if (!anchor) return stop("not_provable", why);
         }
-        if (leaf_valid(n, jf, anchor ? &*anchor : nullptr, &art, &why)) {
+        std::optional<uint64_t> cached_steps;
+        if (leaf_valid(n, jf, anchor ? &*anchor : nullptr, &art, &why, &cached_steps)) {
             json e = base_event("leaf", "skipped", sp);
             e["block"] = n;
             e["blockHash"] = to_hex(jf.facts.hash);
             e["gasUsed"] = jf.facts.gas_used;
+            e["txCount"] = jf.facts.tx_count;
+            if (cached_steps) e["steps"] = *cached_steps;
             events_.emit(std::move(e));
             arts.push_back(art);
             continue;
@@ -592,6 +600,8 @@ bool Driver::leaf_phase(const std::vector<JobFacts>& facts, std::vector<ProofArt
         if (jf.witness_bytes == 0) fs::remove(lj.witness_json, ec);  // a source without witness JSON leaves no stale file
         lj.out = d / "leaf.stream";
         lj.chain_id = o_.chain_id;
+        std::optional<uint64_t> steps;
+        lj.steps = &steps;
         auto stream = leaf_.run(lj);
         if (!stream)
             return stop(stream.error().kind == LeafErrorKind::interrupted ? "interrupted" : "not_provable", std::string(to_string(stream.error().kind)) + ": " + stream.error().message +
@@ -625,11 +635,14 @@ bool Driver::leaf_phase(const std::vector<JobFacts>& facts, std::vector<ProofArt
         lj_json["publics"] = to_hex(*stream);
         lj_json["anchor"] = ref_json(range->anchor);
         lj_json["terminal"] = ref_json(range->terminal);
+        if (steps) lj_json["steps"] = *steps;
         if (auto r = write_atomic(d / "leaf.json", lj_json.dump(2) + "\n"); !r) return stop("failed", r.error().message);
         json e = base_event("leaf", "done", sp);
         e["block"] = n;
         e["blockHash"] = to_hex(jf.facts.hash);
         e["gasUsed"] = jf.facts.gas_used;
+        e["txCount"] = jf.facts.tx_count;
+        if (steps) e["steps"] = *steps;
         e["inputBytes"] = jf.mfbd_bytes;
         e["outputBytes"] = kStreamBytes;
         events_.emit(std::move(e));

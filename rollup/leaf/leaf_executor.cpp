@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
+#include <optional>
 #include <vector>
 #include <iterator>
 #include <cstring>
@@ -63,6 +65,23 @@ void cloexec_from_3() {
 }
 
 constexpr std::string_view kFakeBanner = "FAKE LEAF: proves nothing";
+constexpr std::string_view kStepsPrefix = "z6m_zisk_leaf: steps ";
+
+std::optional<uint64_t> parse_steps(const std::string& out) {
+    std::optional<uint64_t> found;
+    for (size_t pos = 0; pos < out.size();) {
+        size_t end = out.find('\n', pos);
+        if (end == std::string::npos) end = out.size();
+        const std::string_view line(out.data() + pos, end - pos);
+        pos = end + 1;
+        if (!line.starts_with(kStepsPrefix)) continue;
+        const std::string_view num = line.substr(kStepsPrefix.size());
+        uint64_t v = 0;
+        const auto [p, ec] = std::from_chars(num.data(), num.data() + num.size(), v);
+        if (ec == std::errc() && p == num.data() + num.size()) found = v;
+    }
+    return found;
+}
 
 }  // namespace
 
@@ -310,6 +329,7 @@ std::expected<Stream256, LeafError> ExternalCommandLeafExecutor::run(const LeafJ
     }
     Stream s;
     std::copy(data.begin(), data.end(), s.begin());
+    if (job.steps != nullptr) *job.steps = parse_steps(captured);
 
     if (const int fd = open(tmp.c_str(), O_RDONLY); fd >= 0) {
         fsync(fd);

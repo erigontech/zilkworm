@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -33,6 +34,7 @@ struct LeafJob {
     std::filesystem::path witness_json;
     std::filesystem::path out;  // final stream path, written only on success
     uint64_t chain_id = kChiadoChainId;
+    std::optional<uint64_t>* steps = nullptr;
 };
 
 class LeafExecutor {
