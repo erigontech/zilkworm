@@ -133,8 +133,8 @@ uint64_t WarmRecorder::budget() const {
 }
 
 double WarmRecorder::decayed_(const Ent& e, uint64_t h) const noexcept {
-    if (h <= e.last || cfg_.halflife_blocks <= 0) return e.score;
-    return e.score * std::exp2(-static_cast<double>(h - e.last) / cfg_.halflife_blocks);
+    if (h <= e.last || cfg_.halflife_blocks <= 0) return static_cast<double>(e.score);
+    return static_cast<double>(e.score) * std::exp2(-static_cast<double>(h - e.last) / cfg_.halflife_blocks);
 }
 
 void WarmRecorder::take(std::vector<WarmNote>&& v) {
