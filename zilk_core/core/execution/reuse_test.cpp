@@ -4607,31 +4607,31 @@ TEST_CASE("Rebase bench: rebased_diff's share of the ser_rebase lap", "[.][rebas
         if (!c) continue;
         const TxCapture& cap = *c;
         auto t0 = clock::now();
-        for (int r = 0; r < kReps; ++r) {
+        for (int rep = 0; rep < kReps; ++rep) {
             auto d = proc.rebased_diff(cap);
             sink += d.modified_accounts.size();
         }
         full_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t0).count()) / kReps;
         t0 = clock::now();
-        for (int r = 0; r < kCompReps; ++r) {
+        for (int rep = 0; rep < kCompReps; ++rep) {
             evmone::state::StateDiff d = cap.diff;
             sink += d.modified_accounts.size();
         }
         copy_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t0).count()) / kCompReps;
         t0 = clock::now();
-        for (int r = 0; r < kCompReps; ++r) {
-            const DiffIndex modified{cap.diff.modified_accounts};
+        for (int rep = 0; rep < kCompReps; ++rep) {
+            const silkworm::DiffIndex modified{cap.diff.modified_accounts};
             std::vector<const TxCapture::AccountRead*> first(cap.diff.modified_accounts.size(), nullptr);
-            for (const auto& r : cap.accounts) {
-                const auto* m = modified.find(r.addr);
+            for (const auto& rd : cap.accounts) {
+                const auto* m = modified.find(rd.addr);
                 if (m == nullptr) continue;
-                if (first[modified.position(m)] == nullptr) first[modified.position(m)] = &r;
+                if (first[modified.position(m)] == nullptr) first[modified.position(m)] = &rd;
             }
             sink += first.size();
         }
         index_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t0).count()) / kCompReps;
         t0 = clock::now();
-        for (int r = 0; r < kCompReps; ++r) {
+        for (int rep = 0; rep < kCompReps; ++rep) {
             for (const auto& m : cap.diff.modified_accounts) {
                 const auto* pa = env.state().read_account(m.addr);
                 sink += pa != nullptr ? 1 : 0;
