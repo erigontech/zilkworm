@@ -168,8 +168,8 @@ any figure -- it spends its time in the next block's `commit_wait`.
 | `commit_after` | Config::after_commit |
 | `commit_persist` | witness_store_->persist: the block's witness appended to the active segment, whose sync_file_range asks for WAIT_AFTER -- so this is the drive's time, and not a copy's |
 | `commit_flush` | witness_store_->flush, the whole resident set dumped at once. Always 0 as the node runs: the incremental log the pipeline builds never reports a dump due, so only a store in dump mode (witness_store.hpp) ever spends time here |
-| `commit_majflt` | the commit thread's own major faults over its commit (begin_write to after_commit): the page reads the write and the caches took, which `majflt.total` is closed before |
-| `commit_bytes` | the block's dirty bytes (mdbx `txn_space_dirty`, the two txn_info loads `commit_txn` names -- taken with the flag off too now) |
+| `commit_majflt` | the committing thread's own major faults over its commit (begin_write to after_commit) -- the background commit thread's, the engine thread's own with --sync-commit, the flush thread's in batch mode: the page reads the write and the caches took, which `majflt.total` is closed before |
+| `commit_bytes` | the block's dirty bytes (mdbx `txn_space_dirty`, the two txn_info loads `commit_txn` names -- taken with the flag off too now); in batch mode the landing chunk's, over its whole commit |
 
 ### The steady point (top level, when it ran)
 
@@ -517,7 +517,7 @@ leaf read to prove absence` share -- by table and by who read:
 
 | member | meaning |
 |---|---|
-| `flat_miss_absent.acc` / `.slot` | object with `engine` (the engine thread's backend: the serial pass's and the check's misses that found no row), `awaited` (the awaited runs', the `race_tx_*` set), `other` (the block's remaining metered readers: the workers, the re-speculation, the fold's backends), and `total` (all of them; the parts tile it). The gate for item 5 reads `acc`/`slot` against `coldmiss`'s `n` and `cp_cold_us` |
+| `flat_miss_absent.acc` / `.slot` | object with `engine` (the engine thread's backend: the serial pass's and the check's misses that found no row), `awaited` (the awaited runs', the `race_tx_*` set), `other` (the block's remaining metered readers: the workers, the re-speculation, the fold's backends), and `total` (all of them; the parts tile it). The gate for item 5 reads `acc`/`slot` against `coldmiss`'s `n` and `cp_cold_us`; the absent reads have no fault split of their own -- the fault side of the gate is `coldmiss`'s `h[]`, the histogram of the reads' own faults |
 
 Counted where the read is: the total in the cold-read histogram's meter
 (the flag's gate, so zero with `--log-detail off`), the engine's share in
