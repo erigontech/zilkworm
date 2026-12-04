@@ -4000,6 +4000,20 @@ void slow_meter_spin_2ms() {
     while (steady_wall_ns() - t < 2'000'000) {}
 }
 
+void slow_probe_spin_4ms() {
+    const uint64_t t = steady_wall_ns();
+    while (steady_wall_ns() - t < 4'000'000) {}
+}
+
+//! The probe's own cost, stood up by a test: a spin in probe_slow_hook_for_test, which the
+//! backend calls where the flat cache's probe runs. Cleared on every way out.
+struct SlowProbeForTest {
+    explicit SlowProbeForTest(void (*spin)()) { probe_slow_hook_for_test = spin; }
+    ~SlowProbeForTest() { probe_slow_hook_for_test = nullptr; }
+    SlowProbeForTest(const SlowProbeForTest&) = delete;
+    SlowProbeForTest& operator=(const SlowProbeForTest&) = delete;
+};
+
 }  // namespace
 
 TEST_CASE("The db waits carry no meter: a slow meter does not inflate the meter's own brackets",
@@ -4133,6 +4147,41 @@ TEST_CASE("the database waits time the misses alone: the probe is the hit half's
     // The hit half carries the probes: no spin ran on a hit, so it stays read-sized.
     CHECK(on.account_hit_ns > 0);
     CHECK(on.account_hit_ns < 2'000'000);
+}
+
+TEST_CASE("the db_* miss figure leaves the flat probe out", "[node][meter]") {
+    // The probe's seat is before the hit/miss switch: a slow probe must not land in the
+    // misses' figure (it pairs with the miss counts, so us/count is the drive's latency),
+    // whatever it costs the hits' half. The meter's own seat is spun too, so that own is
+    // measured and the subtraction is the real one the db_* figure takes.
+    TempDb tmp{"waits-probe"};
+    Universe u;
+    auto db = backend_db(tmp, u);
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+    DbHostBackend::ReadStats rs{};
+    DbHostBackend::MissOwn own{};
+    {
+        const auto reader = c.reader();
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend be{*db, *rt};
+        be.set_flat_cache(reader);
+        be.set_detail(true);
+        SlowMeterForTest slow{&slow_meter_spin_2ms};
+        SlowProbeForTest probe{&slow_probe_spin_4ms};
+        for (const auto& a : u.accounts) {  // a miss each, the probe spinning in its seat before every read
+            ::zilkworm::Account acc{};
+            be.get_account(a, acc);
+        }
+        rs = be.read_stats();
+        own = be.miss_own_ns();
+    }
+    CAPTURE(rs.account_ns, own.acc);
+    CHECK(rs.accounts == u.accounts.size());
+    CHECK(rs.account_ns > 4'000'000);            // the probe's spin ran in the probe's seat
+    CHECK(rs.account_ns > own.acc);
+    CHECK(rs.account_ns - own.acc < 2'000'000);  // the misses' figure is the reads, not the probes
 }
 
 TEST_CASE("the coldmiss histogram counts the serial side once", "[node][pipeline][meter]") {

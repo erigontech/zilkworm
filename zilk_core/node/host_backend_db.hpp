@@ -28,6 +28,11 @@
 
 namespace zilkworm::host {
 
+//! Test only: stands in for a slow flat-cache probe, in the seat the probe's cost takes --
+//! before the hit/miss switch, so outside the misses' window (and inside it on the old
+//! code). Null in production; a failing test must clear it.
+inline void (*probe_slow_hook_for_test)() = nullptr;
+
 //! --log-detail (redesign-r2-io.md §1.7.3): one backend's cold reads that reached
 //! mdbx, by table: how many, what they waited, and the histogram of the major
 //! faults one read took (0 = the pages were there after all, 1, 2, 3 or more).
@@ -130,6 +135,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         AccountRow held;
         bool from_db = false;
         uint64_t miss_ns = 0;
+        if (probe_slow_hook_for_test != nullptr) probe_slow_hook_for_test();  // the probe's seat
         switch (flat_.account(addr, held)) {
             case FlatCache::Hit::kPresent:
                 row = held;
@@ -189,6 +195,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         evmc::bytes32 held{};
         bool from_db = false;
         uint64_t miss_ns = 0;
+        if (probe_slow_hook_for_test != nullptr) probe_slow_hook_for_test();  // the probe's seat
         switch (flat_.storage(addr, key, held)) {
             case FlatCache::Hit::kPresent:
                 v = held;
@@ -227,6 +234,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         ByteView out{};
         bool from_db = false;
         uint64_t miss_ns = 0;
+        if (probe_slow_hook_for_test != nullptr) probe_slow_hook_for_test();  // the probe's seat
         // A body the cache holds is kept alive by this backend, not by the cache,
         // which may evict it at once: the port promises a view that stays valid for
         // the block, and the mdbx view it replaces did so for the transaction.
