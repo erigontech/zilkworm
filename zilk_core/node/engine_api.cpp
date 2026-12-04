@@ -1567,6 +1567,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"wit_defer_mode\":" + std::to_string(job.out.us.wit_defer_mode) +
                                 ",\"wit_defer_us\":" + std::to_string(job.out.us.wit_defer_us) +
                                 ",\"wit_defer_bytes\":" + std::to_string(job.out.us.wit_defer_bytes) +
+                                ",\"wit_dump_us\":" + std::to_string(job.out.us.wit_dump_us) +
                                 ",\"release\":" + std::to_string(job.out.us.release) +
                                 ",\"stage\":" + std::to_string(job.out.us.stage) +
                                 // --root-writes-only: this block's pre-reply fold, then the previous

@@ -169,6 +169,44 @@ Diffs make a snapshot reusable instead of stale (impl 18 / `state_diff.{hpp,cpp}
 
 512 hoodi blocks ≈ 3–4 MB of diff against a 33 GB base.
 
+### 4.1 Witness files
+
+`GET /witness/<n>` on the diff port answers from the witness store: a map lookup for a
+block still in memory, then two copies of the MFBD into the reply. A witness is in the
+store a few ms after VALID with `--witness-defer on`; before that the route answers 404.
+Each diff-port worker serves one connection at a time. With 2 workers and the 30 s I/O
+timeout as the only idle limit, a feeder posting every 200 ms held one worker and any
+client that parked an idle keep-alive connection held the other, so a third request waited
+up to 30 s. `--diff-workers <n>` (default 8) sets the pool, and `--diff-idle-ms <ms>`
+(default 2000) closes an idle keep-alive connection after that long, or at once when
+another connection is waiting for a worker. A feeder that posts more often than that keeps
+its connection.
+
+On disk without the flag below: with `--keep-witness <n>` (default 128) each landed
+block's witness is appended to `witnesses/witnesses.{0,1}.log` after its commit, on the
+commit thread, as a record in the store's own format (header, sequence number,
+checksums); the two segments take turns and the full one is truncated. That log is for
+the node's restart, not for readers: a block's bytes are not at a known offset and a
+segment can be truncated under a reader.
+
+`--witness-dump-dir <path>` writes each witness to disk as well, so readers need no HTTP:
+
+- `<path>/<n>.mfbd`, written on the thread that assembled the witness (the commit thread
+  with `--witness-defer on`, never the reply path; with `--sync-commit` the whole commit
+  precedes the reply anyway) as a temp file in the same directory,
+  then renamed over the live one. A reader sees the old file or the new one, never part of
+  one. A reorg that re-executes a height replaces its file the same way. With
+  `--witness-defer off` the file is written after the block's commit, on the commit thread;
+  in a batched catch-up, on the batch's witness thread.
+- `<path>/index.jsonl`, one line per write:
+  `{"block":n,"hash":"0x..","bytes":..,"asm_us":..,"dump_us":..,"unix_ms":..}`. The last
+  line for a block names the hash its file holds. A block whose commit fails has its file
+  removed and a line with `"removed":true`.
+- `--witness-dump-keep <n>` (default 1024) files stay; the lowest block numbers go first.
+  The index is never trimmed.
+- A write that fails logs `witness_dump_failed` once for that block and does not fail or
+  delay it. The VALID line carries the write's time as `wit_dump_us`.
+
 ## 5. Numbers that matter
 
 | | |

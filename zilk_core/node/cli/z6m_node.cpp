@@ -322,6 +322,15 @@ void usage() {
         "                         them to disk every <n> blocks (replacing the\n"
         "                         old), instead of writing each into the db on the\n"
         "                         commit path. Default 128 (~1-2 GB); 0 = in-db.\n"
+        "  --witness-dump-dir <path>\n"
+        "                         also write each block's witness to <path>/<n>.mfbd\n"
+        "                         right after it is assembled (temp file + rename),\n"
+        "                         and append a line per write to <path>/index.jsonl\n"
+        "                         (block, hash, bytes, asm_us, dump_us, unix_ms). A\n"
+        "                         reorg replaces the file. Off by default; wit_dump_us\n"
+        "                         on the VALID line\n"
+        "  --witness-dump-keep <n> files kept in --witness-dump-dir, lowest block\n"
+        "                         numbers removed first (default 1024)\n"
         "  --stub-storage-leaves  write storage leaves as stubs too (schema 3 stores\n"
         "                         converted with --storage-stubs run with this on)\n"
         "  --mdbx-writemap        open mdbx with MDBX_WRITEMAP (dirty pages in the\n"
@@ -891,6 +900,12 @@ void usage() {
         "  --diff-port <n>        serve state diffs to other nodes on this port\n"
         "                         (0 = off, the default)\n"
         "  --diff-addr <ip>       bind address for the diff API (default 127.0.0.1)\n"
+        "  --diff-workers <n>     threads serving the diff port, one connection each\n"
+        "                         (default 8)\n"
+        "  --diff-idle-ms <ms>    an idle keep-alive connection on the diff port is\n"
+        "                         closed after this, or at once when another client\n"
+        "                         waits for a worker (default 2000; 0 = the 30 s I/O\n"
+        "                         timeout, as before)\n"
         "  --diff-cache <path>    where prepared diffs are materialised\n"
         "                         (default <db>/../diffcache)\n"
         "\n"
@@ -920,6 +935,8 @@ int main(int argc, char** argv) {
     bool emit_witness = true;
     size_t keep_witness = 128;  // in-memory witnesses + batched dump; 0 = in-db
     std::string witness_dir;    // default: <db dir>/witnesses
+    std::string witness_dump_dir;
+    size_t witness_dump_keep = 1024;
     uint32_t retention = 0;  // 0 = the database default; raised by --save-diff when no value was passed
     bool retention_given = false;
     std::string save_diff_dir;  // empty = off
@@ -1051,6 +1068,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     size_t txpool_max = 50000;
     bool verify_account_trie = false;
     uint16_t diff_port = 0;
+    size_t diff_workers = 8;
+    uint32_t diff_idle_ms = 2000;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1079,6 +1098,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--save-diff-lag") { if (!num("--save-diff-lag", save_diff_lag, 0, kAnyValue)) return 2; }
         else if (a == "--keep-witness") { if (!num("--keep-witness", keep_witness, 0, kAnyValue)) return 2; }
         else if (a == "--witness-dir") witness_dir = next("--witness-dir");
+        else if (a == "--witness-dump-dir") witness_dump_dir = next("--witness-dump-dir");
+        else if (a == "--witness-dump-keep") { if (!num("--witness-dump-keep", witness_dump_keep, 1, kAnyValue)) return 2; }
         else if (a == "--no-witness") emit_witness = false;
         else if (a == "--no-hash-nodes") dbo.write_hash_nodes = false;
         else if (a == "--extent-dir") dbo.extent_dir = next("--extent-dir");
@@ -1089,6 +1110,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--mdbx-nordahead") mdbx_nordahead = true;
         else if (a == "--diff-port") { if (!num("--diff-port", diff_port, 0, 65535)) return 2; }
         else if (a == "--diff-addr") diff_addr = next("--diff-addr");
+        else if (a == "--diff-workers") { if (!num("--diff-workers", diff_workers, 1, 256)) return 2; }
+        else if (a == "--diff-idle-ms") { if (!num("--diff-idle-ms", diff_idle_ms, 0, 600000)) return 2; }
         else if (a == "--diff-cache") diff_cache = next("--diff-cache");
         else if (a == "--blobs-el") {
             blobs_el = next("--blobs-el");
@@ -1864,7 +1887,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         const uint64_t slots = dbo.max_readers;
         const uint64_t helpers = std::max({prewarm_threads, prefetch_threads, 2u});
         const uint64_t respec_held = respec_active ? respec_threads : 0u;  // kept for life, like the helper pool's
-        const uint64_t held = helpers + respec_held + workers + (diff_port != 0 ? 2u : 0u) + (txpool_on ? 1u : 0u) + 1u +
+        const uint64_t held = helpers + respec_held + workers + (diff_port != 0 ? static_cast<uint64_t>(diff_workers) : 0u) + (txpool_on ? 1u : 0u) + 1u +
                               (catchup_cl.empty() ? 0u : 1u) + (catchup.empty() ? 0u : 1u) +
                               (save_diff_dir.empty() ? 0u : 1u);  // the diff saver's worker
         const uint64_t passing = (txpool_on ? std::max(2u, pool_prewarm_threads) : 0u) + 1u +
@@ -1955,6 +1978,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.network = network;
     pc.emit_witness = emit_witness;
     pc.keep_witness = keep_witness;
+    pc.witness_dump_dir = witness_dump_dir;
+    pc.witness_dump_keep = witness_dump_keep;
     pc.mismatch_dir = std::filesystem::path{db_path}.parent_path() / "root-mismatch";
     pc.witness_dir = witness_dir.empty() ? std::filesystem::path{db_path}.parent_path() / "witnesses"
                                          : std::filesystem::path{witness_dir};
@@ -2237,7 +2262,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         ServerConfig dsc{};
         dsc.host = diff_addr;
         dsc.port = diff_port;
-        dsc.workers = 2;
+        dsc.workers = diff_workers;
+        dsc.idle_timeout_ms = diff_idle_ms;
         diff_server.emplace(dsc, [&diff_api](std::string_view b) { return diff_api->handle(b); });
         diff_server->set_get_handler([&diff_api](std::string_view t) { return diff_api->get(t); });
         if (auto r = diff_server->start(); !r) {

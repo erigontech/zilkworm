@@ -111,6 +111,7 @@ class CatchupBatch final : public HostDb::Overlay {
         HostDb* db{nullptr};
         WitnessStore* witness_store{nullptr};
         std::function<void(uint64_t)> after_commit;
+        std::function<void(uint64_t)> after_persist;  //!< on the witness thread, per staged witness
         //! What a landing does (last-commit stamp, pool kick), done at append in no-commit mode. Engine thread.
         std::function<void(uint64_t, const BlockHeader&)> on_append;
         std::function<void()> on_reset;

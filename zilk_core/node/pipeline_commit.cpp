@@ -128,6 +128,7 @@ void BlockPipeline::read_commit_phases(Outcome::Micros& us) const noexcept {
     us.wit_defer_mode = last_wit_defer_.mode.load(std::memory_order_relaxed);
     us.wit_defer_us = last_wit_defer_.us.load(std::memory_order_relaxed);
     us.wit_defer_bytes = last_wit_defer_.bytes.load(std::memory_order_relaxed);
+    us.wit_dump_us = last_wit_defer_.dump_us.load(std::memory_order_relaxed);
     us.rwo_late_us = last_rwo_.late_us.load(std::memory_order_relaxed);
     us.rwo_nodes_after = last_rwo_.nodes_after.load(std::memory_order_relaxed);
     us.rwo_wit_nodes = last_rwo_.wit_nodes.load(std::memory_order_relaxed);
@@ -217,13 +218,20 @@ void BlockPipeline::build_deferred_witness(BlockWriteSet& ws, uint64_t number, c
     Bytes genesis_rlp;
     silkworm::rlp::encode(genesis_rlp, cfg_.genesis);
     auto built = assemble_from_recorder(recorder_, ByteView{block_rlp}, ByteView{genesis_rlp}, ancestors, cfg_.network);
-    uint32_t mode = 1, bytes = 0;
+    uint32_t mode = 1, bytes = 0, dump_us = 0;
     if (built) {
         bytes = static_cast<uint32_t>(built->size());
+        const auto asm_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
         if (witness_store_) {
             staged = true;
             dump_due = witness_store_->stage(number, std::move(*built));
+            if (witness_dump_) {
+                if (const auto w = witness_store_->get_shared(number)) {
+                    dump_us = witness_dump_->write(number, ByteView{*w}, static_cast<uint64_t>(asm_us)).value_or(0);
+                }
+            }
         } else {
+            if (witness_dump_) dump_us = witness_dump_->write(number, ByteView{*built}, static_cast<uint64_t>(asm_us)).value_or(0);
             ws.witness = std::move(*built);
         }
     } else {
@@ -242,8 +250,20 @@ void BlockPipeline::build_deferred_witness(BlockWriteSet& ws, uint64_t number, c
     }
     const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
     last_wit_defer_.mode.store(mode, std::memory_order_relaxed);
-    last_wit_defer_.us.store(static_cast<uint32_t>(us), std::memory_order_relaxed);
+    last_wit_defer_.us.store(static_cast<uint32_t>(us) - dump_us, std::memory_order_relaxed);
     last_wit_defer_.bytes.store(bytes, std::memory_order_relaxed);
+    last_wit_defer_.dump_us.store(dump_us, std::memory_order_relaxed);
+}
+
+void BlockPipeline::dump_stored(uint64_t number) {
+    if (!witness_dump_ || !witness_store_) return;
+    const auto w = witness_store_->get_shared(number);
+    if (!w) return;
+    const auto wb = witness_block(ByteView{*w});
+    if (wb && witness_dump_->seen(number, wb->hash)) return;
+    if (const auto us = witness_dump_->write(number, ByteView{*w}, 0)) {
+        last_wit_defer_.dump_us.store(*us, std::memory_order_relaxed);
+    }
 }
 
 //! Runs on whichever thread committed the block, once its commit has been
@@ -253,9 +273,15 @@ BlockPipeline::WitnessSettle BlockPipeline::settle_witness(uint64_t number, bool
     WitnessSettle st;
     if (!staged) return st;
     if (!landed) {
+        if (witness_dump_) {
+            if (const auto w = witness_store_->get_shared(number)) {
+                if (const auto wb = witness_block(ByteView{*w})) witness_dump_->drop(number, wb->hash);
+            }
+        }
         witness_store_->erase(number);
         return st;
     }
+    dump_stored(number);  // a witness built before the reply; a deferred one is written already
     using clock = std::chrono::steady_clock;
     const auto t_persist = clock::now();
     witness_store_->persist(number);  // incremental: this block's witness only

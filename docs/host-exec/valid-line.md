@@ -292,6 +292,7 @@ the wall time over all of it. In none of the sums.
 | `early_fold_mode` | only with `--early-storage-fold`: 1 the block ran with it, 2 asked for and not running (see docs/host-exec/early-fold.md); followed by `early_fold_started`, `_used`, `_redone`, `_late`, `_hook_us`, `_snap_us`, `_work_us`, `_wait_us`, `_writers`, `_unknown`, `_unknown_begin`, `_pf_skip`, and the waits inside `_wait_us`: `_awaited` (takes that found the fold running), `_await_slots` (the largest awaited fold's slots), `_await_work_us` (that fold's own wall), `_await_busy` (fold threads busy at the first wait) |
 | `wit_defer` | 1 when this block's witness was deferred (Config::witness_defer), 0 when it was built before the reply |
 | `wit_defer_mode` / `wit_defer_us` / `wit_defer_bytes` | the previous block's, read once sync() joined its commit thread, as commit_* are: 0 not deferred, 1 built and stored, 3 assembly failed (the block stays VALID -- its root was checked -- and has no witness); what the assembly took on that thread; and the witness's size |
+| `wit_dump_us` | `--witness-dump-dir`: the previous block's file write (temp file, rename, index line) on the thread that assembled its witness, not counted in `wit_defer_us`; 0 with the flag off |
 | `release` | tail: releasing the snapshot |
 | `stage` | tail: the head and the staged witness |
 | `commit` | tail: starting the commit thread |

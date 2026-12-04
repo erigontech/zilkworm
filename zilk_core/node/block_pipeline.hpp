@@ -45,6 +45,7 @@
 #include <zilk_core/node/reaper.hpp>
 #include <zilk_core/node/warm_recorder.hpp>
 #include <zilk_core/node/witness_recorder.hpp>
+#include <zilk_core/node/witness_dump.hpp>
 #include <zilk_core/node/witness_store.hpp>
 #include <zilk_core/node/write_coalescing.hpp>
 
@@ -165,6 +166,9 @@ class BlockPipeline {
         //! correctness one.
         size_t keep_witness{0};
         std::filesystem::path witness_dir;  //!< where the rolling dump lives
+        //! --witness-dump-dir: each witness also as <dir>/<n>.mfbd. Empty: off.
+        std::filesystem::path witness_dump_dir;
+        size_t witness_dump_keep{1024};  //!< --witness-dump-keep
         //! Where a block that fails its root check leaves its write set (root_mismatch.hpp). Empty: nowhere.
         std::filesystem::path mismatch_dir;
 
@@ -875,6 +879,9 @@ class BlockPipeline {
     bal::BlockRecorder bal_recorder_;  //!< the block access list of the block in hand (Config::record_bal)
     CollectingNodeSink sink_;
     std::unique_ptr<WitnessStore> witness_store_;  //!< set when keep_witness > 0
+    std::unique_ptr<WitnessDump> witness_dump_;    //!< set with --witness-dump-dir
+    //! Writes the stored witness of `number` unless already written.
+    void dump_stored(uint64_t number);
     //! Trie nodes that outlive a block (prefetch::SharedNodeCache). Written only
     //! by commit_now after a commit lands; tagged by refresh_head; read only by
     //! the warming threads of execute(), which run between the two.
@@ -915,7 +922,7 @@ class BlockPipeline {
     } last_commit_phases_;
     //! The deferred witness of the last block (Outcome::Micros::wit_defer_*), the same hand-over as last_commit_phases_.
     struct {
-        std::atomic<uint32_t> mode{0}, us{0}, bytes{0};
+        std::atomic<uint32_t> mode{0}, us{0}, bytes{0}, dump_us{0};
     } last_wit_defer_;
     //! The --root-writes-only after-reply work of the last block (Outcome::Micros::rwo_*), the same hand-over: written by
     //! the thread that ran it (the commit thread's, before the deferred witness), read by the next block's engine thread
@@ -933,6 +940,7 @@ class BlockPipeline {
         last_wit_defer_.mode.store(0, std::memory_order_relaxed);
         last_wit_defer_.us.store(0, std::memory_order_relaxed);
         last_wit_defer_.bytes.store(0, std::memory_order_relaxed);
+        last_wit_defer_.dump_us.store(0, std::memory_order_relaxed);
     }
     //! A block whose --root-writes-only work did not run hands over zeros, so the next line does not repeat an older
     //! block's (Outcome::Micros::rwo_*). Every commit path calls one of this and finish_root_writes_only().

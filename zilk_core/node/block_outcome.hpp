@@ -196,6 +196,7 @@ struct Outcome {
         //! wit_defer 1 for this block's; wit_defer_mode/us/bytes the previous block's
         //! deferred assembly (mode 3 = it failed; the block stays VALID without a witness).
         uint32_t wit_defer{0}, wit_defer_mode{0}, wit_defer_us{0}, wit_defer_bytes{0};
+        uint32_t wit_dump_us{0};  //!< --witness-dump-dir: its file write
         //! --root-writes-only: this block's pre-reply fold on the written keys' paths
         //! (rwo, rwo_nodes_before), then the previous block's after-reply check (read once
         //! sync() joined its commit thread, as wit_defer_* are).

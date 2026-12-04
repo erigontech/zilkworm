@@ -315,6 +315,7 @@ if(BUILD_TESTING)
       zilk_core/node/snapshot_import_test.cpp
       zilk_core/node/state_diff_test.cpp
       zilk_core/node/witness_store_test.cpp
+      zilk_core/node/witness_dump_test.cpp
       zilk_core/node/bundle_assembler_test.cpp
       zilk_core/node/path_store_test.cpp
       zilk_core/node/leaf_stub_test.cpp

@@ -392,6 +392,9 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
             witness_store_->trim_to(db_head);
         }
     }
+    if (!cfg_.witness_dump_dir.empty() && cfg_.emit_witness) {
+        witness_dump_ = std::make_unique<WitnessDump>(cfg_.witness_dump_dir, cfg_.witness_dump_keep);
+    }
     if (cfg_.catchup_commit_batch != 1) {
         // The batched catch-up commit (--catchup-commit-batch; catchup_batch.hpp): the
         // overlay goes over the database, the flush thread lands pending blocks in
@@ -400,6 +403,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         CatchupBatch::Deps bd{};
         bd.db = &db_;
         bd.witness_store = witness_store_.get();
+        if (witness_dump_) bd.after_persist = [this](uint64_t n) { dump_stored(n); };
         bd.after_commit = cfg_.after_commit;
         bd.log = [](const std::string& line) { sys_println(line); };
         bd.on_landed = [this](uint64_t blocks, uint32_t commit_ms, const CatchupBatch::LandedPhases& phases) {

@@ -907,6 +907,7 @@ void CatchupBatch::witness_run_() {
         }
         if (d_.witness_store != nullptr) {
             (void)d_.witness_store->persist(n);  // false: erased, or the write failed (the store says so)
+            if (d_.after_persist) d_.after_persist(n);
         }
         {
             std::lock_guard lk{mu_};

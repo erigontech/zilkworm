@@ -5634,7 +5634,8 @@ TEST_CASE("The VALID line carries the account fold's and the deferred witness's 
         "wit_defer",
         "wit_defer_mode",
         "wit_defer_us",
-        "wit_defer_bytes"};
+        "wit_defer_bytes",
+        "wit_dump_us"};
     const auto n = static_cast<std::ptrdiff_t>(mine.size());
     const auto at = std::find(parts.begin(), parts.end(), "acct_fold_mode");
     REQUIRE(at != parts.end());

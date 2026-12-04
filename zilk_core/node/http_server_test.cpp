@@ -14,6 +14,7 @@
 #include <chrono>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/node/http_server.hpp>
@@ -250,5 +251,84 @@ TEST_CASE("HttpServer answers a GET route with the status the reply names", "[no
     CHECK(r416.find("Content-Type: application/json") != std::string::npos);
     CHECK(status_of(raw_exchange(p, "GET /bad HTTP/1.1\r\nHost: x\r\n\r\n")) == 400);
     CHECK(status_of(raw_exchange(p, "GET /range HTTP/1.1\r\nHost: x\r\n\r\n")) == 404);  // nullopt, as before
+    s.stop();
+}
+
+namespace {
+
+int open_conn(uint16_t port) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(fd >= 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    ::inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    timeval tv{};
+    tv.tv_sec = 5;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    REQUIRE(::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0);
+    return fd;
+}
+
+//! One request on a kept-alive connection; the response's status, -1 if closed.
+int exchange_on(int fd, std::string_view request) {
+    if (::send(fd, request.data(), request.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(request.size())) return -1;
+    std::string out;
+    char buf[4096];
+    while (true) {
+        const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+        if (n <= 0) return -1;
+        out.append(buf, static_cast<size_t>(n));
+        const size_t end = out.find("\r\n\r\n");
+        if (end == std::string::npos) continue;
+        const size_t cl = out.find("Content-Length: ");
+        if (cl == std::string::npos || out.size() - end - 4 >= std::stoul(out.substr(cl + 16))) break;
+    }
+    return status_of(out);
+}
+
+}  // namespace
+
+TEST_CASE("HttpServer: idle keep-alive clients do not starve a new one", "[node][http][keepalive]") {
+    ServerConfig cfg{};
+    cfg.port = 0;
+    cfg.workers = 2;
+    cfg.idle_timeout_ms = 2000;
+    HttpServer s{cfg, [](std::string_view) { return std::string{"{}"}; }};
+    s.set_get_handler([](std::string_view) -> std::optional<GetReply> { return GetReply{"application/octet-stream", "w"}; });
+    REQUIRE(s.start().has_value());
+    const uint16_t p = s.port();
+    const std::string get = "GET /witness/1 HTTP/1.1\r\nHost: x\r\n\r\n";
+
+    // A feeder posting on one connection keeps it: every request is answered on it.
+    const int feeder = open_conn(p);
+    for (int i = 0; i < 5; ++i) {
+        CHECK(exchange_on(feeder, post(R"({"jsonrpc":"2.0","id":1,"method":"x"})")) == 200);
+        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    }
+    ::close(feeder);
+
+    // Four parked keep-alive clients, twice the workers.
+    std::vector<int> parked;
+    for (int i = 0; i < 4; ++i) {
+        const int fd = open_conn(p);
+        parked.push_back(fd);
+        const auto t = std::chrono::steady_clock::now();
+        CHECK(exchange_on(fd, get) == 200);  // the third and fourth wait for a parked one to yield
+        CHECK(std::chrono::steady_clock::now() - t < std::chrono::milliseconds{1000});
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(status_of(raw_exchange(p, get)) == 200);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(ms < 1000);  // was the 30 s I/O timeout
+
+    // An idle connection is closed after the idle timeout even with no one waiting.
+    const int idle = open_conn(p);
+    CHECK(exchange_on(idle, get) == 200);
+    std::this_thread::sleep_for(std::chrono::milliseconds{2500});
+    char c;
+    CHECK(::recv(idle, &c, 1, 0) == 0);
+    ::close(idle);
+    for (const int fd : parked) ::close(fd);
     s.stop();
 }

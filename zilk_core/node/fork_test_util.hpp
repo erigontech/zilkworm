@@ -366,7 +366,8 @@ struct Rig {
                  bool catchup_commit_mem_auto = false, bool catchup_commit_batch_auto = false,
                  bool front_overlap = false, bool witness_defer = false, bool root_writes_only = false,
                  BlockPipeline::Config::Bal record_bal = BlockPipeline::Config::Bal::kOn,
-                 int fixed_off_path = 0)  // --fixed-off-path: 0 off, 1 on, 2 random
+                 int fixed_off_path = 0,  // --fixed-off-path: 0 off, 1 on, 2 random
+                 std::filesystem::path witness_dump_dir = {}, size_t witness_dump_keep = 1024)
         : tmp{tag} {
         HostDb::Options o{};
         o.map_size = 256ull << 20;  // the tests do not need 2 TB of address space
@@ -391,6 +392,8 @@ struct Rig {
         pc.emit_witness = true;
         pc.keep_witness = keep_witness;
         pc.witness_dir = witness_dir.path;
+        pc.witness_dump_dir = std::move(witness_dump_dir);
+        pc.witness_dump_keep = witness_dump_keep;
         pc.async_commit = async_commit;
         pc.prefetch_threads = 4;
         pc.prewarm_threads = 2;

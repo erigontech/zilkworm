@@ -29,6 +29,8 @@ struct ServerConfig {
     size_t workers{4};
     size_t max_body{64ull << 20};  //!< a witness response is large
     uint32_t io_timeout_s{30};
+    //! >0: an idle keep-alive connection closes after this, or at once when another waits.
+    uint32_t idle_timeout_ms{0};
     //! Present => every request must carry a valid bearer token. Absent => open,
     //! which is only ever right for a non-authrpc port on loopback.
     std::optional<Bytes> jwt_secret;
@@ -78,6 +80,7 @@ class HttpServer {
     void accept_loop();
     void worker_loop();
     void serve(int fd);
+    bool await_next(int fd);  //!< false: close the idle connection
 
     ServerConfig cfg_;
     BodyHandler handler_;

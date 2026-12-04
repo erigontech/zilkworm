@@ -8,11 +8,13 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 
@@ -250,6 +252,20 @@ void HttpServer::worker_loop() {
     }
 }
 
+bool HttpServer::await_next(int fd) {
+    constexpr int kSliceMs = 20;
+    for (uint32_t waited = 0; waited < cfg_.idle_timeout_ms; waited += kSliceMs) {
+        pollfd p{fd, POLLIN, 0};
+        const int r = ::poll(&p, 1, kSliceMs);
+        if (r > 0) return true;
+        if (r < 0 && errno != EINTR) return false;
+        if (stopping_.load()) return false;
+        std::lock_guard lk{mu_};
+        if (!pending_.empty()) return false;  // another client needs this worker
+    }
+    return false;
+}
+
 void HttpServer::serve(int fd) {
     int one = 1;
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
@@ -259,7 +275,10 @@ void HttpServer::serve(int fd) {
     set_timeout(fd, SO_SNDTIMEO, cfg_.io_timeout_s);
 
     std::string buf;
+    bool served = false;
     while (!stopping_.load()) {
+        if (served && buf.empty() && cfg_.idle_timeout_ms > 0 && !await_next(fd)) return;
+        served = true;
         // ---- headers ----
         size_t hdr_end = std::string::npos;
         while (true) {
