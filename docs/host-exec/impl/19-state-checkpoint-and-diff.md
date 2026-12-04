@@ -513,7 +513,7 @@ one-line change to the server.
 | `GET /checkpoint/preimages?kind=slot&account=<h32>&from=<h32>&limit=<n>` | the same envelope with `n × (keccak[32] ‖ slot[32])` |
 | `GET /checkpoint/preimages?kind=owner&from=<id>&limit=<n>` | the by-id listing of the owners index: `u64 block ‖ state_root[32] ‖ u64 next_id ‖ u8 complete ‖ u32 n ‖ n × (keccak[32] ‖ addr[20])` |
 | `GET /diff?from=N&to=M` | `u64 from ‖ u64 to ‖ from_root[32] ‖ to_root[32] ‖ SSZ BALX`; 416 below retention or above the head; 400 when wider than the RPC's `max_range` |
-| `GET /diff/block/<n>` | that block's SSZ list; 416 outside retention |
+| `GET /diff/block/<n>` | that block's stored SSZ list; 416 outside retention or when no row was recorded (pre-Glamsterdam) |
 
 **The pin.** mdbx read transactions here are thread-bound (no `MDBX_NOSTICKYTHREADS`)
 and the server has four workers, so the pinned reader cannot be a member they share. A
