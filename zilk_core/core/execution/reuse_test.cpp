@@ -2634,7 +2634,8 @@ TEST_CASE("The awaited mark and the race sums: note_race_tx", "[execution][reuse
     cap.meas.db_us = 400;
     cap.meas.absent_acc = 2;
     cap.meas.absent_slot = 1;
-    table.note_race_tx(2, cap);
+    cap.gas_used = 21'000;
+    table.note_race_tx(2, cap, 63'000);
     CHECK(table.awaited(2));
     CHECK_FALSE(table.awaited(1));
     CHECK(table.race_tx.n == 1);
@@ -2646,20 +2647,26 @@ TEST_CASE("The awaited mark and the race sums: note_race_tx", "[execution][reuse
     CHECK(table.race_tx.absent_acc == 2);
     CHECK(table.race_tx.absent_slot == 1);
     CHECK(table.race_tx.last_t0_ns == 1'234'567);
-    // A second wait, on a later transaction: the awaited marks accumulate, the last start moves.
+    CHECK(table.race_tx.last_gas == 63'000);
+    CHECK(table.race_tx.last_gas_used == 21'000);
+    // A second wait, on a later transaction: the awaited marks accumulate, the last start and gas move.
     auto& cap1 = table.slot(1);
     cap1.meas.t0_ns = 9'999'999;
     cap1.meas.absent_acc = 1;
-    table.note_race_tx(1, cap1);
+    cap1.gas_used = 40'000;
+    table.note_race_tx(1, cap1, 80'000);
     CHECK(table.awaited(1));
     CHECK(table.race_tx.n == 2);
     CHECK(table.race_tx.absent_acc == 3);
     CHECK(table.race_tx.last_t0_ns == 9'999'999);
+    CHECK(table.race_tx.last_gas == 80'000);
+    CHECK(table.race_tx.last_gas_used == 40'000);
     // Nothing is marked with the meter off -- the flag's own gate.
     ReuseTable off{4, Mode::kApply};
-    off.note_race_tx(2, off.slot(2));
+    off.note_race_tx(2, off.slot(2), 21'000);
     CHECK_FALSE(off.awaited(2));
     CHECK(off.race_tx.n == 0);
+    CHECK(off.race_tx.last_gas == 0);
 }
 
 TEST_CASE("The nonce-gap classifier reads the check's why", "[execution][reuse][directed]") {

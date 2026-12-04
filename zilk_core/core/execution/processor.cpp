@@ -533,7 +533,7 @@ bool ExecutionProcessor::race_serial(const Transaction& txn, Receipt& receipt, s
     }
     capture_ = nullptr;
     real.reset();
-    spec = reuse_->worker_won(tx_index, us());
+    spec = reuse_->worker_won(tx_index, us(), txn.gas_limit);
     return false;
 }
 

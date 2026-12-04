@@ -3869,7 +3869,8 @@ TEST_CASE("The --log-detail attribution: tclass, the awaited capture, the cold r
     CHECK(j["race_tx_stamped"].get<uint64_t>() <= n_waits);
     if (n_waits == 0) {
         for (const auto& k : {"race_tx_wall_us", "race_tx_wall_max_us", "race_tx_cpu_us", "race_tx_majflt",
-                              "race_tx_db_n", "race_tx_db_us", "race_tx_start_us"})
+                              "race_tx_db_n", "race_tx_db_us", "race_tx_start_us", "race_tx_gas",
+                              "race_tx_gas_used"})
             CHECK(j[k].get<uint64_t>() == 0);
     } else {
         CHECK(j["race_tx_wall_us"].get<uint64_t>() <= (n_waits + 1) * wall + 1'000);
@@ -3877,6 +3878,8 @@ TEST_CASE("The --log-detail attribution: tclass, the awaited capture, the cold r
         CHECK(j["race_tx_cpu_us"].get<uint64_t>() <= j["race_tx_wall_us"].get<uint64_t>());
         CHECK(j["race_tx_db_us"].get<uint64_t>() <= j["race_tx_wall_us"].get<uint64_t>());
         CHECK(j["race_tx_start_us"].get<uint64_t>() <= wall + 1'000);  // the run began inside the block
+        CHECK(j["race_tx_gas"].get<uint64_t>() > 0);  // the awaited tx had a gas limit
+        CHECK(j["race_tx_gas_used"].get<uint64_t>() <= j["race_tx_gas"].get<uint64_t>());
     }
 
     // cp_cold_us (M2): the engine's db waits plus the awaited runs' db share -- at least the
@@ -4319,6 +4322,11 @@ TEST_CASE("The awaited capture's db wait stays read-sized under a slow meter",
     CHECK(db_us < db_n * 1000);
     CHECK(j["race_tx_cpu_us"].get<uint64_t>() <= j["race_tx_wall_us"].get<uint64_t>());
     CHECK(db_us <= j["race_tx_wall_us"].get<uint64_t>());
+    // The awaited tx's own gas (M2): the last waited-for capture's transaction had a gas
+    // limit, and its run used no more of it than the limit allows.
+    const auto gas = j["race_tx_gas"].get<uint64_t>();
+    CHECK(gas > 0);
+    CHECK(j["race_tx_gas_used"].get<uint64_t>() <= gas);
 }
 
 TEST_CASE("The --log-detail off attribution: the short line carries none of it, the outcome none of it either",

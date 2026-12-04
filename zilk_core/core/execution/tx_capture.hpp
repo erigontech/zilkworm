@@ -489,11 +489,11 @@ class ReuseTable {
         return cancelled;
     }
     //! Serial side: the worker published first; the pass's run was aborted after `us`.
-    TxCapture* worker_won(size_t i, uint64_t us) noexcept {
+    TxCapture* worker_won(size_t i, uint64_t us, uint64_t gas_limit) noexcept {
         ++srace.wkr;
         srace.wkr_us += us;
         TxCapture* c = ready(i);
-        if (c != nullptr) note_race_tx(i, *c);
+        if (c != nullptr) note_race_tx(i, *c, gas_limit);
         return c;
     }
     //! On for the block (the arm): a capture being made is raced, not waited for (capture_for_serial's `race`).
@@ -561,7 +561,7 @@ class ReuseTable {
             if (race_it != nullptr) return raced();
             s = wait_running_counted(i);
             if (s == kPublished) {
-                note_race_tx(i, caps_[i]);
+                note_race_tx(i, caps_[i], gas_limit);
                 return &caps_[i];
             }
             ++race_fallbacks;
@@ -585,7 +585,7 @@ class ReuseTable {
             if (s == kRunning && race_it != nullptr) return raced();
             if (s == kRunning) s = wait_running_counted(i);  // a worker took it under the wait: it is being made now
             if (s == kPublished) {
-                note_race_tx(i, caps_[i]);
+                note_race_tx(i, caps_[i], gas_limit);
                 return &caps_[i];
             }
             ++race_fallbacks;
@@ -606,7 +606,7 @@ class ReuseTable {
             race_waited_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count());
         }
-        if (s == kPublished) note_race_tx(i, caps_[i]);
+        if (s == kPublished) note_race_tx(i, caps_[i], gas_limit);
         return s == kPublished ? &caps_[i] : nullptr;
     }
 
@@ -969,6 +969,8 @@ class ReuseTable {
         uint64_t db_us{0}, db_us_max{0};
         uint64_t absent_acc{0}, absent_slot{0};  //!< of those, the ones that found no row
         uint64_t last_t0_ns{0};  //!< the last awaited run's start (steady ns; 0 none) -- the awaited tx's start offset
+        uint64_t last_gas{0};       //!< the last awaited tx's gas limit (0 none)
+        uint64_t last_gas_used{0};  //!< ... and what its capture's run used
     };
     RaceTx race_tx;
     //! --log-detail: on when the block's pipeline runs with the flag; the only gate on
@@ -979,9 +981,9 @@ class ReuseTable {
     const std::vector<uint8_t>* pool_stamped{nullptr};
 
     //! Serial side, at a race wait that got its capture: read what the worker's run of it
-    //! cost (TxCapture::Meas) into race_tx, and mark the transaction awaited. Nothing with
-    //! --log-detail off.
-    void note_race_tx(size_t i, const TxCapture& cap) noexcept {
+    //! cost (TxCapture::Meas) into race_tx, and mark the transaction awaited. `gas_limit`
+    //! is the awaited transaction's own. Nothing with --log-detail off.
+    void note_race_tx(size_t i, const TxCapture& cap, uint64_t gas_limit) noexcept {
         if (!meas) return;
         ++race_tx.n;
         if (i < awaited_.size()) awaited_[i] = 1;
@@ -997,6 +999,8 @@ class ReuseTable {
         race_tx.absent_acc += m.absent_acc;
         race_tx.absent_slot += m.absent_slot;
         race_tx.last_t0_ns = m.t0_ns;
+        race_tx.last_gas = gas_limit;
+        race_tx.last_gas_used = cap.gas_used;
     }
 
     //! Serial side: the pass waited for transaction i's capture and got it (a late publish,

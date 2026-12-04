@@ -674,8 +674,10 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
                     ",\"race_tx_db_n\":" + std::to_string(r.db_n) +
                     ",\"race_tx_db_us\":" + std::to_string(r.db_us) +
                     ",\"race_tx_db_us_max\":" + std::to_string(r.db_us_max) +
-                    // M2: how late the awaited tx started (0: nothing was awaited).
-                    ",\"race_tx_start_us\":" + std::to_string(r.start_us);
+                    // M2: how late the awaited tx started, and its gas (0: nothing was awaited).
+                    ",\"race_tx_start_us\":" + std::to_string(r.start_us) +
+                    ",\"race_tx_gas\":" + std::to_string(r.last_gas) +
+                    ",\"race_tx_gas_used\":" + std::to_string(r.last_gas_used);
     return j;
 }
 
