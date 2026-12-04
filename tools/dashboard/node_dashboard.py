@@ -167,12 +167,16 @@ def _kv(text):
 class Usage:
     """Node container (cgroup v2) and host CPU/memory: sampled every SAMPLE_S, averaged over AVG_S."""
 
-    SAMPLE_S, AVG_S = 2.0, 10.0
+    SAMPLE_S, AVG_S, SERIES_S = 2.0, 10.0, 300.0
 
     def __init__(self, container):
         self.container, self.cg, self.cg_t = container, None, 0
         self.lock = threading.Lock()
         self.s = collections.deque(maxlen=int(self.AVG_S / self.SAMPLE_S) + 1)  # n+1 samples = n intervals
+        self.cpu = collections.deque(maxlen=int(self.SERIES_S / self.SAMPLE_S))  # node CPU % per 2 s interval
+        m = re.search(r"^model name\s*:\s*(.+)$", _read("/proc/cpuinfo"), re.M)
+        self.model = m and re.sub(r"\((R|TM)\)|\bCPU\b|\s+@.*", "", m.group(1)).split()
+        self.model = " ".join(self.model) if self.model else None
         threading.Thread(target=self._run, daemon=True).start()
 
     def _cgroup(self):
@@ -203,6 +207,10 @@ class Usage:
                 with self.lock:
                     if self.s and (self.s[-1]["cg"] != x["cg"] or (x["cg"] and (x["n_usec"] or 0) < (self.s[-1]["n_usec"] or 0))):
                         self.s.clear()  # node container replaced: counters restart
+                        self.cpu.clear()
+                    p = self.s[-1] if self.s else None
+                    if p and x["cg"] and x["n_usec"] is not None and p["n_usec"] is not None and x["t"] > p["t"]:
+                        self.cpu.append(round(100 * (x["n_usec"] - p["n_usec"]) / 1e6 / (x["t"] - p["t"]), 1))
                     self.s.append(x)
             except Exception as e:
                 print("usage:", e, file=sys.stderr)
@@ -210,20 +218,21 @@ class Usage:
 
     def get(self):
         with self.lock:
-            s = list(self.s)
+            s, series = list(self.s), list(self.cpu)
         if len(s) < 2:
             return None
         a, b, g = s[0], s[-1], 1 << 30
         dt, mean = b["t"] - a["t"], lambda k: sum(x[k] for x in s) / len(s)
         ncpu, hd = os.cpu_count() or 1, b["h_all"] - a["h_all"]
-        out = dict(window_s=round(dt), samples=len(s), cores=ncpu,
+        out = dict(window_s=round(dt), samples=len(s), cores=ncpu, cpu_model=self.model, sample_s=self.SAMPLE_S,
                    host=dict(cpu_pct=round(100 * (b["h_busy"] - a["h_busy"]) / hd, 1) if hd > 0 else None,
                              mem_gib=round(mean("h_used") / g, 1), mem_total_gib=round(b["h_total"] / g, 1)))
         if b["cg"] and b["n_usec"] is not None and a["n_usec"] is not None and dt > 0:
             cores = (b["n_usec"] - a["n_usec"]) / 1e6 / dt
             out["node"] = dict(cpu_pct=round(100 * cores, 1),  # 100% = one core busy
                                mem_gib=round(mean("n_mem") / g, 2), anon_gib=round(mean("n_anon") / g, 2),
-                               file_gib=round(mean("n_file") / g, 2), max_gib=round(b["n_max"] / g, 1) if b["n_max"] else None)
+                               file_gib=round(mean("n_file") / g, 2), max_gib=round(b["n_max"] / g, 1) if b["n_max"] else None,
+                               cpu_series=series)  # last SERIES_S of 2 s samples, oldest first
         return out
 
 
@@ -238,6 +247,52 @@ def _feed_line(l):
     return t, {k: int(v) for k, v in POOL_KV.findall(m.group(2))}
 
 
+class PathSize:
+    """Allocated bytes under each disk path (a mount point counts as its filesystem's used space); walked on a thread every WALK_S."""
+
+    WALK_S = 120
+
+    def __init__(self, paths):
+        self.paths, self.v, self.lock = dict(paths), {}, threading.Lock()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    @staticmethod
+    def _walk(top):
+        dev, n, stack = os.stat(top).st_dev, 0, [top]
+        while stack:
+            try:
+                with os.scandir(stack.pop()) as it:
+                    for e in it:
+                        try:
+                            st = e.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if st.st_dev != dev:
+                            continue  # stay on this filesystem
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        else:
+                            n += st.st_blocks * 512
+            except OSError:
+                pass
+        return n
+
+    def _run(self):
+        while True:
+            for name, path in self.paths.items():
+                try:
+                    b = shutil.disk_usage(path).used if os.path.ismount(path) else self._walk(path)
+                    with self.lock:
+                        self.v[name] = (b, os.path.ismount(path))
+                except OSError:
+                    pass
+            time.sleep(self.WALK_S)
+
+    def get(self, name):
+        with self.lock:
+            return self.v.get(name)
+
+
 class Status:
     """Container, unit and disk state, refreshed at most every 10 s; resource use from Usage."""
 
@@ -245,6 +300,7 @@ class Status:
         self.cfg = cfg
         self.t, self.v = 0, {}
         self.usage = Usage(cfg["node_container"]) if usage else None
+        self.sizes = PathSize(cfg["disks"])
 
     def _txfeed(self):
         """Last txfeed counter line, with per-second rates against the line before it."""
@@ -292,6 +348,9 @@ class Status:
             try:
                 du = shutil.disk_usage(path)
                 disk[name] = dict(pct=round(100 * du.used / (du.used + du.free)), free_g=du.free >> 30)
+                sz = self.sizes.get(name)
+                if sz:
+                    disk[name].update(size_gib=round(sz[0] / (1 << 30), 1), mount=sz[1])  # size of the path's contents
             except OSError:
                 pass
         self.v = dict(containers=cont, units=units, disk=disk, txfeed=self._txfeed())
