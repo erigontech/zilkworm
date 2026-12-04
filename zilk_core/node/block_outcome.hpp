@@ -84,10 +84,6 @@ struct Outcome {
         //! witness write is outside them). Glossary: docs/host-exec/valid-line.md.
         uint32_t commit_begin_write{0}, commit_block{0}, commit_txn{0}, commit_shared{0}, commit_flat{0},
                  commit_after{0}, commit_persist{0}, commit_flush{0},
-                 //! The commit thread's own major faults over its commit, and the block's dirty
-                 //! bytes (mdbx txn_space_dirty) -- both the previous block's, as commit_* are.
-                 commit_majflt{0};
-        uint64_t commit_bytes{0};
                  //! The steady point (mdbx_env_sync, Options::sync_every) that commit ran, when
                  //! it ran one: commit_syncs 0 or 1, commit_sync_us what it took (uint64: a
                  //! hung fsync is minutes, uint32 would wrap at ~71.6 min). Both zero
@@ -97,6 +93,10 @@ struct Outcome {
         //! The store's consecutive failed steady syncs as that commit left them
         //! (0 = healthy): the line prints it only while the streak is live.
         uint32_t commit_sync_fails{0};
+        //! The commit thread's own major faults over its commit, and the block's dirty
+        //! bytes (mdbx txn_space_dirty) -- both the previous block's, as commit_* are.
+        uint32_t commit_majflt{0};
+        uint64_t commit_bytes{0};
         //! setup: the read snapshot; resetting the recorder and
         //! the node sink (which frees the last block's); DbHostBackend and DirectState.
         uint32_t begin_read{0}, reset{0}, state{0};
