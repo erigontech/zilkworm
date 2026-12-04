@@ -4586,7 +4586,10 @@ TEST_CASE("Rebase bench: rebased_diff's share of the ser_rebase lap", "[.][rebas
     sc.parent[sc.coinbase] = eoa(1'000'000);
     Acct token = contract(token_code());
     for (const address& r : recipients) token.storage[slot_of_balance(r)] = word(5);
-    for (size_t i = 0; i < recipients.size(); ++i) token.storage[slot_of_balance(sender_of(i))] = word(kStartBalance);
+    for (size_t i = 0; i < recipients.size(); ++i) {
+        token.storage[slot_of_balance(sender_of(i))] = word(kStartBalance);
+        sc.parent[sender_of(i)] = eoa(rich());
+    }
     sc.parent[kToken] = std::move(token);
     for (size_t i = 0; i < recipients.size(); ++i) {
         sc.add({.from = sender_of(i), .to = kToken, .data = transfer_data(recipients[i], 10 + i),
