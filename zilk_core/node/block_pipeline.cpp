@@ -1839,10 +1839,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.us.db_account = static_cast<uint32_t>(std::min<uint64_t>(db_account_ns / 1000, UINT32_MAX));
             out.us.db_slot = static_cast<uint32_t>(std::min<uint64_t>(db_slot_ns / 1000, UINT32_MAX));
             out.us.db_code = static_cast<uint32_t>(std::min<uint64_t>(db_code_ns / 1000, UINT32_MAX));
-            // --log-detail (§1.7.3): the serial backend's cold reads join the block's
-            // histogram here (the workers' have joined at the launcher's join, the folds'
-            // join below, after the check).
-            if (cfg_.log_detail) backend.join_miss_hist(sp.hist);
         }
 
         const evmc_revision rev =
@@ -2397,8 +2393,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 static_cast<uint32_t>(std::min<uint64_t>(k_fold.mf.load(std::memory_order_relaxed), UINT32_MAX));
             out.attrib.fold_off_us = static_cast<uint32_t>(
                 std::min<uint64_t>(k_fold.off_ns.load(std::memory_order_relaxed) / 1000, UINT32_MAX));
-            // The block's cold-read histogram is complete here: the last backends to join
-            // it were the fold workers', inside the check.
+            // The serial backend joins once, here: the histogram is cumulative per backend, so a
+            // join after the check carries the exec stretch's reads and the check's own (the
+            // fold workers joined inside the check).
+            backend.join_miss_hist(sp.hist);
             auto u32 = [](uint64_t v) { return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX)); };
             auto fig = [&u32](const MissHistTotals::Table& t) {
                 BlockPipeline::Outcome::ColdMiss f;

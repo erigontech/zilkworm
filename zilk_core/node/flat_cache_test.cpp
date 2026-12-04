@@ -2802,11 +2802,13 @@ void check_serial_meter(const BlockPipeline::Outcome& o, bool metered, size_t tx
     CHECK(s.code_first <= uint64_t{o.db_codes} + o.flat_main_code_hits);
     const uint64_t waited = uint64_t{s.validate_db} + s.acc_db + s.slot_db + s.code_db + s.reexec_db + s.nocap_db;
     // The laps' backend time is every read that reached the backend, hits included, so it
-    // fits the block's whole backend window: the database's waits (us.db_*) plus the
-    // cache's answers (flat_main_*_hit_us), which are no longer inside us.db_*.
+    // fits the block's whole backend window: the database's waits (us.db_*, the mdbx calls
+    // alone -- the read meter's own cost leaves them) plus the cache's answers
+    // (flat_main_*_hit_us). The meter runs on the misses only, and its cost rides in the
+    // laps' deltas (each metered read samples RUSAGE_THREAD): 10 us a miss bounds it here.
     const uint64_t window = uint64_t{o.us.db_account} + o.us.db_slot + o.us.db_code + o.flat_main_acc_hit_us +
                             o.flat_main_slot_hit_us + o.flat_main_code_hit_us;
-    CHECK(waited <= window + 6);  // each figure on the right is cut to whole microseconds
+    CHECK(waited <= window + 6 + 10 * db_reads);  // each figure on the right is cut to whole microseconds
 }
 
 //! A pipeline as the node runs it: speculative workers with reuse (and deltas), the witness,
@@ -3941,6 +3943,15 @@ TEST_CASE("cgroup reading parses a fixture directory: levels, events, unlimited 
     CHECK(s.ev_max == 5);
     CHECK(s.ev_oom_kill == 2);
 
+    // A v1 memory.stat (cache/mapped_file/total_*) has no v2 key: !ok, not ok-with-zeros.
+    put("memory.stat", "cache 1048576\nrss 4096\nmapped_file 3145728\npgmajfault 9\ntotal_cache 1048576\n");
+    const auto v1 = zilkworm::host::read_cgroup_counters_at(dir.string());
+    CHECK_FALSE(v1.ok);
+    CHECK(v1.pgmajfault == 9);  // the one key v1 shares must not turn ok on
+    put("memory.stat",
+        "anon 1048576\nfile 2097152\nfile_mapped 3145728\nfile_mapped_x 9\npagetables 4194304\n"
+        "workingset_refault_file 7\npgsteal 8\npgmajfault 9\n");
+
     put("memory.max", "max\n");
     CHECK(zilkworm::host::read_cgroup_counters_at(dir.string()).max_b == UINT64_MAX);
     fs::remove(dir / "memory.events");
@@ -4026,15 +4037,29 @@ void slow_meter_spin_2ms() {
     while (steady_wall_ns() - t < 2'000'000) {}
 }
 
+void slow_probe_spin_4ms() {
+    const uint64_t t = steady_wall_ns();
+    while (steady_wall_ns() - t < 4'000'000) {}
+}
+
+//! The probe's own cost, stood up by a test: a spin in probe_slow_hook_for_test, which the
+//! backend calls where the flat cache's probe runs. Cleared on every way out.
+struct SlowProbeForTest {
+    explicit SlowProbeForTest(void (*spin)()) { probe_slow_hook_for_test = spin; }
+    ~SlowProbeForTest() { probe_slow_hook_for_test = nullptr; }
+    SlowProbeForTest(const SlowProbeForTest&) = delete;
+    SlowProbeForTest& operator=(const SlowProbeForTest&) = delete;
+};
+
 }  // namespace
 
 TEST_CASE("The db waits carry no meter: a slow meter does not inflate the meter's own brackets",
           "[node][meter]") {
-    // The awaited capture's db_n/db_us are the run's meter brackets (MissHist), not the
-    // ReadStats deltas -- and the ReadStats windows DO contain the meter: a spin of two
-    // milliseconds in the meter's own seat must leave the brackets read-sized (the rows
-    // warm fast; a read here is microseconds) while it lands in the windows. own_ns
-    // measures the same spin: that is what the run's wall and CPU lose.
+    // The awaited capture's db_n/db_us are the run's meter brackets (MissHist) -- and the
+    // ReadStats miss window is the mdbx call alone, so a spin of two milliseconds in the
+    // meter's own seat lands in neither: both stay read-sized (the rows warm fast; a read
+    // here is microseconds). own_ns measures the spin: that is what the run's wall and CPU
+    // lose.
     TempDb tmp{"backend"};
     Universe u;
     auto db = backend_db(tmp, u);
@@ -4066,9 +4091,136 @@ TEST_CASE("The db waits carry no meter: a slow meter does not inflate the meter'
     }
     CAPTURE(rs.account_ns, ms1.ns - ms0.ns, own.acc, ms1.n - ms0.n);
     CHECK(ms1.n - ms0.n == u.accounts.size());
-    CHECK((ms1.ns - ms0.ns) * 10 < rs.account_ns);  // the spins are in the ReadStats window, not in the brackets
+    CHECK(rs.account_ns > 4'000'000);            // the meter's seat -- the spin -- is inside the miss window
+    CHECK((ms1.ns - ms0.ns) * 10 < 2'000'000);   // the brackets are the reads, not the spins
+    const uint64_t ser_rep = rs.account_ns >= own.acc ? rs.account_ns - own.acc : 0;
+    CHECK(ser_rep < 2'000'000);  // own leaves it: what the db_* figure reports is the reads
     CHECK(own.acc > 4'000'000);  // eight samples, each sat in a two-millisecond spin: the meter measured them
 }
+
+TEST_CASE("the database waits time the misses alone: the probe is the hit half's, the meter's seat is own's",
+          "[node][meter]") {
+    // us.parts.db_* pairs with the db_* counts (the misses), so us/count is the drive's
+    // latency: the miss half opens past the cache's probe and closes after the read meter,
+    // whose own cost (miss_own_ns) leaves it at the db_* subtraction. The same misses run
+    // twice -- once unmetered, once with a two-millisecond spin in the meter's seat -- and
+    // the two reported figures must be the same reads.
+    TempDb tmp{"waits-mixed"};
+    Universe u;
+    auto db = backend_db(tmp, u);
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+    DbHostBackend::ReadStats off{}, on{};
+    DbHostBackend::MissOwn own{};
+    const auto miss_half = [&](DbHostBackend& be) {
+        for (size_t i = u.accounts.size() / 2; i < u.accounts.size(); ++i) {
+            ::zilkworm::Account acc{};
+            be.get_account(u.accounts[i], acc);
+            for (const auto& s : u.slots) {
+                evmc::bytes32 v;
+                be.get_storage(u.accounts[i], s, v);
+            }
+        }
+    };
+    {
+        const auto reader = c.reader();
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend be{*db, *rt};
+        be.set_flat_cache(reader);
+        miss_half(be);  // the misses, unmetered: the window is the reads (and fills the cache)
+        off = be.read_stats();
+    }
+    c.invalidate();
+    c.bind(1, h32(1));
+    {
+        const auto reader = c.reader();
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend be{*db, *rt};
+        be.set_flat_cache(reader);
+        be.set_detail(true);
+        for (size_t i = 0; i < u.accounts.size() / 2; ++i) {  // the other half warm: their reads are hits below
+            ::zilkworm::Account acc{};
+            be.get_account(u.accounts[i], acc);
+            for (const auto& s : u.slots) {
+                evmc::bytes32 v;
+                be.get_storage(u.accounts[i], s, v);
+            }
+        }
+        const DbHostBackend::ReadStats warm = be.read_stats();     // the warm misses', no spin yet
+        const DbHostBackend::MissOwn own0 = be.miss_own_ns();      // the warm samples' own cost
+        SlowMeterForTest slow{&slow_meter_spin_2ms};
+        miss_half(be);  // the same misses the off run made, the fake meter spinning in each read's seat
+        for (const auto& a : u.accounts) {  // the hits: the cache answers, the probe is the whole work
+            ::zilkworm::Account acc{};
+            be.get_account(a, acc);
+        }
+        on = be.read_stats();
+        const DbHostBackend::MissOwn own1 = be.miss_own_ns();
+        on.accounts -= warm.accounts;
+        on.slots -= warm.slots;
+        on.account_ns -= warm.account_ns;
+        on.slot_ns -= warm.slot_ns;
+        own.acc = own1.acc >= own0.acc ? own1.acc - own0.acc : 0;    // the spins' seat, the warm's cost out
+        own.slot = own1.slot >= own0.slot ? own1.slot - own0.slot : 0;
+    }
+    CAPTURE(off.account_ns, on.account_ns, own.acc, on.account_hit_ns);
+    CHECK(off.accounts == on.accounts);
+    CHECK(off.slots == on.slots);
+    // The spin ran inside the on-window, own measured it, and what remains is the reads --
+    // the same ones the unmetered run reported (a read of this fixture is microseconds).
+    CHECK(on.account_ns > 2'000'000);
+    CHECK(own.acc > 2'000'000);
+    const uint64_t on_rep = on.account_ns >= own.acc ? on.account_ns - own.acc : 0;
+    const uint64_t on_slot_rep = on.slot_ns >= own.slot ? on.slot_ns - own.slot : 0;
+    // The reported figures are the reads: the calls are there, and no spin is (the two
+    // runs' call costs differ at this scale -- the off run warmed the pages -- so no ratio
+    // is asserted between them).
+    CHECK(on_rep > 0);
+    CHECK(on_rep < 2'000'000);
+    CHECK(on_slot_rep > 0);
+    CHECK(on_slot_rep < 2'000'000);
+    // The hit half carries the probes: no spin ran on a hit, so it stays read-sized.
+    CHECK(on.account_hit_ns > 0);
+    CHECK(on.account_hit_ns < 2'000'000);
+}
+
+TEST_CASE("the db_* miss figure leaves the flat probe out", "[node][meter]") {
+    // The probe's seat is before the hit/miss switch: a slow probe must not land in the
+    // misses' figure (it pairs with the miss counts, so us/count is the drive's latency),
+    // whatever it costs the hits' half. The meter's own seat is spun too, so that own is
+    // measured and the subtraction is the real one the db_* figure takes.
+    TempDb tmp{"waits-probe"};
+    Universe u;
+    auto db = backend_db(tmp, u);
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+    DbHostBackend::ReadStats rs{};
+    DbHostBackend::MissOwn own{};
+    {
+        const auto reader = c.reader();
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend be{*db, *rt};
+        be.set_flat_cache(reader);
+        be.set_detail(true);
+        SlowMeterForTest slow{&slow_meter_spin_2ms};
+        SlowProbeForTest probe{&slow_probe_spin_4ms};
+        for (const auto& a : u.accounts) {  // a miss each, the probe spinning in its seat before every read
+            ::zilkworm::Account acc{};
+            be.get_account(a, acc);
+        }
+        rs = be.read_stats();
+        own = be.miss_own_ns();
+    }
+    CAPTURE(rs.account_ns, own.acc);
+    CHECK(rs.accounts == u.accounts.size());
+    CHECK(rs.account_ns > 4'000'000);            // the probe's spin ran in the probe's seat
+    CHECK(rs.account_ns > own.acc);
+    CHECK(rs.account_ns - own.acc < 2'000'000);  // the misses' figure is the reads, not the probes
+}
+
 
 TEST_CASE("The awaited capture's db wait stays read-sized under a slow meter",
           "[node][pipeline][engine][meter]") {
@@ -4437,6 +4589,7 @@ struct FoldThreads {
     unsigned old;
 };
 
+
 std::vector<silkworm::Withdrawal> fund_all(const TxPair& pair) {
     std::vector<silkworm::Withdrawal> fund;
     for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
@@ -4444,6 +4597,40 @@ std::vector<silkworm::Withdrawal> fund_all(const TxPair& pair) {
 }
 
 }  // namespace
+
+TEST_CASE("the coldmiss histogram counts the serial side once", "[node][pipeline][meter]") {
+    // The serial backend's histogram is cumulative and joins once, after the check: the
+    // acc/slot/code figures are the exec stretch's misses plus the check's own. A
+    // one-transfer block gives the check nothing to read -- the transfer folds no storage
+    // and the fold's accounts are the ones the exec stretch already pulled -- and one
+    // transaction is under the speculative pass's floor, so the serial backend is the
+    // block's only account reader. A second join at the exec stretch's end would double it.
+    const FoldThreads fold_threads{0};
+    TxRig rig{"coldmiss-once", kAmple, /*with_pool=*/false, /*node_cache=*/false, /*serial_meter=*/false,
+              0, /*respec=*/false, /*reuse_mode=*/0, 0, /*acct_fold=*/false, 2, 0,
+              /*root_writes_only=*/false, /*log_detail=*/true,
+              [](BlockPipeline::Config& pc) { pc.prewarm_threads = 1; }};
+    std::vector<Signer> signers;
+    for (uint64_t i = 1; i <= 2; ++i) signers.emplace_back(i);
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
+    const auto run_valid = [&](std::vector<silkworm::Withdrawal> w, std::vector<silkworm::Transaction> txs) {
+        const auto parent = rig.header(rig.pipe->head().number);
+        const auto probe = rig.pipe->execute(make_tx_block(parent, w, txs, evmc::bytes32{}));
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        rig.pipe->invalidate_flat_cache();  // the measured run must miss: the probe's reads warmed the cache
+        rig.pipe->ancestor_cache_for_test().clear();
+        const auto o = rig.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+        return o;
+    };
+    run_valid(fund, {});
+    const auto o = run_valid({}, {transfer(signers[0], 0, addr(900), 1)});
+    REQUIRE(o.db_accounts >= 2);  // the sender and the absent recipient: the pin is not vacuous
+    CHECK(o.coldmiss.acc.n == o.db_accounts);
+    CHECK(o.coldmiss.slot.n == o.db_slots);
+    CHECK(o.coldmiss.code.n == o.db_codes);
+}
 
 TEST_CASE("BlockPipeline with the account fold on workers: the same blocks, the same bytes",
           "[node][flatcache][pipeline][account-fold]") {

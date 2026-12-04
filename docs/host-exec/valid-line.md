@@ -506,7 +506,13 @@ else on the thread faults, so the buckets are exact; the meter's own
 measured cost sits beside the histogram and is subtracted wherever a
 wait is reported, never inside one. The backends join their four
 histograms into the block's totals when their threads are done with
-them.
+them. The histogram covers the block through the state-root check: the
+serial backend joins once, after the check, and its join carries the
+exec stretch's reads and the check's own (a backend's histogram is
+cumulative, so one join is the whole block's serial side). The late
+fold -- `--root-writes-only`'s after-reply second check -- opens its
+backend without the histogram: the reply is already sent, so its reads
+have no line to land in and are not counted.
 
 | member | meaning |
 |---|---|
@@ -591,7 +597,7 @@ head-following run; do not sum these per block.
 |---|---|
 | `workingset_refault_file` | pages read back that this cgroup had had evicted (the share of the block's reads that were its own cache's doing) |
 | `pgsteal` | pages reclaimed from this cgroup (0 while its `memory.max` is not reached) |
-| `file` | the change in the cgroup's file cache, in pages (signed: a block that writes more than it reads shrinks it) |
+| `file` | the change in the cgroup's file cache, in bytes, as `memory.stat` reports it (signed: a block that writes more than it reads shrinks it; the neighbours here are pages) |
 | `pgmajfault` | the cgroup's major faults over the block (all threads', `majflt.total` included) |
 | `io_some_us` | the `some` stall microseconds of `io.pressure` over the block |
 

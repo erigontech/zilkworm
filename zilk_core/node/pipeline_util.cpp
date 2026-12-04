@@ -98,12 +98,14 @@ std::string cgroup_base() {
     return v1;
 }
 
-//! One "key value" pair out of a memory.stat line.
-void stat_field(const std::string& line, const char* key, uint64_t& out) {
+//! One "key value" pair out of a memory.stat line; true when the key matched.
+bool stat_field(const std::string& line, const char* key, uint64_t& out) {
     const size_t klen = std::strlen(key);
     if (line.size() > klen && line.compare(0, klen, key) == 0 && line[klen] == ' ') {
         out = std::strtoull(line.c_str() + klen, nullptr, 10);
+        return true;
     }
+    return false;
 }
 
 }  // namespace
@@ -111,9 +113,14 @@ void stat_field(const std::string& line, const char* key, uint64_t& out) {
 
 CgroupSample read_cgroup_counters() noexcept {
 #ifdef __linux__
-    static const std::string base = cgroup_base();  // the process never changes cgroup
-    if (base.empty()) return {};
-    return read_cgroup_counters_at(base);
+    try {
+        // The static init allocates (cgroup_base reads /proc/self/cgroup); bad_alloc must not leave noexcept.
+        static const std::string base = cgroup_base();  // the process never changes cgroup
+        if (base.empty()) return {};
+        return read_cgroup_counters_at(base);
+    } catch (...) {
+        return {};
+    }
 #else
     return {};
 #endif
@@ -124,17 +131,18 @@ CgroupSample read_cgroup_counters_at(const std::string& base) noexcept {
 #ifdef __linux__
     try {
         std::string line;
+        bool v2 = false;  // a v1 memory.stat (cache/mapped_file/total_*) has no v2 key: !ok, not zeros
         {
             std::ifstream f(base + "/memory.stat");
             if (!f) return s;
             while (std::getline(f, line)) {
-                stat_field(line, "workingset_refault_file", s.workingset_refault_file);
-                stat_field(line, "pgsteal", s.pgsteal);
-                stat_field(line, "file", s.file);
-                stat_field(line, "pgmajfault", s.pgmajfault);
-                stat_field(line, "anon", s.anon);
-                stat_field(line, "file_mapped", s.file_mapped);
-                stat_field(line, "pagetables", s.pagetables);
+                if (stat_field(line, "workingset_refault_file", s.workingset_refault_file)) v2 = true;
+                if (stat_field(line, "pgsteal", s.pgsteal)) v2 = true;
+                if (stat_field(line, "file", s.file)) v2 = true;
+                if (stat_field(line, "anon", s.anon)) v2 = true;
+                stat_field(line, "pgmajfault", s.pgmajfault);  // v1 has this key too: no ok signal
+                if (stat_field(line, "file_mapped", s.file_mapped)) v2 = true;
+                if (stat_field(line, "pagetables", s.pagetables)) v2 = true;
             }
         }
         {
@@ -165,7 +173,7 @@ CgroupSample read_cgroup_counters_at(const std::string& base) noexcept {
                 stat_field(line, "oom_kill", s.ev_oom_kill);
             }
         }
-        s.ok = true;
+        s.ok = v2;
     } catch (...) {
     }
 #else
