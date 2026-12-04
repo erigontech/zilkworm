@@ -191,7 +191,8 @@ same way (LandedPhases::syncs/sync_us).
 A failed steady sync is final: it is logged to stderr (`mdbx_sync_failed`, with the region WAL's size),
 and from `kSyncFailRefuseAfter` (1) on `Txn::commit` refuses write commits (kDbIo) until restart (a retried
 fdatasync can report success after a writeback error). The first failed sync (commit, open, close) also
-writes `SYNC_FAILED` beside the store file; a writable open refuses (kDbCorrupt) while it exists -- verify
+writes `<store file>.SYNC_FAILED` beside the store file (e.g. `mdbx.dat.SYNC_FAILED`; per store file, so
+one store's marker never blocks another); a writable open refuses (kDbCorrupt) while it exists -- verify
 the store (state-root check), delete the marker; read-only and never-commit opens ignore it. Close then
 syncs and checkpoints nothing, so the WAL
 is left for recovery; reads stay answerable. A writable open with an extent region syncs mdbx first, so a
