@@ -1,0 +1,10 @@
+{
+  "sepolia": {"chainId": 11155111, "rpc": "https://ethereum-sepolia-rpc.publicnode.com",
+              "wallet": "0xA3Cc6116991F3616008Ad1cCAeC53Ee64691F1C9",
+              "explorerTx": "https://sepolia.etherscan.io/tx/<hash>", "explorerAddress": "https://sepolia.etherscan.io/address/<address>"},
+  "sepolia-rehearsal": {"chainId": 11155111, "rpc": "http://127.0.0.1:28910", "loopbackOnly": true,
+                        "wallet": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+                        "explorerTx": "https://sepolia.etherscan.io/tx/<hash>", "explorerAddress": "https://sepolia.etherscan.io/address/<address>"},
+  "local": {"chainId": 31337, "rpc": "http://127.0.0.1:18555", "loopbackOnly": true,
+            "wallet": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8", "explorerTx": "", "explorerAddress": ""}
+}

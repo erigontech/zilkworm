@@ -11,7 +11,7 @@ via_ir = false
 auto_detect_solc = false
 # ZisK family switch, paired with ZiskVerifierAdapter.FAMILY
 remappings = ["forge-std/=lib/forge-std/src/", "zisk/=lib/zisk-contracts/blake3/"]
-fs_permissions = [{ access = "read", path = "lib/zisk-contracts/test" }, { access = "read", path = "../rollup/vectors" }, { access = "read", path = "calldata" }]
+fs_permissions = [{ access = "read", path = "lib/zisk-contracts/test" }, { access = "read", path = "test/fixtures" }, { access = "read", path = "../rollup/vectors" }, { access = "read", path = "calldata" }, { access = "read-write", path = "deployments" }]
 
 [fuzz]
 runs = 1024

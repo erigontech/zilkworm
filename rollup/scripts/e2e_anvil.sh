@@ -13,9 +13,17 @@
 #   ROLLUP_ELF=<prover/guest_zisk/build-rollup/z6m_guest.elf>  ROLLUP_ELF_SHA256=<pin>  ZISKEMU=<ziskemu>   real leaf inputs
 #   LEAF_CMD=<one executable path>   overrides the leaf command in either mode (wrap a command line in a script)
 #   LEAF_FLAGS="..."   extra z6m_rollup flags, word-split (default: none for real, --allow-fake-leaf for fake)
-#   BACKEND=mock  ROLLUP_CLI  FAKE_LEAF  WITNESS_GENERATOR  BACKEND_CLI
+#   BACKEND=mock|zisk   zisk: every ZisK role on the fake toolchain z6m_fake_zisk (proves nothing, mimics ZisK $ZISK_TAG),
+#                       keys.json written by zisk_keys.sh through the fake setup; settles the first 24 proof words on the mock verifier
+#   FAKE_ZISK=<build>/rollup/backend/z6m_fake_zisk  ZISK_LEAF_ELF (default ROLLUP_ELF, else a placeholder)  AGGREGATION_TOML
+#   PROVER_URL=http://127.0.0.1:PORT   zisk: prove through a running z6m_prove_server (remote mode)
+#   Z6M_PROVE_SERVER=<path>   zisk: start this z6m_prove_server on a free port with the fake toolchain and use it
+#   ROLLUP_CLI  FAKE_LEAF  WITNESS_GENERATOR  BACKEND_CLI
 #   OUT STORE LOGS ANVIL_PORT
 set -euo pipefail
+
+ZISK_VERSION="${ZISK_VERSION:-1.4.0-alpha}"
+ZISK_TAG="v${ZISK_VERSION}"
 
 LEAF="${LEAF:-real}"
 CHAIN="${ROLLUP_CHAIN:-chiado}"
@@ -65,7 +73,17 @@ R2_LEN="${R2_LEN:-4}"
 if [ "$WITNESS_SOURCE" = node ]; then SCAN="${SCAN:-150}"; TOP_LAG="${TOP_LAG:-30}"; else SCAN="${SCAN:-1500}"; TOP_LAG="${TOP_LAG:-100}"; fi
 VEC="$REPO/rollup/vectors/$VEC_NAME"
 
-[ "$BACKEND" = mock ] || { echo "e2e_anvil: only BACKEND=mock is supported (anvil + MockZiskVerifier)"; exit 2; }
+[ "$BACKEND" = mock ] || [ "$BACKEND" = zisk ] || { echo "e2e_anvil: BACKEND must be mock or zisk (fake toolchain), got '$BACKEND'"; exit 2; }
+if [ "$BACKEND" = zisk ]; then
+  [ "$LEAF" = fake ] || { echo "e2e_anvil: BACKEND=zisk runs the fake ZisK toolchain and needs LEAF=fake (or --allow-fake-leaf)"; exit 2; }
+  FAKE_ZISK="${FAKE_ZISK:-$BUILD/rollup/backend/z6m_fake_zisk}"
+  AGGREGATION_TOML="${AGGREGATION_TOML:-$REPO/rollup/circuits/aggregations/gnosis.toml}"
+  if [ ! -x "$FAKE_ZISK" ] && [ "$FAKE_ZISK" = "$BUILD/rollup/backend/z6m_fake_zisk" ]; then
+    cmake --build "$BUILD" --target z6m_fake_zisk >/dev/null || { echo "e2e_anvil: cannot build z6m_fake_zisk in $BUILD"; exit 2; }
+  fi
+  for f in "$FAKE_ZISK" "$FAKE_LEAF"; do [ -x "$f" ] || { echo "e2e_anvil: not executable: $f"; exit 2; }; done
+  [ -f "$AGGREGATION_TOML" ] || { echo "e2e_anvil: aggregation TOML missing: $AGGREGATION_TOML"; exit 2; }
+fi
 if [ -n "${FROM:-}" ] && [ -n "${MID:-}" ] && [ -n "${TO:-}" ]; then
   [ $((TO - FROM + 1)) -ge 3 ] || { echo "e2e_anvil: FROM..TO must span at least 3 blocks (the non-adjacent fold row needs block FROM+2)"; exit 2; }
 else
@@ -93,6 +111,7 @@ ROWS=()
 FAILED=0
 ANVIL_PID=""
 GUARD_PID=""
+SERVER_PID=""
 row() { ROWS+=("$1|$2|${3:--}|${4:--}"); [ "$2" = PASS ] || [ "$2" = INFO ] || FAILED=1; }
 MAIN_PID=$BASHPID
 # A die inside $(...) cannot add a row to the parent; it leaves the reason in a file.
@@ -119,6 +138,7 @@ cleanup() {
   [ ! -s "$LOGS/fatal.txt" ] || row "fatal" FAIL "$(cat "$LOGS/fatal.txt")"
   [ -z "$ANVIL_PID" ] || kill "$ANVIL_PID" 2>/dev/null || true
   [ -z "$GUARD_PID" ] || kill "$GUARD_PID" 2>/dev/null || true
+  [ -z "$SERVER_PID" ] || { kill "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null; } || true
   [ "$rc" = 0 ] || FAILED=1
   print_table | tee "$LOGS/summary.txt"
   [ "$FAILED" = 0 ] || exit 1
@@ -204,11 +224,70 @@ TX1=$(range_txs "$FROM" "$MID"); TX2=$(range_txs $((MID + 1)) "$TO"); TX3=$(rang
   for ((n = FROM; n <= W3B; n++)); do echo "block $n $(binfo "$n")"; done
 } | tee "$LOGS/ranges.txt"
 
-# ---- keys: example keys of the shared vectors, same as the driver's --test-keys ----
-LEAF_VK="$(jq -r .constants.example_keys.leaf_program_vk "$VEC")"
-LEAF_ROOTC="$(jq -r .constants.example_keys.root_c_vadcop_final "$VEC")"
-RECURSER_VK="$(jq -r .constants.example_keys.recurser_vk "$VEC")"
 CHAIN_ID="$(jq -r .constants.chain_id "$VEC")"
+LEAF_FLAGS_SERVER=()
+[ "$LEAF" = fake ] && LEAF_FLAGS_SERVER=(--allow-fake-leaf)
+if [ "$BACKEND" = zisk ]; then
+  # ---- keys: zisk_keys.sh over the fake toolchain (fake keys: sha256 of the ELF and of two fixed labels) ----
+  ZISK_LEAF_ELF="${ZISK_LEAF_ELF:-}"
+  if [ -z "$ZISK_LEAF_ELF" ]; then
+    if [ -f "$ROLLUP_ELF" ]; then ZISK_LEAF_ELF="$ROLLUP_ELF"
+    else ZISK_LEAF_ELF="$LOGS/fake_leaf.elf"; printf 'z6m e2e placeholder leaf elf\n' >"$ZISK_LEAF_ELF"; fi
+  fi
+  [ -f "$ZISK_LEAF_ELF" ] || die "ZISK_LEAF_ELF missing: $ZISK_LEAF_ELF"
+  sha() { sha256sum | cut -d' ' -f1; }
+  ELF_SHA="0x$(sha <"$ZISK_LEAF_ELF")"
+  export ZISK_HOME="$LOGS/zisk_home" ZISK_VERSION
+  PFVK="$ZISK_HOME/provingKeySnark/final/provingKey/final/pilfflonk/pilfflonk.vkey.json"
+  mkdir -p "$(dirname "$PFVK")" && echo '{"protocol":"pilfflonk","fake":true}' >"$PFVK"
+  # bytes32 hex -> 32-byte verkey.bin (4 u64 LE limbs)
+  verkey_bin() { local h=${1#0x} i j e=""; for i in 0 1 2 3; do for j in 7 6 5 4 3 2 1 0; do e+="\\x${h:$((16 * i + 2 * j)):2}"; done; done; printf '%b' "$e" >"$2"; }
+  FAKE_ROOTC="0x$(printf %s z6m-fake-rootc | sha)"
+  verkey_bin "$FAKE_ROOTC" "$LOGS/fake_rootc.verkey.bin"
+  KEYS_JSON="$LOGS/keys.json"
+  (cd "$(dirname "$AGGREGATION_TOML")" && "$REPO/rollup/scripts/zisk_keys.sh" --out "$KEYS_JSON" --elf "$ZISK_LEAF_ELF" \
+    --aggregation-toml "$AGGREGATION_TOML" --zisk-home "$ZISK_HOME" --zisk-cli "$FAKE_ZISK" \
+    --root-c-verkey "$LOGS/fake_rootc.verkey.bin" --no-sol-check) >"$LOGS/zisk_keys.log" 2>&1 \
+    || { tail -5 "$LOGS/zisk_keys.log"; die "zisk_keys.sh failed (see $LOGS/zisk_keys.log)"; }
+  LEAF_VK="$(jq -r .leafProgramVK "$KEYS_JSON")"
+  LEAF_ROOTC="$(jq -r .leafRootC "$KEYS_JSON")"
+  RECURSER_VK="$(jq -r .recurserVK "$KEYS_JSON")"
+  if [ "$LEAF_VK" = "$ELF_SHA" ] && [ "$LEAF_ROOTC" = "$FAKE_ROOTC" ] && [ "$RECURSER_VK" = "0x$(printf %s z6m-fake-recurser | sha)" ] \
+     && jq -e --arg v "$ZISK_VERSION" --arg p "0x$(sha <"$PFVK")" \
+          '.zisk == $v and .hash == "blake3" and .snark == "pilfflonk" and .pilfflonkVk == $p and .leafElfSha256 == .leafProgramVK' \
+          "$KEYS_JSON" >/dev/null; then
+    row "keys.json via zisk_keys.sh (fake setup)" PASS - "zisk $ZISK_VERSION blake3 pilfflonk"
+  else row "keys.json via zisk_keys.sh (fake setup)" FAIL - "$(jq -c . "$KEYS_JSON")"; fi
+  export Z6M_FAKE_ZISK_EXEC="$FAKE_LEAF --fake-leaf-i-understand-this-proves-nothing --mfbd {input} --witness-json {dir}/witness.json --out {out} --chain-id $CHAIN_ID"
+  KEY_ARGS=(--keys-json "$KEYS_JSON" --zisk-cli "$FAKE_ZISK" --zisk-dev-cli "$FAKE_ZISK" --zisk-host "$FAKE_ZISK"
+            --leaf-elf "$ZISK_LEAF_ELF" --aggregation-toml "$AGGREGATION_TOML")
+  row "zisk backend" INFO - "fake toolchain, elf_sha256=${ELF_SHA#0x}"
+  PROVER_URL="${PROVER_URL:-}"
+  if [ -n "${Z6M_PROVE_SERVER:-}" ] && [ -z "$PROVER_URL" ]; then
+    [ -x "$Z6M_PROVE_SERVER" ] || die "Z6M_PROVE_SERVER is not executable: $Z6M_PROVE_SERVER"
+    PP=""
+    for p in $(seq 18901 18999); do ! (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null && { PP=$p; break; }; done
+    [ -n "$PP" ] || die "no free port for z6m_prove_server"
+    "$Z6M_PROVE_SERVER" --listen "127.0.0.1:$PP" --jobs-dir "$LOGS/prove_jobs" "${KEY_ARGS[@]}" \
+      --leaf-cmd "$LEAF_CMD" "${LEAF_FLAGS_SERVER[@]}" >"$LOGS/prove_server.log" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 100); do curl -sf -m 2 "http://127.0.0.1:$PP/v1/health" >"$LOGS/prove_server_health.json" 2>/dev/null && break; sleep 0.2; done
+    kill -0 "$SERVER_PID" 2>/dev/null && [ -s "$LOGS/prove_server_health.json" ] || die "z6m_prove_server did not start (see $LOGS/prove_server.log)"
+    PROVER_URL="http://127.0.0.1:$PP"
+  fi
+  if [ -n "$PROVER_URL" ]; then
+    KEY_ARGS+=(--prover-url "$PROVER_URL" --prover-poll-ms 100)
+    row "remote prover" INFO - "$PROVER_URL${SERVER_PID:+ (z6m_prove_server started by this script)}"
+  else
+    row "remote prover (skipped)" INFO - "neither PROVER_URL nor Z6M_PROVE_SERVER set; local mode"
+  fi
+else
+  # ---- keys: example keys of the shared vectors, same as the driver's --test-keys ----
+  LEAF_VK="$(jq -r .constants.example_keys.leaf_program_vk "$VEC")"
+  LEAF_ROOTC="$(jq -r .constants.example_keys.root_c_vadcop_final "$VEC")"
+  RECURSER_VK="$(jq -r .constants.example_keys.recurser_vk "$VEC")"
+  KEY_ARGS=(--leaf-vk "$LEAF_VK" --root-c "$LEAF_ROOTC" --recurser-vk "$RECURSER_VK")
+fi
 
 if [ -n "$WITNESS_DIR" ]; then SRC=(--witness-dir "$WITNESS_DIR")
 elif [ "$WITNESS_SOURCE" = node ]; then SRC=(--witness-source node --node "$NODE")
@@ -221,7 +300,7 @@ driver() {  # name from to [store] [leaf-cmd] [source args...]
   local src=("${SRC[@]}")
   if [ $# -gt 5 ]; then shift 5; src=("$@"); fi
   "$ROLLUP_CLI" --chain "$CHAIN" --from "$a" --to "$b" --backend "$BACKEND" --store "$st" "${src[@]}" \
-    --leaf-cmd "$leaf" "${LEAF_EXTRA[@]}" --leaf-vk "$LEAF_VK" --root-c "$LEAF_ROOTC" --recurser-vk "$RECURSER_VK" \
+    --leaf-cmd "$leaf" "${LEAF_EXTRA[@]}" "${KEY_ARGS[@]}" \
     --witness-generator "$WITNESS_GENERATOR" >"$LOGS/driver_$name.log" 2>&1
 }
 rdir() { echo "$STORE/$CHAIN_ID/ranges/$1-$2"; }
@@ -235,6 +314,29 @@ driver run2 $((MID + 1)) "$TO" || { tail -5 "$LOGS/driver_run2.log"; die "driver
 CD2="$(rdir $((MID + 1)) "$TO")/calldata.json"
 [ -s "$CD2" ] || die "run 2 wrote no calldata"
 row "driver run 2 ($((MID + 1))..$TO)" PASS - "blocks_with_tx=$TX2"
+if [ "$BACKEND" = zisk ]; then
+  EVROW="events: prover, tool, real, proofBytes, proveMs, hardwareId"
+  NJOB="$(jq -c 'select(.event == "job" and (.kind | IN("leaf","fold","wrap","calldata")) and (.result | IN("done","skipped")))' "$STORE/events.jsonl" | wc -l)"
+  NBAD="$(jq -c 'select(.event == "job" and (.kind | IN("leaf","fold","wrap","calldata")) and (.result | IN("done","skipped")))
+    | select(.tool != "fake" or .prover != "zisk" or .real != false
+             or (.proofBytes | type) != "number" or .proofBytes <= 0 or (.hardwareId | type) != "string"
+             or (if .kind == "calldata" then has("proveMs") else (.proveMs | type) != "number" end)
+             or (.kind == "leaf" and .result == "done" and .proofBytes == .outputBytes))' \
+    "$STORE/events.jsonl" | wc -l)"
+  HWOK='.zisk == "fake" and (.gpus | type) == "array"'
+  [ -z "${PROVER_URL:-}" ] || HWOK='(.proverUrl | type) == "string" and (.local | type) == "object"'
+  if [ "$NJOB" -gt 0 ] && [ "$NBAD" = 0 ] && jq -e "$HWOK" "$STORE/hardware.json" >/dev/null 2>&1; then
+    row "$EVROW" PASS - "$NJOB job events; $(jq -r 'select(.hardwareId) | .hardwareId' "$STORE/events.jsonl" | head -1)"
+  else row "$EVROW" FAIL - "jobs=$NJOB bad=$NBAD hardware.json=$([ -s "$STORE/hardware.json" ] && echo yes || echo no)"; fi
+  if [ -n "${PROVER_URL:-}" ]; then
+    NREM="$(jq -c 'select(.event == "job" and (.kind | IN("leaf","fold","wrap")) and .result == "done")
+      | select((.remoteJob | type) != "string" or (.remoteJob | length) != 64
+               or (.kind != "wrap" and .localInspect != true))' "$STORE/events.jsonl" | wc -l)"
+    NDONE="$(jq -c 'select(.event == "job" and (.kind | IN("leaf","fold","wrap")) and .result == "done")' "$STORE/events.jsonl" | wc -l)"
+    if [ "$NDONE" -gt 0 ] && [ "$NREM" = 0 ]; then row "events: remoteJob, localInspect on remote stages" PASS - "$NDONE stage events"
+    else row "events: remoteJob, localInspect on remote stages" FAIL - "done=$NDONE missing=$NREM"; fi
+  fi
+fi
 
 # anchor.json must be block FROM-1 as the source reports it
 read -r PH PR _ <<<"$(binfo $((FROM - 1)) 2>/dev/null || true)"
@@ -271,7 +373,14 @@ row "deploy mock + verifier @ $((FROM - 1))" PASS - "$RV"
 
 # ---- submit helpers ----
 SIG='submitRange(bytes,bytes,bool)'
-cd_args() { jq -r '.publicValues, ("0x" + (.proof | map(ltrimstr("0x")) | join(""))), (.isAggregate | tostring)' "$1"; }
+# fake pilfflonk proof: its first 24 words are the mock proof
+NWORDS=24
+cd_args() { jq -r --argjson n "$NWORDS" '.publicValues, ("0x" + (.proof[:$n] | map(ltrimstr("0x")) | join(""))), (.isAggregate | tostring)' "$1"; }
+if [ "$BACKEND" = zisk ]; then WANT_W=211 WANT_ID=pilfflonk; else WANT_W=24 WANT_ID=mock; fi
+if jq -e --argjson w "$WANT_W" --arg id "$WANT_ID" '.wrapperId == $id and (.proof | length) == $w
+     and (.proofBytes == null or .proofBytes == ("0x" + (.proof | map(ltrimstr("0x")) | join(""))))' "$CD1" >/dev/null; then
+  row "calldata: wrapperId $WANT_ID, $WANT_W proof words" PASS - "$([ "$BACKEND" = zisk ] && echo "settles words 0..23 on the mock verifier" || echo "mock proof")"
+else row "calldata: wrapperId $WANT_ID, $WANT_W proof words" FAIL - "$(jq -c '{wrapperId, words: (.proof | length)}' "$CD1")"; fi
 submit() {  # name calldata.json -> prints gasUsed (decimal); fails on revert
   local name=$1 f=$2 pv pr ag
   { read -r pv; read -r pr; read -r ag; } < <(cd_args "$f")
@@ -348,14 +457,15 @@ else row "dir missing block $GAPB: driver fails" FAIL - "$(head -1 "$LOGS/driver
 
 # fold of non-adjacent leaves (blocks FROM and FROM+2): C++ rule and circuit generator must both reject
 FOLDROW="fold non-adjacent leaves: C++ rule + circuit reject"
+[ "$BACKEND" = mock ] || FOLDROW="fold non-adjacent leaves: C++ rule rejects"
 LA="$((FROM - 1))-$FROM"; LB="$((FROM + 1))-$((FROM + 2))"
 LEAFDIR="$STORE/$CHAIN_ID/$BACKEND/leaf"
 if [ ! -x "$WITNESS_GENERATOR" ]; then row "$FOLDROW" FAIL - "witness generator not executable"
 elif [ ! -s "$LEAFDIR/$LA.bin" ] || [ ! -s "$LEAFDIR/$LB.bin" ]; then row "$FOLDROW" FAIL - "leaf artifact missing: $LA or $LB"
 else
   FOLD_BEFORE="$(ls "$STORE/$CHAIN_ID/$BACKEND/fold" | sha256sum)"
-  if "$BACKEND_CLI" fold --store "$STORE" --backend "$BACKEND" --chain-id "$CHAIN_ID" --leaf-vk "$LEAF_VK" --root-c "$LEAF_ROOTC" \
-       --recurser-vk "$RECURSER_VK" --witness-generator "$WITNESS_GENERATOR" --a "$LA" --b "$LB" >"$LOGS/fold_gap.log" 2>&1; then
+  if "$BACKEND_CLI" fold --store "$STORE" --backend "$BACKEND" --chain-id "$CHAIN_ID" "${KEY_ARGS[@]}" \
+       --witness-generator "$WITNESS_GENERATOR" --a "$LA" --b "$LB" >"$LOGS/fold_gap.log" 2>&1; then
     row "$FOLDROW" FAIL - "backend fold exited 0"
   elif grep -q "disagreement" "$LOGS/fold_gap.log" || ! grep -qx "error: fold rejected: number_link" "$LOGS/fold_gap.log"; then
     row "$FOLDROW" FAIL - "$(head -1 "$LOGS/fold_gap.log")"

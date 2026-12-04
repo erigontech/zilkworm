@@ -48,14 +48,13 @@ contract DeployAndSubmit is Script {
         console.log("RANGE_VERIFIER=%s", address(g));
     }
 
-    /// @notice Submits RANGE_VERIFIER <- CALLDATA_JSON {publicValues, proof[24], isAggregate}.
+    /// @notice Submits RANGE_VERIFIER <- CALLDATA_JSON {publicValues, proofBytes or proof[N], isAggregate}.
     function submitJson() external {
         string memory j = vm.readFile(vm.envString("CALLDATA_JSON"));
-        _submit(
-            vm.parseJsonBytes(j, ".publicValues"),
-            _words(vm.parseJsonUintArray(j, ".proof")),
-            vm.parseJsonBool(j, ".isAggregate")
-        );
+        bytes memory proof = vm.keyExistsJson(j, ".proofBytes")
+            ? vm.parseJsonBytes(j, ".proofBytes")
+            : _words(vm.parseJsonBytes32Array(j, ".proof"));
+        _submit(vm.parseJsonBytes(j, ".publicValues"), proof, vm.parseJsonBool(j, ".isAggregate"));
     }
 
     /// @notice Submits leaf VECTOR_LEAF (index) of the shared vector file with its mock proof.
@@ -64,22 +63,24 @@ contract DeployAndSubmit is Script {
         string memory b = string.concat(".leaves[", vm.toString(vm.envUint("VECTOR_LEAF")), "].");
         _submit(
             vm.parseJsonBytes(j, string.concat(b, "stream_hex")),
-            _words(vm.parseJsonUintArray(j, string.concat(b, "mock_proof_words.leaf_pair"))),
+            _words(vm.parseJsonBytes32Array(j, string.concat(b, "mock_proof_words.leaf_pair"))),
             false
         );
     }
 
-    function _words(uint256[] memory w) internal pure returns (uint256[24] memory p) {
-        require(w.length == 24, "proof must have 24 words");
-        for (uint256 i = 0; i < 24; i++) {
-            p[i] = w[i];
+    /// @notice abi.encode(bytes32[N]) of any length: 24 mock, 69 poseidon1, 211 blake3.
+    function _words(bytes32[] memory w) internal pure returns (bytes memory p) {
+        require(w.length > 0, "empty proof");
+        for (uint256 i = 0; i < w.length; i++) {
+            p = bytes.concat(p, w[i]);
         }
     }
 
-    function _submit(bytes memory publicValues, uint256[24] memory proof, bool isAggregate) internal {
+    function _submit(bytes memory publicValues, bytes memory proof, bool isAggregate) internal {
+        require(proof.length % 32 == 0, "proof is not whole words");
         GnosisRangeVerifier g = GnosisRangeVerifier(vm.envAddress("RANGE_VERIFIER"));
         vm.startBroadcast();
-        g.submitRange(publicValues, abi.encode(proof), isAggregate);
+        g.submitRange(publicValues, proof, isAggregate);
         vm.stopBroadcast();
         console.log("terminalNumber=%s", uint256(g.terminalNumber()));
     }
