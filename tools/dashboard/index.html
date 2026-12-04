@@ -7,38 +7,50 @@
 <style>
 :root{
   color-scheme:light;
-  --plane:#f9f9f9;--surface:#ffffff;--side:#f3f3f3;--ink:#191919;--ink2:#666666;--grid:#e7e7e7;--axis:#c2c2c2;
+  --plane:#f6f6f6;--surface:#ffffff;--side:#fbfbfb;--ink:#191919;--ink2:#666666;--grid:#e7e7e7;--axis:#c2c2c2;
   --ring:rgba(11,11,11,.10);--hover:rgba(11,11,11,.05);--active:rgba(11,11,11,.07);
-  --s1:#257de0;--s1wash:rgba(37,125,224,.10);--spark:#c2c2c2;--shade:#f1f1f1;
+  --s1:#257de0;--s1soft:#84b9f3;--s1wash:rgba(37,125,224,.10);--spark:#b4b4b4;--shade:#f1f1f1;
   --good:#0aac23;--warning:#fbb315;--serious:#f18a59;--critical:#dc3c3d;--badtext:#c22f30;--warntext:#8a5a00;
+  --critwash:rgba(220,60,61,.08);--shadow:0 1px 2px rgba(0,0,0,.04);
 }
 @media (prefers-color-scheme:dark){
   :root:where(:not([data-theme="light"])){
     color-scheme:dark;
     --plane:#0b0b0b;--surface:#191919;--side:#121212;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;
     --ring:rgba(255,255,255,.10);--hover:rgba(255,255,255,.05);--active:rgba(255,255,255,.08);
-    --s1:#338ced;--s1wash:rgba(51,140,237,.14);--spark:#5a5a5a;--shade:#222222;
-    --badtext:#eb6263;--warntext:#fbb315;
+    --s1:#338ced;--s1soft:#1b64be;--s1wash:rgba(51,140,237,.14);--spark:#5a5a5a;--shade:#222222;
+    --badtext:#eb6263;--warntext:#fbb315;--critwash:rgba(220,60,61,.16);--shadow:none;
   }
 }
 :root[data-theme="dark"]{
   color-scheme:dark;
   --plane:#0b0b0b;--surface:#191919;--side:#121212;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;
   --ring:rgba(255,255,255,.10);--hover:rgba(255,255,255,.05);--active:rgba(255,255,255,.08);
-  --s1:#338ced;--s1wash:rgba(51,140,237,.14);--spark:#5a5a5a;--shade:#222222;
-  --badtext:#eb6263;--warntext:#fbb315;
+  --s1:#338ced;--s1soft:#1b64be;--s1wash:rgba(51,140,237,.14);--spark:#5a5a5a;--shade:#222222;
+  --badtext:#eb6263;--warntext:#fbb315;--critwash:rgba(220,60,61,.16);--shadow:none;
 }
 *{box-sizing:border-box}
 html,body{margin:0}
 body{background:var(--plane);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 .hidden{display:none!important}
+.num{font-variant-numeric:tabular-nums}
+
+/* type scale: label 12.5/500 ink2 · value sm 16 · md 22 · lg 32 · xl 52, all 600; units 0.5-0.6em ink2 */
+.lbl{font-size:12.5px;font-weight:500;color:var(--ink2)}
+.val{font-weight:600;letter-spacing:-.01em;line-height:1.15;white-space:nowrap}
+.val small{font-weight:500;color:var(--ink2);letter-spacing:0;margin-left:4px}
+.v-xl{font-size:52px;letter-spacing:-.025em;line-height:1.05}.v-xl small{font-size:17px}
+.v-lg{font-size:32px;letter-spacing:-.02em}.v-lg small{font-size:15px}
+.v-md{font-size:22px}.v-md small{font-size:13px}
+.v-sm{font-size:16px}.v-sm small{font-size:12px}
+.foot{font-size:12px;color:var(--ink2);margin-top:3px}
 
 /* shell: sidebar + content */
-.app{display:grid;grid-template-columns:232px minmax(0,1fr);min-height:100vh}
-.side{background:var(--side);border-right:1px solid var(--ring);padding:18px 12px;display:flex;flex-direction:column;gap:18px;position:sticky;top:0;height:100vh}
-.brand{display:flex;align-items:center;gap:10px;padding:0 8px}
-.logo{width:30px;height:30px;border-radius:8px;background:var(--s1);display:grid;place-items:center;color:#fff;font-weight:700;font-size:13px}
+.app{display:grid;grid-template-columns:216px minmax(0,1fr);min-height:100vh}
+.side{background:var(--side);border-right:1px solid var(--ring);padding:18px 12px 14px;display:flex;flex-direction:column;gap:18px;position:sticky;top:0;height:100vh}
+.brand{display:flex;align-items:center;gap:10px;padding:0 6px}
+.logo{width:30px;height:30px;border-radius:8px;background:var(--s1);display:grid;place-items:center;color:#fff;font-weight:700;font-size:13px;flex:none}
 .brand b{display:block;font-size:15px;letter-spacing:-.01em}
 .brand span{display:block;font-size:12px;color:var(--ink2)}
 nav{display:flex;flex-direction:column;gap:2px}
@@ -46,28 +58,40 @@ nav a{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:8p
 nav a svg{width:17px;height:17px;flex:none}
 nav a:hover{background:var(--hover);color:var(--ink)}
 nav a[aria-current="page"]{background:var(--active);color:var(--ink);font-weight:600}
-.sidefoot{margin-top:auto;display:flex;flex-direction:column;align-items:flex-start;gap:10px;padding:0 6px}
-.status{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600}
-.status svg{width:15px;height:15px;flex:none}
-.small{font-size:12px;color:var(--ink2)}
-.iconbtn{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--ring);background:var(--surface);color:var(--ink2);font:inherit;font-size:12.5px;cursor:pointer;text-decoration:none}
+.sidefoot{margin-top:auto;display:flex;flex-direction:column;gap:10px}
+.hcard{background:var(--surface);border:1px solid var(--ring);border-radius:12px;padding:12px 12px 10px;display:flex;flex-direction:column;gap:8px}
+.hcard.crit{background:var(--critwash);border-color:var(--critical);box-shadow:inset 3px 0 0 var(--critical)}
+.hcard.warn{box-shadow:inset 3px 0 0 var(--warning)}
+.status{display:inline-flex;align-items:center;gap:7px;font-size:14px;font-weight:650}
+.status svg{width:16px;height:16px;flex:none}
+.hcard.crit .status{color:var(--badtext)}
+.hkv{display:grid;grid-template-columns:repeat(3,auto);justify-content:space-between;gap:2px 8px;margin:0;padding:8px 0;border-top:1px solid var(--grid);border-bottom:1px solid var(--grid)}
+.hkv dt{font-size:11.5px;color:var(--ink2)}
+.hkv dd{margin:0;font-size:14px;font-weight:600;font-variant-numeric:tabular-nums}
+.hkv dd.bad{color:var(--badtext)}
+.small{font-size:12px;color:var(--ink2);overflow-wrap:anywhere;white-space:pre-line}
+.iconbtn{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--ring);background:var(--surface);color:var(--ink2);font:inherit;font-size:12.5px;cursor:pointer;text-decoration:none;white-space:nowrap}
 .iconbtn:hover{background:var(--hover);color:var(--ink)}
 .iconbtn[aria-pressed="true"]{color:var(--ink);background:var(--active)}
 .iconbtn svg{width:15px;height:15px}
+.sidefoot .iconbtn{align-self:flex-start}
 @media (max-width:860px){
-  .app{grid-template-columns:1fr}
-  .side{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;gap:10px;padding:10px 12px;border-right:0;border-bottom:1px solid var(--ring)}
+  .app{grid-template-columns:1fr;grid-template-rows:auto 1fr}
+  .side{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;gap:10px 12px;padding:10px 12px;border-right:0;border-bottom:1px solid var(--ring)}
   nav{flex-direction:row}
-  .sidefoot{margin:0 0 0 auto;flex-direction:row;align-items:center;padding:0}
-  .sidefoot .small{display:none}
+  .sidefoot{margin:0;flex:1 1 100%;flex-direction:row;align-items:stretch;gap:8px}
+  .hcard{flex:1;min-width:0;flex-direction:row;flex-wrap:wrap;align-items:center;gap:6px 16px;padding:8px 12px}
+  .hkv{border:0;padding:0;gap:0 14px;grid-template-columns:repeat(3,auto);grid-auto-flow:row}
+  .hkv div{display:flex;gap:5px;align-items:baseline}
+  .hcard .small{display:none}
+  .sidefoot .iconbtn{align-self:center}
 }
 
-.content{padding:20px 22px 40px;min-width:0;transition:opacity .2s}
+.content{padding:20px 24px 40px;min-width:0;transition:opacity .2s;max-width:1640px}
 body.stale .content{opacity:.55}
 .head{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;margin-bottom:14px}
 .head h1{font-size:20px;margin:0;letter-spacing:-.01em}
 .grow{flex:1}
-.label{font-size:12.5px;color:var(--ink2)}
 @media (max-width:600px){.content{padding:14px 12px 32px}}
 
 /* controls */
@@ -79,41 +103,51 @@ select,input[type=search]{height:30px;border-radius:8px;border:1px solid var(--r
 input[type=search]{width:220px;max-width:100%}
 
 /* grid + cards */
-.grid{display:grid;gap:12px;grid-template-columns:repeat(12,minmax(0,1fr))}
-.card{grid-column:span 12;background:var(--surface);border:1px solid var(--ring);border-radius:14px;padding:16px 18px;min-width:0}
-.tile{grid-column:span 6}
-.col-main,.col-side{grid-column:span 12;display:flex;flex-direction:column;gap:12px;min-width:0}
-@media (min-width:1100px){
-  .hero{grid-column:span 4;grid-row:span 2}
-  .tile{grid-column:span 4}
-  .col-main{grid-column:span 8}
-  .col-side{grid-column:span 4}
-}
-@media (min-width:1500px){ .hero{grid-row:span 1} .tile{grid-column:span 2} }
-.cardhead{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 14px;margin-bottom:10px}
-.cardhead h2{font-size:14px;font-weight:600;margin:0}
+.grid{display:grid;gap:14px;grid-template-columns:repeat(12,minmax(0,1fr))}
+.card{grid-column:span 12;background:var(--surface);border:1px solid var(--ring);border-radius:14px;padding:16px 18px;min-width:0;box-shadow:var(--shadow)}
+.col-main,.col-side{grid-column:span 12;display:flex;flex-direction:column;gap:14px;min-width:0}
+@media (min-width:1100px){ .col-main{grid-column:span 7} .col-side{grid-column:span 5} }
+@media (min-width:1500px){ .col-main{grid-column:span 8} .col-side{grid-column:span 4} }
+.cardhead{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;margin-bottom:12px}
+.cardhead h2{font-size:14.5px;font-weight:650;margin:0}
 .cardhead .sub{font-size:12.5px;color:var(--ink2)}
+.cardhead .tools{margin-left:auto;display:flex;align-items:center;gap:14px}
+.sect{font-size:11px;font-weight:650;color:var(--ink2);text-transform:uppercase;letter-spacing:.06em;margin:16px 0 10px;padding-top:14px;border-top:1px solid var(--grid)}
 
-.herov{font-size:56px;font-weight:650;letter-spacing:-.02em;line-height:1.05;margin:6px 0 4px}
-.herov small{font-size:18px;font-weight:500;color:var(--ink2);letter-spacing:0;margin-left:6px}
-.minis{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:16px;padding-top:14px;border-top:1px solid var(--grid)}
-.minis b{display:block;font-size:17px;font-weight:600}
-.tilev{font-size:26px;font-weight:600;letter-spacing:-.01em;margin:4px 0 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.tilev small{font-size:13px;font-weight:500;color:var(--ink2);margin-left:3px}
-.tiles{font-size:12.5px;color:var(--ink2);margin-top:2px}
-svg.spark{display:block;width:100%;height:30px;margin-top:10px;overflow:visible}
-.sc{font-size:11px;color:var(--ink2);margin-top:3px}
-.health{display:flex;align-items:center;gap:8px}
-.health svg{width:22px;height:22px;flex:none}
+/* main card */
+.hrow{display:grid;gap:18px 32px;grid-template-columns:minmax(0,1fr)}
+@media (min-width:700px){ .hrow{grid-template-columns:minmax(0,1fr) minmax(0,1fr)} .hrow>div+div{border-left:1px solid var(--grid);padding-left:32px} }
+.half{display:flex;flex-direction:column;min-width:0}
+.half .val{margin:6px 0 4px}
+.lastv{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 20px}
+.lastv .dl{font-size:14px;font-weight:500;color:var(--ink2);letter-spacing:0}
+.sub2{font-size:13px;color:var(--ink2)}
+.sparkbox{margin-top:auto;padding-top:14px}
+svg.spark{display:block;width:100%;height:40px;overflow:visible}
+.sparkcap{display:flex;justify-content:space-between;gap:8px;font-size:11.5px;color:var(--ink2);margin-top:4px}
+.minis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px 24px;margin-top:18px;padding-top:16px;border-top:1px solid var(--grid)}
+.minis>div+div{border-left:1px solid var(--grid);padding-left:24px}
+.minis .val{margin-top:4px}
+@media (max-width:560px){ .minis{grid-template-columns:1fr 1fr} .minis>div:first-child{grid-column:span 2} .minis>div:nth-child(2){border-left:0;padding-left:0} .v-xl{font-size:42px} .v-lg{font-size:26px} }
+
+/* errors */
+.errcard{border-color:var(--critical);background:linear-gradient(var(--critwash),var(--critwash)),var(--surface);box-shadow:inset 4px 0 0 var(--critical)}
+.errcard h2{display:inline-flex;align-items:center;gap:8px;color:var(--badtext)}
+.errcard h2 svg{width:18px;height:18px}
+.errline{font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all;padding:6px 0;border-bottom:1px solid var(--grid)}
+.errline:last-child{border-bottom:0}
 
 /* charts */
-.legend{display:flex;flex-wrap:wrap;gap:14px;font-size:12.5px;color:var(--ink2)}
+.legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12.5px;color:var(--ink2)}
 .legend span{display:inline-flex;align-items:center;gap:6px}
 .key-line{width:14px;height:2px;border-radius:2px;background:var(--s1)}
 .key-rect{width:12px;height:10px;border-radius:2px;background:var(--shade);box-shadow:inset 0 0 0 1px var(--ring)}
+.key-dot{width:9px;height:9px;border-radius:3px;flex:none}
 .panel{position:relative;outline:none}
 .panel:focus-visible{box-shadow:0 0 0 2px var(--s1);border-radius:6px}
-.ptitle{font-size:12.5px;color:var(--ink2);margin:10px 0 2px}
+.ptitle{font-size:12.5px;font-weight:500;color:var(--ink2);margin:14px 0 4px}
+.ptitle:first-child{margin-top:0}
+.ptitle b{color:var(--ink);font-weight:600}
 svg.chart{display:block;width:100%;overflow:visible}
 svg text{font:11px system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
 .tooltip{position:fixed;z-index:10;pointer-events:none;min-width:170px;background:var(--surface);color:var(--ink);border:1px solid var(--ring);border-radius:10px;padding:8px 10px;font-size:12.5px;box-shadow:0 6px 24px rgba(0,0,0,.14);display:none}
@@ -123,33 +157,43 @@ svg text{font:11px system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-nu
 .tooltip .tr span.k{width:12px;height:2px;border-radius:2px;background:var(--s1);flex:none}
 .tooltip .tr span.l{color:var(--ink2)}
 
-.bars{display:grid;grid-template-columns:auto 1fr;gap:7px 10px;align-items:center;font-size:12.5px}
-.bars .n{color:var(--ink2)}
-.bars .track{display:flex;align-items:center;gap:8px;min-width:0}
-.bars .fill{flex:1;min-width:0}
+.bars{display:grid;grid-template-columns:minmax(90px,max-content) minmax(0,1fr) auto;gap:8px 12px;align-items:center;font-size:12.5px}
+.bars .n{color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bars .bar{height:10px;background:var(--s1);border-radius:0 4px 4px 0;min-width:2px}
-.bars .v{font-variant-numeric:tabular-nums;white-space:nowrap;min-width:44px;text-align:right}
+.bars .v{font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right;font-weight:600}
+.bars .v small{color:var(--ink2);font-weight:500;margin-left:2px}
 
-.svc{display:grid;gap:8px;font-size:13px}
-.svc .r{display:flex;align-items:center;gap:8px;min-width:0}
-.svc .r svg{width:16px;height:16px;flex:none}
-.svc .r .m{color:var(--ink2);margin-left:auto;white-space:nowrap}
-.svc h3{font-size:11.5px;font-weight:600;color:var(--ink2);text-transform:uppercase;letter-spacing:.05em;margin:8px 0 0}
-.svc h3:first-child{margin-top:0}
-.dmeter{height:6px;border-radius:999px;background:var(--grid);overflow:hidden;margin-top:4px}
-.dmeter>div{height:100%;border-radius:999px}
+/* stat tiles, meters, key-value grids */
+.tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px 18px}
+.tiles .wide{grid-column:span 2}
+.meter{height:6px;border-radius:999px;background:var(--grid);overflow:hidden;margin-top:8px;display:flex;gap:2px}
+.meter>div{height:100%}
+.meter>div:first-child{border-radius:999px 0 0 999px}
+.mkey{display:flex;flex-wrap:wrap;gap:2px 12px;font-size:12px;color:var(--ink2);margin-top:6px}
+.mkey span{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.mkey b{color:var(--ink);font-weight:600}
+.kv{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 16px}
+.card{container-type:inline-size}
+@container (min-width:330px){ .kv.k4{grid-template-columns:repeat(4,minmax(0,1fr))} }
+.kv .val{margin-top:2px}
+.rows{display:grid;gap:10px;font-size:13px}
+.rows .r{display:flex;align-items:center;gap:8px;min-width:0}
+.rows .r svg{width:15px;height:15px;flex:none}
+.rows .r .nm{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rows .r .m{color:var(--ink2);margin-left:auto;white-space:nowrap;font-variant-numeric:tabular-nums}
+.note{display:flex;align-items:center;gap:6px;font-size:12.5px;margin-top:10px}
+.note svg{width:15px;height:15px;flex:none}
 
-.tablewrap{overflow-x:auto;max-height:420px}
+.tablewrap{overflow-x:auto;max-height:520px}
 table{width:100%;border-collapse:collapse;font-size:12.5px}
 th,td{padding:7px 10px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--grid);font-variant-numeric:tabular-nums}
 th{font-weight:500;color:var(--ink2);position:sticky;top:0;background:var(--surface)}
 th:first-child,td:first-child,.l{text-align:left}
-.errline{font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all;padding:6px 0;border-bottom:1px solid var(--grid)}
 
 /* logs */
 .logbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:12px}
 .logcard{padding:0;overflow:hidden;display:flex;flex-direction:column;height:calc(100vh - 150px);min-height:360px}
-@media (max-width:860px){.logcard{height:calc(100vh - 250px)}}
+@media (max-width:860px){.logcard{height:calc(100vh - 260px)}}
 .loglist{flex:1;overflow:auto;font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:6px 0}
 .lr{display:grid;grid-template-columns:72px 64px minmax(0,1fr);gap:10px;padding:2px 16px;align-items:baseline}
 .lr:hover{background:var(--hover)}
@@ -176,9 +220,16 @@ th:first-child,td:first-child,.l{text-align:left}
       <a href="#logs" data-view="logs"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3.5h12M2 6.5h9M2 9.5h12M2 12.5h7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>Logs</a>
     </nav>
     <div class="sidefoot">
-      <span id="status" class="status" role="status"></span>
-      <span id="version" class="small"></span>
-      <span id="updated" class="small"></span>
+      <div class="hcard" id="hcard">
+        <span id="status" class="status" role="status"></span>
+        <dl class="hkv">
+          <div><dt>Errors</dt><dd id="hErr">–</dd></div>
+          <div><dt>Valid</dt><dd id="hValid">–</dd></div>
+          <div><dt>Invalid</dt><dd id="hInv">–</dd></div>
+        </dl>
+        <span id="version" class="small"></span>
+        <span id="updated" class="small"></span>
+      </div>
       <button id="theme" class="iconbtn" type="button"></button>
     </div>
   </aside>
@@ -188,7 +239,6 @@ th:first-child,td:first-child,.l{text-align:left}
       <div class="head">
         <h1>Overview</h1>
         <span class="grow"></span>
-        <span class="label">Show the last</span>
         <div class="seg" id="win" role="group" aria-label="Number of blocks to show">
           <button type="button" data-n="100">100 blocks</button>
           <button type="button" data-n="300">300 blocks</button>
@@ -197,38 +247,30 @@ th:first-child,td:first-child,.l{text-align:left}
       </div>
       <div class="grid">
         <section class="card hero">
-          <div class="label">Throughput</div>
-          <div class="herov" id="heroV">–</div>
-          <div class="label" id="heroS"></div>
-          <svg class="spark" id="sparkRoll" style="height:56px" aria-label="Throughput trend"></svg><div class="sc" id="sparkRollS"></div>
+          <div class="hrow">
+            <div class="half">
+              <div class="lbl">Throughput</div>
+              <div class="val v-xl" id="heroV">–</div>
+              <div class="sub2" id="heroS"></div>
+              <div class="sparkbox"><svg class="spark" id="sparkRoll" aria-label="Throughput trend"></svg><div class="sparkcap"><span id="sparkRollS"></span><span id="sparkRollR"></span></div></div>
+            </div>
+            <div class="half">
+              <div class="lbl">Last block processed</div>
+              <div class="val v-lg lastv"><span id="headV">–</span><span id="lastV">–</span><span class="dl" id="lastD"></span></div>
+              <div class="sub2" id="lastS"></div>
+              <div class="sparkbox"><svg class="spark" id="sparkPay" aria-label="Block time trend"></svg><div class="sparkcap"><span>block time · last 60 blocks</span><span id="sparkPayR"></span></div></div>
+            </div>
+          </div>
           <div class="minis">
-            <div><span class="label">Gas per block</span><b id="miniGas">–</b></div>
-            <div><span class="label">Txs per block</span><b id="miniTxs">–</b></div>
-            <div><span class="label">Avg block time</span><b id="miniMean">–</b></div>
+            <div><div class="lbl">Block time mean · p50 · p95</div><div class="val v-md" id="pqV">–</div><div class="foot" id="pqS"></div></div>
+            <div><div class="lbl">Gas per block</div><div class="val v-md" id="miniGas">–</div><div class="foot">mean, steady blocks</div></div>
+            <div><div class="lbl">Txs per block</div><div class="val v-md" id="miniTxs">–</div><div class="foot">mean, live blocks</div></div>
           </div>
         </section>
-        <section class="card tile">
-          <div class="label">Latest block</div>
-          <div class="tilev" id="headV">–</div>
-          <div class="tiles" id="headS"></div>
-          <svg class="spark" id="sparkLag" aria-label="Block delay trend"></svg><div class="sc">delay · last 60 blocks</div>
-        </section>
-        <section class="card tile">
-          <div class="label">Block time mean · p50 · p95</div>
-          <div class="tilev" id="pqV">–</div>
-          <div class="tiles" id="pqS"></div>
-          <svg class="spark" id="sparkPay" aria-label="Block time trend"></svg><div class="sc">ms · last 60 blocks</div>
-        </section>
-        <section class="card tile">
-          <div class="label">Last block processed</div>
-          <div class="tilev" id="lastV">–</div>
-          <div class="tiles" id="lastS"></div>
-          <svg class="spark" id="sparkGas" aria-label="Gas per block trend"></svg><div class="sc">Mgas · last 60 blocks</div>
-        </section>
-        <section class="card tile">
-          <div class="label">Health</div>
-          <div class="tilev health" id="healthV">–</div>
-          <div class="tiles" id="healthS"></div>
+
+        <section class="card errcard hidden" id="errCard">
+          <div class="cardhead"><h2 id="errH">Recent errors</h2><span class="sub">seen in the last 30 min</span><span class="grow"></span><a class="iconbtn" href="#logs">Open logs</a></div>
+          <div id="errList"></div>
         </section>
 
         <div class="col-main">
@@ -236,33 +278,32 @@ th:first-child,td:first-child,.l{text-align:left}
             <div class="cardhead">
               <h2>Recent blocks</h2>
               <span class="sub" id="perSub"></span>
-              <span class="grow"></span>
-              <div class="legend"><span><i class="key-line"></i>processed live</span><span><i class="key-rect"></i>synced / catching up</span></div>
-              <button class="iconbtn" id="tableToggle" type="button" aria-pressed="false">Table</button>
+              <span class="tools"><span class="legend"><span><i class="key-line"></i>live</span><span><i class="key-rect"></i>catching up</span></span>
+              <button class="iconbtn" id="tableToggle" type="button" aria-pressed="false">Table</button></span>
             </div>
             <div id="charts">
               <div class="panel" tabindex="0" aria-label="Recent block charts; use the arrow keys to move between blocks">
-                <div class="ptitle">Block processing time, ms <span id="clipNote"></span></div><svg class="chart" id="cPay"></svg>
-                <div class="ptitle">Throughput, Mgas/s</div><svg class="chart" id="cMgas"></svg>
-                <div class="ptitle">Block delay, s</div><svg class="chart" id="cLag"></svg>
+                <div class="ptitle"><b>Block processing time</b>, ms <span id="clipNote"></span></div><svg class="chart" id="cPay"></svg>
+                <div class="ptitle"><b>Throughput</b>, Mgas/s · 50-block rolling</div><svg class="chart" id="cMgas"></svg>
+                <div class="ptitle"><b>Block delay</b>, s · from slot start</div><svg class="chart" id="cLag"></svg>
               </div>
             </div>
             <div id="perTable" class="tablewrap hidden"></div>
           </section>
-          <section class="card hidden" id="errCard">
-            <div class="cardhead"><h2>Recent errors</h2><span class="grow"></span><a class="iconbtn" href="#logs">Open logs</a></div>
-            <div id="errList"></div>
+          <section class="card">
+            <div class="cardhead"><h2>Processing stages</h2><span class="sub">average ms per block, steady blocks</span></div>
+            <div class="bars" id="phases"></div>
           </section>
         </div>
 
         <div class="col-side">
           <section class="card">
-            <div class="cardhead"><h2>Processing stages</h2><span class="sub">average ms per block</span></div>
-            <div class="bars" id="phases"></div>
+            <div class="cardhead"><h2>System</h2><span class="sub" id="sysSub"></span></div>
+            <div id="svc"></div>
           </section>
           <section class="card">
-            <div class="cardhead"><h2>System</h2></div>
-            <div class="svc" id="svc"></div>
+            <div class="cardhead"><h2>Txfeed</h2><span class="sub" id="txfSub"></span></div>
+            <div id="txf"></div>
           </section>
         </div>
       </div>
@@ -317,6 +358,7 @@ const ICON = {
 function icon(kind){ const e = s("svg", {viewBox:"0 0 16 16", "aria-hidden":"true"}); e.innerHTML = ICON[kind]; return e; }
 
 const fmt = (v, d=1) => v == null || isNaN(v) ? "–" : Number(v).toLocaleString(undefined, {minimumFractionDigits:d, maximumFractionDigits:d});
+const int = v => v == null ? "–" : Number(v).toLocaleString();
 function dur(sec){ if (sec == null) return "–"; const d=Math.floor(sec/86400), hh=Math.floor(sec%86400/3600), m=Math.floor(sec%3600/60);
   return d ? `${d}d ${hh}h` : hh ? `${hh}h ${m}m` : `${m}m ${Math.floor(sec%60)}s`; }
 function q(xs, p){ if (!xs.length) return null; const a = xs.slice().sort((x,y)=>x-y); return a[Math.min(a.length-1, Math.max(0, Math.round(p/100*(a.length-1))))]; }
@@ -329,11 +371,12 @@ function niceTicks(max, count=4){
   return {max: top, ticks};
 }
 const tickFmt = v => v >= 10000 ? (v/1000).toLocaleString() + "K" : v.toLocaleString();
+const sevOf = (p, warn, crit) => p >= crit ? "--critical" : p >= warn ? "--warning" : "--s1";
 
 let netShown = null, S = null, N = +(store.get("zdash.n") || 300), hoverBlock = null, lastOk = 0, tableView = false, view = "overview";
 if (![100,300,600].includes(N)) N = 300;
 
-// ---------- theme
+// ---------- theme (?theme=light|dark overrides for this load, not stored)
 const THEMES = ["auto","light","dark"];
 function applyTheme(t){
   if (t === "auto") document.documentElement.removeAttribute("data-theme"); else document.documentElement.setAttribute("data-theme", t);
@@ -345,7 +388,8 @@ function applyTheme(t){
   b.append(ic, t === "auto" ? "Auto theme" : t === "light" ? "Light" : "Dark");
   if (S && view === "overview") render();
 }
-let theme = store.get("zdash.theme") || "auto";
+const urlTheme = new URLSearchParams(location.search).get("theme");
+let theme = THEMES.includes(urlTheme) ? urlTheme : store.get("zdash.theme") || "auto";
 $("theme").onclick = () => { theme = THEMES[(THEMES.indexOf(theme)+1) % 3]; store.set("zdash.theme", theme); applyTheme(theme); };
 
 function setTitle(){ document.title = (view === "logs" ? "Logs · " : "") + "zilkworm-node" + (netShown ? " · " + netShown : ""); }
@@ -378,14 +422,17 @@ function rows(){
   });
 }
 
+// sparkline: min..max scaled (trend, not magnitude); returns [lo, hi] for the caption
 function spark(svg, vals){
   clear(svg);
-  const w = svg.clientWidth || 160, hgt = svg.clientHeight || 30; svg.setAttribute("viewBox", `0 0 ${w} ${hgt}`);
-  vals = vals.filter(v => v != null); if (vals.length < 2) return;
-  const cap = Math.max(1e-9, q(vals, 98) * 1.1), x = i => 4 + (w-8) * i/(vals.length-1), y = v => hgt - 3 - (hgt-6) * Math.min(v, cap)/cap;
+  const w = svg.clientWidth || 160, hgt = svg.clientHeight || 40; svg.setAttribute("viewBox", `0 0 ${w} ${hgt}`);
+  vals = vals.filter(v => v != null); if (vals.length < 2) return null;
+  const lo = Math.min(...vals), hi = Math.max(lo + 1e-9, Math.min(Math.max(...vals), q(vals, 98) * 1.15));
+  const x = i => 4 + (w-8) * i/(vals.length-1), y = v => hgt - 5 - (hgt-10) * (Math.min(v, hi) - lo)/(hi - lo);
   s("path", {d: vals.map((v,i) => (i ? "L" : "M") + x(i).toFixed(1) + " " + y(v).toFixed(1)).join(""), fill:"none", stroke:css("--spark"), "stroke-width":1.5, "stroke-linejoin":"round", "stroke-linecap":"round"}, svg);
   const i = vals.length-1;
   s("circle", {cx:x(i), cy:y(vals[i]), r:4, fill:css("--s1"), stroke:css("--surface"), "stroke-width":2}, svg);
+  return [lo, Math.max(...vals)];
 }
 
 const PANELS = [];
@@ -478,54 +525,73 @@ const STAGES = {exec:"Execution", reap:"Memory cleanup (after reply)", prewarm:"
   setup:"Setup", ancestors:"Ancestors", hdr:"Header checks", tail:"Finalize", witness:"Witness", probe:"Probe", teardown:"Teardown",
   cache_merge:"Cache merge", writeset:"Write set", body_enc:"Body encoding", undo_proj:"Undo log", pool_note:"Tx pool", reap_inline:"Commit (inline)"};
 
+function setStatus(kind, text){
+  clear($("status")).append(icon(kind), text);
+  $("hcard").classList.toggle("crit", kind === "critical");
+  $("hcard").classList.toggle("warn", kind === "warning");
+}
+
 function renderChrome(){
   const st = S.status || {}, node = S.node_container ? (st.containers || {})[S.node_container] : null, bad = S.bad || [];
   const down = S.node_container && (!node || node.status !== "running"), stale = S.log_age_s != null && S.log_age_s > 300;
   const kind = down || bad.length ? "critical" : !S.last ? "idle" : stale || !S.following ? "warning" : "good";
-  clear($("status")).append(icon(kind), down ? "Node " + (node ? node.status : "not found") : bad.length ? "Errors in the log" : !S.last ? "No blocks yet"
+  setStatus(kind, down ? "Node " + (node ? node.status : "not found") : bad.length ? "Errors in the log" : !S.last ? "No blocks yet"
     : stale ? "Log is quiet" : S.following ? "In sync" : "Syncing");
-  $("version").textContent = node && node.status === "running" ? `${node.image || ""} · up ${dur(node.up_s)}` : "";
+  const stc = S.statuses || {}, inv = stc.INVALID || 0;
+  $("hErr").textContent = int(bad.length); $("hErr").classList.toggle("bad", bad.length > 0);
+  $("hValid").textContent = int(stc.VALID || 0);
+  $("hInv").textContent = int(inv); $("hInv").classList.toggle("bad", inv > 0);
+  $("version").textContent = node && node.status === "running" ? `${node.image || ""}\nup ${dur(node.up_s)}` : "";
   $("network").textContent = S.network || "";
   if (S.network !== netShown){ netShown = S.network; setTitle(); }
   paintSources(S.sources || []);
 }
 
+// stat tile: label, value with unit, optional meter segments [{pct, color}] and foot
+function tile(label, value, unit, opts){
+  const o = opts || {}, kids = [h("div", {class:"lbl"}, label), h("div", {class:"val v-md", style:"margin-top:4px"}, value, unit ? h("small", null, unit) : null)];
+  if (o.foot) kids.push(h("div", {class:"foot"}, o.foot));
+  if (o.meter) kids.push(h("div", {class:"meter"}, ...o.meter.filter(m => m.pct > 0).map(m => h("div", {style:`width:${Math.min(100, m.pct)}%;background:var(${m.color})`}))));
+  if (o.key) kids.push(o.key);
+  return h("div", {class: o.wide ? "wide" : "", title: o.title || ""}, ...kids);
+}
+const kvc = (label, value, unit, title) => h("div", {title: title || ""}, h("div", {class:"lbl"}, label), h("div", {class:"val v-sm"}, value, unit ? h("small", null, unit) : null));
+const mkey = items => h("div", {class:"mkey"}, ...items.map(([c, t, v]) => h("span", null, h("i", {class:"key-dot", style:`background:var(${c})` + (c === "--grid" ? ";box-shadow:inset 0 0 0 1px var(--axis)" : "")}), t, v != null ? h("b", null, v) : null)));
+
 function render(){
   renderChrome();
-  const st = S.status || {}, cont = st.containers || {}, bad = S.bad || [], wn = S.wn, data = rows(); DATA = data;
+  const st = S.status || {}, bad = S.bad || [], wn = S.wn, data = rows(); DATA = data;
   clear($("heroV")).append(wn && wn.mgas_s != null ? fmt(wn.mgas_s) : "–", h("small", null, "Mgas/s"));
   const stl = (S.stalls || []).slice(-3).map(x => `${x[0]} +${x[1]} blocks (${Math.round(x[2] / 60)} min)`).join(", ");
-  $("heroS").textContent = (wn ? `average over the last ${wn.n} steady blocks` : "")
+  $("heroS").textContent = (wn ? `average over the last ${wn.n} steady blocks` : "no steady blocks yet")
     + (S.warm_left ? ` · warming up: ${S.warm_left} blocks left, not counted` : "") + (stl ? ` · stalled at ${stl}` : "");
-  $("miniGas").textContent = wn ? fmt(wn.mgas_blk) + " M" : "–";
+  clear($("miniGas")).append(wn ? fmt(wn.mgas_blk) : "–", h("small", null, "Mgas"));
   const live = data.filter(r => r.follow);
-  $("miniTxs").textContent = live.length ? fmt(live.reduce((a, r) => a + r.txs, 0) / live.length, 0) : "–";
-  $("miniMean").textContent = wn ? fmt(wn.mean) + " ms" : "–";
+  clear($("miniTxs")).append(live.length ? fmt(live.reduce((a, r) => a + r.txs, 0) / live.length, 0) : "–", h("small", null, "txs"));
 
   const L = S.last;
   if (L){
     $("headV").textContent = L.block;
-    $("headS").textContent = `delay ${fmt(L.lag/1000)} s`;
     clear($("lastV")).append(fmt(L.pay), h("small", null, "ms"));
+    $("lastD").textContent = `${fmt(L.lag/1000)} s delay`;
     $("lastS").textContent = `${fmt(L.gas/1e6)} Mgas · ${L.txs} txs`;
   }
-  if (wn){ clear($("pqV")).append(`${fmt(wn.mean)} · ${fmt(wn.p50)} · ${fmt(wn.p95)}`, h("small", null, "ms")); $("pqS").textContent = `p99 ${fmt(wn.p99)} ms`; }
-  const tail = data.slice(-60);
-  spark($("sparkRoll"), data.map(r => r.roll)); $("sparkRollS").textContent = `throughput · last ${data.length} blocks`;
-  spark($("sparkLag"), tail.map(r => r.lag)); spark($("sparkPay"), tail.map(r => r.pay)); spark($("sparkGas"), tail.map(r => r.gas));
-  clear($("healthV")).append(icon(bad.length ? "critical" : "good"), bad.length ? `${bad.length} error${bad.length > 1 ? "s" : ""}` : "Healthy");
-  const stc = S.statuses || {};
-  $("healthS").textContent = bad.length ? "see Recent errors" : `No errors · ${(stc.VALID || 0).toLocaleString()} valid blocks, ${(stc.INVALID || 0)} invalid`;
+  if (wn){ clear($("pqV")).append(`${fmt(wn.mean)} · ${fmt(wn.p50)} · ${fmt(wn.p95)}`, h("small", null, "ms")); $("pqS").textContent = `p99 ${fmt(wn.p99)} ms · ${wn.n} blocks`; }
+  const rr = spark($("sparkRoll"), data.map(r => r.roll));
+  $("sparkRollS").textContent = `50-block rolling · last ${data.length} blocks`;
+  $("sparkRollR").textContent = rr ? `${fmt(rr[0], 0)}–${fmt(rr[1], 0)} Mgas/s` : "";
+  const pr = spark($("sparkPay"), data.slice(-60).map(r => r.pay));
+  $("sparkPayR").textContent = pr ? `${fmt(pr[0])}–${fmt(pr[1])} ms` : "";
 
   PANELS.length = 0;
   $("perSub").textContent = `${data.length} blocks`;
   if (!tableView){
     const pays = data.filter(r => r.follow).map(r => r.pay), p99 = q(pays, 99) || 1, pmax = Math.max(...data.map(r => r.pay), 1);
-    panel($("cPay"), data, {height:170, clipEl:$("clipNote"), gapLabels:true, max: pmax > p99*2.2 ? p99*1.6 : pmax*1.08, value:r => r.pay, area:true, endFmt:v => fmt(v) + " ms",
+    panel($("cPay"), data, {height:200, clipEl:$("clipNote"), gapLabels:true, max: pmax > p99*2.2 ? p99*1.6 : pmax*1.08, value:r => r.pay, area:true, endFmt:v => fmt(v) + " ms",
       refs: wn ? [{v:wn.p50, label:`p50 ${fmt(wn.p50)}`}, {v:wn.p95, label:`p95 ${fmt(wn.p95)}`}] : []});
     const rolls = data.map(r => r.roll).filter(v => v != null);
-    panel($("cMgas"), data, {height:130, max: Math.max(1, ...rolls)*1.1, value:r => r.roll, area:true, endFmt:v => fmt(v, 0)});
-    panel($("cLag"), data, {height:110, max: Math.max(13, ...data.map(r => r.lag))*1.05, value:r => r.lag, area:false, showX:true, ticks:3,
+    panel($("cMgas"), data, {height:150, max: Math.max(1, ...rolls)*1.1, value:r => r.roll, area:true, endFmt:v => fmt(v, 0)});
+    panel($("cLag"), data, {height:118, max: Math.max(13, ...data.map(r => r.lag))*1.05, value:r => r.lag, area:false, showX:true, ticks:3,
       endFmt:v => fmt(v) + " s", refs:[{v:12, label:"12 s slot"}]});
     if (hoverBlock != null){ const i = data.findIndex(r => r.block === hoverBlock); if (i >= 0) for (const p of PANELS) p.show(i); }
   } else {
@@ -537,24 +603,73 @@ function render(){
 
   const ph = S.phases || [], top = ph.length ? ph[0][1] : 1;
   clear($("phases")).append(...ph.flatMap(([k, v]) => [h("span", {class:"n", title:k}, STAGES[k] || k),
-    h("div", {class:"track"}, h("div", {class:"fill"}, h("div", {class:"bar", style:`width:${Math.max(0.5, v/top*100)}%`})), h("span", {class:"v"}, fmt(v, 2)))]));
+    h("div", null, h("div", {class:"bar", style:`width:${Math.max(0.5, v/top*100)}%`})), h("span", {class:"v"}, fmt(v, 2), h("small", null, "ms"))]));
+  if (!ph.length) $("phases").append(h("span", {class:"n"}, "no steady blocks yet"));
 
-  const out = [], conts = Object.entries(cont), units = Object.entries(st.units || {}), disks = Object.entries(st.disk || {});
-  if (conts.length) out.push(h("h3", null, "Containers"));
-  for (const [k, c] of conts) out.push(h("div", {class:"r", title:k}, icon(c.status === "running" ? "good" : "critical"), h("span", null, k),
-    h("span", {class:"m"}, c.status === "running" ? `up ${dur(c.up_s)}` : c.status)));
-  if (units.length) out.push(h("h3", null, "Units"));
-  for (const [k, v] of units) out.push(h("div", {class:"r", title:k}, icon(v === "active" ? "good" : v === "inactive" ? "idle" : "warning"),
-    h("span", null, k), h("span", {class:"m"}, v)));
-  if (disks.length) out.push(h("h3", null, "Storage"));
-  for (const [k, v] of disks){
-    const sev = v.pct >= 90 ? "--critical" : v.pct >= 80 ? "--warning" : "--s1";
-    out.push(h("div", null, h("div", {class:"r"}, h("span", null, k), h("span", {class:"m"}, `${v.pct}% used · ${v.free_g} GB free`)),
-      h("div", {class:"dmeter"}, h("div", {style:`width:${v.pct}%;background:var(${sev})`}))));
+  // system: resource tiles, units, storage
+  const out = [], units = Object.entries(st.units || {}), disks = Object.entries(st.disk || {}), us = st.usage;
+  $("sysSub").textContent = us ? `${us.window_s} s average of 2 s samples` : "";
+  if (us){
+    const nd = us.node, hs = us.host, t = [];
+    if (nd) t.push(tile("Node CPU", fmt(nd.cpu_pct, 0), "%", {foot:"100% = one core busy", title:"100% = one core fully busy"}));
+    if (hs.cpu_pct != null) t.push(tile("Host CPU", fmt(hs.cpu_pct, 1), "%", {foot:`of all ${us.cores} cores`, meter:[{pct:hs.cpu_pct, color:sevOf(hs.cpu_pct, 80, 90)}]}));
+    if (nd){
+      const cap = nd.max_gib || hs.mem_total_gib, pa = nd.anon_gib / cap * 100, pf = Math.min(100 - pa, nd.file_gib / cap * 100);
+      const sev = sevOf(pa, 75, 90);  // page cache filling the cap is normal; colour by process memory
+      t.push(tile("Node memory, process", fmt(nd.anon_gib, 1), `GiB of ${fmt(cap, 0)} GiB ${nd.max_gib ? "cap" : "host"}`, {wide:true, title:"cgroup memory.current; the page cache is reclaimable",
+        meter:[{pct:pa, color:sev}, {pct:pf, color:"--s1soft"}],
+        key: mkey([[sev, "process", `${fmt(nd.anon_gib, 1)} GiB`], ["--s1soft", "page cache", `${fmt(nd.file_gib, 1)} GiB`], ["--grid", "free", `${fmt(Math.max(0, cap - nd.mem_gib), 1)} GiB`]])}));
+    }
+    const hp = hs.mem_gib / hs.mem_total_gib * 100;
+    t.push(tile("Host memory", fmt(hs.mem_gib, 1), `GiB of ${fmt(hs.mem_total_gib, 1)} GiB`, {wide:true, meter:[{pct:hp, color:sevOf(hp, 80, 90)}]}));
+    out.push(h("div", {class:"tiles"}, ...t));
   }
+  if (units.length){
+    out.push(h("div", {class:"sect"}, "Units"));
+    out.push(h("div", {class:"rows"}, ...units.map(([k, v]) => h("div", {class:"r", title:k}, icon(v === "active" ? "good" : v === "inactive" ? "idle" : "warning"),
+      h("span", {class:"nm"}, k), h("span", {class:"m"}, v)))));
+  }
+  if (disks.length){
+    out.push(h("div", {class:"sect"}, "Storage"));
+    out.push(h("div", {class:"rows"}, ...disks.map(([k, v]) => h("div", null,
+      h("div", {class:"r"}, h("span", {class:"nm"}, k), h("span", {class:"m"}, `${v.pct}% used · ${int(v.free_g)} GiB free`)),
+      h("div", {class:"meter"}, h("div", {style:`width:${v.pct}%;background:var(${sevOf(v.pct, 80, 90)})`}))))));
+  }
+  if (!out.length) out.push(h("div", {class:"small"}, "no system data"));
   clear($("svc")).append(...out);
 
+  // txfeed: headline share, current set, gossip
+  const tf = st.txfeed, pl = S.pool, ic = S.incl, il = S.incl_last, tx = [];
+  $("txfSub").textContent = ic ? `last ${ic.n} blocks` : "";
+  if (ic){
+    const pw = Math.max(0, Math.min(100, ic.warmed_pct)), ph2 = Math.max(0, Math.min(100 - pw, ic.hits_pct - ic.warmed_pct));
+    tx.push(h("div", {title:"block txs the pool had already pre-executed on the head"}, h("div", {class:"lbl"}, "Pre-executed share of block txs"),
+      h("div", {class:"val v-lg", style:"margin-top:4px"}, fmt(ic.warmed_pct, 1), h("small", null, "%")),
+      il ? h("div", {class:"foot"}, `last block ${fmt(il.warmed_pct, 0)}%`) : null,
+      h("div", {class:"meter", style:"height:8px;margin-top:10px"}, h("div", {style:`width:${pw}%;background:var(--s1)`}), ph2 > 0 ? h("div", {style:`width:${ph2}%;background:var(--s1soft)`}) : null),
+      mkey([["--s1", "pre-executed"], ["--s1soft", "held only"], ["--grid", "not in pool"]])));
+    tx.push(h("div", {class:"kv", style:"margin-top:14px"}, kvc("Held by the pool", fmt(ic.hits_pct, 1), "% of block txs"),
+      ic.warmed_of_hits_pct != null ? kvc("Pre-executed of held", fmt(ic.warmed_of_hits_pct, 1), "%") : null));
+  }
+  if (pl){
+    tx.push(h("div", {class:"sect"}, "Current set"));
+    tx.push(h("div", {class:"kv k4"}, kvc("Pending", int(pl.pending ?? 0)), kvc("Blob txs", int(pl.blobs ?? 0)),
+      kvc("Included", int(pl.included ?? 0), null, "since the node started"), kvc("Expired", int(pl.expired ?? 0), null, "since the node started")));
+  }
+  if (tf){
+    tx.push(h("div", {class:"sect"}, "Gossip"));
+    const g = [];
+    if (tf.received_s != null){ g.push(kvc("In", fmt(tf.received_s, 0), "tx/s")); g.push(kvc("Accepted", fmt(tf.accepted_s, 0), "tx/s")); }
+    g.push(kvc("Buffered", int(tf.buffered ?? 0), null, "posts held while the node was down"));
+    g.push(kvc("Outages", int(tf.outages ?? 0), null, "node outages seen by the feed"));
+    tx.push(h("div", {class:"kv k4"}, ...g));
+    if (tf.age_s > 120) tx.push(h("div", {class:"note"}, icon("warning"), `feed log quiet for ${dur(tf.age_s)}`));
+  }
+  if (!tx.length) tx.push(h("div", {class:"small"}, "no pool data in the logs"));
+  clear($("txf")).append(...tx);
+
   $("errCard").classList.toggle("hidden", !bad.length);
+  clear($("errH")).append(icon("critical"), `${bad.length} recent error${bad.length === 1 ? "" : "s"}`);
   clear($("errList")).append(...bad.slice().reverse().map(b => h("div", {class:"errline"}, `${b[0] === "seed" ? "" : b[0] + "  "}${b[1]}`)));
 }
 
@@ -566,7 +681,7 @@ async function tick(){
     if (view === "overview") render(); else renderChrome();
   } catch (e) {
     document.body.classList.add("stale");
-    clear($("status")).append(icon("critical"), "Dashboard offline");
+    setStatus("critical", "Dashboard offline");
   }
 }
 

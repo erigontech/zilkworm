@@ -503,6 +503,34 @@ TEST_CASE("to_warm: chains a round leaves out for room are counted", "[node][txp
     CHECK(pool.stats().warm_skip_fee == 0);
 }
 
+TEST_CASE("to_warm: --pool-warm-max-age leaves out what is older than the cap", "[node][txpool][warm]") {
+    Env env;  // head 100
+    const Key old_hi{1}, fresh_a{2}, fresh_b{3}, old_lo{4}, chain_s{5};
+    for (const auto* k : {&old_hi, &fresh_a, &fresh_b, &old_lo, &chain_s}) env.fund(k->addr);
+    TxPool pool{*env.db, TxPool::Config{.chain_id = 1}};
+    REQUIRE(pool.add({sub(old_hi, Spec{.max_fee = 100, .prio = 50}, 40),   // age 60
+                      sub(fresh_a, Spec{.max_fee = 100, .prio = 3}, 96),   // age 4: at the cap
+                      sub(fresh_b, Spec{.max_fee = 100, .prio = 2}, 99),   // age 1
+                      sub(old_lo, Spec{.max_fee = 100, .prio = 1}, 95),    // age 5: past it
+                      // a chain whose first transaction is old, its second fresh
+                      sub(chain_s, Spec{.nonce = 0, .max_fee = 100, .prio = 40}, 40),
+                      sub(chain_s, Spec{.nonce = 1, .max_fee = 100, .prio = 1}, 99)}) == 6);
+    // Flag off: the old high tips rank first and the budget (3) takes them.
+    CHECK(picked(pool.to_warm(100, 3, 0)) == Picks{{chain_s.addr, 0}, {chain_s.addr, 1}, {fresh_a.addr, 0}});
+    CHECK(pool.stats().warm_skip_age == 0);
+    // max-age 4: the rank order is as before, the old ones left out of the result, and
+    // the freed budget takes what ranked behind them. A chain's first cold entry past the
+    // cap leaves out its later cold ones too: a lone later nonce cannot run.
+    const TxPool::WarmPolicy age{.max_age = 4};
+    const auto sel = pool.to_warm(100, 3, 0, age);
+    CHECK(picked(sel) == Picks{{fresh_a.addr, 0}, {fresh_b.addr, 0}});
+    for (const auto& e : sel) CHECK(e->added_at + 4 >= 100);  // every age <= 4
+    CHECK(pool.stats().warm_skip_age == 4);                   // chain_s 0+1, then old_lo, old_hi
+    // A round big enough for the whole pool: the old ones are left out and counted.
+    CHECK(picked(pool.to_warm(100, 10, 0, age)) == Picks{{fresh_a.addr, 0}, {fresh_b.addr, 0}});
+    CHECK(pool.stats().warm_skip_age == 8);                   // per call: chain_s 0+1, old_lo, old_hi
+}
+
 TEST_CASE("to_warm: a chain is warmed whole, up to its last cold transaction", "[node][txpool][warm]") {
     Env env;
     const Key s{1};

@@ -11,6 +11,7 @@ STALL_MIN = 3  # this many late blocks in a row = a stall (node down, restart, c
 WARM_N = 50  # head-following blocks after a stall run on cold caches; kept out of the averages
 BAD_TTL_S = 1800  # error lines older than this stop counting
 SKIP_PHASES = {"payload", "pipeline", "parts", "untimed"}
+POOL_KV = re.compile(r"(\w+)=(\d+)")
 CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 NAME_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]*$")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -39,6 +40,7 @@ class Feed:
         self.rows = collections.OrderedDict()
         self.bad = collections.deque(maxlen=20)  # (wall time, hh:mm:ssZ, line), live lines only
         self.status = collections.Counter()
+        self.pool = None  # last "txpool pending=..." status line: {key: int, "t": wall time}
         self.off = self.ino = None
         self.lock = threading.Lock()
 
@@ -74,6 +76,10 @@ class Feed:
             self.bad.append((time.time(), time.strftime("%H:%M:%SZ", time.gmtime()), raw.decode(errors="replace").strip()[:240]))
         i = raw.find(b'{"newPayload":')
         if i < 0:
+            j = raw.find(b"txpool pending=")
+            if j >= 0:
+                kv = dict(m.groups() for m in POOL_KV.finditer(raw[j + 7:].split(b"  prewarm")[0].decode(errors="replace")))
+                self.pool = dict({k: int(v) for k, v in kv.items()}, t=time.time())
             return
         try:
             d = json.loads(raw[i:])
@@ -93,6 +99,7 @@ class Feed:
             return
         block, lag, gas, txs, pay = vals
         r = dict(block=block, lag=lag, gas=gas, txs=txs, pay=pay / 1000,
+                 hits=num(d.get("pool_hits")), warmed=num(d.get("pool_warmed")),
                  ph={k: v / 1000 for k, v in us.items() if num(v) is not None and k not in SKIP_PHASES})
         self.rows[r["block"]] = r
         self.rows.move_to_end(r["block"])
@@ -145,16 +152,125 @@ def sh(*cmd):
         return ""
 
 
-class Status:
-    """Container, unit and disk state, refreshed at most every 10 s."""
+def _read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ""
 
-    def __init__(self, cfg):
+
+def _kv(text):
+    return {p[0]: int(p[1]) for p in (l.split() for l in text.splitlines()) if len(p) == 2 and p[1].isdigit()}
+
+
+class Usage:
+    """Node container (cgroup v2) and host CPU/memory: sampled every SAMPLE_S, averaged over AVG_S."""
+
+    SAMPLE_S, AVG_S = 2.0, 10.0
+
+    def __init__(self, container):
+        self.container, self.cg, self.cg_t = container, None, 0
+        self.lock = threading.Lock()
+        self.s = collections.deque(maxlen=int(self.AVG_S / self.SAMPLE_S) + 1)  # n+1 samples = n intervals
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _cgroup(self):
+        if not self.container:
+            return None
+        if time.time() - self.cg_t > 30 or not self.cg or not os.path.isdir(self.cg):  # recreate = new id
+            self.cg_t, cid = time.time(), sh("docker", "inspect", "-f", "{{.Id}}", self.container)
+            self.cg = next((p for p in (f"/sys/fs/cgroup/system.slice/docker-{cid}.scope", f"/sys/fs/cgroup/docker/{cid}")
+                            if cid and os.path.isdir(p)), None)
+        return self.cg
+
+    def _sample(self):
+        cpu = [int(x) for x in _read("/proc/stat").split("\n", 1)[0].split()[1:9]] or [0]
+        mi = {l.split(":")[0]: int(l.split()[1]) << 10 for l in _read("/proc/meminfo").splitlines() if l.split()[1:2]}
+        out = dict(t=time.monotonic(), h_busy=sum(cpu) - sum(cpu[3:5]), h_all=sum(cpu),  # idle+iowait = not busy
+                   h_used=mi.get("MemTotal", 0) - mi.get("MemAvailable", 0), h_total=mi.get("MemTotal", 0), cg=None)
+        cg = self._cgroup()
+        if cg:
+            st, mx = _kv(_read(cg + "/memory.stat")), _read(cg + "/memory.max").strip()
+            out.update(cg=cg, n_usec=_kv(_read(cg + "/cpu.stat")).get("usage_usec"), n_mem=int(_read(cg + "/memory.current") or 0),
+                       n_anon=st.get("anon", 0), n_file=st.get("file", 0), n_max=int(mx) if mx.isdigit() else None)
+        return out
+
+    def _run(self):
+        while True:
+            try:
+                x = self._sample()
+                with self.lock:
+                    if self.s and (self.s[-1]["cg"] != x["cg"] or (x["cg"] and (x["n_usec"] or 0) < (self.s[-1]["n_usec"] or 0))):
+                        self.s.clear()  # node container replaced: counters restart
+                    self.s.append(x)
+            except Exception as e:
+                print("usage:", e, file=sys.stderr)
+            time.sleep(self.SAMPLE_S)
+
+    def get(self):
+        with self.lock:
+            s = list(self.s)
+        if len(s) < 2:
+            return None
+        a, b, g = s[0], s[-1], 1 << 30
+        dt, mean = b["t"] - a["t"], lambda k: sum(x[k] for x in s) / len(s)
+        ncpu, hd = os.cpu_count() or 1, b["h_all"] - a["h_all"]
+        out = dict(window_s=round(dt), samples=len(s), cores=ncpu,
+                   host=dict(cpu_pct=round(100 * (b["h_busy"] - a["h_busy"]) / hd, 1) if hd > 0 else None,
+                             mem_gib=round(mean("h_used") / g, 1), mem_total_gib=round(b["h_total"] / g, 1)))
+        if b["cg"] and b["n_usec"] is not None and a["n_usec"] is not None and dt > 0:
+            cores = (b["n_usec"] - a["n_usec"]) / 1e6 / dt
+            out["node"] = dict(cpu_pct=round(100 * cores, 1),  # 100% = one core busy
+                               mem_gib=round(mean("n_mem") / g, 2), anon_gib=round(mean("n_anon") / g, 2),
+                               file_gib=round(mean("n_file") / g, 2), max_gib=round(b["n_max"] / g, 1) if b["n_max"] else None)
+        return out
+
+
+def _feed_line(l):
+    m = re.match(r"^(\S+Z) (.*)$", l)
+    if not m or "received=" not in m.group(2):
+        return None
+    try:
+        t = calendar.timegm(time.strptime(m.group(1)[:19], "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return None
+    return t, {k: int(v) for k, v in POOL_KV.findall(m.group(2))}
+
+
+class Status:
+    """Container, unit and disk state, refreshed at most every 10 s; resource use from Usage."""
+
+    def __init__(self, cfg, usage=True):
         self.cfg = cfg
         self.t, self.v = 0, {}
+        self.usage = Usage(cfg["node_container"]) if usage else None
+
+    def _txfeed(self):
+        """Last txfeed counter line, with per-second rates against the line before it."""
+        path = self.cfg["logs"].get("txfeed")
+        if not path:
+            return None
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - 8192))
+                lines = f.read().decode(errors="replace").splitlines()
+        except OSError:
+            return None
+        got = [x for x in map(_feed_line, lines[-12:]) if x][-2:]
+        if not got:
+            return None
+        (t1, b), out = got[-1], dict(age_s=int(time.time() - got[-1][0]))
+        out.update({k: b.get(k) for k in ("received", "posted", "accepted", "dropped", "buffered", "outages")})
+        if len(got) == 2 and t1 > got[0][0]:
+            t0, a = got[0]
+            out.update({k + "_s": round((b.get(k, 0) - a.get(k, 0)) / (t1 - t0), 1) for k in ("received", "accepted")})
+        return out
 
     def get(self):
         if time.time() - self.t < 10:
-            return self.v
+            return dict(self.v, usage=self.usage and self.usage.get())
         cont, units, disk = {}, {}, {}
         if self.cfg["containers"]:
             out = sh("docker", "inspect", "-f",
@@ -178,9 +294,9 @@ class Status:
                 disk[name] = dict(pct=round(100 * du.used / (du.used + du.free)), free_g=du.free >> 30)
             except OSError:
                 pass
-        self.v = dict(containers=cont, units=units, disk=disk)
+        self.v = dict(containers=cont, units=units, disk=disk, txfeed=self._txfeed())
         self.t = time.time()
-        return self.v
+        return dict(self.v, usage=self.usage and self.usage.get())
 
 
 def sources(cfg):
@@ -193,6 +309,7 @@ def snapshot(cfg, feed, status, n=300, phase_n=None):
         rows = dict(feed.rows)
         bad = [(h, l) for t, h, l in feed.bad if time.time() - t < BAD_TTL_S]
         stat = dict(feed.status)
+        pool = feed.pool and dict(feed.pool, age_s=int(time.time() - feed.pool["t"]))
     allr = list(rows.values())
     fol, warm, stalls, warm_left = split(allr)
     last = allr[-1] if allr else None
@@ -215,7 +332,19 @@ def snapshot(cfg, feed, status, n=300, phase_n=None):
                 log_age_s=log_age,
                 n=n, wn=win(fol[-n:]), w50=win(fol[-50:]), w300=win(fol[-300:]),
                 following=bool(last and last["lag"] < FOLLOW_MS), stalls=stalls, warm_left=warm_left,
-                statuses=stat, bad=bad, phases=phases, series=series, status=status.get())
+                statuses=stat, bad=bad, phases=phases, series=series, status=status.get(),
+                pool=pool, incl=incl(fol[-n:]), incl_last=incl([last] if last else []))
+
+
+def incl(rs):
+    """Pool inclusion over blocks: share of block txs the pool held, and that it had pre-executed."""
+    rs = [r for r in rs if r.get("hits") is not None and r.get("warmed") is not None]
+    txs = sum(r["txs"] for r in rs)
+    if not txs:
+        return None
+    hits, warmed = sum(r["hits"] for r in rs), sum(r["warmed"] for r in rs)
+    return dict(n=len(rs), txs=txs, hits_pct=round(100 * hits / txs, 1), warmed_pct=round(100 * warmed / txs, 1),
+                warmed_of_hits_pct=round(100 * warmed / hits, 1) if hits else None)
 
 
 # ---------------------------------------------------------------- terminal
@@ -288,7 +417,19 @@ def render(S, width):
     sv = " ".join(f"{(C['g'] if c['status'] == 'running' else C['r'])}{clean(k)}{C['x']}" for k, c in st_.get("containers", {}).items())
     un = " ".join(f"{(C['g'] if v == 'active' else C['y'])}{clean(k)}{C['x']}" for k, v in st_.get("units", {}).items())
     dk = "  ".join(f"{clean(k)} {v['pct']}% ({v['free_g']}G free)" for k, v in st_.get("disk", {}).items())
-    for label, val in (("containers", sv), ("units", un), ("disk", dk)):
+    us, ru = st_.get("usage"), ""
+    if us:
+        nd, hs = us.get("node"), us["host"]
+        ru = ((f"node cpu {nd['cpu_pct']}% (100% = 1 core)  mem {nd['mem_gib']}"
+               + (f"/{nd['max_gib']}" if nd["max_gib"] else "") + f" GiB (anon {nd['anon_gib']}, page cache {nd['file_gib']})   " if nd else "")
+              + f"host cpu {hs['cpu_pct']}% of {us['cores']}  mem {hs['mem_gib']}/{hs['mem_total_gib']} GiB"
+              + f"  {C['d']}({us['window_s']} s avg){C['x']}")
+    tf, pl, ic = st_.get("txfeed"), S.get("pool"), S.get("incl")
+    tx = " ".join(x for x in (
+        pl and f"pool {pl.get('pending', '?')} pending, {pl.get('blobs', '?')} blobs",
+        ic and f"pre-executed {ic['warmed_pct']}% of block txs (pool held {ic['hits_pct']}%) over {ic['n']} blocks",
+        tf and tf.get("received_s") is not None and f"feed {tf['received_s']} tx/s in, {tf['accepted_s']} accepted/s") if x)
+    for label, val in (("resources", ru), ("txfeed", tx), ("units", un), ("disk", dk)):
         if val:
             L.append(f"{label} {val}")
     L.append(f"{C['d']}Ctrl-C to quit; web view: node_dashboard.py --web{C['x']}")
@@ -535,7 +676,7 @@ def main():
     ap.add_argument("--every", type=float, default=2.0, help="refresh interval in seconds")
     a = ap.parse_args()
     cfg = load_config(a)
-    feed, status = Feed(cfg["node_log"]), Status(cfg)
+    feed, status = Feed(cfg["node_log"]), Status(cfg, usage=not a.once)
     feed.poll()
     if a.once:
         s = snapshot(cfg, feed, status)

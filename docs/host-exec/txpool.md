@@ -31,6 +31,8 @@ than the feeder, and the pool must agree with *z6m's* state anyway.
 ./run-txfeed.sh      # feeder: sentry -> z6m (needs Lighthouse-3 on 5053 for the head)
 ```
 
+As deployed beside the live node (docker, restart policy, paths, checks): [txfeed-setup.md](txfeed-setup.md).
+
 The feeder is built from [tools/txfeed](../../tools/txfeed/README.md); it buffers and retries posts while the node is down.
 
 z6m keeps the pool by default (`--no-txpool` disables; `--txpool-max`,

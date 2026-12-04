@@ -496,7 +496,9 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         hotwarm_ = std::make_unique<HotWarm>(db_, hot_contracts_, &busy_, cfg_.engine_cpu, true, page_track_.get(),
                                              HotWarm::PageOpts{.report_s = cfg_.hot_warm_report_s,
                                                                .prune_s = cfg_.hot_warm_prune_s,
-                                                               .prune_pageout = cfg_.hot_warm_prune_pageout},
+                                                               .prune_pageout = cfg_.hot_warm_prune_pageout,
+                                                               .persist = cfg_.hot_warm_persist,
+                                                               .head = [this] { return head().number; }},
                                              &pool_round_, slot_track_.get(),
                                              cfg_.mem_pressure_adapt ? pressure_.flag() : nullptr);
     }
@@ -651,13 +653,18 @@ BlockPipeline::StopDrain BlockPipeline::flush_batch_until(std::chrono::steady_cl
     const uint64_t landed0 = batch_.landed_blocks();
     size_t left = 0;
     auto r = batch_.flush_pending_until(deadline, left);
+    const auto t_chunk = std::chrono::steady_clock::now();  // the chunk's own wait starts past the flush
     if (!r) {
         out.err = r.error();
         fail_block(true);
     } else if (left != 0) {
         // The deadline with a healthy flush: halt it, let the chunk in flight commit, drop the rest.
         batch_.abandon_uncommitted();
+    } else {
+        batch_.wait_inflight();  // only the last chunk was in flight: it lands past the deadline, and it counts
     }
+    out.chunk_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_chunk).count());
     out.landed = static_cast<size_t>(batch_.landed_blocks() - landed0);
     out.dropped = unlanded0 > out.landed ? unlanded0 - out.landed : 0;
     return out;

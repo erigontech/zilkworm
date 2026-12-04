@@ -746,6 +746,9 @@ void usage() {
         "                         stop a head's pre-execution once the selected\n"
         "                         transactions declare x times the head's gas limit\n"
         "                         (default 0 = no cap)\n"
+        "  --pool-warm-max-age <n>\n"
+        "                         leave out of pre-execution a transaction older than n\n"
+        "                         heads since the pool added it (default 0 = no cap)\n"
         "  --pool-warm-dump <n>   at a head whose pre-execution budget ran out, log what the\n"
         "                         rounds selected (sender, nonce, tip, gas, age) and, at the\n"
         "                         next head, which of it left the pool; once per n heads\n"
@@ -819,6 +822,13 @@ void usage() {
         "                         cold = MADV_COLD: the pages stay but go first under\n"
         "                         memory pressure (default); pageout = MADV_PAGEOUT:\n"
         "                         dropped from the page cache at once\n"
+        "  --hot-warm-persist <path>\n"
+        "                         write the warmer's walked state (contracts, page\n"
+        "                         lists) here at a clean stop and every report, and\n"
+        "                         read it back at start, so the first pass after a\n"
+        "                         restart re-advises the page lists instead of walking\n"
+        "                         every row again; a missing or corrupt file starts\n"
+        "                         cold, as before (default off)\n"
         "  --sync-commit          commit each block before answering VALID, instead\n"
         "                         of on a background thread (the default); the txpool's\n"
         "                         sweep after each commit then runs before VALID too\n"
@@ -940,7 +950,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool reuse_per_field = node_defaults::kReusePerField;        // --reuse-per-field: compare a field only where the transaction observed it
     int engine_cpu = -1;
     unsigned pool_prewarm_threads = node_defaults::kPoolPrewarmThreads;
-    uint32_t pool_prewarm_budget = 1024, pool_warm_dump = 0, pool_warm_sender_cap = 0;
+    uint32_t pool_prewarm_budget = 1024, pool_warm_dump = 0, pool_warm_sender_cap = 0, pool_warm_max_age = 0;
     bool pool_warm_rank_first = false;
     double pool_warm_gas_mult = 0;
     bool mem_pressure_adapt = false;
@@ -970,6 +980,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint32_t hot_warm_report_s = 600;
     uint32_t hot_warm_prune_s = 0;
     bool hot_warm_prune_pageout = false;
+    std::string hot_warm_persist;  // --hot-warm-persist <path>; empty = off
     bool txpool_on = true;
     BlockPipeline::Config::Bal record_bal = BlockPipeline::Config::Bal::kAuto;
     size_t txpool_max = 50000;
@@ -1179,6 +1190,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--hot-warm-prune-s") {
             if (!num("--hot-warm-prune-s", hot_warm_prune_s, 0, kAnyValue)) return 2;
         }
+        else if (a == "--hot-warm-persist") {
+            hot_warm_persist = next("--hot-warm-persist");
+        }
         else if (a == "--hot-warm-prune-mode") {
             const std::string v = next("--hot-warm-prune-mode");
             if (v == "cold") hot_warm_prune_pageout = false;
@@ -1327,6 +1341,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--pool-warm-gas-mult") {
             if (!dbl_flag("--pool-warm-gas-mult", next("--pool-warm-gas-mult"), 0.0, 100.0, pool_warm_gas_mult)) return 2;
         }
+        else if (a == "--pool-warm-max-age") { if (!num("--pool-warm-max-age", pool_warm_max_age, 0, kAnyValue)) return 2; }
         else if (a == "--pool-warm-dump") { if (!num("--pool-warm-dump", pool_warm_dump, 0, kAnyValue)) return 2; }
         else if (a == "--pool-prewarm-budget") { if (!num("--pool-prewarm-budget", pool_prewarm_budget, 1, kAnyValue)) return 2; }
         else if (a == "--mem-pressure-adapt") {
@@ -1840,6 +1855,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.pool_warm_rank_first = pool_warm_rank_first;
     pc.pool_warm_sender_cap = pool_warm_sender_cap;
     pc.pool_warm_gas_mult = pool_warm_gas_mult;
+    pc.pool_warm_max_age = pool_warm_max_age;
     pc.mem_pressure_adapt = mem_pressure_adapt;
     pc.async_commit = !sync_commit;
     pc.coalesce_meter = coalesce_meter;
@@ -1855,6 +1871,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.hot_warm_report_s = hot_warm_report_s;
     pc.hot_warm_prune_s = hot_warm_prune_s;
     pc.hot_warm_prune_pageout = hot_warm_prune_pageout;
+    pc.hot_warm_persist = hot_warm_persist;
     pc.parallel_account_fold = parallel_account_fold;
     pc.witness_defer = witness_defer;
     pc.root_writes_only = root_writes_only;
@@ -1931,9 +1948,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         };
     }
     pc.verify_account_trie = verify_account_trie;
-    BlockPipeline pipe{**db, pc};
-    pipe.refresh_head();
-    const auto head = pipe.head();
+    std::optional<BlockPipeline> pipe{std::in_place, **db, pc};
+    pipe->refresh_head();
+    const auto head = pipe->head();
     if (head.number == 0) {
         // Refusing here rather than serving SYNCING forever: a CL pointed at an
         // unimported database gets no useful signal from the latter, and the
@@ -1975,7 +1992,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // can be served from a cache that is being filled -- and a load that fails
     // part-way leaves it empty, the state a cold start has.
     if (!cache_persist.empty()) {
-        const auto r = pipe.load_shared_nodes(cache_persist);
+        const auto r = pipe->load_shared_nodes(cache_persist);
         if (r.ok) {
             std::printf("shared-node-cache: loaded %llu of %llu entries (%.1f MB) in %u ms from %s"
                         " (its dump took %u ms)\n",
@@ -1990,7 +2007,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     // The flat rows ride the same rule: one file per head, loaded only at it.
     if (!flat_cache_persist.empty()) {
-        const auto r = pipe.load_flat_cache(flat_cache_persist);
+        const auto r = pipe->load_flat_cache(flat_cache_persist);
         if (r.ok) {
             std::printf("flat-cache: loaded %llu of %llu entries (%.1f MB) in %u ms from %s"
                         " (its dump took %u ms)\n",
@@ -2004,10 +2021,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::fflush(stdout);
     }
 
-    EngineApi engine{pipe, **db, **cfg};
+    EngineApi engine{*pipe, **db, **cfg};
     if (txpool) {
         engine.set_txpool(&*txpool);
-        pipe.set_txpool(&*txpool);
+        pipe->set_txpool(&*txpool);
         std::printf("txpool on (max %zu); feed it with z6m_pendingTransactions on the diff port\n", txpool_max);
     }
 
@@ -2022,7 +2039,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
 
     // statelessInputBytes reads the pipeline's witness store (as the diff port does; memory only in no-commit).
     // Null when witnesses are off or kept in the database (--keep-witness 0).
-    engine.set_witness_store(pipe.witness_store());
+    engine.set_witness_store(pipe->witness_store());
     engine.set_payload_sax(payload_sax);  // --payload-sax (default off)
     engine.set_payload_scan_random(payload_scan_random);
     engine.set_payload_scan(payload_scan);  // --payload-scan (default off)
@@ -2054,7 +2071,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         if (txpool) diff_api->set_txpool(&*txpool);
         // keep_witness 0 keeps witnesses in the database, which this does not
         // read yet: those come back null.
-        diff_api->set_witness_source([&pipe](uint64_t n) { return pipe.witness(n); });
+        diff_api->set_witness_source([&pipe](uint64_t n) { return pipe->witness(n); });
         ServerConfig dsc{};
         dsc.host = diff_addr;
         dsc.port = diff_port;
@@ -2385,7 +2402,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         const auto v = engine.payloads_valid();
         if (v != last_valid) {
             last_valid = v;
-            const auto h = pipe.head();
+            const auto h = pipe->head();
             // Node reads belong on the steady-state line, not only on the
             // catch-up one. A node driven by its consensus client never prints
             // the catch-up line at all, and that is exactly the configuration
@@ -2393,10 +2410,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             const auto nr = engine.node_reads();
             if (txpool) {
                 const auto ps = txpool->stats();
-                const auto pp = pipe.pool_prewarm_stats();
+                const auto pp = pipe->pool_prewarm_stats();
                 std::printf("txpool pending=%zu blobs=%zu accepted=%llu rejected=%llu included=%llu stale=%llu expired=%llu  "
                             "prewarm rounds=%llu txs=%llu positions=%llu ms=%llu interrupted=%llu  "
-                            "warm_skip fit=%llu fee=%llu\n",
+                            "warm_skip fit=%llu fee=%llu",
                             ps.pending, ps.blobs, static_cast<unsigned long long>(ps.accepted),
                             static_cast<unsigned long long>(ps.rejected),
                             static_cast<unsigned long long>(ps.included),
@@ -2409,6 +2426,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                             static_cast<unsigned long long>(pp.interrupted),
                             static_cast<unsigned long long>(ps.warm_skip_fit),
                             static_cast<unsigned long long>(ps.warm_skip_fee));
+                if (pool_warm_max_age != 0) {  // the counter only moves with the cap on
+                    std::printf(" age=%llu", static_cast<unsigned long long>(ps.warm_skip_age));
+                }
+                std::printf("\n");
             }
             std::printf("head %llu  valid=%llu invalid=%llu syncing=%llu accepted=%llu reorg=%llu "
                         "auth_fail=%llu  reads: %llu by position, %llu stale, %llu by hash\n",
@@ -2443,6 +2464,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if (catcher.joinable()) catcher.join();
     if (cl_catcher.joinable()) cl_catcher.join();
+    const auto t_stop = std::chrono::steady_clock::now();
+    long long drain_ms = 0;
+    unsigned long long chunk_ms = 0;
+    unsigned dumps_ms = 0;
     if (catchup_commit_batch != 0) {
         // A clean stop lands the batch. The catchers are joined (the catch-up
         // loop is over), the engine has stopped serving, and what the catch-up
@@ -2454,15 +2479,19 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         // unlanded block on the table. The drain is bounded: the flush stops
         // after the chunk in flight, the rest is abandoned and the next start
         // replays it from the head.
-        const auto t0 = std::chrono::steady_clock::now();
-        const auto d = pipe.flush_batch_until(t0 + kStopDrainBound);
+        const auto d = pipe->flush_batch_until(t_stop + kStopDrainBound);
         const auto ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_stop).count();
         std::string why = d.dropped ? "; the next start replays them" : "";
         if (d.err) why = std::string{" ("} + to_string(*d.err) + "; the next start replays them)";
-        std::printf("cl-catchup-commit: stop drain landed %zu blocks in %lld ms, dropped %zu%s\n", d.landed,
-                    static_cast<long long>(ms), d.dropped, why.c_str());
+        // The drop's on_reset invalidated the caches: no dump follows, the next start is cold.
+        const char* cold = (d.dropped || d.err) ? "; the caches were cleared, the next start is cold" : "";
+        std::printf("cl-catchup-commit: stop drain landed %zu blocks in %lld ms (chunk %llu), dropped %zu%s%s\n",
+                    d.landed, static_cast<long long>(ms), static_cast<unsigned long long>(d.chunk_ms), d.dropped,
+                    why.c_str(), cold);
         std::fflush(stdout);
+        drain_ms = ms;
+        chunk_ms = d.chunk_ms;
     }
     if (diff_saver) {
         diff_saver->stop();
@@ -2478,7 +2507,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // be tagged with a head the database never reached.
     if (!cache_persist.empty() && catchup_commit_batch != 0) {
         if (diff_server) diff_server->stop();
-        const auto r = pipe.dump_shared_nodes(cache_persist);
+        const auto r = pipe->dump_shared_nodes(cache_persist);
+        dumps_ms += r.ms;
         if (r.ok) {
             std::printf("shared-node-cache: dumped %llu entries (%.1f MB) in %u ms to %s\n",
                         static_cast<unsigned long long>(r.entries),
@@ -2491,7 +2521,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     // The flat rows beside them, same rule.
     if (!flat_cache_persist.empty()) {
-        const auto r = pipe.dump_flat_cache(flat_cache_persist);
+        const auto r = pipe->dump_flat_cache(flat_cache_persist);
+        dumps_ms += r.ms;
         if (r.ok) {
             std::printf("flat-cache: dumped %llu entries (%.1f MB) in %u ms to %s\n",
                         static_cast<unsigned long long>(r.entries),
@@ -2505,5 +2536,19 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     dbtrace::stop();  // --db-trace: flushes the last frame and says how much it wrote
     print_stub_stats(**db);
     std::puts("stopped");
+    // The close: the pipeline's threads first (their writes land in the store), then the store's
+    // sync + checkpoint. Both unbounded; the line says what a clean stop actually took.
+    const auto t_close = std::chrono::steady_clock::now();
+    pipe.reset();
+    (*db).reset();
+    const auto close_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t_close)
+                              .count();
+    const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t_stop)
+                              .count();
+    std::fprintf(stderr, "stop: drain %lld ms (chunk %llu), dumps %u ms, close %lld ms, total %lld ms\n", drain_ms,
+                 chunk_ms, dumps_ms, static_cast<long long>(close_ms), static_cast<long long>(total_ms));
+    std::fflush(stderr);
     return 0;
 }

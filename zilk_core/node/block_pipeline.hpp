@@ -366,6 +366,9 @@ class BlockPipeline {
         //! --pool-warm-gas-mult x: stop a head's pre-execution once the transactions it selected declare x times the
         //! head's gas limit (0 = no cap; also off until the first block has given the gas limit).
         double pool_warm_gas_mult{0};
+        //! --pool-warm-max-age n: leave out of pre-execution a transaction older than n heads since
+        //! the pool added it (0 = no cap; the pool keeps it).
+        uint32_t pool_warm_max_age{0};
         //! --mem-pressure-adapt on: read the cgroup once per block (not only with --log-detail) and, while it
         //! is under pressure (mem_pressure.hpp), shrink the hot warmer.
         bool mem_pressure_adapt{false};
@@ -385,6 +388,7 @@ class BlockPipeline {
         uint64_t hot_warm_report_s{600};       //!< --hot-warm-report-s, page report period
         uint64_t hot_warm_prune_s{0};          //!< --hot-warm-prune-s, prune pages with no touched slot bucket this long after the first warm, 0 off
         bool hot_warm_prune_pageout{false};    //!< --hot-warm-prune-mode: pageout (true) or cold (false)
+        std::string hot_warm_persist;          //!< --hot-warm-persist <path>, the walked state across a restart; empty = off
         //! Called on the committing thread once a block has landed, with its
         //! number. The pool's stale sweep hangs off it.
         std::function<void(uint64_t)> after_commit;
@@ -603,6 +607,7 @@ class BlockPipeline {
     struct StopDrain {
         size_t landed{0};   //!< blocks that reached the database
         size_t dropped{0};  //!< blocks left unlanded (the deadline, or a flush failure)
+        uint64_t chunk_ms{0};  //!< after the deadline: the in-flight chunk's landing, or the abandon's drop
         std::optional<Error> err{};  //!< the flush failure, not the deadline
     };
     StopDrain flush_batch_until(std::chrono::steady_clock::time_point deadline);

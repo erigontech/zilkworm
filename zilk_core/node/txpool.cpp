@@ -597,26 +597,45 @@ std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head,
         for (size_t i = 0; i < chain.size(); ++i) {
             if (chain[i]->warmed_at != head) last = i;
         }
+        // --pool-warm-max-age: a cold transaction past it is left out (the pool keeps it), and with
+        // it the rest of the chain's cold ones (a later nonce cannot run without the earlier ones);
+        // warmed entries stay. Age as the dump's: head - added_at, 0 when added ahead of the head.
+        const bool age_cap = pol.max_age != 0;
+        const auto too_old = [head, &pol](const Entry& e) { return e.added_at + pol.max_age < head; };
+        size_t gap = chain.size();  // first cold transaction past the cap; none with the cap off
+        for (size_t i = 0; i <= last; ++i) {
+            if (age_cap && chain[i]->warmed_at != head && too_old(*chain[i])) { gap = i; break; }
+        }
+        size_t take = 0;  // what this chain adds to the result (last + 1 with the cap off)
         uint64_t chain_gas = 0;
-        if (pol.gas_cap != 0) {
-            for (size_t i = 0; i <= last; ++i) {
-                if (chain[i]->warmed_at != head) chain_gas += chain[i]->tx.gas_limit;  // warmed ones are not run again
+        for (size_t i = 0; i <= last; ++i) {
+            if (chain[i]->warmed_at == head) { ++take; continue; }  // warmed ones are not run again
+            if (i >= gap) {
+                ++warm_skip_age_;  // (Stats::warm_skip_age; the cap is on, so this counts)
+                continue;
             }
+            ++take;
+            chain_gas += chain[i]->tx.gas_limit;
+        }
+        if (pol.gas_cap != 0) {
             if (gas + chain_gas > pol.gas_cap) {  // the head's gas allowance: a smaller chain may still fit
                 ++warm_skip_fit_;
                 if (pol.gas_skipped != nullptr) *pol.gas_skipped = true;
                 continue;
             }
         }
-        if (last + 1 > max) {                        // would never fit in a round this size
-            ++warm_skip_fit_;                        // (Stats::warm_skip_fit)
+        if (take > max) {                             // would never fit in a round this size
+            ++warm_skip_fit_;                         // (Stats::warm_skip_fit)
             continue;
         }
-        if (out.size() + last + 1 > max) {            // fits in the next round
+        if (out.size() + take > max) {                // fits in the next round
             ++warm_skip_fit_;
             return out;
         }
-        for (size_t i = 0; i <= last; ++i) out.push_back(chain[i]);
+        for (size_t i = 0; i <= last; ++i) {
+            if (chain[i]->warmed_at != head && i >= gap) continue;
+            out.push_back(chain[i]);
+        }
         gas += chain_gas;
         if (out.size() >= max) return out;
     }
@@ -655,6 +674,7 @@ TxPool::Stats TxPool::stats() const {
     s.sidecar_bytes = sidecar_bytes_;
     s.warm_skip_fit = warm_skip_fit_;
     s.warm_skip_fee = warm_skip_fee_;
+    s.warm_skip_age = warm_skip_age_;
     return s;
 }
 
