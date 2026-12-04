@@ -1,0 +1,34 @@
+# gno-proofs
+
+An Ethproofs-style tracker of block proofs for Gnosis mainnet (chain 100). One Python 3 process, standard library only: an indexer thread writes SQLite, `http.server` serves one static page and a read-only JSON API.
+
+## Run
+
+| Item | Value |
+|---|---|
+| Start | `python3 -I gnoproofs/server.py --config <config.json> --bind 127.0.0.1 --bind <tailscale ip> --port 8592 --allowed-host <host>` (never a wildcard bind; other Host headers get 403, other methods 405) |
+| Config | `run_dir`, `chain_id`, `erigon_rpc`, `interval_s`, `sources[]`; the database is `<run_dir>/gnoproofs.sqlite`, copied public values go to `<run_dir>/proofs/<prover>/` |
+| Source | `prover` (id), `events` (event log, tailed by inode and offset), optional `driver_events` (per-block witness and emulator times), `store` (proof store whose public values are copied before pruning), `live_dir` (status, deployment and the anvil settlement), `aggregates`, `meta` (self-reported prover facts) |
+| Another prover | Add a source with its own `prover` id and `events` path and restart. Proof rows are per prover and block, so several proofs per block are kept |
+| Per-block prover events | Lines with `event` proof or skipped (Airbender) map onto block events: `cycles` to steps, `timings.proveMs` to proving time, `timings.totalMs` to wall time, `verified` to the prover-reported verifier result |
+| Real or mock | Per event: a `tool` of `mock` or `fake` is mock, else its `real` flag, else its `backend`; unknown counts as mock. `prover`, `tool`, `proofBytes`, `proveMs` (alias `provingMs`), `gpu` (alias `gpuId`) and `hardwareId` are read when present |
+| Verifier | `verify_proof` in `indexer.py` is the one place to call a real verifier |
+
+## Endpoints
+
+All GET, JSON.
+
+| Path | Returns |
+|---|---|
+| `/api/summary` | Erigon head, loop state, indexer state and lag, counts, per-prover coverage and latency over the last hour, open incidents |
+| `/api/blocks?limit=&before=` | Newest Erigon blocks in the tracked window, each with one proof status per prover |
+| `/api/blocks/<n>` | Block from Erigon, every proof with decoded public values and checks, the ranges it is in with their settlement, its incidents |
+| `/api/provers` | Every prover with coverage, latency, real and mock counts over the last hour |
+| `/api/provers/<id>` | Prover facts, coverage (1 h, 24 h, all), missed blocks, latency distributions (emulator, wall, proving, block to proof), ms per million gas |
+| `/api/aggregates?limit=` | Ranges with stage times, real or mock per stage, public values check |
+| `/api/settlements?limit=&before=` | RangeVerified settlements on the local anvil (chain 31337, a test chain), with the range behind each |
+| `/api/incidents?status=&prover=&limit=` | Incidents, newest first |
+| `/api/method` | How each number is computed and what is mock or self-reported |
+| `/api/status` | Raw indexer state |
+
+Pages: `/`, `/block/<n>`, `/provers`, `/prover/<id>`, `/settlement`, `/incidents`, `/method`.
