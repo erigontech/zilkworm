@@ -131,7 +131,7 @@ z6m_guest_airbender:
 z6m_prover_airbender: z6m_guest_airbender
 	cd prover/prover_airbender && cargo build --release
 
-# ZisK v1.3.2-alpha. ZISK_GCC_BIN: xPack bin dir.
+# ZisK v1.4.0-alpha. ZISK_GCC_BIN: xPack bin dir.
 ZISK_GCC_BIN   ?=
 ZISK_BUILD_DIR ?= prover/guest_zisk/build
 ZISKEMU        ?= ziskemu

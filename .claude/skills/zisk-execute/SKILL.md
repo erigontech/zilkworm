@@ -83,7 +83,7 @@ $ZISKEMU -e prover/guest_zisk/build/z6m_guest.elf --legacy-inputs <file.mfbd> -X
 - `--input` / `--dir` / `--eest-dir`: one `.mfbd` file, a corpus of `<N>/flatWitnessBundle<N>.mfbd`, or an EEST tree that is walked for `*.mfbd` (exactly one is required)
 - `--filter`: a regex matched against each input's path relative to its root
 - `--native`: the native `state_transition` binary. Without it, inputs are only classified by the gas sentinel.
-- `--ziskemu`: a command prefix. The default is `$ZISKEMU`, then `temp/runtime/zisk_target/release/ziskemu`, then `ziskemu` on PATH.
+- `--ziskemu`: a command prefix. The default is `$ZISKEMU`, then `ziskemu` on PATH, then `~/.zisk/bin/ziskemu` (where `ziskup` installs it).
 - `--timeout`: per-run limit in seconds (default 900)
 - `--max-steps`: passed to ziskemu as `-n`. ziskemu's default is 2^36−1 (about 68.7 G steps); a run that hits it ends in `EmulationNoCompleted` (rc 1, ERROR).
 - `--stats`: passes `-X` and puts the stats report in each `.log`
@@ -120,7 +120,7 @@ The last stdout line is `Total: X, Passed: Y, Failed: Z, Skipped: W, Mismatch: M
 - **Docker fallback:** `--ziskemu "docker run --rm -v $PWD:$PWD -w $PWD z6m-ziskemu:v1.4.0 ziskemu"` (an image built from the pinned tag). Inputs are framed into `--log-dir`, so only the ELF and the log dir have to be under `$PWD`. A timeout kills the docker client but not the container.
 - **Failure semantics:**
   - A failed block is still a provable run with `gas_used = 0xFFFF_FFFF_FFFF_FFFF`. Classify it by the sentinel, never by `gas == 0`.
-  - Unrecoverable states (OOM, `fatal()`, traps) end in the ZisK halt-with-error word. On 1.4 ziskemu exits non-zero (1 for a trap) and writes no `-o` output file (`emulator/src/bin/ziskemu.rs@v1.4.0-alpha:101-113`, `emulator/src/emulator.rs@v1.4.0-alpha:135-138,164-165`); on 1.3.2 it exited 0 and only printed `finished with error`. The run cannot be proven. `zisk_execute.py` reports this as ERROR.
+  - Unrecoverable states (OOM, `fatal()`, traps) end in the ZisK halt-with-error word. On 1.4 ziskemu exits non-zero (1 for a trap) and writes no `-o` output file (`emulator/src/bin/ziskemu.rs@v1.4.0-alpha:101-113`, `emulator/src/emulator.rs@v1.4.0-alpha:135-138,164-165`); on 1.3.2 it exited 0 and only printed `finished with error`. The run cannot be proven. `zisk_execute.py` checks the halt line before rc and reports it as ERROR `halted with error at step=… pc=…`. FAIL and SKIP blocks are not halts: the guest commits the sentinel and exits 0.
   - SP1 handles this differently: it commits partial public values with exit code 1.
 - **Run time:** a 200-block corpus or the 8615-file EEST tree takes a long time, so run it in the background (`run_in_background: true`).
 - **Host prover quirks** (seen on zisk-sdk 1.3.2-alpha, not re-checked on 1.4.0-alpha):

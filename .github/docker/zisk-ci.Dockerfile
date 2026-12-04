@@ -25,9 +25,11 @@ RUN apt-get update && \
 # prover/prover_zisk/rust-toolchain.toml
 RUN rustup toolchain install 1.93.1 --profile minimal --component rustfmt,rust-src
 
+ARG ZISK_VERSION=1.4.0-alpha
+
 # MKDIR_P: uutils mkdir breaks libffi's configure.
 RUN MKDIR_P="mkdir -p" cargo install --locked \
-        --git https://github.com/0xPolygonHermez/zisk --tag v1.3.2-alpha ziskemu && \
+        --git https://github.com/0xPolygonHermez/zisk --tag v${ZISK_VERSION} ziskemu && \
     rm -rf /root/.cargo/registry /root/.cargo/git
 
 RUN ziskemu --help > /dev/null && clang --version && mpicc --version

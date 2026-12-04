@@ -27,7 +27,7 @@ if(BUILD_TESTING)
 
   set(ZILK_ZISK_LEAF_ELF "" CACHE FILEPATH "Rollup guest ELF (make z6m_guest_zisk_rollup) for rollup_zisk_leaf.test")
   set(ZILK_ZISK_LEAF_NATIVE_DIR "" CACHE PATH "Build dir configured with Z6M_ROLLUP=ON for rollup_zisk_leaf.test")
-  set(ZILK_ZISK_LEAF_ZISKEMU "" CACHE FILEPATH "ziskemu binary for rollup_zisk_leaf.test")
+  set(ZILK_ZISK_LEAF_ZISKEMU "" CACHE STRING "ziskemu command or path for rollup_zisk_leaf.test")
   set(ZILK_ZISK_LEAF_DEFAULT_ELF "" CACHE FILEPATH "Non-rollup guest ELF the leaf must refuse (optional)")
   option(ZILK_ZISK_LEAF_REQUIRED "Fail rollup_zisk_leaf.test instead of skipping when inputs are missing" OFF)
   set(_leaf_required 0)

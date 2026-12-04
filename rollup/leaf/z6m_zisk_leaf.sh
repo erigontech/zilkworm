@@ -24,6 +24,7 @@ case "$chain" in
     *) die "unsupported chain id '$chain' (10200 Chiado, 100 Gnosis)" 2 ;;
 esac
 [ -n "$mfbd" ] && [ -n "$out" ] || die "--mfbd and --out are required" 2
+rm -f "$out"
 [ -n "$elf" ] || die "no guest ELF: pass --elf or set Z6M_ZISK_ELF" 2
 [ -f "$elf" ] || die "guest ELF not found: $elf" 2
 if [ -n "${Z6M_ZISK_ELF_SHA256:-}" ]; then
@@ -53,13 +54,16 @@ len=$(wc -c < "$mfbd" | tr -d ' ')
     [ "$pad" -eq 0 ] || head -c "$pad" /dev/zero
 } > "$framed"
 
-if ! "$emu" -e "$elf" -i "$framed" -o "$emu_out" -m > "$emu_log" 2>&1; then
-    tail -n 20 "$emu_log" >&2
-    die "ziskemu failed"
-fi
+emu_rc=0
+"$emu" -e "$elf" -i "$framed" -o "$emu_out" -m > "$emu_log" 2>&1 || emu_rc=$?
+# 1.4 ziskemu exits 1 on a halt, so check the halt line first.
 if grep -q "finished with error at step" "$emu_log"; then
     tail -n 20 "$emu_log" >&2
     die "guest halted with error"
+fi
+if [ "$emu_rc" -ne 0 ]; then
+    tail -n 20 "$emu_log" >&2
+    die "ziskemu failed (rc $emu_rc)"
 fi
 [ -f "$emu_out" ] || die "ziskemu wrote no output"
 [ "$(wc -c < "$emu_out" | tr -d ' ')" -ge 256 ] || die "ziskemu output shorter than 256 bytes"

@@ -192,6 +192,10 @@ def run_zisk(args, inp: Input, res: Result, env: Dict[str, str]) -> str:
     res.steps = int(m.group(1)) if m else None
     if rc is None:
         return f"ziskemu timeout after {args.timeout}s"
+    # 1.4 ziskemu: a halted guest exits 1 and writes no .out.
+    halt = HALT_ERROR_RE.search(text)
+    if halt:
+        return f"halted with error at step={halt.group(1)} pc={halt.group(2)}"
     if rc != 0:
         return f"ziskemu rc={rc}"
     if not os.path.isfile(out):
@@ -202,9 +206,6 @@ def run_zisk(args, inp: Input, res: Result, env: Dict[str, str]) -> str:
         return f".out is {len(data)} bytes, expected {OUT_LEN}"
     if args.v1:
         res.pv = data[:PV_LEN_V1]
-        halt = HALT_ERROR_RE.search(text)
-        if halt:
-            return f"halted with error at step={halt.group(1)} pc={halt.group(2)}"
         if any(res.pv):
             schema = int.from_bytes(res.pv[0:4], "little")
             chain_id = int.from_bytes(res.pv[4:12], "little")
@@ -214,13 +215,8 @@ def run_zisk(args, inp: Input, res: Result, env: Dict[str, str]) -> str:
         return ""
     res.pv = data[:PV_LEN]
     res.gas = int.from_bytes(res.pv[:8], "little")
-    # FAIL/SKIP blocks commit a sentinel, then halt.
     if classify(res.gas) in ("FAIL", "SKIP"):
         return ""
-    # CHalt exits 0; only non-sentinel halts error.
-    halt = HALT_ERROR_RE.search(text)
-    if halt:
-        return f"halted with error at step={halt.group(1)} pc={halt.group(2)}"
     if any(data[PV_LEN:]):
         return f"nonzero output past byte {PV_LEN}"
     if not any(data):
@@ -365,8 +361,10 @@ def resolve_ziskemu(arg: Optional[str]) -> List[str]:
         return shlex.split(arg)
     if os.environ.get("ZISKEMU"):
         return shlex.split(os.environ["ZISKEMU"])
-    local = os.path.join(REPO_ROOT, "temp", "runtime", "zisk_target", "release", "ziskemu")
-    return [local] if os.access(local, os.X_OK) else ["ziskemu"]
+    if shutil.which("ziskemu"):
+        return ["ziskemu"]
+    ziskup = os.path.join(os.path.expanduser("~"), ".zisk", "bin", "ziskemu")
+    return [ziskup] if os.access(ziskup, os.X_OK) else ["ziskemu"]
 
 
 def main() -> int:
@@ -382,8 +380,8 @@ def main() -> int:
     parser.add_argument("--native", default=None,
                         help="Native state_transition binary to compare against")
     parser.add_argument("--ziskemu", default=None,
-                        help="ziskemu command prefix (default: $ZISKEMU, then "
-                             "temp/runtime/zisk_target/release/ziskemu, then PATH)")
+                        help="ziskemu command prefix (default: $ZISKEMU, then PATH, "
+                             "then ~/.zisk/bin/ziskemu)")
     parser.add_argument("-j", "--jobs", type=int, default=8, help="Parallel runs (default: 8)")
     parser.add_argument("--timeout", type=int, default=900,
                         help="Per-run timeout in seconds (default: 900)")
