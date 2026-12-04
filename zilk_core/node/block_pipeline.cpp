@@ -648,8 +648,8 @@ BlockPipeline::StopDrain BlockPipeline::flush_batch_until(std::chrono::steady_cl
     const size_t unlanded0 = batch_.unlanded_blocks();
     const uint64_t landed0 = batch_.landed_blocks();
     size_t left = 0;
-    const auto t_chunk = std::chrono::steady_clock::now();
     auto r = batch_.flush_pending_until(deadline, left);
+    const auto t_chunk = std::chrono::steady_clock::now();  // the chunk's own wait starts past the flush
     if (!r) {
         out.err = r.error();
         fail_block(true);
