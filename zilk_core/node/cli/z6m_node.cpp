@@ -918,7 +918,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool parallel_account_fold = node_defaults::kParallelAccountFold;  // --parallel-account-fold: the node's default on (Config's is off)
     bool witness_defer = node_defaults::kWitnessDefer;          // --witness-defer: the witness built after VALID, on the commit thread
     bool witness_defer_given = false;
-    bool probe_profile = false;                                 // --probe-profile: per-block commit_probe_journal split (temporary)
     bool root_writes_only = node_defaults::kRootWritesOnly;       // --root-writes-only: the pre-reply fold on the written keys' paths only
     bool root_writes_only_given = false;
     bool early_storage_fold = node_defaults::kEarlyStorageFold;     // --early-storage-fold: storage folds start under the serial pass
@@ -1059,12 +1058,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (v == "off") witness_defer = false;
             else if (v == "on") witness_defer = true;
             else { std::fprintf(stderr, "--witness-defer: on or off\n"); return 2; }
-        }
-        else if (a == "--probe-profile") {
-            const std::string v = next("--probe-profile");
-            if (v == "off") probe_profile = false;
-            else if (v == "on") probe_profile = true;
-            else { std::fprintf(stderr, "--probe-profile: on or off\n"); return 2; }
         }
         else if (a == "--root-writes-only") {
             root_writes_only_given = true;
@@ -1881,7 +1874,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.hot_warm_persist = hot_warm_persist;
     pc.parallel_account_fold = parallel_account_fold;
     pc.witness_defer = witness_defer;
-    pc.probe_profile = probe_profile;
     pc.root_writes_only = root_writes_only;
     pc.early_storage_fold = early_storage_fold;
     pc.catchup_commit_batch = catchup_commit_batch;

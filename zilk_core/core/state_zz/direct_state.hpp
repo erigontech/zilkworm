@@ -4,7 +4,6 @@
 #pragma once
 
 #include <algorithm>
-#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -177,21 +176,6 @@ struct ProbeJournal {
         slots.clear();
         index.clear();
         code_index.clear();
-    }
-};
-
-//! TEMP profiling of commit_probe_journal's parts (O3b, reverted with the ranking in harness notes):
-//! process-wide ns/n per part, moved only while `on` (the bench and --probe-profile set it).
-struct ProbeProfile {
-    enum Part : unsigned { kAccIns, kAccRec, kSlotMaps, kSlotRec, kCodeRec, kCodeCache, kTotal, kParts };
-    static std::atomic<bool> on;
-    static std::atomic<uint64_t> ns[kParts];
-    static std::atomic<uint64_t> n[kParts];
-    static void read(uint64_t out_ns[kParts], uint64_t out_n[kParts]) noexcept {
-        for (unsigned i = 0; i < kParts; ++i) {
-            out_ns[i] = ns[i].load(std::memory_order_relaxed);
-            out_n[i] = n[i].load(std::memory_order_relaxed);
-        }
     }
 };
 #endif

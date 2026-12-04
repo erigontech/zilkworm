@@ -935,8 +935,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                               const std::vector<uint8_t>* pool_warmed) {
     Outcome out{};
     if (reaper_) out.us.reap = reaper_->last_us();
-    uint64_t pp_ns0[ProbeProfile::kParts], pp_n0[ProbeProfile::kParts];
-    if (cfg_.probe_profile) ProbeProfile::read(pp_ns0, pp_n0);
     const BlockPlan plan = plan_block(cfg_, catchup, batch_.active());
 #ifdef __linux__
     // Whichever thread runs the block is pinned for the call, and has its own
@@ -1629,17 +1627,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.us.ser.reexec_l = rs.reexec_l;
             out.us.ser.reexec_gap1 = rs.reexec_gap1;
             out.us.ser.reexec_r = rs.reexec_r;
-            if (cfg_.probe_profile) {
-                uint64_t pp_ns1[ProbeProfile::kParts], pp_n1[ProbeProfile::kParts];
-                ProbeProfile::read(pp_ns1, pp_n1);
-                std::string line = std::string{"{\"probe_profile\":{\"block\":"} + std::to_string(block.header.number) +
-                                                 ",\"commits\":" + std::to_string(pp_n1[ProbeProfile::kTotal] - pp_n0[ProbeProfile::kTotal]);
-                const char* names[ProbeProfile::kParts] = {"acc_ins", "acc_rec", "slot_maps", "slot_rec", "code_rec", "code_cache", "total"};
-                for (unsigned i = 0; i < ProbeProfile::kParts; ++i) {
-                    line += std::string{",\""} + names[i] + "_ns\":" + std::to_string(pp_ns1[i] - pp_ns0[i]);
-                }
-                sys_println(line + "}}");
-            }
             std::vector<std::pair<uint32_t, std::string>> top;
             for (const auto& [k, n] : rs.conflict_keys) top.emplace_back(n, k);
             std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
