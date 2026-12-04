@@ -153,7 +153,7 @@ class AbsenceFilter {
         const uint64_t lo = h * kBlockMix;
         const std::atomic<uint64_t>* w = words_.get() + static_cast<ptrdiff_t>(block * kWordsPerBlock);
         for (unsigned i = 0; i < kProbes; ++i) {
-            const uint64_t p = std::rotl(lo, i * 9) & 0x1FF;
+            const uint64_t p = std::rotl(lo, static_cast<int>(i) * 9) & 0x1FF;
             if ((w[static_cast<ptrdiff_t>(p >> 6)].load(std::memory_order_relaxed) &
                  (uint64_t{1} << (p & 63))) == 0) return false;
         }
@@ -165,7 +165,7 @@ class AbsenceFilter {
         const uint64_t lo = h * kBlockMix;
         std::atomic<uint64_t>* w = words_.get() + static_cast<ptrdiff_t>(block * kWordsPerBlock);
         for (unsigned i = 0; i < kProbes; ++i) {
-            const uint64_t p = std::rotl(lo, i * 9) & 0x1FF;
+            const uint64_t p = std::rotl(lo, static_cast<int>(i) * 9) & 0x1FF;
             // Relaxed: the insert precedes the row's commit, and the reader's
             // begin_read orders against it (mdbx reader registration).
             w[static_cast<ptrdiff_t>(p >> 6)].fetch_or(uint64_t{1} << (p & 63), std::memory_order_relaxed);
@@ -186,7 +186,7 @@ class AbsenceFilter {
     };
     Scan scan_;
     std::atomic<uint64_t> rows_done_{0}, rows_total_{0};
-    std::atomic<uint64_t> saved_height_{0};
+    mutable std::atomic<uint64_t> saved_height_{0};
     mutable std::atomic<uint64_t> probes_{0}, absent_{0}, bad_{0};
 };
 
