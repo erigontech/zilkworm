@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <zilk_core/node/db_trace.hpp>
+#include <zilk_core/node/absence_filter.hpp>
 #include <zilk_core/node/node_key.hpp>
 #include <zilk_core/node/page_track.hpp>
 #include <zilk_core/node/slot_track.hpp>
@@ -480,6 +481,10 @@ void HostDb::write_sync_marker_(int rc) noexcept {
     }
 }
 
+std::filesystem::path HostDb::absent_filter_path() const {
+    return path_.string() + AbsenceFilter::kFileSuffix();
+}
+
 Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
                                              const Options& opts) {
     if (const char* bad = unsupported_option(opts.schema, opts)) {
@@ -507,6 +512,7 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
     db->opts_ = opts;
     db->sync_marker_ = marker;
     db->never_commit_.store(opts.never_commit, std::memory_order_release);
+    db->path_ = path;
 
     int rc = mdbx_env_create(&db->env_);
     if (rc != MDBX_SUCCESS) return std::unexpected(map_err(rc));
@@ -909,12 +915,19 @@ std::optional<AccountRow> HostDb::get_account(const Txn& t, const evmc::address&
             case Overlay::Hit::kNone: break;
         }
     }
+    // --absent-filter: "absent" skips the mdbx read; verify falls through and
+    // counts a row found there as a false negative.
+    const AbsenceFilter* af = absent_.get();
+    const bool filter_absent = af != nullptr && !af->probe_account(a);
+    if (filter_absent && af->mode() == AbsenceFilter::Mode::kOn) return std::nullopt;
     MDBX_val k = val(a.bytes, 20), v{};
     dbtrace::Probe tr{dbtrace::kClsAccount};
     const int rc = mdbx_get(t.raw(), accounts_, &k, &v);
     if (tr.armed()) tr.record(a.bytes, 20, nullptr, 0,
               (rc == MDBX_SUCCESS ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
               rc == MDBX_SUCCESS ? v.iov_len : 0);
+    if (filter_absent && rc == MDBX_SUCCESS)
+        af->note_false_negative("account", a, evmc::bytes32{});  // the row's absence was a lie
     if (rc != MDBX_SUCCESS) return std::nullopt;
     auto row = decode_account_row(view(v));
     if (!row) return std::nullopt;
@@ -931,6 +944,10 @@ std::optional<evmc::bytes32> HostDb::get_storage(const Txn& t, const evmc::addre
             case Overlay::Hit::kNone: break;
         }
     }
+    // --absent-filter, as get_account: "absent" skips the read, verify checks it.
+    const AbsenceFilter* af = absent_.get();
+    const bool filter_absent = af != nullptr && !af->probe_slot(a, slot);
+    if (filter_absent && af->mode() == AbsenceFilter::Mode::kOn) return std::nullopt;
     MDBX_cursor* c = nullptr;
     if (mdbx_cursor_open(t.raw(), storage_, &c) != MDBX_SUCCESS) return std::nullopt;
     MDBX_val k = val(a.bytes, 20);
@@ -943,6 +960,7 @@ std::optional<evmc::bytes32> HostDb::get_storage(const Txn& t, const evmc::addre
     const int rc = mdbx_cursor_get(c, &k, &d, MDBX_GET_BOTH_RANGE);
     const ByteView dv = rc == MDBX_SUCCESS ? view(d) : ByteView{};
     const bool hit = dv.size() >= 32 && std::memcmp(dv.data(), slot.bytes, 32) == 0;
+    if (filter_absent && hit) af->note_false_negative("slot", a, slot);
     if (hit) page_touch(d.iov_base);  // --hot-warm: the warmed leaf page execution used
     slot_touch(a, slot);  // a miss too: the seek landed on a leaf that must stay
     if (!hit && dv.size() >= 32) slot_touch(a, dv.data());  // the row the seek landed on
@@ -991,11 +1009,19 @@ std::optional<ByteView> HostDb::get_code(const Txn& t, const evmc::bytes32& h) c
             return ByteView{p, held->size()};
         }
     }
+    // --absent-filter, as get_account.
+    const AbsenceFilter* af = absent_.get();
+    const bool filter_absent = af != nullptr && !af->probe_code(h);
+    if (filter_absent && af->mode() == AbsenceFilter::Mode::kOn) return std::nullopt;
     MDBX_val k = val(h.bytes, 32), v{};
     dbtrace::Probe tr{dbtrace::kClsCode};
     const int rc = mdbx_get(t.raw(), code_, &k, &v);
     if (tr.armed()) tr.record(h.bytes, 32, nullptr, 0, (rc == MDBX_SUCCESS ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
               rc == MDBX_SUCCESS ? v.iov_len : 0);
+    if (filter_absent && rc == MDBX_SUCCESS) {
+        af->note_false_negative("code", evmc::address{}, h);
+        return view(v);
+    }
     if (rc != MDBX_SUCCESS) return std::nullopt;
     return view(v);
 }
@@ -2195,6 +2221,20 @@ Result<size_t> HostDb::sweep(Txn& t, uint64_t horizon, size_t budget) {
 
 Result<void> HostDb::commit_block(Txn& t, const BlockWriteSet& s) {
     dbtrace::record_writeset(s);  // off: one branch
+    // --absent-filter: the rows this block makes visible are in the filter
+    // before anything is written (a reader's snapshot only shows them at the
+    // commit, which the inserts precede). Present rows only; a zero slot is an
+    // erase (put_storage). Covers the batched catch-up flush, which commits
+    // through here.
+    if (absent_) {
+        for (const auto& [addr, row] : s.accounts) {
+            if (row) absent_->insert_account(addr);
+        }
+        for (const auto& [addr, slot, value] : s.storage) {
+            if (!evmc::is_zero(value)) absent_->insert_slot(addr, slot);
+        }
+        for (const auto& [h, code] : s.code) absent_->insert_code(h);
+    }
     // Superseded trie rows, collected as they are overwritten below and written
     // into this block's undo record.
     std::vector<UndoRecord::NodeUndo> undo_nodes;
@@ -2543,12 +2583,16 @@ Result<uint64_t> HostDb::unwind_to(Txn& t, uint64_t target, std::vector<UndoReco
 
         for (const auto& [addr, row] : u->accounts) {
             if (row) {
+                // --absent-filter: a re-created row is in the filter before the
+                // write (it may predate the filter: deleted before the scan ran).
+                if (absent_) absent_->insert_account(addr);
                 if (auto r = put_account(t, addr, *row); !r) return std::unexpected(r.error());
             } else {
                 if (auto r = del_account(t, addr); !r) return std::unexpected(r.error());
             }
         }
         for (const auto& [addr, slot, value] : u->storage) {
+            if (absent_ && !evmc::is_zero(value)) absent_->insert_slot(addr, slot);
             if (auto r = put_storage(t, addr, slot, value); !r) return std::unexpected(r.error());
         }
 
