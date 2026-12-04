@@ -400,7 +400,7 @@ check's up to the observation that failed).
 | member | meaning |
 |---|---|
 | `ser_marks` / `ser_mark_ns` | the meter's own cost: laps marked, and what one mark costs on this machine in nanoseconds (measured once, when the pipeline is made: a clock read, the probe and the charge). Each lap holds about one mark's worth of it, which is all a lap as short as `wait` or `receipt` is |
-| `ser_reexec_l` / `ser_reexec_gap1` / `ser_reexec_r` | why each re-execution happened, counts (M2; the plan's R / L / gap-1 classes): L a capture the pass had waited for that published late (the `race_tx_*` set), gap1 the failed observation is the sender's own nonce (the same sender's previous transaction wrote it -- the chain gap item 4's redo chains on), R any other failed check. "none" (no capture to check) is `spec_exec_missing`. A check can fail twice (the second capture, then the first): the class is the first capture's failed observation, the one that sent the transaction to execution |
+| `ser_reexec_l` / `ser_reexec_gap1` / `ser_reexec_r` | why each re-execution happened, counts (M2; the plan's R / L / gap-1 classes, counted only with --log-detail on): L a capture the pass had waited for that published late (the `race_tx_*` set), gap1 the failed observation is the sender's own nonce (the same sender's previous transaction wrote it -- the chain gap item 4's redo chains on), R any other failed check. "none" (no capture to check) is `spec_exec_missing`. A check can fail twice (the second capture, then the first): the class is the first capture's failed observation, the one that sent the transaction to execution |
 
 ## majflt (both shapes)
 

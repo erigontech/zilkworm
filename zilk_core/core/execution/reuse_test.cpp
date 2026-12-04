@@ -688,6 +688,7 @@ struct Pass {
     bool per_field{false};      // --reuse-per-field
     std::function<void(Captures&)> tamper;  // the self-tests break a capture here
     bool meter{true};           // ReuseTable::serial_meter
+    bool meas{true};            // ReuseTable::meas (--log-detail): the meter figures' own gate
     bool keep_captures{false};  // the verdict holds the captures (after `tamper`), to compute what a case expects
     Round2 respec{Round2::kNone};  // the re-speculation: the version map predicts, threads make second captures
     unsigned respec_threads{3};
@@ -921,6 +922,7 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
             }
         }
         table->per_field = passes[p].per_field;
+        table->meas = passes[p].meas;
         // The re-speculation: the plan before the serial pass, the second captures made by threads of their own, before it
         // (every one of them is there when the serial pass looks) or beside it (it takes what is). With the third round,
         // the same threads go on to it once the second has drained them: the candidates -- the transactions whose second
@@ -2617,12 +2619,19 @@ TEST_CASE("The re-exec classes: a slot conflict is R", "[execution][reuse][direc
     CHECK(st.reexec_gap1 == 0);
     CHECK(st.reexec_l == 0);
     CHECK(st.missing == 0);
+    // The classes are meter figures: nothing is counted with the flag's gate off.
+    const auto& st_off = check(sc, Pass{.per_field = true, .meas = false}).stats;
+    INFO(conflicts_of(st_off));
+    CHECK(st_off.conflict == 1);
+    CHECK(st_off.reexec_r == 0);
+    CHECK(st_off.reexec_gap1 == 0);
+    CHECK(st_off.reexec_l == 0);
 }
 
 TEST_CASE("The awaited mark and the race sums: note_race_tx", "[execution][reuse][meter]") {
     // The awaited set (the re-exec class L's, and race_tx_start_us's): the serial side marks
-    // the transactions whose capture a race wait produced, and the last one's run start
-    // travels with the sums. The run's absent reads ride the same Meas.
+    // the transactions whose capture a race wait produced, and the last one's run start and
+    // gas travel with the sums. The run's absent reads ride the same Meas.
     ReuseTable table{4, Mode::kApply};
     table.meas = true;
     auto& cap = table.slot(2);

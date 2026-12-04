@@ -758,12 +758,15 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                     if (reuse_->stats.conflict++ == 0) reuse_->stats.first_conflict = static_cast<uint32_t>(tx_index);
                     if (!why.empty()) ++reuse_->stats.conflict_keys[why];
                     if (reuse_->round_two() && !reuse_->predicted(tx_index)) ++reuse_->stats.r2_missed;
-                    // Why the re-execution happened (counters only): a capture the pass had
-                    // waited for that published late (L), a failed check whose observation is
-                    // the sender's nonce (gap1, the chain gap), any other failed check (R).
-                    if (reuse_->awaited(tx_index)) ++reuse_->stats.reexec_l;
-                    else if (capture_nonce_gap(why, txn)) ++reuse_->stats.reexec_gap1;
-                    else ++reuse_->stats.reexec_r;
+                    // Why the re-execution happened (meter figures, --log-detail's gate): a capture
+                    // the pass had waited for that published late (L), a failed check whose
+                    // observation is the sender's nonce (gap1, the chain gap), any other
+                    // failed check (R).
+                    if (reuse_->meas) {
+                        if (reuse_->awaited(tx_index)) ++reuse_->stats.reexec_l;
+                        else if (capture_nonce_gap(why, txn)) ++reuse_->stats.reexec_gap1;
+                        else ++reuse_->stats.reexec_r;
+                    }
                 }
             }
         }
