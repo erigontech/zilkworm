@@ -407,6 +407,40 @@ TEST_CASE("hotwarm persist: the first pass after a load re-advises the page list
     std::filesystem::remove(path);
 }
 
+TEST_CASE("hotwarm persist: a dump_s far in the future (a pre-reboot dump) starts cold", "[node][hotwarm]") {
+    TempDb tmp{"persistepoch"};
+    auto db = tmp.open();
+    const evmc::address a = addr_at(0);
+    constexpr int kRows = 5000;
+    fill_rows(*db, a, kRows);
+    auto track = PageTrack::for_map(tmp.path.filename().string().c_str());
+    REQUIRE(track != nullptr);
+    double t = 1000.0;
+    auto scorer = std::make_shared<HotContracts>(*db, cfg(1.0, 1ull << 40, 0), HotContracts::Clock{[&t] { return t; }});
+    scorer->note_tx(a);
+    std::atomic<bool> busy{false}, pool_round{false};
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              ("z6m_hotwarm_persistepoch_" + std::to_string(::getpid()) + ".bin"))
+                                 .string();
+    {
+        HotWarm w{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
+        REQUIRE(w.warm_one() == static_cast<uint64_t>(kRows));
+    }
+    // The steady clock restarts at a reboot: push the dump's dump_s far past now.
+    {
+        std::fstream f{path, std::ios::binary | std::ios::in | std::ios::out};
+        f.seekg(40);  // the header's dump_s
+        const double future = 1e12;  // ~31,700 years of uptime
+        uint8_t b[8];
+        std::memcpy(b, &future, 8);
+        f.write(reinterpret_cast<const char*>(b), 8);
+    }
+    HotWarm w2{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
+    CHECK(w2.warm_one() == static_cast<uint64_t>(kRows));  // the full walk: nothing was seeded
+    CHECK(w2.stats().rows == kRows);
+    std::filesystem::remove(path);
+}
+
 TEST_CASE("hotwarm persist: a missing, truncated or corrupt file starts from scratch", "[node][hotwarm]") {
     TempDb tmp{"persistbad"};
     auto db = tmp.open();
