@@ -154,7 +154,10 @@ z6m_guest_zisk:
 # ziskemu vs native public values on BENCH_CORPUS_DIR.
 zisk-emu-check: z6m_guest_zisk
 	cmake -DCMAKE_BUILD_TYPE=Release -B $(ZISK_REF_BUILD_DIR) -G Ninja -S . \
-		-DUSE_HASH_KEY=$(ZISK_USE_HASH_KEY)
+		-DUSE_HASH_KEY=$(ZISK_USE_HASH_KEY) \
+		-DZ6M_POST_MERGE_ONLY=$(Z6M_POST_MERGE_ONLY) \
+		-DZ6M_CHAIN=$(Z6M_CHAIN) \
+		-DZ6M_SINGLE_BUNDLE=$(Z6M_SINGLE_BUNDLE)
 	cmake --build $(ZISK_REF_BUILD_DIR) --target state_transition -j$$(nproc)
 	python3 tools/scripts/zisk_execute.py --elf $(ZISK_BUILD_DIR)/z6m_guest.elf \
 		--dir $(BENCH_CORPUS_DIR) --native $(ZISK_REF_BUILD_DIR)/zilk_core/dev/cli/state_transition --ziskemu "$(ZISKEMU)" -j $(ZISK_EMU_JOBS)
