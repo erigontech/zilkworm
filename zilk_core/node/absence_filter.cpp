@@ -165,7 +165,12 @@ bool AbsenceFilter::save(const std::filesystem::path& file, uint64_t height,
     const std::filesystem::path tmp = file.string() + ".tmp";
     const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return false;
-    const Header h{kMagic, n_blocks_, rows_total_.load(std::memory_order_relaxed), height, head_hash};
+    Header h{};
+    std::memcpy(h.magic, kMagic, 8);
+    h.n_blocks = n_blocks_;
+    h.n_keys = rows_total_.load(std::memory_order_relaxed);
+    h.height = height;
+    h.head_hash = head_hash;
     bool ok = ::write(fd, &h, sizeof h) == static_cast<ssize_t>(sizeof h);
     const uint64_t* bits = reinterpret_cast<const uint64_t*>(words_.get());
     const size_t bytes = n_words_ * 8;
