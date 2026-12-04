@@ -480,6 +480,7 @@ private:
     json hardware_;
     std::unique_ptr<ExternalCommandLeafExecutor> leaf_;
     std::mutex leaf_mu_;  // executor tracks one process group
+    std::atomic<int> exec_waiters_{0};  // workers waiting for leaf_mu_
     std::mutex mu_;
     std::condition_variable cv_;
     std::condition_variable changed_;  // any save(); long polls wait on it
@@ -947,6 +948,8 @@ void Service::pre_execute_loop() {
             pre_tried_.insert(*pick);
             job = jobs_.at(*pick);
         }
+        // A worker waiting to prove goes first.
+        while (exec_waiters_.load() > 0 && !stopping()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
         std::lock_guard leaf_lock(leaf_mu_);
         {
             std::lock_guard lock(mu_);
@@ -973,7 +976,9 @@ Result<Outcome> Service::run_job(const Job& j, std::optional<int> gpu, const std
         Result<PreExec> ex = fail("unset");
         {
             const auto w0 = std::chrono::steady_clock::now();
+            ++exec_waiters_;
             std::lock_guard lock(leaf_mu_);
+            --exec_waiters_;
             add_stage_ms(j.id, "executeWait",
                          static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                                    std::chrono::steady_clock::now() - w0)

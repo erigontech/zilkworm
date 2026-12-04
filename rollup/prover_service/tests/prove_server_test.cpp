@@ -1690,6 +1690,20 @@ TEST_CASE("gpu pool: a resident prover keeps its card until it exits idle", "[pr
     CHECK(a.stop() == 128 + SIGTERM);
 }
 
+TEST_CASE("range job: the pre-executor yields to a worker waiting to prove", "[prove_server][range]") {
+    Fixture fx("range_preexec_yield");
+    auto args = fx.server_args(fx.dir / "jobs", range_wrapper(fx).string());
+    const fs::path leaf = script(fx.dir, "slow_leaf.sh", "sleep 0.5\nexec " + std::string(ROLLUP_FAKE_LEAF) + " \"$@\"");
+    *(std::find(args.begin(), args.end(), "--leaf-cmd") + 1) = leaf.string();
+    Server s(args, fx.dir / "srv");
+    RangeClient rc{s, ""};
+    rc.open(kA, 8, fx.elf_sha);
+    for (uint64_t n = kA; n < kA + 8; ++n) REQUIRE(rc.put(n).status / 100 == 2);
+    const json st = rc.wait("done");
+    // Without the yield: the whole backlog.
+    for (const auto& b : st["blocks"]) CHECK(b["stageMs"]["executeWait"].get<uint64_t>() < 1500);
+}
+
 TEST_CASE("range job: two cards, block proofs finish out of order, folds stay adjacent", "[prove_server][range][pool]") {
     Fixture fx("range_pool");
     const fs::path locks = fx.dir / "locks";

@@ -250,7 +250,7 @@ The range job moves the range's schedule onto the server: the client opens a ran
 | Rule | Behaviour |
 |---|---|
 | Fold order | Binary counter: a fold is made when two adjacent results of the same level exist; at the end the leftovers fold left to right (`range_plan.hpp`). Size 10: `0-1, 2-3, 0-3, 4-5, 6-7, 4-7, 0-7, 8-9, 0-9`. `a` is always the earlier range, whatever order the block proofs finish in |
-| Scheduling | A ready fold or wrap runs before the next block proof. With two cards, block proofs run in parallel and folds go to whichever card is free. A pre-execute thread runs the leaf executor for queued range blocks while the GPU proves |
+| Scheduling | A ready fold or wrap runs before the next block proof. With two cards, block proofs run in parallel and folds go to whichever card is free. A pre-execute thread runs the leaf executor for queued range blocks while the GPU proves, and steps aside while a worker waits to execute its own block |
 | Checks | Each done block proof's publics must describe block `n` with hash `X-Block-Hash`. Each block proof and fold is verified on a CPU thread; only a failed check stops the range (`verify of ... failed`) |
 | Reorg | A PUT with a new hash for block `n` replaces its block proof, clears every fold over `n` and the wrap, and cancels those jobs if still queued. A done fold of the old chain stays on disk, so returning to the old hash reuses it. A new hash also revives a failed range |
 | Restart | Ranges are saved under `<jobs-dir>/ranges/<id>/range.json`; finished block proofs survive, and jobs stopped by the restart run again |
