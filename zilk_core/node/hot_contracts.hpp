@@ -100,8 +100,10 @@ class HotContracts {
 
     //! The budget share rows still count at (1.0 until a prune; 1.0 when unknown).
     double frac_of(const evmc::address& addr);
-    //! When `addr` was last warmed (steady s; -1e18 when never).
+    //! When `addr` was last warmed (the scorer's clock; -1e18 when never).
     double warmed_of(const evmc::address& addr);
+    //! The scorer's clock now (the persist dump's scorer_s anchor).
+    double now_s() const;
 
     //! A loaded dump's entry: rows and the budget share as they were, warmed_s as
     //! it was (steady s: the resident set counts against the budget at once and

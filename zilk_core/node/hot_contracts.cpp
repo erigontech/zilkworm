@@ -97,6 +97,11 @@ std::vector<uint8_t> storage_key(const evmc::address& a) {
 constexpr char kHwMagic[8] = {'Z', '6', 'M', 'H', 'W', 'S', '1', 0};
 constexpr uint32_t kHwVersion = 1;
 constexpr size_t kHwHeaderSize = 64;
+// the header: magic 0, version 8, count 12, pages 16, payload_bytes 24, payload_crc 32,
+// header_crc 36 (bytes 0..35), dump_s 40 (the warmer's steady clock), scorer_s 48 (the
+// scorer's clock, which a test injects)
+constexpr size_t kHwDumpSAt = 40;
+constexpr size_t kHwScorerSAt = 48;
 // addr, rows, frac, warmed_s, first_s, done_s, pruned, npages
 constexpr size_t kHwFixed = 20 + 8 + 8 + 8 + 8 + 8 + 1 + 4;
 constexpr size_t kHwIoBuffer = 1u << 20;
@@ -293,13 +298,18 @@ double HotContracts::warmed_of(const evmc::address& addr) {
     return it == by_.end() ? -1e18 : it->second.warmed_s;
 }
 
+double HotContracts::now_s() const {
+    std::lock_guard lk{mu_};
+    return clock_();
+}
+
 void HotContracts::seed(const evmc::address& addr, uint64_t rows, double frac, double warmed_s) {
     std::lock_guard lk{mu_};
     HotContract& c = by_[addr];
     c.rows = rows;
     c.rows_s = clock_();
     c.frac = std::clamp(frac, 0.0, 1.0);
-    c.warmed_s = warmed_s;  // a clock from another host only makes it re-walkable sooner: safe
+    c.warmed_s = warmed_s;  // shifted to this boot at load; a pre-reboot dump never gets here
     c.pos = WarmPos{};
 }
 
@@ -425,6 +435,10 @@ void HotWarm::persist_dump() noexcept {
                 cache_persist::detail::put_le64(h + 24, w.bytes);
                 cache_persist::detail::put_le32(h + 32, w.crc ^ 0xFFFFFFFFu);
                 cache_persist::detail::put_le32(h + 36, cache_persist::detail::crc32(h, 36));
+                const double dump_s = steady_now_s();  // the load shifts done_s/first_s by now - dump_s
+                const double scorer_s = scorer_->now_s();  // warmed_s shifts by the scorer's own clock
+                std::memcpy(h + kHwDumpSAt, &dump_s, 8);
+                std::memcpy(h + kHwScorerSAt, &scorer_s, 8);
                 ok = ::lseek(fd.fd, 0, SEEK_SET) == 0 &&
                      cache_persist::detail::write_exact(fd.fd, h, kHwHeaderSize) == 0;
             }
@@ -482,6 +496,15 @@ void HotWarm::persist_load() noexcept {
                 why = "payload crc";
                 break;
             }
+            double dump_s, scorer_s;
+            std::memcpy(&dump_s, h + kHwDumpSAt, 8);
+            std::memcpy(&scorer_s, h + kHwScorerSAt, 8);
+            const double shift = steady_now_s() - dump_s;  // < 0: the dump predates this boot
+            const double sshift = scorer_->now_s() - scorer_s;  // the scorer's clock moves on its own
+            if (!std::isfinite(dump_s) || !std::isfinite(scorer_s) || !(shift >= 0) || !(sshift >= 0)) {
+                why = "pre-reboot dump";
+                break;
+            }
             count = cache_persist::detail::get_le32(h + 12);
             size_t off = kHwHeaderSize;
             while (seeded < count) {
@@ -505,6 +528,13 @@ void HotWarm::persist_load() noexcept {
                 off += kHwFixed;
                 if (!std::isfinite(frac) || !std::isfinite(warmed_s) || !std::isfinite(done_s)) {
                     why = "bad double";
+                    break;
+                }
+                warmed_s += sshift;
+                done_s += shift;
+                if (first_s >= 0) first_s += shift;  // -1 (pruned, unset) stays
+                if (warmed_s < 0 || done_s < 0 || first_s < -1.0) {
+                    why = "pre-reboot dump";
                     break;
                 }
                 Walked w;
