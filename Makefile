@@ -103,7 +103,7 @@ clean:
 # USE_HASH_KEY=ON enables node-store account recovery. For the hypercube guest only: the
 # Airbender and ZisK guests default it ON via their own build files (don't export this one,
 # which would turn them off).
-USE_HASH_KEY ?= OFF
+USE_HASH_KEY ?= $(if $(filter ON,$(Z6M_ROLLUP)),ON,OFF)
 Z6M_POST_MERGE_ONLY ?= OFF
 Z6M_ROLLUP ?= OFF
 Z6M_CHAIN ?=
