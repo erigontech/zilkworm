@@ -2767,11 +2767,11 @@ void check_serial_meter(const BlockPipeline::Outcome& o, bool metered, size_t tx
     // The laps' backend time is every read that reached the backend, hits included, so it
     // fits the block's whole backend window: the database's waits (us.db_*, the mdbx calls
     // alone -- the read meter's own cost leaves them) plus the cache's answers
-    // (flat_main_*_hit_us). The meter's cost rides in the laps' deltas (each metered read
-    // samples RUSAGE_THREAD) and is not a read's wait: 10 us a read bounds it here.
+    // (flat_main_*_hit_us). The meter runs on the misses only, and its cost rides in the
+    // laps' deltas (each metered read samples RUSAGE_THREAD): 10 us a miss bounds it here.
     const uint64_t window = uint64_t{o.us.db_account} + o.us.db_slot + o.us.db_code + o.flat_main_acc_hit_us +
                             o.flat_main_slot_hit_us + o.flat_main_code_hit_us;
-    CHECK(waited <= window + 6 + 10 * (db_reads + cache_reads));  // each figure on the right is cut to whole microseconds
+    CHECK(waited <= window + 6 + 10 * db_reads);  // each figure on the right is cut to whole microseconds
 }
 
 //! A pipeline as the node runs it: speculative workers with reuse (and deltas), the witness,
