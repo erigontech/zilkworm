@@ -211,7 +211,7 @@ TEST_CASE("absent filter: a saved file loads and replays the commits past its he
     AbsenceFilter f2{AbsenceFilter::Mode::kOn};
     REQUIRE(f2.load_and_replay(*fx.db, file));
     CHECK(f2.state() == AbsenceFilter::State::kReady);
-    CHECK(f2.saved_height() == h1);
+    CHECK(f2.saved_height() == 4);  // the head: the replay ran to it
     CHECK(f2.probe_account(A));    // from the file's bits
     CHECK(f2.probe_slot(A, s1));
     CHECK(f2.probe_account(B));    // from the replay
@@ -248,6 +248,50 @@ TEST_CASE("absent filter: a height gap the journal cannot cover rebuilds", "[abs
     CHECK(f2.probe_account(A));
     CHECK(f2.probe_account(B));
     CHECK_FALSE(f2.probe_account(addr(509)));
+}
+
+TEST_CASE("absent filter: a persist ahead of the head (an unwind) rebuilds", "[absent]") {
+    Fx fx{"absent-ahead"};
+    const auto A = addr(451);
+    const auto s1 = word(35);
+    fx.block(2, [&](BlockWriteSet& ws) {
+        ws.accounts.push_back({A, acc_row(1)});
+        ws.storage.push_back({A, s1, word(5)});
+        ws.undo.accounts.push_back({A, std::nullopt});
+        ws.undo.storage.push_back({A, s1, evmc::bytes32{}});
+    });
+    fx.block(3, [&](BlockWriteSet& ws) {
+        ws.storage.push_back({A, s1, evmc::bytes32{}});  // zero is the erase
+        ws.undo.storage.push_back({A, s1, word(5)});
+    });
+    const uint64_t h3 = fx.head();
+    // A filter built over the state at h3: the slot is erased there, so the
+    // file cannot answer for it.
+    AbsenceFilter g{AbsenceFilter::Mode::kOn};
+    REQUIRE(g.begin_build(*fx.db));
+    while (!g.scan_done()) (void)g.build_step(*fx.db);
+    g.finish_build();
+    CHECK_FALSE(g.probe_slot(A, s1));
+    TempDir dir;
+    const auto file = dir.path / "store.absent";
+    REQUIRE(g.save(file, h3, word(999)));
+    // Unwind to 2: the slot is back in the store and the file's height is
+    // ahead. The unwind dropped the journal's record for block 3, so the file
+    // cannot be repaired — the load refuses and the caller rebuilds.
+    {
+        auto w = fx.db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(fx.db->unwind_to(*w, 2).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    AbsenceFilter f2{AbsenceFilter::Mode::kOn};
+    CHECK_FALSE(f2.load_and_replay(*fx.db, file));
+    CHECK(f2.state() == AbsenceFilter::State::kOff);
+    REQUIRE(f2.begin_build(*fx.db));
+    while (!f2.scan_done()) (void)f2.build_step(*fx.db);
+    f2.finish_build();
+    CHECK(f2.probe_account(A));
+    CHECK(f2.probe_slot(A, s1));
 }
 
 TEST_CASE("absent filter: verify mode falls through and counts a false negative", "[absent]") {

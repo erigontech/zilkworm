@@ -232,6 +232,17 @@ bool AbsenceFilter::load_and_replay(const HostDb& db, const std::filesystem::pat
         return false;
     }
     const Meta m = db.get_meta(*t);
+    // The persist ahead of the head means an unwind happened and the journal's
+    // records for the unwound blocks are gone, so the file cannot be repaired —
+    // rebuild. The persist behind the head replays the commits after it: every
+    // key each record names, present or not (a record cannot say create vs
+    // overwrite; an extra bit is a read, never a wrong answer).
+    if (h.height > m.head) {
+        words_.reset();
+        n_blocks_ = 0;
+        n_words_ = 0;
+        return false;
+    }
     for (uint64_t n = h.height + 1; n <= m.head; ++n) {
         const auto u = db.get_undo(*t, n);
         if (!u) {  // outside the journal's retention: rebuild
@@ -243,7 +254,7 @@ bool AbsenceFilter::load_and_replay(const HostDb& db, const std::filesystem::pat
         for (const auto& [addr, row] : u->accounts) insert_account(addr);
         for (const auto& [addr, slot, value] : u->storage) insert_slot(addr, slot);
     }
-    saved_height_.store(h.height, std::memory_order_relaxed);
+    saved_height_.store(m.head, std::memory_order_relaxed);
     state_.store(State::kReady, std::memory_order_release);
     return true;
 }
