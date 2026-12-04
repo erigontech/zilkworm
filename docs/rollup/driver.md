@@ -19,7 +19,7 @@
 | Witness | Block number | Witness JSON, MFBD blob, verified block facts | `WitnessSource` (concurrent, up to 4 for RPC) |
 | Leaf | MFBD blob, witness JSON | 256-byte v1 stream, leaf proof artifact | Leaf executor, then `ProofBackend::prove_leaf` (sequential, block order) |
 | Fold | Two adjacent proof artifacts | One proof artifact over the joined range | `ProofBackend::fold` (sequential, bottom-up) |
-| Wrap | The root artifact | One wrapped artifact | `ProofBackend::wrap` (`mock` for the mock backend, `plonk` otherwise) |
+| Wrap | The root artifact | One wrapped artifact | `ProofBackend::wrap` (`mock` for the mock backend, `plonk` otherwise; backend id, renamed to pilfflonk by the M6P line) |
 | Calldata | The wrapped artifact | `calldata.json`, `anchor.json` | `export_calldata` |
 
 In every table below `<store>` is `--store`, `<chain>` is the chain id of `--chain` (`10200` Chiado, `100` Gnosis; see "The chain is chosen by `--chain`"), `<n>` a block number, `<a>-<b>` an anchor and terminal block number, `<backend>` is `mock` or `zisk`, `<from>-<to>` the CLI range.
@@ -404,8 +404,8 @@ All runs: fake leaf, mock backend, circuit cross-check on, release build, one ma
 | 8-block range, file source | 0.32 s wall (`run` event 319 ms) |
 | Rerun of the finished 8-block range | 6 ms; all 25 jobs skipped |
 | Mean job time, 8-block range | Leaf 15 ms (includes spawning the fake leaf), fold 9 ms (7 folds), wrap 6 ms, calldata 8 ms |
-| `submitRange` gas, mock verifier, anvil | About 68.8k (varies with calldata bytes) for a 3-block and a 4-block aggregate alike, in live-RPC and offline e2e runs and in `contracts/script/anvil_demo.sh` |
-| `submitRange` gas, real PLONK verify | About 341k. This is an estimate, not a measurement: about 68.8k + 267.7k + 4.3k (`docs/rollup/wrapper.md`, section on one real verify) |
+| `submitRange` gas, mock verifier, anvil | About 67.2k with `proof` as `bytes` (67,230 to 67,242 in the offline e2e run, 67,240 in `contracts/script/anvil_demo.sh`); about 68.8k before, with `uint256[24]` |
+| `submitRange` gas, real pilfflonk verify (blake3) | Roughly 0.45M to 0.5M. An estimate, not a measurement: 304k verify execution, 3.2k adapter, about 115k for 7.3 KB of calldata, plus the settlement logic (`docs/rollup/wrapper.md`, section on one real verify) |
 | e2e script wall time | 7.1 s live, 6.3 s offline, including a 1500-block scan, anvil start, two deployments and the negative cases |
 
 Gas is independent of the number of blocks because one range is one wrap and one verify. The first real-proof figures come with the ZisK leaf and wrapper on the GPU machine.

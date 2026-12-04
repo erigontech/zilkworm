@@ -1,6 +1,6 @@
 # Rollup public values v1
 
-Design record for the 64-slot public values shared by the Gnosis leaf guest, the fold circuit, the proof backend and the settlement contract. Upstream citations use `path@v1.3.2-alpha:lines` (ZisK tag `v1.3.2-alpha`, commit `1e22630bb7e143c30705a1603ed87cfd3da8c6ec`; `proofman` = pil2-proofman at the same tag).
+Design record for the 64-slot public values shared by the Gnosis leaf guest, the fold circuit, the proof backend and the settlement contract. Pinned ZisK version: `v1.4.0-alpha` (commit `64a1f1664184e76053686745d50c6b9aaa51b034`), hash family blake3 (`docs/rollup/wrapper.md`). Citations written `path@v1.4.0-alpha:lines` were re-read at that tag. Citations written `path@v1.3.2-alpha:lines` (commit `1e22630bb7e143c30705a1603ed87cfd3da8c6ec`; `proofman` = pil2-proofman at the same tag) were not re-checked at 1.4 and may have moved.
 
 ## Statement
 
@@ -58,12 +58,12 @@ One leaf guest serves both chains. It picks the chain config from the network na
 | 2 | Slots to Goldilocks elements in the proof publics | Slot `k` becomes `F::from_u32(slot_k)`: a u64 with the high 32 bits zero | `executor/src/adapters.rs@v1.3.2-alpha:161-166`, `executor/src/bus/pub_outs_collector.rs@v1.3.2-alpha:37-41`, `common/src/proof.rs@v1.3.2-alpha:561-575` |
 | 3 | Slots as the Circom `AggregatePublics` sees them | `a_publics[64]`, `b_publics[64]`: the 64 user slots only, no flag, no VK. The Recurser copies them without a range check, so our template range-checks every slot to 32 bits and pins `schema` and `chainId` | `recurser/templates/aggregator.circom.tera@v1.3.2-alpha:196-217` (call), `:123-128` (plain copy of the user slots, verified in the saved file), `:130-163` (normalize/raw mux), `examples/recurser/l2/guest/aggregations/circuits/aggregate.circom@v1.3.2-alpha:1-38` |
 | 4 | Proof publics (leaf) | `[flag=1 \| programVK(4) \| 64 slots]`, 69 elements | `recurser/src/prove/validate.rs@v1.3.2-alpha:7-12`, `proofman@setup/stark-recurser/stark2circom/circuit_templates/stark_inputs.rs@v1.3.2-alpha:88-90` |
-| 5 | Proof publics (fold) | `[flag=0 \| recurser VK(4) \| 64 slots]`; flag hard-wired 0, slots `[0, n_publics_agg)` from `AggregatePublics`, rest zero. VK rule: both inputs leaves gives the `rootCRecurserAgg` free input; A a fold gives `programVK_A`; A a leaf and B a fold gives `programVK_B`; two folds must share one VK | `recurser/templates/aggregator.circom.tera@v1.3.2-alpha:42-83`, `:196-239` (VK rule `:219-235`, shared-VK check `:214-217`) |
+| 5 | Proof publics (fold) | `[flag=0 \| recurser VK(4) \| 64 slots]`; flag hard-wired 0, slots `[0, n_publics_agg)` from `AggregatePublics`, rest zero. VK rule: both inputs leaves gives the `rootCRecurserAgg` free input; A a fold gives `programVK_A`; A a leaf and B a fold gives `programVK_B`; two folds must share one VK | `recurser/templates/aggregator.circom.tera@v1.3.2-alpha:42-83`, `:196-239` (unchecked at 1.4); VK rule `aggregator.circom.tera@v1.4.0-alpha:247-262`, shared-VK check `@v1.4.0-alpha:241-245` |
 | 6 | `publicValues` the verifier hashes | 512 bytes: slot `k` is `publicValues[8k..8k+4)` (the 4 stream bytes) followed by 4 zero bytes, i.e. u64 little-endian per slot | `common/src/proof.rs@v1.3.2-alpha:606-624` (`snark_inputs_bytes`), `cli/src/commands/dev/export_solidity_calldata.rs@v1.3.2-alpha:79-93`, `proofman@setup/stark-recurser/stark2circom/circuit_templates/tera/get_sha256_inputs.circom.tera@v1.3.2-alpha:26-34`, `state-machines/publics.json@v1.3.2-alpha:1-8` |
 | 7 | `PublicValues::hash_solidity` | Hashes the 256-byte u32 view with big-endian keys. Dead code upstream and a different digest. Must not be used anywhere in this project | `common/src/proof.rs@v1.3.2-alpha:577-604` |
-| 8 | `programVK`, `rootC` | 4 Goldilocks limbs, each u64 big-endian, limb 0 first: a plain `bytes32` | `cli/src/commands/dev/export_solidity_calldata.rs@v1.3.2-alpha:118-124`, `common/src/proof.rs@v1.3.2-alpha:650-652`, `zisk-contracts/ZiskVerifier.sol@v1.3.2-alpha:22-29` |
-| 9 | Digest | `sha256(programVK(32) \|\| publicValues(512) \|\| rootC(32)) mod r`, hash read as a big-endian integer, `r` the BN254 scalar field order, passed as the single PLONK public input | `zisk-contracts/ZiskVerifier.sol@v1.3.2-alpha:31-43` (`_RFIELD`, `hashPublicValues`), `common/src/proof.rs@v1.3.2-alpha:641-665` |
-| 10 | Contract ABI | `submitRange` takes the 256-byte stream; the contract builds the 512-byte form itself. `ZiskVerifier` imposes no length check, so the length is enforced by the circuit and by our contract | `zisk-contracts/ZiskVerifier.sol@v1.3.2-alpha:46-62` |
+| 8 | `programVK`, `rootC` | 4 Goldilocks limbs, each u64 big-endian, limb 0 first: a plain `bytes32` | `cli/src/commands/dev/export_solidity_calldata.rs@v1.3.2-alpha:118-124`, `common/src/proof.rs@v1.3.2-alpha:650-652`, `zisk-contracts/blake3/ZiskVerifier.sol@v1.4.0-alpha:22-29` |
+| 9 | Digest | `sha256(programVK(32) \|\| publicValues(512) \|\| rootC(32)) mod r`, hash read as a big-endian integer, `r` the BN254 scalar field order, passed as the single pilfflonk public input | `zisk-contracts/blake3/ZiskVerifier.sol@v1.4.0-alpha:31-43` (`_RFIELD`, `hashPublicValues`), `common/src/proof.rs@v1.3.2-alpha:641-665` |
+| 10 | Contract ABI | `submitRange` takes the 256-byte stream; the contract builds the 512-byte form itself. `ZiskVerifier` imposes no length check, so the length is enforced by the circuit and by our contract | `zisk-contracts/blake3/ZiskVerifier.sol@v1.4.0-alpha:46-61` |
 | 11 | Mock proof (tests only) | See "Mock proof format" below | none (project-defined) |
 
 Key pairs passed to `verifySnarkProof`:
@@ -73,11 +73,11 @@ Key pairs passed to `verifySnarkProof`:
 | Leaf | Leaf guest ROM root (contract constant) | `getRootCVadcopFinal()` |
 | Aggregate | Recurser VK (contract constant) | Recurser VK (same constant) |
 
-Both keys are always contract constants, never read from the proof (`zisk-contracts/IZiskVerifier.sol@v1.3.2-alpha:13-18`).
+Both keys are always contract constants, never read from the proof (`zisk-contracts/blake3/IZiskVerifier.sol@v1.4.0-alpha:14-18`).
 
 ## Mock proof format
 
-The mock backend and the mock verifier used in tests share one proof encoding: a `uint256[24]` (768 bytes, the same ABI shape as a real PLONK proof).
+The mock backend and the mock verifier used in tests share one proof encoding: a `uint256[24]` (768 bytes). The real proof is `abi.encode(bytes32[211])` (6,752 bytes, blake3); `submitRange` takes `proof` as `bytes`, so the two shapes do not need to match. `MockZiskVerifier` accepts exactly 768 bytes.
 
 | Word | Content |
 |---|---|
@@ -92,7 +92,7 @@ The vector file lists `mock_proof_words` (24 `0x` words) for every leaf (both ke
 | Item | Detail |
 |---|---|
 | Value | `0x474E5631` ("GNV1" read big-endian); stream bytes 0..3 are `31 56 4E 47` |
-| Why non-zero | On ZisK 1.3.x a failed guest run still produces a proof, and that proof has all-zero slots. Two all-zero leaves satisfy every equality link of the fold, so without a pinned constant they would stitch into a valid-looking aggregate |
+| Why non-zero | A guest run that rejects its input and still halts with exit code 0 (our rollup guest does this) produces a provable proof with all-zero slots. ZisK 1.4 refuses only runs that trap or exit non-zero (ziskemu exits 1 and writes no output). Two all-zero leaves satisfy every equality link of the fold, so without a pinned constant they would stitch into a valid-looking aggregate |
 | Enforcement | The guest commits publics only on the success path. The fold circuit pins `schema` and `chainId` as constants on both inputs. `submitRange` checks both on the final blob. All-zero inputs fail the schema, chain and order rules (vector `a_schema_zero_all_zero_inputs`) |
 | Source | Plan section "Soundness rules for the rollup guest build" |
 
@@ -123,10 +123,10 @@ Chiado vector set (chain 10200; the Gnosis set has chain 100 and the same number
 | Stream `anchorHash` (20..51) | `a96aabf340e28535fea60eb32d4da89da734dcb95db656cd1bc9c6377910afe5` |
 | Verifier form (first 16 bytes) | `31564e4700000000 d827000000000000` (slot 0, slot 1, each followed by 4 zero bytes) |
 | Verifier form (slot 5 and 6) | `a96aabf300000000 40e2853500000000` (slots 5 and 6 of `anchorHash`, each with 4 zero bytes) |
-| Keys (leaf pair) | programVK `0xe750ad0a...73dfe4` (fake, `sha256("gnosis-l3-test-leaf-vk")`), rootC `0x6b2490fb...09b265` (real) |
-| Digest (leaf pair) | `0x116051523fc182a06a430fd410f744d191118669b63c4fd5012bbef24fc7284c` |
+| Keys (leaf pair) | programVK `0xe750ad0a...73dfe4` (fake, `sha256("gnosis-l3-test-leaf-vk")`), rootC `0xedf3a1f8...63cb2d` (real, blake3 at 1.4.0-alpha) |
+| Digest (leaf pair) | `0x1805a6fd977553be14283bce96b9f5f83a0a41f1e1e60b64a23eadb931ff22d6` |
 
-Full bytes are in `rollup/vectors/public_values_v1.json`, leaf `L1`. The digest was reproduced with `xxd -r -p | sha256sum` plus a big-integer reduction. The 512-byte u64-LE layout is confirmed on-chain: `contracts/test/UpstreamPlonkProof.t.sol` verifies the upstream `plonk_proof.bin` through the pinned `ZiskVerifier` with that `publicValues` (`forge test` in `contracts/` passes).
+Full bytes are in `rollup/vectors/public_values_v1.json`, leaf `L1`. The digest was reproduced with Python `hashlib.sha256` plus a big-integer reduction. The 512-byte u64-LE layout is confirmed on-chain: `contracts/test/UpstreamPilfflonkProof.t.sol` verifies the upstream `blake3_pilfflonk.bin` through the pinned `ZiskVerifier` with that `publicValues` (`forge test` in `contracts/` passes).
 
 ## Vector file
 

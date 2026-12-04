@@ -68,7 +68,7 @@ A run of the guest built with a trap on any hash call while the key is zero comp
 
 ## The option costs about 1.5% steps
 
-ziskemu 1.3.2, option ON against OFF, public values equal on every block.
+ziskemu 1.3.2, option ON against OFF, public values equal on every block. Not re-measured on 1.4.0-alpha (its step cap is still 2^36, `book/developer/limits.md@v1.4.0-alpha:19`).
 
 | Corpus | Blocks | Steps OFF | Steps ON | Delta | Worst block |
 |---|---|---|---|---|---|

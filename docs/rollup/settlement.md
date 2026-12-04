@@ -42,17 +42,18 @@ State this limit in every public description.
 | Wrong anchor (gap, other fork) | Same check on number, hash and state root | `test_wrongAnchorReverts`, `test_onlyAnchorNumberDiffers`, `test_onlyAnchorHashDiffers`, `test_onlyAnchorStateRootDiffers` (each with a valid mock proof for the modified publics) |
 | Wrong chain | `chainId` in the publics must equal the immutable: `ChainIdMismatch` (the circuit also pins it) | `test_onlyChainIdDiffers` (valid mock proof for the modified publics); vectors `chain_wrong` via `test_decodeRejectVectors`; circuit vectors `a_chain_wrong`, `b_chain_wrong` |
 | Tampered publics | The digest changes, so the verifier rejects | `test_tamperedPublicsReverts` |
-| Foreign VK (proof for another program) | The pinned `programVK` and `rootC` enter the digest | `test_wrongVkPairReverts`; `UpstreamPlonkProof.t.sol:test_wrongProgramVKReverts` against the real verifier |
+| Foreign VK (proof for another program) | The pinned `programVK` and `rootC` enter the digest | `test_wrongVkPairReverts`; `UpstreamPilfflonkProof.t.sol:test_wrongProgramVKReverts` against the real verifier |
 | Leaf submitted as aggregate, or the reverse | `isAggregate` selects the pair, a proof under the other pair fails the digest | `test_wrongVkPairReverts` |
 | Bad length, schema or padding | `PublicValuesV1.decode`: `BadLength`, `BadSchema`, `NonZeroPadding` | `test_decodeRejectVectors`, `test_onlySchemaDiffers`, `test_everyPaddingByteRejected` |
 | Empty or reversed range | `terminalNumber > anchorNumber`: `NotAscending` | `test_decodeRejectVectors`, `test_onlyOrderViolated` |
-| Non-zero words 2..23 in a mock proof | `BadMockProof` (mock only; the real PLONK verifier has no such rule) | `test_proofWithExtraWordReverts` |
-| Mock proof on a real deployment | The real verifier rejects it | `test_mockProofRejectedByRealVerifier` |
+| Non-zero words 2..23 in a mock proof, or a mock proof that is not 768 bytes | `BadMockProof` (mock only) | `test_proofWithExtraWordReverts`, `test_proofLengthNot768Reverts` |
+| Real proof of the wrong length | Adapter: `BadProofLength` unless `32 * proofWords()` bytes (211 words for blake3) | `test_wrongLengthRejectedByAdapter`, `test_mockProofRejectedByRealVerifier` |
+| Mock proof on a real deployment | The adapter rejects its length; padded to 211 words the real verifier rejects it (`InvalidProof`) | `test_mockProofRejectedByRealVerifier` |
 | Non-poster | `msg.sender == poster`: `NotPoster` | `test_nonPosterReverts` |
 | Zero verifier, poster, chain id or key, or equal keys | Constructor: `ZeroVerifier`, `ZeroPoster`, `DuplicateKeys`, `ZeroChainId`, `ZeroKey`, `LeafKeysEqual` | `test_constructorRejectsZero` |
 | Verifier address without code | Adapter: `NoVerifierCode` | `test_adapterRejectsCodelessVerifier` |
 
-All tests are in `contracts/test/GnosisRangeVerifier.t.sol` and `contracts/test/UpstreamPlonkProof.t.sol`. Run `forge test -vv --gas-report` in `contracts/` (38 tests passed in the last run).
+All tests are in `contracts/test/GnosisRangeVerifier.t.sol` and `contracts/test/UpstreamPilfflonkProof.t.sol`. Run `forge test -vv --gas-report` in `contracts/` (75 tests passed in the last run, ZisK 1.4.0-alpha blake3).
 
 ## Deployment-time choices are trust assumptions
 
@@ -68,7 +69,7 @@ All tests are in `contracts/test/GnosisRangeVerifier.t.sol` and `contracts/test/
 |---|---|
 | Constructor | `MockZiskVerifier` reverts with `NotLocalChain` unless `block.chainid == 31337` (`test_mockConstructorOffAnvilReverts`) |
 | Deploy script | `contracts/script/DeployAndSubmit.s.sol` requires chain 31337 before it deploys a mock |
-| Event | `RangeVerified` carries `proofSystem` (`mock` or `zisk-plonk-v1.3.2-alpha`), so a mock acceptance is visible on chain |
+| Event | `RangeVerified` carries `proofSystem` (`mock` or `zisk-pilfflonk-blake3-v1.4.0`), so a mock acceptance is visible on chain |
 | Proof format | Word 0 is `bytes32("GNL3-MOCK-PROOF-V1")`, word 1 the digest, words 2..23 zero |
 
 The script check is skipped when a verifier address is passed in. The constructor guard is the one that cannot be bypassed.
@@ -84,14 +85,14 @@ The script check is skipped when a verifier address is passed in. The constructo
 | For the real verifier, `getRootCVadcopFinal() == leafRootC` | A different root means leaf proofs verify under another VadcopFinal setup |
 | `recurserVK` equals the VK printed by `cargo-zisk setup --aggregation` | The aggregate path pins this value for both program VK and rootC |
 | The TOML passes `rollup/circuits/aggregations/check_config.sh` | Catches placeholder, empty and multi-entry allow-lists, and a name that is not a bin target of `rollup/circuits/Cargo.toml`, before setup. It checks the name only, not the VK |
-| After `cargo-zisk setup --aggregation`, the `programVK` constants baked into the generated `recurser_aggregator.circom` (under the recurser directory for the `recurser_id`, or in the manifest), packed as bytes32 (4 u64 big-endian limbs, limb 0 first), equal the contract's `leafProgramVK` | The CLI maps the bin target name to an ELF, release profile, with a debug map only if `cargo metadata` fails (`cli/src/commands/user/recurser_common.rs@v1.3.2-alpha:29-46`), so a stale release ELF or a same-named package bakes a different VK. Mechanizing this check is an M6 task on the GPU box |
+| After `cargo-zisk setup --aggregation`, the `programVK` constants baked into the generated `recurser_aggregator.circom` (under the recurser directory for the `recurser_id`, or in the manifest), packed as bytes32 (4 u64 big-endian limbs, limb 0 first), equal the contract's `leafProgramVK` | The CLI maps the bin target name to an ELF, release profile, with a debug map only if `cargo metadata` fails (`cli/src/commands/user/recurser_common.rs@v1.4.0-alpha:24-30`), so a stale release ELF or a same-named package bakes a different VK. Mechanizing this check is an M6 task on the GPU box |
 | The recurser setup uses the same VadcopFinal proving key as the leaf path, so the baked `rootCVadcopFinalZisk` equals `leafRootC` | Otherwise leaves inside folds verify under a different VadcopFinal setup than leaves on the leaf path |
 
 ## An accepted proof proves a bounded statement
 
 | Item | Detail |
 |---|---|
-| Assumptions | A sound ZisK stack (VadcopFinal, Recurser scaffold, PLONK wrap and its setup). Honest deployment constants: verifier address, `leafProgramVK`, `leafRootC`, `recurserVK`, allow-list equal to `{leafProgramVK}`, initial anchor, poster |
+| Assumptions | A sound ZisK stack (VadcopFinal, Recurser scaffold, pilfflonk wrap and its setup). Honest deployment constants: verifier address, `leafProgramVK`, `leafRootC`, `recurserVK`, allow-list equal to `{leafProgramVK}`, initial anchor, poster |
 | Leaf path | Program `leafProgramVK` under `leafRootC` output exactly the 64 slots of the public values |
 | Aggregate path | There exist k >= 2 runs of the allow-listed program, each with the schema, chain 10200, zero padding, u32 slots and `anchorNumber < terminalNumber`. For consecutive runs, `Li.terminal == Li+1.anchor` on number, hash and state root. The public values are the anchor of `L1` joined with the terminal of `Lk` |
 | Both paths | The anchor equals the stored terminal, the chain matches, and the terminal is above the anchor |
@@ -101,7 +102,7 @@ The script check is skipped when a verifier address is passed in. The constructo
 
 | Id | Requirement |
 |---|---|
-| a | Write the GNV1 slots once, as the last action of a fully successful run. Nothing may fail after the write, and no partial write is allowed (ZisK 1.3.x proves failed runs) |
+| a | Write the GNV1 slots once, as the last action of a fully successful run. Nothing may fail after the write, and no partial write is allowed (ZisK proves a run that halts with exit code 0, whatever it committed; 1.4 refuses only traps and non-zero exits) |
 | b | Anchor is `(parent.number, keccak(parent header), parent.stateRoot)`, with the pre-state verified against that root |
 | c | Terminal is `(header.number, keccak(header), computed post-state root)`, and the computed root must equal `header.stateRoot` |
 | d | Check `header.parentHash == anchorHash` and `header.number == parent.number + 1`. The circuit enforces only strictly increasing numbers, so contiguity comes from hash links plus this rule |
@@ -112,7 +113,7 @@ The script check is skipped when a verifier address is passed in. The constructo
 ## The ABI is one function, one event and thirteen errors
 
 ```
-submitRange(bytes publicValues, uint256[24] proof, bool isAggregate)
+submitRange(bytes publicValues, bytes proof, bool isAggregate)
 event RangeVerified(uint64 indexed anchorNumber, uint64 indexed terminalNumber,
   bytes32 anchorHash, bytes32 terminalHash, bytes32 terminalStateRoot,
   bool isAggregate, bytes32 proofSystem)
@@ -121,6 +122,7 @@ event RangeVerified(uint64 indexed anchorNumber, uint64 indexed terminalNumber,
 | Item | Detail |
 |---|---|
 | `publicValues` | 256-byte v1 stream; the contract builds the 512-byte verifier form |
+| `proof` | Opaque bytes forwarded to the verifier: `abi.encode(bytes32[211])` for the blake3 pilfflonk adapter, 24 words for the mock |
 | Errors | `ZeroVerifier`, `ZeroPoster`, `DuplicateKeys`, `ZeroChainId`, `ZeroKey`, `LeafKeysEqual`, `NotPoster`, `ChainIdMismatch`, `AnchorMismatch`, `NotAscending`, plus `BadLength`, `BadSchema`, `NonZeroPadding` from `PublicValuesV1` |
 | Views | `chainId`, `leafProgramVK`, `leafRootC`, `recurserVK`, `verifier`, `poster`, `proofSystem`, `terminalNumber`, `terminalHash`, `terminalStateRoot` |
 | State written | Terminal number, hash and state root, after the verify call |

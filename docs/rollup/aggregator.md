@@ -1,6 +1,6 @@
 # The aggregator folds n leaves into one range proof
 
-How single-block proofs become one range proof. Public values layout: `docs/rollup/public_inputs.md`. Circuit and commands: `rollup/circuits/README.md`. Upstream citations use `path@v1.3.2-alpha:lines`.
+How single-block proofs become one range proof. Public values layout: `docs/rollup/public_inputs.md`. Circuit and commands: `rollup/circuits/README.md`. Pinned ZisK version: `v1.4.0-alpha` (`docs/rollup/wrapper.md`). Citations written `path@v1.4.0-alpha:lines` were re-read at that tag; those written `path@v1.3.2-alpha:lines` were not re-checked at 1.4.
 
 ## Each submission is n leaves, n-1 folds and one wrap
 
@@ -8,7 +8,7 @@ How single-block proofs become one range proof. Public values layout: `docs/roll
 |---|---|---|
 | Leaf | n | One VadcopFinal proof per block, `terminalNumber = anchorNumber + 1` |
 | Fold | n-1 | One Recurser proof per binary fold (any tree over n leaves has n-1 folds) |
-| Wrap | 1 (the "+1") | One PLONK proof over BN254, see `docs/rollup/wrapper.md` |
+| Wrap | 1 (the "+1") | One pilfflonk proof over BN254, see `docs/rollup/wrapper.md` |
 | Settlement | 1 | One `submitRange` call, see `docs/rollup/settlement.md` |
 
 Folding runs inside the ZisK Recurser, outside the zkVM. The circuit is `AggregatePublics` in `rollup/circuits/aggregate_publics.circom`. For n = 1 the leaf is wrapped directly and `isAggregate` is false.
@@ -51,12 +51,12 @@ After the last leaf is proven, a left-deep tree has one fold left. A balanced tr
 
 | Rule | Source |
 |---|---|
-| Two fold inputs must share one recurser VK; the circuit rejects a mismatch | `recurser/templates/aggregator.circom.tera@v1.3.2-alpha:214-217` |
-| Fold output carries the VK of a fold input; two leaf inputs use the free `rootCRecurserAgg` input | `recurser/templates/aggregator.circom.tera@v1.3.2-alpha:219-235` |
+| Two fold inputs must share one recurser VK; the circuit rejects a mismatch | `recurser/templates/aggregator.circom.tera@v1.4.0-alpha:241-245` |
+| Fold output carries the VK of a fold input; two leaf inputs use the free `rootCRecurserAgg` input | `recurser/templates/aggregator.circom.tera@v1.4.0-alpha:247-262` |
 | Catch-up after downtime folds existing aggregates | Same `aggregate` command with fold proofs as `--proof-a` and `--proof-b` |
 | The allow-list covers leaves only | Folds are exempt, so an aggregate is accepted as an input without being listed |
 
-A fold produced by a different recurser would bypass the leaf allow-list. Only the final-verifier pin stops it (`examples/recurser/l2/README.md@v1.3.2-alpha:147-158`). The contract pins `programVK = rootC = recurserVK` for every aggregate (`contracts/src/GnosisRangeVerifier.sol`, `submitRange`).
+A fold produced by a different recurser would bypass the leaf allow-list. Only the final-verifier pin stops it (`examples/recurser/l2/README.md@v1.3.2-alpha:147-158`; the file changed at 1.4, lines unchecked). The contract pins `programVK = rootC = recurserVK` for every aggregate (`contracts/src/GnosisRangeVerifier.sol`, `submitRange`).
 
 ## Scheduler parameters are fixed later
 
@@ -87,7 +87,7 @@ The EIP-2935 history contract keeps the last 8191 block hashes in a ring buffer.
 | Allow-list | `programs` in `rollup/circuits/aggregations/gnosis.toml` |
 | Commitment | The leaf VKs are circuit constants, part of `recurser_id`, hence of the recurser VK |
 | New leaf build | New leaf VK, new recurser VK, new `GnosisRangeVerifier` deployment |
-| Empty list | An empty or absent `programs` makes the recurser accept leaves from any program (`ziskbuild/src/aggregation.rs@v1.3.2-alpha:11-15`; scaffold gate `{% if n_programs > 0 %}` in `recurser/templates/aggregator.circom.tera@v1.3.2-alpha:8,21,85`) |
+| Empty list | 1.4 refuses an empty or absent `programs` unless `any-program = true` is set; both together are an error too (`ziskbuild/src/aggregation.rs@v1.4.0-alpha:10-18,197-207`). Scaffold gate `{% if n_programs > 0 %}` in `recurser/templates/aggregator.circom.tera@v1.4.0-alpha:8,24,88`. Never set `any-program` |
 | Required list | Exactly one entry, the leaf program whose VK is the contract's `leafProgramVK` |
 | Current state | The entry is `z6m_gnosis_leaf`, the bin target of `rollup/circuits/Cargo.toml`; `check_config.sh` passes. The VK behind it is not derived yet, see the next section |
 
@@ -95,26 +95,26 @@ The EIP-2935 history contract keeps the last 8191 block hashes in a ring buffer.
 
 | Fact | Detail |
 |---|---|
-| Entry meaning | A bin target name in the guest workspace, not a package name and not a VK (`ziskbuild/src/aggregation.rs@v1.3.2-alpha:177-230`, `build.rs` `generate_elf_paths`) |
-| Workspace | The directory two levels above the TOML (`cli/src/commands/user/recurser_common.rs@v1.3.2-alpha:29-46`). Here that is `rollup/circuits/`, which holds `Cargo.toml` (one stub bin, `leaf_stub/main.rs`), `aggregations/gnosis.toml` and `aggregate_publics.circom`, so no copy step is needed |
+| Entry meaning | A bin target name in the guest workspace, not a package name and not a VK (`ziskbuild/src/aggregation.rs@v1.3.2-alpha:177-230`, unchecked at 1.4; `build.rs` `generate_elf_paths`) |
+| Workspace | The directory two levels above the TOML (`cli/src/commands/user/recurser_common.rs@v1.4.0-alpha:17-33`). Here that is `rollup/circuits/`, which holds `Cargo.toml` (one stub bin, `leaf_stub/main.rs`), `aggregations/gnosis.toml` and `aggregate_publics.circom`, so no copy step is needed |
 | ELF path | `<cargo target dir>/elf/riscv64ima-zisk-zkvm-elf/<release or debug>/z6m_gnosis_leaf`; release is tried first. The target dir comes from `cargo metadata` (honours `CARGO_TARGET_DIR`) |
 | Our ELF | The C++ rollup ELF is not built by cargo. `rollup/circuits/stage_leaf_elf.sh <rollup ELF>` copies it to that path (release) and runs `check_config.sh`. The stub binary is not used |
 | Failure modes | Unknown name: `references unknown guest program`; ELF absent: `Failed to read ELF` |
-| Profile | The CLI builds the name map for release and falls back to debug only when `cargo metadata` fails; it never checks that the release file exists, so a missing release ELF is an error, not a debug pick (`recurser_common.rs@v1.3.2-alpha:29-46`). Per-entry release-then-debug fallback exists only in the `build.rs` path |
+| Profile | The CLI builds the name map for release and falls back to debug only when that `cargo metadata` call fails; it never checks that the release file exists, so a missing release ELF is an error, not a debug pick (`recurser_common.rs@v1.4.0-alpha:24-30`). Per-entry release-then-debug fallback exists only in the `build.rs` path |
 | Rust stub | Unavoidable: the resolver needs a cargo package with a bin target. Stage the ELF after any cargo build in `rollup/circuits/`, which would write the stub to the same path |
-| Not checked here | The resolver itself needs `cargo-zisk` (not installable here); the layout is read from the 1.3.2 source and `cargo metadata` on the stub manifest lists exactly one bin, `z6m_gnosis_leaf` |
+| Not checked here | The resolver itself needs `cargo-zisk` (not installable here); the layout is read from the 1.3.2 source (the resolver function is re-read at 1.4) and `cargo metadata` on the stub manifest lists exactly one bin, `z6m_gnosis_leaf` |
 
 ## The leaf program VK is derived on the GPU box
 
-The leaf program is the rollup ELF built by `make z6m_guest_zisk_rollup` (`Z6M_ROLLUP=ON`, no `Z6M_CHAIN`): one ELF for Chiado and Gnosis, the chain comes from its input. Its sha256 is `2f20d4a807a0a99ff203d61f05cd283e84a1dd82a9221377ddc7f82f155a0a5b` with evmone `80f227e02`. Any other ELF is another program with another VK.
+The leaf program is the rollup ELF built by `make z6m_guest_zisk_rollup` (`Z6M_ROLLUP=ON`, no `Z6M_CHAIN`): one ELF for Chiado and Gnosis, the chain comes from its input. Its sha256 was `2f20d4a807a0a99ff203d61f05cd283e84a1dd82a9221377ddc7f82f155a0a5b` with evmone `80f227e02` on the 1.3.2 memory map; the 1.4 ELF (ROM at `0x9000_0000`, input at `0x1000_0000`) is a new file with a new VK. Any other ELF is another program with another VK.
 
 | Item | Detail |
 |---|---|
-| Definition | The Merkle root of the ROM trace of the ELF (4 Goldilocks limbs); the hash family and blowup come from the proving key (`rom-setup/src/rom_merkle.rs@v1.3.2-alpha`) |
+| Definition | The Merkle root of the ROM trace of the ELF (4 Goldilocks limbs); the hash family and blowup come from the proving key (`rom-setup/src/rom_merkle.rs@v1.4.0-alpha:65-110`, unchanged from 1.3.2). The VK differs per hash family (blake3 or poseidon1) |
 | Command | `cargo-zisk setup -e <rollup ELF> [-k <proving key dir>]`; it caches ROM and verkey and prints the program name and the ELF blake3, not the VK. `z6m_prover_zisk --elf <rollup ELF> setup` (`--elf` is a top-level flag, `setup --elf` is rejected) prints `program VK` (4 decimal u64 limbs) and works without a rebuild |
-| Inputs | A ZisK 1.3.2-alpha proving key directory (default `~/.zisk/provingKey`, from `ziskup --provingkey`), metadata files at least; no GPU needed for this step |
-| Cache | `$ZISK_CACHE_DIR`, else `$ZISK_HOME/cache`, else `~/.zisk/cache`, file `<blake3(elf)>_..._.verkey.bin`; the recurser setup reads it |
-| Cross-check | `cargo-zisk-dev export-solidity-calldata -p <plonk.proof>` prints `programVK` from any PLONK proof of the leaf |
+| Inputs | A ZisK 1.4.0-alpha proving key directory of the chosen family (default `~/.zisk/provingKey`, from `ziskup --provingkey`), metadata files at least; no GPU needed for this step |
+| Cache | `$ZISK_CACHE_DIR`, else `$ZISK_HOME/cache`, else `~/.zisk/cache`, file `<blake3(elf)>_..._.verkey.bin`; the recurser setup reads it. Clear it after upgrading ZisK (`cargo-zisk utils clean-cache -a`) |
+| Cross-check | `cargo-zisk-dev export-solidity-calldata -p <snark.proof>` prints `programVK` from any pilfflonk proof of the leaf |
 | Encoding | `bytes32`: 4 u64 big-endian, limb 0 first |
 | Cannot run here | No `cargo-zisk`, `cargo-zisk-dev` or `ziskup` on `PATH`, no `~/.zisk`, no proving key. `z6m_prover_zisk setup` with `ZISK_HOME` pointing at an empty directory fails with `Error: ZisK proving key not found at <ZISK_HOME>/provingKey` (`src/service.rs:244`). Log: `temp/runtime/gnosis/M3/logs/B/20_vk_evidence.log` and `21_vk_setup_attempt.log` |
 

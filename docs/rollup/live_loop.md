@@ -17,7 +17,7 @@ Both chains run on the one rollup leaf ELF; the guest takes the chain from its i
 | Proven | `facts.json` of the block gives hash, parentHash, timestamp, gas and txs; a `block proven` event is written | Supervisor |
 | Settlement range | Range `[f, t]` with `f = terminalNumber() + 1`, every block proven, `t <= tip - settle-depth`, `t - f + 1 <= range-size` | Supervisor |
 | Range job | `z6m_rollup --from f --to t` on the same store: leaves come back `skipped`, then fold, wrap, calldata | `z6m_rollup` |
-| Settle | `cast send ... submitRange(bytes,uint256[24],bool)` | Supervisor |
+| Settle | `cast send ... submitRange(bytes,bytes,bool)`, the proof as one `0x` hex string | Supervisor |
 | Resume | `nextFrom = terminalNumber() + 1`, read from the contract at start, after each settle and every 15 s | Supervisor |
 
 One driver runs at a time because the store has one lock; a block proves in about 1.2 s against 5 s blocks. Block jobs have priority over range jobs. A partial range (fewer than `range-size` blocks, all deep enough) settles once its oldest block has waited `settle-max-wait-s`; a full range settles at once. The range stage durations `witness` and `leaf` are the sums of the block jobs' own times, since the range job skips them.

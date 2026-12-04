@@ -7,7 +7,7 @@ allowed-tools: Bash, Read, Glob
 # Execute Blocks and EEST Fixtures on the ZisK Guest
 
 ## Overview
-The ZisK guest (`prover/guest_zisk`, ZisK v1.3.2-alpha) is built with `make z6m_guest_zisk` and runs under `ziskemu`, the ZisK emulator, or under the host prover `z6m_prover_zisk` (`prover/prover_zisk`, zisk-sdk 1.3.2-alpha). The guest commits the same 112-byte public values as the SP1 guest to the ZisK output slots, so `ziskemu -o out.bin` writes them to `out.bin[0:112]` (`out.bin[112:256]` stays zero). `tools/scripts/zisk_execute.py` runs a whole corpus or EEST tree through either one and compares each result byte-for-byte with the native `state_transition` runner's `Public Values: 0x…` line.
+The ZisK guest (`prover/guest_zisk`, ZisK v1.4.0-alpha, the pinned version in `docs/rollup/wrapper.md`) is built with `make z6m_guest_zisk` and runs under `ziskemu`, the ZisK emulator, or under the host prover `z6m_prover_zisk` (`prover/prover_zisk`, zisk-sdk 1.4.0-alpha). The guest commits the same 112-byte public values as the SP1 guest to the ZisK output slots, so `ziskemu -o out.bin` writes them to `out.bin[0:112]` (`out.bin[112:256]` stays zero). `tools/scripts/zisk_execute.py` runs a whole corpus or EEST tree through either one and compares each result byte-for-byte with the native `state_transition` runner's `Public Values: 0x…` line.
 
 ## Command Syntax
 
@@ -65,12 +65,12 @@ ZisK-only flags (before the subcommand):
 
 ### Proving (needs the proving key)
 ```bash
-ziskup --version 1.3.2-alpha --provingkey      # ~5 GB download into ~/.zisk/provingKey; 25-64 GB RAM
+ziskup --version 1.4.0-alpha --provingkey      # blake3 key, 6.5 GB download into ~/.zisk/provingKey; ~32 GB free RAM per worker
 $Z setup                                       # ROM setup + program VK (cached in ~/.zisk/cache)
-$Z prove --file-name <file.mfbd> [--proof-type compressed|minimal|plonk] [--proof-path P]
+$Z prove --file-name <file.mfbd> [--proof-type compressed|minimal|<final SNARK>] [--proof-path P]
 $Z verify --proof-path P
 ```
-Without a key, `setup`/`prove` stop with `ZisK proving key not found at …` before loading anything. `--remote URL` sends setup and prove to a ZisK coordinator instead. `prove` verifies the new proof before saving it (default `<data-dir>/<N>/proof<N>.bin`) and appends to `provingLogs.log`. `verify` binds the proof to this ELF's program VK, so run `setup` once first. For a corpus use `--test-service … --prove-every 1`: one process, one key load, every `<data-dir>/blocks/<N>/flatWitnessBundle<N>.mfbd` in the range is proven, verified and saved; missing blocks are skipped and a failed proof is logged as `FAILED to prove block N` without stopping the loop. GPU host build and the first 200-block result are in `docs/zisk-docs.md` §3.7 and §5.1.
+The final SNARK of 1.4 is pilfflonk (`ziskup setup_snark`, 4.7 GB); the `--proof-type` name for it follows `prover/prover_zisk` (it was `plonk` on 1.3.2). Clear `~/.zisk/cache` after upgrading ZisK. Without a key, `setup`/`prove` stop with `ZisK proving key not found at …` before loading anything. `--remote URL` sends setup and prove to a ZisK coordinator instead. `prove` verifies the new proof before saving it (default `<data-dir>/<N>/proof<N>.bin`) and appends to `provingLogs.log`. `verify` binds the proof to this ELF's program VK, so run `setup` once first. For a corpus use `--test-service … --prove-every 1`: one process, one key load, every `<data-dir>/blocks/<N>/flatWitnessBundle<N>.mfbd` in the range is proven, verified and saved; missing blocks are skipped and a failed proof is logged as `FAILED to prove block N` without stopping the loop. GPU host build and the first 200-block result are in `docs/zisk-docs.md` §3.7 and §5.1.
 
 ### Profile one block
 ```bash
@@ -109,7 +109,7 @@ The last stdout line is `Total: X, Passed: Y, Failed: Z, Skipped: W, Mismatch: M
 ## Important Considerations
 
 ### Before Running
-1. **ziskemu v1.3.2-alpha**: set `ZISKEMU` to a local build (`cargo build --release -p ziskemu` in a v1.3.2-alpha checkout), or install it with `cargo install --locked --git https://github.com/0xPolygonHermez/zisk --tag v1.3.2-alpha ziskemu`. Either way it needs `libgmp-dev nlohmann-json3-dev nasm libsodium-dev libomp-dev libopenmpi-dev`.
+1. **ziskemu v1.4.0-alpha**: set `ZISKEMU` to a local build (`cargo build --release -p ziskemu` in a v1.4.0-alpha checkout), or install it with `cargo install --locked --git https://github.com/0xPolygonHermez/zisk --tag v1.4.0-alpha ziskemu`. A 1.4 ELF does not run on ziskemu 1.3.2 (new memory map and precompile ABI). Either way it needs `libgmp-dev nlohmann-json3-dev nasm libsodium-dev libomp-dev libopenmpi-dev`.
 2. **Guest ELF**: `make z6m_guest_zisk`.
 3. **Native runner**: `cmake -DCMAKE_BUILD_TYPE=Release -B build -G Ninja -S . && cmake --build build --target state_transition`.
 4. **Fresh MFBD inputs**: `load_flat_bundle: bad version` means the corpus is stale. Regenerate it with `make sp1-benchmark-corpus BENCH_SRC_DIR=<raw blocks dir> BENCH_CORPUS_DIR=temp/runtime/zisk_corpus`.
@@ -117,13 +117,13 @@ The last stdout line is `Total: X, Passed: Y, Failed: Z, Skipped: W, Mismatch: M
 ### Notes
 - Never use `/tmp`. Run `export TMPDIR=$PWD/temp/runtime/tmp` first. `zisk_execute.py` sets `TMPDIR=<log-dir>/tmp` for its child processes.
 - **memlock.** `ziskemu` is the Rust emulator. It does not lock memory and has **no `-u` flag** (it rejects `-u`). Only the ASM emulator needs `-u/--unlock-mapped-memory` or `ulimit -l unlimited`; that means `cargo-zisk execute -a`, or the SDK's `.assembly()` in `z6m_prover_zisk`.
-- **Docker fallback:** `--ziskemu "docker run --rm -v $PWD:$PWD -w $PWD z6m-ziskemu:v1.3.2 ziskemu"`. Inputs are framed into `--log-dir`, so only the ELF and the log dir have to be under `$PWD`. A timeout kills the docker client but not the container.
+- **Docker fallback:** `--ziskemu "docker run --rm -v $PWD:$PWD -w $PWD z6m-ziskemu:v1.4.0 ziskemu"` (an image built from the pinned tag). Inputs are framed into `--log-dir`, so only the ELF and the log dir have to be under `$PWD`. A timeout kills the docker client but not the container.
 - **Failure semantics:**
   - A failed block is still a provable run with `gas_used = 0xFFFF_FFFF_FFFF_FFFF`. Classify it by the sentinel, never by `gas == 0`.
-  - Unrecoverable states (OOM, `fatal()`, traps) end in the ZisK halt-with-error word. ziskemu still exits 0, but prints `Emu::run_fast() finished with error at step=N pc=0x…` on stderr, and the run cannot be proven. `zisk_execute.py` reports this as ERROR.
+  - Unrecoverable states (OOM, `fatal()`, traps) end in the ZisK halt-with-error word. On 1.4 ziskemu exits non-zero (1 for a trap) and writes no `-o` output file (`emulator/src/bin/ziskemu.rs@v1.4.0-alpha:101-113`, `emulator/src/emulator.rs@v1.4.0-alpha:135-138,164-165`); on 1.3.2 it exited 0 and only printed `finished with error`. The run cannot be proven. `zisk_execute.py` reports this as ERROR.
   - SP1 handles this differently: it commits partial public values with exit code 1.
 - **Run time:** a 200-block corpus or the 8615-file EEST tree takes a long time, so run it in the background (`run_in_background: true`).
-- **Host prover quirks** (zisk-sdk 1.3.2-alpha):
+- **Host prover quirks** (seen on zisk-sdk 1.3.2-alpha, not re-checked on 1.4.0-alpha):
   - The SDK emulator runs the guest on 16 threads, so guest UART lines appear up to 16 times on stdout.
   - On a halted-with-error run (OOM, `fatal()`) the SDK's count phase panics. The host catches the panic, reports the run as FAILED / `execution failed`, rebuilds its executor and continues. `--executor ziskemu` reports the same run as `FAILED … (guest aborted …)` instead.
   - `TMPDIR` matters for the SDK as well: keep it on disk.

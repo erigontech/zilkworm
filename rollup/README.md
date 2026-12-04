@@ -44,6 +44,7 @@ Commands run from the repository root. `<samples-dir>` is a directory of `<n>/{b
 |---|---|---|
 | forge, cast, anvil | 1.10.1 | `e2e_anvil.sh`, `contracts/` (install steps in `contracts/README.md`) |
 | circom | 2.2.3 | Fold witness generator (`rollup/circuits/README.md`) |
+| ziskemu, cargo-zisk | ZisK `v1.4.0-alpha`, the pinned version in `docs/rollup/wrapper.md` | Real leaf (`rollup/leaf/z6m_zisk_leaf.sh`), proving. A failed run (trap or non-zero exit) makes ziskemu exit 1 and write no output |
 | snarkjs | 0.7.6 | Circuit tests |
 | jq, curl, sha256sum, python3 | any recent | `e2e_anvil.sh`, `run_vectors.sh` |
 | CMake, Ninja, a C++23 compiler | as the main build | Driver and backend |
@@ -124,7 +125,7 @@ BUILD=build_rollup WITNESS_DIR=<samples-dir> rollup/scripts/e2e_anvil.sh   # off
 
 | Item | Detail |
 |---|---|
-| Inputs | `ROLLUP_ELF` (default `prover/guest_zisk/build-rollup/z6m_guest.elf`, from `make z6m_guest_zisk_rollup`), `ZISKEMU` (default `ziskemu` on `PATH`), optional `ROLLUP_ELF_SHA256` pin |
+| Inputs | `ROLLUP_ELF` (default `prover/guest_zisk/build-rollup/z6m_guest.elf`, from `make z6m_guest_zisk_rollup`), `ZISKEMU` (default `ziskemu` on `PATH`, must be the pinned ZisK version: a 1.4 ELF does not run on 1.3.2), optional `ROLLUP_ELF_SHA256` pin |
 | Missing input | Exit 2 with a message; there is no fallback to the fake leaf |
 | Record | The ELF sha256 is printed, written to `$LOGS/leaf.txt` and shown in the `leaf` row of the table |
 | Fake leaf | `LEAF=fake` or `--allow-fake-leaf` (with `LEAF_FLAGS` defaulting to `--allow-fake-leaf`) |
