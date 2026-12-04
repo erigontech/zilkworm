@@ -7,6 +7,7 @@ Shows:
 - error detection (`INVALID`, root mismatch, crash lines seen live in the last 30 minutes)
 - a Logs tab (node log plus extra sources) with level filter, search and pause
 - configured docker containers and systemd user units, and disk usage of configured paths
+- node container CPU (cores) and memory (cgroup `memory.current` vs its limit; process vs page cache) and host CPU and memory: sampled every 2 s, shown as a 10 s average
 
 Missing optional sources (logs, containers, units, paths) are hidden.
 

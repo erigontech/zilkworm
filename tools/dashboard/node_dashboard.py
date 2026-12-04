@@ -145,16 +145,92 @@ def sh(*cmd):
         return ""
 
 
-class Status:
-    """Container, unit and disk state, refreshed at most every 10 s."""
+def _read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ""
 
-    def __init__(self, cfg):
+
+def _kv(text):
+    return {p[0]: int(p[1]) for p in (l.split() for l in text.splitlines()) if len(p) == 2 and p[1].isdigit()}
+
+
+class Usage:
+    """Node container (cgroup v2) and host CPU/memory: sampled every SAMPLE_S, averaged over AVG_S."""
+
+    SAMPLE_S, AVG_S = 2.0, 10.0
+
+    def __init__(self, container):
+        self.container, self.cg, self.cg_t = container, None, 0
+        self.lock = threading.Lock()
+        self.s = collections.deque(maxlen=int(self.AVG_S / self.SAMPLE_S) + 1)  # n+1 samples = n intervals
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _cgroup(self):
+        if not self.container:
+            return None
+        if time.time() - self.cg_t > 30 or not self.cg or not os.path.isdir(self.cg):  # recreate = new id
+            self.cg_t, cid = time.time(), sh("docker", "inspect", "-f", "{{.Id}}", self.container)
+            self.cg = next((p for p in (f"/sys/fs/cgroup/system.slice/docker-{cid}.scope", f"/sys/fs/cgroup/docker/{cid}")
+                            if cid and os.path.isdir(p)), None)
+        return self.cg
+
+    def _sample(self):
+        cpu = [int(x) for x in _read("/proc/stat").split("\n", 1)[0].split()[1:9]] or [0]
+        mi = {l.split(":")[0]: int(l.split()[1]) << 10 for l in _read("/proc/meminfo").splitlines() if l.split()[1:2]}
+        out = dict(t=time.monotonic(), h_busy=sum(cpu) - sum(cpu[3:5]), h_all=sum(cpu),  # idle+iowait = not busy
+                   h_used=mi.get("MemTotal", 0) - mi.get("MemAvailable", 0), h_total=mi.get("MemTotal", 0), cg=None)
+        cg = self._cgroup()
+        if cg:
+            st, mx = _kv(_read(cg + "/memory.stat")), _read(cg + "/memory.max").strip()
+            out.update(cg=cg, n_usec=_kv(_read(cg + "/cpu.stat")).get("usage_usec"), n_mem=int(_read(cg + "/memory.current") or 0),
+                       n_anon=st.get("anon", 0), n_file=st.get("file", 0), n_max=int(mx) if mx.isdigit() else None)
+        return out
+
+    def _run(self):
+        while True:
+            try:
+                x = self._sample()
+                with self.lock:
+                    if self.s and (self.s[-1]["cg"] != x["cg"] or (x["cg"] and (x["n_usec"] or 0) < (self.s[-1]["n_usec"] or 0))):
+                        self.s.clear()  # node container replaced: counters restart
+                    self.s.append(x)
+            except Exception as e:
+                print("usage:", e, file=sys.stderr)
+            time.sleep(self.SAMPLE_S)
+
+    def get(self):
+        with self.lock:
+            s = list(self.s)
+        if len(s) < 2:
+            return None
+        a, b, g = s[0], s[-1], 1 << 30
+        dt, mean = b["t"] - a["t"], lambda k: sum(x[k] for x in s) / len(s)
+        ncpu, hd = os.cpu_count() or 1, b["h_all"] - a["h_all"]
+        out = dict(window_s=round(dt), samples=len(s), cores=ncpu,
+                   host=dict(cpu_pct=round(100 * (b["h_busy"] - a["h_busy"]) / hd, 1) if hd > 0 else None,
+                             mem_gib=round(mean("h_used") / g, 1), mem_total_gib=round(b["h_total"] / g, 1)))
+        if b["cg"] and b["n_usec"] is not None and a["n_usec"] is not None and dt > 0:
+            cores = (b["n_usec"] - a["n_usec"]) / 1e6 / dt
+            out["node"] = dict(cpu_cores=round(cores, 2), cpu_pct=round(100 * cores / ncpu, 1),
+                               mem_gib=round(mean("n_mem") / g, 2), anon_gib=round(mean("n_anon") / g, 2),
+                               file_gib=round(mean("n_file") / g, 2), max_gib=round(b["n_max"] / g, 1) if b["n_max"] else None)
+        return out
+
+
+class Status:
+    """Container, unit and disk state, refreshed at most every 10 s; resource use from Usage."""
+
+    def __init__(self, cfg, usage=True):
         self.cfg = cfg
         self.t, self.v = 0, {}
+        self.usage = Usage(cfg["node_container"]) if usage else None
 
     def get(self):
         if time.time() - self.t < 10:
-            return self.v
+            return dict(self.v, usage=self.usage and self.usage.get())
         cont, units, disk = {}, {}, {}
         if self.cfg["containers"]:
             out = sh("docker", "inspect", "-f",
@@ -180,7 +256,7 @@ class Status:
                 pass
         self.v = dict(containers=cont, units=units, disk=disk)
         self.t = time.time()
-        return self.v
+        return dict(self.v, usage=self.usage and self.usage.get())
 
 
 def sources(cfg):
@@ -288,7 +364,14 @@ def render(S, width):
     sv = " ".join(f"{(C['g'] if c['status'] == 'running' else C['r'])}{clean(k)}{C['x']}" for k, c in st_.get("containers", {}).items())
     un = " ".join(f"{(C['g'] if v == 'active' else C['y'])}{clean(k)}{C['x']}" for k, v in st_.get("units", {}).items())
     dk = "  ".join(f"{clean(k)} {v['pct']}% ({v['free_g']}G free)" for k, v in st_.get("disk", {}).items())
-    for label, val in (("containers", sv), ("units", un), ("disk", dk)):
+    us, ru = st_.get("usage"), ""
+    if us:
+        nd, hs = us.get("node"), us["host"]
+        ru = ((f"node cpu {nd['cpu_cores']} cores ({nd['cpu_pct']}%)  mem {nd['mem_gib']}"
+               + (f"/{nd['max_gib']}" if nd["max_gib"] else "") + f" GiB (anon {nd['anon_gib']}, page cache {nd['file_gib']})   " if nd else "")
+              + f"host cpu {hs['cpu_pct']}% of {us['cores']}  mem {hs['mem_gib']}/{hs['mem_total_gib']} GiB"
+              + f"  {C['d']}({us['window_s']} s avg){C['x']}")
+    for label, val in (("resources", ru), ("containers", sv), ("units", un), ("disk", dk)):
         if val:
             L.append(f"{label} {val}")
     L.append(f"{C['d']}Ctrl-C to quit; web view: node_dashboard.py --web{C['x']}")
@@ -535,7 +618,7 @@ def main():
     ap.add_argument("--every", type=float, default=2.0, help="refresh interval in seconds")
     a = ap.parse_args()
     cfg = load_config(a)
-    feed, status = Feed(cfg["node_log"]), Status(cfg)
+    feed, status = Feed(cfg["node_log"]), Status(cfg, usage=not a.once)
     feed.poll()
     if a.once:
         s = snapshot(cfg, feed, status)

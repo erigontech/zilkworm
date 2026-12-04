@@ -540,6 +540,23 @@ function render(){
     h("div", {class:"track"}, h("div", {class:"fill"}, h("div", {class:"bar", style:`width:${Math.max(0.5, v/top*100)}%`})), h("span", {class:"v"}, fmt(v, 2)))]));
 
   const out = [], conts = Object.entries(cont), units = Object.entries(st.units || {}), disks = Object.entries(st.disk || {});
+  const us = st.usage, meter = (label, text, pct, title) => {
+    const p = Math.max(0, Math.min(100, pct || 0)), sev = p >= 90 ? "--critical" : p >= 80 ? "--warning" : "--s1";
+    out.push(h("div", {title: title || ""}, h("div", {class:"r"}, h("span", null, label), h("span", {class:"m"}, text)),
+      h("div", {class:"dmeter"}, h("div", {style:`width:${p}%;background:var(${sev})`}))));
+  };
+  if (us){
+    out.push(h("h3", null, `Resources · ${us.window_s} s average`));
+    const nd = us.node, hs = us.host;
+    if (nd){
+      meter("Node CPU", `${fmt(nd.cpu_cores, 2)} cores · ${fmt(nd.cpu_pct, 1)}% of ${us.cores}`, nd.cpu_pct);
+      meter("Node memory", `${fmt(nd.mem_gib, 1)}${nd.max_gib ? " / " + fmt(nd.max_gib, 1) : ""} GiB`, nd.max_gib ? nd.mem_gib / nd.max_gib * 100 : nd.mem_gib / hs.mem_total_gib * 100,
+        `process (anon) ${fmt(nd.anon_gib, 2)} GiB · page cache ${fmt(nd.file_gib, 2)} GiB`);
+      out.push(h("div", {class:"r"}, h("span", {class:"m", style:"margin-left:0"}, `process ${fmt(nd.anon_gib, 1)} GiB · page cache ${fmt(nd.file_gib, 1)} GiB`)));
+    }
+    if (hs.cpu_pct != null) meter("Host CPU", `${fmt(hs.cpu_pct, 1)}% of ${us.cores} cores`, hs.cpu_pct);
+    meter("Host memory", `${fmt(hs.mem_gib, 1)} / ${fmt(hs.mem_total_gib, 1)} GiB`, hs.mem_gib / hs.mem_total_gib * 100);
+  }
   if (conts.length) out.push(h("h3", null, "Containers"));
   for (const [k, c] of conts) out.push(h("div", {class:"r", title:k}, icon(c.status === "running" ? "good" : "critical"), h("span", null, k),
     h("span", {class:"m"}, c.status === "running" ? `up ${dur(c.up_s)}` : c.status)));
