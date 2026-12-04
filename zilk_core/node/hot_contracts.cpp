@@ -109,6 +109,7 @@ constexpr size_t kHwHeaderSize = 96;
 constexpr size_t kHwFixed = 20 + 8 + 8 + 8 + 8 + 8 + 1 + 4;
 constexpr size_t kHwIoBuffer = 1u << 20;
 constexpr double kHwMaxAgeS = 3600.0;  // older: seed the scorer, drop the page lists
+constexpr size_t kHwMaxFile = 256ull << 20;  // a bigger file is not ours: cold, and no unbounded alloc
 
 double wall_now_s() {
     return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -479,6 +480,8 @@ void HotWarm::persist_load() noexcept {
         struct stat st{};
         if (::fstat(fd.fd, &st) != 0 || st.st_size < static_cast<off_t>(kHwHeaderSize)) {
             why = "too small";
+        } else if (st.st_size > static_cast<off_t>(kHwMaxFile)) {
+            why = "too big";
         } else {
             all.resize(static_cast<size_t>(st.st_size));
             if (cache_persist::detail::read_exact(fd.fd, all.data(), all.size()) != 0) {
