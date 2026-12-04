@@ -603,7 +603,8 @@ def log_tail(cfg, src, n=300, level="info", text=""):
 
 
 # ---------------------------------------------------------------- web
-CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+STATIC = {"/zilkworm-logo.svg": "zilkworm-logo.svg", "/zilkworm-logo-white.svg": "zilkworm-logo-white.svg"}  # exact paths only
+CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 
 
 def intarg(v, default, lo, hi):
@@ -647,6 +648,9 @@ def web(cfg, feed, status, every):
             elif u.path in ("/", "/index.html"):
                 with open(os.path.join(HERE, "index.html"), "rb") as f:  # read per request: edits show on reload
                     body, ctype = f.read(), "text/html; charset=utf-8"
+            elif u.path in STATIC:
+                with open(os.path.join(HERE, STATIC[u.path]), "rb") as f:
+                    body, ctype = f.read(), "image/svg+xml"
             else:
                 self.send_error(404)
                 return
