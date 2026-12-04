@@ -167,7 +167,7 @@ def _kv(text):
 class Usage:
     """Node container (cgroup v2) and host CPU/memory: sampled every SAMPLE_S, averaged over AVG_S."""
 
-    SAMPLE_S, AVG_S, SERIES_S = 2.0, 12.0, 300.0  # 12 s = one slot
+    SAMPLE_S, AVG_S, SERIES_S = 2.0, 60.0, 300.0  # 60 s = five slots
 
     def __init__(self, container):
         self.container, self.cg, self.cg_t = container, None, 0
