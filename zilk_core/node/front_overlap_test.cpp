@@ -293,7 +293,7 @@ struct Node {
     //! answers from the database for a record whose own code store is empty).
     explicit Node(bool front, bool sax = false, const silkworm::ChainConfig& cfg = kChain,
                   std::vector<std::pair<evmc::address, Bytes>> contract_code = {},
-                  bool record_bal = true) {
+                  bool record_bal = true, bool note_after = false) {
         chain = &cfg;
         rev = cfg.revision(0, 0);
         HostDb::Options o{};
@@ -416,6 +416,7 @@ struct Node {
         pc.chain = chain;
         pc.emit_witness = false;
         pc.front_overlap = front;
+        pc.note_after_reply = note_after;
         pc.record_bal = record_bal ? BlockPipeline::Config::Bal::kOn : BlockPipeline::Config::Bal::kOff;  // --no-bal: the node records no block access list
         pipe = std::make_unique<BlockPipeline>(*db, pc);
         pipe->refresh_head();
@@ -676,6 +677,34 @@ TEST_CASE("front-overlap answers the same bytes for the payloads a CL sends", "[
         const std::string batch = on.api->handle(json::array({req}).dump());
         CHECK(json::parse(batch)[0] == json::parse(r2_on));
     }
+    CHECK(off.head_state() == on.head_state());
+}
+
+TEST_CASE("note-after-reply answers the same bytes for the payloads a CL sends", "[node][engine][note]") {
+    // --note-after-reply moves the post-execute bookkeeping (the probe, the notes, the
+    // pool's marks, the VALID line) behind the reply; the reply itself must not move.
+    Node off(false, false, kChain, {}, true, /*note_after=*/false);
+    Node on(false, false, kChain, {}, true, /*note_after=*/true);
+
+    const silkworm::Block b1 = off.make_block(2);
+    const json p1 = off.payload_of(b1);
+    const std::string r_off = off.call(p1);
+    const std::string r_on = on.call(p1);
+    INFO("off said: " << r_off);
+    INFO("on said: " << r_on);
+    CHECK(r_off == r_on);
+    CHECK(json::parse(r_off)["result"]["status"] == "VALID");
+
+    // The next block on top of it: the worker of the first was still printing the
+    // VALID line while the second executed, and the answers must not care.
+    const silkworm::Block b2 = off.make_block(5);
+    const json p2 = off.payload_of(b2);
+    const std::string r2_off = off.call(p2);
+    const std::string r2_on = on.call(p2);
+    CHECK(r2_off == r2_on);
+    CHECK(json::parse(r2_off)["result"]["status"] == "VALID");
+
+    // The state the two runs landed on is the same too.
     CHECK(off.head_state() == on.head_state());
 }
 

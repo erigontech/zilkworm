@@ -662,6 +662,14 @@ void usage() {
         "                         the transaction itself at once; the first to finish\n"
         "                         wins and the other's run is dropped (default off).\n"
         "                         random: each block draws on/off; VALID has srace 0/1\n"
+        "  --note-after-reply <on|off|random>\n"
+        "                         run a VALID block's post-execute bookkeeping -- the\n"
+        "                         cgroup probe, the note counters, the pool's settled\n"
+        "                         mark, the VALID line -- on a worker of its own after\n"
+        "                         the reply has gone out; the reply's bytes are the\n"
+        "                         same, and the VALID line is written after it (default\n"
+        "                         off). random: each block draws on/off; VALID has\n"
+        "                         note_after 0/1 and the worker's wall in us.note_after_us\n"
         "  --front-overlap <on|off>\n"
         "                         run a newPayload's per-transaction front work --\n"
         "                         the RLP decode, the transaction hash and the\n"
@@ -904,6 +912,7 @@ int main(int argc, char** argv) {
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
     std::optional<Knob> spec_race_serial;  // --spec-race-serial
+    std::optional<Knob> note_after_reply;  // --note-after-reply: the note work runs after the reply
     unsigned respec_rounds = node_defaults::kRespecRounds;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
     bool respec_rounds_given = false;
     size_t node_cache_mb = 16384;
@@ -1252,6 +1261,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--spec-race-serial") {
             spec_race_serial = parse_knob(next("--spec-race-serial"), true);
             if (!spec_race_serial) { std::fprintf(stderr, "--spec-race-serial: on, off or random\n"); return 2; }
+        }
+        else if (a == "--note-after-reply") {
+            note_after_reply = parse_knob(next("--note-after-reply"), true);
+            if (!note_after_reply) { std::fprintf(stderr, "--note-after-reply: on, off or random\n"); return 2; }
         }
         else if (a == "--respec-rounds") {
             if (!num("--respec-rounds", respec_rounds, 2, 3)) return 2;
@@ -1827,6 +1840,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_claim_grace_us = respec_claim_grace_us;
     pc.respec_late_sweep = respec_late_sweep;
     pc.respec_late_sweep_random = respec_late_sweep_random;
+    pc.note_after_reply = note_after_reply == Knob::On;
+    pc.note_after_reply_random = note_after_reply == Knob::Random;
     pc.spec_race_serial = spec_race_serial == Knob::On;
     pc.spec_race_serial_random = spec_race_serial == Knob::Random;
     pc.shared_node_cache_bytes = node_cache_mb << 20;
