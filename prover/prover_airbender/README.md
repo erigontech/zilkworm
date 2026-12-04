@@ -170,6 +170,22 @@ z6m_prover_airbender --service --gpu --rpc-url ... \
 
 The service posts `queued` when it picks a block, before fetching its witness, `proving` when proving starts, and `proved` with `{block_number, cluster_id, proving_time, proving_cycles, proof}`: `proving_time` in ms is the prover's time on the block, from handing it the input to the proof (the pipeline's simulation and trace generation feeding the GPUs, and the GPUs' proving through the recursion layers), not fetching the block and its witness, converting it, or the preflight; `proving_cycles` is the guest's cycle count; `proof` is `proof.bin` in standard base64.
 
+### `prove-dir` — resident prover over a spool directory
+
+Builds the prover once, then preflights, proves and verifies every `flatWitnessBundle<N>.mfbd` renamed into `--in-dir` (write it under another name first, e.g. `.<name>.part`), deleting each input when done. SIGTERM or SIGINT ends it after the current block's event.
+
+```bash
+z6m_prover_airbender prove-dir --in-dir inbox --out-dir out --vk vk.bin \
+  [--newest-first [--max-backlog 400]] [--keep-proofs 300] [--exit-when-empty]
+```
+
+| Output | Content |
+|---|---|
+| `<out-dir>/<N>/proof.bin` | the proof (as `prove` writes it) |
+| `<out-dir>/<N>/result.json`, `<out-dir>/events.jsonl` | one JSON line per block: `prover` (`zilkworm-airbender`), `event` (`proof`, `failed`, `skipped`), `block`, `hash`, `gasUsed`, `cycles`, `proofs`, `timings` (`queueMs`, `preflightMs`, `proveMs`, `totalMs`, `verifyMs`), `proofBytes`, `gpu` (`CUDA_VISIBLE_DEVICES`), `verified`, `real`, `startedAt`, `ts`, `error` |
+
+`--newest-first` takes the highest waiting block, so the tip's lag stays low while older blocks (a gap a feeder backfills, or a backlog after a restart) are proved when the prover has slack; beyond `--max-backlog` waiting older blocks the oldest are dropped with a `skipped` event. `--exit-when-empty` makes it a batch or one-block run. Verification runs on a second thread against `--vk`, and also checks the committed block hash.
+
 ### `--test-service` — batch execution from disk
 
 Executes blocks from local files without proving.

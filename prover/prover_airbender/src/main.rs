@@ -10,6 +10,7 @@ use std::time::Instant;
 mod guest;
 mod proof_format;
 mod prove;
+mod prove_dir;
 mod public_output;
 mod service;
 mod vk;
@@ -220,6 +221,47 @@ enum Command {
         /// Hash of the block the proof must cover, when its input is not at hand
         #[arg(long, conflicts_with = "file_name")]
         block_hash: Option<alloy_primitives::B256>,
+    },
+
+    /// Resident prover over a spool directory: proves and verifies each `*.mfbd` dropped into
+    /// --in-dir, writing <out-dir>/<block>/proof.bin and one JSON event per block
+    ProveDir {
+        /// Directory the witnesses (flatWitnessBundle<N>.mfbd) are renamed into
+        #[arg(long)]
+        in_dir: PathBuf,
+
+        /// Proofs, result.json per block and events.jsonl
+        #[arg(long)]
+        out_dir: PathBuf,
+
+        /// Verification key (from `vk`) every proof is checked against
+        #[arg(long)]
+        vk: PathBuf,
+
+        /// GPU label in the events (the CUDA_VISIBLE_DEVICES the prover runs with)
+        #[arg(long, env = "CUDA_VISIBLE_DEVICES", default_value = "all")]
+        gpu_label: String,
+
+        /// Prove the highest waiting block first; older ones are backfilled when idle
+        #[arg(long, action = clap::ArgAction::SetTrue)]
+        newest_first: bool,
+
+        /// With --newest-first, the most older blocks kept waiting; the oldest beyond it are
+        /// dropped with skipped events
+        #[arg(long, default_value_t = 400)]
+        max_backlog: usize,
+
+        /// Block directories to keep in --out-dir; 0 keeps all
+        #[arg(long, default_value_t = 0)]
+        keep_proofs: usize,
+
+        /// Exit once no witness is waiting (a batch, or one block)
+        #[arg(long, action = clap::ArgAction::SetTrue)]
+        exit_when_empty: bool,
+
+        /// Proving backend
+        #[arg(long, value_enum, default_value = "gpu")]
+        backend: ProverBackend,
     },
 }
 
@@ -852,6 +894,35 @@ async fn run() -> Result<()> {
             };
             public_output::check(&expected, &output[..8].try_into().unwrap())?;
             println!("PUBLIC OUTPUT OK: output[0..8] commits block hash {}", expected);
+        }
+
+        Some(Command::ProveDir {
+            in_dir,
+            out_dir,
+            vk,
+            gpu_label,
+            newest_first,
+            max_backlog,
+            keep_proofs,
+            exit_when_empty,
+            backend,
+        }) => {
+            vk::check_recursion_environment()?;
+            let guest = Guest::load(guest_files(args.guest_bin.as_deref())?)?;
+            let settings =
+                ProverSettings::new(guest.files.clone(), backend, args.cycles, args.replay_threads)?;
+            let config = prove_dir::Config {
+                in_dir,
+                out_dir,
+                vk,
+                gpu: gpu_label,
+                newest_first,
+                max_backlog,
+                keep_proofs,
+                poll: std::time::Duration::from_millis(200),
+                exit_when_empty,
+            };
+            tokio::task::block_in_place(|| prove_dir::run(config, guest, settings))?;
         }
 
         None => {
