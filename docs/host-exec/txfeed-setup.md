@@ -56,14 +56,63 @@ Order is not strict: txfeed retries the sentry and the node, and buffers posts d
 - txfeed: rebuild with `make.sh build`, keep the old binary as a `.bak`, then `docker restart z6m-txfeed`.
 - sentry: rebuild from the Erigon checkout, then `docker restart z6m-sentry` (its peer data stays in `data/sentry-mainnet`).
 
-## Gnosis chains (Chiado 10200, Gnosis 100)
+## Gnosis chains (Gnosis 100, Chiado 10200)
 
-`z6m-txfeed` and the sentry are mainnet-only. On Gnosis chains the node is fed from the local execution client's txpool by `tools/txfeed/rpc_feed.py` ([README](../../tools/txfeed/README.md#rpc-poller-for-gnosis-chains)).
+Two feeds work; pick one per node.
 
-| Piece | Chiado | Gnosis 100 |
+| Feed | Pending txs from | Needs |
 |---|---|---|
-| Source | Erigon `--chain=chiado` HTTP RPC with `txpool` in `--http.api` | Erigon `--chain=gnosis`, same flags |
-| Feeder | `python3 -I tools/txfeed/rpc_feed.py --el <erigon-rpc> --node http://127.0.0.1:<diff-port>` | Same command, other ports |
-| Node | Pool and pre-execution on by default; needs `--diff-port`; `--no-txpool` turns both off | Same; needs a chain-100 entry in `kKnownChainConfigs` |
-| Start order | Node, then feeder (the feeder retries the node) | Same |
-| Check | Feeder status line `posted` and `accepted` rising; VALID line `pool_hits` / `pool_warmed` above 0 on blocks with txs | Same |
+| `z6m-txfeed -chain gnosis` plus a standalone sentry | Gnosis p2p gossip (public peers) | Sentry and txfeed built from an Erigon 3.7.x checkout; an EL RPC for the head (`-el`) |
+| `tools/txfeed/rpc_feed.py` ([README](../../tools/txfeed/README.md#rpc-poller-for-gnosis-chains)) | The local Erigon's own txpool over HTTP RPC | Erigon `--http.api` with `txpool` and `eth` |
+
+### Go feeder: per-chain values
+
+| Item | mainnet (1) | Gnosis (100) | Chiado (10200) |
+|---|---|---|---|
+| txfeed `-chain` | `mainnet` (default) | `gnosis` | `chiado` |
+| Head | `-cl` beacon API | `-el` EL RPC (no beacon API on the Erigon/Caplin node) | `-el` EL RPC |
+| Sentry peers | Mainnet DNS list plus static peers (above) | `--discovery.dns=` and Erigon's Gnosis bootnodes as `--staticpeers` (they listen on TCP 30303; `execution/chain/spec/bootnodes.go` `gnosisBootnodes`) | `--discovery.dns=` and a Chiado EL enode with a TCP port as `--staticpeers`: the built-in Chiado bootnodes are discovery-only (`:0?discport=30303`) |
+| Sentry protocol | eth/69 (default `--p2p.protocol`) | eth/69 | eth/69 |
+
+`-chain chiado` exists, but Chiado's built-in bootnodes are discovery-only, so its sentry needs `--staticpeers` with an EL enode that has a TCP port.
+
+The standalone sentry has no `--chain` and no `--bootnodes`: it learns genesis, network id and fork ids from txfeed's SetStatus, and peers only from `--staticpeers` / `--discovery.dns`.
+
+### Go feeder on Gnosis: commands
+
+Ports: sentry p2p 30334 (tcp+udp; the Gnosis Erigon uses 30323), sentry gRPC 127.0.0.1:29091, EL RPC 127.0.0.1:28545, node diff port 127.0.0.1:28572. `GNOSIS_PEERS` is the comma-joined `gnosisBootnodes` list.
+
+```
+# build (Go 1.26, Erigon v3.7.1 checkout)
+cd <erigon-v3.7.1> && go build -o <ops-dir>/bin/sentry ./cmd/sentry
+ERIGON_SRC=<erigon-v3.7.1> OUT=<ops-dir>/bin/z6m-txfeed tools/txfeed/make.sh build
+
+# 1. sentry (idles until txfeed sets its status)
+setsid nohup <ops-dir>/bin/sentry --datadir=<ops-dir>/data/sentry-gnosis \
+  --sentry.api.addr=127.0.0.1:29091 --port=30334 --maxpeers=50 --nat=none \
+  --discovery.dns= --staticpeers=$GNOSIS_PEERS --log.console.verbosity=info \
+  >> <ops-dir>/logs/sentry-gnosis.log 2>&1 < /dev/null &
+
+# 2. txfeed
+setsid nohup <ops-dir>/bin/z6m-txfeed -chain gnosis -sentry 127.0.0.1:29091 \
+  -el http://127.0.0.1:28545 -node http://127.0.0.1:28572 \
+  >> <ops-dir>/logs/txfeed-gnosis.log 2>&1 < /dev/null &
+```
+
+| Step | Check |
+|---|---|
+| Start order | Erigon and node up, then sentry, then txfeed. Not strict: txfeed retries the sentry, the EL and the node, and buffers posts while the node is down |
+| txfeed log | `status set; listening`, then counters every 30 s: `received` and `requested` rising means peers accept the Gnosis status and gossip; `posted` and `accepted` rising means the node takes them |
+| Wrong chain | Peers drop the sentry: `received` stays 0 |
+| Node | `txpool_status` on the diff port; VALID line `pool_hits` / `pool_warmed` on blocks with txs |
+| Off | SIGTERM txfeed, then the sentry (by recorded pid) |
+
+### Poller on Gnosis
+
+| Piece | Gnosis 100 |
+|---|---|
+| Source | Erigon `--chain=gnosis` HTTP RPC with `txpool` in `--http.api` |
+| Feeder | `python3 -I tools/txfeed/rpc_feed.py --el http://127.0.0.1:28545 --node http://127.0.0.1:28572` |
+| Node | Pool and pre-execution on by default; needs `--diff-port`; `--no-txpool` turns both off; needs a chain-100 entry in `kKnownChainConfigs` |
+| Start order | Node, then feeder (the feeder retries the node) |
+| Check | Feeder status line `posted` and `accepted` rising; VALID line `pool_hits` / `pool_warmed` above 0 on blocks with txs |

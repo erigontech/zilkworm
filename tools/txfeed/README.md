@@ -10,13 +10,15 @@ Build, vet and test need an Erigon 3.7.x checkout (the sources are copied to `cm
 
     ERIGON_SRC=<erigon checkout> [OUT=<binary>] tools/txfeed/make.sh [build|vet|test]
 
-Flags: `-node URL` (node JSON-RPC, required; `-z6m` is the old name), `-sentry ADDR` (127.0.0.1:9091), `-cl URL` (beacon API, 127.0.0.1:5053), `-max-age 90s`, `-max-txs 20000`, `-max-blob-mb 64`, `-post-timeout 2s`, `-inflight-ttl 5s`, `-status-every 30s`, `-stats-every 30s`.
+Flags: `-node URL` (node JSON-RPC, required; `-z6m` is the old name), `-chain NAME` (mainnet; also gnosis, chiado, or a chain id 1, 100, 10200), `-sentry ADDR` (127.0.0.1:9091), `-cl URL` (beacon API, 127.0.0.1:5053), `-el URL` (execution client JSON-RPC; when set, the head comes from its `eth_getBlockByNumber latest` instead of `-cl`), `-max-age 90s`, `-max-txs 20000`, `-max-blob-mb 64`, `-post-timeout 2s`, `-inflight-ttl 5s`, `-status-every 30s`, `-stats-every 30s`.
 
-Tests: `feed/` has unit tests and an outage test against a mock node (`TestOutage60s`, 60 s of refused posts, skipped with `-short`); `main_test.go` runs the program against a mock sentry, CL and node.
+Tests: `feed/` has unit tests and an outage test against a mock node (`TestOutage60s`, 60 s of refused posts, skipped with `-short`); `main_test.go` runs the program against a mock sentry, CL and node, checks each chain's status (network id, chain id, genesis, fork ids against Erigon's own vectors) and runs Chiado with the head from a mock EL.
+
+`-chain` takes genesis hash, fork schedule (block and time forks), network id, terminal total difficulty and the tx parse chain id from Erigon's chain specs (`execution/chain/spec`); mainnet keeps its total difficulty at the merge block. Other post-merge chains (Gnosis, Chiado) send the spec's terminal total difficulty, not the chain's real one: eth/69 has no TD field and peers do not check it on eth/68. The sentry has no chain flag: it learns the chain from the feeder's status.
 
 ## RPC poller for Gnosis chains
 
-`rpc_feed.py` feeds a node from an execution client's own txpool over JSON-RPC instead of from a sentry. Python (stdlib only) is a tooling choice: `z6m-txfeed` hard-codes mainnet (genesis, fork ids, network id 1) and cannot dial Chiado or Gnosis peers.
+`rpc_feed.py` feeds a node from an execution client's own txpool over JSON-RPC instead of from a sentry. Python (stdlib only) is a tooling choice. It needs no sentry and no Erigon checkout; `z6m-txfeed -chain gnosis` with a sentry is the p2p alternative.
 
 | Item | Value |
 |---|---|

@@ -13,12 +13,14 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/erigontech/erigon/cmd/txfeed/feed"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/chain/networkname"
 	"github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/node/gointerfaces"
@@ -70,17 +72,96 @@ func beaconHead(hc *http.Client, cl string) (head, error) {
 	return head{hash: common.HexToHash(p.BlockHash), number: n, time: t}, nil
 }
 
-func statusFor(h head) *sentryproto.StatusData {
-	sp := chainspec.Mainnet
+// elHead reads the head from an execution client's JSON-RPC (eth_getBlockByNumber "latest").
+func elHead(hc *http.Client, el string) (head, error) {
+	req := `{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["latest",false]}`
+	resp, err := hc.Post(el, "application/json", strings.NewReader(req))
+	if err != nil {
+		return head{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return head{}, fmt.Errorf("eth_getBlockByNumber: HTTP %s", resp.Status)
+	}
+	var doc struct {
+		Result *struct {
+			Hash      string `json:"hash"`
+			Number    string `json:"number"`
+			Timestamp string `json:"timestamp"`
+		} `json:"result"`
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		return head{}, err
+	}
+	if doc.Error != nil {
+		return head{}, fmt.Errorf("eth_getBlockByNumber: %s", doc.Error.Message)
+	}
+	if doc.Result == nil {
+		return head{}, fmt.Errorf("eth_getBlockByNumber: no block")
+	}
+	if len(doc.Result.Hash) != 66 || !strings.HasPrefix(doc.Result.Hash, "0x") {
+		return head{}, fmt.Errorf("hash: %q is not 32 bytes", doc.Result.Hash)
+	}
+	n, err := strconv.ParseUint(strings.TrimPrefix(doc.Result.Number, "0x"), 16, 64)
+	if err != nil {
+		return head{}, fmt.Errorf("number: %w", err)
+	}
+	t, err := strconv.ParseUint(strings.TrimPrefix(doc.Result.Timestamp, "0x"), 16, 64)
+	if err != nil {
+		return head{}, fmt.Errorf("timestamp: %w", err)
+	}
+	return head{hash: common.HexToHash(doc.Result.Hash), number: n, time: t}, nil
+}
+
+// chainParams holds what the sentry status and the tx parser need from the chain.
+type chainParams struct {
+	spec      chainspec.Spec
+	networkID uint64
+	td        *uint256.Int
+}
+
+// mainnetMergeTD is mainnet's total difficulty at the merge block.
+var mainnetMergeTD = uint256.MustFromDecimal("58750003716598352816469")
+
+// chainFor resolves a chain name (mainnet, gnosis, chiado, ...) or chain id from Erigon's chain specs.
+func chainFor(name string) (chainParams, error) {
+	if id, err := strconv.ParseUint(name, 10, 64); err == nil {
+		n, ok := chainspec.NetworkNameByID[id]
+		if !ok {
+			return chainParams{}, fmt.Errorf("unknown chain id %d", id)
+		}
+		name = n
+	}
+	sp, err := chainspec.ChainSpecByName(name)
+	if err != nil {
+		return chainParams{}, err
+	}
+	c := chainParams{spec: sp, networkID: sp.NetworkID, td: sp.Config.TerminalTotalDifficulty}
+	if c.networkID == 0 {
+		c.networkID = sp.Config.ChainID.Uint64()
+	}
+	if sp.Name == networkname.Mainnet {
+		c.td = mainnetMergeTD
+	}
+	if c.td == nil {
+		c.td = new(uint256.Int)
+	}
+	return c, nil
+}
+
+func statusFor(c chainParams, h head) *sentryproto.StatusData {
+	sp := c.spec
 	heightForks, timeForks := forkid.GatherForks(sp.Config, sp.Genesis.Timestamp)
-	ttd := uint256.MustFromDecimal("58750003716598352816469")
 	minH := uint64(0)
 	if h.number > 1024 {
 		minH = h.number - 1024
 	}
 	return &sentryproto.StatusData{
-		NetworkId:          1,
-		TotalDifficulty:    gointerfaces.ConvertUint256IntToH256(ttd),
+		NetworkId:          c.networkID,
+		TotalDifficulty:    gointerfaces.ConvertUint256IntToH256(c.td),
 		BestHash:           gointerfaces.ConvertHashToH256(h.hash),
 		MaxBlockHeight:     h.number,
 		MaxBlockTime:       h.time,
@@ -159,11 +240,12 @@ func (h *handler) handle(msg *sentryproto.InboundMessage) {
 }
 
 type options struct {
-	sentry, cl, node string
-	cfg              feed.Config
-	postTimeout      time.Duration
-	statusEvery      time.Duration
-	statsEvery       time.Duration
+	sentry, cl, el, node string
+	chain                chainParams
+	cfg                  feed.Config
+	postTimeout          time.Duration
+	statusEvery          time.Duration
+	statsEvery           time.Duration
 }
 
 // run feeds until ctx ends; it returns only for a setup error or on cancellation.
@@ -176,15 +258,24 @@ func run(ctx context.Context, o options) error {
 	defer conn.Close()
 	client := sentryproto.NewSentryClient(conn)
 	clHTTP := &http.Client{Timeout: 10 * time.Second}
+	if o.el == "" && o.chain.spec.Name != networkname.Mainnet {
+		feed.Logf("warning: -chain %s without -el; head comes from the beacon API %s", o.chain.spec.Name, o.cl)
+	}
 
 	setStatus := func() error {
-		h, err := beaconHead(clHTTP, o.cl)
+		var h head
+		var err error
+		if o.el != "" {
+			h, err = elHead(clHTTP, o.el)
+		} else {
+			h, err = beaconHead(clHTTP, o.cl)
+		}
 		if err != nil {
 			return err
 		}
 		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		_, err = client.SetStatus(cctx, statusFor(h))
+		_, err = client.SetStatus(cctx, statusFor(o.chain, h))
 		return err
 	}
 	for {
@@ -244,7 +335,7 @@ func run(ctx context.Context, o options) error {
 	})
 	every(o.statsEvery, f.LogStats)
 
-	pctx := txpool.NewTxnParseContext(*uint256.NewInt(1))
+	pctx := txpool.NewTxnParseContext(*o.chain.spec.Config.ChainID)
 	pctx.WithSender(false)
 	h := &handler{f: f, pctx: pctx}
 	for ctx.Err() == nil {
@@ -279,8 +370,11 @@ func parseFlags(fs *flag.FlagSet, args []string) (options, error) {
 	d := feed.DefaultConfig()
 	var o options
 	var maxBlobMB int
+	var chainName string
+	fs.StringVar(&chainName, "chain", networkname.Mainnet, "chain: mainnet, gnosis, chiado (or chain id 1, 100, 10200)")
 	fs.StringVar(&o.sentry, "sentry", "127.0.0.1:9091", "sentry gRPC address")
 	fs.StringVar(&o.cl, "cl", "http://127.0.0.1:5053", "beacon API of the consensus client driving the zilkworm-node (for the head)")
+	fs.StringVar(&o.el, "el", "", "execution client JSON-RPC URL; if set, the head comes from it instead of -cl")
 	fs.StringVar(&o.node, "node", "", "zilkworm-node JSON-RPC URL (its txpool port); required")
 	fs.StringVar(&o.node, "z6m", "", "old name of -node")
 	fs.DurationVar(&o.cfg.MaxAge, "max-age", d.MaxAge, "drop a buffered tx not posted within this long")
@@ -300,6 +394,11 @@ func parseFlags(fs *flag.FlagSet, args []string) (options, error) {
 	if o.node == "" {
 		return o, fmt.Errorf("-node (zilkworm-node JSON-RPC URL) is required")
 	}
+	c, err := chainFor(chainName)
+	if err != nil {
+		return o, fmt.Errorf("-chain %q: %w", chainName, err)
+	}
+	o.chain = c
 	o.cfg.MaxBlobBytes = maxBlobMB << 20
 	return o, nil
 }
