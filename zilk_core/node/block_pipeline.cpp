@@ -561,6 +561,7 @@ std::string BlockPipeline::hotwarm_json() const {
 
 std::string BlockPipeline::pressure_json() const {
     if (!cfg_.mem_pressure_adapt) return {};
+    std::lock_guard lk{refault_mu_};  // note() writes plain members; the reader takes the same lock
     const HotWarm::Stats hw = hotwarm_ ? hotwarm_->stats() : HotWarm::Stats{};
     return std::string{",\"pressure\":{\"on\":"} + (pressure_.active() ? "1" : "0") +
            ",\"blocks\":" + std::to_string(pressure_.blocks()) + ",\"blocks_on\":" + std::to_string(pressure_.blocks_on()) +

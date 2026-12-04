@@ -945,7 +945,7 @@ class BlockPipeline {
     //! counters, against which take_refault() makes the deltas.
     CgroupSample cg_prev_{};
     bool cg_have_{false};
-    std::mutex refault_mu_;  //!< take_refault's reading is one delta chain; the note worker and the engine thread take it
+    mutable std::mutex refault_mu_;  //!< the take_refault writer and the line's pressure_json reader, on any thread
     MemPressure pressure_;  //!< fed by take_refault()
     bool pool_kick_{false};
     std::atomic<bool> stop_{false};
