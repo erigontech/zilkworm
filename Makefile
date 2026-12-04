@@ -221,14 +221,19 @@ rollup-leaf-test: z6m_guest_zisk z6m_guest_zisk_rollup zisk-rollup-ref
 	ctest --test-dir $(ROLLUP_LEAF_TEST_BUILD_DIR) -R rollup_zisk_leaf.test --output-on-failure
 
 ROLLUP_NEG_BUILD_DIR ?= build-rollup-negatives
+ROLLUP_OTHER_FORK    := $(if $(filter gnosis,$(ROLLUP_CHAIN)),chiado,gnosis)
+ROLLUP_OTHER_SAMPLES ?= $(if $(filter gnosis,$(ROLLUP_CHAIN)),$(CHIADO_SAMPLES),$(GNOSIS_SAMPLES))
+ROLLUP_OTHER_BLOCK   ?= $(if $(filter gnosis,$(ROLLUP_CHAIN)),24294613,$(GNOSIS_SAMPLE_BLOCK))
 
 rollup-negatives-test:
 	cmake -S . -B $(ROLLUP_NEG_BUILD_DIR) -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
 		-DZ6M_ROLLUP=ON -DZ6M_CHAIN= -DZILK_ROLLUP_SAMPLES_DIR="$(ROLLUP_SAMPLES)" \
 		-DZILK_ROLLUP_FORK=$(ROLLUP_CHAIN) -DZILK_ROLLUP_SAMPLE_BLOCK=$(ROLLUP_SAMPLE_BLOCK) \
-		-DZILK_ROLLUP_NEGATIVES_REQUIRED=ON
-	cmake --build $(ROLLUP_NEG_BUILD_DIR) --target state_transition json_witness_to_flat_bundle witness_forge public_values_v1_test
-	ctest --test-dir $(ROLLUP_NEG_BUILD_DIR) -R '^(rollup_witness_negatives|public_values_v1_test)$$' --output-on-failure
+		-DZILK_ROLLUP_NEGATIVES_REQUIRED=ON -DZILK_ROLLUP_OTHER_SAMPLES_DIR="$(ROLLUP_OTHER_SAMPLES)" \
+		-DZILK_ROLLUP_OTHER_SAMPLE_BLOCK=$(ROLLUP_OTHER_BLOCK) -DZILK_ROLLUP_OTHER_FORK=$(ROLLUP_OTHER_FORK) \
+		-DZILK_ROLLUP_MB_LEAF_ELF="$(abspath $(ZISK_ROLLUP_BUILD_DIR))/z6m_guest.elf" -DZILK_ROLLUP_MB_ZISKEMU="$(ZISKEMU)"
+	cmake --build $(ROLLUP_NEG_BUILD_DIR) --target state_transition json_witness_to_flat_bundle witness_forge mfbd_chain public_values_v1_test
+	ctest --test-dir $(ROLLUP_NEG_BUILD_DIR) -R '^(rollup_witness_negatives|rollup_multiblock|public_values_v1_test)$$' --output-on-failure
 
 # zisk-sdk host; execute needs no key.
 # ZISK_EXECUTOR: emulator, assembly or ziskemu.

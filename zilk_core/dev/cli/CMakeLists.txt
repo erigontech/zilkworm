@@ -82,6 +82,21 @@ if(Z6M_ROLLUP AND BUILD_TESTING)
                      $<TARGET_FILE:witness_forge> "${ZILK_ROLLUP_SAMPLES_DIR}" ${ZILK_ROLLUP_SAMPLE_BLOCK}
                      ${CMAKE_CURRENT_BINARY_DIR}/rollup_negatives ${_neg_required} ${ZILK_ROLLUP_FORK})
     set_tests_properties(rollup_witness_negatives PROPERTIES SKIP_RETURN_CODE 77)
+
+    set(ZILK_ROLLUP_OTHER_SAMPLES_DIR "" CACHE PATH "Witness samples of the other chain, for the mixed-chain multi-block case")
+    set(ZILK_ROLLUP_OTHER_SAMPLE_BLOCK 24294613 CACHE STRING "Block of the other chain in the mixed-chain case")
+    set(ZILK_ROLLUP_OTHER_FORK chiado CACHE STRING "Fork name of the other chain")
+    set(ZILK_ROLLUP_MB_LEAF_ELF "" CACHE FILEPATH "Rollup guest ELF; with ZILK_ROLLUP_MB_ZISKEMU the multi-block test also runs the emulator")
+    set(ZILK_ROLLUP_MB_ZISKEMU "" CACHE STRING "ziskemu command or path for rollup_multiblock")
+    add_test(NAME rollup_multiblock
+             COMMAND ${CMAKE_COMMAND} -E env "ZISK_LEAF=${Z6M_REPO_DIR}/rollup/leaf/z6m_zisk_leaf.sh"
+                     "ZISK_ELF=${ZILK_ROLLUP_MB_LEAF_ELF}" "ZISKEMU=${ZILK_ROLLUP_MB_ZISKEMU}"
+                     sh ${CMAKE_CURRENT_SOURCE_DIR}/rollup_multiblock_test.sh
+                     $<TARGET_FILE:state_transition> $<TARGET_FILE:json_witness_to_flat_bundle>
+                     $<TARGET_FILE:witness_forge> $<TARGET_FILE:mfbd_chain> "${ZILK_ROLLUP_SAMPLES_DIR}" ${ZILK_ROLLUP_SAMPLE_BLOCK}
+                     ${CMAKE_CURRENT_BINARY_DIR}/rollup_multiblock ${_neg_required} ${ZILK_ROLLUP_FORK}
+                     "${ZILK_ROLLUP_OTHER_SAMPLES_DIR}" ${ZILK_ROLLUP_OTHER_SAMPLE_BLOCK} ${ZILK_ROLLUP_OTHER_FORK})
+    set_tests_properties(rollup_multiblock PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # file(GLOB STATE_TRANSITION_TESTS CONFIGURE_DEPENDS "state_transition_sample*.json")
