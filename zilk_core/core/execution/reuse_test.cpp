@@ -2599,43 +2599,24 @@ TEST_CASE("Respec: the token contract the chain cases use moves balances", "[exe
     CHECK(plain.env->state().read_storage(kToken, slot_of_balance(addr_of(100))) == word(kStartBalance - 10));
 }
 
-TEST_CASE("The re-exec classes: a slot conflict is R, the sender's nonce is gap1", "[execution][reuse][directed][meter]") {
+TEST_CASE("The re-exec classes: a slot conflict is R", "[execution][reuse][directed][meter]") {
     // The classes of M2 (counters only): R a failed check that is not the sender's nonce,
-    // gap1 the failed observation IS the sender's nonce -- the capture's nonce is behind
-    // because the same sender's previous transaction wrote it (per_field, the node's
-    // default: the sender's balance is a threshold, so the nonce is what fails). "none" is
-    // `missing`, and L needs a race the node's pass runs -- awaited() is unit-tested below.
+    // gap1 the failed observation IS the sender's nonce (the capture's nonce is behind
+    // because the same sender's previous transaction wrote it -- the chain gap), "none"
+    // `missing`, L the awaited mark (unit-tested below). The gap1 end-to-end is not
+    // reproducible in this rig: its speculate() validates every transaction against the
+    // parent's account nonce, so the second tx of a chain gets no capture at all (it lands
+    // in `missing`), while the node's pre_validate_transaction admits it and the serial
+    // pass finds the nonce behind -- the classifier test below pins that path.
     const address hot = addr_of(200);
-    {
-        const Scenario sc = token_block(2, {hot});  // the second capture reads the recipient's pre-payment balance
-        const auto& st = check(sc, Pass{.per_field = true}).stats;
-        INFO(conflicts_of(st));
-        CHECK(st.conflict == 1);
-        CHECK(st.reexec_r == 1);
-        CHECK(st.reexec_gap1 == 0);
-        CHECK(st.reexec_l == 0);
-    }
-    {
-        // A create reads its own sender's nonce (the new address derives from it), so the
-        // second one's capture holds the parent's nonce; the first one's apply moves it --
-        // the failed observation is the sender's nonce, the chain gap. A value transfer
-        // would not: the nonce bump reads no account, and per_field makes the balance a
-        // threshold that a moved balance still satisfies.
-        Scenario sc;
-        sc.name = "one sender's chain of creates: the second capture's nonce is behind";
-        sc.coinbase = addr_of(2);
-        sc.parent[sc.coinbase] = eoa(1'000'000);
-        const address sender = addr_of(100);
-        sc.parent[sender] = eoa(rich());
-        sc.add({.from = sender, .value = 100, .worker = 0});
-        sc.add({.from = sender, .value = 100, .worker = 1});
-        const auto& st = check(sc, Pass{.per_field = true}).stats;
-        INFO(conflicts_of(st));
-        CHECK(st.conflict == 1);
-        CHECK(st.reexec_gap1 == 1);
-        CHECK(st.reexec_r == 0);
-        CHECK(st.reexec_l == 0);
-    }
+    const Scenario sc = token_block(2, {hot});  // the second capture reads the recipient's pre-payment balance
+    const auto& st = check(sc, Pass{.per_field = true}).stats;
+    INFO(conflicts_of(st));
+    CHECK(st.conflict == 1);
+    CHECK(st.reexec_r == 1);
+    CHECK(st.reexec_gap1 == 0);
+    CHECK(st.reexec_l == 0);
+    CHECK(st.missing == 0);
 }
 
 TEST_CASE("The awaited mark and the race sums: note_race_tx", "[execution][reuse][meter]") {
@@ -2679,36 +2660,6 @@ TEST_CASE("The awaited mark and the race sums: note_race_tx", "[execution][reuse
     off.note_race_tx(2, off.slot(2));
     CHECK_FALSE(off.awaited(2));
     CHECK(off.race_tx.n == 0);
-}
-
-TEST_CASE("PROBE: what the capture of a second chain tx holds", "[execution][reuse][directed][probe]") {
-    Scenario sc;
-    sc.name = "probe";
-    sc.coinbase = addr_of(2);
-    sc.parent[sc.coinbase] = eoa(1'000'000);
-    const address sender = addr_of(100);
-    sc.parent[sender] = eoa(rich());
-    sc.add({.from = sender, .to = addr_of(201), .value = 1'000, .worker = 0});
-    sc.add({.from = sender, .to = addr_of(202), .value = 1'000, .worker = 1});
-    const MemBackend backend{sc.parent};
-    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
-    const Block block = make_block(sc, Seal{});
-    const Captures caps = speculate(backend, sc, block, *rules);
-    for (size_t i = 0; i < caps.size(); ++i) {
-        if (!caps[i]) { std::printf("tx%zu: no capture\n", i); continue; }
-        std::printf("tx%zu: %zu accounts, %zu slots\n", i, caps[i]->accounts.size(), caps[i]->slots.size());
-        for (const auto& r : caps[i]->accounts) {
-            const std::string nonce_s = r.value ? std::to_string(r.value->nonce) : "(absent)";
-            const std::string bal_s = r.value ? intx::to_string(r.value->balance) : "-";
-            std::printf("  acc %s nonce=%s balance=%s\n", silkworm::to_hex(ByteView{r.addr.bytes, 20}).c_str(),
-                        nonce_s.c_str(), bal_s.c_str());
-        }
-    }
-    const auto& st = check(sc, Pass{.per_field = true}).stats;
-    std::printf("stats: ready=%u valid=%u conflict=%u applied=%u missing=%u\n", st.ready, st.valid, st.conflict,
-                st.applied, st.missing);
-    std::printf("conflicts:%s\n", conflicts_of(st).c_str());
-    CHECK(true);
 }
 
 TEST_CASE("The nonce-gap classifier reads the check's why", "[execution][reuse][directed]") {
