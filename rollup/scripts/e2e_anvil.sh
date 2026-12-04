@@ -6,7 +6,7 @@
 #   R1_LEN=3 R2_LEN=4 SCAN=1500   default range sizes and how many blocks to scan
 #   LEAF_CMD=$FAKE_LEAF   a single executable path (wrap a command line in a script)
 #   LEAF_FLAGS="--allow-fake-leaf"   extra z6m_rollup flags, word-split (a real leaf: LEAF_FLAGS="")
-#   BACKEND=mock  Z6M_ROLLUP  FAKE_LEAF  WITNESS_GENERATOR  BACKEND_CLI
+#   BACKEND=mock  ROLLUP_CLI  FAKE_LEAF  WITNESS_GENERATOR  BACKEND_CLI
 #   OUT STORE LOGS ANVIL_PORT
 set -euo pipefail
 
@@ -20,7 +20,7 @@ LOGS="${LOGS:-$OUT/logs-$RUNID}"
 RPC="${RPC:-http://127.0.0.1:18545}"
 WITNESS_DIR="${WITNESS_DIR:-}"
 BACKEND="${BACKEND:-mock}"
-Z6M_ROLLUP="${Z6M_ROLLUP:-$BUILD/rollup/driver/z6m_rollup}"
+ROLLUP_CLI="${ROLLUP_CLI:-$BUILD/rollup/driver/z6m_rollup}"
 FAKE_LEAF="${FAKE_LEAF:-$BUILD/rollup/leaf/z6m_fake_leaf}"
 WITNESS_GENERATOR="${WITNESS_GENERATOR:-$REPO/rollup/circuits/build/fold_test_main_cpp/fold_test_main}"
 BACKEND_CLI="${BACKEND_CLI:-$BUILD/rollup/backend/z6m_rollup_backend}"
@@ -40,7 +40,7 @@ fi
 for t in jq curl cast anvil forge sha256sum; do
   command -v "$t" >/dev/null || { echo "e2e_anvil: $t not in PATH (source the tools env)"; exit 2; }
 done
-for f in "$Z6M_ROLLUP" "$LEAF_CMD" "$WITNESS_GENERATOR" "$BACKEND_CLI"; do
+for f in "$ROLLUP_CLI" "$LEAF_CMD" "$WITNESS_GENERATOR" "$BACKEND_CLI"; do
   [ -x "$f" ] || { echo "e2e_anvil: not executable: $f"; exit 2; }
 done
 mkdir -p "$STORE" "$LOGS"
@@ -49,7 +49,7 @@ export TMPDIR="${TMPDIR:-$LOGS}"
 ROWS=()
 FAILED=0
 ANVIL_PID=""
-row() { ROWS+=("$1|$2|${3:--}|${4:--}"); [ "$2" = PASS ] || FAILED=1; }
+row() { ROWS+=("$1|$2|${3:--}|${4:--}"); [ "$2" = PASS ] || [ "$2" = INFO ] || FAILED=1; }
 MAIN_PID=$BASHPID
 # A die inside $(...) cannot add a row to the parent; it leaves the reason in a file.
 die() {
@@ -166,7 +166,7 @@ driver() {  # name from to [store] [leaf-cmd] [source args...]
   local name=$1 a=$2 b=$3 st=${4:-$STORE} leaf=${5:-$LEAF_CMD}
   local src=("${SRC[@]}")
   if [ $# -gt 5 ]; then shift 5; src=("$@"); fi
-  "$Z6M_ROLLUP" --chain chiado --from "$a" --to "$b" --backend "$BACKEND" --store "$st" "${src[@]}" \
+  "$ROLLUP_CLI" --chain chiado --from "$a" --to "$b" --backend "$BACKEND" --store "$st" "${src[@]}" \
     --leaf-cmd "$leaf" "${LEAF_EXTRA[@]}" --leaf-vk "$LEAF_VK" --root-c "$LEAF_ROOTC" --recurser-vk "$RECURSER_VK" \
     --witness-generator "$WITNESS_GENERATOR" >"$LOGS/driver_$name.log" 2>&1
 }
@@ -330,5 +330,5 @@ if driver single "$SB" "$SB"; then
   else row "single-block range ($SB) isAggregate=false accepted" FAIL "${GS:--}" "see send_s3.err"; fi
 else row "single-block range ($SB) isAggregate=false accepted" FAIL - "driver failed: $(tail -1 "$LOGS/driver_single.log")"; fi
 
-row "ranges (blocks with tx)" PASS - "r1=$TX1 r2=$TX2 r3=$TX3"
+row "ranges (blocks with tx)" INFO - "r1=$TX1 r2=$TX2 r3=$TX3"
 exit 0
