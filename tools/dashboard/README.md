@@ -8,8 +8,11 @@ Shows:
 - a Logs tab (node log plus extra sources) with level filter, search and pause
 - systemd user units and disk usage of configured paths (containers feed the node status, not a list)
 - node CPU (100% = one core busy) and memory (cgroup `memory.current` vs its limit; process vs page cache), host CPU and memory: sampled every 2 s, shown as a 10 s average
-- Main card: throughput; last block processed (number, ms, Mgas, txs, delay); block time mean · p50 · p95, gas and txs per block. Error count and valid/invalid totals sit under the sync status, bottom left
+- Main card: throughput; last block processed (number, ms, delay; Mgas, txs); block time mean · p50 · p95, gas and txs per block
+- Sidebar, bottom left: sync status with error count and valid/invalid totals; turns red on errors, and a Recent errors card opens under the main card
+- Layout (≥1100 px): main card on top; left column Recent blocks charts + Processing stages; right column System (resource tiles, units, storage) over Txfeed. One column below 1100 px; the sidebar becomes a top bar below 860 px
 - Txfeed: share of block txs the pool held and had pre-executed (`pool_hits`, `pool_warmed` on VALID lines), the current set from the node's `txpool pending=...` status line, and gossip rates from the txfeed log (`logs.txfeed`)
+- Theme: toggle in the sidebar (stored), or `?theme=light|dark` in the URL for one load
 
 Missing optional sources (logs, containers, units, paths) are hidden.
 
