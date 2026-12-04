@@ -13,7 +13,7 @@ The steps below take a fresh NVIDIA box from nothing to real ZisK proofs (the pi
 | Source chain | Gnosis mainnet, `--chain gnosis`, chain id 100. Chiado (10200) stays only as an offline corpus; nothing here runs against a live Chiado node |
 | Leaf ELF | Z14 rollup guest for ZisK 1.4, gated block-proof ELF sha256 `69bcee2f9e4b4d4b1b791f1f89251ce13719aa71f00532c7bb3754ce1cfeb21c` (Z14 069fab081 (integration renumbering); Z14 owns the ELF). The 1.3.2 guest `2f20d4a8...` does not run under 1.4 (new memory map) |
 | ZisK | `$ZISK_VERSION` (git tag `$ZISK_TAG`, commit `64a1f16`), blake3 keys, pilfflonk wrap (`--pilfflonk`). 1.4 ships no PLONK key and no PLONK verifier. Version-specific values: table "Version-specific facts" below |
-| GPUs | ZisK runs on GPU 0 only (`CUDA_VISIBLE_DEVICES=0`, no spanning). GPU 1 belongs to the Airbender line (`--prover airbender:1`, not built in this tree) |
+| GPUs | The two cards are a pool (owner decision 2026-12-04): every GPU process takes a free card through `/root/locks/gpu<N>.lock`, either with `/root/locks/gpu_run.sh CMD...` or the server's `--gpu-pool /root/locks --gpus 0,1`. One ZisK process per card, no spanning. Airbender (not built in this tree) takes cards from the same pool |
 | Sample blocks | Gnosis mainnet 49612127..49612341 (215 blocks, witnesses synthesized from public RPC; native, rollup and `ziskemu` replay 215/215, G1 gate V) |
 | Settlement | Local anvil only (chain 31337). The contract proves execution, not consensus (`settlement.md`) |
 
@@ -21,7 +21,7 @@ Related records: `proving_api.md`, `driver.md`, `aggregator.md`, `wrapper.md`, `
 
 | Layout | GPU box runs | Local machine runs | Steps |
 |---|---|---|---|
-| API mode (default) | `z6m_prove_server` on `127.0.0.1:8080` with `--prover zisk:0`, `keys.json` and the real ZisK tools | `prover_tunnel.sh`, then the driver and the live loop with `--prover-url http://127.0.0.1:8080` | 1 to 12 on the GPU box, then 12a, then 13 to 15 with their API mode variants |
+| API mode (default) | `z6m_prove_server` on `127.0.0.1:8080` with `--prover zisk --gpu-pool /root/locks --gpus 0,1`, `keys.json` and the real ZisK tools | `prover_tunnel.sh`, then the driver and the live loop with `--prover-url http://127.0.0.1:8080` | 1 to 12 on the GPU box, then 12a, then 13 to 15 with their API mode variants |
 | Local mode (alternative) | Everything: the driver and the live loop call the ZisK tools directly | Nothing | 1 to 16 on the GPU box, commands as written |
 
 The HTTP contract, the tunnel and the client checks are in `proving_api.md`.
@@ -40,7 +40,7 @@ export WORK=$HOME/z6m
 export ZISK_HOME=$WORK/zisk-$ZISK_VERSION/home-blake3
 export PILFFLONK_JS=$ZISK_HOME/zisk/pilfflonk-js
 export PKS=$ZISK_HOME/provingKeySnark
-export CUDA_VISIBLE_DEVICES=0 CUDA_DEVICE_ORDER=PCI_BUS_ID
+export CUDA_DEVICE_ORDER=PCI_BUS_ID  # the card comes from the pool: run GPU steps as /root/locks/gpu_run.sh CMD...
 export OUT=$REPO/temp/runtime/m6
 export TMPDIR=$OUT/tmp
 export ELF=$XFER/leaf-69bcee2f.elf
@@ -64,7 +64,7 @@ export PATH=$WORK/zisk-$ZISK_VERSION/bin:$WORK/zisk-$ZISK_VERSION/cargo/bin:$HOM
 | `TMPDIR` on disk | `/tmp` is often tmpfs; the ZisK tools and the SDK write large temporary files there. `temp/` is git-ignored |
 | `WORK`, `ZISK_HOME` | `install_zisk_gpu.sh` builds into `$WORK/zisk-$ZISK_VERSION` and puts the blake3 keys in `home-blake3`; ZisK resolves `provingKey`, `provingKeySnark`, `cache` and `recurser` below `ZISK_HOME` |
 | `PILFFLONK_JS`, `PKS` | `cargo-zisk verify` of a pilfflonk proof runs `$PILFFLONK_JS/bin/verify.js` under node 18 or newer; `PKS` is the pilfflonk key dir (`-w` of `wrap`) |
-| `CUDA_VISIBLE_DEVICES=0`, `CUDA_DEVICE_ORDER=PCI_BUS_ID` | ZisK owns GPU 0 only; the server sets both on every child it starts |
+| `CUDA_VISIBLE_DEVICES`, `CUDA_DEVICE_ORDER=PCI_BUS_ID` | Set per step to the card taken from the pool (`gpu_run.sh` or the server's `--gpu-pool`); never pinned by hand |
 | `ZISKEMU` | Read by `z6m_zisk_leaf.sh`, the emulator leaf the driver runs before every proof |
 | `ANVIL_PORT` | The live loop's and `gpu_preflight.sh`'s default settlement port |
 | `PATH` | The installed ZisK binaries; `$HOME/.foundry/bin` is the default `foundryup` location of forge, cast and anvil |
@@ -567,7 +567,7 @@ cargo-zisk verify -p $OUT/fold.snark --setup-vk $OUT/recurser_vk.json --pilfflon
 
 | Item | Value |
 |---|---|
-| Purpose | API mode: `z6m_prove_server` on the GPU box (127.0.0.1:8080, ZisK on GPU 0 only: `--prover zisk:0`), reached from the local machine through `prover_tunnel.sh`. Contract: `proving_api.md` |
+| Purpose | API mode: `z6m_prove_server` on the GPU box (127.0.0.1:8080, ZisK on any free pool card: `--prover zisk --gpu-pool /root/locks --gpus 0,1`), reached from the local machine through `prover_tunnel.sh`. Contract: `proving_api.md` |
 | Skip | In local mode: run steps 13 to 15 on the GPU box as written |
 | Time | Server start: seconds (reads the leaf ELF, probes the ZisK version and hardware) |
 | Disk | `$OUT/jobs`: inputs, proofs and logs per job, about the same as a driver store |
@@ -576,15 +576,19 @@ On the GPU box (after steps 1 to 12; `keys.json` from step 9):
 
 ```
 mkdir -p $OUT/jobs
-Z6M_ZISK_ELF=$ELF Z6M_ZISK_ELF_SHA256=$ELF_SHA $PSRV --jobs-dir $OUT/jobs --listen 127.0.0.1:8080 --prover zisk:0 \
+Z6M_ZISK_ELF=$ELF Z6M_ZISK_ELF_SHA256=$ELF_SHA $PSRV --jobs-dir $OUT/jobs --listen 127.0.0.1:8080 --prover zisk --gpu-pool /root/locks --gpus 0,1 \
   --zisk-version "$ZISK_VERSION" --leaf-cmd $LEAF_CMD --keys-json $OUT/keys.json \
   --zisk-cli $(command -v cargo-zisk) --zisk-dev-cli $(command -v cargo-zisk-dev) --zisk-host $P \
   --leaf-elf $ELF --aggregation-toml $TOML --proving-key-snark $PKS --gpu \
   --zisk-resident $P --zisk-resident-idle-s 30 \
   > $OUT/prove-server.log 2>&1 &
 curl -s --retry 10 --retry-connrefused --retry-delay 2 http://127.0.0.1:8080/v1/health \
-  | jq -c '{zisk, tool, workers, provers, keys, leafElfSha256, warning}'
+  | jq -c '{zisk, tool, workers, provers, keys, leafElfSha256, allowListElf, warning}'
 ```
+
+| Check | Meaning |
+|---|---|
+| Allow-list ELF | Folds (`cargo-zisk aggregate`) and the resident prover read `$TOML`'s program from `<cargo target dir of rollup/circuits>/elf/riscv64ima-zisk-zkvm-elf/release/z6m_gnosis_leaf`, not from `--leaf-elf`. The server stages `$ELF` there at start when the file is absent (`--stage-leaf-elf auto`, real ZisK) and refuses to start when a different ELF is there: rerun `stage_leaf_elf.sh $ELF` after a new ELF. Health `allowListElf.sha256` must equal `0x$ELF_SHA`. A missing file used to fail every fold at `Failed to read ELF ... (are the guest programs built for this profile?)` |
 
 On the local machine: a checkout of `$BRANCH` with the shell variables set for that machine, `$DRV` built (step 6 without the GPU host), `ziskemu` `$ZISK_VERSION` (CPU) for the local emulator leaves, `$ELF`, `$SAMPLES`, and `$OUT/keys.json` copied from the GPU box. The identity and known-hosts files are explicit; the tunnel never reads `~/.ssh`.
 
@@ -743,7 +747,7 @@ kill $ANVIL_PID
 |---|---|
 | Purpose | `z6m_live.py --backend zisk --deploy-verifier zisk` replaying mainnet samples 49612128..49612147 from the `dir` source, settling ranges of 10 on anvil, watched by the proving dashboard |
 | First run | This is the first full zisk live loop run anywhere: on the fake toolchain the loop cannot settle (the real verifier rejects fake proofs and the loop refuses the mock verifier), so no earlier step covers it |
-| Time | Estimate 15 to 25 min for 20 blocks one-shot (E10). Block jobs pass `--stop-after leaf`: one block proof each (18 to 20 s measured), no wrap. Each range job of 10 reuses the leaves, then runs 9 folds and 1 wrap (one-shot about 3 min with verifies; resident about 0.17 s per fold plus 3.6 s for the wrap). Block jobs take priority, so settlement trails tip proving |
+| Time | Estimate 15 to 25 min for 20 blocks one-shot (E10). Block jobs pass `--stop-after leaf`: one block proof each (18 to 20 s measured), no wrap. Each range job of 10 reuses the leaves, then runs 9 folds and 1 wrap (one-shot about 3 min with verifies; resident about 0.17 s per fold plus 3.6 s for the wrap). A full proven range settles before the next block job starts, so settlement keeps going while tip proving lags the chain |
 | Disk | Estimate 100 MB per 20 blocks; the loop prunes old jobs |
 
 ```

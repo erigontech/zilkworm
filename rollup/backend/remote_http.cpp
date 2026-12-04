@@ -192,7 +192,7 @@ std::expected<HttpReply, HttpFailure> exchange(int fd, const HttpUrl& url, std::
     *fresh = true;
     std::string req = std::string(method) + " " + std::string(target) + " HTTP/1.1\r\nHost: " + host_header(url) +
                       (keep_alive ? "\r\nConnection: keep-alive" : "\r\nConnection: close") + "\r\nAccept: */*\r\n";
-    if (method == "POST" || !body.empty())
+    if (method == "POST" || method == "PUT" || !body.empty())
         req += "Content-Type: " + std::string(content_type) + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
     for (const auto& [k, v] : extra) req += k + ": " + v + "\r\n";
     req += "\r\n";

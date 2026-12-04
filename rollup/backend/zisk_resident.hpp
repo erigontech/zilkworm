@@ -63,6 +63,8 @@ public:
     uint64_t spawns() const;
     bool disabled() const { return disabled_.load(); }
     std::string start_error() const;
+    // Spawn and exit hooks, under the client lock.
+    void set_lifecycle(std::function<void()> spawned, std::function<void()> exited);
 
     static constexpr size_t kMaxLine = size_t{1} << 20;
 
@@ -100,6 +102,7 @@ private:
     mutable std::mutex err_mu_;
     std::string start_error_;
     std::chrono::steady_clock::time_point last_{};
+    std::function<void()> on_spawn_, on_exit_;
     std::thread idle_thread_;
 };
 

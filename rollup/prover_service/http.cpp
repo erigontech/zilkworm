@@ -341,8 +341,8 @@ bool HttpServer::serve_one(int fd, std::string& buf, bool last, bool* keep) {
         if (v.empty() || v.size() > 15 || !std::all_of(v.begin(), v.end(), [](unsigned char c) { return std::isdigit(c); }))
             return close_with(400, "bad Content-Length");
         length = std::stoull(v);
-    } else if (req.method == "POST") {
-        return close_with(411, "POST needs Content-Length");
+    } else if (req.method == "POST" || req.method == "PUT") {
+        return close_with(411, req.method + " needs Content-Length");
     }
     const size_t limit = limit_ ? limit_(req.path) : 0;
     if (length > limit)

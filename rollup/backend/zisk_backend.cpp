@@ -437,6 +437,13 @@ fs::path resolve_proving_key_snark(const BackendConfig& c) {
     return home && *home ? fs::path(home) / ".zisk" / "provingKeySnark" : fs::path();
 }
 
+fs::path resolve_proving_key(const BackendConfig& c) {
+    if (!c.proving_key.empty()) return c.proving_key;
+    if (const char* h = std::getenv("ZISK_HOME"); h && *h) return fs::path(h) / "provingKey";
+    const char* home = std::getenv("HOME");
+    return home && *home ? fs::path(home) / ".zisk" / "provingKey" : fs::path();
+}
+
 bool version_line_matches(std::string_view line, std::string_view want) {
     auto bare = [](std::string_view v) { return v.starts_with('v') || v.starts_with('V') ? v.substr(1) : v; };
     want = bare(want);
@@ -458,7 +465,8 @@ fs::path pilfflonk_vk_path(const fs::path& pks) {
 
 std::vector<std::string> resident_argv(const BackendConfig& c) {
     std::vector<std::string> argv = {c.zisk_resident.string(), "resident", "--elf", c.leaf_elf.string()};
-    if (!c.proving_key.empty()) argv.insert(argv.end(), {"--proving-key", c.proving_key.string()});
+    // The resident requires both key paths.
+    argv.insert(argv.end(), {"--proving-key", resolve_proving_key(c).string()});
     argv.insert(argv.end(), {"--proving-key-snark", resolve_proving_key_snark(c).string()});
     if (!c.aggregation_toml.empty()) argv.insert(argv.end(), {"--aggregation-toml", c.aggregation_toml.string()});
     if (c.gpu) argv.push_back("--gpu");
@@ -566,6 +574,64 @@ Result<Stream> publics_from_solidity_form(std::span<const uint8_t> form) {
             if (form[8 * k + i] != 0) return fail("publicValues slot " + std::to_string(k) + " has a non-zero high half");
     }
     return s;
+}
+
+Result<AllowListElf> stage_allow_list_elf(const fs::path& toml, const fs::path& elf, const fs::path& log_dir) {
+    auto text = read_file(toml);
+    if (!text) return std::unexpected(text.error());
+    AllowListElf out;
+    // First name of `programs = [...]`.
+    for (size_t pos = 0; pos < text->size();) {
+        const size_t eol = std::min(text->find('\n', pos), text->size());
+        const std::string_view line = std::string_view(*text).substr(pos, eol - pos);
+        if (line.starts_with("programs") && line.find('=') != std::string_view::npos) {
+            const size_t open = text->find('[', pos);
+            const size_t close = open == std::string::npos ? open : text->find(']', open);
+            const size_t q0 = close == std::string::npos ? close : text->find('"', open);
+            const size_t q1 = q0 == std::string::npos || q0 > close ? std::string::npos : text->find('"', q0 + 1);
+            if (q1 != std::string::npos && q1 < close) out.program = text->substr(q0 + 1, q1 - q0 - 1);
+            break;
+        }
+        pos = eol + 1;
+    }
+    if (out.program.empty()) return out;
+    std::error_code ec;
+    const fs::path def = fs::weakly_canonical(toml, ec);
+    const fs::path manifest = def.parent_path().parent_path() / "Cargo.toml";
+    if (def.parent_path().filename() != "aggregations" || !fs::is_regular_file(manifest, ec))
+        return fail("aggregation TOML " + toml.string() + " must sit at <guest workspace>/aggregations/ next to " +
+                    manifest.string());
+    fs::create_directories(log_dir, ec);
+    const fs::path meta = log_dir / "cargo-metadata.json";
+    if (auto r = run_command({"cargo", "metadata", "--offline", "--no-deps", "--format-version", "1", "--manifest-path",
+                              manifest.string()},
+                             log_dir / "cargo-metadata.log", std::chrono::seconds(120), meta);
+        !r)
+        return fail("cannot locate the allow-list ELF of " + toml.string() + ": cargo metadata failed (" + r.error().message +
+                    "); put cargo on PATH or run rollup/circuits/stage_leaf_elf.sh <ELF>");
+    auto mtext = read_file(meta);
+    const json m = mtext ? json::parse(*mtext, nullptr, false) : json();
+    if (!m.is_object() || !m.contains("target_directory") || !m["target_directory"].is_string())
+        return fail("cargo metadata for " + manifest.string() + " has no target_directory");
+    out.path = fs::path(m["target_directory"].get<std::string>()) / "elf" / "riscv64ima-zisk-zkvm-elf" / "release" / out.program;
+    auto want = read_file(elf);
+    if (!want) return std::unexpected(want.error());
+    out.sha256 = to_hex(sha256_of(*want));
+    if (fs::exists(out.path, ec)) {
+        auto have = read_file(out.path);
+        if (!have) return std::unexpected(have.error());
+        if (*have == *want) return out;
+        return fail("allow-list ELF " + out.path.string() + " (sha256 " + to_hex(sha256_of(*have)) + ") differs from --leaf-elf " +
+                    elf.string() + " (sha256 " + out.sha256 + "); the recurser would bind another program. Stage it: " +
+                    "rollup/circuits/stage_leaf_elf.sh " + elf.string());
+    }
+    fs::create_directories(out.path.parent_path(), ec);
+    const fs::path tmp = out.path.string() + ".tmp";
+    if (auto r = write_file(tmp, *want); !r) return std::unexpected(r.error());
+    fs::rename(tmp, out.path, ec);
+    if (ec) return fail("cannot stage " + out.path.string() + ": " + ec.message());
+    out.staged = true;
+    return out;
 }
 
 }  // namespace zilk::rollup

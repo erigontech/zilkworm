@@ -9,6 +9,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
 #include <cerrno>
 #include <csignal>
 #include <signal.h>
@@ -35,6 +37,8 @@
 #include "node_source.hpp"
 #include "parse_u64.hpp"
 #include "proof_store.hpp"
+#include "range_plan.hpp"
+#include "remote_zisk_backend.hpp"
 #include "rpc_source.hpp"
 #include "shaping.hpp"
 
@@ -270,6 +274,39 @@ private:
         if (a.local_inspect) e["localInspect"] = *a.local_inspect;
     }
 
+    // Server range job fields of one blocks[] or folds[] entry.
+    static void remote_entry_fields(json& e, const json& j, const json& status) {
+        for (const char* k : {"tool", "prover"})
+            if (j.contains(k) && j[k].is_string()) e[k] = j[k];
+        if (e.contains("tool")) e["real"] = is_real_tool(e["tool"].get<std::string>());
+        if (j.contains("resident") && j["resident"].is_boolean()) e["resident"] = j["resident"];
+        for (const char* k : {"proveMs", "proofBytes", "verifyMs"})
+            if (j.contains(k) && j[k].is_number_unsigned()) e[k] = j[k];
+        if (j.contains("verify") && j["verify"].is_string()) e["verify"] = j["verify"];
+        if (j.contains("jobId") && j["jobId"].is_string()) e["remoteJob"] = j["jobId"];
+        if (j.contains("gpu") && j["gpu"].is_number_integer()) e["gpu"] = j["gpu"];
+        if (status.contains("hardwareId") && status["hardwareId"].is_string()) e["hardwareId"] = status["hardwareId"];
+        if (!j.contains("stageMs") || !j["stageMs"].is_object()) return;
+        e["remoteStageMs"] = j["stageMs"];
+        for (const auto& [stage, key] : {std::pair{"queue", "queueMs"}, std::pair{"start", "startMs"}, std::pair{"execute", "executeMs"},
+                                         std::pair{"preExecute", "preExecuteMs"}, std::pair{"executeWait", "executeWaitMs"},
+                                         std::pair{"gpuLock", "gpuLockMs"}})
+            if (j["stageMs"].contains(stage) && j["stageMs"][stage].is_number_unsigned()) e[key] = j["stageMs"][stage];
+    }
+    static bool earlier_than(const json& j, std::optional<uint64_t> t) {
+        return t && j.is_object() && j.contains("endedAtMs") && j["endedAtMs"].is_number_unsigned() && j["endedAtMs"].get<uint64_t>() < *t;
+    }
+    struct LocalLeaf {
+        Stream stream{};
+        std::optional<uint64_t> steps;
+        uint64_t ms = 0;
+        bool cached = false;
+        std::string error, result;
+    };
+    LocalLeaf local_leaf(uint64_t n, const JobFacts& jf, const BlockRef* anchor);
+    int range_job_run();
+    int calldata_stage(const ProofArtifact& wrapped, const BlockRef& anchor_ref, bool aggregate, uint64_t ra, uint64_t rb);
+
     void sweep_stray_temps();
     json drop_outputs() const {
         json removed = json::array();
@@ -322,6 +359,7 @@ private:
     bool events_open_ = false;
     std::atomic<bool> cancel_ahead_{false};
     std::string hardware_id_;
+    std::string range_id_;
 };
 
 void Driver::sweep_stray_temps() {
@@ -831,6 +869,7 @@ int Driver::finish(int code, const std::string& note) {
     json e = base_event("run", code == 0 ? "done" : "stopped", run_span_);
     if (!note.empty()) e["error"] = note;
     if (o_.stop_after_leaf) e["stopAfter"] = "leaf";
+    if (!range_id_.empty()) e["rangeId"] = range_id_;
     if (code != 0) e["removedOutputs"] = drop_outputs();
     events_.emit(std::move(e));
     if (code == 0 && events_.failed()) {
@@ -917,6 +956,7 @@ int Driver::run_locked() {
         err_ << "error: " << *bad << "\n";
         return finish(1, *bad);
     }
+    if (o_.range_job) return range_job_run();
     std::vector<std::optional<JobFacts>> wf;
     std::vector<std::string> werr;
     witness_phase(wf, werr);
@@ -1145,13 +1185,25 @@ int Driver::run_locked() {
 
     // Anchor and calldata
     auto anchor_range = artifact_range(arts.front(), o_.chain_id);
-    auto cd = calldata_json(wrapped);
-    if (!anchor_range || !cd) {
-        const std::string m = !anchor_range ? anchor_range.error().message : cd.error().message;
-        err_ << "error: " << m << "\n";
-        return finish(1, m);
+    if (!anchor_range) {
+        err_ << "error: " << anchor_range.error().message << "\n";
+        return finish(1, anchor_range.error().message);
     }
-    json anchor = ref_json(anchor_range->anchor);
+    if (const int rc = calldata_stage(wrapped, anchor_range->anchor, aggregate, ra, rb); rc != 0) return rc;
+    out_ << "range " << o_.from << "-" << o_.to << " leaf=" << tag_ << " backend=" << o_.backend << "\n";
+    out_ << "calldata: " << (range_dir() / "calldata.json").string() << "\n";
+    out_ << "anchor: " << (range_dir() / "anchor.json").string() << "\n";
+    out_ << "tree: " << (range_dir() / "tree.json").string() << "\n";
+    return finish(0, "");
+}
+
+int Driver::calldata_stage(const ProofArtifact& wrapped, const BlockRef& anchor_ref, bool aggregate, uint64_t ra, uint64_t rb) {
+    auto cd = calldata_json(wrapped);
+    if (!cd) {
+        err_ << "error: " << cd.error().message << "\n";
+        return finish(1, cd.error().message);
+    }
+    json anchor = ref_json(anchor_ref);
     anchor["chainId"] = o_.chain_id;
     anchor["leaf"] = tag_;
     json calldata = *cd;
@@ -1199,7 +1251,508 @@ int Driver::run_locked() {
             events_.emit(std::move(e));
         }
     }
-    out_ << "range " << o_.from << "-" << o_.to << " leaf=" << tag_ << " backend=" << o_.backend << "\n";
+    return 0;
+}
+
+Driver::LocalLeaf Driver::local_leaf(uint64_t n, const JobFacts& jf, const BlockRef* anchor) {
+    LocalLeaf out;
+    const fs::path d = job_dir(n);
+    auto valid = [&](const Stream& s) -> std::string {
+        auto range = decode(s, o_.chain_id);
+        if (!range) return "leaf stream does not decode: " + std::string(to_string(range.error()));
+        if (range->terminal.number != n || range->anchor.number + 1 != n || range->terminal.hash != jf.facts.hash ||
+            range->terminal.state_root != jf.facts.state_root || range->anchor.hash != jf.facts.parent_hash)
+            return "leaf stream does not describe block " + std::to_string(n) + " of its witness";
+        if (anchor && range->anchor != *anchor) return "leaf stream anchor is not the parent header of block " + std::to_string(n);
+        return "";
+    };
+    auto j = read_json(d / "leaf.json");
+    auto cached = read_file(d / "leaf.stream");
+    if (j && cached && cached->size() == kStreamBytes && j->value("leaf", "") == tag_ && j->value("backend", "") == o_.backend &&
+        j->value("witnessSha256", "") == jf.witness_sha && j->value("mfbdSha256", "") == jf.mfbd_sha &&
+        j->value("streamSha256", "") == sha256_hex(*cached)) {
+        std::memcpy(out.stream.data(), cached->data(), kStreamBytes);
+        if (valid(out.stream).empty()) {
+            out.cached = true;
+            if (j->contains("steps") && (*j)["steps"].is_number_unsigned()) out.steps = (*j)["steps"].get<uint64_t>();
+            return out;
+        }
+    }
+    std::error_code ec;
+    fs::remove(d / "leaf.json", ec);
+    LeafJob lj;
+    lj.mfbd = d / "block.mfbd";
+    lj.witness_json = d / "witness.json";
+    if (jf.witness_bytes == 0) fs::remove(lj.witness_json, ec);
+    lj.out = d / "leaf.stream";
+    lj.chain_id = o_.chain_id;
+    lj.steps = &out.steps;
+    lj.cancel = &cancel_ahead_;
+    const auto x0 = std::chrono::steady_clock::now();
+    auto stream = leaf_.run(lj);
+    out.ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - x0).count());
+    if (!stream) {
+        out.result = stream.error().kind == LeafErrorKind::interrupted ? "interrupted" : "not_provable";
+        out.error = std::string(to_string(stream.error().kind)) + ": " + stream.error().message +
+                    (stream.error().stderr_tail.empty() ? "" : " | " + stream.error().stderr_tail);
+        return out;
+    }
+    out.stream = *stream;
+    if (auto bad = valid(out.stream); !bad.empty()) {
+        out.result = "not_provable";
+        out.error = bad;
+    }
+    return out;
+}
+
+int Driver::range_job_run() {
+    auto* rp = dynamic_cast<RangeProver*>(backend_.get());
+    if (rp == nullptr) return finish(2, "--range-job needs the remote zisk backend (--prover-url)");
+    const size_t count = static_cast<size_t>(o_.to - o_.from + 1);
+    const RangePlan plan = range_fold_plan(count);
+    const auto run_t0 = std::chrono::steady_clock::now();
+    auto ms_since = [](std::chrono::steady_clock::time_point t) {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t).count());
+    };
+    auto range_event = [&](std::string_view result, const Span& sp) {
+        json e = base_event("range", result, sp);
+        e["rangeId"] = range_id_;
+        e["size"] = count;
+        return e;
+    };
+    const Span open_span;
+    auto opened = rp->open_range(o_.from, count);
+    if (!opened) {
+        json e = range_event("failed", open_span);
+        e["error"] = opened.error().message;
+        events_.emit(std::move(e));
+        err_ << "error: " << opened.error().message << "\n";
+        return finish(1, opened.error().message);
+    }
+    range_id_ = *opened;
+    if (auto r = write_atomic(range_dir() / "range_job.json", json{{"rangeId", range_id_}, {"from", o_.from}, {"to", o_.to}}.dump(2) + "\n"); !r)
+        err_ << "warning: " << r.error().message << "\n";
+    events_.emit(range_event("open", open_span));
+
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::optional<JobFacts>> facts(count);
+    std::vector<std::optional<LocalLeaf>> local(count);
+    std::vector<std::map<std::string, uint64_t>> put_timing(count);
+    std::vector<Span> put_span(count);
+    std::string fatal, fatal_result, fatal_kind;
+    std::atomic<bool> abort{false};
+    auto set_fatal = [&](std::string_view kind, std::string_view result, const std::string& why) {
+        {
+            std::lock_guard lock(mu);
+            if (fatal.empty()) {
+                fatal = why;
+                fatal_result = std::string(result);
+                fatal_kind = std::string(kind);
+            }
+        }
+        abort = true;
+        cancel_ahead_.store(true);
+        cv.notify_all();
+    };
+    uint64_t first_put_wall = 0;
+    std::optional<std::chrono::steady_clock::time_point> first_put;
+
+    std::thread feeder([&] {
+        block_stop_signals();
+        for (size_t i = 0; i < count && !abort; ++i) {
+            const uint64_t n = o_.from + i;
+            Span sp;
+            json ev;
+            bool skipped = false;
+            Result<JobFacts> r = fail("unset");
+            try {
+                r = ScopedStopHandlers::stop_requested() ? Result<JobFacts>(fail("interrupted")) : do_witness(n, &skipped, sp, ev);
+            } catch (const std::exception& ex) {
+                r = fail(std::string("exception: ") + ex.what());
+            }
+            const bool stopped = !r && ScopedStopHandlers::stop_requested();
+            json e = base_event("witness", r ? (skipped ? "skipped" : "done") : (stopped ? "interrupted" : "failed"), sp);
+            e.merge_patch(ev);
+            e["block"] = n;
+            e["rangeId"] = range_id_;
+            if (r) {
+                e["blockHash"] = to_hex(r->facts.hash);
+                e["gasUsed"] = r->facts.gas_used;
+                e["txCount"] = r->facts.tx_count;
+            } else {
+                e["error"] = r.error().message;
+            }
+            events_.emit(std::move(e));
+            if (!r) {
+                err_ << "block " << n << " stops the range (witness): " << r.error().message << "\n";
+                set_fatal("witness", stopped ? "interrupted" : "failed", "witness for block " + std::to_string(n) + ": " + r.error().message);
+                break;
+            }
+            auto mfbd = read_file(job_dir(n) / "block.mfbd");
+            const Span ps;
+            auto put = mfbd ? rp->put_range_block(range_id_, n, r->facts.hash, *mfbd) : Result<RangeProver::Put>(fail("cannot read block.mfbd"));
+            if (!put) {
+                set_fatal("leaf", ScopedStopHandlers::stop_requested() ? "interrupted" : "failed",
+                          "upload of block " + std::to_string(n) + ": " + put.error().message);
+                break;
+            }
+            std::lock_guard lock(mu);
+            if (!first_put) {
+                first_put = std::chrono::steady_clock::now();
+                first_put_wall = ms_since(run_t0);
+            }
+            facts[i] = *r;
+            put_timing[i] = put->timing;
+            put_span[i] = ps;
+            cv.notify_all();
+        }
+        source_.release_connections();
+    });
+    std::thread executor([&] {
+        block_stop_signals();
+        for (size_t i = 0; i < count; ++i) {
+            JobFacts jf;
+            {
+                std::unique_lock lock(mu);
+                cv.wait(lock, [&] { return abort.load() || facts[i].has_value(); });
+                if (abort) return;
+                jf = *facts[i];
+            }
+            const uint64_t n = o_.from + i;
+            std::optional<BlockRef> anchor;
+            if (i == 0) {
+                std::string why;
+                anchor = first_anchor(jf, &why);
+                if (!anchor) {
+                    set_fatal("leaf", "not_provable", "block " + std::to_string(n) + ": " + why);
+                    return;
+                }
+            }
+            LocalLeaf l;
+            try {
+                l = local_leaf(n, jf, anchor ? &*anchor : nullptr);
+            } catch (const std::exception& ex) {
+                l.result = "failed";
+                l.error = std::string("exception: ") + ex.what();
+            }
+            if (!l.error.empty()) {
+                set_fatal("leaf", l.result, "block " + std::to_string(n) + ": " + l.error);
+                return;
+            }
+            std::lock_guard lock(mu);
+            local[i] = l;
+        }
+    });
+
+    // Lazy block proof fetch into the local proof store.
+    std::deque<std::pair<size_t, std::string>> fetch_q;
+    bool fetch_done = false;
+    std::string fetch_error;
+    std::thread fetcher([&] {
+        block_stop_signals();
+        for (;;) {
+            std::pair<size_t, std::string> job;
+            Stream want{};
+            {
+                std::unique_lock lock(mu);
+                cv.wait(lock, [&] { return fetch_done || !fetch_q.empty(); });
+                if (fetch_q.empty()) return;
+                job = fetch_q.front();
+                fetch_q.pop_front();
+                want = local[job.first]->stream;
+            }
+            const size_t i = job.first;
+            const uint64_t n = o_.from + i;
+            const Span sp;
+            const json entry = json::parse(job.second);
+            auto have = pstore_.load(o_.backend, Stage::leaf, n - 1, n);
+            if (have && have->remote_job == entry.value("jobId", "") && have->publics == want && tag_ok(Stage::leaf, n - 1, n)) continue;
+            clear_tag(Stage::leaf, n - 1, n);
+            auto art = rp->fetch_range_block(range_id_, job.second, want);
+            Result<ProofArtifact> saved = art ? pstore_.save(*art) : Result<ProofArtifact>(std::unexpected(art.error()));
+            Result<void> tagged = saved ? write_tag(Stage::leaf, n - 1, n) : Result<void>(std::unexpected(saved.error()));
+            if (tagged) {
+                const LocalLeaf& l = *local[i];
+                auto range = decode(want, o_.chain_id);
+                json lj;
+                lj["block"] = n;
+                lj["leaf"] = tag_;
+                lj["backend"] = o_.backend;
+                lj["streamSha256"] = sha256_hex(std::span<const uint8_t>(want.data(), want.size()));
+                lj["witnessSha256"] = facts[i]->witness_sha;
+                lj["mfbdSha256"] = facts[i]->mfbd_sha;
+                lj["publics"] = to_hex(want);
+                if (range) {
+                    lj["anchor"] = ref_json(range->anchor);
+                    lj["terminal"] = ref_json(range->terminal);
+                }
+                if (l.steps) lj["steps"] = *l.steps;
+                lj["rangeId"] = range_id_;
+                tagged = write_atomic(job_dir(n) / "leaf.json", lj.dump(2) + "\n");
+            }
+            json e = base_event("proof_fetch", tagged ? "done" : "failed", sp);
+            e["event"] = "proof_fetch";
+            e["block"] = n;
+            e["rangeId"] = range_id_;
+            if (entry.contains("gpu") && entry["gpu"].is_number_integer()) e["gpu"] = entry["gpu"];
+            if (art) {
+                e["remoteJob"] = art->remote_job;
+                for (const auto& [k, v] : art->timing) e[k] = v;
+                if (art->local_inspect) e["localInspect"] = *art->local_inspect;
+            }
+            if (!tagged) {
+                e["error"] = tagged.error().message;
+                std::lock_guard lock(mu);
+                if (fetch_error.empty()) fetch_error = "block " + std::to_string(n) + " proof fetch: " + tagged.error().message;
+            }
+            events_.emit(std::move(e));
+        }
+    });
+    auto join_all = [&] {
+        {
+            std::lock_guard lock(mu);
+            fetch_done = true;
+        }
+        cv.notify_all();
+        if (feeder.joinable()) feeder.join();
+        if (executor.joinable()) executor.join();
+        if (fetcher.joinable()) fetcher.join();
+    };
+    auto stop_range = [&](std::string_view kind, std::string_view result, const std::string& why) {
+        abort = true;
+        cancel_ahead_.store(true);
+        join_all();
+        const Span sp;
+        json e = base_event(kind, result, sp);
+        e["rangeId"] = range_id_;
+        e["error"] = why;
+        events_.emit(std::move(e));
+        json r = range_event(result == "interrupted" ? "interrupted" : "failed", run_span_);
+        r["error"] = why;
+        events_.emit(std::move(r));
+        err_ << "range " << o_.from << "-" << o_.to << " stops (" << kind << " " << result << "): " << why << "\n";
+        return finish(1, why);
+    };
+
+    std::vector<bool> leaf_seen(count, false), fold_seen(plan.nodes.size() - count, false);
+    std::string version;
+    std::optional<uint64_t> server_t0;  // server clock at this run's first status
+    json last;
+    const auto deadline = std::chrono::steady_clock::now() + o_.keys.zisk_timeout * static_cast<int64_t>(count + 2);
+    bool waiting_local = false;
+    for (;;) {
+        if (ScopedStopHandlers::stop_requested()) return stop_range("range", "interrupted", "interrupted");
+        std::string f_why, f_res, f_kind;
+        {
+            std::lock_guard lock(mu);
+            f_why = fatal;
+            f_res = fatal_result;
+            f_kind = fatal_kind;
+        }
+        // join_all takes mu, so act outside it.
+        if (!f_why.empty()) {
+            if (f_kind == "witness") {
+                abort = true;
+                join_all();
+                json r = range_event("failed", run_span_);
+                r["error"] = f_why;
+                events_.emit(std::move(r));
+                return finish(1, f_why);
+            }
+            return stop_range(f_kind, f_res, f_why);
+        }
+        if (std::chrono::steady_clock::now() > deadline) return stop_range("range", "failed", "range job timed out");
+        auto st = rp->range_status(range_id_, version, waiting_local ? 1 : 20);
+        if (!st) {
+            if (ScopedStopHandlers::stop_requested()) continue;
+            err_ << "warning: range status: " << st.error().message << " (retrying)\n";
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            continue;
+        }
+        last = json::parse(*st, nullptr, false);
+        if (!last.is_object()) continue;
+        version = last.value("version", "");
+        if (!server_t0 && last.contains("serverNowMs") && last["serverNowMs"].is_number_unsigned())
+            server_t0 = last["serverNowMs"].get<uint64_t>();
+        waiting_local = false;
+        const json& blocks = last["blocks"];
+        for (size_t i = 0; i < count && i < blocks.size(); ++i) {
+            const json& b = blocks[i];
+            if (leaf_seen[i] || b.value("state", "") != "done") continue;
+            std::optional<LocalLeaf> l;
+            std::optional<JobFacts> jf;
+            Span sp;
+            {
+                std::lock_guard lock(mu);
+                l = local[i];
+                jf = facts[i];
+                sp = put_span[i];
+            }
+            if (!l || !jf) {
+                waiting_local = true;
+                continue;
+            }
+            const uint64_t n = o_.from + i;
+            if (b.value("publics", "") != to_hex(l->stream))
+                return stop_range("leaf", "failed", "block " + std::to_string(n) + ": block proof publics differ from the emulator stream");
+            if (b.value("hash", "") != to_hex(jf->facts.hash))
+                return stop_range("leaf", "failed", "block " + std::to_string(n) + ": the server holds another block hash");
+            leaf_seen[i] = true;
+            json e = base_event("leaf", earlier_than(b, server_t0) ? "skipped" : "done", sp);
+            e["block"] = n;
+            e["blockHash"] = to_hex(jf->facts.hash);
+            e["gasUsed"] = jf->facts.gas_used;
+            e["txCount"] = jf->facts.tx_count;
+            e["inputBytes"] = jf->mfbd_bytes;
+            e["outputBytes"] = kStreamBytes;
+            e["rangeId"] = range_id_;
+            if (b.contains("steps") && b["steps"].is_number_unsigned()) e["steps"] = b["steps"];
+            else if (l->steps) e["steps"] = *l->steps;
+            remote_entry_fields(e, b, last);
+            if (!l->cached) e["localExecuteMs"] = l->ms;
+            for (const auto& [k, v] : put_timing[i]) e[k] = v;
+            if (e.contains("uploadMs") && e.contains("uploadBytes") && e["uploadMs"].get<uint64_t>() > 0)
+                e["uploadMBps"] = std::round(static_cast<double>(e["uploadBytes"].get<uint64_t>()) / 1e3 / e["uploadMs"].get<double>() * 100) / 100;
+            events_.emit(std::move(e));
+            {
+                std::lock_guard lock(mu);
+                fetch_q.emplace_back(i, b.dump());
+            }
+            cv.notify_all();
+        }
+        const json& folds = last["folds"];
+        for (size_t k = 0; k < fold_seen.size() && k < folds.size(); ++k) {
+            const json& f = folds[k];
+            // Wait for the CPU check so the event carries verifyMs.
+            if (fold_seen[k] || f.value("state", "") != "done" || f.value("verify", "") == "pending") continue;
+            fold_seen[k] = true;
+            const Span sp;
+            json e = base_event("fold", earlier_than(f, server_t0) ? "skipped" : "done", sp);
+            e["anchorNumber"] = f.value("anchor", uint64_t{0});
+            e["terminalNumber"] = f.value("terminal", uint64_t{0});
+            e["left"] = f.value("left", "");
+            e["right"] = f.value("right", "");
+            e["level"] = f.value("level", 0u);
+            e["rangeId"] = range_id_;
+            remote_entry_fields(e, f, last);
+            e["localInspect"] = false;
+            if (f.contains("stageMs") && f["stageMs"].is_object()) e["foldMs"] = f["stageMs"].value("aggregate", uint64_t{0});
+            events_.emit(std::move(e));
+        }
+        const std::string state = last.value("state", "");
+        if (state == "failed" || state == "dropped") {
+            const std::string why = "server range " + state + ": " + last.value("error", std::string("no reason"));
+            std::string kind = "range";
+            if (why.find("verify of ") != std::string::npos) kind = "verify";
+            return stop_range(kind, "failed", why);
+        }
+        if (state == "done") {
+            bool all = true;
+            for (bool s : leaf_seen) all = all && s;
+            if (all) break;
+            waiting_local = true;
+        }
+    }
+    if (source_.tracks_canonical_chain()) {
+        JobFacts top;
+        {
+            std::lock_guard lock(mu);
+            top = *facts.back();
+        }
+        auto h = source_.header(o_.to);
+        if (h && h->hash != top.facts.hash)
+            return stop_range("range", "failed", "reorg_detected: block " + std::to_string(o_.to) + " is now " + to_hex(h->hash) +
+                                                     "; rerun to prove the new chain");
+    }
+    {
+        std::lock_guard lock(mu);
+        fetch_done = true;
+    }
+    cv.notify_all();
+    join_all();
+    if (!fetch_error.empty()) return stop_range("leaf", "failed", fetch_error);
+
+    std::vector<Stream> streams;
+    for (const auto& l : local) streams.push_back(l->stream);
+    Slots acc = to_slots(streams.front());
+    for (size_t i = 1; i < streams.size(); ++i) {
+        auto f = zilk::rollup::fold(acc, to_slots(streams[i]), o_.chain_id);
+        if (!f) return stop_range("range", "failed", "expected range publics: fold rule rejects block " + std::to_string(o_.from + i));
+        acc = *f;
+    }
+    const Stream expected = to_stream(acc);
+    const bool aggregate = count > 1;
+    const uint64_t ra = o_.from - 1, rb = o_.to;
+    ProofArtifact wrapped;
+    {
+        const Span sp;
+        auto ev = [&](std::string_view result) {
+            json e = base_event("wrap", result, sp);
+            e["anchorNumber"] = ra;
+            e["terminalNumber"] = rb;
+            e["isAggregate"] = aggregate;
+            e["rangeId"] = range_id_;
+            return e;
+        };
+        auto w = rp->range_result(range_id_, expected, aggregate);
+        if (!w) {
+            json e = ev("failed");
+            e["error"] = w.error().message;
+            events_.emit(std::move(e));
+            err_ << "range result refused: " << w.error().message << "\n";
+            return finish(1, "range result: " + w.error().message);
+        }
+        clear_tag(Stage::wrap, ra, rb);
+        auto saved = pstore_.save(*w);
+        if (!saved) return finish(1, saved.error().message);
+        if (auto t = write_tag(Stage::wrap, ra, rb); !t) return finish(1, t.error().message);
+        wrapped = *saved;
+        const json& wj = last["wrap"];
+        json e = ev(earlier_than(wj, server_t0) ? "skipped" : "done");
+        proof_fields(e, wrapped);
+        set_terminal_hash(e, wrapped);
+        if (wj.contains("stageMs") && wj["stageMs"].is_object()) {
+            e["wrapMs"] = wj["stageMs"].value("wrap", uint64_t{0});
+            e["verifyMs"] = wj["stageMs"].value("verify", uint64_t{0});
+            if (wj["stageMs"].contains("gpuLock")) e["gpuLockMs"] = wj["stageMs"].value("gpuLock", uint64_t{0});
+        }
+        if (wj.contains("gpu") && wj["gpu"].is_number_integer()) e["gpu"] = wj["gpu"];
+        events_.emit(std::move(e));
+    }
+    json tree = {{"chainId", o_.chain_id}, {"from", o_.from}, {"to", o_.to}, {"backend", o_.backend}, {"leaf", tag_},
+                 {"rangeId", range_id_}, {"order", "binary-counter"}, {"folds", json::array()}};
+    for (size_t k = count; k < plan.nodes.size(); ++k) {
+        const auto& n = plan.nodes[k];
+        tree["folds"].push_back({{"anchor", o_.from + n.lo - 1}, {"terminal", o_.from + n.hi},
+                                 {"left", range_name(o_.from + plan.nodes[n.left].lo - 1, o_.from + plan.nodes[n.left].hi)},
+                                 {"right", range_name(o_.from + plan.nodes[n.right].lo - 1, o_.from + plan.nodes[n.right].hi)}});
+    }
+    if (auto r = write_atomic(range_dir() / "tree.json", tree.dump(2) + "\n"); !r) return finish(1, r.error().message);
+    auto anchor_range = decode(streams.front(), o_.chain_id);
+    if (!anchor_range) return finish(1, "first block stream does not decode");
+    if (const int rc = calldata_stage(wrapped, anchor_range->anchor, aggregate, ra, rb); rc != 0) return rc;
+    json done = range_event("done", run_span_);
+    for (const char* k : {"wallMs", "firstPutAtMs", "resultAtMs"})
+        if (last.contains(k)) done[k == std::string("wallMs") ? "serverWallMs" : k] = last[k];
+    done["firstPutMs"] = first_put_wall;
+    done["clientWallMs"] = first_put ? ms_since(*first_put) : 0;
+    uint64_t gpu = 0, lock_wait = 0;
+    std::set<int64_t> cards;
+    auto add_gpu = [&](const json& j) {
+        if (j.contains("gpu") && j["gpu"].is_number_integer()) cards.insert(j["gpu"].get<int64_t>());
+        if (!j.contains("stageMs") || !j["stageMs"].is_object()) return;
+        for (const char* k : {"prove", "aggregate", "wrap", "start"}) gpu += j["stageMs"].value(k, uint64_t{0});
+        lock_wait += j["stageMs"].value("gpuLock", uint64_t{0});
+    };
+    for (const auto& b : last["blocks"]) add_gpu(b);
+    for (const auto& f : last["folds"]) add_gpu(f);
+    add_gpu(last["wrap"]);
+    done["gpuMs"] = gpu;
+    done["gpuLockMs"] = lock_wait;
+    done["gpus"] = cards;
+    events_.emit(std::move(done));
+    out_ << "range " << o_.from << "-" << o_.to << " leaf=" << tag_ << " backend=" << o_.backend << " rangeId=" << range_id_ << "\n";
     out_ << "calldata: " << (range_dir() / "calldata.json").string() << "\n";
     out_ << "anchor: " << (range_dir() / "anchor.json").string() << "\n";
     out_ << "tree: " << (range_dir() / "tree.json").string() << "\n";
@@ -1221,6 +1774,7 @@ constexpr const char* kUsage =
     "                   [--prover-max-proof-mib N (64)] [--remote-no-local-inspect]\n"
     "                   [--prover zisk (zisk): the server's prover; Airbender is reached through the HTTP API only]\n"
     "                   [--no-pipeline: no upload ahead, fold verify not overlapped]\n"
+    "                   [--range-job: one server-side range job (block proofs, folds, wrap on the server)]\n"
     "                  (no local ZisK tools; --zisk-timeout-s bounds each remote job)\n"
     "       z6m_rollup stage-report STORE [--from A --to B]\n"
     "exit codes: 0 done, 1 range not completed, 2 usage, 3 store locked\n";
@@ -1269,7 +1823,7 @@ int run_cli_impl(const std::vector<std::string>& args, std::ostream& out, std::o
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& k = args[i];
         if (k == "--allow-fake-leaf" || k == "--test-keys" || k == "--gpu" || k == "--prover-url-allow-remote" ||
-            k == "--remote-no-local-inspect" || k == "--no-pipeline") {
+            k == "--remote-no-local-inspect" || k == "--no-pipeline" || k == "--range-job") {
             const bool given = k == "--allow-fake-leaf" ? fake : opt.contains(k);
             if (given) {
                 err << "error: " << k << " given twice\n" << kUsage;
@@ -1323,6 +1877,11 @@ int run_cli_impl(const std::vector<std::string>& args, std::ostream& out, std::o
 
     o.no_pipeline = opt.contains("--no-pipeline");
     opt.erase("--no-pipeline");
+    o.range_job = opt.contains("--range-job");
+    opt.erase("--range-job");
+    if (o.range_job && (o.backend != "zisk" || !opt.contains("--prover-url")))
+        return usage("--range-job needs --backend zisk and --prover-url");
+    if (o.range_job && o.stop_after_leaf) return usage("--range-job proves the whole range; --stop-after leaf does not apply");
     BackendConfig& k = o.keys;
     if (auto r = apply_backend_flags(opt, o.backend, k); !r) return usage(r.error().message);
     if (o.backend == "zisk" && !k.prover_url.empty()) {

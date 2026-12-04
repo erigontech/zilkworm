@@ -116,7 +116,7 @@ std::chrono::milliseconds transfer_timeout(size_t bytes) {
     return std::chrono::seconds(60) + std::chrono::milliseconds(2000 * (bytes >> 20));
 }
 
-class RemoteZiskBackend final : public ProofBackend {
+class RemoteZiskBackend final : public ProofBackend, public RangeProver {
 public:
     RemoteZiskBackend(BackendConfig c, HttpUrl url, std::string elf_sha, bool local_inspect)
         : cfg_(std::move(c)), url_(std::move(url)), elf_sha_(std::move(elf_sha)), work_(cfg_.work_dir / "remote"),
@@ -151,6 +151,7 @@ public:
         if (elf.empty()) return fail("prover health has no leafElfSha256");
         if (lower_hex(elf) != elf_sha_) return fail("prover leaf ELF sha256 " + elf + " differs from the local " + elf_sha_);
         tool_ = entry ? str_or(*entry, "tool") : str_or(*h, "tool");
+        keys_fp_ = entry ? str_or(*entry, "keysFingerprint") : str_or(*h, "keysFingerprint");
         if (tool_.empty()) return fail("prover health has no tool");
         if (cfg_.prover == "zisk" && is_real_tool(tool_) && !version_line_matches(tool_, expected_zisk_version(cfg_)))
             return fail("prover tool '" + tool_ + "' is not ZisK " + expected_zisk_version(cfg_));
@@ -327,6 +328,146 @@ public:
             if (*blob != *words) return fail("proof words differ from the prover's calldata of job " + a.remote_job);
         }
         return {};
+    }
+
+    Result<std::string> open_range(uint64_t first, uint64_t size) override {
+        if (keys_fp_.empty()) return fail("prover health has no keysFingerprint; the server has no range jobs");
+        const json body = {{"chainId", cfg_.chain_id}, {"first", first}, {"size", size}, {"elfSha256", elf_sha_},
+                           {"keysFingerprint", keys_fp_}, {"prover", cfg_.prover}};
+        auto r = send("POST", "/v1/range", "application/json", body.dump(), limits(kJsonTimeout, cfg_.prover_max_json),
+                      Clock::now() + cfg_.prover_retry);
+        if (!r) return std::unexpected(r.error());
+        auto j = expect_json(*r, "/v1/range", {200, 202});
+        if (!j) return std::unexpected(j.error());
+        const std::string id = str_or(*j, "rangeId");
+        if (!is_job_id(id)) return fail("prover returned a bad range id '" + id + "'");
+        return id;
+    }
+
+    Result<Put> put_range_block(const std::string& range, uint64_t n, const Bytes32& hash, const std::string& mfbd) override {
+        Put out;
+        std::string wire;
+        HttpHeaders extra = {{"X-Block-Hash", to_hex(hash)}};
+        if (zstd_) {
+            const auto c0 = Clock::now();
+            auto z = zstd_compress(mfbd, 3);
+            if (!z) return std::unexpected(z.error());
+            wire = std::move(*z);
+            extra.emplace_back("Content-Encoding", "zstd");
+            out.timing["compressMs"] = ms_since(c0);
+        }
+        const std::string_view body = zstd_ ? std::string_view(wire) : std::string_view(mfbd);
+        const std::string target = "/v1/range/" + range + "/block/" + std::to_string(n);
+        const auto deadline = Clock::now() + cfg_.prover_retry;
+        for (;;) {
+            if (stopped()) return fail("interrupted");
+            HttpTiming t;
+            auto r = http_request(url_, "PUT", target, "application/octet-stream", body,
+                                  limits(transfer_timeout(body.size()), cfg_.prover_max_json), extra, &t);
+            if (r && r->status < 500) {
+                auto j = expect_json(*r, "PUT block " + std::to_string(n), {200, 202});
+                if (!j) return std::unexpected(j.error());
+                out.job = str_or(*j, "jobId");
+                if (!is_job_id(out.job)) return fail("prover returned a bad job id '" + out.job + "'");
+                out.state = str_or(*j, "state");
+                out.replaced = j->value("replaced", false);
+                out.timing["uploadBytes"] = body.size();
+                out.timing["rawBytes"] = mfbd.size();
+                out.timing["uploadMs"] = t.total_ms;
+                return out;
+            }
+            if (!r && r.error().stopped) return fail("interrupted");
+            const std::string last = r ? "HTTP " + std::to_string(r->status) + ": " + error_text(*r) : r.error().message;
+            if (Clock::now() >= deadline) return fail("prover PUT " + target + " failed: " + last);
+            if (!pause(deadline)) return fail("interrupted");
+        }
+    }
+
+    Result<std::string> range_status(const std::string& range, const std::string& version, uint64_t wait_s) override {
+        std::string target = "/v1/range/" + range;
+        if (!version.empty() && wait_s > 0 && long_poll_) target += "?wait=" + std::to_string(wait_s) + "&version=" + version;
+        auto r = send("GET", target, "", "", limits(kJsonTimeout + std::chrono::seconds(wait_s), cfg_.prover_max_json),
+                      Clock::now() + cfg_.prover_retry);
+        if (!r) return std::unexpected(r.error());
+        auto j = expect_json(*r, "/v1/range/" + range, {200});
+        if (!j) return std::unexpected(j.error());
+        return r->body;
+    }
+
+    Result<ProofArtifact> fetch_range_block(const std::string& range, const std::string& entry, const Stream& expected) override {
+        const json e = json::parse(entry, nullptr, false);
+        if (!e.is_object() || str_or(e, "state") != "done") return fail("block entry is not done");
+        const uint64_t n = u64_field(e, "block").value_or(0);
+        const std::string id = str_or(e, "jobId");
+        if (!is_job_id(id)) return fail("block " + std::to_string(n) + " has no job id");
+        auto pub = from_hex(str_or(e, "publics"));
+        if (!pub || pub->size() != kStreamBytes || !std::equal(pub->begin(), pub->end(), expected.begin()))
+            return fail("block " + std::to_string(n) + " proof publics differ from the emulator stream");
+        Manifest got;
+        got.kind = "leaf";
+        got.program_vk = cfg_.leaf_program_vk;
+        got.root_c = cfg_.root_c;
+        got.publics = expected;
+        std::map<std::string, uint64_t> timing;
+        const std::string tag = "leaf-" + std::to_string(n);
+        std::error_code ec;
+        fs::create_directories(work_, ec);
+        const fs::path proof = work_ / (tag + ".proof.bin");
+        const std::string want = lower_hex(str_or(e, "proofSha256"));
+        if (want.size() != 66) return fail("block " + std::to_string(n) + " has no proofSha256");
+        const uint64_t cap = std::min<uint64_t>(u64_field(e, "proofBytes").value_or(cfg_.prover_max_proof), cfg_.prover_max_proof);
+        const auto d0 = Clock::now();
+        auto bytes = get_bytes("/v1/range/" + range + "/block/" + std::to_string(n) + "/proof", cap);
+        if (!bytes) return std::unexpected(bytes.error());
+        timing["downloadMs"] = ms_since(d0);
+        timing["downloadBytes"] = bytes->size();
+        if (bytes->empty() || to_hex(sha256_of(*bytes)) != want) return fail("proof of block " + std::to_string(n) + " does not match its proofSha256");
+        if (auto w = write_file(proof, *bytes); !w) return std::unexpected(w.error());
+        if (auto r = inspect_local(proof, tag, "vadcop_final", got, &timing); !r) return std::unexpected(r.error());
+        ProofArtifact a = artifact(ArtifactKind::leaf, got, proof, id, e, e, bytes->size());
+        a.local_inspect = local_inspect_;
+        a.timing = std::move(timing);
+        return a;
+    }
+
+    Result<ProofArtifact> range_result(const std::string& range, const Stream& expected, bool aggregate) override {
+        auto m = get_json("/v1/range/" + range + "/result");
+        if (!m) return std::unexpected(m.error());
+        auto got = read_manifest(*m);
+        if (!got) return std::unexpected(got.error());
+        if (got->kind != "wrapped") return fail("range result is a " + got->kind + " artifact");
+        if (str_or(*m, "wrapperId", std::string(kWrapper)) != kWrapper) return fail("range result used another wrapper");
+        if (got->publics != expected) return fail("range proof publics differ from the expected range publics");
+        if (got->is_aggregate != aggregate) return fail("range proof isAggregate differs from the range size");
+        const Bytes32& vk = aggregate ? cfg_.recurser_vk : cfg_.leaf_program_vk;
+        const Bytes32& root = aggregate ? cfg_.recurser_vk : cfg_.root_c;
+        if (got->program_vk != vk || got->root_c != root) return fail("range proof keys differ from the configured keys");
+        const std::string id = str_or(*m, "jobId");
+        if (!is_job_id(id)) return fail("range result has no wrap job id");
+        ProofArtifact in;
+        in.publics = expected;
+        in.is_aggregate = aggregate;
+        auto words = calldata_words(*m, in);
+        if (!words) return std::unexpected(words.error());
+        auto rng = decode(expected, cfg_.chain_id);
+        if (!rng) return fail("range publics rejected: " + std::string(to_string(rng.error())));
+        std::error_code ec;
+        fs::create_directories(work_, ec);
+        const fs::path stem = work_ / ("wrap-" + range_name(*rng));
+        const fs::path blob = stem.string() + ".words.bin", snark = stem.string() + ".snark";
+        if (auto r = write_file(blob, *words); !r) return std::unexpected(r.error());
+        std::map<std::string, uint64_t> timing;
+        auto size = fetch_proof(id, *m, snark, &timing);
+        if (!size) return std::unexpected(size.error());
+        json st = *m;
+        if (auto s2 = get_json("/v1/jobs/" + id)) st = *s2;
+        ProofArtifact o = artifact(ArtifactKind::wrapped, *got, blob, id, st, *m, *size);
+        o.wrapper_id = std::string(kWrapper);
+        o.is_aggregate = aggregate;
+        o.sidecars = {{"snark.bin", snark}};
+        o.local_inspect = false;
+        o.timing = std::move(timing);
+        return o;
     }
 
 private:
@@ -656,6 +797,7 @@ private:
     std::string tool_;
     std::string hardware_id_;
     std::string hardware_json_;
+    std::string keys_fp_;
     mutable HttpSessionPool pool_;
     bool zstd_ = false, long_poll_ = false;
     std::mutex ahead_mu_;

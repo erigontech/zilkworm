@@ -9,6 +9,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -29,6 +30,8 @@
 #include "driver.hpp"
 #include "hex.hpp"
 #include "http.hpp"
+#include "range_plan.hpp"
+#include "subprocess.hpp"
 #include "zstd_codec.hpp"
 
 using namespace zilk::rollup;
@@ -1087,4 +1090,718 @@ TEST_CASE("zstd codec: edge frames are refused", "[transfer]") {
     CHECK_FALSE(dec(z.substr(0, z.size() / 2)).has_value());  // truncated
     CHECK(dec(z, 50000).error().message.find("over the cap") != std::string::npos);
     CHECK(zstd_decompress(z).error().message.find("ratio") != std::string::npos);
+}
+
+namespace {
+
+std::string block_hash(uint64_t n) { return json::parse(slurp(samples() / std::to_string(n) / "block.json"))["result"]["hash"]; }
+
+struct RangeClient {
+    const Server& s;
+    std::string id;
+    std::string open(uint64_t first, uint64_t size, const std::string& elf_sha) {
+        const json h = http(s.port, "GET", "/v1/health").j();
+        const Reply r = http(s.port, "POST", "/v1/range",
+                             json{{"chainId", 10200}, {"first", first}, {"size", size}, {"elfSha256", elf_sha},
+                                  {"keysFingerprint", h["provers"][0]["keysFingerprint"]}, {"prover", "zisk"}}
+                                 .dump());
+        INFO(r.body);
+        REQUIRE((r.status == 202 || r.status == 200));
+        id = r.j()["rangeId"];
+        return id;
+    }
+    Reply put(uint64_t n, uint64_t sample = 0, const std::string& hash = "") const {
+        const uint64_t from = sample ? sample : n;
+        return raw(s.port, "PUT /v1/range/" + id + "/block/" + std::to_string(n) + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" +
+                               "Content-Type: application/octet-stream\r\nX-Block-Hash: " + (hash.empty() ? block_hash(from) : hash) +
+                               "\r\nContent-Length: " +
+                               std::to_string(slurp(samples() / std::to_string(from) / "witness.mfbd").size()) + "\r\n\r\n" +
+                               slurp(samples() / std::to_string(from) / "witness.mfbd"));
+    }
+    json status() const { return http(s.port, "GET", "/v1/range/" + id).j(); }
+    json wait(const std::string& want, int tries = 1200) const {
+        json j;
+        for (int i = 0; i < tries; ++i) {
+            j = status();
+            if (j["state"] == want || j["state"] == "failed" || j["state"] == "dropped") break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        INFO(j.dump(2));
+        REQUIRE(j["state"] == want);
+        return j;
+    }
+};
+
+std::vector<std::string> range_driver_args(const Fixture& fx, const fs::path& store, uint64_t a, uint64_t b, uint16_t port) {
+    return {"--chain", "chiado", "--from", std::to_string(a), "--to", std::to_string(b), "--backend", "zisk", "--store", store.string(),
+            "--witness-dir", samples().string(), "--leaf-cmd", ROLLUP_FAKE_LEAF, "--allow-fake-leaf", "--keys-json",
+            (fx.dir / "keys.json").string(), "--zisk-host", ROLLUP_FAKE_ZISK, "--leaf-elf", (fx.dir / "leaf.elf").string(),
+            "--prover-url", "http://127.0.0.1:" + std::to_string(port), "--prover-poll-ms", "50", "--range-job"};
+}
+
+std::vector<json> events_of(const fs::path& store) {
+    std::vector<json> v;
+    std::istringstream in(slurp(store / "events.jsonl"));
+    for (std::string line; std::getline(in, line);)
+        if (auto j = json::parse(line, nullptr, false); j.is_object()) v.push_back(j);
+    return v;
+}
+
+// Worker start order of the range's jobs: L<i> blocks, F<lo>-<hi> folds.
+std::string started_order(const json& st) {
+    const uint64_t first = st["first"].get<uint64_t>();
+    std::vector<std::pair<std::string, std::string>> v;
+    for (const auto& b : st["blocks"])
+        if (b.contains("startedAt") && b["startedAt"].is_string())
+            v.emplace_back(b["startedAt"].get<std::string>(), "L" + std::to_string(b["block"].get<uint64_t>() - first));
+    for (const auto& f : st["folds"])
+        if (f.contains("startedAt") && f["startedAt"].is_string())
+            v.emplace_back(f["startedAt"].get<std::string>(), "F" + std::to_string(f["anchor"].get<uint64_t>() + 1 - first) + "-" +
+                                                                 std::to_string(f["terminal"].get<uint64_t>() - first));
+    std::stable_sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::string s;
+    for (const auto& [t, name] : v) s += (s.empty() ? "" : ",") + name;
+    return s;
+}
+
+std::vector<json> range_events(const fs::path& store, const std::string& id, const std::string& kind = "") {
+    std::vector<json> v;
+    for (auto& e : events_of(store))
+        if (e.value("rangeId", "") == id && (kind.empty() || e.value("kind", "") == kind || e.value("event", "") == kind)) v.push_back(e);
+    return v;
+}
+
+int run_driver(const std::vector<std::string>& args, std::string* err_out = nullptr) {
+    std::ostringstream o, e;
+    const int rc = run_cli(args, o, e);
+    if (err_out) *err_out = e.str();
+    return rc;
+}
+
+// Prove sleeps while <dir>/slow exists; verify fails for <dir>/badverify's range name.
+fs::path range_wrapper(const Fixture& fx) {
+    return script(fx.dir, "zisk_range.sh",
+                  "[ -f '" + (fx.dir / "slow").string() + "' ] && [ \"$1\" = prove ] && export Z6M_FAKE_ZISK_SLEEP_MS=1500\n"
+                  "if [ \"$1\" = prove ] && mv '" + (fx.dir / "hold").string() + "' '" + (fx.dir / "held").string() + "' 2>/dev/null; then\n"
+                  "  i=0; while [ -f '" + (fx.dir / "held").string() + "' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\n"
+                  "fi\n"
+                  "if [ \"$1\" = verify ] && [ -f '" + (fx.dir / "badverify").string() + "' ]; then\n"
+                  "  bad=$(cat '" + (fx.dir / "badverify").string() + "')\n"
+                  "  case \"$*\" in *verify-leaf-$bad.*) echo 'fake verify refused' >&2; exit 1;; esac\n"
+                  "fi\nexec " + std::string(ROLLUP_FAKE_ZISK) + " \"$@\"");
+}
+
+}  // namespace
+
+TEST_CASE("range plan: binary-counter fold order", "[range]") {
+    const std::vector<std::pair<size_t, std::string>> want = {
+        {1, ""},
+        {2, "0-1"},
+        {3, "0-1,0-2"},
+        {7, "0-1,2-3,0-3,4-5,0-5,0-6"},
+        {10, "0-1,2-3,0-3,4-5,6-7,4-7,0-7,8-9,0-9"},
+        {16, "0-1,2-3,0-3,4-5,6-7,4-7,0-7,8-9,10-11,8-11,12-13,14-15,12-15,8-15,0-15"}};
+    for (const auto& [size, order] : want) {
+        const RangePlan p = range_fold_plan(size);
+        INFO(size);
+        CHECK(fold_order(p) == order);
+        REQUIRE(p.nodes.size() == 2 * size - 1);
+        CHECK(p.root == p.nodes.size() - 1);
+        CHECK(p.nodes[p.root].lo == 0);
+        CHECK(p.nodes[p.root].hi == size - 1);
+        // The left input is always the earlier range.
+        for (size_t k = size; k < p.nodes.size(); ++k) {
+            const auto& n = p.nodes[k];
+            CHECK(p.nodes[n.left].hi + 1 == p.nodes[n.right].lo);
+            CHECK(n.lo == p.nodes[n.left].lo);
+            CHECK(n.hi == p.nodes[n.right].hi);
+            CHECK(n.left < k);
+            CHECK(n.right < k);
+        }
+    }
+    CHECK(range_fold_plan(0).nodes.empty());
+}
+
+TEST_CASE("range job: driver streams a 10-block range, folds interleave", "[prove_server][range]") {
+    Fixture fx("range_e2e");
+    Server s(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string()), fx.dir / "srv");
+    const json h = http(s.port, "GET", "/v1/health").j();
+    CHECK(h["rangeJobs"]["retain"] == 64);
+    CHECK(h["rangeJobs"]["clientTtlS"] == 1800);
+    const fs::path store = fx.dir / "store";
+    std::string err;
+    REQUIRE(run_driver(range_driver_args(fx, store, kA, kA + 9, s.port), &err) == 0);
+    INFO(err);
+    const fs::path rdir = store / "10200" / "ranges" / (std::to_string(kA) + "-" + std::to_string(kA + 9));
+    const std::string id = json::parse(slurp(rdir / "range_job.json"))["rangeId"];
+    RangeClient rc{s, id};
+    const json st = rc.status();
+    CHECK(st["state"] == "done");
+    CHECK(st["progress"]["blocksDone"] == 10);
+    CHECK(st["progress"]["foldsDone"] == 9);
+    CHECK(st["progress"]["verified"] == 19);
+    for (const auto& b : st["blocks"]) CHECK(b["verify"] == "ok");
+    // A ready fold runs before the next block proof.
+    CHECK(started_order(st) == "L0,L1,F0-1,L2,L3,F2-3,F0-3,L4,L5,F4-5,L6,L7,F6-7,F4-7,F0-7,L8,L9,F8-9,F0-9");
+    CHECK(st["wallMs"].is_number_unsigned());
+
+    const json tree = json::parse(slurp(rdir / "tree.json"));
+    CHECK(tree["order"] == "binary-counter");
+    CHECK(tree["rangeId"] == id);
+    REQUIRE(tree["folds"].size() == 9);
+    CHECK(tree["folds"][2]["left"] == std::to_string(kA - 1) + "-" + std::to_string(kA + 1));
+    CHECK(tree["folds"][2]["right"] == std::to_string(kA + 1) + "-" + std::to_string(kA + 3));
+
+    const Reply result = http(s.port, "GET", "/v1/range/" + id + "/result");
+    REQUIRE(result.status == 200);
+    CHECK(result.j()["rangeId"] == id);
+    const json calldata = json::parse(slurp(rdir / "calldata.json"));
+    CHECK(result.j()["calldata"]["publicValues"] == calldata["publicValues"]);
+    const Reply proof = http(s.port, "GET", "/v1/range/" + id + "/block/" + std::to_string(kA + 4) + "/proof");
+    CHECK(proof.status == 200);
+    CHECK(st["blocks"][4]["proofSha256"] == sha_hex(proof.body));
+    CHECK(http(s.port, "GET", "/v1/range/" + id + "/block/" + std::to_string(kA + 10) + "/proof").status == 404);
+
+    CHECK(range_events(store, id, "range").front()["result"] == "open");
+    const json done = range_events(store, id, "range").back();
+    CHECK(done["result"] == "done");
+    CHECK(done["serverWallMs"].is_number_unsigned());
+    CHECK(done["gpuMs"].get<uint64_t>() > 0);
+    CHECK(range_events(store, id, "leaf").size() == 10);
+    for (const auto& e : range_events(store, id, "leaf")) {
+        CHECK(e["result"] == "done");
+        CHECK(e.contains("proveMs"));
+    }
+    CHECK(range_events(store, id, "fold").size() == 9);
+    const auto fetched = range_events(store, id, "proof_fetch");
+    CHECK(fetched.size() == 10);
+    for (const auto& e : fetched) {
+        CHECK(e["result"] == "done");
+        CHECK(e["localInspect"] == true);
+    }
+    CHECK(range_events(store, id, "wrap").back()["result"] == "done");
+
+    // Same publics as the local fold order.
+    const fs::path local_store = fx.dir / "local";
+    std::vector<std::string> local = {"--chain", "chiado", "--from", std::to_string(kA), "--to", std::to_string(kA + 9),
+                                      "--backend", "zisk", "--store", local_store.string(), "--witness-dir", samples().string(),
+                                      "--leaf-cmd", ROLLUP_FAKE_LEAF, "--allow-fake-leaf", "--keys-json",
+                                      (fx.dir / "keys.json").string(), "--zisk-cli", ROLLUP_FAKE_ZISK, "--zisk-dev-cli",
+                                      ROLLUP_FAKE_ZISK, "--zisk-host", ROLLUP_FAKE_ZISK, "--leaf-elf",
+                                      (fx.dir / "leaf.elf").string(), "--aggregation-toml", (fx.dir / "gnosis.toml").string()};
+    REQUIRE(run_driver(local) == 0);
+    const json lc = json::parse(slurp(local_store / "10200" / "ranges" / (std::to_string(kA) + "-" + std::to_string(kA + 9)) / "calldata.json"));
+    CHECK(lc["publicValues"] == calldata["publicValues"]);
+
+    // Rerun: same range id, nothing proved again.
+    fs::remove(rdir / "calldata.json");
+    REQUIRE(run_driver(range_driver_args(fx, store, kA, kA + 9, s.port)) == 0);
+    CHECK(json::parse(slurp(rdir / "range_job.json"))["rangeId"] == id);
+    const json again = rc.status();
+    for (size_t i = 0; i < 10; ++i) CHECK(again["blocks"][i]["startedAt"] == st["blocks"][i]["startedAt"]);
+    const auto leaves = range_events(store, id, "leaf");
+    REQUIRE(leaves.size() == 20);
+    for (size_t i = 10; i < 20; ++i) CHECK(leaves[i]["result"] == "skipped");
+    CHECK(fs::exists(rdir / "calldata.json"));
+    CHECK(children_of(s.pid) == 0);
+    CHECK(s.stop() == 128 + SIGTERM);
+}
+
+TEST_CASE("range job: API, idempotence and refusals", "[prove_server][range]") {
+    Fixture fx("range_api");
+    Server s(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string()), fx.dir / "srv");
+    RangeClient rc{s, ""};
+    const std::string id = rc.open(kA, 2, fx.elf_sha);
+    CHECK(id.size() == 64);
+    CHECK(RangeClient{s, ""}.open(kA, 2, fx.elf_sha) == id);
+    CHECK(RangeClient{s, ""}.open(kA, 3, fx.elf_sha) != id);
+    const json h = http(s.port, "GET", "/v1/health").j();
+    auto post = [&](json b) { return http(s.port, "POST", "/v1/range", b.dump()); };
+    const json ok = {{"chainId", 10200}, {"first", kA}, {"size", 2}, {"elfSha256", fx.elf_sha},
+                     {"keysFingerprint", h["provers"][0]["keysFingerprint"]}, {"prover", "zisk"}};
+    auto with = [&](const char* k, json v) {
+        json b = ok;
+        b[k] = v;
+        return b;
+    };
+    CHECK(post(with("keysFingerprint", std::string(64, '0'))).status == 409);
+    CHECK(post(with("size", 0)).status == 400);
+    CHECK(post(with("size", 10001)).status == 400);
+    CHECK(post(with("chainId", 1)).status == 400);
+    CHECK(post(with("elfSha256", "0x" + std::string(64, '1'))).status == 400);
+    CHECK(post(with("prover", "airbender")).status == 400);
+    const json st = rc.status();
+    CHECK(st["state"] == "open");
+    CHECK(st["blocks"][0]["state"] == "missing");
+    CHECK(st["folds"].size() == 1);
+    CHECK(st["folds"][0]["state"] == "waiting");
+    CHECK(st["wrap"]["state"] == "waiting");
+    CHECK(st["clientTtlS"] == 1800);
+    CHECK(http(s.port, "GET", "/v1/range/" + id + "/result").status == 409);
+    CHECK(http(s.port, "GET", "/v1/range/" + std::string(64, 'a')).status == 404);
+    CHECK(http(s.port, "GET", "/v1/range/" + id + "?wait=x&version=y").status == 400);
+    CHECK(rc.put(kA + 2).status == 400);
+    CHECK(rc.put(kA, 0, "0x1234").status == 400);
+    const std::string mfbd = slurp(samples() / std::to_string(kA) / "witness.mfbd");
+    const std::string hdr = "PUT /v1/range/" + id + "/block/" + std::to_string(kA) + " HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Block-Hash: " +
+                            block_hash(kA) + "\r\n";
+    CHECK(raw(s.port, hdr + "Content-Type: text/plain\r\nContent-Length: " + std::to_string(mfbd.size()) + "\r\n\r\n" + mfbd).status == 415);
+    CHECK(raw(s.port, hdr + "Content-Type: application/octet-stream\r\n\r\n").status == 411);
+    CHECK(raw(s.port, hdr + "Content-Type: application/octet-stream\r\nContent-Length: 20\r\n\r\nnot an mfbd body....").status == 400);
+    const Reply a = rc.put(kA);
+    REQUIRE((a.status == 202 || a.status == 200));
+    CHECK(a.j()["replaced"] == false);
+    const Reply a2 = rc.put(kA);
+    CHECK(a2.j()["jobId"] == a.j()["jobId"]);
+    CHECK(a2.j()["replaced"] == false);
+    if (zstd_available()) {
+        const std::string z = zstd_compress(slurp(samples() / std::to_string(kA + 1) / "witness.mfbd")).value();
+        const Reply zr = raw(s.port, "PUT /v1/range/" + id + "/block/" + std::to_string(kA + 1) +
+                                         " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/octet-stream\r\nContent-Encoding: zstd\r\n"
+                                         "X-Block-Hash: " + block_hash(kA + 1) + "\r\nContent-Length: " + std::to_string(z.size()) + "\r\n\r\n" + z);
+        INFO(zr.body);
+        CHECK((zr.status == 202 || zr.status == 200));
+    } else {
+        CHECK((rc.put(kA + 1).status == 202));
+    }
+    // Long poll returns when the version changes.
+    const json now = rc.status();
+    const auto t0 = std::chrono::steady_clock::now();
+    const json next = http(s.port, "GET", "/v1/range/" + id + "?wait=30&version=" + now["version"].get<std::string>()).j();
+    CHECK(next["version"] != now["version"]);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(25));
+    const json d = rc.wait("done");
+    CHECK(d["wrap"]["state"] == "done");
+    // The range reuses single-proof job ids.
+    const std::string fold = s.post("/v1/fold", {{"a", d["blocks"][0]["jobId"]}, {"b", d["blocks"][1]["jobId"]}});
+    CHECK(d["folds"][0]["jobId"] == fold);
+    CHECK(d["wrap"]["jobId"] == s.post("/v1/wrap", {{"job", fold}}));
+    const json single = http(s.port, "GET", "/v1/jobs/" + d["wrap"]["jobId"].get<std::string>() + "/result").j();
+    const json ranged = http(s.port, "GET", "/v1/range/" + id + "/result").j();
+    CHECK(single["calldata"] == ranged["calldata"]);
+}
+
+TEST_CASE("range job: a reorg PUT replaces the block proof and its folds", "[prove_server][range]") {
+    Fixture fx("range_reorg");
+    Server s(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string()), fx.dir / "srv");
+    RangeClient rc{s, ""};
+    const std::string id = rc.open(kA, 4, fx.elf_sha);
+    // Mid-range: a fork body still queued is cancelled.
+    std::ofstream(fx.dir / "slow") << "1";
+    REQUIRE(rc.put(kA).status == 202);
+    s.wait_stage(rc.status()["blocks"][0]["jobId"], "prove");
+    const Reply fork = rc.put(kA + 3, kA + 9, block_hash(kA + 9));
+    REQUIRE(fork.status == 202);
+    const std::string fork_job = fork.j()["jobId"];
+    const Reply good = rc.put(kA + 3);
+    REQUIRE(good.status == 202);
+    CHECK(good.j()["replaced"] == true);
+    CHECK(good.j()["jobId"] != fork_job);
+    const json cancelled = s.job(fork_job);
+    CHECK(cancelled["state"] == "failed");
+    CHECK(cancelled["error"].get<std::string>().find("superseded") != std::string::npos);
+    CHECK(cancelled["startedAt"].is_null());
+    fs::remove(fx.dir / "slow");
+    REQUIRE(rc.put(kA + 1).status / 100 == 2);
+    REQUIRE(rc.put(kA + 2).status / 100 == 2);
+    const json done = rc.wait("done");
+    CHECK(done["blocks"][3]["hash"] == block_hash(kA + 3));
+
+    // A new hash after the result drops dependents.
+    const Reply late = rc.put(kA + 3, kA + 9, block_hash(kA + 9));
+    REQUIRE(late.status == 202);
+    CHECK(late.j()["replaced"] == true);
+    // Invalidation is synchronous with the PUT reply.
+    const json open = rc.status();
+    // A reset step may have no jobId yet.
+    auto jid = [](const json& step) { return step.contains("jobId") ? step["jobId"] : json(); };
+    CHECK(open["state"] != "done");
+    CHECK(jid(open["folds"][0]) == jid(done["folds"][0]));  // 0-1 keeps
+    CHECK(jid(open["folds"][1]) != jid(done["folds"][1]));
+    CHECK(jid(open["folds"][2]) != jid(done["folds"][2]));
+    CHECK(jid(open["wrap"]) != jid(done["wrap"]));
+    CHECK(http(s.port, "GET", "/v1/range/" + id + "/result").status == 409);
+    // The fork body fails the range before folding.
+    const json failed = rc.wait("failed");
+    CHECK(failed["error"].get<std::string>().find("block " + std::to_string(kA + 3)) != std::string::npos);
+    CHECK(failed["folds"][1]["state"] == "waiting");
+    // The canonical body again revives the range; content-addressed folds are reused.
+    const Reply back = rc.put(kA + 3);
+    REQUIRE(back.status / 100 == 2);
+    CHECK(back.j()["replaced"] == true);
+    const json again = rc.wait("done");
+    for (size_t k = 0; k < 3; ++k) CHECK(again["folds"][k]["jobId"] == done["folds"][k]["jobId"]);
+    CHECK(again["wrap"]["jobId"] == done["wrap"]["jobId"]);
+    CHECK(again["wrap"]["startedAt"] == done["wrap"]["startedAt"]);
+    CHECK(rc.put(kA + 3).j()["replaced"] == false);
+}
+
+TEST_CASE("range job: resume after a client disconnect", "[prove_server][range]") {
+    Fixture fx("range_resume");
+    Server s(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string()), fx.dir / "srv");
+    // An earlier client sent half the range, then went away.
+    RangeClient rc{s, ""};
+    const std::string id = rc.open(kA, 6, fx.elf_sha);
+    for (uint64_t n = kA; n < kA + 3; ++n) REQUIRE(rc.put(n).status / 100 == 2);
+    for (int i = 0; i < 400 && (rc.status()["progress"]["foldsDone"] != 1 || rc.status()["progress"]["blocksDone"] != 3); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const json before = rc.status();
+    REQUIRE(before["progress"]["blocksDone"] == 3);
+    const fs::path store = fx.dir / "store";
+    REQUIRE(run_driver(range_driver_args(fx, store, kA, kA + 5, s.port)) == 0);
+    const fs::path rdir = store / "10200" / "ranges" / (std::to_string(kA) + "-" + std::to_string(kA + 5));
+    CHECK(json::parse(slurp(rdir / "range_job.json"))["rangeId"] == id);
+    const json after = rc.status();
+    CHECK(after["state"] == "done");
+    for (size_t i = 0; i < 3; ++i) CHECK(after["blocks"][i]["startedAt"] == before["blocks"][i]["startedAt"]);
+    CHECK(after["folds"][0]["startedAt"] == before["folds"][0]["startedAt"]);
+    const auto leaves = range_events(store, id, "leaf");
+    REQUIRE(leaves.size() == 6);
+    for (size_t i = 0; i < 3; ++i) CHECK(leaves[i]["result"] == "skipped");
+    for (size_t i = 3; i < 6; ++i) CHECK(leaves[i]["result"] == "done");
+    CHECK(fs::exists(rdir / "calldata.json"));
+}
+
+TEST_CASE("range job: server restart mid-range keeps finished block proofs", "[prove_server][range]") {
+    Fixture fx("range_restart");
+    const fs::path jobs = fx.dir / "jobs";
+    const std::string zisk = range_wrapper(fx).string();
+    std::string id;
+    json before;
+    {
+        Server s(fx.server_args(jobs, zisk), fx.dir / "srv1");
+        RangeClient rc{s, ""};
+        id = rc.open(kA, 3, fx.elf_sha);
+        REQUIRE(rc.put(kA).status / 100 == 2);
+        for (int i = 0; i < 400 && rc.status()["blocks"][0]["state"] != "done"; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::ofstream(fx.dir / "slow") << "1";
+        REQUIRE(rc.put(kA + 1).status == 202);
+        REQUIRE(rc.put(kA + 2).status == 202);
+        s.wait_stage(rc.status()["blocks"][1]["jobId"], "prove");
+        before = rc.status();
+        CHECK(s.stop() == 128 + SIGTERM);
+    }
+    fs::remove(fx.dir / "slow");
+    CHECK(fs::exists(jobs / "ranges" / id / "range.json"));
+    Server s(fx.server_args(jobs, zisk), fx.dir / "srv2");
+    RangeClient rc{s, id};
+    const json after = rc.wait("done");
+    CHECK(after["blocks"][0]["jobId"] == before["blocks"][0]["jobId"]);
+    CHECK(after["blocks"][0]["startedAt"] == before["blocks"][0]["startedAt"]);
+    CHECK(after["blocks"][1]["jobId"] == before["blocks"][1]["jobId"]);
+    CHECK(after["blocks"][1]["startedAt"] != before["blocks"][1]["startedAt"]);
+    CHECK(http(s.port, "GET", "/v1/range/" + id + "/result").status == 200);
+}
+
+TEST_CASE("range job: a silent client's range is dropped, then reopened", "[prove_server][range]") {
+    Fixture fx("range_ttl");
+    auto args = fx.server_args(fx.dir / "jobs", range_wrapper(fx).string());
+    args.insert(args.end(), {"--range-client-ttl-s", "2"});
+    Server s(args, fx.dir / "srv");
+    RangeClient rc{s, ""};
+    const std::string id = rc.open(kA, 3, fx.elf_sha);
+    REQUIRE(rc.put(kA).status / 100 == 2);
+    std::this_thread::sleep_for(std::chrono::milliseconds(4000));
+    const json st = rc.status();
+    CHECK(st["state"] == "dropped");
+    CHECK(st["error"].get<std::string>().find("client silent") != std::string::npos);
+    CHECK(rc.put(kA + 1).status == 409);
+    CHECK(rc.open(kA, 3, fx.elf_sha) == id);
+    CHECK(rc.status()["state"] == "open");
+    REQUIRE(rc.put(kA + 1).status / 100 == 2);
+    REQUIRE(rc.put(kA + 2).status / 100 == 2);
+    rc.wait("done");
+}
+
+TEST_CASE("range job: retention keeps the newest finished ranges", "[prove_server][range]") {
+    Fixture fx("range_retain");
+    auto args = fx.server_args(fx.dir / "jobs", range_wrapper(fx).string());
+    args.insert(args.end(), {"--range-retain", "1"});
+    Server s(args, fx.dir / "srv");
+    RangeClient r1{s, ""}, r2{s, ""};
+    r1.open(kA, 1, fx.elf_sha);
+    REQUIRE(r1.put(kA).status / 100 == 2);
+    const json d1 = r1.wait("done");
+    const std::string leaf1 = d1["blocks"][0]["jobId"];
+    r2.open(kA + 5, 1, fx.elf_sha);
+    REQUIRE(r2.put(kA + 5).status / 100 == 2);
+    r2.wait("done");
+    for (int i = 0; i < 100 && http(s.port, "GET", "/v1/range/" + r1.id).status != 404; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(http(s.port, "GET", "/v1/range/" + r1.id).status == 404);
+    CHECK_FALSE(fs::exists(fx.dir / "jobs" / "ranges" / r1.id));
+    CHECK_FALSE(fs::exists(fx.dir / "jobs" / leaf1));
+    CHECK(http(s.port, "GET", "/v1/jobs/" + leaf1).status == 404);
+    CHECK(r2.status()["state"] == "done");
+    CHECK(http(s.port, "GET", "/v1/range/" + r2.id + "/result").status == 200);
+}
+
+TEST_CASE("range job: wrong range publics are refused before calldata", "[prove_server][range]") {
+    Fixture fx("range_publics");
+    Server s(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string()), fx.dir / "srv");
+    const fs::path store = fx.dir / "store";
+    REQUIRE(run_driver(range_driver_args(fx, store, kA, kA + 1, s.port)) == 0);
+    const fs::path rdir = store / "10200" / "ranges" / (std::to_string(kA) + "-" + std::to_string(kA + 1));
+    const std::string id = json::parse(slurp(rdir / "range_job.json"))["rangeId"];
+    const std::string wrap = RangeClient{s, id}.status()["wrap"]["jobId"];
+    // Tamper the server's wrap manifest publics.
+    size_t tampered = 0;
+    for (const auto& f : fs::recursive_directory_iterator(fx.dir / "jobs" / wrap / "out")) {
+        if (f.path().extension() != ".json") continue;
+        json m = json::parse(slurp(f.path()), nullptr, false);
+        if (!m.is_object() || !m.contains("publics")) continue;
+        std::string p = m["publics"];
+        p[10] = p[10] == '0' ? '1' : '0';
+        m["publics"] = p;
+        std::ofstream(f.path(), std::ios::trunc) << m.dump();
+        ++tampered;
+    }
+    REQUIRE(tampered == 1);
+    fs::remove(rdir / "calldata.json");
+    for (const auto& f : fs::recursive_directory_iterator(store))
+        if (f.path().filename().string().find("wrap") != std::string::npos && f.is_regular_file()) fs::remove(f.path());
+    std::string err;
+    CHECK(run_driver(range_driver_args(fx, store, kA, kA + 1, s.port), &err) == 1);
+    INFO(err);
+    CHECK(err.find("range proof publics differ") != std::string::npos);
+    CHECK_FALSE(fs::exists(rdir / "calldata.json"));
+    CHECK(range_events(store, id, "wrap").back()["result"] == "failed");
+}
+
+TEST_CASE("range job: a failed deferred verify stops the range", "[prove_server][range]") {
+    Fixture fx("range_verify");
+    Server s(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string()), fx.dir / "srv");
+    std::ofstream(fx.dir / "badverify") << kA << "-" << kA + 1;
+    const fs::path store = fx.dir / "store";
+    std::string err;
+    CHECK(run_driver(range_driver_args(fx, store, kA, kA + 3, s.port), &err) == 1);
+    INFO(err);
+    const fs::path rdir = store / "10200" / "ranges" / (std::to_string(kA) + "-" + std::to_string(kA + 3));
+    const std::string id = json::parse(slurp(rdir / "range_job.json"))["rangeId"];
+    const json st = RangeClient{s, id}.status();
+    CHECK(st["state"] == "failed");
+    CHECK(st["error"].get<std::string>().find("verify of block " + std::to_string(kA + 1) + " failed") != std::string::npos);
+    CHECK(st["blocks"][1]["verify"] == "failed");
+    CHECK(st["blocks"][1]["state"] == "done");  // proving went on; only the check failed
+    CHECK(http(s.port, "GET", "/v1/range/" + id + "/result").status == 409);
+    CHECK(range_events(store, id, "verify").back()["result"] == "failed");
+    CHECK(range_events(store, id, "range").back()["result"] == "failed");
+    CHECK_FALSE(fs::exists(rdir / "calldata.json"));
+    // Once verify passes, POST /v1/range retries the failed check.
+    fs::remove(fx.dir / "badverify");
+    REQUIRE(run_driver(range_driver_args(fx, store, kA, kA + 3, s.port)) == 0);
+    CHECK(RangeClient{s, id}.status()["blocks"][1]["verify"] == "ok");
+}
+
+namespace {
+
+// Fake nvidia-smi: <dir>/mem<N> holds card N's MiB in use, else 0.
+std::vector<std::string> pool_args(const Fixture& fx, const fs::path& lock_dir, const std::string& gpus) {
+    const fs::path mem = script(fx.dir, "mem.sh", "f='" + fx.dir.string() + "/mem'$1; if [ -f \"$f\" ]; then cat \"$f\"; else echo 0; fi");
+    return {"--gpu-pool", lock_dir.string(), "--gpus", gpus, "--gpu-mem-cmd", mem.string() + " {gpu}", "--gpu-pool-poll-ms", "100"};
+}
+
+std::vector<std::string> with_args(std::vector<std::string> a, const std::vector<std::string>& extra) {
+    a.insert(a.end(), extra.begin(), extra.end());
+    return a;
+}
+
+bool overlap(const json& a, const json& b) {
+    const std::string sa = a["startedAt"], ea = a["endedAt"], sb = b["startedAt"], eb = b["endedAt"];
+    return std::max(sa, sb) < std::min(ea, eb);
+}
+
+}  // namespace
+
+TEST_CASE("gpu pool: two cards prove in parallel, a busy card is skipped", "[prove_server][pool]") {
+    Fixture fx("pool_two");
+    const fs::path locks = fx.dir / "locks";
+    CHECK(run_server_exit(with_args(fx.server_args(fx.dir / "jobs"), {"--gpu-pool", "rel/locks"})) == 2);
+    CHECK(run_server_exit(with_args(fx.server_args(fx.dir / "jobs"), {"--gpu-pool", locks.string(), "--prover", "zisk:0"})) == 2);
+    CHECK(run_server_exit(with_args(fx.server_args(fx.dir / "jobs"), {"--gpu-free-mib", "10"})) == 2);
+    Server s(with_args(fx.server_args(fx.dir / "jobs", fx.wrapper().string()), pool_args(fx, locks, "0,1")), fx.dir / "srv");
+    const json h = http(s.port, "GET", "/v1/health").j();
+    CHECK(h["workers"] == 2);
+    CHECK(h["gpuPool"]["lockDir"] == locks.string());
+    CHECK(h["gpuPool"]["cards"].size() == 2);
+    CHECK(h["provers"][0]["gpus"] == json::array({0, 1}));
+    std::ofstream(fx.dir / "slow") << "1";
+    const std::string la = s.post_leaf(kA, fx.elf_sha), lb = s.post_leaf(kA + 1, fx.elf_sha);
+    const json ja = s.wait(la), jb = s.wait(lb);
+    CHECK(overlap(ja, jb));
+    CHECK(std::set<int>{ja["gpu"].get<int>(), jb["gpu"].get<int>()} == std::set<int>{0, 1});
+    CHECK(ja["stageMs"].contains("gpuLock"));
+    const std::string log = slurp(fx.dir / "jobs" / lb / "work" / "zisk" / ("prove_leaf-" + std::to_string(kA + 1) + ".log"));
+    CHECK(log.find("cuda=" + std::to_string(jb["gpu"].get<int>()) + " ") != std::string::npos);
+    // Card 0 busy without the lock: card 1 proves.
+    fs::remove(fx.dir / "slow");
+    std::ofstream(fx.dir / "mem0") << "41000";
+    const std::string lc = s.post_leaf(kA + 2, fx.elf_sha);
+    CHECK(s.wait(lc)["gpu"] == 1);
+    const json after = http(s.port, "GET", "/v1/health").j();
+    CHECK(after["gpuPool"]["cards"][0]["lastRefusal"] == "41000 MiB in use");
+    CHECK(after["gpuPool"]["cards"][0]["locked"] == false);
+    CHECK(s.stop() == 128 + SIGTERM);
+}
+
+TEST_CASE("gpu pool: two servers sharing a lock dir take turns on a card", "[prove_server][pool]") {
+    Fixture fx("pool_shared");
+    const fs::path locks = fx.dir / "locks";
+    std::ofstream(fx.dir / "slow") << "1";
+    Server a(with_args(fx.server_args(fx.dir / "jobs_a", fx.wrapper().string()), pool_args(fx, locks, "0")), fx.dir / "srv_a");
+    Server b(with_args(fx.server_args(fx.dir / "jobs_b", fx.wrapper().string()), pool_args(fx, locks, "0")), fx.dir / "srv_b");
+    const std::string ja = a.post_leaf(kA, fx.elf_sha);
+    const std::string jb = b.post_leaf(kA, fx.elf_sha);
+    const json ra = a.wait(ja), rb = b.wait(jb);
+    CHECK_FALSE(overlap(ra, rb));
+    const uint64_t waited = std::max(ra["stageMs"]["gpuLock"].get<uint64_t>(), rb["stageMs"]["gpuLock"].get<uint64_t>());
+    CHECK(waited >= 1000);
+    CHECK(ra["gpu"] == 0);
+    CHECK(rb["gpu"] == 0);
+    const json ha = http(a.port, "GET", "/v1/health").j(), hb = http(b.port, "GET", "/v1/health").j();
+    CHECK(ha["gpuPool"]["cards"][0]["lockWaits"].get<uint64_t>() + hb["gpuPool"]["cards"][0]["lockWaits"].get<uint64_t>() >= 1);
+    CHECK(ha["gpuPool"]["cards"][0]["locked"] == false);
+}
+
+TEST_CASE("gpu pool: a resident prover keeps its card until it exits idle", "[prove_server][pool][resident]") {
+    Fixture fx("pool_resident");
+    const fs::path locks = fx.dir / "locks";
+    Server a(with_args(fx.server_args(fx.dir / "jobs_a"),
+                       with_args(pool_args(fx, locks, "0"), {"--zisk-resident", ROLLUP_FAKE_ZISK, "--zisk-resident-idle-s", "3"})),
+             fx.dir / "srv_a");
+    Server b(with_args(fx.server_args(fx.dir / "jobs_b"), pool_args(fx, locks, "0")), fx.dir / "srv_b");
+    const std::string ja = a.post_leaf(kA, fx.elf_sha);
+    const json ra = a.wait(ja);
+    CHECK(ra["resident"] == true);
+    // The card returns just after done.
+    json held = http(a.port, "GET", "/v1/health").j();
+    for (int i = 0; i < 40 && held["gpuPool"]["cards"][0]["busy"] != false; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        held = http(a.port, "GET", "/v1/health").j();
+    }
+    CHECK(held["gpuPool"]["cards"][0]["locked"] == true);
+    CHECK(held["gpuPool"]["cards"][0]["busy"] == false);
+    const pid_t rp = held["provers"][0]["residentPid"].get<pid_t>();
+    // B waits for A's resident to exit on idle.
+    const std::string jb = b.post_leaf(kA, fx.elf_sha);
+    const json rb = b.wait(jb);
+    CHECK(rb["stageMs"]["gpuLock"].get<uint64_t>() >= 1000);
+    CHECK_FALSE(alive(rp));
+    CHECK(http(a.port, "GET", "/v1/health").j()["gpuPool"]["cards"][0]["locked"] == false);
+    CHECK(a.stop() == 128 + SIGTERM);
+}
+
+TEST_CASE("range job: two cards, block proofs finish out of order, folds stay adjacent", "[prove_server][range][pool]") {
+    Fixture fx("range_pool");
+    const fs::path locks = fx.dir / "locks";
+    Server s(with_args(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string()), pool_args(fx, locks, "0,1")), fx.dir / "srv");
+    RangeClient rc{s, ""};
+    const std::string id = rc.open(kA, 4, fx.elf_sha);
+    // Block 0 proves after block 1.
+    std::ofstream(fx.dir / "hold") << "1";
+    REQUIRE(rc.put(kA).status == 202);
+    s.wait_stage(rc.status()["blocks"][0]["jobId"], "prove");
+    for (int i = 0; i < 400 && !fs::exists(fx.dir / "held"); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    for (uint64_t n = kA + 1; n < kA + 4; ++n) REQUIRE(rc.put(n).status / 100 == 2);
+    for (int i = 0; i < 1200 && rc.status()["blocks"][1]["state"] != "done"; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(fs::exists(fx.dir / "held"));
+    fs::remove(fx.dir / "held");
+    const json st = rc.wait("done");
+    // Block 1 ended before block 0.
+    CHECK(st["blocks"][1]["endedAt"].get<std::string>() < st["blocks"][0]["endedAt"].get<std::string>());
+    std::set<int> cards;
+    for (const auto& b : st["blocks"]) cards.insert(b["gpu"].get<int>());
+    CHECK(cards == std::set<int>{0, 1});
+    const std::string a0 = std::to_string(kA - 1);
+    CHECK(st["folds"][0]["left"] == a0 + "-" + std::to_string(kA));
+    CHECK(st["folds"][0]["right"] == std::to_string(kA) + "-" + std::to_string(kA + 1));
+    CHECK(st["folds"][1]["left"] == std::to_string(kA + 1) + "-" + std::to_string(kA + 2));
+    CHECK(st["folds"][2]["left"] == a0 + "-" + std::to_string(kA + 1));
+    CHECK(st["folds"][2]["right"] == std::to_string(kA + 1) + "-" + std::to_string(kA + 3));
+    for (const auto& f : st["folds"]) CHECK(f["gpu"].is_number_integer());
+    // Folds 2-3 may run before 0-1; both precede 0-3.
+    CHECK(st["folds"][2]["startedAt"].get<std::string>() > st["folds"][0]["endedAt"].get<std::string>());
+    CHECK(st["folds"][2]["startedAt"].get<std::string>() > st["folds"][1]["endedAt"].get<std::string>());
+    // Same range publics as the one-card order.
+    const json r = http(s.port, "GET", "/v1/range/" + id + "/result").j();
+    const fs::path store = fx.dir / "local";
+    std::vector<std::string> local = {"--chain", "chiado", "--from", std::to_string(kA), "--to", std::to_string(kA + 3),
+                                      "--backend", "zisk", "--store", store.string(), "--witness-dir", samples().string(),
+                                      "--leaf-cmd", ROLLUP_FAKE_LEAF, "--allow-fake-leaf", "--keys-json",
+                                      (fx.dir / "keys.json").string(), "--zisk-cli", ROLLUP_FAKE_ZISK, "--zisk-dev-cli",
+                                      ROLLUP_FAKE_ZISK, "--zisk-host", ROLLUP_FAKE_ZISK, "--leaf-elf",
+                                      (fx.dir / "leaf.elf").string(), "--aggregation-toml", (fx.dir / "gnosis.toml").string()};
+    REQUIRE(run_driver(local) == 0);
+    const json lc = json::parse(slurp(store / "10200" / "ranges" / (std::to_string(kA) + "-" + std::to_string(kA + 3)) / "calldata.json"));
+    CHECK(r["calldata"]["publicValues"] == lc["publicValues"]);
+}
+
+TEST_CASE("prove server: the allow-list ELF is staged where cargo-zisk aggregate reads it", "[prove_server][stage]") {
+    if (!is_executable_command("cargo")) SKIP("cargo is not on PATH");
+    Fixture fx("stage_elf");
+    const fs::path ws = fx.dir / "ws";
+    fs::create_directories(ws / "aggregations");
+    fs::create_directories(ws / "leaf_stub");
+    std::ofstream(ws / "Cargo.toml") << "[workspace]\n[package]\nname = \"ws\"\nversion = \"0.0.0\"\nedition = \"2021\"\n"
+                                        "[[bin]]\nname = \"z6m_gnosis_leaf\"\npath = \"leaf_stub/main.rs\"\n";
+    std::ofstream(ws / "leaf_stub" / "main.rs") << "fn main() {}\n";
+    std::ofstream(ws / "aggregations" / "gnosis.toml") << "programs = [\"z6m_gnosis_leaf\"]\nn-publics-agg = 64\n";
+    const fs::path target = fx.dir / "target";
+    const fs::path staged = target / "elf" / "riscv64ima-zisk-zkvm-elf" / "release" / "z6m_gnosis_leaf";
+    const char* old = std::getenv("CARGO_TARGET_DIR");
+    const std::string saved = old ? old : "";
+    setenv("CARGO_TARGET_DIR", target.c_str(), 1);
+    auto args = fx.server_args(fx.dir / "jobs");
+    *(std::find(args.begin(), args.end(), "--aggregation-toml") + 1) = (ws / "aggregations" / "gnosis.toml").string();
+    {
+        // The fake tool stages nothing unless asked.
+        Server s(args, fx.dir / "srv0");
+        CHECK(http(s.port, "GET", "/v1/health").j()["allowListElf"].is_null());
+        CHECK_FALSE(fs::exists(staged));
+    }
+    const auto on = with_args(args, {"--stage-leaf-elf", "on"});
+    {
+        Server s(on, fx.dir / "srv1");
+        const json a = http(s.port, "GET", "/v1/health").j()["allowListElf"];
+        CHECK(a["program"] == "z6m_gnosis_leaf");
+        CHECK(a["staged"] == true);
+        CHECK(a["path"] == staged.string());
+        CHECK(slurp(staged) == "fake leaf elf");
+    }
+    {
+        Server s(on, fx.dir / "srv2");
+        CHECK(http(s.port, "GET", "/v1/health").j()["allowListElf"]["staged"] == false);
+    }
+    std::ofstream(staged, std::ios::trunc) << "another program";
+    const auto [rc, text] = run_server_out(on, fx.dir / "differs.out");
+    CHECK(rc == 2);
+    CHECK(text.find("differs from --leaf-elf") != std::string::npos);
+    CHECK(text.find("stage_leaf_elf.sh") != std::string::npos);
+    CHECK(slurp(staged) == "another program");
+    // A TOML outside <workspace>/aggregations/ is refused with the layout.
+    auto loose = on;
+    *(std::find(loose.begin(), loose.end(), "--aggregation-toml") + 1) = (fx.dir / "gnosis.toml").string();
+    std::ofstream(fx.dir / "gnosis.toml", std::ios::trunc) << "programs = [\"z6m_gnosis_leaf\"]\n";
+    const auto [rc2, text2] = run_server_out(loose, fx.dir / "loose.out");
+    CHECK(rc2 == 2);
+    CHECK(text2.find("<guest workspace>/aggregations/") != std::string::npos);
+    CHECK(run_server_exit(with_args(args, {"--stage-leaf-elf", "always"})) == 2);
+    if (old) setenv("CARGO_TARGET_DIR", saved.c_str(), 1);
+    else unsetenv("CARGO_TARGET_DIR");
+}
+
+TEST_CASE("range job: a missing witness stops the driver run", "[prove_server][range]") {
+    Fixture fx("range_gap");
+    Server s(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string()), fx.dir / "srv");
+    const fs::path wit = fx.dir / "witness";
+    fs::create_directories(wit);
+    for (uint64_t n : {kA, kA + 1}) fs::create_directory_symlink(samples() / std::to_string(n), wit / std::to_string(n));
+    auto args = range_driver_args(fx, fx.dir / "store", kA, kA + 2, s.port);
+    *(std::find(args.begin(), args.end(), "--witness-dir") + 1) = wit.string();
+    std::string err;
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(run_driver(args, &err) == 1);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(60));
+    CHECK(err.find("block " + std::to_string(kA + 2) + " stops the range (witness)") != std::string::npos);
+    const auto ev = events_of(fx.dir / "store");
+    CHECK(std::any_of(ev.begin(), ev.end(), [](const json& e) { return e.value("kind", "") == "range" && e.value("result", "") == "failed"; }));
 }

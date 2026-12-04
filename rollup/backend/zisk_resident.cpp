@@ -12,12 +12,63 @@
 #include <cerrno>
 #include <csignal>
 #include <cstring>
+#include <fstream>
+#include <thread>
 
 extern char** environ;
 
 namespace zilk::rollup {
 
 using Clock = std::chrono::steady_clock;
+
+namespace {
+
+// Exit code or signal, if it ended.
+std::string exit_note(pid_t pid, std::chrono::milliseconds wait) {
+    const auto deadline = Clock::now() + wait;
+    for (;;) {
+        siginfo_t info{};
+        if (waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT) != 0 && errno != EINTR) return "";
+        if (info.si_pid == pid)
+            return std::string(info.si_code == CLD_EXITED ? " (exit " : " (signal ") + std::to_string(info.si_status) + ")";
+        if (Clock::now() >= deadline) return " (still running)";
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+}
+
+// This start's first error line, else last.
+std::string log_note(const std::filesystem::path& log, std::uintmax_t from) {
+    std::ifstream in(log);
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(log, ec);
+    if (!ec && size > from + (1u << 20)) from = size - (64u << 10);
+    in.seekg(static_cast<std::streamoff>(from));
+    std::string line, err, last;
+    bool more = false;
+    while (std::getline(in, line)) {
+        const size_t text = line.find_first_not_of(" \t");
+        if (text == std::string::npos) {
+            more = false;
+            continue;
+        }
+        if (more && text > 0) {
+            err += " " + line.substr(text);
+            continue;
+        }
+        more = false;
+        if (err.empty() && (line.starts_with("error") || line.starts_with("Error"))) {
+            err = line;
+            more = true;
+        }
+        last = line;
+    }
+    std::string note = err.empty() ? last : err;
+    if (note.empty()) return "; the log is empty";
+    if (note.size() > 300) note = note.substr(0, 300) + "...";
+    return ": " + note;
+}
+
+}  // namespace
 
 ZiskResidentClient::ZiskResidentClient(std::vector<std::string> argv, std::vector<std::string> env,
                                        std::chrono::seconds idle, std::filesystem::path log, std::string zisk_version,
@@ -53,6 +104,12 @@ std::optional<pid_t> ZiskResidentClient::pid() const {
 
 uint64_t ZiskResidentClient::spawns() const { return spawns_.load(); }
 
+void ZiskResidentClient::set_lifecycle(std::function<void()> spawned, std::function<void()> exited) {
+    std::lock_guard lock(mu_);
+    on_spawn_ = std::move(spawned);
+    on_exit_ = std::move(exited);
+}
+
 void ZiskResidentClient::stop() {
     std::lock_guard lock(mu_);
     stop_locked();
@@ -79,6 +136,7 @@ void ZiskResidentClient::stop_locked(bool graceful) {
     pid_ = -1;
     live_pid_.store(-1);
     buf_.clear();
+    if (on_exit_) on_exit_();
 }
 
 std::string_view ZiskResidentClient::to_string(ReadEnd e) {
@@ -145,6 +203,7 @@ std::expected<void, ZiskResidentClient::StartError> ZiskResidentClient::spawn_lo
     cargv.push_back(nullptr);
     std::error_code ec;
     if (log_.has_parent_path()) std::filesystem::create_directories(log_.parent_path(), ec);
+    const auto log_from = std::filesystem::exists(log_, ec) ? std::filesystem::file_size(log_, ec) : std::uintmax_t{0};
     const pid_t parent = getpid();
     const pid_t pid = fork();
     if (pid < 0) {
@@ -170,6 +229,7 @@ std::expected<void, ZiskResidentClient::StartError> ZiskResidentClient::spawn_lo
     ::close(sv[1]);
     pid_ = pid;
     live_pid_.store(pid);
+    if (on_spawn_) on_spawn_();
     in_fd_ = out_fd_ = sv[0];
     buf_.clear();
     ++spawns_;
@@ -189,12 +249,14 @@ std::expected<void, ZiskResidentClient::StartError> ZiskResidentClient::spawn_lo
         line = read_line_locked(until, stop);
     }
     if (!line) {
-        stop_locked(false);
         const ReadEnd e = line.error();
+        const std::string how = e == ReadEnd::eof ? exit_note(pid, std::chrono::seconds(2)) : "";
+        stop_locked(false);
         const StartFault f = e == ReadEnd::interrupted ? StartFault::interrupted
                              : e == ReadEnd::too_long  ? StartFault::fatal
                                                        : StartFault::transient;
-        return bad(f, "resident prover did not start: " + std::string(to_string(e)) + ", log " + log_.string());
+        return bad(f, "resident prover did not start: " + std::string(to_string(e)) + how + ", log " + log_.string() +
+                          log_note(log_, log_from));
     }
     auto j = nlohmann::json::parse(*line, nullptr, false);
     if (j.is_discarded() || !j.is_object() || !j.contains("ready") || j["ready"] != true) {

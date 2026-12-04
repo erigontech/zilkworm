@@ -30,6 +30,7 @@ struct DriverOptions {
     unsigned witness_concurrency = 1;
     bool stop_after_leaf = false;
     bool no_pipeline = false;  // remote: no upload ahead, fold verify in line
+    bool range_job = false;    // remote: one server-side range job (POST /v1/range)
     // Test seams: wrap the backend after construction; run at named points, may throw.
     std::function<std::unique_ptr<ProofBackend>(std::unique_ptr<ProofBackend>)> backend_hook;
     std::function<void(std::string_view)> point_hook;

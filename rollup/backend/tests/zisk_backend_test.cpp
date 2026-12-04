@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <csignal>
 #include <cstdlib>
@@ -849,4 +850,50 @@ TEST_CASE("a resident start is extended while its log grows and disabled after t
         CHECK(client.spawns() == 3);
     }
     std::filesystem::remove(log);
+}
+
+TEST_CASE("a resident that exits before its ready line names its exit and error line", "[zisk][resident]") {
+    const auto log = std::filesystem::path(ROLLUP_TEST_TMP) / "resident_exit.log";
+    std::filesystem::remove(log);
+    std::ofstream(log) << "error: from an earlier start\n";
+    SECTION("argument error") {
+        ZiskResidentClient client({"/bin/sh", "-c",
+                                   "printf 'error: the following required arguments were not provided:\\n  --proving-key <PK>\\n"
+                                   "\\nUsage: resident\\n' >&2; exit 2"},
+                                  {}, std::chrono::seconds(30), log, "1.4.0");
+        const auto r = client.run(nlohmann::json{{"job", 1}}, std::chrono::seconds(10), {});
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().message.find("did not start: eof (exit 2), log " + log.string() +
+                                     ": error: the following required arguments were not provided: --proving-key <PK>") !=
+              std::string::npos);
+    }
+    SECTION("killed with an empty log") {
+        ZiskResidentClient client({"/bin/sh", "-c", "kill -9 $$"}, {}, std::chrono::seconds(30), log, "1.4.0");
+        const auto r = client.run(nlohmann::json{{"job", 1}}, std::chrono::seconds(10), {});
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().message.find("eof (signal 9)") != std::string::npos);
+        CHECK(r.error().message.find("; the log is empty") != std::string::npos);
+    }
+    std::filesystem::remove(log);
+}
+
+TEST_CASE("the resident gets both proving keys, defaulting under ZISK_HOME", "[zisk][resident]") {
+    BackendConfig c;
+    c.zisk_resident = "/bin/true";
+    c.leaf_elf = "/x/leaf.elf";
+    const char* had = std::getenv("ZISK_HOME");
+    const std::string saved = had ? had : "";
+    setenv("ZISK_HOME", "/zh", 1);
+    auto argv = resident_argv(c);
+    auto after = [&](const std::string& flag) {
+        const auto it = std::find(argv.begin(), argv.end(), flag);
+        return it == argv.end() || it + 1 == argv.end() ? std::string() : *(it + 1);
+    };
+    CHECK(after("--proving-key") == "/zh/provingKey");
+    CHECK(after("--proving-key-snark") == "/zh/provingKeySnark");
+    c.proving_key = "/pk";
+    argv = resident_argv(c);
+    CHECK(after("--proving-key") == "/pk");
+    if (had) setenv("ZISK_HOME", saved.c_str(), 1);
+    else unsetenv("ZISK_HOME");
 }

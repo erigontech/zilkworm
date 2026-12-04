@@ -12,6 +12,7 @@ add_library(
   proof_backend.cpp
   proof_store.cpp
   public_values.cpp
+  range_plan.cpp
   remote_http.cpp
   remote_zisk_backend.cpp
   subprocess.cpp

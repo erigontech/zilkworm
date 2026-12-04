@@ -18,6 +18,7 @@
 #   FAKE_ZISK=<build>/rollup/backend/z6m_fake_zisk  ZISK_LEAF_ELF (default ROLLUP_ELF, else a placeholder)  AGGREGATION_TOML
 #   PROVER_URL=http://127.0.0.1:PORT   zisk: prove through a running z6m_prove_server (remote mode)
 #   Z6M_PROVE_SERVER=<path>   zisk: start this z6m_prove_server on a free port with the fake toolchain and use it
+#   RANGE_JOB=1   with a prover URL: every driver run streams its range as a server range job (--range-job)
 #   ROLLUP_CLI  FAKE_LEAF  WITNESS_GENERATOR  BACKEND_CLI
 #   OUT STORE LOGS ANVIL_PORT
 set -euo pipefail
@@ -55,6 +56,7 @@ WITNESS_SOURCE="${WITNESS_SOURCE:-node}"
 [ "$WITNESS_SOURCE" = node ] || [ "$WITNESS_SOURCE" = rpc ] || { echo "e2e_anvil: WITNESS_SOURCE must be node or rpc, got '$WITNESS_SOURCE'"; exit 2; }
 WITNESS_DIR="${WITNESS_DIR:-}"
 BACKEND="${BACKEND:-mock}"
+RANGE_JOB="${RANGE_JOB:-0}"
 ROLLUP_CLI="${ROLLUP_CLI:-$BUILD/rollup/driver/z6m_rollup}"
 FAKE_LEAF="${FAKE_LEAF:-$BUILD/rollup/leaf/z6m_fake_leaf}"
 WITNESS_GENERATOR="${WITNESS_GENERATOR:-$REPO/rollup/circuits/build/fold_test_main_cpp/fold_test_main}"
@@ -278,7 +280,9 @@ if [ "$BACKEND" = zisk ]; then
   if [ -n "$PROVER_URL" ]; then
     KEY_ARGS+=(--prover-url "$PROVER_URL" --prover-poll-ms 100)
     row "remote prover" INFO - "$PROVER_URL${SERVER_PID:+ (z6m_prove_server started by this script)}"
+    [ "$RANGE_JOB" = 1 ] && row "range job" INFO - "driver runs use --range-job"
   else
+    [ "$RANGE_JOB" = 1 ] && die "RANGE_JOB=1 needs PROVER_URL or Z6M_PROVE_SERVER"
     row "remote prover (skipped)" INFO - "neither PROVER_URL nor Z6M_PROVE_SERVER set; local mode"
   fi
 else
@@ -295,6 +299,7 @@ else SRC=(--witness-source rpc --rpc "$RPC"); fi
 echo "witness source: ${SRC[*]}" | tee -a "$LOGS/leaf.txt"
 # shellcheck disable=SC2206
 LEAF_EXTRA=($LEAF_FLAGS)
+[ "$RANGE_JOB" = 1 ] && LEAF_EXTRA+=(--range-job)
 driver() {  # name from to [store] [leaf-cmd] [source args...]
   local name=$1 a=$2 b=$3 st=${4:-$STORE} leaf=${5:-$LEAF_CMD}
   local src=("${SRC[@]}")
@@ -329,9 +334,12 @@ if [ "$BACKEND" = zisk ]; then
     row "$EVROW" PASS - "$NJOB job events; $(jq -r 'select(.hardwareId) | .hardwareId' "$STORE/events.jsonl" | head -1)"
   else row "$EVROW" FAIL - "jobs=$NJOB bad=$NBAD hardware.json=$([ -s "$STORE/hardware.json" ] && echo yes || echo no)"; fi
   if [ -n "${PROVER_URL:-}" ]; then
-    NREM="$(jq -c 'select(.event == "job" and (.kind | IN("leaf","fold","wrap")) and .result == "done")
-      | select((.remoteJob | type) != "string" or (.remoteJob | length) != 64
-               or (.kind != "wrap" and .localInspect != true))' "$STORE/events.jsonl" | wc -l)"
+    # Range job: block proofs are inspected locally at the lazy fetch.
+    INSPECTED='(.kind != "wrap" and .localInspect != true)'
+    [ "$RANGE_JOB" = 1 ] && INSPECTED='(.kind == "leaf" and ([$f[] | select(.remoteJob == $j.remoteJob and .localInspect == true)] | length) == 0)'
+    NREM="$(jq -s -c '[.[] | select(.event == "proof_fetch" and .result == "done")] as $f
+      | .[] | select(.event == "job" and (.kind | IN("leaf","fold","wrap")) and .result == "done") | . as $j
+      | select((.remoteJob | type) != "string" or (.remoteJob | length) != 64 or '"$INSPECTED"')' "$STORE/events.jsonl" | wc -l)"
     NDONE="$(jq -c 'select(.event == "job" and (.kind | IN("leaf","fold","wrap")) and .result == "done")' "$STORE/events.jsonl" | wc -l)"
     if [ "$NDONE" -gt 0 ] && [ "$NREM" = 0 ]; then row "events: remoteJob, localInspect on remote stages" PASS - "$NDONE stage events"
     else row "events: remoteJob, localInspect on remote stages" FAIL - "done=$NDONE missing=$NREM"; fi
@@ -463,13 +471,14 @@ LEAFDIR="$STORE/$CHAIN_ID/$BACKEND/leaf"
 if [ ! -x "$WITNESS_GENERATOR" ]; then row "$FOLDROW" FAIL - "witness generator not executable"
 elif [ ! -s "$LEAFDIR/$LA.bin" ] || [ ! -s "$LEAFDIR/$LB.bin" ]; then row "$FOLDROW" FAIL - "leaf artifact missing: $LA or $LB"
 else
-  FOLD_BEFORE="$(ls "$STORE/$CHAIN_ID/$BACKEND/fold" | sha256sum)"
+  # a range job keeps its folds on the server
+  FOLD_BEFORE="$( (ls "$STORE/$CHAIN_ID/$BACKEND/fold" 2>/dev/null || true) | sha256sum)"
   if "$BACKEND_CLI" fold --store "$STORE" --backend "$BACKEND" --chain-id "$CHAIN_ID" "${KEY_ARGS[@]}" \
        --witness-generator "$WITNESS_GENERATOR" --a "$LA" --b "$LB" >"$LOGS/fold_gap.log" 2>&1; then
     row "$FOLDROW" FAIL - "backend fold exited 0"
   elif grep -q "disagreement" "$LOGS/fold_gap.log" || ! grep -qx "error: fold rejected: number_link" "$LOGS/fold_gap.log"; then
     row "$FOLDROW" FAIL - "$(head -1 "$LOGS/fold_gap.log")"
-  elif [ "$FOLD_BEFORE" != "$(ls "$STORE/$CHAIN_ID/$BACKEND/fold" | sha256sum)" ]; then
+  elif [ "$FOLD_BEFORE" != "$( (ls "$STORE/$CHAIN_ID/$BACKEND/fold" 2>/dev/null || true) | sha256sum)" ]; then
     row "$FOLDROW" FAIL - "fold artifact written"
   else row "$FOLDROW" PASS - "$(head -1 "$LOGS/fold_gap.log")"; fi
 fi
@@ -478,7 +487,8 @@ fi
 H_BEFORE="$(sha256sum <"$CD1")"
 EV_BEFORE="$(wc -l <"$STORE/events.jsonl")"
 driver run1_again "$FROM" "$MID" || die "driver rerun failed"
-REDONE="$(tail -n +$((EV_BEFORE + 1)) "$STORE/events.jsonl" | jq -r 'select(.kind != "run" and .result != "skipped") | .kind' | wc -l)"
+# range-job open and done events are bookkeeping, not work
+REDONE="$(tail -n +$((EV_BEFORE + 1)) "$STORE/events.jsonl" | jq -r 'select(.kind != "run" and .kind != "range" and .result != "skipped") | .kind' | wc -l)"
 SKIPPED="$(tail -n +$((EV_BEFORE + 1)) "$STORE/events.jsonl" | jq -r 'select(.result == "skipped") | .kind' | wc -l)"
 if [ "$REDONE" = 0 ] && [ "$SKIPPED" -gt 0 ] && [ "$H_BEFORE" = "$(sha256sum <"$CD1")" ]; then
   row "restart: nothing redone, same bytes" PASS - "skipped=$SKIPPED"

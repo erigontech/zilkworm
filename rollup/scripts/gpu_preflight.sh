@@ -116,7 +116,7 @@ fi
 
 # ZisK gets one GPU, no spanning
 if [ "$ZGPU" -ge ${#GPU_MODEL[@]} ]; then
-  record gpu.zisk "ZisK GPU" FAIL "GPU $ZGPU not listed (${#GPU_MODEL[@]} GPU(s))" "ZisK runs on GPU 0 only: CUDA_VISIBLE_DEVICES=0 (docs/rollup/proving_api.md)"
+  record gpu.zisk "ZisK GPU" FAIL "GPU $ZGPU not listed (${#GPU_MODEL[@]} GPU(s))" "pick a listed card; cards come from the pool /root/locks (docs/rollup/proving_api.md)"
 else
   apps="$(run nvidia-smi -i "$ZGPU" --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null | sed '/^ *$/d')"
   if [ -n "$apps" ]; then

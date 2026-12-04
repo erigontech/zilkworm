@@ -93,11 +93,13 @@ int run_stage_report(const std::vector<std::string>& args, std::ostream& out, st
             break;
         }
     std::vector<Row> rows = {{"witness fetch", "block", 0, 0},  {"local execute", "block", 0, 0}, {"framing", "block", 0, 0},
-                             {"upload", "block", 0, 0},         {"server queue", "block", 0, 0}, {"start", "block", 0, 0},
+                             {"upload", "block", 0, 0},         {"server queue", "block", 0, 0}, {"gpu lock", "block", 0, 0},
+                             {"start", "block", 0, 0},          {"server pre-execute", "block", 0, 0},
                              {"server execute", "block", 0, 0}, {"prove", "block", 0, 0},        {"download", "block", 0, 0},
                              {"poll gap", "block", 0, 0},       {"inspect", "block", 0, 0},      {"fold", "range", 0, 0},
-                             {"fold verify", "range", 0, 0},    {"wrap", "range", 0, 0},         {"wrap verify", "range", 0, 0},
-                             {"calldata", "range", 0, 0},       {"submit", "range", 0, 0},       {"confirm", "range", 0, 0}};
+                             {"fold gpu lock", "range", 0, 0},  {"fold verify", "range", 0, 0},  {"wrap", "range", 0, 0},
+                             {"wrap gpu lock", "range", 0, 0},  {"wrap verify", "range", 0, 0},  {"calldata", "range", 0, 0},
+                             {"submit", "range", 0, 0},         {"confirm", "range", 0, 0}};
     auto add = [&](const char* name, uint64_t ms) {
         for (auto& r : rows)
             if (r.name == name && ms > 0) {
@@ -105,6 +107,7 @@ int run_stage_report(const std::vector<std::string>& args, std::ostream& out, st
                 ++r.jobs;
             }
     };
+    json range_done;
     uint64_t wall = 0, verify_wait = 0, ahead = 0, upload_bytes = 0, raw_bytes = 0, leaves = 0, wait_ms = 0, waits = 0;
     std::map<std::string, unsigned> sources;
     for (size_t i = begin; i < events.size(); ++i) {
@@ -123,13 +126,20 @@ int run_stage_report(const std::vector<std::string>& args, std::ostream& out, st
             }
             ++sources[e.value("witnessSource", e.value("source", "?"))];
         }
+        if (kind == "range") range_done = e;
+        if (kind == "proof_fetch") {  // range job: lazy block proof fetch
+            add("download", u64(e, "downloadMs"));
+            add("inspect", u64(e, "inspectMs"));
+        }
         if (kind == "leaf") {
             ++leaves;
             add("local execute", u64(e, "localExecuteMs"));
             add("framing", u64(e, "framingMs"));
             add("upload", u64(e, "uploadMs"));
             add("server queue", u64(e, "queueMs"));
+            add("gpu lock", u64(e, "gpuLockMs"));
             add("start", u64(e, "startMs"));
+            add("server pre-execute", u64(e, "preExecuteMs"));
             add("server execute", u64(e, "executeMs"));
             add("prove", stage(e, "prove") != 0 ? stage(e, "prove") : u64(e, "proveMs"));
             add("download", u64(e, "downloadMs"));
@@ -141,11 +151,13 @@ int run_stage_report(const std::vector<std::string>& args, std::ostream& out, st
         }
         if (kind == "fold") {
             add("fold", u64(e, "foldMs"));
+            add("fold gpu lock", u64(e, "gpuLockMs"));
             add("fold verify", u64(e, "verifyMs"));
             verify_wait += u64(e, "verifyWaitMs");
         }
         if (kind == "wrap") {
             add("wrap", u64(e, "wrapMs"));
+            add("wrap gpu lock", u64(e, "gpuLockMs"));
             add("wrap verify", u64(e, "verifyMs"));
         }
         if (kind == "calldata") add("calldata", u64(e, "calldataMs"));
@@ -157,12 +169,23 @@ int run_stage_report(const std::vector<std::string>& args, std::ostream& out, st
     uint64_t total = 0;
     for (const auto& r : rows) total += r.ms;
     out << "range " << from << "-" << to << ": " << leaves << " block proofs, range wall " << fixed(static_cast<double>(wall) / 1000.0, 1) << " s\n\n";
-    out << "| Stage | Scope | Jobs | Seconds | Share |\n|---|---|---|---|---|\n";
+    out << "| Stage | Scope | Count | Total s | Mean s | Share |\n|---|---|---|---|---|---|\n";
     for (const auto& r : rows)
         out << "| " << r.name << " | " << r.scope << " | " << r.jobs << " | " << fixed(static_cast<double>(r.ms) / 1000.0, 2) << " | "
+            << fixed(r.jobs ? static_cast<double>(r.ms) / 1000.0 / r.jobs : 0.0, 2) << " | "
             << fixed(total ? 100.0 * static_cast<double>(r.ms) / static_cast<double>(total) : 0.0, 1) << "% |\n";
-    out << "| sum of stages | | | " << fixed(static_cast<double>(total) / 1000.0, 2) << " | 100.0% |\n";
-    out << "| witness wait (inside witness fetch) | block | " << waits << " | " << fixed(static_cast<double>(wait_ms) / 1000.0, 3) << " | |\n\n";
+    out << "| sum of stages | | | " << fixed(static_cast<double>(total) / 1000.0, 2) << " | | 100.0% |\n";
+    out << "| witness wait (inside witness fetch) | block | " << waits << " | " << fixed(static_cast<double>(wait_ms) / 1000.0, 3) << " | | |\n\n";
+    if (range_done.is_object()) {
+        const double server = static_cast<double>(u64(range_done, "serverWallMs")) / 1000.0;
+        const double client = static_cast<double>(u64(range_done, "clientWallMs")) / 1000.0;
+        const double gpu = static_cast<double>(u64(range_done, "gpuMs")) / 1000.0;
+        const double lock = static_cast<double>(u64(range_done, "gpuLockMs")) / 1000.0;
+        out << "Range job " << range_done.value("rangeId", "?").substr(0, 16) << ": first PUT to result ready " << fixed(server, 1)
+            << " s on the server, " << fixed(client, 1) << " s at the client; GPU busy " << fixed(gpu, 1)
+            << " card-s (prove, aggregate, wrap, start); GPU lock wait " << fixed(lock, 1) << " s; wall less lock wait "
+            << fixed(server > lock ? server - lock : 0.0, 1) << " s; cards " << range_done.value("gpus", json::array()).dump() << ".\n";
+    }
     out << "Witness sources:";
     for (const auto& [src, n] : sources) out << " " << src << " " << n;
     out << (sources.empty() ? " none fetched\n" : "\n");
