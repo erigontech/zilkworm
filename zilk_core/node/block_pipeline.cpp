@@ -595,6 +595,7 @@ std::string BlockPipeline::hotwarm_json() const {
 }
 
 void BlockPipeline::absent_loop_(const std::filesystem::path& file) noexcept {
+    unsigned last_pct = 0;
     for (;;) {
         if (absent_stop_.load(std::memory_order_relaxed)) return;
         if (absent_->state() == AbsenceFilter::State::kBuilding) {
@@ -613,6 +614,13 @@ void BlockPipeline::absent_loop_(const std::filesystem::path& file) noexcept {
                                 ",\"keys\":" + std::to_string(absent_->keys()) + "}");
                 }
                 continue;
+            }
+            // progress, at most every 10%: the scan is tens of minutes
+            const unsigned pct = absent_->scan_pct() / 10;
+            if (pct != last_pct) {
+                last_pct = pct;
+                sys_println(std::string{"{\"absent_filter\":\"scan\",\"pct\":"} +
+                            std::to_string(pct * 10) + "}");
             }
             std::this_thread::sleep_for(std::chrono::microseconds(500));
             continue;
