@@ -578,7 +578,8 @@ function renderChrome(){
   $("hErr").textContent = int(bad.length); $("hErr").classList.toggle("bad", bad.length > 0);
   $("hValid").textContent = int(stc.VALID || 0);
   $("hInv").textContent = int(inv); $("hInv").classList.toggle("bad", inv > 0);
-  const ver = S.build ? `build ${S.build.tag} · up ${dur(S.build.since_s)}` : node && node.status === "running" ? `${node.image || ""} · up ${dur(node.up_s)}` : "";
+  const up = S.build ? `up ${dur(S.build.since_s)}` : node && node.status === "running" ? `up ${dur(node.up_s)}` : "";
+  const ver = (S.version || (S.build ? `build ${S.build.tag}` : node && node.status === "running" ? node.image || "" : "")) + (up ? " · " + up : "");
   $("version").textContent = ver; $("version").title = ver;
   $("network").textContent = S.network || "";
   if (S.network !== netShown){ netShown = S.network; setTitle(); }
