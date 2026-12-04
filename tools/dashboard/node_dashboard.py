@@ -41,6 +41,7 @@ class Feed:
         self.bad = collections.deque(maxlen=20)  # (wall time, hh:mm:ssZ, line), live lines only
         self.status = collections.Counter()
         self.pool = None  # last "txpool pending=..." status line: {key: int, "t": wall time}
+        self.version = None  # the node's startup {"zilkworm": "<version>"} line
         self.off = self.ino = None
         self.lock = threading.Lock()
 
@@ -74,6 +75,15 @@ class Feed:
     def _line(self, raw, live):
         if live and BAD.search(raw):
             self.bad.append((time.time(), time.strftime("%H:%M:%SZ", time.gmtime()), raw.decode(errors="replace").strip()[:240]))
+        i = raw.find(b'{"zilkworm":')
+        if i >= 0:
+            try:
+                d = json.loads(raw[i:])
+            except ValueError:
+                d = None
+            if isinstance(d, dict) and isinstance(d.get("zilkworm"), str):
+                self.version = d["zilkworm"]
+            return
         i = raw.find(b'{"newPayload":')
         if i < 0:
             j = raw.find(b"txpool pending=")
@@ -370,6 +380,7 @@ def snapshot(cfg, feed, status, n=300, phase_n=None):
         bad = [(h, l) for t, h, l in feed.bad if time.time() - t < BAD_TTL_S]
         stat = dict(feed.status)
         pool = feed.pool and dict(feed.pool, age_s=int(time.time() - feed.pool["t"]))
+        version = feed.version
     allr = list(rows.values())
     fol, warm, stalls, warm_left = split(allr)
     last = allr[-1] if allr else None
@@ -397,7 +408,7 @@ def snapshot(cfg, feed, status, n=300, phase_n=None):
     return dict(now=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), network=cfg["network"],
                 node_container=cfg["node_container"], sources=sources(cfg),
                 last=last and {k: v for k, v in last.items() if k != "ph"},
-                log_age_s=log_age, build=build,
+                log_age_s=log_age, build=build, version=version,
                 n=n, wn=win(fol[-n:]), w50=win(fol[-50:]), w300=win(fol[-300:]),
                 following=bool(last and last["lag"] < FOLLOW_MS), stalls=stalls, warm_left=warm_left,
                 statuses=stat, bad=bad, phases=phases, series=series, status=status.get(),
