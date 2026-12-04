@@ -13,20 +13,29 @@ path = "src/main.rs"
 # Standalone: zisk-sdk pins its own alloy/proofman tree.
 [workspace]
 
+# ZisK release: bump all six together.
+[workspace.dependencies]
+zisk-sdk = { version = "=1.4.0-alpha", default-features = false }
+zisk-prover-backend = { version = "=1.4.0-alpha", default-features = false }
+zisk-common = "=1.4.0-alpha"
+zisk-core = "=1.4.0-alpha"
+zisk-transpiler-common = "=1.4.0-alpha"
+ziskemu = "=1.4.0-alpha"
+
 [features]
 default = ["cpu-only"]
 cpu-only = ["zisk-sdk/cpu-only"]
 gpu = []
 
 [dependencies]
-zisk-sdk = { version = "=1.3.2-alpha", default-features = false }
+zisk-sdk = { workspace = true }
 # Rebuildable execute-only client (see ZiskExecutor).
-zisk-prover-backend = { version = "=1.3.2-alpha", default-features = false }
-zisk-common = "=1.3.2-alpha"
+zisk-prover-backend = { workspace = true }
+zisk-common = { workspace = true }
 # `--executor ziskemu`: the ziskemu CLI's engine.
-zisk-core = "=1.3.2-alpha"
-zisk-transpiler-riscv = "=1.3.2-alpha"
-ziskemu = "=1.3.2-alpha"
+zisk-core = { workspace = true }
+zisk-transpiler-common = { workspace = true }
+ziskemu = { workspace = true }
 z6m_common = { path = "../common" }
 z6m_witness_ffi = { path = "../witness_ffi", features = ["zisk-host"] }
 

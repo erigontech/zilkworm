@@ -123,7 +123,7 @@ struct Args {
     #[arg(long, default_value = "20971520")]
     max_file_size: u64,
 
-    /// Proof mode for service proving: compressed (= vadcop), minimal or plonk
+    /// Proof mode for service proving: compressed (= vadcop), minimal or pilfflonk
     #[arg(long, default_value = "compressed")]
     proof_type: String,
 
@@ -230,7 +230,7 @@ enum Command {
         #[arg(long)]
         proof_path: Option<PathBuf>,
 
-        /// Proof mode: compressed (= vadcop), minimal or plonk (default: the top-level --proof-type)
+        /// Proof mode: compressed (= vadcop), minimal or pilfflonk (default: the top-level --proof-type)
         #[arg(long)]
         proof_type: Option<String>,
     },

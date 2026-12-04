@@ -28,7 +28,7 @@ use zisk_prover_backend::{ExecuteClient, ProverClientBuilder};
 use zisk_sdk::{
     AsmOptions, ExecutorKind, GuestProgram, Proof, ProofKind, ProveResult, ZiskClient, ZiskStdin,
 };
-use zisk_transpiler_riscv::Riscv2zisk;
+use zisk_transpiler_common::ZiskTranspiler;
 use ziskemu::{Emu, EmuOptions};
 
 /// Path set by build.rs.
@@ -271,8 +271,10 @@ fn resolve_proving_key(
     if !pk.is_dir() || !complete {
         bail!(
             "ZisK proving key not found at {}.\n\
-             Proving needs the v1.3.2-alpha key (~5 GB download, ~25-64 GB RAM; PLONK adds ~22 GB):\n  \
-             ziskup --version 1.3.2-alpha --provingkey\n\
+             Proving needs the v1.4.0-alpha key (several GB download, ~25-64 GB RAM):\n  \
+             ziskup --version 1.4.0-alpha --provingkey\n\
+             --proof-type pilfflonk also needs the SNARK key of the same hash family:\n  \
+             ziskup setup_snark\n\
              or pass --proving-key DIR, or prove on a coordinator with --remote URL.\n\
              `execute` and `--test-service` need no key.",
             pk.display()
@@ -286,9 +288,12 @@ pub fn parse_proof_kind(s: &str) -> Result<ProofKind> {
     match s {
         "compressed" | "vadcop" => Ok(ProofKind::VadcopFinal),
         "minimal" => Ok(ProofKind::VadcopFinalMinimal),
-        "plonk" => Ok(ProofKind::Plonk),
+        "pilfflonk" => Ok(ProofKind::Snark),
+        "plonk" => {
+            bail!("--proof-type plonk is not supported: ZisK 1.4 ships no PLONK key; use pilfflonk")
+        }
         other => {
-            bail!("unsupported --proof-type {other} (ZisK: compressed|vadcop, minimal, plonk)")
+            bail!("unsupported --proof-type {other} (ZisK: compressed|vadcop, minimal, pilfflonk)")
         }
     }
 }
@@ -343,7 +348,7 @@ fn build_backend(program: &GuestProgram, mode: ExecMode) -> Result<ExecBackend> 
     Ok(match mode {
         ExecMode::Sdk(kind) => ExecBackend::Sdk(build_exec_client(program, kind)?),
         ExecMode::Ziskemu => ExecBackend::Ziskemu(
-            Riscv2zisk::new(program.elf())
+            ZiskTranspiler::new(program.elf())
                 .run()
                 .map_err(|e| eyre!("failed to transpile ELF: {e}"))?,
         ),
@@ -376,7 +381,7 @@ impl ZiskExecutor {
             ExecBackend::Sdk(client) => client,
         };
         let run = catch_unwind(AssertUnwindSafe(|| {
-            client.execute(&self.program, stdin, None)
+            client.execute(&self.program, stdin, None, None)
         }));
         let out = match run {
             Ok(out) => out.map_err(|e| eyre!("ZisK execution failed: {e:#}"))?,
@@ -401,7 +406,6 @@ impl ZiskExecutor {
 fn run_ziskemu(rom: &ZiskRom, framed: Vec<u8>) -> Result<RunReport> {
     let options = EmuOptions::default();
     let mut emu = Emu::new(rom);
-    // A guest abort panics inside Emu::run.
     let run = catch_unwind(AssertUnwindSafe(|| {
         emu.run(framed, &options, None::<fn(EmuTrace)>)
     }));
@@ -409,7 +413,10 @@ fn run_ziskemu(rom: &ZiskRom, framed: Vec<u8>) -> Result<RunReport> {
         let msg = panic_message(payload.as_ref());
         bail!("ZisK emulator panicked ({msg}); the guest most likely halted with error");
     }
-    if !emu.terminated() {
+    let failure = emu.failure();
+    if let Some((reason, step, pc)) = failure {
+        warn!("guest halted with error: {reason:?} at step={step} pc={pc:#x}");
+    } else if !emu.terminated() {
         bail!(
             "ZisK emulation did not finish within {} steps",
             options.max_steps
@@ -425,7 +432,7 @@ fn run_ziskemu(rom: &ZiskRom, framed: Vec<u8>) -> Result<RunReport> {
         steps: emu.number_of_steps(),
         cost: 0,
         pv,
-        halted_with_error: emu.ctx.inst_ctx.error,
+        halted_with_error: failure.is_some(),
     })
 }
 
@@ -448,7 +455,11 @@ pub struct ZiskProver {
 /// Assemble the ZisK client.
 async fn build_prover_client(program: &GuestProgram, opts: &ProverOpts) -> Result<ZiskClient> {
     let client = if let Some(url) = &opts.remote {
-        ZiskClient::remote(url.clone()).build()?
+        let mut builder = ZiskClient::remote(url.clone());
+        if opts.proof_kind == ProofKind::Snark {
+            builder = builder.pilfflonk();
+        }
+        builder.build()?
     } else {
         let pk = resolve_proving_key(
             opts.proving_key.as_deref(),
@@ -462,13 +473,13 @@ async fn build_prover_client(program: &GuestProgram, opts: &ProverOpts) -> Resul
         if opts.executor == ExecutorKind::Assembly {
             builder = builder.asm_options(AsmOptions::default().unlock_mapped_memory());
         }
-        if opts.proof_kind == ProofKind::Plonk {
+        if opts.proof_kind == ProofKind::Snark {
             let pk_snark = resolve_proving_key(
                 opts.proving_key.as_deref(),
                 "provingKeySnark",
                 None,
             )?;
-            builder = builder.plonk().proving_key_plonk(pk_snark);
+            builder = builder.pilfflonk().proving_key_snark(pk_snark);
         }
         #[cfg(feature = "gpu")]
         {
