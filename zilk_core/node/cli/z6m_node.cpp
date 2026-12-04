@@ -2449,8 +2449,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         // the SIGTERM an operator (or docker stop) sent. The cache dumps'
         // sync() used to be the only flush on this path, and only when
         // --cache-persist was set -- a bare clean stop left every landed-but-
-        // unlanded block on the table. The drain is bounded: what the deadline
-        // leaves is abandoned and the next start replays it from the head.
+        // unlanded block on the table. The drain is bounded: the flush stops
+        // after the chunk in flight, the rest is abandoned and the next start
+        // replays it from the head.
         const auto t0 = std::chrono::steady_clock::now();
         const auto d = pipe.flush_batch_until(t0 + kStopDrainBound);
         const auto ms =

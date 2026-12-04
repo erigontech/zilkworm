@@ -182,9 +182,9 @@ class CatchupBatch final : public HostDb::Overlay {
     //! Waits until everything pending has landed. No-commit mode: nothing, success.
     Result<void> flush_pending();
 
-    //! flush_pending with a deadline: past it the leftover (pending + a chunk in flight) stays unlanded
-    //! and *dropped carries its size; the caller abandons (the next start replays it). A flush failure
-    //! is the error. No-commit mode: nothing, success.
+    //! flush_pending with a deadline: past it the pending blocks stay unlanded and *dropped carries their
+    //! size (a chunk in flight is not dropped -- the caller's abandon lets it commit); the caller abandons
+    //! the leftover (the next start replays it). A flush failure is the error. No-commit mode: nothing, success.
     Result<void> flush_pending_until(std::chrono::steady_clock::time_point deadline, size_t& dropped);
 
     //! Blocks the flush has landed over the batch's life (the reclaim generations' counter).
@@ -246,7 +246,8 @@ class CatchupBatch final : public HostDb::Overlay {
     }
 
     //! Drops everything uncommitted (pending, maps, staged witnesses) and runs on_reset. Engine thread only. The flush is
-    //! halted first and a chunk in flight is waited out, so nothing lands behind the drop.
+    //! halted first (the drain honors it: it stops after the chunk in flight), and that chunk is waited out -- it
+    //! commits -- so nothing lands behind the drop.
     void abandon_uncommitted();
 
     //! Test only: every chunk fails with this error until disarmed (nothing lands, the real failure path runs).

@@ -571,7 +571,7 @@ Result<void> CatchupBatch::flush_pending_until(std::chrono::steady_clock::time_p
                err_.has_value() || (pending_.empty() && !flushing_.load(std::memory_order_relaxed));
     });
     if (err_) return std::unexpected(*err_);
-    if (!drained) dropped = pending_.size() + inflight_.size();
+    if (!drained) dropped = pending_.size();  // a chunk in flight is not dropped: the caller's abandon lets it commit
     return {};
 }
 
