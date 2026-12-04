@@ -185,7 +185,7 @@ The real leaf (ZisK emulator on the rollup guest, M5 part 2) plugs in as one mor
 | Rust host | `z6m_prover_zisk --rollup-v1` (or `Z6M_ZISK_V1` set to `1`, `true`, `yes` or `on`; `0`, `false` or `off` disable; `make` sets `Z6M_ZISK_V1=1` and `Z6M_ZISK_V1_CHAIN_ID` when `Z6M_ROLLUP=ON`; v1 mode needs `--rollup-chain-id 10200` or `100` and refuses a stream of another chain) reads the 256-byte stream; an all-zero or non-v1 stream is a failed run: `verify` exits non-zero without "Verified" and `prove` saves no proof for it |
 | Backend | `--backend zisk` replaces the mock; today it is a stub that constructs and then fails every operation, so the driver exits 1 at the first leaf with a `failed` event |
 | Keys | `--leaf-vk`, `--root-c`, `--recurser-vk` replace `--test-keys` |
-| Guest build | The leaf needs the `make z6m_guest_zisk_rollup` ELF. A non-rollup ELF (for example the default `prover/guest_zisk/build/z6m_guest.elf`) is refused by the leaf's header check; the driver's MFBD carries network `Mainnet`, which the rollup build ignores (the guest takes the chain from its input network, which must match `--chain`) |
+| Guest build | The leaf needs the `make z6m_guest_zisk_rollup` ELF. A non-rollup ELF (for example the default `prover/guest_zisk/build/z6m_guest.elf`) is refused by the leaf's header check; the driver labels JSON witnesses `chiado` or `gnosis` from `--chain`, and a witness that already names another network fails the job (`label_network`, `rollup/driver/shaping.cpp:202`). A node MFBD without witness JSON passes unchanged; the guest takes the chain from its input network and returns all zero for any network other than `chiado` or `gnosis` |
 
 | Part 2 must add | Today |
 |---|---|

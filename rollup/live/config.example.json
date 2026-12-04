@@ -12,7 +12,7 @@
   "elf_sha256": "2f20d4a807a0a99ff203d61f05cd283e84a1dd82a9221377ddc7f82f155a0a5b",
   "ziskemu": "/path/to/ziskemu",
   "contracts_dir": "/path/to/contracts",
-  "vectors": "/path/to/rollup/vectors/public_values_v1.json",
+  "vectors": "/path/to/rollup/vectors/public_values_v1_gnosis.json",
   "witness_generator": "",
   "settle_depth": 2,
   "range_size": 4,
