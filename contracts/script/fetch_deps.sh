@@ -5,6 +5,8 @@ lib="$here/lib"
 mkdir -p "$lib"
 while IFS=$'\t' read -r path url sha licence; do
   case "$path" in ''|\#*) continue ;; esac
+  if [ "$path" = "@zisk_ref" ]; then zisk_ref="$url"; continue; fi
+  url="${url//\{zisk_ref\}/${zisk_ref:-}}"
   case "$path" in /*|*..*) echo "FATAL: unsafe path in lock: $path" >&2; exit 1 ;; esac
   dest="$lib/$path"
   if [ -f "$dest" ] && [ "$(sha256sum "$dest" | cut -d' ' -f1)" = "$sha" ]; then

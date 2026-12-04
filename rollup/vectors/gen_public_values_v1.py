@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Writes public_values_v1*.json, one file per chain; stdlib-only oracle for the rollup public values."""
+"""Writes public_values_v1*.json, one file per chain; stdlib-only oracle for the rollup public values.
+
+Usage: gen_public_values_v1.py [--check] [--family blake3|poseidon1] (default blake3).
+"""
 import hashlib
 import json
 import os
@@ -21,9 +24,17 @@ def select_chain(name):
     OTHER_CHAIN_ID = next(c for n, (c, _) in CHAINS.items() if n != name)
 
 P_GOLDILOCKS = 2**64 - 2**32 + 1
-# _RFIELD, ZiskVerifier.sol:31-32
+ZISK_VERSION = "v1.4.0-alpha"
+# getRootCVadcopFinal() per hash family at ZISK_VERSION; --family picks one
+ROOT_C_BY_FAMILY = {
+    "blake3": 0xEDF3A1F810D95764E99C0DB7AFFC52918F3BBC7444F222891D1675897A63CB2D,
+    "poseidon1": int.from_bytes(b"".join(x.to_bytes(8, "big") for x in (
+        16807801129105003610, 1480129380269065486, 6842518844123700219, 2605612804213468774)), "big"),
+}
+ZISK_FAMILY = "blake3"
+# _RFIELD, zisk-contracts/<family>/ZiskVerifier.sol:31-32
 R_BN254 = 21888242871839275222246405745257275088548364400416034343698204186575808495617
-ROOT_C_VADCOP_FINAL = 0x6B2490FBA336FB00F0C8719A961DE309A8DB6F43A9BFB7575CA5F014D609B265
+ROOT_C_VADCOP_FINAL = ROOT_C_BY_FAMILY[ZISK_FAMILY]
 MOCK_PROOF_TAG = "GNL3-MOCK-PROOF-V1"
 N_SLOTS = 64
 U32 = 2**32
@@ -109,6 +120,12 @@ def key_pairs():
 
 
 KEYS = key_pairs()
+
+
+def select_family(name):
+    global ZISK_FAMILY, ROOT_C_VADCOP_FINAL, KEYS
+    ZISK_FAMILY, ROOT_C_VADCOP_FINAL = name, ROOT_C_BY_FAMILY[name]
+    KEYS = key_pairs()
 
 
 def digests(sl, which):
@@ -432,7 +449,7 @@ def build_rest(leaves, folds, rejects, leaf_slots, rej, mod, both):
             "chain_name": CHAIN_NAME,
             "goldilocks_p": str(P_GOLDILOCKS),
             "bn254_r": str(R_BN254),
-            "bn254_r_source": "zisk-contracts/ZiskVerifier.sol@v1.3.2-alpha:31-32 (_RFIELD)",
+            "bn254_r_source": f"zisk-contracts/{ZISK_FAMILY}/ZiskVerifier.sol@{ZISK_VERSION}:31-32 (_RFIELD)",
             "mock_proof_tag": MOCK_PROOF_TAG,
             "mock_proof_word0": hx(MOCK_WORD0),
             "mock_proof_layout": "uint256[24]: word 0 = bytes32(mock_proof_tag), left-aligned, "
@@ -441,7 +458,7 @@ def build_rest(leaves, folds, rejects, leaf_slots, rej, mod, both):
                 "leaf_program_vk": hx(KEYS["leaf_pair"][0]),
                 "leaf_program_vk_label": "fake: sha256(\"gnosis-l3-test-leaf-vk\")",
                 "root_c_vadcop_final": hx(KEYS["leaf_pair"][1]),
-                "root_c_vadcop_final_label": "real: getRootCVadcopFinal() at v1.3.2-alpha",
+                "root_c_vadcop_final_label": f"real: {ZISK_FAMILY} getRootCVadcopFinal() at {ZISK_VERSION}",
                 "recurser_vk": hx(KEYS["aggregate_pair"][0]),
                 "recurser_vk_label": "fake: sha256(\"gnosis-l3-test-recurser-vk\")",
             },
@@ -464,7 +481,14 @@ def render(name):
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
-    check = "--check" in sys.argv[1:]
+    args = sys.argv[1:]
+    check = "--check" in args
+    if "--family" in args:
+        i = args.index("--family")
+        if i + 1 >= len(args) or args[i + 1] not in ROOT_C_BY_FAMILY:
+            print("--family needs one of " + ", ".join(ROOT_C_BY_FAMILY), file=sys.stderr)
+            return 2
+        select_family(args[i + 1])
     stale = False
     for name, (_, fname) in CHAINS.items():
         path = os.path.join(here, fname)

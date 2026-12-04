@@ -73,9 +73,9 @@ contract GnosisRangeVerifier {
     }
 
     /// @param publicValues 256-byte v1 public-values stream.
-    /// @param proof Proof words in the verifier's encoding.
+    /// @param proof Proof bytes in the verifier's encoding, forwarded unchanged.
     /// @param isAggregate True for a fold proof (recurser keys), false for a leaf proof.
-    function submitRange(bytes calldata publicValues, uint256[24] calldata proof, bool isAggregate) external {
+    function submitRange(bytes calldata publicValues, bytes calldata proof, bool isAggregate) external {
         if (msg.sender != poster) revert NotPoster();
         PublicValuesV1.Range memory r = PublicValuesV1.decode(publicValues);
         if (r.chainId != chainId) revert ChainIdMismatch();
@@ -86,7 +86,7 @@ contract GnosisRangeVerifier {
         if (r.terminalNumber <= r.anchorNumber) revert NotAscending();
 
         (bytes32 vk, bytes32 rootC) = isAggregate ? (recurserVK, recurserVK) : (leafProgramVK, leafRootC);
-        verifier.verify(vk, rootC, PublicValuesV1.toVerifierForm(publicValues), abi.encode(proof));
+        verifier.verify(vk, rootC, PublicValuesV1.toVerifierForm(publicValues), proof);
 
         terminalNumber = r.terminalNumber;
         terminalHash = r.terminalHash;

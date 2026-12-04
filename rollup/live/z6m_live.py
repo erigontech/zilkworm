@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-SETTLE_SIG = "submitRange(bytes,uint256[24],bool)"
+SETTLE_SIG = "submitRange(bytes,bytes,bool)"
 STAGES = ("witness", "leaf", "fold", "wrap", "calldata")
 BACKOFF = (10, 30, 60)
 BLOCK_BACKOFF = (2, 5, 10)
@@ -897,7 +897,7 @@ class Loop:
             cd = json.load(open(self.calldata_path(job)))
             if cd["publicValues"][2 + 2 * 92: 2 + 2 * 124].lower() != self.blocks[job.t]["hash"][2:]:
                 raise RuntimeError("calldata terminal hash differs from the proven block %d" % job.t)
-            proof = "[" + ",".join(str(w) for w in cd["proof"]) + "]"
+            proof = "0x" + "".join(str(w)[2:] if str(w).startswith("0x") else str(w) for w in cd["proof"])
             out = subprocess.run(["cast", "send", self.rv, SETTLE_SIG, cd["publicValues"], proof,
                                   "true" if cd["isAggregate"] else "false", "--from", self.poster, "--unlocked",
                                   "--rpc-url", a.anvil_rpc, "--json"], capture_output=True, text=True, timeout=120)

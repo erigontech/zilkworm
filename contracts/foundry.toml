@@ -9,8 +9,9 @@ optimizer = true
 optimizer_runs = 200
 via_ir = false
 auto_detect_solc = false
-remappings = ["forge-std/=lib/forge-std/src/", "zisk/=lib/zisk-contracts/"]
-fs_permissions = [{ access = "read", path = "lib/zisk-contracts/test/plonk_proof.bin" }, { access = "read", path = "../rollup/vectors" }, { access = "read", path = "calldata" }]
+# ZisK family switch, paired with ZiskVerifierAdapter.FAMILY
+remappings = ["forge-std/=lib/forge-std/src/", "zisk/=lib/zisk-contracts/blake3/"]
+fs_permissions = [{ access = "read", path = "lib/zisk-contracts/test" }, { access = "read", path = "../rollup/vectors" }, { access = "read", path = "calldata" }]
 
 [fuzz]
 runs = 1024

@@ -270,8 +270,8 @@ RV="$(sed -n 's/.*RANGE_VERIFIER=\(0x[0-9a-fA-F]*\).*/\1/p' <<<"$DEPLOY_OUT" | t
 row "deploy mock + verifier @ $((FROM - 1))" PASS - "$RV"
 
 # ---- submit helpers ----
-SIG='submitRange(bytes,uint256[24],bool)'
-cd_args() { jq -r '.publicValues, ("[" + (.proof | join(",")) + "]"), (.isAggregate | tostring)' "$1"; }
+SIG='submitRange(bytes,bytes,bool)'
+cd_args() { jq -r '.publicValues, ("0x" + (.proof | map(ltrimstr("0x")) | join(""))), (.isAggregate | tostring)' "$1"; }
 submit() {  # name calldata.json -> prints gasUsed (decimal); fails on revert
   local name=$1 f=$2 pv pr ag
   { read -r pv; read -r pr; read -r ag; } < <(cd_args "$f")

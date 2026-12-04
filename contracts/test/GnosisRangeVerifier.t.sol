@@ -63,16 +63,20 @@ abstract contract VectorBase is Test {
         return bytes32(uint256(sha256(abi.encodePacked(vk, verifierForm, rc))) % R);
     }
 
-    function _proof(bytes32 digest) internal pure returns (uint256[24] memory p) {
+    function _words(bytes32 digest) internal pure returns (uint256[24] memory p) {
         p[0] = uint256(WORD0);
         p[1] = uint256(digest);
     }
 
-    function _leafProof(uint256 i) internal view returns (uint256[24] memory) {
+    function _proof(bytes32 digest) internal pure returns (bytes memory) {
+        return abi.encode(_words(digest));
+    }
+
+    function _leafProof(uint256 i) internal view returns (bytes memory) {
         return _proof(vm.parseJsonBytes32(json, _leafPath(i, "mock_digest.leaf_pair")));
     }
 
-    function _foldProof(uint256 i) internal view returns (uint256[24] memory) {
+    function _foldProof(uint256 i) internal view returns (bytes memory) {
         return _proof(vm.parseJsonBytes32(json, _foldPath(i, "mock_digest.aggregate_pair")));
     }
 
@@ -126,8 +130,8 @@ contract PublicValuesV1Test is VectorBase {
             assertEq(_digest(recurserVK, recurserVK, vf), da, name);
             uint256[] memory wl = vm.parseJsonUintArray(json, _leafPath(i, "mock_proof_words.leaf_pair"));
             uint256[] memory wa = vm.parseJsonUintArray(json, _leafPath(i, "mock_proof_words.aggregate_pair"));
-            uint256[24] memory pl = _proof(dl);
-            uint256[24] memory pa = _proof(da);
+            uint256[24] memory pl = _words(dl);
+            uint256[24] memory pa = _words(da);
             for (uint256 k = 0; k < 24; k++) {
                 assertEq(wl[k], pl[k]);
                 assertEq(wa[k], pa[k]);
@@ -148,7 +152,7 @@ contract PublicValuesV1Test is VectorBase {
             bytes32 d = vm.parseJsonBytes32(json, _foldPath(i, "mock_digest.aggregate_pair"));
             assertEq(_digest(recurserVK, recurserVK, vf), d, name);
             uint256[] memory w = vm.parseJsonUintArray(json, _foldPath(i, "mock_proof_words.aggregate_pair"));
-            uint256[24] memory p = _proof(d);
+            uint256[24] memory p = _words(d);
             for (uint256 k = 0; k < 24; k++) {
                 assertEq(w[k], p[k]);
             }
@@ -327,7 +331,7 @@ contract GnosisRangeVerifierTest is VectorBase {
 
     function test_gasLeafSubmit() public {
         bytes memory s = _stream(_leafPath(0, "stream_hex"));
-        uint256[24] memory p = _leafProof(0);
+        bytes memory p = _leafProof(0);
         vm.prank(POSTER);
         uint256 before = gasleft();
         g.submitRange(s, p, false);
@@ -358,7 +362,7 @@ contract GnosisRangeVerifierTest is VectorBase {
 
     function test_nonPosterReverts() public {
         bytes memory s = _stream(_leafPath(0, "stream_hex"));
-        uint256[24] memory p = _leafProof(0);
+        bytes memory p = _leafProof(0);
         vm.expectRevert(GnosisRangeVerifier.NotPoster.selector);
         g.submitRange(s, p, false);
     }
@@ -368,7 +372,7 @@ contract GnosisRangeVerifierTest is VectorBase {
         for (uint256 k = 0; k < 3; k++) {
             bytes memory s = _stream(_leafPath(0, "stream_hex"));
             s[pos[k]] = bytes1(uint8(s[pos[k]]) ^ 1);
-            uint256[24] memory p = _leafProof(0);
+            bytes memory p = _leafProof(0);
             vm.prank(POSTER);
             vm.expectRevert(k == 2 ? GnosisRangeVerifier.AnchorMismatch.selector : MockZiskVerifier.BadMockProof.selector);
             g.submitRange(s, p, false);
@@ -377,13 +381,13 @@ contract GnosisRangeVerifierTest is VectorBase {
 
     function test_wrongVkPairReverts() public {
         bytes memory s = _stream(_leafPath(0, "stream_hex"));
-        uint256[24] memory pl = _leafProof(0);
+        bytes memory pl = _leafProof(0);
         vm.prank(POSTER);
         vm.expectRevert(MockZiskVerifier.BadMockProof.selector);
         g.submitRange(s, pl, true);
 
         bytes memory f = _stream(_foldPath(0, "stream_hex"));
-        uint256[24] memory pf = _foldProof(0);
+        bytes memory pf = _foldProof(0);
         vm.prank(POSTER);
         vm.expectRevert(MockZiskVerifier.BadMockProof.selector);
         g.submitRange(f, pf, false);
@@ -391,11 +395,28 @@ contract GnosisRangeVerifierTest is VectorBase {
 
     function test_proofWithExtraWordReverts() public {
         bytes memory s = _stream(_leafPath(0, "stream_hex"));
-        uint256[24] memory p = _leafProof(0);
-        p[23] = 1;
+        uint256[24] memory w = _words(vm.parseJsonBytes32(json, _leafPath(0, "mock_digest.leaf_pair")));
+        w[23] = 1;
+        bytes memory p = abi.encode(w);
         vm.prank(POSTER);
         vm.expectRevert(MockZiskVerifier.BadMockProof.selector);
         g.submitRange(s, p, false);
+    }
+
+    function test_proofLengthNot768Reverts() public {
+        bytes memory s = _stream(_leafPath(0, "stream_hex"));
+        bytes memory p = _leafProof(0);
+        bytes memory longer = bytes.concat(p, bytes32(0));
+        vm.prank(POSTER);
+        vm.expectRevert(MockZiskVerifier.BadMockProof.selector);
+        g.submitRange(s, longer, false);
+        bytes memory shorter = new bytes(736);
+        for (uint256 i = 0; i < 736; i++) {
+            shorter[i] = p[i];
+        }
+        vm.prank(POSTER);
+        vm.expectRevert(MockZiskVerifier.BadMockProof.selector);
+        g.submitRange(s, shorter, false);
     }
 
     function _rejectSelector(string memory reason) internal pure returns (bytes4) {
@@ -420,7 +441,7 @@ contract GnosisRangeVerifierTest is VectorBase {
             }
             if (!sol) continue;
             bytes memory s = vm.parseJsonBytes(json, string.concat(b, "stream_hex"));
-            uint256[24] memory p = _leafProof(0);
+            bytes memory p = _leafProof(0);
             bytes4 sel = _rejectSelector(vm.parseJsonString(json, string.concat(b, "reason")));
             vm.prank(POSTER);
             vm.expectRevert(sel);
@@ -458,13 +479,13 @@ contract GnosisRangeVerifierTest is VectorBase {
         new GnosisRangeVerifier(ruleChainId, leafVK, leafVK, recurserVK, mock, POSTER, 1, 0, 0);
     }
 
-    function _validProofFor(bytes memory s, bool agg) internal returns (uint256[24] memory) {
+    function _validProofFor(bytes memory s, bool agg) internal returns (bytes memory) {
         bytes memory vf = new PVHarness().form(s);
         return agg ? _proof(_digest(recurserVK, recurserVK, vf)) : _proof(_digest(leafVK, rootC, vf));
     }
 
     function _submitValid(bytes memory s, bytes4 err) internal {
-        uint256[24] memory p = _validProofFor(s, false);
+        bytes memory p = _validProofFor(s, false);
         vm.prank(POSTER);
         vm.expectRevert(err);
         g.submitRange(s, p, false);
@@ -477,7 +498,7 @@ contract GnosisRangeVerifierTest is VectorBase {
 
     function test_validProofPositiveControl() public {
         bytes memory s = _stream(_leafPath(0, "stream_hex"));
-        uint256[24] memory p = _validProofFor(s, false);
+        bytes memory p = _validProofFor(s, false);
         vm.prank(POSTER);
         g.submitRange(s, p, false);
         assertEq(g.terminalNumber(), 17000001);
@@ -533,12 +554,19 @@ contract RealVerifierWiringTest is VectorBase {
         ZiskVerifier real = new ZiskVerifier();
         ZiskVerifierAdapter adapter = new ZiskVerifierAdapter(address(real));
         GnosisRangeVerifier g = _deploy(adapter);
-        assertEq(g.proofSystem(), bytes32("zisk-plonk-v1.3.2-alpha"));
+        assertEq(g.proofSystem(), adapter.proofSystem());
         bytes memory s = _stream(_leafPath(0, "stream_hex"));
-        uint256[24] memory p = _leafProof(0);
+        bytes memory p = _leafProof(0);
+        vm.prank(POSTER);
+        vm.expectRevert(ZiskVerifierAdapter.BadProofLength.selector);
+        g.submitRange(s, p, false);
+        bytes memory q = new bytes(32 * adapter.proofWords());
+        for (uint256 i = 0; i < p.length; i++) {
+            q[i] = p[i];
+        }
         vm.prank(POSTER);
         vm.expectRevert(ZiskVerifier.InvalidProof.selector);
-        g.submitRange(s, p, false);
+        g.submitRange(s, q, false);
         assertEq(g.terminalNumber(), 17000000);
     }
 }
@@ -591,9 +619,11 @@ contract CrossChainTest is Test {
         );
     }
 
-    function _proof(string memory j) internal pure returns (uint256[24] memory p) {
+    function _proof(string memory j) internal pure returns (bytes memory) {
+        uint256[24] memory p;
         p[0] = uint256(bytes32("GNL3-MOCK-PROOF-V1"));
         p[1] = uint256(vm.parseJsonBytes32(j, ".leaves[0].mock_digest.leaf_pair"));
+        return abi.encode(p);
     }
 
     function test_eachChainAcceptsItsOwnStream() public {

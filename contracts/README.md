@@ -19,16 +19,16 @@ forge test -vv --gas-report
 | Path | Content |
 |---|---|
 | `src/IZkProgramVerifier.sol` | Our verifier interface (`verify`, `proofSystem`) |
-| `src/ZiskVerifierAdapter.sol` | Forwards to a deployed ZisK verifier through our own one-function interface |
-| `test/UpstreamPlonkProof.t.sol` | Parses upstream `plonk_proof.bin` (bincode) in Solidity, verifies it directly and via the adapter, plus negative cases |
-| `deps.lock` | Pinned URL, SHA-256, licence per fetched file |
+| `src/ZiskVerifierAdapter.sol` | Forwards to a deployed ZisK pilfflonk verifier through our own one-function interface; rejects a proof whose length is not that of its hash family |
+| `test/UpstreamPilfflonkProof.t.sol` | Parses the upstream pilfflonk fixture of the selected family (`ZISKPLNK` + bincode) in Solidity, verifies it directly and via the adapter, plus negative cases; checks that the remapping and `FAMILY` agree. Skips the fixture cases when upstream ships no fixture for the family (poseidon1) |
+| `deps.lock` | Pinned URL, SHA-256, licence per fetched file; `@zisk_ref` holds the ZisK commit once |
 | `lib/` | Fetched, git-ignored |
 
 ## Pins
 
 | Item | Pin |
 |---|---|
-| ZisK verifier files | `0xPolygonHermez/zisk` commit `1e22630bb7e143c30705a1603ed87cfd3da8c6ec` (tag `v1.3.2-alpha`) |
+| ZisK verifier files | `@zisk_ref` in `deps.lock`: `0xPolygonHermez/zisk` commit `64a1f1664184e76053686745d50c6b9aaa51b034` (tag `v1.4.0-alpha`); `zisk-contracts/{blake3,poseidon1}/` and `test/blake3_pilfflonk.bin` |
 | forge-std | commit `f3dae6e6ee381f25eb6a246f7da9b85c91a68219` (tag `v1.17.0`) |
 | solc | 0.8.20, optimizer on, 200 runs, `viaIR` off, as the upstream `zisk-contracts/hardhat.config.js` |
 | EVM version | `shanghai` (default for 0.8.20; Gnosis supports it) |
@@ -48,17 +48,41 @@ forge test -vv --gas-report
 |---|---|---|
 | Our `src/`, `test/` | Apache-2.0 (repo LICENSE) | In tree |
 | ZisK `ZiskVerifier.sol`, `IZiskVerifier.sol` | AGPL-3.0 | Fetched into `lib/`, never vendored or imported by `src/` |
-| ZisK `PlonkVerifier.sol` | GPL-3.0 | Same |
+| ZisK `PilfflonkVerifier.sol` | MIT OR Apache-2.0 | Same |
 | forge-std | MIT OR Apache-2.0 | Fetched |
 
 The adapter declares its own interface for the external ABI. Only the test imports the ZisK contracts, and only to deploy them.
+
+## The hash family is one switch, checked by a test
+
+ZisK 1.4 ships one pilfflonk verifier per hash family. The family is chosen in two places that a test ties together, plus the vectors generator for the example data.
+
+| Place | Value now | For poseidon1 |
+|---|---|---|
+| `foundry.toml` remapping `zisk/` | `lib/zisk-contracts/blake3/` | `lib/zisk-contracts/poseidon1/` |
+| `ZiskVerifierAdapter.FAMILY` | `Family.Blake3` | `Family.Poseidon1` |
+| `rollup/vectors/gen_public_values_v1.py --family` (example `rootC` and mock digests in the vectors) | `blake3` (default) | `poseidon1`, then regenerate the vectors |
+| Derived: proof words, `proofSystem()` | 211 (6,752 B), `zisk-pilfflonk-blake3-v1.4.0` | 69 (2,208 B), `zisk-pilfflonk-poseidon1-v1.4.0` |
+
+`deps.lock` pins both families, so a switch needs no new download. `test_familyMatchesRemapping` fails when the remapping and `FAMILY` disagree. The vectors' example `rootC` is test data: the tests still pass if it stays blake3, so flip it too to keep the label true. The fixture cases skip only for poseidon1 (no upstream fixture); a missing blake3 fixture fails them. The ZisK version is `ZISK_VERSION` in the adapter and `@zisk_ref` in `deps.lock`.
+
+## The blake3 verifier costs about 307k gas per proof
+
+Measured with solc 0.8.20, optimizer 200 runs.
+
+| Item | Gas | Source |
+|---|---|---|
+| `verifySnarkProof`, valid fixture | 306,714 | `forge test --gas-report`, max row |
+| `adapter.verify`, valid fixture | 309,914 | same |
+| `ZiskVerifier` deploy | 5,116,069 gas, 23,446 B (EIP-170 limit 24,576 B) | same |
+| Call from a test contract, proof in memory | 332,611 direct, 333,803 via adapter | `test_upstreamDirect`, `test_upstreamViaAdapter` |
 
 ## Settlement contract (C3b)
 
 | Path | Content |
 |---|---|
 | `src/PublicValuesV1.sol` | Decodes the 256-byte stream (length, schema, padding checks) and builds the 512-byte verifier form |
-| `src/GnosisRangeVerifier.sol` | `submitRange(publicValues, proof, isAggregate)`: poster-only, checks chain id, anchor link and ordering, calls the verifier, advances the terminal |
+| `src/GnosisRangeVerifier.sol` | `submitRange(bytes publicValues, bytes proof, bool isAggregate)`: poster-only, checks chain id, anchor link and ordering, calls the verifier, advances the terminal |
 | `src/MockZiskVerifier.sol` | Mock for anvil only; constructor reverts unless chain id is 31337 |
 | `test/GnosisRangeVerifier.t.sol` | Vector, state-machine, fuzz and real-verifier wiring tests; each suite runs for Chiado (`public_values_v1.json`, chain 10200) and Gnosis (`public_values_v1_gnosis.json`, chain 100); `CrossChainTest` checks that a deployment rejects the other chain's stream |
 | `script/DeployAndSubmit.s.sol` | `CHAIN_ID` (default 10200) sets the deployment chain; `VECTOR_FILE` picks the vector file; `run()` deploys; `submitJson()` and `submitVectorLeaf()` submit |
@@ -76,4 +100,4 @@ The contract proves execution from a stored anchor, not consensus. It does not c
 | 1 | `sha256(programVK, publicValues512, rootC) mod r` |
 | 2..23 | Zero |
 
-`MockZiskVerifier` accepts any statement whose digest the caller computed. The wiring test shows the real verifier rejects such a proof.
+`MockZiskVerifier` accepts any statement whose digest the caller computed, as exactly 24 words (768 bytes). The wiring test shows the real verifier rejects such a proof.

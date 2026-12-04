@@ -13,9 +13,21 @@ interface IZiskSnarkVerifier {
     ) external view;
 }
 
-/// @title Adapter from IZkProgramVerifier to a deployed ZisK PLONK verifier
+/// @title Adapter from IZkProgramVerifier to a deployed ZisK 1.4 pilfflonk verifier
+/// @dev The hash family must match the `zisk/` remapping in foundry.toml.
 contract ZiskVerifierAdapter is IZkProgramVerifier {
+    enum Family {
+        Blake3,
+        Poseidon1
+    }
+
     error NoVerifierCode();
+    error BadProofLength();
+
+    /// @notice Hash family of the deployed verifier. The one switch in this contract.
+    Family public constant FAMILY = Family.Blake3;
+    /// @notice ZisK release the verifier files are pinned at (contracts/deps.lock).
+    string public constant ZISK_VERSION = "v1.4.0";
 
     /// @notice Deployed ZisK verifier this adapter forwards to.
     IZiskSnarkVerifier public immutable zisk;
@@ -25,18 +37,25 @@ contract ZiskVerifierAdapter is IZkProgramVerifier {
         zisk = IZiskSnarkVerifier(ziskVerifier);
     }
 
+    /// @notice Words in `abi.encode(bytes32[N])`, the pilfflonk proof of FAMILY.
+    function proofWords() public pure returns (uint256) {
+        return FAMILY == Family.Blake3 ? 211 : 69;
+    }
+
     /// @inheritdoc IZkProgramVerifier
-    /// @dev `proof` is `abi.encode(uint256[24])`, forwarded unchanged.
+    /// @dev `proof` is `abi.encode(bytes32[proofWords()])`, forwarded unchanged.
     function verify(bytes32 programVK, bytes32 rootC, bytes calldata publicValues, bytes calldata proof)
         external
         view
         override
     {
+        if (proof.length != 32 * proofWords()) revert BadProofLength();
         zisk.verifySnarkProof(programVK, rootC, publicValues, proof);
     }
 
     /// @inheritdoc IZkProgramVerifier
     function proofSystem() external pure override returns (bytes32) {
-        return "zisk-plonk-v1.3.2-alpha";
+        string memory family = FAMILY == Family.Blake3 ? "blake3" : "poseidon1";
+        return bytes32(bytes(string.concat("zisk-pilfflonk-", family, "-", ZISK_VERSION)));
     }
 }

@@ -6,7 +6,7 @@
 |---|---|
 | Files | `public_values_v1.json` (Chiado, chain 10200) and `public_values_v1_gnosis.json` (chain 100); `constants.chain_id` and `constants.chain_name` name the chain; the chain-wrong rejects use the other chain's id; `both_inputs_other_chain` and `both_inputs_chain_high_slot_nonzero` are rejected by the C++ rule only, the circuit folds them |
 | Generator | `gen_public_values_v1.py`, Python 3 stdlib only, deterministic. It is the independent oracle: the C++, Circom and Solidity code must reproduce it, not the other way round |
-| Regenerate | `python3 rollup/vectors/gen_public_values_v1.py` (writes both files) |
+| Regenerate | `python3 rollup/vectors/gen_public_values_v1.py [--family blake3\|poseidon1]` (writes both files; the family sets the example `rootC`, default blake3) |
 | Check | `python3 rollup/vectors/gen_public_values_v1.py --check` (exit 1 if a file on disk differs) |
 | Consumers | Circom witness tests (fold circuit), `forge test` (`submitRange`, digest), C++ backend tests (encode, decode, mock verifier) |
 | Sections | `constants`, `slot_map`, `leaves`, `folds`, `fold_rejects` (layers `circuit`, `cpp`), `decode_rejects` (layers `cpp`, `solidity`) |

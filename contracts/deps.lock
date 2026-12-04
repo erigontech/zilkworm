@@ -1,6 +1,11 @@
 # path (relative to lib/)	url	sha256	licence
 forge-std.tar.gz	https://codeload.github.com/foundry-rs/forge-std/tar.gz/f3dae6e6ee381f25eb6a246f7da9b85c91a68219	e1eab5f0891018e368a0417bfe266d93f8b9af9484e5a15b15f87f1f4b7c50aa	MIT OR Apache-2.0
-zisk-contracts/ZiskVerifier.sol	https://raw.githubusercontent.com/0xPolygonHermez/zisk/1e22630bb7e143c30705a1603ed87cfd3da8c6ec/zisk-contracts/ZiskVerifier.sol	4d4b8b001bf2acef936a3c352b3c3d24098c5118d4459e5dc044b3ba9c09100b	AGPL-3.0
-zisk-contracts/IZiskVerifier.sol	https://raw.githubusercontent.com/0xPolygonHermez/zisk/1e22630bb7e143c30705a1603ed87cfd3da8c6ec/zisk-contracts/IZiskVerifier.sol	e9f450847fd3d62534b8f0e3ba195e44d96e2876891b6a9229e57398380e8b44	AGPL-3.0
-zisk-contracts/PlonkVerifier.sol	https://raw.githubusercontent.com/0xPolygonHermez/zisk/1e22630bb7e143c30705a1603ed87cfd3da8c6ec/zisk-contracts/PlonkVerifier.sol	07001fef0200f422a0287fcef40b8fb040157e92b6cee9891b26f8a80c9c47b9	GPL-3.0
-zisk-contracts/test/plonk_proof.bin	https://raw.githubusercontent.com/0xPolygonHermez/zisk/1e22630bb7e143c30705a1603ed87cfd3da8c6ec/zisk-contracts/test/plonk_proof.bin	adfee0ba2767f0b4726c820d9389f9ba6b874e9383eb07fc75f7aba5b4dd667c	AGPL-3.0 (data)
+# ZisK pin, expanded into {zisk_ref} below: tag v1.4.0-alpha
+@zisk_ref	64a1f1664184e76053686745d50c6b9aaa51b034
+zisk-contracts/blake3/ZiskVerifier.sol	https://raw.githubusercontent.com/0xPolygonHermez/zisk/{zisk_ref}/zisk-contracts/blake3/ZiskVerifier.sol	7ef30d3cd7c5601d3416adb63f1d86b2fc5f8844de606d92723d6001c4b70cd4	AGPL-3.0
+zisk-contracts/blake3/IZiskVerifier.sol	https://raw.githubusercontent.com/0xPolygonHermez/zisk/{zisk_ref}/zisk-contracts/blake3/IZiskVerifier.sol	db7c383dca4c9c34f6ab75ffda1f3b61492e2f938e68552f0b283aea682ff280	AGPL-3.0
+zisk-contracts/blake3/PilfflonkVerifier.sol	https://raw.githubusercontent.com/0xPolygonHermez/zisk/{zisk_ref}/zisk-contracts/blake3/PilfflonkVerifier.sol	a531f5bed7c5e8c85f0ab96e54706d718c42c003cc3c1c900f0eb118d9a70155	MIT OR Apache-2.0
+zisk-contracts/poseidon1/ZiskVerifier.sol	https://raw.githubusercontent.com/0xPolygonHermez/zisk/{zisk_ref}/zisk-contracts/poseidon1/ZiskVerifier.sol	5d48de45283ad4a2b543bc4c799e33e523ce8c1e0b82918c11744e38912269aa	AGPL-3.0
+zisk-contracts/poseidon1/IZiskVerifier.sol	https://raw.githubusercontent.com/0xPolygonHermez/zisk/{zisk_ref}/zisk-contracts/poseidon1/IZiskVerifier.sol	db7c383dca4c9c34f6ab75ffda1f3b61492e2f938e68552f0b283aea682ff280	AGPL-3.0
+zisk-contracts/poseidon1/PilfflonkVerifier.sol	https://raw.githubusercontent.com/0xPolygonHermez/zisk/{zisk_ref}/zisk-contracts/poseidon1/PilfflonkVerifier.sol	13a14c51355acc520ace141112bb6b97b42f8e6db6490a2f85173bfdce85646a	MIT OR Apache-2.0
+zisk-contracts/test/blake3_pilfflonk.bin	https://raw.githubusercontent.com/0xPolygonHermez/zisk/{zisk_ref}/zisk-contracts/test/blake3_pilfflonk.bin	002e1c53bd52a05f733835d10d12b7506e215e33e9be08e4d5c210245596ad8b	AGPL-3.0 (data)

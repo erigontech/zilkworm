@@ -79,7 +79,7 @@ contract DeployAndSubmit is Script {
     function _submit(bytes memory publicValues, uint256[24] memory proof, bool isAggregate) internal {
         GnosisRangeVerifier g = GnosisRangeVerifier(vm.envAddress("RANGE_VERIFIER"));
         vm.startBroadcast();
-        g.submitRange(publicValues, proof, isAggregate);
+        g.submitRange(publicValues, abi.encode(proof), isAggregate);
         vm.stopBroadcast();
         console.log("terminalNumber=%s", uint256(g.terminalNumber()));
     }
