@@ -37,6 +37,7 @@ JSON, see `config.example.json`. Flags override it (`--node-log`, `--log NAME=PA
 | `allowed_hosts` | extra `Host` header values accepted (name or IP); `127.0.0.1`, `localhost`, `[::1]` and `bind` always are, others get 403 (DNS-rebinding guard). Set it when serving on a LAN address |
 | `logs` | name to path, extra sources for the Logs tab |
 | `node_container` | docker container running the node; adds its status and image to the header |
+| `build_tag_file` | optional: file holding the running build tag (written at each swap); shown under the logo with time since the swap |
 | `containers` | docker containers listed as services |
 | `units` | systemd user units listed as services |
 | `disks` | name to path, disk usage panel (default: `System` = `/`) |

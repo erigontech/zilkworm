@@ -386,10 +386,18 @@ def snapshot(cfg, feed, status, n=300, phase_n=None):
         log_age = int(time.time() - os.path.getmtime(cfg["node_log"]))
     except OSError:
         log_age = None
+    build = None  # the running build: tag file written at each swap; mtime = swap time
+    if cfg.get("build_tag_file"):
+        try:
+            with open(cfg["build_tag_file"]) as f:
+                tag = CTRL.sub("", f.read().strip())[:40]
+            build = dict(tag=tag, since_s=int(time.time() - os.path.getmtime(cfg["build_tag_file"]))) if tag else None
+        except OSError:
+            pass
     return dict(now=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), network=cfg["network"],
                 node_container=cfg["node_container"], sources=sources(cfg),
                 last=last and {k: v for k, v in last.items() if k != "ph"},
-                log_age_s=log_age,
+                log_age_s=log_age, build=build,
                 n=n, wn=win(fol[-n:]), w50=win(fol[-50:]), w300=win(fol[-300:]),
                 following=bool(last and last["lag"] < FOLLOW_MS), stalls=stalls, warm_left=warm_left,
                 statuses=stat, bad=bad, phases=phases, series=series, status=status.get(),
