@@ -145,6 +145,13 @@ std::pair<uint64_t, bool> StateTransition::run_one_bundle(::zilkworm::FlatBundle
         failed_ = true;
         return {0, false};
     }
+#ifdef Z6M_ROLLUP
+    if (bundle_index_ > 0 && chain_cfg->chain_id != chain_id_) [[unlikely]] {
+        sys_println("ERROR: bundle is on another chain than the previous one");
+        failed_ = true;
+        return {0, false};
+    }
+#endif
     chain_id_ = chain_cfg->chain_id;
 #ifdef Z6M_ROLLUP
     if (bundle.block_rlps.size() != 1) [[unlikely]] {
@@ -230,6 +237,11 @@ std::pair<uint64_t, bool> StateTransition::run_one_bundle(::zilkworm::FlatBundle
                 return {0, false};
             }
         }
+        if (bundle_index_ > 0 && (block.header.parent_hash != block_hash_ || block.header.number != block_number_ + 1)) [[unlikely]] {
+            sys_println("ERROR: block does not extend the previous bundle's block");
+            failed_ = true;
+            return {0, false};
+        }
 #endif
         bundle.direct.reset_witness_incomplete();
         const ValidationResult err{blockchain.insert_block(block, false)};
@@ -303,6 +315,13 @@ std::pair<uint64_t, bool> StateTransition::run_one_bundle(::zilkworm::FlatBundle
             failed_ = true;
             return {0, false};
         }
+#ifdef Z6M_ROLLUP
+        if (bundle_index_ > 0 && checked_prev_root_ != post_state_root_) [[unlikely]] {
+            sys_println("ERROR: parent state root is not the previous bundle's post-state root");
+            failed_ = true;
+            return {0, false};
+        }
+#endif
         first_root_check = false;
         if (expect_invalid) {
             sys_println(("ERROR: expected-invalid block " + std::to_string(i) + " was accepted").c_str());
@@ -324,6 +343,9 @@ bool StateTransition::check_root(DirectState& direct_state, BlockHeader& header,
                                  evmc_revision rev) {
     RootChecker checker{direct_state};
     const auto r = checker.check(header, rev);
+#ifdef Z6M_ROLLUP
+    checked_prev_root_ = r.prev_root_valid ? r.prev_root : evmc::bytes32{};
+#endif
     // First check in the run anchors the whole transition: commit its parent
     // root as the pre-state root in the guest public values.
     if (r.prev_root_valid && !pre_root_set_) {
@@ -436,13 +458,13 @@ uint64_t StateTransition::run_mfbd() {
     uint64_t n_bundles = 0;
     std::memcpy(&n_bundles, envelope_.data() + 8, sizeof(uint64_t));
 #ifdef Z6M_ROLLUP
-    if (n_bundles != 1) [[unlikely]] {
-        sys_println("ERROR: rollup input must hold exactly one bundle");
+    if (n_bundles == 0 || n_bundles > kRollupMaxBlocks) [[unlikely]] {
+        sys_println("ERROR: rollup input must hold 1 to kRollupMaxBlocks bundles");
         failed_ = true;
         return kRunFailure;
     }
 #endif
-#ifdef Z6M_SINGLE_BUNDLE
+#if defined(Z6M_SINGLE_BUNDLE) && !defined(Z6M_ROLLUP)
     if (n_bundles > 1) [[unlikely]] {
         sys_println("ERROR: MFBD envelope holds more than one bundle");
         failed_ = true;
@@ -456,6 +478,9 @@ uint64_t StateTransition::run_mfbd() {
 
     for (uint64_t i = 0; i < n_bundles; ++i) {
         std::span<uint8_t> tail{envelope_.data() + cursor, end - cursor};
+#ifdef Z6M_ROLLUP
+        bundle_index_ = i;
+#endif
         auto fb = ::zilkworm::load_flat_bundle(tail);
         if (!fb) [[unlikely]] {
             sys_println("ERROR: MFBD bundle parse failed");

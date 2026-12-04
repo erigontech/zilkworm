@@ -1,5 +1,5 @@
 # Z6M_ROLLUP: rollup guest; include before Z6M_SINGLE_BUNDLE.
-option(Z6M_ROLLUP "Rollup guest: chain from the input (Chiado or Gnosis), MFBD only, one bundle holding one block" OFF)
+option(Z6M_ROLLUP "Rollup guest: chain from the input (Chiado or Gnosis), MFBD only, 1 to Z6M_ROLLUP_MAX_BLOCKS bundles each holding one block" OFF)
 if(Z6M_ROLLUP)
   if(Z6M_CHAIN)
     message(FATAL_ERROR "Z6M_ROLLUP=ON takes the chain from the input; Z6M_CHAIN='${Z6M_CHAIN}' must be unset")
@@ -18,7 +18,8 @@ if(Z6M_ROLLUP)
   set(Z6M_SINGLE_BUNDLE ON)
   set(Z6M_POST_MERGE_ONLY ON)
   set(Z6M_KEYED_HASH ON CACHE BOOL "Keyed hash for address and bytes32 unordered containers, seeded from the block header" FORCE)  # read by prover/guest_zisk only
-  add_compile_definitions(Z6M_ROLLUP)
+  set(Z6M_ROLLUP_MAX_BLOCKS 64 CACHE STRING "Most blocks one rollup input may chain")
+  add_compile_definitions(Z6M_ROLLUP Z6M_ROLLUP_MAX_BLOCKS=${Z6M_ROLLUP_MAX_BLOCKS})
 endif()
 if(NOT Z6M_ROLLUP AND Z6M_ROLLUP_PINNED)
   foreach(_pin USE_HASH_KEY Z6M_KEYED_HASH)

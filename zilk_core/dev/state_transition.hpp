@@ -37,6 +37,10 @@ class StateTransition {
     evmc::bytes32 block_hash_{};
     uint64_t chain_id_{0};
     bool pre_root_set_{false};
+#ifdef Z6M_ROLLUP
+    uint64_t bundle_index_{0};
+    evmc::bytes32 checked_prev_root_{};
+#endif
     // A statelessInputBytes run: the StatelessValidationResult it commits instead of the fields above.
     bool sib_{false};
     evmc::bytes32 new_payload_request_root_{};
@@ -86,6 +90,14 @@ class StateTransition {
 };
 
 #ifdef Z6M_ROLLUP
+//! Most blocks one rollup input may chain.
+inline constexpr uint64_t kRollupMaxBlocks =
+#ifdef Z6M_ROLLUP_MAX_BLOCKS
+    Z6M_ROLLUP_MAX_BLOCKS;
+#else
+    64;
+#endif
+
 //! Allow-list: chiado, gnosis; else nullptr.
 const ChainConfig* rollup_chain_config(std::string_view network) noexcept;
 #endif
