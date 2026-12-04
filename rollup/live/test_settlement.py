@@ -151,6 +151,21 @@ def tx_int(tx, k):
     return int(tx[k], 16)
 
 
+class ProofOfTest(unittest.TestCase):
+    def test_prefers_proof_bytes(self):
+        self.assertEqual(settle_poster.proof_of({"proofBytes": "0xabcd", "proof": ["0x11"]}), "0xabcd")
+
+    def test_joins_hex_words(self):
+        self.assertEqual(settle_poster.proof_of({"proof": ["0x" + "11" * 32, "0x" + "22" * 32]}),
+                         "0x" + "11" * 32 + "22" * 32)
+
+    def test_calldata_from_uses_it(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "c.json").write_text(json.dumps({"publicValues": "0x01", "proof": ["0xaa", "0xbb"], "isAggregate": True}))
+        self.assertEqual(settle_poster.calldata_from(str(d / "c.json")), ("0x01", "0xaabb", True))
+        shutil.rmtree(d)
+
+
 class EthTxTest(unittest.TestCase):
     def test_selectors_match_cast_sig(self):
         for sig, sel in ethtx.SELECTORS.items():

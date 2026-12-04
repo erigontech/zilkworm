@@ -1499,7 +1499,7 @@ class Loop:
             cd = json.load(open(self.calldata_path(job)))
             if cd["publicValues"][2 + 2 * 92: 2 + 2 * 124].lower() != self.blocks[job.t]["hash"][2:]:
                 raise RuntimeError("calldata terminal hash differs from the proven block %d" % job.t)
-            proof = "0x" + "".join(str(w)[2:] if str(w).startswith("0x") else str(w) for w in cd["proof"])
+            proof = settle_poster.proof_of(cd)
             read_ms = int((time.time() - t0) * 1000)
             if self.settle:
                 rc = self.settle.submit(cd["publicValues"], proof, cd["isAggregate"], job.name)

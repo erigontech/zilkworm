@@ -133,6 +133,10 @@ class SettlePoster:
             tmp.unlink(missing_ok=True)
 
 
+def proof_of(d):
+    return d.get("proofBytes") or "0x" + "".join(w[2:] for w in d["proof"])
+
+
 def calldata_from(path):
     """Driver calldata.json (publicValues 256 B, proof words) or a ZisK export.json (publicValues 512 B, proofBytes)."""
     with open(path) as f:
@@ -143,8 +147,7 @@ def calldata_from(path):
             raise ValueError("export publicValues is not the 512-byte verifier form")
         pv = b"".join(pv512[8 * i: 8 * i + 4] for i in range(64))
         return "0x" + pv.hex(), d["proofBytes"], d["programVK"].lower() == d["rootCVadcopFinal"].lower()
-    proof = "0x" + "".join(str(w)[2:] if str(w).startswith("0x") else str(w) for w in d["proof"])
-    return d["publicValues"], proof, bool(d["isAggregate"])
+    return d["publicValues"], proof_of(d), bool(d["isAggregate"])
 
 
 def le64(b):
