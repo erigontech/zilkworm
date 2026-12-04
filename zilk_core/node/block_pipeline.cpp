@@ -495,7 +495,8 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                                              HotWarm::PageOpts{.report_s = cfg_.hot_warm_report_s,
                                                                .prune_s = cfg_.hot_warm_prune_s,
                                                                .prune_pageout = cfg_.hot_warm_prune_pageout,
-                                                               .persist = cfg_.hot_warm_persist},
+                                                               .persist = cfg_.hot_warm_persist,
+                                                               .head = [this] { return head().number; }},
                                              &pool_round_, slot_track_.get(),
                                              cfg_.mem_pressure_adapt ? pressure_.flag() : nullptr);
     }
